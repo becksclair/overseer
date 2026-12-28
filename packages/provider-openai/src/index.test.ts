@@ -5661,7 +5661,7 @@ describe("Decisions judges", () => {
   test("outbound phone speech drains before returning control to the bridge", async () => {
     const live = harness({
       sessionChannel: "phone_call",
-      timing: { callEndQuietMs: 80, callEndPlayoutBufferMs: 10, callEndMaxWaitMs: 400 },
+      timing: { callEndPlayoutBufferMs: 10, callEndMaxWaitMs: 400 },
     });
     const { providerSessionId } = await live.start();
     const target = { voiceSessionId: "voice-1", providerSessionId };
@@ -5924,7 +5924,6 @@ describe("Decisions judges", () => {
     const ended: string[] = [];
     const live = harness({
       timing: {
-        callEndQuietMs: 40,
         callEndPlayoutBufferMs: 20,
         callEndNoSpeechMs: 120,
         callEndResultWaitMs: 500,

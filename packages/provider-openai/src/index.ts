@@ -675,18 +675,24 @@ export const DEFAULT_TIMING = {
   reconnectMaxMs: 5_000,
   /** The recording is polled for at this interval after hang-up. */
   recordingPollMs: 3_000,
-  /** Quiet pause after assistant speech before a tool-requested hangup closes the call. */
-  callEndQuietMs: 1_600,
   /** Extra drain margin after estimated assistant playout end before hanging up. */
   callEndPlayoutBufferMs: 700,
-  /** Maximum wait for assistant speech to begin after a tool-requested hangup becomes ready. */
+  /**
+   * How long a line that is to close waits for her next words, to begin or to go on. In recorded
+   * goodbyes up to 2.1 s passed between two sentences.
+   */
   callEndNoSpeechMs: 2_500,
   /** A returned farewell may take two network legs before the first input delta. */
   phoneReplyWindowMs: 3800,
   /** Maximum wait for a pending operator result before draining a tool-requested hangup anyway. */
   callEndResultWaitMs: 8_000,
-  /** Hard ceiling after a tool-requested hangup becomes ready so a rambling reply still ends. */
+  /** Without a word from her for this long, nothing else holds a line that is to close. */
   callEndMaxWaitMs: 12_000,
+  /**
+   * No goodbye takes this long, with all the news that goes before it. A voice that still goes on is
+   * ended after its sentence, or after as long again if none ends.
+   */
+  callEndStoryMs: 60_000,
 };
 
 /** One step of a call for the host's private, local log. It carries what was said. */
@@ -1535,7 +1541,10 @@ type ActiveCall = {
     waitingForResult: boolean;
     armedAt: number;
     readyAt?: number;
-    spokeAfterReady: boolean;
+    /** Whether her latest words seem to end a sentence. */
+    endsSentence?: boolean;
+    /** When the owner will have heard the sentence after which a voice without end is ended. */
+    sentenceHeardAt?: number;
     timer?: Timer;
     onEnd?: () => void;
   };
@@ -1845,6 +1854,10 @@ const pickGreeting = (styles: readonly string[], random = Math.random) =>
 const REGISTER_CONFIDENCE = 0.75;
 /** Below this, a verdict neither switches nor counts towards two agreeing in a row. */
 const REGISTER_AGREE_CONFIDENCE = 0.6;
+/** At the end of some of her words. */
+const SENTENCE_ENDS = /[.!?…]["'”’»)\]]*\s*$/u;
+/** The dot before these words was part of a number or an abbreviation. */
+const GOES_ON = /^(?:\s*\p{Ll}|\p{N})/u;
 const codeHold = (call: ActiveCall) => (call.codeChecks ? Infinity : (call.codeHoldUntil ?? 0));
 /** Long enough for a sentence with a long code in it. */
 const SPOKEN_AUDIO_MS = 30_000;
@@ -4642,7 +4655,7 @@ export class OpenAiLiveGateway {
       if (role === "assistant") {
         call.lastAssistantTranscriptAt = call.lastTranscriptAt;
         if (call.pendingEnd && !call.pendingEnd.waitingForResult) {
-          call.pendingEnd.spokeAfterReady = true;
+          this.markSentence(call, event.delta);
           this.schedulePendingEndCheck(call);
         }
       }
@@ -12661,7 +12674,6 @@ export class OpenAiLiveGateway {
     if (call.pendingEnd?.waitingForResult && isEnd) {
       call.pendingEnd.waitingForResult = false;
       call.pendingEnd.readyAt = Date.now();
-      call.pendingEnd.spokeAfterReady = false;
       this.schedulePendingEndCheck(call);
     }
   }
@@ -12689,7 +12701,6 @@ export class OpenAiLiveGateway {
       if (!options?.waitForResult && call.pendingEnd.waitingForResult) {
         call.pendingEnd.waitingForResult = false;
         call.pendingEnd.readyAt = Date.now();
-        call.pendingEnd.spokeAfterReady = false;
         this.schedulePendingEndCheck(call);
       }
       return true;
@@ -12701,11 +12712,22 @@ export class OpenAiLiveGateway {
       waitingForResult: waitForResult,
       armedAt: now,
       ...(waitForResult ? {} : { readyAt: now }),
-      spokeAfterReady: false,
       onEnd: options?.onEnd,
     };
     this.schedulePendingEndCheck(call);
     return true;
+  }
+
+  /** Notes where a voice that has gone on for too long can be ended: after a whole sentence. */
+  private markSentence(call: ActiveCall, words: string): void {
+    const { pendingEnd: pending, outputPlayoutUntil = 0 } = call;
+    const { callEndStoryMs, callEndPlayoutBufferMs } = this.timing;
+    if (!pending || !words.trim()) return;
+    if (Date.now() < (pending.readyAt ?? Infinity) + callEndStoryMs) return;
+    if (pending.endsSentence && GOES_ON.test(words)) pending.sentenceHeardAt = undefined;
+    pending.endsSentence = SENTENCE_ENDS.test(words);
+    if (pending.endsSentence)
+      pending.sentenceHeardAt ??= outputPlayoutUntil + callEndPlayoutBufferMs;
   }
 
   private schedulePendingEndCheck(call: ActiveCall): void {
@@ -12724,16 +12746,17 @@ export class OpenAiLiveGateway {
       }
       pending.waitingForResult = false;
       pending.readyAt = now;
-      pending.spokeAfterReady = false;
     }
-    const readyAt = pending.readyAt ?? now;
-    const hardDeadline = readyAt + this.timing.callEndMaxWaitMs;
-    const playoutDoneAt = (call.outputPlayoutUntil ?? 0) + this.timing.callEndPlayoutBufferMs;
-    const lastOutputDoneAt = (call.lastAssistantTranscriptAt ?? 0) + this.timing.callEndQuietMs;
-    const desiredEndAt = pending.spokeAfterReady
-      ? Math.max(playoutDoneAt, lastOutputDoneAt)
-      : Math.max(playoutDoneAt, lastOutputDoneAt, readyAt + this.timing.callEndNoSpeechMs);
-    const dueAt = Math.min(hardDeadline, Math.max(desiredEndAt, codeHold(call)));
+    const { readyAt = now, sentenceHeardAt = Infinity } = pending;
+    const heardAt = (call.outputPlayoutUntil ?? 0) + this.timing.callEndPlayoutBufferMs;
+    const lastWordsAt = Math.max(readyAt, call.lastAssistantTranscriptAt ?? 0);
+    const finishedAt = Math.max(heardAt, lastWordsAt + this.timing.callEndNoSpeechMs);
+    const dueAt = Math.min(
+      Math.max(finishedAt, codeHold(call)),
+      lastWordsAt + this.timing.callEndMaxWaitMs,
+      sentenceHeardAt,
+      readyAt + 2 * this.timing.callEndStoryMs,
+    );
     if (now < dueAt) {
       pending.timer = setTimeout(
         () => this.schedulePendingEndCheck(call),
