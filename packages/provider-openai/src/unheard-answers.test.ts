@@ -5617,6 +5617,39 @@ test("word of a standing rule is news until she has said it, however small it lo
   expect(failed.verdicts).toEqual([]);
 });
 
+test("word of a standing rule is still to be said if no turn can have said it", async () => {
+  let requests = 0;
+  const judged = await judge(() => {
+    requests += 1;
+    return new Response("", { status: 500 });
+  })({ ...asked(""), results: [KEPT_RULE], unread: [[]] });
+  expect(judged.verdicts).toEqual(["awaited"]);
+  expect(judged.isMissed).toEqual([true]);
+  // There is nothing to ask.
+  expect(requests).toBe(0);
+});
+
+test("a standing rule that is saved as they say goodbye is hers to say then", async () => {
+  const BYE = "That's all. Bye!";
+  const unread: Asked["unread"][] = [];
+  const heard = judge((body) => allAre(body, 0.1));
+  const c = await call(() => "awaited", {
+    judgeHeard: (input) => {
+      unread.push(input.unread);
+      return heard(input);
+    },
+  });
+  c.gateway.followResult(
+    { voiceSessionId: "session", providerSessionId: "provider" },
+    { ...late().result, about: KEPT_RULE.text, changesRule: true, request: "Whole grain only" },
+  );
+  c.owner(2_000, 3_000, BYE);
+  await turnEnds();
+  // Nobody had said anything since, and then only their goodbye.
+  expect(unread).toEqual([[[]], [[0]]]);
+  expect(c.cues()).toEqual([expect.stringContaining(KEPT_RULE.text)]);
+});
+
 test("what she had told before it came stays open if the connection ends before she has read it", () => {
   const given = new UnheardAnswers();
   const answer: UnheardAnswer = {

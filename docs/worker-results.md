@@ -289,7 +289,8 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   the privacy marks of the request, and is let go once the thing no longer stands like that. What was
   typed is answered in the chat. Not followed is what was refused, or what was done after a restart
   of the daemon, on another call than the one they asked on, or by a request that had already ended.
-  It is still the same call if it only lost its connection.
+  It is still the same call if it only lost its connection. What became of a standing rule is also kept
+  with the job until they have heard it, and is told [after the call](#after-the-call) if nobody did.
 - **Asked for on another device.** If such a request ends during a call, typed or said on a call that
   is over, Kate gets it silently and once: the request, the device, and its answer or why it failed.
   It is only for her to know, and corrects what the call had as still open. Of something private she
@@ -534,12 +535,17 @@ owner unlocks it. It may have missed the unlock, and a Mac that slept without a 
 locked and reports none. Without an answer within five seconds the screen counts as not locked. If no app reports it, a judge compares the result with what was said
 on the call, part by part, because one that gives the outcome can stand beside a friend's message that
 she never got to. A part is settled only if the judge can quote the words from which they know it, and
-the quote is found in what was said. One that asks them something is settled once they have answered
-it. Whatever is unknown, unsure or missing from the verdict stays open, as an alert too many costs
+the quote is found in what was said. It first names what the quote by itself leaves out of the part, so
+a promise to look does not count for what was found. It reads all of it twice, and both have to agree.
+One that asks them something is settled once they have answered it, and what else that part says only
+if they heard it. Whatever is unknown, unsure or missing from the verdict stays open, as an alert too many costs
 less than lost news. If a part cannot be understood by itself, the one before it comes with it. What is open is kept in one place, and all
 that tells the owner of it reads that: the alert, Kate as she writes, a later call, and the check of
 what they were told in the chat since, which can settle more of it. What was left for the voice counts
-as a part of its own. The judge also says whether the result asks the owner something. It is not asked about a
+as a part of its own. So does each standing rule that the job saved, changed or removed, from the
+records and not from the answer: it is told unless she said so on a call, or the answer that they have
+read or are about to get says it. Seeing the chat alone does not settle it, and it is let go once the
+rule no longer stands like that. The judge also says whether the result asks the owner something. It is not asked about a
 job that the owner cancelled or saw, or about a failure if nothing was said on a call since. Whatever they were not told becomes one `job_result` item in
 the phone inbox. `CardAlerts` brings it to the device they are at, as it does with a card: the Mac
 or iPad in use at once, and the companion phone if the item is still unread 20 seconds later, or if

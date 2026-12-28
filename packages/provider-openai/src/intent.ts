@@ -1141,6 +1141,7 @@ async function decideWithConfidence(
   signal?: AbortSignal,
 ): Promise<Array<TurnAnswer | undefined>> {
   const createdAt = new Date().toISOString();
+  if (!questions.length) return [];
   const response = await (options.fetch ?? fetch)("https://api.openai.com/v1/decisions", {
     method: "POST",
     redirect: "error",
@@ -3705,7 +3706,7 @@ function heardJudgeOf({
       const isLeaving = isReplyDue && leaving >= LEAVING_THRESHOLD;
       const each = results.map((result, index) => {
         const settled = byName.get(`result_${index + 1}`);
-        const known: Record<string, number> = result.changesRule && settled ? { missed: 1 } : {};
+        const known: Record<string, number> = result.changesRule ? { missed: 1 } : {};
         const { missed, done = 0, nothing = 0 } = byName.get(`missed_${index + 1}`) ?? known;
         const byTurn = likely(`result_${index + 1}`, unread[index]!);
         const inAll = shareOf(byTurn) + (settled?.replaced ?? 0);

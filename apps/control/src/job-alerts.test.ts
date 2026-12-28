@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
 import {
@@ -570,8 +573,7 @@ function withWorkers(
   tell?: (work: EndedWork) => void,
 ) {
   const { ledger } = runtime;
-  const [item] = jobs(ledger);
-  ledger.phoneErrands.removeInboxItem(item!.itemId);
+  for (const { itemId } of jobs(ledger)) ledger.phoneErrands.removeInboxItem(itemId);
   const workers: { -readonly [K in keyof JobWorkers]: JobWorkers[K] } = {
     running: true,
     onCard: false,
@@ -593,6 +595,7 @@ function withWorkers(
     mayBeSeen,
     workers: () => ({ ...workers }),
     leftForCall: (_sessionId, note) => note,
+    ruleNews: (_sessionId, { text }) => ({ text: `Kept: ${text}`, shown: `You have: ${text}` }),
     outcomeKnownAt: () => about.knownAt,
     ...(tell && { tell }),
     knownReports: () => known,
@@ -606,9 +609,29 @@ function withWorkers(
   });
   cleanups.push(() => alerts.close());
   alerts.track("voice-1", taskId);
-  return { ledger, workers, alerts, said, received, known, about };
+  return { ledger, taskId, workers, alerts, said, received, known, about };
 }
+const RULE = { kind: "rule", did: "saved", id: "coffee", text: "Order the Marlin" } as const;
 const later = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
+
+test("a ledger from before keeps its open jobs, and can hold what is recorded of them now", () => {
+  const path = join(mkdtempSync(join(tmpdir(), "overseer-job-alerts-")), "ledger.db");
+  cleanups.push(() => rmSync(dirname(path), { recursive: true }));
+  const before = new Ledger(path);
+  before.startSessionConnection("voice-1", "openai", "desktop");
+  before.database.exec(`
+    INSERT INTO job_alerts (task_id, session_id, created_at) VALUES ('job', 'voice-1', '2026');
+    ALTER TABLE job_alerts DROP COLUMN told_at;
+    ALTER TABLE job_alerts DROP COLUMN rules;
+    PRAGMA user_version = 97;
+  `);
+  before.close();
+  const now = new Ledger(path);
+  cleanups.push(() => now.close());
+  expect(now.database.query("SELECT task_id, told_at, rules FROM job_alerts").all()).toEqual([
+    { task_id: "job", told_at: null, rules: null },
+  ]);
+});
 
 test("an open app has half a minute to report the result as seen", async () => {
   const { ledger, workers, alerts } = await handedOn(() => true);
@@ -813,6 +836,62 @@ describe("a job that left work to background workers", () => {
     await until(() => offered.length === 2);
     expect(offered[1]!.outcome).toBe("Mar is closed.");
     expect(offered[1]!.heardBefore).toBeUndefined();
+  });
+
+  test("she gets what became of a rule beside what came in later, and the chat settles none of it", async () => {
+    const offered: EndedWork[] = [];
+    const { ledger, workers, alerts, about, taskId } = await handedOn(
+      () => false,
+      (work) => offered.push(work),
+    );
+    alerts.ruleChanged(taskId, RULE);
+    workers.running = false;
+    workers.finished = [{ at: later(-8), text: "Luna is full.", said: "no", sources: [] }];
+    about.open = [0];
+    alerts.seen("voice-1", 10_000);
+    alerts.changed("voice-1");
+    await until(() => offered.length === 1);
+    expect(offered[0]!.outcome).toBe("Luna is full.\n\nKept: Order the Marlin");
+    expect(offered[0]!.heardBefore).toBeUndefined();
+    expect(offered[0]!.isUntold()).toBeTrue();
+    offered[0]!.settle("inbox");
+    alerts.seen("voice-1", 10_000);
+    expect(jobs(ledger)).toMatchObject([
+      { state: "unread", summary: "Luna is full.\n\nYou have: Order the Marlin" },
+    ]);
+  });
+
+  test("a rule is still theirs to hear once they have read the answer", async () => {
+    const { ledger, workers, alerts, taskId, said } = await handedOn();
+    alerts.ruleChanged(taskId, { ...RULE, text: "Order the Heron" });
+    alerts.ruleChanged(taskId, RULE);
+    // What they heard of it before does not tell them of the change.
+    alerts.ruleHeard(taskId, { ...RULE, text: "Order the Heron" });
+    workers.running = false;
+    alerts.seen("voice-1", 10_000);
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(said).toEqual([["Kept: Order the Marlin"]]);
+    // The chat does not show it, so having that open again settles nothing.
+    alerts.seen("voice-1", 10_000);
+    expect(jobs(ledger)).toMatchObject([
+      { state: "unread", summary: "You have: Order the Marlin", job: { status: "finished" } },
+    ]);
+  });
+
+  test("a rule that was saved before they called the job off is told", async () => {
+    const job = await delegated();
+    await job.hangUp();
+    job.inbox.socket.send(
+      JSON.stringify({ ...cancelTask(job.session.connectionEpoch), taskId: job.taskId }),
+    );
+    await job.settled();
+    const { ledger, workers, alerts, taskId } = withWorkers(job, () => false);
+    alerts.ruleChanged(taskId, RULE);
+    workers.running = false;
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual(["You have: Order the Marlin"]);
   });
 
   test("what came of an approval is told whole while it may have been missed, and nothing else that they heard", async () => {

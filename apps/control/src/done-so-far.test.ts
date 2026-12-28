@@ -270,6 +270,81 @@ describe("what a job that was asked for on the call has done", () => {
   });
 });
 
+describe("a standing rule that the result leaves out", () => {
+  const MARLIN = "Order the Marlin";
+  const NORA = "Nora has her answer.";
+  const KEPT = `Done: added to their standing rules, which now have "${MARLIN}".`;
+  type Judged = Parameters<NonNullable<OperatorRuntimeOptions["judgeJob"]>>[0];
+
+  /** She says this on the call, and it counts as told if she named what the part is about. */
+  async function saved(says: string, { ends = NORA, isHeard = false, isKept = true } = {}) {
+    const judged: Judged[] = [];
+    const at = await onCall(undefined, {
+      judgeJob: async (input) => {
+        judged.push(input);
+        const parts = input.parts ?? [input.result];
+        const said = input.said.join(" ");
+        const open = [...parts.keys()].filter(
+          (index) => !said.includes(parts[index]!.includes("Marlin") ? "Marlin" : "Nora"),
+        );
+        return { told: !open.length, open, stands: "done" };
+      },
+      jobAlertTiming: { seenWaitMs: 0, startDelayMs: 0 },
+    });
+    const { work, voice, asks, results, hangUp } = at;
+    await asks([["add_standing_instruction", { text: MARLIN }], { says: ends }]);
+    await until(() => results().length > 0);
+    work.runtime.recordVoiceTurn({
+      voiceSessionId: "mac",
+      providerSessionId: "rtc_mac",
+      role: "assistant",
+      text: says,
+      startMs: 1_000,
+      sources: [],
+    });
+    if (isHeard) voice.followed[0]!.result.onTold!();
+    const rules = work.ledger.standingInstructions;
+    if (!isKept)
+      for (const { id, revision } of rules.list())
+        rules.change({ action: "delete", id, revision }, "owner");
+    expect((await hangUp()).status).toBe(200);
+    await until(() => !work.ledger.database.query("SELECT 1 FROM job_alerts").get());
+    const items = work.ledger.phoneErrands.listInboxItems({ kind: "job_result" });
+    return { judged, items: items.map(({ summary }) => summary) };
+  }
+
+  test("is in the inbox after the call if nobody spoke of it", async () => {
+    const { judged, items } = await saved(NORA);
+    expect(items).toEqual([`Your standing instructions now say: “${MARLIN}”`]);
+    expect(judged.map(({ result }) => result)).toEqual([NORA, KEPT]);
+  });
+
+  test("is not if she said it", async () => {
+    expect((await saved(`${NORA} And from now on it is the Marlin.`)).items).toEqual([]);
+  });
+
+  test("is not if they had heard it on the call, and nobody asks again", async () => {
+    const { judged, items } = await saved(NORA, { isHeard: true });
+    expect(items).toEqual([]);
+    expect(judged.map(({ result }) => result)).toEqual([NORA]);
+  });
+
+  test("is there once if the result that they missed says it too", async () => {
+    const ends = "Nora has her answer, and the Marlin is your usual now.";
+    expect((await saved("One moment.", { ends })).items).toEqual([ends]);
+  });
+
+  test("comes with a result that they missed as well", async () => {
+    expect((await saved("One moment.")).items).toEqual([
+      `Your standing instructions now say: “${MARLIN}”\n\n${NORA}`,
+    ]);
+  });
+
+  test("is not if it is no longer kept", async () => {
+    expect((await saved(NORA, { isKept: false })).items).toEqual([]);
+  });
+});
+
 /** They asked for a message, `how` they did, and hung up while its card waits. */
 async function cardIsUp(how: "typed" | "said" = "typed") {
   const at = await onCall(new Lines());

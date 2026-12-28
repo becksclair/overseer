@@ -18,6 +18,9 @@ export type DoneThing =
   | { kind: "rule"; did: "refused"; id: string; text?: string }
   | { kind: "thread"; did: "watched" | "unwatched"; id: string; title?: string | undefined };
 
+/** What became of a standing rule. */
+export type RuleChange = Exclude<Extract<DoneThing, { kind: "rule" }>, { did: "refused" }>;
+
 /** What a request has done so far. It may go on, as while a card of it waits for an answer. */
 export type WorkDone = {
   sessionId: string;
@@ -71,6 +74,16 @@ const ifDone =
     return said[field] === true ? done(said) : undefined;
   };
 
+/** Whether the rule is still as this left it. */
+export function ruleStillHolds(
+  rules: Records["rules"],
+  what: Extract<DoneThing, { kind: "rule" }>,
+): boolean {
+  if (what.did === "refused" && what.text === undefined) return true;
+  const now = rules.list().find(({ id }) => id === what.id);
+  return what.did === "deleted" ? !now : now?.text === what.text;
+}
+
 /** Whether the thing is still as this left it. */
 export function stillHolds(records: Records, what: DoneThing): boolean {
   switch (what.kind) {
@@ -78,11 +91,8 @@ export function stillHolds(records: Records, what: DoneThing): boolean {
       const now = allReminders(records).find(({ id }) => id === what.reminder.id);
       return what.did === "deleted" ? !now : Bun.deepEquals(now, what.reminder);
     }
-    case "rule": {
-      const now = records.rules.list().find(({ id }) => id === what.id);
-      if (what.did === "refused" && what.text === undefined) return true;
-      return what.did === "deleted" ? !now : now?.text === what.text;
-    }
+    case "rule":
+      return ruleStillHolds(records.rules, what);
     case "thread": {
       const watches = records.watcher?.listWatches() ?? [];
       return watches.some(({ threadId }) => threadId === what.id) === (what.did === "watched");

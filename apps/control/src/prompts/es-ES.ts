@@ -448,6 +448,10 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   firstPartWithdrawn:
     "La parte anterior a lo que has añadido se ha detenido porque se ha eliminado algo que estaba usando. Puede que algo ya esté hecho. Puedes volver a pedirla.",
   leftForCall: (note) => `Esto era para tu llamada y puede que no lo hayas oído:\n\n${note}`,
+  ruleForOwner: ({ did, text }) =>
+    did === "deleted"
+      ? `Esto ya no está entre tus instrucciones permanentes: «${text}»`
+      : `Tus instrucciones permanentes ahora dicen: «${text}»`,
   additionUnconfirmed:
     "Puede que algo de lo que has añadido no se haya tenido en cuenta. Puedes volver a pedir lo que falte.",
   failureWithoutReason: "Se ha detenido sin indicar el motivo",
