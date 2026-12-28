@@ -67,6 +67,8 @@ type Options = {
   isToday: (atMs: number) => boolean;
   /** For a thread of this session, which knows its own work: what that has is left out. */
   exceptLane?: OperatorLane | undefined;
+  /** A verified request can see other legs without adding its phone line to the conversation. */
+  fromOwnerLine?: boolean;
 };
 
 /**
@@ -90,7 +92,7 @@ export function openWork(sessionId: string, options: Options): OpenWork[] {
       ...ledger.phoneErrands.sessionsWith(Object.keys(errandStates) as PhoneErrandState[]),
     ].filter((id) => id !== sessionId && isOwners(id)),
   );
-  const isShared = isLeg(ledger, sessionId);
+  const isShared = options.fromOwnerLine || isLeg(ledger, sessionId);
   for (const id of elsewhere) {
     if (isShared && isLeg(ledger, id)) {
       const { kind, name } = conversation.devices([id])[0] ?? {};

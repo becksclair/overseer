@@ -23,6 +23,7 @@ import type {
   ExternalPhoneBindOptions,
   ExternalPhonePolicyContext,
 } from "./external-phone-policy.ts";
+import { T3ThreadWatcher } from "./t3-thread-watcher.ts";
 import { Ledger } from "./ledger.ts";
 import { BRAIN_PROJECT_ID, brainFromEnvironment, OperatorDrivers } from "./operator-drivers.ts";
 import {
@@ -286,6 +287,10 @@ async function createServiceFixture(
   }
 }
 
+const unavailable = async () => {
+  throw new Error("Unexpected inspector call");
+};
+
 const toolNames = (binding: OperatorToolBinding) => binding.tools.map((tool) => tool.name);
 
 const pinnedDriver = (voiceSessionId: string, threadGeneration: number) =>
@@ -362,6 +367,95 @@ describe("external phone runtime integration", () => {
   });
 
   describe("service.bindOperatorTools + withToolDiagnostics", () => {
+    test("an unlocked owner can use the chat tools on the phone line, until it locks again", async () => {
+      let phone = false;
+      let context: ExternalPhonePolicyContext = { trustTier: "owner", authState: "owner_unlocked" };
+      const web = toolBinding(["public_web_search", "public_web_fetch"]);
+      const fixture = await createServiceFixture({
+        isPhoneCallSession: () => phone,
+        canPeekContext: () => true,
+        ownerWeb: () => web.binding,
+        showFiles: unavailable,
+        t3Watcher: new T3ThreadWatcher({
+          inspector: {
+            listThreads: async () => ({ threads: [], nextCursor: null }),
+            readThreadActivity: unavailable,
+            listPendingQuestions: unavailable,
+            readPendingQuestion: unavailable,
+          },
+        }),
+      });
+      try {
+        const { service, scope } = fixture;
+        const bind = () =>
+          service.bindOperatorTools(
+            scope,
+            phone ? "read-only" : "user",
+            Promise.resolve(true),
+            () => true,
+            undefined,
+            undefined,
+            false,
+            phone,
+            phone ? { ...context, currentContext: () => context } : undefined,
+            {
+              skipDeferredWrap: true,
+              otherWork: {
+                add: async () => ({ status: "added", note: "Added" }),
+                stop: async () => ({ status: "stopped", note: "Stopped" }),
+              },
+            },
+          )!;
+        const chat = toolNames(bind());
+        phone = true;
+        const line = bind();
+        const names = toolNames(line);
+        expect(chat.filter((name) => !names.includes(name))).toEqual([]);
+        expect(new Set(names).size).toBe(names.length);
+        const use = (name: string, args: object = {}) =>
+          line.invoke(name, args, {
+            toolCallId: crypto.randomUUID(),
+            requestedModel: { model: "gpt-6.1-terra", effort: "high" },
+          });
+        expect(await use("get_daemon_health")).toMatchObject({ kind: "result", ok: true });
+        expect(await use("remove_watch_rule", { ruleId: crypto.randomUUID() })).toMatchObject({
+          reason: "Watch rule was not found",
+        });
+        for (const name of [
+          "list_routines",
+          "get_current_model",
+          "get_session_voice",
+          "session_plan_read",
+          "list_t3_threads",
+        ])
+          expect(await use(name)).toMatchObject({ kind: "untrusted" });
+        expect(
+          await use("session_plan_update", {
+            expectedRevision: 0,
+            title: "Visit the gallery",
+            items: [{ id: "walk", text: "Walk to the gallery", status: "pending" }],
+          }),
+        ).toMatchObject({ kind: "untrusted", data: { ok: true } });
+        expect(await use("show_in_conversation", { files: ["/tmp/gallery.png"] })).toMatchObject({
+          kind: "denied",
+          reason: expect.stringContaining("Describe"),
+        });
+        await use("public_web_search");
+        expect(web.invocations).toEqual(["public_web_search"]);
+        expect(await use("stop_other_work", { work_id: "work" })).toMatchObject({
+          status: "stopped",
+        });
+        expect(await use("add_to_other_work", { work_id: "work" })).toMatchObject({
+          status: "added",
+        });
+        context = { trustTier: "external_phone", authState: "owner_locked" };
+        for (const name of chat) expect(await use(name)).toMatchObject({ kind: "denied" });
+        expect(web.invocations).toEqual(["public_web_search"]);
+      } finally {
+        await fixture.close();
+      }
+    });
+
     test("web research is immediate on direct owner voice and typed turns only", async () => {
       const web = toolBinding(["public_web_search", "public_web_fetch"]);
       const fixture = await createServiceFixture({

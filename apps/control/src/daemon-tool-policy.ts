@@ -118,7 +118,7 @@ export class DaemonToolPolicy {
     return this.ledger.actionSession(scope.sessionId)?.epoch === scope.connectionEpoch;
   }
 
-  /** Only the service's desktop Brain registry offers this read. No fallback to saved settings. */
+  /** Report what the current request used. No fallback to saved settings. */
   bindCurrentModelRead(): OperatorToolBinding {
     return {
       tools: [getCurrentModel],
@@ -133,7 +133,7 @@ export class DaemonToolPolicy {
   }
 
   /**
-   * Only the service's desktop Brain registry offers this read, for its own bound session. It
+   * The owner reads the voice of the bound session. This
    * reads the provider and voice frozen with the session, never the current defaults.
    */
   bindSessionVoiceRead(sessionId: string): OperatorToolBinding {
@@ -174,7 +174,7 @@ export class DaemonToolPolicy {
       : undefined;
   }
 
-  /** Only the service's desktop Brain registry can establish this narrower authority. */
+  /** Only the owner can read these schedules. */
   bindRoutineRead(): OperatorToolBinding {
     return {
       tools: [listRoutines],

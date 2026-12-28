@@ -448,7 +448,7 @@ import {
   silentOwnerRule,
   UnjudgedToolError,
 } from "./silent-owner-cards.ts";
-import { withoutCredentials } from "./context-pointers.ts";
+import { ContextPointerStore, withoutCredentials } from "./context-pointers.ts";
 import { readConversation, type RequestWords } from "./said-elsewhere.ts";
 import { type SavedReminder, saveReminder, saveReminderTool } from "./voice-reminders.ts";
 import type { PersonalReferenceReadBinding } from "./personal-reference-tool.ts";
@@ -909,7 +909,7 @@ export type ControlServiceOptions = {
   excludeSessionFromHindsight?: (sessionId: string, threadGeneration: number) => boolean;
   /** Revision-checked shared plan checklist; defaults to a store on the ledger database. */
   sessionPlans?: SessionPlanStore;
-  canPeekContext?: (sessionId: string) => boolean;
+  canPeekContext?: (sessionId: string, unlockedLine?: boolean) => boolean;
   recordedTopics?: (
     sessionId: string,
   ) => readonly { pointerId: string; title: string; closedMs: number }[];
@@ -7685,7 +7685,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         promisedAt?: () => number | undefined;
         /** Where the owner's words for it are. */
         said?: () => RequestWords;
-        /** For what the owner typed in the chat, which work outside its thread can be about. */
+        /** Other work that the owner can reach from this request. */
         otherWork?: OtherWork | undefined;
         /** For what the owner typed while they are on a call that a device shares its calendar with. */
         callCalendar?: CallCalendarRead | undefined;
@@ -7917,7 +7917,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         initialPhoneContext?.authState === "owner_unlocked" && !lookup && !ephemeralReplay;
       const stillUnlocked = () =>
         unlocked && isOwnerCurrent() && readPhoneContext?.().authState === "owner_unlocked";
-      const ownerToolsAllowed =
+      const ownerApp =
         !lookup &&
         !ephemeralReplay &&
         !options.isPhoneCallSession?.(sessionId) &&
@@ -8067,13 +8067,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...passedOn,
         ];
       };
-      const objectives =
-        unlocked || (ownerToolsAllowed && !effectivePhoneTrust)
-          ? bindOptions?.objectives
-          : undefined;
-      const ownerEdits = ownerToolsAllowed || unlocked;
+      // The verified owner can ask for the same work by phone. Device actions still belong
+      // to the app that asked, never the device that carries the public line.
+      const ownerRequest = ownerApp || unlocked;
+      const objectives = ownerRequest ? bindOptions?.objectives : undefined;
       const standing = {
-        tools: ownerEdits ? standingTools : [],
+        tools: ownerRequest ? standingTools : [],
         async invoke(
           name: string,
           args: unknown,
@@ -8081,7 +8080,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           words: readonly RuleWord[],
         ) {
           if (
-            !ownerEdits ||
+            !ownerRequest ||
             !(await admissionAccepted) ||
             call.signal?.aborted ||
             (unlocked
@@ -8098,7 +8097,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
       const denied = REQUEST_OVER;
       const device =
-        ownerToolsAllowed && ledger.operatorGeneration(sessionId)?.driver === "brain"
+        ownerApp && ledger.operatorGeneration(sessionId)?.driver === "brain"
           ? targetFor(ledger.actionSession(sessionId))
           : undefined;
       // While the phone is away, it is taken to support what it did when it was here, or everything
@@ -8207,7 +8206,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const rawBinding = bindDaemonTools(
         sessionId,
         dispatchId,
-        trigger,
+        unlocked ? "user" : trigger,
         expected,
         ephemeralReplay ? () => (isCurrent() ? expected : undefined) : undefined,
         initialTrustTier,
@@ -8257,7 +8256,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ledger.operatorGeneration(sessionId)?.driver === "brain");
       const desktopBrain = trigger === "user" && hasDesktopBrainOwner(sessionId);
       // The owner's own voice call: not the phone line, another person's or a sandbox.
-      const ownCall = ownerToolsAllowed && allowVoicePlugins;
+      const ownCall = ownerApp && allowVoicePlugins;
       const localBrainCurrent = () => isCurrent() && hasDesktopBrainOwner(sessionId, true);
       const procedures =
         trigger === "user" && hasDesktopBrainOwner(sessionId, true)
@@ -8293,7 +8292,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           : jobContinues() && mayUsePrivateMemory(ledger, sessionId, false);
       const personal =
         unlocked ||
-        ((ownerToolsAllowed || (desktopBrain && !effectivePhoneTrust)) &&
+        ((ownerApp || (desktopBrain && !effectivePhoneTrust)) &&
           ledger.operatorGeneration(sessionId)?.driver === "brain" &&
           mayUsePrivateMemory(ledger, sessionId, false))
           ? ownerReads(options, ledger, {
@@ -8303,11 +8302,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
               callCalendar: bindOptions?.callCalendar,
             })
           : undefined;
+      const ownerStatus =
+        desktopBrain || unlocked
+          ? [
+              daemonTools.bindRoutineRead(),
+              daemonTools.bindCurrentModelRead(),
+              daemonTools.bindSessionVoiceRead(sessionId),
+            ]
+          : [];
       const ownerTools = desktopBrain
         ? [
-            daemonTools.bindRoutineRead(),
-            daemonTools.bindCurrentModelRead(),
-            daemonTools.bindSessionVoiceRead(sessionId),
+            ...ownerStatus,
             personal,
             lookup?.kind === "drive"
               ? options.googleDriveRead?.bind(expected, desktopBrainCurrent)
@@ -8338,7 +8343,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : []),
             coding,
           ]
-        : [personal];
+        : [...ownerStatus, personal];
       const offered = options.portableRead?.bind({
         isCurrent: stillBound,
       });
@@ -8449,13 +8454,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
         allowVoicePlugins &&
         !phoneCallSession &&
         initialTrustTier === "owner";
-      const showFiles = ownerToolsAllowed && !phoneCallSession ? options.showFiles : undefined;
+      const showFiles = ownerRequest ? options.showFiles : undefined;
       const sceneHost = ownerVisuals
         ? options.voiceScenes?.(sessionId, expected.connectionEpoch, "android")
         : undefined;
       const surfaceSignal = sceneHost?.surfaceSignal;
       // Others may be speaking to a public persona.
-      const isOwnerAlone = ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false);
+      const isOwnerAlone = ownerApp && mayUsePrivateMemory(ledger, sessionId, false);
       const speechPending = () => options.ownerSpeechPending?.(sessionId);
       const wordsToJudge = (after?: number) => {
         const dispatch = judgedDispatch(ledger, expected);
@@ -8687,17 +8692,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
       // Binding precedes dispatch admission. The run and owner were checked above,
       // but activeToolDispatches cannot resolve this task until the operator accepts it.
       const pointerEligible = () =>
-        !options.isPhoneCallSession?.(sessionId) && options.canPeekContext?.(sessionId) === true;
+        (unlocked || !options.isPhoneCallSession?.(sessionId)) &&
+        options.canPeekContext?.(sessionId, unlocked) === true;
       const pointerAccess = () => jobContinues() && pointerEligible();
       const canRecall = () => isCurrentRun() && heldByAsker(expected) && pointerEligible();
       const pointers =
         !lookup &&
         !ephemeralReplay &&
-        !effectivePhoneTrust &&
-        (trigger === "user" || allowVoicePlugins) &&
+        (unlocked || (!effectivePhoneTrust && (trigger === "user" || allowVoicePlugins))) &&
         pointerEligible()
           ? createContextPointerToolBinding({
-              store: ledger.contextPointers,
+              store: unlocked
+                ? new ContextPointerStore(ledger.database, {
+                    ensureSchema: false,
+                    readConversation: () => (pointerAccess() ? ledger.conversation.id : undefined),
+                  })
+                : ledger.contextPointers,
               currentSessionId: sessionId,
               lane: ledger.laneOf(expected.dispatchId),
               objectives: !!objectives,
@@ -8712,11 +8722,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             })
           : undefined;
       const sessionPlanBinding =
-        initialTrustTier === "owner" &&
-        !effectivePhoneTrust &&
-        !options.isPhoneCallSession?.(sessionId) &&
-        !lookup &&
-        (trigger === "user" || ephemeralReplay)
+        unlocked ||
+        (initialTrustTier === "owner" &&
+          !effectivePhoneTrust &&
+          !options.isPhoneCallSession?.(sessionId) &&
+          !lookup &&
+          (trigger === "user" || ephemeralReplay))
           ? createSessionPlanToolBinding({
               store: sessionPlans,
               voiceSessionId: sessionId,
@@ -8752,16 +8763,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   : { trustTier: initialTrustTier }),
             })
           : undefined;
-      const ownerWeb =
-        !lookup &&
-        !ephemeralReplay &&
-        !phoneCallSession &&
-        initialTrustTier === "owner" &&
-        (trigger === "user" || allowVoicePlugins)
-          ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined, webAddresses)
-          : undefined;
+      const ownerWeb = ownerRequest
+        ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined, webAddresses)
+        : undefined;
       // The owner decided that this needs no card, on their own call or in what they type (ADR 0003).
-      const saveTool = ownerEdits ? saveReminderTool : undefined;
+      const saveTool = ownerRequest ? saveReminderTool : undefined;
       // Wherever something could be bought on the owner's computer, she can ask before the last click.
       const buyTool =
         approve &&
@@ -8805,11 +8811,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
       // Nor does a change.
       const changeTools = isOwnerAlone || unlocked ? reminderChangeTools : [];
       const threadWatches =
-        isOwnerAlone && options.t3Watcher
+        (isOwnerAlone || unlocked) && options.t3Watcher
           ? bindT3WatchTools(options.t3Watcher, jobContinues)
           : undefined;
       const otherWork =
-        ownerToolsAllowed && bindOptions?.otherWork
+        ownerRequest && bindOptions?.otherWork
           ? bindOtherWorkTools(bindOptions.otherWork, cardsLive)
           : undefined;
       const callReminders =
@@ -8967,6 +8973,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
             if (!jobContinues()) return denied;
             const { taskId } = expected;
+            if (unlocked)
+              return {
+                kind: "denied",
+                reason:
+                  "This phone line has no screen for the owner. Describe the content aloud and offer to show it in the app.",
+              };
             return showFiles({ sessionId, taskId }, input.data.files, call.signal);
           }
           if (name === voicePlaces.name) {
@@ -9076,7 +9088,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ? cardsContinue
                 : ownerTool === personal
                   ? readsCurrent
-                  : desktopBrainCurrent;
+                  : unlocked
+                    ? stillUnlocked
+                    : desktopBrainCurrent;
             if (!mayRun()) return denied;
             const result = await ownerTool.invoke(name, args, call);
             if (call.signal?.aborted || !mayRun()) return denied;

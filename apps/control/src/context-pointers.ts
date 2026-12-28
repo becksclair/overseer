@@ -1939,8 +1939,15 @@ const marks = (values: readonly unknown[]) => values.map(() => "?").join(", ");
 export class ContextPointerStore {
   readonly #database: Database;
 
-  constructor(database: Database, options: { ensureSchema?: boolean } = {}) {
+  /** A verified caller can read the owner's shared context without making the line a leg. */
+  readonly #readConversation?: () => string | undefined;
+
+  constructor(
+    database: Database,
+    options: { ensureSchema?: boolean; readConversation?: () => string | undefined } = {},
+  ) {
     this.#database = database;
+    this.#readConversation = options.readConversation;
     if (options.ensureSchema !== false) {
       migrateContextPointers(database);
     }
@@ -1986,7 +1993,9 @@ export class ContextPointerStore {
       }`,
       params: [sessionId],
     };
-    const conversationId = readableConversation(this.#database, sessionId);
+    const conversationId = this.#readConversation
+      ? this.#readConversation()
+      : readableConversation(this.#database, sessionId);
     if (!conversationId) return [own];
     // The join order is fixed: the newest pointers are found first, then checked against their leg.
     const shared = {
