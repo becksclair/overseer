@@ -215,6 +215,35 @@ function inOneOrder(items: { name: string; quantity: number }[]) {
     .toSorted((one, other) => (one.name < other.name ? -1 : 1));
 }
 
+/** Count the units the owner specified. Delivery and fees still contribute to the total. */
+export const objectiveOrder = schema.extend({
+  items: z
+    .array(
+      schema.shape.items.element.extend({
+        quantity: z
+          .int()
+          .nonnegative()
+          .describe(
+            "Number of units the owner asked for. Count a pair as two tickets or one pair, according to their terms. Use zero for fees or delivery.",
+          ),
+      }),
+    )
+    .min(1)
+    .describe("Every line on the final order, including fees."),
+});
+
+export function checkPurchase(args: unknown, forObjective = false) {
+  const read = asCharacters(args);
+  const refuse = forObjective ? (reason: string) => ({ kind: "denied" as const, reason }) : unasked;
+  if (JSON.stringify(withoutCardNumbers(read)).includes(CARD_NUMBER))
+    return refuse("Leave out the number of the card and ask again.");
+  const parsed = (forObjective ? objectiveOrder : schema).safeParse(read);
+  if (!parsed.success) return refuse(z.prettifyError(parsed.error));
+  // Why it asks again does not make it another purchase.
+  const { changed, ...order } = parsed.data;
+  return { changed, order };
+}
+
 /**
  * Puts the question to the owner and says what their answer allows. `worker` is the helper that
  * asks, if it is not the operator.
@@ -225,13 +254,9 @@ export async function askToBuy(
   signal: AbortSignal | undefined,
   worker?: string,
 ): Promise<PurchaseAnswer> {
-  const read = asCharacters(args);
-  if (JSON.stringify(withoutCardNumbers(read)).includes(CARD_NUMBER))
-    return unasked("Leave out the number of the card and ask again.");
-  const parsed = schema.safeParse(read);
-  if (!parsed.success) return unasked(z.prettifyError(parsed.error));
-  // Why it asks again does not make it another purchase.
-  const { changed, ...order } = parsed.data;
+  const checked = checkPurchase(args);
+  if ("kind" in checked) return checked;
+  const { changed, order } = checked;
   const { shop, items, total, currency, delivery, pay_with, commits_to } = order;
   const price = money(total, currency);
   const lines = {

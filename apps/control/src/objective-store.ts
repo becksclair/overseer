@@ -19,6 +19,7 @@ import {
   type ObjectiveEvery,
   type ObjectiveInterval,
   type ObjectiveMerge,
+  type PurchaseTerms,
   type ObjectiveOrigin,
   type ObjectiveRefusal,
   type ObjectiveResult,
@@ -28,6 +29,7 @@ import {
   type TurnRef,
 } from "@overseer/protocol";
 import { z } from "zod";
+import { ObjectivePurchases, withdrawPurchase } from "./objective-purchase-store.ts";
 import {
   clipAtWordBoundary,
   CONTEXT_POINTER_MAX_OPEN_LOOP_CHARS,
@@ -209,11 +211,13 @@ function readObjective(database: Database, id: string): Objective | undefined {
 
 export class ObjectiveStore {
   readonly #database: Database;
+  readonly purchases: ObjectivePurchases;
   readonly #now: () => Date;
 
   constructor(database: Database, { now = () => new Date() }: { now?: () => Date } = {}) {
     this.#database = database;
     this.#now = now;
+    this.purchases = new ObjectivePurchases(database, this, () => now().getTime());
   }
 
   /** Not there while the move to the main conversation could not be made. */
@@ -248,7 +252,7 @@ export class ObjectiveStore {
   }
 
   /** The words that started it, as the conversation still has them. */
-  origin({ origin }: Objective): ObjectiveOrigin | null {
+  origin({ origin }: Pick<Objective, "origin">): ObjectiveOrigin | null {
     return (origin && ownerWords(this.#database, origin)) ?? null;
   }
 
@@ -349,6 +353,35 @@ export class ObjectiveStore {
     });
   }
 
+  /** Only the conversation can supply the owner turn, never an app edit or a wake. */
+  allowPurchase(
+    id: string,
+    input: Pick<ObjectiveUpdate, "expectedRevision" | "next"> & { terms: PurchaseTerms },
+    author: ObjectiveAuthor,
+  ): ObjectiveResult {
+    return this.#change(author, id, (now) => {
+      if (!author.turn || !ownerWords(this.#database, author.turn))
+        throw new Refused({
+          ok: false,
+          reason: "needs_owner",
+          message: "Only the owner can authorize a purchase.",
+        });
+      const { expectedRevision, next } = objectiveUpdateSchema
+        .pick({ expectedRevision: true, next: true })
+        .parse({
+          expectedRevision: input.expectedRevision,
+          next: input.next,
+        });
+      const current = this.#current(author, id, expectedRevision);
+      const changed = this.#apply(current, next ? { next } : {}, author, now);
+      return {
+        objective: this.#save(
+          withoutTellingIds(this.purchases.allow(changed, input.terms, author, now), current),
+        ),
+      };
+    });
+  }
+
   /**
    * Replaces a fact that turned out wrong and returns what was built on it. A finished objective can
    * be corrected too. The wrong fact stays cited until each step was looked at again.
@@ -383,7 +416,7 @@ export class ObjectiveStore {
   /** Moves the work of one objective into another. The first one ends and names the other. */
   merge(input: ObjectiveMerge, author: ObjectiveAuthor): ObjectiveResult {
     return this.#change(author, undefined, (now) => {
-      const { from, into } = objectiveMergeSchema.parse(input);
+      const { from, into, differentPurchases } = objectiveMergeSchema.parse(input);
       if (from.id === into.id)
         throw new InvalidObjectiveChange("An objective cannot be merged into itself");
       const source = this.#current(author, from.id, from.expectedRevision);
@@ -397,7 +430,10 @@ export class ObjectiveStore {
           "The owner asked for both to be checked, each at its own interval",
         );
       const by = { updatedAt: now, updatedBy: author.by };
-      const merged = { ...absorb(target, source), ...by };
+      const merged = {
+        ...this.purchases.merge(source, absorb(target, source), differentPurchases),
+        ...by,
+      };
       const objective = this.#save(
         merged.nextWakeAt === target.nextWakeAt ? merged : this.#wakes(merged, now),
       );
@@ -848,7 +884,7 @@ function linkTurns(database: Database, objective: Objective): void {
 /** Writes the next revision with its pointer. Belongs in a transaction. */
 function saveObjective(database: Database, changed: Objective): Objective {
   const objective = objectiveSchema.parse({
-    ...withBoundedTurns(changed),
+    ...withBoundedTurns(withdrawPurchase(changed)),
     revision: changed.revision + 1,
   });
   const { id, state, nextWakeAt, updatedAt } = objective;

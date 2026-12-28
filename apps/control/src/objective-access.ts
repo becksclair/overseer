@@ -25,7 +25,7 @@ export type ObjectiveRequest = { turn?: TurnRef; sources: Sources };
 /** What the reader is given, with what it draws on. Both go into the thread together. */
 export type Drawn<T> = T & { sources: Sources };
 
-type Change = "create" | "update" | "correct" | "merge" | "pause" | "end";
+type Change = "allowPurchase" | "create" | "update" | "correct" | "merge" | "pause" | "end";
 type Input<K extends Change> = K extends "create" | "merge"
   ? [input: Parameters<ObjectiveStore[K]>[0]]
   : [id: string, input: Parameters<ObjectiveStore[Exclude<K, "create" | "merge">]>[1]];
