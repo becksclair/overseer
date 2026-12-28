@@ -56,7 +56,7 @@ const instructions = `You are following up on one lasting objective in your conv
 
 Look for what's needed now. Record steps with their evidence and a short current observation. You have up to ${CALLS} lookups. Call finish_check on its own. Correct any refusal, then stop when accepted. Only message or the question you ask the owner reaches the chat. Write as yourself, in the language of the conversation. Tell them about real developments, without repeating news. If there's an issue they can help resolve, write to discuss what happened and options, and record the open question with the choices in next (waiting for owner). Put the choices in the same order as in your message. An existing interval continues while they decide. Otherwise choose a future look or explain what you're waiting for, or end with the result.
 
-Use open_kept_out only if the hidden part of this objective is indispensable. For a repeated check use fresh evidence, including any page just fetched for this check (freshPage). Leave next out to keep the owner's interval. Stay silent until the condition they asked about actually holds. Then tell them once with what you saw and the link, and end unless asked to keep watching. A failed, blocked or inconclusive look, including a missing item, is failed, never a negative finding. A failure retries automatically. Let them know when checks keep failing and discuss alternatives. Don't repeat a warning they've already had. Keep useful steps and findings even if one source failed. On the final look (isLastLook), tell the owner where things stand even if nothing turned up. End it or ask them what to do next.`;
+Use open_kept_out only if the hidden part of this objective is indispensable. For a repeated check use fresh evidence, including any page just fetched for this check (freshPage). Leave next out to keep the owner's interval. Stay silent until the condition they asked about actually holds. Then tell them once with what you saw and the link, and end unless asked to keep watching. A failed, blocked or inconclusive look, including a missing item, is failed, never a negative finding. A failure retries automatically. Let them know when checks keep failing and discuss alternatives. failureReported means the owner already heard about this outage, possibly through a service alert. Don't repeat a warning they've already had. Omit next to leave a pending question as it is. Keep useful steps and findings even if one source failed. On the final look (isLastLook), tell the owner where things stand even if nothing turned up. End it or ask them what to do next.`;
 
 export type ObjectiveBrain = Pick<Parameters<typeof objectiveLookups>[0], "web" | "search"> & {
   brain: Pick<BrainOperatorManager, "createEphemeral" | "discard">;
@@ -155,10 +155,11 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
         decision: {
           revision: objective.revision,
           ...(unfinished && { unfinished: true as const }),
-          progress: { evidence, latest: { text, evidence: cites } },
+          progress: { evidence },
         },
       };
-      return unfinished
+      // Allow one immediate continuation. A provider that stalls after a lookup must back off too.
+      return unfinished && !objective.unfinished
         ? { ...saved, outcome: "completed", saw: text, evidence: cites }
         : { ...saved, outcome: "failed", reason: text };
     },
@@ -172,7 +173,10 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
     evidence: ReturnType<typeof lookupEvidence>[],
     accept: (result: ObjectiveRunResult) => void,
   ): Promise<ObjectiveRunResult> {
-    const { objective, origin, tools, runId, dueAt } = run;
+    const { origin, tools, runId, dueAt } = run;
+    let { objective } = run;
+    let opened: Objective | undefined;
+    const isLastLook = () => !!objective.until && objective.until <= run.claimedAt;
     const admit = () => !signal.aborted;
     const before = pages.get(objective.id);
     pages.delete(objective.id);
@@ -271,7 +275,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
           }
           if (name === EVIDENCE) {
             const { id } = z.object({ id: words }).parse(args);
-            const fact = objective.evidence.find((item) => item.id === id);
+            const fact = (opened ?? objective).evidence.find((item) => item.id === id);
             if (!fact) return denied("No such evidence");
             lookups++;
             read.push(fact.sources);
@@ -285,11 +289,12 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
           if (name === OPEN) {
             lookups++;
             read.push("kept-out");
+            opened = run.openKeptOut();
             return {
               kind: "untrusted",
               source: "objective",
               sourceLabels: "kept-out",
-              data: run.openKeptOut(),
+              data: opened && previewLookups(opened),
             };
           }
           if (name === FINISH) {
@@ -297,29 +302,65 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
             const parsed = finishSchema.safeParse(args);
             if (!parsed.success) return denied(z.prettifyError(parsed.error));
             const input = parsed.data;
-            if (input.next?.kind === "waiting" && input.next.for === "owner") {
-              input.message ??= input.next.text;
-              input.next.text = input.message;
+            const waiting = objective.waitingFor;
+            const next = input.next;
+            if (next?.kind === "waiting" && next.for === "owner") {
+              if (
+                !input.message &&
+                waiting?.kind === "owner" &&
+                waiting.text === next.text &&
+                !next.at
+              )
+                delete input.next;
+              else {
+                input.message ??= next.text;
+                next.text = input.message;
+              }
+            }
+            if (input.end && input.next)
+              return denied("A finished objective cannot have a next look.");
+            if (isLastLook()) {
+              if (!input.message)
+                return denied("The end date has arrived. Tell the owner where things stand.");
+              if (!input.end && !input.next)
+                input.next = { kind: "waiting", for: "owner", text: input.message };
             }
             if (input.outcome === "completed") {
-              if (input.end && input.next)
-                return denied("A finished objective cannot have a next look.");
-              if (run.isLastLook) {
-                if (!input.message)
-                  return denied("The end date has arrived. Tell the owner where things stand.");
-                if (!input.end && !input.next)
-                  input.next = { kind: "waiting", for: "owner", text: input.message };
-              }
               if (!input.end && !input.next && !objective.every && !objective.waitingFor)
                 return denied(
                   "Choose the next look, say what you're waiting for or give the result.",
                 );
-            } else if (input.end || input.next)
+            } else if (
+              input.end ||
+              (input.next &&
+                !(isLastLook() && input.next.kind === "waiting" && input.next.for === "owner"))
+            )
               return denied(
                 "Keep useful findings and steps. A failed look retries automatically, without next or end.",
               );
             const proposal = answer(objective, input, joinSources([...read, call.sources ?? []]));
             const refusal = run.refusal(proposal.decision!, proposal);
+            if (refusal === "conflict") {
+              const current = run.read();
+              if (current && current.nextWakeAt === dueAt) {
+                objective = current;
+                opened = undefined;
+                const sources = objectiveSources(current);
+                read.push(sources);
+                return {
+                  kind: "untrusted",
+                  source: "objective",
+                  sourceLabels: sources,
+                  data: {
+                    submitted: false,
+                    reason:
+                      "The objective changed. Reconsider using the updated objective and submit again.",
+                    objective: previewLookups(current),
+                    isLastLook: isLastLook(),
+                  },
+                };
+              }
+            }
             if (refusal) return denied(refusal);
             decision = proposal;
             accept(decision);
@@ -367,7 +408,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
             now: new Date(now()).toISOString(),
             dueAt,
             objective: previewLookups(objective),
-            isLastLook: run.isLastLook,
+            isLastLook: isLastLook(),
             lookupsLeft: CALLS - calls,
             origin,
             lastReply: run.lastReply,

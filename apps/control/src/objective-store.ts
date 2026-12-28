@@ -467,7 +467,9 @@ export class ObjectiveStore {
         { text, evidence: evidence?.filter((cited) => known.has(cited)) },
         stamper(author, check.at, current.evidence),
       );
-      const { failedChecks = 0, failureReported, ...rest } = current;
+      const { failedChecks = 0, failureReported, unfinished: _, ...rest } = current;
+      const failures =
+        outcome === "failed" ? failedChecks + 1 : check.unfinished ? failedChecks : 0;
       const checked: Objective = {
         ...rest,
         ...(check.questionEventId &&
@@ -475,13 +477,13 @@ export class ObjectiveStore {
             waitingFor: { ...rest.waitingFor, eventId: check.questionEventId },
           }),
         lastCheck: { ...saw, ...(!text && isRemoved && { isRemoved: true }), runId, outcome },
-        ...(outcome === "failed" && { failedChecks: failedChecks + 1 }),
-        ...(outcome === "failed" &&
-          (check.reported || failureReported) && { failureReported: true }),
+        ...(check.unfinished && { unfinished: true }),
+        ...(failures && { failedChecks: failures }),
+        ...(failures && (check.reported || failureReported) && { failureReported: true }),
         updatedAt: now,
         updatedBy: "overseer",
       };
-      if (check.unfinished && isDue(checked, check.dueAt)) {
+      if (check.unfinished && outcome === "completed" && isDue(checked, check.dueAt)) {
         // This is still the same look, even on the end date. Preserve any question and cadence.
         const nextWakeAt = new Date(
           Math.max(Date.parse(now), Date.parse(check.dueAt) + 1),
@@ -593,6 +595,11 @@ export class ObjectiveStore {
       updatedAt: now,
       updatedBy: author.by,
     };
+    if ((goal !== undefined && goal !== current.goal) || (next && isHeld(current))) {
+      delete changed.failedChecks;
+      delete changed.failureReported;
+      delete changed.unfinished;
+    }
     if (next) return this.#wakes(this.#goOn(changed, next, author, now), now);
     if (isHeld(changed) || (!every && until === undefined)) return changed;
     if (every) changed.nextWakeAt = nextCheck(interval!, now);
@@ -719,7 +726,7 @@ const isLastCheck = (
   objective: Objective,
   { dueAt, claimedAt, outcome, chosen = [] }: CheckRecord,
 ): boolean =>
-  outcome === "completed" &&
+  (outcome === "completed" || (chosen.length > 0 && objective.waitingFor?.kind === "owner")) &&
   isObjectiveOpen(objective) &&
   !isHeld(objective) &&
   !!objective.until &&

@@ -62,7 +62,7 @@ export type PreparedObjectiveRun = {
   objective: Objective;
   origin: ObjectiveOrigin | null;
   lastReply?: string;
-  isLastLook: boolean;
+  claimedAt: string;
   refusal: (proposal: ObjectiveDecision, drawnOn: RunSources) => string | undefined;
   /** These read or write to the owner. There are no others. */
   tools: ObjectiveTools;
@@ -466,12 +466,12 @@ export class ObjectiveWakes {
         record.unfinished = decision.unfinished;
         // A restart or a conflict can count as a failed look without having alerted the owner.
         const failed = record.outcome === "failed";
-        const message = failed && current.failureReported ? undefined : decision.message;
+        const { message } = decision;
         record.reported =
           failed &&
           !!this.#runner.deliver &&
           !current.failureReported &&
-          (!!message || !!current.failedChecks);
+          (!!message || !!current.failedChecks || !!current.unfinished);
         const eventId = `own-post:objective:${id}:${record.runId}`;
         const next = decision.progress?.next;
         if (
@@ -523,7 +523,7 @@ export class ObjectiveWakes {
       objective,
       origin,
       lastReply: run.reply?.text,
-      isLastLook: !!objective.until && objective.until <= run.claim.claimedAt,
+      claimedAt: run.claim.claimedAt,
       refusal: (proposal, drawnOn) => {
         const result = this.#store.decide(id, proposal, by(drawnOn), "check");
         return result.ok ? undefined : "message" in result ? result.message : result.reason;
