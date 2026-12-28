@@ -341,6 +341,11 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     it. Only she can have put it right later. So the correction stays open until she has given it.
   - If she gave only some of a part, that stays known and the judge reads it with later turns. The
     rest is owed like any other. She reads that they may not have heard all of it.
+  - That a standing rule was saved, changed or removed is news of its own (`changesRule` in
+    `intent.ts`), however small it looks beside a message or an order. It is asked about in a request
+    of its own, like a waiting card: whether she has told them, in whatever words, that it holds from
+    now on or no longer does. That she ordered what fits the rule, or promised to see to it, does not
+    tell them. Until she has said it, it counts as open news, also as they leave.
   - Each part has a note of its own, with what was asked for.
   - She reads whether they asked for it and still want to know. She also reads that it came after her
     last words, as long as she has not spoken since. Until then nothing counts as perhaps told, and

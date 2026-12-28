@@ -9893,6 +9893,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       {
         id: `${commandId}:${doneKey(done)}`,
         about: controlPrompts(sessionLocale(sessionId)).doneFact(what),
+        ...(what.kind === "rule" && { changesRule: true }),
         // As private as the result itself, which can say the same.
         sources: doneSources(done, sessionId),
         request: requestOf(commandId),

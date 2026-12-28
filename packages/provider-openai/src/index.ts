@@ -5666,9 +5666,12 @@ export class OpenAiLiveGateway {
     const waiting = byResult(readable.map(({ answer }) => answer))
       .toReversed()
       .toSorted(([one], [other]) => (one!.judgedIn ?? 0) - (other!.judgedIn ?? 0));
-    // A card is judged by itself, so it takes no result's place.
+    // A card and word of a rule are judged by themselves, so they take no result's place.
     for (const parts of waiting) {
-      const besides = [...chosen].filter((one) => one.waitsForUser === parts[0]!.waitsForUser);
+      const [{ waitsForUser, changesRule }] = parts as [UnheardAnswer];
+      const besides = [...chosen].filter(
+        (one) => one.waitsForUser === waitsForUser && one.changesRule === changesRule,
+      );
       if (besides.length + parts.length <= MAX_JUDGED) for (const part of parts) chosen.add(part);
     }
     const asked = readable

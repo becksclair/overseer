@@ -5450,6 +5450,10 @@ test("the judge is asked once about all results, and one it is unsure of stays o
 
 const CARD = "Not sent yet: the message to Nora. It waits for their tap.";
 const OPEN_CARD = { text: CARD, waitsForUser: true } as const;
+const KEPT_RULE = {
+  text: "Done: saved as a standing rule: whole grain bread only.",
+  changesRule: true,
+} as const;
 
 test("a card that waits is known as one to the judge, also if its words are kept out", async () => {
   const c = await call(() => "awaited");
@@ -5470,22 +5474,27 @@ test("a card that waits is known as one to the judge, also if its words are kept
   ]);
 });
 
-test("a card that waits is judged besides as many results as without it", async () => {
-  const c = await call(() => "awaited");
-  const results = Array.from({ length: 8 }, (_, index) => `${TULIPS} At stall ${index}.`);
-  for (const result of results) await c.result(result, 1_000);
-  c.gateway.followResult(
-    { voiceSessionId: "session", providerSessionId: "provider" },
-    { ...late().result, about: CARD, waitsForUser: true },
-  );
-  c.owner(2_000, 3_000, "So.");
-  await turnEnds();
-  const judged = c.asked[0]!.results;
-  expect(judged.map(({ text }) => text).toSorted()).toEqual([CARD, ...results].toSorted());
-  expect(judged.find(({ text }) => text === CARD)).toEqual(OPEN_CARD);
-});
+test.each([OPEN_CARD, KEPT_RULE])(
+  "what is asked about by itself is judged besides as many results as without it: %j",
+  async (alone) => {
+    const c = await call(() => "awaited");
+    const results = Array.from({ length: 8 }, (_, index) => `${TULIPS} At stall ${index}.`);
+    for (const result of results) await c.result(result, 1_000);
+    const { text, ...kind } = alone;
+    c.gateway.followResult(
+      { voiceSessionId: "session", providerSessionId: "provider" },
+      { ...late().result, about: text, ...kind },
+    );
+    c.owner(2_000, 3_000, "So.");
+    await turnEnds();
+    const judged = c.asked[0]!.results;
+    expect(judged.map((one) => one.text).toSorted()).toEqual([text, ...results].toSorted());
+    expect(judged.find((one) => one.text === text)).toEqual(alone);
+  },
+);
 
-const isOfCard = (body: any) => JSON.stringify(body.input).includes("waitsForUser");
+const isAsking = (body: any, { text }: { text: string }) =>
+  JSON.stringify(body.input).includes(text);
 /** The same answers about each result, at a goodbye. */
 const allAre = (body: any, settled: number) =>
   Response.json({
@@ -5524,24 +5533,27 @@ async function askAsTheyLeave(
   return { bodies, judged };
 }
 
-describe("a card that waits, next to results", () => {
+describe.each([
+  ["a card that waits", OPEN_CARD, "still waits for the user"],
+  ["word of a standing rule", KEPT_RULE, "holds for the future"],
+] as const)("%s, next to results", (_kind, single, question) => {
   const pair = [{ text: TULIPS }, { text: ROSES }] as const;
 
   test("is asked about by itself, and leaves the request on them as it was", async () => {
     const without = await askAsTheyLeave(pair);
     expect(without.bodies).toHaveLength(1);
     expect(without.judged.verdicts).toEqual(["likely_told", "likely_told"]);
-    const alone = await askAsTheyLeave([OPEN_CARD]);
+    const alone = await askAsTheyLeave([single]);
     expect(alone.bodies).toHaveLength(1);
-    expect(alone.bodies[0]).toContain("still waits for the user");
+    expect(alone.bodies[0]).toContain(question);
     for (const at of [0, 1, 2]) {
       const { bodies, judged } = await askAsTheyLeave([
         ...pair.slice(0, at),
-        OPEN_CARD,
+        single,
         ...pair.slice(at),
       ]);
       expect(bodies).toEqual([...without.bodies, ...alone.bodies]);
-      // The question about a card is settled by a smaller share.
+      // This question is settled by a smaller share.
       const verdicts = [...without.judged.verdicts];
       verdicts.splice(at, 0, "told");
       expect(judged.verdicts).toEqual(verdicts);
@@ -5556,9 +5568,9 @@ describe("a card that waits, next to results", () => {
       if (++requests === 2) both.resolve();
       // Neither has an answer before both were asked.
       await both.promise;
-      return isOfCard(body) ? new Promise<Response>(() => {}) : allAre(body, 0.1);
+      return isAsking(body, single) ? new Promise<Response>(() => {}) : allAre(body, 0.1);
     };
-    const { judged } = await askAsTheyLeave([OPEN_CARD, ...pair], answer, 0);
+    const { judged } = await askAsTheyLeave([single, ...pair], answer, 0);
     expect(judged.verdicts).toEqual([undefined, "awaited", "awaited"]);
     expect(judged.isLeaving).toBe(true);
   });
@@ -5566,13 +5578,28 @@ describe("a card that waits, next to results", () => {
   test.each([
     ["the one on it", true, [undefined, "awaited", "awaited"]],
     ["the one on them", false, ["awaited", undefined, undefined]],
-  ])("if %s fails, the other still counts", async (_, isCard, expected) => {
-    const { judged } = await askAsTheyLeave([OPEN_CARD, ...pair], (body) =>
-      isOfCard(body) === isCard ? new Response("", { status: 500 }) : allAre(body, 0.1),
+  ])("if %s fails, the other still counts", async (_, isIt, expected) => {
+    const { judged } = await askAsTheyLeave([single, ...pair], (body) =>
+      isAsking(body, single) === isIt ? new Response("", { status: 500 }) : allAre(body, 0.1),
     );
     expect(judged.verdicts).toEqual(expected as typeof judged.verdicts);
     expect(judged.isLeaving).toBe(true);
   });
+});
+
+test("word of a standing rule is news until she has said it, however small it looks", async () => {
+  const { bodies, judged } = await askAsTheyLeave([KEPT_RULE], (body) => allAre(body, 0.5));
+  expect(judged.verdicts).toEqual(["awaited"]);
+  expect(judged.isMissed).toEqual([true]);
+  // So nobody is asked whether they would miss it.
+  expect(JSON.parse(bodies[0]!).questions.map(({ name }: { name: string }) => name)).not.toContain(
+    "missed_1",
+  );
+  const { judged: failed } = await askAsTheyLeave(
+    [KEPT_RULE],
+    () => new Response("", { status: 500 }),
+  );
+  expect(failed.verdicts).toEqual([]);
 });
 
 test("what she had told before it came stays open if the connection ends before she has read it", () => {

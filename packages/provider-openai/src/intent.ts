@@ -2864,6 +2864,8 @@ export type HeardResult = {
   askedByUser?: true;
   /** It says that something is not done yet, because it waits for their tap on a card. */
   waitsForUser?: true;
+  /** It says that a standing rule of theirs was saved, changed or removed. */
+  changesRule?: true;
 };
 
 type Judgement = Awaited<ReturnType<HeardJudge>>;
@@ -2957,6 +2959,13 @@ const SETTLED_BY_KNOWING = [
   "- A turn of the user which shows that they know it already: they have yet to approve it or let it go, want to read or change it first, or will see to it later. Nobody has to tell them then, also if the assistant only takes note of it.",
   "What does not settle it: the user says that they have approved, tapped or sent it, or takes it for done. They are mistaken then, because it still waits. They only ask her to write it, or ask whether it was done. The assistant only says that she will do it or has written it, or believes them that it is done.",
 ].join("\n");
+/** Without it an order that fits the new rule counted as word of the rule on two recorded calls. */
+const SETTLED_BY_WORD_OF_RULE = [
+  "One that `changesRule` marks says that a wish of the user's was saved for the future, changed or dropped. That is news of its own, whatever else came of their words. What settles it:",
+  "- A turn of the assistant in which she has said, in whatever words, that it is kept, holds from now on, or no longer does.",
+  "- A turn of the user, if they want no word of it or show that they know that it is kept.",
+  "What does not settle it: the user says what they wish. The assistant only takes it up, agrees, or says that she will see to it. She does, orders or offers something that fits it, or names what they prefer while she does.",
+].join("\n");
 /**
  * Asked beside the question for the turn. That one has many turns to choose from, and gives some of
  * them a good share also if she has told nothing. This one alone closes more with every turn that
@@ -2997,6 +3006,30 @@ const KNOWN_CHOICES = [
  * most, and what they knew to 0.59 at least, except where she had only hinted at it.
  */
 const KNOWN_THRESHOLD = 0.5;
+/** The same of a standing rule. */
+const RULE_CHOICES = [
+  {
+    value: "closed",
+    description:
+      "Yes. The assistant has told them, in whatever words, that it is saved, that it holds from now on, or that it no longer does. It does not matter what else she said with it or since. Or they want no word of it",
+  },
+  {
+    value: "open",
+    description:
+      "No. All that she did was to take it up, agree or promise it, or to do, order or offer something that fits it. Or only the user spoke of it",
+  },
+];
+/**
+ * On 39 recorded calls, read turn by turn and at once, word of a rule came to this in 44 of 48 and to
+ * 0.44 at least. What she only promised or ordered came to 0.53 at most in 150 of 151. The other one
+ * was "from now on, got it. I'll update that".
+ */
+const RULE_THRESHOLD = 0.55;
+/** From when on a result counts as settled. */
+const closedFrom = ({ waitsForUser, changesRule }: HeardResult) => {
+  if (waitsForUser) return KNOWN_THRESHOLD;
+  return changesRule ? RULE_THRESHOLD : CLOSED_THRESHOLD;
+};
 const NONE_SETTLES = {
   value: "none",
   description: "None of these turns. The user still has to hear it from the assistant",
@@ -3059,7 +3092,7 @@ const ASKED_CHOICES = [
 ];
 const stillOpenQuestion = (
   number: number,
-  { askedByUser, waitsForUser }: Pick<HeardResult, "askedByUser" | "waitsForUser">,
+  { askedByUser, waitsForUser, changesRule }: HeardResult,
 ) => {
   if (askedByUser)
     return {
@@ -3070,6 +3103,11 @@ const stillOpenQuestion = (
     return {
       instructions: `Has it come up on the call that what result ${number} is about still waits for the user?`,
       choices: KNOWN_CHOICES,
+    };
+  if (changesRule)
+    return {
+      instructions: `Has the assistant told the user on the call that what result ${number} says holds for the future?`,
+      choices: RULE_CHOICES,
     };
   return {
     instructions: `Does the user still have to hear result ${number} from the assistant?`,
@@ -3226,8 +3264,8 @@ const shareOf = (those: readonly { share: number }[]) =>
   those.reduce((sum, { share }) => sum + share, 0);
 
 /**
- * How long the verdicts on results wait for that on a card, which came 26 ms after them in the middle
- * and more than this in one of 28. Without one it stays open.
+ * How long the verdicts on results wait for those on a card or a rule. That on a card came 26 ms
+ * after them in the middle and more than this in one of 28. Without one it stays open.
  */
 const CARD_GRACE_MS = 300;
 
@@ -3236,7 +3274,7 @@ const CARD_GRACE_MS = 300;
  * names the day where the user is: she says "tomorrow" where a question has the date.
  *
  * What waits for the user on a card is asked about in a request of its own, at the same time. Next to
- * results it moved the verdicts on these, and one that is wrongly told is lost.
+ * results it moved the verdicts on these, and one that is wrongly told is lost. So is word of a rule.
  */
 export function createHeardJudge({
   graceMs = CARD_GRACE_MS,
@@ -3245,10 +3283,15 @@ export function createHeardJudge({
   const judge = heardJudgeOf(options);
   return async (input, owner) => {
     const places = [...input.results.keys()];
-    const isCard = (place: number) => input.results[place]!.waitsForUser === true;
-    const cards = places.filter(isCard);
-    const others = places.filter((place) => !isCard(place));
-    if (!cards.length || !others.length) return judge(input, owner);
+    const kindOf = (place: number) => {
+      const { waitsForUser, changesRule } = input.results[place]!;
+      if (waitsForUser) return "card";
+      return changesRule ? "rule" : "result";
+    };
+    const groups = (["result", "rule", "card"] as const)
+      .map((kind) => places.filter((place) => kindOf(place) === kind))
+      .filter((those) => those.length);
+    if (groups.length < 2) return judge(input, owner);
     const askOf = (those: readonly number[]) => {
       const ofThose = <T>(each: readonly T[]) => those.map((place) => each[place]!);
       const { results, unread, requests, compare } = input;
@@ -3263,21 +3306,24 @@ export function createHeardJudge({
         owner,
       );
     };
-    const [asked, askedOfCards] = [askOf(others), askOf(cards)];
-    const ofOthers = await asked;
+    const [first, ...besides] = groups.map(askOf);
+    const ofFirst = await first!;
     const late = Promise.withResolvers<undefined>();
     const grace = setTimeout(() => late.resolve(undefined), graceMs);
-    const ofCards = await Promise.race([askedOfCards, late.promise]);
+    const judged = [
+      ofFirst,
+      ...(await Promise.all(besides.map((asked) => Promise.race([asked, late.promise])))),
+    ];
     clearTimeout(grace);
     const inPlace = <T>(of: (judged: Judgement) => readonly T[] | undefined) =>
-      places.map((place) =>
-        isCard(place)
-          ? ofCards && of(ofCards)?.[cards.indexOf(place)]
-          : of(ofOthers)?.[others.indexOf(place)],
-      );
+      places.map((place) => {
+        const group = groups.findIndex((those) => those.includes(place));
+        const ofGroup = judged[group];
+        return ofGroup && of(ofGroup)?.[groups[group]!.indexOf(place)];
+      });
     return {
-      // What they are about to do is the same in both. Either may have failed.
-      ...(ofOthers.verdicts.length ? ofOthers : (ofCards ?? ofOthers)),
+      // What they are about to do is the same in all of them. Any may have failed.
+      ...(judged.find((each) => each?.verdicts.length) ?? ofFirst),
       verdicts: inPlace(({ verdicts }) => verdicts),
       settledIn: inPlace(({ settledIn }) => settledIn),
       doubtful: inPlace(({ doubtful }) => doubtful).map((turns) => turns ?? []),
@@ -3319,46 +3365,54 @@ function heardJudgeOf({
     const herLast = dialogue.findLastIndex(({ role }) => role === "assistant");
     const requests = results.map((_, index) => input.requests?.[index] ?? []);
     const questions = [
-      ...results.flatMap(({ changedSince, askedByUser, waitsForUser }, index) => [
-        ...(unread[index]!.length || changedSince
-          ? [
-              {
-                name: `result_${index + 1}`,
-                instructions: `Which of these turns settles result ${index + 1}?`,
-                choices: [
-                  askedByUser ? NONE_ANSWERS : NONE_SETTLES,
-                  ...(unread[index]!.some(({ role }) => role === "assistant")
-                    ? askedByUser
-                      ? [PART_ANSWERED, ANSWER_PROMISED]
-                      : [PART_TOLD, ONLY_PROMISED]
-                    : []),
-                  ...unread[index]!.map(({ role, value, quoted }) => ({
-                    value,
-                    description: `The ${role} said: ${quoted}`,
-                  })),
-                  ...replacedBy([
-                    ...(!askedByUser && index < results.length - 1 ? [CORRECTED] : []),
-                    ...(askedByUser && results.some((other) => !other.askedByUser)
-                      ? [ANSWERED_BY_RESULT]
+      ...results.flatMap((result, index) => {
+        const { changedSince, askedByUser } = result;
+        return [
+          ...(unread[index]!.length || changedSince
+            ? [
+                {
+                  name: `result_${index + 1}`,
+                  instructions: `Which of these turns settles result ${index + 1}?`,
+                  choices: [
+                    askedByUser ? NONE_ANSWERS : NONE_SETTLES,
+                    ...(unread[index]!.some(({ role }) => role === "assistant")
+                      ? askedByUser
+                        ? [PART_ANSWERED, ANSWER_PROMISED]
+                        : [PART_TOLD, ONLY_PROMISED]
                       : []),
-                    ...(changedSince ? [OVERTAKEN] : []),
-                  ]),
-                ],
-              },
-              {
-                name: `heard_${index + 1}`,
-                ...stillOpenQuestion(index + 1, { askedByUser, waitsForUser }),
-              },
-            ]
-          : []),
-        {
-          name: `missed_${index + 1}`,
-          instructions: askedByUser
-            ? `Does the user still want an answer to number ${index + 1} of the list?`
-            : `Would the user miss something if nobody told them result ${index + 1}?`,
-          choices: askedByUser ? ASKED_CHOICES : MISSED_CHOICES,
-        },
-      ]),
+                    ...unread[index]!.map(({ role, value, quoted }) => ({
+                      value,
+                      description: `The ${role} said: ${quoted}`,
+                    })),
+                    ...replacedBy([
+                      ...(!askedByUser && index < results.length - 1 ? [CORRECTED] : []),
+                      ...(askedByUser && results.some((other) => !other.askedByUser)
+                        ? [ANSWERED_BY_RESULT]
+                        : []),
+                      ...(changedSince ? [OVERTAKEN] : []),
+                    ]),
+                  ],
+                },
+                {
+                  name: `heard_${index + 1}`,
+                  ...stillOpenQuestion(index + 1, result),
+                },
+              ]
+            : []),
+          // Word of their rules is theirs to hear, however small it looks.
+          ...(result.changesRule
+            ? []
+            : [
+                {
+                  name: `missed_${index + 1}`,
+                  instructions: askedByUser
+                    ? `Does the user still want an answer to number ${index + 1} of the list?`
+                    : `Would the user miss something if nobody told them result ${index + 1}?`,
+                  choices: askedByUser ? ASKED_CHOICES : MISSED_CHOICES,
+                },
+              ]),
+        ];
+      }),
       ...moment,
       ...compared.flatMap((those, index) =>
         those.length
@@ -3427,6 +3481,9 @@ function heardJudgeOf({
           ...(results.some(({ waitsForUser }) => waitsForUser)
             ? [{ role: "developer" as const, text: SETTLED_BY_KNOWING }]
             : []),
+          ...(results.some(({ changesRule }) => changesRule)
+            ? [{ role: "developer" as const, text: SETTLED_BY_WORD_OF_RULE }]
+            : []),
           ...(results.some(({ askedByUser }) => askedByUser)
             ? [{ role: "developer" as const, text: SETTLED_ASKED }]
             : []),
@@ -3450,7 +3507,8 @@ function heardJudgeOf({
       const isLeaving = isReplyDue && leaving >= LEAVING_THRESHOLD;
       const each = results.map((result, index) => {
         const settled = byName.get(`result_${index + 1}`);
-        const { missed, done = 0, nothing = 0 } = byName.get(`missed_${index + 1}`) ?? {};
+        const known: Record<string, number> = result.changesRule && settled ? { missed: 1 } : {};
+        const { missed, done = 0, nothing = 0 } = byName.get(`missed_${index + 1}`) ?? known;
         const byTurn = likely(`result_${index + 1}`, unread[index]!);
         const inAll = shareOf(byTurn) + (settled?.replaced ?? 0);
         // Whether it is settled at all says the plain question. It knows nothing of which turns were
@@ -3491,8 +3549,7 @@ function heardJudgeOf({
         const heard = named.filter(isHeard);
         const isTold =
           (heard.length > 0 || replaced > UNTOLD_THRESHOLD) &&
-          closed - shareOf(inTurns.filter((one) => !isHeard(one))) >=
-            (result.waitsForUser ? KNOWN_THRESHOLD : CLOSED_THRESHOLD);
+          closed - shareOf(inTurns.filter((one) => !isHeard(one))) >= closedFrom(result);
         // Thanks and a goodbye sound as if they needed no word of anything more. So unless it is
         // settled, these words say nothing of a result that they may not even know of.
         const isGoodbye = ({ turn }: { turn: number }) =>

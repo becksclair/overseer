@@ -34,6 +34,7 @@ export type StoredAnswer = Pick<
   | "request"
   | "task"
   | "waitsForUser"
+  | "changesRule"
   | "notesToHer"
   | "isPending"
   | "isKnown"
@@ -134,6 +135,8 @@ export type UnheardAnswer = {
   isAsked?: true;
   /** It says that something waits for their tap on a card, which is all that they have to know. */
   waitsForUser?: true;
+  /** It says that a standing rule of theirs was saved, changed or removed. */
+  changesRule?: true;
   /** What of it was not written for them, but left for her to deal with, such as a question. */
   notesToHer?: readonly NoteToHer[] | undefined;
   /** It is such a note, in the words in which it was left. */
@@ -440,6 +443,7 @@ export function forJudge({
   changedSince,
   isAsked,
   waitsForUser,
+  changesRule,
 }: Pick<
   UnheardAnswer,
   | "about"
@@ -453,6 +457,7 @@ export function forJudge({
   | "changedSince"
   | "isAsked"
   | "waitsForUser"
+  | "changesRule"
 >): HeardResult | undefined {
   const isPart = Boolean(whole || task);
   const isAfterHer = isFresh ? { cameAfterHerLastWords: true as const } : {};
@@ -461,6 +466,7 @@ export function forJudge({
     ...isAfterHer,
     ...(inPart.length && { toldInPart: inPart }),
     ...(waitsForUser && { waitsForUser }),
+    ...(changesRule && { changesRule }),
   };
   if (sources === "kept-out")
     return request ? { request: shortened(request), text: "(private)", ...known } : undefined;

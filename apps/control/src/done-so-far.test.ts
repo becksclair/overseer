@@ -159,6 +159,7 @@ describe("what a job that was asked for on the call has done", () => {
     expect(results()).toMatchObject([{ output: { summary: "Nora has her answer." } }]);
     const [{ result, givenAtMs }, ...more] = voice.followed as [Voice["followed"][number]];
     expect(more).toEqual([]);
+    expect(result.changesRule).toBeUndefined();
     expect(result).toMatchObject({
       about:
         'Done: the reminder "Water the tulips" was saved, and now it is due Saturday, 3 January 2099 at 17:00 (Europe/Madrid).',
@@ -792,8 +793,11 @@ describe("a job that goes on after one part of it is done", () => {
     );
     for (const note of done()) expect(note.isCurrent!()).toBe(true);
     // Only what was saved is still to be heard once it has ended.
-    expect(voice.followed.map(({ result }) => result.about)).toEqual([
-      'Done: added to their standing rules, which now have "Order the Marlin".',
+    expect(voice.followed.map(({ result }) => result)).toMatchObject([
+      {
+        about: 'Done: added to their standing rules, which now have "Order the Marlin".',
+        changesRule: true,
+      },
     ]);
   });
 

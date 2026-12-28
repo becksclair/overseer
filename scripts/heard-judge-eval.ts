@@ -27,8 +27,11 @@
  *           minor      0–1     0–1      0                  0          0
  *   left    awaited    7–8     0–1      0                  0          0
  *           told       9–11    3–5      0–1                0          0
- *   saved   done       9       2        0                  0          0
- *           told       0       5        2                  0          0
+ *   saved   awaited    6       0        0                  0          1
+ *           told       3       2        2                  0          0
+ *           done       4       0        0                  0          0
+ *   rule    awaited    6       0        0                  0          0
+ *           told       1       0        5                  0          0
  *   card    awaited    15      0        0                  0          0
  *           told       12      0        1                  0          0
  *   outcome awaited    8       0        0                  0          0
@@ -44,9 +47,13 @@
  * With all turns, as before, the judge was unsure of 7 of the 8 that are open, because of the owner's
  * "I've sent it" or of what she had said ahead of it. On a recorded call that had counted as told.
  *
- * Eleven of `saved` are of a wish that was kept as a standing rule, and were asked with its words of
- * the same day. A bare "Got it" or "Saved" was never taken for word of it. Other words for the fact
- * did take one for that, in one language or the other, while more of her natural ones closed it.
+ * Eleven of `saved` and all of `rule` are of a wish that was kept, changed or dropped as a standing
+ * rule, and are asked about in a request of their own (`changesRule`), with numbers of 28 December
+ * 2026. The one that is lost is a bare "Saved." The twelve of `rule` were written after the wording
+ * was final. Where she only did what fits the rule, none was taken for word of it. What she says of it
+ * in passing leaves it in doubt more often than not, so she reads as they leave that they may have
+ * heard it. Six other wordings either lost more or left more in doubt. On 39 recorded calls it closed
+ * none that she had only promised or ordered, but for "from now on, got it. I'll update that".
  *
  * The date matters only for what they asked her or left to her, which is 31 of the 216 moments of then. 22 of
  * these fit every date, and 13 of them came out differently on some date, 4 of those only in how clear
@@ -76,7 +83,7 @@
  * In the `unseen` ones she told it before the moment begins. On a call the judge has read that turn
  * by then, and goes on asking only about what is still open.
  *
- * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed|left|saved|card|outcome] [--dates] [--limit 0.01] [--price]
+ * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed|left|saved|rule|card|outcome] [--dates] [--limit 0.01] [--price]
  *
  * `--dates` asks on five fixed dates and gives the least and the most of each count over them.
  * `--price` asks nothing and prints the most that a run can cost. `--limit` is the most, in dollars,
