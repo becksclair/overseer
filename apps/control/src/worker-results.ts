@@ -608,23 +608,21 @@ export class WorkerResultStore {
     );
   }
 
-  /** Remember each distinct question, even if a card outlives its answer. */
+  /** A repeated report shares the open read. An ended read cannot answer a fresh request. */
   lookupHandle(parent: string, taskId: string, about: string, question: string) {
     return this.#db()
       .query<{ handle: string }, string[]>(`
-      SELECT link.value ->> 'handle' AS handle
-      FROM brain_worker_runs r, json_each(r.lookup_links) link
-      WHERE r.agent_id = ? AND r.task_id = ? AND link.value ->> 'about' = ?
-        AND link.value ->> 'question' = ?`)
+        SELECT agent_id AS handle FROM brain_worker_runs
+        WHERE lookup IS NOT NULL AND lookup ->> 'parent' = ? AND task_id = ?
+          AND about = ? AND lookup ->> 'question' = ?`)
       .get(parent, taskId, about, question)?.handle;
   }
 
-  linkLookup(seq: number, handle: string, about: string, question: string) {
+  linkLookup(seq: number, handle: string) {
     this.#db().run(
-      `UPDATE brain_worker_runs SET lookup_links = json_insert(
-      coalesce(lookup_links, '[]'), '$[#]', json_object('handle', ?, 'about', ?, 'question', ?))
-      WHERE seq = ? AND NOT EXISTS (SELECT 1 FROM json_each(lookup_links) WHERE value ->> 'handle' = ?)`,
-      [handle, about, question, seq, handle],
+      `UPDATE brain_worker_runs SET lookup_links = json_insert(coalesce(lookup_links, '[]'), '$[#]', ?)
+       WHERE seq = ? AND NOT EXISTS (SELECT 1 FROM json_each(lookup_links) WHERE value = ?)`,
+      [handle, seq, handle],
     );
   }
 
@@ -1082,9 +1080,7 @@ export class WorkerResultStore {
         ...(run.profile && { profile: run.profile }),
         ...(run.about && { about: run.about }),
         ...(run.lookup_links && {
-          lookupHandles: (JSON.parse(run.lookup_links) as { handle: string }[]).map(
-            ({ handle }) => handle,
-          ),
+          lookupHandles: JSON.parse(run.lookup_links) as string[],
         }),
         ...(run.project && {
           source: {

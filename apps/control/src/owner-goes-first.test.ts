@@ -852,26 +852,91 @@ describe("what the owner had approved, once the daemon has ended", () => {
   });
 });
 
+const loading = {
+  outcome: "unknown",
+  decision: "The notes are still loading",
+  uncertain: "Ana's message",
+  lookAgain: { about: "Ana", question: "Find Ana's note", afterSeconds: 60, withinSeconds: 600 },
+};
+
+test.each(["expired", "answered", "closed"])(
+  "a fresh read after the first %s in the same request",
+  async (end) => {
+    const at = await conversation();
+    setSystemTime(Date.now());
+    onCleanup(() => setSystemTime());
+    const { coordinator } = at;
+    const { results } = coordinator;
+    const pending = () => results.pendingLookups();
+    const { question } = loading.lookAgain;
+    const answered = {
+      outcome: "answered",
+      decision: "Ana will come on Friday",
+      reference: "note 1",
+    };
+    let reads = 0;
+    at.helpWith(async (tools, message) => {
+      // The first delayed check after downtime still finds the source loading in the expiry case.
+      if (message !== question) reads++;
+      const result =
+        message === question || (end === "expired" && reads === 1) ? loading : answered;
+      await tools.invoke("report_result", result, { toolCallId: "file", sources: [] });
+      return "filed";
+    });
+    const held = Promise.withResolvers<() => void>();
+    at.follow([
+      ["spawn_agent", { task_name: "Ana", message: question }],
+      () => {
+        held.resolve(at.keepBusy());
+        return LIST;
+      },
+      () => ["send_input", { target: first!.parent, message: question, wait: true }],
+      "answers",
+    ]);
+    at.write("ask", question);
+    const release = await held.promise;
+    const [first] = pending();
+    expect(first).toBeDefined();
+    const wake = (time: number) => {
+      setSystemTime(time);
+      coordinator.resumeLookups();
+    };
+    if (end === "closed") {
+      await coordinator
+        .bind({
+          sessionId: "mac",
+          threadGeneration: 1,
+          taskId: first!.taskId,
+          isCurrent: () => true,
+        })
+        .invoke("close_agent", { target: first!.agentId }, { toolCallId: "close" });
+    } else {
+      wake(end === "expired" ? first!.deadline : first!.due);
+      await until(() => pending().length === 0);
+    }
+    expect(pending()).toEqual([]);
+    expect(results.list("mac", 1).find((r) => r.handle === first!.agentId)?.outcome).toBe(
+      end === "expired" ? "failed" : end === "closed" ? "cancelled" : "answered",
+    );
+    release();
+    expect(await at.ends("ask")).toBe("completed");
+    const [second] = pending();
+    expect(second).toMatchObject({ parent: first!.parent, taskId: first!.taskId, question });
+    expect(second!.agentId).not.toBe(first!.agentId);
+    wake(second!.due);
+    await until(() => pending().length === 0);
+    expect(results.list("mac", 1).find((r) => r.handle === second!.agentId)).toMatchObject(
+      answered,
+    );
+  },
+);
+
 test("the next question ends the automatic check and leaves the owner's delayed read open", async () => {
   const at = await conversation();
   setSystemTime(Date.now());
   onCleanup(() => setSystemTime());
   at.helpWith(async (tools) => {
-    await tools.invoke(
-      "report_result",
-      {
-        outcome: "unknown",
-        decision: "The notes are still loading",
-        uncertain: "Ana's message",
-        lookAgain: {
-          about: "Ana",
-          question: "Find Ana's note",
-          afterSeconds: 60,
-          withinSeconds: 600,
-        },
-      },
-      { toolCallId: "file", sources: [] },
-    );
+    await tools.invoke("report_result", loading, { toolCallId: "file", sources: [] });
     return "filed";
   });
   let release: (() => void) | undefined;

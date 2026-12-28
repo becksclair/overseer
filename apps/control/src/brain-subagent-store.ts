@@ -18,7 +18,7 @@ import { helperSource, helperWorkSources, recordSources } from "./source-labels.
 // A sleeping read remains open for the owner, but holds neither the thread nor a model.
 const OPEN_WORK = `(status = 'running' OR (status = 'idle' AND EXISTS (
   SELECT 1 FROM brain_subagent_events e WHERE e.agent_id = brain_subagents.agent_id
-  AND e.event_type = 'spawn' AND e.detail_json ->> 'delayedRead' = 1)))`;
+  AND e.event_type = 'spawn' AND e.detail_json ->> 'lookupParent' IS NOT NULL)))`;
 
 /** Largest scratchpad kept for one subagent, measured as serialized UTF-8 JSON. */
 export const MAX_SUBAGENT_SCRATCHPAD_BYTES = 256 * 1024;

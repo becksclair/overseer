@@ -86,9 +86,11 @@ source's estimate and how long the answer will be useful to the owner. An empty 
 nothing about whether the source is still loading.
 
 Each distinct read gets its own worker, saved together with the report. The report names the
-handles. Repeating the same name and question on the same worker for this request reuses the
-handle, even across turns. An order can wait on a card or finish while the read stays open.
-The new worker gets the question and the same sources. It cannot send or order anything.
+handles. Repeating the same name and question on the same worker for this request reuses an open
+read, even across turns. After the read ends, asking again starts a fresh one. Two questions can
+share a name without either answer closing the other. An order can wait on a card or finish while
+the read stays open. The new worker gets the question and the same sources. It cannot send or order
+anything.
 
 Between checks the read remains visible in open work and can be stopped. It takes no worker place
 and does not prevent a model change. A full session waits for a place. A plugin update lets the read
@@ -100,7 +102,8 @@ line ends the read with a reason the owner can hear. A phone line itself cannot 
 After a restart a due read can safely run again, even if the daemon stopped mid-read. The worker
 can file further findings with a fresh delay while the source is still getting ready. Its first
 deadline stands. If sleep or downtime skipped a scheduled check past that deadline, the worker gets
-one last attempt with the time that check would have had. Its end is saved before the attempt.
+the remaining time it would have had on schedule. It can retry temporary outages within that
+window. Its end is saved before the check and cannot move.
 
 A stop, withholding the conversation or an answer from another worker to the same part of this
 request ends the wait. Kate can also close the handle when the owner has the answer another way.

@@ -845,7 +845,7 @@ export class BrainSubagentCoordinator {
     // The worker can file the same progress again after a card. It must not restart the clock.
     if (!taskId) return;
     const existing = this.results.lookupHandle(parent.agentId, taskId, name, plan.question);
-    if (existing) return this.results.linkLookup(origin, existing, name, plan.question);
+    if (existing) return this.results.linkLookup(origin, existing);
     const agentId = `ag_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const model = parent.operator.target.model;
     const worker = store.create({
@@ -857,7 +857,7 @@ export class BrainSubagentCoordinator {
       taskId,
       model,
       taskName: name,
-      spawn: { taskName: name, agentType, plugins, readsOnly: true, delayedRead: true },
+      spawn: { taskName: name, agentType, plugins, readsOnly: true, lookupParent: parent.agentId },
     });
     recordSources(store.database, voiceSessionId, helperSource(parent.agentId), sources);
     linkWork(store.database, { sessionId: voiceSessionId, kind: "subagent", refId: agentId }, [
@@ -870,7 +870,7 @@ export class BrainSubagentCoordinator {
       profile: tier?.profile ?? undefined,
       requestedTier: tier?.requestedTier ?? undefined,
     });
-    this.results.linkLookup(origin, agentId, name, plan.question);
+    this.results.linkLookup(origin, agentId);
     this.results.defer(seq, plan);
   }
 
@@ -944,9 +944,8 @@ export class BrainSubagentCoordinator {
       this.#answeredElsewhere(
         about,
         taskId,
-        this.workerResults(voiceSessionId, threadGeneration)?.filter(
-          ({ handle }) => handle !== parent,
-        ) ?? [],
+        this.workerResults(voiceSessionId, threadGeneration) ?? [],
+        parent,
       )
     );
   }
@@ -971,7 +970,6 @@ export class BrainSubagentCoordinator {
 
   #retryLookup(run: LookupRun) {
     if (this.#closed || !this.results.pendingLookups(run.agentId).length) return;
-    if (run.final) return this.#endLookup(run, "The final attempt to read the source failed.");
     this.results.defer(run.seq, { ...run, due: Date.now() + run.delayMs });
   }
 
@@ -1291,16 +1289,30 @@ export class BrainSubagentCoordinator {
   ): boolean {
     if (!about || (outcome !== "empty" && outcome !== "failed")) return false;
     if (cards?.length || this.#options.store.hasActed(handle)) return false;
-    return this.#answeredElsewhere(about, this.results.requestOf(handle), results);
+    return this.#answeredElsewhere(
+      about,
+      this.results.requestOf(handle),
+      results,
+      this.#options.store.given(handle, "lookupParent")[0],
+    );
   }
 
-  #answeredElsewhere(about: string, taskId: string | undefined, results: readonly WorkerResult[]) {
+  #answeredElsewhere(
+    about: string,
+    taskId: string | undefined,
+    results: readonly WorkerResult[],
+    lookupParent?: string | null,
+  ) {
     return results.some(
       (other) =>
         other.outcome === "answered" &&
         other.about !== undefined &&
         isSameJob(about, other.about) &&
-        this.results.requestOf(other.handle) === taskId,
+        this.results.requestOf(other.handle) === taskId &&
+        // A parent can finish another part, and separate reads can share a display name.
+        (!lookupParent ||
+          (other.handle !== lookupParent &&
+            !this.#options.store.given(other.handle, "lookupParent")[0])),
     );
   }
 
