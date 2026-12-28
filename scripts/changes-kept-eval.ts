@@ -20,6 +20,7 @@ import {
   KEPT_TURNS,
   REPLIES,
   RULE_CHANGES,
+  RULE_REMOVALS,
   UNSAVED_TURNS,
   WISH_TURNS,
   type KeptTurn,
@@ -144,15 +145,19 @@ if (isWanted("promises")) {
 
 if (isWanted("rules")) {
   const isOwners = createRuleChangeJudge(options);
-  report(
-    "Changes to a rule",
-    await Promise.all(
-      RULE_CHANGES.filter(inGroup).map(async (change) => ({
-        wanted: change.isOwners,
-        got: (await isOwners(change)) === true,
-        line: `${change.before} -> ${change.after}, after ${JSON.stringify(change.dialogue.at(-1))}`,
-      })),
-    ),
-  );
+  for (const [name, changes] of [
+    ["Changes to a rule", RULE_CHANGES],
+    ["Removals of a rule", RULE_REMOVALS],
+  ] as const)
+    report(
+      name,
+      await Promise.all(
+        changes.filter(inGroup).map(async (change) => ({
+          wanted: change.isOwners,
+          got: (await isOwners(change)) === true,
+          line: `${change.before} -> ${change.after}, after ${JSON.stringify(change.dialogue.at(-1))}`,
+        })),
+      ),
+    );
 }
 console.log(`$${meter.usd.toFixed(3)}`);

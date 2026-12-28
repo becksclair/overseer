@@ -2285,10 +2285,13 @@ export type RuleChangeJudge = (
 ) => Promise<boolean | undefined>;
 
 /** `name`: what the rule is called as it would be. */
-const ruleChangeChoices = (name: string) => [
+const ruleChangeChoices = (name: string, isDeleted: boolean) => [
   {
     value: "new",
-    description: `What the ${name} rule says. They said so, corrected themselves to it, took the old one back, or agreed to it when the assistant asked. It may add how a name is spelled, where it comes from or where else it holds`,
+    // A deleted rule says nothing, so the text for a changed one kept rules that they wanted gone.
+    description: isDeleted
+      ? "That this rule is gone. They said to forget, drop, delete or remove it, or that it no longer holds, or agreed to that when the assistant asked"
+      : `What the ${name} rule says. They said so, corrected themselves to it, took the old one back, or agreed to it when the assistant asked. It may add how a name is spelled, where it comes from or where else it holds`,
   },
   {
     value: "old",
@@ -2364,7 +2367,9 @@ export function createRuleChangeJudge(options: DecisionsOptions): RuleChangeJudg
                 : "what do they want from now on?"
             }`,
             choices:
-              before === undefined ? NEW_RULE_CHOICES : ruleChangeChoices(name.toLowerCase()),
+              before === undefined
+                ? NEW_RULE_CHOICES
+                : ruleChangeChoices(name.toLowerCase(), after === undefined),
           },
         ],
         signal,

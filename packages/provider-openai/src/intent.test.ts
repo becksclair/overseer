@@ -1900,6 +1900,25 @@ test("only a rule that the owner wants themselves is changed, and a failure is n
   expect(await ask([])).toBeUndefined();
 });
 
+/** What a change to a rule is asked with, or its deletion where nothing comes after. */
+async function changeQuestion(after?: string) {
+  const mock = answering([{ choice: "new", confidence: 0.6 }]);
+  await createRuleChangeJudge({ apiKey: "dummy-key", fetch: mock.fetcher })({
+    dialogue: [{ role: "user", text: "I don't need the coffee rule any more." }],
+    before: "Order the Heron.",
+    after,
+  });
+  return JSON.stringify(mock.bodies);
+}
+test("a rule that would be deleted is not asked about as one that says something else", async () => {
+  const deleted = await changeQuestion();
+  expect(deleted).toContain("That this rule is gone.");
+  expect(deleted).not.toContain("What the changed rule says.");
+  const changed = await changeQuestion("Order the Marlin.");
+  expect(changed).toContain("What the changed rule says.");
+  expect(changed).not.toContain("That this rule is gone.");
+});
+
 /** What the judge of a rule reads of a conversation. */
 const ruleQuestion = async (dialogue: readonly RuleChangeLine[], before?: string) => {
   const mock = answering([{ choice: "not_theirs", confidence: 0.9 }]);
