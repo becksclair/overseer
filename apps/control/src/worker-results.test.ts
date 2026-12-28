@@ -2020,6 +2020,71 @@ describe("through the runtime", () => {
     expect(hadSince).toBeLessThanOrEqual(had);
   });
 
+  // She had the first report, so words of hers from before the change must not count as telling it.
+  test.each(["was corrected", "was corrected before another worker reported", "was withdrawn"])(
+    "an answer says nothing of when she had a report that %s",
+    async (change) => {
+      let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
+      const other = Promise.withResolvers<void>();
+      const amounts = ["€342.60", "€324.60"];
+      const { ledger, coordinator, call, results, disable } = workers(
+        async (_id, prompt, _turn, tools) => {
+          if (prompt.includes("Read the elm bill")) {
+            await other.promise;
+            await report(tools, { ...answered, decision: "Pay the elm bill of €18." });
+            return "Filed the elm bill.";
+          }
+          const amount = amounts.shift();
+          await report(tools, { ...answered, decision: `Pay ${amount}.` });
+          return `Filed the bill for ${amount}.`;
+        },
+        {
+          allow: () => voice?.canHoldWorkerResults(SESSION) === true,
+          onChanged: () => voice?.workerResultsChanged(SESSION),
+        },
+      );
+      const operator = new FakeOperator();
+      operator.target.projectId = BRAIN_PROJECT_ID;
+      const { heard, realtime } = listening();
+      const hears = (words: string) => until(() => heard.some((brief) => brief.includes(words)));
+      const job = await voiceTask(operator, {
+        ledger,
+        brainSubagents: coordinator,
+        openAiRealtime: realtime,
+      });
+      cleanups.push(job.close);
+      voice = job.runtime;
+      const { taskId } = ledger
+        .replay(SESSION, 0)
+        .events.find(({ type }) => type === "TaskAccepted")!;
+      const args = { ...oak, plugins: ["notes"], wait: false };
+      const bill = { task_name: "Oak hire", message: "Reconcile Oak", ...args };
+      const { data } = await call("spawn_agent", bill, 1, taskId);
+      await hears("Answered: Pay €342.60");
+      await call("wait_agent", { targets: [data.agentId] }, 1, taskId);
+
+      if (change === "was withdrawn") {
+        await disable();
+        job.runtime.workerResultsChanged(SESSION);
+      } else {
+        const elm = { task_name: "Elm hire", message: "Read the elm bill", ...args };
+        if (change.includes("another")) await call("spawn_agent", elm, 1, taskId);
+        const again = { target: data.agentId, message: "Read the total again", wait: true };
+        await call("send_input", again, 1, taskId);
+        other.resolve();
+        if (change.includes("another")) await hears("Answered: Pay the elm bill of €18");
+        // The Brain has the correction. She is to say it with the answer, and does not have it yet.
+        expect(results()?.some(({ decision }) => decision === "Pay €324.60.")).toBe(true);
+        expect(heard.join("\n")).not.toContain("€324.60");
+      }
+
+      operatorReply(operator, "reply", "Pay €324.60.");
+      operatorFinish(operator, "done");
+      await until(() => realtime.outputs.length > 0);
+      expect(realtime.outputs.at(-1)!.hadSince).toBeUndefined();
+    },
+  );
+
   test("a report that may repeat what a camera showed reaches the call that asked and no later one", async () => {
     let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
     const { ledger, coordinator, call } = workers(

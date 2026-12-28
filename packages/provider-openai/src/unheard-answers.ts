@@ -951,6 +951,7 @@ export class UnheardAnswers {
         ...answer,
         sentAs: undefined,
         atMs: -Infinity,
+        hadMs: undefined,
         readToMs: undefined,
         judgedIn: undefined,
         requestedIn: undefined,

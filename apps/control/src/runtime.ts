@@ -422,6 +422,7 @@ import {
   isYetToCome,
   workerAnswer,
   type WorkerResult,
+  workerResultItem,
   workerResultState,
 } from "./worker-results.ts";
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
@@ -2073,10 +2074,8 @@ type CallAmbient = BriefingCall & {
   slots: AmbientSlots;
   /** The results of background workers as she last got them. */
   results?: readonly ResultItem[];
-  /** By worker, the `answerId` of what they say. */
-  answerIds?: ReadonlyMap<string, string>;
-  /** When she was first given the words of each, by `answerId`. */
-  heldSince?: Map<string, number>;
+  /** By worker, the last version whose words she was given, and since when. */
+  held?: Map<string, { version: string; sinceMs: number }>;
   /** Those that no answer held, by `answerId`. That stays so once a later request has them. */
   leftOut?: Set<string>;
   /** Those that the owner still has to hear of by themselves. */
@@ -2087,13 +2086,15 @@ type CallAmbient = BriefingCall & {
   askedAtMs: number;
 };
 
-/** From now on she can tell what these workers found, also before the answer that it is for. */
-function noteHeld(ambient: CallAmbient, items: readonly ResultItem[]) {
-  const held = (ambient.heldSince ??= new Map());
-  for (const { key, isHidden } of items) {
-    const id = ambient.answerIds?.get(key);
-    if (id && !isHidden && !held.has(id)) held.set(id, Date.now());
-  }
+/**
+ * From now on she can tell what these workers found, also before the answer that it is for. Only
+ * those count whose words, the `texts`, went out just now: the others are what she had before.
+ */
+function noteHeld(ambient: CallAmbient, items: readonly ResultItem[], texts: readonly string[]) {
+  const held = (ambient.held ??= new Map());
+  for (const { key, version, text, isHidden } of items)
+    if (version && !isHidden && texts.includes(text) && held.get(key)?.version !== version)
+      held.set(key, { version, sinceMs: Date.now() });
 }
 
 /** Google Calendar and WhatsApp do not announce edits. While Bex talks, they are asked this often. */
@@ -15261,7 +15262,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           onPartial: message.onPartial,
           onSent() {
             message.onSent();
-            if (source === "results" && !withdraws) noteHeld(ambient, items);
+            if (source === "results" && !withdraws) noteHeld(ambient, items, message.texts);
           },
         });
       },
@@ -15528,7 +15529,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ...(results && { isCurrent: () => canPeekContext(sessionId) }),
     });
     ambient.results = state.items;
-    ambient.answerIds = new Map(results?.map((result) => [result.handle, answerId(result)]));
     ambient.openResults = new Set(open.map(({ id }) => id));
     slots.update(state);
     if (call)
@@ -15542,12 +15542,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** Since when this call has all that the workers of a task had found for the answer to it. */
   function hadSince(sessionId: string, task: string): number | undefined {
     const results = options.brainSubagents?.results;
-    const held = openAiConnections.get(sessionId)?.ambient?.heldSince;
-    if (!results || !held) return;
+    const ambient = openAiConnections.get(sessionId)?.ambient;
+    if (!results || !ambient?.held) return;
+    const { held, results: shown } = ambient;
     const since = results
       .list(sessionId, ledger.currentGenerations(sessionId))
       .filter((result) => results.requestOf(result.handle) === task && results.toldAt(result))
-      .map((result) => held.get(answerId(result)) ?? Infinity);
+      .map((result) => {
+        // It can have been corrected or withdrawn since, and then she has other words or none.
+        const { key, version } = workerResultItem(result);
+        const isShown = shown?.some((item) => item.key === key && item.version === version);
+        const had = held.get(key);
+        return isShown && had && had.version === version ? had.sinceMs : Infinity;
+      });
     const last = Math.max(...since);
     return Number.isFinite(last) ? last : undefined;
   }

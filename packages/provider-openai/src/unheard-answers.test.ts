@@ -2877,6 +2877,25 @@ describe("a result that came after her last words", () => {
     expect(c.notes()).toHaveLength(notes);
   });
 
+  test.each([
+    ["one", TULIPS],
+    ["one in several parts", `${TULIPS}\n\n${ROSES}`],
+  ])("counts what she says on a new connection, whose clock starts again: %s", async (_, text) => {
+    const c = await call(() => "likely_told");
+    const startedAt = Date.now() - 20_900;
+    await exchange(c, 20, "Price?", "Let me see.");
+    await c.result(text, 26_000, { hadSince: startedAt + 24_000 });
+    await c.reconnect(snapshot("Price?"));
+    c.she(100, 950, text);
+    await turnEnds();
+    c.owner(2_500, 3_000, "And the hedge?");
+    await turnEnds();
+    expect(c.asked[0]!.results.map(({ cameAfterHerLastWords }) => cameAfterHerLastWords)).toEqual(
+      text.split("\n\n").map(() => undefined),
+    );
+    expect(c.notes()).toEqual([]);
+  });
+
   test("stays hers to leave out if she promised it and nobody would miss it", async () => {
     const c = await call(() => "likely_told", {
       judgeHeard: async () => ({
