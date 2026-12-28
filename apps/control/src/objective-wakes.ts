@@ -436,13 +436,21 @@ export class ObjectiveWakes {
         const runId = result?.check.runId ?? `${last!.attempt}:${last!.state}`;
         const eventId = `own-post:objective:${id}:${runId}`;
         let recipient = shown;
-        if (question && result && isObjectiveOpen(objective) && !isHeld(objective)) {
+        const open = isObjectiveOpen(objective) && !isHeld(objective);
+        const at = this.#isoNow();
+        const future = (time?: string) => (time && time > at ? time : undefined);
+        if (question && result && open) {
           // The receipt has a separate alarm. The errand itself waits for the owner's answer.
           const waiting = this.#store.update(
             id,
             {
               expectedRevision: objective.revision,
-              next: { kind: "waiting", for: "owner", text: decision?.message ?? next.text },
+              next: {
+                kind: "waiting",
+                for: "owner",
+                text: decision?.message ?? next.text,
+                at: last?.state === "failed" ? future(next.at) : undefined,
+              },
             },
             result.check.author,
           );
@@ -451,21 +459,40 @@ export class ObjectiveWakes {
           this.#store.recordCheck(id, result.check);
           recipient = this.#store.readable(id)!;
         } else if (
+          last?.state === "bought" &&
+          open &&
+          objective.waitingFor?.kind === "owner" &&
+          objective.waitingFor.by === "kate" &&
+          objective.waitingFor.at >= last.submittedAt &&
+          purchases.attempt(id)?.attempt === last.attempt
+        ) {
+          // A receipt answers the bank question. Leave any wider goal to its ordinary runner.
+          const revision = objective.revision;
+          const wake = future(next?.at) ?? future(objective.nextWakeAt);
+          const cleared =
+            result && decision?.end?.state === "done"
+              ? this.#store.decide(id, { revision, end: decision.end }, result.check.author, "save")
+              : this.#store.update(
+                  id,
+                  { expectedRevision: revision, next: { kind: "wake", at: wake } },
+                  { by: "overseer" },
+                );
+          if (!cleared.ok)
+            throw new Error(`Could not clear the payment question: ${cleared.reason}`);
+          recipient = cleared.objective;
+        } else if (
           last?.state === "failed" &&
           !objective.nextWakeAt &&
           purchases.permission(objective)
         ) {
-          const chosen = next?.at;
-          const at = chosen && chosen > this.#isoNow() ? chosen : undefined;
           const resumed = this.#store.update(
             id,
-            { expectedRevision: objective.revision, next: { kind: "wake", at } },
+            { expectedRevision: objective.revision, next: { kind: "wake", at: future(next?.at) } },
             { by: "overseer" },
           );
           if (!resumed.ok) throw new Error(`Could not resume after decline: ${resumed.reason}`);
           recipient = resumed.objective;
         }
-        const at = this.#isoNow();
         const message =
           (objective.isUnconfirmed ? undefined : decision?.message) ??
           updates
