@@ -227,7 +227,7 @@ describe("a repeated recall", () => {
     let answer: { text: string }[] | undefined = [];
     const builder = new LiveContextBriefingBuilder({
       now: () => now,
-      recallRevision: () => saved,
+      recallRevision: () => String(saved),
       async recallHindsight() {
         calls++;
         if (!answer) throw new Error("offline");

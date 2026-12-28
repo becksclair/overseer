@@ -22,12 +22,15 @@ async function call(
     turnGapMs = 5_000,
     lateHangUpMs = 60_000,
     judgeLastWords,
+    starts,
   }: {
-    activeTask?: string;
+    activeTask?: string | (() => string | undefined);
     waitingTask?: WaitingTask;
     turnGapMs?: number;
     lateHangUpMs?: number;
     judgeLastWords?: LastWordsJudge;
+    /** Ends once the work that was asked for has begun. */
+    starts?: Promise<void>;
   } = {},
 ) {
   const socket = {
@@ -63,11 +66,14 @@ async function call(
       judged.push(text);
       return judge(text, request);
     },
-    activeTask: () => activeTask,
+    activeTask: () => (typeof activeTask === "function" ? activeTask() : activeTask),
     waitingTask: () => waitingTask,
     judgeLastWords,
     onRequestDropped: ({ text }) => dropped.push(text),
-    onFunctionCall: async (request) => void requests.push(request),
+    onFunctionCall: async (request) => {
+      requests.push(request);
+      await starts;
+    },
     onError: (error) => errors.push(error),
   });
   await gateway.createCall({
@@ -131,6 +137,29 @@ test("a hand-off that was still being judged when she hung up starts once", asyn
   await until(() => c.requests.length > 0);
   await Bun.sleep(20);
   expect(c.requests).toMatchObject([{ name: "delegate_to_operator", afterHangUp: true }]);
+});
+
+test("what she adds before she hangs up waits for the work to begin", async () => {
+  const { promise: starts, resolve: begin } = Promise.withResolvers<void>();
+  let running: string | undefined;
+  const c = await call(() => (running ? "steer" : "delegate"), {
+    activeTask: () => running,
+    starts,
+    turnGapMs: 1,
+  });
+  c.say(ASK);
+  c.handOff();
+  await until(() => c.requests.length === 1);
+  running = ASK;
+  c.say("Look for Saturday too.");
+  c.hangUp();
+  await until(() => c.judged.length === 2);
+  await Bun.sleep(1_000);
+  expect(c.requests).toHaveLength(1);
+  begin();
+  await until(() => c.requests.length === 2);
+  expect(c.requests[1]).toMatchObject({ name: "steer_operator", afterHangUp: true });
+  expect(c.errors).toEqual([]);
 });
 
 test("a request that already went out is not sent again", async () => {

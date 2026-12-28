@@ -12,6 +12,7 @@ import {
 import { memoryRecallInput } from "./hindsight-memory.ts";
 import type { HindsightProfile } from "./hindsight-profile.ts";
 import type { HindsightReceipts } from "./hindsight-receipts.ts";
+import type { OutdatedRules } from "./hindsight-rules.ts";
 import { WHOLE_MEMORY_CHARS, type Claim } from "./hindsight-recall.ts";
 
 type Role = "companion" | "capture";
@@ -246,6 +247,10 @@ export class CollectiveMemory {
   #revokeCard?: () => void;
   /** Tells what was spoken on a call. Without it, nothing is said of how a memory came about. */
   receipts?: Pick<HindsightReceipts, "spoken">;
+  /** Tells from which of these memories rules were saved that are no longer as they were. */
+  outdatedRules?: (
+    saved: readonly { id: string; at: string }[],
+  ) => ReadonlyMap<string, OutdatedRules>;
   /** How often the service refused the grant behind recall and the owner card. */
   rejections = 0;
   readonly destination: string;
@@ -453,8 +458,16 @@ export class CollectiveMemory {
       const readable = displayClaim(found, peer);
       return readable ? { ...readable, found } : [];
     });
-    const spoken = this.receipts?.spoken(shown.flatMap(({ saved }) => saved ?? []));
-    for (const { claim, saved } of shown) if (saved && spoken?.has(saved.id)) claim.heard = true;
+    const ours = shown.flatMap(({ saved }) => saved ?? []);
+    const spoken = this.receipts?.spoken(ours);
+    const outdated = this.outdatedRules?.(ours);
+    const rules = new Map<Claim, OutdatedRules>();
+    for (const { claim, saved } of shown) {
+      if (!saved) continue;
+      if (spoken?.has(saved.id)) claim.heard = true;
+      const since = outdated?.get(saved.id);
+      if (since) rules.set(claim, since);
+    }
     const byId = new Map(shown.map((entry) => [entry.found.claim_id, entry]));
     /** Who else wrote each, or a part of it. */
     const writers = new Map<Claim, readonly string[]>();
@@ -470,6 +483,15 @@ export class CollectiveMemory {
       });
       const drawn = joinSources(from.map((source) => source?.sources ?? []));
       if (!claim.sources && areNamed(drawn) && drawn.length) claim.sources = drawn;
+      const since = [claim, ...from].flatMap((one) => (one && rules.get(one)) ?? []);
+      if (since.length) {
+        const all = (became: keyof OutdatedRules) =>
+          new Set(since.flatMap((one) => Array.from(one[became])));
+        const [removed, changed] = [all("removed"), all("changed")];
+        rules.set(claim, { removed, changed });
+        if (removed.size) claim.rulesRemoved = removed.size;
+        if (changed.size) claim.rulesChanged = changed.size;
+      }
 
       if (claim.sourceRole) return claim;
       if (claim.sourceAuthor) {

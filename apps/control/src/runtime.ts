@@ -11,7 +11,7 @@ import {
   type AmbientSource,
   type AmbientTotals,
 } from "./ambient-context.ts";
-import { liveStandingGuidance } from "./standing-instructions.ts";
+import { lastRuleChange, liveStandingGuidance } from "./standing-instructions.ts";
 import {
   whatsappItem,
   whatsappText,
@@ -3281,7 +3281,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       callEpisodes.has(episode.episodeId) && ledger.conversation.showsRecap(sessionId, episode),
     ...(options.hindsight?.recallBackground && {
       recallHindsight: (query, opts) => options.hindsight!.recallBackground!(query, opts),
-      recallRevision: () => options.hindsight!.savedMemories ?? 0,
+      // A memory says which of its rules were removed or changed since.
+      recallRevision: () =>
+        `${options.hindsight!.savedMemories ?? 0} ${lastRuleChange(ledger.database)}`,
       recallGrant,
     }),
     personalReference: () => options.personalReference?.(),

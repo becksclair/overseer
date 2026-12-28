@@ -20,6 +20,12 @@ export type Claim = {
   derived?: true;
   /** Said on a call and written down by speech recognition. */
   heard?: true;
+  /**
+   * How many standing rules were saved from the exchange that it is of, or that its sources are of,
+   * and were removed or changed since. It can still quote them.
+   */
+  rulesRemoved?: number;
+  rulesChanged?: number;
   /** What it drew on outside. What it says of them is their claim. */
   sources?: readonly SourceLabel[];
 };
