@@ -75,7 +75,7 @@ export async function considerMessages(options: {
   };
   trace.publish({ runId, at: Date.now(), key: messages.map((m) => m.key).join(","), background });
   let answer: z.output<typeof decision> | undefined;
-  const completed = await runUnattended({
+  await runUnattended({
     ...brain,
     runId,
     signal,
@@ -103,9 +103,12 @@ export async function considerMessages(options: {
         return { submitted: true };
       },
     },
+  }).catch((error) => {
+    // The accepted tool call is final even if the stream breaks on its way out.
+    if (!answer) throw error;
   });
   signal.throwIfAborted();
-  if (!completed || !answer) {
+  if (!answer) {
     note("message_wake.failed", { runId });
     return;
   }

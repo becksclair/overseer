@@ -437,7 +437,7 @@ export async function runUnattended({
   background: unknown;
   sources: Sources;
   rules: () => string | undefined;
-}): Promise<boolean> {
+}): Promise<void> {
   const admit = () => !signal.aborted;
   signal.throwIfAborted();
   const operator = await brain.createEphemeral(
@@ -462,11 +462,10 @@ export async function runUnattended({
     );
     if (sent.kind === "accepted") {
       for await (const event of events) {
-        if (event.kind === "completed") return true;
-        if (event.kind === "failed" || event.kind === "cancelled") break;
+        if (event.kind === "completed" || event.kind === "failed" || event.kind === "cancelled")
+          break;
       }
     }
-    return false;
   } finally {
     await brain.discard(operator);
   }

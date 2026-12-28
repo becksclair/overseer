@@ -7,6 +7,7 @@ import { z } from "zod";
 import { task } from "./brain-driver-fixture.ts";
 import { Ledger } from "./ledger.ts";
 import { startSession } from "./main-conversation-fixture.ts";
+import { considerMessages } from "./message-runner.ts";
 import { MessageWakes } from "./message-wakes.ts";
 import type { ObjectiveBrain } from "./objective-runner.ts";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -87,13 +88,14 @@ test("a restart during the burst preserves the whole text, a restart after dispa
   expect(runs).toHaveLength(1);
 });
 
-function fixture() {
+function fixture(events?: FakeOperator["events"]) {
   const turns: { operator: FakeOperator; tools: OperatorToolBinding }[] = [];
   const discarded: string[] = [];
   const messageBrain: ObjectiveBrain = {
     brain: {
       async createEphemeral(id) {
         const operator = new FakeOperator(id);
+        if (events) operator.events = events;
         const dispatch = operator.dispatch.bind(operator);
         operator.dispatch = async (action, context) => {
           turns.push({ operator, tools: context!.tools! });
@@ -139,6 +141,46 @@ function fixture() {
       id = value;
     },
   };
+}
+
+for (const end of ["failed event", "stream error", "end of stream", "owner interruption"]) {
+  test(`an accepted message survives all but an owner interruption: ${end}`, async () => {
+    const wake = new AbortController();
+    const text = "Try Tollan Market.";
+    let submission: unknown;
+    const f = fixture(async () => stream());
+    async function* stream() {
+      const { tools } = f.turns[0]!;
+      submission = await tools.invoke(
+        "write_to_owner",
+        { message: text, reason: "Nearby" },
+        { toolCallId: "end" },
+      );
+      if (end === "failed event")
+        yield {
+          kind: "failed" as const,
+          threadId: "wake",
+          eventId: "end",
+          message: "lost connection",
+        };
+      if (end === "stream error") throw new Error("lost connection");
+      if (end === "owner interruption") wake.abort();
+    }
+    const result = considerMessages({
+      brain: f.options.messageBrain,
+      runId: "wake",
+      signal: wake.signal,
+      messages: [{ key: "one", title: "Friend", summary: "Lunch?", time: now() }],
+      conversation: { lines: [], sources: [] },
+      rules: () => undefined,
+      reads: { tools: [], async invoke() {} },
+    });
+    if (end === "owner interruption")
+      await expect(result).rejects.toMatchObject({ name: "AbortError" });
+    else expect(await result).toMatchObject({ message: text });
+    expect(submission).toEqual({ submitted: true });
+    expect(f.discarded).toEqual(["wake"]);
+  });
 }
 
 async function setup() {
