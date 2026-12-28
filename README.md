@@ -1326,8 +1326,8 @@ The daemon rechecks the file during each lookup. Removing it, making it public o
 selection or Google grant withholds the result, even during a lookup. A Calendar lookup then says
 that the calendar is unknown, not empty, and that Overseer needs a restart. The next lookup uses a
 rotated Fastmail token. Restart the daemon to change a selection or Google grant. Until then,
-restore the original file to resume reads, except for Drive as described below. Each request
-gets at most one read per tool.
+restore the original file to resume reads, except for Drive as described below. Kate can search
+Fastmail again in the same request. The selected Google tools each allow one read per request.
 
 For Contacts, set `groupResourceName` to the group's resource name, such as `contactGroups/abc123`.
 Each lookup also needs a name you choose for that request. In the packaged Mac app running its own
