@@ -1802,6 +1802,7 @@ export function readConversation(
     sessionId: string;
     event: SharedTurn["event"];
     role: "user" | "assistant";
+    hidden: boolean;
     text: string;
     at: string;
   }[] = [];
@@ -1818,6 +1819,7 @@ export function readConversation(
         sessionId: leg.sessionId,
         event,
         role,
+        hidden: !!isHidden,
         text: isHidden ? REPLY_NOT_SHOWN : withoutCredentials(text),
         at,
       })),
@@ -1853,9 +1855,11 @@ export function readConversation(
     sources: () =>
       asCarried(
         joinSources(
-          newest.flatMap(({ sessionId, event, role }) =>
-            role === "assistant" ? [eventSources(database, sessionId, [event])] : [],
-          ),
+          newest.flatMap(({ sessionId, event, role, hidden }) => {
+            if (role !== "assistant" || hidden) return [];
+            const sources = eventSources(database, sessionId, [event]);
+            return [sessionId === readerId ? sources : lentSources(sources)];
+          }),
         ),
       ),
     shows: (taskId, { isTyped, turns } = { isTyped: true, turns: [] }) =>
