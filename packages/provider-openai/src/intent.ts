@@ -1911,6 +1911,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       if (kept && !aboutKept && !(await goesOnUnknown()))
         return await leaveOpen(answer?.choice === "cancel");
       let aboutJobs = await judgedJobs;
+      // The only job that could stop is the one taking these words. It can act on the
+      // whole correction, including an instruction to end the saved work.
+      const takesChange = changesWork && activeTask && stoppable?.isOwnOnly;
       // A mere correction sounds like a stop to somebody who does not know what is saved, also where
       // nobody knows whether the words are about the screen.
       if (kept && !aboutKept) {
@@ -1919,7 +1922,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         if (aboutJobs) tellVerdict(aboutJobs);
       } else if (isForSomebodyElse && !isWish) {
         if (aboutJobs) tellVerdict(aboutJobs, () => ({ chance: 0 }));
-      } else if (listed || answer?.choice === "cancel") {
+      } else if (listed || (answer?.choice === "cancel" && !takesChange)) {
         // Only somebody who knows what is saved can tell a stop from words about that. Told of it
         // with every turn, the judge took a mere "stop talking" for a stop of the work.
         const again = await judgeJobs(true);
