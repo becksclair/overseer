@@ -246,7 +246,7 @@ export class ObjectiveStore {
 
   /** The owner's turn that asks for it becomes its origin. */
   create(input: ObjectiveCreate, author: ObjectiveAuthor): ObjectiveResult {
-    return this.#change(author, (now) => {
+    return this.#change(author, undefined, (now) => {
       const { title, goal, seenOpen, until, ...changes } = objectiveCreateSchema.parse(input);
       if (!author.turn || !ownerWords(this.#database, author.turn))
         throw new Refused({
@@ -281,7 +281,7 @@ export class ObjectiveStore {
   }
 
   update(id: string, input: ObjectiveUpdate, author: ObjectiveAuthor): ObjectiveResult {
-    return this.#change(author, (now) => {
+    return this.#change(author, id, (now) => {
       const { expectedRevision, ...changes } = objectiveUpdateSchema.parse(input);
       const current = this.#current(author, id, expectedRevision);
       const objective = this.#apply(current, changes, author, now);
@@ -298,7 +298,7 @@ export class ObjectiveStore {
     input: ObjectiveCorrect,
     author: ObjectiveAuthor,
   ): ObjectiveResult<{ evidenceId: string; affected: ObjectiveAffected }> {
-    return this.#change(author, (now) => {
+    return this.#change(author, id, (now) => {
       const { expectedRevision, evidenceId, evidence } = objectiveCorrectSchema.parse(input);
       const current = this.#current(author, id, expectedRevision, { evenEnded: true });
       const index = current.evidence.findIndex(({ id: known }) => known === evidenceId);
@@ -322,7 +322,7 @@ export class ObjectiveStore {
 
   /** Moves the work of one objective into another. The first one ends and names the other. */
   merge(input: ObjectiveMerge, author: ObjectiveAuthor): ObjectiveResult {
-    return this.#change(author, (now) => {
+    return this.#change(author, undefined, (now) => {
       const { from, into } = objectiveMergeSchema.parse(input);
       if (from.id === into.id)
         throw new InvalidObjectiveChange("An objective cannot be merged into itself");
@@ -355,7 +355,7 @@ export class ObjectiveStore {
     { expectedRevision }: { expectedRevision: number },
     author: ObjectiveAuthor,
   ): ObjectiveResult {
-    return this.#change(author, (now) => {
+    return this.#change(author, undefined, (now) => {
       const { nextWakeAt: _, ...current } = this.#current(author, id, expectedRevision);
       const objective = this.#save({
         ...current,
@@ -370,7 +370,7 @@ export class ObjectiveStore {
   }
 
   end(id: string, input: ObjectiveEnd, author: ObjectiveAuthor): ObjectiveResult {
-    return this.#change(author, (now) => {
+    return this.#change(author, id, (now) => {
       const { expectedRevision, state, result } = objectiveEndSchema.parse(input);
       const current = this.#current(author, id, expectedRevision);
       return {
@@ -423,9 +423,13 @@ export class ObjectiveStore {
     });
   }
 
-  /** One transaction. A refusal is an answer, and leaves everything as it was. */
+  /**
+   * One transaction. A refusal is an answer, and leaves everything as it was. With the objective that
+   * is changed, it says no more of it than its author may read.
+   */
   #change<T extends { objective: Objective }>(
     author: ObjectiveAuthor,
+    id: string | undefined,
     work: (now: string) => T,
   ): ({ ok: true } & T) | ObjectiveRefusal {
     try {
@@ -437,15 +441,15 @@ export class ObjectiveStore {
       });
     } catch (error) {
       if (error instanceof Refused) return error.refusal;
-      if (error instanceof InvalidObjectiveChange)
-        return { ok: false, reason: "invalid", message: error.message };
-      if (error instanceof z.ZodError)
-        return {
-          ok: false,
-          reason: "invalid",
-          message: [...new Set(error.issues.map(({ message }) => message))].join(". "),
-        };
-      throw error;
+      const isZod = error instanceof z.ZodError;
+      if (!isZod && !(error instanceof InvalidObjectiveChange)) throw error;
+      const isHidden = author.by !== "user" && id && this.read(id)?.isUnconfirmed;
+      const message = isHidden
+        ? "It does not fit something that is not shown until the owner has confirmed the objective"
+        : isZod
+          ? [...new Set(error.issues.map((issue) => issue.message))].join(". ")
+          : error.message;
+      return { ok: false, reason: "invalid", message };
     }
   }
 
@@ -879,13 +883,15 @@ function forget(database: Database, id: string, turns: readonly TurnRef[], why: 
   const now = new Date().toISOString();
   const gone = new Set(turns.map(turnKey));
   const objective = readObjective(database, id)!;
-  const cleaned = withoutTurns(objective, (turn) => gone.has(turnKey(turn)), now);
+  const canStillBeRead = (turn: TurnRef) => isReadable(database, turn);
+  const isGone = (turn: TurnRef) => gone.has(turnKey(turn));
+  const cleaned = withoutTurns(objective, isGone, now, canStillBeRead);
   if (cleaned !== objective)
     saveObjective(database, { ...cleaned, updatedAt: now, updatedBy: "overseer" });
   const unlink = database.query(
     "DELETE FROM objective_turns WHERE session_id = ? AND turn_id = ? AND objective_id = ?",
   );
-  for (const turn of turns) unlink.run(turn.sessionId, turn.id, id);
+  for (const turn of turns) if (!canStillBeRead(turn)) unlink.run(turn.sessionId, turn.id, id);
 
   // Whoever read it can have a text that it no longer has.
   const pointer = new ContextPointerStore(database, { ensureSchema: false }).getByRef(
