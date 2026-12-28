@@ -12,7 +12,7 @@ import { ObjectiveWakes } from "./objective-wakes.ts";
 import { currentOwner } from "./routine-transcripts.ts";
 import { beginDeletion, exchange, startSession } from "./main-conversation-fixture.ts";
 import { chooseObjectiveTools } from "./objective-authority.ts";
-import { ObjectiveBookings, BOOKING_RESULT } from "./objective-bookings.ts";
+import { BOOKING_RESULT } from "./objective-bookings.ts";
 import {
   OutboundErrandOrchestrator,
   type OutboundErrandOrchestratorOptions,
@@ -85,7 +85,7 @@ function setup(terms = grant, paid = false) {
     );
   const read = () => store.readable(id)!;
   const stop = () => ok(store.pause(id, { expectedRevision: read().revision }, author));
-  const bookings = new ObjectiveBookings(ledger.database, store);
+  const bookings = store.bookings;
   const goals = new GoalCalls(bookings, ledger.phoneErrands);
   const dials: string[] = [];
   const hungUp: string[] = [];

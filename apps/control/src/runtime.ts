@@ -415,7 +415,6 @@ import { considerMessages } from "./message-runner.ts";
 import { ownerReads } from "./owner-reads.ts";
 import { ObjectiveMessages } from "./objective-messages.ts";
 import { objectiveLookups } from "./objective-lookups.ts";
-import { ObjectiveBookings } from "./objective-bookings.ts";
 import { GoalCalls } from "./phone-errand-goal.ts";
 import { saveJobItem } from "./job-items.ts";
 import { type EndedWork, type MayWrite, OwnPosts } from "./own-posts.ts";
@@ -6954,17 +6953,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const { id } of sessions.iterate()) if (isOwnerThere(id)) return id;
   }
 
-  const bookings = new ObjectiveBookings(ledger.database, ledger.objectives);
+  const bookings = ledger.objectives.bookings;
   const purchases = ledger.objectives.purchases;
   const objectiveMessages =
     options.objectiveBrain && options.whatsappRead && options.whatsappCall
-      ? new ObjectiveMessages(
-          ledger,
-          options.whatsappRead,
-          options.whatsappCall,
-          whatsappAvailable,
-          bookings,
-        )
+      ? new ObjectiveMessages(ledger, options.whatsappRead, options.whatsappCall, whatsappAvailable)
       : undefined;
   const objectiveRunner =
     options.objectiveRunner ??

@@ -1,4 +1,6 @@
 import { expect, test, afterEach } from "bun:test";
+import { ObjectiveWakes } from "../apps/control/src/objective-wakes.ts";
+import { currentOwner } from "../apps/control/src/routine-transcripts.ts";
 import { chooseObjectiveTools } from "../apps/control/src/objective-authority.ts";
 import { exchange } from "../apps/control/src/main-conversation-fixture.ts";
 import { dinner, dinnerGrant } from "./objective-dinner-fixture.ts";
@@ -124,6 +126,19 @@ test("a paid booking uses the owner's one confirmation and both ceilings", async
     data: { state: "sent" },
   });
   expect(w.ledger.objectives.purchases.pending(w.id)).toMatchObject([{ total: 55 }]);
+  const active = w.current();
+  const withdraw = w.messages.bookings.history(w.id)[0]!.attempt;
+  const sending = chooseObjectiveTools([w.messages.offer(active)], active);
+  const ctx = { toolCallId: "paid" };
+  await sending.invoke("objective_chat", venue, ctx);
+  expect(
+    await sending.invoke(
+      "objective_message",
+      { ...venue, withdraw, text: "Please disregard the request." },
+      ctx,
+    ),
+  ).toMatchObject({ kind: "denied" });
+  expect(w.lines).toHaveLength(1);
   w.pause();
   w.add("lime", "Confirmed and paid.");
   const objective = w.current();
@@ -134,6 +149,8 @@ test("a paid booking uses the owner's one confirmation and both ceilings", async
   expect(await record()).toMatchObject({ data: { recorded: false } });
   expect(await record()).toMatchObject({ data: { outcome: "bought" } });
   expect(w.ledger.objectives.purchases.pending(w.id)).toEqual([]);
+  expect(w.messages.bookings.history(w.id)[0]?.state).toBe("booked");
+  expect(w.ledger.objectives.nextReceipt(w.id)).toBeNull();
 });
 
 test("restart after recording but before dispatch checks the chat and never repeats blindly", async () => {
@@ -204,8 +221,8 @@ test("the goal sees the actual send, and an unrelated reply keeps its original d
   }
 });
 
-async function together() {
-  const w = await ready();
+async function together(options?: Parameters<typeof dinner>[0]) {
+  const w = await ready(options);
   const turn = {
     sessionId: "owner",
     id: exchange(w.ledger, "owner", "You can also call to arrange this table.", "I will."),
@@ -228,9 +245,10 @@ async function together() {
     return (name: string, args: unknown) =>
       tools.invoke(name, args, { toolCallId: crypto.randomUUID() });
   };
+  const original = w.current();
   const reserve = (kind: "site" | "phone", via = w.messages) =>
     via.bookings.claim(
-      w.current(),
+      original,
       {
         attempt: crypto.randomUUID(),
         booking: true,
@@ -293,6 +311,7 @@ test("a free unanswered request can be withdrawn before calling", async () => {
     data: { state: "sent" },
   });
   expect(w.reserve("phone")).toMatchObject({ kind: "claimed" });
+  expect(w.ledger.objectives.nextReceipt(w.id)).toBeNull();
 });
 test("an opening hours question does not claim a booking", async () => {
   const w = await together();
@@ -341,5 +360,224 @@ test("an unanswered message follows its goal on merge and cannot be withdrawn in
     expect(again.messages.history(merged.objective.id)[0]?.text).toBe(request.text);
   } finally {
     again.close();
+  }
+});
+
+test("the same run can ask the next venue after a refusal without a second wake", async () => {
+  const w = await together();
+  const run = w.bindings();
+  await run("objective_chat", venue);
+  await run("objective_message", request);
+  const { attempt } = w.messages.bookings.history(w.id)[0]!;
+  w.add("lime", "No tables left on Friday.");
+  await run("objective_chat", venue);
+  expect(
+    await run("booking_outcome", {
+      attempt,
+      outcome: "absent",
+      verifiedBy: "message",
+      evidence: "Lime House is full.",
+    }),
+  ).toMatchObject({ recorded: "absent" });
+  expect(w.ledger.objectives.nextReceipt(w.id)).toBeNull();
+  const next = { contact: 1, chatId: "casper" };
+  await run("objective_chat", next);
+  expect(await run("objective_message", { ...request, ...next })).toMatchObject({
+    data: { state: "sent" },
+  });
+  expect(w.lines.filter((l) => l.from_me).map((l) => l.chat_id)).toEqual(["lime", "casper"]);
+});
+
+test("a distinct request can be made while the first venue has not answered", async () => {
+  const w = await together();
+  const run = w.bindings();
+  await run("objective_chat", venue);
+  await run("objective_message", request);
+  const { attempt } = w.messages.bookings.history(w.id)[0]!;
+  const next = { contact: 1, chatId: "casper" };
+  await run("objective_chat", next);
+  expect(
+    await run("objective_message", {
+      ...request,
+      ...next,
+      text: "Please reserve the separate Saturday lunch.",
+      additional: [attempt],
+    }),
+  ).toMatchObject({ data: { state: "sent" } });
+  expect(w.messages.bookings.history(w.id).map((r) => r.state)).toEqual(["checking", "checking"]);
+});
+
+test("a failure before dispatch frees the reservation", async () => {
+  const w = await together({ afterRecord: () => w.pause() });
+  const run = w.bindings();
+  await run("objective_chat", venue);
+  await run("objective_message", request);
+  expect(w.lines).toHaveLength(0);
+  expect(w.ledger.database.query("SELECT state FROM objective_bookings").get()).toEqual({
+    state: "absent",
+  });
+});
+
+test("a withdrawal that never goes out cannot free a reservation", async () => {
+  let stop = false;
+  const w = await together({
+    afterRecord: () => {
+      if (stop) w.pause();
+    },
+  });
+  const run = w.bindings();
+  await run("objective_chat", venue);
+  await run("objective_message", request);
+  const { attempt } = w.messages.bookings.history(w.id)[0]!;
+  stop = true;
+  await run("objective_chat", venue);
+  await run("objective_message", {
+    ...venue,
+    withdraw: attempt,
+    text: "Please disregard the request.",
+  });
+  expect(w.lines).toHaveLength(1);
+  expect(w.messages.bookings.get(attempt)?.state).toBe("checking");
+});
+
+test("a confirmation between draft and dispatch blocks withdrawal even if the chat is unchanged", async () => {
+  let before: (() => void) | undefined;
+  const w = await together({ beforeSend: () => before?.() });
+  const run = w.bindings();
+  await run("objective_chat", venue);
+  await run("objective_message", request);
+  const row = w.messages.bookings.history(w.id)[0]!;
+  before = () => {
+    w.messages.bookings.settle(row, "booked", "Confirmed by mail.");
+  };
+  await run("objective_chat", venue);
+  expect(
+    await run("objective_message", {
+      ...venue,
+      withdraw: row.attempt,
+      text: "Please disregard the request.",
+    }),
+  ).toMatchObject({ kind: "denied" });
+  expect(w.lines).toHaveLength(1);
+  expect(w.messages.bookings.get(row.attempt)?.state).toBe("booked");
+});
+
+test("when a supposedly absent request appears in chat the goal hears it and must check again", async () => {
+  const w = await together({ fault: "no_answer" });
+  const run = w.bindings();
+  await run("objective_chat", venue);
+  await run("objective_message", request);
+  const { attempt } = w.messages.bookings.history(w.id)[0]!;
+  await run("booking_outcome", {
+    attempt,
+    outcome: "absent",
+    verifiedBy: "venue",
+    evidence: "The venue has no reservation.",
+  });
+  expect(w.reserve("phone")).toMatchObject({ kind: "claimed" });
+  w.add("lime", request.text, "connector");
+  expect(await w.messages.reconcile(w.id, new AbortController().signal)).toMatchObject({
+    state: "sent",
+  });
+  expect(w.messages.bookings.get(attempt)?.state).toBe("checking");
+  expect(w.ledger.objectives.nextReceipt(w.id)?.receiptId).toContain(attempt);
+});
+
+test("a later confirmation can identify a request even after withdrawal", async () => {
+  const w = await together();
+  const run = w.bindings();
+  await run("objective_chat", venue);
+  await run("objective_message", request);
+  const { attempt } = w.messages.bookings.history(w.id)[0]!;
+  await run("objective_chat", venue);
+  await run("objective_message", {
+    ...venue,
+    withdraw: attempt,
+    text: "Please disregard the request.",
+  });
+  expect(w.messages.bookings.history(w.id)).toHaveLength(0);
+  const offer = w.messages.bookings.offer(w.current());
+  expect(offer.binding.tools[0]?.description).toContain(attempt);
+  expect(
+    await w.bindings()("booking_outcome", {
+      attempt,
+      outcome: "booked",
+      verifiedBy: "message",
+      evidence: "Already confirmed before withdrawal.",
+    }),
+  ).toMatchObject({ recorded: "booked" });
+  expect(w.reserve("phone")).toMatchObject({ kind: "denied" });
+});
+
+test("a request cannot be withdrawn from a different goal in the very same chat", async () => {
+  const w = await together();
+  const run = w.bindings();
+  await run("objective_chat", venue);
+  await run("objective_message", request);
+  const withdraw = w.messages.bookings.history(w.id)[0]!.attempt;
+  const store = w.ledger.objectives;
+  const by = { by: "kate" as const, turn: w.current().origin!, sources: [] };
+  const target = store.create(
+    { title: "Another dinner", goal: w.request, seenOpen: [w.id], next: { kind: "wake" } },
+    by,
+  );
+  if (!target.ok) throw Error(target.reason);
+  const granted = store.allowGrant(
+    target.objective.id,
+    { expectedRevision: target.objective.revision, grant: dinnerGrant },
+    by,
+  );
+  if (!granted.ok) throw Error(granted.reason);
+  const tools = chooseObjectiveTools([w.messages.offer(granted.objective)], granted.objective);
+  const ctx = { toolCallId: "other" };
+  await tools.invoke("objective_chat", venue, ctx);
+  expect(
+    await tools.invoke(
+      "objective_message",
+      { ...venue, withdraw, text: "Please disregard the request." },
+      ctx,
+    ),
+  ).toMatchObject({ kind: "denied" });
+  expect(w.lines).toHaveLength(1);
+});
+
+test.each(["pause", "end"])("one report of a request still out after %s", async (mode) => {
+  const w = await together();
+  const messages: string[] = [];
+  const wakes = new ObjectiveWakes(
+    w.ledger.database,
+    w.ledger.objectives,
+    {
+      offers: () => [],
+      run: async () => {
+        throw Error("unexpected wake");
+      },
+      deliver:
+        ({ message }) =>
+        () =>
+          void messages.push(message!),
+    },
+    { owner: currentOwner(), onArmed: () => {} },
+  );
+  wakes.start();
+  try {
+    const run = w.bindings();
+    await run("objective_chat", venue);
+    await run("objective_message", request);
+    if (mode === "pause") w.pause();
+    else
+      w.ledger.objectives.end(
+        w.id,
+        { expectedRevision: w.current().revision, state: "stopped", result: { text: "Stop now" } },
+        { by: "user" },
+      );
+    await new Promise((resolve) => setImmediate(resolve));
+    wakes.catchUp();
+    expect(messages).toEqual([
+      expect.stringContaining("reservation request to Lime House is still out"),
+    ]);
+    expect(w.ledger.objectives.nextReceipt(w.id)).toBeNull();
+  } finally {
+    wakes.stop();
   }
 });

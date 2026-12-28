@@ -1,6 +1,6 @@
 import type { Objective } from "@overseer/protocol";
 import { z } from "zod";
-import { ObjectiveBookings, another } from "./objective-bookings.ts";
+import { another } from "./objective-bookings.ts";
 import type { Ledger } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
@@ -59,7 +59,7 @@ const sendInput = target.extend({
     .union([z.literal("free"), objectiveOrder])
     .optional()
     .describe(
-      "For a reservation request, use free or the complete order for a paid commitment. Omit for an ordinary question, status inquiry or withdrawal. / Solo para pedir una reserva. Omite al preguntar, consultar o retirar la petición.",
+      "For a reservation request, use free or the complete order for a paid commitment. Omit for questions, withdrawals or replies about the same request, including accepting another time in this chat. / Solo para pedir una reserva. Omite al preguntar, retirar la petición o responder sobre ella, incluso al aceptar otra hora en el mismo chat.",
     ),
 });
 const conversation = z.object({
@@ -107,7 +107,6 @@ export class ObjectiveMessages {
     private readonly read: WhatsAppRead,
     private readonly call: PortableMcpPool["callTool"],
     private readonly enabled: () => boolean,
-    readonly bookings = new ObjectiveBookings(ledger.database, ledger.objectives),
   ) {
     ledger.database.exec(`CREATE TABLE IF NOT EXISTS objective_messages (
       attempt TEXT PRIMARY KEY, request TEXT NOT NULL, objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
@@ -125,6 +124,10 @@ export class ObjectiveMessages {
         .query("UPDATE objective_messages SET objective_id=? WHERE objective_id=?")
         .run(into, from);
     });
+  }
+
+  get bookings() {
+    return this.ledger.objectives.bookings;
   }
 
   /** Called inside the delivery transaction, before the ordinary inbox and wake. */
@@ -252,6 +255,20 @@ export class ObjectiveMessages {
           .run(attempt.attempt);
       }
       if (state === "sent") {
+        // A late send can contradict a previous check of the venue's records.
+        if (
+          database
+            .query(
+              "UPDATE objective_bookings SET state='checking' WHERE attempt=? AND state='absent'",
+            )
+            .run(attempt.attempt).changes
+        )
+          objectives.recordReceipt(id, {
+            receiptId: "message-late:" + attempt.attempt,
+            text: `A reservation request previously thought absent reached ${attempt.recipient}. Check this request and any replacement with the venue.`,
+            sources: [{ kind: "whatsapp", ref: attempt.chatId }],
+            explain: true,
+          });
         const withdrawal = database
           .query<{ request: string }, [string]>(
             "SELECT request FROM objective_booking_withdrawals WHERE message=?",
@@ -522,7 +539,7 @@ export class ObjectiveMessages {
         }
         recorded = this.pending(id)!;
         outcome = review.outcome;
-        review.goesAsAsked?.(current);
+        review.goesAsAsked?.(() => current() && (!withdraw || !!withdrawing()));
         return true;
       });
     };

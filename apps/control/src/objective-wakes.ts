@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { deletedBookingNotice, deletedBookingReceipt } from "./objective-bookings.ts";
+import { deletedBookingNotice } from "./objective-bookings.ts";
 import {
   isObjectiveOpen,
   joinSources,
@@ -436,9 +436,10 @@ export class ObjectiveWakes {
   #reportLateReceipts(id: string, report?: { evidenceId: string; message?: string }) {
     const { deliver, explainStop } = this.#runner;
     if (!deliver || this.#explaining.has(id)) return;
-    const warning = this.#store.readable(id)?.isUnconfirmed
-      ? deletedBookingReceipt(this.#database, this.#store, id)
-      : undefined;
+    const stopped = this.#store.readable(id);
+    if (stopped && !stopped.isUnconfirmed && (!isObjectiveOpen(stopped) || isHeld(stopped)))
+      this.#store.bookings.reportOpenRequests(id);
+    const warning = stopped?.isUnconfirmed ? this.#store.bookings.deletedReceipt(id) : undefined;
     for (let receipt; (receipt = this.#store.nextReceipt(id));) {
       const current = this.#store.readable(id);
       if (!current || (isObjectiveOpen(current) && !isHeld(current))) return;

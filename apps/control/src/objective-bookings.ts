@@ -22,7 +22,7 @@ export const another = z
   .array(z.string())
   .optional()
   .describe(
-    "Only for a distinct additional booking the owner wanted. Identify all bookings already made for this goal.",
+    "Only for a distinct additional booking the owner wanted. Identify all existing requests and bookings for this goal. / Solo para otra reserva distinta que te hayan pedido. Identifica también las solicitudes pendientes.",
   );
 export const BOOKING_RESULT = "booking_outcome";
 const result = z.strictObject({
@@ -49,20 +49,6 @@ const denied = (reason: string) => ({ kind: "denied" as const, reason });
 export const deletedBookingNotice =
   "A reservation may have gone through before the conversation was deleted. Check for confirmation before trying again.";
 
-/** The owner still needs a warning even if the uncertain result was already read by a run. */
-export function deletedBookingReceipt(db: Database, store: ObjectiveStore, id: string) {
-  if (!tableExists(db, "objective_bookings")) return;
-  const row = db
-    .query<{ attempt: string }, [string]>(
-      "SELECT attempt FROM objective_bookings WHERE objective=? AND booking=1 AND state='checking'",
-    )
-    .get(id);
-  if (!row) return;
-  const receiptId = "booking-deleted:" + row.attempt;
-  store.recordReceipt(id, { receiptId, text: deletedBookingNotice, sources: [] });
-  return receiptId;
-}
-
 /** A single record across channels. A broken connection does not free the goal to book elsewhere. */
 export class ObjectiveBookings {
   constructor(
@@ -80,18 +66,45 @@ export class ObjectiveBookings {
     });
   }
 
+  /** The owner still needs a warning even if a run already saw the uncertain result. */
+  deletedReceipt(id: string) {
+    const row = this.history(id).find((r) => r.state === "checking");
+    if (!row) return;
+    const receiptId = "booking-deleted:" + row.attempt;
+    this.store.recordReceipt(id, { receiptId, text: deletedBookingNotice, sources: [] });
+    return receiptId;
+  }
+
+  /** A request that reached a venue remains out after a stop. Its send and this notice share an id. */
+  reportOpenRequests(id: string) {
+    if (!tableExists(this.db, "objective_messages")) return;
+    const pending = this.db
+      .query<{ attempt: string; recipient: string; chatId: string }, [string]>(`
+      SELECT m.attempt,m.recipient,m.chat_id AS chatId FROM objective_messages m
+      JOIN objective_bookings b USING(attempt)
+      WHERE m.objective_id=? AND m.state='sent' AND b.state='checking'`)
+      .all(id);
+    for (const row of pending)
+      this.store.recordReceipt(id, {
+        receiptId: "message-" + row.attempt + "sent",
+        text: `I stopped. My reservation request to ${row.recipient} is still out. I haven't received confirmation or withdrawn it.`,
+        sources: [{ kind: "whatsapp", ref: row.chatId }],
+        explain: true,
+      });
+  }
+
   get(attempt: string) {
     return this.db
       .query<Attempt, [string]>("SELECT * FROM objective_bookings WHERE attempt=?")
       .get(attempt);
   }
 
-  history(id: string) {
+  history(id: string, includeClosed = false) {
     return this.db
-      .query<Attempt, [string]>(
-        "SELECT * FROM objective_bookings WHERE objective=? AND booking=1 AND state NOT IN ('absent','cancelled') ORDER BY rowid DESC",
+      .query<Attempt, [string, number]>(
+        "SELECT * FROM objective_bookings WHERE objective=? AND booking=1 AND (? OR state NOT IN ('absent','cancelled')) ORDER BY rowid DESC",
       )
-      .all(id);
+      .all(id, Number(includeClosed));
   }
 
   claim(
@@ -116,7 +129,7 @@ export class ObjectiveBookings {
         return denied("Check the current goal, contact and permission again.");
       if (booking) {
         const prior = this.history(goal.id);
-        if (prior.some((row) => row.state !== "booked" || !additional?.includes(row.attempt)))
+        if (prior.some((row) => !additional?.includes(row.attempt)))
           return { ...denied("Check the existing booking first. Do not book twice."), prior };
         if (purchases.attempt(goal.id)?.state === "checking")
           return denied("Check the outstanding payment first.");
@@ -150,6 +163,7 @@ export class ObjectiveBookings {
       if (!changed.changes) return false;
       this.store.recordReceipt(row.objective, {
         receiptId: `booking:${row.attempt}:${state}`,
+        observed: true,
         text: `${state}: ${evidence}`,
         sources: [{ kind: "outside" }],
       });
@@ -159,7 +173,7 @@ export class ObjectiveBookings {
 
   offer(goal: BookingGoal): ObjectiveToolOffer {
     const { id } = goal;
-    const attempts = this.history(id).map(({ attempt, state, payment, destination }) => ({
+    const attempts = this.history(id, true).map(({ attempt, state, payment, destination }) => ({
       destination: JSON.parse(destination),
       attempt,
       state,
@@ -196,6 +210,7 @@ export class ObjectiveBookings {
               return denied("Identify independent confirmation of this payment or guarantee.");
             this.store.recordReceipt(id, {
               receiptId: `booking-payment:${attempt}:${payment}`,
+              observed: true,
               text: `${payment}: ${evidence}`,
             });
           }

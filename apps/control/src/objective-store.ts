@@ -31,6 +31,7 @@ import {
   type TurnRef,
 } from "@overseer/protocol";
 import { z } from "zod";
+import { ObjectiveBookings } from "./objective-bookings.ts";
 import { ObjectiveGrants, checkWithdrawals } from "./objective-grants.ts";
 import {
   ObjectivePurchases,
@@ -230,6 +231,7 @@ export class ObjectiveStore {
   readonly #onMerge = new Set<(fromId: string, intoId: string) => void>();
   readonly purchases: ObjectivePurchases;
   readonly grants: ObjectiveGrants;
+  readonly bookings: ObjectiveBookings;
   readonly #now: () => Date;
 
   constructor(database: Database, { now = () => new Date() }: { now?: () => Date } = {}) {
@@ -246,6 +248,7 @@ export class ObjectiveStore {
       objective_id TEXT PRIMARY KEY REFERENCES objectives(objective_id) ON DELETE CASCADE,
       revision INTEGER NOT NULL
     ) STRICT`);
+    this.bookings = new ObjectiveBookings(database, this);
     this.grants = new ObjectiveGrants(database, this, () => now().getTime());
     this.purchases = new ObjectivePurchases(database, this, () => now().getTime());
   }
