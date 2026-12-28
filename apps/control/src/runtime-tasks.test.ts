@@ -4132,6 +4132,38 @@ describe("sending work back to the operator", () => {
       }
     });
 
+    test("a pending addition cannot settle a partial answer or be claimed as delivered", async () => {
+      const { runtime, operator, voiceCall, session, openAiRealtime, told, close } =
+        await partTask();
+      try {
+        const { voiceSessionId: sessionId, providerSessionId, providerCallId } = voiceCall;
+        const { ledger } = runtime;
+        const { delegationId, taskId } = ledger.delegationForProviderCall(
+          sessionId,
+          providerSessionId,
+          providerCallId,
+        )!;
+        const instruction = "And which of them are new?";
+        ledger.commitDelegationSteer({
+          sessionId,
+          providerSessionId,
+          delegationId,
+          taskId,
+          instruction,
+          connectionEpoch: session.connectionEpoch,
+          providerCallId: "later",
+          steerId: "later",
+        });
+        operatorReply(operator, "part", "Which folder?", operator.actions[0]!.commandId);
+        expect(await told("Which folder?")).toEqual({ added: undefined, answers: [] });
+        expect(openAiRealtime.outputs.at(-1)!.output).toMatchObject({
+          pendingAdditions: [instruction],
+        });
+      } finally {
+        await close();
+      }
+    });
+
     test("names what was added after the daemon asked for the rest", async () => {
       const { operator, add, told, close } = await partTask({ judgeReply: async () => "partial" });
       try {

@@ -142,6 +142,26 @@ test("a result that says what she has just said is not given to her to say again
   expect(c.errors).toEqual([]);
 });
 
+test.each(["added", "pendingAdditions"])(
+  "an addition beside a partial reply cannot settle it in either reading (%s)",
+  async (field) => {
+    const c = await asked();
+    const addition = "Wait, the kettle.";
+    c.owner(4_500, 6_500, addition);
+    await handedOver();
+    await c.answer({ status: "partial", summary: RESULT, [field]: [addition] });
+    expect(c.spoken()).toEqual([]);
+    c.owner(30_000, 31_000, "So?");
+    await turnEnds();
+    expect(c.judged.length).toBeGreaterThan(1);
+    for (const { dialogue, unread } of c.judged) {
+      const index = dialogue.findIndex(({ text }) => text === addition);
+      expect(index).toBeGreaterThan(0);
+      expect(unread![0]).not.toContain(index);
+    }
+  },
+);
+
 test("their question does not show that they heard it, if they talked over her answer", async () => {
   const c = await asked();
   c.owner(4_500, 6_500, "Wait, the kettle.");
@@ -345,6 +365,29 @@ test("a result that also answers something they added is told", async () => {
   expect(c.calls.map(({ name }) => name)).toEqual(["delegate_to_operator", "steer_operator"]);
   await c.answer({ summary: RESULT });
   expect(c.spoken()).toEqual([RESULT]);
+});
+
+test("a repeated addition preserves the answer between the two requests", async () => {
+  let isRunning = false;
+  const c = await asked({ heard: () => "awaited" }, HERS, {
+    activeTask: () => (isRunning ? QUESTION : undefined),
+    classify: async ({ activeTask }) => (activeTask ? "steer" : "delegate"),
+  });
+  await handedOver();
+  isRunning = true;
+  c.owner(20_000, 21_000, QUESTION);
+  await handedOver();
+  expect(c.calls.map(({ name }) => name)).toEqual(["delegate_to_operator", "steer_operator"]);
+  await c.answer({ status: "partial", summary: RESULT, added: [QUESTION] });
+  const sent = c.socket.sent.findLast(({ type }) => type === "session.commentary.append")!;
+  c.socket.emit({
+    type: "session.commentary.appended",
+    client_event_id: sent.event_id,
+    start_ms: 25_000,
+  });
+  c.owner(30_000, 31_000, "So?");
+  await turnEnds();
+  expect(c.judged[0]?.unread).toEqual([[1]]);
 });
 
 test("what she said before the question is no answer to it", async () => {

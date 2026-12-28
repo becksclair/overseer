@@ -362,6 +362,27 @@ describe("the words in which they asked for it cannot show that they have heard 
     expect(c.isNew()).toEqual(["Four euros.", "I will sum it up."]);
   });
 
+  test("an addition sent beside a partial answer cannot settle the question in it", async () => {
+    const added = "Keep the red ones as my usual choice. And remind me to water them.";
+    const question = "Which colour should I order? Nothing sent yet.";
+    const request = "Check when the shop opens and order a bunch.";
+    const summary = `It opens at nine.\n\n${question}`;
+    const c = await call(by(added));
+    await exchange(c, 0, request, "I'll check.");
+    await exchange(c, 5, added, "I'll remember.");
+    await c.result(summary, 9_000, {
+      request,
+      output: { status: "partial", summary, added: [added] },
+    });
+    await exchange(c, 10, "Thanks.");
+
+    const judged = c.asked[0]!;
+    expect(judged.dialogue.map(({ text }) => text)).toContain(added);
+    expect(newTo(question, judged)).toEqual(["I'll check.", "I'll remember."]);
+    expect(judged.results.find(({ text }) => text === question)?.partOfAnswerTo).toBe(request);
+    expect(c.notes().join()).toContain(question);
+  });
+
   test("the same words said again after it came can", async () => {
     const c = await call(() => "awaited");
     c.owner(0, 500, "Thank you.");

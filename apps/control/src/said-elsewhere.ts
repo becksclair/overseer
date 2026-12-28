@@ -70,7 +70,7 @@ import { IS_WORKED_ON, isUntouched, workOnRecord } from "./work-on-record.ts";
 /*
  * The owner has one conversation, in several sessions and on calls. The Brain thread of a session
  * holds only what was typed there, and with a chat of its own a session has two of them, one for each
- * lane. Before a typed request it is told what was said everywhere else since it was last told. How
+ * lane. Before each request it gets what was said elsewhere since it was last told. How
  * far that went is recorded with the prompt that carried it, so it is true after a restart, and goes
  * away with the text when that is taken back.
  */
@@ -1305,7 +1305,11 @@ export function readSaidElsewhere(
     told: mark,
     // The owner's own words and what came from nowhere else count as they do in the thread itself.
     untrusted: [
-      ...(drawsOnOutside(drawn) ? (["background"] as const) : []),
+      // A reply may itself have read this conversation on another device. Keep its session
+      // label above for withdrawal, but that alone brings no outside words.
+      ...(!areNamed(drawn) || drawn.some(({ kind }) => kind !== "session")
+        ? (["background"] as const)
+        : []),
       ...(given.length > 0 || entries.some(({ isSpoken }) => isSpoken)
         ? (["transcript"] as const)
         : []),
