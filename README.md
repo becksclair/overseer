@@ -1794,9 +1794,79 @@ source and time. Kate can open the pointer again from the local record of the th
 
 Eligible requests still contribute your own words, including text you paste. The daemon keeps
 any briefing it adds out of memory. If an older version queued your words and a briefing in
-one message, the entire message stays local to the conversation. Replies that an earlier version
-left out are not saved afterwards. Reset starts a fresh generation. These rules leave chat, the
-local transcript and existing Hindsight memories intact.
+one message, the entire message stays local to the conversation. Automatic capture does not
+revisit earlier replies. Reset starts a fresh generation. These rules leave chat, the local
+transcript and existing automatic Hindsight memories intact.
+
+#### Remember older calls
+
+The switch to saving speech in stretches started at the end of each session. To fill gaps, use
+the running daemon with Collective capture enabled. It already has the grant, knows when a call
+or chat needs it and can see a withdrawal up to the moment it sends a turn. No second process
+opens the ledger. Nothing starts on its own.
+
+On the daemon host, set `PORT` to its control port and define this shell function once. It uses
+the local administrator token published by the daemon. Keep shell tracing off.
+
+```sh
+older_calls() {
+  local token_file="$HOME/.overseer/control-token" action="$1" id
+  shift
+  if [ "${PORT:?Set PORT to the control port}" != 8787 ]; then token_file="$token_file-$PORT"; fi
+  local url="http://127.0.0.1:$PORT/v1/memory/older-calls?action=$action"
+  for id in "$@"; do
+    case "$id" in ''|*[!0-9a-f]*) return 2 ;; esac
+    url="$url&exclude=$id"
+  done
+  printf 'Authorization: Bearer %s\n' "$(cat "$token_file")" |
+    curl -q --noproxy '*' -fsS -w '\n' -H @- -X POST "$url"
+}
+```
+
+| Command               | Effect                                                                                             |
+| --------------------- | -------------------------------------------------------------------------------------------------- |
+| `older_calls dry-run` | Count what would be saved, without a write or a request to Collective.                             |
+| `older_calls run`     | Start a pass. Repeat after interruption, failure or adding history to this ledger.                 |
+| `older_calls report`  | Read progress or the last result since this daemon started.                                        |
+| `older_calls stop`    | Let an in-flight write finish and stop before sending another.                                     |
+| `older_calls undo`    | Stop and hide all imports from this ledger in Overseer recall. A later run restores eligible ones. |
+
+Read `older_calls report` until `running` is false. A dry run lists calls under `details` with
+an opaque ID, start date, duration in seconds, line (owner, phone or other) and number of
+eligible turns, including those already saved. When timing is incomplete, the first and last
+turns give a lower bound. No report includes conversation text or raw identifiers.
+
+To leave out test calls, pass their IDs after either action, for example
+`older_calls dry-run "$id1" "$id2"` then `older_calls run "$id1" "$id2"`. Repeat those IDs on
+each pass. This skips the calls for that pass and leaves any existing memories alone.
+
+Each turn counts once. A call counts once in each applicable column, across reconnects where
+known. Dry-run `saved` assumes every write succeeds. Check `errors`, `stopped`, `failures` and
+`reasons` before relying on the totals.
+
+- `failures.retryable` counts import failures. Run again to poll accepted work or repeat the
+  same request if acceptance was lost. Collective ties a key to one operation, so only a final
+  failure or refusal gets a fresh key. Document IDs stay the same.
+- `failures.uncertainCapture` counts unconfirmed writes from older capture paths. They are never
+  resent. New live receipts record exactly which turns they cover. If a withdrawal leaves an
+  older stretch impossible to verify, `reasons.uncertainStretch` counts the possible duplicates
+  left out.
+- `reasons.skipped` counts turns skipped by ID. An eligible turn ahead of its speaker's position
+  belongs to `live`. An old reply without source labels is `unknown`. The owner's words can
+  still qualify.
+
+Like live capture, the job groups speech by stretch and speaker, with that speaker's sources
+and the time of their first turn in the stretch. It yields to calls, chat replies and live
+capture, backs off after failures and never moves live positions. Reset and opening a secret
+keep affected history out of a new import and leave completed memories intact.
+
+**Limits of undo and forgetting.** Exclusion and deletion hide affected records from Overseer
+recall, including summaries it can link to them. Withdrawing one turn hides its speaker's
+whole record for that stretch. `hidden` counts withdrawn turns, including undo. The service
+returns at most 40 ranked results without a cursor, exclusion filter or remote erase operation.
+Hidden records can still take up places. An unlinked summary or a generated owner card can
+still repeat them. Keep the ledger with its withdrawal records. Restoring just a pre-import
+ledger loses those records. Rehearse on isolated copies and back up both stores.
 
 ## Documentation
 

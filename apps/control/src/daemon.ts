@@ -2102,6 +2102,7 @@ async function startDaemon(
         hindsight,
         () => console.error("Hindsight capture failed"),
         (sessionId) => voice?.openCall(sessionId),
+        () => runtime.hasActiveCall() || runtime.isAnsweringChat(),
       )
     : () => hindsight?.close();
   console.log(`overseerd listening on ${runtime.server.hostname}:${runtime.port}`);

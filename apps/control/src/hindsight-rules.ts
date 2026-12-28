@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { voiceTurnLeg } from "@overseer/protocol";
+import { hasImports } from "./hindsight-imports.ts";
 import { type HindsightSpeech, speechId } from "./hindsight-live.ts";
 import { hindsightRequestId, type HindsightScope } from "./hindsight-receipts.ts";
 import { EVENT_TASK, KEEPS_TASK_OUT, tableExists } from "./main-conversation.ts";
@@ -131,6 +132,15 @@ const recordsOf = (thread: HindsightScope, from: number) =>
 /** For a stretch of a call: all that it surely had. A record has the time of its first turn. */
 function stretchOf(speech: HindsightSpeech, { id, scope, at }: SavedIn): Holds | undefined {
   const { sessionId } = scope;
+  if (hasImports(speech.database)) {
+    const turns = speech.database
+      .query<{ sequence: number }, [string]>(`
+      SELECT sequence FROM hindsight_import_turns JOIN session_events USING(event_id)
+      WHERE request_id = ?
+    `)
+      .all(id);
+    if (turns.length) return (sequence) => turns.some((turn) => turn.sequence === sequence);
+  }
   type Turn = { sequence: number; eventId: string };
   const TURNS = `
     SELECT sequence, event_id AS eventId FROM session_events

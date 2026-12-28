@@ -383,7 +383,7 @@ test("on a call, memories keep their order and dates, and an older one says what
       ({ text }) => text,
     );
   const isLeft = "something Bex said later did not fit here";
-  const heard = "(memory; heard on a call, spelled by ear; 2026-03-04 11:20:00";
+  const heard = "(memory; the owner said; heard on a call, spelled by ear; 2026-03-04 11:20:00";
   expect(lines(100)).toEqual([
     `${heard}) Andre rang`,
     "(memory; 2026-03-04 11:10:00) The frame is blue",
@@ -394,14 +394,14 @@ test("on a call, memories keep their order and dates, and an older one says what
     `(memory; 2026-03-04 11:10:00; ${isLeft}) The frame is blue`,
   ]);
   expect(lines(30, "es-ES")).toEqual([
-    "(recuerdo; oído en una llamada, escrito como sonó; 2026-03-04 11:20:00; algo que Bex dijo después no cabía aquí) Andre rang",
+    "(recuerdo; lo dijo la persona propietaria; oído en una llamada, escrito como sonó; 2026-03-04 11:20:00; algo que Bex dijo después no cabía aquí) Andre rang",
   ]);
   // It is the same memory in another place, and with or without room for the rest.
   const [short, long] = [30, 1_800].map(
     (maxBytes) => formatHindsightMemories(memories, { maxBytes })[0]!,
   );
   expect(short!.version).toBe(
-    `(memory; heard on a call, spelled by ear) Andre rang ${Date.parse(memories[0]!.eventTime!)}`,
+    `(memory; the owner said; heard on a call, spelled by ear) Andre rang ${Date.parse(memories[0]!.eventTime!)}`,
   );
   expect(short!.version).toBe(long!.version);
   expect(short!.key).toBe(long!.key);
@@ -425,7 +425,9 @@ test("on a call, only the best matches count, and what was told before is not re
   const items = [...memories, { text: "Bex likes tea", domain: "relationship:kate" }];
   const [first] = texts(items, { maxItems: 1 });
   // Something always ranks further down, so it is neither told nor mentioned.
-  expect(first).toBe("(memory; heard on a call, spelled by ear; 2026-03-04 10:20:00) Andre rang");
+  expect(first).toBe(
+    "(memory; the owner said; heard on a call, spelled by ear; 2026-03-04 10:20:00) Andre rang",
+  );
   const exclude = toldBy([{ text: first! }]);
   expect(texts(items, { maxItems: 2, exclude })).toEqual([
     "(memory; 2026-03-04 10:10:00) The frame is blue",

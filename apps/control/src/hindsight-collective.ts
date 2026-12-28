@@ -10,6 +10,7 @@ import {
   readBoundedText,
 } from "./hindsight-memory-mcp.ts";
 import { memoryRecallInput } from "./hindsight-memory.ts";
+import { importState, type ImportOperation } from "./hindsight-imports.ts";
 import type { HindsightProfile } from "./hindsight-profile.ts";
 import type { HindsightReceipts } from "./hindsight-receipts.ts";
 import type { OutdatedRules } from "./hindsight-rules.ts";
@@ -63,7 +64,14 @@ const recalled = z.object({
       source_fact_ids: z.array(z.string()).catch([]),
       /** Who wrote each of its sources. */
       provenance: z
-        .array(z.object({ author: z.string().optional().catch(undefined) }).catch({}))
+        .array(
+          z
+            .object({
+              author: z.string().optional().catch(undefined),
+              document_id: z.string().optional().catch(undefined),
+            })
+            .catch({}),
+        )
         .catch([]),
     }),
   ),
@@ -246,7 +254,11 @@ export class CollectiveMemory {
   #captureReady?: Promise<z.infer<typeof identity>>;
   #revokeCard?: () => void;
   /** Tells what was spoken on a call. Without it, nothing is said of how a memory came about. */
-  receipts?: Pick<HindsightReceipts, "spoken">;
+  receipts?: Pick<HindsightReceipts, "spoken" | "database">;
+  get withdrawals() {
+    return this.receipts ? importState(this.receipts.database).revision : 0;
+  }
+
   /** Tells from which of these memories rules were saved that are no longer as they were. */
   outdatedRules?: (
     saved: readonly { id: string; at: string }[],
@@ -454,10 +466,35 @@ export class CollectiveMemory {
     )
       throw unavailable();
 
-    const shown = result.items.flatMap((found) => {
+    let shown = result.items.flatMap((found) => {
       const readable = displayClaim(found, peer);
       return readable ? { ...readable, found } : [];
     });
+    if (this.receipts && this.withdrawals) {
+      // The service can return a summary before its sources, or a summary of another summary.
+      const hidden = this.receipts.database.query(
+        "SELECT 1 FROM hindsight_imports WHERE request_id = ? AND hidden = 1",
+      );
+      const document = this.receipts.database.query(`
+        SELECT 1 FROM hindsight_import_documents JOIN hindsight_imports USING(request_id)
+        WHERE document_id = ? AND hidden = 1
+      `);
+      const removed = new Set(
+        shown.filter(
+          ({ saved, found }) =>
+            (saved && hidden.get(saved.id)) ||
+            found.provenance.some((p) => p.document_id && document.get(p.document_id)),
+        ),
+      );
+      for (;;) {
+        const before = removed.size;
+        const ids = new Set([...removed].map(({ found }) => found.claim_id));
+        for (const entry of shown)
+          if (entry.found.source_fact_ids.some((id) => ids.has(id))) removed.add(entry);
+        if (before === removed.size) break;
+      }
+      shown = shown.filter((entry) => !removed.has(entry));
+    }
     const ours = shown.flatMap(({ saved }) => saved ?? []);
     const spoken = this.receipts?.spoken(ours);
     const outdated = this.outdatedRules?.(ours);
@@ -549,6 +586,7 @@ export class CollectiveMemory {
       sources?: readonly SourceLabel[];
       session: string;
       occurredAt?: string;
+      operation?: ImportOperation;
       canDispatch: () => boolean;
     },
   ) {
@@ -613,38 +651,50 @@ export class CollectiveMemory {
         metadata: { record, fingerprint: digest(record) },
       };
     });
+    if (options.operation) options.operation.documents = items.map((item) => item.document_id);
     if (signal.aborted || !options.canDispatch()) throw unavailable();
     try {
-      const operation = accepted.safeParse(
-        await this.#request(
-          "capture",
-          "/retain",
-          signal,
-          { bank_id: peer, async: true, items },
-          id,
-        ),
-      ).data;
-      if (operation && operation.bank_id !== bank) throw invalid();
-      if (
-        !operation ||
-        operation.document_ids.length !== items.length ||
-        !items.every((item, index) => operation.document_ids[index] === item.document_id)
-      )
-        throw unavailable();
+      const submit = async () => {
+        const operation = accepted.safeParse(
+          await this.#request(
+            "capture",
+            "/retain",
+            signal,
+            { bank_id: peer, async: true, items },
+            // The grant and key identify one operation, even after a terminal failure.
+            options.operation?.attempt
+              ? digest(JSON.stringify([id, options.operation.attempt]))
+              : id,
+          ),
+        ).data;
+        if (operation && operation.bank_id !== bank) throw invalid();
+        if (
+          !operation ||
+          operation.document_ids.length !== items.length ||
+          !items.every((item, index) => operation.document_ids[index] === item.document_id)
+        )
+          throw unavailable();
 
+        options.operation?.accepted(operation.operation_id);
+        return operation.operation_id;
+      };
+      const operationId = options.operation?.id ?? (await submit());
       for (;;) {
         const status = receipt.safeParse(
-          await this.#request("capture", "/receipts/" + operation.operation_id, signal),
+          await this.#request("capture", "/receipts/" + operationId, signal),
         ).data;
         if (status && status.bank_id !== bank) throw invalid();
         if (
           !status ||
-          status.operation_id !== operation.operation_id ||
+          status.operation_id !== operationId ||
           status.terminal !== ["completed", "failed", "refused"].includes(status.status)
         )
           throw unavailable();
         if (status.terminal) {
-          if (status.status !== "completed") throw unavailable();
+          if (status.status !== "completed") {
+            options.operation?.failed();
+            throw unavailable();
+          }
           return;
         }
         await delay(1000, undefined, { signal });
