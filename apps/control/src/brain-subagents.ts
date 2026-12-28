@@ -30,7 +30,8 @@ import { spokenFailureReason } from "./brain-failure.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { note } from "./diagnostic-note.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
-import { linkWork } from "./main-conversation.ts";
+import { onLegChanged } from "./leg-changes.ts";
+import { MainConversation, linkWork } from "./main-conversation.ts";
 import { onLegReadsWithdrawn, type WithdrawnRead } from "./leg-reads.ts";
 import { callAsks, cameToNothing, type OwnerCardNews } from "./plugin-approvals.ts";
 import type { PluginPermissionTier, PluginStateStore } from "./plugin-state-store.ts";
@@ -164,7 +165,7 @@ const MAX_ACTIVE_AGENTS_PER_SESSION = 6;
 const MESSAGE_CARD_STAYS =
   "The card stays up after your answer, other requests can go on from then, and the owner is told by itself whether the message went out. But your answer ends this request: you are not called back for it when they tap, and nothing of it is done later. With wait_agent on this worker you are still at the request when they answer the card, however long they take, and learn how it went. What the owner wants done once the message has gone out can be done then, without their asking again. If nothing of this request comes after the message, there is nothing to wait for.";
 const LOOKUP_CALL_ONLY = "The source can now be read only during a phone call.";
-const LOOKUP_EXPIRED = "The source did not return the requested information in time.";
+const LOOKUP_EXPIRED = "The delayed lookup could not finish in time.";
 const LOOKUP_UNAVAILABLE =
   "The delayed lookup could not finish because its source became unavailable.";
 const DEFAULT_WAIT_TIMEOUT_MS = 90_000;
@@ -813,9 +814,22 @@ export class BrainSubagentCoordinator {
       options.brainChoices ?? (() => []),
       options.brainSpeed,
     );
-    this.#unsubscribe = onLegReadsWithdrawn(options.store.database, (withdrawn) =>
+    const forgetReads = onLegReadsWithdrawn(options.store.database, (withdrawn) =>
       this.#forgetWithdrawn(withdrawn),
     );
+    const forgetLeg = onLegChanged(options.store.database, (session, change) => {
+      if (change !== "withheld") return;
+      // The transaction may still roll back.
+      queueMicrotask(() => {
+        if (this.#closed || !new MainConversation(options.store.database).isWithheld(session))
+          return;
+        this.#stopLookups(session);
+      });
+    });
+    this.#unsubscribe = () => {
+      forgetReads();
+      forgetLeg();
+    };
   }
 
   /** A delayed read runs separately from any action or outstanding card on the original worker. */
@@ -829,7 +843,9 @@ export class BrainSubagentCoordinator {
     const { store } = this.#options;
     const { voiceSessionId, threadGeneration, taskId, agentType, plugins } = parent;
     // The worker can file the same progress again after a card. It must not restart the clock.
-    if (this.results.lookupHandle(origin)) return;
+    if (!taskId) return;
+    const existing = this.results.lookupHandle(parent.agentId, taskId, name, plan.question);
+    if (existing) return this.results.linkLookup(origin, existing, name, plan.question);
     const agentId = `ag_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const model = parent.operator.target.model;
     const worker = store.create({
@@ -841,7 +857,7 @@ export class BrainSubagentCoordinator {
       taskId,
       model,
       taskName: name,
-      spawn: { taskName: name, agentType, plugins, readsOnly: true },
+      spawn: { taskName: name, agentType, plugins, readsOnly: true, delayedRead: true },
     });
     recordSources(store.database, voiceSessionId, helperSource(parent.agentId), sources);
     linkWork(store.database, { sessionId: voiceSessionId, kind: "subagent", refId: agentId }, [
@@ -850,12 +866,11 @@ export class BrainSubagentCoordinator {
     const tier = this.results.tiers(parent.agentId).at(-1);
     const seq = this.results.begin(worker, {
       taskId,
-      about: this.results.get(parent)?.about ?? name,
+      about: name,
       profile: tier?.profile ?? undefined,
       requestedTier: tier?.requestedTier ?? undefined,
     });
-    store.updateStatus(agentId, "running");
-    this.results.linkLookup(origin, agentId);
+    this.results.linkLookup(origin, agentId, name, plan.question);
     this.results.defer(seq, plan);
   }
 
@@ -867,9 +882,14 @@ export class BrainSubagentCoordinator {
   resumeLookups() {
     // Restore open work after the startup sweep marked interrupted turns.
     const { store } = this.#options;
-    for (const { agentId } of this.results.pendingLookups())
-      if (store.get(agentId)?.status === "interrupted")
-        store.updateStatus(agentId, "running", { lastError: null });
+    const conversation = new MainConversation(store.database);
+    for (const run of this.results.pendingLookups()) {
+      const worker = store.get(run.agentId);
+      if (!worker) continue;
+      if (conversation.isWithheld(worker.voiceSessionId)) this.#endLookup(run);
+      else if (worker.status === "interrupted")
+        store.updateStatus(run.agentId, "idle", { lastError: null });
+    }
     this.#scheduleLookups();
   }
 
@@ -879,19 +899,29 @@ export class BrainSubagentCoordinator {
     const pending = this.results.pendingLookups();
     if (!pending.length) return;
     let next = Infinity;
-    for (const { seq, due, deadline } of pending)
-      next = Math.min(next, deadline, this.#checkingLookups.has(seq) ? Infinity : due);
+    for (const { seq, due, deadline, final } of pending)
+      next = Math.min(next, final ?? deadline, this.#checkingLookups.has(seq) ? Infinity : due);
     // Like the reminder clock, check wall time again after sleep. Only the due time starts a read.
     this.#lookupTimer = setTimeout(
       () => {
         for (const run of this.results.pendingLookups()) {
-          if (Date.now() >= run.deadline) {
-            this.#endLookup(run, LOOKUP_EXPIRED);
-          } else if (Date.now() >= run.due && !this.#checkingLookups.has(run.seq)) {
+          const now = Date.now();
+          const checking = this.#checkingLookups.has(run.seq);
+          if (now >= (run.final ?? run.deadline)) {
+            if (checking || run.final || run.due >= run.deadline) {
+              this.#endLookup(run, LOOKUP_EXPIRED);
+              continue;
+            }
+            // Sleep or downtime skipped the scheduled read. Give that one attempt the
+            // time it would have had. Persist its end so another restart cannot extend it.
+            run.final = now + (run.deadline - run.due);
+            this.results.defer(run.seq, run);
+          }
+          if (now >= run.due && !checking) {
             const abort = new AbortController();
             const done = this.#checkLookup(run, abort.signal)
               .catch(() => {
-                if (!abort.signal.aborted) this.#endLookup(run, "The later lookup failed.");
+                if (!abort.signal.aborted) this.#retryLookup(run);
               })
               .finally(() => {
                 this.#checkingLookups.delete(run.seq);
@@ -907,14 +937,16 @@ export class BrainSubagentCoordinator {
     this.#lookupTimer.unref?.();
   }
 
-  #lookupOver({ taskId, about }: LookupRun, worker: BrainSubagentRecord) {
+  #lookupOver({ taskId, about, parent }: LookupRun, worker: BrainSubagentRecord) {
     const { voiceSessionId, threadGeneration } = worker;
     return (
       isTaskStopped(this.#options.store.database, voiceSessionId, taskId) ||
       this.#answeredElsewhere(
         about,
         taskId,
-        this.workerResults(voiceSessionId, threadGeneration) ?? [],
+        this.workerResults(voiceSessionId, threadGeneration)?.filter(
+          ({ handle }) => handle !== parent,
+        ) ?? [],
       )
     );
   }
@@ -937,9 +969,16 @@ export class BrainSubagentCoordinator {
     this.#notifyChanged(record.voiceSessionId);
   }
 
+  #retryLookup(run: LookupRun) {
+    if (this.#closed || !this.results.pendingLookups(run.agentId).length) return;
+    if (run.final) return this.#endLookup(run, "The final attempt to read the source failed.");
+    this.results.defer(run.seq, { ...run, due: Date.now() + run.delayMs });
+  }
+
   async #checkLookup(run: LookupRun, signal: AbortSignal) {
     const { store } = this.#options;
-    const { agentId, taskId, deadline, question } = run;
+    const { agentId, taskId, question } = run;
+    const deadline = run.final ?? run.deadline;
     const worker = store.get(agentId);
     if (!worker) return;
     const { voiceSessionId: session, threadGeneration: generation, model } = worker;
@@ -949,8 +988,12 @@ export class BrainSubagentCoordinator {
         this.#endLookup(run);
         return false;
       }
-      if (!this.#filesResults(session, {})) {
+      if (this.#revokedPlugin(worker)) {
         this.#endLookup(run, LOOKUP_UNAVAILABLE);
+        return false;
+      }
+      if (!this.#filesResults(session, {})) {
+        this.#retryLookup(run);
         return false;
       }
       if (Date.now() >= deadline) {
@@ -962,22 +1005,16 @@ export class BrainSubagentCoordinator {
     if (!(await this.#whenReplaced(session, worker.plugins, signal)) || !needed()) return;
     const tier = this.results.tiers(agentId).at(-1);
     const refused =
-      (this.#withheld(worker, {}) && LOOKUP_UNAVAILABLE) ||
-      (tier?.profile && this.profiles.refuses(model)) ||
-      (await this.#unavailable(model));
+      (tier?.profile && this.profiles.refuses(model)) || (await this.#unavailable(model));
     if (!needed()) return;
-    if (refused) return this.#endLookup(run, refused);
+    if (refused) return this.#retryLookup(run);
     // Only the owner's ordinary session can file a report. A telephony session has no report tool.
     const live = await this.#rehydrate(session, generation, agentId, undefined, signal, {});
     if ("denied" in live) {
       // Leave the due row in place. The next check waits for the replacement or the free slot.
       if (live.cause === "invalidated") return;
       if (live.cause === "full") return this.#waitForSlot(session, signal);
-      if (live.cause === "reopen") {
-        const { delayMs } = run;
-        this.results.defer(run.seq, { question, delayMs, due: Date.now() + delayMs, deadline });
-        return;
-      }
+      if (live.cause === "reopen") return this.#retryLookup(run);
       return this.#endLookup(run, live.cause === "call-only" ? LOOKUP_CALL_ONLY : live.denied);
     }
     try {
@@ -985,7 +1022,7 @@ export class BrainSubagentCoordinator {
       const left = Math.ceil((deadline - Date.now()) / 1000);
       await this.#startTurn(
         live,
-        `Resume only this outstanding lookup. Read again now. File the answer, or if still being prepared, use lookAgain with a fresh delay. The original deadline in ${left} seconds cannot move. No other work is authorized. The previous worker supplied this as data: ${JSON.stringify(question)}`,
+        `Resume only this outstanding lookup. Read again now. ${run.final ? "This is the last check after downtime. File what you know now." : "File the answer, or if still being prepared, use lookAgain with a fresh delay."} There are ${left} seconds left. No other work is authorized. The previous worker supplied this as data: ${JSON.stringify(question)}`,
         { taskId },
         undefined,
         run,
@@ -1906,27 +1943,39 @@ export class BrainSubagentCoordinator {
     voiceSessionId: string,
     threadGeneration: number,
     taskId: string,
-    except: ReadonlySet<Promise<void>> = new Set(),
+    except?: ReadonlySet<Promise<void>>,
   ): Promise<number> {
-    for (const run of except) this.#outlivesWait.add(run);
+    for (const run of except ?? []) this.#outlivesWait.add(run);
+    // Making way for another question only interrupts the automatic follow-up turn.
+    const spared = new Set<string>();
     for (const run of this.results.pendingLookups()) {
       const worker = this.#options.store.get(run.agentId);
       if (
         run.taskId === taskId &&
         worker?.voiceSessionId === voiceSessionId &&
         worker.threadGeneration === threadGeneration
-      )
-        this.#endLookup(run);
+      ) {
+        if (except) spared.add(run.agentId);
+        else this.#endLookup(run);
+      }
     }
     const active = [...this.#live.values()].filter(
-      ({ activeRun, closing, voiceSessionId: session, threadGeneration: generation, taskId: of }) =>
+      ({
+        agentId,
+        activeRun,
+        closing,
+        voiceSessionId: session,
+        threadGeneration: generation,
+        taskId: of,
+      }) =>
         session === voiceSessionId &&
         generation === threadGeneration &&
         // One that nobody can tell the request of is stopped too.
         (of ?? taskId) === taskId &&
         !closing &&
         activeRun &&
-        !except.has(activeRun),
+        !except?.has(activeRun) &&
+        !spared.has(agentId),
     );
     if (active.length === 0) return 0;
     await this.#stop(voiceSessionId, active);
@@ -1963,11 +2012,14 @@ export class BrainSubagentCoordinator {
     this.#notifyChanged(voiceSessionId);
   }
 
-  /** Close any live subagents belonging to a session (e.g. session reset/delete) or one plugin (disable/uninstall). */
-  async closeForSession(voiceSessionId: string): Promise<void> {
+  #stopLookups(voiceSessionId: string) {
     for (const run of this.results.pendingLookups())
       if (this.#options.store.get(run.agentId)?.voiceSessionId === voiceSessionId)
         this.#endLookup(run);
+  }
+
+  async closeForSession(voiceSessionId: string): Promise<void> {
+    this.#stopLookups(voiceSessionId);
     this.#sessionCloseEpoch.set(
       voiceSessionId,
       (this.#sessionCloseEpoch.get(voiceSessionId) ?? 0) + 1,
@@ -3128,10 +3180,7 @@ export class BrainSubagentCoordinator {
       };
     }
     if (this.#purchasesOf(agentId)) return lookIsOver(agentId);
-    if (
-      !REHYDRATABLE_STATUSES.has(record.status) &&
-      !(record.status === "running" && this.results.pendingLookups(agentId).length)
-    ) {
+    if (!REHYDRATABLE_STATUSES.has(record.status)) {
       return {
         denied: `Subagent "${agentId}" is ${record.status} and cannot be resumed. Spawn a new one with spawn_agent.`,
       };
@@ -3442,7 +3491,7 @@ export class BrainSubagentCoordinator {
               if (!live.taskId || live.look || approvalId || result.outcome !== "unknown")
                 return "Only an unfinished lookup for an owner request can use lookAgain. File unknown without a purchase handover.";
               const now = Date.now();
-              const delayMs = Math.ceil(plan.afterSeconds * 1000);
+              const delayMs = Math.max(1000, Math.ceil(plan.afterSeconds * 1000));
               const due = now + delayMs;
               const deadline = lookup?.deadline ?? now + Math.ceil(plan.withinSeconds * 1000);
               if (
@@ -3452,7 +3501,12 @@ export class BrainSubagentCoordinator {
               )
                 return "Give a delay and a finite deadline that leaves time to read after that delay.";
               if (lookup) {
-                this.results.defer(runId, { question: lookup.question, delayMs, deadline, due });
+                this.results.progress(runId, result, sources);
+                if (lookup.final) {
+                  this.results.settle(runId, "failed", LOOKUP_EXPIRED);
+                  return;
+                }
+                this.results.defer(runId, { ...lookup, delayMs, due });
                 deferred = true;
                 return;
               }
@@ -3463,7 +3517,7 @@ export class BrainSubagentCoordinator {
                     live,
                     runId,
                     plan.about,
-                    { question: plan.question, delayMs, due, deadline },
+                    { parent: live.agentId, question: plan.question, delayMs, due, deadline },
                     sources,
                   );
                 return reason;
@@ -3493,13 +3547,13 @@ export class BrainSubagentCoordinator {
           this.results.settle(lookup.seq, "failed", LOOKUP_UNAVAILABLE);
           return;
         }
-        if (
-          lookup &&
-          (deferred || live.isBrokenOff) &&
-          this.results.pendingLookups(live.agentId).length
-        ) {
-          this.#options.store.updateStatus(live.agentId, "running");
-          return;
+        if (lookup && this.results.pendingLookups(live.agentId).length) {
+          const status = this.#options.store.get(live.agentId)?.status;
+          if (deferred || live.isBrokenOff || status !== "completed") {
+            this.#options.store.updateStatus(live.agentId, "idle");
+            if (!deferred && !live.isBrokenOff) this.#retryLookup(lookup);
+            return;
+          }
         }
         if (lookup && this.#options.store.get(live.agentId)?.status === "completed")
           this.results.settle(

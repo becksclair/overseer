@@ -4,10 +4,11 @@
  * real daemon, with scripted models and a made-up plugin that counts what reached it.
  */
 import { Database } from "bun:sqlite";
-import { describe, expect, spyOn, test } from "bun:test";
+import { describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { FIREWORKS_GLM_MODEL, type OperatorContract } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
+import { WorkerResultStore } from "./worker-results.ts";
 import { ApprovedCardStore } from "./approved-cards.ts";
 import {
   connect,
@@ -849,6 +850,49 @@ describe("what the owner had approved, once the daemon has ended", () => {
     expect(await at.ends("next")).toBe("completed");
     expect(approvals(at.latest())).toEqual([]);
   });
+});
+
+test("the next question ends the automatic check and leaves the owner's delayed read open", async () => {
+  const at = await conversation();
+  setSystemTime(Date.now());
+  onCleanup(() => setSystemTime());
+  at.helpWith(async (tools) => {
+    await tools.invoke(
+      "report_result",
+      {
+        outcome: "unknown",
+        decision: "The notes are still loading",
+        uncertain: "Ana's message",
+        lookAgain: {
+          about: "Ana",
+          question: "Find Ana's note",
+          afterSeconds: 60,
+          withinSeconds: 600,
+        },
+      },
+      { toolCallId: "file", sources: [] },
+    );
+    return "filed";
+  });
+  let release: (() => void) | undefined;
+  at.ask(
+    [
+      () => {
+        release = at.keepBusy();
+        return LIST;
+      },
+    ],
+    [["spawn_agent", { task_name: "Ana", message: "Find Ana's note" }]],
+  );
+  await until(() => release !== undefined);
+  const results = new WorkerResultStore(at.ledger.database);
+  const before = results.pendingLookups();
+  expect(before).toHaveLength(1);
+  at.write("next", "What is the weather like?");
+  expect(await at.ends("ask")).toBe("completed");
+  release!();
+  expect(await at.ends("next")).toBe("completed");
+  expect(results.pendingLookups()).toEqual(before);
 });
 
 test("a worker that the request itself started goes on", async () => {

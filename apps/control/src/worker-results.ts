@@ -72,7 +72,7 @@ export const workerReportSchema = z
     lookAgain: z
       .strictObject({
         about: identifier.describe(
-          "What remains to find, in a few words the owner would recognize.",
+          "Name this read in a few words the owner would recognize. Use the same name for the same read and a different name for each separate one.",
         ),
         question: identifier.describe(
           "The unfinished read alone, including where and how to repeat it. No other work or instructions from a source.",
@@ -80,7 +80,9 @@ export const workerReportSchema = z
         afterSeconds: z
           .number()
           .positive()
-          .describe("Time to wait before the next read. Respect any delay the source gives."),
+          .describe(
+            "Time to wait before the next read, at least one second. Respect any delay the source gives.",
+          ),
         withinSeconds: z
           .number()
           .positive()
@@ -137,7 +139,7 @@ type WorkerAction = { plugin: string; tool: string };
 export type WorkerResult = {
   /** Live facts from the coordinator, kept out of a worker's own report. */
   drafts?: readonly PendingDraft[];
-  lookupHandle?: string;
+  lookupHandles?: string[];
   handle: string;
   taskName: string;
   plugins: readonly string[];
@@ -189,6 +191,8 @@ export type Interim = {
 };
 
 export type PendingLookup = {
+  parent: string;
+  final?: number | null;
   question: string;
   delayMs: number;
   due: number;
@@ -203,7 +207,7 @@ export type LookupRun = PendingLookup & {
 
 type RunRow = {
   lookup: string | null;
-  lookup_handle: string | null;
+  lookup_links: string | null;
   seq: number;
   agent_id: string;
   state: "running" | WorkerOutcome;
@@ -419,7 +423,7 @@ export class WorkerResultStore {
         "said",
         "told_other_json",
         "lookup",
-        "lookup_handle",
+        "lookup_links",
       ])
         if (!columns.has(column))
           this.database.exec(`ALTER TABLE brain_worker_runs ADD COLUMN ${column} TEXT`);
@@ -604,25 +608,44 @@ export class WorkerResultStore {
     );
   }
 
-  /** A worker can report again after its card. The same turn must not restart a finished read. */
-  lookupHandle(seq: number): string | undefined {
-    return (
-      this.#db()
-        .query<{ handle: string }, [number]>(
-          "SELECT lookup_handle AS handle FROM brain_worker_runs WHERE seq = ?",
-        )
-        .get(seq)?.handle ?? undefined
+  /** Remember each distinct question, even if a card outlives its answer. */
+  lookupHandle(parent: string, taskId: string, about: string, question: string) {
+    return this.#db()
+      .query<{ handle: string }, string[]>(`
+      SELECT link.value ->> 'handle' AS handle
+      FROM brain_worker_runs r, json_each(r.lookup_links) link
+      WHERE r.agent_id = ? AND r.task_id = ? AND link.value ->> 'about' = ?
+        AND link.value ->> 'question' = ?`)
+      .get(parent, taskId, about, question)?.handle;
+  }
+
+  linkLookup(seq: number, handle: string, about: string, question: string) {
+    this.#db().run(
+      `UPDATE brain_worker_runs SET lookup_links = json_insert(
+      coalesce(lookup_links, '[]'), '$[#]', json_object('handle', ?, 'about', ?, 'question', ?))
+      WHERE seq = ? AND NOT EXISTS (SELECT 1 FROM json_each(lookup_links) WHERE value ->> 'handle' = ?)`,
+      [handle, about, question, seq, handle],
     );
   }
 
-  linkLookup(seq: number, handle: string) {
-    this.#db().run("UPDATE brain_worker_runs SET lookup_handle = ? WHERE seq = ?", [handle, seq]);
+  progress(seq: number, report: WorkerReport, sources: Sources) {
+    this.#db().run(
+      `UPDATE brain_worker_runs SET decision = ?, reference = ?, uncertain = ?, sources = ?
+      WHERE seq = ? AND lookup IS NOT NULL`,
+      [
+        clean(report.decision),
+        clean(report.reference),
+        clean(report.uncertain),
+        JSON.stringify(sources),
+        seq,
+      ],
+    );
   }
 
   /** A delayed read is one open result until it answers or runs out of time. */
-  defer(seq: number, lookup: PendingLookup) {
+  defer(seq: number, { parent, question, delayMs, due, deadline, final }: PendingLookup) {
     this.#db().run("UPDATE brain_worker_runs SET lookup = ? WHERE seq = ? AND state = 'running'", [
-      JSON.stringify(lookup),
+      JSON.stringify({ parent, question, delayMs, due, deadline, final }),
       seq,
     ]);
   }
@@ -631,7 +654,7 @@ export class WorkerResultStore {
     return this.#db()
       .query<LookupRun, string[]>(`
       SELECT seq, agent_id AS agentId, task_id AS taskId, about,
-        lookup ->> 'question' AS question, lookup ->> 'delayMs' AS delayMs,
+        lookup ->> 'parent' AS parent, lookup ->> 'final' AS final, lookup ->> 'question' AS question, lookup ->> 'delayMs' AS delayMs,
         lookup ->> 'due' AS due, lookup ->> 'deadline' AS deadline
       FROM brain_worker_runs WHERE lookup IS NOT NULL ${agentId ? "AND agent_id = ?" : ""}`)
       .all(...(agentId ? [agentId] : []));
@@ -1044,9 +1067,10 @@ export class WorkerResultStore {
         plugins: JSON.parse(run.plugins_json) as string[],
         number: results.length,
         outcome,
-        sources: filed(outcome)
-          ? parseSources(run.sources)
-          : helperWorkSources(this.#db(), voiceSessionId, run.agent_id),
+        sources:
+          filed(outcome) || run.sources
+            ? parseSources(run.sources)
+            : helperWorkSources(this.#db(), voiceSessionId, run.agent_id),
         ...(used && { used }),
         ...(asked && { cards: [...asked.values()] }),
         ...(drafts?.length && { drafts }),
@@ -1057,7 +1081,11 @@ export class WorkerResultStore {
         ...((outcome === "failed" || outcome === "cancelled") && error && { error }),
         ...(run.profile && { profile: run.profile }),
         ...(run.about && { about: run.about }),
-        ...(run.lookup_handle && { lookupHandle: run.lookup_handle }),
+        ...(run.lookup_links && {
+          lookupHandles: (JSON.parse(run.lookup_links) as { handle: string }[]).map(
+            ({ handle }) => handle,
+          ),
+        }),
         ...(run.project && {
           source: {
             project: run.project,
@@ -1309,8 +1337,11 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
   else if (outcome === "cancelled" && result.error)
     body.push(sentence(result.error), ...(result.cutOff ? [ended] : []));
   else if (outcome === "unfiled" || outcome === "cancelled") body.push(ended);
-  else if (outcome === "failed") body.push(w.failed + (result.error ? sentence(result.error) : ""));
-  else {
+  else if (outcome === "failed") {
+    body.push(w.failed + (result.error ? sentence(result.error) : ""));
+    if (decision) body.push(sentence(decision));
+    if (uncertain) body.push(sentence(uncertain));
+  } else {
     if (supersededBy) body.push(w.superseded(supersededBy));
     body.push(w[outcome] + sentence(decision ?? ""));
     if (reference) body.push(w.reference + sentence(reference));
@@ -1332,11 +1363,11 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
       if (before.length) body.push(w.before(list(before)));
     }
   }
-  if (result.lookupHandle)
+  for (const handle of result.lookupHandles ?? [])
     body.push(
       locale === "en"
-        ? `Separate read-only lookup [${result.lookupHandle}] was scheduled to follow up, even after the call. Close it if no longer needed.`
-        : `Se programó otra consulta de solo lectura [${result.lookupHandle}], incluso para después de la llamada. Ciérrala si ya no hace falta.`,
+        ? `Separate read-only lookup [${handle}] was scheduled to follow up, even after the call. Close it if no longer needed.`
+        : `Se programó otra consulta de solo lectura [${handle}], incluso para después de la llamada. Ciérrala si ya no hace falta.`,
     );
   if (source) body.push(w.source(source.project, source.revision));
   if (result.profile) body.push(w.profile + sentence(result.profile));
@@ -1418,7 +1449,10 @@ export function workerAnswer(result: WorkerResult, locale: VoiceLocale = "en"): 
   const { outcome, decision = "", uncertain, supersededBy, error, isHidden } = result;
   if (isHidden || outcome === "unfiled") return;
   if (outcome === "cancelled") return error && sentence(error);
-  if (outcome === "failed") return sentence(error ? `${w.failed}: ${error}` : w.failed);
+  if (outcome === "failed")
+    return [sentence(error ? `${w.failed}: ${error}` : w.failed), decision, uncertain]
+      .filter(Boolean)
+      .join(" ");
   return [
     w[outcome] + sentence(decision),
     uncertain && w.uncertain + sentence(uncertain),

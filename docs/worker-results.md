@@ -85,21 +85,27 @@ outstanding read in `about`, gives the question and where to look in `question`,
 source's estimate and how long the answer will be useful to the owner. An empty search alone says
 nothing about whether the source is still loading.
 
-The report and a separate read-only worker are saved together. The report names its handle. If the
-first worker also had an order to place, the read can continue while the order waits on a card.
-Filing again after the card does not start another read. The new worker gets the question and the
-same sources. It cannot send or order anything.
+Each distinct read gets its own worker, saved together with the report. The report names the
+handles. Repeating the same name and question on the same worker for this request reuses the
+handle, even across turns. An order can wait on a card or finish while the read stays open.
+The new worker gets the question and the same sources. It cannot send or order anything.
 
-The read stays in open work between checks. After a restart a due read can safely run again, even if
-the daemon stopped mid-read. A full session waits for a free place. A plugin update lets the read
-resume after the swap. If the worker cannot reopen, the last delay it chose applies again. A disabled
-source or one now limited to a phone line ends the read with a reason the owner can hear. A phone
-line itself cannot file a report or schedule a read. The worker can choose a fresh delay while the
-source is still getting ready. Its first deadline stands.
+Between checks the read remains visible in open work and can be stopped. It takes no worker place
+and does not prevent a model change. A full session waits for a place. A plugin update lets the read
+resume after the swap. A temporary failure to open the worker, use the model or hold results in
+the session uses the last delay the worker chose. Delays shorter than a second round up to a second
+so they cannot start paid turns milliseconds apart. A disabled source or one now limited to a phone
+line ends the read with a reason the owner can hear. A phone line itself cannot file a report.
 
-A stop or an answer to the same part of this request ends the wait. Kate can also close the handle
-when the owner has the answer another way. The call, or the usual job alert after it, brings the
-result or a final failure when time runs out.
+After a restart a due read can safely run again, even if the daemon stopped mid-read. The worker
+can file further findings with a fresh delay while the source is still getting ready. Its first
+deadline stands. If sleep or downtime skipped a scheduled check past that deadline, the worker gets
+one last attempt with the time that check would have had. Its end is saved before the attempt.
+
+A stop, withholding the conversation or an answer from another worker to the same part of this
+request ends the wait. Kate can also close the handle when the owner has the answer another way.
+An unrelated question leaves the read open. The call, or the usual job alert after it, brings the
+result or a final failure with what the worker learned.
 
 ## A later look at a purchase
 

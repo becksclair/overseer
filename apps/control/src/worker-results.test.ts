@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
+import { jest, afterEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import type { OperatorDispatchContext, OperatorToolBinding } from "@overseer/operator-contract";
 import { OWNER_NAME } from "@overseer/personas";
 import type { Sources } from "@overseer/protocol";
@@ -13,6 +13,7 @@ import { AmbientSlots, type AmbientMessage } from "./ambient-context.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { refreshScopedPointers } from "./context-pointer-sources.ts";
+import { whatHoldsThread } from "./continued-thread.ts";
 import { Ledger } from "./ledger.ts";
 import { append, pointerTools, startSession } from "./main-conversation-fixture.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
@@ -23,6 +24,8 @@ import type { WorkerCard } from "./brain-subagent-store.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 import {
+  createT3OperatorRuntime,
+  managerFor,
   FakeOpenAiRealtime,
   FakeOperator,
   openAiCall,
@@ -32,7 +35,13 @@ import {
   voiceTask,
 } from "./runtime-fixture.ts";
 import { toolDefinition } from "./phone-runtime-fixture.ts";
-import { ambientSources, helperSource, recordSources } from "./source-labels.ts";
+import {
+  contributedSources,
+  recordedSources,
+  ambientSources,
+  helperSource,
+  recordSources,
+} from "./source-labels.ts";
 import {
   messageOutcome,
   REPORT_RESULT_TOOL_NAME,
@@ -131,6 +140,7 @@ function workers(
   handler: Handler,
   options: {
     allow?: () => boolean;
+    offline?: () => boolean;
     isCurrent?: () => boolean;
     path?: string;
     onChanged?: () => void;
@@ -179,6 +189,7 @@ function workers(
     stateDirectory,
     pluginsRoots: [pluginsRoot],
     resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+    unavailable: async () => (options.offline?.() ? "credential-missing" : undefined),
     allowResults: options.allow ?? (() => true),
     onChanged: options.onChanged,
     notesFolder: options.notesFolder,
@@ -770,8 +781,8 @@ describe("the workers of one job", () => {
 const laterRead = {
   about: "The kiln schedule",
   question: "Find the free day in the pottery chat.",
-  afterSeconds: 0.1,
-  withinSeconds: 0.5,
+  afterSeconds: 1,
+  withinSeconds: 5,
 };
 const unfinished = {
   outcome: "unknown",
@@ -790,6 +801,11 @@ const free = {
   reference: "Kiln chart",
 } as const;
 
+const advance = async (clock: ReturnType<typeof stoppedClock>, ms: number) => {
+  jest.advanceTimersByTime(ms - 1);
+  await clock.pass(1);
+};
+
 describe("a source still preparing the answer", () => {
   const notesJob = { ...schedule, plugins: ["notes"] };
   const lookupHandler: Handler = async (_id, prompt, _turn, tools) => {
@@ -797,13 +813,246 @@ describe("a source still preparing the answer", () => {
     return "filed";
   };
 
+  test("making way for another question spares older reads, stopping a task ends only its own", async () => {
+    using clock = stoppedClock();
+    const made = session(lookupHandler);
+    const { coordinator } = made;
+    await made.call("spawn_agent", schedule, 1, "kiln");
+    await made.call("spawn_agent", schedule, 1, "second");
+    await coordinator.abortActive(SESSION, 1, "kiln", coordinator.activeRuns(SESSION));
+    expect(coordinator.results.pendingLookups()).toHaveLength(2);
+    await coordinator.abortActive(SESSION, 1, "second");
+    expect(coordinator.results.pendingLookups()).toMatchObject([{ taskId: "kiln" }]);
+    await advance(clock, 1000);
+    await until(() => !coordinator.jobWorkers(SESSION, 1, "kiln").running);
+    expect(made.results()!.some((r) => r.decision === free.decision)).toBeTrue();
+  });
+
+  test("two questions outlive the order, a repeated question shares the same read across turns", async () => {
+    using clock = stoppedClock();
+    const reads: string[] = [];
+    const made = session(async (_id, prompt, _turn, tools) => {
+      if (prompt === schedule.message || prompt === "More") {
+        await report(tools, unfinished);
+        if (prompt === schedule.message)
+          await report(tools, {
+            ...unfinished,
+            lookAgain: { ...laterRead, about: "Marc", question: "Find Marc's note." },
+          });
+        await report(tools, { ...free, decision: "The beans are ordered." });
+      } else {
+        reads.push(prompt);
+        await report(tools, free);
+      }
+      return "done";
+    });
+    const first = await made.call(
+      "spawn_agent",
+      { ...schedule, about: "Coffee and pottery" },
+      1,
+      "kiln",
+    );
+    const pending = made.coordinator.results.pendingLookups();
+    expect(pending.map((r) => r.about).toSorted()).toEqual(["Marc", laterRead.about]);
+    for (const run of pending) expect(first.data.result).toContain(run.agentId);
+    await made.call("send_input", { target: first.data.agentId, message: "More" }, 1, "kiln");
+    expect(made.coordinator.results.pendingLookups()).toEqual(pending);
+    await advance(clock, 1000);
+    await until(() => !made.coordinator.jobWorkers(SESSION, 1, "kiln").running);
+    expect(reads).toHaveLength(2);
+    for (const run of pending)
+      expect(reads.filter((r) => r.includes(run.question))).toHaveLength(1);
+  });
+
+  test("the parent's answer cannot settle its own pending question", async () => {
+    using clock = stoppedClock();
+    const made = session(async (_id, prompt, _turn, tools) => {
+      if (prompt === schedule.message) await report(tools, unfinished);
+      await report(
+        tools,
+        prompt === schedule.message ? { ...free, decision: "Coffee ordered" } : free,
+      );
+      return "done";
+    });
+    await made.call("spawn_agent", schedule, 1, "kiln");
+    await advance(clock, 1000);
+    await until(() => !made.coordinator.jobWorkers(SESSION, 1, "kiln").running);
+    expect(made.results()!.at(-1)).toMatchObject(free);
+  });
+
+  test.each(["session", "model", "turn"])(
+    "a temporary %s failure waits for another try",
+    async (why) => {
+      using clock = stoppedClock();
+      let blocked = false;
+      const made = session(
+        async (...args) => {
+          if (blocked && why === "turn") throw new Error("offline");
+          return lookupHandler(...args);
+        },
+        { allow: () => !(blocked && why === "session"), offline: () => blocked && why === "model" },
+      );
+      await made.call("spawn_agent", schedule, 1, "kiln");
+      blocked = true;
+      const [before] = made.coordinator.results.pendingLookups();
+      await advance(clock, 1000);
+      await until(() => made.coordinator.results.pendingLookups()[0]?.due !== before!.due);
+      expect(made.coordinator.results.pendingLookups()).toEqual([
+        { ...before!, due: before!.due + 1000 },
+      ]);
+      expect(made.brain.created).toHaveLength(why === "turn" ? 2 : 1);
+      blocked = false;
+      await advance(clock, 1000);
+      await until(() => !made.coordinator.jobWorkers(SESSION, 1, "kiln").running);
+      expect(made.results()!.at(-1)).toMatchObject(free);
+    },
+  );
+
+  test("a sleeping read holds no model and cannot be redirected or stopped from another session", async () => {
+    using clock = stoppedClock();
+    const made = session(lookupHandler);
+    await made.call("spawn_agent", schedule, 1, "kiln");
+    const [read] = made.coordinator.results.pendingLookups();
+    expect(whatHoldsThread(made.ledger.database, SESSION, 1)).toBeUndefined();
+    expect(made.ledger.subagents.sessionsAtWork()).toContain(SESSION);
+    expect(made.coordinator.stop(read!.agentId, () => false)).toBeUndefined();
+    expect(
+      (await made.call("send_input", { target: read!.agentId, message: "Go buy it" }, 1, "kiln"))
+        .kind,
+    ).toBe("denied");
+    expect(made.ledger.conversation.has(SESSION)).toBeTrue();
+    made.ledger.conversation.withhold(SESSION);
+    await clock.pass(1);
+    expect(made.coordinator.results.pendingLookups()).toEqual([]);
+    expect(made.brain.created).toHaveLength(1);
+  });
+
+  test("the helper inherits the parent's sources and privacy changes", async () => {
+    using clock = stoppedClock();
+    const made = session(async (_id, _prompt, _turn, tools) => {
+      await report(tools, unfinished, [{ kind: "calendar" }]);
+      return "done";
+    });
+    append(made.ledger, SESSION, {
+      type: "TaskAccepted",
+      payload: { title: "Pottery" },
+      taskId: "kiln",
+    });
+    recordSources(made.ledger.database, SESSION, "kiln", []);
+    const first = await made.call("spawn_agent", schedule, 1, "kiln");
+    const [read] = made.coordinator.results.pendingLookups();
+    const db = made.ledger.database;
+    const source = helperSource(first.data.agentId);
+    expect(recordedSources(db, SESSION, source)).toContainEqual({ kind: "calendar" });
+    recordSources(db, SESSION, source, "kept-out");
+    expect(contributedSources(db, SESSION, "subagent", read!.agentId)).toContain("kept-out");
+    await clock.pass(1);
+  });
+
+  test("a recorded owner stop is checked again after reopening", async () => {
+    using clock = stoppedClock();
+    const made = session(lookupHandler);
+    await made.call("spawn_agent", schedule, 1, "kiln");
+    const create = made.brain.createSubagent.bind(made.brain);
+    made.brain.createSubagent = async (...args) => {
+      const live = await create(...args);
+      const db = made.ledger.database;
+      db.run(
+        `INSERT INTO command_receipts (command_id, history_generation, session_id, protocol_version, command_type, request_hash, envelope_json, state, outcome_json, received_at, completed_at)
+       VALUES ('stop', 1, ?, 1, 'TaskSteer', '', '{}', 'succeeded', '{}', '', '')`,
+        [SESSION],
+      );
+      db.run(
+        `INSERT INTO operator_actions (command_id, session_id, task_id, kind, state, created_at, updated_at)
+       VALUES ('stop', ?, 'kiln', 'abort', 'completed', '', '')`,
+        [SESSION],
+      );
+      return live;
+    };
+    await advance(clock, 1000);
+    await until(
+      () => made.brain.discarded.length > 0 || !made.coordinator.results.pendingLookups().length,
+    );
+    expect(made.results()!.at(-1)?.outcome).toBe("cancelled");
+  });
+
+  test("refuse contradictory plans and leave at least one second between paid reads", async () => {
+    using clock = stoppedClock();
+    const replies: unknown[] = [];
+    const made = session(async (_id, _prompt, _turn, tools) => {
+      replies.push(await report(tools, { ...free, lookAgain: laterRead }));
+      replies.push(
+        await report(tools, { ...unfinished, lookAgain: { ...laterRead, afterSeconds: 6 } }),
+      );
+      replies.push(
+        await report(tools, { ...unfinished, lookAgain: { ...laterRead, afterSeconds: 0.001 } }),
+      );
+      return "filed";
+    });
+    await made.call("spawn_agent", schedule, 1, "kiln");
+    expect(replies).toMatchObject([{ kind: "denied" }, { kind: "denied" }, { filed: true }]);
+    await advance(clock, 999);
+    expect(made.brain.created).toHaveLength(1);
+    expect(made.coordinator.results.pendingLookups()[0]?.delayMs).toBe(1000);
+  });
+
+  test("seven reads due at once share the places that become free", async () => {
+    using clock = stoppedClock();
+    const made = session(async (_id, prompt, _turn, tools) => {
+      if (prompt === schedule.message) {
+        for (let i = 0; i < 7; i++)
+          await report(tools, {
+            ...unfinished,
+            lookAgain: { ...laterRead, about: "Question " + i, question: "Look for note " + i },
+          });
+      } else await report(tools, free);
+      return "filed";
+    });
+    const first = await made.call("spawn_agent", schedule, 1, "kiln");
+    await made.call("close_agent", { target: first.data.agentId });
+    expect(made.coordinator.results.pendingLookups()).toHaveLength(7);
+    await advance(clock, 1000);
+    await until(() => !made.coordinator.jobWorkers(SESSION, 1, "kiln").running);
+    expect(made.results()!.filter((r) => r.outcome === "answered")).toHaveLength(7);
+  });
+
+  test("after oversleeping the last check a second restart cannot move its end", async () => {
+    using clock = stoppedClock();
+    const path = ledgerPath();
+    const made = session(lookupHandler, { path });
+    await made.call("spawn_agent", schedule, 1, "kiln");
+    await made.coordinator.close();
+    await advance(clock, 6000);
+    const started = Promise.withResolvers<void>();
+    const second = workers(
+      async (_id, _prompt, _turn, _tools, signal) => {
+        started.resolve();
+        await new Promise<void>((done) => signal!.addEventListener("abort", () => done()));
+        return "done";
+      },
+      { path },
+    );
+    second.coordinator.resumeLookups();
+    await started.promise;
+    const [last] = second.coordinator.results.pendingLookups();
+    expect(last!.final).toBe(Date.now() + 4000);
+    await second.coordinator.close();
+    await advance(clock, 4001);
+    const third = workers(lookupHandler, { path });
+    third.ledger.subagents.abandonUnsettled();
+    third.coordinator.resumeLookups();
+    await clock.pass(1);
+    expect(third.brain.created).toHaveLength(0);
+    expect(third.results()!.at(-1)?.outcome).toBe("failed");
+  });
+
   test("a full session resumes the read when a place opens", async () => {
     using clock = stoppedClock();
     const made = session(lookupHandler);
     const original = await made.call("spawn_agent", schedule, 1, "kiln");
     // All six places are taken, including the original worker.
     for (let i = 1; i < 6; i++) await made.spawn("Other work");
-    await clock.pass(100);
+    await advance(clock, 1000);
     expect(made.coordinator.results.pendingLookups()).toHaveLength(1);
     expect(made.brain.created).toHaveLength(6);
     await made.call("close_agent", { target: original.data.agentId });
@@ -825,12 +1074,12 @@ describe("a source still preparing the answer", () => {
       if (++attempts === 1) throw new Error("Temporarily offline");
       return create(...args);
     };
-    await clock.pass(100);
+    await advance(clock, 1000);
     await until(() => made.coordinator.results.pendingLookups()[0]?.due !== before!.due);
     expect(made.coordinator.results.pendingLookups()).toEqual([
-      { ...before!, due: before!.due + 100 },
+      { ...before!, due: before!.due + 1000 },
     ]);
-    await clock.pass(99);
+    await advance(clock, 999);
     expect(attempts).toBe(1);
     await clock.pass(1);
     await until(() => !made.coordinator.jobWorkers(SESSION, 1, "kiln").running);
@@ -843,7 +1092,8 @@ describe("a source still preparing the answer", () => {
     await made.call("spawn_agent", notesJob, 1, "kiln");
     const release = made.pool.beginReplacement("notes")!;
     try {
-      await clock.pass(500);
+      await advance(clock, 1000);
+      await advance(clock, 4000);
       expect(made.results()!.at(-1)).toMatchObject({
         outcome: "failed",
         error: expect.stringContaining("in time"),
@@ -882,7 +1132,7 @@ describe("a source still preparing the answer", () => {
     await made.call("spawn_agent", notesJob, 1, "kiln");
     made.phoneOnly();
     await made.call("list_agents", {});
-    await clock.pass(100);
+    await advance(clock, 1000);
     await until(() => !made.coordinator.jobWorkers(SESSION, 1, "kiln").running);
     const { finished } = made.coordinator.jobWorkers(SESSION, 1, "kiln");
     expect(finished).toMatchObject([{ failed: true, text: expect.stringContaining("phone call") }]);
@@ -915,7 +1165,7 @@ describe("a source still preparing the answer", () => {
         };
       }
       const [before] = made.coordinator.results.pendingLookups();
-      await clock.pass(100);
+      await advance(clock, 1000);
       await reached.promise;
       const release = made.pool.beginReplacement("notes")!;
       try {
@@ -966,8 +1216,16 @@ describe("a source still preparing the answer", () => {
       { path },
     );
     second.ledger.subagents.abandonUnsettled();
-    second.coordinator.resumeLookups();
-    await clock.pass(99);
+    const runtime = await createT3OperatorRuntime({
+      ledger: second.ledger,
+      brainSubagents: second.coordinator,
+      operators: managerFor(new FakeOperator()),
+    });
+    cleanups.push(() => runtime.close());
+    expect(second.ledger.subagents.atWork(SESSION, 1)).toMatchObject([
+      { agentId: pending!.agentId },
+    ]);
+    await advance(clock, 999);
     expect(prompts).toEqual([]);
     await clock.pass(1);
     await until(() => !second.coordinator.jobWorkers(SESSION, 1, "kiln").running);
@@ -994,10 +1252,10 @@ describe("a source still preparing the answer", () => {
       { path },
     );
     await first.call("spawn_agent", schedule, 1, "kiln");
-    await clock.pass(100);
+    await advance(clock, 1000);
     await started.promise;
     if (why === "expiry") {
-      await clock.pass(400);
+      await advance(clock, 4000);
       await until(() => first.brain.discarded.length > 0);
       expect(first.results()!.at(-1)).toMatchObject({
         outcome: "failed",
@@ -1016,6 +1274,9 @@ describe("a source still preparing the answer", () => {
     );
     second.ledger.subagents.abandonUnsettled();
     second.coordinator.resumeLookups();
+    expect(second.ledger.subagents.atWork(SESSION, 1)).toMatchObject([
+      { agentId: second.coordinator.results.pendingLookups()[0]!.agentId },
+    ]);
     await clock.pass(1);
     await until(() => !second.coordinator.jobWorkers(SESSION, 1, "kiln").running);
     expect(second.results()!.at(-1)).toMatchObject(free);
@@ -1031,13 +1292,13 @@ describe("a source still preparing the answer", () => {
     await made.call("spawn_agent", schedule, 1, "kiln");
     const { coordinator, ledger } = made;
     const [first] = coordinator.results.pendingLookups();
-    await clock.pass(100);
+    await advance(clock, 1000);
     await until(() => made.brain.discarded.length > 0);
-    expect(coordinator.results.pendingLookups()).toEqual([{ ...first!, due: first!.due + 100 }]);
+    expect(coordinator.results.pendingLookups()).toEqual([{ ...first!, due: first!.due + 1000 }]);
     expect(ledger.subagents.atWork(SESSION, 1)).toMatchObject([{ agentId: first!.agentId }]);
     const job = coordinator.jobOf(first!.agentId)!;
     expect(coordinator.workerAt(job.id)).toEqual({ agentId: first!.agentId, sessionId: SESSION });
-    await clock.pass(100);
+    await advance(clock, 1000);
     await until(
       () => made.brain.replayed.length > 0 || !coordinator.jobWorkers(SESSION, 1, "kiln").running,
     );
@@ -1056,7 +1317,7 @@ describe("a source still preparing the answer", () => {
     const [read] = made.coordinator.results.pendingLookups();
     const job = made.coordinator.jobOf(read!.agentId)!;
     await made.coordinator.stop(job.id, (id) => id === SESSION)!.done;
-    await clock.pass(501);
+    await advance(clock, 5001);
     expect(made.brain.created).toHaveLength(1);
     expect(made.coordinator.jobWorkers(SESSION, 1, "kiln").running).toBeFalse();
   });
@@ -1095,7 +1356,7 @@ describe("a source still preparing the answer", () => {
     await made.call("spawn_agent", { ...schedule, plugins: ["notes"] }, 1, "kiln");
     await made.disable();
     expect(made.coordinator.results.pendingLookups()).toEqual([]);
-    await clock.pass(100);
+    await advance(clock, 1000);
     const { finished } = made.coordinator.jobWorkers(SESSION, 1, "kiln");
     expect(finished).toMatchObject([
       { failed: true, text: expect.stringContaining("unavailable") },
@@ -1108,22 +1369,29 @@ describe("a source still preparing the answer", () => {
     using clock = stoppedClock();
     let attempts = 0;
     const made = session(async (_id, _prompt, _turn, tools) => {
-      const plan = attempts++ ? { ...laterRead, afterSeconds: 1, withinSeconds: 100 } : laterRead;
-      await report(tools, { ...unfinished, lookAgain: plan });
+      const plan = attempts++ ? { ...laterRead, afterSeconds: 10, withinSeconds: 100 } : laterRead;
+      await report(tools, {
+        ...unfinished,
+        decision: attempts === 2 ? "Thursday is possible" : unfinished.decision,
+        lookAgain: plan,
+      });
       return "filed";
     });
     await made.call("spawn_agent", schedule, 1, "kiln");
     const pending = () => made.coordinator.results.pendingLookups()[0]!;
     const start = pending();
-    await clock.pass(100);
+    await advance(clock, 1000);
     await until(() => pending()?.due > start.deadline);
     expect(pending().deadline).toBe(start.deadline);
-    await clock.pass(400);
+    await advance(clock, 4000);
     await until(() => !made.coordinator.jobWorkers(SESSION, 1, "kiln").running);
     expect(made.results()!.at(-1)).toMatchObject({
       outcome: "failed",
       error: expect.stringContaining("in time"),
     });
+    expect(made.coordinator.jobWorkers(SESSION, 1, "kiln").finished.at(-1)?.text).toContain(
+      "Thursday is possible",
+    );
     expect(attempts).toBe(2);
   });
 
@@ -1140,7 +1408,7 @@ describe("a source still preparing the answer", () => {
     if (why === "withdrawn") await made.call("close_agent", { target });
     else await made.call("spawn_agent", { ...schedule, task_name: "Other calendar" }, 1, "kiln");
     const before = prompts.length;
-    await clock.pass(501);
+    await advance(clock, 5001);
     expect(made.coordinator.results.pendingLookups()).toEqual([]);
     expect(prompts).toHaveLength(before);
     expect(
@@ -2765,10 +3033,9 @@ test.each(["answer", "deadline"])(
     const [read] = at.coordinator.results.pendingLookups();
     setSystemTime(end === "answer" ? read!.due : read!.deadline);
     at.coordinator.resumeLookups();
-    if (end === "answer") {
-      await until(() => at.files.length === 2);
-      at.files[1]!(free.decision);
-    }
+    await until(() => at.files.length === 2);
+    if (end === "answer") at.files[1]!(free.decision);
+    else at.files[1]!("Still preparing", "unknown");
     // Kate receives it to write in her own words. Even if that turn fails, the inbox gets it.
     await until(() => at.operator.actions.length > 1);
 
