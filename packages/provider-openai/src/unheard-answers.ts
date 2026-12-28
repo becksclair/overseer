@@ -7,6 +7,8 @@ export type Utterance = { role: "user" | "assistant"; startMs: number; endMs: nu
 /** One of the last results she was given, as a compaction restates it. */
 export type KeptResult = {
   text: string;
+  /** A result of a request on the call. She may restate it in another order. */
+  requested?: boolean;
   /** Nothing shows yet that the owner has heard it. */
   isUnheard?: boolean;
   /** It is only what had come in so far. */

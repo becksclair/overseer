@@ -7791,9 +7791,10 @@ export class OpenAiLiveGateway {
       !isKept(reply) ||
       reply.isNotShown ||
       reply.endMs === undefined ||
-      !this.openAnswers(call, reply.endMs, "turn").some(
-        (answer) => answer.request && !answer.isAsked,
-      )
+      (!call.results.some(({ requested, isUnheard }) => requested && isUnheard === false) &&
+        !this.openAnswers(call, reply.endMs, "turn").some(
+          (answer) => answer.request && !answer.isAsked,
+        ))
     )
       return;
     const index = call.dialogue.indexOf(reply);
@@ -12386,6 +12387,7 @@ export class OpenAiLiveGateway {
       };
       if (answer) {
         kept.isUnheard = !answer.isPassing;
+        kept.requested = !!answer.request && !answer.isAsked;
         answer.result = kept;
       }
       call.results.push(kept);
