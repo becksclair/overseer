@@ -10,7 +10,7 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { collectiveSettings, type CollectiveFetch } from "./hindsight-collective.ts";
 import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
 import { HindsightMemory } from "./hindsight-memory.ts";
-import { hindsightProfile } from "./hindsight-profile.ts";
+import { hindsightProfile, linuxHindsightProfile } from "./hindsight-profile.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import { claimLine } from "./claim-line.ts";
 import { formatHindsightMemories, noteTold, type ToldTimes } from "./live-context-briefing.ts";
@@ -84,6 +84,28 @@ test("only the installed app and its own canonical profile may open the producti
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("a Linux host opens the production queue only when set up on purpose as the main one", () => {
+  const home = "/synthetic-home";
+  const ledger = join(home, ".local/share/overseer/overseer.sqlite");
+  const primary = { OVERSEER_PRIMARY_HOST: "1" };
+  const host = { home, cwd: join(home, ".overseer"), environment: primary };
+  const profile = (change = {}, path = ledger, instance: string | undefined = "owned") =>
+    linuxHindsightProfile(path, instance, { ...host, ...change });
+
+  expect(profile()).toBe("production");
+  expect(profile({ environment: {} })).toBe("development");
+
+  for (const run of [
+    () => profile({ cwd: home }),
+    () => profile({}, join(home, "scratch.sqlite")),
+    () => linuxHindsightProfile(ledger, undefined, host),
+  ])
+    expect(run).toThrow("OVERSEER_PRIMARY_HOST needs");
+  expect(() => profile({ environment: { ...primary, ...development } })).toThrow(
+    "OVERSEER_HINDSIGHT_DEV_",
+  );
 });
 
 test("the owning Mac app protects the previous project ledger until an app ledger exists", async () => {

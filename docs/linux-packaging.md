@@ -57,3 +57,9 @@ gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor
 ```
 
 For system installs, use `/usr/share/applications` and `/usr/share/icons/hicolor` instead. The `.deb` package runs both commands from its `postinst` and `postrm` scripts with `|| true`, and the scripts' exported `refreshLinuxDesktopIntegration({ applicationsDir, iconThemeDir })` helper invokes both with a five-second timeout and returns whether each updated successfully.
+
+## Run the main daemon on a Linux host
+
+A Linux daemon uses development memory unless `OVERSEER_PRIMARY_HOST=1` is set in its launch environment. That setting opens the owner's production memory queue, so only one host may run with it at a time. Stop the previous host's app and restore its [latest backup](../deploy/vesper/backup/README.md#restore-to-private-scratch) first.
+
+Give it a private home of its own, with the ledger at `.local/share/overseer/overseer.sqlite` and settings at `.overseer/daemon.env`, so test runs on the same machine never touch it. Start `overseerd --desktop-owned` from `~/.overseer` with a fresh `OVERSEER_DESKTOP_INSTANCE`. It stops when its standard input closes. Publish its loopback port to the tailnet with `tailscale serve`, set `OVERSEER_PUBLIC_ORIGIN` to that address and pair each phone again, because a phone keeps the address it was paired with.

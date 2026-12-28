@@ -90,7 +90,7 @@ import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { LEARNING_EXECUTOR } from "./learning-executor.ts";
 import { configureDaemonLearning, daemonLearningExecutors } from "./learning/daemon.ts";
 import { currentOwner } from "./routine-transcripts.ts";
-import { hindsightProfile } from "./hindsight-profile.ts";
+import { hindsightProfile, linuxHindsightProfile } from "./hindsight-profile.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
@@ -480,10 +480,8 @@ async function startDaemon(
   }
 
   const ledgerPath = await overseerLedgerPath(process.env, macAppOwned);
-  const memoryProfile =
-    process.platform === "darwin"
-      ? hindsightProfile(ledgerPath, macAppOwned ? desktopInstance : undefined)
-      : "development";
+  const profileOf = process.platform === "darwin" ? hindsightProfile : linuxHindsightProfile;
+  const memoryProfile = profileOf(ledgerPath, macAppOwned ? desktopInstance : undefined);
   const operatorWorkspace =
     process.env.OVERSEER_T3_WORKSPACE ?? join(homedir(), ".overseer", "operator");
   const t3Operators = new LazyT3OperatorManager({
