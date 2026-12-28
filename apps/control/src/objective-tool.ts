@@ -242,7 +242,13 @@ export class ObjectiveTool {
       if (!calendar || !this.thread.read(id))
         return { kind: "denied", reason: "The goal changed or the calendar is unavailable." };
       this.touched.add(id);
-      const result = await goalCalendar(id, calendar, current, timeZone).binding.invoke(
+      const result = await goalCalendar(
+        id,
+        calendar,
+        current,
+        timeZone,
+        this.ledger.objectives.grants,
+      ).binding.invoke(
         removeAppointment,
         { occasion: key },
         { signal, toolCallId: crypto.randomUUID() },

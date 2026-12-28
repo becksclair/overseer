@@ -256,7 +256,9 @@ export function objectiveBrowser(
             if (name !== PAY) return denied("No current permission.");
             const parsed = payment.parse(args);
             if (!parsed.matches) return denied("Discuss the offer with the owner.");
-            const claim = purchases.claim({ ...objective, revision }, parsed.order, signal);
+            const claim = purchases.claim({ ...objective, revision }, parsed.order, signal, {
+              independent: true,
+            });
             if (claim.kind === "changed")
               return {
                 kind: "untrusted",

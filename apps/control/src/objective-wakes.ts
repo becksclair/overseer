@@ -117,7 +117,7 @@ export type ObjectiveRunner = {
   /** Writes the post and inbox entry in the check transaction. Publish only after commit. */
   deliver?: ObjectiveDelivery;
   postsInChat?: () => boolean;
-  routeReplies?: (signal: AbortSignal, onError?: (error: unknown) => void) => void;
+  routeReplies?: (signal: AbortSignal, onError?: (error: unknown) => void) => void | Promise<void>;
   explainStop?: (
     objective: Objective,
     origin: ObjectiveOrigin | null,
@@ -269,7 +269,7 @@ export class ObjectiveWakes {
    */
   catchUp(): void {
     if (this.#isStopped) return;
-    this.#runner.routeReplies?.(this.#routing.signal, this.#onError);
+    void this.#runner.routeReplies?.(this.#routing.signal, this.#onError);
     if (this.#behind.size === 0) return;
     for (const id of this.#behind)
       this.#attempt(() => {
@@ -841,6 +841,10 @@ export class ObjectiveWakes {
           });
           return;
         }
+        // Ending synchronously hands unused replies back to the inbox. Claim the
+        // reply this decision used first, in the same transaction as the decision.
+        if (decision.end && record.receipt && record.outcome === "completed" && !decision.passReply)
+          this.#store.received(id, record.receipt);
         const updated = this.#store.decide(id, decision, record.author, "save");
         if (!updated.ok) throw new Error(`Objective decision refused: ${updated.reason}`);
         if (decision.progress?.next) record.chosen = [goingOf(updated.objective)];

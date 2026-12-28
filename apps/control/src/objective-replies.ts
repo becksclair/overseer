@@ -17,7 +17,7 @@ export type RouteReply = (
  * chat in order behind the judgment, even if the second reply has a single addressee. */
 export class ObjectiveReplies {
   #resume?: () => void;
-  #draining: Promise<void> | undefined;
+  readonly #draining = new Map<string, Promise<void>>();
   constructor(
     private readonly ledger: Ledger,
     private readonly enabled: () => boolean,
@@ -85,49 +85,71 @@ export class ObjectiveReplies {
 
   resume(route: RouteReply, inbox: Inbox, signal: AbortSignal, onError?: (error: unknown) => void) {
     this.#resume = () => {
-      if (
-        signal.aborted ||
-        this.#draining ||
-        !this.enabled() ||
-        !this.ledger.database.query("SELECT 1 FROM objective_reply_queue LIMIT 1").get()
-      )
-        return;
-      this.#draining = this.drain(route, inbox, signal).then(
-        () => {
-          this.#draining = undefined;
-          this.#resume?.();
-        },
-        (error) => {
-          this.#draining = undefined;
+      if (!signal.aborted && this.enabled())
+        void this.drain(route, inbox, signal, onError).catch((error) => {
           if (!signal.aborted) onError?.(error);
-        },
-      );
+        });
     };
     this.#resume();
   }
 
-  async drain(route: RouteReply, inbox: Inbox, signal: AbortSignal) {
+  /** A slow or unreadable chat cannot hold up the others. */
+  async drain(
+    route: RouteReply,
+    inbox: Inbox,
+    signal: AbortSignal,
+    onError?: (error: unknown) => void,
+  ) {
+    const chats = this.ledger.database
+      .query<{ chat: string }, []>("SELECT DISTINCT chat_id AS chat FROM objective_reply_queue")
+      .all();
+    await Promise.all(
+      chats.map(({ chat }) => {
+        const running = this.#draining.get(chat);
+        if (running) return running;
+        const task = this.#drainChat(chat, route, inbox, signal, onError).finally(() =>
+          this.#draining.delete(chat),
+        );
+        this.#draining.set(chat, task);
+        return task;
+      }),
+    );
+  }
+
+  async #drainChat(
+    chat: string,
+    route: RouteReply,
+    inbox: Inbox,
+    signal: AbortSignal,
+    onError?: (error: unknown) => void,
+  ) {
     const { database } = this.ledger;
     while (!signal.aborted && this.enabled()) {
       const row = database
-        .query<{ payload: string }, []>(
-          "SELECT payload FROM objective_reply_queue ORDER BY rowid LIMIT 1",
+        .query<{ payload: string }, [string]>(
+          "SELECT payload FROM objective_reply_queue WHERE chat_id=? ORDER BY rowid LIMIT 1",
         )
-        .get();
+        .get(chat);
       if (!row) return;
       const { candidates, delivery } = JSON.parse(row.payload) as Waiting;
       const goals = this.goals(candidates);
-      const chosen = [
-        ...new Set(
-          goals.length && candidates.length > 1
-            ? await route(delivery.update, goals)
-            : goals.map((g) => g.id),
-        ),
-      ];
-      if (signal.aborted) return;
-      if (!Bun.deepEquals(goals, this.goals(candidates))) continue;
-      if (chosen.some((id) => !goals.some((goal) => goal.id === id)))
-        throw new Error("Unrecognized goal in the reply decision.");
+      let chosen = goals.map((goal) => goal.id);
+      if (goals.length && candidates.length > 1) {
+        try {
+          const selected = [...new Set(await route(delivery.update, goals))];
+          if (signal.aborted || !this.enabled()) return;
+          if (!Bun.deepEquals(goals, this.goals(candidates))) continue;
+          if (selected.some((id) => !chosen.includes(id)))
+            throw new Error("Unrecognized goal in the reply decision.");
+          chosen = selected;
+        } catch (error) {
+          if (signal.aborted) return;
+          onError?.(error);
+          // No goal took this reply. Hand it to the ordinary inbox exactly once.
+          chosen = [];
+        }
+      }
+      if (signal.aborted || !this.enabled()) return;
       inOneTransaction(database, () => {
         if (
           !database

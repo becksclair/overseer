@@ -194,8 +194,12 @@ test("a fabricated turn and an unconfirmed plan cannot authorize contact", () =>
       id,
       { grant, expectedRevision: held.revision, next: { kind: "wake" } },
       { ...author, turn },
-    ).ok,
-  ).toBe(false);
+    ),
+  ).toMatchObject({
+    ok: false,
+    reason: "invalid",
+    message: expect.stringContaining("until the owner has confirmed the objective"),
+  });
   expect(store.grants.current(id)).toBeUndefined();
 });
 

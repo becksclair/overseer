@@ -698,6 +698,13 @@ export class ObjectiveStore {
         into.id,
         from.id,
       );
+      db.query(
+        "UPDATE OR IGNORE objective_calendar_entries SET objective_id=? WHERE objective_id=?",
+      ).run(into.id, from.id);
+      // Keep both entries if the surviving goal already had the same occasion.
+      db.query(
+        "UPDATE objective_calendar_entries SET occasion=objective_id || ':' || occasion, objective_id=? WHERE objective_id=?",
+      ).run(into.id, from.id);
       db.query("UPDATE OR IGNORE objective_grants SET objective_id=? WHERE objective_id=?").run(
         into.id,
         from.id,

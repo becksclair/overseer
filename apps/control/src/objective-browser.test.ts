@@ -183,6 +183,36 @@ test("unattended reads open validated pages in read-only tabs, no purchase tool 
   expect(wrong.tools).toHaveLength(0);
 });
 
+test("a separate purchase may exceed the dinner budget, a linked one cannot", async () => {
+  for (const linked of [true, false]) {
+    const { ledger, allow, run, initial, turn, purchases } = fixture();
+    const before = linked ? initial : await allow();
+    const owner = {
+      sessionId: turn.sessionId,
+      id: exchange(ledger, turn.sessionId, "Arrange dinner up to €60.", "I'll do that."),
+    };
+    const renewed = ledger.objectives.allowGrant(
+      before.id,
+      {
+        expectedRevision: before.revision,
+        grant: {
+          what: "Dinner",
+          actions: ["book"],
+          contacts: [],
+          spend: { currency: "EUR", max: 60 },
+        },
+        ...(linked && { purchase: terms }),
+      },
+      { by: "kate", turn: owner, sources: [] },
+    );
+    if (!renewed.ok) throw new Error(renewed.reason);
+    const invoke = run(renewed.objective);
+    await invoke("browser_page", { tab: "checkout", url });
+    await invoke(PURCHASE_CARD_TOOL, buy);
+    expect(purchases.attempt(before.id)?.state).toBe(linked ? undefined : "checking");
+  }
+});
+
 test("a disconnect after payment leaves only reading and checking, even on a new wake", async () => {
   const { bridge, allow, run, purchases, actions, tabs } = fixture();
   const objective = await allow();

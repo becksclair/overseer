@@ -140,11 +140,11 @@ async function play(scene: Scene) {
         const event = events.get(key);
         if (!event) return new Response(null, { status: 404 });
         if (request.method === "DELETE") {
-          events.delete(key);
+          events.set(key, { id: key, status: "cancelled" });
           return new Response(null, { status: 204 });
         }
         if (request.method === "PATCH") Object.assign(event, JSON.parse(String(request.body)));
-        return Response.json({ ...event, status: "confirmed" });
+        return Response.json({ status: "confirmed", ...event });
       },
     },
   );

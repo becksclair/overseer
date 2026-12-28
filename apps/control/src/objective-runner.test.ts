@@ -727,6 +727,27 @@ test("a pending question restated in next stays linked to the original post", as
   expect(last.waitingFor).toEqual(first.waitingFor);
 });
 
+test("a reply during a lookup reaches the running brain and keeps its own wake", async () => {
+  const turns = [
+    look,
+    ...finish({ observation: "Checking Friday", next: { kind: "wake", at: at(3) } }),
+  ];
+  const w = await shop(
+    () => {
+      if (turns.length === 3)
+        w.store.recordReceipt(w.id, { receiptId: "ana", text: "Friday instead!" });
+      return turns.shift();
+    },
+    { once: true },
+  );
+  const result = await w.check(0);
+  expect(JSON.stringify(w.provider.requests[0])).not.toContain("Friday instead!");
+  expect(JSON.stringify(w.provider.requests[1])).toContain("Friday instead!");
+  expect(result.latest?.text).toBe("Checking Friday");
+  expect(w.store.nextReceipt(w.id)?.receiptId).toBe("ana");
+  expect(result.nextWakeAt! < at(3)).toBe(true);
+});
+
 test("a changed objective comes back in the refusal for the same check to reconsider", async () => {
   const turns = [
     ...finish({ observation: "Original plan" }).slice(0, 1),

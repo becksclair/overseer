@@ -244,7 +244,12 @@ export class ObjectiveMessages {
       .all();
     for (const { id, chatId } of pending) {
       if (signal.aborted || !this.enabled()) return;
-      if (objectives.grants.current(id) || objectives.readable(id)?.isUnconfirmed) continue;
+      if (
+        this.#sending.has(id) ||
+        objectives.grants.current(id) ||
+        objectives.readable(id)?.isUnconfirmed
+      )
+        continue;
       const attempt = objectives.pendingMessage(id, chatId);
       if (!attempt) continue;
       const delivery = await this.reconcile(id, signal, attempt);
@@ -365,9 +370,14 @@ export class ObjectiveMessages {
     const live = grants.permission(objective, "message");
     const current = () =>
       !signal.aborted && this.enabled() && !!grants.permission(objective, "message");
-    const receipt = objectives.nextReceipt(id);
-    if (receipt?.lead && receipt.lead !== id && receipt.chatId === chatId)
-      return denied("The other goal is handling the answer in this chat.");
+    const anotherLead = () =>
+      database
+        .query(
+          "SELECT 1 FROM objective_receipts WHERE objective_id=? AND pending=1 AND chat_id=? AND lead<>?",
+        )
+        .get(id, chatId, id);
+    const handled = "The other goal is handling the answer in this chat.";
+    if (anotherLead()) return denied(handled);
     const pending = objectives.pendingMessage(id, chatId);
     if (pending) return reply(await this.reconcile(id, signal, pending));
     const withdrawn = "This goal or its permission has changed. Check the latest instructions.";
@@ -433,6 +443,7 @@ export class ObjectiveMessages {
         return refuse("The conversation changed during review. Read it again before replying.");
       return inOneTransaction(database, () => {
         if (!current()) return refuse(withdrawn);
+        if (anotherLead()) return refuse(handled);
         if (objectives.pendingMessage(id, chatId))
           return refuse("A previous send in this chat is still unresolved. Check its delivery.");
         if (!grants.bind(objective, "message", contact, { kind: "whatsapp", chatId }, signal))

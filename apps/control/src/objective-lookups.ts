@@ -102,7 +102,8 @@ export function objectiveLookups(options: {
     if ("limits" in objective && objective.limits.some((limit) => limit.grant)) {
       const current = () => !signal.aborted && !!options.grants?.permission(objective);
       const calendar = current() && options.calendar?.(id, current);
-      if (calendar) offers.push(goalCalendar(id, calendar, current, options.timeZone?.()));
+      if (calendar && options.grants)
+        offers.push(goalCalendar(id, calendar, current, options.timeZone?.(), options.grants));
     }
     if (options.reads) {
       const binding = options.reads(id, signal);

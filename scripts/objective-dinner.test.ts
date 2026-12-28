@@ -1,4 +1,10 @@
 import { expect, test, afterEach } from "bun:test";
+import {
+  createT3OperatorRuntime,
+  FakeOperator,
+  managerFor,
+} from "../apps/control/src/runtime-fixture.ts";
+import { brainObjectiveRunner } from "../apps/control/src/objective-runner.ts";
 import { exchange, excludeTask } from "../apps/control/src/main-conversation-fixture.ts";
 import { ObjectiveTool } from "../apps/control/src/objective-tool.ts";
 import { chooseObjectiveTools } from "../apps/control/src/objective-authority.ts";
@@ -810,4 +816,256 @@ test("if both goals stop before taking a shared reply, ordinary handling gets it
     objectives.received(id, receipt.evidenceId);
   }
   expect(w.ordinary).toEqual(["Friday for both."]);
+});
+
+test("an older reply in another chat cannot hide Ana's lead", async () => {
+  const { w, keys, objectives } = await shared();
+  objectives.recordReceipt(w.id, {
+    receiptId: "table",
+    text: "Table ready",
+    reply: { chatId: "lime", messageId: "table" },
+  });
+  await w.incoming("ana", "Friday works. I'll bring your keys.");
+  await w.messages.replies.drain(
+    async () => [keys.id, w.id],
+    undefined,
+    new AbortController().signal,
+  );
+  expect(objectives.nextReceipt(w.id)?.chatId).toBe("lime");
+  const chat = w.open();
+  await chat("ana");
+  expect(await chat("ana", "Great!")).toMatchObject({
+    kind: "denied",
+    reason: expect.stringContaining("other goal"),
+  });
+  expect(w.plugin.drafts()).toHaveLength(2);
+});
+
+test("shared chats progress independently, with failed routing returned to the inbox in order", async () => {
+  const { w, keys, objectives } = await shared();
+  for (const goal of [w.current(), keys]) {
+    const tools = chooseObjectiveTools([w.messages.offer(goal)], goal);
+    const target = { contact: 1, chatId: "lime" };
+    await tools.invoke("objective_chat", target, { toolCallId: "lookup" });
+    await tools.invoke(
+      "objective_message",
+      { ...target, text: "Are you open?" },
+      { toolCallId: "send" },
+    );
+  }
+  await w.incoming("ana", "First", "Second");
+  await w.incoming("lime", "Open on Friday.");
+  const errors: unknown[] = [];
+  const signal = new AbortController().signal;
+  const seen: string[] = [];
+  const blocked = Promise.withResolvers<void>();
+  const drain = w.messages.replies.drain(
+    async (update) => {
+      seen.push(update.summary);
+      if (update.whatsappMessage?.chatId === "lime") return [w.id];
+      await blocked.promise;
+      throw new Error("Chat unavailable.");
+    },
+    { offer: (u) => w.ordinary.push(u.summary) },
+    signal,
+    (e) => errors.push(e),
+  );
+  expect(seen).toContain("Open on Friday.");
+  expect(seen).not.toContain("Second");
+  blocked.resolve();
+  await drain;
+  expect(w.ordinary).toEqual(["First", "Second"]);
+  expect(errors).toHaveLength(2);
+  expect(objectives.nextReceipt(w.id)?.chatId).toBe("lime");
+  expect(objectives.nextReceipt(keys.id)).toBeNull();
+  expect(w.ledger.database.query("SELECT 1 FROM objective_reply_queue").get()).toBeNull();
+});
+
+test("a stopped candidate during routing is reconsidered, and a stopped goal cannot take a later reply", async () => {
+  const { w, keys, objectives } = await shared();
+  await w.incoming("ana", "Friday it is!");
+  const seen: string[][] = [];
+  await w.messages.replies.drain(
+    async (_, goals) => {
+      seen.push(goals.map((g) => g.id));
+      if (seen.length === 1) {
+        w.pause();
+        return [w.id];
+      }
+      return [keys.id];
+    },
+    undefined,
+    new AbortController().signal,
+  );
+  expect(seen).toHaveLength(2);
+  expect(seen[1]).toEqual([keys.id]);
+  expect(objectives.nextReceipt(w.id)).toBeNull();
+  expect(objectives.nextReceipt(keys.id)?.chatId).toBe("ana");
+  objectives.pause(
+    keys.id,
+    { expectedRevision: objectives.read(keys.id)!.revision },
+    { by: "user" },
+  );
+  await w.incoming("ana", "Ready?");
+  expect(w.ordinary).toEqual(["Ready?"]);
+});
+
+test("merging distinct grants is refused, and a compatible merge moves replies and their lead", async () => {
+  const { w, keys, objectives } = await shared();
+  const merge = () =>
+    objectives.merge(
+      {
+        from: { id: w.id, expectedRevision: w.current().revision },
+        into: { id: keys.id, expectedRevision: objectives.read(keys.id)!.revision },
+      },
+      { by: "user" },
+    );
+  expect(merge().ok).toBe(false);
+  const turn = {
+    sessionId: "owner",
+    id: exchange(w.ledger, "owner", "Make it the same dinner plan.", "Agreed."),
+  };
+  expect(
+    objectives.allowGrant(
+      keys.id,
+      { grant: dinnerGrant, expectedRevision: keys.revision },
+      { by: "kate", turn, sources: [] },
+    ).ok,
+  ).toBe(true);
+  await w.incoming("ana", "Friday evening.");
+  await w.messages.replies.drain(
+    async () => [w.id, keys.id],
+    undefined,
+    new AbortController().signal,
+  );
+  objectives.recordReceipt(w.id, { receiptId: "lime", text: "Confirmed" });
+  expect(merge().ok).toBe(true);
+  expect(objectives.nextReceipt(w.id)).toBeNull();
+  const first = objectives.nextReceipt(keys.id)!;
+  expect(first.lead).toBe(keys.id);
+  objectives.received(keys.id, first.evidenceId);
+  expect(objectives.nextReceipt(keys.id)?.receiptId).toBe("lime");
+});
+
+const noModel = {
+  brain: {
+    createEphemeral: async () => {
+      throw new Error("No model needed");
+    },
+    discard: async () => {},
+  },
+  model: { instanceId: "openai-codex", model: "fixture", options: [] },
+};
+test("a stopped send is checked again after the connector comes back", async () => {
+  const w = await ready({
+    afterSend: () => {
+      w.pause();
+      w.ledger.database.query("VACUUM INTO ?").run(w.snapshot);
+    },
+  });
+  const chat = w.open();
+  await chat("ana");
+  await chat("ana", "Friday?");
+  const saved = w.reconnect(w.snapshot);
+  try {
+    const messages = saved.messages;
+    const runner = brainObjectiveRunner({
+      ...noModel,
+      messages,
+      offers: () => [],
+      deliver: () => () => {},
+      rules: () => undefined,
+    });
+    const signal = new AbortController().signal;
+    w.plugin.reach(false);
+    await runner.routeReplies!(signal);
+    expect(messages.pending(w.id)).toBeTruthy();
+    w.plugin.reach(true);
+    await runner.routeReplies!(signal);
+    expect(messages.pending(w.id)).toBeNull();
+    expect(w.lines).toHaveLength(1);
+  } finally {
+    saved.close();
+  }
+});
+
+test("a send_failed event reaches the goal once and frees its payment, while a group stays out", async () => {
+  const w = await ready({
+    purchase: {
+      what: "Dinner",
+      quantity: 1,
+      maxTotal: 60,
+      currency: "EUR",
+      sellers: ["Lime House"],
+      expires: "2099-01-01T00:00:00.000Z",
+    },
+  });
+  const chat = w.open();
+  await chat("lime", undefined, 1);
+  expect(
+    await chat("lime", "Please reserve at €55", 1, {
+      shop: "Lime House",
+      items: [{ name: "Dinner", quantity: 1 }],
+      currency: "EUR",
+      total: 55,
+    }),
+  ).toMatchObject({ data: { state: "sent" } });
+  const { proposal } = w.ledger.database
+    .query<{ proposal: string }, []>("SELECT proposal FROM objective_messages")
+    .get()!;
+  const time = new Date().toISOString();
+  const groupMessage = {
+    chat_id: "lime",
+    id: "mention",
+    time,
+    kind: "text",
+    text: "A group update",
+    from_me: false,
+  };
+  const runtime = await createT3OperatorRuntime({
+    ledger: w.ledger,
+    operators: managerFor(new FakeOperator()),
+    objectiveBrain: { ...noModel, web: () => ({ tools: [], invoke: async () => ({}) }) },
+    whatsappCall: async () => {
+      throw new Error("No external calls");
+    },
+    whatsappRead: async () => ({
+      chats: [
+        {
+          id: "lime",
+          name: "Group",
+          kind: "group",
+          signals: [{ message_id: "mention", reason: "possible_mention" }],
+          messages: [groupMessage],
+        },
+      ],
+    }),
+  });
+  try {
+    expect(w.ledger.objectives.purchases.pending(w.id)).toHaveLength(1);
+    await runtime.whatsappActivity(
+      { chat_id: "lime", chat_kind: "group", kinds: ["message"] },
+      time,
+      "silent",
+    );
+    expect(w.ledger.objectives.nextReceipt(w.id)).toBeNull();
+    const ordinary = () => w.ledger.phoneErrands.getInboxSnapshot(undefined, "whatsapp").items;
+    expect(ordinary()).toHaveLength(1);
+    for (let i = 0; i < 2; i++)
+      await runtime.whatsappActivity(
+        { proposal_id: proposal },
+        time,
+        "auto",
+        undefined,
+        undefined,
+        "whatsapp.send_failed",
+      );
+    expect(ordinary()).toHaveLength(1);
+    expect(w.ledger.objectives.purchases.pending(w.id)).toHaveLength(0);
+    expect(w.current().evidence.map((e) => e.text)).toEqual([
+      "WhatsApp could not deliver the message to Lime House.",
+    ]);
+  } finally {
+    await runtime.close();
+  }
 });
