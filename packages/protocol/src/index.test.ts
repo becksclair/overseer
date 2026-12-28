@@ -1271,7 +1271,7 @@ describe("protocol envelopes", () => {
     expect(parseEventEnvelope({ ...event, objectives })).toMatchObject({ ...event, objectives });
     expect(parseEventEnvelope(event).objectives).toBeUndefined();
     const card = {
-      kind: "approval",
+      kind: "approval" as const,
       card: { approvalId: "one", prompt: "Send the receipt?" },
       sessionId: "shop",
       taskId: "return",
