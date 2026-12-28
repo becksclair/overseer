@@ -736,6 +736,7 @@ export async function localCallFixture(
     | "backgroundReads"
     | "quietPrep"
     | "backgroundChecksEnabled"
+    | "messageBrain"
     | "whatsappRead"
     | "whatsappEnabled"
     | "judgeWhatsAppReply"

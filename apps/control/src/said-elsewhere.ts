@@ -1796,15 +1796,17 @@ export function readConversation(
   byHand: readonly ChangeByHand[] = [],
 ): {
   lines: RuleChangeLine[];
+  sources: () => Sources;
   shows: (taskId: string, said?: RequestWords) => boolean;
 } {
-  const nothing = { lines: [], shows: () => false };
+  const nothing = { lines: [], sources: () => [], shows: () => false };
   const conversationId = conversationOf(database, readerId);
   if (conversationId === undefined) return nothing;
   let newest: {
     sessionId: string;
     event: SharedTurn["event"];
     role: "user" | "assistant";
+    hidden: boolean;
     text: string;
     at: string;
   }[] = [];
@@ -1821,6 +1823,7 @@ export function readConversation(
         sessionId: leg.sessionId,
         event,
         role,
+        hidden: !!isHidden,
         text: isHidden ? REPLY_NOT_SHOWN : withoutCredentials(text),
         at,
       })),
@@ -1853,6 +1856,16 @@ export function readConversation(
       .toSorted((a, b) => compare(a.at, b.at))
       .map(({ line }) => line)
       .filter(({ role }, index, all) => role !== "not_shown" || all[index - 1]?.role !== role),
+    sources: () =>
+      asCarried(
+        joinSources(
+          newest.flatMap(({ sessionId, event, role, hidden }) => {
+            if (role !== "assistant" || hidden) return [];
+            const sources = eventSources(database, sessionId, [event]);
+            return [sessionId === readerId ? sources : lentSources(sources)];
+          }),
+        ),
+      ),
     shows: (taskId, { isTyped, turns } = { isTyped: true, turns: [] }) =>
       (isTyped ? asked.some((event) => event.taskId === taskId) : turns.length > 0) &&
       turns.every((id) => asked.some(({ eventId }) => eventId === id)),

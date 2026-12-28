@@ -70,24 +70,23 @@ function fixture() {
 const call = (binding: OperatorToolBinding) =>
   binding.invoke(googleDriveReadToolName, {}, { toolCallId: "read" });
 
-test("the configured Doc gets one attempt per dispatch, even with multiple live bindings", async () => {
+test("live bindings can recheck the selected Doc and retry a failed read", async () => {
   const { bind, requests, state } = fixture();
   const expected = { kind: "untrusted", source: "google-drive", data: { modifiedTime } };
   const first = bind("a")!;
   const also = bind("a")!;
-  const reading = call(first);
-  expect(await call(also)).toMatchObject({ kind: "denied" });
-  expect(await reading).toEqual(expected);
-  expect(bind("a")).toBeUndefined();
+  expect(await call(first)).toEqual(expected);
+  expect(await call(also)).toEqual(expected);
+  expect(bind("a")).toBeDefined();
   const token = "POST https://oauth2.googleapis.com/token";
   const doc =
     "GET https://www.googleapis.com/drive/v3/files/fixture-doc?fields=id%2CmimeType%2Ctrashed%2CmodifiedTime";
-  expect(requests).toEqual([token, doc]);
+  expect(requests).toEqual([token, doc, doc]);
   state.rejected = true;
-  expect(await call(bind("b")!)).toMatchObject({ kind: "unavailable" });
+  expect(await call(first)).toMatchObject({ kind: "unavailable" });
   state.rejected = false;
-  expect(await call(bind("c")!)).toEqual(expected);
-  expect(requests).toEqual([token, doc, doc, token, doc]);
+  expect(await call(first)).toEqual(expected);
+  expect(requests).toEqual([token, doc, doc, doc, token, doc]);
 });
 
 test("a full Drive scope, a second scope or a shared grant cannot authorize the Doc", async () => {

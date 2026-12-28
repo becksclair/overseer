@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { daemonToolScopeKey } from "./daemon-tool-approvals.ts";
 import {
   gmailLabelRead,
   gmailLabelReadToolName,
@@ -42,15 +41,9 @@ function gmailFixture() {
       });
     },
   };
-  // One read per dispatch, as the startup adapter is expected to provide.
-  const reads = new Map<string, ReturnType<typeof gmailLabelRead>>();
   const binding: GmailLabelReadBinding = {
-    bind(expected, isAuthorized) {
-      const key = daemonToolScopeKey(expected);
-      const read = reads.get(key) ?? gmailLabelRead(expected, dependencies);
-      reads.set(key, read);
-      return read.bind(expected, isAuthorized);
-    },
+    bind: (expected, isAuthorized) =>
+      gmailLabelRead(expected, dependencies).bind(expected, isAuthorized),
   };
   return {
     binding,
@@ -122,10 +115,10 @@ test("Control offers the selected Gmail label read to the current Brain owner on
     source: "gmail",
     data: { messagesTotal: 5193, messagesUnread: 4271 },
   });
-  expect(await read(binding)).toMatchObject({ kind: "denied" });
-  expect(names(offered("fixture-admin"))).not.toContain(gmailLabelReadToolName);
-  expect(gmail.tokenReads()).toBe(2);
-  expect(gmail.requests).toHaveLength(2);
+  expect(await read(binding)).toMatchObject({ kind: "untrusted", source: "gmail" });
+  expect(names(offered("fixture-admin"))).toContain(gmailLabelReadToolName);
+  expect(gmail.tokenReads()).toBe(3);
+  expect(gmail.requests).toHaveLength(3);
   finish("fixture-admin");
 
   // A resume that lands while the provider reply is in flight discards the late counts.
@@ -138,7 +131,7 @@ test("Control offers the selected Gmail label read to the current Brain owner on
   });
   reply.release();
   expect(await late).toMatchObject({ kind: "denied" });
-  expect(gmail.tokenReads()).toBe(3);
+  expect(gmail.tokenReads()).toBe(4);
   finish("fixture-resume");
 
   // An owner that disconnects while the token is pending never has the token sent.
@@ -154,6 +147,6 @@ test("Control offers the selected Gmail label read to the current Brain owner on
   token.release();
   expect(await pending).toMatchObject({ kind: "denied" });
   expect(gmail.requests).toHaveLength(sentBefore);
-  expect(gmail.tokenReads()).toBe(4);
+  expect(gmail.tokenReads()).toBe(5);
   expect(plugin.invocations()).toBe(0);
 });

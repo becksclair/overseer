@@ -2,6 +2,7 @@ import { expect, test, jest } from "bun:test";
 import { BRAIN_PROVIDER } from "@overseer/brain-operator";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
 import { z } from "zod";
+import { assistantMessageSequence } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { task } from "./brain-driver-fixture.ts";
 import {
@@ -44,7 +45,13 @@ const found = finish({
 
 async function shop(
   turns: Parameters<typeof reviewProvider>[0],
-  options: { until?: string; stall?: boolean; once?: boolean; places?: boolean } = {},
+  options: {
+    until?: string;
+    stall?: boolean;
+    once?: boolean;
+    places?: boolean;
+    failFirstPost?: boolean;
+  } = {},
 ) {
   const provider = reviewProvider(turns);
   onCleanup(provider.stop);
@@ -132,7 +139,10 @@ async function shop(
       };
     },
   });
+  const deliveryFailure = new Error("Cannot save the first post");
+  let rejectPost = options.failFirstPost;
   const runner = brainObjectiveRunner({
+    purchases: store.purchases,
     brain: options.stall
       ? {
           createEphemeral: () => {
@@ -149,6 +159,10 @@ async function shop(
     postsInChat: () => true,
     deliver: (delivery) => {
       expect(ledger.database.inTransaction).toBe(true);
+      if (rejectPost) {
+        rejectPost = false;
+        throw deliveryFailure;
+      }
       return () => deliveries.push(delivery);
     },
   });
@@ -188,7 +202,7 @@ async function shop(
         { admitted: Promise.resolve(true) },
       );
       await settled;
-      expect(errors).toEqual([]);
+      expect(errors).toEqual(options.failFirstPost ? [deliveryFailure] : []);
       return read();
     },
   };
@@ -374,7 +388,10 @@ test("an over-budget quote reaches the conversation and main phone once and the 
     objectives: [{ id, title }],
   });
   expect(pushes).toEqual(["fixture-main"]);
-  expect(ledger.phoneErrands.listInboxItems({ kind: "job_result" })).toHaveLength(1);
+  const items = ledger.phoneErrands.listInboxItems({ kind: "job_result" });
+  expect(items).toHaveLength(1);
+  expect(assistantMessageSequence(items[0]!)).toBe(posts[0]!.sequence);
+  expect(items[0]!.job).toEqual({ status: "needs_decision", eventSequence: posts[0]!.sequence });
   await runtime.close();
   ledger.close();
   stopped = true;
@@ -783,4 +800,35 @@ test("an owner edit that reschedules a look keeps the observations and the new t
   expect(result.evidence).toHaveLength(24);
   expect(result.failedChecks).toBeUndefined();
   expect(w.deliveries).toEqual([]);
+});
+
+test("an unsaved purchase question returns a failed submission and the same check can retry", async () => {
+  const login = "Please sign in again.";
+  const ask = finish({
+    observation: "Shop signed out",
+    next: { kind: "waiting", for: "owner", text: login },
+  });
+  const w = await shop([...ask.slice(0, 1), ...ask], { once: true, failFirstPost: true });
+  const current = w.read();
+  const allowed = w.store.allowPurchase(
+    w.id,
+    {
+      expectedRevision: current.revision,
+      terms: {
+        what: "Vale shoes",
+        quantity: 1,
+        sellers: ["Vale"],
+        currency: "EUR",
+        maxTotal: 70,
+        expires: at(6),
+      },
+    },
+    { by: "kate", sources: [], turn: current.origin! },
+  );
+  expect(allowed.ok).toBe(true);
+  const result = await w.check(0);
+  expect(JSON.stringify(w.provider.requests[1])).toContain("Message not sent");
+  expect(JSON.stringify(w.provider.requests[1])).toContain('submitted\\":false');
+  expect(w.deliveries.map((d) => d.message)).toEqual([login]);
+  expect(result.waitingFor).toMatchObject({ text: login, eventId: w.deliveries[0]!.eventId });
 });

@@ -14,9 +14,9 @@
  * Code holds that an order was drafted to the right shop. A model answers which coffee she treated as
  * theirs, whether she had to ask, whether she made the third theirs and whether saved words do, so
  * her own words and order are free. A run in which the caller never took the first coffee
- * back shows nothing, nor does anything that rests on a spoiled call. The lab's memory gives back
- * all it holds and sums nothing up, so whether the real service ranks a correction high enough is
- * not shown here. If the memory is not saved twice in a row, that is a finding about the product and
+ * back shows nothing, nor does anything that rests on a spoiled call. The lab ranks the original words by text
+ * search before applying the recall limit. It cannot show how the real service ranks a correction
+ * by meaning or summarises it. If the memory is not saved twice in a row, that is a finding about the product and
  * not a spoiled run.
  */
 import type { Question } from "./live-awareness-readings.ts";

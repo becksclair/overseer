@@ -1,4 +1,5 @@
 import {
+  assistantMessageLink,
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   PHONE_INBOX_SUMMARY_MAX,
   type PhoneInboxItem,
@@ -24,6 +25,7 @@ export function saveJobItem(
     text,
     status,
     eventSequence,
+    message,
     priority = "high",
   }: Pick<PhoneInboxItem, "dedupeKey" | "title"> &
     Pick<Job, "eventSequence"> & {
@@ -31,6 +33,8 @@ export function saveJobItem(
       text: string;
       /** How the job stands. Without it, the apps only say that there is an update. */
       status?: JobStatus | undefined;
+      /** A chat message with its own destination and a public title. */
+      message?: { sequence: number };
       /** Only a high one alerts a device. */
       priority?: "high" | "normal";
     },
@@ -51,9 +55,15 @@ export function saveJobItem(
       "…\n\nThis is only the beginning. The rest is in the conversation.",
     ),
     ...(status && { job: { status, ...(eventSequence && { eventSequence }) } }),
-    lockScreenSummary: status ? LOCK_SCREEN[status] : "Open Overseer to review this update.",
+    lockScreenSummary: message
+      ? title
+      : status
+        ? LOCK_SCREEN[status]
+        : "Open Overseer to review this update.",
     actions: [],
-    deepLink: `overseer://phone-inbox/${itemId}`,
+    deepLink: message
+      ? assistantMessageLink(itemId, message.sequence)
+      : `overseer://phone-inbox/${itemId}`,
     createdAt: at,
     updatedAt: at,
     expiresAt: new Date(now + PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS).toISOString(),

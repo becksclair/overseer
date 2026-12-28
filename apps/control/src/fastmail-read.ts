@@ -123,7 +123,6 @@ export function fastmailRead(config: Selection, dependencies: Dependencies) {
   const { accountId, mailboxId, apiUrl } = selection;
   return {
     bind(isAuthorized: () => boolean): OperatorToolBinding {
-      let started = false;
       return {
         tools: [
           {
@@ -140,8 +139,6 @@ export function fastmailRead(config: Selection, dependencies: Dependencies) {
           const input = inputSchema.safeParse(args);
           if (name !== fastmailReadToolName || !input.success)
             return { kind: "denied", reason: "Invalid Fastmail read request" };
-          if (started) return { kind: "denied", reason: "Fastmail search already attempted" };
-          started = true;
 
           const lifetime = new AbortController();
           const signals = [lifetime.signal, AbortSignal.timeout(deadlineMs)];

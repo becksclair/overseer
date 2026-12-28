@@ -2,11 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { chmod, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  calendarReadOnce,
-  googleCalendarReadToolName,
-  unreadCalendar,
-} from "./google-calendar-read.ts";
+import { googleCalendarReadToolName, unreadCalendar } from "./google-calendar-read.ts";
 import { configureGoogleCalendarRead } from "./personal-read-startup.ts";
 import { rejectionOf, tokenReply } from "./personal-read-fixture.ts";
 
@@ -152,12 +148,17 @@ test("an access token is reused across dispatches only until shortly before it e
   expect(short.tokenRequests).toHaveLength(2);
 });
 
-test("each binding allows one read", async () => {
-  const { configure, tokenRequests } = await fixture();
+test("after a failed Calendar read the same binding can retry and refresh", async () => {
+  const { configure, state, tokenRequests, mcp } = await fixture();
   const binding = configure()!.bind(() => true);
-  await binding.invoke(googleCalendarReadToolName, {}, call);
-  expect(await binding.invoke(googleCalendarReadToolName, {}, call)).toEqual(calendarReadOnce);
-  expect(tokenRequests).toHaveLength(1);
+  const lookup = () => binding.invoke(googleCalendarReadToolName, {}, call);
+  state.calendarFails = true;
+  expect(await lookup()).toMatchObject({ kind: "unavailable" });
+  state.calendarFails = false;
+  expect(await lookup()).toMatchObject({ kind: "untrusted" });
+  expect(await lookup()).toMatchObject({ kind: "untrusted" });
+  expect(mcp.filter(({ message }) => message.method === "tools/call")).toHaveLength(3);
+  expect(tokenRequests).toHaveLength(2);
 });
 
 test.each([
@@ -325,7 +326,7 @@ test.each([
   expect(mcp.length > 0).toBe(accepted);
 });
 
-test("a malformed call does not use the binding's one read", async () => {
+test("a malformed call is refused before a valid read", async () => {
   const { configure, tokenRequests } = await fixture();
   const binding = configure()!.bind(() => true);
   expect(await binding.invoke(googleCalendarReadToolName, { calendarId: "other" }, call)).toEqual({

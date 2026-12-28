@@ -41,6 +41,7 @@ import type {
 import {
   actionApprovalControlMessageSchema,
   alertedCard,
+  assistantMessageSequence,
   analysisCompanionControlMessageSchema,
   analysisReadoutControlMessageSchema,
   analysisSelectResultControlMessageSchema,
@@ -1921,6 +1922,8 @@ async function openAlert(target: { itemId: string } | { cardId: string }) {
   if ("itemId" in target) {
     const snapshot = await desktopPhoneInboxApi.getSnapshot().catch(() => undefined);
     const item = snapshot?.items.find(({ itemId }) => itemId === target.itemId);
+    if (item?.kind === "assistant_message" && item.sessionId)
+      return showInChat(item.sessionId, item);
     const cardId = item && alertedCard(item);
     if (cardId !== undefined && showWaitingCard(cardId)) return;
   }
@@ -1935,7 +1938,7 @@ async function showInChat(sessionId: string, item: PhoneInboxItem) {
   const found = await conversation.find({
     sessionId,
     at: Date.parse(item.createdAt),
-    sequence: item.job?.eventSequence,
+    sequence: item.job?.eventSequence ?? assistantMessageSequence(item),
   });
   if (found === "gone") throw new Error("This is no longer in your conversation.");
   if (found === "unreachable")

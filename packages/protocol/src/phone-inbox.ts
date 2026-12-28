@@ -39,6 +39,7 @@ export const PHONE_INBOX_ITEM_KINDS = [
   "auth_alert",
   "whatsapp",
   "job_result",
+  "assistant_message",
 ] as const;
 
 /** How a job that the owner delegated by voice stands. */
@@ -150,6 +151,34 @@ export type DeviceHealthReport = z.infer<typeof deviceHealthReportSchema>;
 
 export const PhoneInboxItemSchema = phoneInboxItemSchema;
 export type PhoneInboxItem = z.infer<typeof phoneInboxItemSchema>;
+
+/**
+ * Older apps reject the entire snapshot on an unknown kind or field. On disk and on that
+ * wire, use the existing result envelope. Objectives keep their status. The link encodes both the
+ * message kind and its precise destination. Older apps can still show the title and text.
+ */
+export const assistantMessageLink = (itemId: string, sequence: number) =>
+  `overseer://phone-inbox/${itemId}#message-${sequence}`;
+
+export function assistantMessageSequence(item: PhoneInboxItem): number | undefined {
+  if ((item.kind !== "job_result" && item.kind !== "assistant_message") || !item.sessionId) return;
+  const sequence = Number(item.deepLink.split("#message-")[1]);
+  if (
+    Number.isSafeInteger(sequence) &&
+    sequence > 0 &&
+    (!item.job || item.job.eventSequence === sequence) &&
+    item.deepLink === assistantMessageLink(item.itemId, sequence)
+  )
+    return sequence;
+}
+
+/** Decode the complete snapshot before rendering or passing it to a native app. */
+export function inboxForDisplay(snapshot: PhoneInboxSnapshot): PhoneInboxSnapshot {
+  for (const item of snapshot.items) {
+    if (assistantMessageSequence(item)) item.kind = "assistant_message";
+  }
+  return snapshot;
+}
 
 /** The inbox has one item for a card that waits for the owner. Its key says which card. */
 export const cardItemKey = ({ taskId, cardId }: { taskId: string; cardId: string }) =>

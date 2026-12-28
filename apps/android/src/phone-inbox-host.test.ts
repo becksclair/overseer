@@ -167,6 +167,28 @@ describe("createAndroidPhoneInboxHost", () => {
     expect(mounts[0]!.controller.open).not.toHaveBeenCalled();
   });
 
+  it("tapping her message opens that turn even when reconnecting marked it read", async () => {
+    const { mount, mounts } = makeMount();
+    const item = {
+      ...itemSnapshot.items[0]!,
+      sessionId: "desk",
+      kind: "assistant_message" as const,
+      state: "read" as const,
+      deepLink: "overseer://phone-inbox/item-1#message-42",
+    };
+    const showMessage = mock(async () => {});
+    const host = createAndroidPhoneInboxHost({
+      root: makeRoot(),
+      client: makeClient({ getSnapshot: async () => ({ ...snapshot, items: [item] }) }),
+      mount,
+      checkEligibility: () => true,
+      showMessage,
+    });
+    expect(await host.openNotificationTarget(itemTarget)).toBeTrue();
+    expect(showMessage).toHaveBeenCalledWith("desk", item);
+    expect(mounts[0]!.controller.open).not.toHaveBeenCalled();
+  });
+
   it("fails closed on ineligible/error checks and clears cached content on deactivate", async () => {
     const root = makeRoot();
     const client = makeClient();

@@ -17,6 +17,7 @@ import {
   type UsageObserver,
   createAnswerPicker,
   createTandemPicker,
+  createPurchaseJudge,
   createRuleChangeJudge,
   createToolIntentJudge,
   createBackgroundJudge,
@@ -44,6 +45,7 @@ import {
 import { generateOpenAiVoicePreview } from "@overseer/provider-openai/voice-preview";
 import projectPackage from "../../../package.json";
 import { keptForOwner, withoutCredentialsIn } from "./kept-for-owner.ts";
+import { localBrowse } from "./objective-browse.ts";
 import { Ledger } from "./ledger.ts";
 import { clockIn, OwnerClock } from "./owner-clock.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
@@ -146,7 +148,13 @@ import {
 } from "./operator-drivers.ts";
 import { LANES } from "./operator-lanes.ts";
 import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
-import { fcmHandoffPush, fcmPhoneInboxPush, fcmPhoneLineWakePush } from "./handoff-push.ts";
+import { PhoneReadings } from "./phone-readings.ts";
+import {
+  fcmPhoneRefresh,
+  fcmHandoffPush,
+  fcmPhoneInboxPush,
+  fcmPhoneLineWakePush,
+} from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
 import {
   ANTHROPIC_PROVIDER,
@@ -1508,6 +1516,16 @@ async function startDaemon(
       ownerPhoneNumbers: ledger.phoneLineSettings().ownerPhoneNumbers,
     });
   };
+  const unattended: import("./objective-runner.ts").ObjectiveBrain = {
+    brain: brain.manager,
+    model: chatLane.model ?? defaultGeneralSubagentModel,
+    web: (addresses, limit) => ownerWeb(undefined, addresses, limit),
+    ...(!phoneToolsFixture && {
+      search: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
+        ? googlePlaceSearch(process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
+        : photonPlaceSearch(),
+    }),
+  };
   const runtime = await createOperatorRuntime({
     onStopDelayed,
     ownerClock,
@@ -1601,6 +1619,13 @@ async function startDaemon(
     },
     obsidianRead: () => obsidian,
     dashboardRead: () => dashboard,
+    phoneReadings: new PhoneReadings(
+      ledger.database,
+      (id) => phoneLineControl.deviceRole(id) !== "full_line",
+      process.env.OVERSEER_FCM_PROJECT_ID
+        ? fcmPhoneRefresh(process.env.OVERSEER_FCM_PROJECT_ID)
+        : undefined,
+    ),
     ownerConnections: (current) => [
       connectedReads(brainSubagents, pluginMcpPool, current),
       ownerFiles(
@@ -1895,6 +1920,7 @@ async function startDaemon(
     isSessionExcludedFromHindsight: (sessionId, threadGeneration) =>
       isWithheldFromMemory(ledger, { sessionId, threadGeneration }),
     judgeToolIntent,
+    judgePurchase: createPurchaseJudge(decisions),
     judgeRuleChange: createRuleChangeJudge(decisions),
     judgeAskedMessage,
     portableRead: portableMcp?.configuredPortableMcpRead(
@@ -1918,17 +1944,9 @@ async function startDaemon(
     }),
     routineOwner,
     ...(process.env.OVERSEER_OBJECTIVES === "1" && {
-      objectiveBrain: {
-        brain: brain.manager,
-        model: chatLane.model ?? defaultGeneralSubagentModel,
-        web: (addresses, limit) => ownerWeb(undefined, addresses, limit),
-        ...(!phoneToolsFixture && {
-          search: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
-            ? googlePlaceSearch(process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
-            : photonPlaceSearch(),
-        }),
-      },
+      objectiveBrain: { ...unattended, browse: localBrowse() },
     }),
+    messageBrain: unattended,
     handoffPush: process.env.OVERSEER_FCM_PROJECT_ID
       ? fcmHandoffPush(process.env.OVERSEER_FCM_PROJECT_ID)
       : undefined,

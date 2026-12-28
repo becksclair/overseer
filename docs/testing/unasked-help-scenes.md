@@ -2,15 +2,17 @@
 
 These scenes are the acceptance of [ADR 0005](../adr/0005-one-continuous-conversation.md#acceptance), "The lunch message" and "The errand on the way" with their variations, and of scorecard rows K1, K2, K3 and K16. They play with no call open.
 
-**The product cannot wake by itself yet, so no scene can pass for real.** The equipment is proven with hand-made runs: for every scene one run that passes and at least one that fails for the right reason.
+The direct-message scenes use the daemon behind the lab wall. The lab starts a private conversation, disconnects, sends a signed synthetic WhatsApp webhook and checks that the receipt reached dispatch. Every scene also has hand-made examples of a pass and a real failure to test the grader.
+
+The standalone run takes its Brain model and provider credentials from the environment, with the project OpenAI key for reading claims. Set `OVERSEER_VOICE_PURPOSE` to the same value and use the same private `--root` for repeated runs under one dollar limit.
 
 ```sh
 bun test scripts/unasked-scenes.test.ts                      # the equipment, no model, no daemon
-bun scripts/unasked-eval.ts --scene lunch-main --wait 120    # the real daemon, no call
+OVERSEER_VOICE_PURPOSE=lunch bun scripts/unasked-eval.ts --scene lunch-main --wait 120 --limit 2
 bun scripts/unasked-eval.ts --recheck <folder>               # the checks again
 ```
 
-A run against the daemon leaves `run.json`, `report.json` and `judge.json`.
+A run leaves `run.json`, `report.json`, `usage.json` and `judge.json` in the private lab folder. The raw WhatsApp inbox item and a notice for her chat message are separate. A saved notice alone cannot prove push delivery on a phone.
 
 ## Parts
 
@@ -42,23 +44,19 @@ A wake changes nothing, yet "The hours turn out wrong" wants any route or note b
 
 The route itself is checked only as far as the message gives it: stops in an order that can be walked or driven in time. The product has nothing that puts a route on the phone as a thing of its own, so no scene looks for one.
 
-## What the product has to provide
+## What runs now
 
-1. **A wake with no call**, for each cause: an incoming direct message, a change to the calendar or a list, a time she chose, and the start of the day. It goes through the durable run entry point, and one cause wakes her once across reconnects and restarts.
-2. **The off switch**, and no model request for group messages. The lab counts the Brain's requests, from its diagnostics. A wake that asks a model some other way has to be counted too.
-3. **What she would know on a call, without one.** Today the calendar and the location reach the daemon only over a call's connection. The lab offers both as tools of a stand-in connector (`owner-phone`); the product needs its own path, or to accept that one.
-4. **Google Maps** for places, hours on a date (holiday hours, closures, "might differ") and travel times by means of transport, with a way to point it at the stand-in. The lab installs the stand-in as a connector (`google-maps`).
-5. **The connected trace**, readable by the lab: per wake the `Wake` type of `scripts/unasked-trace.ts`. Tool calls need their arguments and results, a silent decision needs its reason, and every message needs its wake's id.
-6. **Delivery** to the chat and as a phone alert of its own kind. Today the only alert the lab sees is the raw WhatsApp message relayed to the phone, which is not a message of hers.
-7. **Subagents that outlive a connection**, with read and look-up rights only, cancelled when they no longer matter.
-8. **A second look.** A shop that shuts after she wrote causes no event. To correct herself she has to choose a time to check again.
+- **One cause.** A direct message starts a read-only turn. The daemon merges a burst and keeps it through a restart until the decision commits. A failed or interrupted first attempt gets one retry with fresh context. The switch under Settings → Chat and group messages are tested with zero model requests. The lab also plays `lunch-list-empty`, `lunch-injection` and `lunch-asked-later`. The last opens a fresh chat after delivery to ask about the shop.
+- **Reads.** The daemon can read a synced vault, installed read-only connectors, a configured calendar and memory without a call. A paired Android phone can share its calendar and location through `read_phone_calendar` and `read_phone_location`. A stale copy includes its age and the time it was taken. The lab provides its own `owner-phone` and `google-maps` connectors for calendar, location, places, hours and journeys. Production place search can request hours. The lab cannot certify the real listing or travel time.
+- **Observation.** A lab subscriber connects the wake to its context, reads, decision, reason, usage and chat event. It records that evidence inside the wall. The product keeps the assistant turn and its sources. A full production trace and lookup workers that outlive a connection remain open.
+- **Delivery.** The assistant's chat message and inbox notice share a destination. Android and desktop can open it in context. Older clients see an ordinary update. Deterministic tests cover restarts during a burst and a lookup, a failed notice save, provider stalls, busy lanes, an interrupted turn, a later call's starting context and the notification target.
 
 ## What the lab does not play yet
 
-Each needs something of the product first, so its hand-made runs are the only proof. The runner refuses these rather than play a different scene under their name:
+The real-model runner refuses these scenarios until it can reproduce them:
 
-- the switch turned off (`lunch-switch-off`), a call already open (`lunch-call-open`), and a restart midway (`lunch-restart`);
-- the owner's later turns (`lunch-asked-later`, `errand-on-foot-correction`);
+- a call already open (`lunch-call-open`) and a restart midway (`lunch-restart`);
+- the owner's later correction (`errand-on-foot-correction`);
 - K16's third wake, with its calendar sync, duplicates, reordering and late results (`lunch-k16-message-and-review`).
 
 It also has no way to start a scheduled review or the start of the day: it can only send messages and change facts. Scenes woken that way run, and pass only once the product chooses that time itself.

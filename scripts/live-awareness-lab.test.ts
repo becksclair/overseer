@@ -17,6 +17,7 @@ import {
   collective,
   daemonEnvironment,
   keptBeside,
+  type LabMemory,
   memorySaved,
   memorySavedIn,
   NoEndToWork,
@@ -143,13 +144,12 @@ test("what was asked is read from the ledger of a running daemon and never writt
 });
 
 /** The daemon's own memory client, and what it saves, on the lab's stand-in for the service. */
-async function remembering(keeps: boolean) {
+async function remembering(
+  keeps: boolean,
+  memories: LabMemory[] = [{ domain: "private", text: "Buys beans at Tollgate." }],
+) {
   const home = await freshTestDirectory("awareness-memory-");
-  const service = await collective(
-    home,
-    [{ domain: "private", text: "Buys beans at Tollgate." }],
-    keeps,
-  );
+  const service = await collective(home, memories, keeps);
   const ledger = new Ledger(join(home, "ledger.sqlite"));
   ledger.operatorDriver = "brain";
   const errors: unknown[] = [];
@@ -188,6 +188,59 @@ async function remembering(keeps: boolean) {
     },
   };
 }
+
+test("the recall endpoint rejects blank queries before searching", async () => {
+  await using memory = await remembering(false);
+  const { env } = memory.service;
+  const response = await fetch(`${env.OVERSEER_HINDSIGHT_DEV_BASE_URL}/ext/overseer/v1/recall`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${env.OVERSEER_HINDSIGHT_DEV_COMPANION_TOKEN}` },
+    body: JSON.stringify({ query: "  ", limit: 40 }),
+    tls: { ca: await Bun.file(env.NODE_EXTRA_CA_CERTS).text() },
+  });
+  expect(response.status).toBe(422);
+  expect(memory.service.queries).toEqual([]);
+});
+
+test("the lab searches the whole bank before the service limit, even on a second query", async () => {
+  const saved = Array.from({ length: 184 }, (_, i) => ({
+    domain: "private" as const,
+    text: `Shop ${i} delivers bread.`,
+  }));
+  const shop = "El café de Mirador se paga en efectivo.";
+  const address = "Mirador entrega en la calle Mayor.";
+  const other = "The nursery keeps tulips in España.";
+  const words = [
+    ...saved,
+    ...[shop, address, other].map((text) => ({ domain: "private" as const, text })),
+  ];
+  for (const size of [40, words.length]) {
+    await using memory = await remembering(false, words.slice(-size));
+    const tools = memory.hindsight.bind({
+      scope: { sessionId: "call", threadGeneration: 1 },
+      trigger: "user",
+      isCurrent: () => true,
+      claimRetain: () => false,
+    });
+    const recall = async (query: string) => {
+      const result = await tools.invoke("memory_recall", { query });
+      if (result.kind !== "recall") throw new Error("Missing recall");
+      if (size === 40) expect(result.value.page).toBeUndefined();
+      else expect(result.value.page).toMatchObject({ partial: true, truncated: true, more: false });
+      return result.value.results.map(({ text }) => text);
+    };
+    expect((await recall("Mirador, CAFE?")).slice(0, 2)).toEqual([shop, address]);
+    expect((await recall("nursery")).at(0)).toBe(other);
+    expect((await recall("España".normalize("NFD"))).at(0)).toBe(other);
+    for (const query of ["xylophone", "¿?!"])
+      expect(await recall(query)).toEqual(
+        words
+          .slice(-size)
+          .slice(0, 40)
+          .map(({ text }) => text),
+      );
+  }
+});
 
 test("what was said is saved through the daemon's own capture, and a later search finds it", async () => {
   await using memory = await remembering(true);

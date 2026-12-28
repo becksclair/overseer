@@ -93,17 +93,19 @@ test("returns only contact-sourced display names that start with the caller's ex
   const { read, requests, tokenReads } = fixture([
     () => Response.json(groupReply()),
     () => Response.json(batchReply()),
+    () => Response.json(groupReply()),
+    () => Response.json(batchReply()),
   ]);
   const binding = read.bind("Priya", () => true);
   expect(binding.tools.map(({ name }) => name)).toEqual([googleContactsReadToolName]);
-  expect(await binding.invoke(googleContactsReadToolName, {}, call)).toEqual(
-    result(["Priya Natarajan", "Priya Natarajan"]),
-  );
-  expect(await binding.invoke(googleContactsReadToolName, {}, call)).toMatchObject({
-    kind: "denied",
-  });
-  expect(tokenReads()).toBe(1);
+  for (let count = 0; count < 2; count++)
+    expect(await binding.invoke(googleContactsReadToolName, {}, call)).toEqual(
+      result(["Priya Natarajan", "Priya Natarajan"]),
+    );
+  expect(tokenReads()).toBe(2);
   expect(requests.map(({ url, init }) => [url, init.method, init.redirect, init.proxy])).toEqual([
+    [groupUrl, "GET", "error", false],
+    [batchUrl(members), "GET", "error", false],
     [groupUrl, "GET", "error", false],
     [batchUrl(members), "GET", "error", false],
   ]);

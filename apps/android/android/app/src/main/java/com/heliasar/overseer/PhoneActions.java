@@ -62,6 +62,7 @@ final class PhoneActions {
 
     JSObject enableCallLocation(boolean enabled) {
         CallLocality.setEnabled(activity, enabled);
+        PhoneReading.syncLocation(activity);
         SecureCredentialPlugin.locationChanged(enabled);
         WearPhoneService.locationChanged(enabled);
         AssistantVoice.locationChanged(enabled);
@@ -329,6 +330,7 @@ final class PhoneActions {
         permissionDialog = false;
         permissionReturned = true;
         CallLocality.notifyChanged();
+        PhoneReading.syncLocation(activity);
         resumeLocationIfReady();
         resumeMotionIfReady();
     }
@@ -372,7 +374,16 @@ final class PhoneActions {
             activity.requestPhoneLocation();
             return;
         }
-        if (contextEnabled() && hasLocationPermission() && canOpenActivity()) locality.get(null);
+        if (contextEnabled() && hasLocationPermission() && canOpenActivity()) {
+            if (!granted(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                    && !preferences().getBoolean("background-offered", false)) {
+                preferences().edit().putBoolean("background-offered", true).apply();
+                permissionDialog = true;
+                activity.offerBackgroundLocation();
+                return;
+            }
+            locality.get(null);
+        }
         var waiting = new ArrayList<>(startupOffers);
         startupOffers.clear();
         for (var done : waiting) done.accept(locationPreferences());
@@ -397,8 +408,10 @@ final class PhoneActions {
         final Consumer<JSObject> finish;
         final long deadline = SystemClock.elapsedRealtime() + 30_000;
         final Runnable timeout = () -> end(unavailable("Timed out waiting for a current phone location."));
+        final String pairing = SecureCredentialPlugin.pairing(activity);
         final PhoneLocationFix fix = new PhoneLocationFix(main, (value, error) -> {
             if (value == null) { end(unavailable(error)); return; }
+            PhoneReading.observed(activity, pairing, value);
             JSObject result = new JSObject().put("status", "location").put("latitude", value.getLatitude())
                 .put("longitude", value.getLongitude());
             if (value.hasAccuracy()) result.put("accuracyMeters", (double) value.getAccuracy());

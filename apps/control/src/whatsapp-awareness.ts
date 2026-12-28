@@ -363,7 +363,12 @@ export function unseenWhatsApp(ledger: Ledger, updates: WhatsAppUpdate[]) {
   return updates.filter((u) => !delivered.get(u.key, Date.now()));
 }
 
-export function recordWhatsApp(ledger: Ledger, update: WhatsAppUpdate, priority: boolean) {
+export function recordWhatsApp(
+  ledger: Ledger,
+  update: WhatsAppUpdate,
+  priority: boolean,
+  wakes?: { offer(update: WhatsAppUpdate): void },
+) {
   const now = Date.now();
   const { key: itemId, title, summary, time: createdAt } = update;
   return ledger.database
@@ -396,6 +401,7 @@ export function recordWhatsApp(ledger: Ledger, update: WhatsAppUpdate, priority:
         expiresAt: new Date(expires).toISOString(),
         dedupeKey: itemId,
       });
+      wakes?.offer(update);
       return true;
     })
     .immediate();
