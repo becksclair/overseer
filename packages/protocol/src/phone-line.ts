@@ -175,9 +175,28 @@ export const phoneLineSettingsSchema = z
     ),
     allowBluetoothListenIn: z.boolean().default(DEFAULT_PHONE_LINE_SETTINGS.allowBluetoothListenIn),
     hasOwnerPassphrase: z.boolean(),
+    routing: z
+      .strictObject({
+        environmentFullLineDeviceId: phoneLineDeviceIdSchema.nullable(),
+        unavailable: z.array(phoneLineDeviceIdSchema),
+        choices: z.array(
+          z.strictObject({
+            deviceId: z.uuid(),
+            displayName: z.string(),
+            verified: z.boolean(),
+          }),
+        ),
+      })
+      .optional(),
   })
   .strict();
 
+export const phoneLineChoiceSchema = z.strictObject({
+  expectedRevision: z.number().int().positive(),
+  deviceId: z.uuid(),
+});
+
+export type MainPhoneChoice = z.infer<typeof phoneLineChoiceSchema>;
 export type PhoneLineSettings = z.infer<typeof phoneLineSettingsSchema>;
 
 /**

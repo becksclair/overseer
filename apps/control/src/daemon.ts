@@ -1909,7 +1909,8 @@ async function startDaemon(
     },
     createAndroidEnrollmentTicket: (request) => ledger.createAndroidEnrollmentTicket(request),
     createAndroidEnrollmentQr: issueEnrollmentQr,
-    exchangeAndroidEnrollment: (request) => ledger.enrollAndroidDevice(request),
+    exchangeAndroidEnrollment: (request, environmentId) =>
+      ledger.enrollAndroidDevice(request, Date.now(), environmentId),
     listAndroidDevices: () => ledger.androidDevices(),
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
     backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",

@@ -397,6 +397,7 @@ export {
   phoneLineNativeAudioTxStrategySchema,
   phoneLineOutboundDeviceRoleSchema,
   phoneLinePassphraseInputSchema,
+  phoneLineChoiceSchema,
   phoneLineSettingsSchema,
   phoneLineSettingsUpdateSchema,
   phoneLineTakeOverRequestSchema,
@@ -409,6 +410,7 @@ export {
 export { isSignOfLife } from "./signs-of-life.ts";
 export type {
   ActivePhoneCallSnapshot,
+  MainPhoneChoice,
   PhoneLineAudioBackend,
   PhoneLineAuthState,
   PhoneLineCallPhase,
@@ -746,6 +748,11 @@ export const androidEnrollmentExchangeSchema = z
     deviceId: z.uuid(),
     displayName: z.string().trim().min(1).max(80),
     credential: z.string().min(43).max(256),
+    canCall: z.boolean().optional(),
+    phoneKey: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
   })
   .strict();
 

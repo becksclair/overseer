@@ -1,3 +1,4 @@
+import { renderPhoneChoice } from "@overseer/ui/phone-choice";
 import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer/ui/voice-defaults";
 import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
 import { mountChatPreferences, mountChatTimeline, type ChatTimelineRow } from "@overseer/ui/chat";
@@ -1028,7 +1029,7 @@ function populatePhoneLineDeviceSelect(
     );
   }
   if (selectedId && !activeDevices.some((device) => device.deviceId === selectedId)) {
-    option(selectElement, selectedId, `${selectedId} (saved)`);
+    option(selectElement, selectedId, `${phoneLineDeviceLabel(selectedId)} (unavailable)`);
   }
   selectElement.value = selectedId ?? "";
   refreshEnhancedSelect(selectElement);
@@ -1199,13 +1200,20 @@ const phoneLineSettings = phoneLineSettingsForm({
     populatePhoneLineDeviceSelect(
       phoneFullLineDeviceSelect,
       setting.fullLineDeviceId,
-      "None (environment default)",
+      setting.routing?.environmentFullLineDeviceId
+        ? `Environment · ${phoneLineDeviceLabel(setting.routing.environmentFullLineDeviceId)}`
+        : "None (environment default)",
     );
     populatePhoneLineDeviceSelect(
       phoneOutboundCompanionDeviceSelect,
       setting.outboundCompanionDeviceId,
       "None",
     );
+    renderPhoneChoice(element("#phone-choice"), setting, async (choice) => {
+      const result = await window.overseer.settings.chooseMainPhone(choice);
+      await refreshPhoneLineSettings();
+      if (!result.available) throw new Error(result.reason);
+    });
     phoneDefaultOutboundRoleSelect.value = setting.defaultOutboundDeviceRole;
     refreshEnhancedSelect(phoneDefaultOutboundRoleSelect);
     phoneAllowBluetoothListenInInput.checked = setting.allowBluetoothListenIn;
@@ -1347,6 +1355,7 @@ phoneLineRetryButton.addEventListener("click", () => {
 });
 function markPhoneLineDraft() {
   if (!phoneLineSettings.edit()) return;
+  element<HTMLElement>("#phone-choice").hidden = true;
   phoneLineDiscard.hidden = false;
   setPhoneLineNote("Unapplied changes");
 }

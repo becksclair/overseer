@@ -125,7 +125,7 @@ async function mount(
     revision: 1,
     hasOwnerPassphrase: false,
   };
-  await renderAndroidPhoneLineSettings({
+  const updateRouting = await renderAndroidPhoneLineSettings({
     root: root as unknown as HTMLElement,
     resultOutput: result as unknown as HTMLElement,
     personas: [{ id: "marta-public", displayName: "Marta", revision: 1, audience: "public" }],
@@ -150,6 +150,8 @@ async function mount(
   };
   return {
     root,
+    updateRouting,
+    settings,
     result,
     puts,
     button: (text: string) => find((node) => node.tag === "button" && node.textContent === text),
@@ -165,6 +167,24 @@ async function mount(
     },
   };
 }
+
+test("choosing a phone keeps the current settings draft and saves against the new revision", async () => {
+  const form = await mount();
+  form.field("Answer ring delay (rings)").value = "4";
+  const outboundCompanionDeviceId = crypto.randomUUID();
+  form.updateRouting?.({
+    ...form.settings,
+    revision: 2,
+    outboundCompanionDeviceId,
+    defaultOutboundDeviceRole: "outbound_companion",
+  });
+  await form.submit();
+  expect(form.puts[0]).toMatchObject({
+    expectedRevision: 2,
+    answerRingDelay: 4,
+    outboundCompanionDeviceId,
+  });
+});
 
 test("device controls update in place and keep the unsaved draft", async () => {
   const form = await mount();

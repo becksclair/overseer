@@ -891,3 +891,13 @@ button:active:not(:disabled) {
 :root[data-platform="ipad"] .task-form :is(textarea, .question-card input[type="text"]) {
   font-size: 1rem;
 }
+
+#phone-choice {
+  flex: none;
+  max-height: 35dvh;
+  overflow: auto;
+  margin: 0 0.75rem 0.5rem;
+}
+.chat-drawer[data-open="false"] #phone-choice {
+  display: none;
+}

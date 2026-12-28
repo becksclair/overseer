@@ -89,9 +89,11 @@ import "@overseer/ui/settings-workspace.css";
 import { mountSettingsWorkspace } from "@overseer/ui/settings-workspace";
 import {
   type ClientDeliveryControlClientMessage,
+  type MainPhoneChoice,
   type PhoneLineSettings,
   type PhoneLineSettingsUpdate,
 } from "@overseer/protocol";
+import { renderPhoneChoice } from "@overseer/ui/phone-choice";
 import { renderAndroidPhoneLineSettings } from "./phone-line-settings.ts";
 import { PhoneLineController } from "./phone-line-controller.ts";
 import { AndroidVoiceLifecycle, voiceRefusal } from "./voice-lifecycle.ts";
@@ -262,6 +264,7 @@ type NativeBridge = {
   getOwnWriting(): Promise<unknown>;
   putOwnWriting(options: import("@overseer/protocol").OwnWritingUpdate): Promise<unknown>;
   getPhoneLineSettings(): Promise<PhoneLineSettings>;
+  chooseMainPhone(choice: MainPhoneChoice): Promise<PhoneLineSettings>;
   putPhoneLineSettings(options: PhoneLineSettingsUpdate): Promise<PhoneLineSettings>;
   connectControl(options: {
     mode: "start" | "resume";
@@ -362,15 +365,62 @@ const phoneLineController =
     ? new PhoneLineController({ onError: () => undefined })
     : undefined;
 let latestPhoneLineSettings: PhoneLineSettings | undefined;
-async function refreshPhoneLineRoleAndSync(): Promise<void> {
-  if (!enrolled || !phoneLineController) return;
+let updatePhoneForm: Awaited<ReturnType<typeof renderAndroidPhoneLineSettings>>;
+async function refreshPhoneLineRoleAndSync(paired = false): Promise<void> {
+  const here = androidDeviceId;
+  if (!enrolled || !phoneLineController || !here) return;
   try {
-    const settings =
-      latestPhoneLineSettings ?? (await Native.getPhoneLineSettings().catch(() => undefined));
-    if (settings) latestPhoneLineSettings = settings;
-    await phoneLineController.refreshRoleAndSync(settings);
+    const settings = await Native.getPhoneLineSettings().catch(() => latestPhoneLineSettings);
+    if (here !== androidDeviceId || !enrolled) return;
+    if (settings) await applyPhoneRouting(settings, here, paired);
+    await phoneLineController.refreshRoleAndSync(latestPhoneLineSettings);
   } catch {
     // Phone-line sync is best-effort and never blocks regular Android app startup.
+  }
+}
+
+async function applyPhoneRouting(settings: PhoneLineSettings, here: string, paired: boolean) {
+  if (latestPhoneLineSettings && settings.revision < latestPhoneLineSettings.revision) return;
+  latestPhoneLineSettings = settings;
+  const banner = $("#phone-choice");
+  const choose = async (choice: MainPhoneChoice) => {
+    if (here !== androidDeviceId || !enrolled) return;
+    let saved;
+    try {
+      saved = await Native.chooseMainPhone(choice);
+    } catch (error) {
+      if (["HTTP_403", "HTTP_409"].includes((error as { code: string }).code))
+        void refreshPhoneLineRoleAndSync();
+      throw error;
+    }
+    if (here !== androidDeviceId || !enrolled) return;
+    await applyPhoneRouting(saved, here, false);
+    updatePhoneForm?.(saved);
+    deactivatePhoneInbox("Phone line role changed.");
+    void phoneInboxHost?.sync().then(phoneInboxOpener.run);
+    setResult("Main phone saved.");
+  };
+  renderPhoneChoice($("#phone-choice-settings"), settings, choose, { here });
+  banner.hidden = true;
+  if (settings.routing?.choices.length && localStorage.getItem("phone-choice-later") !== here) {
+    renderPhoneChoice(banner, settings, choose, {
+      here,
+      later() {
+        localStorage.setItem("phone-choice-later", here);
+        banner.hidden = true;
+        setResult("Choose a phone later in Phone line settings.");
+      },
+    });
+  }
+  const fullLine = settings.fullLineDeviceId ?? settings.routing?.environmentFullLineDeviceId;
+  if (settings.outboundCompanionDeviceId === here && fullLine !== here) {
+    if (localStorage.getItem("phone-setup") === here) {
+      await phoneLineController?.configureCompanionMode(true);
+      localStorage.removeItem("phone-setup");
+    }
+    if (paired) setResult("This phone is set up for outgoing calls.");
+  } else if (paired && fullLine === here) {
+    setResult("This phone is set up for the full line.");
   }
 }
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
@@ -1379,7 +1429,7 @@ const signOut = createSignOut({
   ],
   endCall,
   unenroll: () => Native.revoke({ local: true }),
-  show: showApp,
+  show: () => Native.status().then(displayApp),
 });
 /** The daemon does not know this enrolment any more. */
 function removed(enrolment: string | undefined) {
@@ -2946,20 +2996,20 @@ async function loadSettings() {
   showDefaultAssistantName();
   const phoneLineRoot = $("#phone-line-settings");
   const phoneLineResult = $("#phone-line-settings-result");
-  await renderAndroidPhoneLineSettings({
+  updatePhoneForm = await renderAndroidPhoneLineSettings({
     root: phoneLineRoot,
     enhance: enhanceNativeSelects,
     resultOutput: phoneLineResult,
     personas: capabilities.personas,
     get: async () => {
       const settings = await Native.getPhoneLineSettings();
-      latestPhoneLineSettings = settings;
       void phoneLineController?.syncSettings(settings).catch(() => undefined);
       return settings;
     },
     put: async (body) => {
       const settings = await Native.putPhoneLineSettings(body);
-      latestPhoneLineSettings = settings;
+      if (androidDeviceId && phoneLineController)
+        await applyPhoneRouting(settings, androidDeviceId, false);
       deactivatePhoneInbox("Phone line settings changed.");
       void phoneInboxHost?.sync().then(phoneInboxOpener.run);
       void phoneLineController?.syncSettings(settings).catch(() => undefined);
@@ -3109,10 +3159,6 @@ defaultAssistantAccess.addEventListener("click", () => {
   void Native.defaultAssistantAccess({ settings: true }).catch(showError);
 });
 
-function showApp() {
-  return Native.status().then(displayApp);
-}
-
 /** iPadOS draws the menu of a dropdown itself, and would follow its own light or dark mode. */
 function syncNativeAppearance() {
   if (isIPad) void Native.setAppearance({ appearance: currentAppearance() }).catch(() => {});
@@ -3247,7 +3293,7 @@ function openChat() {
   void legConnection.check();
 }
 
-async function displayApp(status: EnrollmentStatus) {
+async function displayApp(status: EnrollmentStatus, paired = false) {
   if (status.enrolled && signOut.hasLeft(status.deviceId)) {
     void Native.revoke({ local: true }).catch(() => undefined);
     status = { ...status, enrolled: false };
@@ -3272,10 +3318,12 @@ async function displayApp(status: EnrollmentStatus) {
   if (!enrolled) syncSystemBars(callField);
   serviceOrigin = enrolled ? status.origin : undefined;
   if (enrolled && phoneLineController) {
-    // Only connect the phone-line bridge on dedicated devices holding ROLE_DIALER,
-    // and re-sync answerRingDelay immediately when the role is held.
-    void refreshPhoneLineRoleAndSync();
+    if (paired && androidDeviceId) localStorage.setItem("phone-setup", androidDeviceId);
+    void refreshPhoneLineRoleAndSync(paired);
   } else {
+    $("#phone-choice").hidden = true;
+    $("#phone-choice-settings").hidden = true;
+    updatePhoneForm = undefined;
     latestPhoneLineSettings = undefined;
     void phoneLineController?.stop().catch(() => undefined);
   }
@@ -3375,7 +3423,7 @@ scanButton.addEventListener("click", () => {
         // Nothing of an earlier enrolment goes on in the new one.
         forgetUnsent();
         surfacedOutcomes.clear();
-        return showApp();
+        return Native.status().then((status) => displayApp(status, true));
       },
       (error) => {
         if (error?.code === "NO_SCAN_RESULT") $("#scan-label").textContent = "Scan again";

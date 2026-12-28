@@ -203,6 +203,7 @@ if (regionOverlay) {
       workerProfiles: () => ipcRenderer.invoke("settings-workers-get"),
       saveWorkerProfiles: (body: unknown) => ipcRenderer.invoke("settings-workers-put", body),
       phoneLine: () => ipcRenderer.invoke("settings-phone-line-get"),
+      chooseMainPhone: (body: unknown) => ipcRenderer.invoke("settings-phone-choice", body),
       updatePhoneLine: (body: unknown) => ipcRenderer.invoke("settings-phone-line-put", body),
     },
     phoneLineLive: {

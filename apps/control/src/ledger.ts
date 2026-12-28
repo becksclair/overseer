@@ -1,3 +1,4 @@
+import { pairPhone } from "./phone-pairing.ts";
 import { clockIn } from "./owner-clock.ts";
 import { wasSent } from "./said-elsewhere.ts";
 import { mayHaveActed } from "./work-on-record.ts";
@@ -1851,7 +1852,18 @@ export class Ledger {
         settleRecapReads(this.database);
         this.database.exec("PRAGMA user_version = 88");
       });
-    if (version < 93) this.database.exec("PRAGMA user_version = 93");
+    if (version < 94)
+      this.transaction(() => {
+        this.database.exec(`
+          CREATE TABLE IF NOT EXISTS phone_pairings (
+            device_id TEXT PRIMARY KEY REFERENCES android_devices(device_id),
+            phone_key TEXT,
+            can_call INTEGER NOT NULL,
+            pending INTEGER NOT NULL DEFAULT 0
+          ) STRICT;
+          PRAGMA user_version = 94;
+        `);
+      });
   }
 
   /** Returns false if the move failed. The ledger then keeps the version it had before. */
@@ -2979,8 +2991,18 @@ export class Ledger {
     return this.#androidEnrollment.createAndroidEnrollmentTicket(request, now);
   }
 
-  enrollAndroidDevice(request: AndroidEnrollmentExchange, now = Date.now()): EnrolledAndroidDevice {
-    return this.#androidEnrollment.enrollAndroidDevice(request, now);
+  enrollAndroidDevice(
+    request: AndroidEnrollmentExchange,
+    now = Date.now(),
+    environmentId: string | null = null,
+  ): EnrolledAndroidDevice & { replacedDeviceId?: string } {
+    if (request.canCall === undefined)
+      return this.#androidEnrollment.enrollAndroidDevice(request, now);
+    return this.transaction(() => {
+      const device = this.#androidEnrollment.enrollAndroidDevice(request, now);
+      const replacedDeviceId = pairPhone(this, request, environmentId, now);
+      return replacedDeviceId ? { ...device, replacedDeviceId } : device;
+    });
   }
 
   authenticateAndroidDevice(credential: string): EnrolledAndroidDevice | undefined {

@@ -306,7 +306,7 @@ export async function renderAndroidPhoneLineSettings(options: {
   getCompanionStatus?: () => Promise<CompanionModeStatus | null>;
   configureCompanionMode?: (enabled: boolean) => Promise<CompanionModeStatus | null>;
   configureAllowBluetoothListenIn?: (allow: boolean) => Promise<unknown>;
-}): Promise<void> {
+}): Promise<((saved: PhoneLineSettings) => void) | undefined> {
   const { root, resultOutput, personas } = options;
   let current: PhoneLineSettings;
   let nativeAudioStatus: NativeAudioStatus | null = null;
@@ -818,4 +818,9 @@ export async function renderAndroidPhoneLineSettings(options: {
   };
 
   render();
+  return (saved) => {
+    if (saved.revision !== current.revision + 1) return;
+    current = saved;
+    refreshStatus();
+  };
 }

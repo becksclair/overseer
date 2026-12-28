@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.media.AudioRecordingConfiguration;
@@ -19,6 +20,7 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
+import android.telephony.TelephonyManager;
 import android.util.Base64;
 import androidx.annotation.NonNull;
 import androidx.activity.result.ActivityResult;
@@ -42,7 +44,9 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.net.URLEncoder;
 import java.security.KeyStore;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.HexFormat;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -705,6 +709,21 @@ public class SecureCredentialPlugin extends Plugin {
             });
     }
 
+    static boolean canCall(boolean calling, boolean watch, String hardware, String product, String fingerprint) {
+        return calling && !watch
+            && !hardware.contains("ranchu") && !hardware.contains("goldfish")
+            && !hardware.contains("cuttlefish") && !hardware.contains("vbox")
+            && !product.startsWith("sdk") && !product.startsWith("aosp_cf")
+            && !fingerprint.startsWith("generic") && !fingerprint.contains("/sdk_");
+    }
+
+    static String phoneKey(String androidId) throws Exception {
+        if (androidId == null || androidId.isBlank()) return null;
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(
+            ("overseer:phone:" + androidId).getBytes(StandardCharsets.UTF_8));
+        return HexFormat.of().formatHex(digest);
+    }
+
     private void enroll(PluginCall call, String payload) {
         io.execute(() -> {
             DeviceConfig pending = null;
@@ -722,6 +741,22 @@ public class SecureCredentialPlugin extends Plugin {
                 body.put("deviceId", pending.deviceId());
                 body.put("displayName", pending.displayName());
                 body.put("credential", pending.credential());
+                PackageManager packages = getContext().getPackageManager();
+                TelephonyManager telephony = getContext().getSystemService(TelephonyManager.class);
+                boolean calling = canCall(
+                    packages.hasSystemFeature(PackageManager.FEATURE_TELEPHONY_CALLING)
+                        && telephony != null && telephony.isDeviceVoiceCapable(),
+                    packages.hasSystemFeature(PackageManager.FEATURE_WATCH),
+                    Build.HARDWARE, Build.PRODUCT, Build.FINGERPRINT);
+                body.put("canCall", calling);
+                if (calling) {
+                    try {
+                        String id = Settings.Secure.getString(getContext().getContentResolver(), Settings.Secure.ANDROID_ID);
+                        body.put("phoneKey", phoneKey(id));
+                    } catch (SecurityException unavailable) {
+                        // Pair without claiming a previous phone.
+                    }
+                }
                 Request request = new Request.Builder()
                     .url(endpoint(pending, "/v1/android/enroll"))
                     .post(RequestBody.create(body.toString(), Clients.JSON))
@@ -1380,7 +1415,13 @@ public class SecureCredentialPlugin extends Plugin {
         runHttp(call, "/v1/settings/standing-instructions", "PUT", call.getData());
     }
 
-    @PluginMethod public void getPhoneLineSettings(PluginCall call) { runHttp(call, "/v1/settings/phone-line", "GET", null); }
+    @PluginMethod public void getPhoneLineSettings(PluginCall call) {
+        runHttp(call, phoneSettingsIo, () -> execute(config(), "/v1/settings/phone-line?pairing=1", "GET", null));
+    }
+
+    @PluginMethod public void chooseMainPhone(PluginCall call) {
+        runHttp(call, "/v1/settings/phone-line", "POST", call.getData());
+    }
 
     @PluginMethod
     public void putPhoneLineSettings(PluginCall call) {
@@ -1391,7 +1432,7 @@ public class SecureCredentialPlugin extends Plugin {
         }
         try {
             JSONObject body = new JSONObject(call.getData().toString());
-            runHttp(call, "/v1/settings/phone-line", "PUT", body);
+            runHttp(call, phoneSettingsIo, () -> execute(config(), "/v1/settings/phone-line?pairing=1", "PUT", body));
         } catch (Exception error) {
             call.reject("Phone line settings update failed", "INVALID_ARGUMENT", error);
         }
