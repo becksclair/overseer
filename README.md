@@ -1260,7 +1260,7 @@ Markdown paths relative to that directory, for example
 discovery configuration leaves exact reads available.
 
 Discovery scans only the listed notes for a literal of up to 128 UTF-8 bytes, in
-upper and lower case alike. It can scan once per admitted request and returns at most five
+upper and lower case alike. Each search returns at most five
 relative paths. An incomplete result means a candidate could not be inspected
 or a result limit was reached. An empty result only covers the configured list.
 A subsequent exact read checks the selected note again.

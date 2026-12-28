@@ -299,14 +299,15 @@ test.each([5, 6])("discovery reports coverage when %i listed notes match", async
     pathsJson: JSON.stringify(paths),
     onInvalid: () => {},
   });
-  expect(
-    await reader!.bind(() => true)!.invoke(obsidianFindNotesToolName, { query: "[topic]" }, call),
-  ).toMatchObject({
-    data: { coverage: "configured-paths", paths: paths.slice(0, 5), incomplete: count > 5 },
+  const binding = reader!.bind(() => true)!;
+  expect(await binding.invoke(obsidianFindNotesToolName, { query: "[topic]" }, call)).toMatchObject(
+    {
+      data: { coverage: "configured-paths", paths: paths.slice(0, 5), incomplete: count > 5 },
+    },
+  );
+  expect(await binding.invoke(obsidianFindNotesToolName, { query: ".*" }, call)).toMatchObject({
+    data: { coverage: "configured-paths", paths: [], incomplete: false },
   });
-  expect(
-    await reader!.bind(() => true)!.invoke(obsidianFindNotesToolName, { query: ".*" }, call),
-  ).toMatchObject({ data: { coverage: "configured-paths", paths: [], incomplete: false } });
 });
 
 test("discovery caps the serialized paths before escaping can enlarge the output", async () => {
@@ -325,7 +326,7 @@ test("discovery caps the serialized paths before escaping can enlarge the output
   });
 });
 
-test("one discovery attempt can start per binding, and revocation suppresses the scan", async () => {
+test("revocation stops concurrent searches before either opens a second note", async () => {
   using local = fixture();
   local.put(notePath, noteText);
   local.put("Second.md", noteText);
@@ -334,6 +335,7 @@ test("one discovery attempt can start per binding, and revocation suppresses the
     onInvalid: () => {},
   });
   let allowed = true;
+  let visits = 0;
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const openFile = ContainedDirectory.prototype.openFile;
@@ -342,7 +344,7 @@ test("one discovery attempt can start per binding, and revocation suppresses the
     path,
   ) {
     const file = await openFile.call(this, path);
-    entered.resolve();
+    if (++visits === 2) entered.resolve();
     await release.promise;
     return file;
   });
@@ -356,16 +358,13 @@ test("one discovery attempt can start per binding, and revocation suppresses the
     }
     expect(opened).not.toHaveBeenCalled();
     const invoke = () => binding.invoke(obsidianFindNotesToolName, { query: "Synthetic" }, call);
-    const pending = invoke();
+    const pending = Promise.all([invoke(), invoke()]);
     await entered.promise;
-    expect(await invoke()).toEqual({
-      kind: "denied",
-      reason: "Obsidian discovery already attempted",
-    });
     allowed = false;
     release.resolve();
-    expect(await pending).toEqual({ kind: "denied", reason: "Tool binding is no longer active" });
-    expect(opened).toHaveBeenCalledTimes(1);
+    for (const result of await pending)
+      expect(result).toEqual({ kind: "denied", reason: "Tool binding is no longer active" });
+    expect(opened).toHaveBeenCalledTimes(2);
   } finally {
     release.resolve();
     opened.mockRestore();
