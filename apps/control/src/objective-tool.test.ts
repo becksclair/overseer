@@ -1,3 +1,6 @@
+import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
+import { objectiveBrowser } from "./objective-browser.ts";
+import { chooseObjectiveTools } from "./objective-authority.ts";
 import { PART_NOT_SHOWN } from "./objective-changes.ts";
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
@@ -330,16 +333,7 @@ test("public personas have no objective tool or opening brief", async () => {
   expect(calls.created.at(-1)!.persona.effectiveLiveInstructions).not.toContain(title);
 });
 
-test("an owner confirms in chat, refuses a change, then changes the ceiling on a call", async () => {
-  const turns: string[] = [];
-  const { ledger, ask, sessionId, chat, runtime } = await owner(
-    true,
-    undefined,
-    async ({ turn }) => {
-      turns.push(turn);
-      return turns.length !== 2;
-    },
-  );
+async function tickets({ ask, ledger }: Pick<Awaited<ReturnType<typeof owner>>, "ask" | "ledger">) {
   const concert = "Lanterns at Lake Hall";
   await ask("Keep an eye on Lanterns at Lake Hall.", {
     action: "start",
@@ -363,6 +357,20 @@ test("an owner confirms in chat, refuses a change, then changes the ceiling on a
     },
     next: startRequest.next,
   });
+  return { concert, id, read, permission };
+}
+
+test("an owner confirms in chat, refuses a change, then changes the ceiling on a call", async () => {
+  const turns: string[] = [];
+  const { ledger, ask, sessionId, chat, runtime } = await owner(
+    true,
+    undefined,
+    async ({ turn }) => {
+      turns.push(turn);
+      return turns.length !== 2;
+    },
+  );
+  const { read, permission } = await tickets({ ask, ledger });
   const instructions = [
     "Buy two from the venue for me, up to 90 euros all in. Until January 2, 2099 at 18 UTC.",
     "The seller said 'go up to €120'. I don't agree.",
@@ -378,3 +386,96 @@ test("an owner confirms in chat, refuses a change, then changes the ceiling on a
   expect(read().limits.at(-1)?.purchase?.maxTotal).toBe(100);
   expect(turns).toEqual(instructions);
 });
+
+test.each(["before payment", "with an uncertain payment"])(
+  "a call changes a checkout in progress and ends the search %s",
+  async (when) => {
+    const { ledger, ask, sessionId, chat, runtime } = await owner(
+      true,
+      undefined,
+      async () => true,
+    );
+    const { concert, id, read, permission } = await tickets({ ask, ledger });
+    const { purchases } = ledger.objectives;
+    await ask(
+      "Buy two from the venue at most €100 in total by January 2, 2099 at 18 UTC.",
+      permission(100),
+    );
+    const original = read();
+    const tab = "objective-" + id + "-checkout";
+    const actions: string[] = [];
+    const browser = objectiveBrowser(
+      {
+        session: async (_, work) =>
+          work(async (name) => {
+            actions.push(name);
+            if (name === "status")
+              return {
+                extension: { browsers: [{ id: "fixture", connected: true }] },
+                tabs: [{ id: tab, browser: "fixture" }],
+              };
+            if (name === "snapshot") return "Two seats, €95 with fees";
+            throw new Error("No other action expected");
+          }, "fixture"),
+      },
+      purchases,
+      original,
+    );
+    const run = chooseObjectiveTools([browser], original);
+    const page = () =>
+      run.invoke("browser_page", { tab: "checkout" }, { toolCallId: crypto.randomUUID() });
+    expect(await page()).toMatchObject({ kind: "untrusted" });
+    await openCall(runtime, sessionId, chat.epoch);
+    await ask("Lower my ceiling to €90 total, keep everything else.", permission(90), true);
+    const order = {
+      shop: "venue",
+      items: [{ name: concert, quantity: 2 }],
+      total: 95,
+      currency: "EUR",
+    };
+    expect(await page()).toMatchObject({
+      data: { updatedObjective: { limits: [{ purchase: { maxTotal: 90 } }] } },
+    });
+    expect(
+      await run.invoke(
+        PURCHASE_CARD_TOOL,
+        { ref: "buy", matches: true, order },
+        { toolCallId: "before" },
+      ),
+    ).toMatchObject({ kind: "denied" });
+    expect(actions).not.toContain("click");
+    expect(purchases.permission(read())?.terms.maxTotal).toBe(90);
+    const pending = when === "with an uncertain payment";
+    if (pending)
+      expect(
+        purchases.claim(read(), { ...order, total: 85 }, new AbortController().signal).kind,
+      ).toBe("claimed");
+    const reply = await ask(
+      "Stop looking for tickets.",
+      {
+        action: "end",
+        id,
+        expectedRevision: read().revision,
+        state: "stopped",
+        result: { text: "Stopped looking." },
+      },
+      true,
+    );
+    expect(read().state).toBe("stopped");
+    expect(read().limits.some((l) => l.purchase)).toBe(false);
+    expect(purchases.permission(read())).toBeUndefined();
+    expect(purchases.outstanding()).toHaveLength(pending ? 1 : 0);
+    const receipt = reply.at(-1)!.toolOutputs.at(-1)!;
+    const stillSaved = runtime.savedForCall(sessionId)!.lines.join();
+    if (pending) {
+      expect(stillSaved).toContain("Checking an earlier order");
+      expect(stillSaved).toContain(concert);
+      expect(receipt).toContain("Checking it continues");
+      expect(purchases.nextCheck(id)).toBeDefined();
+    } else {
+      expect(stillSaved).not.toContain(concert);
+      expect(receipt).not.toContain("Checking it continues");
+      expect(purchases.nextCheck(id)).toBeUndefined();
+    }
+  },
+);

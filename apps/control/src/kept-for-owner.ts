@@ -41,11 +41,23 @@ export function savedOnCall(
     );
   if (routines.hasMore) lines.push("Other routines not shown");
   const thread = new ThreadObjectives(ledger, { sessionId, lane: "work" });
-  const searches = withObjectives
-    ? ledger.objectives.list({ isOpen: true }).flatMap(({ id }) => thread.read(id) ?? [])
-    : [];
+  // Ending an objective withdraws permission. An earlier order can still owe a receipt.
+  const pending = new Set(
+    withObjectives ? ledger.objectives.purchases.outstanding().map(({ id }) => id) : [],
+  );
+  const open = new Set(
+    withObjectives ? ledger.objectives.list({ isOpen: true }).map(({ id }) => id) : [],
+  );
+  const searches = [...new Set([...open, ...pending])].flatMap((id) => thread.read(id) ?? []);
   for (const { objective } of searches) {
-    const { title, goal, limits, state, nextWakeAt } = objective;
+    const { id, title, goal, limits, state, nextWakeAt } = objective;
+    if (pending.has(id) && !objective.isUnconfirmed)
+      lines.push(
+        withoutCredentials(
+          "Checking an earlier order, outcome unknown: " + JSON.stringify({ title, state }),
+        ),
+      );
+    if (!open.has(id)) continue;
     lines.push(
       withoutCredentials(
         "Ongoing objective " +
