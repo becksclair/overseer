@@ -74,7 +74,9 @@ const counted: Record<string, Record<string, number>> = {};
 for (const { turn, intent, answer } of results) {
   const { group, goes, said, onMac, activeTask } = turn;
   const isCorrection =
-    answer?.changesKept?.choice === "yes" || answer?.putsRight?.choice === "arrangement";
+    answer?.changesKept?.choice === "yes" ||
+    answer?.changesKept?.choice === "work" ||
+    answer?.putsRight?.choice === "arrangement";
   const got = goes || !isCorrection ? goesTo(intent) : "taken for a correction";
   const of = (counted[`${group}, for ${goes ?? "anybody"}`] ??= { all: 0 });
   of["all"]! += 1;

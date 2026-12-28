@@ -44,7 +44,7 @@ import {
 } from "@overseer/provider-openai";
 import { generateOpenAiVoicePreview } from "@overseer/provider-openai/voice-preview";
 import projectPackage from "../../../package.json";
-import { keptForOwner, withoutCredentialsIn } from "./kept-for-owner.ts";
+import { withoutCredentialsIn } from "./kept-for-owner.ts";
 import { localBrowse } from "./objective-browse.ts";
 import { Ledger } from "./ledger.ts";
 import { clockIn, OwnerClock } from "./owner-clock.ts";
@@ -1106,6 +1106,7 @@ async function startDaemon(
         | "activeTaskInstruction"
         | "activeWork"
         | "openWork"
+        | "keptForCall"
         | "waitingTask"
         | "offerPassed"
         | "recordVoiceTurn"
@@ -1295,7 +1296,7 @@ async function startDaemon(
     activeTask: (voiceSessionId) => voice?.activeTaskInstruction(voiceSessionId),
     activeWork: (voiceSessionId, callId) => voice?.activeWork(voiceSessionId, callId),
     openWork: (voiceSessionId) => voice?.openWork(voiceSessionId),
-    kept: () => keptForOwner(ledger, ownerClock.timeZone),
+    kept: (sessionId) => voice?.keptForCall(sessionId) ?? [],
     waitingTask: (voiceSessionId) => voice?.waitingTask(voiceSessionId),
     offerPassed: (voiceSessionId, offerId) => voice?.offerPassed(voiceSessionId, offerId),
     judgeHangup: createHangupJudge(decisions),

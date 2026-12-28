@@ -12,7 +12,7 @@ import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
-import { HEARD_LASTING } from "./source-facts.ts";
+import { HEARD_LASTING, STOPPED_MAC } from "./source-facts.ts";
 import { type Call, startTypedWork, type Step } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -65,7 +65,12 @@ async function onCall(options: Partial<OperatorRuntimeOptions> = {}) {
   const rulesNow = () => work.ledger.standingInstructions;
   rulesNow().change({ action: "add", text: HERON }, "assistant");
   let calls = 0;
-  const hands = (name: FunctionCall["name"], instruction: string, isLasting: boolean) => {
+  const hands = (
+    name: FunctionCall["name"],
+    instruction: string,
+    isLasting: boolean,
+    stoppedMac = false,
+  ) => {
     const call = { voiceSessionId: "mac", providerSessionId: "rtc_mac" };
     const turn = { ...call, role: "user" as const, startMs: ++calls * 1_000 };
     work.runtime.recordVoiceTurn({ ...turn, text: instruction, sources: [] });
@@ -76,6 +81,7 @@ async function onCall(options: Partial<OperatorRuntimeOptions> = {}) {
       instruction,
       said: [turn],
       ...(isLasting && { isLasting }),
+      ...(stoppedMac && { stoppedMac }),
     });
   };
   const changes = (): Call => {
@@ -280,6 +286,29 @@ describe("a wish that should stay, heard on a call", () => {
     expect(await asks("Order the Marlin today.", [SAYS_SO], false)).not.toContain(HEARD_LASTING);
     expect(voice.given).not.toContain(keptForWishBrief(NOTHING_KEPT));
   });
+
+  test.each(["delegate_to_operator", "steer_operator"] as const)(
+    "a shared stop reaches the Brain with the Mac outcome on %s",
+    async (name) => {
+      const { asks, hands, keepBusy, requests, follow } = await onCall();
+      const words = "Stop the search.";
+      if (name === "delegate_to_operator") {
+        follow([SAYS_SO]);
+        await hands(name, words, false, true);
+      } else {
+        const goOn = keepBusy();
+        const asked = asks("Find a car at the quay.", [LISTS, SAYS_SO, SAYS_SO], false);
+        await until(() => requests.length === 1);
+        const added = hands(name, words, false, true);
+        goOn();
+        await Promise.all([asked, added]);
+        expect(requests[0]!.text).not.toContain(STOPPED_MAC);
+      }
+      await until(() => requests.length > 0);
+      expect(requests.at(-1)!.text).toContain(STOPPED_MAC);
+      expect(requests.at(-1)!.text).toContain(words);
+    },
+  );
 
   test("is known with an addition to work that is under way", async () => {
     const { asks, hands, keepBusy, voice, requests } = await onCall();

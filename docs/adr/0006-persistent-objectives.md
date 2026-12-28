@@ -101,7 +101,7 @@ The owner can ask for something like "check this page every two hours and tell m
 
 ### Authority
 
-An objective grants nothing by itself. While it works alone, Kate can read what she can read in chat or on a call, look things up and write to the owner. This includes connected mail, messages, calendar, notes, lists, files and location. A run cannot send to anyone else, call, book or delete, including through a helper or plugin. Buying requires the permission below. The later "handle this entirely on your end" grant attaches to one objective.
+An objective grants nothing by itself. While it works alone, Kate can read what she can read in chat or on a call, look things up and write to the owner. This includes connected mail, messages, calendar, notes, lists and files. A paired phone can also share its calendar and location when enabled. Each reading is only current as of its observation time. A run cannot send to anyone else, call, book or delete, including through a helper or plugin. Buying requires the permission below. The later "handle this entirely on your end" grant attaches to one objective.
 
 **A permission to buy.** The owner can authorize buying a named thing, such as concert tickets, once it is available. A clear instruction to buy autonomously with all the terms counts as confirmation. Otherwise Kate asks for any missing terms, says back what she will buy and gets the owner's confirmation in the conversation. Kate then buys without asking again before the last click. Without that confirmation, finding something does not authorize buying it.
 

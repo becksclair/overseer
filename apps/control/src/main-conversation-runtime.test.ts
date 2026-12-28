@@ -804,6 +804,26 @@ const tailOf = async (turn: string, ask: () => unknown) => {
 const handedTail = (providerCallId: string, leg?: string) =>
   tailOf(providerCallId, () => handOver(providerCallId, leg));
 
+test("the worker can resolve a spoken choice after a digression and another list", async () => {
+  const connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  const conversation = [
+    "Which bikes could I get?",
+    "Westgate’s €38, or Harbour’s €52. Which works?",
+    "I dropped my pen.",
+    "Under the table?",
+    "And the car options?",
+    "Quay €215 or station €185.",
+    "Back to the bike. The second one.",
+  ];
+  for (const [index, words] of conversation.entries())
+    await say(index % 2 ? "assistant" : "user", words, 1000 + index * 1000, []);
+  const tail = await handedTail("choice");
+  expect(JSON.parse(tail)).toEqual(
+    conversation.map((text, index) => ({ role: index % 2 ? "assistant" : "user", text })),
+  );
+});
+
 const dialogueOf = (index: number) =>
   realtime.created[index]!.contextSnapshot.dialogue.map(({ text }) => text).toReversed();
 

@@ -1920,6 +1920,12 @@ describe("Wave 1 phone end-to-end integration", () => {
               { by: "kate", turn, sources: [] },
             ),
           ).toMatchObject({ ok: true });
+          fixture.ledger.standingInstructions.change(
+            { action: "add", text: "Use metres." },
+            "owner",
+          );
+          expect(fixture.runtime.savedForCall(sessionId)?.lines.join()).toContain(title);
+          expect(fixture.runtime.keptForCall(sessionId).join()).toContain("Use metres.");
           expect(
             await ownerTools.invoke(
               "objectives",

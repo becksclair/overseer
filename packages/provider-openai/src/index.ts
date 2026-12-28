@@ -91,6 +91,8 @@ import {
   isRest,
   requestsIn,
   type KeptResult,
+  isKept,
+  precedingOwner,
   type NoteToHer,
   roomFor,
   type StoredAnswer,
@@ -379,6 +381,8 @@ export type FunctionCall = {
   said?: TurnPlace[];
   /** A wish for the future, or a correction of what is kept for the owner, was heard in the words. */
   isLasting?: true;
+  /** These words already stopped further work on the Mac. */
+  stoppedMac?: true;
   /**
    * The voice had said something private before these words that is not passed on, and it is not
    * established that they are about anything else. Whoever reads them has to know that.
@@ -1006,6 +1010,8 @@ type DialogueTurn = {
   asksNoState?: true;
   /** The judge heard a wish for the future in them, or a correction of what is kept for the owner. */
   isLasting?: true;
+  stopMacToo?: true;
+  stoppedMac?: true;
   /**
    * The judge took these words to need no work, but heard a request in them, and they are not known
    * to be about anything she can answer from what she has. If she hands them over, they are work.
@@ -1068,6 +1074,7 @@ type HeardOfTurn = Pick<
   | "about"
   | "aboutJobs"
   | "asksNoState"
+  | "stopMacToo"
   | "knownPlans"
   | "lookupMode"
   | "offeredScreen"
@@ -1096,8 +1103,6 @@ const asHandedOver = (
   intent: TurnIntent,
 ): TurnIntent => (mayBeWork || handedOverAgain ? "unsure" : intent);
 const hasStop = ({ stops }: DialogueTurn) => stops !== undefined && stops !== "nothing";
-const isKept = ({ visual, withheld }: Pick<DialogueTurn, "visual" | "withheld">) =>
-  !visual && !withheld;
 const phoneLinesOf = (dialogue: readonly DialogueTurn[]): string[] =>
   dialogue
     .filter((entry) => isKept(entry) && entry.text.trim().length > 0)
@@ -6136,6 +6141,8 @@ export class OpenAiLiveGateway {
         sources: finished.sources ?? "unknown",
       });
     }
+    if (role === "assistant" && !answers.length && finished.recorded)
+      this.recallSpeech(call, finished);
     this.reportLooks(call);
     if (role === "assistant") this.awaitPromises(call);
     else this.noteLater(call, finished);
@@ -6763,6 +6770,7 @@ export class OpenAiLiveGateway {
     turn.offeredScreen = undefined;
     turn.about = undefined;
     turn.asksNoState = undefined;
+    turn.stopMacToo = undefined;
     const { attempt } = turn;
     const heard: HeardOfTurn = {};
     let isLasting = false;
@@ -6791,6 +6799,7 @@ export class OpenAiLiveGateway {
         stoppable: { ...stoppable, onVerdict: (verdict) => void (heard.aboutJobs = verdict) },
       }),
       onLasting: () => (isLasting = true),
+      onStopMacToo: () => (heard.stopMacToo = true),
       onKnownPlans: () =>
         // What waits to be told may be that a plan moved, or that sharing ended.
         (heard.knownPlans =
@@ -7780,6 +7789,34 @@ export class OpenAiLiveGateway {
     }
     call.heldAnswers.delete(answer);
     this.publish(call, answer, withheld);
+    if (!withheld) this.recallSpeech(call, answer);
+  }
+
+  /** A written result can differ from what she said. The next exchange can be about
+   * something else entirely, so quote the dialogue without assigning it to a job. */
+  private recallSpeech(call: ActiveCall, reply: DialogueTurn): void {
+    if (
+      !this.mayJudgeHeard(call) ||
+      !isKept(reply) ||
+      reply.isNotShown ||
+      reply.endMs === undefined ||
+      (!call.results.some(({ requested, isUnheard }) => requested && isUnheard === false) &&
+        !this.openAnswers(call, reply.endMs, "turn").some(
+          (answer) => answer.request && !answer.isAsked,
+        ))
+    )
+      return;
+    const index = call.dialogue.indexOf(reply);
+    if (index < 0) return;
+    const previous = precedingOwner(call.dialogue[index - 1]);
+    const dialogue = JSON.stringify({
+      precedingOwner: previous?.text,
+      assistant: reply.text,
+    });
+    const sources = joinSources([previous?.sources ?? [], reply.sources ?? "unknown"]);
+    const { spokenReply } = openAiPrompts(call.locale).functionOutput;
+    for (const part of splitText(dialogue, APPEND_TOKENS - byteLength(spokenReply(""))))
+      this.append(call, "thinking", undefined, spokenReply(part), sources);
   }
 
   /** What she said to a turn follows it out of the conversation, and back into it. */
@@ -8733,7 +8770,18 @@ export class OpenAiLiveGateway {
           : reply("conversation");
       }
       if (!work) call.desktopRequest = undefined;
-      this.endDesktopSpeech(call, "resume");
+      if (work && turn.stopMacToo && (intent === "steer" || intent === "delegate")) {
+        // Leave this delegation for the worker. Only the Mac can report what it stopped.
+        const note = desktopStop(
+          work,
+          this.currentDesktopOwner(call, work),
+          openAiPrompts(call.locale),
+        );
+        this.endDesktopSpeech(call, "cancel");
+        turn.stoppedMac = true;
+        if (!call.standby && !call.desktopSpeech)
+          this.append(call, "thinking", undefined, note, []);
+      } else this.endDesktopSpeech(call, "resume");
       this.desktopRoute("ordinary", call, turn);
     }
     if (intent === "visual") {
@@ -9972,6 +10020,7 @@ export class OpenAiLiveGateway {
       ...(source?.saidAt && { said: [source.saidAt] }),
       ...(source && afterHiddenQuestion(source)),
       ...(source?.isLasting && { isLasting: true }),
+      ...(source?.stoppedMac && { stoppedMac: true }),
       ...(source && unclearAddition(source, name)),
       ...(source?.handedOverAgain && source.lookId !== undefined && { endsLook: source.lookId }),
       ...(call.closed && { afterHangUp: true }),
@@ -12238,6 +12287,8 @@ export class OpenAiLiveGateway {
     sources?: Sources;
     /** What the owner asked for, one request a line. */
     request?: string | undefined;
+    /** Fresh owner state after an interrupted request, including changes already committed. */
+    stillSaved?: readonly string[];
     /** What of the words in `output` was left for her to deal with, each as whole paragraphs. */
     notesToHer?: readonly NoteToHer[];
     /**
@@ -12355,6 +12406,7 @@ export class OpenAiLiveGateway {
       };
       if (answer) {
         kept.isUnheard = !answer.isPassing;
+        kept.requested = !!answer.request && !answer.isAsked;
         answer.result = kept;
       }
       call.results.push(kept);
@@ -12456,6 +12508,21 @@ export class OpenAiLiveGateway {
       // Only work that its owner did not cancel gives a reason.
       if (failed) deliverFailure(failed);
       else {
+        if (this.isOwnersCall(call)) {
+          const open = this.openWorkNote(call, APPEND_TOKENS);
+          if (open) send("thinking", undefined, open.text, open.sources);
+          if (request || input.stillSaved) {
+            const facts = JSON.stringify({
+              interruptedRequest: request,
+              stillSaved: input.stillSaved,
+            });
+            for (const part of splitText(
+              facts,
+              APPEND_TOKENS - byteLength(outputPrompts.afterStop("")),
+            ))
+              send("thinking", undefined, outputPrompts.afterStop(part), sources);
+          }
+        }
         deliver("conclude", outputPrompts.cancelled);
         call.unheard.gaveNewer();
       }
