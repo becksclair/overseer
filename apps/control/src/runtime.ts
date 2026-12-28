@@ -6880,7 +6880,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     (options.objectiveBrain &&
       brainObjectiveRunner({
         ...options.objectiveBrain,
-        offers: objectiveLookups({ ...options.objectiveBrain, memory: options.hindsight }),
+        offers: objectiveLookups({
+          ...options.objectiveBrain,
+          reads: (sessionId, signal) => ownerReads(options, ledger, { sessionId, signal }),
+        }),
         rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
         postsInChat: () => ledger.ownWriting().enabled,
         deliver({ objective, check, message, failureSummary, eventId }) {
@@ -6894,9 +6897,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ? "needs_decision"
                 : "finished";
           if (message && ledger.ownWriting().enabled)
-            return postToOwner(sessionId, message, check.author.sources ?? [], undefined, eventId, [
-              { id, title },
-            ]);
+            return postToOwner(
+              sessionId,
+              message,
+              check.author.sources ?? [],
+              [{ about: title, status }],
+              eventId,
+              [{ id, title }],
+            );
           // A provider outage cannot write a chat message. Leave one durable service alert instead.
           saveJobItem(ledger.phoneErrands, {
             sessionId,
@@ -6925,14 +6933,24 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const sessionId = ownerSession();
         if (!sessionId) return;
         const runId = "message-" + crypto.randomUUID();
-        const conversation = readConversation(ledger.database, sessionId);
         const answer = await considerMessages({
           brain: messageBrain,
           runId,
           signal,
           messages,
-          reads: ownerReads(options, ledger, { sessionId: runId, signal }),
-          conversation: { lines: conversation.lines, sources: conversation.sources() },
+          reads: (id, bound) => ownerReads(options, ledger, { sessionId: id, signal: bound }),
+          conversation() {
+            const conversation = readConversation(ledger.database, sessionId);
+            const checks = service.checkingNow();
+            return {
+              lines: conversation.lines,
+              checking: checks.map(({ title, goal }) => ({ title, goal })),
+              sources: joinSources([
+                conversation.sources(),
+                ...checks.map((check) => check.sources),
+              ]),
+            };
+          },
           rules: () => ownerRules(sessionId),
           timeZone: options.ownerClock?.timeZone,
         });

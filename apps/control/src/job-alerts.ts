@@ -227,7 +227,7 @@ export class JobAlerts {
    */
   posted(
     sessionId: string,
-    { eventId, sequence }: Pick<EventEnvelope, "eventId" | "sequence">,
+    { eventId, sequence, objectives }: Pick<EventEnvelope, "eventId" | "sequence" | "objectives">,
     text: string,
     works?: readonly Pick<EndedWork, "about" | "status">[],
   ): () => void {
@@ -239,16 +239,10 @@ export class JobAlerts {
       sessionId,
       dedupeKey: key,
       text,
-      ...(works
-        ? {
-            title: works.map(({ about }) => about).join("; "),
-            status: status ?? "finished",
-            eventSequence: sequence,
-          }
-        : {
-            title: this.#messageTitle(sessionId),
-            message: { sequence },
-          }),
+      ...(works && { status: status ?? "finished", eventSequence: sequence }),
+      ...(!works || objectives?.length
+        ? { title: this.#messageTitle(sessionId), message: { sequence } }
+        : { title: works.map(({ about }) => about).join("; ") }),
       priority: "normal",
     });
     this.track(sessionId, key);

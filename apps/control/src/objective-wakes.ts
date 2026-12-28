@@ -219,6 +219,16 @@ export class ObjectiveWakes {
     return this.#open.has(id);
   }
 
+  /** Only work in progress, with the same omissions as any other reader of the objective. */
+  checkingNow() {
+    return [...this.#open.keys()].flatMap((id) => {
+      const current = this.#store.readable(id);
+      if (!current) return [];
+      const shown = seenByOthers(current);
+      return [{ title: shown.title, goal: shown.goal, sources: objectiveSources(shown) }];
+    });
+  }
+
   /** Call before the clock starts. */
   start(): void {
     if (!this.#store.isAvailable) return;

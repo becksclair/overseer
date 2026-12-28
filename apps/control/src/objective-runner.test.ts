@@ -378,7 +378,7 @@ test("an over-budget quote reaches the conversation and main phone once and the 
   const items = ledger.phoneErrands.listInboxItems({ kind: "job_result" });
   expect(items).toHaveLength(1);
   expect(assistantMessageSequence(items[0]!)).toBe(posts[0]!.sequence);
-  expect(items[0]!.job).toBeUndefined();
+  expect(items[0]!.job).toEqual({ status: "needs_decision", eventSequence: posts[0]!.sequence });
   await runtime.close();
   ledger.close();
   stopped = true;
@@ -619,7 +619,7 @@ test.each(["query", "counter", "place"])(
   "repeated timeouts after a changing %s back off and alert once",
   async (kind) => {
     let turn = 0;
-  const w = await shop(
+    const w = await shop(
       () => {
         turn++;
         if (turn % 2 === 0) {
@@ -635,27 +635,27 @@ test.each(["query", "counter", "place"])(
                 name: "find_nearby_place",
                 args: { query: "Vale", center: { latitude: 44, longitude: 10 } },
               },
-    ],
+            ],
           };
         return look;
       },
       { once: true, places: true },
-  );
+    );
     jest.useFakeTimers();
     try {
       const first = await w.check(0, "<p>First price, visitor 1</p>");
       expect(first.nextWakeAt).toBe(new Date(opening + 1).toISOString());
       expect(first.unfinished).toEqual({ bound: "time", stretches: 1 });
       const two = await w.check(2, "<p>First price, visitor 2</p>");
-  expect(two.nextWakeAt).toBe(at(2.25));
-  expect(two.lastCheck?.outcome).toBe("failed");
-  expect(two.failureReported).toBe(true);
+      expect(two.nextWakeAt).toBe(at(2.25));
+      expect(two.lastCheck?.outcome).toBe("failed");
+      expect(two.failureReported).toBe(true);
       expect(two.evidence).toHaveLength(2);
       const three = await w.check(2.25, "<p>First price, visitor 3</p>");
-  expect(three.nextWakeAt).toBe(at(2.75));
-  expect(three.failureReported).toBe(true);
+      expect(three.nextWakeAt).toBe(at(2.75));
+      expect(three.failureReported).toBe(true);
       expect(three.unfinished?.stretches).toBe(3);
-  expect(w.deliveries).toHaveLength(1);
+      expect(w.deliveries).toHaveLength(1);
       expect(w.deliveries[0]?.failureSummary).toBeUndefined();
     } finally {
       jest.useRealTimers();

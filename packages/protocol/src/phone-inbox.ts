@@ -154,23 +154,19 @@ export type PhoneInboxItem = z.infer<typeof phoneInboxItemSchema>;
 
 /**
  * Older apps reject the entire snapshot on an unknown kind or field. On disk and on that
- * wire, use the existing result envelope without a job status. The link encodes both the
+ * wire, use the existing result envelope. Objectives keep their status. The link encodes both the
  * message kind and its precise destination. Older apps can still show the title and text.
  */
 export const assistantMessageLink = (itemId: string, sequence: number) =>
   `overseer://phone-inbox/${itemId}#message-${sequence}`;
 
 export function assistantMessageSequence(item: PhoneInboxItem): number | undefined {
-  if (
-    (item.kind !== "job_result" && item.kind !== "assistant_message") ||
-    item.job ||
-    !item.sessionId
-  )
-    return;
+  if ((item.kind !== "job_result" && item.kind !== "assistant_message") || !item.sessionId) return;
   const sequence = Number(item.deepLink.split("#message-")[1]);
   if (
     Number.isSafeInteger(sequence) &&
     sequence > 0 &&
+    (!item.job || item.job.eventSequence === sequence) &&
     item.deepLink === assistantMessageLink(item.itemId, sequence)
   )
     return sequence;

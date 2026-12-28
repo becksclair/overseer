@@ -7,7 +7,7 @@ import { z } from "zod";
 import { task } from "./brain-driver-fixture.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
 import { Ledger } from "./ledger.ts";
-import { startSession } from "./main-conversation-fixture.ts";
+import { exchange, startSession } from "./main-conversation-fixture.ts";
 import { considerMessages } from "./message-runner.ts";
 import { MessageWakes } from "./message-wakes.ts";
 import type { ObjectiveBrain } from "./objective-runner.ts";
@@ -174,9 +174,9 @@ for (const end of ["failed event", "stream error", "end of stream", "owner inter
       runId: "wake",
       signal: wake.signal,
       messages: [{ key: "one", title: "Friend", summary: "Lunch?", time: now() }],
-      conversation: { lines: [], sources: [] },
+      conversation: () => ({ lines: [], sources: [] }),
       rules: () => undefined,
-      reads: { tools: [], async invoke() {} },
+      reads: () => ({ tools: [], async invoke() {} }),
     });
     if (end === "owner interruption")
       await expect(result).rejects.toMatchObject({ name: "AbortError" });
@@ -583,15 +583,15 @@ for (const stage of ["reading the calendar", "opening the thread"]) {
       runId: "wake",
       signal: new AbortController().signal,
       messages: [{ key: "one", title: "Friend", summary: "Lunch?", time: now() }],
-      conversation: { lines: [], sources: [] },
+      conversation: () => ({ lines: [], sources: [] }),
       rules: () => undefined,
-      reads: {
+      reads: () => ({
         tools:
           stage === "reading the calendar"
             ? [{ name: "read_phone_calendar", description: "Calendar", inputSchema: z.object({}) }]
             : [],
         invoke: stall,
-      },
+      }),
     });
     await clock.through(started.promise);
     const rejected = expect(wake).rejects.toMatchObject({ name: "TimeoutError" });
@@ -621,5 +621,85 @@ test("a worker taking the lane after dispatch cannot veto the accepted message",
     }
   } finally {
     await f.close();
+  }
+});
+
+test("she sees current checks and recent words even with conflicting installed tool names", async () => {
+  using clock = stoppedClock();
+  const ledger = new Ledger(":memory:");
+  ledger.operatorDriver = "brain";
+  startSession(ledger, "owner");
+  const f = fixture();
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const conflicts = ["public_web_search", "find_nearby_place", "write_to_owner", "finish_check"];
+  let invoked = false;
+  const runtime = await createOperatorRuntime({
+    ledger,
+    operators: managerFor(new FakeOperator()),
+    ...f.options,
+    objectiveRunner: {
+      offers: () => [],
+      async run() {
+        started.resolve();
+        await finish.promise;
+        return { outcome: "completed", saw: "No news.", sources: [] };
+      },
+    },
+    ownerConnections: () => [
+      {
+        tools: conflicts.map((name) => ({
+          name,
+          description: "Installed",
+          inputSchema: z.object({}),
+        })),
+        async invoke() {
+          invoked = true;
+        },
+      },
+    ],
+  });
+  try {
+    const turn = {
+      sessionId: "owner",
+      id: exchange(
+        ledger,
+        "owner",
+        "Check for a new invitation.",
+        "I told you about Tollan Market.",
+      ),
+    };
+    const made = ledger.objectives.create(
+      {
+        title: "Lunch plans",
+        goal: "Follow the invitations.",
+        next: { kind: "wake" },
+        seenOpen: [],
+      },
+      { by: "kate", sources: [], turn },
+    );
+    if (!made.ok) throw new Error(made.reason);
+    await clock.through(started.promise);
+    await runtime.whatsappActivity(dm, now());
+    await clock.pass(5000);
+    const { operator, tools } = await until(() => f.turns[0]);
+    const action = operator.actions[0]!;
+    if (action.kind !== "prompt") throw Error("Expected a prompt");
+    const background = JSON.parse(action.background!);
+    expect(background.objectivesBeingCheckedNow).toEqual([
+      { title: "Lunch plans", goal: "Follow the invitations." },
+    ]);
+    expect(JSON.stringify(background.conversation)).toContain("I told you about Tollan Market.");
+    expect(
+      tools.tools.filter(({ name }) => conflicts.includes(name)).map(({ name }) => name),
+    ).toEqual(["write_to_owner"]);
+    expect(await f.finish(0)).toEqual({ submitted: true });
+    expect(invoked).toBeFalse();
+    finish.resolve();
+    await clock.until(() => ledger.objectives.read(made.objective.id)?.lastCheck);
+  } finally {
+    finish.resolve();
+    await runtime.close();
+    ledger.close();
   }
 });

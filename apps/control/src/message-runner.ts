@@ -35,22 +35,19 @@ const trace = channel("overseer.message-wake");
 
 export async function considerMessages(options: {
   brain: ObjectiveBrain;
-  reads: OperatorToolBinding;
+  reads: (id: string, signal: AbortSignal) => OperatorToolBinding;
   runId: string;
   signal: AbortSignal;
   messages: Incoming[];
-  conversation: { lines: unknown; sources: Sources };
+  conversation: () => { lines: unknown; checking?: unknown; sources: Sources };
   rules: () => string | undefined;
   timeZone?: string | undefined;
 }) {
-  const { brain, runId, reads, messages, conversation, rules } = options;
+  const { brain, runId, reads, messages, rules } = options;
   const signal = AbortSignal.any([options.signal, AbortSignal.timeout(UNATTENDED_TIME_MS)]);
   signal.throwIfAborted();
-  const tools = chooseObjectiveTools([
-    ...objectiveLookups(brain)({ id: runId }, signal, null),
-    { binding: reads, effectOf: () => "read" },
-  ]);
-  const sources: Sources[] = [conversation.sources, [{ kind: "whatsapp" }]];
+  const tools = chooseObjectiveTools(objectiveLookups({ ...brain, reads })({ id: runId }, signal));
+  const sources: Sources[] = [[{ kind: "whatsapp" }]];
   const look = async (name: string, args: unknown, call: Parameters<typeof tools.invoke>[2]) => {
     const result = await tools.invoke(name, args, {
       ...call,
@@ -78,9 +75,13 @@ export async function considerMessages(options: {
     signal,
   );
   signal.throwIfAborted();
+  // An objective may have written to the owner while we were reading the calendar.
+  const conversation = options.conversation();
+  sources.push(conversation.sources);
   const background = {
     now: clockIn(options.timeZone).full(new Date().toISOString()),
     conversation: conversation.lines,
+    objectivesBeingCheckedNow: conversation.checking,
     facts,
     incoming: messages.map(({ title, summary, time }) => ({ from: title, text: summary, time })),
   };
