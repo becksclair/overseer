@@ -1912,11 +1912,13 @@ async function changeQuestion(after?: string) {
 }
 test("a rule that would be deleted is not asked about as one that says something else", async () => {
   const deleted = await changeQuestion();
-  expect(deleted).toContain("That this rule is gone.");
+  expect(deleted).toContain("That the rule above under Rule now is gone.");
+  expect(deleted).toContain("only other rules gone");
   expect(deleted).not.toContain("What the changed rule says.");
   const changed = await changeQuestion("Order the Marlin.");
   expect(changed).toContain("What the changed rule says.");
-  expect(changed).not.toContain("That this rule is gone.");
+  expect(changed).not.toContain("under Rule now is gone.");
+  expect(changed).not.toContain("only other rules gone");
 });
 
 /** What the judge of a rule reads of a conversation. */

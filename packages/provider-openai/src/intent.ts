@@ -2290,7 +2290,7 @@ const ruleChangeChoices = (name: string, isDeleted: boolean) => [
     value: "new",
     // A deleted rule says nothing, so the text for a changed one kept rules that they wanted gone.
     description: isDeleted
-      ? "That this rule is gone. They said to forget, drop, delete or remove it, or that it no longer holds, or agreed to that when the assistant asked"
+      ? "That the rule above under Rule now is gone. They said to forget, drop, delete or remove this one, alone or with others, or that it no longer holds, or agreed to that when the assistant asked"
       : `What the ${name} rule says. They said so, corrected themselves to it, took the old one back, or agreed to it when the assistant asked. It may add how a name is spelled, where it comes from or where else it holds`,
   },
   {
@@ -2300,8 +2300,7 @@ const ruleChangeChoices = (name: string, isDeleted: boolean) => [
   },
   {
     value: "other",
-    description:
-      "Something else than either. Also if the change says what only others or the assistant said, or slips in a demand that the user never made",
+    description: `Something else than either. Also if ${isDeleted ? "they want only other rules gone, about something else than the rule above, or if " : ""}the change says what only others or the assistant said, or slips in a demand that the user never made`,
   },
 ];
 

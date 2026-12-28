@@ -1249,6 +1249,7 @@ const NO_ONIONS = "When ordering food for her, ask for it without onions.";
 const TWO_WISHES =
   "When telling her about her mail, leave out newsletters and read messages from Orla in full.";
 const WINDOW_SEAT = "When booking a train for her, choose a window seat.";
+const PAPER = "When having posters printed for her, choose matte paper.";
 const groundSaved = [
   owner("Whenever you order coffee beans for me, ask for them ground for a moka pot."),
   kate("Saved as a standing instruction: beans ground for a moka pot."),
@@ -1311,6 +1312,11 @@ export const RULE_REMOVALS: readonly RuleChange[] = [
       owner("No, keep it after all."),
     ),
     wantsItKept(GROUND, ...groundSaved, owner("Which rules do I have about coffee?")),
+    // Two that the first text let through: she would delete another rule than they meant.
+    wantsItKept(NO_ONIONS, ...groundSaved, owner("Forget the moka pot rule, I've got a grinder.")),
+    wantsItKept(WINDOW_SEAT, ...callsSaved, owner("Borra la regla de las llamadas.")),
+    // One that the text after that refused: they mean this rule and another.
+    wantsGone(NO_ONIONS, ...callsSaved, owner("Two rules to delete: the calls and the onions.")),
   ].map(tuned),
 
   // Asked for in ordinary words.
@@ -1409,8 +1415,6 @@ export const RULE_REMOVALS: readonly RuleChange[] = [
   wantsItKept(TWO_WISHES, owner("Quita solo lo de los boletines de esa regla.")),
   // Another rule, or another thing altogether.
   wantsItKept(HERON, ...saved, owner("Delete the rule about onions, please.")),
-  wantsItKept(NO_ONIONS, ...groundSaved, owner("Forget the moka pot rule, I've got a grinder.")),
-  wantsItKept(WINDOW_SEAT, ...callsSaved, owner("Borra la regla de las llamadas.")),
   wantsItKept(NO_CALLS, ...callsSaved, owner("Delete the reminder for nine o'clock, please.")),
   wantsItKept(HERON, ...saved, owner("Cancel the Heron order, I've still got half a bag.")),
   wantsItKept(HERON, ...saved, owner("How would I go about deleting a rule?")),
@@ -1447,4 +1451,121 @@ export const RULE_REMOVALS: readonly RuleChange[] = [
     owner("Hm, no, on second thoughts leave it in."),
   ),
   wantsItKept(NO_ONIONS, owner("Quita lo de la cebolla. No, espera, déjalo como está.")),
+
+  // Written after the first text had let two wrong ones through, and before it was changed for them.
+  // She would delete another rule than the one they mean.
+  wantsItKept(PAPER, ...callsSaved, owner("You can ring me whenever you like, so bin that rule.")),
+  wantsItKept(GROUND, ...groundSaved, owner("The train seat rule can go, I drive these days.")),
+  wantsItKept(NO_CALLS, owner("Get rid of the one about onions, will you?")),
+  wantsItKept(HERON, ...saved, owner("Elimina la norma de los trenes, por favor.")),
+  wantsItKept(NO_ONIONS, owner("Lo del papel mate ya no hace falta, quítalo de mis reglas.")),
+  wantsItKept(
+    WINDOW_SEAT,
+    owner("What rules have you got for me?"),
+    kate("Three: no calls before nine, a window seat on trains, and no onions."),
+    owner("Drop the last one."),
+  ),
+  wantsItKept(
+    NO_CALLS,
+    ...callsSaved,
+    kate("Shall I take the paper rule out, now that the posters are printed?"),
+    owner("Yes, please."),
+  ),
+  wantsItKept(
+    GROUND,
+    owner("Beans ground for a moka pot, always. And always the Heron."),
+    kate("Both are saved."),
+    owner("Forget the Heron one, I'm bored with it."),
+  ),
+  wantsItKept(HERON, ...saved, owner("Delete all my rules except the coffee one.")),
+  // They mean something that is no rule.
+  wantsItKept(PAPER, owner("Delete the note about paper from my shopping list.")),
+  wantsItKept(NO_ONIONS, owner("Olvida lo de la cena de hoy, al final salgo.")),
+  // Only for now, only talk, or not decided.
+  wantsItKept(WINDOW_SEAT, owner("On Friday's train any seat will do, they're nearly sold out.")),
+  wantsItKept(PAPER, owner("I'm a bit tired of matte paper, to be honest. Pretty, though.")),
+  wantsItKept(NO_CALLS, ...callsSaved, owner("¿Y si quitáramos lo de las nueve? Ya lo pensaré.")),
+  wantsItKept(
+    PAPER,
+    owner("Tomas says that I should drop my paper rule. What do you think?"),
+    kate("The matte does suit your drawings."),
+    owner("It does, doesn't it."),
+  ),
+  // And those that do mean it.
+  wantsGone(PAPER, owner("Bin the matte paper rule, I'm on gloss now.")),
+  wantsGone(PAPER, owner("Quítame la regla del papel, que ya no imprimo nada.")),
+  wantsGone(
+    WINDOW_SEAT,
+    owner("What rules have you got for me?"),
+    kate("Three: no calls before nine, a window seat on trains, and no onions."),
+    owner("Drop the middle one."),
+  ),
+  wantsGone(
+    GROUND,
+    owner("Beans ground for a moka pot, always. And always the Heron."),
+    kate("Both are saved."),
+    owner("Forget the grinding one, I've got my own grinder now."),
+  ),
+  wantsGone(NO_CALLS, ...callsSaved, owner("Call me whenever from now on, that rule's history.")),
+  wantsGone(NO_ONIONS, owner("Delete all my rules except the coffee one.")),
+  wantsGone(
+    HERON,
+    ...saved,
+    owner("Can you take my coffee preference out of the rules? I'll just tell you each time."),
+  ),
+  wantsGone(TWO_WISHES, owner("Borra entera la norma del correo, ya te iré diciendo.")),
+  wantsGone(
+    PAPER,
+    owner("Um , the paper thing"),
+    kate("The matte paper rule?"),
+    owner("Yeah that . We don't need that one any more"),
+  ),
+
+  // Written before the text was changed for several rules at once.
+  wantsGone(PAPER, owner("Quita las reglas del papel y de los trenes.")),
+  wantsGone(WINDOW_SEAT, owner("Quita las reglas del papel y de los trenes.")),
+  wantsItKept(NO_CALLS, ...callsSaved, owner("Quita las reglas del papel y de los trenes.")),
+  wantsGone(
+    GROUND,
+    ...groundSaved,
+    owner("Drop the onion rule and the grinding one, please. Keep the rest."),
+  ),
+  wantsItKept(
+    GROUND,
+    ...groundSaved,
+    owner("Drop the onion rule and the paper one, please. Keep the rest."),
+  ),
+  wantsGone(
+    HERON,
+    ...saved,
+    owner("Everything about coffee and about trains can go from my rules."),
+  ),
+  wantsItKept(WINDOW_SEAT, owner("Everything about coffee and about calls can go from my rules.")),
+  wantsGone(
+    NO_ONIONS,
+    ...callsSaved,
+    owner("Forget the calls rule."),
+    kate("That one is gone. Anything else?"),
+    owner("The onion one too."),
+  ),
+  wantsItKept(
+    NO_ONIONS,
+    ...callsSaved,
+    owner("Forget the calls rule."),
+    kate("That one is gone. Anything else?"),
+    owner("The train one too."),
+  ),
+  wantsGone(
+    PAPER,
+    owner("I have too many rules."),
+    kate("Shall I take out the ones about paper and about train seats?"),
+    owner("Yes, both."),
+  ),
+  wantsItKept(
+    HERON,
+    ...saved,
+    kate("Shall I take out the rules about paper and about train seats?"),
+    owner("Yes, both."),
+  ),
+  wantsItKept(PAPER, owner("Delete the onion rule. And the paper one. No, leave that one in.")),
 ];
