@@ -13,7 +13,12 @@ import type { JobJudge } from "@overseer/provider-openai";
 import { JobAlerts, type JobWorkers } from "./job-alerts.ts";
 import { Ledger } from "./ledger.ts";
 import { recordSources } from "./source-labels.ts";
-import type { EndedWork } from "./own-posts.ts";
+import type {
+  OperatorAction,
+  OperatorContract,
+  OperatorDispatchContext,
+} from "@overseer/operator-contract";
+import { type EndedWork, OwnPosts } from "./own-posts.ts";
 import type { ResultItem, SaidOnCall } from "./worker-results.ts";
 import { reset } from "./main-conversation-fixture.ts";
 import {
@@ -628,6 +633,58 @@ function withWorkers(
   return { ledger, taskId, workers, alerts, said, received, known, about };
 }
 const RULE = { kind: "rule", did: "saved", id: "coffee", text: "Order the Marlin" } as const;
+type LeftCase = Partial<Verdict> & { knownAt?: number; isOnCall?: true; isRule?: true };
+
+const saysOnCall = (ledger: Ledger, text: string) =>
+  ledger.appendEvent("voice-1", ledger.currentSessionConnection("voice-1")!.connectionEpoch, {
+    eventId: "told",
+    source: "openai",
+    ingestionPolicy: "eligible",
+    type: "AssistantTurnFinal",
+    payload: { turnId: "told", text },
+  });
+
+/** She writes by herself of what is offered here, and finds none of it worth a message. */
+function leavesAll() {
+  const offered = new Set<string>();
+  let writing = 0;
+  const operator = {
+    async dispatch({ kind, commandId }: OperatorAction, context: OperatorDispatchContext = {}) {
+      const { background, tools } = context;
+      if (kind !== "abort" && typeof background === "function") {
+        background([]);
+        const args = { not_worth_a_message: [...offered] };
+        const leave = () => tools!.invoke("write_to_owner", args, { toolCallId: "write" });
+        // Of what they approved she is asked once more.
+        void leave().then(leave);
+      }
+      return { kind: "accepted", commandId };
+    },
+  } as unknown as OperatorContract;
+  const posts: OwnPosts = new OwnPosts({
+    mayWrite: () => "yes",
+    hold() {
+      writing += 1;
+      return () => void (writing -= 1);
+    },
+    open: async () => operator,
+    context: () => ({}),
+    answersSince: () => ({ texts: [], sources: [] }),
+    transaction: (work) => work(),
+    post: () => () => {},
+    recheck() {},
+    tellCall: () => false,
+    whenFree: () => (writing ? posts.heldUp() : posts.next()),
+    onAbort() {},
+    stopWaitMs: 0,
+  });
+  cleanups.push(() => posts.close());
+  const offer = (work: EndedWork) => {
+    offered.add(work.id);
+    posts.offer(work);
+  };
+  return { offered, offer };
+}
 const later = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
 
 test.each([
@@ -973,6 +1030,47 @@ describe("a job that left work to background workers", () => {
     expect(jobs(ledger)).toMatchObject([{ priority: "normal", summary: "Luna is full." }]);
   });
 
+  test.each([
+    ["ordinary news", {}, FULL, "normal"],
+    ["news that two readings of the call found open", { isOnCall: true }, FULL, "high"],
+    ["a failure", { doubtful: [0] }, { ...FULL, failed: true }, "high"],
+    ["a decision", { doubtful: [0], stands: "needs_decision" }, FULL, "high"],
+    ["what came of an approval", { doubtful: [0], knownAt: 1 }, FULL, "high"],
+    ["a saved rule", { doubtful: [0], isRule: true }, FULL, "high"],
+  ] as const)(
+    "she finds it not worth a message: %s",
+    async (_, { isOnCall, isRule, ...verdict }: LeftCase, result, priority) => {
+      const { offered, offer } = leavesAll();
+      const { ledger, workers, alerts, about, taskId } = await handedOn(() => false, offer);
+      if (isRule) alerts.ruleChanged(taskId, RULE);
+      if (isOnCall) saysOnCall(ledger, "Let me look.");
+      Object.assign(about, { open: [0], ...verdict });
+      workers.running = false;
+      workers.finished = [result];
+      alerts.changed("voice-1");
+      await until(() => open(ledger) === 0);
+      expect(offered.size).toBe(1);
+      expect(jobs(ledger)).toMatchObject([{ state: "unread", priority }]);
+      expect(jobs(ledger)[0]!.summary).toContain("Luna is full.");
+    },
+  );
+
+  test("what they have probably heard is hers to tell if an item cannot hold it", async () => {
+    const offered: EndedWork[] = [];
+    const { ledger, workers, alerts, about } = await handedOn(
+      () => false,
+      (work) => offered.push(work),
+    );
+    Object.assign(about, { open: [0], doubtful: [0] });
+    workers.running = false;
+    const text = `${"Luna is full. ".repeat(3_000)}Sol has a room.`;
+    workers.finished = [{ ...FULL, text }];
+    alerts.changed("voice-1");
+    await until(() => offered.length === 1);
+    expect(offered[0]!.outcome).toContain("Sol has a room.");
+    expect(jobs(ledger)).toEqual([]);
+  });
+
   test("a rule alerts, though an answer that they have probably heard names it", async () => {
     const { ledger, workers, alerts, about, taskId, said } = await handedOn();
     alerts.ruleChanged(taskId, RULE);
@@ -1238,14 +1336,7 @@ describe("a job that left work to background workers", () => {
 
       if (what === "a Reset") reset(ledger, "voice-1");
       else {
-        const { connectionEpoch } = ledger.currentSessionConnection("voice-1")!;
-        ledger.appendEvent("voice-1", connectionEpoch, {
-          eventId: "told",
-          source: "openai",
-          ingestionPolicy: "eligible",
-          type: "AssistantTurnFinal",
-          payload: { turnId: "told", text: "Luna is full, by the way." },
-        });
+        saysOnCall(ledger, "Luna is full, by the way.");
       }
       expect(work!.isUntold()).toBeFalse();
       // Nothing is lost by it: the next check offers it again, or alerts the owner as it is.

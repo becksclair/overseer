@@ -591,7 +591,11 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   Her only tool is `write_to_owner`. She writes a message and names the work it covers, says that the
   owner knows something already, or leaves it in the inbox. If she thinks they already know, the
   result still stays unread in the inbox without an alert, just as when she decides it needs no
-  message. What she writes outside the tool is not shown.
+  message. Only ordinary news can wait there like that because she finds it not worth a message. A
+  failure, a decision, what came of an approval, a standing rule, and what both readings of a call
+  found untold reach them with an alert, as they are. What they have probably heard does not come to
+  her, unless it is longer than an inbox item can be: then she gets it to tell.
+  What she writes outside the tool is not shown.
   The other tools of the conversation are withdrawn for this turn. The next request brings them back
   by name (`tools-again.ts`), so a report does not add all of their definitions to the conversation
   again. Only a tool that is new or has changed is declared in full.

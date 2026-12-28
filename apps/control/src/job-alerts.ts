@@ -3,6 +3,7 @@ import {
   assistantMessageSequence,
   type EventEnvelope,
   joinSources,
+  PHONE_INBOX_SUMMARY_MAX,
   type PhoneErrandRecord,
   type PhoneInboxItem,
   type Sources,
@@ -547,19 +548,22 @@ export class JobAlerts {
       ...news.map((result) => result.sources),
       ...(isAnswerOpen || rules.length ? [recordedSources(this.#database, sessionId, key)] : []),
     ]);
+    const textOf = () => joined(open.map(({ text, shown }) => shown ?? text));
     const save = (priority?: "normal") =>
       this.#save(
         this.#subject(row),
         status,
-        joined(open.map(({ text, shown }) => shown ?? text)),
+        textOf(),
         isMore ? undefined : terminalSequence,
         priority,
         toldThrough,
         isMore ? sources : undefined,
       );
     // They have probably heard it, so it is there to read, and no device alerts them. She keeps what
-    // she has of it for the chat and the next call.
-    if (isDoubtful && !rules.length && status === "finished") return settle(() => save("normal"));
+    // she has of it for the chat and the next call. What an item has no room for only she can tell.
+    const isCut = isMore && textOf().length > PHONE_INBOX_SUMMARY_MAX;
+    if (isDoubtful && !rules.length && status === "finished" && !isCut)
+      return settle(() => save("normal"));
     // The chat does not show what came in after her answer. After a Reset no model may read it.
     const last = news.at(-1);
     if (!last || !this.options.tell || this.#isCleared(row)) return settle(save);
@@ -627,6 +631,15 @@ export class JobAlerts {
           this.#isOpen(row)
         );
       },
+      // She can leave ordinary news to the inbox, but not what both readings of the call found untold.
+      // If she said nothing on one, there was nothing to read.
+      alertsAnyway: () =>
+        isOutcome ||
+        !isDone ||
+        rules.length > 0 ||
+        (said.length > 0 &&
+          verdict !== undefined &&
+          open.some((part) => !verdict.doubtful?.includes(parts.indexOf(part)))),
       // Hearing a result leaves open a decision or the reason for a failure.
       ...(isDone && {
         toldInChat: this.#chatCheck(row, about, () => open, last.at, terminalSequence, commandId, {

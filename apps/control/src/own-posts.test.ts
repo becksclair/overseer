@@ -2100,13 +2100,12 @@ function alone(isHeld = false, opens = true) {
     ends(
       sessionId = "mac",
       outcome = "At nine.",
-      { toldInChat, approved }: Partial<Pick<EndedWork, "toldInChat" | "approved">> = {},
+      optional: Partial<Pick<EndedWork, "toldInChat" | "approved" | "alertsAnyway">> = {},
     ) {
       let isUntold = true;
       posts.offer({
         id: sessionId === "mac" ? "job" : sessionId,
-        ...(toldInChat && { toldInChat }),
-        ...(approved && { approved }),
+        ...optional,
         sessionId,
         about: "When does the bakery open?",
         status: "finished",
@@ -2191,6 +2190,18 @@ describe("one turn, without a daemon", () => {
       expect([settled, posted]).toEqual([[settledAs], []]);
     },
   );
+
+  test.each([
+    ["not_worth_a_message", "alert"],
+    // That they know it already is for her to say.
+    ["already_known", "inbox"],
+  ] as const)("what alerts in any case, left as %s, reaches them as: %s", async (as, settledAs) => {
+    const { ends, turn, writes: calls, settled, posted } = alone();
+    ends("mac", "Luna is full.", { alertsAnyway: () => true });
+    await until(() => turn() !== undefined);
+    expect(await calls({ [as]: ["job"] })).toMatchObject({ written: false, open: [] });
+    expect([settled, posted]).toEqual([[settledAs], []]);
+  });
 
   test("she can still write of what they approved after she took it for known", async () => {
     const { ends, turn, writes: calls, settled, posted } = alone();
