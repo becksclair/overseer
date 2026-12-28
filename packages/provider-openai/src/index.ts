@@ -6091,26 +6091,6 @@ export class OpenAiLiveGateway {
         0,
         ...(answers.length ? answers : [finished]),
       );
-      // A result and the way she put it can list the same choices in different orders.
-      // Carry the actual spoken order into the next reply, just as the worker's transcript does.
-      if (
-        role === "assistant" &&
-        this.mayJudgeHeard(call) &&
-        isKept(finished) &&
-        this.openAnswers(call, turn.endMs, "turn").some(
-          (answer) => answer.request && !answer.isAsked,
-        )
-      ) {
-        const { spokenReply } = openAiPrompts(call.locale).functionOutput;
-        for (const part of splitText(text, APPEND_TOKENS - byteLength(spokenReply(""))))
-          this.append(
-            call,
-            "thinking",
-            undefined,
-            spokenReply(part),
-            finished.sources ?? "unknown",
-          );
-      }
       call.unheard.followed(turn.endMs, answers.length || 1, judgedTurns(call).length);
       // The worker on a phone call may need a code or a promise from any point of it.
       if (call.sessionChannel !== "phone_call" && call.dialogue.length > MAX_DIALOGUE_TURNS)
@@ -6154,6 +6134,8 @@ export class OpenAiLiveGateway {
         sources: finished.sources ?? "unknown",
       });
     }
+    if (role === "assistant" && !answers.length && finished.recorded)
+      this.recallSpeech(call, finished);
     this.reportLooks(call);
     if (role === "assistant") this.awaitPromises(call);
     else this.noteLater(call, finished);
@@ -7798,6 +7780,35 @@ export class OpenAiLiveGateway {
     }
     call.heldAnswers.delete(answer);
     this.publish(call, answer, withheld);
+    if (!withheld) this.recallSpeech(call, answer);
+  }
+
+  /** A written result can differ from what she said. The next exchange can be about
+   * something else entirely, so quote the dialogue without assigning it to a job. */
+  private recallSpeech(call: ActiveCall, reply: DialogueTurn): void {
+    if (
+      !this.mayJudgeHeard(call) ||
+      !isKept(reply) ||
+      reply.isNotShown ||
+      reply.endMs === undefined ||
+      !this.openAnswers(call, reply.endMs, "turn").some(
+        (answer) => answer.request && !answer.isAsked,
+      )
+    )
+      return;
+    const index = call.dialogue.indexOf(reply);
+    if (index < 0) return;
+    const before = call.dialogue[index - 1];
+    const previous =
+      before?.role === "user" && before.recorded && isKept(before) ? before : undefined;
+    const dialogue = JSON.stringify({
+      precedingOwner: previous?.text,
+      assistant: reply.text,
+    });
+    const sources = joinSources([previous?.sources ?? [], reply.sources ?? "unknown"]);
+    const { spokenReply } = openAiPrompts(call.locale).functionOutput;
+    for (const part of splitText(dialogue, APPEND_TOKENS - byteLength(spokenReply(""))))
+      this.append(call, "thinking", undefined, spokenReply(part), sources);
   }
 
   /** What she said to a turn follows it out of the conversation, and back into it. */

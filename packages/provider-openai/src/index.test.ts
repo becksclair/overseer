@@ -1226,13 +1226,13 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("commentary").at(-1)?.content).toContain("Only the current request");
   });
 
-  test("the voice gets back the choices in spoken order when it differs from the result", async () => {
+  test("unrelated replies and a different list never become the order of the bike options", async () => {
     const live = dialogueHarness({
       intent: "delegate",
       judgeHeard: async () => ({ verdicts: [], mayBegin: false }),
     });
     await live.start();
-    live.say("Tell me about the options.");
+    live.say("Which bikes could I get?");
     live.delegate("item_1");
     await until(() => live.calls.length === 1);
     await live.gateway.sendFunctionOutput({
@@ -1252,7 +1252,24 @@ describe("OpenAiLiveGateway", () => {
     const spoken = "Westgate’s €38, or Harbour’s €52. Which works?";
     live.speak("assistant", 400, 1900, spoken);
     await until(() => live.turns.some((turn) => turn.role === "assistant"));
-    expect(live.appends("thinking").at(-1)?.content).toContain(spoken);
+    live.state.intent = "none";
+    live.speak("user", 2500, 2650, "I dropped my pen.");
+    await until(() => live.turns.some((turn) => turn.text === "I dropped my pen."));
+    live.speak("assistant", 3000, 3500, "Under the table?");
+    await until(() => live.turns.some((turn) => turn.text === "Under the table?"));
+    live.speak("user", 4000, 4500, "And the car options?");
+    await until(() => live.turns.some((turn) => turn.text === "And the car options?"));
+    live.speak("assistant", 5000, 5900, "Quay €215 or station €185.");
+    await until(() => live.turns.some((turn) => turn.text === "Quay €215 or station €185."));
+    const speech = live.appends("thinking").flatMap(({ content }) => {
+      const quote = content.split("<<<speech\n")[1]?.split("\nspeech>>>")[0];
+      return quote ? [JSON.parse(quote)] : [];
+    });
+    expect(speech).toEqual([
+      { precedingOwner: "Which bikes could I get?", assistant: spoken },
+      { precedingOwner: "I dropped my pen.", assistant: "Under the table?" },
+      { precedingOwner: "And the car options?", assistant: "Quay €215 or station €185." },
+    ]);
   });
 
   test("work that stopped by itself says why, and is not called cancelled", async () => {
