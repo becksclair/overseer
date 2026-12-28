@@ -1821,8 +1821,8 @@ type DispatchStart = {
   foregroundTools?: {
     /** Whether the owner who delegated this by voice still holds the conversation. */
     ownerHolds?: () => boolean;
-    /** A saved owner turn can still change an objective after this unlocked call ends. */
-    phoneObjectives?: ObjectiveLine;
+    /** A request from the verified owner line, including its saved words after hang-up. */
+    phoneRequest?: ObjectiveLine;
     scope: DaemonToolScope;
     trigger: DaemonToolTrigger;
     allowVoicePlugins?: boolean;
@@ -4469,8 +4469,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** The owner themselves in their own conversation, and not somebody on the phone line. */
   const isOwnerThere = (sessionId: string) =>
     !phoneTrustSessions.has(sessionId) && isPrivateConversation(sessionId);
-  const canPeekContext = (sessionId: string) => {
-    if (options.liveContextEnabled === false || !isOwnerThere(sessionId)) return false;
+  const canPeekContext = (sessionId: string, fromOwnerLine = false) => {
+    if (
+      options.liveContextEnabled === false ||
+      !(isOwnerThere(sessionId) || (fromOwnerLine && unlockedLine(sessionId)))
+    )
+      return false;
     const generation = ledger.operatorGeneration(sessionId);
     return Boolean(
       generation &&
@@ -7750,14 +7754,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               foregroundTools?.allowVoicePlugins &&
               !attachments.length,
             );
-            const phoneObjectives = foregroundTools?.phoneObjectives;
+            const phoneRequest = foregroundTools?.phoneRequest;
             const objectives =
               objectiveRunner &&
               isTold &&
               foregroundTools &&
               !inline &&
-              (phoneObjectives
-                ? currentPhoneTrust?.authState === "owner_unlocked" || phoneObjectives.afterHangUp()
+              (phoneRequest
+                ? currentPhoneTrust?.authState === "owner_unlocked" || phoneRequest.afterHangUp()
                 : !currentPhoneTrust &&
                   (effectiveTrigger === "user" || allowVoicePlugins) &&
                   isPrivateTask(claimed) &&
@@ -7780,7 +7784,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     },
                     service.checkingObjective,
                     options.objectiveBrain?.browse,
-                    phoneObjectives,
+                    phoneRequest,
                   )
                 : undefined;
             claimed.objectives = objectives;
@@ -7792,7 +7796,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               sessionTrustTier(claimed.sessionId) === currentTrustTier;
             noteGiven(claimed, attachments.length ? from("files") : [], background?.sources ?? []);
             // The tools stay the same from request to request, or the thread would be read in anew.
-            const canReachOtherWork = claimed.lane === "chat" && currentTrustTier === "owner";
+            const fromOwnerLine = !!phoneRequest;
+            const canReachOtherWork =
+              currentTrustTier === "owner" && (claimed.lane === "chat" || fromOwnerLine);
             let bound: ReadonlySet<string> = new Set();
             let rights: (() => RequestRights) | undefined;
             const tools =
@@ -7813,6 +7819,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     currentPhoneTrust,
                     {
                       objectives,
+                      fromOwnerLine,
                       onBound: (names, left) => {
                         bound = names;
                         rights = left;
@@ -7845,7 +7852,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                           },
                         }),
                       previousTask: previousTaskOf(claimed),
-                      ...(canReachOtherWork && { otherWork: otherWorkOf(claimed) }),
+                      ...(canReachOtherWork && { otherWork: otherWorkOf(claimed, fromOwnerLine) }),
                       ...(currentTrustTier === "owner" &&
                         (effectiveTrigger === "user" || allowVoicePlugins) && {
                           callCalendar: calendarForRequest(claimed.sessionId),
@@ -7987,7 +7994,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       !currentPhoneTrust || sessionAuthState(claimed.sessionId) === "owner_unlocked"
                         ? objectives?.brief()
                         : undefined,
-                      canReachOtherWork && !lookup ? otherWorkFor(claimed) : undefined,
+                      canReachOtherWork && !lookup
+                        ? otherWorkFor(claimed, fromOwnerLine)
+                        : undefined,
                       said,
                       failed,
                       readNews?.(told, results, [
@@ -14322,7 +14331,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * `openWork` for a call in this session, or for the thread of `exceptLane` there. Undefined if it
    * may not be with the owner.
    */
-  function workFor(sessionId: string, exceptLane?: OperatorLane): OpenWork[] | undefined {
+  function workFor(
+    sessionId: string,
+    exceptLane?: OperatorLane,
+    fromOwnerLine = false,
+  ): OpenWork[] | undefined {
     if (!isOwnersSession(sessionId)) return undefined;
     const timeZone = options.ownerClock?.timeZone;
     return openWork(sessionId, {
@@ -14351,7 +14364,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         !ledger.isAskedByCaller(asked.commandId) && isOwnersSession(asked.sessionId),
       isHelperAwaitingApproval: (agentId) =>
         options.brainSubagents?.isAwaitingApproval(agentId) === true,
-      canStopIn,
+      canStopIn: fromOwnerLine ? (_, id) => isOwnersPart(id) : canStopIn,
+      fromOwnerLine,
       helpersJob: (agentId) => options.brainSubagents?.jobOf(agentId),
       exceptLane,
     });
@@ -14427,54 +14441,59 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * Whether the words of this session may be told in the other. A device that was withheld is left
    * out of the conversation, although its work can still be stopped from elsewhere.
    */
-  const mayTellIn = (readerId: string, sessionId: string | undefined) =>
+  const mayTellIn = (readerId: string, sessionId: string | undefined, fromOwnerLine: boolean) =>
     readerId === sessionId ||
     (sessionId !== undefined &&
-      canPeekContext(readerId) &&
+      canPeekContext(readerId, fromOwnerLine) &&
       ledger.conversation.isWithheld(sessionId) === false);
 
   /**
-   * What runs outside the thread of a typed request, for its prompt. Each name that it shows is
+   * What runs outside the thread of an owner request, for its prompt. Each name that it shows is
    * recorded as read, so that it leaves the thread if its device is withheld or Reset.
    */
-  function otherWorkFor({ sessionId, lane }: TaskDispatch) {
+  function otherWorkFor({ sessionId, lane }: TaskDispatch, fromOwnerLine: boolean) {
+    if (fromOwnerLine && !canPeekContext(sessionId, true)) return;
     const { database } = ledger;
     const pieces: Opened[] = [];
     const text = describeOtherWork(
-      (workFor(sessionId, lane) ?? []).flatMap(({ job, what, sources, by, state }) => {
-        if (!job || job.isOutOfReach) return [];
-        const { id, askedOn } = job;
-        const task = taskAt(id);
-        const worker = task ? undefined : options.brainSubagents?.workerAt(id);
-        const at = task?.sessionId ?? worker?.sessionId;
-        const askedIn = task && ledger.delegationForTask(task.sessionId, id)?.providerSessionId;
-        // The call may name what it was asked for after something private. A later reader may not.
-        const isShown =
-          what !== undefined &&
-          at !== undefined &&
-          mayTellIn(sessionId, at) &&
-          !(task && untitledTasks(database, at)(id));
-        if (isShown) {
-          const asked = requestPiece(at, id);
-          // What a helper was asked can repeat what it was given of other devices.
-          pieces.push(worker ? { ...asked, kind: "subagent", refId: worker.agentId } : asked);
-        }
-        const isUp =
-          askedIn !== undefined &&
-          openAiConnections.get(at!)?.providerSessionIds?.has(askedIn) === true &&
-          liveCallId(at!) !== undefined;
-        return {
-          id,
-          what: isShown ? what : undefined,
-          sources,
-          by,
-          state,
-          askedOn,
-          call: askedIn === undefined ? undefined : isUp ? ("up" as const) : ("over" as const),
-          takesAdditions:
-            task !== undefined && mayTellIn(sessionId, task.sessionId) && takesAdditions(task),
-        };
-      }),
+      (workFor(sessionId, lane, fromOwnerLine) ?? []).flatMap(
+        ({ job, what, sources, by, state }) => {
+          if (!job || job.isOutOfReach) return [];
+          const { id, askedOn } = job;
+          const task = taskAt(id);
+          const worker = task ? undefined : options.brainSubagents?.workerAt(id);
+          const at = task?.sessionId ?? worker?.sessionId;
+          const askedIn = task && ledger.delegationForTask(task.sessionId, id)?.providerSessionId;
+          // The call may name what it was asked for after something private. A later reader may not.
+          const isShown =
+            what !== undefined &&
+            at !== undefined &&
+            mayTellIn(sessionId, at, fromOwnerLine) &&
+            !(task && untitledTasks(database, at)(id));
+          if (isShown) {
+            const asked = requestPiece(at, id);
+            // What a helper was asked can repeat what it was given of other devices.
+            pieces.push(worker ? { ...asked, kind: "subagent", refId: worker.agentId } : asked);
+          }
+          const isUp =
+            askedIn !== undefined &&
+            openAiConnections.get(at!)?.providerSessionIds?.has(askedIn) === true &&
+            liveCallId(at!) !== undefined;
+          return {
+            id,
+            what: isShown ? what : undefined,
+            sources,
+            by,
+            state,
+            askedOn,
+            call: askedIn === undefined ? undefined : isUp ? ("up" as const) : ("over" as const),
+            takesAdditions:
+              task !== undefined &&
+              mayTellIn(sessionId, task.sessionId, fromOwnerLine) &&
+              takesAdditions(task),
+          };
+        },
+      ),
     );
     recordRead({ sessionId, lane }, pieces);
     return text;
@@ -14486,28 +14505,33 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       (task) => task.taskId === id,
     );
   /**
-   * The work with this ID that a typed request can reach outside its own thread: in the other thread
+   * The work with this ID that an owner request can reach outside its own thread: in the other thread
    * of its session, or on another device as a call there could.
    */
-  const workOutside = ({ sessionId, lane }: ThreadOf, id: string): ActiveTask | undefined => {
+  const workOutside = (
+    { sessionId, lane }: ThreadOf,
+    id: string,
+    mayStop: (id: string) => boolean,
+  ): ActiveTask | undefined => {
     const task = taskAt(id);
     if (!task || ledger.isAskedByCaller(task.commandId)) return;
-    const isReached =
-      task.sessionId === sessionId ? task.lane !== lane : canStopIn(sessionId, task.sessionId);
+    const isReached = task.sessionId === sessionId ? task.lane !== lane : mayStop(task.sessionId);
     return isReached ? task : undefined;
   };
 
-  /** What a typed request can do with that work. Only its model can tell that it is meant. */
-  function otherWorkOf(request: ActiveTask): OtherWork {
+  /** What an owner request can do with that work. Only its model can tell that it is meant. */
+  function otherWorkOf(request: ActiveTask, fromOwnerLine: boolean): OtherWork {
     const isOver = "No such work is under way any more.";
+    const mayStop = (id: string) =>
+      fromOwnerLine ? isOwnersPart(id) : canStopIn(request.sessionId, id);
     return {
       async add(workId) {
-        const task = workOutside(request, workId);
+        const task = workOutside(request, workId, mayStop);
         if (!task) return nothingDone(isOver);
         const isElsewhere = task.sessionId !== request.sessionId;
-        if (!mayTellIn(request.sessionId, task.sessionId))
+        if (!mayTellIn(request.sessionId, task.sessionId, fromOwnerLine))
           return nothingDone("It runs on a device that takes no part in this conversation now.");
-        if (!mayName({ service }, request.sessionId, request, isElsewhere))
+        if (!mayName({ service }, request.sessionId, request, isElsewhere && !fromOwnerLine))
           return nothingDone("This message is private, so that work may not be given it.");
         const delegation = ledger.delegationForTask(task.sessionId, task.taskId);
         if (!delegation)
@@ -14564,18 +14588,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       async stop(workId) {
         const { sessionId } = request;
-        const task = workOutside(request, workId);
+        const task = workOutside(request, workId, mayStop);
         const helper =
-          !task &&
-          options.brainSubagents?.stop(
-            workId,
-            (id) => id === sessionId || canStopIn(sessionId, id),
-          );
+          !task && options.brainSubagents?.stop(workId, (id) => id === sessionId || mayStop(id));
         if (!task && !helper) return nothingDone(isOver);
         if (task) {
           const outcome = await commitControl(task, {
             type: "TaskCancel",
-            payload: { reason: "User explicitly requested cancellation in the chat" },
+            payload: { reason: "User explicitly requested cancellation" },
           });
           if (outcome === "rejected")
             return nothingDone("The stop was refused, and the work goes on.");
@@ -17088,7 +17108,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ledger.actionSession(voiceSessionId) !== null
       );
     };
-    const phoneObjectives = ownerLine && {
+    const phoneRequest = ownerLine && {
       callId: ownerLine,
       afterHangUp: () =>
         !phoneTrustSessions.has(voiceSessionId) &&
@@ -17224,10 +17244,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               trigger: "read-only",
               allowVoicePlugins: !externalPhoneSession,
               isCurrent: isCurrentCall,
-              ...(phoneObjectives && { phoneObjectives }),
+              ...(phoneRequest && { phoneRequest }),
               ...(isPrivateConversation(voiceSessionId)
                 ? { ownerHolds }
-                : phoneObjectives && { ownerHolds: phoneObjectives.afterHangUp }),
+                : phoneRequest && { ownerHolds: phoneRequest.afterHangUp }),
             }
           : undefined,
     });
@@ -17471,10 +17491,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             forceExclude,
           },
         );
-        if (!isSameLiveCall()) return;
-        if (authResult.outcome === "unlocked") {
+        // The gateway can flush this turn during hang-up, too late to unlock the line.
+        if (authResult.outcome === "unlocked" && isSameLiveCall())
           handlePhoneUnlocked(turn.voiceSessionId, capturedEntry, authResult.upgradeEvent);
-        } else if (authResult.outcome === "locked_out") {
+        if ("discardedWords" in authResult && authResult.discardedWords)
+          jobAlerts.spokeWhileUnlocking(turn.voiceSessionId, turnId);
+        if (!isSameLiveCall()) return;
+        if (authResult.outcome === "locked_out") {
           const snap = capturedEntry.gate.snapshot();
           handlePhoneLockout(turn.voiceSessionId, capturedEntry, {
             callId: snap.callId,

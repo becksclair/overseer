@@ -203,6 +203,15 @@ export class JobAlerts {
     for (const { session_id } of sessions) this.changed(session_id);
   }
 
+  /** Only the notice goes to the owner. Nothing from a locked turn belongs in the inbox. */
+  spokeWhileUnlocking(sessionId: string, turnId: string): void {
+    this.#save(
+      { sessionId, key: turnId, title: "Your phone call" },
+      "failed",
+      "I couldn't act on words spoken with the passphrase. If you asked for something, please say it again or send it in chat.",
+    );
+  }
+
   /** What the owner asked for as they hung up is not known to have worked, and nobody could say so. */
   notStarted(sessionId: string, request: string, requestId: string): void {
     this.#save(

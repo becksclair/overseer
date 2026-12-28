@@ -15,7 +15,7 @@ const work_id = z.string().trim().min(1).max(256).describe("Its work_id in that 
 export const addToOtherWorkTool = {
   name: "add_to_other_work",
   description:
-    "Pass the message that the owner has just typed on to work of theirs that runs outside this " +
+    "Pass the message that the owner just gave you on to work of theirs that runs outside this " +
     "thread, such as what they asked for on a call. For a message that corrects, changes or adds to " +
     "that work. The work gets the message word for word and nothing else from this thread. Files " +
     "that came with it do not go along. Such work is listed with the message.",
@@ -34,7 +34,7 @@ export const stopOtherWorkTool = {
 
 export const otherWorkTools = [addToOtherWorkTool, stopOtherWorkTool] as const;
 
-/** What the thread of a typed request can do with the work outside of it. */
+/** What the thread of an owner request can do with the work outside of it. */
 export type OtherWork = {
   add(workId: string): Promise<OtherWorkResult>;
   stop(workId: string): Promise<OtherWorkResult>;
@@ -69,7 +69,7 @@ export function bindOtherWorkTools(
   };
 }
 
-/** Work that has an ID, with what a typed request may know of it. */
+/** Work that has an ID, with what an owner request may know of it. */
 type Listed = Pick<OpenWork, "what" | "state" | "by" | "sources"> & {
   id: string;
   /** The call that it was asked for on, if any. */
@@ -78,7 +78,7 @@ type Listed = Pick<OpenWork, "what" | "state" | "by" | "sources"> & {
   takesAdditions: boolean;
 };
 
-/** What runs outside the thread of a typed request, for its prompt, if anything does. */
+/** What runs outside the thread of an owner request, for its prompt, if anything does. */
 export function describeOtherWork(works: readonly Listed[]): LateBackground | undefined {
   if (!works.length) return;
   const sources = joinSources(
