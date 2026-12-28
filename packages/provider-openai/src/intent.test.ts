@@ -1483,6 +1483,33 @@ const judgeWish = async (choice: string, wish: string, confidence: number, extra
   return [await verdict, isLasting];
 };
 
+test("the judge gets both halves of a new preference even with nothing saved yet", async () => {
+  const first = "El pan blanco ya no me gusta.";
+  const next = "Y eso, de la panadería ahora me apetece siempre el de centeno.";
+  const { verdict, bodies } = judgeChangesKept(
+    "none",
+    { choice: "no", confidence: 0.9 },
+    {
+      kept: [],
+      activeTask: first,
+      dialogue: [
+        { role: "user", text: first },
+        { role: "assistant", text: "Ajá." },
+        { role: "user", text: next },
+      ],
+    },
+    undefined,
+    undefined,
+    { choice: "yes", confidence: 0.9 },
+  );
+  expect(await verdict).toBe("steer");
+  const prompt = bodies
+    .map((body) => JSON.stringify(body))
+    .find((body) => body.includes("lasting_wish"));
+  expect(prompt).toContain(first);
+  expect(prompt).toContain(next);
+});
+
 test("a wish for the future is work, also in passing, and is told from other work", async () => {
   expect(await judgeWish("none", "yes", 0.4)).toEqual(["delegate", true]);
   expect(await judgeWish("offer", "yes", 0.4)).toEqual(["delegate", true]);

@@ -660,17 +660,17 @@ const CHANGES_KEPT_MIN_CONFIDENCE = 0.3;
 const LASTING_WISH: Question = {
   name: "lasting_wish",
   instructions:
-    "Does the user's last turn contain a standing wish for the assistant, even as an aside?",
+    "Does the user's last turn give or complete a standing wish or a change in personal taste, even in passing? Read it with what they just said.",
   choices: [
     {
       value: "yes",
       description:
-        'A standing wish says how the assistant should do a kind of thing in general, also by only stating how it should be. Example: "when you book a table, ask for one outside", "my tables should be outside", "I\'d rather sit outside, for when you book"',
+        'How they want things in general or what they like from now on, even without asking to remember or do anything. Examples: "when you book a table, ask for one outside", "I no longer like the window seats" followed by "these days I always prefer the courtyard", "ahora el de centeno es mi favorito de esa panadería"',
     },
     {
       value: "no",
       description:
-        'No standing wish. Example: "book a table outside for tonight", "sit me outside until the rain stops", "I often end up outside", "my sister always sits outside", "Ann, sit outside", "yes, outside, as I said"',
+        'No new continuing preference. A one-off, what happens to them, what someone else likes or just repeating an answer. Examples: "book a table outside for tonight", "sit me outside until the rain stops", "I often end up outside", "my sister always sits outside", "Ann, sit outside", "yes, outside, as I said"',
     },
   ],
 };
