@@ -2438,10 +2438,15 @@ export const commandEnvelopeSchema = z.preprocess((input) => {
   return input;
 }, commandEnvelopeCoreSchema);
 
+/** Added by the daemon to messages and cards about lasting work. */
+const objectiveRefsSchema = z.array(z.object({ id: z.string().min(1), title: z.string().min(1) }));
+export type ObjectiveRef = z.infer<typeof objectiveRefsSchema>[number];
+
 export const eventEnvelopeSchema = envelopeBaseSchema
   .extend({
     commandId: z.string().min(1).optional(),
     sequence: z.number().int().positive(),
+    objectives: objectiveRefsSchema.optional(),
   })
   .and(eventSchema)
   .refine(consultIsExcluded, { message: "Consult traffic must be excluded from ingestion" })
@@ -3306,7 +3311,11 @@ const cardPlaceSchema = z.object({
   device: conversationDeviceSchema.optional(),
 });
 export const conversationCardSchema = cardPlaceSchema
-  .extend({ taskId: z.string().min(1), connectionEpoch: z.number().int().positive() })
+  .extend({
+    taskId: z.string().min(1),
+    connectionEpoch: z.number().int().positive(),
+    objectives: objectiveRefsSchema.optional(),
+  })
   .and(waitingCardSchema);
 export type ConversationCard = z.infer<typeof conversationCardSchema>;
 

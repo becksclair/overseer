@@ -14,6 +14,7 @@ import {
   operatorReasoningChoice,
   contextSnapshotRequestSchema,
   contextSnapshotSchema,
+  conversationCardSchema,
   defaultSettingsRecordSchema,
   parseCommandEnvelope,
   parseEventEnvelope,
@@ -1257,6 +1258,29 @@ describe("protocol envelopes", () => {
         payload: { owner: "android", resumed: false },
       }).sequence,
     ).toBe(1);
+  });
+
+  test("objective references travel beside a message or card without changing its text", () => {
+    const objectives = [{ id: "lamp", title: "Return the lamp" }];
+    const event = {
+      ...base,
+      sequence: 1,
+      type: "AssistantTurnFinal",
+      payload: { turnId: "turn-1", text: "The refund arrived." },
+    };
+    expect(parseEventEnvelope({ ...event, objectives })).toMatchObject({ ...event, objectives });
+    expect(parseEventEnvelope(event).objectives).toBeUndefined();
+    const card = {
+      kind: "approval",
+      card: { approvalId: "one", prompt: "Send the receipt?" },
+      sessionId: "shop",
+      taskId: "return",
+      cardId: "one",
+      connectionEpoch: 1,
+      objectives,
+    };
+    expect(conversationCardSchema.parse(card)).toEqual(card);
+    expect(() => parseEventEnvelope({ ...event, objectives: [{ title: "No id" }] })).toThrow();
   });
 
   test("rejects consult traffic marked ingestion-eligible", () => {
