@@ -230,6 +230,9 @@ export async function runDaemon(args: string[]): Promise<void> {
   const desktopOwned = args.length === 1 && args[0] === "--desktop-owned";
   const desktopInstance = process.env.OVERSEER_DESKTOP_INSTANCE;
   delete process.env.OVERSEER_DESKTOP_INSTANCE;
+  // Only the launch environment counts, so read it before daemon.env and keep it from children.
+  const primaryHost = process.env.OVERSEER_PRIMARY_HOST;
+  delete process.env.OVERSEER_PRIMARY_HOST;
   const signIn = args.length === 1 && args[0] === "--t3-sign-in";
   let close: (() => Promise<void>) | undefined;
   let stopping = false;
@@ -286,6 +289,7 @@ export async function runDaemon(args: string[]): Promise<void> {
       installedMemory,
       (ms) => exitWithin(ms + DESKTOP_STOP_MS),
       desktopInstance,
+      primaryHost,
     );
   } catch (error) {
     listener.stop(true);
@@ -300,6 +304,7 @@ async function startDaemon(
   installedMemory: NodeJS.ProcessEnv,
   onStopDelayed: (ms: number) => void,
   desktopInstance?: string,
+  primaryHost?: string,
 ) {
   const selection = process.env.OVERSEER_BRAIN_RULE;
   let brainRule: string | undefined;
@@ -480,8 +485,11 @@ async function startDaemon(
   }
 
   const ledgerPath = await overseerLedgerPath(process.env, macAppOwned);
-  const profileOf = process.platform === "darwin" ? hindsightProfile : linuxHindsightProfile;
-  const memoryProfile = profileOf(ledgerPath, macAppOwned ? desktopInstance : undefined);
+  const owningInstance = macAppOwned ? desktopInstance : undefined;
+  const memoryProfile =
+    process.platform === "darwin"
+      ? hindsightProfile(ledgerPath, owningInstance)
+      : linuxHindsightProfile(ledgerPath, owningInstance, primaryHost);
   const operatorWorkspace =
     process.env.OVERSEER_T3_WORKSPACE ?? join(homedir(), ".overseer", "operator");
   const t3Operators = new LazyT3OperatorManager({

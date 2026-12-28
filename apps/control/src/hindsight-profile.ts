@@ -1,6 +1,6 @@
-import { lstatSync, statSync } from "node:fs";
+import { lstatSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { StartupError } from "./daemon-config.ts";
 import { linuxLedgerPaths, macLedgerPaths } from "./project-directory.ts";
 
@@ -84,22 +84,35 @@ export function hindsightProfile(
 
 /**
  * On Linux only a host set up on purpose as the owner's main one opens the production queue.
- * Every other run there is development, as before.
+ * Its first start leaves a mark beside the ledger. Opening that ledger as development would drop
+ * the turns still waiting for production memory, so a start without the setting is then refused.
  */
 export function linuxHindsightProfile(
   ledgerPath: string,
   desktopInstance: string | undefined,
+  primaryHost: string | undefined,
   host = { home: homedir(), cwd: process.cwd(), environment: process.env },
 ): HindsightProfile {
-  if (host.environment.OVERSEER_PRIMARY_HOST !== "1") return "development";
+  const mark = join(dirname(ledgerPath), "primary-host");
+  if (primaryHost === undefined) {
+    if (lstatSync(mark, { throwIfNoEntry: false }))
+      throw new StartupError(
+        "This is the main host's ledger. Start its daemon with OVERSEER_PRIMARY_HOST=1.",
+      );
+    return "development";
+  }
   if (
+    primaryHost !== "1" ||
     !desktopInstance ||
-    ledgerPath !== linuxLedgerPaths(host.home, host.environment).installed ||
+    // Not where XDG_DATA_HOME points: a session's value would lead out of a private home.
+    ledgerPath !== linuxLedgerPaths(host.home, {}).installed ||
+    !lstatSync(ledgerPath, { throwIfNoEntry: false })?.isFile() ||
     host.cwd !== join(host.home, ".overseer")
   )
     throw new StartupError(
-      "OVERSEER_PRIMARY_HOST needs the installed ledger, --desktop-owned with OVERSEER_DESKTOP_INSTANCE, and ~/.overseer as the working directory.",
+      "OVERSEER_PRIMARY_HOST=1 needs an existing ledger at ~/.local/share/overseer/overseer.sqlite, --desktop-owned with OVERSEER_DESKTOP_INSTANCE, and ~/.overseer as the working directory.",
     );
   refuseTestMemory(host.environment);
+  writeFileSync(mark, "", { mode: 0o600 });
   return "production";
 }
