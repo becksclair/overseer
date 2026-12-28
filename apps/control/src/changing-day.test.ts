@@ -8,7 +8,7 @@ import { OpenAiLiveGateway, openAiPrompts } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { enrollPhone } from "./brain-driver-daemon.ts";
 import { task as typedTask } from "./brain-driver-fixture.ts";
-import { googleCalendarReadToolName } from "./google-calendar-read.ts";
+import { googleCalendarRead, googleCalendarReadToolName } from "./google-calendar-read.ts";
 import type { OwnerCardEntries, OwnerCardRefresh } from "./hindsight-collective.ts";
 import { Ledger } from "./ledger.ts";
 import { LiveContextBriefingBuilder } from "./live-context-briefing.ts";
@@ -63,6 +63,7 @@ async function startDay(
     card?: OwnerCardEntries;
     refresh?: () => Promise<OwnerCardRefresh>;
     calendarShared?: boolean;
+    calendarLookup?: boolean;
     /** Her phone also answers the phone line, so a caller can come up on her session. */
     isPhoneLine?: boolean;
   } = {},
@@ -213,7 +214,9 @@ async function startDay(
     dashboardRead: () => vault,
     googleCalendarRead: {
       bind: () => ({
-        tools: [],
+        tools: options.calendarLookup
+          ? googleCalendarRead("fixture@example.invalid", async () => ({})).bind(() => true).tools
+          : [],
         async invoke(name) {
           expect(name).toBe(googleCalendarReadToolName);
           world.reads.google++;
@@ -947,8 +950,8 @@ test("a check of today's plans rests on what they are when it is answered", asyn
   expect(await day.delegate("Is my class still on?")).toContain("stopped sharing its calendar");
 });
 
-test("work she hands over leaves the calendar that only the voice was given to her", async () => {
-  const day = await startDay({ calendarShared: false });
+test("work handed over knows which calendar the voice has and can check it directly", async () => {
+  const day = await startDay({ calendarShared: false, calendarLookup: true });
   enrollPhone(day.ledger, "phone-a");
   await day.call();
   await day.told("Lunch with Nora");
@@ -959,8 +962,8 @@ test("work she hands over leaves the calendar that only the voice was given to h
   expect(told).toMatch(/<for-voice-[0-9a-f]{8}>/u);
   expect(told).toContain("Out of reach: mail and notes, so what is there is unknown here");
   expect(told).toContain("The voice assistant on this call was given some of the owner's notes.");
-  // For a day that she does not hold either.
-  expect(told).toContain("A request typed in an Overseer app gets tools for the calendar.");
+  expect(told).toContain("own tools (calendar,");
+  expect(told).not.toContain("A request typed in an Overseer app");
   expect(told).not.toContain("Lunch with Nora");
 });
 
