@@ -1792,9 +1792,10 @@ export function readConversation(
   byHand: readonly ChangeByHand[] = [],
 ): {
   lines: RuleChangeLine[];
+  sources: () => Sources;
   shows: (taskId: string, said?: RequestWords) => boolean;
 } {
-  const nothing = { lines: [], shows: () => false };
+  const nothing = { lines: [], sources: () => [], shows: () => false };
   const conversationId = conversationOf(database, readerId);
   if (conversationId === undefined) return nothing;
   let newest: {
@@ -1849,6 +1850,14 @@ export function readConversation(
       .toSorted((a, b) => compare(a.at, b.at))
       .map(({ line }) => line)
       .filter(({ role }, index, all) => role !== "not_shown" || all[index - 1]?.role !== role),
+    sources: () =>
+      asCarried(
+        joinSources(
+          newest.flatMap(({ sessionId, event, role }) =>
+            role === "assistant" ? [eventSources(database, sessionId, [event])] : [],
+          ),
+        ),
+      ),
     shows: (taskId, { isTyped, turns } = { isTyped: true, turns: [] }) =>
       (isTyped ? asked.some((event) => event.taskId === taskId) : turns.length > 0) &&
       turns.every((id) => asked.some(({ eventId }) => eventId === id)),

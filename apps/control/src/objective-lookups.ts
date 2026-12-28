@@ -3,7 +3,6 @@ import { z } from "zod";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
-import type { ObjectiveRunner } from "./objective-wakes.ts";
 import type { PlaceSearch } from "./phone-places.ts";
 import {
   isTypedIn,
@@ -76,7 +75,11 @@ export function objectiveLookups(options: {
   web: (addresses: WebAddresses) => OperatorToolBinding;
   search?: PlaceSearch;
   memory?: Pick<HindsightIntegration, "bind">;
-}): ObjectiveRunner["offers"] {
+}): (
+  run: { id: string },
+  signal: AbortSignal,
+  origin: { text: string } | null,
+) => readonly ObjectiveToolOffer[] {
   return ({ id }, signal, origin) => {
     const addresses = new WebAddresses();
     const web = options.web(addresses);

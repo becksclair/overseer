@@ -1,0 +1,121 @@
+import { channel } from "node:diagnostics_channel";
+import { outsideSources } from "@overseer/brain-operator";
+import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { joinSources, type Sources } from "@overseer/protocol";
+import { z } from "zod";
+import { note } from "./diagnostic-note.ts";
+import type { Incoming } from "./message-wakes.ts";
+import { chooseObjectiveTools } from "./objective-authority.ts";
+import { objectiveLookups } from "./objective-lookups.ts";
+import { runUnattended, lookupResult, type ObjectiveBrain } from "./objective-runner.ts";
+import { clockIn } from "./owner-clock.ts";
+
+import { messageWakeInstructions } from "./message-wake-instructions.ts";
+
+const decision = z.strictObject({
+  reason: z
+    .string()
+    .trim()
+    .min(1)
+    .describe("Briefly, what makes this worth saying or better left quiet?"),
+  message: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe("Your message to the owner. Omit for silence."),
+});
+
+// Only a local observer (the synthetic lab) subscribes. No private text in diagnostics.
+const trace = channel("overseer.message-wake");
+
+export async function considerMessages(options: {
+  brain: ObjectiveBrain;
+  reads: OperatorToolBinding;
+  runId: string;
+  signal: AbortSignal;
+  messages: Incoming[];
+  conversation: { lines: unknown; sources: Sources };
+  rules: () => string | undefined;
+  timeZone?: string | undefined;
+}) {
+  const { brain, signal, runId, reads, messages, conversation, rules } = options;
+  const tools = chooseObjectiveTools([
+    ...objectiveLookups(brain)({ id: runId }, signal, null),
+    { binding: reads, effectOf: () => "read" },
+  ]);
+  const sources: Sources[] = [conversation.sources, [{ kind: "whatsapp" }]];
+  const look = async (name: string, args: unknown, call: Parameters<typeof tools.invoke>[2]) => {
+    const result = await tools.invoke(name, args, {
+      ...call,
+      signal: call.signal ? AbortSignal.any([call.signal, signal]) : signal,
+    });
+    signal.throwIfAborted();
+    trace.publish({ runId, at: Date.now(), call: { name, args, result } });
+    const read = lookupResult.safeParse(result);
+    if (read.success) sources.push(outsideSources(read.data));
+    return result;
+  };
+  const facts = await Promise.all(
+    tools.tools
+      .filter(({ name }) =>
+        ["read_errand_lists", "calendar_list_upcoming", "read_phone_calendar"].includes(name),
+      )
+      .map(async ({ name }) => ({
+        name,
+        result: await look(name, {}, { toolCallId: crypto.randomUUID(), signal }).catch(() => ({
+          kind: "unavailable",
+        })),
+      })),
+  );
+  signal.throwIfAborted();
+  const background = {
+    now: clockIn(options.timeZone).full(new Date().toISOString()),
+    conversation: conversation.lines,
+    facts,
+    incoming: messages.map(({ title, summary, time }) => ({ from: title, text: summary, time })),
+  };
+  trace.publish({ runId, at: Date.now(), key: messages.map((m) => m.key).join(","), background });
+  let answer: z.output<typeof decision> | undefined;
+  const completed = await runUnattended({
+    ...brain,
+    runId,
+    signal,
+    rules,
+    instructions: messageWakeInstructions,
+    background,
+    sources: joinSources(sources),
+    text: "Consider the incoming messages now and decide whether to write.",
+    tools: {
+      tools: [
+        ...tools.tools,
+        {
+          name: "write_to_owner",
+          description: "Finish with one private message or silence.",
+          inputSchema: decision,
+          validateRawArguments: true,
+        },
+      ],
+      async invoke(name, args, call) {
+        if (signal.aborted || answer || call.signal?.aborted)
+          return { kind: "denied", reason: "The wake has ended" };
+        if (name !== "write_to_owner") return look(name, args, call);
+        answer = decision.parse(args);
+        sources.push(call.sources ?? []);
+        return { submitted: true };
+      },
+    },
+  });
+  signal.throwIfAborted();
+  if (!completed || !answer) {
+    note("message_wake.failed", { runId });
+    return;
+  }
+  trace.publish({
+    runId,
+    at: Date.now(),
+    decision: { send: !!answer.message, reason: answer.reason },
+  });
+  note("message_wake.decided", { runId, send: !!answer.message });
+  return { message: answer.message, sources: joinSources(sources) };
+}
