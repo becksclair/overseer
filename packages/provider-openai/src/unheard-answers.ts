@@ -118,8 +118,10 @@ export type UnheardAnswer = {
    * them. It names an answer whose own words no judge may read.
    */
   request?: string | undefined;
+  /** Requests passed to this work too late for this partial answer to cover them. */
+  addedAfter?: readonly string[];
   /**
-   * The turns in which they asked for it on this connection, by their words. Empty for words that
+   * The turns in which they asked for it or added to it, by their words. Empty for words that
    * were in none when it entered the call.
    */
   requestedIn?: ReadonlyMap<string, readonly object[]> | undefined;

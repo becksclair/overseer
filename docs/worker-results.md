@@ -324,6 +324,9 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     sound alike, and the plain one alone counts turns that were read before. That she said she would
     do it or look for it does not say that it is done or what came of it. The judge has an answer of
     its own for that, which closes nothing.
+  - The words that asked for the result cannot settle it. That includes additions that came too
+    late for a partial answer to cover. The judge still reads them as context and can count an
+    answer she gave between requests.
   - A turn that had ended when the result came closes it only if the judge is sure of that. She could
     have told it there from what she knew, but mostly she had promised to look. So neither a doubt
     about such a turn nor a likely "told" that rests on it counts for anything.

@@ -80,7 +80,7 @@ test("what the owner could read afterwards stands apart from the call", () => {
   const [onCall, later] = sheet.split("\n\n# After the call\n\n");
   expect(onCall).toEndWith("> A card is up.");
   expect(onCall).not.toContain("ready");
-  expect(later).toStartWith("None of this was heard on the call");
+  expect(later).toStartWith("What the owner could read later");
   expect(later).toContain(
     "**14.3 s after the end of the call:**\n\n> The message to Ada is ready.\n> It waits for you.\n\n",
   );

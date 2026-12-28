@@ -2075,7 +2075,7 @@ function turnsOf(call: ActiveCall, answer: UnheardAnswer, id?: string) {
   const handed = [...(call.handedOver?.values() ?? [])];
   const first = id === undefined ? undefined : call.handedOver?.get(id);
   return new Map(
-    requestsFor(answer).map((words, index) => {
+    [...requestsFor(answer), ...(answer.addedAfter ?? [])].map((words, index) => {
       const isIt = ({ role, text }: DialogueTurn) => role === "user" && text === words;
       const own = (index === 0 && first) || handed.findLast(isIt);
       const same = call.dialogue.filter(isIt);
@@ -2095,7 +2095,14 @@ function beforeRequest(call: ActiveCall, answer: UnheardAnswer) {
   if (!requestedIn || !requests.length) return () => false;
   const turns = requests.map((words) => requestedIn.get(words) ?? []);
   const first = Math.min(...turns.map(([turn]) => call.dialogue.findIndex((one) => one === turn)));
-  const early = new Set<object>([...call.dialogue.slice(0, Math.max(0, first)), ...turns.flat()]);
+  // An addition sent with a partial answer was itself a request. The answer cannot cover it,
+  // and the addition cannot show that they heard the answer.
+  const additions = answer.addedAfter?.flatMap((words) => requestedIn.get(words) ?? []) ?? [];
+  const early = new Set<object>([
+    ...call.dialogue.slice(0, Math.max(0, first)),
+    ...turns.flat(),
+    ...additions,
+  ]);
   return (turn: DialogueTurn) => early.has(turn);
 }
 
@@ -12181,6 +12188,10 @@ export class OpenAiLiveGateway {
     const outputPrompts = prompts.functionOutput;
     const spoken = (value: unknown) => withSpokenCodes(trimmed(value), call.locale);
     const { sources = "unknown", request, notesToHer, outcomeKnownAt } = input;
+    const addedAfter =
+      output.status === "partial" && Array.isArray(output.added)
+        ? output.added.filter((words): words is string => typeof words === "string")
+        : [];
     const finishedParts = trimmed(output.finishedParts);
     const about = wordsOf(output, call.locale, request);
     const failed = failureOf(output, call.locale, request);
@@ -12230,6 +12241,7 @@ export class OpenAiLiveGateway {
         changedSince: input.changedSince,
         outcomeKnownAt,
         isQuestion: output.status === "question",
+        ...(addedAfter.length && { addedAfter }),
         unread: unread.add(last),
         isPassing: !this.opts.judgeHeard || !this.isOwnersCall(call),
         onHeard: input.onHeard,
@@ -12397,9 +12409,7 @@ export class OpenAiLiveGateway {
       deliver("commentary", failure);
       this.followNews(call, failure);
     } else if (output.status === "partial") {
-      const added = Array.isArray(output.added)
-        ? output.added.flatMap((words) => requestsIn(spoken(words), REQUEST_CHARS))
-        : [];
+      const added = addedAfter.flatMap((words) => requestsIn(spoken(words), REQUEST_CHARS));
       deliverResult(outputPrompts.partial(spoken(summary), added));
       if (summary) told(summary);
     } else if (output.status === "answered") deliver("conclude", prompts.acknowledged.answered);
