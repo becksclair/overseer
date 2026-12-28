@@ -22,12 +22,10 @@ import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.telephony.TelephonyManager;
-import android.text.InputType;
 import android.util.Base64;
 import android.view.ContextThemeWrapper;
-import android.view.View;
-import android.view.inputmethod.EditorInfo;
-import android.widget.EditText;
+import android.view.Window;
+import android.view.WindowInsets;
 import androidx.appcompat.app.AlertDialog;
 import androidx.annotation.NonNull;
 import androidx.activity.result.ActivityResult;
@@ -122,6 +120,8 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private static final String CALLS = "/v1/openai/calls";
+    // Pair and revoke in order, independently of slow reads from the old computer.
+    private final ExecutorService pairingIo = Executors.newSingleThreadExecutor();
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final ExecutorService callIo = Executors.newSingleThreadExecutor();
     private final ExecutorService phoneSettingsIo = Executors.newSingleThreadExecutor();
@@ -353,8 +353,9 @@ public class SecureCredentialPlugin extends Plugin {
             int status = response.code();
             // A 401 means this phone was already removed elsewhere.
             if (status == 401) return;
-            // A gateway can still be up when the computer behind it is down or has moved.
-            if (status == 502 || status == 504 || (status >= 300 && status < 400))
+            // The address may now serve another app, a login page or a gateway without a backend.
+            if (status == 404 || status == 405 || status == 502 || status == 504
+                    || (status >= 300 && status < 400))
                 throw new ComputerUnreachable();
             if (!response.isSuccessful()) throw new HttpStatusException(status);
             JSONObject reply = new JSONObject(response.body().string());
@@ -381,17 +382,15 @@ public class SecureCredentialPlugin extends Plugin {
     /** Removes everything of an enrollment that is over. The device can be unknown by now. */
     private void forgetEnrollment(DeviceConfig device) throws Exception {
         runAll(
-            () -> WearPhoneService.clearEnrollment(getContext(), device, () -> {
-                removeCredential();
-                return null;
-            }),
-            // Also if the watch could not be told.
+            // Invalidate queued work first. All bridge clients share REQUEST's dispatcher.
             this::removeCredential,
+            this::closeControl,
+            () -> Clients.REQUEST.dispatcher().cancelAll(),
+            () -> WearPhoneService.clearEnrollment(getContext(), device, () -> null),
             () -> PhoneLineCallController.getInstance(getContext()).forgetPairing(),
             () -> PhoneInboxNotifications.clear(getContext()),
-            () -> HandoffWorker.clearDirections(getContext()),
+            () -> HandoffWorker.forgetPairing(getContext()),
             () -> AssistantScreenPlugin.clearCapture(null),
-            this::closeControl,
             () -> {
                 KeyStore store = KeyStore.getInstance("AndroidKeyStore");
                 store.load(null);
@@ -764,34 +763,23 @@ public class SecureCredentialPlugin extends Plugin {
                 : Configuration.UI_MODE_NIGHT_YES;
             ContextThemeWrapper context = new ContextThemeWrapper(activity, R.style.AppTheme);
             context.applyOverrideConfiguration(theme);
-            EditText input = new EditText(context);
-            input.setHint("Pairing code");
-            input.setSingleLine(true);
-            input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
-                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-            input.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-            input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
-            input.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
-            input.setSaveEnabled(false);
-            int inset = Math.round(24 * activity.getResources().getDisplayMetrics().density);
-            pairingDialog = new AlertDialog.Builder(context)
-                .setTitle("Enter pairing code")
-                .setView(input, inset, 0, inset, 0)
-                .setNegativeButton("Cancel", (dialog, which) -> dialog.cancel())
-                .setPositiveButton("Connect", (dialog, which) -> {
-                    String code = input.getText().toString();
-                    input.getText().clear();
-                    enroll(call, code);
-                })
-                .setOnCancelListener(dialog -> call.reject("Pairing cancelled", "CANCELLED"))
-                .setOnDismissListener(dialog -> {
-                    input.getText().clear();
-                    pairingDialog = null;
-                })
-                .show();
-            int accent = input.getCurrentTextColor();
-            pairingDialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(accent);
-            pairingDialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(accent);
+            AlertDialog dialog = new AlertDialog.Builder(context).create();
+            PairingCodeView form = new PairingCodeView(context, dialog::cancel, code -> {
+                dialog.dismiss();
+                enroll(call, code);
+            });
+            dialog.setView(form);
+            dialog.setOnCancelListener(ignored -> call.reject("Pairing cancelled", "CANCELLED"));
+            dialog.setOnDismissListener(ignored -> {
+                form.clear();
+                pairingDialog = null;
+            });
+            Window window = dialog.getWindow();
+            var layout = window.getAttributes();
+            layout.setFitInsetsTypes(layout.getFitInsetsTypes() | WindowInsets.Type.ime());
+            window.setAttributes(layout);
+            pairingDialog = dialog;
+            dialog.show();
         });
     }
 
@@ -865,7 +853,7 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private void enroll(PluginCall call, String payload) {
-        io.execute(() -> {
+        pairingIo.execute(() -> {
             DeviceConfig pending = null;
             try {
                 EnrollmentPayload.Value qr = EnrollmentPayload.parse(payload, System.currentTimeMillis());
@@ -946,14 +934,17 @@ public class SecureCredentialPlugin extends Plugin {
         JSObject result = new JSObject();
         result.put("appVersion", currentAppVersion());
         try {
-            DeviceConfig config = config();
+            String pairing = pairing(getContext());
+            DeviceConfig config = config(getContext(), pairing);
             result.put("enrolled", true);
             result.put("deviceId", config.deviceId());
             result.put("displayName", config.displayName());
             result.put("origin", config.origin());
             telemetryIo.execute(() -> {
                 try {
-                    execute(config, "/v1/android/devices/self", "PUT", phoneCapabilities());
+                    JSONObject capabilities = phoneCapabilities();
+                    if (samePairing(pairing, pairing(getContext())))
+                        execute(config, "/v1/android/devices/self", "PUT", capabilities);
                 } catch (Exception ignored) {
                     // Older daemons and offline startup still support the existing enrollment.
                 }
@@ -1182,7 +1173,7 @@ public class SecureCredentialPlugin extends Plugin {
 
     @PluginMethod
     public void revoke(PluginCall call) {
-        io.execute(() -> {
+        pairingIo.execute(() -> {
             try {
                 if (Boolean.TRUE.equals(call.getBoolean("local"))) {
                     DeviceConfig device = null;
@@ -2474,6 +2465,7 @@ public class SecureCredentialPlugin extends Plugin {
         connectivity.unregisterNetworkCallback(networkChanges);
         endActiveCallBestEffort();
         closeControl();
+        pairingIo.shutdown();
         io.shutdown();
         callIo.shutdown(); // allow the fenced provider DELETE to finish after the WebView is gone
         telemetryIo.shutdown(); // allow pending latency telemetry to finish

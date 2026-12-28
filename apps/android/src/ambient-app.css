@@ -71,6 +71,17 @@ h2 {
   box-shadow: none;
 }
 
+#removing-phone {
+  border: none;
+  border-radius: var(--radius-panel);
+  background: var(--t3-sheet-solid);
+  color: var(--t3-foreground);
+  text-align: center;
+}
+#removing-phone::backdrop {
+  background: var(--halo-bg);
+}
+
 .enrollment {
   display: grid;
   align-content: center;

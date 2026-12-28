@@ -170,6 +170,7 @@ final class PhoneLineDaemonTransport {
 
     synchronized void forgetPairing() {
         stop();
+        Clients.HTTP.dispatcher().cancelAll();
         lastDaemonActivityMs = 0;
         synchronized (dedupLock) {
             seenCommands.clear();

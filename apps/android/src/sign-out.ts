@@ -1,5 +1,5 @@
 const LEFT_KEY = "overseer:android:left";
-/** Nothing that native code still waits for keeps the end of an enrolment longer than this. */
+/** Bound best-effort cleanup. Android credential removal must finish before pairing. */
 const STEP_MS = 10_000;
 
 /** Goes on after a step that throws, fails or never ends. */
@@ -26,6 +26,8 @@ export function createSignOut(options: {
   endCall(): Promise<unknown>;
   /** Removes the credential and the notifications of this device. */
   unenroll(): Promise<unknown>;
+  /** Android serializes removal and pairing. Never offer a code while cleanup is pending. */
+  waitForRemoval?: boolean;
   /** Shows how to pair this device anew. */
   show(): Promise<unknown>;
 }) {
@@ -50,7 +52,8 @@ export function createSignOut(options: {
     await Promise.all(forgetting);
     await attempt(options.endCall);
     // If this fails, the next start tries again.
-    await attempt(options.unenroll);
+    if (options.waitForRemoval) await options.unenroll();
+    else await attempt(options.unenroll);
     await options.show();
   }
 

@@ -542,7 +542,7 @@ let appReady = false;
 let foregroundEpoch = new AbortController();
 let serviceOrigin: string | undefined;
 let serviceOnline: boolean | undefined;
-let stopHealthPolling: (() => void) | undefined;
+let stopHealthPolling: ReturnType<typeof watchServiceHealth> | undefined;
 let sessionConnectionLabel: string | undefined;
 let chatReach: Reach = "fine";
 const CONTROL_RECOVERY = "Voice connected · Reconnecting control";
@@ -1409,11 +1409,19 @@ function forgetUnsent() {
   composerAttachments.reset();
   renderSelectedFiles();
 }
+const androidRemoval = Capacitor.getPlatform() === "android";
 const signOut = createSignOut({
   storage: localStorage,
+  waitForRemoval: androidRemoval,
   forget: [
     // From here on nothing connects and nothing more can be typed.
-    () => (enrolled = false),
+    () => {
+      enrolled = false;
+      serviceOrigin = undefined;
+      const pending = stopHealthPolling?.();
+      stopHealthPolling = undefined;
+      return pending;
+    },
     forgetUnsent,
     forgetChat,
     () => phoneLineController?.stop(),
@@ -1429,14 +1437,32 @@ const signOut = createSignOut({
   unenroll: () => Native.revoke({ local: true }),
   async show() {
     // Drop the Android controller, pending callbacks and cached settings before another pairing.
-    if (Capacitor.getPlatform() === "android") window.location.reload();
+    if (androidRemoval) window.location.reload();
     else await Native.status().then(displayApp);
   },
 });
+async function leaveComputer(deviceId: string | undefined) {
+  if (!androidRemoval) return signOut.leave(deviceId);
+  const dialog = $<HTMLDialogElement>("#removing-phone");
+  const status = $("#removal-status");
+  const retry = $("#retry-removal");
+  status.textContent = "Disconnecting this phone…";
+  retry.hidden = true;
+  if (!dialog.open) dialog.showModal();
+  finishInitialScreen();
+  try {
+    await signOut.leave(deviceId);
+  } catch {
+    status.textContent = "Couldn’t disconnect this phone.";
+    retry.hidden = false;
+    retry.addEventListener("click", () => void leaveComputer(deviceId), { once: true });
+  }
+}
+
 /** The daemon does not know this enrolment any more. */
 function removed(enrolment: string | undefined) {
   if (enrolled && enrolment === androidDeviceId)
-    void signOut.leave(androidDeviceId).catch(showError);
+    void leaveComputer(androidDeviceId).catch(showError);
 }
 
 const chatDrawerController = mountChatDrawer(
@@ -3297,6 +3323,7 @@ function openChat() {
 
 async function displayApp(status: EnrollmentStatus, paired = false) {
   if (status.enrolled && signOut.hasLeft(status.deviceId)) {
+    if (androidRemoval) return leaveComputer(status.deviceId);
     void Native.revoke({ local: true }).catch(() => undefined);
     status = { ...status, enrolled: false };
   }
@@ -3779,7 +3806,7 @@ revokeButton.addEventListener("click", () => {
       ),
     )
     .then((leave) => {
-      if (leave && enrolled && deviceId === androidDeviceId) return signOut.leave(deviceId);
+      if (leave && enrolled && deviceId === androidDeviceId) return leaveComputer(deviceId);
     })
     .catch(showError)
     .finally(() => {

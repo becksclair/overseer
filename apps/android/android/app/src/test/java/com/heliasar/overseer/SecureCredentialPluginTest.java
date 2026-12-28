@@ -9,14 +9,20 @@ import static org.junit.Assert.assertTrue;
 
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PluginCall;
+import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import okhttp3.OkHttpClient;
 import okhttp3.Protocol;
 import okhttp3.Response;
@@ -38,8 +44,8 @@ public class SecureCredentialPluginTest {
                 new Reply(503, "", "HTTP_503"),
                 new Reply(502, "", unreachable),
                 new Reply(504, "", unreachable),
-                new Reply(302, "", unreachable),
-                new Reply(307, "", unreachable),
+                new Reply(404, "", unreachable),
+                new Reply(405, "", unreachable),
                 new Reply(204, "", unreachable),
                 new Reply(200, "<html>Sign in</html>", unreachable),
                 new Reply(200, "{\"deviceId\":\"other\",\"status\":\"revoked\"}", unreachable),
@@ -64,6 +70,39 @@ public class SecureCredentialPluginTest {
         var failed = assertThrows(IOException.class, () -> SecureCredentialPlugin.requestRevocation(offline, device));
         assertEquals("COMPUTER_UNREACHABLE", SecureCredentialPlugin.safeCode(failed));
         assertEquals("TRANSPORT_ERROR", SecureCredentialPlugin.safeCode(new IOException("Credential removal failed")));
+    }
+
+    @Test
+    public void revokeNeverFollowsARedirectEvenToASuccessfulResponse() throws Exception {
+        var executor = Executors.newSingleThreadExecutor();
+        try (var server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            var requests = new AtomicInteger();
+            var serving = executor.submit(() -> {
+                while (!server.isClosed()) {
+                    try (var socket = server.accept()) {
+                        var input = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+                        String line;
+                        while ((line = input.readLine()) != null && !line.isEmpty()) { }
+                        String status = requests.incrementAndGet() == 1
+                            ? "302 Found\r\nLocation: /login" : "200 OK";
+                        socket.getOutputStream().write(("HTTP/1.1 " + status
+                            + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                    } catch (SocketException closed) {
+                        if (!server.isClosed()) throw closed;
+                    }
+                }
+                return null;
+            });
+            var device = new SecureCredentialPlugin.DeviceConfig(
+                "http://127.0.0.1:" + server.getLocalPort(), "test", "Phone", "test");
+            assertThrows(SecureCredentialPlugin.ComputerUnreachable.class,
+                () -> SecureCredentialPlugin.requestRevocation(new OkHttpClient(), device));
+            server.close();
+            serving.get();
+            assertEquals(1, requests.get());
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test
