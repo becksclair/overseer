@@ -32,6 +32,7 @@ type PublishConfig = {
   baseUrl: string;
   sshHost: string;
   remoteRoot: string;
+  firebase: { path: string; projectId: string };
   linuxBuildHost?: string;
   linuxBuildRepo?: string;
   linuxArch?: "x64" | "arm64";
@@ -111,14 +112,15 @@ export PATH
 printf '${REMOTE_LINUX_OUT_PREFIX}%s\\n' "$out"
 `;
 
+const expandHome = (path: string, home: string) =>
+  path.startsWith("~/") ? join(home, path.slice(2)) : path;
+
 export async function loadLinuxSigningKey(
   configuredPath?: string,
   home = homedir(),
 ): Promise<LinuxSigningConfig> {
   const keyPath = configuredPath
-    ? configuredPath.startsWith("~/")
-      ? join(home, configuredPath.slice(2))
-      : configuredPath
+    ? expandHome(configuredPath, home)
     : join(home, ".config/overseer/releases/linux-signing.pem");
   if (!existsSync(keyPath)) {
     throw new Error(
@@ -263,6 +265,35 @@ export function readApkSigner(output: string): string {
   );
   if (fingerprints.size !== 1) throw new Error("Expected one APK release signing certificate");
   return [...fingerprints][0]!;
+}
+
+/** Without these an installed app cannot register for any push, and nothing on the phone says so. */
+export function requireApkPushConfig(resources: string, projectId: string): void {
+  const value = (name: string) =>
+    new RegExp(`\\bstring/${name}\\s+\\(\\) "([^"]+)"`).exec(resources)?.[1];
+  for (const name of ["google_app_id", "google_api_key", "gcm_defaultSenderId"]) {
+    if (!value(name)) throw new Error(`The release APK has no Firebase ${name}`);
+  }
+  if (value("project_id") !== projectId)
+    throw new Error("The release APK belongs to a different Firebase project");
+}
+
+/** The client file Firebase issues for this app, checked before a release spends time building. */
+export async function readFirebaseClient(
+  configuredPath: string,
+  home = homedir(),
+): Promise<{ path: string; projectId: string }> {
+  const path = expandHome(configuredPath, home);
+  if (!existsSync(path)) throw new Error(`Firebase configuration is missing at ${path}`);
+  const file = JSON.parse(await readFile(path, "utf8")) as {
+    project_info?: { project_id?: string };
+    client?: { client_info?: { android_client_info?: { package_name?: string } } }[];
+  };
+  const projectId = file.project_info?.project_id;
+  const packages = file.client?.map((c) => c.client_info?.android_client_info?.package_name);
+  if (!projectId || !packages?.includes("com.heliasar.overseer"))
+    throw new Error(`Firebase configuration at ${path} is not for com.heliasar.overseer`);
+  return { path, projectId };
 }
 
 /**
@@ -443,6 +474,7 @@ async function build(config: PublishConfig, identity: AndroidReleaseIdentity) {
       .env({
         ...env,
         OVERSEER_ANDROID_SIGNING_PROPERTIES: properties,
+        OVERSEER_ANDROID_GOOGLE_SERVICES_JSON: config.firebase.path,
         ...(optional.OVERSEER_ARCORE_API_KEY
           ? { OVERSEER_ARCORE_API_KEY: optional.OVERSEER_ARCORE_API_KEY }
           : {}),
@@ -465,6 +497,10 @@ async function build(config: PublishConfig, identity: AndroidReleaseIdentity) {
       )
     )
       throw new Error("APK package or version differs from the tagged release");
+    requireApkPushConfig(
+      (await $`${tool("aapt2")} dump resources ${apk}`.quiet()).text(),
+      config.firebase.projectId,
+    );
     const zipName = `Overseer-${versionName}-mac-${arch}.zip`;
     await copyFile(join(mac, zipName), join(files, zipName));
     return { macRequirement, androidSigner, apkName, zipName };
@@ -663,10 +699,12 @@ async function publish(tag: string) {
     OVERSEER_UPDATES_ORIGIN: baseUrl,
     OVERSEER_UPDATES_SSH_HOST: sshHost,
     OVERSEER_UPDATES_REMOTE_ROOT: remoteRoot,
+    OVERSEER_ANDROID_GOOGLE_SERVICES_JSON: googleServices,
   } = readReleaseConfig(
     "OVERSEER_UPDATES_ORIGIN",
     "OVERSEER_UPDATES_SSH_HOST",
     "OVERSEER_UPDATES_REMOTE_ROOT",
+    "OVERSEER_ANDROID_GOOGLE_SERVICES_JSON",
   );
   const linuxOptions = readOptionalReleaseConfig(
     "OVERSEER_LINUX_BUILD_SSH_HOST",
@@ -681,6 +719,7 @@ async function publish(tag: string) {
     baseUrl,
     sshHost,
     remoteRoot,
+    firebase: await readFirebaseClient(googleServices),
     ...(linuxOptions.OVERSEER_LINUX_BUILD_SSH_HOST
       ? {
           linuxBuildHost: linuxOptions.OVERSEER_LINUX_BUILD_SSH_HOST,

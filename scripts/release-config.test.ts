@@ -78,6 +78,7 @@ test.each([
   ["OVERSEER_UPDATES_SSH_HOST", "host name"],
   ["OVERSEER_UPDATES_REMOTE_ROOT", "relative/updates"],
   ["OVERSEER_UPDATES_REMOTE_ROOT", "/srv/../etc"],
+  ["OVERSEER_ANDROID_GOOGLE_SERVICES_JSON", "google-services.json"],
 ])("rejects an unsafe %s value %s", (key, value) => {
   expect(read([key], { [key]: value }).error).toStartWith(`${key} in `);
 });

@@ -10,11 +10,13 @@ The update channel's addresses stay out of the repository. Put them in `~/.overs
 OVERSEER_UPDATES_ORIGIN=https://<vesper-host>/overseer/updates
 OVERSEER_UPDATES_SSH_HOST=<ssh-alias>
 OVERSEER_UPDATES_REMOTE_ROOT=/srv/<path>/overseer-updates
+OVERSEER_ANDROID_GOOGLE_SERVICES_JSON=~/.config/overseer/releases/google-services.json
 ```
 
 - `OVERSEER_UPDATES_ORIGIN` is the HTTPS base that installed clients poll. Release builds embed it, and the publisher downloads from it to verify each release.
 - `OVERSEER_UPDATES_SSH_HOST` is the SSH host or `~/.ssh/config` alias for Vesper.
 - `OVERSEER_UPDATES_REMOTE_ROOT` is the absolute release directory on Vesper.
+- `OVERSEER_ANDROID_GOOGLE_SERVICES_JSON` is the Firebase client file for `com.heliasar.overseer`, kept outside the repository. Use the project that the daemon's `OVERSEER_FCM_PROJECT_ID` names. An app built without it can never register for notifications or phone line wakes, so the publisher stops if the file or the built APK lacks it. If the file is lost, download it again from the Firebase console under **Project settings → Your apps**.
 - `OVERSEER_ARCORE_API_KEY` (optional) is an Android-restricted ARCore Geospatial API key embedded into the Android APK (`com.google.android.ar.API_KEY`) to enable outdoor sub-meter VPS bursts; omitting it leaves Android on fused GPS+IMU fallback.
 - `OVERSEER_ARCORE_IOS_API_KEY` (optional) is an iOS bundle-ID-restricted ARCore Geospatial API key embedded into the iPad app (`OverseerARCoreAPIKey` via `scripts/ipad.sh`) to enable outdoor sub-meter VPS bursts; omitting it leaves iPadOS on CoreLocation+CoreMotion fallback.
 - `OVERSEER_LINUX_BUILD_SSH_HOST` (optional) is the SSH alias of the Linux x64 builder host (for example `asgard`). When set, `bun run release:publish vX.Y.Z` builds `Overseer-X.Y.Z-linux-x64.tar.gz` in a clean detached git worktree at the tagged commit on that host in parallel with the local Mac and Android builds, pulls the verified archive back, signs it with the Ed25519 release key, and publishes `Overseer-X.Y.Z-linux-x64.tar.gz.sig` and `linux-x64.json` alongside macOS and Android in the same atomic Vesper release. The builder host needs `mise`, which supplies the Bun version pinned by the tagged commit. It builds in `/var/tmp`, or `TMPDIR` when the host's login shell sets one, and needs several free gigabytes there.

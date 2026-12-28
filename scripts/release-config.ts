@@ -15,6 +15,7 @@ const RULES = {
   OVERSEER_UPDATES_ORIGIN: /^https:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:\/[A-Za-z0-9._~%-]+)*$/,
   OVERSEER_UPDATES_SSH_HOST: /^[A-Za-z0-9][A-Za-z0-9._-]*$/,
   OVERSEER_UPDATES_REMOTE_ROOT: /^(?:\/[A-Za-z0-9_][A-Za-z0-9._-]*)+$/,
+  OVERSEER_ANDROID_GOOGLE_SERVICES_JSON: /^(?:~\/|\/)[^\0\r\n]*[^\0\r\n/]$/,
 } as const;
 
 const OPTIONAL_RULES = {
