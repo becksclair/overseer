@@ -108,6 +108,20 @@ async function setup({
   return { work, ledger, say, ask, finished, socket, screen, phone, calls, providerSessionId };
 }
 
+function resultOf(work: Awaited<ReturnType<typeof startTypedWork>>, tool: string) {
+  const index = work.requests.findIndex(({ got }) => got.startsWith(tool + " "));
+  expect(index).toBeGreaterThanOrEqual(0);
+  const callId = `call_${index + 1}`;
+  for (const { text } of work.requests.slice(index + 1)) {
+    const result = (
+      JSON.parse(text) as { role: string; tool_call_id?: string; content: unknown }[]
+    ).find((m) => m.role === "tool" && m.tool_call_id === callId);
+    if (result)
+      return typeof result.content === "string" ? result.content : JSON.stringify(result.content);
+  }
+  throw new Error(`No result for ${tool}`);
+}
+
 test("the verified owner reads shared pointers without adding the phone line to chat", async () => {
   const { work, ledger, ask, finished } = await setup();
   expect(ledger.conversation.has("chat")).toBe(true);
@@ -150,12 +164,13 @@ for (const left of [false, true])
       await ask("Stop checking the tide.", [["stop_other_work", { work_id: "task-tide" }]]);
       await until(() => finished() === 1);
       if (left) {
-        expect(work.requests.at(-1)?.text).toContain("No such work");
+        expect(resultOf(work, "stop_other_work")).toContain("No such work");
         expect(work.state("tide")).not.toBe("cancelled");
         return;
       }
-      expect(work.requests[1]!.text).toContain("Check the tide table");
-      expect(work.requests[1]!.text).toContain("task-tide");
+      const request = work.requests.find(({ got }) => got.startsWith("stop_other_work "));
+      expect(request?.text).toContain("Check the tide table");
+      expect(request?.text).toContain("task-tide");
       expect(work.state("tide")).toBe("cancelled");
     } finally {
       release();
@@ -502,19 +517,28 @@ async function whileDesktopCallWorks() {
 }
 for (const tool of ["add_to_other_work", "stop_other_work"] as const)
   test(`a verified caller can use ${tool} during work on a desktop call`, async () => {
-    const { work, ask, finished, release, job } = await whileDesktopCallWorks();
+    const { work, ledger, desktop, ask, finished, release, job } = await whileDesktopCallWorks();
+    const correction = "Check the north side instead.";
     try {
-      await ask("Check the north side instead.", [[tool, { work_id: job.id }]], work.followInChat);
+      await ask(correction, [[tool, { work_id: job.id }]], work.followInChat);
       await until(() => finished() === 1);
       const request = work.requests.find(
         ({ text, tools }) => tools.includes(tool) && text.includes(job.id),
       );
       expect(request?.text).toContain("Check the tide table");
-      expect(work.requests.at(-1)?.text).toContain(
-        tool === "add_to_other_work" ? "added" : "stopped",
+      expect(resultOf(work, tool)).toContain(
+        tool === "add_to_other_work" ? '"status":"added"' : '"status":"stopped"',
       );
     } finally {
       release();
+    }
+    if (tool === "add_to_other_work") {
+      await until(() => outcomes(ledger, desktop).some((item) => item.taskId === job.id));
+      expect(
+        work.requests.some(
+          ({ tools, text }) => !tools.includes(tool) && text.includes(`Owner: ${correction}`),
+        ),
+      ).toBe(true);
     }
   });
 
@@ -558,7 +582,7 @@ for (const forgotten of [false, true])
     const correction = "Pause the ferry objective instead.";
     await ask(correction, [["add_to_other_work", { work_id: queued.taskId }]], work.followInChat);
     await until(() => finished() === 1);
-    expect(work.requests.at(-1)?.text).toContain("kept");
+    expect(resultOf(work, "add_to_other_work")).toContain('"status":"kept"');
     if (forgotten) {
       const event = ledger.replay(sessionId, 0).events.findLast((e) => e.type === "UserTurnFinal")!;
       ledger.setEventIngestionPolicy(event.eventId, "exclude");
@@ -574,7 +598,7 @@ for (const forgotten of [false, true])
     await until(() => outcomes(ledger, desktop).some((item) => item.taskId === queued.taskId));
     expect(action).toBe(true);
     expect(!!ledger.objectives.read(id)?.isPaused).toBe(!forgotten);
-    if (forgotten) expect(work.requests.at(-1)?.text).toContain("source_unavailable");
+    if (forgotten) expect(resultOf(work, "objectives")).toContain("source_unavailable");
   });
 
 test("the bridge cannot answer the line's card directly or fetch its attachment", async () => {
