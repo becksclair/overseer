@@ -8459,7 +8459,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 background: (told) => {
                   news = newsForOperator(task, true, told);
                   const said =
-                    !isSteer && task.askedForRest && ledger.isFromCall(task) && !task.requiredLookup
+                    !isSteer && ledger.isFromCall(task) && !task.requiredLookup
                       ? saidElsewhere(task, [], true)?.(told, undefined)
                       : undefined;
                   const late = joinLate(news, readWords?.(), said);

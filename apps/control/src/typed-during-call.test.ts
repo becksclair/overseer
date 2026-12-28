@@ -486,7 +486,15 @@ describe.each(["the same device", "another device"])(
           all
             .requestsOf("call")
             .slice(asked)
-            .filter((text) => text.includes("Always water the cactus")),
+            // The retry of the ferns can hear the wish as background. Count only its own request.
+            .filter((text) =>
+              (JSON.parse(text) as { role: string; content: unknown }[]).some(
+                ({ role, content }) =>
+                  role === "user" &&
+                  Array.isArray(content) &&
+                  content[0]?.text === "Always water the cactus",
+              ),
+            ),
         /** Lets the work of the call end, and the wish after it. */
         async goOn() {
           all.work.follow([{ says: "The ferns are noted." }, { says: "Kept." }]);
@@ -581,6 +589,9 @@ describe.each(["the same device", "another device"])(
       await until(() => all.work.state(commandOf(all.work.ledger, all.wish)) === "completed");
       expect(all.wishes()).toHaveLength(1);
       expect(count(all.wishes()[0]!, `${TYPED_BEFORE}\\nOwner: ${correction}`)).toBe(1);
+      expect(count(all.requestsOf("call").join(""), `${TYPED_BEFORE}\\nOwner: ${correction}`)).toBe(
+        1,
+      );
       expect(all.steers()).toEqual([{ state: "completed", instruction: correction }]);
     });
 
@@ -903,6 +914,20 @@ test("the automatic check still knows what the owner said without handing it ove
   expect(check).toContain("An automatic check");
   expect(check).toContain(preference);
   expect(check).toContain("it gives no permission");
+});
+
+test("a retry after a failed first attempt still hears the call", async () => {
+  const all = await onCall();
+  const preference = "From now on I like the red ones.";
+  all.work.follow([{ says: "Understood." }, "fails", { says: "They open at nine." }]);
+  await all.ask("I have gone off the green ones.");
+  await until(() => all.heard().includes("completed"));
+  all.say(preference);
+  await all.ask("Check when the shop opens.");
+  await until(() => all.heard().filter((s) => s === "completed").length === 2);
+  const [, first, retry] = all.requestsOf("call");
+  expect(first).toContain(preference);
+  expect(retry).toContain(preference);
 });
 
 test("a new job on the call gets the question and answer typed on another device", async () => {
