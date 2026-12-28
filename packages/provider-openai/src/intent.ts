@@ -3848,6 +3848,8 @@ export type JobJudge = (
    * answered what one asks. Left out if they were not told apart, and then it is all of them.
    */
   open?: readonly number[];
+  /** Those of them that one of two readings took for told. */
+  doubtful?: readonly number[];
 }>;
 
 /**
@@ -3956,8 +3958,14 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
     try {
       const both = await Promise.all([readParts(), readParts()]);
       const open = [...parts.keys()].filter((index) => both.some((read) => read[index]!.isOpen));
+      const doubtful = open.filter((index) => !both.every((read) => read[index]!.isOpen));
       const isAsked = open.some((index) => both.some((read) => read[index]!.asks === "open"));
-      return { told: !open.length, open, stands: isAsked ? "needs_decision" : "done" };
+      return {
+        told: !open.length,
+        open,
+        ...(doubtful.length && { doubtful }),
+        stands: isAsked ? "needs_decision" : "done",
+      };
     } catch (error) {
       options.onError?.(error);
       return { told: false, stands: "done" };

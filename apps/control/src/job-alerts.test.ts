@@ -419,6 +419,18 @@ describe("a delegated job", () => {
       { lockScreenSummary: "A job needs your decision.", job: { status: "needs_decision" } },
     ]);
 
+    const reason = "The booking site did not answer.";
+    const doubted = await delegated(() => ({ open: [0], doubtful: [0] }));
+    doubted.says("The booking site does not answer.");
+    await doubted.hangUp();
+    operatorFail(doubted.operator, "broken", reason);
+    await until(() => doubted.operator.actions.length === 2);
+    operatorFail(doubted.operator, "broken-again", reason);
+    await doubted.settled();
+    expect(jobs(doubted.runtime.ledger)).toMatchObject([
+      { priority: "high", job: { status: "failed" } },
+    ]);
+
     const cancelled = await delegated();
     await cancelled.hangUp();
     cancelled.inbox.socket.send(
@@ -584,12 +596,16 @@ function withWorkers(
   const received: string[] = [];
   const known = new Map<string, ResultItem>();
   /** What the judge finds, and since when it was known what came of what they approved. */
-  const about: { told: boolean; knownAt?: number; open?: number[] } = { told: false };
+  const about: { knownAt?: number } & Omit<Verdict, "open" | "doubtful"> & {
+      open?: number[];
+      doubtful?: number[];
+    } = { told: false, stands: "done" };
   const alerts = new JobAlerts({
     ledger,
     judge: async (input) => {
       said.push([input.result]);
-      return { told: about.told, stands: "done", ...(about.open && { open: about.open }) };
+      const { knownAt: _knownAt, ...verdict } = about;
+      return verdict;
     },
     callActive: () => false,
     mayBeSeen,
@@ -614,24 +630,32 @@ function withWorkers(
 const RULE = { kind: "rule", did: "saved", id: "coffee", text: "Order the Marlin" } as const;
 const later = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
 
-test("a ledger from before keeps its open jobs, and can hold what is recorded of them now", () => {
-  const path = join(mkdtempSync(join(tmpdir(), "overseer-job-alerts-")), "ledger.db");
-  cleanups.push(() => rmSync(dirname(path), { recursive: true }));
-  const before = new Ledger(path);
-  before.startSessionConnection("voice-1", "openai", "desktop");
-  before.database.exec(`
-    INSERT INTO job_alerts (task_id, session_id, created_at) VALUES ('job', 'voice-1', '2026');
-    ALTER TABLE job_alerts DROP COLUMN told_at;
-    ALTER TABLE job_alerts DROP COLUMN rules;
+test.each([
+  ["neither column", ["told_at", "rules"], null],
+  // One that was mended by hand, or created since.
+  ["the first of them", ["rules"], "2026-12-28"],
+  ["both", [], "2026-12-28"],
+])(
+  "a ledger from before that has %s keeps its open jobs, and can hold what is recorded now",
+  (_, missing, toldAt) => {
+    const path = join(mkdtempSync(join(tmpdir(), "overseer-job-alerts-")), "ledger.db");
+    cleanups.push(() => rmSync(dirname(path), { recursive: true }));
+    const before = new Ledger(path);
+    before.startSessionConnection("voice-1", "openai", "desktop");
+    before.database.exec(`
+    INSERT INTO job_alerts (task_id, session_id, created_at, told_at)
+      VALUES ('job', 'voice-1', '2026', '2026-12-28');
+    ${missing.map((column) => `ALTER TABLE job_alerts DROP COLUMN ${column};`).join("\n")}
     PRAGMA user_version = 97;
   `);
-  before.close();
-  const now = new Ledger(path);
-  cleanups.push(() => now.close());
-  expect(now.database.query("SELECT task_id, told_at, rules FROM job_alerts").all()).toEqual([
-    { task_id: "job", told_at: null, rules: null },
-  ]);
-});
+    before.close();
+    const now = new Ledger(path);
+    cleanups.push(() => now.close());
+    expect(now.database.query("SELECT task_id, told_at, rules FROM job_alerts").all()).toEqual([
+      { task_id: "job", told_at: toldAt, rules: null },
+    ]);
+  },
+);
 
 test("an open app has half a minute to report the result as seen", async () => {
   const { ledger, workers, alerts } = await handedOn(() => true);
@@ -892,6 +916,73 @@ describe("a job that left work to background workers", () => {
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
     expect(jobs(ledger).map(({ summary }) => summary)).toEqual(["You have: Order the Marlin"]);
+  });
+
+  const FULL = { at: later(-8), text: "Luna is full.", said: "no", sources: [] } as const;
+  test.each([
+    ["alerts no device, and waits in the inbox", {}, [FULL], "normal", "Luna is full."],
+    [
+      "alerts if the rest is surely open",
+      { open: [0, 1] },
+      [FULL],
+      "high",
+      `Luna is full.\n\n${RESULT}`,
+    ],
+    [
+      "alerts if it asks them something",
+      { stands: "needs_decision" },
+      [FULL],
+      "high",
+      "Luna is full.",
+    ],
+    [
+      "alerts if they approved it, as it can have failed",
+      { knownAt: 1 },
+      [FULL],
+      "high",
+      "Luna is full.",
+    ],
+    ["alerts if a worker failed", {}, [{ ...FULL, failed: true }], "high", "Luna is full."],
+  ] as const)(
+    "what they have probably heard %s",
+    async (_, verdict, finished, priority, summary) => {
+      const { ledger, workers, alerts, about } = await handedOn();
+      Object.assign(about, { open: [0], doubtful: [0], ...verdict });
+      workers.running = false;
+      workers.finished = finished;
+      alerts.changed("voice-1");
+      await until(() => open(ledger) === 0);
+      expect(jobs(ledger)).toMatchObject([{ state: "unread", priority, summary }]);
+    },
+  );
+
+  test("she writes nothing of her own about what they have probably heard", async () => {
+    const offered: EndedWork[] = [];
+    const { ledger, workers, alerts, about } = await handedOn(
+      () => false,
+      (work) => offered.push(work),
+    );
+    Object.assign(about, { open: [0], doubtful: [0] });
+    workers.running = false;
+    workers.finished = [FULL];
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(offered).toEqual([]);
+    expect(jobs(ledger)).toMatchObject([{ priority: "normal", summary: "Luna is full." }]);
+  });
+
+  test("a rule alerts, though an answer that they have probably heard names it", async () => {
+    const { ledger, workers, alerts, about, taskId, said } = await handedOn();
+    alerts.ruleChanged(taskId, RULE);
+    Object.assign(about, { open: [0], doubtful: [0] });
+    workers.running = false;
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    // She said nothing, and what waits in the inbox has told them nothing yet.
+    expect(said).toEqual([[RESULT]]);
+    expect(jobs(ledger)).toMatchObject([
+      { priority: "high", summary: `You have: Order the Marlin\n\n${RESULT}` },
+    ]);
   });
 
   test("what came of an approval is told whole while it may have been missed, and nothing else that they heard", async () => {

@@ -511,10 +511,18 @@ export class JobAlerts {
       // On the call it was found that they have perhaps heard it, which is not enough for an outcome.
       return (isOutcome && part.of.said === "partly") || isJudgedOpen(part);
     });
+    // One of two readings took it for told. What came of an approval can be that it failed, which
+    // only its words say.
+    const isDoubtful =
+      !isOutcome &&
+      open.every(
+        (part) => !part.of?.failed && verdict?.doubtful?.includes(parts.indexOf(part)) === true,
+      );
     const rules = await this.#openRules(
       row,
-      // What they have read of the answer, or are about to be told, can say it as well.
-      joined([wasRead() && answer, ...open.map(({ text }) => text)]),
+      // What they have read of the answer, or are about to be told, can say it as well. What only
+      // waits in the inbox tells them nothing yet.
+      joined([wasRead() && answer, ...(isDoubtful ? [] : open.map(({ text }) => text))]),
       cleared,
       isReadable(),
       commandId,
@@ -549,6 +557,9 @@ export class JobAlerts {
         toldThrough,
         isMore ? sources : undefined,
       );
+    // They have probably heard it, so it is there to read, and no device alerts them. She keeps what
+    // she has of it for the chat and the next call.
+    if (isDoubtful && !rules.length && status === "finished") return settle(() => save("normal"));
     // The chat does not show what came in after her answer. After a Reset no model may read it.
     const last = news.at(-1);
     if (!last || !this.options.tell || this.#isCleared(row)) return settle(save);

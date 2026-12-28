@@ -108,11 +108,12 @@ test.each([
 
 /** One reading can take words on something else for it. */
 test.each([
-  ["heard", [TOLD, { heard: "yes", evidence: "On it" }], [TOLD, {}], [1], "done"],
-  ["asked", [{ ...TOLD, asks: "open" }, TOLD], [TOLD, TOLD], [0], "needs_decision"],
+  ["heard", [TOLD, { heard: "yes", evidence: "On it" }], [TOLD, {}], [1], [1], "done"],
+  ["heard beside one that neither has", [TOLD, {}], [{}, {}], [0, 1], [0], "done"],
+  ["asked", [{ ...TOLD, asks: "open" }, TOLD], [TOLD, TOLD], [0], [0], "needs_decision"],
 ] as const)(
   "what only one of two readings has %s stays open",
-  async (_, one, other, open, stands) => {
+  async (_, one, other, open, doubtful, stands) => {
     for (const [first, second] of [
       [one, other],
       [other, one],
@@ -122,7 +123,12 @@ test.each([
         apiKey: "fixture",
         fetch: ((...request) => answers.shift()!(...request)) as typeof fetch,
       });
-      expect(await judge(job)).toEqual({ told: false, open: [...open], stands });
+      expect(await judge(job)).toEqual({
+        told: false,
+        open: [...open],
+        doubtful: [...doubtful],
+        stands,
+      });
     }
   },
 );

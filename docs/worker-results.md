@@ -536,7 +536,10 @@ locked and reports none. Without an answer within five seconds the screen counts
 on the call, part by part, because one that gives the outcome can stand beside a friend's message that
 she never got to. A part is settled only if the judge can quote the words from which they know it, and
 the quote is found in what was said. It first names what the quote by itself leaves out of the part, so
-a promise to look does not count for what was found. It reads all of it twice, and both have to agree.
+a promise to look does not count for what was found. It reads all of it twice. A part closes only if both
+readings agree that it was told. If they differ on all that is open, that waits in the inbox and alerts
+no device. A failure, a question that needs an answer, what came of an approval and a standing rule
+always alert.
 One that asks them something is settled once they have answered it, and what else that part says only
 if they heard it. Whatever is unknown, unsure or missing from the verdict stays open, as an alert too many costs
 less than lost news. If a part cannot be understood by itself, the one before it comes with it. What is open is kept in one place, and all
