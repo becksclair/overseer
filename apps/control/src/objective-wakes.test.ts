@@ -1981,6 +1981,28 @@ test("a receipt during a pause retires only the payment question, even after app
   expect(w.errors).toEqual([]);
 });
 
+test("a declined payment during a pause leaves the question for the owner on resume", async () => {
+  const { w, id, payment, ask } = await waitingAtBank();
+  await ask();
+  const question = w.read(id).waitingFor!;
+  expect(w.store.pause(id, { expectedRevision: w.read(id).revision }, owner).ok).toBe(true);
+  await w.at(1.1);
+  expect(w.store.purchases.settle(id, payment.attempt, "failed")).toBe(true);
+  await w.runs[1]!.finish(saw("Declined."));
+  expect(w.read(id)).toMatchObject({
+    isPaused: true,
+    waitingFor: { text: question.text, eventId: question.eventId },
+  });
+  expect((await w.update(id, { next: { kind: "wake" } }, owner)).ok).toBe(true);
+  await w.restart(2);
+  expect(w.read(id)).toMatchObject({
+    state: "waiting",
+    waitingFor: { text: question.text, eventId: question.eventId },
+  });
+  expect(w.store.purchases.permission(w.read(id))).toBeUndefined();
+  expect(w.errors).toEqual([]);
+});
+
 test("a promised look after a decline survives an earlier interval with no new question", async () => {
   const { w, id, payment, ask, messages } = await waitingAtBank(true);
   await ask();

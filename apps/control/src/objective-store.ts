@@ -505,15 +505,23 @@ export class ObjectiveStore {
       const { waitingFor, ...rest } = current;
       if (current.isUnconfirmed || waitingFor?.paymentAttempt !== attempt)
         return { objective: current };
-      if (current.isPaused)
+      const payment = this.purchases.attempts(id).find((row) => row.attempt === attempt);
+      if (!payment || payment.state === "checking") return { objective: current };
+      if (current.isPaused) {
+        // A decline leaves the question for the owner. Stop reconciling it on resume.
+        const { paymentAttempt: _, ...question } = waitingFor;
         return {
           objective: this.#save({
             ...rest,
-            waitingFor: askToGoOn("The payment was settled while this was paused", now),
+            waitingFor:
+              payment.state === "bought"
+                ? askToGoOn("The purchase went through while this was paused", now)
+                : question,
             updatedAt: now,
             updatedBy: "overseer",
           }),
         };
+      }
       return {
         objective: this.#save(
           this.#wakes(

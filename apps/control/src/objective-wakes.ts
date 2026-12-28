@@ -543,12 +543,6 @@ export class ObjectiveWakes {
     const current = this.#store.readable(id);
     const attempt = current?.waitingFor?.paymentAttempt;
     if (!current || !attempt || current.isUnconfirmed) return;
-    if (
-      !this.#store.purchases
-        .attempts(id)
-        .some((row) => row.attempt === attempt && row.state !== "checking")
-    )
-      return;
     const cleared = this.#store.paymentAnswered(id, current.revision, attempt);
     if (!cleared.ok) throw new Error(`Could not clear the payment question: ${cleared.reason}`);
   }
