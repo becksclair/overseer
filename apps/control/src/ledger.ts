@@ -231,6 +231,7 @@ import {
   ObjectiveStore,
 } from "./objective-store.ts";
 import { readEvent, storeEvent } from "./objective-refs.ts";
+import { forgetPhonePurchases } from "./objective-purchase-store.ts";
 import { purgeObjectiveWake } from "./objective-wakes.ts";
 import { purgeSessionPlans } from "./session-plan-store.ts";
 import { purgeCallEpisodes } from "./call-episodes.ts";
@@ -1281,6 +1282,7 @@ export class Ledger {
     // An upgrade can take something back too.
     onWithdrawn(this.database, {
       leg: (sessionId) => {
+        forgetPhonePurchases(this.database, sessionId);
         forgetInObjectives(this.database, sessionId);
         this.forgetPassedOn(sessionId);
       },
@@ -4642,6 +4644,9 @@ export class Ledger {
       limitCallsAtReset(this.database, command.sessionId);
       purgeApprovedCards(this.database, command.sessionId);
       clearUnheard(this.database, command.sessionId);
+      // The phone line has no conversation leg to clear.
+      if (forgetPhonePurchases(this.database, command.sessionId))
+        forgetInObjectives(this.database, command.sessionId);
       this.conversation.clear(
         command.sessionId,
         this.session(command.sessionId).last_event_sequence,

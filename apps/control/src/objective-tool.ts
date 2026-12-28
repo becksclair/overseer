@@ -13,7 +13,13 @@ import {
 import { z } from "zod";
 import { previewLookups } from "./objective-evidence.ts";
 import type { PurchaseJudge } from "@overseer/provider-openai";
-import { allowPurchase, allowPurchaseSchema } from "./objective-purchase.ts";
+import { phonePurchaseSource } from "./objective-purchase-store.ts";
+import {
+  allowPurchase,
+  allowPurchaseSchema,
+  missingPhoneTurn,
+  type ObjectiveLine,
+} from "./objective-purchase.ts";
 import type { Browse } from "./objective-browse.ts";
 import type { Ledger } from "./ledger.ts";
 import { ThreadObjectives, type ObjectiveRequest } from "./objective-access.ts";
@@ -124,7 +130,7 @@ export class ObjectiveTool {
     private readonly turn: () => TurnRef | TurnRef[] | undefined,
     private readonly running: (id: string) => boolean,
     private readonly browse?: Browse,
-    private readonly onPhoneLine = false,
+    private readonly phone?: ObjectiveLine,
   ) {}
   // The thread may first be bound during dispatch.
   get thread() {
@@ -136,7 +142,7 @@ export class ObjectiveTool {
     const text = objectiveBrief(objectives, this.running);
     return text ? { text, sources } : undefined;
   }
-  invoke(
+  async invoke(
     args: unknown,
     sources: Sources,
     silent: boolean,
@@ -148,7 +154,7 @@ export class ObjectiveTool {
     if (!parsed.success) return { kind: "denied", reason: z.prettifyError(parsed.error) };
     const { request } = parsed.data;
     if (request.action === "allow_purchase") {
-      return allowPurchase(
+      const result = await allowPurchase(
         this.ledger,
         this.thread,
         request,
@@ -158,17 +164,24 @@ export class ObjectiveTool {
         judge,
         signal,
         timeZone,
-      ).then((result) => {
-        if (this.onPhoneLine && result.kind === "denied")
-          return {
-            kind: "denied",
-            reason:
-              "Permission was not saved. This phone line is outside the shared conversation. Ask the owner to confirm in chat or on an app call.",
-          };
-        if ("data" in result && result.data.ok) this.touched.add(request.id);
-        return result;
-      });
+        this.phone,
+      );
+      if ("data" in result && result.data.ok) this.touched.add(request.id);
+      return result;
     }
+    const changing = request.action !== "open" && request.action !== "list";
+    const line = changing ? this.phone : undefined;
+    const phoneCall = line && (await line.callId());
+    const words = changing && !silent ? this.turn() : undefined;
+    const turn = Array.isArray(words) ? words.at(-1) : words;
+    if (
+      line &&
+      (!phoneCall ||
+        signal.aborted ||
+        !turn ||
+        !phonePurchaseSource(this.ledger.database, turn, phoneCall))
+    )
+      return missingPhoneTurn(line);
     const read = () => {
       if (request.action === "list") {
         const listed = this.thread.list({
@@ -202,10 +215,9 @@ export class ObjectiveTool {
           }
         );
       }
-      const words = silent ? undefined : this.turn();
       const result = change(
         this.thread,
-        { turn: Array.isArray(words) ? words.at(-1) : words, sources },
+        { turn, sources, ...(phoneCall && { phoneCall }) },
         this.#seenOpen,
         request,
       );

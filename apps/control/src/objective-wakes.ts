@@ -258,6 +258,7 @@ export class ObjectiveWakes {
         const objective = this.#store.readable(id);
         if (objective) {
           this.#saveOrderReport(objective)?.();
+          this.#settleQuestion(id);
           const current = this.#store.readable(id);
           if (current && !this.#makeUpFor(current)) this.#follow(current);
         }
@@ -436,6 +437,8 @@ export class ObjectiveWakes {
         const runId = result?.check.runId ?? `${last!.attempt}:${last!.state}`;
         const eventId = `own-post:objective:${id}:${runId}`;
         let recipient = shown;
+        const revisit =
+          last?.state === "failed" && next?.at && next.at > this.#isoNow() ? next.at : undefined;
         if (question && result && isObjectiveOpen(objective) && !isHeld(objective)) {
           // The receipt has a separate alarm. The errand itself waits for the owner's answer.
           const waiting = this.#store.update(
@@ -449,20 +452,26 @@ export class ObjectiveWakes {
           if (!waiting.ok) throw new Error(`Could not record the question: ${waiting.reason}`);
           if (this.#runner.postsInChat?.()) result.check.questionEventId = eventId;
           if (decision?.paymentQuestion) result.check.paymentAttempt = this.#pendingAttempt(id);
-          if (last?.state === "failed" && next.at && next.at > this.#isoNow())
-            result.check.revisitAt = next.at;
+          if (revisit) result.check.revisitAt = revisit;
           this.#store.recordCheck(id, result.check);
+          recipient = this.#store.readable(id)!;
+        } else if (
+          result &&
+          revisit &&
+          objective.every &&
+          isObjectiveOpen(objective) &&
+          !isHeld(objective)
+        ) {
+          this.#store.recordCheck(id, { ...result.check, revisitAt: revisit });
           recipient = this.#store.readable(id)!;
         } else if (
           last?.state === "failed" &&
           !objective.nextWakeAt &&
           purchases.permission(objective)
         ) {
-          const chosen = next?.at;
-          const at = chosen && chosen > this.#isoNow() ? chosen : undefined;
           const resumed = this.#store.update(
             id,
-            { expectedRevision: objective.revision, next: { kind: "wake", at } },
+            { expectedRevision: objective.revision, next: { kind: "wake", at: revisit } },
             { by: "overseer" },
           );
           if (!resumed.ok) throw new Error(`Could not resume after decline: ${resumed.reason}`);
@@ -505,32 +514,37 @@ export class ObjectiveWakes {
       })
       .immediate();
 
-    // A refused edit must never roll back a receipt or the record of sending it.
+    // An explicit finish is checked before submission. Neither this write nor the
+    // automatic reconciliation below can roll back the already committed receipt.
     if (
+      result?.decision?.end?.state === "done" &&
       saved?.last?.state === "bought" &&
       !saved.question &&
       isObjectiveOpen(objective) &&
-      !isHeld(objective)
+      !isHeld(objective) &&
+      (!objective.waitingFor || objective.waitingFor.paymentAttempt === saved.last.attempt)
     ) {
-      const { attempt } = saved.last;
-      const { revision, waitingFor } = objective;
-      const { end, progress } = result?.decision ?? {};
+      const { revision, end, progress } = result.decision;
       this.#attempt(() => {
-        if (waitingFor && waitingFor.paymentAttempt !== attempt) return;
-        if (purchases.attempt(id)?.attempt !== attempt) return;
-        const changed =
-          result && end?.state === "done"
-            ? this.#store.decide(
-                id,
-                { revision, progress: { evidence: progress?.evidence }, end },
-                result.check.author,
-                "save",
-              )
-            : this.#store.paymentAnswered(id, revision, attempt);
+        const changed = this.#store.decide(
+          id,
+          { revision, progress: { evidence: progress?.evidence }, end },
+          result.check.author,
+          "save",
+        );
         if (!changed.ok) throw new Error(`Could not record the payment result: ${changed.reason}`);
       });
     }
     return saved?.notify;
+  }
+
+  /** The question itself is the durable work item, even if the receipt was already sent. */
+  #settleQuestion(id: string) {
+    const current = this.#store.readable(id);
+    const attempt = current?.waitingFor?.paymentAttempt;
+    if (!current || !attempt || current.isUnconfirmed) return;
+    const cleared = this.#store.paymentAnswered(id, current.revision, attempt);
+    if (!cleared.ok) throw new Error(`Could not clear the payment question: ${cleared.reason}`);
   }
 
   #pendingAttempt(id: string) {
@@ -563,6 +577,7 @@ export class ObjectiveWakes {
           }
           try {
             this.#saveOrderReport(latest)?.();
+            this.#settleQuestion(id);
           } catch (error) {
             this.#behind.add(id);
             throw error;

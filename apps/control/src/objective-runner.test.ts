@@ -843,6 +843,17 @@ test("an order check can end a repeating goal citing the receipt it just found",
     }),
     ...finish({
       observation: "Confirmed",
+      end: { state: "done", result: { text: "Paid" } },
+      next: { kind: "wake" },
+      message: "Too early.",
+    }).slice(0, 1),
+    ...finish({
+      observation: "Confirmed",
+      end: { state: "done", result: { text: "Paid", evidence: ["missing"] } },
+      message: "Premature.",
+    }).slice(0, 1),
+    ...finish({
+      observation: "Confirmed",
       findings: [{ id: "receipt", text: receipt }],
       end: { state: "done", result: { text: "Paid", evidence: ["receipt"] } },
       message: "Bought them.",
@@ -887,6 +898,10 @@ test("an order check can end a repeating goal citing the receipt it just found",
   const done = await w.check(0.1, undefined, new Date(due).toISOString());
   expect(done.state).toBe("done");
   expect(done.waitingFor).toBeUndefined();
+  expect(JSON.stringify(w.provider.requests[3])).toContain(
+    "A finished objective cannot have a next look",
+  );
+  expect(JSON.stringify(w.provider.requests[4])).toContain("There is no evidence missing");
   expect(done.evidence.at(-1)?.text).toBe(receipt);
   expect(done.result?.evidence).toEqual([done.evidence.at(-1)!.id]);
   expect(w.deliveries.map((item) => item.message)).toEqual([question, "Bought them."]);

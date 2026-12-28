@@ -8096,26 +8096,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
         unlocked || (ownerToolsAllowed && !effectivePhoneTrust)
           ? bindOptions?.objectives
           : undefined;
+      const ownerEdits = ownerToolsAllowed || unlocked;
       const standing = {
-        tools: ownerToolsAllowed
-          ? standingTools
-          : unlocked
-            ? standingTools.filter((tool) => tool.name === "list_standing_instructions")
-            : [],
+        tools: ownerEdits ? standingTools : [],
         async invoke(
           name: string,
           args: unknown,
           call: Parameters<OperatorToolBinding["invoke"]>[2],
           words: readonly RuleWord[],
         ) {
-          if (name === "list_standing_instructions" && stillUnlocked())
-            return runStandingTool(name, args, words);
           if (
-            !ownerToolsAllowed ||
+            !ownerEdits ||
             !(await admissionAccepted) ||
             call.signal?.aborted ||
-            !jobContinues() ||
-            options.isPhoneCallSession?.(sessionId)
+            (unlocked
+              ? !stillUnlocked() && !jobRuns()
+              : !jobContinues() || options.isPhoneCallSession?.(sessionId))
           )
             return {
               kind: "denied",
@@ -8790,7 +8786,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined, webAddresses)
           : undefined;
       // The owner decided that this needs no card, on their own call or in what they type (ADR 0003).
-      const saveTool = ownerToolsAllowed ? saveReminderTool : undefined;
+      const saveTool = ownerEdits ? saveReminderTool : undefined;
       // Wherever something could be bought on the owner's computer, she can ask before the last click.
       const buyTool =
         approve &&
@@ -8832,7 +8828,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const savedReminders = new RequestRecord<SavedReminder>(progress);
       const answeredDrafts = new RequestRecord<string>(progress);
       // Nor does a change.
-      const changeTools = isOwnerAlone ? reminderChangeTools : [];
+      const changeTools = isOwnerAlone || unlocked ? reminderChangeTools : [];
       const threadWatches =
         isOwnerAlone && options.t3Watcher
           ? bindT3WatchTools(options.t3Watcher, jobContinues)
@@ -8959,7 +8955,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return result;
           }
           if (objectives && name === objectiveTool.name) {
-            if (unlocked ? !stillUnlocked() : !jobContinues()) return denied;
+            if (unlocked ? !stillUnlocked() && !jobRuns() : !jobContinues()) return denied;
             turnTainted = true;
             const result = await objectives.invoke(
               args,

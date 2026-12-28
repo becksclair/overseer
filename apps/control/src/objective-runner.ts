@@ -3,6 +3,7 @@ import type { OperatorModelSelection, OperatorToolBinding } from "@overseer/oper
 import { kateTextPrompt } from "@overseer/personas";
 import {
   joinSources,
+  isObjectiveOpen,
   objectiveEndSchema,
   objectiveUpdateSchema,
   type Objective,
@@ -10,7 +11,7 @@ import {
 } from "@overseer/protocol";
 import { z } from "zod";
 import { untilAborted } from "./live-context-briefing.ts";
-import { objectiveSources, PART_NOT_SHOWN } from "./objective-changes.ts";
+import { isHeld, objectiveSources, PART_NOT_SHOWN } from "./objective-changes.ts";
 import type {
   ObjectiveDelivery,
   ObjectiveRunner,
@@ -341,7 +342,26 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
               next.text = input.message;
             }
           }
+          if (input.end && input.next)
+            return denied("A finished objective cannot have a next look.");
           if (run.orderOnly) {
+            if (input.steps?.length)
+              return denied(
+                "This check can only report on the payment. Leave out changes to steps.",
+              );
+            if (input.end) {
+              const paid = options.purchases?.attempt(objective.id);
+              if (!isObjectiveOpen(objective) || isHeld(objective))
+                return denied(
+                  "The goal is paused or closed. Report the receipt without ending it.",
+                );
+              if (paid?.state !== "bought" || input.end.state !== "done")
+                return denied("Only a confirmed purchase can finish the goal here.");
+              if (waiting && waiting.paymentAttempt !== paid.attempt)
+                return denied(
+                  "The receipt doesn't answer the open question. Report it without ending the goal.",
+                );
+            }
             const proposal = answer(
               objective,
               {
@@ -355,6 +375,10 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
               },
               joinSources([...read, call.sources ?? []]),
             );
+            if (input.end) {
+              const refusal = run.refusal(proposal.decision!, proposal);
+              if (refusal) return denied(refusal);
+            }
             if (input.message) {
               const failure = post(proposal);
               if (failure) return { submitted: false, reason: failure };
@@ -374,8 +398,6 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
             return denied(
               "This order is unresolved. Read and record its outcome or leave the question open with the owner.",
             );
-          if (input.end && input.next)
-            return denied("A finished objective cannot have a next look.");
           if (isLastLook()) {
             if (!input.message)
               return denied("The end date has arrived. Tell the owner where things stand.");

@@ -27,6 +27,19 @@ export const allowPurchaseSchema = objectiveUpdateSchema
       ),
   });
 
+export type ObjectiveLine = {
+  callId: () => Promise<string | undefined>;
+  afterHangUp: () => boolean;
+};
+
+export const missingPhoneTurn = (line: ObjectiveLine) =>
+  ({
+    kind: "denied",
+    reason: line.afterHangUp()
+      ? "The call ended without a saved owner turn for this change. Tell the owner in chat that it was not made."
+      : "There is no saved owner turn on this unlocked call. Retry when the transcript arrives.",
+  }) as const;
+
 export async function allowPurchase(
   ledger: Ledger,
   thread: ThreadObjectives,
@@ -37,6 +50,7 @@ export async function allowPurchase(
   judge: PurchaseJudge | undefined,
   signal: AbortSignal,
   timeZone?: string,
+  phone?: ObjectiveLine,
 ) {
   const refused = {
     kind: "denied",
@@ -55,8 +69,15 @@ export async function allowPurchase(
   };
   const { id, terms, expectedRevision, next, anotherOrder } = request;
   const opened = thread.read(id);
-  if (!opened || opened.objective.isUnconfirmed) return refused;
+  if (!opened) return { kind: "denied" as const, reason: "No such objective" };
+  if (opened.objective.isUnconfirmed)
+    return {
+      kind: "denied" as const,
+      reason: "The owner needs to confirm that this objective should continue.",
+    };
   const { purchases } = ledger.objectives;
+  const phoneCall = phone && (await phone.callId());
+  if (phone && !phoneCall) return missingPhoneTurn(phone);
   const orders = purchases.orders(id);
   const bought = () => purchases.attempts(id).filter((row) => row.state === "bought");
   const alreadyBought = () => ({
@@ -85,14 +106,26 @@ export async function allowPurchase(
     for (;;) {
       turns = requestTurns();
       const last = turns.at(-1);
-      if (!last || signal.aborted) return refused;
+      if (signal.aborted) return unavailable;
+      if (!last) return phone ? missingPhoneTurn(phone) : refused;
       from = last;
-      const words = turns.flatMap((origin) => ledger.objectives.origin({ origin }) ?? []);
-      if (words.length !== turns.length) return refused;
-      const conversation = () => readConversation(ledger.database, last.sessionId).lines;
+      const onLine = () =>
+        phoneCall ? purchases.phoneDialogue(last.sessionId, phoneCall) : undefined;
+      const spoken = onLine();
+      const words = spoken
+        ? turns.flatMap((origin) =>
+            origin.sessionId === last.sessionId
+              ? spoken.filter((line) => line.role === "user" && line.id === origin.id)
+              : [],
+          )
+        : turns.flatMap((origin) => ledger.objectives.origin({ origin }) ?? []);
+      if (words.length !== turns.length) return phone ? missingPhoneTurn(phone) : refused;
+      const conversation = (lines = onLine()) =>
+        lines?.map(({ role, text }) => ({ role, text: withoutCredentials(text) })) ??
+        readConversation(ledger.database, last.sessionId).lines;
       const byOwner = (lines: ReturnType<typeof conversation>) =>
         lines.filter((line) => line.role !== "assistant");
-      const dialogue = conversation();
+      const dialogue = conversation(spoken);
       const yes = await judge(
         {
           dialogue,
@@ -104,6 +137,12 @@ export async function allowPurchase(
         },
         signal,
       ).catch(() => undefined);
+      if (phone && (await phone.callId()) !== phoneCall)
+        return {
+          kind: "denied" as const,
+          reason:
+            "The phone call changed before the permission could be saved. Check with the owner in chat.",
+        };
       if (signal.aborted) return unavailable;
       if (
         !Bun.deepEquals(turns, requestTurns()) ||
@@ -122,7 +161,7 @@ export async function allowPurchase(
     return alreadyBought();
   const { sources: sourceLabels, ...data } = thread.change(
     "allowPurchase",
-    { turn: from, earlier: turns.slice(0, -1), sources },
+    { turn: from, earlier: turns.slice(0, -1), sources, ...(phoneCall && { phoneCall }) },
     id,
     {
       expectedRevision,

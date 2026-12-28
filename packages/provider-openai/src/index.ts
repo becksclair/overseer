@@ -949,6 +949,7 @@ type DesktopSpeech = {
 /** A rule Overseer enforces. `whenSending` is told as she takes on a message that it stops. */
 export type StandingRule = { whenSending?: string };
 type DialogueTurn = {
+  fromCaller?: true;
   role: "user" | "assistant";
   text: string;
   visual?: boolean;
@@ -1292,6 +1293,8 @@ type CausalReply = {
   status?: "interrupted" | "superseded";
 };
 type OpenTurn = {
+  /** An unlock later in this call cannot turn these words into an owner request. */
+  fromCaller?: true;
   /** Assistant overlap held until we know whether this caller turn requests private recall. */
   pendingOutput?: { event: Record<string, any>; at: number; startsResponse: boolean }[];
   recallEligible?: boolean;
@@ -4760,6 +4763,7 @@ export class OpenAiLiveGateway {
         : undefined;
     if (!turn) {
       turn = { text: "", startMs: Number(event.start_ms) || 0, endMs: 0, startedAt: receivedAt };
+      if (role === "user" && this.isExternalPhone(call)) turn.fromCaller = true;
       if (role === "user" && call.visualArm && Date.now() <= call.visualArm.armedUntil) {
         turn.armedCapture = call.visualArm;
       }
@@ -6012,6 +6016,7 @@ export class OpenAiLiveGateway {
       : undefined;
     const finished: DialogueTurn = {
       role,
+      ...(turn.fromCaller && { fromCaller: true }),
       text: phoneLocked && role === "user" ? "[REDACTED_PASSPHRASE]" : text,
       startMs: turn.startMs,
       endMs: turn.endMs,
@@ -13199,7 +13204,9 @@ export class OpenAiLiveGateway {
     // Also what the end of the connection cut off.
     this.leftOver.get(voiceSessionId)!.replies = this.repliesLeft(call);
     const routable =
-      !call.analysis && !call.privateExit && call.sessionChannel !== "phone_call" ? unrouted : [];
+      !call.analysis && !call.privateExit && !this.isExternalPhone(call)
+        ? unrouted.filter(({ turn }) => !turn.fromCaller)
+        : [];
     for (const { turn } of routable) {
       turn.unsettled ??= "hang_up";
       // On the next connection nobody judges these words, but she may have promised something to them.
@@ -13378,9 +13385,9 @@ export class OpenAiLiveGateway {
     };
     // A judgment under way cannot settle these words before they are judged as her last.
     for (const { turn } of unrouted) turn.attempt = (turn.attempt ?? 0) + 1;
-    if (!call.analysis && !call.privateExit && call.sessionChannel !== "phone_call") {
+    if (!call.analysis && !call.privateExit && !this.isExternalPhone(call)) {
       const open = new Set(unrouted.map(({ turn }) => turn));
-      const held = [...promises.values()].filter(({ turn }) => !open.has(turn));
+      const held = [...promises.values()].filter(({ turn }) => !turn.fromCaller && !open.has(turn));
       const promised = await Promise.all(
         held.map(async (entry) => {
           // What she said counts only once her words are known not to be about a screen.
