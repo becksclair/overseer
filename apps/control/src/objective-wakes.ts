@@ -448,7 +448,15 @@ export class ObjectiveWakes {
     if (!deliver || this.#explaining.has(id)) return;
     const stopped = this.#store.readable(id);
     if (!stopped || (isObjectiveOpen(stopped) && !isHeld(stopped))) return;
-    if (!stopped.isUnconfirmed) this.#store.bookings.reportOpenRequests(id);
+    if (!stopped.isUnconfirmed) {
+      // Send both facts together before explaining a reservation on its own.
+      if (
+        !this.#open.has(id) &&
+        this.#store.purchases.updates(id).some((o) => o.state === "bought")
+      )
+        this.#saveOrderReport(stopped)?.();
+      this.#store.bookings.reportOpenRequests(id);
+    }
     this.#store.bookings.remind(id, stopped.isUnconfirmed);
     const warning = stopped.isUnconfirmed ? this.#store.bookings.deletedReceipt(id) : undefined;
     for (let receipt; (receipt = this.#store.nextReceipt(id));) {
@@ -577,7 +585,7 @@ export class ObjectiveWakes {
         const message =
           (objective.isUnconfirmed ? undefined : decision?.message) ??
           updates
-            .map(({ state, total, currency, quantity, submittedAt }) => {
+            .map(({ attempt, state, total, currency, quantity, submittedAt }) => {
               const order = objective.isUnconfirmed
                 ? `The ${currency} ${total} payment at ${submittedAt}`
                 : `${objective.title} (${quantity} items, ${currency} ${total} total)`;
@@ -585,9 +593,12 @@ export class ObjectiveWakes {
                 return `${order} may have gone through. Checks have stopped because the original conversation was removed. Please check the shop or bank, or tell me in chat or on a call to resume checking this order.`;
               if (state === "checking")
                 return `${order} may have gone through. Check for a bank prompt now. Order verification is still in progress.`;
-              return state === "bought"
-                ? `Purchase confirmed: ${order}.`
-                : `No order or charge was made for ${order}.`;
+              if (state !== "bought") return `No order or charge was made for ${order}.`;
+              const confirmation = `Purchase confirmed: ${order}.`;
+              const booking =
+                !objective.isUnconfirmed &&
+                this.#store.bookings.takeConfirmation(objective, attempt);
+              return booking ? `${confirmation}\n${booking}` : confirmation;
             })
             .join("\n");
         const check: CheckRecord = result?.check ?? {

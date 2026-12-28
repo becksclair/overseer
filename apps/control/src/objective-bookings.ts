@@ -148,6 +148,21 @@ export class ObjectiveBookings {
       .run(id, Number(deleted));
   }
 
+  /** Include the matching reservation in the payment fallback's delivery transaction. */
+  takeConfirmation(goal: Objective, payment: string) {
+    const row = this.db
+      .query<{ notice: string; evidence: string }, [string, string]>(`
+        SELECT b.notice, r.evidence_id AS evidence FROM objective_bookings b
+        JOIN objective_receipts r ON r.objective_id=b.objective AND r.receipt_id=b.notice
+        WHERE b.objective=? AND b.payment=? AND b.state='booked' AND b.reported IS NOT b.state`)
+      .get(goal.id, payment);
+    const fact = row && goal.evidence.find((item) => item.id === row.evidence);
+    if (!fact) return;
+    this.store.received(goal.id, fact.id);
+    this.delivered(goal.id, row.notice);
+    return fact.text;
+  }
+
   delivered(id: string, receiptId: string) {
     this.db
       .query("UPDATE objective_bookings SET reported=state WHERE objective=? AND notice=?")

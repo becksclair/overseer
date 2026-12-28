@@ -1440,3 +1440,29 @@ test.each(["quiet", "other news", "reported", "other attempt", "other state", "c
     expect(w.ledger.objectives.nextReceipt(w.id)).toBeNull();
   },
 );
+
+test.each(["during a check", "between checks", "after restart"])(
+  "stopping after a paid booking %s gives one report of both facts",
+  async (phase) => {
+    const w = await paidDinner();
+    const bookAndStop = async () => {
+      const { record } = await paidRequest(w);
+      expect(await record("booked")).toMatchObject({ recorded: "booked" });
+      w.pause();
+    };
+    if (phase === "after restart") await bookAndStop();
+    const notices = reports(w, async () => {
+      await bookAndStop();
+      return { outcome: "failed", reason: "Interrupted", sources: [] };
+    });
+    if (phase === "between checks") await bookAndStop();
+    if (phase === "during a check") await notices.check();
+    await notices.flush();
+    expect(notices.messages).toHaveLength(1);
+    expect(notices.messages[0]).toContain("EUR 55");
+    expect(notices.messages[0]).toContain("Table and €55 charge confirmed.");
+    expect(w.messages.bookings.history(w.id)[0]?.reported).toBe("booked");
+    expect(w.ledger.objectives.purchases.updates(w.id)).toEqual([]);
+    expect(w.ledger.objectives.nextReceipt(w.id)).toBeNull();
+  },
+);
