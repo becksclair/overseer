@@ -289,6 +289,7 @@ import { dirname, join } from "node:path";
 import { rm } from "node:fs/promises";
 import {
   androidEnrollmentExchangeSchema,
+  phoneCapabilitiesSchema,
   androidEnrollmentQrResponseSchema,
   androidEnrollmentTicketRequestSchema,
   androidDeviceListResponseSchema,
@@ -314,6 +315,7 @@ import {
   operatorModelChoiceSchema,
   cameraSettingsUpdateSchema,
   ownWritingUpdateSchema,
+  phoneLineChoiceSchema,
   phoneLineSettingsSchema,
   phoneDecisionReplyRequestSchema,
   deviceHealthReportSchema,
@@ -448,6 +450,12 @@ import { type SavedReminder, saveReminder, saveReminderTool } from "./voice-remi
 import type { PersonalReferenceReadBinding } from "./personal-reference-tool.ts";
 import type { NowFollowupWriteBinding } from "./now-followup-tool.ts";
 import type { PersonalLookupSubagentBinding } from "./personal-lookup-subagent.ts";
+import {
+  chooseMainPhone,
+  clearPhoneChoice,
+  pairingRouting,
+  reportPhoneCapabilities,
+} from "./phone-pairing.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import {
   bindOwnerEscalationTool,
@@ -976,7 +984,10 @@ export type ControlServiceOptions = {
   /** A card appeared, was answered or is gone. */
   onCardsChanged?: () => void;
   onSettingsChanged?: (affectedSessionIds?: readonly string[]) => void | Promise<void>;
-  onAndroidDeviceRevoked?: (deviceId: string) => void | Promise<void>;
+  onAndroidDeviceRevoked?: (
+    deviceId: string,
+    movedSessions?: readonly string[],
+  ) => void | Promise<void>;
   onDeletionPreviewCreated?: (
     scope: { kind: "session"; sessionId: string } | { kind: "all" },
   ) => void | Promise<void>;
@@ -1064,7 +1075,8 @@ export type ControlServiceOptions = {
   }>;
   exchangeAndroidEnrollment?: (
     request: ReturnType<typeof androidEnrollmentExchangeSchema.parse>,
-  ) => unknown;
+    environmentId: string | null,
+  ) => ReturnType<Ledger["enrollAndroidDevice"]>;
   createAndroidEnrollmentTicket?: (
     request: ReturnType<typeof androidEnrollmentTicketRequestSchema.parse>,
   ) => unknown;
@@ -2092,7 +2104,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
     return {
       sessionId,
       connectionEpoch: target.session.epoch,
-      ownerId: target.socket.data.clientId,
+      ownerId: target.session.workOwnerId
+        ? `android:${target.session.workOwnerId}`
+        : target.socket.data.clientId,
       ...desktopHolder(target.session),
     };
   }
@@ -2173,7 +2187,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       sessionId,
       connectionEpoch: session.epoch,
       ownerId: session.deviceId
-        ? `android:${session.deviceId}`
+        ? `android:${session.workOwnerId ?? session.deviceId}`
         : (holders.get(sessionId) ?? "desktop"),
       ...desktopHolder(session),
       threadGeneration: generation.threadGeneration,
@@ -3083,28 +3097,63 @@ export function createControlService(options: ControlServiceOptions = {}) {
     }
   };
 
+  const publishPhoneSettings = (
+    previous: PhoneLineSettingsRecord,
+    saved: PhoneLineSettingsRecord,
+  ) => {
+    phoneLineControl.notifySettingsUpdated?.(saved);
+    if (
+      previous.outboundCompanionDeviceId &&
+      phoneLineControl.deviceRole(previous.outboundCompanionDeviceId) !== "outbound_companion"
+    ) {
+      for (const [socket, data] of clients) {
+        if (
+          data.principal.kind === "device" &&
+          data.principal.deviceId === previous.outboundCompanionDeviceId
+        ) {
+          try {
+            delete data.phoneUnlock;
+            if (socket.send(JSON.stringify({ type: "phone_inbox.invalidated" })) === 0)
+              socket.close();
+          } catch {
+            socket.close();
+          }
+        }
+      }
+    }
+    if (previous.outboundCompanionDeviceId !== saved.outboundCompanionDeviceId) {
+      cardAlerts.phonesChanged();
+      inboxDelivery.wake();
+    }
+    notifySettingsChanged();
+  };
+
+  const disconnectAndroidDevice = async (deviceId: string, movedSessions?: readonly string[]) => {
+    deviceHttp.delete(deviceId);
+    phoneLineControl.disconnectDevice(deviceId);
+    for (const [socket, data] of clients)
+      if (data.principal.kind === "device" && data.principal.deviceId === deviceId)
+        try {
+          (socket as any).close(4003, "Device revoked");
+        } catch {
+          /* closed concurrently */
+        }
+    try {
+      await options.onAndroidDeviceRevoked?.(deviceId, movedSessions);
+    } catch (error) {
+      options.onError?.(error);
+    }
+    notifyDecisionWaiters();
+    for (const sessionId of ownerCards?.sessionIds ?? []) conversationFeed?.cards(sessionId);
+    cardAlerts.revoked(deviceId);
+  };
+
   const revokeAndroidDevice = async (deviceId: string) => {
     if (!options.revokeAndroidDevice)
       return errorResponse("unavailable", "Android revocation is unavailable", 503);
     try {
       const revoked = options.revokeAndroidDevice(deviceId);
-      deviceHttp.delete(deviceId);
-      phoneLineControl.disconnectDevice(deviceId);
-      for (const [socket, data] of clients)
-        if (data.principal.kind === "device" && data.principal.deviceId === deviceId)
-          try {
-            (socket as any).close(4003, "Device revoked");
-          } catch {
-            /* closed concurrently */
-          }
-      try {
-        await options.onAndroidDeviceRevoked?.(deviceId);
-      } catch (error) {
-        options.onError?.(error);
-      }
-      notifyDecisionWaiters();
-      for (const sessionId of ownerCards?.sessionIds ?? []) conversationFeed?.cards(sessionId);
-      cardAlerts.revoked(deviceId);
+      await disconnectAndroidDevice(deviceId);
       return json(revoked);
     } catch (error) {
       return requestFailure(error, "invalid_request");
@@ -3132,12 +3181,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (!options.exchangeAndroidEnrollment)
           return errorResponse("unavailable", "Android enrollment is unavailable", 503);
         try {
-          return json(
-            options.exchangeAndroidEnrollment(
-              androidEnrollmentExchangeSchema.parse(await request.json()),
-            ),
-            201,
+          const exchange = androidEnrollmentExchangeSchema.parse(await request.json());
+          const environmentId = phoneLineControl.environmentFullLineDeviceId?.() ?? null;
+          if (!exchange.canCall)
+            return json(options.exchangeAndroidEnrollment(exchange, environmentId), 201);
+          const previous = ledger.phoneLineSettings();
+          const { replaced, ...device } = options.exchangeAndroidEnrollment(
+            exchange,
+            environmentId,
           );
+          const saved = ledger.phoneLineSettings();
+          if (previous.revision !== saved.revision) publishPhoneSettings(previous, saved);
+          if (replaced) await disconnectAndroidDevice(replaced.deviceId, replaced.sessionIds);
+          return json(device, 201);
         } catch (error) {
           return requestFailure(error, "invalid_enrollment", 400);
         }
@@ -4658,6 +4714,27 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
         return errorResponse("method_not_allowed", "Unsupported notification request", 405);
       }
+      if (url.pathname === "/v1/android/devices/self" && request.method === "PUT") {
+        if (authenticated.kind !== "device")
+          return errorResponse("forbidden", "Device authorization required", 403);
+        try {
+          const capabilities = phoneCapabilitiesSchema.parse(
+            JSON.parse(await readBoundedRequestBody(request, 1024)),
+          );
+          const change = reportPhoneCapabilities(
+            ledger,
+            authenticated.deviceId,
+            capabilities,
+            phoneLineControl.environmentFullLineDeviceId?.() ?? null,
+          );
+          if (!change) return errorResponse("conflict", "Device identity unavailable", 409);
+          if (change.previous.revision !== change.saved.revision)
+            publishPhoneSettings(change.previous, change.saved);
+          return json({ ok: true });
+        } catch (error) {
+          return requestFailure(error, "invalid_request", 400);
+        }
+      }
       if (url.pathname === "/v1/android/devices/self" && request.method === "GET") {
         if (authenticated.kind !== "device")
           return errorResponse("forbidden", "Android device authorization required", 403);
@@ -5108,11 +5185,46 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return errorResponse("not_found", "Unknown inbox action", 404);
       }
       if (url.pathname === "/v1/settings/phone-line") {
-        const snapshot = async (record = ledger.phoneLineSettings()): Promise<PhoneLineSettings> =>
-          phoneLineSettingsSchema.parse({
+        const caller = authenticated.kind === "device" ? authenticated.deviceId : undefined;
+        const environmentId = phoneLineControl.environmentFullLineDeviceId?.() ?? null;
+        const snapshot = async (resolved?: string): Promise<PhoneLineSettings> => {
+          const hasOwnerPassphrase = await phoneLinePassphrase.hasPassphrase();
+          const record = ledger.phoneLineSettings();
+          return phoneLineSettingsSchema.parse({
             ...record,
-            hasOwnerPassphrase: await phoneLinePassphrase.hasPassphrase(),
+            routing:
+              url.searchParams.has("pairing") || request.method === "POST"
+                ? pairingRouting(ledger, record, environmentId, caller, resolved)
+                : undefined,
+            hasOwnerPassphrase,
           });
+        };
+        if (request.method === "POST") {
+          try {
+            const choice = phoneLineChoiceSchema.parse(
+              JSON.parse(await readBoundedRequestBody(request, 1024)),
+            );
+            const change = chooseMainPhone(ledger, choice, environmentId, caller);
+            if (!change)
+              return settingsErrorResponse(
+                "forbidden",
+                "That phone choice is no longer available.",
+                403,
+              );
+            const { previous, saved, replaced } = change;
+            publishPhoneSettings(previous, saved);
+            if (replaced) await disconnectAndroidDevice(replaced.deviceId, replaced.sessionIds);
+            return json(await snapshot());
+          } catch (error) {
+            if (errorCode(error) === "revision_conflict")
+              return settingsErrorResponse(
+                "revision_conflict",
+                "Phone settings changed. Choose again.",
+                409,
+              );
+            return requestFailure(error, "invalid_request", 400);
+          }
+        }
         if (request.method === "GET") {
           try {
             return json(await snapshot());
@@ -5187,51 +5299,24 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return settingsErrorResponse("invalid_request", safeMessage(error), 400);
           }
           try {
+            const resolved =
+              authenticated.kind === "admin" &&
+              (previous.fullLineDeviceId !== saved.fullLineDeviceId ||
+                previous.outboundCompanionDeviceId !== saved.outboundCompanionDeviceId ||
+                previous.defaultOutboundDeviceRole !== saved.defaultOutboundDeviceRole);
+            // A new pairing can arrive while the passphrase store is busy.
+            const pending = resolved
+              ? pairingRouting(ledger, saved, environmentId)?.pendingDeviceId
+              : undefined;
             if (ownerPassphrase === null) {
               await phoneLinePassphrase.clearPassphrase();
             } else if (typeof ownerPassphrase === "string") {
               await phoneLinePassphrase.setPassphrase(ownerPassphrase);
             }
-            phoneLineControl.configureDevices?.({
-              fullLineDeviceId: saved.fullLineDeviceId,
-              outboundCompanionDeviceId: saved.outboundCompanionDeviceId,
-              defaultOutboundDeviceRole: saved.defaultOutboundDeviceRole,
-            });
-            if (
-              previous.outboundCompanionDeviceId &&
-              phoneLineControl.deviceRole(previous.outboundCompanionDeviceId) !==
-                "outbound_companion"
-            ) {
-              for (const [socket, data] of clients) {
-                if (
-                  data.principal.kind === "device" &&
-                  data.principal.deviceId === previous.outboundCompanionDeviceId
-                ) {
-                  try {
-                    delete data.phoneUnlock;
-                    if (socket.send(JSON.stringify({ type: "phone_inbox.invalidated" })) === 0)
-                      socket.close();
-                  } catch {
-                    socket.close();
-                  }
-                }
-              }
-            }
-            if (previous.outboundCompanionDeviceId !== saved.outboundCompanionDeviceId) {
-              cardAlerts.phonesChanged();
-              inboxDelivery.wake();
-            }
-            phoneLineControl.notifySettingsUpdated?.({
-              revision: saved.revision,
-              answerRingDelay: saved.answerRingDelay,
-              audioBackend: saved.audioBackend,
-              allowBluetoothListenIn: saved.allowBluetoothListenIn,
-              fullLineDeviceId: saved.fullLineDeviceId,
-              outboundCompanionDeviceId: saved.outboundCompanionDeviceId,
-              defaultOutboundDeviceRole: saved.defaultOutboundDeviceRole,
-            });
-            notifySettingsChanged();
-            return json(await snapshot(saved));
+            const response = json(await snapshot(pending));
+            publishPhoneSettings(previous, ledger.phoneLineSettings());
+            if (pending) clearPhoneChoice(ledger, pending);
+            return response;
           } catch (error) {
             try {
               ledger.restorePhoneLineSettings(saved.revision, previous);

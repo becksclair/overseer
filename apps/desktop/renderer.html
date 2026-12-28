@@ -175,6 +175,7 @@
           <button id="retry-phone-line-settings" class="button" type="button">Retry</button>
         </div>
 
+        <div id="phone-choice" class="phone-choice" hidden></div>
         <form id="phone-line-settings-form" class="phone-line-form">
           <section class="phone-line-card" aria-labelledby="phone-line-devices-heading">
             <div class="phone-line-card__header">
@@ -194,7 +195,8 @@
                 </select>
               </label>
               <small class="settings-note" id="settings-phone-full-line-device-note">
-                Dedicated phone (default dialer) handling inbound and outbound calls.
+                The full-line phone answers calls. A saved choice overrides
+                OVERSEER_PHONE_LINE_DEVICE_ID.
               </small>
             </div>
             <div class="phone-line-field-group">

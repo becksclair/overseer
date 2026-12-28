@@ -192,6 +192,12 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
         let device = try Enrollment.load()
         call.resolve(
           device?.status ?? ["enrolled": false, "appVersion": Enrollment.currentAppVersion])
+        if let device, var request = try? device.request("/v1/android/devices/self") {
+          request.httpMethod = "PUT"
+          request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+          request.httpBody = try? JSONSerialization.data(withJSONObject: ["canCall": false])
+          _ = try? await DeviceAPI.perform(request)
+        }
       } catch { call.fail(error) }
     }
   }

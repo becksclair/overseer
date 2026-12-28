@@ -426,78 +426,100 @@ test("records how long calls take to connect, and refuses fields it does not kno
   expect(summary.bySurface.desktop?.sampleCount).toBe(1);
 });
 
-test("revoking a device ends its live, dropped and connecting calls, and leaves another device's call alone", async () => {
-  const ledger = new Ledger(":memory:");
-  const closed: string[] = [];
-  let providerClosed: ((sessionId: string, providerSessionId: string) => void) | undefined;
-  const connecting = Promise.withResolvers<AbortSignal>();
-  const runtime = await createOperatorRuntime({
-    port: 0,
-    ledger,
-    operators: fakeOperators(),
-    revokeAndroidDevice: (deviceId) => ({ deviceId, revoked: true }),
-    authenticate: (request) => {
-      const auth = request.headers.get("authorization");
-      if (auth === "Bearer admin") return { kind: "admin" };
-      if (auth === "Bearer phone-a") return { kind: "device", deviceId: "phone-a" };
-      if (auth === "Bearer phone-b") return { kind: "device", deviceId: "phone-b" };
-      return false;
-    },
-    openAiRealtime: {
-      createCall: async ({ voiceSessionId: sessionId, signal }) => {
-        if (sessionId === "a-connecting") {
-          connecting.resolve(signal!);
-          await new Promise<void>((resolve) =>
-            signal!.addEventListener("abort", () => resolve(), { once: true }),
-          );
-        }
-        return { answerSdp: "v=0\r\n", providerSessionId: `sess_${sessionId}` };
-      },
-      closeCall: (sessionId) => void closed.push(sessionId),
-      setCallClosedObserver: (observer) => {
-        providerClosed = observer;
-      },
-      closeAll() {},
-      waitUntilConnected: async () => {},
-      sendFunctionOutput: async () => {},
-    },
-  });
-  closers.push(() => runtime.close());
-
-  const start = async (token: string, sessionId: string) => {
-    const voiceCallId = crypto.randomUUID();
-    const { epoch } = await connectSession(runtime.port!, {
-      token,
-      sessionId,
-      owner: "android",
-      voiceCallId,
+test.each(["revoke", "pair again"])(
+  "%s ends live, dropped and connecting calls only on that device",
+  async (action) => {
+    const ledger = new Ledger(":memory:");
+    const exchange = () => ({
+      ticket: JSON.parse(
+        ledger.createAndroidEnrollmentTicket({
+          displayName: "Mobile",
+          origin: "https://fixture.invalid",
+        }).payload,
+      ).ticket,
+      deviceId: crypto.randomUUID(),
+      displayName: "Mobile",
+      credential: crypto.randomUUID() + crypto.randomUUID(),
+      canCall: true,
+      phoneKey: "a".repeat(64),
     });
-    return fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ sessionId, connectionEpoch: epoch, voiceCallId, sdp: "v=0\r\n" }),
+    const first = ledger.enrollAndroidDevice(exchange());
+    const closed: string[] = [];
+    let providerClosed: ((sessionId: string, providerSessionId: string) => void) | undefined;
+    const connecting = Promise.withResolvers<AbortSignal>();
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      ledger,
+      operators: fakeOperators(),
+      revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
+      exchangeAndroidEnrollment: (request) => ledger.enrollAndroidDevice(request),
+      authenticate: (request) => {
+        const auth = request.headers.get("authorization");
+        if (auth === "Bearer admin") return { kind: "admin" };
+        if (auth === "Bearer phone-a") return { kind: "device", deviceId: first.deviceId };
+        if (auth === "Bearer phone-b") return { kind: "device", deviceId: "phone-b" };
+        return false;
+      },
+      openAiRealtime: {
+        createCall: async ({ voiceSessionId: sessionId, signal }) => {
+          if (sessionId === "a-connecting") {
+            connecting.resolve(signal!);
+            await new Promise<void>((resolve) =>
+              signal!.addEventListener("abort", () => resolve(), { once: true }),
+            );
+          }
+          return { answerSdp: "v=0\r\n", providerSessionId: `sess_${sessionId}` };
+        },
+        closeCall: (sessionId) => void closed.push(sessionId),
+        setCallClosedObserver: (observer) => {
+          providerClosed = observer;
+        },
+        closeAll() {},
+        waitUntilConnected: async () => {},
+        sendFunctionOutput: async () => {},
+      },
     });
-  };
-  expect((await start("phone-a", "a-live")).status).toBe(200);
-  expect((await start("phone-a", "a-dropped")).status).toBe(200);
-  providerClosed!("a-dropped", "sess_a-dropped");
-  expect((await start("phone-b", "b-live")).status).toBe(200);
-  const pending = start("phone-a", "a-connecting");
-  const signal = await connecting.promise;
-  expect(closed).toEqual([]);
+    closers.push(() => runtime.close());
 
-  const revoked = await fetch(`http://127.0.0.1:${runtime.port}/v1/android/devices/phone-a`, {
-    method: "DELETE",
-    headers: { Authorization: "Bearer admin" },
-  });
-  expect(revoked.status).toBe(200);
-  expect(closed).toContain("a-live");
-  expect(closed).toContain("a-dropped");
-  expect(signal.aborted).toBeTrue();
-  expect((await pending).ok).toBeFalse();
-  expect(closed).toContain("a-connecting");
-  expect(closed).not.toContain("b-live");
-});
+    const start = async (token: string, sessionId: string) => {
+      const voiceCallId = crypto.randomUUID();
+      const { epoch } = await connectSession(runtime.port!, {
+        token,
+        sessionId,
+        owner: "android",
+        voiceCallId,
+      });
+      return fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId, connectionEpoch: epoch, voiceCallId, sdp: "v=0\r\n" }),
+      });
+    };
+    expect((await start("phone-a", "a-live")).status).toBe(200);
+    expect((await start("phone-a", "a-dropped")).status).toBe(200);
+    providerClosed!("a-dropped", "sess_a-dropped");
+    expect((await start("phone-b", "b-live")).status).toBe(200);
+    const pending = start("phone-a", "a-connecting");
+    const signal = await connecting.promise;
+    expect(closed).toEqual([]);
+
+    const base = `http://127.0.0.1:${runtime.port}/v1/android`;
+    const revoked =
+      action === "revoke"
+        ? await fetch(`${base}/devices/${first.deviceId}`, {
+            method: "DELETE",
+            headers: { Authorization: "Bearer admin" },
+          })
+        : await fetch(`${base}/enroll`, { method: "POST", body: JSON.stringify(exchange()) });
+    expect(revoked.status).toBe(action === "revoke" ? 200 : 201);
+    expect(closed).toContain("a-live");
+    expect(closed).toContain("a-dropped");
+    expect(signal.aborted).toBeTrue();
+    expect((await pending).ok).toBeFalse();
+    expect(closed).toContain("a-connecting");
+    expect(closed).not.toContain("b-live");
+  },
+);
 
 test("scopes call-latency telemetry routes by principal and surface", async () => {
   const ledger = new Ledger(":memory:");

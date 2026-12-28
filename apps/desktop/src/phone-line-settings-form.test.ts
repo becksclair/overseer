@@ -538,9 +538,13 @@ describe("phone line desktop wiring", () => {
     expect(shell).toContain('target.closest("[data-open-phone-line]")');
   });
 
-  test("main-runtime handles both phone line channels only from the desktop page", async () => {
+  test("main-runtime handles phone line channels only from the desktop page", async () => {
     const main = await read("./main-runtime.ts");
-    for (const channel of ["settings-phone-line-get", "settings-phone-line-put"]) {
+    for (const channel of [
+      "settings-phone-line-get",
+      "settings-phone-line-put",
+      "settings-phone-choice",
+    ]) {
       const at = main.indexOf(`ipc.handle("${channel}"`);
       expect(at, channel).toBeGreaterThan(-1);
       expect(main.slice(at, at + 600), channel).toContain("fromDesktopPage(event)");

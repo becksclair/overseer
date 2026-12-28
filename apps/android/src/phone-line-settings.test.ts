@@ -311,11 +311,12 @@ describe("phone line Android and iOS wiring", () => {
       "../android/app/src/main/java/com/heliasar/overseer/SecureCredentialPlugin.java",
     );
     expect(source).toContain("public void getPhoneLineSettings(PluginCall call)");
-    expect(source).toContain('runHttp(call, "/v1/settings/phone-line", "GET", null)');
+    expect(source).toContain('execute(config(), "/v1/settings/phone-line?pairing=1", "GET", null)');
     expect(source).toContain("public void putPhoneLineSettings(PluginCall call)");
     expect(source).toContain('call.getInt("expectedRevision")');
     expect(source).toContain('call.reject("expectedRevision is required", "INVALID_ARGUMENT")');
-    expect(source).toContain('runHttp(call, "/v1/settings/phone-line", "PUT", body)');
+    expect(source).toContain('execute(config(), "/v1/settings/phone-line?pairing=1", "PUT", body)');
+    expect(source).toContain('runHttp(call, "/v1/settings/phone-line", "POST", call.getData())');
   });
 
   test("DeviceAPI.swift maps both phone line methods to the daemon route", async () => {

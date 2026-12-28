@@ -3106,7 +3106,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   );
   const callConnectLatency = new CallConnectLatencyStore();
   /** Hangs up a revoked device's calls here, since the device may never see that it was revoked. */
-  const endCallsForDevice = async (deviceId: string) => {
+  const endCallsForDevice = async (deviceId: string, movedSessions?: readonly string[]) => {
     endCalendarShare(deviceId);
     const endCall = async (sessionId: string) => {
       const intent = androidCallIntents.get(sessionId);
@@ -3133,9 +3133,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ...creatingOpenAiCalls.keys(),
       ...androidCallIntents.keys(),
     ]);
+    const moved = new Set(movedSessions);
     await Promise.all(
       [...sessionIds]
-        .filter((sessionId) => ledger.sessionDeviceId(sessionId) === deviceId)
+        .filter(
+          (sessionId) => moved.has(sessionId) || ledger.sessionDeviceId(sessionId) === deviceId,
+        )
         .map((sessionId) => endCall(sessionId).catch((error: unknown) => options.onError?.(error))),
     );
   };
@@ -10553,9 +10556,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         callConnectLatency.record(sample),
       getCallConnectLatency: (surface?: CallConnectSurface) => callConnectLatency.report(surface),
       onSettingsChanged: () => invalidateAmbient(),
-      onAndroidDeviceRevoked: async (deviceId) => {
+      onAndroidDeviceRevoked: async (deviceId, movedSessions) => {
         invalidateAmbient();
-        await endCallsForDevice(deviceId);
+        await endCallsForDevice(deviceId, movedSessions);
       },
       onDeletionPreviewCreated: () => invalidateAmbient(),
       createOpenAiCall: options.openAiRealtime

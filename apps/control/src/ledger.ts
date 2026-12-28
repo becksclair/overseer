@@ -1,3 +1,4 @@
+import { pairPhone } from "./phone-pairing.ts";
 import { clockIn } from "./owner-clock.ts";
 import { wasSent } from "./said-elsewhere.ts";
 import { mayHaveActed } from "./work-on-record.ts";
@@ -1807,6 +1808,21 @@ export class Ledger {
     if (version < 90) this.transaction(() => addOperatorLanes(this.database));
     if (version < 91) this.transaction(() => addCodingStopId(this.database));
     if (version < 93) this.transaction(() => StandingInstructionStore.migrate(this.database));
+    if (version < 94)
+      this.transaction(() => {
+        this.database.exec(`
+          CREATE TABLE IF NOT EXISTS phone_pairings (
+            device_id TEXT PRIMARY KEY REFERENCES android_devices(device_id),
+            phone_key TEXT,
+            can_call INTEGER NOT NULL,
+            pending INTEGER NOT NULL DEFAULT 0
+          ) STRICT;
+          CREATE TABLE IF NOT EXISTS phone_work_owners (
+            session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+            work_owner_id TEXT NOT NULL
+          ) STRICT;
+        `);
+      });
     if (version < 81 && !this.moveToMainConversation(version)) return;
     // Add later versions below. They never run on a ledger whose move failed.
     if (version < 82)
@@ -1851,7 +1867,7 @@ export class Ledger {
         settleRecapReads(this.database);
         this.database.exec("PRAGMA user_version = 88");
       });
-    if (version < 93) this.database.exec("PRAGMA user_version = 93");
+    if (version < 94) this.database.exec("PRAGMA user_version = 94");
   }
 
   /** Returns false if the move failed. The ledger then keeps the version it had before. */
@@ -2979,8 +2995,18 @@ export class Ledger {
     return this.#androidEnrollment.createAndroidEnrollmentTicket(request, now);
   }
 
-  enrollAndroidDevice(request: AndroidEnrollmentExchange, now = Date.now()): EnrolledAndroidDevice {
-    return this.#androidEnrollment.enrollAndroidDevice(request, now);
+  enrollAndroidDevice(
+    request: AndroidEnrollmentExchange,
+    now = Date.now(),
+    environmentId: string | null = null,
+  ): EnrolledAndroidDevice & { replaced?: { deviceId: string; sessionIds: string[] } } {
+    if (request.canCall === undefined)
+      return this.#androidEnrollment.enrollAndroidDevice(request, now);
+    return this.transaction(() => {
+      const device = this.#androidEnrollment.enrollAndroidDevice(request, now);
+      const replaced = pairPhone(this, request, environmentId, now);
+      return replaced ? { ...device, replaced } : device;
+    });
   }
 
   authenticateAndroidDevice(credential: string): EnrolledAndroidDevice | undefined {
@@ -3729,13 +3755,15 @@ export class Ledger {
           provider: VoiceProvider;
           epoch: number;
           deviceId: string | null;
+          workOwnerId: string | null;
         },
         [string]
       >(`
         SELECT s.session_id AS sessionId, s.owner, s.provider, s.connection_epoch AS epoch,
-               s.android_device_id AS deviceId
+               s.android_device_id AS deviceId, p.work_owner_id AS workOwnerId
         FROM sessions s
         LEFT JOIN android_devices d ON d.device_id = s.android_device_id
+        LEFT JOIN phone_work_owners p ON p.session_id = s.session_id
         WHERE s.session_id = ? AND s.status = 'active'
           AND ((s.owner = 'android' AND d.status = 'active') OR
                (s.owner = 'desktop' AND s.android_device_id IS NULL))

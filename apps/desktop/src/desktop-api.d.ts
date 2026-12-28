@@ -193,6 +193,9 @@ interface Window {
         body: import("@overseer/protocol").WorkerProfileSettings,
       ): Promise<SettingsResponse>;
       phoneLine(): Promise<SettingsResponse>;
+      chooseMainPhone(
+        body: import("@overseer/protocol").MainPhoneChoice,
+      ): Promise<SettingsResponse>;
       updatePhoneLine(body: unknown): Promise<SettingsResponse>;
     };
     phoneLineLive: {
