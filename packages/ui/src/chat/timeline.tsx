@@ -17,6 +17,7 @@ import type { SessionCall } from "@overseer/protocol";
 import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { ArrowDown, ChevronRight, Minimize2 } from "lucide-react";
+import { ObjectiveLinks } from "../objectives.tsx";
 import { CallBar, CallCard, OutsideCallCard } from "./call.tsx";
 import { CopyButton } from "./copy-button.tsx";
 import {
@@ -290,6 +291,9 @@ export const Message = memo(function Message({
     >
       {row.speaker && <div className="chat-speaker">{row.speaker}</div>}
       {row.role === "user" ? <div className="chat-bubble">{prose}</div> : prose}
+      {row.objectives && options.objectives && (
+        <ObjectiveLinks source={options.objectives} references={row.objectives} />
+      )}
       {again && (
         <div className="chat-send-again">
           {again.checkFirst && (
@@ -1337,6 +1341,14 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       found = { id: at, terms: [] };
       render();
       return true;
+    },
+    objectiveMessage(id: string, eventId?: string) {
+      // A newer update can mention the same objective while the original question still waits.
+      return readable(records.rows()).findLast(
+        (row) =>
+          row.role === "assistant" &&
+          (eventId ? row.id === eventId : row.objectives?.some((ref) => ref.id === id)),
+      )?.id;
     },
     /** The row that an event of a leg made, or else the one closest to that time. */
     rowAt(said: Parameters<typeof records.at>[0]) {

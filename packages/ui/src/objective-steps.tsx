@@ -98,7 +98,10 @@ function StepForm({
       }}
       onKeyDown={(event) => {
         // The open menu of states takes Escape for itself. It is not inside the form.
-        if (event.key === "Escape" && event.currentTarget.contains(event.target as Node)) onClose();
+        if (event.key === "Escape" && event.currentTarget.contains(event.target as Node)) {
+          event.preventDefault();
+          onClose();
+        }
       }}
     >
       <label>

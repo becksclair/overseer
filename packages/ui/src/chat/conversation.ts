@@ -24,6 +24,7 @@ type Timeline = Pick<
   | "clear"
   | "forget"
   | "hasCall"
+  | "objectiveMessage"
   | "readingSince"
   | "rowAt"
   | "setCall"
@@ -804,6 +805,24 @@ export function createConversation(options: ConversationOptions) {
           (sequence === undefined ? since < at : reachesBack(sessionId, sequence));
         if (row && (row.isExact || isLoaded) && timeline.show(row.id)) return "shown";
         if (before === null || (isLoaded && !row)) return "gone";
+        if (!(await older(true)) && !loading) return "unreachable";
+      }
+    },
+    /** Return the jump so the caller can dismiss its dialog before the chat takes focus. */
+    async findObjective(
+      id: string,
+      eventId?: string,
+    ): Promise<"gone" | "unreachable" | (() => void)> {
+      const life = lives;
+      for (;;) {
+        await loading;
+        if (life !== lives) return "gone";
+        const row = timeline.objectiveMessage(id, eventId);
+        if (row)
+          return () => {
+            if (life === lives) timeline.show(row);
+          };
+        if (before === null) return "gone";
         if (!(await older(true)) && !loading) return "unreachable";
       }
     },

@@ -4,7 +4,7 @@ import {
   type ObjectiveResult,
   type ObjectiveSummary,
 } from "@overseer/protocol";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { ObjectiveView } from "./objective-detail.tsx";
 import type { ObjectivesPanelApi } from "./objectives-api.ts";
@@ -31,7 +31,12 @@ function ObjectiveRows({
           const { id, latest, progress, waitingFor, lastCheck, nextWakeAt, endedAt } = objective;
           return (
             <li key={id}>
-              <button type="button" className="objectives__row" onClick={() => onOpen(id)}>
+              <button
+                type="button"
+                className="objectives__row"
+                data-id={id}
+                onClick={() => onOpen(id)}
+              >
                 <span className="objectives__row-head">
                   <strong>{objective.title}</strong>
                   <span
@@ -81,13 +86,49 @@ export function ObjectivesPanel({
   api,
   initialObjectives,
   initialDetail,
+  initialId,
+  onClose,
+  showMessage,
 }: {
+  initialId?: string;
+  onClose?: () => void;
+  showMessage?: (id: string, eventId?: string) => Promise<"gone" | "unreachable" | (() => void)>;
   api: ObjectivesPanelApi;
   initialObjectives?: readonly ObjectiveSummary[];
   initialDetail?: ObjectiveDetail;
 }) {
-  const [objectives, setObjectives] = useState(initialObjectives);
+  const [loaded, setLoaded] = useState<readonly ObjectiveSummary[]>();
+  const objectives = initialObjectives ?? loaded;
   const [detail, setDetail] = useState(initialDetail);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const previousId = useRef<string>(undefined);
+  const detailId = detail?.objective.id;
+  useEffect(() => {
+    const node = dialog.current;
+    if (!node) return;
+    node.showModal();
+    const back = () =>
+      node.dispatchEvent(new Event("cancel", { cancelable: true })) && node.close();
+    window.addEventListener("overseer-objectives-back", back);
+    return () => {
+      window.removeEventListener("overseer-objectives-back", back);
+      node.close();
+    };
+  }, []);
+  useEffect(() => {
+    const node = dialog.current;
+    if (!node) return;
+    const target = detailId
+      ? node.querySelector<HTMLElement>("article h2")
+      : Array.from(node.querySelectorAll<HTMLButtonElement>(".objectives__row")).find(
+          (row) => row.dataset.id === previousId.current,
+        );
+    if (target) {
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "nearest" });
+    }
+    previousId.current = detailId;
+  }, [detailId]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -112,11 +153,73 @@ export function ObjectivesPanel({
   }
   const showList = () => {
     setDetail(undefined);
-    load(api.list(), setObjectives);
+    load(api.list(), setLoaded);
   };
   useEffect(() => {
-    if (!initialObjectives && !initialDetail) showList();
+    if (initialId) load(api.read(initialId), setDetail);
+    else if (!initialObjectives && !initialDetail) showList();
+    return () => {
+      shown.current++;
+    };
   }, [api]);
+
+  useEffect(() => {
+    if (!initialObjectives || !detail) return;
+    const latest = initialObjectives.find((item) => item.id === detail.objective.id);
+    if (!latest) {
+      shown.current++;
+      setDetail(undefined);
+      setNotice("This objective is no longer available.");
+      return;
+    }
+    // A draft keeps the revision it was written against. A save will report any conflict.
+    if (
+      latest.updatedAt === detail.objective.updatedAt ||
+      busy ||
+      dialog.current?.querySelector("form")
+    )
+      return;
+    let active = true;
+    const mine = shown.current;
+    void api.read(detail.objective.id).then(
+      (next) => {
+        if (
+          active &&
+          mine === shown.current &&
+          !dialog.current?.querySelector("form") &&
+          next.objective.revision > detail.objective.revision
+        )
+          setDetail(next);
+      },
+      () => {
+        /* The next list refresh tries again. */
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [initialObjectives, detail, busy]);
+
+  async function goToMessage() {
+    if (!showMessage || !detail) return;
+    const mine = shown.current;
+    setBusy(true);
+    try {
+      const result = await showMessage(detail.objective.id, detail.objective.waitingFor?.eventId);
+      if (mine !== shown.current) return;
+      if (typeof result === "function") {
+        dialog.current?.close();
+        result();
+      } else
+        setNotice(
+          result === "gone"
+            ? "This message is no longer in the conversation."
+            : "Could not load the message. Try again when connected.",
+        );
+    } finally {
+      setBusy(false);
+    }
+  }
 
   /** Whether it was made and is what the screen shows. */
   async function change(action: () => Promise<ObjectiveResult>): Promise<boolean> {
@@ -152,13 +255,27 @@ export function ObjectivesPanel({
   }
 
   const all = objectives ?? [];
-  return (
+  const content = (
     <section className="objectives" aria-label="Objectives">
-      {detail && (
-        <button type="button" className="objectives__back" onClick={showList}>
-          <ArrowLeft aria-hidden="true" size={18} /> All objectives
-        </button>
-      )}
+      <div className="objectives__heading">
+        {detail ? (
+          <button type="button" className="objectives__back" onClick={showList}>
+            <ArrowLeft aria-hidden="true" size={18} /> All objectives
+          </button>
+        ) : (
+          <h2>Objectives</h2>
+        )}
+        {onClose && (
+          <button
+            type="button"
+            className="objectives__close"
+            aria-label="Close objectives"
+            onClick={() => dialog.current?.close()}
+          >
+            <X size={20} aria-hidden="true" />
+          </button>
+        )}
+      </div>
       {notice && (
         <p className="plan-checklist__notice objectives__message" role="status">
           {notice}
@@ -175,6 +292,7 @@ export function ObjectivesPanel({
           detail={detail}
           busy={busy}
           api={api}
+          onShowMessage={showMessage ? goToMessage : undefined}
           onChange={change}
         />
       ) : (
@@ -197,5 +315,22 @@ export function ObjectivesPanel({
         </>
       )}
     </section>
+  );
+  if (!onClose) return content;
+  return (
+    <dialog
+      ref={dialog}
+      className="objectives-dialog"
+      aria-label="Objectives"
+      onClose={onClose}
+      onCancel={(event) => {
+        if (detail) {
+          event.preventDefault();
+          showList();
+        }
+      }}
+    >
+      {content}
+    </dialog>
   );
 }

@@ -145,6 +145,10 @@ export function installDesktop(data) {
       available: true,
       body: { ...data.getSessionCatalogPage, sessions: qa.parts },
     }),
+    objectives: async (request) => ({
+      available: true,
+      body: await window.qaObjectives?.(request),
+    }),
     "conversation.page": (request) => read("page", request),
     "conversation.updates": (after) => read("updates", after),
     "control.disconnect": () => void (isUp = false),

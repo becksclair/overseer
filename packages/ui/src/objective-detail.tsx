@@ -41,9 +41,11 @@ function NeedsYou({
   objective,
   busy,
   onGoOn,
+  onShowMessage,
 }: {
   objective: Objective;
   busy: boolean;
+  onShowMessage?: () => void;
   /** Without it, going on is no answer. */
   onGoOn?: () => void;
 }) {
@@ -72,6 +74,12 @@ function NeedsYou({
         <div className="objectives__actions">
           <button type="button" data-primary disabled={busy} onClick={onGoOn}>
             <CirclePlay aria-hidden="true" size={18} /> Go on
+          </button>
+        </div>
+      ) : onShowMessage ? (
+        <div className="objectives__actions">
+          <button type="button" disabled={busy} onClick={onShowMessage}>
+            Show in chat
           </button>
         </div>
       ) : (
@@ -233,7 +241,9 @@ export function ObjectiveView({
   busy,
   api,
   onChange,
+  onShowMessage,
 }: {
+  onShowMessage?: () => void;
   detail: ObjectiveDetail;
   busy: boolean;
   api: ObjectivesPanelApi;
@@ -256,7 +266,7 @@ export function ObjectiveView({
   return (
     <article className="objectives__detail">
       <header>
-        <h2>{objective.title}</h2>
+        <h2 tabIndex={-1}>{objective.title}</h2>
         <p className="objectives__goal">{objective.goal}</p>
         <p
           className="objectives__state"
@@ -272,6 +282,7 @@ export function ObjectiveView({
         <NeedsYou
           objective={objective}
           busy={busy}
+          onShowMessage={onShowMessage}
           onGoOn={canGoOn ? () => void update({ next: { kind: "wake" } }) : undefined}
         />
       )}

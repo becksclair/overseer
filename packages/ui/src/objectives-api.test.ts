@@ -1,0 +1,56 @@
+import { expect, test } from "bun:test";
+import { createObjectivesFeed, type ObjectiveRequest } from "./objectives-api.ts";
+import { lampDetail, objectiveList } from "./objectives-panel-fixture.ts";
+
+test("the switch must be explicitly on, even if an older daemon returns objectives", async () => {
+  let answer: unknown = { objectives: objectiveList };
+  const feed = createObjectivesFeed(async () => answer);
+  expect(await feed.connect()).toEqual([]);
+  answer = { enabled: true, objectives: objectiveList };
+  expect(await feed.poll()).toEqual(objectiveList);
+  answer = { enabled: false, objectives: objectiveList };
+  expect(await feed.poll()).toEqual([]);
+  answer = { enabled: true, objectives: [] };
+  expect(await feed.poll()).toEqual([]);
+});
+
+test("reconnecting replaces the list and late answers cannot cross a reset", async () => {
+  const slow = Promise.withResolvers<unknown>();
+  let next: Promise<unknown> = slow.promise;
+  const feed = createObjectivesFeed(() => next);
+  const old = feed.connect();
+  feed.disconnect();
+  next = Promise.resolve({ enabled: true, objectives: objectiveList });
+  await feed.connect();
+  slow.resolve({ enabled: false });
+  await old;
+  expect(feed.snapshot()).toEqual(objectiveList);
+  const late = Promise.withResolvers<unknown>();
+  next = late.promise;
+  const pending = feed.poll();
+  feed.reset();
+  late.resolve({ enabled: true, objectives: objectiveList });
+  await pending;
+  expect(feed.snapshot()).toEqual([]);
+});
+
+test("the owner sees the complete detail and a refused change returns the newer revision", async () => {
+  const requests: ObjectiveRequest[] = [];
+  const current = { ...lampDetail.objective, revision: 7 };
+  const feed = createObjectivesFeed(async (request) => {
+    requests.push(request);
+    if (request.action === "list") return { enabled: true, objectives: objectiveList };
+    if (request.action === "read") return lampDetail;
+    return { ok: false, reason: "conflict", current };
+  });
+  await feed.connect();
+  expect(await feed.api.read("lamp")).toEqual(lampDetail);
+  const body = { expectedRevision: 6 };
+  expect(await feed.api.pause("lamp", body)).toEqual({ ok: false, reason: "conflict", current });
+  expect(requests).toEqual([
+    { action: "list" },
+    { action: "read", id: "lamp" },
+    { action: "pause", id: "lamp", body },
+    { action: "list" },
+  ]);
+});
