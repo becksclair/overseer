@@ -1015,6 +1015,10 @@ export function formatHindsightMemories(
       item.derived && (isEs ? "resumen" : "summary"),
       author && `${item.othersWrotePart ? partlyFrom : writtenBy} ${author}`,
       item.heard &&
+        item.sourceRole === "user" &&
+        (isEs ? "lo dijo la persona propietaria" : "the owner said"),
+      item.heard && item.sourceRole === "assistant" && (isEs ? "lo dijiste tú" : "you said"),
+      item.heard &&
         (isEs ? "oído en una llamada, escrito como sonó" : "heard on a call, spelled by ear"),
       read.length && `${isEs ? "según" : "as claimed in"} ${read.join(", ")}`,
       held.length && `${isEs ? "puede venir de" : "may go back to"} ${held.join(", ")}`,

@@ -1793,9 +1793,57 @@ source and time. Kate can open the pointer again from the local record of the th
 
 Eligible requests still contribute your own words, including text you paste. The daemon keeps
 any briefing it adds out of memory. If an older version queued your words and a briefing in
-one message, the entire message stays local to the conversation. Replies that an earlier version
-left out are not saved afterwards. Reset starts a fresh generation. These rules leave chat, the
-local transcript and existing Hindsight memories intact.
+one message, the entire message stays local to the conversation. Automatic capture does not
+revisit earlier replies. Reset starts a fresh generation. These rules leave chat, the local
+transcript and existing automatic Hindsight memories intact.
+
+#### Remember older calls
+
+The switch to saving speech in stretches started at the end of each session. To fill gaps, use
+the running daemon with Collective capture enabled. It already has the grant, knows when a call
+or chat needs it and can see a withdrawal up to the moment it sends a turn. No second process
+opens the ledger. Nothing starts on its own.
+
+On the daemon host, set `PORT` to its control port and define this shell function once. It uses
+the local administrator token published by the daemon. Keep shell tracing off.
+
+```sh
+older_calls() {
+  local token_file="$HOME/.overseer/control-token"
+  if [ "${PORT:?Set PORT to the control port}" != 8787 ]; then token_file="$token_file-$PORT"; fi
+  printf 'Authorization: Bearer %s\n' "$(cat "$token_file")" |
+    curl -q --noproxy '*' -fsS -w '\n' -H @- -X POST "http://127.0.0.1:$PORT/v1/memory/older-calls?action=$1"
+}
+```
+
+| Command               | Effect                                                                                             |
+| --------------------- | -------------------------------------------------------------------------------------------------- |
+| `older_calls dry-run` | Count what would be saved, without a write or a request to Collective.                             |
+| `older_calls run`     | Start a pass. Repeat after interruption, failure or adding history to this ledger.                 |
+| `older_calls report`  | Read progress or the last result since this daemon started.                                        |
+| `older_calls stop`    | Let an in-flight write finish and stop before sending another.                                     |
+| `older_calls undo`    | Stop and hide all imports from this ledger in Overseer recall. A later run restores eligible ones. |
+
+Check the report until `running` is false before starting another pass. A clean pass has no
+`errors`, no failed turns and `stopped` false. Each turn counts once. A call with a mix of
+outcomes counts once in each applicable column. Reconnects count together where the ledger knows
+the call. In a dry run `saved` predicts the result if the service accepts every write. `reasons`
+counts turns left out. A turn ahead of its speaker's position belongs to `live`. An old reply
+without source labels is `unknown`. The owner's own words can still qualify. The report never
+includes text or identifiers.
+
+Each imported turn has its original speaker, date, sources and a separate receipt. A pass yields
+to calls, chat replies and live capture, and backs off after provider failures. It never advances
+or rewinds live positions. A retry polls a known operation or repeats the same request with the
+same idempotency key and document IDs if acceptance was lost. Unconfirmed writes from older
+capture paths count as failed and are never resent.
+
+**Limit of undo and forgetting.** Exclusion, deletion and Reset hide affected imports from
+Overseer recall, including summaries it can link to them. `hidden` counts those withdrawals and
+undo. The Collective interface used here has no remote erase operation. Documents can remain in
+the bank, and an unlinked summary or a generated owner card can still repeat them. Keep the
+ledger with its withdrawal records. Restoring just a pre-import ledger loses those records.
+Rehearse on isolated copies and back up both stores before a real run.
 
 ## Documentation
 

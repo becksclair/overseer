@@ -28,6 +28,9 @@ export function hindsightRequestId(scope: HindsightScope, origin: RetainOrigin, 
     .digest("hex");
 }
 
+export const hindsightDigest = (content: string | object) =>
+  createHash("sha256").update(JSON.stringify(content)).digest("hex");
+
 export function hindsightRetainRequest(
   scope: HindsightScope,
   origin: RetainOrigin,
@@ -43,7 +46,7 @@ export function hindsightRetainRequest(
     id,
     documentId: documentId(id),
     destination,
-    contentDigest: createHash("sha256").update(JSON.stringify(content)).digest("hex"),
+    contentDigest: hindsightDigest(content),
   };
 }
 

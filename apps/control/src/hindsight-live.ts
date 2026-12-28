@@ -64,6 +64,15 @@ const STRETCH_BYTES = 1_500;
 export const speechId = (role: Turn["role"], from: number) => `voice:${role}:${from}`;
 
 type Position = { user: number; assistant: number };
+export type SpeechTurn = {
+  eventId: string;
+  sequence: number;
+  leg: string;
+  role: Turn["role"];
+  bytes: number;
+  kept?: MemorableTurn & { occurredAt: string };
+  reason?: string;
+};
 /** What one speaker said in a stretch of a call. */
 export type Speech = MemorableTurn & {
   /** The same after a restart, and different for every record. */
@@ -131,7 +140,7 @@ export class HindsightSpeech {
       if (role === "assistant") assistant = through;
       else user = through;
 
-      const said = [...this.#turns(sessionId, from, through)].flatMap(({ kept }) =>
+      const said = [...this.turns(sessionId, from, through)].flatMap(({ kept }) =>
         kept?.role === role ? kept : [],
       );
       const sources = joinSources(said.map((turn) => turn.sources));
@@ -172,7 +181,7 @@ export class HindsightSpeech {
     const bytes = { user: 0, assistant: 0 };
     let first: string | undefined;
     let end: number | undefined;
-    for (const { sequence, leg, kept, role, bytes: size } of this.#turns(
+    for (const { sequence, leg, kept, role, bytes: size } of this.turns(
       sessionId,
       from,
       Infinity,
@@ -198,7 +207,7 @@ export class HindsightSpeech {
     const all = { user: 0, assistant: 0 };
     let first: string | undefined;
     let isSure = true;
-    for (const turn of this.#turns(sessionId, from, Infinity)) {
+    for (const turn of this.turns(sessionId, from, Infinity)) {
       const { sequence, leg, role, bytes } = turn;
       const isLater = first !== undefined;
       first ??= leg;
@@ -206,7 +215,7 @@ export class HindsightSpeech {
       all[role] += bytes;
       if (leg !== first || (isLater && turn.kept && kept[role] > STRETCH_BYTES)) return;
       if (isLater && all[role] > STRETCH_BYTES) isSure = false;
-      yield { sequence, isSure };
+      yield { sequence, isSure, role, text: turn.kept?.text };
     }
   }
 
@@ -224,7 +233,7 @@ export class HindsightSpeech {
   }
 
   /** The spoken turns of a session, each with what memory may keep of it now. */
-  *#turns(sessionId: string, from: number, through: number) {
+  *turns(sessionId: string, from: number, through: number): Generator<SpeechTurn> {
     const { database } = this.receipts;
     const labels = hasSourceLabels(database)
       ? `(SELECT labels FROM source_labels
@@ -258,18 +267,22 @@ export class HindsightSpeech {
         sources: isUser ? [] : parseSources(row.labels),
         occurredAt: event.createdAt,
       };
-      const mayKeep =
-        event.source === "openai" &&
-        event.ingestionPolicy === "eligible" &&
-        !event.taskId &&
-        !(event.type === "AssistantTurnFinal" && event.payload.displayed) &&
-        row.sequence <= limits.get(leg)![turn.role];
+      let reason: string | undefined;
+      if (event.source !== "openai") reason = "source";
+      else if (event.ingestionPolicy !== "eligible") reason = "excluded";
+      else if (event.taskId) reason = "task";
+      else if (event.type === "AssistantTurnFinal" && event.payload.displayed) reason = "displayed";
+      else if (row.sequence > limits.get(leg)![turn.role]) reason = "callLimit";
+      else if (!areNamed(turn.sources)) reason = turn.sources;
+      const kept = !reason && isMemorable(turn) ? turn : undefined;
       yield {
+        eventId: event.eventId,
         sequence: row.sequence,
         leg,
         role: turn.role,
         bytes: Buffer.byteLength(turn.text) + 1,
-        kept: mayKeep && isMemorable(turn) ? turn : undefined,
+        kept,
+        reason: kept ? undefined : (reason ?? "text"),
       };
     }
   }

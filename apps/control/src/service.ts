@@ -759,7 +759,7 @@ export type ControlServiceOptions = {
   /** Look up the installed client at request time. It can be installed after the Mac app starts. */
   resolveWindowCapture?: () => CaptureWindow | undefined;
   portableRead?: { bind(context: { isCurrent: () => boolean }): PortableReadBinding };
-  hindsight?: Pick<HindsightIntegration, "bind" | "spoke">;
+  hindsight?: Pick<HindsightIntegration, "bind" | "spoke" | "olderCalls">;
   obsidianRead?: () => ObsidianReadBinding | undefined;
   dashboardRead?: () => ObsidianReadBinding | undefined;
   ownerConnections?: (current: () => boolean) => OperatorToolBinding[];
@@ -3259,6 +3259,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (!authenticated) return errorResponse("unauthorized", "Unauthorized", 401);
       // oxlint-disable-next-line no-unused-vars -- Scope exit records completion, so await async handlers below.
       using activity = trackDeviceHttp(authenticated, request.method, url.pathname);
+      if (url.pathname === "/v1/memory/older-calls") {
+        const peer = bunServer.requestIP(request)?.address;
+        if (
+          authenticated.kind !== "admin" ||
+          !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(peer ?? "")
+        )
+          return errorResponse("forbidden", "Local admin access required", 403);
+        const action = url.searchParams.get("action");
+        if (
+          request.method !== "POST" ||
+          (action !== "dry-run" &&
+            action !== "run" &&
+            action !== "report" &&
+            action !== "stop" &&
+            action !== "undo")
+        )
+          return errorResponse("invalid_request", "Unknown call import action", 400);
+        const result = options.hindsight?.olderCalls?.command(action);
+        return result
+          ? json(result)
+          : errorResponse("unavailable", "Call import unavailable or busy", 503);
+      }
       const sessionPlanRoute = matchSessionPlanRoute(url.pathname);
       if (sessionPlanRoute) {
         return await handleSessionPlanRoute({

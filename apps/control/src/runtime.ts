@@ -14110,6 +14110,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     reconcileAbortsSoon(line, delay);
   }
 
+  function isAnsweringChat() {
+    return !lineOf.chat.slot.free && !heldByApproval(lineOf.chat);
+  }
+
   function drainQueues(): void {
     if (closing) return;
     const heads: [Line, QueueHead][] = [];
@@ -14128,8 +14132,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const of of heads) drainQueue(...of).catch((error: unknown) => options.onError?.(error));
     // Whatever the owner asked for comes before what she writes by herself, in either lane. A request
     // on a call takes the operator in a moment. A chat that waits with a card holds up nothing.
-    const isAnswering = !lineOf.chat.slot.free && !heldByApproval(lineOf.chat);
-    if (workSlot.free && !heads.length && !requestsOnCalls && !isAnswering) ownPosts.next();
+    if (workSlot.free && !heads.length && !requestsOnCalls && !isAnsweringChat()) ownPosts.next();
     else ownPosts.heldUp(() => heldByApproval(lineOf.work) !== undefined);
   }
 
@@ -18275,6 +18278,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (creating) creating.earlySpeech = providerSessionId;
       }
     },
+    isAnsweringChat,
     /** Whether any voice or phone call is connected or connecting. */
     hasActiveCall(): boolean {
       return (

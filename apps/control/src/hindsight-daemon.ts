@@ -66,8 +66,9 @@ export function startLedgerCapture(
   hindsight: HindsightIntegration,
   onError: () => void,
   openCall: (sessionId: string) => OpenCall | undefined = () => undefined,
+  foregroundBusy: () => boolean = () => false,
 ) {
-  return startHindsightCapture({
+  const stop = startHindsightCapture({
     database: ledger.database,
     feed: ledger.brainTranscripts,
     hindsight,
@@ -82,6 +83,8 @@ export function startLedgerCapture(
       !mayUsePrivateMemory(ledger, scope.sessionId) || isWithheldFromMemory(ledger, scope),
     onError,
   });
+  hindsight.enableOlderCalls(ledger, () => stop.busy() || foregroundBusy());
+  return stop;
 }
 
 export function startHindsightCapture({
@@ -209,7 +212,7 @@ export function startHindsightCapture({
       );
     });
 
-  return async () => {
+  const stop = async () => {
     stopped = true;
     clearTimeout(retry);
     unsubscribe();
@@ -217,4 +220,5 @@ export function startHindsightCapture({
     queue.clear();
     await Promise.all([hindsight.close(), draining]);
   };
+  return Object.assign(stop, { busy: () => !!draining || queue.size > 0 });
 }
