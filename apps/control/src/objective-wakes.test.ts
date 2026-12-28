@@ -1559,7 +1559,7 @@ test.each(["pause", "end", "timeout", "restart"])(
   },
 );
 
-async function waitingAtBank() {
+async function waitingAtBank(repeating = false) {
   const messages: string[] = [];
   const w = world({
     postsInChat: () => true,
@@ -1569,7 +1569,11 @@ async function waitingAtBank() {
         if (message) messages.push(message);
       },
   });
-  const id = await w.create({ title: "Hidden event", next: { kind: "wake", at: iso(1) } });
+  const id = await w.create({
+    title: "Hidden event",
+    next: { kind: "wake", at: iso(1) },
+    ...(repeating && { every: { minutes: 10 } }),
+  });
   startSession(w.ledger, "other");
   const turn = {
     sessionId: "other",
@@ -1611,6 +1615,7 @@ async function waitingAtBank() {
         revision: w.read(id).revision,
         progress: { next: { kind: "waiting", for: "owner", text: "Confirm in the bank app." } },
         message: "Confirm in the bank app.",
+        paymentQuestion: true,
       },
     });
   return { w, id, messages, run, payment, ask };
@@ -1822,3 +1827,138 @@ test("removing the origin after a pending notice corrects it once when checks st
   await w.restart(2);
   expect(messages).toHaveLength(2);
 });
+
+for (const repeating of [false, true]) {
+  const cadence = repeating ? "every ten minutes" : "once";
+  test.each([5, 16])(
+    `a decline keeps the promised look at minute %i when checking ${cadence}`,
+    async (minute) => {
+      const { w, id, payment, ask, messages } = await waitingAtBank(repeating);
+      await ask();
+      await w.at(1.1);
+      const check = w.runs[1]!;
+      expect(check.orderOnly).toBe(true);
+      expect(w.store.purchases.settle(id, payment.attempt, "failed")).toBe(true);
+      const message = "Declined. I'll look again unless you say no.";
+      const proposal = {
+        ...saw("Declined"),
+        decision: {
+          revision: w.read(id).revision,
+          message,
+          progress: { next: { ...purchaseQuestion(message), at: iso(minute) } },
+        },
+      };
+      expect(check.postPurchase!(proposal)).toBeUndefined();
+      await check.finish(proposal);
+      expect(messages).toEqual(["Confirm in the bank app.", message]);
+      expect(w.read(id)).toMatchObject({
+        waitingFor: { text: message, eventId: expect.any(String) },
+        nextWakeAt: iso(repeating ? Math.min(minute, 11) : minute),
+      });
+      if (repeating && minute > 11) {
+        await w.at(11);
+        expect(w.runs[2]?.dueAt).toBe(iso(11));
+        await w.runs[2]!.finish(saw("Still waiting"));
+      }
+      await w.at(minute);
+      const look = w.runs.at(-1)!;
+      expect(look.dueAt).toBe(iso(minute));
+      expect(look.orderOnly).toBeUndefined();
+      await look.finish(saw("No change"));
+      if (repeating) expect(w.read(id).nextWakeAt).toBe(iso(minute < 11 ? 11 : 21));
+      expect(w.errors).toEqual([]);
+    },
+  );
+
+  test.each(["continue", "done", "cut off"] as const)(
+    `a receipt answers the bank question when checking ${cadence}, %s`,
+    async (outcome) => {
+      const { w, id, payment, ask, messages } = await waitingAtBank(repeating);
+      await ask();
+      expect(w.read(id).waitingFor?.paymentAttempt).toBe(payment.attempt);
+      await w.at(1.1);
+      const check = w.runs[1]!;
+      expect(check.orderOnly).toBe(true);
+      expect(w.store.purchases.settle(id, payment.attempt, "bought")).toBe(true);
+      const message = "Order confirmed.";
+      const receipt = { id: "receipt", text: "Order 123", sources: [] };
+      const done = outcome === "done";
+      const proposal = {
+        ...saw(message),
+        decision: {
+          revision: w.read(id).revision,
+          message,
+          ...(done && {
+            progress: { evidence: [receipt] },
+            end: { state: "done" as const, result: { text: message, evidence: [receipt.id] } },
+          }),
+        },
+      };
+      if (outcome === "cut off") await check.finish(failed("Lost connection"));
+      else {
+        expect(check.postPurchase!(proposal)).toBeUndefined();
+        await check.finish(proposal);
+      }
+      expect(w.read(id).waitingFor).toBeUndefined();
+      expect(w.read(id).state).toBe(done ? "done" : "active");
+      if (done) {
+        expect(w.read(id).result?.evidence).toEqual([receipt.id]);
+        expect(w.read(id).evidence[0]?.text).toBe(receipt.text);
+      } else if (repeating) expect(w.read(id).nextWakeAt).toBe(iso(11));
+      expect(w.store.purchases.permission(w.read(id))).toBeUndefined();
+      expect(messages).toEqual([
+        "Confirm in the bank app.",
+        outcome === "cut off" ? expect.stringContaining("Purchase confirmed") : message,
+      ]);
+      expect(w.errors).toEqual([]);
+    },
+  );
+}
+
+test("the receipt leaves a question about parking for the owner", async () => {
+  const { w, id, payment, run, messages } = await waitingAtBank();
+  const question = "Shall I also reserve parking?";
+  await run.finish({
+    ...saw("Awaiting a receipt"),
+    decision: {
+      revision: w.read(id).revision,
+      message: question,
+      progress: { next: purchaseQuestion(question) },
+    },
+  });
+  await w.at(1.1);
+  const check = w.runs[1]!;
+  expect(w.store.purchases.settle(id, payment.attempt, "bought")).toBe(true);
+  await check.finish({
+    ...saw("Confirmed"),
+    decision: { revision: w.read(id).revision, message: "Receipt arrived." },
+  });
+  expect(w.read(id).waitingFor?.text).toBe(question);
+  expect(messages).toEqual([question, "Receipt arrived."]);
+  expect(w.errors).toEqual([]);
+});
+
+test.each([true, false])(
+  "a refused edit cannot undo a saved receipt, operator still present %s",
+  async (present) => {
+    const { w, id, payment, ask, messages } = await waitingAtBank(true);
+    await ask();
+    await w.at(1.1);
+    const check = w.runs[1]!;
+    expect(w.store.purchases.settle(id, payment.attempt, "bought")).toBe(true);
+    const restore = w.refuseWrites("objectives");
+    const proposal = {
+      ...saw("Receipt"),
+      decision: { revision: w.read(id).revision, message: "Bought." },
+    };
+    if (present) expect(check.postPurchase!(proposal)).toBeUndefined();
+    await check.finish(present ? proposal : failed("Cut off"));
+    restore();
+    expect(w.errors.map(String).join(" ")).toContain("Disk full");
+    await w.restart(2);
+    expect(messages).toEqual([
+      "Confirm in the bank app.",
+      present ? "Bought." : expect.stringContaining("Purchase confirmed"),
+    ]);
+  },
+);

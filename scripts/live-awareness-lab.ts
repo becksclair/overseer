@@ -19,7 +19,7 @@
  * ledger refuse to save new reminders, as a full disk would. A preload
  * (`live-awareness-tap.ts`) only copies out what it sends to the live session.
  */
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
 import { cp, mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { chromium, type Page } from "playwright-core";
@@ -283,9 +283,29 @@ export function heldSearch(
 }
 
 /**
- * Collective memory on loopback. It gives back all it holds, whatever is asked, and what was saved
- * word for word: it sums nothing up and ranks nothing.
+ * Collective also ranks semantic neighbours without a literal match, even for punctuation.
+ * The lab has no embeddings. Rank the words without provenance, keeping the remaining
+ * candidates in bank order. As in Collective, another eligible row means truncation.
  */
+function rankMemories(texts: string[], query: string) {
+  const terms = new Set(query.normalize("NFC").match(/[\p{L}\p{N}]+/gu));
+  const order = texts.map((_, index) => index);
+  if (!terms.size || !texts.length) return order;
+  using db = new Database(":memory:");
+  db.run("CREATE VIRTUAL TABLE memories USING fts5(words)");
+  const insert = db.query("INSERT INTO memories(words) VALUES (?)");
+  for (const text of texts) insert.run(text);
+  const match = [...terms].map((term) => `"${term}"`).join(" OR ");
+  const hits = db
+    .query<{ id: number }, [string]>(
+      "SELECT rowid - 1 AS id FROM memories WHERE memories MATCH ? ORDER BY rank, rowid",
+    )
+    .all(match);
+  const ranked = new Set(hits.map((hit) => hit.id));
+  return [...ranked, ...order.filter((index) => !ranked.has(index))];
+}
+
+/** Collective memory on loopback. What was saved stays word for word. */
 export async function collective(home: string, memories: readonly LabMemory[], keeps = false) {
   const [key, cert] = [join(home, "tls.key"), join(home, "tls.pem")];
   const made = Bun.spawnSync(
@@ -349,6 +369,7 @@ export async function collective(home: string, memories: readonly LabMemory[], k
       if (role !== "companion" || !pathname.endsWith("/recall"))
         return new Response(null, { status: 404 });
       const { query, limit } = (await request.json()) as { query: string; limit: number };
+      if (!query.trim()) return new Response(null, { status: 422 });
       queries.push({ at: Date.now(), query });
       const items = [
         ...kept.map(({ id, content, record }) => ({
@@ -360,8 +381,21 @@ export async function collective(home: string, memories: readonly LabMemory[], k
           owner: peer,
         })),
         ...memories.map(({ text, domain }) => ({ text, domain: `${domain}:${peer}`, owner: peer })),
-      ].slice(0, limit);
-      return Response.json({ bank_id: bank, viewer: peer, domains, items });
+      ];
+      const order = rankMemories(
+        [
+          ...kept.map(({ content }) => readClaimLine(content).text),
+          ...memories.map(({ text }) => text),
+        ],
+        query,
+      );
+      return Response.json({
+        bank_id: bank,
+        viewer: peer,
+        domains,
+        items: order.slice(0, limit).map((index) => items[index]),
+        truncated: items.length > limit,
+      });
     },
   });
   return {

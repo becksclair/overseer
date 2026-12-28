@@ -893,10 +893,6 @@ final class PhoneLineCallController {
         return activeEndpoint;
     }
 
-    boolean isInCallServiceBound() {
-        return boundService != null;
-    }
-
     /**
      * Persists desired auto-answer settings and applies them immediately when {@code ROLE_DIALER}
      * is held. When {@code ROLE_DIALER} is not yet held, the ring delay / desired preference is
@@ -2327,8 +2323,20 @@ final class PhoneLineCallController {
         }
     }
 
+    boolean busyForUpdates() {
+        return companionGuard.hasActiveOrTakenOverCall() || hasBoundCall() || isCellularCallLive();
+    }
+
+    boolean hasBoundCall() {
+        if (boundService == null) return false;
+        String state = stateTracker.snapshot().state();
+        return PhoneLineCallState.STATE_RINGING.equals(state)
+            || PhoneLineCallState.STATE_DIALING.equals(state)
+            || PhoneLineCallState.STATE_ACTIVE.equals(state);
+    }
+
     @SuppressLint("MissingPermission")
-    private boolean isCellularCallLiveForCompanion() {
+    private boolean isCellularCallLive() {
         if (companionGuard.isCellularCallCurrentlyLive()) {
             return true;
         }
@@ -2362,7 +2370,7 @@ final class PhoneLineCallController {
         if (companionGuard.hasActiveOrTakenOverCall()) {
             return CommandOutcome.failure("An Overseer companion outbound call is already active or taken over");
         }
-        if (isCellularCallLiveForCompanion()) {
+        if (isCellularCallLive()) {
             return CommandOutcome.failure("Cannot place companion outbound call while another cellular call is active");
         }
         String pairing = SecureCredentialPlugin.pairing(appContext);

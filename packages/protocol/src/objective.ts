@@ -113,6 +113,10 @@ const waitingForSchema = learnedSchema.extend({
   kind: objectiveWaitKindSchema,
   /** The conversation event that asked the owner. Later updates can mention the same objective. */
   eventId: z.string().min(1).optional(),
+  /** Only a receipt for this payment can answer this question on its own. */
+  paymentAttempt: id.optional(),
+  /** One promised look after a decline, in addition to the owner's interval. */
+  revisitAt: z.string().optional(),
 });
 
 const cronSchema = z.strictObject({ cron: text, timezone: text });

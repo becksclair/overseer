@@ -422,7 +422,7 @@ export class ObjectiveWakes {
     if (!deliver) return;
     // The title, originating session and any words from before deletion stay forgotten.
     const shown = objective.isUnconfirmed ? seenByOthers(objective) : objective;
-    return this.#database
+    const saved = this.#database
       .transaction(() => {
         if (result && this.#store.readable(id)?.revision !== objective.revision) return;
         const updates = purchases.updates(id, objective.isUnconfirmed);
@@ -448,6 +448,9 @@ export class ObjectiveWakes {
           );
           if (!waiting.ok) throw new Error(`Could not record the question: ${waiting.reason}`);
           if (this.#runner.postsInChat?.()) result.check.questionEventId = eventId;
+          if (decision?.paymentQuestion) result.check.paymentAttempt = this.#pendingAttempt(id);
+          if (last?.state === "failed" && next.at && next.at > this.#isoNow())
+            result.check.revisitAt = next.at;
           this.#store.recordCheck(id, result.check);
           recipient = this.#store.readable(id)!;
         } else if (
@@ -498,9 +501,41 @@ export class ObjectiveWakes {
           eventId,
         });
         purchases.reported(id, objective.isUnconfirmed);
-        return notify;
+        return { notify, last, question };
       })
       .immediate();
+
+    // A refused edit must never roll back a receipt or the record of sending it.
+    if (
+      saved?.last?.state === "bought" &&
+      !saved.question &&
+      isObjectiveOpen(objective) &&
+      !isHeld(objective)
+    ) {
+      const { attempt } = saved.last;
+      const { revision, waitingFor } = objective;
+      const { end, progress } = result?.decision ?? {};
+      this.#attempt(() => {
+        if (waitingFor && waitingFor.paymentAttempt !== attempt) return;
+        if (purchases.attempt(id)?.attempt !== attempt) return;
+        const changed =
+          result && end?.state === "done"
+            ? this.#store.decide(
+                id,
+                { revision, progress: { evidence: progress?.evidence }, end },
+                result.check.author,
+                "save",
+              )
+            : this.#store.paymentAnswered(id, revision, attempt);
+        if (!changed.ok) throw new Error(`Could not record the payment result: ${changed.reason}`);
+      });
+    }
+    return saved?.notify;
+  }
+
+  #pendingAttempt(id: string) {
+    const order = this.#store.purchases.attempt(id);
+    return order?.state === "checking" ? order.attempt : undefined;
   }
 
   async #run(claim: RoutineClaim, admitted: Promise<boolean>): Promise<RoutineOutcome> {
@@ -715,6 +750,7 @@ export class ObjectiveWakes {
         const eventId = `own-post:objective:${id}:${record.runId}`;
         const next = decision.progress?.next;
         if (next?.kind === "waiting" && next.for === "owner") {
+          if (decision.paymentQuestion) record.paymentAttempt = this.#pendingAttempt(id);
           if (message && this.#runner.postsInChat?.()) record.questionEventId = eventId;
           else if (
             !message &&

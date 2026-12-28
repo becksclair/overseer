@@ -14,7 +14,12 @@ import {
 } from "./brain-driver-daemon.ts";
 import { beginDeletion } from "./main-conversation-fixture.ts";
 import { task } from "./brain-driver-fixture.ts";
-import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import {
+  FakePhoneRealtime,
+  openCall,
+  putPhoneLineSettings,
+  settledTurn,
+} from "./phone-runtime-fixture.ts";
 import type { PurchaseJudge } from "@overseer/provider-openai";
 import type { ControlServiceOptions } from "./service.ts";
 import type { WebAddresses } from "./public-web-verify.ts";
@@ -480,3 +485,83 @@ test.each(["before payment", "with an uncertain payment"])(
     }
   },
 );
+
+test("an unlocked phone line offers objectives but explains why purchase permission was not recorded", async () => {
+  const turns: string[] = [];
+  const { ledger, ask, runtime, fixture } = await owner(true, undefined, async ({ turn }) => {
+    turns.push(turn);
+    return true;
+  });
+  const concert = "Lanterns at Lake Hall";
+  await ask("Keep an eye on Lanterns at Lake Hall.", {
+    action: "start",
+    title: concert,
+    goal: concert,
+    next: startRequest.next,
+  });
+  const { id } = ledger.objectives.list()[0]!;
+  const sessionId = "inbound";
+  const ownerPassphrase = "copper maple lantern";
+  const callerNumber = "+12025550129";
+  await putPhoneLineSettings(runtime, {
+    ownerPhoneNumbers: [callerNumber],
+    ownerNumberTestBypass: false,
+    ownerPassphrase,
+  });
+  const line = {
+    sessionChannel: "phone_call" as const,
+    callerNumber,
+    callDirection: "inbound" as const,
+  };
+  const phone = await connect(runtime.port!, sessionId, {
+    type: "start",
+    owner: "desktop",
+    ...line,
+  });
+  onCleanup(() => phone.close());
+  await openCall(runtime, sessionId, phone.epoch, line);
+  const providerSessionId = "rtc_" + sessionId;
+  const instruction =
+    "Buy two Lanterns tickets from the venue for up to 90 euros total, until January 2, 2099 at 18 UTC.";
+  const call = {
+    voiceSessionId: sessionId,
+    providerSessionId,
+    name: "delegate_to_operator" as const,
+    instruction,
+  };
+  expect(runtime.sessionAuthState(sessionId)).toBe("owner_locked");
+  await expect(
+    runtime.handleOpenAiFunctionCall({ ...call, providerCallId: "before" }),
+  ).rejects.toThrow(/locked/i);
+  expect(turns).toEqual([]);
+  const gate = runtime.phoneTrustGate(sessionId)!;
+  expect((await gate.handleCallerUtterance(ownerPassphrase)).outcome).toBe("unlocked");
+  expect(runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
+  const said = { providerSessionId, role: "user" as const, startMs: 4000 };
+  runtime.recordVoiceTurn({ ...said, voiceSessionId: sessionId, text: instruction, sources: [] });
+  const event = await settledTurn(ledger, sessionId, said);
+  expect(ledger.objectives.origin({ origin: { id: event.eventId, sessionId } })).toBeNull();
+  const terms = {
+    what: concert,
+    quantity: 2,
+    maxTotal: 90,
+    currency: "EUR",
+    sellers: ["venue"],
+    expires: "2099-01-02T18:00:00Z",
+  };
+  fixture.callToolFor(instruction, "objectives", {
+    request: {
+      action: "allow_purchase",
+      id,
+      expectedRevision: ledger.objectives.read(id)!.revision,
+      terms,
+      next: startRequest.next,
+    },
+  });
+  await runtime.handleOpenAiFunctionCall({ ...call, providerCallId: "after", said: [said] });
+  await until(() => outcomes(ledger, sessionId).length > 0);
+  expect(fixture.requests.at(-1)!.tools).toContain("objectives");
+  expect(fixture.requests.at(-1)!.toolOutputs.at(-1)).toContain("phone line");
+  expect(turns).toEqual([]);
+  expect(ledger.objectives.read(id)!.limits.some((limit) => limit.purchase)).toBe(false);
+});

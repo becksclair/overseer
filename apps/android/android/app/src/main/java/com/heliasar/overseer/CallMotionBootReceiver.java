@@ -14,6 +14,11 @@ public final class CallMotionBootReceiver extends BroadcastReceiver {
         String action = intent == null ? null : intent.getAction();
         if (Intent.ACTION_BOOT_COMPLETED.equals(action)
                 || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
+            if (!BuildConfig.DEBUG && Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
+                context.getSharedPreferences("release-updates", 0).edit().remove("remind-after").apply();
+                ReleaseUpdateWorker.clear(context);
+                ReleaseUpdateWorker.schedule(context);
+            }
             CallMotion.syncRegistration(context);
             CalendarChanges.sync(context);
             PhoneReading.syncLocation(context);

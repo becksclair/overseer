@@ -59,6 +59,15 @@ const finishSchema = z.strictObject({
     ),
 });
 
+const purchaseFinish = finishSchema.extend({
+  paymentQuestion: z
+    .boolean()
+    .optional()
+    .describe(
+      "Set true for a question the pending payment's receipt would answer, such as a bank prompt or signing in to verify it. Leave out for any other question.",
+    ),
+});
+
 export const lookupResult = z.object({ kind: z.literal("untrusted"), source: z.string() }).loose();
 type Page = { url: string; hash: string; runId: string };
 
@@ -98,7 +107,7 @@ const failed = (objective: Objective, reason: string): ObjectiveRunResult => ({
 
 function answer(
   objective: Objective,
-  input: z.output<typeof finishSchema>,
+  input: z.output<typeof purchaseFinish>,
   sources: Sources,
 ): ObjectiveRunResult {
   const { outcome, observation, steps, next, end, message, findings } = input;
@@ -118,6 +127,7 @@ function answer(
     progress: { steps, evidence, latest, next },
     end,
     message,
+    paymentQuestion: input.paymentQuestion,
     reportsFailure: input.reportsFailure,
     failureSummary: outcome === "failed" ? observation : undefined,
   };
@@ -207,6 +217,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
       run.postPurchase ? run.postPurchase(proposal) : "No delivery available. Message not sent.";
     const purchase = options.purchases?.attempt(objective.id)?.state;
     const shopping = !!purchase || objective.limits.some((limit) => limit.purchase);
+    const finish = shopping ? purchaseFinish : finishSchema;
     const before = !shopping && pages.get(objective.id);
     pages.delete(objective.id);
     let candidate: Page | undefined;
@@ -280,7 +291,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
         {
           name: FINISH,
           description: "Submit this check and optional owner message together.",
-          inputSchema: finishSchema,
+          inputSchema: finish,
           validateRawArguments: true,
         },
       ],
@@ -317,9 +328,9 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
         }
         if (name === FINISH) {
           if (pending) return denied("Wait for the lookups first");
-          const parsed = finishSchema.safeParse(args);
+          const parsed = finish.safeParse(args);
           if (!parsed.success) return denied(z.prettifyError(parsed.error));
-          const input = parsed.data;
+          const input: z.output<typeof purchaseFinish> = parsed.data;
           const waiting = objective.waitingFor;
           const next = input.next;
           if (next?.kind === "waiting" && next.for === "owner") {
@@ -338,6 +349,9 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
                 observation: input.observation,
                 message: input.message,
                 next: input.next,
+                paymentQuestion: input.paymentQuestion,
+                findings: input.findings,
+                end: input.end,
               },
               joinSources([...read, call.sources ?? []]),
             );

@@ -185,10 +185,9 @@ async function shop(
     opened,
     read,
     errors,
-    async check(hour: number, content?: string) {
+    async check(hour: number, content?: string, dueAt = read().nextWakeAt!) {
       time = Date.parse(at(hour));
       html = content;
-      const dueAt = read().nextWakeAt!;
       const { settled } = await wakes.executor.start(
         {
           action: { objectiveId: id },
@@ -831,4 +830,64 @@ test("an unsaved purchase question returns a failed submission and the same chec
   expect(JSON.stringify(w.provider.requests[1])).toContain('submitted\\":false');
   expect(w.deliveries.map((d) => d.message)).toEqual([login]);
   expect(result.waitingFor).toMatchObject({ text: login, eventId: w.deliveries[0]!.eventId });
+});
+
+test("an order check can end a repeating goal citing the receipt it just found", async () => {
+  const question = "Please confirm in your bank app.";
+  const receipt = "Receipt 123 for €64";
+  const turns = [
+    ...finish({
+      observation: "Pending",
+      paymentQuestion: true,
+      next: { kind: "waiting", for: "owner", text: question },
+    }),
+    ...finish({
+      observation: "Confirmed",
+      findings: [{ id: "receipt", text: receipt }],
+      end: { state: "done", result: { text: "Paid", evidence: ["receipt"] } },
+      message: "Bought them.",
+    }),
+  ];
+  let step = 0;
+  let confirm: () => void;
+  const w = await shop(() => {
+    if (step === 2) confirm();
+    return turns[step++];
+  });
+  const current = w.read();
+  const allowed = w.store.allowPurchase(
+    w.id,
+    {
+      expectedRevision: current.revision,
+      terms: {
+        what: "Vale shoes",
+        quantity: 1,
+        sellers: ["Vale"],
+        currency: "EUR",
+        maxTotal: 70,
+        expires: at(6),
+      },
+    },
+    { by: "kate", sources: [], turn: current.origin! },
+  );
+  if (!allowed.ok) throw new Error(allowed.reason);
+  const purchases = w.store.purchases;
+  const order = purchases.claim(
+    allowed.objective,
+    { shop: "Vale", items: [{ name: "Shoes", quantity: 1 }], total: 64, currency: "EUR" },
+    new AbortController().signal,
+  );
+  if (order.kind !== "claimed") throw new Error(order.reason);
+  const first = await w.check(0);
+  expect(first.waitingFor?.paymentAttempt).toBe(order.attempt);
+  confirm = () => {
+    expect(purchases.settle(w.id, order.attempt, "bought")).toBe(true);
+  };
+  const due = purchases.nextCheck(w.id)!;
+  const done = await w.check(0.1, undefined, new Date(due).toISOString());
+  expect(done.state).toBe("done");
+  expect(done.waitingFor).toBeUndefined();
+  expect(done.evidence.at(-1)?.text).toBe(receipt);
+  expect(done.result?.evidence).toEqual([done.evidence.at(-1)!.id]);
+  expect(w.deliveries.map((item) => item.message)).toEqual([question, "Bought them."]);
 });

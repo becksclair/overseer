@@ -124,6 +124,7 @@ export class ObjectiveTool {
     private readonly turn: () => TurnRef | TurnRef[] | undefined,
     private readonly running: (id: string) => boolean,
     private readonly browse?: Browse,
+    private readonly onPhoneLine = false,
   ) {}
   // The thread may first be bound during dispatch.
   get thread() {
@@ -158,6 +159,12 @@ export class ObjectiveTool {
         signal,
         timeZone,
       ).then((result) => {
+        if (this.onPhoneLine && result.kind === "denied")
+          return {
+            kind: "denied",
+            reason:
+              "Permission was not saved. This phone line is outside the shared conversation. Ask the owner to confirm in chat or on an app call.",
+          };
         if ("data" in result && result.data.ok) this.touched.add(request.id);
         return result;
       });
