@@ -492,7 +492,17 @@ export class ObjectiveStore {
     return this.#change(DAEMON, id, (now) => {
       const current = this.#current(DAEMON, id, revision);
       const { waitingFor, ...rest } = current;
-      if (isHeld(current) || waitingFor?.paymentAttempt !== attempt) return { objective: current };
+      if (current.isUnconfirmed || waitingFor?.paymentAttempt !== attempt)
+        return { objective: current };
+      if (current.isPaused)
+        return {
+          objective: this.#save({
+            ...rest,
+            waitingFor: askToGoOn("The payment was settled while this was paused", now),
+            updatedAt: now,
+            updatedBy: "overseer",
+          }),
+        };
       return {
         objective: this.#save(
           this.#wakes(
@@ -540,13 +550,13 @@ export class ObjectiveStore {
         outcome === "failed" ? failedChecks + 1 : check.unfinished ? failedChecks : 0;
       const checked: Objective = {
         ...rest,
-        ...((check.questionEventId || check.paymentAttempt || check.revisitAt) &&
+        ...(check.revisitAt && { revisitAt: check.revisitAt }),
+        ...((check.questionEventId || check.paymentAttempt) &&
           rest.waitingFor?.kind === "owner" && {
             waitingFor: {
               ...rest.waitingFor,
               ...(check.questionEventId && { eventId: check.questionEventId }),
               ...(check.paymentAttempt && { paymentAttempt: check.paymentAttempt }),
-              ...(check.revisitAt && { revisitAt: check.revisitAt }),
             },
           }),
         lastCheck: { ...saw, ...(!text && isRemoved && { isRemoved: true }), runId, outcome },
@@ -687,16 +697,24 @@ export class ObjectiveStore {
     const alarm = alarms.get(this.#database);
     const isSpent = (at: string | undefined) => !!at && !!alarm?.isSpent(objective.id, at);
     let { nextWakeAt } = objective;
-    const revisit = objective.waitingFor?.revisitAt;
+    const revisit = objective.revisitAt;
     if (revisit && revisit > now && (!nextWakeAt || revisit < nextWakeAt)) nextWakeAt = revisit;
     while (nextWakeAt && isSpent(nextWakeAt)) nextWakeAt = afterSpent(objective.every, nextWakeAt);
     const moved = { ...objective, ...(nextWakeAt && { nextWakeAt }) };
+    if (revisit && revisit <= now) delete moved.revisitAt;
     const due = dueBy(moved, now);
     return isSpent(due.nextWakeAt) ? moved : due;
   }
 
   #goOn(current: Objective, next: Next, author: ObjectiveAuthor, now: string): Objective {
-    const { waitingFor, isPaused: _, isUnconfirmed: __, nextWakeAt: ___, ...rest } = current;
+    const {
+      waitingFor,
+      isPaused: _,
+      isUnconfirmed: __,
+      nextWakeAt: ___,
+      revisitAt: ____,
+      ...rest
+    } = current;
     if (next.at && next.at <= now)
       throw new InvalidObjectiveChange("The next wake is in the past. Leave the time out for now");
     if (isHeld(current)) {

@@ -115,8 +115,6 @@ const waitingForSchema = learnedSchema.extend({
   eventId: z.string().min(1).optional(),
   /** Only a receipt for this payment can answer this question on its own. */
   paymentAttempt: id.optional(),
-  /** One promised look after a decline, in addition to the owner's interval. */
-  revisitAt: z.string().optional(),
 });
 
 const cronSchema = z.strictObject({ cron: text, timezone: text });
@@ -194,6 +192,8 @@ export const objectiveSchema = z
     waitingFor: waitingForSchema.optional(),
     isPaused: z.literal(true).optional(),
     nextWakeAt: z.string().optional(),
+    /** One promised look after a decline, in addition to the owner's interval. */
+    revisitAt: z.string().optional(),
     every: objectiveIntervalSchema.optional(),
     lastCheck: objectiveCheckSchema.optional(),
     /** How many looks failed since the last one that worked. */
