@@ -64,6 +64,9 @@ export type Unheard = {
   /** Looks and Mac work of which something is open. Nothing says what. */
   looks: readonly LookKind[];
 };
+export type UnheardChange = {
+  [Kind in keyof Unheard]?: Unheard[Kind] | Readonly<Record<string, null>>;
+};
 type Call = {
   callId: string;
   legs: string[];
@@ -231,6 +234,10 @@ export class CallRecords {
     // A call from before this one has none, and neither has one that ended.
     if (!columns.some(({ name }) => name === "unheard"))
       database.exec("ALTER TABLE call_records ADD COLUMN unheard TEXT");
+    // The replies of work without a result yet that nobody has to be given any more, by ID. Unlike
+    // `unheard` it stays once the call has ended.
+    if (!columns.some(({ name }) => name === "given"))
+      database.exec("ALTER TABLE call_records ADD COLUMN given TEXT");
   }
 
   /**
@@ -271,8 +278,21 @@ export class CallRecords {
       .all(at, at);
   }
 
-  /** Adds to what is known of a call that goes on. Later states of the same answer replace earlier. */
-  saveUnheard(sessionId: string, callId: string, change: Partial<Unheard>) {
+  /** The call was given these replies, or they are not to be told. */
+  saveGiven(sessionId: string, callId: string, replies: readonly string[]) {
+    this.#database
+      .query(`
+        UPDATE call_records SET given = json_patch(coalesce(given, '{}'), ?)
+        WHERE voice_session_id = ? AND call_id = ?
+      `)
+      .run(JSON.stringify(Object.fromEntries(replies.map((id) => [id, true]))), sessionId, callId);
+  }
+
+  /**
+   * Adds to what is known of a call that goes on. Later states of the same answer replace earlier,
+   * and null takes back that it was given.
+   */
+  saveUnheard(sessionId: string, callId: string, change: UnheardChange) {
     this.#database
       .query(`
         UPDATE call_records SET unheard = json_patch(unheard, ?)

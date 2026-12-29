@@ -6,7 +6,7 @@ import { CALENDAR_STOPPED } from "./call-calendars.ts";
 import { hasLegReads } from "./leg-reads.ts";
 import { tableExists } from "./main-conversation.ts";
 import { knownFromHistory } from "./said-elsewhere.ts";
-import { splitVoiceNote, voiceNoteTag } from "./voice-note.ts";
+import { REPLY_IS_FOR_VOICE, splitVoiceNote, voiceNoteTag } from "./voice-note.ts";
 import { WorkerResultStore } from "./worker-results.ts";
 
 /** What a thread begins with to go on from these records of another one. */
@@ -68,12 +68,14 @@ type Copied = {
 
 /**
  * A record of the work as the first thread of the chat has it. No voice reads what the chat answers,
- * so how to leave it a note goes. A note that the work left is no part of its reply to the owner, and
- * the daemon says that it was left, because they may have read it when the call was over.
+ * so what the work was told of the voice goes. A note that the work left is no part of its reply to
+ * the owner, and the daemon says that it was left, because they may have read it when the call was
+ * over.
  */
 function withoutVoiceNotes(record: BrainTranscriptRecord, sessionId: string) {
   const tag = `<${voiceNoteTag(sessionId)}>`;
-  if (record.kind !== "message" || !record.payload.includes(tag)) return [record];
+  const isForVoice = (text: string) => text.includes(tag) || text.includes(REPLY_IS_FOR_VOICE);
+  if (record.kind !== "message" || !isForVoice(record.payload)) return [record];
   const payload = JSON.parse(record.payload) as Copied;
   const { message } = payload;
   if (!message || typeof message.content === "string") return [record];
@@ -89,7 +91,7 @@ function withoutVoiceNotes(record: BrainTranscriptRecord, sessionId: string) {
             text: part.text
               .split("\n\n")
               .flatMap((of) => {
-                if (!of.includes(tag)) return [of];
+                if (!isForVoice(of)) return [of];
                 // Up to v17.13.3 this warning stood in one paragraph with the instruction.
                 return of.startsWith(CALENDAR_STOPPED) ? [CALENDAR_STOPPED] : [];
               })
