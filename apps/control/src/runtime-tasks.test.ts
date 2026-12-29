@@ -2067,6 +2067,7 @@ describe("sending work back to the operator", () => {
       expect(phoneNames).toEqual(expect.arrayContaining(onlyOnThePhone));
       for (const name of NOT_WITH_OTHERS) expect(phoneNames).not.toContain(name);
       expect(await pluginsListedBy(bindings[0]!)).toContain("skyphone");
+      expect(runtime.canHoldWorkerResults("voice-1")).toBeTrue();
 
       expect(
         await runtime.invokePhoneCallTool({
@@ -2084,6 +2085,8 @@ describe("sending work back to the operator", () => {
       operatorFinish(operator, "phone-finish");
       const commandId = operator.actions[0]!.commandId;
       await until(() => runtime.ledger.taskDispatchForCommand(commandId)?.state === "completed");
+      // Nothing is to come of the call any more, so the session holds nothing for it either.
+      expect(runtime.canHoldWorkerResults("voice-1")).toBeFalse();
       const closed = await openAiCall(runtime, "DELETE", {
         connectionEpoch: session.connectionEpoch,
       });

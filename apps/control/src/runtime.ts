@@ -631,6 +631,8 @@ type ActiveTask = TaskDispatch & {
   };
   /** What the text that came with it draws on, such as a file or a sign. It read none of it. */
   givenSources?: Sources;
+  /** Only on a call with somebody else: the threads that the request and its subagents belong to. */
+  callThreads?: number[];
   /** When the owner said the oldest words in it that the voice had promised to see to. */
   promisedAt?: number;
   /** The owner's turns on a call that it was given, by their events. One not known has none. */
@@ -2439,8 +2441,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   let closing = false;
   /** The ledger may be closed from here on, so nothing may be recorded any more. */
   let hasClosed = false;
-  /** The sessions of calls with somebody else. Work for one can go on after it is over. */
-  const callsWithOthers = new Set<string>();
   // Each effort choice being made, so a Cancel or close stops its probe or pick at once.
   const effortChoicesInFlight = new Map<string, AbortController>();
   for (const line of allLines) {
@@ -6082,15 +6082,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /**
    * What is still to come of the subagents of requests on calls with somebody else that have ended.
    * No answer on the call can hold it any more, so the owner gets it. By then the next call on the
-   * session can have a thread of its own, so the `generations` that they began in are kept.
+   * session can have a thread of its own, so they are looked up in those of the request.
    */
-  const lateCallWork = new Map<string, { task: ActiveTask; generations: number[] }>();
+  const lateCallWork = new Map<string, ActiveTask>();
+  /** Whether a call with somebody else still works on something, or has left something to come. */
+  const hasCallWork = (sessionId: string) =>
+    [...runningIn(sessionId), ...lateCallWork.values()].some(
+      (task) => task.sessionId === sessionId && task.callThreads,
+    );
   const tellOfLateCallWork = (sessionId: string) => {
     const workers = options.brainSubagents;
-    for (const [agentId, late] of lateCallWork) {
-      const { task } = late;
+    for (const [agentId, task] of lateCallWork) {
       if (!workers || hasClosed || task.sessionId !== sessionId) continue;
-      const generations = [...late.generations, ...ledger.currentGenerations(sessionId)];
+      const generations = [...task.callThreads!, ...ledger.currentGenerations(sessionId)];
       const job = workers.results
         .forJob(sessionId, generations, task.taskId)
         .find((each) => each.agentId === agentId);
@@ -6100,10 +6104,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         isPhoneCallSession: true,
       })?.agent;
       if (job?.running || worker?.status === "running") continue;
-      lateCallWork.delete(agentId);
       const result = workers
         .workerResults(sessionId, generations)
         ?.find(({ handle }) => handle === agentId);
+      lateCallWork.delete(agentId);
       // One that filed no result has said it in its last words.
       const text =
         result &&
@@ -6121,12 +6125,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   /** Notes at the end of a request which of its subagents go on, and tells what nobody can hear. */
   const followCallWork = (task: ActiveTask, event: EventEnvelope) => {
-    const { sessionId, commandId } = task;
-    if (!callsWithOthers.has(sessionId) || event.type === "TaskCancelled") return;
-    const generations = ledger.currentGenerations(sessionId);
-    const jobs = options.brainSubagents?.results.forJob(sessionId, generations, task.taskId) ?? [];
-    for (const { agentId, running } of jobs)
-      if (running) lateCallWork.set(agentId, { task, generations });
+    const { sessionId, commandId, callThreads } = task;
+    if (!callThreads || event.type === "TaskCancelled") return;
+    const jobs = options.brainSubagents?.results.forJob(sessionId, callThreads, task.taskId) ?? [];
+    for (const { agentId, running } of jobs) if (running) lateCallWork.set(agentId, task);
     // A caller's request that nobody hears the end of is passed on anyway.
     if (!jobs.length || isCallUp(sessionId) || !isCallToOthers(ledger.database, commandId)) return;
     const text =
@@ -8418,7 +8420,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             const runs = () =>
               isUnderWay() && sessionTrustTier(claimed.sessionId) === currentTrustTier;
             const isWithOthers = currentPhoneTrust?.authState === "external_public";
-            if (isWithOthers) callsWithOthers.add(claimed.sessionId);
+            if (isWithOthers) claimed.callThreads = ledger.currentGenerations(claimed.sessionId);
             noteGiven(claimed, attachments.length ? from("files") : [], background?.sources ?? []);
             // The tools stay the same from request to request, or the thread would be read in anew.
             const fromOwnerLine = !!phoneRequest;
@@ -19409,7 +19411,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     },
     /** Whether this session may hold what its background workers found, as an unlocked line may. */
     canHoldWorkerResults: (sessionId: string) =>
-      canPeekContext(sessionId, true) || callsWithOthers.has(sessionId),
+      canPeekContext(sessionId, true) || hasCallWork(sessionId),
     readUpload: (sessionId: string, id: string) =>
       service.attachments.submitted(sessionId, id, true),
     codingJobEnded: (sessionId: string) => jobAlerts.changed(sessionId),
