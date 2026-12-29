@@ -10,7 +10,7 @@ export const LIST_CONNECTED_READS = "list_connected_reads";
 const list = {
   name: LIST_CONNECTED_READS,
   description:
-    "List connected apps and servers. Give a plugin name to see its read tools and their argument schemas, including calendars, messages, mail, maps or files.",
+    "List connected apps and servers with what each is for. Give a plugin name to see its read tools and their argument schemas, including calendars, messages, mail, maps or files. When the owner speaks of a text, it can be an SMS or a WhatsApp message, more often WhatsApp. If one of the two cannot be read, say so rather than that there is none.",
   inputSchema: z.strictObject({ plugin: z.string().min(1).optional() }),
   validateRawArguments: true,
 } as const;
@@ -117,7 +117,13 @@ export function connectedReads(
             : [],
         );
         if (!active()) return unavailable;
-        if (!plugin) return { kind: "untrusted", source: "daemon", data: { servers } };
+        if (!plugin) {
+          const described = servers.map((id) => {
+            const { displayName, description } = appsNow.find((app) => app.name === id.plugin)!;
+            return { ...id, name: displayName, description };
+          });
+          return { kind: "untrusted", source: "daemon", data: { servers: described } };
+        }
         if (!servers.length)
           return {
             kind: "unavailable",

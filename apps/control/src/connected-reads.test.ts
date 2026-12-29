@@ -11,7 +11,15 @@ function fixture(answer: () => unknown, isError = false, sleep?: () => Promise<u
   const binding = connectedReads(
     {
       listPlugins: async () =>
-        [{ name: id.plugin, enabled: true, mcpServers: [{ name: id.server }] }] as never,
+        [
+          {
+            name: id.plugin,
+            displayName: "Town library",
+            description: "Books and loans",
+            enabled: true,
+            mcpServers: [{ name: id.server }],
+          },
+        ] as never,
     },
     {
       listTools: async () =>
@@ -33,6 +41,12 @@ function fixture(answer: () => unknown, isError = false, sleep?: () => Promise<u
   return (input: unknown = request, name = "read_connected_app") =>
     binding.invoke(name, input, call);
 }
+
+test("the list says what each app is for, as its package name often does not", async () => {
+  expect(await fixture(() => ({}))({}, "list_connected_reads")).toMatchObject({
+    data: { servers: [{ ...id, name: "Town library", description: "Books and loans" }] },
+  });
+});
 
 test("an unmarked tool can be found and delegated, but never invoked as a direct read", async () => {
   let called = false;

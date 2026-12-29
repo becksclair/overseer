@@ -28,7 +28,7 @@ const ERRAND_SOURCES = asOutside([{ kind: "session" }]);
 const tool = {
   name: "read_open_matters",
   description:
-    "What the owner has going on: lasting goals and phone errands. Without an id it lists the open ones, or the finished ones if you ask. With an id it opens one with its steps, what was found and said, and what it waits for. Supply evidenceId to expand a saved lookup of a goal.",
+    "What the owner has going on: lasting goals and phone errands. Without an id it lists the open ones, or the finished ones if you ask. With an id it opens one with its steps, what was found and said, and what it waits for. A goal seldom holds the details: those are in the owner's notes, mail and messages. Supply evidenceId to expand a saved lookup of a goal.",
   inputSchema: z.strictObject({
     which: z.enum(["open", "finished"]).optional(),
     id: z.string().min(1).optional(),
