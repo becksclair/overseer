@@ -11257,6 +11257,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         id: `${commandId}:${doneKey(done)}:${done.nth}`,
         about: controlPrompts(sessionLocale(sessionId)).doneFact(what),
         ...(what.kind === "rule" && { changesRule: true }),
+        ...(what.kind === "reminder" &&
+          what.did !== "deleted" &&
+          what.reminder.dueAt && { hasDate: true }),
         // As private as the result itself, which can say the same.
         sources: doneSources(done, sessionId),
         request: requestOf(commandId),
@@ -20134,6 +20137,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       isOwnersSession(sessionId)
         ? (savedForCall(sessionId)?.lines ?? keptForOwner(ledger, options.ownerClock?.timeZone))
         : [],
+    /** Where the owner on the call in this session is. */
+    callZone: (sessionId: string) =>
+      zoneOf(sessionId, openAiConnections.get(sessionId)?.callDevice),
     activeTaskInstruction(sessionId: string): string | undefined {
       const task = workKnownToCall(sessionId);
       if (!task) return undefined;

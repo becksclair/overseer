@@ -53,6 +53,7 @@ export type StoredAnswer = Pick<
   | "waitsForUser"
   | "needsTap"
   | "changesRule"
+  | "hasDate"
   | "notesToHer"
   | "isPending"
   | "isKnown"
@@ -159,6 +160,8 @@ export type UnheardAnswer = {
   needsTap?: true;
   /** It says that a standing rule of theirs was saved, changed or removed. */
   changesRule?: true;
+  /** It says by its date when something is due, where she says "today" or "tomorrow". */
+  hasDate?: true;
   /** What of it was not written for them, but left for her to deal with, such as a question. */
   notesToHer?: readonly NoteToHer[] | undefined;
   /** It is such a note, in the words in which it was left. */
@@ -479,6 +482,7 @@ export function forJudge({
   isAsked,
   waitsForUser,
   changesRule,
+  hasDate,
 }: Pick<
   UnheardAnswer,
   | "about"
@@ -493,6 +497,7 @@ export function forJudge({
   | "isAsked"
   | "waitsForUser"
   | "changesRule"
+  | "hasDate"
 >): HeardResult | undefined {
   const isPart = Boolean(whole || task);
   const isAfterHer = isFresh ? { cameAfterHerLastWords: true as const } : {};
@@ -515,6 +520,7 @@ export function forJudge({
     ...(!isPart && request?.includes("\n") && { answersOneOrMoreOf: shortened(request) }),
     ...(task && { helperTask: shortened(task) }),
     ...known,
+    ...(hasDate && { hasDate }),
     ...(change && { changedSince: change }),
   };
 }

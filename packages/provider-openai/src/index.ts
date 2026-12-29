@@ -6275,11 +6275,14 @@ export class OpenAiLiveGateway {
     const waiting = byResult(readable.map(({ answer }) => answer))
       .toReversed()
       .toSorted(([one], [other]) => (one!.judgedIn ?? 0) - (other!.judgedIn ?? 0));
-    // A card and word of a rule are judged by themselves, so they take no result's place.
+    // What is judged by itself, as a card, word of a rule or what has a date, takes no result's place.
     for (const parts of waiting) {
-      const [{ waitsForUser, changesRule }] = parts as [UnheardAnswer];
+      const [{ waitsForUser, changesRule, hasDate }] = parts as [UnheardAnswer];
       const besides = [...chosen].filter(
-        (one) => one.waitsForUser === waitsForUser && one.changesRule === changesRule,
+        (one) =>
+          one.waitsForUser === waitsForUser &&
+          one.changesRule === changesRule &&
+          one.hasDate === hasDate,
       );
       if (besides.length + parts.length <= MAX_JUDGED) for (const part of parts) chosen.add(part);
     }
@@ -6337,6 +6340,7 @@ export class OpenAiLiveGateway {
           isSilent: at === "silence",
           ...((at === "reply" || at === "leaving") && { isReplyDue: true }),
           compare,
+          saidAt: read.findLast(({ role }) => role === "assistant")?.startedAt,
         },
         { voiceSessionId, providerSessionId },
       );

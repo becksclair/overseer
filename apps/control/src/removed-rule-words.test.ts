@@ -336,6 +336,10 @@ test("a call has every time by the clock of its own device, also if another was 
   expect(updates).toHaveLength(1);
   expect(updates[0]).toContain(`{"text":"Get rye bread.","saved":"${full(bread.updatedAt)}"}`);
   expect(updates[0]).not.toContain("Europe/Madrid");
+  expect([ownerClock.timeZone, work.runtime.callZone(MAC)]).toEqual([
+    "Europe/Madrid",
+    "Asia/Tokyo",
+  ]);
 });
 
 test("the Brain is told beside what was said on the call that a rule from it was removed or changed", async () => {

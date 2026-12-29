@@ -186,6 +186,8 @@ describe("what a job that was asked for on the call has done", () => {
     expect(more).toEqual([]);
     expect(result.changesRule).toBeUndefined();
     expect(result).toMatchObject({
+      // The judge is told the day of the call beside it.
+      hasDate: true,
       about:
         'Done: the reminder "Water the tulips" was saved, and now it is due Saturday, 3 January 2099 at 17:00 (Europe/Madrid).',
       sources: recordedSources(work.ledger.database, "mac", taskOf(at)),
@@ -199,6 +201,30 @@ describe("what a job that was asked for on the call has done", () => {
     expect(result.isPending!()).toBe(true);
     work.ledger.reminders.cancel(work.ledger.reminders.scheduled()[0]!.id, Date.now());
     expect(result.isPending!()).toBe(false);
+  });
+
+  test("is followed without a date if it is a reminder that is gone", async () => {
+    const { desk, saveTulips, asks, voice } = await onCall();
+    await asks([["delete_reminder", saveTulips()], MESSAGE]);
+    await desk.card();
+    const [{ result }] = voice.followed as [Voice["followed"][number]];
+    expect(result.about).toBe('Done: the reminder "Water the tulips" was deleted.');
+    expect(result.hasDate).toBeUndefined();
+  });
+
+  test("so it is if the reminder repeats and is paused, and has no next time", async () => {
+    const { work, desk, asks, voice } = await onCall();
+    const { id: reminderId, revision } = work.ledger.reminders.create(
+      { title: TULIPS.title, cron: "0 9 * * *", timezone: TULIPS.timezone },
+      Date.now(),
+    ).reminder;
+    await asks([["change_reminder", { reminderId, revision, paused: true }], MESSAGE]);
+    await desk.card();
+    const [{ result }] = voice.followed as [Voice["followed"][number]];
+    expect(result.about).toBe(
+      'Done: the reminder "Water the tulips" was changed, and now it repeats on the cron schedule 0 9 * * * and it is paused (Europe/Madrid).',
+    );
+    expect(result.hasDate).toBeUndefined();
   });
 
   test("is followed as it stands at the end, and as private as the result", async () => {
