@@ -1446,6 +1446,45 @@ describe("PhoneLineControlBridge security & revocation hardening", () => {
   });
 });
 
+describe("a call while the line is not connected", () => {
+  test("waits for a phone that reconnects by itself when no push can wake it", async () => {
+    const { bridge } = makeBridge({ createCommandId: () => "cmd-no-push" });
+    const placing = bridge.placeCall("+34912345678");
+    // The longest pause between two tries of the phone.
+    await Bun.sleep(15_000);
+    const { sse } = await openStream(bridge);
+    expect((await sse.nextEvent())?.event).toBe("connected");
+    expect(await readCommandEvent(sse)).toMatchObject({ type: "place_call" });
+
+    await callRoute(bridge, "/v1/phone-line/commands/ack", { body: ackBody("cmd-no-push") });
+    expect((await placing).ok).toBe(true);
+    await sse.cancel();
+  });
+
+  test("wakes the phone that would place it, and only while that one is away", async () => {
+    const woken: string[] = [];
+    const { bridge } = makeBridge({ wakeDevice: (deviceId) => void woken.push(deviceId) });
+    expect(await bridge.wakeLine()).toBe(false);
+    expect(woken).toEqual([DEVICE_ID]);
+
+    const waiting = bridge.wakeLine();
+    const { sse } = await openStream(bridge);
+    expect(await waiting).toBe(true);
+    expect(await bridge.wakeLine()).toBe(true);
+    expect(woken).toEqual([DEVICE_ID, DEVICE_ID]);
+    await sse.cancel();
+  });
+
+  test("a phone that has just become the line is woken to learn it", async () => {
+    const woken: string[] = [];
+    const { bridge } = makeBridge({ wakeDevice: (deviceId) => void woken.push(deviceId) });
+    const settings = { revision: 2, answerRingDelay: 2, audioBackend: "auto" as const };
+    bridge.notifySettingsUpdated({ ...settings, fullLineDeviceId: "new-line" });
+    bridge.notifySettingsUpdated({ ...settings, revision: 3, fullLineDeviceId: "new-line" });
+    expect(woken).toEqual(["new-line"]);
+  });
+});
+
 test("single-attempt dialing never wakes and retries an unacknowledged companion", async () => {
   const companion = "companion";
   let wakes = 0;

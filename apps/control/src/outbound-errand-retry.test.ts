@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { callState } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,6 +9,7 @@ import type { EventEnvelope } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
+import { PhoneLineControlBridge } from "./phone-line-control.ts";
 
 ownClock();
 
@@ -33,6 +35,7 @@ function start(
     review?: () => ErrandReview | undefined;
     placeCall?: () => Promise<{ ok: true; commandId: string; timestamp: string }>;
     prepare?: () => Promise<never>;
+    line?: PhoneLineControlBridge;
   } = {},
 ) {
   const ledger = new Ledger(options.file ?? ":memory:");
@@ -59,7 +62,7 @@ function start(
       if (!turnId?.startsWith("escalation:")) chats.push(text);
       return { delivered: true, persisted: true, liveClients: 1, pushSent: false };
     },
-    phoneLineControl: {
+    phoneLineControl: options.line ?? {
       snapshot: () => ({ connected: true, deviceId: "line", callState: null, updatedAt: null }),
       isCellularCallInProgress: () => false,
       onCallStateChange: () => () => {},
@@ -638,4 +641,38 @@ describe("an errand cut off by a restart", () => {
     expect(reports(second)).toEqual([]);
     expect(second.chats).toEqual([]);
   });
+});
+
+test("a call that is due wakes the phone that should place it and goes out as it connects", async () => {
+  const woken: string[] = [];
+  const line = new PhoneLineControlBridge({
+    fullLineDeviceId: "line",
+    keepaliveIntervalMs: 0,
+    wakeDevice: (deviceId) => void woken.push(deviceId),
+  });
+  cleanups.push(() => line.close());
+  const { errands, ledger, clock } = start({ line });
+  ledger.phoneErrands.createErrand({
+    errandId: "due",
+    originatingSessionId: "owner",
+    venueName: "Taberna del Mar",
+    normalizedPhone: phoneNumber,
+    goal: "Pregunta a qué hora cierran.",
+    state: "scheduled_retry",
+    nextRetryAt: clock.now,
+    createdAt: clock.now,
+    updatedAt: clock.now,
+  });
+
+  await errands.processScheduledWork();
+  expect(woken).toEqual(["line"]);
+  expect(errands.getErrand("due")?.state).toBe("scheduled_retry");
+
+  const reader = line.openCommandStream("line").body!.getReader();
+  line.recordCallState(callState({ state: "idle", callId: null, direction: null }), "line");
+  let sent = "";
+  while (!sent.includes("place_call"))
+    sent += new TextDecoder().decode((await reader.read()).value);
+  expect(sent).toContain(phoneNumber);
+  await reader.cancel();
 });

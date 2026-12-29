@@ -21,7 +21,8 @@ import type { PhoneCallControlAdapter } from "./phone-call-tools.ts";
 const MAX_PHONE_LINE_BODY_BYTES = 16_384;
 const DEFAULT_COMMAND_TIMEOUT_MS = 10_000;
 const DEFAULT_KEEPALIVE_INTERVAL_MS = 20_000;
-const DEFAULT_WAKE_WAIT_MS = 12_000;
+/** Longer than the longest pause of a phone that reconnects by itself, which is 15 seconds. */
+const DEFAULT_WAKE_WAIT_MS = 20_000;
 const DTMF_TONE_BUDGET_PER_CHAR_MS = 1_100;
 
 export type PhoneLinePrincipal =
@@ -55,7 +56,7 @@ export type PhoneLineWakeDeviceFn = (deviceId: string) => Promise<boolean | void
 export type PhoneLineControlBridgeOptions = {
   commandTimeoutMs?: number;
   keepaliveIntervalMs?: number;
-  /** Maximum wait window (ms) after sending an FCM wake push for a sleeping device to reconnect SSE. */
+  /** How long a call waits for a phone that is not connected, after the wake push if there is one. */
   wakeWaitMs?: number;
   /**
    * Explicitly pinned Android device ID authorized to operate the full-line phone endpoints
@@ -322,6 +323,7 @@ export class PhoneLineControlBridge {
   /** Broadcasts updated phone-line settings (including per-device role and BT listen-in) to all subscribers. */
   notifySettingsUpdated(settings: PhoneLineLiveSettingsPayload): void {
     if (this.#closed) return;
+    const previousLine = this.fullLineDeviceId();
     if (
       settings.fullLineDeviceId !== undefined ||
       settings.outboundCompanionDeviceId !== undefined ||
@@ -363,6 +365,9 @@ export class PhoneLineControlBridge {
     for (const deviceId of toDisconnect) {
       this.disconnectDevice(deviceId);
     }
+    // A phone that has just become the line may be asleep and cannot know it yet.
+    const line = this.fullLineDeviceId();
+    if (line && line !== previousLine && !this.#subscribers.has(line)) void this.#wake(line);
   }
 
   /** Restricts the env-fallback full-line device ID (overridden when DB `fullLineDeviceId` is set). */
@@ -824,7 +829,7 @@ export class PhoneLineControlBridge {
         options.targetDeviceRole ?? reqData.targetDeviceRole ?? this.#defaultOutboundDeviceRole,
         options.targetDeviceId,
       ).filter((id) => id !== "admin");
-      if (wakeCandidates.length > 0 && this.#wakeDevice) {
+      if (wakeCandidates.length > 0) {
         wokeViaFcm = true;
         subscriber = await this.#wakeAndAwaitSubscriber(wakeCandidates);
       }
@@ -927,6 +932,14 @@ export class PhoneLineControlBridge {
         );
       }
     });
+  }
+
+  /** Wakes the phone that would place a call. Tells whether it is connected before the wait ends. */
+  async wakeLine(): Promise<boolean> {
+    const targets = this.#resolvePlaceCallTargetIds(this.#defaultOutboundDeviceRole);
+    if (targets.some((id) => this.#subscribers.has(id))) return true;
+    const phones = targets.filter((id) => id !== "admin");
+    return (await this.#wakeAndAwaitSubscriber(phones)) !== undefined;
   }
 
   answerCall(options: { callId?: string; timeoutMs?: number } = {}) {
@@ -1292,8 +1305,16 @@ export class PhoneLineControlBridge {
     }
   }
 
+  async #wake(deviceId: string): Promise<void> {
+    try {
+      await this.#wakeDevice?.(deviceId);
+    } catch (error) {
+      this.#onError?.(error);
+    }
+  }
+
   async #wakeAndAwaitSubscriber(targetIds: readonly string[]): Promise<Subscriber | undefined> {
-    if (this.#closed || !this.#wakeDevice || targetIds.length === 0) return undefined;
+    if (this.#closed || targetIds.length === 0) return undefined;
     const targetSet = new Set(targetIds);
     const wakePromise = new Promise<Subscriber | undefined>((resolve) => {
       const waiter: WakeWaiter = {
@@ -1308,15 +1329,7 @@ export class PhoneLineControlBridge {
       this.#wakeWaiters.add(waiter);
     });
 
-    await Promise.allSettled(
-      targetIds.map(async (deviceId) => {
-        try {
-          await this.#wakeDevice?.(deviceId);
-        } catch (error) {
-          this.#onError?.(error);
-        }
-      }),
-    );
+    await Promise.all(targetIds.map((deviceId) => this.#wake(deviceId)));
 
     // Check in case a subscriber reconnected synchronously during wake dispatch.
     for (const id of targetIds) {

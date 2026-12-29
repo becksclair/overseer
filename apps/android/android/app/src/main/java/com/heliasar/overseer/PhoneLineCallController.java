@@ -563,6 +563,24 @@ final class PhoneLineCallController {
                 ensureCompanionObserverAsync();
             }
         }
+        syncStandby();
+    }
+
+    /** Starts the phone line after a reboot or an app update, without anybody opening the app. */
+    static void resumeLine(Context context) {
+        if (isDialerRoleHeld(context) && SecureCredentialPlugin.hasStoredEnrollment(context)) {
+            getInstance(context).syncStandby();
+        }
+    }
+
+    /** Call this after anything that decides whether this phone is the full line. */
+    void syncStandby() {
+        PhoneLineStandbyService.sync(appContext, PhoneLineStandbyService.isNeeded(
+            remoteDeviceRole,
+            isDialerRoleHeld(appContext),
+            SecureCredentialPlugin.hasStoredEnrollment(appContext),
+            daemonTransport.isTurnedAway()
+        ));
     }
 
     private void registerShizukuBinderListeners() {
@@ -605,6 +623,7 @@ final class PhoneLineCallController {
         manualFallbackCallId = null;
         stateTracker.clearToIdle(System.currentTimeMillis());
         refreshAudioAndRoleMetadata();
+        syncStandby();
     }
 
     PhoneLineDaemonTransport daemonTransport() {
@@ -929,6 +948,7 @@ final class PhoneLineCallController {
                 daemonTransport.stop();
             }
         }
+        syncStandby();
         refreshAudioAndRoleMetadata();
         publishDeviceHealthAsync();
         notifyListeners(true);
@@ -984,6 +1004,7 @@ final class PhoneLineCallController {
             teardownCompanionPreciseCallObserver();
             daemonTransport.stop();
         }
+        syncStandby();
         refreshAudioAndRoleMetadata();
         publishDeviceHealthAsync();
         notifyListeners(true);
@@ -1034,6 +1055,7 @@ final class PhoneLineCallController {
             teardownCompanionPreciseCallObserver();
             daemonTransport.stop();
         }
+        syncStandby();
         refreshAudioAndRoleMetadata();
         publishDeviceHealthAsync();
         notifyListeners(false);
@@ -1065,6 +1087,7 @@ final class PhoneLineCallController {
         acquireWakeLockBounded(FCM_WAKE_LOCK_TIMEOUT_MS);
         Log.i(TAG, "FCM phoneLineWake received; nudging daemon transport immediately");
         daemonTransport.nudgeForWake();
+        syncStandby();
     }
 
     private void acquireWakeLockBounded(long timeoutMs) {
@@ -1618,6 +1641,7 @@ final class PhoneLineCallController {
         if (isDialerRoleHeld(appContext)) {
             daemonTransport.start();
         }
+        syncStandby();
         notifyListeners(true);
     }
 

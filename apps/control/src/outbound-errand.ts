@@ -456,7 +456,7 @@ export type OutboundErrandOrchestratorOptions = {
     PhoneLineControlBridge,
     "placeCall" | "snapshot" | "isCellularCallInProgress" | "onCallStateChange"
   > &
-    Partial<Pick<PhoneLineControlBridge, "endCallCommand">>;
+    Partial<Pick<PhoneLineControlBridge, "endCallCommand" | "wakeLine">>;
   goalCalls?: GoalCalls;
   ownerSession?: (preferred?: string) => string | undefined;
   stopGoalCall?: (session: string) => void;
@@ -6868,7 +6868,11 @@ export class OutboundErrandOrchestrator {
   ): Promise<"dialed" | "busy" | "closed" | "failed" | "uncertain" | "superseded"> {
     const control = this.#options.phoneLineControl;
     if (!control || this.#closed) return "failed";
-    if (!isGoalCall(errand.errandId) && !control.snapshot().connected) return "busy";
+    if (!isGoalCall(errand.errandId) && !control.snapshot().connected) {
+      // It reports its state as it connects, and that starts the scheduled work again.
+      void control.wakeLine?.();
+      return "busy";
+    }
 
     this.#pruneExpiredPending();
     if (
@@ -7357,14 +7361,12 @@ export class OutboundErrandOrchestrator {
       chatAlreadyDelivered: boolean;
     },
   ): Promise<OwnerPhoneEscalationResult | undefined> {
-    if (this.#closed) return undefined;
-    if (meta.decisionCardId && !this.#isPendingDecision(meta.decisionCardId)) return undefined;
     const ownerNumber = this.#resolveOwnerCallbackNumber();
     const control = this.#options.phoneLineControl;
-    if (!ownerNumber || !control) return undefined;
-
-    const snapshot = control.snapshot();
-    if (!snapshot.connected) return undefined;
+    if (this.#closed || !ownerNumber || !control) return undefined;
+    if (!control.snapshot().connected && !(await control.wakeLine?.())) return undefined;
+    if (this.#closed) return undefined;
+    if (meta.decisionCardId && !this.#isPendingDecision(meta.decisionCardId)) return undefined;
 
     this.#pruneExpiredPending();
     if (
@@ -7659,7 +7661,11 @@ export class OutboundErrandOrchestrator {
       this.#pendingByErrandId.size === 0 &&
       this.#queuedOwnerCallbacks.length > 0
     ) {
-      if (!control.snapshot().connected) break;
+      if (!control.snapshot().connected) {
+        // It reports its state as it connects, and that comes back here.
+        void control.wakeLine?.();
+        break;
+      }
       const next = this.#queuedOwnerCallbacks.shift();
       if (!next) break;
       if (next.decisionCardId && !this.#isPendingDecision(next.decisionCardId)) continue;

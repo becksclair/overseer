@@ -1,6 +1,8 @@
 package com.heliasar.overseer;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.util.Log;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -38,8 +40,7 @@ final class PhoneLineDaemonTransport {
     private static final int MAX_ACK_ERROR_LENGTH = 512;
     private static final int MAX_SEEN_COMMANDS = 256;
     private static final long STREAM_READ_TIMEOUT_SECONDS = 45L;
-    private static final long INITIAL_RECONNECT_MS = 1_000L;
-    private static final long MAX_RECONNECT_MS = 15_000L;
+    private static final long MAX_REFUSAL_BYTES = 4 * 1024;
 
     interface StreamObserver {
         void onStreamStatus(String state, String reason);
@@ -96,7 +97,8 @@ final class PhoneLineDaemonTransport {
     private volatile long lastDaemonActivityMs;
     private Call activeStreamCall;
     private ScheduledFuture<?> reconnectFuture;
-    private int reconnectAttempt;
+    private final PhoneLineRetry retry = new PhoneLineRetry();
+    private boolean watchingNetwork;
     private volatile StreamObserver observer;
 
     private final Object stateUploadLock = new Object();
@@ -133,22 +135,53 @@ final class PhoneLineDaemonTransport {
         return streamConnected && isRunning();
     }
 
+    /** The daemon keeps answering that this phone is not its line. */
+    boolean isTurnedAway() {
+        synchronized (streamLock) {
+            return retry.isTurnedAway();
+        }
+    }
+
     long lastDaemonActivityMs() {
         return lastDaemonActivityMs;
     }
 
     void start() {
         if (!SecureCredentialPlugin.hasStoredEnrollment(appContext)) return;
-        long generation;
+        if (isRunning()) hurry();
+        else reconnect();
+    }
+
+    /**
+     * Ends a pause between two tries, and a stream that went silent while the process was frozen.
+     * A ringing call has only seconds for this before it should be answered.
+     */
+    void hurry() {
         synchronized (streamLock) {
-            if (running) return;
-            running = true;
-            reconnectAttempt = 0;
-            generation = ++streamGeneration;
-            cancelActiveStreamLocked();
+            if (!running) return;
+            retry.hurry();
+            boolean silent = streamConnected && System.currentTimeMillis() - lastDaemonActivityMs
+                > TimeUnit.SECONDS.toMillis(STREAM_READ_TIMEOUT_SECONDS);
+            if (reconnectFuture == null && !silent) return;
         }
-        queueCallStateUpload(controller.currentCallState(), true);
-        streamExecutor.execute(() -> runCommandStream(generation));
+        reconnect();
+    }
+
+    /** Android tells about a new network, or one it allows again, before the next try is due. */
+    private void watchNetworkLocked() {
+        if (watchingNetwork) return;
+        ConnectivityManager networks = appContext.getSystemService(ConnectivityManager.class);
+        if (networks == null) return;
+        networks.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
+            @Override public void onAvailable(Network network) {
+                hurry();
+            }
+
+            @Override public void onBlockedStatusChanged(Network network, boolean blocked) {
+                if (!blocked) hurry();
+            }
+        });
+        watchingNetwork = true;
     }
 
     /**
@@ -157,12 +190,17 @@ final class PhoneLineDaemonTransport {
      */
     void nudgeForWake() {
         if (!SecureCredentialPlugin.hasStoredEnrollment(appContext)) return;
+        reconnect();
+    }
+
+    private void reconnect() {
         long generation;
         synchronized (streamLock) {
             running = true;
-            reconnectAttempt = 0;
+            retry.hurry();
             generation = ++streamGeneration;
             cancelActiveStreamLocked();
+            watchNetworkLocked();
         }
         queueCallStateUpload(controller.currentCallState(), true);
         streamExecutor.execute(() -> runCommandStream(generation));
@@ -190,7 +228,7 @@ final class PhoneLineDaemonTransport {
             running = false;
             streamConnected = false;
             streamGeneration++;
-            reconnectAttempt = 0;
+            retry.reset();
             cancelActiveStreamLocked();
         }
         synchronized (stateUploadLock) {
@@ -259,8 +297,7 @@ final class PhoneLineDaemonTransport {
                     if (!terminal && isRunning()) {
                         // Preserve latest unsent snapshot so a transient error never leaves the daemon stale.
                         pendingStateUpload = snapshotForRetry(next, pendingStateUpload);
-                        int attempt = stateUploadRetryAttempt++;
-                        long delayMs = Math.min(INITIAL_RECONNECT_MS << Math.min(attempt, 4), MAX_RECONNECT_MS);
+                        long delayMs = PhoneLineRetry.pauseMs(stateUploadRetryAttempt++);
                         if (stateUploadRetryFuture != null) {
                             stateUploadRetryFuture.cancel(false);
                         }
@@ -379,7 +416,7 @@ final class PhoneLineDaemonTransport {
     }
 
     private void runCommandStream(long generation) {
-        boolean shouldReconnect = true;
+        boolean refused = false;
         try {
             SecureCredentialPlugin.DeviceConfig config = SecureCredentialPlugin.config(appContext);
             String url = SecureCredentialPlugin.endpointFor(config, "/v1/phone-line/commands/stream");
@@ -403,17 +440,18 @@ final class PhoneLineDaemonTransport {
             try (Response response = httpCall.execute()) {
                 if (!response.isSuccessful()) {
                     int code = response.code();
-                    shouldReconnect = code != 401 && code != 403;
+                    refused = PhoneLineRetry.isRefusal(code, response.peekBody(MAX_REFUSAL_BYTES).string());
                     notifyObserver("error", "HTTP_" + code);
                     return;
                 }
                 synchronized (streamLock) {
                     if (!running || streamGeneration != generation) return;
-                    reconnectAttempt = 0;
+                    retry.reset();
                     streamConnected = true;
                     lastDaemonActivityMs = System.currentTimeMillis();
                 }
                 notifyObserver("connected", null);
+                controller.syncStandby();
                 queueCallStateUpload(controller.currentCallState(), true);
                 controller.publishDeviceHealthAsync();
 
@@ -429,13 +467,6 @@ final class PhoneLineDaemonTransport {
                     notifyObserver("closed", null);
                 }
             }
-        } catch (IllegalStateException error) {
-            // Enrollment absent / key missing -> terminal until re-enrolled.
-            streamConnected = false;
-            shouldReconnect = false;
-            if (isCurrentGeneration(generation)) {
-                notifyObserver("error", sanitizeError(error.getMessage()));
-            }
         } catch (Exception error) {
             streamConnected = false;
             if (isCurrentGeneration(generation)) {
@@ -443,16 +474,8 @@ final class PhoneLineDaemonTransport {
             }
         } finally {
             streamConnected = false;
-            if (shouldReconnect) {
-                scheduleReconnectIfCurrent(generation);
-            } else {
-                synchronized (streamLock) {
-                    if (streamGeneration == generation) {
-                        running = false;
-                        activeStreamCall = null;
-                    }
-                }
-            }
+            scheduleReconnectIfCurrent(generation, refused);
+            if (refused) controller.syncStandby();
         }
     }
 
@@ -462,19 +485,31 @@ final class PhoneLineDaemonTransport {
         }
     }
 
-    private void scheduleReconnectIfCurrent(long generation) {
+    private void scheduleReconnectIfCurrent(long generation, boolean refused) {
         synchronized (streamLock) {
             if (!running || streamGeneration != generation) return;
             activeStreamCall = null;
-            int attempt = reconnectAttempt++;
-            long delayMs = Math.min(INITIAL_RECONNECT_MS << Math.min(attempt, 4), MAX_RECONNECT_MS);
+            // Only a missing pairing ends this. Pairing again starts it anew.
+            if (!SecureCredentialPlugin.hasStoredEnrollment(appContext)) {
+                running = false;
+                return;
+            }
+            long delayMs = refused ? retry.pauseAfterRefusal() : retry.pauseAfterFailure();
             long nextGen = ++streamGeneration;
             reconnectFuture = reconnectExecutor.schedule(
-                () -> streamExecutor.execute(() -> runCommandStream(nextGen)),
+                () -> resumeStream(nextGen),
                 delayMs,
                 TimeUnit.MILLISECONDS
             );
         }
+    }
+
+    private void resumeStream(long generation) {
+        synchronized (streamLock) {
+            if (!running || streamGeneration != generation) return;
+            reconnectFuture = null;
+        }
+        streamExecutor.execute(() -> runCommandStream(generation));
     }
 
     /** Reads SSE lines with a strict per-frame byte cap to prevent unbounded memory growth. */
