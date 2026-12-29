@@ -80,8 +80,12 @@ export async function session({
     helpers,
     begin,
     owner,
-    /** Sends the owner's words, and returns the last request with all that the thread then holds. */
-    typed: async (...words: Parameters<typeof typed>) => (await typed(...words)).at(-1)!.text,
+    /** Sends the owner's words, and returns the last request with all that their thread then holds. */
+    async typed(...words: Parameters<typeof typed>) {
+      const sent = await typed(...words);
+      // Work that the words were passed on to can ask the model last.
+      return (sent.findLast(({ isChat }) => isChat) ?? sent.at(-1)!).text;
+    },
     /**
      * Has a call ask for work, and hangs up while a helper is at it. The work and the helper go on
      * until the function that this returns runs.
