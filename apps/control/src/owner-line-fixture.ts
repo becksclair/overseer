@@ -27,6 +27,7 @@ export async function setup({
   from = line.callerNumber,
   gateway,
   extra,
+  before,
 }: {
   onApp?: boolean;
   unlock?: boolean;
@@ -35,6 +36,8 @@ export async function setup({
   from?: string;
   gateway?: OpenAiLiveGateway;
   extra?: Parameters<typeof startTypedWork>[0];
+  /** What the owner has done in their app before they call. */
+  before?: (work: Awaited<ReturnType<typeof startTypedWork>>) => Promise<unknown>;
 } = {}) {
   /** What the call was told of approvals. */
   const noted: { key: string; brief: string }[] = [];
@@ -61,6 +64,7 @@ export async function setup({
     conversationCards: 1,
   });
   const screen = cardScreen(socket, "chat", "android");
+  await before?.(work);
 
   await putPhoneLineSettings(runtime, {
     ownerPhoneNumbers: [line.callerNumber],

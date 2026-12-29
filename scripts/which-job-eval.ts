@@ -6,6 +6,7 @@
  * Usage: OVERSEER_VOICE_PURPOSE="…" bun scripts/which-job-eval.ts [--group tuning|held] [--verbose]
  *   --own-only     only the turns said while nothing but the call's own work can be meant
  *   --kept         tell the classifier of saved rules too, as on a call of an owner who has some
+ *   --withdrawals  only combined requests, last remaining requests and stops beside other jobs
  *   --corrections  only stops beside a rule, saved or new, that is about the same
  *   --call         only in this kind of call: plain, briefed or "Computer Use"
  *   --answers      a file that keeps every answer of the classifier, so that what is asked in the
@@ -29,6 +30,7 @@ import {
   STOPS_WITH_ASIDES,
   type StopTurn,
   STOP_TURNS,
+  WITHDRAWALS,
   STOPS_WITH_CORRECTIONS,
   withKept,
 } from "./which-job-set.ts";
@@ -38,6 +40,7 @@ const { values } = parseArgs({
     group: { type: "string" },
     "own-only": { type: "boolean" },
     kept: { type: "boolean" },
+    withdrawals: { type: "boolean" },
     corrections: { type: "boolean" },
     call: { type: "string" },
     answers: { type: "string" },
@@ -98,6 +101,7 @@ function kindOf({ wants, jobs }: StopTurn, got: string) {
     : "missed";
 }
 
+const stopsToTry = values.withdrawals ? WITHDRAWALS : STOP_TURNS;
 const all = values.corrections
   ? [
       ...KEPT_STOPS,
@@ -107,8 +111,8 @@ const all = values.corrections
       ...REMINDERS_CALLED_OFF,
     ]
   : values.kept
-    ? STOP_TURNS.map(withKept)
-    : STOP_TURNS;
+    ? stopsToTry.map(withKept)
+    : stopsToTry;
 const turns = all.filter(
   (turn) =>
     (!values.group || turn.group === values.group) && (!values["own-only"] || isOwnOnly(turn)),
@@ -126,7 +130,8 @@ for (const kind of ["plain", "briefed", "Computer Use"].filter(
     turns.map(async (turn) => {
       let about: JobsVerdict | undefined;
       let answer: TurnAnswer | undefined;
-      const activeTask = turn.jobs.find(({ isCalls }) => isCalls)?.request;
+      const request = turn.jobs.find(({ isCalls }) => isCalls)?.request;
+      const activeTask = request && [request, ...(turn.edits ?? [])].join("\n");
       const { jobs, unclear } = turn;
       const intent = await classify({
         ...asRequest({ ...turn, activeTask }, CALLS[kind]!),

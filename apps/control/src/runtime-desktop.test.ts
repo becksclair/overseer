@@ -1,9 +1,9 @@
 /**
- * Spoken phrases through the real gateway, runtime, desktop binding and screen service adapter.
+ * Spoken desktop requests through the real gateway, runtime, desktop binding and screen service adapter.
  * Only the Mac service and the model are fixtures. Nothing native is reached.
  */
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,96 +15,53 @@ import {
   type OperatorAction,
   type OperatorContract,
 } from "@overseer/operator-contract";
-import { OpenAiLiveGateway, type DesktopPhrase, type TurnIntent } from "@overseer/provider-openai";
+import { OpenAiLiveGateway, type TurnIntent } from "@overseer/provider-openai";
 import type { DesktopPreviewWindow } from "./desktop-preview.ts";
 import { desktopStatusEvidence, desktopTelemetry } from "./desktop-telemetry.ts";
 import type { FinderScope } from "./finder-files.ts";
 import { Ledger } from "./ledger.ts";
-import { recordedSources } from "./source-labels.ts";
 import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
 import { skyDesktop } from "./sky-desktop.ts";
-import type {
-  MacOperation,
-  SkyElement,
-  SkyNative,
-  SkyOutcome,
-  SkyWindow,
-} from "./sky-desktop-native.ts";
-import { until } from "@overseer/test-support";
+import type { MacOperation, SkyNative, SkyWindow } from "./sky-desktop-native.ts";
 
-const scroll = (direction: "up" | "down", amount: "step" | "half" | "page"): DesktopPhrase => ({
-  kind: "scroll",
-  direction,
-  amount,
+let timers: ReturnType<typeof stoppedClock>;
+beforeEach(() => {
+  timers = stoppedClock();
 });
-const key = (command: Extract<DesktopPhrase, { kind: "key" }>["command"]): DesktopPhrase => ({
-  kind: "key",
-  command,
-});
-/**
- * What the turn judge names for each simple request in these tests. The fixture stands in for
- * the model, which reads the words; the host only runs the structured command it is given.
- */
-const named: Record<string, DesktopPhrase> = {
-  "Scroll down.": scroll("down", "step"),
-  "Scroll up.": scroll("up", "step"),
-  "Scroll down half a page.": scroll("down", "half"),
-  "Scroll down a page.": scroll("down", "page"),
-  "Kate, scroll up by a page, please.": scroll("up", "page"),
-  "Next tab.": key("next_tab"),
-  "Previous tab.": key("previous_tab"),
-  "Go back.": key("back"),
-  "Forward.": key("forward"),
-  "Reload.": key("reload"),
-  "Again.": { kind: "again" },
-  "Again, please.": { kind: "again" },
-};
+const until: typeof timers.until = (ready, what) => timers.until(ready, what);
 
 const cleanups: (() => unknown)[] = [];
 const previousTrace = process.env.OVERSEER_DESKTOP_EVAL_TRACE;
 afterEach(async () => {
+  timers[Symbol.dispose]();
   for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
   if (previousTrace === undefined) delete process.env.OVERSEER_DESKTOP_EVAL_TRACE;
   else process.env.OVERSEER_DESKTOP_EVAL_TRACE = previousTrace;
 });
 
-/** A real image, because the Brain re-encodes what it is sent. The digest carries the change. */
+/** A real image, because the Brain re-encodes what it is sent. */
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
   "base64",
 );
-const SAFARI = "com.apple.Safari";
-const element = (index: number, role: string, rest: Partial<SkyElement> = {}): SkyElement => ({
-  element_index: index,
-  role,
-  name: `private-${role}`,
-  state_flags: [],
-  semantic_actions: [],
-  ...rest,
-});
 
-/** One Mac with one front window. Inputs move `position`, which is all the picture shows. */
+/** One front window with a synthetic picture and accessibility tree. */
 function fakeMac() {
   const mac = {
     window: {
       pid: 10,
       windowId: 20,
-      appId: SAFARI,
+      appId: "com.apple.Safari",
       app: "private-app",
       title: "private-title",
       focused: true,
       hidden: false,
     } as SkyWindow,
-    elements: [element(0, "window")] as SkyElement[],
-    complete: true,
-    position: 0,
     inputs: [] as MacOperation[],
     captures: 0,
     /** Every picture handed out, to check that it was erased. */
     pictures: [] as Uint8Array[],
-    /** Runs as an input arrives. Its outcome replaces a confirmed one that moved the page. */
-    onInput: undefined as ((count: number) => SkyOutcome | void | Promise<void>) | undefined,
     onCapture: undefined as (() => void | Promise<void>) | undefined,
     preview: (): DesktopPreviewWindow => ({
       pid: mac.window.pid,
@@ -117,8 +74,8 @@ function fakeMac() {
     async listWindows() {
       return [{ ...mac.window }];
     },
-    screen: () => Promise.reject(new Error("A phrase never looks at the whole display")),
-    menu: () => Promise.reject(new Error("A phrase never reads the menu bar")),
+    screen: () => Promise.reject(new Error("No whole display in this fixture")),
+    menu: () => Promise.reject(new Error("Unexpected menu read")),
     async capture() {
       mac.captures++;
       await mac.onCapture?.();
@@ -126,28 +83,29 @@ function fakeMac() {
       mac.pictures.push(picture);
       return {
         png: picture,
-        digest: String(mac.position),
+        digest: "window",
         width: 800,
         height: 600,
         title: mac.window.title,
         bounds: "0,0,800,600",
-        elements: mac.elements,
-        accessibility: mac.complete ? "complete" : "partial",
+        elements: [
+          {
+            element_index: 0,
+            role: "window",
+            name: "private-window",
+            state_flags: [],
+            semantic_actions: [],
+          },
+        ],
+        accessibility: "complete",
         appshotId: "appshot",
         snapshotId: "snapshot",
         capabilities: new Set<string>(),
       };
     },
-    async input(_window, _shot, operation, live) {
-      // The client's last check before the socket write.
-      const allowed = !live.signal.aborted && live.isCurrent();
-      live.input?.onInputCheck?.(allowed);
-      if (!allowed) return { kind: "not_sent" };
+    async input(_window, _shot, operation) {
       mac.inputs.push(operation);
-      const outcome = await mac.onInput?.(mac.inputs.length);
-      if (outcome) return outcome;
-      mac.position++;
-      return { kind: "confirmed", codes: [] };
+      return { kind: "not_sent" };
     },
     accessibility: () => Promise.reject(new Error("Unexpected control input")),
     sequence: () => Promise.reject(new Error("Unexpected sequence")),
@@ -164,14 +122,13 @@ const authenticate: OperatorRuntimeOptions["authenticate"] = () => ({
 
 type Dispatch = OperatorContract["dispatch"];
 
-/** The Brain as a daemon has it that opens the ledger at `path`. */
-function brainOn(path: string, keyFile: string, baseUrl: string) {
-  const ledger = new Ledger(path);
+function brainOn(keyFile: string, baseUrl: string) {
+  const ledger = new Ledger(":memory:");
   ledger.operatorDriver = "brain";
   const manager = new BrainOperatorManager({
     fireworksKeyFile: keyFile,
     fireworksTestBaseUrl: baseUrl,
-    systemPrompt: "Phrase fixture",
+    systemPrompt: "Desktop fixture",
     projectId: BRAIN_PROJECT_ID,
     transcripts: ledger.brainTranscripts.transcripts,
   });
@@ -215,11 +172,7 @@ async function call({
     brain.answer(() => (first ? "" : "[observed] The Brain answered."));
   });
 
-  const { ledger, manager, operators } = brainOn(
-    join(profile, "ledger.sqlite"),
-    keyFile,
-    brain.baseUrl,
-  );
+  const { ledger, manager, operators } = brainOn(keyFile, brain.baseUrl);
   if (onDispatch) {
     const create = manager.create.bind(manager);
     manager.create = async (...args) => {
@@ -248,13 +201,9 @@ async function call({
     }),
     timing: { userTurnGapMs: 15, orphanDelegationMs: 15, missedDelegationMs: 15, ackWindowMs: 0 },
     workingNudges: "off",
-    classify: async ({ dialogue, desktopPhrases, onDesktopPhrase }) => {
-      const text = dialogue.at(-1)!.text;
-      judged.push(text);
-      const phrase = named[text];
-      if (!desktopPhrases || !phrase) return state.intent;
-      onDesktopPhrase?.(phrase);
-      return "desktop";
+    classify: async ({ dialogue }) => {
+      judged.push(dialogue.at(-1)!.text);
+      return state.intent;
     },
     onTurn: (turn) => runtime.recordVoiceTurn(turn),
     onFunctionCall: () => Promise.reject(new Error("Unexpected ordinary work")),
@@ -268,12 +217,10 @@ async function call({
     desktopWaiting: (id) => runtime.desktopWaiting(id),
     onDesktopStatus: desktopStatusEvidence,
     onVisualQuestion: (question) => runtime.handleVisualQuestion(question),
-    allowDesktopPhrase: (request) => runtime.allowDesktopPhrase(request),
   });
 
   const { mac, native } = fakeMac();
   const files = {
-    opened: 0,
     /** The folder in front, pinned by the first lookup that finds it. */
     folder: undefined as FinderScope["reopen"],
     lookups: 0,
@@ -291,7 +238,6 @@ async function call({
       installed: () => true,
       open: () => skyDesktop(native),
       files: async ({ fileScope }) => {
-        files.opened++;
         await files.ready;
         if (files.folder && fileScope && fileScope.reopen === undefined) {
           files.lookups++;
@@ -349,6 +295,7 @@ async function call({
     });
   };
   const events = () => ledger.replay(sessionId, 0).events;
+  const readTrace = () => (existsSync(trace) ? readFileSync(trace, "utf8") : "");
   const outcomes = () =>
     events().flatMap((event) =>
       event.type === "TaskCompleted"
@@ -364,12 +311,9 @@ async function call({
     const before = outcomes().length;
     hear(text);
     await until(() => outcomes().length > before, `an outcome for ${text}`);
-    await Bun.sleep(10);
     return outcomes().at(-1);
   };
   return {
-    profile,
-    keyFile,
     brain,
     ledger,
     identity,
@@ -384,111 +328,18 @@ async function call({
     events,
     outcomes,
     computerUse,
-    delegate: (id: string) =>
-      push!({ type: "session.delegation.created", delegation: { id, type: "delegation" } }),
     speech: (phase: "start" | "end") =>
       phase === "start" ? gateway.desktopSpeechStarted(ids) : gateway.desktopSpeechEnded(ids),
     reports: () => sent.filter(({ content }) => content?.includes("<<<desktop")),
-    trace: () => (existsSync(trace) ? readFileSync(trace, "utf8") : ""),
+    trace: readTrace,
     rows: () =>
-      (existsSync(trace) ? readFileSync(trace, "utf8") : "")
+      readTrace()
         .split("\n")
         .filter(Boolean)
         .map((line) => JSON.parse(line) as Record<string, unknown>),
   };
 }
 type Call = Awaited<ReturnType<typeof call>>;
-
-/** Only the turn judge was asked, once per request. The Brain never took a turn. */
-function expectNoBrain({ prompts }: Call) {
-  expect(prompts).toEqual([]);
-}
-
-const scrolls = (direction: "up" | "down", count: number): MacOperation[] =>
-  Array.from({ length: count }, () => ({ kind: "scroll", direction, x: 400, y: 300 }));
-
-test.each<[string, MacOperation[], string]>([
-  ["Scroll down.", scrolls("down", 3), "Scrolled down."],
-  ["Scroll up.", scrolls("up", 3), "Scrolled up."],
-  ["Scroll down half a page.", scrolls("down", 4), "Scrolled down."],
-  ["Kate, scroll up by a page, please.", scrolls("up", 7), "Scrolled up."],
-  ["Next tab.", [{ kind: "press_key", key: "Cmd+Shift+]" }], "Moved to the next tab."],
-  ["Previous tab.", [{ kind: "press_key", key: "Cmd+Shift+[" }], "Moved to the previous tab."],
-  ["Go back.", [{ kind: "press_key", key: "Cmd+[" }], "Went back."],
-  ["Forward.", [{ kind: "press_key", key: "Cmd+]" }], "Went forward."],
-  ["Reload.", [{ kind: "press_key", key: "Cmd+R" }], "I sent the reload."],
-])("%j acts once, without a Brain turn", async (text, inputs, answer) => {
-  const c = await call();
-  c.mac.onInput = () => void (c.mac.window = { ...c.mac.window, title: "private-next" });
-  expect(await c.ask(text)).toBe(answer);
-  expect(c.mac.inputs).toEqual(inputs);
-  expectNoBrain(c);
-  expect(c.judged).toEqual([text]);
-  // The folder is read ahead once while the request is judged; the action itself opens nothing.
-  expect(c.files.opened).toBe(1);
-  expect(c.reports()).toHaveLength(1);
-  expect(c.reports()[0]!.content).toContain(answer);
-});
-
-test("an action the daemon stopped after is not offered again as one that never happened", async () => {
-  const c = await call();
-  // The Brain has a thread, and knows nothing about the phrase that follows.
-  await c.ask("Describe this window.");
-  const path = join(c.profile, "stopped.sqlite");
-  c.mac.onInput = () => void (c.mac.window = { ...c.mac.window, title: "private-next" });
-  c.mac.onCapture = () => {
-    if (c.mac.inputs.length && !existsSync(path)) c.ledger.database.run("VACUUM INTO ?", [path]);
-  };
-  await c.ask("Next tab.");
-  expect(c.mac.inputs).toHaveLength(1);
-
-  const { ledger, operators } = brainOn(path, c.keyFile, c.brain.baseUrl);
-  const events = () => ledger.replay("voice", 0).events;
-  const runtime = await createOperatorRuntime({ ledger, operators, authenticate });
-  try {
-    await until(() => events().at(-1)?.type === "TaskFailed", "the end of the phrase");
-    expect(events().at(-1)?.payload).toMatchObject({
-      message: expect.stringContaining("It may already be done"),
-      retryable: false,
-    });
-  } finally {
-    await runtime.close();
-    ledger.close();
-  }
-});
-
-test("the action keeps the usual history and telemetry, and neither holds the words or screen", async () => {
-  const c = await call();
-  await c.ask("Next tab.");
-  // The caller's words stay private to the call, like every other Mac request.
-  const task = c.events().filter(({ taskId }) => taskId);
-  expect(task.map(({ type }) => type)).toEqual(["TaskAccepted", "TaskCompleted"]);
-  expect(task.at(-1)).toMatchObject({ ingestionPolicy: "eligible" });
-  expect(recordedSources(c.ledger.database, "voice", task[0]!.taskId!)).toEqual([
-    { kind: "shown" },
-  ]);
-  expect(JSON.stringify(task)).not.toContain("private-");
-
-  const rows = c.rows();
-  const kinds = rows.map(({ kind, operation }) => (operation ? `${kind}:${operation}` : kind));
-  expect(kinds).toEqual(
-    expect.arrayContaining([
-      "hold:start",
-      "hold:replace",
-      "route:instant",
-      "request",
-      "capture:observe",
-      "input_check:press_key",
-      "action:press_key",
-      "readback:press_key",
-      "delivery",
-    ]),
-  );
-  const ids = new Set(rows.filter(({ kind }) => kind !== "route").map(({ id }) => id));
-  ids.delete(undefined);
-  expect(ids.size).toBe(1);
-  expect(c.trace()).not.toMatch(/next tab|private-|Safari/iu);
-});
 
 test("a status question during Brain work is answered from what the host already holds", async () => {
   const c = await call();
@@ -506,11 +357,10 @@ test("a status question during Brain work is answered from what the host already
   const ask = async () => {
     const before = c.sent.length;
     c.hear("How's that coming along?");
-    await until(
-      () => c.sent.slice(before).some(({ type }) => type === "session.commentary.append"),
+    return until(
+      () => c.sent.slice(before).find(({ type }) => type === "session.commentary.append")?.content,
       "the status",
     );
-    return c.sent.at(-1)!.content!;
   };
   const active = await ask();
   expect(active).toContain("is in progress");
@@ -534,136 +384,6 @@ test("a status question during Brain work is answered from what the host already
   expect(c.trace()).not.toMatch(/private-|drawing/iu);
 });
 
-test("a handoff before, during or after the phrase never adds a second action", async () => {
-  for (const when of ["before", "during", "after"] as const) {
-    const c = await call();
-    c.speech("start");
-    if (when === "before") c.delegate("handoff");
-    c.mac.onInput = () => {
-      if (when === "during" && c.mac.inputs.length === 1) c.delegate("handoff");
-    };
-    c.hear("Scroll down.");
-    c.speech("end");
-    await until(() => c.outcomes().length > 0, "the scroll");
-    if (when === "after") c.delegate("handoff");
-    await Bun.sleep(80);
-    expect(c.outcomes()).toEqual(["Scrolled down."]);
-    expect(c.mac.inputs).toHaveLength(3);
-    expectNoBrain(c);
-  }
-});
-
-test("with Computer Use off a phrase sends nothing", async () => {
-  const c = await call({ on: false });
-  c.hear("Scroll down.");
-  await until(
-    () => c.sent.some(({ content }) => content?.includes("Computer Use is off")),
-    "the refusal",
-  );
-  await Bun.sleep(20);
-  expect(c.mac.inputs).toEqual([]);
-  expect(c.mac.captures).toBe(0);
-  expect(c.prompts).toEqual([]);
-});
-
-test("turning Computer Use off during a scroll stops the rest of it", async () => {
-  const c = await call();
-  const sent = Promise.withResolvers<void>();
-  c.mac.onInput = (count) => {
-    if (count !== 1) return;
-    c.computerUse(false);
-    return sent.promise;
-  };
-  expect(await c.ask("Scroll down a page.")).toBe("cancelled");
-  sent.resolve();
-  await Bun.sleep(40);
-  expect(c.mac.inputs).toHaveLength(1);
-  expect(c.outcomes()).toEqual(["cancelled"]);
-  expect(c.reports()).toEqual([]);
-  expect(c.prompts).toEqual([]);
-});
-
-test("Stop during a scroll prevents every later step, and a new phrase then works", async () => {
-  const c = await call();
-  c.state.intent = "cancel";
-  const stopped = Promise.withResolvers<void>();
-  c.mac.onInput = (count) => {
-    if (count !== 1) return;
-    c.speech("start");
-    c.hear("Stop.");
-    c.speech("end");
-    return stopped.promise;
-  };
-  expect(await c.ask("Scroll down a page.")).toBe("cancelled");
-  expect(c.judged).toEqual(["Scroll down a page.", "Stop."]);
-
-  // The first input has still not returned, so the next request has to wait for it.
-  c.mac.onInput = undefined;
-  c.hear("Scroll up.");
-  await Bun.sleep(60);
-  expect(c.mac.inputs).toEqual(scrolls("down", 1));
-  stopped.resolve();
-  await until(() => c.outcomes().length === 2, "the next scroll");
-  expect(c.outcomes()).toEqual(["cancelled", "Scrolled up."]);
-  expect(c.mac.inputs).toEqual([...scrolls("down", 1), ...scrolls("up", 3)]);
-  expect(c.prompts).toEqual([]);
-});
-
-test("speech before the input holds it until the caller has finished", async () => {
-  const c = await call();
-  c.state.intent = "none";
-  c.mac.onCapture = () => {
-    if (c.mac.captures === 1) c.speech("start");
-  };
-  c.hear("Next tab.");
-  await until(() => c.mac.captures > 0, "the first look");
-  await Bun.sleep(50);
-  expect(c.mac.inputs).toEqual([]);
-  c.hear("That's a nice photo.");
-  c.speech("end");
-  await until(() => c.outcomes().length > 0, "the held action");
-  expect(c.outcomes()).toEqual(["I sent that, but I couldn't tell whether it worked."]);
-  expect(c.mac.inputs).toHaveLength(1);
-  expect(c.prompts).toEqual([]);
-});
-
-test("speech inside a scroll holds the remaining steps and is never repeated", async () => {
-  const c = await call();
-  c.state.intent = "none";
-  c.mac.onInput = (count) => {
-    if (count === 1) c.speech("start");
-  };
-  c.hear("Scroll down a page.");
-  await until(() => c.mac.inputs.length > 0, "the first step");
-  await Bun.sleep(50);
-  expect(c.mac.inputs).toHaveLength(1);
-  c.hear("Nice photo.");
-  c.speech("end");
-  await until(() => c.outcomes().length > 0, "an outcome");
-  // The page moved and the caller spoke since, so the rest is not sent blind.
-  expect(c.mac.inputs).toHaveLength(1);
-  expect(c.outcomes()[0]).toStartWith("failed: ");
-  expect(c.reports().at(-1)!.content).toContain("couldn't confirm");
-  expect(c.prompts).toEqual([]);
-});
-
-test("a phrase during a running Mac task is judged as a correction", async () => {
-  const c = await call();
-  const release = Promise.withResolvers<void>();
-  c.mac.onCapture = () => release.promise;
-  c.hear("Read me the headline.");
-  await until(() => c.mac.captures > 0, "the running task");
-  c.state.intent = "desktop_followup";
-  c.hear("Scroll down.");
-  await Bun.sleep(60);
-  release.resolve();
-  await until(() => c.outcomes().length === 2, "both outcomes");
-  expect(c.judged).toEqual(["Read me the headline.", "Scroll down."]);
-  expect(c.outcomes()[0]).toBe("cancelled");
-  expect(c.prompts.at(-1)).toContain("Scroll down.");
-  expect(c.mac.inputs).toEqual([]);
-});
-
 /** A correction heard while the first request's prompt is still on its way to the operator. */
 async function correctDuringSend(refuseCancel = false) {
   const admitted = Promise.withResolvers<void>();
@@ -682,10 +402,11 @@ async function correctDuringSend(refuseCancel = false) {
   c.state.intent = "desktop_followup";
   c.hear("Scroll down.");
   await until(
-    () => rows("request").filter(({ status }) => status === "start").length === 2,
-    "the correction",
+    () =>
+      rows("request").filter(({ status }) => status === "start").length === 2 &&
+      rows("cancellation").length > 0,
+    "the correction to start cancelling the first request",
   );
-  await Bun.sleep(60);
   expect(c.reports()).toEqual([]);
   expect(rows("cancellation").map(({ status }) => status)).toEqual(["start"]);
   admitted.resolve();
@@ -707,174 +428,6 @@ test("a deferred cancel the operator refuses is not reported as cancelled", asyn
   expect(c.outcomes()).not.toContain("cancelled");
 });
 
-test("again repeats the last scroll while the same window is in front", async () => {
-  const c = await call();
-  await c.ask("Scroll down half a page.");
-  expect(await c.ask("Again.")).toBe("Scrolled down.");
-  expect(await c.ask("Again, please.")).toBe("Scrolled down.");
-  expect(c.mac.inputs).toEqual(scrolls("down", 12));
-  expectNoBrain(c);
-
-  c.mac.window = { ...c.mac.window, windowId: 21 };
-  expect(await c.ask("Again.")).toBe("The Brain answered.");
-  expect(c.mac.inputs).toHaveLength(12);
-  expect(c.judged).toEqual(["Scroll down half a page.", "Again.", "Again, please.", "Again."]);
-});
-
-test.each(["Next tab.", "Read me the headline."])("again does not follow %j", async (between) => {
-  const c = await call();
-  await c.ask("Scroll down.");
-  await c.ask(between);
-  const inputs = c.mac.inputs.length;
-  expect(await c.ask("Again.")).toBe("The Brain answered.");
-  expect(c.judged.at(-1)).toBe("Again.");
-  expect(c.mac.inputs).toHaveLength(inputs);
-});
-
-test("again does not reach past a phrase that the Brain had to take", async () => {
-  const c = await call();
-  await c.ask("Scroll down.");
-  c.mac.elements.push(element(1, "dialog"));
-  expect(await c.ask("Scroll up.")).toBe("The Brain answered.");
-  c.mac.elements.pop();
-  expect(await c.ask("Again.")).toBe("The Brain answered.");
-  expect(c.mac.inputs).toEqual(scrolls("down", 3));
-});
-
-test("a window that changes after the check sends nothing for again and goes to the Brain", async () => {
-  const c = await call();
-  await c.ask("Scroll down.");
-  const front = c.mac.preview();
-  c.mac.preview = () => front;
-  c.mac.window = { ...c.mac.window, windowId: 21 };
-  expect(await c.ask("Again.")).toBe("The Brain answered.");
-  expect(c.mac.inputs).toHaveLength(3);
-  expect(c.judged).toEqual(["Scroll down.", "Again."]);
-});
-
-test.each(["Go back.", "Forward.", "Reload.", "Next tab."])(
-  "%j is left to the judge unless a known app is in front",
-  async (text) => {
-    const c = await call();
-    c.mac.window = { ...c.mac.window, appId: "com.example.Unknown" };
-    expect(await c.ask(text)).toBe("The Brain answered.");
-    expect(c.judged).toEqual([text]);
-    expect(c.mac.inputs).toEqual([]);
-  },
-);
-
-test("Finder and Terminal have tabs but no pages", async () => {
-  for (const appId of ["com.apple.finder", "com.apple.Terminal"]) {
-    const c = await call();
-    c.mac.window = { ...c.mac.window, appId };
-    await c.ask("Next tab.");
-    expect(c.mac.inputs).toEqual([{ kind: "press_key", key: "Cmd+Shift+]" }]);
-    await c.ask("Go back.");
-    expect(c.mac.inputs).toHaveLength(1);
-    expect(c.judged).toEqual(["Next tab.", "Go back."]);
-  }
-});
-
-test("a phrase never drives Overseer's own window", async () => {
-  const c = await call();
-  c.mac.window = { ...c.mac.window, appId: "com.heliasar.overseer" };
-  expect(await c.ask("Scroll down.")).toBe("The Brain answered.");
-  expect(c.judged).toEqual(["Scroll down."]);
-  expect(c.mac.inputs).toEqual([]);
-});
-
-// The last look decides. When it doesn't fit, nothing was sent, so the same task goes on as usual.
-test.each<[string, string, (mac: Call["mac"]) => void]>([
-  [
-    "another app came to the front",
-    "Go back.",
-    (mac) => {
-      const front = mac.preview();
-      mac.preview = () => front;
-      mac.window = { ...mac.window, appId: "com.example.Unknown" };
-    },
-  ],
-  ["a dialog is open", "Scroll down.", (mac) => mac.elements.push(element(1, "dialog"))],
-  [
-    "the caller is editing a page",
-    "Go back.",
-    (mac) =>
-      mac.elements.push(
-        element(1, "text", { state_flags: ["focused"], semantic_actions: ["set_value"] }),
-      ),
-  ],
-  ["the page's fields are unknown", "Reload.", (mac) => void (mac.complete = false)],
-  ["no window has the focus", "Scroll down.", (mac) => void (mac.window.focused = false)],
-])("when %s, one Brain task takes the request", async (_name, text, change) => {
-  const c = await call();
-  change(c.mac);
-  await c.ask(text);
-  expect(c.mac.inputs).toEqual([]);
-  expect(c.prompts.length).toBeGreaterThan(0);
-  // Once read ahead while judged, and once more for the Brain's own turn.
-  expect(c.files.opened).toBe(2);
-  expect(c.outcomes()).toHaveLength(1);
-  expect(c.events().filter(({ type }) => type === "TaskAccepted")).toHaveLength(1);
-  const routes = c.rows().filter(({ kind }) => kind === "route");
-  expect(routes.map(({ operation }) => operation)).toEqual(["instant", "action"]);
-});
-
-test.each<[string, SkyOutcome, string]>([
-  [
-    "refused",
-    { kind: "refused", code: "PermissionRequired" },
-    "The Mac desktop service doesn't have the permission it needs.",
-  ],
-  [
-    "covered",
-    { kind: "refused", code: "ActionRequiresPhysicalInput", cause: "covered" },
-    "The Mac refused that input. I couldn't confirm the change.",
-  ],
-  ["uncertain", { kind: "unknown", code: "lost" }, "couldn't confirm the result"],
-])("a %s input is explained once and never handed to the Brain", async (_name, outcome, words) => {
-  const c = await call();
-  c.mac.onInput = () => outcome;
-  expect(await c.ask("Next tab.")).toStartWith("failed: ");
-  await Bun.sleep(40);
-  expect(c.mac.inputs).toHaveLength(1);
-  expectNoBrain(c);
-  expect(c.reports()).toHaveLength(1);
-  expect(c.reports()[0]!.content).toContain(words);
-});
-
-const tabs = (selected: number) => [
-  element(0, "window"),
-  ...[1, 2].map((index) =>
-    element(index, "tab", {
-      name: `Tab ${index}`,
-      state_flags: index === selected ? ["selected"] : [],
-    }),
-  ),
-];
-
-test("a picture that changed by itself does not prove where a key led", async () => {
-  const c = await call();
-  const unsure = "I sent that, but I couldn't tell whether it worked.";
-  c.mac.elements = tabs(1);
-  expect(await c.ask("Next tab.")).toBe(unsure);
-  expect(await c.ask("Go back.")).toBe(unsure);
-  c.mac.onInput = () => void (c.mac.elements = tabs(2));
-  expect(await c.ask("Next tab.")).toBe("Moved to the next tab.");
-  expectNoBrain(c);
-});
-
-test("reaching the end of a page is reported, not claimed as a scroll", async () => {
-  const c = await call();
-  c.mac.onInput = () => ({ kind: "confirmed", codes: ["ScrollBoundaryReached"] });
-  expect(await c.ask("Scroll down.")).toBe("It doesn't scroll any further that way.");
-  c.mac.onInput = () => ({ kind: "confirmed", codes: [] });
-  expect(await c.ask("Scroll down.")).toBe("I sent that, but nothing changed on screen.");
-  expectNoBrain(c);
-  // Nothing moved, so there is nothing to repeat.
-  expect(await c.ask("Again.")).toBe("The Brain answered.");
-});
-
-/** The Brain replies to its first request, so every picture it got was the host's. */
 function answerAtOnce({ brain, prompts }: Call) {
   brain.inspect((messages) => {
     prompts.push(JSON.stringify(messages));
@@ -890,20 +443,19 @@ const ahead = (c: Call) =>
     .map(({ status }) => status);
 
 test("the Mac is read while a request is judged, and the Brain starts from that one look", async () => {
-  using timers = stoppedClock();
   const c = await call();
   const verdict = Promise.withResolvers<TurnIntent>();
   c.state.intent = verdict.promise;
   answerAtOnce(c);
   c.hear("Tidy up the private drawing.");
-  await timers.until(() => c.mac.pictures.length === 1, "the early look");
+  await until(() => c.mac.pictures.length === 1, "the early look");
   await timers.pass(20);
   // Nobody has decided what she wants yet, so nothing has been asked, saved or logged.
   expect(c.prompts).toEqual([]);
   expect(c.events().filter(({ taskId }) => taskId)).toEqual([]);
 
   verdict.resolve("desktop");
-  await timers.until(() => c.outcomes().length > 0, "the answer");
+  await until(() => c.outcomes().length > 0, "the answer");
   expect(c.prompts).toHaveLength(1);
   expect(c.prompts[0]).toContain("private-window");
   expect(c.mac.captures).toBe(1);
@@ -925,7 +477,6 @@ test.each<[string, (c: Call, decide: (intent: TurnIntent) => void) => void | Pro
   c.state.intent = verdict.promise;
   c.hear("What a private day this was.");
   await until(() => c.mac.pictures.length === 1, "the early look");
-  await Bun.sleep(5);
   await end(c, verdict.resolve);
   await until(() => ahead(c).length === 2, "the look to end");
   await until(() => erased(c), "the picture to be erased");
@@ -1083,7 +634,6 @@ test("nothing is read early with Computer Use off", async () => {
   c.state.intent = "none";
   c.hear("What a private day this was.");
   await until(() => c.judged.length > 0, "the verdict");
-  await Bun.sleep(20);
   expect(ahead(c)).toEqual([]);
   expect(c.mac.captures).toBe(0);
 });

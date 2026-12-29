@@ -399,8 +399,6 @@ When you start speaking, Kate holds new input while she listens. Ask for progres
 
 Kate cannot type into web pages in Safari. Safari does not report whether a text box is protected, and Sky CUA refuses input it cannot check. Use a Chromium browser such as Brave or Chrome for forms and web apps.
 
-With `OVERSEER_DESKTOP_PHRASES=1`, a few exact requests run without a model call while Computer Use is on: scroll up or down, optionally by a page or half a page, next tab, previous tab, back, forward, reload and again. Back, forward and reload need a known browser in front. Tabs also work in Finder and Terminal. Again repeats a scroll that came right before, in the same window. Only the case, outer punctuation, “please” and Kate's name are ignored. Kate handles any other wording, an open dialog or a request during other work as usual.
-
 The released Mac app keeps a private [local diagnostics log](docs/diagnostics-log.md) of its calls, with their transcripts and tool results, to explain failures. Nothing sends it anywhere. Set `OVERSEER_DIAGNOSTICS=0` to turn it off.
 
 **Move a file from Finder.** With Computer Use on, bring the folder that contains
@@ -609,6 +607,10 @@ If the picker fails, times out or returns an uncertain or unlisted choice, the
 session's effort stays in effect. Follow-ups, retries and recovery reuse that
 decision without another pick. The next task starts from the session setting.
 
+### Book on a website for a goal
+
+Once you agree that Kate can book for a goal, she can reserve a table or appointment on the site you chose or at a venue you left to her. A free reservation needs no purchase permission. For a charge, deposit or card guarantee, the booking and your permission to buy must both cover the offer. Kate asks you to handle sign-ins and human checks. If the answer gets lost, she keeps the checkout tab open and checks the page or a confirmation before trying again.
+
 ### Public web search in owner conversations
 
 On direct owner requests, Brain can use `public_web_search` and `public_web_fetch` for current facts such as a restaurant menu. Search uses Brave when `BRAVE_SEARCH_API_KEY` is set and [OpenAI web search](https://developers.openai.com/api/docs/guides/tools-web-search) with the existing `OPENAI_API_KEY` otherwise. Each OpenAI lookup allows one paid web search plus model tokens. Only the public query goes to the search provider. The reader follows public HTTPS links on request and extracts text from PDFs with PDFKit on macOS or `/usr/bin/pdftotext` on Linux. Scanned pages require another source. The owner is never asked about an address, neither for a page that Kate reads nor for a link that she opens on their device (decided on 26 December 2026). Public pages, searches, places and the weather restrict nothing.
@@ -758,7 +760,6 @@ Overseer sets speech wake at Live's default threshold of 0.5 when opening the ca
 | `OVERSEER_RECORD_CALLS_DIR`  | Record every OpenAI call. OpenAI stores it for 30 days; a stereo WAV (user left, assistant right) is saved here after hang-up. Off unless set.                                                                                                                                                                                        |
 | `OVERSEER_REGISTER_ROUTING`  | Set to `0` to turn register routing off. On by default: after each user turn the Decisions API judges whether the user is flirting, chatting, asking for work or upset, and when that changes the voice model gets one standing instruction on how to pitch itself.                                                                   |
 | `OVERSEER_MESSAGE_CHECK`     | Set to `0` to turn off the check that a [message](#messages-to-other-people) is what you asked for. On by default.                                                                                                                                                                                                                    |
-| `OVERSEER_DESKTOP_PHRASES`   | Set to `1` on `overseerd` to run a few exact spoken scroll, tab and browser requests without a Brain turn while Computer Use is on. Off by default.                                                                                                                                                                                   |
 | `OVERSEER_BACKGROUND_CHECKS` | Set to `0` to turn background look-ups off. On by default.                                                                                                                                                                                                                                                                            |
 | `OVERSEER_CODE_EAR`          | Set to `0` to stop checking codes said aloud. On by default: when the voice says a code or long number, the daemon sends those few seconds of its own voice to OpenAI transcription and has it correct a digit, or a letter spelled with a word, that came out wrong. The other person's voice is not sent, and the clip is not kept. |
 | `OVERSEER_WHATSAPP_UNREAD`   | Set to `0` to skip the read-only startup check. On by default with the WhatsApp plugin enabled.                                                                                                                                                                                                                                       |

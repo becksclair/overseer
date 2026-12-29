@@ -3,7 +3,6 @@ import {
   type ObjectiveGrant,
   type PurchaseTerms,
 } from "@overseer/protocol";
-import { DESKTOP_PHRASES, isDesktopPhraseName, type DesktopPhrase } from "./desktop-phrases.ts";
 import { LiveCreditsExhausted } from "./live-session-rate-limit.ts";
 import type { AskedOn } from "./prompts/open-work.ts";
 import { readMeteredResponse, type UsageObserver, type UsageOwner } from "./request-usage.ts";
@@ -97,6 +96,8 @@ export type JobsVerdict = {
   isLikelyOwn?: boolean;
   /** Something else is to be done as well, which a mere stop would lose. */
   asksMore: boolean;
+  /** Only part of the call's own job was withdrawn. */
+  isPartial?: boolean;
   /** The turn also gives or corrects what is kept for the owner, and goes on for that. */
   isCorrection?: boolean;
   /** She is clearly only to be quiet, or it is said to somebody else. Asked with `isOwnOnly`. */
@@ -117,6 +118,8 @@ export type TurnIntentRequest = {
   dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>;
   /** The instruction of the task running for this call, if one is. */
   activeTask?: string;
+  /** A handoff after a stop. The assistant may still be speaking. */
+  interrupted?: { request: string; stop: string; reply: string };
   /** With no task running, the request that could not start and is offered or waiting to run. */
   waitingTask?: WaitingTask;
   /**
@@ -169,11 +172,7 @@ export type TurnIntentRequest = {
   ownerBriefingCovers?: readonly OwnerBriefingArea[];
   /** Today's plans settle the whole turn. Returns whether the call holds them as they are now. */
   onKnownPlans?: () => boolean;
-  /** The host can run a simple front-window command itself, so the judge also names one. */
-  desktopPhrases?: boolean;
-  /** Receives the simple command a `desktop` turn asks for, when the judge is confident. */
   onLookupMode?: (mode: "ordinary" | "fresh" | "poll") => void;
-  onDesktopPhrase?: (phrase: DesktopPhrase) => void;
   /** Something stops messages from going out now. Called when this turn asks for one to be sent. */
   onSendsMessage?: () => void;
   /**
@@ -497,6 +496,32 @@ const WHICH_JOB = (jobs: readonly Job[], isAsked: boolean): Question => ({
     },
   ],
 });
+/** Whether the call's job still has something to do is separate from which job is meant. */
+const WHAT_REMAINS = (request: string): Question => ({
+  name: "what_remains",
+  instructions: `Does the user stop this entire job, or only part? This job alone, in order: ${JSON.stringify(request)}. Compare their last turn with ALL the requests still wanted. Only requests still open count. Remove requests previously dropped. Count no other job.`,
+  choices: [
+    {
+      value: "whole",
+      description:
+        "Everything. The user stops work in general, stops the only thing requested, or drops the last thing still wanted.",
+    },
+    {
+      value: "part",
+      description:
+        "Only part. The user names a particular subject to drop and this same job still has requests about other subjects. Those stand even if the user does not repeat them.",
+    },
+  ],
+});
+/** A list of specific withdrawals can cover the job just as fully as a general stop. */
+const DROPPED = (request: string, words: string): Question => ({
+  name: "dropped",
+  instructions: `For each request in ${JSON.stringify(request)}, identify the part of ${JSON.stringify(words)} that calls it off. Can you match them all?`,
+  choices: [
+    { value: "all", description: "Yes, all requests are called off." },
+    { value: "some", description: "No, some are not accounted for." },
+  ],
+});
 const ASKS_MORE: Question = {
   name: "asks_more",
   instructions: "Which of these does the user's last turn hold?",
@@ -547,19 +572,29 @@ const stopChance = (stops: TurnAnswer | undefined) =>
   (stops?.probabilities.job ?? 0) + (stops?.probabilities.unsaid ?? 0);
 function jobsVerdict(
   jobs: readonly Job[],
-  [stops, which, more, talk]: readonly (TurnAnswer | undefined)[],
+  [stops, which, more, ...rest]: readonly (TurnAnswer | undefined)[],
+  isOwnOnly: boolean | undefined,
 ): JobsVerdict | undefined {
   if (!stops) return;
+  const talk = isOwnOnly ? rest.shift() : undefined;
+  const [remains, dropped] = rest;
   const isNamed = !!which && which.confidence >= WHICH_MIN_CONFIDENCE && which.choice !== "open";
   // Where nothing else runs, a stop without more is for what this call asked for.
   const isPlain = jobs.length === 1 && jobs[0]!.isCalls === true;
+  const named = isPlain
+    ? jobs
+    : isNamed
+      ? jobs.filter((_, index) => which.choice === "all" || which.choice === `job_${index + 1}`)
+      : "unclear";
   return {
     chance: stopChance(stops),
-    which: isPlain
-      ? jobs
-      : isNamed
-        ? jobs.filter((_, index) => which.choice === "all" || which.choice === `job_${index + 1}`)
-        : "unclear",
+    which: named,
+    isPartial:
+      remains?.choice === "part" &&
+      dropped?.choice !== "all" &&
+      named !== "unclear" &&
+      named.length === 1 &&
+      isGivenWords(named[0]!),
     isLikelyOwn: jobs.some(
       (job, index) => isGivenWords(job) && which?.choice === `job_${index + 1}`,
     ),
@@ -591,6 +626,14 @@ export function settleStop(
     isOwnOnly: boolean;
   },
 ): { intent: TurnIntent; stops?: Stops } {
+  if (
+    isNow.isWorking &&
+    !isNow.isForMac &&
+    about?.isPartial &&
+    !about.isAboutTalk &&
+    (intent === "cancel" || intent === "steer" || (isAside(intent) && about.chance >= SURE_STOP))
+  )
+    return { intent: "steer", stops: "nothing" };
   if (isNow.isOwnOnly && !about?.isCorrection) {
     const isDoubtful = intent === "cancel" && !!about && about.chance < LIKELY_STOP;
     if (!isDoubtful || isNow.isForMac) return { intent };
@@ -945,8 +988,9 @@ const CLEAR_REQUESTS = new Set([
   "resume",
   "queue",
 ]);
-const isGoAhead = (reply: TurnAnswer | undefined) =>
-  reply?.choice === "goes_ahead" && reply.confidence >= GOES_AHEAD_MIN_CONFIDENCE;
+export const isGoAhead = (reply: TurnAnswer["reply"]) =>
+  (reply?.choice === "goes_ahead" || reply?.choice === "retry") &&
+  reply.confidence >= GOES_AHEAD_MIN_CONFIDENCE;
 
 /**
  * The words wait for the judge, and there is no second try. Of 4,901 recorded turns, 20 had no answer
@@ -955,7 +999,6 @@ const isGoAhead = (reply: TurnAnswer | undefined) =>
 const TURN_TIMEOUT_MS = 8_000;
 const HANGUP_MIN_CONFIDENCE = 0.7;
 const ANALYSIS_MIN_CONFIDENCE = 0.7;
-const DESKTOP_PHRASE_MIN_CONFIDENCE = 0.75;
 const BRIEFED_DELEGATE_MIN_CONFIDENCE = 0.75;
 
 const HANGUP_CHOICE: Choice = {
@@ -1294,24 +1337,48 @@ export async function decide(
 }
 
 /**
- * What the last turn does with what she said right before it. Not asked when anything of the
- * caller's came in between, so that one answer is not taken up twice.
+ * What the last turn does with what she said right before it. After an interruption the handoff
+ * can be for a promise still being made, even if the caller got a word in between.
  */
 async function judgeReply(
   options: DecisionsOptions,
-  dialogue: TurnIntentRequest["dialogue"],
-  signal?: AbortSignal,
+  { dialogue, signal, interrupted, kept }: TurnIntentRequest,
 ): Promise<TurnAnswer | undefined> {
   const before = dialogue.slice(0, -1);
   const hers = before.slice(before.findLastIndex(({ role }) => role !== "assistant") + 1);
-  if (!hers.length) return;
+  if (!hers.length && !interrupted) return;
+  const input: Message[] = interrupted
+    ? [
+        {
+          role: "developer",
+          text: [
+            "A voice call. A job that may contain several requests stopped. The assistant just handed work over again.",
+            `Requests and edits from the user: ${JSON.stringify(interrupted.request)}`,
+            `What the user called off: ${JSON.stringify(interrupted.stop)}`,
+            `Currently saved: ${JSON.stringify(kept)}`,
+            ...dialogue.map(({ role, text }) => `${role}: ${JSON.stringify(text)}`),
+            ...(interrupted.reply ? [`assistant: ${JSON.stringify(interrupted.reply)}`] : []),
+          ].join("\n"),
+        },
+      ]
+    : [{ role: "developer", text: REPLY_CONTEXT }, ...hers, ...dialogue.slice(-1)];
+  const question = interrupted
+    ? {
+        name: "reply",
+        instructions:
+          "What do the last words of the assistant and the user settle about work left to do? Choose other for news of something already done, or work the user withdrew.",
+        choices: [
+          {
+            value: "retry",
+            description:
+              "The assistant is taking care of a specific unfinished request that the user still wants. This includes putting right an edit the stopped job did not save, even across a brief acknowledgement.",
+          },
+          ...REPLY.choices,
+        ],
+      }
+    : REPLY;
   try {
-    const [answer] = await decideWithConfidence(
-      options,
-      [{ role: "developer", text: REPLY_CONTEXT }, ...hers, ...dialogue.slice(-1)],
-      [REPLY],
-      signal,
-    );
+    const [answer] = await decideWithConfidence(options, input, [question], signal);
     return answer;
   } catch (error) {
     if (!signal?.aborted) options.onError?.(error);
@@ -1350,6 +1417,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     {
       dialogue,
       activeTask,
+      interrupted,
       waitingTask,
       stoppable,
       allowVisual,
@@ -1371,8 +1439,6 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       ownerBriefingCovers,
       onKnownPlans,
       analysis,
-      desktopPhrases,
-      onDesktopPhrase,
       onSendsMessage,
       hiddenReply,
       onAsksNoState,
@@ -1395,6 +1461,8 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       );
     // The turn is judged as on any call with work, if there is nothing else that it could mean.
     const listed = stoppable?.isOwnOnly ? undefined : stoppable;
+    const running = activeTask && stoppable?.jobs.find((job) => isGivenWords(job) && !job.isHeld);
+    const revised = running && stoppable?.isOwnOnly && activeTask !== running.request;
     const enter = analysis === "available" ? [ANALYSIS_CHOICE] : [];
     const activeChoices = [
       ...ACTIVE_CHOICES,
@@ -1519,6 +1587,16 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     const beside = cameraOn ? "camera" : desktopMode || computerShared ? "computer" : undefined;
     const askShown = allowVisual && screenOffered ? beside : undefined;
     const heard: Message[] = [...dialogue];
+    if (interrupted)
+      heard.splice(-1, 0, {
+        role: "developer",
+        text: `The previous job stopped at the user's request: ${JSON.stringify(interrupted.stop)}. What does the user ask for now? Acknowledging a promise or chatting does not itself ask for work. Judge the user's last turn separately from earlier edits.`,
+      });
+    if (revised && !desktopMode && !askShown)
+      heard.splice(-1, 0, {
+        role: "developer",
+        text: "Judge only what the user asks now. Earlier edits are already with the running job. Choose cancel when the user gives up work, even part of it. Requests already called off are no longer running. Stopping work in progress leaves saved arrangements alone unless the user asks to change them too. Acknowledging an edit does not ask for it again.",
+      });
     // Said where it happened, because what she points at is often what she has just shared.
     if (askShown)
       heard.splice(-saidSinceOffer, 0, {
@@ -1671,8 +1749,18 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     }
     const judgeJobs = async (knowsKept = false): Promise<Array<TurnAnswer | undefined>> => {
       if (!stoppable) return [];
-      const { jobs, unclear, name, isOwnOnly } = stoppable;
+      const { unclear, name, isOwnOnly } = stoppable;
+      // When choosing between jobs, keep their original names. The scope question gets all edits.
+      const jobs = revised
+        ? stoppable.jobs.map((job) => (job === running ? { ...job, request: activeTask } : job))
+        : stoppable.jobs;
       const isAsked = unclear !== undefined;
+      const context: Message[] = [...dialogue];
+      if (jobs.length === 1 && jobs[0]?.by && jobs[0].request)
+        context.splice(-1, 0, {
+          role: "developer",
+          text: `The assistant is still doing this for the user: ${JSON.stringify(jobs[0].request)}. The user can drop it by subject without naming the helper, even amid other talk. Does the following turn call that work off?`,
+        });
       try {
         return await decideWithConfidence(
           { ...options, owner },
@@ -1689,9 +1777,17 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                   : ""
               }`,
             },
-            ...dialogue,
+            ...context,
           ],
-          [STOPS(isAsked), WHICH_JOB(jobs, isAsked), ASKS_MORE, ...(isOwnOnly ? [ABOUT_TALK] : [])],
+          [
+            STOPS(isAsked),
+            WHICH_JOB(jobs, isAsked),
+            ASKS_MORE,
+            ...(isOwnOnly ? [ABOUT_TALK] : []),
+            ...(running && activeTask
+              ? [WHAT_REMAINS(activeTask), DROPPED(activeTask, dialogue.at(-1)?.text ?? "")]
+              : []),
+          ],
           signal,
         );
       } catch (error) {
@@ -1709,7 +1805,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       changed?: (verdict: JobsVerdict) => Partial<JobsVerdict>,
     ) => {
       if (!stoppable) return;
-      const verdict = jobsVerdict(stoppable.jobs, answers);
+      const verdict = jobsVerdict(stoppable.jobs, answers, stoppable.isOwnOnly);
       giveVerdict(verdict && { ...verdict, ...changed?.(verdict) });
     };
     const judgedJobs = listed ? judgeJobs() : undefined;
@@ -1718,7 +1814,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     // each has a reading of its own.
     const judgedReply =
       askIfAsked && !desktopMode && !hiddenReply && !waitingTask
-        ? judgeReply(turnOptions, dialogue, signal)
+        ? judgeReply(turnOptions, { dialogue, signal, interrupted, kept })
         : undefined;
     const saved: Message[] = kept?.length
       ? [
@@ -1893,25 +1989,6 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                 : "What does the user's last turn ask for?",
             choices,
           },
-          ...(desktopMode === "on" && desktopPhrases
-            ? [
-                {
-                  name: "instant",
-                  instructions:
-                    "Does the final utterance ask only for one of these simple actions on the front window, with nothing else to decide? A request that names a target, needs reading the screen, asks for several steps, or answers a question the assistant asked about which way to go is none.",
-                  choices: [
-                    {
-                      value: "none",
-                      description: "Anything else, including a question or an unclear request.",
-                    },
-                    ...Object.entries(DESKTOP_PHRASES).map(([value, { description }]) => ({
-                      value,
-                      description,
-                    })),
-                  ],
-                },
-              ]
-            : []),
           ...(desktopMode && onLookupMode
             ? [
                 {
@@ -2085,7 +2162,6 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         );
       if (sends?.choice === "yes" && sends.confidence >= SENDS_MESSAGE_MIN_CONFIDENCE)
         onSendsMessage?.();
-      const instant = desktopMode === "on" && desktopPhrases ? additional.shift() : undefined;
       const lookup = additional[0];
       if (
         desktopMode &&
@@ -2184,14 +2260,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       }
       if (desktopMode === "read" && !ordinaryContext && answer.choice === "unsure")
         return "desktop_unclear";
-      if (
-        choice === "desktop" &&
-        instant &&
-        isDesktopPhraseName(instant.choice) &&
-        instant.confidence >= DESKTOP_PHRASE_MIN_CONFIDENCE
-      )
-        onDesktopPhrase?.(DESKTOP_PHRASES[instant.choice].phrase);
-      if (reply?.choice === "goes_ahead") {
+      if (reply?.choice === "goes_ahead" || reply?.choice === "retry") {
         onThreshold?.("GOES_AHEAD_MIN_CONFIDENCE", GOES_AHEAD_MIN_CONFIDENCE);
         if (isGoAhead(reply)) return activeTask ? "steer" : "delegate";
       }

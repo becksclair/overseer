@@ -31,7 +31,7 @@ import {
   type TurnRef,
 } from "@overseer/protocol";
 import { z } from "zod";
-import { ObjectiveBookings, type BookingReports } from "./objective-bookings.ts";
+import { ObjectiveBookings, forgetPageOffers, type BookingReports } from "./objective-bookings.ts";
 import { ObjectiveGrants, checkWithdrawals } from "./objective-grants.ts";
 import {
   ObjectivePurchases,
@@ -920,6 +920,9 @@ export class ObjectiveStore {
         updatedAt: now,
         updatedBy: "overseer",
       };
+      // Retire only warnings in a deliverable message before deciding whether another receipt is due.
+      if (check.reportedBookings?.length && !isRemoved && !isDiscarded)
+        this.bookings.reported(id, check.reportedBookings);
       if (check.toOwner && !isRemoved && !isDiscarded) {
         const sent = newEvidence(
           { text: "Sent to the owner: " + check.toOwner, sources: [] },
@@ -1186,6 +1189,7 @@ export type CheckRecord = {
   paymentAttempt?: string;
   revisitAt?: string;
   reported?: boolean;
+  reportedBookings?: BookingReports;
   unfinished?: Objective["unfinished"];
   /** It was cut off rather than tried, so the first time it is made up for at once. */
   isInterrupted?: boolean;
@@ -1509,13 +1513,10 @@ function forget(
   const canStillBeRead = (turn: TurnRef) => availableSource(database, turn);
   const kept = withoutTurns(objective, (turn) => gone.has(turnKey(turn)), now, canStillBeRead);
   const hidden = new Set(context.map(turnKey));
-  const cleaned = withoutTurns(
-    kept,
-    (turn) => hidden.has(turnKey(turn)),
-    now,
-    canStillBeRead,
-    true,
-  );
+  let cleaned = withoutTurns(kept, (turn) => hidden.has(turnKey(turn)), now, canStillBeRead, true);
+  // A checkout offer can repeat the owner's words. Keep the attempt to prevent a second click.
+  if (context.length || (cleaned.isUnconfirmed && !objective.isUnconfirmed))
+    cleaned = forgetPageOffers(database, cleaned);
   if (context.length && !cleaned.isUnconfirmed) {
     // Match a quoted reply or an uncertain send without retaining the original words.
     const remember = database.query(
