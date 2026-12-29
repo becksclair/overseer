@@ -73,7 +73,15 @@ const diagramTheme = `<style>:root {
   background: var(--pele-bg);
 }</style>`;
 
-function Diagram({ code, fallback }: { code: string; fallback: ReactNode }) {
+function Diagram({
+  code,
+  fallback,
+  options,
+}: {
+  code: string;
+  fallback: ReactNode;
+  options: ChatTimelineOptions;
+}) {
   const [image, setImage] = useState<{ source: string; url: string } | "failed">();
   useEffect(() => {
     let alive = true;
@@ -117,7 +125,7 @@ function Diagram({ code, fallback }: { code: string; fallback: ReactNode }) {
         Rendering diagram…
       </span>
     );
-  return <PreviewableImage url={image.url} title="Mermaid diagram" />;
+  return <PreviewableImage url={image.url} title="Mermaid diagram" options={options} />;
 }
 
 function Fence({
@@ -234,7 +242,7 @@ function Fence({
         )}
         <CopyButton label="Copy code" value={() => code} />
       </div>
-      {diagram && !source ? <Diagram code={code} fallback={content} /> : content}
+      {diagram && !source ? <Diagram code={code} fallback={content} options={options} /> : content}
     </div>
   );
 }

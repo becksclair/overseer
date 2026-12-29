@@ -29,6 +29,8 @@
     "./conversation": "./src/chat/conversation.ts",
     "./leg-connection": "./src/chat/leg-connection.ts",
     "./draft": "./src/chat/draft.ts",
+    "./chat-model": "./src/chat/model.ts",
+    "./media-file-name": "./src/chat/media-file-name.ts",
     "./outbox": "./src/chat/outbox.ts",
     "./own-work": "./src/chat/own-work.ts",
     "./attention": "./src/chat/attention.ts",

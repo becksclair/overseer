@@ -1670,6 +1670,19 @@ const chatTimeline = mountChatTimeline(timeline, {
   composer: element(".composer"),
   searchButton: element("#search-chat"),
   resolveAssetUrl: assetUrl,
+  mediaActions(media) {
+    const { hasShareMenu, save, share, copy } = window.overseer.media;
+    const isVideo = media.mime?.startsWith("video/") ?? false;
+    return [
+      { label: "Save", icon: "save", run: save },
+      ...(hasShareMenu
+        ? [{ label: "Share", icon: "share", run: share } as const]
+        : // No system clipboard takes a video.
+          isVideo
+          ? []
+          : [{ label: "Copy image", icon: "copy", run: copy } as const]),
+    ];
+  },
   githubPreview: (href) => window.overseer.githubPreview(href),
   assistantName: "Kate",
   onPinnedChange: (pinned) => {

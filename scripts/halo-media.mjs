@@ -1,0 +1,91 @@
+// The picture that the owner opens in the chat, and what the device can do with it.
+import assert from "node:assert/strict";
+import { createFakeConversation } from "../packages/ui/src/chat/conversation-fixture.ts";
+import { OWN } from "./halo-one-conversation.mjs";
+
+const pictures = {
+  "https://pictures.invalid/portrait.jpg": "packages/ui/src/media/kate.jpg",
+  "https://pictures.invalid/tablet.png": "docs/design/halo/call-tablet.png",
+};
+
+/** Runs in the page after the other stand-ins: a device that keeps what it is asked to do. */
+export function installMedia() {
+  const asked = (window.qaMedia = { asked: [] });
+  const act = (name, said) => async (media) => {
+    asked.asked.push({ name, ...media });
+    if (asked.refuses) throw new Error(asked.refuses);
+    return said;
+  };
+  if (window.overseer) {
+    const media = {
+      hasShareMenu: false,
+      save: act("save", "Saved to Downloads"),
+      copy: act("copy", "Copied"),
+    };
+    window.overseer = new Proxy(window.overseer, {
+      get: (target, key) => (key === "media" ? media : target[key]),
+    });
+    return;
+  }
+  const bridge = window.Capacitor;
+  const methods = ["save", "share"].map((name) => ({ name, rtype: "promise" }));
+  bridge.PluginHeaders.push({ name: "ChatMedia", methods });
+  const shared = bridge.nativePromise;
+  bridge.nativePromise = (plugin, method, options) =>
+    plugin === "ChatMedia" ? act(method)(options) : shared(plugin, method, options);
+}
+
+export const proveMedia =
+  (second, said) =>
+  async (page, { served, theme, picture, name }) => {
+    for (const [url, path] of Object.entries(pictures))
+      await page.route(url, (route) => route.fulfill({ path }));
+    await page.addInitScript(installMedia);
+    const daemon = createFakeConversation({ leg: { sessionId: OWN } });
+    const [portrait, tablet] = Object.keys(pictures);
+    const drawing = "```mermaid\nflowchart LR\n  A[Ferry] --> B[Islay]\n```";
+    const text = `Two pictures:\n\n![Portrait](${portrait})\n\n![Tablet](${tablet})\n\n${drawing}`;
+    daemon.ask(OWN, "Show me both", text);
+    served.serve(daemon);
+    await page.reload();
+
+    const viewer = page.getByRole("dialog");
+    const button = (label) => viewer.getByRole("button", { name: label, exact: true });
+    const note = viewer.getByRole("status");
+    const asked = () => page.evaluate(() => window.qaMedia.asked);
+    await page.getByRole("button", { name: "Expand Portrait" }).click();
+    await button("Save").click();
+    await note.filter({ hasText: said }).waitFor();
+    await button("Next image").click();
+    await button(second).click();
+    await page.waitForFunction(() => window.qaMedia.asked.length === 2);
+    assert.deepEqual(
+      (await asked()).map((media) => [media.name, media.url, media.title]),
+      [
+        ["save", portrait, "Portrait"],
+        [second.split(" ")[0].toLowerCase(), tablet, "Tablet"],
+      ],
+    );
+
+    // No gallery shows SVG, and the other side cannot read an address of this page.
+    await button("Next image").click();
+    await button("Save").click();
+    await page.waitForFunction(() => window.qaMedia.asked.length === 3);
+    assert.match((await asked()).at(-1).url, /^data:image\/png;base64,.{500}/);
+    await note.filter({ hasText: said }).waitFor();
+    await button("Next image").click();
+
+    const refusal = "Not saved. Check the connection and the free space, then try again.";
+    for (const appearance of ["light", "dark"]) {
+      await theme(appearance);
+      await page.evaluate(() => (window.qaMedia.refuses = undefined));
+      await button("Save").click();
+      await note.filter({ hasText: said }).waitFor();
+      await picture(`media-${name}-${appearance}`);
+      await page.evaluate((message) => (window.qaMedia.refuses = message), refusal);
+      await button("Save").click();
+      await note.filter({ hasText: refusal }).waitFor();
+      await picture(`media-${name}-${appearance}-failed`);
+    }
+    await button("Close preview").click();
+  };

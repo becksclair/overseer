@@ -9,12 +9,15 @@ import android.provider.MediaStore;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 
 /** Writes files into the shared storage of the phone. An app needs no permission for files of its own. */
 final class PhoneFiles {
     enum Place { GALLERY, DOWNLOADS }
 
     private static final String ALBUM = "Overseer";
+    private static final DateTimeFormatter NOW = DateTimeFormatter.ofPattern("yyyy-MM-dd HH.mm.ss.SSS");
 
     private PhoneFiles() {}
 
@@ -25,7 +28,7 @@ final class PhoneFiles {
 
     /**
      * Returns once the whole file is there. Until then no other app sees it, and a failure leaves nothing behind.
-     * A name that is taken gets a number, so a file that was saved before stays as it is. The caller closes `bytes`.
+     * A name that is taken gets a number or the time, so a file that was saved before stays as it is. The caller closes `bytes`.
      */
     static Uri save(Context context, String filename, String mime, InputStream bytes, Place place) throws IOException {
         Uri collection;
@@ -62,7 +65,15 @@ final class PhoneFiles {
             }
             ContentValues done = new ContentValues();
             done.put(MediaStore.MediaColumns.IS_PENDING, 0);
-            if (files.update(file, done, null, null) != 1) throw new IOException("The phone did not keep the file");
+            int kept;
+            try {
+                kept = files.update(file, done, null, null);
+            } catch (IllegalStateException noNumberLeft) {
+                // Android numbers only some 30 files of one name.
+                done.put(MediaStore.MediaColumns.DISPLAY_NAME, LocalDateTime.now().format(NOW) + " " + filename);
+                kept = files.update(file, done, null, null);
+            }
+            if (kept != 1) throw new IOException("The phone did not keep the file");
             saved = true;
             return file;
         } catch (RuntimeException refused) {

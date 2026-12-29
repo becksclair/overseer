@@ -102,6 +102,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(SecureCredentialPlugin.class);
         registerPlugin(AssistantScreenPlugin.class);
         registerPlugin(CallAudioPlugin.class);
+        registerPlugin(ChatMediaPlugin.class);
         registerPlugin(LiveCameraPlugin.class);
         registerPlugin(NativeOpenAiMediaPlugin.class);
         registerPlugin(PhoneLineControlPlugin.class);

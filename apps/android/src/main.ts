@@ -70,7 +70,9 @@ import {
   type AcceptanceTaskEvent,
 } from "./acceptance-task-events.ts";
 import { mountChatPreferences, mountChatTimeline } from "@overseer/ui/chat";
+import type { MediaAction, OpenMedia } from "@overseer/ui/chat-model";
 import { createConversation, type Reach } from "@overseer/ui/conversation";
+import { mediaFileName } from "@overseer/ui/media-file-name";
 import { createSeenReporter } from "@overseer/ui/seen-reporter";
 import { createAttentionReporter } from "@overseer/ui/attention";
 import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer/ui/voice-defaults";
@@ -376,6 +378,10 @@ type NativeBridge = {
 
 const isIPad = Capacitor.getPlatform() === "ios";
 const Native = registerPlugin<NativeBridge>("SecureCredential");
+const ChatMedia = registerPlugin<{
+  save(media: { url: string; title: string }): Promise<void>;
+  share(media: { url: string; title: string }): Promise<void>;
+}>("ChatMedia");
 const Screen = registerPlugin<{
   status(): Promise<AssistantScreenStatus>;
   setEnabled(options: { enabled: boolean }): Promise<void>;
@@ -1241,6 +1247,35 @@ const presentCaption = createCaptionPresenter((label) => {
 const assetOrigin = isIPad ? "overseer-asset://chat" : "https://overseer-assets.invalid";
 const assetUrl = (id: string, sessionId?: string) =>
   `${assetOrigin}/${encodeURIComponent(sessionId ?? "")}/${encodeURIComponent(id)}`;
+const androidMediaActions: MediaAction[] = [
+  {
+    label: "Save",
+    icon: "save",
+    async run({ url, title }) {
+      await ChatMedia.save({ url, title });
+      return "Saved to the gallery";
+    },
+  },
+  {
+    label: "Share",
+    icon: "share",
+    async run({ url, title }) {
+      await ChatMedia.share({ url, title });
+      return undefined;
+    },
+  },
+];
+/** The share sheet of the iPad also saves. The app can give it only files of the chat. */
+function iPadMediaActions({ url, title, mime }: OpenMedia): MediaAction[] {
+  if (!url.startsWith(`${assetOrigin}/`)) return [];
+  const [sessionId, assetId] = url
+    .slice(assetOrigin.length + 1)
+    .split("/")
+    .map(decodeURIComponent);
+  const filename = mediaFileName(title, mime);
+  const share = () => Native.saveChatAsset({ sessionId: sessionId!, assetId: assetId!, filename });
+  return [{ label: "Share", icon: "share", run: () => share().then(() => undefined) }];
+}
 /** The owner cannot see new messages behind settings or a dialog. */
 const isChatInView = () =>
   chatDrawer.dataset.open === "true" &&
@@ -1292,6 +1327,7 @@ const chatTimeline = mountChatTimeline(conversation, {
     () => voiceCall.phase === "active",
   ),
   sceneActivity,
+  mediaActions: isIPad ? iPadMediaActions : () => androidMediaActions,
   downloadAsset: (asset, sessionId) => {
     if (!sessionId) return;
     void Native.saveChatAsset({
