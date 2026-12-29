@@ -26,9 +26,9 @@ import { bindUseComputer, ComputerTurns } from "../apps/control/src/use-computer
 import {
   ANTHROPIC_PROVIDER,
   BRAIN_PROVIDER,
-  BrainOperatorManager,
   isClaudeBrainModel,
 } from "../packages/brain-operator/src/index.ts";
+import { OwnersManager } from "../packages/brain-operator/src/testing/owners-manager.ts";
 import { spawnWalled, WALLED_PROJECT } from "./lab-wall.ts";
 import { chunk } from "./trial-brain-vision.ts";
 
@@ -160,7 +160,7 @@ async function inside(runs: number, isChat: boolean) {
   const problems: string[] = [];
   /** What the model answered in the current round, shown where it failed. */
   const steps: string[] = [];
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     systemPrompt: "You help the owner with their computer. Answer in one short sentence.",
     anthropicKeyFile: process.env.OVERSEER_ANTHROPIC_CREDENTIALS,
     credentialsFile: process.env.OVERSEER_BRAIN_CREDENTIALS,
