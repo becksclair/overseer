@@ -771,10 +771,21 @@ export function compareRecorded(ledger: Ledger): Found & { counts: string } {
   );
   const rest = compareRest(ledger);
   return {
-    counts: `${rest.counts}; ${shown.length} shown as open, ${ledger.requests.open().length} open entries`,
+    counts: `${rest.counts}; ${ledger.requests.open().length} open entries; ${countShown(shown)}`,
     differences: [...compareOpen(ledger, shown), ...rest.differences],
     toRead: rest.toRead,
   };
+}
+
+/**
+ * The lines of open work by their state. Three states are of no open request: what "ended" and nobody
+ * heard of yet, what she "offered", and an "unconfirmed" job that was only handed over.
+ */
+function countShown(shown: readonly Shown[]): string {
+  const count = new Map<string, number>();
+  for (const { work } of shown) count.set(work.state, (count.get(work.state) ?? 0) + 1);
+  const each = Array.from(count, ([state, lines]) => `${lines} ${state}`).join(", ");
+  return `${shown.length} lines of open work${each && ` (${each})`}`;
 }
 
 /** Whether a card of this helper is up. Another one can wait behind it. */
