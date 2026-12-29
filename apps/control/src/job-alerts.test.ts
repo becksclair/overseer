@@ -372,7 +372,9 @@ describe("a delegated job", () => {
         await until(() => job.operator.actions.length === 2);
       }
       if (hangUp === "before the reply") await job.hangUp();
-      operatorReply(job.operator, "reply", `<${tag}>${noon}</${tag}>`);
+      // Alone it would be no result.
+      const said = hasFailed ? "" : "The table is booked.";
+      operatorReply(job.operator, "reply", `${said}<${tag}>${noon}</${tag}>`);
       if (hangUp === "after the reply") await job.hangUp();
       if (hasFailed) fail("broken-again");
       else operatorFinish(job.operator, "done");
@@ -382,20 +384,28 @@ describe("a delegated job", () => {
       expect(item!.summary).toEndWith(`${leftForCall}\n\n${noon}`);
       expect(item!.summary.includes("No answer.")).toBe(hasFailed);
       // The check for whether they still have to hear of it reads the note as it was written.
-      expect(job.judged.map(({ result }) => result)).toEqual(hasFailed ? [] : [noon]);
+      expect(job.judged.map(({ result }) => result)).toEqual(
+        hasFailed ? [] : [`${said}\n\n${noon}`],
+      );
     });
 
-    test("with one introduction for all of it", async () => {
+    test("with one introduction for all of it, also if the work never gives a result", async () => {
       const job = await delegated();
       const reply = (id: string, note: string) =>
         operatorReply(job.operator, id, `<${tag}>${note}</${tag}>`);
       reply("first", noon);
       await job.hangUp();
-      reply("second", "The table is outside.");
       operatorFinish(job.operator, "done");
+      // It is asked once more for something that the owner can read.
+      await until(() => job.operator.actions.length === 2);
+      reply("second", "The table is outside.");
+      operatorFinish(job.operator, "done-again");
       await job.settled();
       expect(jobs(job.runtime.ledger)).toMatchObject([
-        { summary: `${leftForCall}\n\n${noon}\n\nThe table is outside.` },
+        {
+          summary: expect.stringContaining(`${leftForCall}\n\n${noon}\n\nThe table is outside.`),
+          job: { status: "failed" },
+        },
       ]);
     });
   });

@@ -777,6 +777,11 @@ const forSpeaking = (replies: readonly Reply[], lead: string) =>
 
 const voiceNotesOf = (task: ActiveTask) => [...(task.voiceNotes ?? [])].join("\n\n");
 
+/** Notes with nothing for the owner to read are no result. What they say can be news all the same. */
+const hasOnlyNotes = (task: ActiveTask) => task.replyText === "" && !!task.voiceNotes?.size;
+/** What the next attempt does not know that the voice still has to hear. */
+const notesToKeep = (task: ActiveTask) => (hasOnlyNotes(task) ? task.voiceNotes : undefined);
+
 /** The replies that the call was given, or is being given now. */
 const spokenReplies = new WeakSet<Reply>();
 const isSpoken = (reply: Reply) => spokenReplies.has(reply);
@@ -13823,10 +13828,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // A retry answers the whole request again; what the failed attempt said is not its result. Once
     // the request was answered, only the rest is tried again, and that reply stands.
     if (kind === "retry" && !task.askedForRest) {
+      task.voiceNotes = notesToKeep(task);
       task.replyText = undefined;
       task.failedReplies = task.replies;
       task.replies = undefined;
-      task.voiceNotes = undefined;
       task.narration = undefined;
     }
     let result: OperatorResult;
@@ -14321,8 +14326,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           return;
         }
         narrationAsResult(task);
-        // Older threads can still leave a note for the voice. By itself it is no result.
-        if (task.replyText === "" && task.voiceNotes?.size)
+        // Older threads can still leave a note for the voice.
+        if (hasOnlyNotes(task))
           return handleOperatorEvent(
             line,
             { ...event, kind: "failed", message: BRAIN_FAILURES.noReply },
@@ -14550,7 +14555,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             attempt: (task.attempt ?? 0) + 1,
             replyText: undefined,
             replies: undefined,
-            voiceNotes: undefined,
+            voiceNotes: notesToKeep(task),
             narration: undefined,
           }),
         });
