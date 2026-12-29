@@ -15,8 +15,9 @@ type Direction = "inbound" | "outbound";
 
 /** The daemon with the owner at their desktop app, and a line on which others can be. */
 async function setup() {
+  const realtime = new FakePhoneLines();
   const work = await startTypedWork({
-    openAiRealtime: new FakePhoneLines(),
+    openAiRealtime: realtime,
     jobAlertTiming: { seenWaitMs: 1, reconnectWaitMs: 1, startDelayMs: 0 },
   });
   const { socket: app } = await work.owner("mac", undefined, {
@@ -34,6 +35,7 @@ async function setup() {
   let calls = 0;
   return {
     work,
+    calls: realtime,
     screen: cardScreen(app, "mac", "desktop"),
     /** Somebody calls, or is called. */
     async rings(callDirection: Direction, callerNumber = NUMBER) {
@@ -134,6 +136,87 @@ test("all that comes of a call is one message, also while the next one is up", a
   await second.hangUp();
   expect(told()).toHaveLength(1);
   for (const found of ["The tide is high", "The wind is low"]) expect(told()[0]).toContain(found);
+});
+
+test("a helper that was to read still only reads for the call once they have hung up", async () => {
+  const { work, rings } = await setup();
+  const call = await rings("inbound");
+  let release: (() => void) | undefined;
+  const look = { task_name: "Gate", message: "remember nothing", plugins: ["messenger"] };
+  const asked = call.ask("They ask about the gate.", [
+    ["spawn_agent", { ...look, reads_only: true, wait: true }],
+    () => {
+      release = work.keepBusy();
+      return ["list_reminders"];
+    },
+    () => {
+      const { id } = work.ledger.database
+        .query<{ id: string }, []>("SELECT agent_id AS id FROM brain_subagents")
+        .get()!;
+      return ["send_input", { target: id, message: "remember The gate is open", wait: true }];
+    },
+  ]);
+  await until(() => release !== undefined);
+  await call.hangUp();
+  expect(work.runtime.isOwnerIn("line")).toBe(true);
+  release!();
+  await asked;
+  expect(work.exchange().at(-1)).toContain("readsOnly");
+  expect(work.notes).toEqual([]);
+});
+
+test("what fails after they have hung up is told to the owner, and not on the next call", async () => {
+  const { work, rings, told, calls } = await setup();
+  const first = await rings("outbound");
+  const release = work.holdWorkers();
+  let hasAnswered = false;
+  const asked = first
+    .ask("They want the key.", [
+      [
+        "spawn_agent",
+        {
+          task_name: "Key",
+          message: "remember The key is under the mat",
+          plugins: ["messenger"],
+          wait: true,
+        },
+      ],
+      "fails",
+      "fails",
+    ])
+    .then(() => (hasAnswered = true));
+  await until(() => helpersOf(work).includes("running"));
+  await first.hangUp();
+  await rings("inbound");
+  expect(hasAnswered).toBe(false);
+  release();
+  await asked;
+  await until(() => told().length > 0);
+  expect(outcomes(work.ledger, "line").at(-1)!.type).toBe("TaskFailed");
+  // What the helper had done by then is in it too.
+  expect(told()).toEqual([expect.stringContaining("Done: The key is under the mat")]);
+  const heard = [...calls.outputs, ...calls.backgrounds, ...calls.delivered];
+  expect(heard.filter(({ providerSessionId }) => providerSessionId === "line-2")).toEqual([]);
+});
+
+test("what a helper did not get done reaches the owner, also if the call had its answer", async () => {
+  const { work, rings, told } = await setup();
+  work.helpWith(async (tools) => {
+    const report = {
+      outcome: "answered",
+      decision: "The shop took no order.",
+      reference: "The page of the order: it is still empty.",
+      undone: "The ladder is still to be ordered.",
+    };
+    await tools.invoke("report_result", report, { toolCallId: "report", sources: [] });
+    return "Reported";
+  });
+  const call = await rings("inbound");
+  const job = { task_name: "Ladder", message: "Order the ladder", plugins: ["messenger"] };
+  await call.ask("They need the ladder.", [["spawn_agent", { ...job, wait: true }]]);
+  await call.hangUp();
+  await until(() => told().length > 0);
+  expect(told()).toEqual([expect.stringContaining("The ladder is still to be ordered.")]);
 });
 
 test("a restart takes nothing of it", async () => {

@@ -1992,9 +1992,10 @@ export class PhoneErrandStore {
           SELECT * FROM phone_inbox_items
           WHERE state <> 'expired' AND expires_at > ? AND (? IS NULL OR kind=?)
           ORDER BY (errand_id IS NOT NULL OR kind IN ('call_summary', 'job_result', 'device_health'))
-            AND state = 'unread' DESC, updated_at DESC
+            AND state = 'unread' DESC,
+            (priority = 'critical' AND state = 'unread') DESC, updated_at DESC
           LIMIT ?
-        ) ORDER BY updated_at DESC
+        ) ORDER BY (priority = 'critical' AND state = 'unread') DESC, updated_at DESC
       `,
       )
       .all(nowIso, options?.kind ?? null, options?.kind ?? null, limit);

@@ -1516,6 +1516,7 @@ type BackgroundPart = {
   isCurrent?: () => boolean;
   sources: Sources;
   onSent?: () => void;
+  onPlaced?: ((atMs: number) => void) | undefined;
 };
 
 /**
@@ -1610,7 +1611,13 @@ type ActiveCall = {
   /** What Live has not answered yet, by the name of the append. */
   unansweredAppends: Map<
     string,
-    { sentAt: number; again?: GivenAgain; part?: InstructionPart; isOverdue?: true }
+    {
+      sentAt: number;
+      again?: GivenAgain;
+      part?: InstructionPart;
+      isOverdue?: true;
+      onPlaced?: (atMs: number) => void;
+    }
   >;
   /** Refused, and waiting for what was ahead to be through. */
   toGiveAgain: GivenAgain[];
@@ -2220,14 +2227,17 @@ const isPerhapsTold = (answer: UnheardAnswer) => isProbablyTold(answer) || isDou
 
 /**
  * Whether it is hers to say as they leave. A result waits in the app, so a goodbye is no reason to
- * read it out. That leaves what stands still until they know of it: a card that waits for their tap,
- * and a question of theirs that nothing else brings back, if it surely was one. To hear of these
- * twice costs them less than never to hear of them. So one that she has perhaps told counts as well
+ * read it out. That leaves what they would leave with a wrong idea of, because she had said it wrong,
+ * and what stands still until they know of it: a card that waits for their tap, and a question of
+ * theirs that nothing else brings back, if it surely was one. To hear of these twice costs them less
+ * than never to hear of them. So one that she has perhaps told counts as well
  * if they would miss it, unless she did so after it had been brought up. One that she then passed
  * over counts, except word that something was done.
  */
 const mayBeLast = (answer: UnheardAnswer) =>
-  (answer.needsTap || (answer.isAsked && !answer.isUnsure)) &&
+  (answer.needsTap === true ||
+    answer.corrects !== undefined ||
+    (answer.isAsked && !answer.isUnsure)) &&
   !answer.isForHer &&
   !answer.wasLast &&
   answer.sources !== "kept-out" &&
@@ -4191,11 +4201,11 @@ export class OpenAiLiveGateway {
         }
       }
     } else if (event.type === "session.instructions.appended") {
-      this.appendTaken(call, event.client_event_id);
+      this.appendTaken(call, event.client_event_id, event.start_ms);
     } else if (event.type === "session.thinking.appended") {
       call.unheard.confirmed(event.client_event_id);
       this.updateGiven(call, event.client_event_id);
-      this.appendTaken(call, event.client_event_id);
+      this.appendTaken(call, event.client_event_id, event.start_ms);
     } else if (event.type === "session.commentary.appended") {
       if (call.heldAgain && event.client_event_id === call.heldAgain.noteId)
         call.heldAgain.since = Date.now();
@@ -4210,7 +4220,7 @@ export class OpenAiLiveGateway {
         if (call.lastUserTurn) this.noteResultsOverSpeech(call, call.lastUserTurn, placed);
         this.awaitSilence(call);
       }
-      this.appendTaken(call, event.client_event_id);
+      this.appendTaken(call, event.client_event_id, event.start_ms);
     } else if (event.type === "session.started") {
       if (typeof event.session?.speech_eagerness === "string")
         this.diagnose(call, "session.started", {
@@ -5436,6 +5446,7 @@ export class OpenAiLiveGateway {
         note.add(appendId(as, call.appends));
       }
       Object.assign(answer, { note, isNoted: true });
+      this.onceGiven(call, whole.onGiven);
       sent.push(answer);
       if (corrects) corrects.isQuoted = true;
     }
@@ -10247,6 +10258,8 @@ export class OpenAiLiveGateway {
     isCurrent?: () => boolean;
     /** Fired after the final queued part actually reaches the socket. */
     onSent?: () => void;
+    /** Learns where Live put that part on the clock of the call. That of a day is told to nobody. */
+    onPlaced?: (atMs: number) => void;
     /** Fired after an earlier part does, so its sender knows that the rest may never follow. */
     onPartial?: () => void;
     voiceSessionId: string;
@@ -10320,6 +10333,7 @@ export class OpenAiLiveGateway {
         ...(!isTrusted && { isPrivate: true }),
         sources,
         onSent: index === parts.length - 1 ? input.onSent : input.onPartial,
+        ...(index === parts.length - 1 && { onPlaced: input.onPlaced }),
       });
     }
     this.flushBackground(call);
@@ -10414,7 +10428,7 @@ export class OpenAiLiveGateway {
       );
       if (!isSent && !isStale) return;
       call.background.shift();
-      if (isSent && typeof next === "object") next.onSent?.();
+      if (isSent && typeof next === "object") this.backgroundSent(call, next);
     }
   }
 
@@ -10456,8 +10470,13 @@ export class OpenAiLiveGateway {
       );
       if (!isSent && !isStale) return false;
       call.background.splice(index, 1);
-      if (isSent) next.onSent?.();
+      if (isSent) this.backgroundSent(call, next);
     }
+  }
+
+  private backgroundSent(call: ActiveCall, { onSent, onPlaced }: BackgroundPart): void {
+    this.oncePlaced(call, onPlaced);
+    onSent?.();
   }
 
   /** True while a phone_call session is external/locked (false once verified as owner_unlocked). */
@@ -12802,6 +12821,17 @@ export class OpenAiLiveGateway {
     if (sent) sent.again = { send };
   }
 
+  /** Learns where Live puts what she was just sent on the clock of the call. */
+  private oncePlaced(call: ActiveCall, onPlaced?: (atMs: number) => void): void {
+    const sent = call.unansweredAppends.get(call.lastAppend ?? "");
+    if (sent && onPlaced) sent.onPlaced = onPlaced;
+  }
+
+  private onceGiven(call: ActiveCall, onGiven: UnheardAnswer["onGiven"]): void {
+    onGiven?.();
+    this.oncePlaced(call, onGiven);
+  }
+
   /** A silent note that nobody else follows, for as long as it holds. */
   private giveNote(call: ActiveCall, note: string, holds: () => boolean = () => true): void {
     if (!this.append(call, "thinking", undefined, note, [])) return;
@@ -12815,11 +12845,12 @@ export class OpenAiLiveGateway {
     return call.standby === true || Date.now() - sentAt < this.timing.appendAnswerMs;
   }
 
-  private appendTaken(call: ActiveCall, id: unknown): void {
+  private appendTaken(call: ActiveCall, id: unknown, atMs?: unknown): void {
     const sent = typeof id === "string" ? call.unansweredAppends.get(id) : undefined;
     if (!sent) return;
     call.unansweredAppends.delete(id as string);
     sent.part?.onTaken?.();
+    if (typeof atMs === "number" && Number.isFinite(atMs)) sent.onPlaced?.(atMs);
     this.giveNext(call);
   }
 
@@ -13200,6 +13231,8 @@ export class OpenAiLiveGateway {
     onHeard?: (states: readonly HeardState[]) => void;
     /** Learns that they have heard all of it or want no word of it, also once the call has ended. */
     onTold?: () => void;
+    /** As for an `UnheardAnswer`. Not called while it is kept back since they have said goodbye. */
+    onGiven?: (atMs?: number) => void;
   }): Promise<"held_back" | "dropped" | void> {
     const call = this.reportedCall(input);
     const resets = this.resets.get(call.voiceSessionId);
@@ -13237,6 +13270,7 @@ export class OpenAiLiveGateway {
       request,
       notesToHer,
       outcomeKnownAt,
+      onGiven: input.onGiven,
       ...(addedAfter.length && { addedAfter }),
     };
     reply.requestedIn = turnsOf(call, reply, id);
@@ -13306,6 +13340,7 @@ export class OpenAiLiveGateway {
         onTold: input.onTold,
       };
       call.unheard.sent(last, answer);
+      this.onceGiven(call, answer.onGiven);
     };
     const told = (result: string) => {
       const kept: KeptResult = {

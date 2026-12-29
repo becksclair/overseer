@@ -6,16 +6,17 @@ import type { Database } from "bun:sqlite";
 import { callOutcomeTurnId, ownerMessageEventId } from "@overseer/protocol";
 import type { Standing } from "./heard-on-call.ts";
 import { tableExists } from "./main-conversation.ts";
-import type { ReadFor, Work } from "./request-work.ts";
+import { type ReadFor, UNDONE_OF_RUN, type Work } from "./request-work.ts";
 
 export type RequestResult = {
   /** The work that it came from. */
   by: Work;
   at: string;
   text: string;
-  /** What a helper based it on, and what it left open. */
+  /** What a helper based it on, what it left open, and what it was to do and did not. */
   reference?: string;
   uncertain?: string;
+  undone?: string;
   /** The event of the conversation that has these words. */
   eventId?: string;
   /**
@@ -30,6 +31,7 @@ type Row = {
   eventId?: string | null;
   reference?: string | null;
   uncertain?: string | null;
+  undone?: string | null;
   newsId?: string;
   kind?: string;
   heard?: Standing | null;
@@ -102,7 +104,8 @@ export function readResults(
   };
   const results: RequestResult[] = [];
   for (const by of work)
-    for (const { at, text, eventId, reference, uncertain, newsId, kind, heard } of rows(by))
+    for (const row of rows(by)) {
+      const { at, text, eventId, reference, uncertain, undone, newsId, kind, heard } = row;
       if (text)
         results.push({
           by,
@@ -110,9 +113,11 @@ export function readResults(
           text,
           ...(reference && { reference }),
           ...(uncertain && { uncertain }),
+          ...(undone && { undone }),
           ...(eventId && { eventId }),
           ...(newsId && kind && { news: { id: newsId, kind, ...(heard && { heard }) } }),
         });
+    }
   return results.toSorted((one, other) => one.at.localeCompare(other.at));
 }
 
@@ -122,12 +127,14 @@ const filedBy = (database: Database, agentId: string, tasks: readonly string[]) 
     .query<Row, [string, string]>(`
       WITH run AS (SELECT * FROM brain_worker_runs
         WHERE agent_id = ? AND task_id IN (SELECT value FROM json_each(?)))
-      SELECT at, text, reference, uncertain FROM (
+      SELECT at, text, reference, uncertain, undone FROM (
         SELECT seq, key AS number, value ->> '$.at' AS at, value ->> '$.decision' AS text,
-          value ->> '$.reference' AS reference, value ->> '$.uncertain' AS uncertain
+          value ->> '$.reference' AS reference, value ->> '$.uncertain' AS uncertain,
+          value ->> '$.undone' AS undone
         FROM run JOIN json_each(coalesce(run.earlier, '[]'))
         UNION ALL
-        SELECT seq, json_array_length(coalesce(earlier, '[]')), finished_at, decision, reference, uncertain
+        SELECT seq, json_array_length(coalesce(earlier, '[]')), finished_at, decision, reference,
+          uncertain, ${UNDONE_OF_RUN(database)}
         FROM run WHERE state IN ('answered', 'empty', 'unknown')
       ) ORDER BY seq, number
     `)
