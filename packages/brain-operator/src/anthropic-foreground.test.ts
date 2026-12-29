@@ -262,7 +262,7 @@ test("Claude goes on from a thread of another provider, with the whole prompt", 
   expect(JSON.stringify(request.messages)).not.toMatch(/tool_use|tool_result|thinking/u);
 });
 
-test("a Claude Brain opens an upload, and has no other tool once it has", async () => {
+test("a Claude Brain opens an upload, and uses its other tools with it", async () => {
   const history: unknown[] = [];
   const { fixture, manager } = await setup({
     transcripts: { load: () => [], commit: (_id, record) => void history.push(record) },
@@ -279,7 +279,6 @@ test("a Claude Brain opens an upload, and has no other tool once it has", async 
         files: [{ reference: "upload:1", filename: "a.txt", mime: "text/plain", sizeBytes: 1 }],
         open: async () => {
           calls.push("opened");
-          // Claude calls one all the same.
           fixture.callToolOnce("lookup");
           return [attached("a.txt", "text/plain", "Twelve")];
         },
@@ -287,14 +286,17 @@ test("a Claude Brain opens an upload, and has no other tool once it has", async 
     },
   );
   expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
-  expect(calls).toEqual(["opened"]);
+  expect(calls).toEqual(["opened", "lookup"]);
   expect(JSON.stringify(history)).toContain("upload:1");
-  expect(JSON.stringify(fixture.requests.at(-1)?.lastUserContent)).toContain("Twelve");
-  // The list of tools stays in the cache, and what is in it is taken away again.
-  const removed = JSON.stringify(fixture.requests.at(-1)?.messages).match(
-    /"tool_removal","tool":\{"type":"tool_reference","name":"\w+"/gu,
+  // It keeps its place when more follows, so that what is before it stays in the cache.
+  const [, opened, last] = fixture.requests.map(({ messages }) =>
+    messages.map((message) => JSON.stringify(message)),
   );
-  expect(removed?.map((text) => text.split('"').at(-2))).toEqual(["lookup", "open_attachments"]);
+  const at = opened!.findIndex((message) => message.includes("Twelve"));
+  expect(at).toBeGreaterThan(0);
+  expect(last!.filter((message) => message.includes("Twelve"))).toHaveLength(1);
+  expect(last![at]).toContain("Twelve");
+  expect(JSON.stringify(last)).not.toContain("tool_removal");
 });
 
 test("an answer from another model fails before any of it is delivered", async () => {

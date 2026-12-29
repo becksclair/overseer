@@ -43,7 +43,7 @@ export const requestTier = new AsyncLocalStorage<BrainSpeed | undefined>();
 export const toolPictures = new AsyncLocalStorage<ReadonlySet<string>>();
 
 /** Whether Pi made this message to carry pictures of tool results, which a tool message cannot. */
-function holdsToolPictures({ role, content }: { role?: unknown; content?: unknown }) {
+export function holdsToolPictures({ role, content }: { role?: unknown; content?: unknown }) {
   const shown = toolPictures.getStore();
   if (!shown?.size || role !== "user" || !Array.isArray(content)) return false;
   const [label, ...pictures] = content;
@@ -354,12 +354,9 @@ export function fireworksRoute(
               messages.some(
                 (message, index) =>
                   !holdsToolPictures(message) &&
-                  // A desktop picture is the latest message. An upload stays on the owner's own.
-                  (!observation?.image ||
-                    index !==
-                      (observation.desktop
-                        ? messages.length - 1
-                        : messages.findLastIndex(({ role }) => role === "user"))) &&
+                  // A desktop picture is the latest message. Those of the owner's files are checked
+                  // below.
+                  (!observation?.image || (observation.desktop && index !== messages.length - 1)) &&
                   Array.isArray(message.content) &&
                   message.content.some((part: { type?: string }) => part.type === "image_url"),
               )
