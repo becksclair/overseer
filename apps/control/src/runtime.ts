@@ -4215,9 +4215,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (callbackWrapUps.has(key)) return;
     const callerNumber = phoneCallMeta.get(phoneSessionId)?.callerNumber;
     // Looked up while the call is still known. That can fail, but the hang-up must go on.
+    const lastWords = phoneTurnQueues.get(phoneSessionId);
     const done = Promise.try(phoneAssistant, phoneSessionId)
       .then(async (assistant) => {
-        await phoneTurnQueues.get(phoneSessionId)?.catch(() => undefined);
+        await lastWords?.catch(() => undefined);
         return outboundErrands?.handleInboundCallEnded({
           phoneSessionId,
           callerNumber,
