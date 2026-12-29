@@ -528,6 +528,7 @@ import {
 import { normalizeSpokenTokens } from "./phone-line-passphrase.ts";
 import {
   createPhoneTrustGate,
+  isEnrolledOwnerNumber,
   redactLockedPhoneTranscriptSync,
   shouldExcludePhoneTurnFromHindsight,
   type PhoneAuthLockoutEvent,
@@ -11406,11 +11407,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     const isInbound = effectiveInitDirection !== "outbound";
                     // Renata rings Italian places, so she is the one they call back. The owner's own
                     // Italian number still gets the persona from the settings.
+                    const caller = callerNumber ?? existingMeta?.callerNumber;
                     const isItalianCaller =
                       isInbound &&
-                      sessionAuthState(sessionId) === "external_public" &&
-                      inferLanguageFromPhoneNumber(callerNumber ?? existingMeta?.callerNumber) ===
-                        "it-IT";
+                      !isEnrolledOwnerNumber(caller, phoneLine.ownerPhoneNumbers) &&
+                      inferLanguageFromPhoneNumber(caller) === "it-IT";
                     const configuredPersonaId = isItalianCaller
                       ? "renata-public"
                       : isInbound

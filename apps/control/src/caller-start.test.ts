@@ -313,16 +313,18 @@ test("an app call does not go on with a phone call that lost its connection", as
 
 test("Renata answers a stranger with an Italian number, never the owner with one", async () => {
   const [ownNumber, stranger] = ["+393330000000", "+393330000001"];
-  for (const [callerNumber, authState] of [
-    [ownNumber, "owner_locked"],
-    [stranger, "external_public"],
+  for (const [callerNumber, authState, ownerNumberTestBypass] of [
+    [ownNumber, "owner_locked", false],
+    // Taken for a stranger on purpose, to try the line out.
+    [ownNumber, "external_public", true],
+    [stranger, "external_public", false],
   ] as const) {
     await using talk = await owner();
     const { timers, runtime, sessionId, start } = talk;
     await timers.through(
       putPhoneLineSettings(runtime, {
         ownerPhoneNumbers: [ownNumber],
-        ownerNumberTestBypass: false,
+        ownerNumberTestBypass,
         ownerPassphrase: PASSPHRASE,
       }),
     );

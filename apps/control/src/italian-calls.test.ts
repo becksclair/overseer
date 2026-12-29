@@ -466,6 +466,30 @@ describe("what an Italian venue said", () => {
       expect(quoted(around, evidence)).toStartWith(
         "Venue: “La prenotazione non” Assistant: “Sì.” Venue: “è confermata.”",
       );
+    // A capital letter after a short reply or trailing dots starts nothing new.
+    for (const [first, reply, rest] of [
+      ["La caparra non", "Sì.", "È rimborsabile."],
+      ["La prenotazione non…", "Mhm.", "È confermata."],
+      ["La prenotazione non...", undefined, "È confermata."],
+    ] as const)
+      expect(
+        quoted([["V", first], ...(reply ? [["A", reply] as const] : []), ["V", rest]], 0),
+      ).toStartWith(
+        reply
+          ? `Venue: “${first}” Assistant: “${reply}” Venue: “${rest}”`
+          : `Venue: “${first} ${rest}”`,
+      );
+    // Live transcription often leaves out the full stop, and an answer to a question is its own.
+    expect(
+      quoted(
+        [
+          ["V", "Costa ottanta euro"],
+          ["A", "Ottanta con il montaggio?"],
+          ["V", "No, montato sono centoventi."],
+        ],
+        2,
+      ),
+    ).toStartWith("Venue: “No, montato sono centoventi.” Info");
     const { notes } = outcomeOf(["La prenotazione non", "è confermata."], {
       verdict: "unverified",
       evidence: undefined,

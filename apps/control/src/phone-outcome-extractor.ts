@@ -756,6 +756,9 @@ export function conditionCandidates(
 /** Live transcription can start a turn with the punctuation of the previous one. */
 const wordsOf = ({ text }: TranscriptTurn) => text.replace(/^[\s.,;…]+/u, "");
 
+/** An "uh-huh" while the other side speaks. */
+const isAside = (text: string) => text.split(" ").length <= 3 && !/\d/u.test(text);
+
 /** Comes before each older statement in the notes of an Italian call. A cut belongs right before it. */
 export const EARLIER_STATEMENT = " Before that, ";
 
@@ -770,11 +773,15 @@ function wholeStatements(turns: readonly TranscriptTurn[]): TranscriptTurn[][] {
     const own = statements.findLastIndex((parts) =>
       parts.some(({ speaker }) => speaker === turn.speaker),
     );
-    const before = turns[turn.turnIndex - 1];
+    const before = statements[own]?.findLast(({ speaker }) => speaker === turn.speaker);
+    // It goes on without a capital letter, or after words that no full stop closed. Dots trail off.
+    // A "mhm" in between ends no sentence, and a real reply does.
     const goesOn =
-      !/^["“«¿¡\s]*\p{Lu}/u.test(turn.text) ||
-      (before?.speaker === turn.speaker && !/[.!?…]["”»\s]*$/u.test(before.text));
-    if (own >= 0 && goesOn) statements.push([...statements.splice(own).flat(), turn]);
+      before &&
+      (!/^["“«¿¡\s]*\p{Lu}/u.test(turn.text) ||
+        (!/(?<![.…])[.!?]["”»\s]*$/u.test(before.text) &&
+          turns.slice(before.turnIndex + 1, turn.turnIndex).every(({ text }) => isAside(text))));
+    if (goesOn) statements.push([...statements.splice(own).flat(), turn]);
     else statements.push([turn]);
   }
   return statements;
@@ -820,7 +827,7 @@ function spokenCodes(
       const heard = writtenCodes(dictated, 1).at(-1);
       const group = writtenCodes(text, 1);
       const echo = group.length > 0 && group.every((code) => heard?.endsWith(code));
-      aside &&= echo || (text.split(" ").length <= 3 && !/\d/u.test(text));
+      aside &&= echo || isAside(text);
     } else {
       // A code can be dictated over several turns, with only an "uh-huh" in between.
       dictated = aside ? `${dictated.replace(/[.,;]\s*$/u, "")} ${text}` : text;
