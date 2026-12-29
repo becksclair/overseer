@@ -105,9 +105,9 @@ describe("extractSpeakerAttributedOutcome", () => {
   });
   const visit = "La cita es el jueves 26 de agosto de 2027 a las diez.";
   test.each([
-    ["diez en punto", "10:00"],
     ["diez de la mañana en punto", "10:00"],
     ["cinco de la tarde en punto", "17:00"],
+    ["diecisiete", "17:00"],
   ])("an exact appointment time survives the spoken qualifier: %s", (time, expected) => {
     expect(
       appointmentCall(
@@ -131,7 +131,7 @@ describe("extractSpeakerAttributedOutcome", () => {
       appointmentCall(
         visit,
         "El código es RM-8841.",
-        "Perdón, no es a las diez, es a las once.",
+        "Perdón, no es a las diez, es a las once de la mañana.",
         "Perdón, el código correcto es RM-8814.",
       ),
     ).toMatchObject({

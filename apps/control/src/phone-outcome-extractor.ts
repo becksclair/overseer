@@ -16,6 +16,7 @@ import {
   type ErrandReview,
   type StatedField,
 } from "@overseer/provider-openai";
+import type { BookingReading } from "./booking-reader.ts";
 import { parseLocalizedEurAmount } from "./phone-errand-policy.ts";
 import type { NowFollowupSection } from "./now-followup-tool.ts";
 
@@ -37,6 +38,8 @@ export type PhoneOutcomeExtractionContext = Readonly<{
   review?: ErrandReview | null;
   /** Previously accepted answers from this same errand, never from model tool arguments. */
   previousTerms?: PhoneErrandAcceptedTerms | null;
+  /** Which appointment the whole finished call settled. */
+  reading?: BookingReading;
   isCallback?: boolean;
   orderOrDetails?: string;
   theUsual?: string;
@@ -243,7 +246,29 @@ function appointmentFragment(turns: readonly TranscriptTurn[], turn: TranscriptT
   return text;
 }
 
-function appointmentUpdate(text: string) {
+const timeWords = {
+  en: { locale: "en-GB", on: "", at: "at ", open: " (morning or afternoon not clear)" },
+  "es-ES": { locale: "es-ES", on: "el ", at: "a las ", open: " (mañana o tarde sin aclarar)" },
+  "it-IT": { locale: "it-IT", on: "", at: "alle ", open: " (mattina o pomeriggio non chiaro)" },
+} as const;
+
+/** The local day and time of an ISO start, as the report says them. */
+function settledAppointment(start: string, language: CallLanguage) {
+  const { locale, on, at } = timeWords[language];
+  const [day, time = ""] = start.split("T");
+  const date = new Date(`${day}T00:00:00Z`).toLocaleDateString(locale, {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    timeZone: "UTC",
+  });
+  return [
+    { field: "date" as const, value: on + date.replace(",", "") },
+    { field: "eta_or_time" as const, value: at + time.slice(0, 5) },
+  ];
+}
+
+function appointmentUpdate(text: string, language: CallLanguage) {
   const facts: Array<{ field: SpeakerAttributedFactField; value: string }> = [];
   const normalized = normalizeSpokenNumbers(text);
   for (const clause of normalized.split(
@@ -268,15 +293,19 @@ function appointmentUpdate(text: string) {
         clause,
       );
     if (time) {
-      const hour = Number(time[1]);
-      const pm = /tarde|noche|pm/.test(time[3] ?? "");
+      const [, hour = "", minutes, half = ""] = time;
+      const { at, open } = timeWords[language];
+      const isPm = /tarde|noche|pm/.test(half) && Number(hour) < 12;
       facts.push({
         field: "eta_or_time",
+        // "A las cinco" alone may be either half of the day, so it is not settled here.
         value:
-          "a las " +
-          String(hour + (pm && hour < 12 ? 12 : 0)).padStart(2, "0") +
-          ":" +
-          (time[2] ?? "00"),
+          !half && /^(?:[1-9]|1[01])$/.test(hour)
+            ? at + hour + (minutes ? ":" + minutes : "") + open
+            : "a las " +
+              String(Number(hour) + (isPm ? 12 : 0)).padStart(2, "0") +
+              ":" +
+              (minutes ?? "00"),
       });
     }
   }
@@ -918,6 +947,7 @@ export function extractSpeakerAttributedOutcome(
   const appointment = requested.includes("date");
   const transactional = context.mandate?.action === "transaction";
   const isItalian = context.language === "it-IT";
+  const language = context.language ?? "en";
   const groupEnquiry =
     !transactional &&
     (Boolean(context.mandate?.partySize && requested.includes("price")) ||
@@ -1004,6 +1034,7 @@ export function extractSpeakerAttributedOutcome(
     ? "The venue says that it went ahead."
     : "The venue confirmed the requested action.";
   const isVoicemail = verdict === "voicemail";
+  const statesNothing = verdict === "unverified" || verdict === "open" || isVoicemail;
   const latestCallbackText = verdict === "callback" && evidence ? evidence.text : undefined;
   const latestDeclineText = verdict === "declined" && evidence ? evidence.text : undefined;
   // On its own, a turn of an Italian call can hold a price that was corrected later.
@@ -1058,7 +1089,7 @@ export function extractSpeakerAttributedOutcome(
         if (["date", "eta_or_time", "confirmation_ref"].includes(rawFacts[i]!.field))
           rawFacts.splice(i, 1);
       }
-      rawFacts.push(...appointmentUpdate(appointmentFragment(turns, turn)));
+      rawFacts.push(...appointmentUpdate(appointmentFragment(turns, turn), language));
     }
 
     if (turn.speaker === "assistant") {
@@ -1083,7 +1114,7 @@ export function extractSpeakerAttributedOutcome(
       continue;
     }
 
-    if (verdict === "unverified" || isVoicemail || verdict === "open") continue;
+    if (statesNothing) continue;
     if (
       turn === evidence &&
       verdict === "agreed" &&
@@ -1135,6 +1166,28 @@ export function extractSpeakerAttributedOutcome(
       lastAcceptedValueByField.set(item.field, nextNorm);
     }
   }
+
+  // One turn may name only half of the time ("a las cinco"). The whole call says which one it was.
+  if (appointment && !statesNothing && evidence && context.reading?.appointment === "settled")
+    for (const { field, value } of settledAppointment(context.reading.event.start, language)) {
+      const earlier = lastAcceptedValueByField.get(field);
+      facts.push({
+        field,
+        value,
+        speaker: "venue",
+        turnIndex: evidence.turnIndex,
+        ...(earlier && earlier !== normalizeFactValue(value) ? { supersedesPrevious: true } : {}),
+        acceptedByVenue: true,
+        provenance: {
+          sourceKind: "inference",
+          sourceId: `${sessionTag}:turn:${evidence.turnIndex}`,
+          sourceLabel: "finished_call",
+          observedAt: evidence.observedAt,
+          verifiedBy: [`venue_turn:${evidence.turnIndex}`],
+          confidence: 0.95,
+        },
+      });
+    }
 
   // Resolve latest venue-accepted value for every field (Rule 2: corrections win!).
   const latestAccepted = (field: SpeakerAttributedFactField): SpeakerAttributedFact | undefined => {

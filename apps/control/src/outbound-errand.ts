@@ -111,7 +111,7 @@ import {
   type PhoneOutcomeExtraction,
 } from "./phone-outcome-extractor.ts";
 import { type AfterCallTurn, calendarTurn } from "./after-call-turn.ts";
-import type { BookingCall, BookingReader } from "./booking-reader.ts";
+import type { BookingCall, BookingReader, BookingReading } from "./booking-reader.ts";
 import { quoted } from "./caller-messages.ts";
 import type {
   CallFinding,
@@ -1574,6 +1574,14 @@ function buildOutcomeFromExtraction(
   };
 }
 
+const bookingMayStand = (
+  review: import("@overseer/provider-openai").ErrandReview | null | undefined,
+) =>
+  !review ||
+  (review.commitment
+    ? review.commitment !== "none"
+    : review.verdict === "agreed" || review.verdict === "unverified");
+
 function extractStructuredOutcomeFromTranscript(
   active: ActiveOutboundErrandSession,
   events: readonly EventEnvelope[],
@@ -1581,9 +1589,11 @@ function extractStructuredOutcomeFromTranscript(
   observedAt: string,
   previousTerms: PhoneErrandRecord["acceptedTerms"],
   review?: import("@overseer/provider-openai").ErrandReview | null,
+  reading?: BookingReading,
 ): { outcome: OutboundCallOutcome; extraction: PhoneOutcomeExtraction } {
   const extraction = extractSpeakerAttributedOutcome(events, connected, {
     review,
+    reading,
     errandId: active.errandId,
     venueName: active.brief.venueName,
     phoneNumber: active.phoneNumber,
@@ -2208,9 +2218,11 @@ function callbackAnswers(
   nowIso: string,
   review?: import("@overseer/provider-openai").ErrandReview,
   language = matchedErrand.brief?.targetLanguage,
+  reading?: BookingReading,
 ) {
   const extraction = extractSpeakerAttributedOutcome(events, true, {
     review,
+    reading,
     errandId: matchedErrand.errandId,
     venueName: matchedErrand.venueName,
     phoneNumber: matchedErrand.normalizedPhone,
@@ -3197,6 +3209,41 @@ export class OutboundErrandOrchestrator {
     }
   }
 
+  /** Which appointment the finished call settled. The report and the calendar both go by it. */
+  async #bookingOf(call: {
+    errand: PhoneErrandRecord;
+    phoneSessionId: string;
+    connectedAt: string;
+    review: import("@overseer/provider-openai").ErrandReview | null | undefined;
+    turns: BookingCall["turns"];
+  }): Promise<BookingReading | undefined> {
+    const { errand, review, turns } = call;
+    const { brief } = errand;
+    if (isGoalCall(errand.errandId) || !brief?.mandate || !turns.length) return;
+    const isWanted =
+      brief.mandate.action === "transaction"
+        ? bookingMayStand(review) || errand.commitmentLocked || brief.earlierCommitment
+        : brief.mandate.requested?.includes("date");
+    if (!isWanted) return;
+    return await this.#options
+      .readBooking?.(
+        {
+          callClock: callClock(call.connectedAt, this.#options.timeZone),
+          earlierDates: this.#earlierDates(errand, "en"),
+          goal: errand.goal,
+          details: brief.orderOrDetails,
+          ownerDecisions: brief.ownerInstructions,
+          venueName: errand.venueName,
+          turns,
+        },
+        call.phoneSessionId,
+      )
+      .catch((error: unknown) => {
+        this.#options.onError?.(error);
+        return undefined;
+      });
+  }
+
   /**
    * Hanging up ends every tool the call had, so a booking it settled may not be in the calendar yet.
    * The daemon saves that one event itself. It acts on the finished transcript, under the errand's
@@ -3208,13 +3255,14 @@ export class OutboundErrandOrchestrator {
     connectedAt: string;
     session?: ActiveOutboundErrandSession | InboundCallbackSessionState;
     review: import("@overseer/provider-openai").ErrandReview | null | undefined;
+    reading: BookingReading | undefined;
     turns: BookingCall["turns"];
     /** What the report leaves for the owner to check or decide. */
     leftOpen?: string | undefined;
     /** The daemon itself saves nothing after a call back or a status check. */
     maySave: boolean;
   }): Promise<OutboundCallOutcome["calendar"]> {
-    const { errand, phoneSessionId, session, review } = call;
+    const { errand, phoneSessionId, session, review, reading } = call;
     const { errandId, brief } = errand;
     if (isGoalCall(errandId)) return;
     if (session?.savingEvent)
@@ -3226,12 +3274,6 @@ export class OutboundErrandOrchestrator {
     const earlier = this.#store.getEffect(`calendar_upsert:${errandId}`)?.status ?? "failed";
     if (earlier !== "failed" || brief?.rehearsal || !this.#options.readBooking) return known;
 
-    // A booking the reviewer doubts is never saved, but the owner should know that it was not.
-    const mayStand =
-      !review ||
-      (review.commitment
-        ? review.commitment !== "none"
-        : review.verdict === "agreed" || review.verdict === "unverified");
     if (brief?.mandate?.action !== "transaction" || !call.turns.length) return known;
     const mayStill = () => {
       const latest = this.#store.getErrand(errandId);
@@ -3245,24 +3287,8 @@ export class OutboundErrandOrchestrator {
     const binding = this.#options.bookingCalendar?.(phoneSessionId, mayStill);
     // This call can have moved or cancelled what an earlier one had put there.
     const mayChange = !binding && (errand.commitmentLocked || !!brief.earlierCommitment);
-    if (!mayStand && !mayChange) return known;
-    const reading = await this.#options
-      .readBooking(
-        {
-          callClock: callClock(call.connectedAt, this.#options.timeZone),
-          earlierDates: this.#earlierDates(errand, "en"),
-          goal: errand.goal,
-          details: brief.orderOrDetails,
-          ownerDecisions: brief.ownerInstructions,
-          venueName: errand.venueName,
-          turns: call.turns,
-        },
-        phoneSessionId,
-      )
-      .catch((error: unknown) => {
-        this.#options.onError?.(error);
-        return undefined;
-      });
+    // A booking the reviewer doubts is never saved, but the owner should know that it was not.
+    if (!bookingMayStand(review) && !mayChange) return known;
     if (reading?.appointment === "none" && !mayChange) return known;
     if (!known && !binding) {
       if (!mayStill()) return { status: "unseen" };
@@ -5735,6 +5761,17 @@ export class OutboundErrandOrchestrator {
             previousTerms: this.#store.getErrand(active.errandId)?.acceptedTerms?.summary,
           }).catch(() => undefined)) ?? null;
       }
+      const called = this.#store.getErrand(active.errandId);
+      const reading =
+        called && !pendingOutcome
+          ? await this.#bookingOf({
+              errand: called,
+              phoneSessionId: active.phoneSessionId,
+              connectedAt: active.connectedAt,
+              review,
+              turns,
+            })
+          : undefined;
       const { outcome: rawOutcome, extraction } = extractStructuredOutcomeFromTranscript(
         active,
         events,
@@ -5742,6 +5779,7 @@ export class OutboundErrandOrchestrator {
         nowIso,
         this.#store.getErrand(active.errandId)?.acceptedTerms,
         review,
+        reading,
       );
       // Without a summary the owner reads the call itself.
       const scrubbedNotes = collapseWhitespace(
@@ -5791,6 +5829,7 @@ export class OutboundErrandOrchestrator {
               connectedAt: active.connectedAt,
               session: active,
               review,
+              reading,
               turns,
               leftOpen: scrubbedOpenQuestion,
               maySave: !active.checkStatusFirst,
@@ -6434,6 +6473,17 @@ export class OutboundErrandOrchestrator {
         summary = (await summarizing) || undefined;
         if (hasEnded()) return undefined;
       }
+      const savedOutcome = this.#store.pendingOutcome(input.phoneSessionId);
+      const reading = savedOutcome
+        ? undefined
+        : await this.#bookingOf({
+            errand: matchedErrand,
+            phoneSessionId: input.phoneSessionId,
+            connectedAt: startedAt,
+            review,
+            turns,
+          });
+      if (hasEnded()) return undefined;
       const { extraction, mergedTerms } = callbackAnswers(
         matchedErrand,
         events,
@@ -6441,6 +6491,7 @@ export class OutboundErrandOrchestrator {
         nowIso,
         review,
         language,
+        reading,
       );
       // Nobody could tell what the venue answered, so the call goes to its report, which has all that
       // was said and does not claim to have settled anything. A goal reads the call itself.
@@ -6497,7 +6548,6 @@ export class OutboundErrandOrchestrator {
           ? await sanitizeMemoryForHindsightRetention(rawOutcome.learnedMemory, scrubOpts)
           : undefined;
 
-      const savedOutcome = this.#store.pendingOutcome(input.phoneSessionId);
       const acceptedOffer = this.#agreedSince(matchedErrand.errandId);
       const calendar = savedOutcome
         ? undefined
@@ -6507,6 +6557,7 @@ export class OutboundErrandOrchestrator {
             connectedAt: startedAt,
             session: inboundState,
             review,
+            reading,
             turns,
             leftOpen: scrubbedOpenQuestion,
             maySave: false,

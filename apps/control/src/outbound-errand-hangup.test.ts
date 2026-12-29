@@ -181,7 +181,6 @@ test("a save under way when she hangs up is reported by the call it belongs to",
   expect(await saving).toMatchObject({ kind: "untrusted", data: { start: slot.start } });
   expect(await booking.report()).toContain("- Calendar: Event saved");
   expect(booking.sent).toHaveLength(1);
-  expect(booking.read).toHaveLength(0);
 });
 
 test("the operator is told when a save under way at the hang-up got no answer", async () => {
