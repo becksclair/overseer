@@ -75,7 +75,7 @@ import {
 } from "./obsidian-business.ts";
 import { RecordingOperator, ControlSocket, toolNames } from "./phone-runtime-fixture.ts";
 import { FakeRealtime } from "./outbound-errand-fixture.ts";
-import { GIVE_UP_MS, until } from "@overseer/test-support";
+import { callState, GIVE_UP_MS, until } from "@overseer/test-support";
 
 const OWNER_NUMBER = DEFAULT_OWNER_PHONE_NUMBER;
 const PUBLIC_CALLER_NUMBER = "+34600111222";
@@ -1485,6 +1485,50 @@ describe("missing-info escalation before and during calls", () => {
     expect(orch.queuedOwnerCallbacks()).toHaveLength(0);
     expect(control.placeCalls).toEqual([]);
   });
+
+  test.each([false, true])(
+    "a callback that waits for the phone asks only an open question, answered %s",
+    async (answered) => {
+      const line = new PhoneLineControlBridge({
+        fullLineDeviceId: "line",
+        outboundCompanionDeviceId: "companion",
+        keepaliveIntervalMs: 0,
+      });
+      registerCleanup(() => line.close());
+      const orch = createOrchestrator({
+        getPhoneLineSettings: () =>
+          makeSettings({ defaultOutboundDeviceRole: "outbound_companion" }),
+        phoneLineControl: line,
+      });
+      activateErrandForEscalation(orch, "venue");
+      line.openCommandStream("line");
+      line.recordCallState(callState({ state: "active", direction: "outbound" }), "line");
+      await orch.handleOwnerEscalation(makeEscalation({ sessionId: "venue" }));
+      line.recordCallState(callState({ state: "ended", direction: "outbound" }), "line");
+      const waiting = () => orch.pendingCalls().some(({ kind }) => kind === "owner_callback");
+      await until(waiting, "the callback to wait for the companion");
+
+      if (answered) {
+        const card = orch.store.getPendingDecisionCardForErrand("errand-venue")!;
+        await orch.answerDecisionCard({
+          cardId: card.cardId,
+          revision: card.revision,
+          selectedOptionId: "yes",
+          clientRequestId: "answered",
+          singleUseNonce: card.singleUseNonce,
+        });
+      }
+      const stream = line.openCommandStream("companion");
+      if (!answered) {
+        for await (const chunk of stream.body!)
+          if (new TextDecoder().decode(chunk).includes("place_call")) return;
+        throw new Error("The open question was not asked.");
+      }
+      await until(() => !waiting(), "the callback to be dropped");
+      line.close();
+      expect(await stream.text()).not.toContain("place_call");
+    },
+  );
 
   test("a card reply only wakes its own urgent question in a shared owner session", async () => {
     const chats: OwnerChatDeliveryInput[] = [];

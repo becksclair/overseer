@@ -99,7 +99,9 @@ type PendingCommand = {
 };
 
 type WakeWaiter = {
-  targetIds: ReadonlySet<string>;
+  /** Asked again on every change, because the roles can move to other phones during the wait. */
+  find(): Subscriber | undefined;
+  woken: readonly string[];
   resolve(subscriber: Subscriber | undefined): void;
   timer: ReturnType<typeof setTimeout>;
 };
@@ -318,6 +320,7 @@ export class PhoneLineControlBridge {
     ) {
       this.#activeDeviceId = null;
     }
+    this.#notifyWakeWaiters();
   }
 
   /** Broadcasts updated phone-line settings (including per-device role and BT listen-in) to all subscribers. */
@@ -703,7 +706,7 @@ export class PhoneLineControlBridge {
             }),
           );
         }
-        this.#notifyWakeWaiters(subscriber);
+        this.#notifyWakeWaiters();
 
         if (this.#keepaliveIntervalMs > 0) {
           keepalive = setInterval(() => {
@@ -803,7 +806,7 @@ export class PhoneLineControlBridge {
     options: {
       timeoutMs?: number;
       singleAttempt?: boolean;
-      /** Recheck authority after a wake and before every send of this command. */
+      /** Whether this command is still wanted. Asked right before every send, also after a wait. */
       beforeSend?: () => boolean;
       targetDeviceRole?: PhoneLineOutboundDeviceRole;
       targetDeviceId?: string;
@@ -822,16 +825,21 @@ export class PhoneLineControlBridge {
       );
     }
     const reqData = parsedReq.data;
-    let subscriber = this.#selectSubscriberForCommand(reqData, options);
-    let wokeViaFcm = false;
+    const role = () =>
+      options.targetDeviceRole ??
+      (reqData.type === "place_call" ? reqData.targetDeviceRole : undefined) ??
+      this.#defaultOutboundDeviceRole;
+    const select = () => this.#selectSubscriberForCommand(reqData, options);
+    let subscriber = select();
+    let waited = false;
     if (!subscriber && !options.singleAttempt && reqData.type === "place_call") {
-      const wakeCandidates = this.#resolvePlaceCallTargetIds(
-        options.targetDeviceRole ?? reqData.targetDeviceRole ?? this.#defaultOutboundDeviceRole,
-        options.targetDeviceId,
-      ).filter((id) => id !== "admin");
+      const wakeCandidates = this.#resolvePlaceCallTargetIds(role(), options.targetDeviceId).filter(
+        (id) => id !== "admin",
+      );
       if (wakeCandidates.length > 0) {
-        wokeViaFcm = true;
-        subscriber = await this.#wakeAndAwaitSubscriber(wakeCandidates);
+        waited = true;
+        await this.#wakeAndAwaitSubscriber(wakeCandidates, select);
+        subscriber = select();
       }
     }
     if (!subscriber) {
@@ -855,13 +863,17 @@ export class PhoneLineControlBridge {
 
     if (options.beforeSend && !options.beforeSend())
       throw new PhoneLineControlError("withdrawn", "Command no longer authorized.", 409);
+    // A call that rings is often what brought the phone back.
+    const call = waited ? this.currentCallState(subscriber.deviceId) : null;
+    if (call?.direction === "inbound" && this.isCellularCallInProgress(subscriber.deviceId))
+      throw new PhoneLineControlError("line_busy", "The phone is taking an incoming call.", 409);
     try {
       return await this.#sendAndAwaitAck(subscriber, command, timeoutMs);
     } catch (error) {
       const canRetryStaleSocket =
         reqData.type === "place_call" &&
         !options.singleAttempt &&
-        !wokeViaFcm &&
+        !waited &&
         !this.#closed &&
         subscriber.deviceId !== "admin" &&
         this.#wakeDevice !== null &&
@@ -880,13 +892,17 @@ export class PhoneLineControlBridge {
 
       // Wake the SAME target device and retry ONCE with the identical commandId
       // (idempotent via Android PhoneLineDaemonTransport's seenCommands dedup).
-      const refreshed = await this.#wakeAndAwaitSubscriber([staleDeviceId]);
+      const refreshed = await this.#wakeAndAwaitSubscriber([staleDeviceId], () =>
+        this.#resolvePlaceCallTargetIds(role(), options.targetDeviceId).includes(staleDeviceId)
+          ? this.#subscribers.get(staleDeviceId)
+          : undefined,
+      );
       if (!refreshed || (options.beforeSend && !options.beforeSend())) throw error;
       try {
         return await this.#sendAndAwaitAck(refreshed, command, timeoutMs);
       } catch (retryError) {
         // A failed retry cannot undo a first send whose acknowledgment was lost.
-        throw options.beforeSend && error.sent ? error : retryError;
+        throw error.sent ? error : retryError;
       }
     }
   }
@@ -936,10 +952,14 @@ export class PhoneLineControlBridge {
 
   /** Wakes the phone that would place a call. Tells whether it is connected before the wait ends. */
   async wakeLine(): Promise<boolean> {
-    const targets = this.#resolvePlaceCallTargetIds(this.#defaultOutboundDeviceRole);
-    if (targets.some((id) => this.#subscribers.has(id))) return true;
-    const phones = targets.filter((id) => id !== "admin");
-    return (await this.#wakeAndAwaitSubscriber(phones)) !== undefined;
+    const targets = () => this.#resolvePlaceCallTargetIds(this.#defaultOutboundDeviceRole);
+    const find = () =>
+      targets()
+        .map((id) => this.#subscribers.get(id))
+        .find(Boolean);
+    if (find()) return true;
+    const phones = targets().filter((id) => id !== "admin");
+    return (await this.#wakeAndAwaitSubscriber(phones, find)) !== undefined;
   }
 
   answerCall(options: { callId?: string; timeoutMs?: number } = {}) {
@@ -989,7 +1009,7 @@ export class PhoneLineControlBridge {
     options: {
       timeoutMs?: number;
       singleAttempt?: boolean;
-      /** Recheck authority after a wake and before every send of this command. */
+      /** Whether this command is still wanted. Asked right before every send, also after a wait. */
       beforeSend?: () => boolean;
       targetDeviceRole?: PhoneLineOutboundDeviceRole;
       targetDeviceId?: string;
@@ -1296,9 +1316,10 @@ export class PhoneLineControlBridge {
     return this.#subscribers.get("admin");
   }
 
-  #notifyWakeWaiters(subscriber: Subscriber): void {
+  #notifyWakeWaiters(): void {
     for (const waiter of Array.from(this.#wakeWaiters)) {
-      if (!waiter.targetIds.has(subscriber.deviceId)) continue;
+      const subscriber = waiter.find();
+      if (!subscriber) continue;
       clearTimeout(waiter.timer);
       this.#wakeWaiters.delete(waiter);
       waiter.resolve(subscriber);
@@ -1313,33 +1334,27 @@ export class PhoneLineControlBridge {
     }
   }
 
-  async #wakeAndAwaitSubscriber(targetIds: readonly string[]): Promise<Subscriber | undefined> {
-    if (this.#closed || targetIds.length === 0) return undefined;
-    const targetSet = new Set(targetIds);
-    const wakePromise = new Promise<Subscriber | undefined>((resolve) => {
-      const waiter: WakeWaiter = {
-        targetIds: targetSet,
-        resolve,
-        timer: setTimeout(() => {
-          this.#wakeWaiters.delete(waiter);
-          resolve(undefined);
-        }, this.#wakeWaitMs),
-      };
-      unrefTimer(waiter.timer);
-      this.#wakeWaiters.add(waiter);
-    });
-
-    await Promise.all(targetIds.map((deviceId) => this.#wake(deviceId)));
-
-    // Check in case a subscriber reconnected synchronously during wake dispatch.
-    for (const id of targetIds) {
-      const connected = this.#subscribers.get(id);
-      if (connected) {
-        this.#notifyWakeWaiters(connected);
-        return connected;
-      }
-    }
-    return await wakePromise;
+  /** Waits until `find` has a phone. Wakes these, except those that somebody already waits for. */
+  #wakeAndAwaitSubscriber(
+    phones: readonly string[],
+    find: () => Subscriber | undefined,
+  ): Promise<Subscriber | undefined> {
+    if (this.#closed || phones.length === 0) return Promise.resolve(undefined);
+    const waking = new Set([...this.#wakeWaiters].flatMap((waiter) => waiter.woken));
+    const { promise, resolve } = Promise.withResolvers<Subscriber | undefined>();
+    const waiter: WakeWaiter = {
+      find,
+      woken: phones,
+      resolve,
+      timer: setTimeout(() => {
+        this.#wakeWaiters.delete(waiter);
+        resolve(undefined);
+      }, this.#wakeWaitMs),
+    };
+    unrefTimer(waiter.timer);
+    this.#wakeWaiters.add(waiter);
+    for (const id of phones) if (!waking.has(id)) void this.#wake(id);
+    return promise;
   }
 
   #defaultTimeoutFor(command: PhoneLineCallCommand): number {
@@ -1453,7 +1468,9 @@ export async function handlePhoneLineControlRoute(
           400,
         );
       }
-      const ack = await bridge.dispatchCommand(parsed.data);
+      const ack = await bridge.dispatchCommand(parsed.data, {
+        beforeSend: () => !request.signal.aborted,
+      });
       return jsonResponse(ack, ack.ok ? 200 : 409);
     }
 

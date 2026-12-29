@@ -3642,6 +3642,63 @@ export class OutboundErrandOrchestrator {
     return record;
   }
 
+  /**
+   * The only way a call leaves for the phone. The phone can take a while to wake up, so whether
+   * the call is still wanted is asked right before it goes out.
+   */
+  #sendDial(
+    dial: PendingOutboundCallContext,
+    options: Pick<
+      NonNullable<Parameters<PhoneLineControlBridge["placeCall"]>[1]>,
+      "targetDeviceRole" | "singleAttempt"
+    >,
+    isAllowed?: () => boolean,
+  ) {
+    return this.#options.phoneLineControl!.placeCall(dial.phoneNumber, {
+      ...options,
+      beforeSend: () => this.#isDialWanted(dial) && (isAllowed?.() ?? true),
+    });
+  }
+
+  #isDialWanted({
+    errandId,
+    kind,
+    decisionCardId,
+    originatingSessionId,
+    brief,
+  }: PendingOutboundCallContext) {
+    if (this.#closed) return false;
+    // An earlier send may have connected although its answer was lost.
+    const connected = [...this.#activeByPhoneSessionId.values()];
+    if (!this.#pendingByErrandId.has(errandId) && !connected.some((c) => c.errandId === errandId))
+      return false;
+    if (kind === "owner_callback")
+      return !decisionCardId || this.#isPendingDecision(decisionCardId);
+    const state = this.#store.getErrand(errandId)?.state;
+    if (state !== "dialing" && state !== "active") return false;
+
+    const generation = this.#options.readSessionThreadGeneration?.(originatingSessionId);
+    const plan = planScope(
+      this.#options.sessionPlans,
+      originatingSessionId,
+      generation,
+      brief.mandate,
+    );
+    return (
+      !plan.error &&
+      plan.digest === brief.planDigest &&
+      (!plan.digest || generation === brief.originatingGeneration)
+    );
+  }
+
+  /** A call that was stopped before it went out, so it must not count as failed or uncertain. */
+  #settleStoppedDial(errandId: string) {
+    this.#dropDial(errandId);
+    if (this.#closed) return;
+    const errand = this.#store.getErrand(errandId);
+    if (errand?.state === "dialing") this.#cancelQueued(errand);
+  }
+
   /** Forgets a dial that will not connect. One that only expired may still ring, so it stays saved. */
   #dropDial(errandId: string) {
     this.#pendingByErrandId.delete(errandId);
@@ -4622,7 +4679,9 @@ export class OutboundErrandOrchestrator {
 
     const refused = options?.goalGrant && claim();
     if (refused) return { status: "unavailable", errandId, reason: refused };
-    this.registerPendingOutboundCall({
+    const isAllowed = () =>
+      isStillAllowed() && (!options?.goalGrant || !!this.#options.goalCalls?.live(errandId));
+    const dial = this.registerPendingOutboundCall({
       errandId,
       kind: "errand",
       ...(chosen && { callModel: chosen.model }),
@@ -4644,20 +4703,18 @@ export class OutboundErrandOrchestrator {
         rawInput.targetDeviceRole ?? phoneLineSettings.defaultOutboundDeviceRole;
       if (options?.goalGrant) {
         this.#observeGoalCall(errandId);
-        if (!isStillAllowed() || !this.#options.goalCalls?.live(errandId)) {
+        if (!isAllowed()) {
           this.#dropDial(errandId);
           this.#cancelQueued(this.#store.getErrand(errandId)!);
           return { status: "aborted", errandId };
         }
       }
       options?.rehearsal?.onDispatch();
-      const ack = await control.placeCall(brief.phoneNumber, {
-        targetDeviceRole,
-        ...(options?.rehearsal && { singleAttempt: true }),
-        ...(options?.goalGrant && {
-          beforeSend: () => isStillAllowed() && !!this.#options.goalCalls?.live(errandId),
-        }),
-      });
+      const ack = await this.#sendDial(
+        dial,
+        { targetDeviceRole, ...(options?.rehearsal && { singleAttempt: true }) },
+        isAllowed,
+      );
       if (options?.goalGrant && ack.callId) this.#identifyDial(errandId, ack.callId);
       if (
         !ack.ok &&
@@ -4690,6 +4747,10 @@ export class OutboundErrandOrchestrator {
         ...(options?.rehearsal && ack.callId && { callId: ack.callId }),
       };
     } catch (error) {
+      if (!mayHaveDialed(error) && !(this.#isDialWanted(dial) && isAllowed())) {
+        this.#settleStoppedDial(errandId);
+        return { status: "aborted", errandId };
+      }
       const code =
         typeof error === "object" && error !== null && "code" in error
           ? (error as { code?: unknown }).code
@@ -6904,7 +6965,10 @@ export class OutboundErrandOrchestrator {
     );
     if (!claim.claimed) return "failed";
 
+    let dial: PendingOutboundCallContext | undefined;
     let dispatched = false;
+    const isAllowed = () =>
+      !isGoalCall(errand.errandId) || !!this.#options.goalCalls?.retry(errand);
     this.#dialInFlight = true;
     try {
       const settings = this.#options.getPhoneLineSettings();
@@ -7106,7 +7170,7 @@ export class OutboundErrandOrchestrator {
         ),
         updatedAt: nowIso,
       });
-      this.registerPendingOutboundCall({
+      dial = this.registerPendingOutboundCall({
         dialEffectKey: options.effectKey,
         purchaseId: purchase?.id,
         errandId: errand.errandId,
@@ -7131,12 +7195,11 @@ export class OutboundErrandOrchestrator {
         return "superseded";
       }
       dispatched = true;
-      const ack = await control.placeCall(errand.normalizedPhone, {
-        targetDeviceRole: settings.defaultOutboundDeviceRole,
-        ...(isGoalCall(errand.errandId) && {
-          beforeSend: () => !this.#closed && !!this.#options.goalCalls?.retry(errand),
-        }),
-      });
+      const ack = await this.#sendDial(
+        dial,
+        { targetDeviceRole: settings.defaultOutboundDeviceRole },
+        isAllowed,
+      );
       if (isGoalCall(errand.errandId) && ack.callId)
         this.#identifyDial(errand.errandId, ack.callId);
       if (!ack.ok) {
@@ -7159,6 +7222,27 @@ export class OutboundErrandOrchestrator {
       this.#store.completeEffect(options.effectKey, ack.commandId, nowIso);
       return "dialed";
     } catch (error) {
+      if (dial && dispatched && !mayHaveDialed(error)) {
+        if (!(this.#isDialWanted(dial) && isAllowed())) {
+          this.#settleStoppedDial(errand.errandId);
+          if (!this.#closed) this.#store.failEffect(options.effectKey);
+          return "superseded";
+        }
+        if (error instanceof PhoneLineControlError && error.code === "line_busy") {
+          this.#dropDial(errand.errandId);
+          this.#store.failEffect(options.effectKey);
+          const { state, nextRetryAt, retryCount, brief, callbackExpectedUntil } = errand;
+          this.#store.updateErrand(errand.errandId, {
+            state,
+            nextRetryAt,
+            retryCount,
+            brief,
+            callbackExpectedUntil,
+            updatedAt: nowIso,
+          });
+          return "busy";
+        }
+      }
       if (dispatched && (!isGoalCall(errand.errandId) || mayHaveDialed(error))) {
         // A lost acknowledgement does not prove that Android never dialed.
         // Keep the pending correlation for a late connection and never reclaim the effect.
@@ -7466,7 +7550,7 @@ export class OutboundErrandOrchestrator {
     };
 
     this.#dialInFlight = true;
-    this.registerPendingOutboundCall({
+    const dial = this.registerPendingOutboundCall({
       errandId,
       kind: "owner_callback",
       originatingSessionId: callback.originatingSessionId,
@@ -7482,7 +7566,7 @@ export class OutboundErrandOrchestrator {
     });
 
     try {
-      const ack = await control.placeCall(callback.ownerNumber, {
+      const ack = await this.#sendDial(dial, {
         targetDeviceRole: settings.defaultOutboundDeviceRole,
       });
       if (!ack.ok) {
@@ -7505,6 +7589,15 @@ export class OutboundErrandOrchestrator {
         note: "Placed a direct callback to the owner's callback line to get a decision.",
       };
     } catch (error) {
+      if (!mayHaveDialed(error) && !this.#isDialWanted(dial)) {
+        this.#dropDial(errandId);
+        return {
+          delivered: false,
+          status: "recorded",
+          channel: "owner_phone_callback",
+          note: "The callback was no longer needed, so it was not placed.",
+        };
+      }
       const code =
         typeof error === "object" && error !== null && "code" in error
           ? (error as { code?: unknown }).code

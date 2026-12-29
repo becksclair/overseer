@@ -2316,6 +2316,11 @@ final class PhoneLineCallController {
             return placeCompanionOutboundCall(normalized);
         }
 
+        // An incoming call can be what brought the phone back to a daemon with a call to place.
+        if (!manual && PhoneLineCallState.STATE_RINGING.equals(stateTracker.snapshot().state())) {
+            return CommandOutcome.failure("The phone is taking an incoming call");
+        }
+
         // S9: Enforce outboundDialReady() on remote (non-manual) full_line dials while keeping
         // manual on-device dials unblocked.
         if (!manual && roleHeld) {

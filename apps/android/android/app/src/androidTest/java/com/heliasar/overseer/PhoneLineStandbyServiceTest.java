@@ -6,6 +6,7 @@ import static org.junit.Assume.assumeTrue;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.ParcelFileDescriptor;
+import androidx.test.core.app.ActivityScenario;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import java.io.FileInputStream;
@@ -37,6 +38,13 @@ public class PhoneLineStandbyServiceTest {
         });
         InstrumentationRegistry.getInstrumentation().waitForIdleSync();
         until(this::standsBy);
+
+        // As after a start that Android refused in the background.
+        PhoneLineStandbyService.sync(context, false);
+        until(() -> !standsBy());
+        try (ActivityScenario<MainActivity> ignored = ActivityScenario.launch(MainActivity.class)) {
+            until(this::standsBy);
+        }
 
         line.applyRemoteDeviceRole(PhoneLineCallController.DEVICE_ROLE_DISABLED);
         until(() -> !standsBy());

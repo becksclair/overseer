@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { callState } from "@overseer/test-support";
+import { callState, until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -675,4 +675,87 @@ test("a call that is due wakes the phone that should place it and goes out as it
     sent += new TextDecoder().decode((await reader.read()).value);
   expect(sent).toContain(phoneNumber);
   await reader.cancel();
+});
+
+test.each(["nothing", "cancelled", "session deleted", "errand cancelled", "daemon closed"])(
+  "a call that waited for the phone goes out only if it is still wanted: %s",
+  async (change) => {
+    const line = new PhoneLineControlBridge({ fullLineDeviceId: "line", keepaliveIntervalMs: 0 });
+    cleanups.push(() => line.close());
+    const { errands, ledger } = start({ line });
+    const request = new AbortController();
+    const placing = errands.executeOutboundErrand(
+      "owner",
+      {
+        goal: "Pregunta a qué hora cierran.",
+        venueName: "Taberna del Mar",
+        phoneNumber,
+        mandate: { action: "information" },
+        targetLanguage: "es-ES",
+      },
+      request.signal,
+    );
+    await until(() => errands.pendingCalls().length > 0, "the call to wait for the phone");
+    const { errandId } = errands.pendingCalls()[0]!;
+
+    if (change === "cancelled") request.abort();
+    if (change === "session deleted") errands.forgetSession("owner");
+    if (change === "errand cancelled")
+      ledger.phoneErrands.updateErrand(errandId, { state: "cancelled" });
+    if (change === "daemon closed") errands.close();
+    const stream = line.openCommandStream("line");
+    if (change === "nothing") {
+      for await (const chunk of stream.body!)
+        if (new TextDecoder().decode(chunk).includes("place_call")) break;
+      line.close();
+      expect(await placing).toMatchObject({ errandId, status: "unavailable" });
+      return;
+    }
+    expect(await placing).toEqual({ status: "aborted", errandId });
+    if (change !== "daemon closed")
+      expect(ledger.phoneErrands.getErrand(errandId)?.state).toBe("cancelled");
+    line.close();
+    expect(await stream.text()).not.toContain("place_call");
+  },
+);
+
+test("a due call gives way to a call that comes in while the phone wakes, and stays due", async () => {
+  const line = new PhoneLineControlBridge({
+    fullLineDeviceId: "line",
+    outboundCompanionDeviceId: "companion",
+    keepaliveIntervalMs: 0,
+  });
+  cleanups.push(() => line.close());
+  const { errands, ledger, clock } = start({ line });
+  const settings = ledger.phoneLineSettings();
+  ledger.setPhoneLineSettings(settings.revision, {
+    ...settings,
+    defaultOutboundDeviceRole: "full_line",
+  });
+  // The other phone keeps the bridge connected, so the errand gets as far as waiting for the line.
+  line.openCommandStream("companion");
+  const due = {
+    errandId: "due",
+    originatingSessionId: "owner",
+    venueName: "Taberna del Mar",
+    normalizedPhone: phoneNumber,
+    goal: "Pregunta a qué hora cierran.",
+    state: "scheduled_retry" as const,
+    nextRetryAt: clock.now,
+    createdAt: clock.now,
+    updatedAt: clock.now,
+  };
+  ledger.phoneErrands.createErrand(due);
+  const working = errands.processScheduledWork();
+  await until(() => errands.pendingCalls().length > 0, "the call to wait for the phone");
+  line.recordCallState(callState({ state: "ringing", direction: "inbound" }), "line");
+  const stream = line.openCommandStream("line");
+  await working;
+  expect(errands.getErrand("due")).toMatchObject({
+    state: "scheduled_retry",
+    nextRetryAt: clock.now,
+    retryCount: 0,
+  });
+  line.close();
+  expect(await stream.text()).not.toContain("place_call");
 });

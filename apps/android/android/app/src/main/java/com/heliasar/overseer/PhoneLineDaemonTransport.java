@@ -157,14 +157,17 @@ final class PhoneLineDaemonTransport {
      * A ringing call has only seconds for this before it should be answered.
      */
     void hurry() {
+        long generation;
         synchronized (streamLock) {
             if (!running) return;
             retry.hurry();
             boolean silent = streamConnected && System.currentTimeMillis() - lastDaemonActivityMs
                 > TimeUnit.SECONDS.toMillis(STREAM_READ_TIMEOUT_SECONDS);
             if (reconnectFuture == null && !silent) return;
+            // In the same step, so that a stop in between stays a stop.
+            generation = nextStreamLocked();
         }
-        reconnect();
+        openStream(generation);
     }
 
     /** Android tells about a new network, or one it allows again, before the next try is due. */
@@ -196,12 +199,20 @@ final class PhoneLineDaemonTransport {
     private void reconnect() {
         long generation;
         synchronized (streamLock) {
-            running = true;
-            retry.hurry();
-            generation = ++streamGeneration;
-            cancelActiveStreamLocked();
-            watchNetworkLocked();
+            generation = nextStreamLocked();
         }
+        openStream(generation);
+    }
+
+    private long nextStreamLocked() {
+        running = true;
+        retry.hurry();
+        cancelActiveStreamLocked();
+        watchNetworkLocked();
+        return ++streamGeneration;
+    }
+
+    private void openStream(long generation) {
         queueCallStateUpload(controller.currentCallState(), true);
         streamExecutor.execute(() -> runCommandStream(generation));
     }
