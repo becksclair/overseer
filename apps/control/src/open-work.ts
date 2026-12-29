@@ -11,6 +11,7 @@ import {
 import type { ConversationReader } from "./conversation-reader.ts";
 import type { Ledger, TaskDispatch } from "./ledger.ts";
 import { readableConversation } from "./main-conversation.ts";
+import { requestState } from "./said-elsewhere.ts";
 import type { ControlService } from "./service.ts";
 import { contributors, helperWorkSources } from "./source-labels.ts";
 import { openCodingJobs, sessionsWithCodingJobs } from "./worker-jobs.ts";
@@ -274,7 +275,16 @@ function workOf(
   }
   if (!askedOn) {
     for (const { completedAt, ...task } of ledger.untoldEndings(sessionId).filter(isOwnersTask))
-      works.push(requested(task, "ended", completedAt));
+      // If they did not cancel it themselves, a reason is still to come, and what was finished.
+      works.push(
+        requested(
+          task,
+          requestState(ledger.database, sessionId, task.taskId) === "cancelled"
+            ? "cancelled"
+            : "ended",
+          completedAt,
+        ),
+      );
     if (offered !== undefined) works.push({ what: offered, state: "offered", sources: own });
   }
   for (const task of ledger.queuedTaskDispatches())

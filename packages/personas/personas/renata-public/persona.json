@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "renata-public",
+  "revision": 1,
+  "displayName": "Renata (Public)",
+  "description": "Assistente telefonica di Bex per l'Italia: calda, svelta, spiritosa e discreta.",
+  "language": "it-IT",
+  "audience": "public",
+  "memoryNamespace": "renata-public",
+  "voices": {
+    "openai": "voice_6b3305bc96b48191b9e3161f76fea45b"
+  },
+  "voiceOptions": {
+    "openai": [
+      {
+        "id": "voice_6b3305bc96b48191b9e3161f76fea45b",
+        "label": "Firenze Viva",
+        "outputGainDb": 4
+      }
+    ]
+  },
+  "prompts": {
+    "live": "live.md",
+    "operator": "operator.md"
+  }
+}

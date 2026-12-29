@@ -219,7 +219,7 @@ const hear = async (allowed: () => boolean, ...answers: string[]) => {
   const slip = await ear({
     pcm: new Uint8Array(48),
     said: "Es cero cero siete, cuatro cinco dos, uno ocho.",
-    locale: "es-ES",
+    language: "es-ES",
     allowed,
   });
   return { asked: models.length, slip };
@@ -396,7 +396,7 @@ test("reports what each recogniser cost, by the length of the clip", async () =>
   });
   const minute = new Uint8Array(24_000 * 2 * 60);
   const said = "three three one, one nine zero, zero four";
-  await ear({ pcm: minute, said, locale: "en", allowed: () => true });
+  await ear({ pcm: minute, said, language: "en", allowed: () => true });
   expect(paid).toEqual([
     ["gpt-transcribe", 0.0045],
     ["gpt-4o-transcribe", 0.006],

@@ -39,6 +39,7 @@ import type { PluginPermissionTier, PluginStateStore } from "./plugin-state-stor
 import {
   createPluginSubagentRuntime,
   resolveScopedPluginSkill,
+  type NotedDraft,
   type PluginSubagentRuntime,
   type PluginSubagentRuntimeOptions,
 } from "./plugin-subagent-runtime.ts";
@@ -101,10 +102,10 @@ import {
   type LookupRun,
   type PendingLookup,
   type Interim,
-  type UseOutcome,
-  type WorkerPlace,
   type WorkerResult,
 } from "./worker-results.ts";
+import { noteGone, noteMade } from "./requests.ts";
+import type { UseOutcome, WorkerPlace } from "./worker-uses.ts";
 import type { JobWorkers } from "./job-alerts.ts";
 import {
   handedFilesRule,
@@ -1147,6 +1148,35 @@ export class BrainSubagentCoordinator {
     return () => {
       const noteUse = this.#noteUse(live());
       return (plugin: string, worked: boolean) => noteUse({ plugin }, worked ? "worked" : "failed");
+    };
+  }
+
+  /** The same for a draft that a plugin of a worker saved for a request, sent or cancelled. */
+  #noteDraft(live: () => LiveSubagent | undefined) {
+    return () => {
+      const { agentId, voiceSessionId, taskId } = live() ?? {};
+      return (draft: NotedDraft, state: "saved" | "gone") => {
+        const { database } = this.#options.store;
+        const made = { kind: "draft", ...draft } as const;
+        try {
+          if (state === "gone") noteGone(database, made);
+          else if (agentId && voiceSessionId)
+            noteMade(
+              database,
+              taskId
+                ? { kind: "task", id: taskId, sessionId: voiceSessionId }
+                : { kind: "helper", id: agentId },
+              made,
+            );
+        } catch (error) {
+          // The app has done it all the same, and a message that went out must not count as unsure.
+          note("subagent.draft_not_noted", {
+            session: voiceSessionId,
+            agentId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      };
     };
   }
 
@@ -2862,6 +2892,7 @@ export class BrainSubagentCoordinator {
           ),
           draftsChanged: () => this.#notifyChanged(sessionId),
           noteUse: this.#notePluginUse(() => liveRef),
+          noteDraft: this.#noteDraft(() => liveRef),
           noteStop: () => this.#noteStop(liveRef),
           files: handed,
           look,
@@ -3341,6 +3372,7 @@ export class BrainSubagentCoordinator {
           ),
           draftsChanged: () => this.#notifyChanged(sessionId),
           noteUse: this.#notePluginUse(() => liveRef),
+          noteDraft: this.#noteDraft(() => liveRef),
           noteStop: () => this.#noteStop(liveRef),
           initialLoadedSkills: record.loadedSkills,
           initialScratchpad: this.#options.store.getScratchpad(agentId),

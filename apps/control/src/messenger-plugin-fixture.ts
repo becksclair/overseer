@@ -133,6 +133,7 @@ function startMessenger() {
           done("save_draft", text);
           const draft = { text, proof: "v1", status: "awaiting_confirmation" };
           savedProofs.set(text, draft.proof);
+          await mayAnswer;
           return {
             structuredContent: draft,
             content: [{ type: "text", text: JSON.stringify(draft) }],

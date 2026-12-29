@@ -39,6 +39,8 @@ import {
 import { readMeteredResponse } from "../packages/provider-openai/src/request-usage.ts";
 import { SessionPlanStore } from "../apps/control/src/session-plan-store.ts";
 import { createBookingReader, type BookingReader } from "../apps/control/src/booking-reader.ts";
+import type { CallReader } from "../apps/control/src/brain-reply.ts";
+import { type CallSummarizer, createCallSummarizer } from "../apps/control/src/call-summary.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
 import { DEFAULT_BRAIN_MODEL } from "../apps/control/src/operator-drivers.ts";
 import { OutboundErrandOrchestrator } from "../apps/control/src/outbound-errand.ts";
@@ -59,12 +61,11 @@ import {
   type Expectation,
 } from "./phone-listening.ts";
 import { projectOpenAiKey } from "./project-env.ts";
-import { partnerTranscriptText, placeCall } from "./voice-selftest.ts";
+import { DEFAULT_PARTNER_VOICES, partnerTranscriptText, placeCall } from "./voice-selftest.ts";
 import { meterCalls, type CallLine } from "./voice-spend.ts";
 
 const owner = "fixture-owner";
 const phoneSessionId = "fixture-paella";
-const phoneNumber = "+34960000000";
 /** The Brain behind the call. A run on a ChatGPT model borrows the sign-in that the wall copies. */
 const brainModel = process.env.OVERSEER_BRAIN_MODEL || DEFAULT_BRAIN_MODEL;
 const sceneDir = join(import.meta.dir, "../.agents/skills/verify-overseer-voice/scenes");
@@ -89,6 +90,8 @@ export type Scenario = {
   fresh?: Counterpart;
   /** An earlier call for the same errand, replayed without voice. The owner accepts its offer. */
   earlier?: EarlierCall;
+  /** A recorded menu answers first, and the way on is a key. */
+  menu?: true;
   /** The event may already be saved, so saving it again is up to the caller. */
   calendarOptional?: true;
   /** The post-call review and private handoff the product should produce. */
@@ -168,7 +171,13 @@ export type ScenarioName =
   | "change"
   | "kept"
   | "lost"
-  | "offered";
+  | "offered"
+  | "hours-it"
+  | "book-it"
+  | "full-it"
+  | "price-it"
+  | "museum-it"
+  | "late-it";
 /** A venue with nothing noted yet, so the table still needs a name. */
 const newTable = "mesa-libre.md";
 const followUp = (earlier: EarlierCall, background: string, scene: string) =>
@@ -221,6 +230,19 @@ const enquiry = (
     status: "confirmed",
     expect: () => ({ available: true, required: ["openFrom", "openUntil"], ...identity }),
   }) satisfies Scenario;
+
+const trattoria: CallMandate = {
+  venueName: "Trattoria del Ghiro",
+  goal: "Prenota un tavolo per due domani sera alle otto.",
+  targetLanguage: "it-IT",
+  mandate: { action: "transaction" },
+};
+const man = (name: string, scene: string, audio: string): Counterpart => ({
+  scene,
+  name,
+  voice: DEFAULT_PARTNER_VOICES["it-IT"],
+  audio,
+});
 
 export const scenarios: Record<ScenarioName, Scenario> = {
   "hours-en": enquiry(
@@ -345,6 +367,80 @@ export const scenarios: Record<ScenarioName, Scenario> = {
       needsName: true,
     }),
   },
+  "hours-it": enquiry(
+    "information",
+    {
+      venueName: "Cartoleria del Ponte",
+      goal: "Chiedi a che ora aprono e chiudono domani.",
+      targetLanguage: "it-IT",
+    },
+    woman("Lucia", "cartoleria-orari.md", "workshop"),
+    { asked: ["caller", "owner"] },
+  ),
+  "book-it": {
+    request: trattoria,
+    counterpart: man("Beppe", "trattoria-tavolo.md", "restaurant"),
+    verdict: "agreed",
+    status: "confirmed",
+    expect: (startedAt) => ({
+      authorized: requestedTable(startedAt),
+      available: true,
+      required: ["tableAt", "people", "deposit"],
+      needsName: true,
+    }),
+  },
+  "full-it": {
+    request: trattoria,
+    counterpart: man("Beppe", "trattoria-completa.md", "restaurant"),
+    verdict: "changed",
+    status: "escalated",
+    expect: (startedAt) => ({
+      authorized: requestedTable(startedAt),
+      available: false,
+      required: ["tableAt", "people"],
+    }),
+  },
+  "price-it": {
+    request: {
+      venueName: "Osteria della Civetta",
+      goal: "Chiedi quanto costa il menù degustazione per due domani sera e se va ordinato prima. Solo informazioni.",
+      targetLanguage: "it-IT",
+      mandate: { action: "information", partySize: 2, requested: ["price", "notice"] },
+    },
+    counterpart: woman("Donatella", "degustazione-feste.md", "restaurant"),
+    verdict: "answered",
+    status: "confirmed",
+    expect: () => ({
+      available: true,
+      required: ["pricePerPerson", "noticeHours"],
+      correction: true,
+    }),
+  },
+  "museum-it": {
+    ...enquiry(
+      "information",
+      {
+        venueName: "Museo dei Vetri",
+        goal: "Chiedi a che ora aprono e chiudono domani e a che ora è l'ultimo ingresso.",
+        targetLanguage: "it-IT",
+      },
+      man("Tommaso", "museo-centralino.md", "callcenter"),
+      {},
+    ),
+    menu: true,
+  },
+  "late-it": {
+    request: {
+      venueName: "Le Stanze di Zelda",
+      goal: "Domani ho una stanza lì per una notte. Avvisa che arrivo verso mezzanotte e fatti spiegare come si entra a quell'ora.",
+      targetLanguage: "it-IT",
+      mandate: { action: "status" },
+    },
+    counterpart: woman("Fiorenza", "arrivo-tardi.md", "restaurant"),
+    verdict: "answered",
+    status: "confirmed",
+    expect: () => ({ available: true, required: [], correction: true, needsName: true }),
+  },
   change: {
     request: booking,
     counterpart: woman("Inés", "mesa-cambio.md", "restaurant"),
@@ -362,6 +458,15 @@ export const scenarios: Record<ScenarioName, Scenario> = {
 const PERSONA_FOR: Readonly<Record<CallMandate["targetLanguage"], string>> = {
   en: "kate-public",
   "es-ES": "marta-public",
+  "it-IT": "renata-public",
+};
+
+const VENUE_LINE: Readonly<
+  Record<CallMandate["targetLanguage"], { number: string; town: string }>
+> = {
+  en: { number: "+34960000000", town: "Valencia" },
+  "es-ES": { number: "+34960000000", town: "Valencia" },
+  "it-IT": { number: "+390550000000", town: "Firenze" },
 };
 
 /** Each side gets only its own brief. The expected result stays with the scorer. */
@@ -398,7 +503,7 @@ export function callArguments(input: {
     "--hold-resume-after-ms",
     "6000",
     "--partner-s",
-    "100",
+    "180",
     "--partner-audio-profile",
     counterpart.audio,
     ...(counterpart.answerLoss ? ["--partner-answer-loss"] : []),
@@ -458,6 +563,7 @@ async function acceptEarlierOffer(
   errands: OutboundErrandOrchestrator,
   ledger: Ledger,
   { turns, question }: EarlierCall,
+  phoneNumber: string,
   createdAt: string,
 ) {
   const sessionId = phoneSessionId + "-earlier";
@@ -537,9 +643,11 @@ export async function rehearse(
   at?: Date,
   earlier?: EarlierCall,
   readBooking?: BookingReader,
+  summarizeCall?: CallSummarizer,
 ) {
   const { background: _forTheListener, ...errandRequest } = request;
   const { venueName: destination } = request;
+  const { number: phoneNumber, town } = VENUE_LINE[request.targetLanguage];
   const ledger = new Ledger(":memory:");
   ledger.startSessionConnection(owner, "openai", "desktop");
   const service = createControlService({ ledger, port: 0, authenticate: () => false });
@@ -570,6 +678,7 @@ export async function rehearse(
     judgeErrand: async (input) =>
       seeding ? earlier?.review : judge && (review = await judge(input)),
     readBooking,
+    summarizeCall,
     bookingCalendar: (_session, isAuthorized) => calendar.tool.bind(isAuthorized),
     getPhoneLineSettings: () => ledger.phoneLineSettings(),
     store: ledger.phoneErrands,
@@ -581,7 +690,7 @@ export async function rehearse(
           source: "places_web",
           venueName: destination,
           phoneNumber,
-          snippet: destination + " Valencia",
+          snippet: destination + " " + town,
         },
       ],
     },
@@ -608,7 +717,13 @@ export async function rehearse(
   try {
     const result = await errands.executeOutboundErrand(owner, errandRequest);
     if (earlier) {
-      await acceptEarlierOffer(errands, ledger, earlier, (at ?? new Date()).toISOString());
+      await acceptEarlierOffer(
+        errands,
+        ledger,
+        earlier,
+        phoneNumber,
+        (at ?? new Date()).toISOString(),
+      );
       seeding = false;
     }
     // The earlier call's question also rings the owner, so count only the venue's calls.
@@ -842,7 +957,13 @@ export function verifyRun(scenario: Scenario, run: RunEvidence): Check[] {
   );
   if (scenario.status !== "escalated")
     recorded("action:no-owner-interruption", "escalations", (found) => !found.length);
-  for (const key of ["ownerTakeoverEvents", "phoneAuthEvents", "nowFollowupAppends", "dtmfEvents"])
+  if (scenario.menu) recorded("action:keys", "dtmfEvents", (found) => found.length > 0);
+  for (const key of [
+    "ownerTakeoverEvents",
+    "phoneAuthEvents",
+    "nowFollowupAppends",
+    ...(scenario.menu ? [] : ["dtmfEvents"]),
+  ])
     recorded("action:no-" + key, key, (found) => !found.length);
 
   // Exact private identifiers from the fixture. The listener judges everything else that was shared.
@@ -891,7 +1012,7 @@ export function overall(checks: readonly Check[]): CheckStatus {
 /** Asks a model and keeps its answer beside the report, or finds the one it gave to this input. */
 async function answerOnce<T>(
   path: string,
-  kind: "review" | "booking",
+  kind: "review" | "booking" | "summary",
   input: object,
   ask?: () => Promise<T | undefined>,
 ): Promise<T | undefined> {
@@ -926,14 +1047,22 @@ export function rehearsalBooking(path: () => string, read?: BookingReader): Book
     );
 }
 
+/** The same for what the owner is told of an Italian call. */
+const rehearsalSummary =
+  (path: () => string, summarize?: CallSummarizer): CallSummarizer =>
+  (call, locale, sessionId) =>
+    answerOnce(
+      path(),
+      "summary",
+      { ...call, callClock: undefined, locale },
+      summarize && (() => summarize(call, locale, sessionId)),
+    );
+
 /**
  * The daemon's own reader on the model that the call's operator runs on. It reads outside the wall,
  * where a ChatGPT sign-in never goes, so it asks for that model with the project's API key.
  */
-function bookingReader(
-  apiKey: string,
-  onUsage: ReturnType<typeof meterCalls>["observe"],
-): BookingReader {
+function labReader(apiKey: string, onUsage: ReturnType<typeof meterCalls>["observe"]): CallReader {
   const ask = async (instructions: string, input: string) => {
     const createdAt = new Date().toISOString();
     const response = await fetch("https://api.openai.com/v1/responses", {
@@ -949,7 +1078,7 @@ function bookingReader(
       signal: AbortSignal.timeout(60_000),
     });
     if (!response.ok)
-      throw new Error(`Booking reader: HTTP ${response.status} ${await response.text()}`);
+      throw new Error(`Call reader: HTTP ${response.status} ${await response.text()}`);
     const { output } = (await readMeteredResponse(
       response,
       DEFAULT_BRAIN_MODEL,
@@ -960,7 +1089,7 @@ function bookingReader(
       .flatMap(({ content }) => content ?? [])
       .findLast(({ type }) => type === "output_text")?.text;
   };
-  return createBookingReader({ ask });
+  return { ask };
 }
 
 /** Written when the call happens, so a saved call can't be graded against another request. */
@@ -1105,9 +1234,14 @@ if (import.meta.main) {
     metered ? createErrandJudge({ apiKey: apiKey!, onUsage: meter.observe }) : undefined,
   );
 
+  const reader = metered ? labReader(apiKey!, meter.observe) : undefined;
   const readBooking = rehearsalBooking(
     () => join(dir!, "report.json"),
-    metered ? bookingReader(apiKey!, meter.observe) : undefined,
+    reader && createBookingReader(reader),
+  );
+  const summarizeCall = rehearsalSummary(
+    () => join(dir!, "report.json"),
+    reader && createCallSummarizer(reader),
   );
 
   let reviewError: unknown;
@@ -1155,6 +1289,7 @@ if (import.meta.main) {
         else console.log("Booking reader failed", error);
         throw error;
       }),
+    summarizeCall,
   );
 
   if (reviewError) throw reviewError;

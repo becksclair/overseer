@@ -216,6 +216,13 @@ export function permissionPrompt(nodes: UiNode[]) {
   };
 }
 
+/** The app's own offer, on its first launch, to let the assistant read texts and contacts. */
+export function textsOffer(nodes: UiNode[]) {
+  if (!nodes.some(({ text }) => text === "Text messages and contacts")) return undefined;
+  // Android can show the button in capitals.
+  return { decline: nodes.find(({ text }) => text?.toLowerCase() === "no thanks") };
+}
+
 /** Android's "isn't responding" or "keeps stopping" dialog, which covers whatever is behind it. */
 export function errorDialog(nodes: UiNode[]) {
   const button = (name: string) =>
@@ -289,9 +296,14 @@ function ui(emulator: Emulator) {
       const nodes = await screen();
       last = nodes;
       const prompt = permissionPrompt(nodes);
-      if (!prompt) return await pick(nodes);
+      if (!prompt) {
+        const offer = textsOffer(nodes);
+        if (!offer) return await pick(nodes);
+        // A dialog that is still opening has no button yet. The next look finds it.
+        if (offer.decline?.bounds) await tap(offer.decline);
+        return undefined;
+      }
       if (prompt.calendar) throw new Error("Android asked for the calendar without an opt-in");
-      // A dialog that is still opening has no button yet. The next look finds it.
       if (prompt.deny?.bounds) await tap(prompt.deny);
       return undefined;
     };

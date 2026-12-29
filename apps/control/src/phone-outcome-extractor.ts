@@ -1,4 +1,5 @@
 import type {
+  CallLanguage,
   EventEnvelope,
   PhoneErrandMandate,
   PhoneErrandAcceptedTerms,
@@ -9,7 +10,7 @@ import type {
   SpeakerAttributedFact,
   SpeakerAttributedFactField,
 } from "@overseer/protocol";
-import { writtenCodes } from "@overseer/provider-openai";
+import { writtenCodes, type StatedField } from "@overseer/provider-openai";
 import { parseLocalizedEurAmount } from "./phone-errand-policy.ts";
 import type { NowFollowupSection } from "./now-followup-tool.ts";
 
@@ -26,7 +27,7 @@ export type PhoneOutcomeExtractionContext = Readonly<{
   phoneNumber: string;
   goal: string;
   mandate?: PhoneErrandMandate;
-  language?: "es-ES" | "en";
+  language?: CallLanguage;
   /** null means the post-call review failed. Never infer success in that case. */
   review?: import("@overseer/provider-openai").ErrandReview | null;
   /** Previously accepted answers from this same errand, never from model tool arguments. */
@@ -421,10 +422,20 @@ function parseCallbackDeadline(
   text: string,
   observedAtIso: string,
   explicitDeadline?: string,
+  /**
+   * Minutes that the review worked out. Null when it found none, and then the text is not read. They
+   * only say when to look again: the venue may have said "in a moment", and its words are quoted.
+   */
+  reviewed?: number | null,
 ): { windowText?: string; expectedUntil?: string } {
   const baseMs = Date.parse(observedAtIso);
   const nowMs = Number.isFinite(baseMs) ? baseMs : Date.now();
   const normalizedExplicit = normalizeUtcIso(explicitDeadline);
+
+  if (reviewed !== undefined) {
+    const until = nowMs + (reviewed ? reviewed * 60_000 : DEFAULT_CALLBACK_WINDOW_MS);
+    return { expectedUntil: normalizedExplicit ?? new Date(until).toISOString() };
+  }
 
   const dur = CALLBACK_DURATION_RE.exec(text);
   if (dur) {
@@ -621,11 +632,18 @@ function amountsInSegment(segment: string, previousPrice?: string) {
 
 type QuoteCandidate = { turn: number; value: string; segment: string; readbackTurn?: number };
 
+/**
+ * The prices the venue named, for the review to choose from. None on an Italian call: "tra venti e
+ * trenta euro" and "trenta euro e dieci" read alike to a pattern, so there the review names the turn
+ * with the price and the owner gets the venue's words.
+ */
 export function quoteCandidates(
   turns: readonly Pick<TranscriptTurn, "speaker" | "text">[],
   mandate?: PhoneErrandMandate,
+  language?: CallLanguage,
 ) {
   const prices: QuoteCandidate[] = [];
+  if (language === "it-IT") return prices;
   const readbacks =
     mandate?.action === "information" && mandate.requested?.includes("price")
       ? turns.flatMap(({ speaker, text }, readbackTurn) =>
@@ -668,6 +686,22 @@ export function quoteCandidates(
   return prices;
 }
 
+/** The requested facts the review has to find itself. Patterns find them in Spanish and English. */
+export const statedFields = (
+  mandate?: PhoneErrandMandate,
+  language?: CallLanguage,
+): StatedField[] =>
+  language === "it-IT"
+    ? (mandate?.requested ?? []).filter(
+        (field) =>
+          field === "date" ||
+          field === "etaOrTime" ||
+          field === "partNumber" ||
+          field === "price" ||
+          field === "confirmationReference",
+      )
+    : [];
+
 const conditionKinds = ["minimum", "notice"] as const;
 const conditionPattern = {
   minimum: minimumDiners,
@@ -677,6 +711,8 @@ export function conditionCandidates(
   turns: readonly Pick<TranscriptTurn, "speaker" | "text">[],
   includeClauses = true,
   forReview = false,
+  /** The patterns know no Italian. There the review chooses among the venue's own clauses. */
+  language?: CallLanguage,
 ) {
   const conditions: {
     kind: (typeof conditionKinds)[number];
@@ -698,6 +734,7 @@ export function conditionCandidates(
         // Keep distinct candidate terms when the same turn has multiple offers.
         const single =
           forReview &&
+          language !== "it-IT" &&
           [...spans].every((v) => v.length <= 360) &&
           [...text.matchAll(new RegExp(conditionPattern[kind].source, "giu"))].length <= 1;
         for (const value of spans) {
@@ -707,12 +744,34 @@ export function conditionCandidates(
         }
         if (single) continue;
       }
+      if (language === "it-IT") continue;
       for (const match of text.matchAll(new RegExp(conditionPattern[kind].source, "giu"))) {
         conditions.push({ kind, turn, value: match[0] });
       }
     }
   });
   return conditions;
+}
+
+/** Live transcription can start a turn with the punctuation of the previous one. */
+const wordsOf = ({ text }: TranscriptTurn) => text.replace(/^[\s.,;…]+/u, "");
+
+/**
+ * The whole call in both sides' words. Any selection can turn its meaning round: a "yes, exactly" can
+ * confirm that a code has expired, and live transcription splits "La prenotazione non è confermata".
+ */
+function exchange(turns: readonly TranscriptTurn[]): string {
+  let quotes = "";
+  let speaker: TranscriptTurn["speaker"] | undefined;
+  for (const turn of turns) {
+    const text = quotes ? turn.text.trim() : wordsOf(turn);
+    if (turn.speaker !== speaker)
+      quotes += `${quotes && "” "}${turn.speaker === "venue" ? "Venue" : "Assistant"}: “${text}`;
+    // "2" and ",50 euro" are one price.
+    else quotes += (/^[.,;:…]/u.test(text) ? "" : " ") + text;
+    speaker = turn.speaker;
+  }
+  return quotes + "”";
 }
 
 const plainCode = (text = "") => text.toUpperCase().replaceAll(/[^A-Z0-9]/gu, "");
@@ -770,9 +829,16 @@ function spokenCodes(
   return { codes: others(codes), endings: others(corrected) };
 }
 
-/** The codes to ask the reviewer about. */
-export function codeCandidates(...call: Parameters<typeof spokenCodes>) {
-  const { codes, endings } = spokenCodes(...call);
+/**
+ * The codes to ask the reviewer about. None on an Italian call: "sei" is six and "you are", so "tre
+ * uno otto, sei a posto" would pass for 3186. There the review finds the turns that hold a code.
+ */
+export function codeCandidates(
+  turns: Parameters<typeof spokenCodes>[0],
+  { language, ...known }: KnownCodes & { language?: CallLanguage },
+) {
+  if (language === "it-IT") return [];
+  const { codes, endings } = spokenCodes(turns, known);
   return [...new Set([...codes, ...endings])];
 }
 
@@ -834,6 +900,7 @@ export function extractSpeakerAttributedOutcome(
   const requested = fields.filter((key): key is AnswerKey => Object.hasOwn(answerLabels, key));
   const appointment = requested.includes("date");
   const transactional = context.mandate?.action === "transaction";
+  const isItalian = context.language === "it-IT";
   const groupEnquiry =
     !transactional &&
     (Boolean(context.mandate?.partySize && requested.includes("price")) ||
@@ -844,7 +911,7 @@ export function extractSpeakerAttributedOutcome(
   ]);
   const selectedPrice = context.review?.price;
   const reviewed = context.review != null;
-  const candidates = reviewed ? quoteCandidates(turns, context.mandate) : [];
+  const candidates = reviewed ? quoteCandidates(turns, context.mandate, context.language) : [];
   const selectedOffer =
     selectedPrice &&
     candidates.find(
@@ -867,7 +934,7 @@ export function extractSpeakerAttributedOutcome(
   const review = context.review;
   const availableConditions =
     groupEnquiry || fields.includes("notice") || fields.includes("minimum")
-      ? conditionCandidates(turns, !!review?.conditions)
+      ? conditionCandidates(turns, !!review?.conditions, false, context.language)
       : [];
   const selectedConditions = conditionKinds.flatMap((kind) => {
     const choices = availableConditions.filter((c) => c.kind === kind);
@@ -918,19 +985,25 @@ export function extractSpeakerAttributedOutcome(
   const isVoicemail = verdict === "voicemail";
   const latestCallbackText = verdict === "callback" && evidence ? evidence.text : undefined;
   const latestDeclineText = verdict === "declined" && evidence ? evidence.text : undefined;
-  const latestPartialText = verdict === "partial" && evidence ? evidence.text : undefined;
+  // On its own, a turn of an Italian call can hold a price that was corrected later.
+  const latestPartialText =
+    verdict === "partial" && evidence && !isItalian ? evidence.text : undefined;
   const lastPositiveVenueTurn =
     (verdict === "answered" || verdict === "agreed") && evidence ? evidence.turnIndex : -1;
   for (const turn of turns) {
     const prior = turns[turn.turnIndex - 1];
-    const rawFacts = extractFactsFromTurn(
-      turn,
-      !appointment && requested.includes("etaOrTime"),
-      lastAcceptedValueByField.has("eta_or_time") ||
-        Boolean(context.previousTerms?.etaOrTime) ||
-        Boolean(prior?.speaker === "assistant" && requested.includes("etaOrTime")),
-      groupEnquiry && requested.includes("price"),
-    );
+    // No pattern knows Italian: "a parte 3 euro" would pass for a job ticket, a "parte" in Spanish.
+    // There only the review says what is a fact.
+    const rawFacts = isItalian
+      ? []
+      : extractFactsFromTurn(
+          turn,
+          !appointment && requested.includes("etaOrTime"),
+          lastAcceptedValueByField.has("eta_or_time") ||
+            Boolean(context.previousTerms?.etaOrTime) ||
+            Boolean(prior?.speaker === "assistant" && requested.includes("etaOrTime")),
+          groupEnquiry && requested.includes("price"),
+        );
     for (const candidate of candidates) {
       if (
         candidate.turn === turn.turnIndex &&
@@ -943,7 +1016,7 @@ export function extractSpeakerAttributedOutcome(
         });
     }
 
-    if (groupEnquiry && turn.speaker === "venue") {
+    if (groupEnquiry && !isItalian && turn.speaker === "venue") {
       // A price alone does not identify which conditions belong to it.
       // Keep other technical terms (such as VAT) separate from these choices.
       for (let i = rawFacts.length - 1; i >= 0; i--) {
@@ -959,7 +1032,7 @@ export function extractSpeakerAttributedOutcome(
           rawFacts.push({ field: "terms", value: condition.value });
       }
     }
-    if (appointment) {
+    if (appointment && !isItalian) {
       for (let i = rawFacts.length - 1; i >= 0; i--) {
         if (["date", "eta_or_time", "confirmation_ref"].includes(rawFacts[i]!.field))
           rawFacts.splice(i, 1);
@@ -1089,13 +1162,18 @@ export function extractSpeakerAttributedOutcome(
     (!priceFact || priceFact.value === context.previousTerms?.price) &&
     !conflictingOffer &&
     selectedPrice !== null;
-  const previous = sameQuote ? context.previousTerms : undefined;
+  // An Italian correction is quoted, so an earlier minimum could contradict it unnoticed.
+  const previous = sameQuote && !isItalian ? context.previousTerms : undefined;
   const minimum =
     lastCondition("minimum") ??
     (review?.conditions?.minimum === null ? undefined : previous?.minimum);
   const notice =
     lastCondition("notice") ?? (review?.conditions?.notice === null ? undefined : previous?.notice);
-  const terms = [...new Set([minimum, notice, termsFact?.value].filter(Boolean))].join(" · ");
+  // The clause with an Italian condition can hold a price that was corrected later. It counts as an
+  // answer and is quoted in its place, but it is no term that stands on its own.
+  const terms = isItalian
+    ? ""
+    : [...new Set([minimum, notice, termsFact?.value].filter(Boolean))].join(" · ");
   const addressFact = latestAccepted("address");
   const partNumberFact = latestAccepted("part_number");
   const substitutionFact = latestAccepted("substitution");
@@ -1109,10 +1187,13 @@ export function extractSpeakerAttributedOutcome(
     confirmationReference: reference ?? codes[0],
     partNumber: partNumberFact?.value,
   };
+  /** Facts that the review found in the venue's words. They are quoted, not rewritten as fields. */
+  const stated = review && review.verdict !== "unverified" ? review.stated : undefined;
   const missing: string[] = requested
     .filter(
       (key) =>
         !answers[key] &&
+        !(stated && Object.hasOwn(stated, key)) &&
         (!context.previousTerms?.[key] || (referenceTakenBack && key === "confirmationReference")),
     )
     .map((key) =>
@@ -1175,7 +1256,12 @@ export function extractSpeakerAttributedOutcome(
 
   const callbackTiming =
     classification === "pending_callback"
-      ? parseCallbackDeadline(latestCallbackText ?? "", observedAt, context.callbackDeadlineAt)
+      ? parseCallbackDeadline(
+          latestCallbackText ?? "",
+          observedAt,
+          context.callbackDeadlineAt,
+          isItalian ? (review?.callbackWithin ?? null) : undefined,
+        )
       : {};
 
   // Rule 4: Concise natural readback summary built strictly from venue-accepted facts.
@@ -1307,6 +1393,13 @@ export function extractSpeakerAttributedOutcome(
       .join(" · ");
   }
 
+  // No pattern reads a price, a time or a code in Italian, so the owner reads the call. Nothing may
+  // show only a part of the notes, where an old price could stand without its correction.
+  const isQuotedWhole =
+    isItalian &&
+    classification !== "failed" &&
+    classification !== "unanswered" &&
+    turns.some(({ speaker }) => speaker === "venue");
   // The open question has its own line in every summary, so notes never repeat it.
   const notesParts: string[] = [];
   const venueQuotes = (label = "Venue") => {
@@ -1314,13 +1407,17 @@ export function extractSpeakerAttributedOutcome(
     if (evidence?.speaker === "venue") chosen.add(evidence.turnIndex);
     const venue = turns.filter((t) => t.speaker === "venue");
     const material = venue.filter((t) => chosen.has(t.turnIndex));
-    const quotes = (material.length ? material : venue.slice(-1)).map(
-      // Live transcription can start a turn with the punctuation of the previous one.
-      (t) => t.text.replace(/^[\s.,;…]+/u, ""),
-    );
+    const quotes = (material.length ? material : venue.slice(-1)).map(wordsOf);
     return quotes.length ? `${label}: “${quotes.join("” · “")}”` : undefined;
   };
-  if (
+  if (isQuotedWhole) {
+    if (verdict === "agreed") notesParts.push("The venue confirmed the requested action.");
+    notesParts.push(exchange(turns));
+    if (verdict === "answered" && classification !== "uncertain")
+      notesParts.push("Information only. No new commitment.");
+    if (classification === "declined" && nothingAgreed)
+      notesParts.push("Nothing was agreed, booked or ordered on this call.");
+  } else if (
     concern ||
     unchecked ||
     verdict === "changed" ||
@@ -1464,8 +1561,8 @@ export function extractSpeakerAttributedOutcome(
     ...(dateFact ? { date: dateFact.value } : {}),
     ...(priceFact ? { price: priceFact.value } : {}),
     ...(terms ? { terms } : {}),
-    ...(minimum ? { minimum } : {}),
-    ...(notice ? { notice } : {}),
+    ...(minimum && !isItalian ? { minimum } : {}),
+    ...(notice && !isItalian ? { notice } : {}),
     ...(addressFact ? { address: addressFact.value } : {}),
     ...(partNumberFact ? { partNumber: partNumberFact.value } : {}),
     ...(substitutionFact ? { substitution: substitutionFact.value } : {}),
@@ -1521,11 +1618,18 @@ export function extractSpeakerAttributedOutcome(
 /**
  * Merges newly extracted venue-confirmed facts from a callback or follow-up call into an
  * errand's existing accepted terms (newer venue-confirmed values supersede earlier ones).
+ *
+ * An Italian call's corrections are quoted, not read into fields. Earlier terms stay only in the
+ * history then, because an old price, day or code could contradict the quote.
  */
 export function mergeAcceptedTerms(
-  existing: PhoneErrandAcceptedTerms | null | undefined,
+  earlier: PhoneErrandAcceptedTerms | null | undefined,
   incoming: PhoneOutcomeExtraction,
+  language?: CallLanguage,
 ): PhoneErrandAcceptedTerms {
+  const spoke = incoming.classification !== "failed" && incoming.classification !== "unanswered";
+  const existing: typeof earlier =
+    language === "it-IT" && spoke ? { facts: earlier?.facts } : earlier;
   const prevFacts = existing?.facts ?? [];
   const nextFacts = incoming.acceptedTerms.facts ?? [];
   const mergedFacts = [...prevFacts, ...nextFacts].slice(-64);

@@ -13,12 +13,9 @@ import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
 import { linkWork } from "./main-conversation.ts";
 import type { PluginApprovalOutcome } from "./plugin-approvals.ts";
 import type { AllowedCallOutcome } from "./portable-mcp-pool.ts";
+import { HELPER_AT_WORK } from "./request-work.ts";
+import { noteWork } from "./requests.ts";
 import { helperSource, helperWorkSources, recordSources } from "./source-labels.ts";
-
-// A sleeping read remains open for the owner, but holds neither the thread nor a model.
-const OPEN_WORK = `(status = 'running' OR (status = 'idle' AND EXISTS (
-  SELECT 1 FROM brain_subagent_events e WHERE e.agent_id = brain_subagents.agent_id
-  AND e.event_type = 'spawn' AND e.detail_json ->> 'lookupParent' IS NOT NULL)))`;
 
 /** Largest scratchpad kept for one subagent, measured as serialized UTF-8 JSON. */
 export const MAX_SUBAGENT_SCRATCHPAD_BYTES = 256 * 1024;
@@ -427,6 +424,7 @@ export class BrainSubagentStore {
           now,
         ],
       );
+      noteWork(this.#ready(), { kind: "helper", id: input.agentId });
       if (input.spawn)
         this.appendEvent(input.agentId, input.voiceSessionId, "spawn", input.spawn, now);
       return this.get(input.agentId)!;
@@ -447,9 +445,12 @@ export class BrainSubagentStore {
     taskId?: string,
   ): void {
     const work = { sessionId, kind: "subagent", refId } as const;
-    if (taskId) linkWork(this.#ready(), work, [taskId]);
-    const threadId = brainThreadId(sessionId, threadGeneration);
-    lendLegReads(this.#ready(), { sessionId, threadId }, work);
+    inOneTransaction(this.#ready(), () => {
+      if (taskId) linkWork(this.#ready(), work, [taskId]);
+      const threadId = brainThreadId(sessionId, threadGeneration);
+      lendLegReads(this.#ready(), { sessionId, threadId }, work);
+      noteWork(this.#ready(), { kind: "helper", id: refId });
+    });
   }
 
   /** The outside sources this subagent has read until now, by its own records. */
@@ -510,7 +511,7 @@ export class BrainSubagentStore {
             WHERE event.agent_id = brain_subagents.agent_id AND event_type IN ('spawn', 'input')),
            created_at) AS since
          FROM brain_subagents
-         WHERE voice_session_id = ? AND thread_generation = ? AND ${OPEN_WORK}
+         WHERE voice_session_id = ? AND thread_generation = ? AND ${HELPER_AT_WORK}
          ORDER BY since`,
       )
       .all(voiceSessionId, threadGeneration);
@@ -521,7 +522,7 @@ export class BrainSubagentStore {
     return this.#ready()
       .query<{ sessionId: string }, []>(
         `SELECT DISTINCT voice_session_id AS sessionId FROM brain_subagents
-         WHERE ${OPEN_WORK} ORDER BY sessionId`,
+         WHERE ${HELPER_AT_WORK} ORDER BY sessionId`,
       )
       .all()
       .map(({ sessionId }) => sessionId);
