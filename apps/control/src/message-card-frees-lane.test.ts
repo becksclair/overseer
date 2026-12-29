@@ -323,6 +323,84 @@ describe("once the request has its answer", () => {
   });
 });
 
+test.each([
+  { outcome: "answered", decision: "Ana comes on Friday", reference: "Ana's note" },
+  {
+    outcome: "unknown",
+    decision: "The note does not say when Ana comes",
+    uncertain: "Arrival day",
+  },
+  { outcome: "empty", decision: "There is no note from Ana" },
+  { outcome: "cancelled", decision: "No answer was requested" },
+])("a message card does not repeat a read that ended as $outcome", async (result) => {
+  const c = await at({ jobAlertTiming: { seenWaitMs: 0, startDelayMs: 0 } });
+  const { coordinator, ledger } = c.work;
+  ledger.setOwnWriting(ledger.ownWriting().revision, false);
+  onTestFinished(() => void setSystemTime());
+  setSystemTime(Date.now());
+  let reads = 0;
+  const cancelled = result.outcome === "cancelled";
+  const progress = {
+    outcome: "unknown",
+    decision: "The notes are still loading",
+    uncertain: "Ana's message",
+    lookAgain: {
+      about: "Ana's note",
+      question: "Find Ana's note",
+      afterSeconds: 60,
+      withinSeconds: 600,
+    },
+  };
+  c.work.helpWith(async (tools, given) => {
+    if (!given.startsWith("Write ")) {
+      reads++;
+      await tools.invoke("report_result", result, { toolCallId: "found", sources: [] });
+      return "Filed.";
+    }
+    await tools.invoke("report_result", progress, { toolCallId: "waiting", sources: [] });
+    const message = JSON.stringify({ text: "See you at eight", proof: "v1" });
+    const code = `return await tools.messenger.send_message(${message});`;
+    await tools.invoke("codemode", { code }, { toolCallId: "send" });
+    await tools.invoke(
+      "report_result",
+      { ...progress, decision: "Nora has been told." },
+      { toolCallId: "sent", sources: [] },
+    );
+    return "Filed.";
+  });
+  c.type("nora", "Tell Nora about eight and find Ana's note", [
+    write("See you at eight"),
+    { says: "I'm still looking. The message to Nora waits for you." },
+  ]);
+  const card = await c.desk.card();
+  await c.isOver("nora");
+  const pending = () => coordinator.results.pendingLookups();
+  const [first] = pending();
+  const wake = async () => {
+    setSystemTime(pending()[0]!.due);
+    coordinator.resumeLookups();
+    await until(() => pending().length === 0);
+    setSystemTime(Date.now() + 1);
+  };
+  const told = () => c.inbox().filter((item) => item.includes(result.decision));
+  if (cancelled) await coordinator.stop(first!.agentId, (id) => id === MAC)!.done;
+  else {
+    await wake();
+    await until(() => told().length > 0);
+  }
+  c.desk.approve(card);
+  await until(() => ledger.subagents.get(first!.parent)?.status === "completed");
+  if (pending().length) await wake();
+  expect(c.sent()).toEqual(["send_message See you at eight"]);
+  expect(reads).toBe(cancelled ? 0 : 1);
+  expect(told()).toHaveLength(cancelled ? 0 : 1);
+  expect(
+    coordinator.results
+      .list(MAC, ledger.currentGenerations(MAC))
+      .find((r) => r.handle === first!.parent)?.lookupHandles,
+  ).toEqual([first!.agentId]);
+});
+
 test("one worker for both files what it found before the message, and again after it", async () => {
   const c = await at();
   c.work.helpWith(async (tools) => {

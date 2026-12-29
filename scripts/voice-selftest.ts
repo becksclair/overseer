@@ -122,10 +122,11 @@ import {
   type PhoneLineSettings,
   type VoiceLocale,
 } from "../packages/protocol/src/index.ts";
+import { PhoneLinePassphraseStore } from "../apps/control/src/phone-line-passphrase.ts";
 import {
-  normalizeSpokenTokens,
-  PhoneLinePassphraseStore,
-} from "../apps/control/src/phone-line-passphrase.ts";
+  type PassphraseFinder,
+  passphraseFinder,
+} from "../apps/control/src/passphrase-spellings.ts";
 import {
   createPhoneToolsTelemetryWriter,
   readPhoneToolsTelemetrySummary,
@@ -959,44 +960,6 @@ export async function resolveOutboundBrief(input: string | undefined): Promise<s
   return trimmed;
 }
 
-function findNormalizedPassphraseSpans(
-  text: string,
-  targetTokens: readonly string[],
-): Array<{ start: number; end: number }> {
-  if (!text || targetTokens.length === 0) return [];
-  const wordTokens: Array<{ start: number; end: number; norm: string }> = [];
-  for (const match of text.matchAll(/[\p{L}\p{M}\p{N}]+/gu)) {
-    const norm = match[0]
-      .normalize("NFD")
-      .replace(/\p{M}+/gu, "")
-      .toLowerCase();
-    if (!norm) continue;
-    wordTokens.push({ start: match.index, end: match.index + match[0].length, norm });
-  }
-  if (wordTokens.length < targetTokens.length) return [];
-  const spans: Array<{ start: number; end: number }> = [];
-  const windowLength = targetTokens.length;
-  for (let index = 0; index <= wordTokens.length - windowLength;) {
-    let equal = true;
-    for (let offset = 0; offset < windowLength; offset += 1) {
-      if (wordTokens[index + offset]!.norm !== targetTokens[offset]) {
-        equal = false;
-        break;
-      }
-    }
-    if (equal) {
-      spans.push({
-        start: wordTokens[index]!.start,
-        end: wordTokens[index + windowLength - 1]!.end,
-      });
-      index += windowLength;
-    } else {
-      index += 1;
-    }
-  }
-  return spans;
-}
-
 function findLiteralSpans(text: string, pattern: RegExp): Array<{ start: number; end: number }> {
   if (!text) return [];
   const matcher = new RegExp(pattern.source, pattern.flags);
@@ -1008,8 +971,8 @@ function findLiteralSpans(text: string, pattern: RegExp): Array<{ start: number;
   return spans;
 }
 
-function scrubNormalizedPassphraseText(text: string, targetTokens: readonly string[]): string {
-  const spans = findNormalizedPassphraseSpans(text, targetTokens);
+function scrubNormalizedPassphraseText(text: string, find: PassphraseFinder): string {
+  const spans = find(text);
   if (spans.length === 0) return text;
   let out = "";
   let cursor = 0;
@@ -1024,7 +987,7 @@ function scrubNormalizedPassphraseText(text: string, targetTokens: readonly stri
 
 function scrubChunkedVoiceEvents(
   events: unknown[],
-  targetTokens: readonly string[],
+  find: PassphraseFinder,
   literalPattern: RegExp,
 ): unknown[] {
   const result = events.map((entry) =>
@@ -1061,10 +1024,7 @@ function scrubChunkedVoiceEvents(
       }
     }
     if (!joined) return;
-    const matchSpans = [
-      ...findLiteralSpans(joined, literalPattern),
-      ...findNormalizedPassphraseSpans(joined, targetTokens),
-    ];
+    const matchSpans = [...findLiteralSpans(joined, literalPattern), ...find(joined)];
     if (matchSpans.length === 0) return;
     for (const eventSpan of eventSpans) {
       for (const matchSpan of matchSpans) {
@@ -1098,21 +1058,16 @@ function scrubChunkedVoiceEvents(
 export function redactSecretFromReport<T>(value: T, secret: string | undefined): T {
   const trimmed = secret?.trim();
   if (!trimmed || trimmed.length < 4) return value;
-  const targetTokens = normalizeSpokenTokens(trimmed);
+  const find = passphraseFinder(trimmed);
   const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
   const literalPattern = new RegExp(escaped, "giu");
   const scrubString = (raw: string) =>
-    scrubNormalizedPassphraseText(
-      raw.replace(literalPattern, "[REDACTED_PASSPHRASE]"),
-      targetTokens,
-    );
+    scrubNormalizedPassphraseText(raw.replace(literalPattern, "[REDACTED_PASSPHRASE]"), find);
   const walk = (node: unknown, key?: string): unknown => {
     if (typeof node === "string") return scrubString(node);
     if (Array.isArray(node)) {
       const mapped = node.map((item) => walk(item));
-      return key === "voiceEvents"
-        ? scrubChunkedVoiceEvents(mapped, targetTokens, literalPattern)
-        : mapped;
+      return key === "voiceEvents" ? scrubChunkedVoiceEvents(mapped, find, literalPattern) : mapped;
     }
     if (node && typeof node === "object") {
       const out: Record<string, unknown> = {};

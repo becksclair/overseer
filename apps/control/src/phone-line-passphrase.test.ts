@@ -1,13 +1,16 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
+import { createDecipheriv } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import {
   PHONE_LINE_PASSPHRASE_ENC_FILE,
   PHONE_LINE_PASSPHRASE_KEY_FILE,
   PhoneLinePassphraseStore,
+  type PassphraseSpeller,
   REDACTED_PASSPHRASE_TOKEN,
   normalizeSpokenTokens,
   validatePhoneLinePassphrase,
@@ -260,5 +263,176 @@ describe("scrubPassphrase", () => {
     const text = "Hola, café mañana!";
     expect(await store.scrubPassphrase(text)).toBe(text);
     expect(await store.scrubPassphrase("")).toBe("");
+  });
+});
+
+/** What a release before the spellings makes of the file: it checks these and reads one field. */
+function readAsBefore(store: PhoneLinePassphraseStore): unknown {
+  const envelope = envelopeOf(store.encryptedPath);
+  expect(envelope).toMatchObject({ v: 1, alg: "aes-256-gcm" });
+  const bytes = (field: "iv" | "tag" | "ct") => Buffer.from(envelope[field], "base64");
+  const decipher = createDecipheriv("aes-256-gcm", readFileSync(store.keyPath), bytes("iv"));
+  decipher.setAAD(Buffer.from("overseer:phone-line-passphrase:v1", "utf8"));
+  decipher.setAuthTag(bytes("tag"));
+  const text = Buffer.concat([decipher.update(bytes("ct")), decipher.final()]).toString("utf8");
+  return (JSON.parse(text) as { passphrase?: unknown }).passphrase;
+}
+
+const HARBOR: PassphraseSpeller = async () => [{ part: "harbour", spellings: ["harbor"] }];
+
+/** Runs `keepSpellings` for one test. */
+function kept(store: PhoneLinePassphraseStore, write: PassphraseSpeller) {
+  const closing = new AbortController();
+  const errors: unknown[] = [];
+  const done = store.keepSpellings(write, {
+    signal: closing.signal,
+    onError: (error) => errors.push(error),
+  });
+  return {
+    errors,
+    async [Symbol.asyncDispose]() {
+      closing.abort();
+      await done;
+    },
+  };
+}
+const opens = (store: PhoneLinePassphraseStore, words: string) =>
+  store.verifySpokenUtterance(`It's ${words}, thanks`);
+
+describe("the spellings of a passphrase", () => {
+  test("are written for one that was saved before, once, and are scrubbed", async () => {
+    const { dir, store } = makeStore();
+    await store.setPassphrase("amber harbour");
+    // The file as every release so far has written it.
+    expect(readAsBefore(store)).toBe("amber harbour");
+    expect(await opens(store, "amber harbor")).toBe(false);
+
+    const asked: string[] = [];
+    const write: PassphraseSpeller = (passphrase, signal) => {
+      asked.push(passphrase);
+      return HARBOR(passphrase, signal);
+    };
+    {
+      await using _ = kept(store, write);
+      await until(() => opens(store, "amber harbor"));
+    }
+    expect(await opens(store, "amber harbour")).toBe(true);
+    expect(await store.scrubPassphrase("Amber harbor, amber harbour and ambers")).toBe(
+      `${REDACTED_PASSPHRASE_TOKEN}, ${REDACTED_PASSPHRASE_TOKEN} and ambers`,
+    );
+
+    // After a restart they are there, and nobody is asked again.
+    const restarted = new PhoneLinePassphraseStore(dir);
+    await using _ = kept(restarted, write);
+    expect(await opens(restarted, "amber harbor")).toBe(true);
+    await restarted.hasPassphrase();
+    expect(asked).toEqual(["amber harbour"]);
+  });
+
+  test("leave a file that the release before still reads", async () => {
+    const { store } = makeStore();
+    await store.setPassphrase("amber harbour");
+    await using _ = kept(store, HARBOR);
+    await until(() => opens(store, "amber harbor"));
+    expect(readAsBefore(store)).toBe("amber harbour");
+    const raw = readFileSync(store.encryptedPath, "utf8");
+    expect(raw).not.toMatch(/harbou?r/u);
+    expect(statSync(store.encryptedPath).mode & 0o777).toBe(0o600);
+  });
+
+  test("a save does not wait for them, and joined words match meanwhile", async () => {
+    const { store } = makeStore();
+    const asked: string[] = [];
+    await using _ = kept(store, (passphrase, signal) => {
+      asked.push(passphrase);
+      return new Promise((_resolve, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason)),
+      );
+    });
+    await store.setPassphrase("amber harbour");
+    await until(() => asked.length);
+    expect(await opens(store, "amberharbour")).toBe(true);
+    expect(await opens(store, "amber harbor")).toBe(false);
+  });
+
+  test("those of a replaced or cleared passphrase are dropped", async () => {
+    const { store } = makeStore();
+    await store.setPassphrase("amber harbour");
+    const answers = new Map<string, () => void>();
+    await using _ = kept(store, async (passphrase, signal) => {
+      await new Promise<void>((resolve) => answers.set(passphrase, resolve));
+      return HARBOR(passphrase, signal);
+    });
+    await until(() => answers.has("amber harbour"));
+    await store.setPassphrase("silver harbour");
+    answers.get("amber harbour")!();
+    await until(() => answers.has("silver harbour"));
+    expect(readAsBefore(store)).toBe("silver harbour");
+    expect(await opens(store, "amber harbor")).toBe(false);
+    expect(await opens(store, "silver harbor")).toBe(false);
+
+    await store.clearPassphrase();
+    answers.get("silver harbour")!();
+    await store.setPassphrase("golden harbour");
+    await until(() => answers.has("golden harbour"));
+    expect(readAsBefore(store)).toBe("golden harbour");
+    answers.get("golden harbour")!();
+    await until(() => opens(store, "golden harbor"));
+  });
+
+  test.each([
+    [
+      "a new passphrase",
+      (store: PhoneLinePassphraseStore) => store.setPassphrase("silver harbour"),
+    ],
+    ["clearing it", (store: PhoneLinePassphraseStore) => store.clearPassphrase()],
+  ])("%s gives up the request for the one before", async (_, change) => {
+    const { store } = makeStore();
+    await store.setPassphrase("amber harbour");
+    const asked: string[] = [];
+    let givenUp = false;
+    await using run = kept(store, (passphrase, signal) => {
+      asked.push(passphrase);
+      if (passphrase !== "amber harbour") return HARBOR(passphrase, signal);
+      return new Promise((_resolve, reject) =>
+        signal.addEventListener("abort", () => {
+          givenUp = true;
+          reject(signal.reason);
+        }),
+      );
+    });
+    await until(() => asked.length);
+    await change(store);
+    expect(givenUp).toBe(true);
+
+    await store.setPassphrase("silver harbour");
+    await until(() => opens(store, "silver harbor"));
+    expect(new Set(asked)).toEqual(new Set(["amber harbour", "silver harbour"]));
+    // It was given up, and did not fail.
+    expect(run.errors).toEqual([]);
+  });
+
+  test("are tried again later after a failure, which harms nothing", async () => {
+    using _ = stoppedClock();
+    const { store } = makeStore();
+    await store.setPassphrase("amber harbour");
+    let tries = 0;
+    await using run = kept(store, async (passphrase, signal) => {
+      if (++tries < 3) throw new Error("no credit");
+      return HARBOR(passphrase, signal);
+    });
+    // Each failure doubles the wait.
+    for (const [failed, waitMs] of [
+      [1, 60_000],
+      [2, 120_000],
+    ] as const) {
+      await until(() => run.errors.length === failed);
+      jest.advanceTimersByTime(waitMs - 1);
+      expect(await opens(store, "amber harbour")).toBe(true);
+      expect(tries).toBe(failed);
+      jest.advanceTimersByTime(1);
+      await until(() => tries === failed + 1);
+    }
+    await until(() => opens(store, "amber harbor"));
   });
 });

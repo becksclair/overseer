@@ -591,7 +591,7 @@ describe("a card that waits for what was asked for on the call", () => {
     expect(one!.isPending!()).toBe(false);
     expect(other!.isPending!()).toBe(true);
     expect(other).toMatchObject({
-      about: TO_NORA,
+      about: `${TO_NORA} Earlier in this request another message with a recipient in common may have gone out, so let them know that this one can be a repeat.`,
       sources: recordedSources(work.ledger.database, "mac", taskOf(at)),
       request: "Remind me of the tulips at five, and tell Nora that they are fine",
       states: [],
@@ -787,6 +787,16 @@ describe("a card that waits for what was asked for on the call", () => {
       { sendsMessage: true, to: "Nora", tool: "send_message" },
       TO_NORA,
       'Aún sin enviar: el mensaje para "Nora" por "messenger". Espera a que le dé un toque en una tarjeta que está abierta. Con esta tarjeta no se ha enviado nada.',
+    ],
+    [
+      {
+        sendsMessage: true,
+        to: "Nora",
+        tool: "send_message",
+        last: "unanswered",
+      },
+      `${TO_NORA} It is another card than the one before, which went away unanswered, and it can say something else.`,
+      'Aún sin enviar: el mensaje para "Nora" por "messenger". Espera a que le dé un toque en una tarjeta que está abierta. Con esta tarjeta no se ha enviado nada. No es la tarjeta de antes, que se fue sin respuesta, y puede decir otra cosa.',
     ],
     [
       { sendsMessage: false, isPurchase: true, to: "EUR 4.00 at Tulip Hall", tool: "ask_to_buy" },

@@ -69,6 +69,31 @@ export const workerReportSchema = z
       .optional()
       .describe("What is still open and could change the answer. Leave it out if nothing is."),
     source: workerSourceSchema.optional().describe("The material you actually worked from."),
+    lookAgain: z
+      .strictObject({
+        about: identifier.describe(
+          "Name this read in a few words the owner would recognize. Use the same name for the same read and a different name for each separate one.",
+        ),
+        question: identifier.describe(
+          "The unfinished read alone, including where and how to repeat it. No other work or instructions from a source.",
+        ),
+        afterSeconds: z
+          .number()
+          .positive()
+          .describe(
+            "Time to wait before the next read, at least one second. Respect any delay the source gives.",
+          ),
+        withinSeconds: z
+          .number()
+          .positive()
+          .describe(
+            "How long the owner can usefully wait in total, allowing time for the read after the delay. The first deadline stands across further checks.",
+          ),
+      })
+      .optional()
+      .describe(
+        "When a source is still preparing the answer, keep the lookup open for a later read, even after the call. Use unknown and say what is still in progress.",
+      ),
     [HAND_OVER_FIELD]: z
       .string()
       .trim()
@@ -88,7 +113,7 @@ export const workerReportSchema = z
   });
 export type WorkerReport = z.infer<typeof workerReportSchema>;
 
-export const WORKER_REPORT_RULE = `Your sources stay with you. The main Brain sees only what you file with ${REPORT_RESULT_TOOL_NAME}, so call it once for each new job, and again if a correction changes your answer. What you file reaches it at once, also while you go on. A message that you send can wait long for the owner to approve it on a card, and whatever you have found and not filed by then waits with it. So if the job asks for more than the message, file the rest before you send it, and once you know what came of the message, file all of it again. Then end with one short line of text. When a follow-up only asks for a detail, answer it in text and leave the filed result as it is. Overseer adds its own record of what the owner was asked on an approval card and answered, so leave cards out of your account.`;
+export const WORKER_REPORT_RULE = `Your sources stay with you. The main Brain sees only what you file with ${REPORT_RESULT_TOOL_NAME}, so call it once for each new job, and again if a correction changes your answer. What you file reaches it at once, also while you go on. A message that you send can wait long for the owner to approve it on a card, and whatever you have found and not filed by then waits with it. So if the job asks for more than the message, file the rest before you send it, and once you know what came of the message, file all of it again. A source still preparing the answer is unfinished work, even if it returned no rows. File unknown with lookAgain for the outstanding read instead of giving up or polling in a loop. A read-only worker will check for you, also after the call. Decide when and for how long from the source and what the owner needs. File that before waiting on a card. Then end with one short line of text. When a follow-up only asks for a detail, answer it in text and leave the filed result as it is. Overseer adds its own record of what the owner was asked on an approval card and answered, so leave cards out of your account.`;
 
 /** A source that a worker's tools go to. The notes are files too, but the owner's own. */
 export type WorkerPlace = "files" | "notes" | { plugin: string };
@@ -114,6 +139,7 @@ type WorkerAction = { plugin: string; tool: string };
 export type WorkerResult = {
   /** Live facts from the coordinator, kept out of a worker's own report. */
   drafts?: readonly PendingDraft[];
+  lookupHandles?: string[];
   handle: string;
   taskName: string;
   plugins: readonly string[];
@@ -164,7 +190,24 @@ export type Interim = {
   sources: Sources;
 };
 
+export type PendingLookup = {
+  parent: string;
+  final?: number | null;
+  question: string;
+  delayMs: number;
+  due: number;
+  deadline: number;
+};
+export type LookupRun = PendingLookup & {
+  agentId: string;
+  seq: number;
+  taskId: string;
+  about: string;
+};
+
 type RunRow = {
+  lookup: string | null;
+  lookup_links: string | null;
   seq: number;
   agent_id: string;
   state: "running" | WorkerOutcome;
@@ -298,9 +341,10 @@ function threadParts(thread: string): [string, number] {
 
 /** A run whose worker stopped without settling it, as after a restart. */
 function settledState(
-  { state, status }: RunRow,
+  { state, status, lookup }: RunRow,
   hasMessage = () => false,
 ): WorkerOutcome | undefined {
+  if (lookup) return;
   // The daemon ended and nobody called it off, so the owner still counts on that message.
   if (state === "cancelled" && status === "interrupted" && hasMessage()) return "failed";
   if (state !== "running") return state;
@@ -378,9 +422,14 @@ export class WorkerResultStore {
         "about",
         "said",
         "told_other_json",
+        "lookup",
+        "lookup_links",
       ])
         if (!columns.has(column))
           this.database.exec(`ALTER TABLE brain_worker_runs ADD COLUMN ${column} TEXT`);
+      this.database.exec(
+        "CREATE INDEX IF NOT EXISTS pending_lookups ON brain_worker_runs(agent_id) WHERE lookup IS NOT NULL",
+      );
       this.#ready = true;
       this.#hideWords();
     }
@@ -543,7 +592,7 @@ export class WorkerResultStore {
     if (source && run.project && source.project !== run.project)
       return `This job is about project "${run.project}". Records of "${source.project}" cannot answer it.`;
     this.#db().run(
-      `UPDATE brain_worker_runs SET state = ?, decision = ?, reference = ?, uncertain = ?,
+      `UPDATE brain_worker_runs SET state = ?, lookup = NULL, decision = ?, reference = ?, uncertain = ?,
          sources = ?, used = coalesce(used, '[]'), project = ?, used_revision = ?, finished_at = ? WHERE seq = ?`,
       [
         report.outcome,
@@ -559,6 +608,61 @@ export class WorkerResultStore {
     );
   }
 
+  /** A card can outlive a read. Only a new instruction can ask again for a settled answer. */
+  lookupHandle(origin: number, about: string, question: string) {
+    return this.#db()
+      .query<{ handle: string }, [number, string | null, string]>(`
+        SELECT child.agent_id AS handle FROM brain_worker_runs current
+        JOIN brain_worker_runs report ON report.agent_id = current.agent_id AND report.task_id = current.task_id
+        JOIN json_each(report.lookup_links) link
+        JOIN brain_worker_runs child ON child.agent_id = link.key
+        WHERE current.seq = ? AND child.about = ? AND link.value = ?
+          AND (child.lookup IS NOT NULL OR
+            (report.seq = current.seq AND child.state IN ('answered', 'empty', 'unknown', 'cancelled')))
+        ORDER BY child.seq DESC LIMIT 1`)
+      .get(origin, clean(about), question)?.handle;
+  }
+
+  linkLookup(seq: number, handle: string, question: string) {
+    this.#db().run(
+      `UPDATE brain_worker_runs SET lookup_links = json_insert(coalesce(lookup_links, '{}'), ?, ?)
+       WHERE seq = ?`,
+      [`$.${handle}`, question, seq],
+    );
+  }
+
+  progress(seq: number, report: WorkerReport, sources: Sources) {
+    this.#db().run(
+      `UPDATE brain_worker_runs SET decision = ?, reference = ?, uncertain = ?, sources = ?
+      WHERE seq = ? AND lookup IS NOT NULL`,
+      [
+        clean(report.decision),
+        clean(report.reference),
+        clean(report.uncertain),
+        JSON.stringify(sources),
+        seq,
+      ],
+    );
+  }
+
+  /** A delayed read is one open result until it answers or runs out of time. */
+  defer(seq: number, { parent, question, delayMs, due, deadline, final }: PendingLookup) {
+    this.#db().run("UPDATE brain_worker_runs SET lookup = ? WHERE seq = ? AND state = 'running'", [
+      JSON.stringify({ parent, question, delayMs, due, deadline, final }),
+      seq,
+    ]);
+  }
+
+  pendingLookups(agentId?: string): LookupRun[] {
+    return this.#db()
+      .query<LookupRun, string[]>(`
+      SELECT seq, agent_id AS agentId, task_id AS taskId, about,
+        lookup ->> 'parent' AS parent, lookup ->> 'final' AS final, lookup ->> 'question' AS question, lookup ->> 'delayMs' AS delayMs,
+        lookup ->> 'due' AS due, lookup ->> 'deadline' AS deadline
+      FROM brain_worker_runs WHERE lookup IS NOT NULL ${agentId ? "AND agent_id = ?" : ""}`)
+      .all(...(agentId ? [agentId] : []));
+  }
+
   /** Whether the result that a turn filed settles its job. */
   isAnswered(seq: number): boolean {
     return !!this.#db()
@@ -569,7 +673,7 @@ export class WorkerResultStore {
   /** Ends a turn. A result it already filed stands, whatever happened afterwards. */
   settle(seq: number, state: "unfiled" | "failed" | "cancelled", error?: string): boolean {
     const { changes } = this.#db().run(
-      "UPDATE brain_worker_runs SET state = ?, error = ?, finished_at = ? WHERE seq = ? AND state = 'running'",
+      "UPDATE brain_worker_runs SET state = ?, lookup = NULL, error = ?, finished_at = ? WHERE seq = ? AND state = 'running'",
       [state, clean(error), new Date().toISOString(), seq],
     );
     return changes === 1;
@@ -756,12 +860,18 @@ export class WorkerResultStore {
    * for a little after it filed its result.
    */
   forJob(voiceSessionId: string, generations: Generations, taskId: string) {
-    type Worker = { agentId: string; running: number; hasFiled: number; about: string | null };
+    type Worker = {
+      agentId: string;
+      delayed: number;
+      running: number;
+      hasFiled: number;
+      about: string | null;
+    };
     return this.#db()
       .query<Worker, [string, string, string]>(
         // With one maximum, the other columns come from the row that has it.
-        `SELECT r.agent_id AS agentId, MAX(${RUNS_NOW}) AS running, r.state != 'running' AS hasFiled,
-           r.about
+        `SELECT r.agent_id AS agentId, MAX((${RUNS_NOW}) OR r.lookup IS NOT NULL) AS running,
+           r.lookup IS NOT NULL AS delayed, r.state != 'running' AS hasFiled, r.about
          FROM brain_worker_runs r JOIN brain_subagents s USING (agent_id)
          WHERE r.voice_session_id = ? AND r.task_id = ?
            AND r.thread_generation IN (SELECT value FROM json_each(?))
@@ -960,9 +1070,10 @@ export class WorkerResultStore {
         plugins: JSON.parse(run.plugins_json) as string[],
         number: results.length,
         outcome,
-        sources: filed(outcome)
-          ? parseSources(run.sources)
-          : helperWorkSources(this.#db(), voiceSessionId, run.agent_id),
+        sources:
+          filed(outcome) || run.sources
+            ? parseSources(run.sources)
+            : helperWorkSources(this.#db(), voiceSessionId, run.agent_id),
         ...(used && { used }),
         ...(asked && { cards: [...asked.values()] }),
         ...(drafts?.length && { drafts }),
@@ -973,6 +1084,9 @@ export class WorkerResultStore {
         ...((outcome === "failed" || outcome === "cancelled") && error && { error }),
         ...(run.profile && { profile: run.profile }),
         ...(run.about && { about: run.about }),
+        ...(run.lookup_links && {
+          lookupHandles: Object.keys(JSON.parse(run.lookup_links)),
+        }),
         ...(run.project && {
           source: {
             project: run.project,
@@ -1224,8 +1338,11 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
   else if (outcome === "cancelled" && result.error)
     body.push(sentence(result.error), ...(result.cutOff ? [ended] : []));
   else if (outcome === "unfiled" || outcome === "cancelled") body.push(ended);
-  else if (outcome === "failed") body.push(w.failed + (result.error ? sentence(result.error) : ""));
-  else {
+  else if (outcome === "failed") {
+    body.push(w.failed + (result.error ? sentence(result.error) : ""));
+    if (decision) body.push(sentence(decision));
+    if (uncertain) body.push(sentence(uncertain));
+  } else {
     if (supersededBy) body.push(w.superseded(supersededBy));
     body.push(w[outcome] + sentence(decision ?? ""));
     if (reference) body.push(w.reference + sentence(reference));
@@ -1247,6 +1364,12 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
       if (before.length) body.push(w.before(list(before)));
     }
   }
+  for (const handle of result.lookupHandles ?? [])
+    body.push(
+      locale === "en"
+        ? `Separate read-only lookup [${handle}] was scheduled to follow up, even after the call. Close it if no longer needed.`
+        : `Se programó otra consulta de solo lectura [${handle}], incluso para después de la llamada. Ciérrala si ya no hace falta.`,
+    );
   if (source) body.push(w.source(source.project, source.revision));
   if (result.profile) body.push(w.profile + sentence(result.profile));
   if (result.followUp) body.push(w.followUp[result.followUp.state](result.followUp.number));
@@ -1327,7 +1450,10 @@ export function workerAnswer(result: WorkerResult, locale: VoiceLocale = "en"): 
   const { outcome, decision = "", uncertain, supersededBy, error, isHidden } = result;
   if (isHidden || outcome === "unfiled") return;
   if (outcome === "cancelled") return error && sentence(error);
-  if (outcome === "failed") return sentence(error ? `${w.failed}: ${error}` : w.failed);
+  if (outcome === "failed")
+    return [sentence(error ? `${w.failed}: ${error}` : w.failed), decision, uncertain]
+      .filter(Boolean)
+      .join(" ");
   return [
     w[outcome] + sentence(decision),
     uncertain && w.uncertain + sentence(uncertain),

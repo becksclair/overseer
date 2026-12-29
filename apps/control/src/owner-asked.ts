@@ -257,6 +257,20 @@ export function recipientKeys(message: OutgoingMessage): string[] {
   return [number ? addressKey(number) : nameKey(name)];
 }
 
+/**
+ * Those of them that only one person or chat has, each with what it is. A name is none, whatever it
+ * looks like: others can have the same, and of a group often nothing else is known. A group's ID is
+ * no phone number: each service gives its own, and every character counts.
+ */
+export function addressesOf(message: OutgoingMessage): Record<string, string>[] {
+  if (!("kind" in message))
+    return recipientKeys(message).map((address) => ({ kind: "email", address }));
+  const { service, recipient } = message;
+  const { kind, number } = recipient;
+  if (!number) return [];
+  return [kind === "group" ? { kind, service, number } : { kind, address: addressKey(number) }];
+}
+
 /** The words delivered, independent of the draft, display name and subject line. */
 export const deliveredText = (message: OutgoingMessage) => words(message.text);
 
