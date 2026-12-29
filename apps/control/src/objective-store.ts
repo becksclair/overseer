@@ -1,3 +1,4 @@
+import { stopGoalCoding } from "./coding-starts.ts";
 import type { Database } from "bun:sqlite";
 import {
   areNamed,
@@ -1367,6 +1368,14 @@ function saveObjective(database: Database, changed: Objective): Objective {
         updated_at = excluded.updated_at, body = excluded.body
     `)
     .run(id, state, nextWakeAt ?? null, updatedAt, JSON.stringify(objective));
+
+  if ((state === "stopped" && !objective.mergedInto) || objective.isPaused)
+    stopGoalCoding(database, id);
+  if (objective.mergedInto && tableExists(database, "coding_job_starts"))
+    database.run("UPDATE coding_job_starts SET goal_id=? WHERE goal_id=?", [
+      objective.mergedInto,
+      id,
+    ]);
 
   // With those that a text no longer names itself.
   linkTurns(database, changed);

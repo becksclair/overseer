@@ -103,7 +103,14 @@ export function goalCoding(
     };
     if (!current()) return;
     const binding = workers.bind(
-      { sessionId, threadGeneration, taskId, dispatchId: goal.id },
+      {
+        sessionId,
+        threadGeneration,
+        taskId,
+        dispatchId: goal.id,
+        startedFrom: "goal",
+        goalId: goal.id,
+      },
       current,
     );
     if (binding)

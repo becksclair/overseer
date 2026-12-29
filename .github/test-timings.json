@@ -93,7 +93,6 @@
     "apps/control/src/problem-reports.test.ts": 1153,
     "apps/control/src/foreground-learning-service.test.ts": 1141,
     "apps/control/src/precall-research.test.ts": 1138,
-    "apps/control/src/coding-approvals.test.ts": 1128,
     "apps/control/src/connector-event-manager.test.ts": 1107,
     "apps/control/src/camera-route.test.ts": 1085,
     "scripts/desktop-fixture.test.ts": 1068,

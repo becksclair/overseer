@@ -636,8 +636,10 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
 - **One turn, no task.** Once the thread of the work is free and the chat answers nothing, she gets
   everything of that conversation that is untold at that moment, so jobs that end close together
   share a turn. No waiting time decides that.
-  Her only tool is `write_to_owner`. She writes a message and names the work it covers, says that the
-  owner knows something already, or leaves it in the inbox. If she thinks they already know, the
+  Her only tool is `write_to_owner`. A waiting coding question has its own receipt. She can
+  answer it directly through this tool from what she knows or ask the owner in chat with an
+  alert. The job still reports how it ends. For other outcomes she writes a message and names
+  the work it covers, says that the owner knows something already, or leaves it in the inbox. If she thinks they already know, the
   result still stays unread in the inbox without an alert, just as when she decides it needs no
   message. Only ordinary news can wait there like that because she finds it not worth a message. A
   failure, a decision, what came of an approval, a standing rule or a reminder that the work saved,

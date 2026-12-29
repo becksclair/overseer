@@ -7079,8 +7079,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         jobId,
         sessionLocale(sessionId),
       ) ?? { running: false, onCard: false, onlyLooks: false, finished: [] },
-    tell: (work) => ownPosts.offer(work),
-    isOutOfReach: (work) => isOwnerOnCall() && callsFor(work).length === 0,
+    tell: (work) => {
+      // The public line never joins the conversation. Only the verified owner's coding job can
+      // return a question here, and only an owner session can receive it.
+      const sessionId =
+        work.codingQuestion &&
+        (isPhoneLineSession(ledger.database, work.sessionId) ||
+          isPhoneCallSessionId(work.sessionId)) &&
+        ownerSession();
+      ownPosts.offer(sessionId ? { ...work, sessionId } : work);
+    },
+    isOutOfReach: (work) => !work.codingQuestion && isOwnerOnCall() && callsFor(work).length === 0,
     itemSources: ({ errandId, dedupeKey, sessionId }) => {
       if (errandId) return from("phone");
       return sessionId ? codingResultSources(ledger.database, sessionId, dedupeKey) : undefined;
@@ -7299,6 +7308,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /** What she writes to the owner by herself once work has ended. */
   const ownPosts = new OwnPosts({
+    ...(options.codingWorkers?.answerQuestion && {
+      answerQuestion: options.codingWorkers.answerQuestion,
+    }),
     mayWrite: mayWriteUnasked,
     hold: (sessionId) => workSlot.beginWriting(sessionId),
     open: (sessionId, commandId, isCurrent) =>

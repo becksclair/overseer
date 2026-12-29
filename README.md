@@ -1437,9 +1437,13 @@ during an update closes with its request. A late answer cannot start work. A dec
 already recorded keeps its receipt. Hindsight keeps Kate's replies about coding as
 [claims of coding work](#capture-boundaries).
 
-If the request ends while a new job is being sent, Overseer requests a stop. If a restart
-lost the job ID, ask for outstanding coding jobs in the same conversation. Calling
-`coding_status` without an ID returns only their IDs and states.
+You can check, steer or stop a job from another device or an unlocked call. Ask Kate
+which jobs she started. She can see each new job's task, where it started, its ID and
+its state. Withheld conversations and private work stay separate.
+
+If a request ends while a new job is being sent, Overseer requests a stop. A scheduled
+goal keeps the task and job ID before sending, so the next check can follow that job
+even after a restart. Stopping the goal also stops its running coding jobs.
 
 Each job belongs to its session and Reset generation. After a restart, Overseer can recover the
 job under the same T3 sign-in, project, instance and model. While T3 is reachable but the model

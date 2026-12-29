@@ -341,15 +341,17 @@ describe("a card is answered on whichever device the owner has", () => {
   });
 
   test.each([
-    ["another computer took over", "other-computer", false],
-    ["the Mac reconnected", "client-mac", true],
-    ["the Mac left", undefined, true],
-  ])("coding work without a card after %s", async (_, client, mayStart) => {
+    ["another computer took over", "other-computer"],
+    ["the Mac reconnected", "client-mac"],
+    ["the Mac left", undefined],
+  ])("coding work without a card after %s", async (_, client) => {
     const { work, jobs, mac } = await devices();
     const desk = await mac();
     const release = work.keepBusy();
     work.follow([["delegate_coding", { task: "Fix the formatter." }], ["coding_status"]]);
-    desk.socket.send(task("mac", desk.socket.epoch, "code", "Fix the formatter."));
+    const input = task("mac", desk.socket.epoch, "code", "Fix the formatter.");
+    input.payload.attachmentIds.push(await desk.upload("notes.txt", "Formatting notes"));
+    desk.socket.send(input);
     await until(() => work.requests.length > 0);
     if (client) {
       const init = { type: "resume", owner: "desktop", ...ALL_CARDS };
@@ -359,9 +361,9 @@ describe("a card is answered on whichever device the owner has", () => {
     release();
 
     await isDone(work, "code");
-    expect(jobs).toEqual(mayStart ? ["Fix the formatter."] : []);
+    expect(jobs).toEqual(["Fix the formatter."]);
     const [started, status] = work.requests.slice(-2).map(({ text }) => text.includes("jobId"));
-    expect([started, status]).toEqual([mayStart, mayStart]);
+    expect([started, status]).toEqual([true, true]);
   });
 
   test("a call that runs on one device goes on while the card is answered on another", async () => {

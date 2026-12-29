@@ -894,6 +894,7 @@ async function codingJob(
   duringRead?: () => Promise<void>,
   chatLane = false,
 ) {
+  const answers: Record<string, string>[] = [];
   let state: CodingWorkerState = { status: "running", running: true };
   let lane: ReturnType<typeof codingLane> | undefined;
   let runtime: { codingJobEnded(sessionId: string): void } | undefined;
@@ -908,6 +909,7 @@ async function codingJob(
           return state;
         },
         (sessionId) => runtime?.codingJobEnded(sessionId),
+        (reply) => answers.push(reply),
       )),
     }),
     [],
@@ -924,6 +926,27 @@ async function codingJob(
   return {
     ...all,
     item: () => all.items().find(({ dedupeKey }) => dedupeKey.startsWith("coding:")),
+    answers,
+    async asks() {
+      state = {
+        status: "waiting",
+        running: true,
+        runId: "run",
+        questions: [
+          {
+            requestId: "req",
+            questions: [
+              {
+                id: "format",
+                question: "Which format?",
+                options: [{ label: "CSV" }, { label: "JSON" }],
+              },
+            ],
+          },
+        ],
+      };
+      await lane!.start();
+    },
     async ends() {
       state = {
         status: "completed",
@@ -975,6 +998,49 @@ test("a coding job started in the chat is still current in that lane", async () 
   await ends();
   await until(() => open().length === 0);
   expect(posts()).toEqual(["The parser is fixed."]);
+});
+
+test("she can answer a coding question herself once and the job stays open", async () => {
+  const { work, posts, answers, asks, item, ends, turns } = await codingJob();
+  work.follow([
+    (request) => [
+      "write_to_owner",
+      { answerCodingQuestion: { id: given(request)[0], answers: { format: "CSV" } } },
+    ],
+  ]);
+  await asks();
+  expect(item()).toBeDefined();
+  await until(() => item()?.state === "read" || item()?.priority === "high");
+  expect(item()?.state).toBe("read");
+  await asks();
+  expect(answers).toEqual([{ format: "CSV" }]);
+  expect(posts()).toEqual([]);
+  await until(() => turns().at(-1)?.got === "Done");
+  work.follow([writes("Finished.")]);
+  await ends();
+  await until(() => posts().length === 1 || item()?.priority === "high");
+  expect(posts()).toEqual(["Finished."]);
+});
+
+test("a waiting question reaches the conversation once with choices and an alert, then the end follows", async () => {
+  const { work, posts, turns, item, asks, ends, items } = await codingJob();
+  work.follow([writes("Which format, CSV or JSON?")]);
+  await asks();
+  expect(item()?.job?.status).toBe("needs_decision");
+  await until(() => posts().length === 1 || item()?.priority === "high");
+
+  await asks();
+  expect(posts()).toHaveLength(1);
+  expect(lastBlock(turns()[0]!.text)).toContain("Which format?");
+  expect(lastBlock(turns()[0]!.text)).toContain("CSV");
+  await until(() =>
+    items().some((i) => i.priority === "high" && i.summary.includes("Which format")),
+  );
+  await until(() => turns().at(-1)?.got === "Done");
+  work.follow([writes("Done.")]);
+  await ends();
+  await until(() => posts().length === 2);
+  expect(posts()).toEqual(["Which format, CSV or JSON?", "Done."]);
 });
 
 test("a coding job that ends is told by her, once", async () => {

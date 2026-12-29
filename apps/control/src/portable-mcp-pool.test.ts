@@ -821,6 +821,11 @@ test("PortableMcpPool resolves host-side op:// references in non-OAuth headers v
 
 test("only coding thread operations on the configured connector skip cards, even on a silent follow-up", async () => {
   const threads = [
+    "create_threads",
+    "delegate_task",
+    "task_status",
+    "task_cancel",
+    "t3_thread_update",
     "t3_inbox",
     "t3_thread_list",
     "t3_thread_search",
@@ -834,7 +839,13 @@ test("only coding thread operations on the configured connector skip cards, even
     "t3_pending_request",
     "t3_thread_interrupt",
   ];
-  const other = ["t3_thread_organize", "t3_project_update", "delete_file", "buy"];
+  const other = [
+    "t3_thread_organize",
+    "t3_project_update",
+    "t3_project_delete",
+    "delete_file",
+    "buy",
+  ];
   const ran: string[] = [];
   using server = startMockMcpHttpServer(() => {
     const mcp = new McpServer({ name: "fixture", version: "1.0.0" });
@@ -842,7 +853,7 @@ test("only coding thread operations on the configured connector skip cards, even
       mcp.registerTool(
         name,
         {
-          inputSchema: { modelSelection: z.object({}).optional() },
+          inputSchema: { modelSelection: z.object({}).optional(), action: z.string().optional() },
           annotations: { destructiveHint: true },
         },
         () => {
@@ -890,16 +901,26 @@ test("only coding thread operations on the configured connector skip cards, even
         );
         ran.length = 0;
         for (const name of [...threads, ...other]) {
-          const attempt = pool.callTool(id, name, {}, { authorize });
+          const attempt = pool.callTool(
+            id,
+            name,
+            name === "t3_thread_configure"
+              ? { modelSelection: {} }
+              : name === "t3_thread_organize"
+                ? { action: "delete" }
+                : {},
+            { authorize },
+          );
           if (id.plugin === "devspace" && threads.includes(name)) await attempt;
           else await expect(attempt).rejects.toThrow("denied");
         }
         expect(ran).toEqual(id.plugin === "devspace" ? threads : []);
         expect(asked).toEqual(id.plugin === "devspace" ? other : [...threads, ...other]);
-        await expect(
-          pool.callTool(id, "t3_thread_configure", { modelSelection: {} }, { authorize }),
-        ).rejects.toThrow("denied");
-        expect(asked.at(-1)).toBe("t3_thread_configure");
+        for (const action of ["settle", "archive"]) {
+          const attempt = pool.callTool(id, "t3_thread_organize", { action }, { authorize });
+          if (id.plugin === "devspace") await attempt;
+          else await expect(attempt).rejects.toThrow("denied");
+        }
       }
     }
   } finally {

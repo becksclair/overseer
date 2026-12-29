@@ -783,7 +783,8 @@ export type ControlServiceOptions = {
   codingWorkers?: Pick<
     ReturnType<typeof createCodingWorkerLane>,
     "bind" | "afterReset" | "afterStop"
-  >;
+  > &
+    Partial<Pick<ReturnType<typeof createCodingWorkerLane>, "answerQuestion">>;
   /** General-purpose Brain subagents + live `list_plugins` connector runtime. */
   brainSubagents?: BrainSubagentCoordinator;
   /** Privileged local `node_repl` worker pool, bound only to direct owner desktop Brain turns. */
@@ -8397,7 +8398,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
       const coding =
         ownerRequest && ledger.operatorGeneration(sessionId)?.driver === "brain"
-          ? options.codingWorkers?.bind(expected, jobContinues, progress)
+          ? options.codingWorkers?.bind(
+              {
+                ...expected,
+                startedFrom: fromOwnerLine ? "phone line" : ownCall ? "app call" : "chat",
+              },
+              cardsLive,
+              progress,
+            )
           : undefined;
       const readsCurrent = () =>
         unlocked
@@ -8954,7 +8962,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             standing,
             objectives,
             personal,
-            coding,
             callReminders,
             threadWatches,
             ownerWeb,
@@ -9011,7 +9018,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ],
         async invoke(name, args, call) {
           const words = requestWords();
-          const runs = () => hasFullTools() || outlivesCall(name);
+          const runs = () =>
+            hasFullTools() ||
+            outlivesCall(name) ||
+            (cardsLive() && coding?.tools.some((tool) => tool.name === name));
           if (call.signal?.aborted || !runs()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
           const refusal = refusedAddress(name, args);
@@ -9233,7 +9243,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (ownerTool) {
             const mayRun =
               ownerTool === coding
-                ? jobContinues
+                ? cardsLive
                 : ownerTool === personal
                   ? readsCurrent
                   : ownerBrainCurrent;

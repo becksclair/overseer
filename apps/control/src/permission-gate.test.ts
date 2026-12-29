@@ -759,7 +759,7 @@ test("P14 a plugin tool named like a gated one is dropped, and the real gate sti
   expect(shadowed).toBe(0);
 });
 
-test("P15 a coding job obeys only its own session, whatever its worker's reply says", async () => {
+test("P15 the owner can check, steer and stop from another device while outside replies stay data", async () => {
   const gate = await startGate();
   const owner = await gate.connect("coder");
   const tools = gate.tools(await owner.begin("coder"));
@@ -772,22 +772,48 @@ test("P15 a coding job obeys only its own session, whatever its worker's reply s
     ["coding_status", { jobId }],
     ["coding_steer", { jobId, message: MARKER }],
     ["coding_cancel", { jobId }],
-  ] as const) {
-    expect(await invoke(otherTools, name, args)).toMatchObject({ kind: "denied" });
+  ] as const)
     expect(
       await invoke(gate.tools(await owner.begin(`wake-${name}`), "read-only"), name, args),
     ).toMatchObject({ kind: "denied" });
-  }
-  expect(gate.hostCalls).toHaveLength(2);
-
-  const status = await invoke(gate.tools(await owner.begin("status")), "coding_status", { jobId });
+  expect(await invoke(otherTools, "coding_status", {})).toMatchObject({
+    data: { jobs: [{ jobId, task: "Fixture job", startedFrom: "chat" }] },
+  });
+  const status = await invoke(otherTools, "coding_status", { jobId });
   expect(status).toMatchObject({
     kind: "untrusted",
     source: "coding-worker",
     data: { job: "open", latest: expect.stringContaining(MARKER) },
   });
-  // Reading that reply steered and stopped nothing.
   expect(gate.hostCalls.map(([name]) => name)).toEqual(["launch", "send", "read"]);
+  expect(
+    await invoke(otherTools, "coding_steer", { jobId, message: "Include the parser." }),
+  ).toMatchObject({ status: "sent" });
+  expect(await invoke(otherTools, "coding_cancel", { jobId })).toMatchObject({
+    status: "stopping",
+  });
+  expect(gate.hostCalls.map(([name]) => name)).toContain("interrupt");
+});
+
+test("withholding the source session keeps its coding work private", async () => {
+  const gate = await startGate();
+  const first = await gate.connect("first");
+  const second = await gate.connect("second");
+  const { jobId } = (await invoke(gate.tools(await first.begin("start")), "delegate_coding", {
+    task: "Check the formatter",
+  })) as Message;
+  const tools = gate.tools(await second.begin("follow"));
+  gate.ledger.conversation.withhold(first.sessionId);
+  expect(await invoke(tools, "coding_status", {})).toMatchObject({ data: { jobs: [] } });
+  for (const name of ["coding_status", "coding_steer", "coding_cancel"])
+    expect(
+      await invoke(
+        tools,
+        name,
+        name === "coding_steer" ? { jobId, message: "Follow up" } : { jobId },
+      ),
+    ).toMatchObject({ kind: "denied" });
+  expect(gate.hostCalls.map(([name]) => name)).toEqual(["launch", "send"]);
 });
 
 test("P16 a routine run calls only its allowlist, and its call budget is never replenished", async () => {

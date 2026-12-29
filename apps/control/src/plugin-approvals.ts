@@ -1356,7 +1356,7 @@ export class PluginApprovals {
       const thread = isCodingThreadCall({ plugin, server }, tool.name, toolArgs);
       const withMessage = message !== undefined;
       const outlivesTurn =
-        withMessage || decision !== "allow" || tool.annotations?.readOnlyHint === true;
+        thread || withMessage || decision !== "allow" || tool.annotations?.readOnlyHint === true;
       const valid = () =>
         !signal.aborted && (current() || (outlivesTurn && options.ownerStays?.() === true));
       const thisCall = { plugin, server, tool, arguments: toolArgs, by };

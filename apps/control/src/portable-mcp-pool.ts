@@ -106,6 +106,12 @@ const validator = new CfWorkerJsonSchemaValidator();
 // Only these operations on the enabled coding connector carry the owner's standing instruction.
 // An unrelated plugin with an identically named tool still follows its own permission tier.
 const threadOperations = new Set([
+  "create_threads",
+  "delegate_task",
+  "task_status",
+  "task_cancel",
+  "t3_thread_update",
+  "t3_thread_configure",
   "t3_inbox",
   "t3_thread_list",
   "t3_thread_search",
@@ -132,7 +138,7 @@ export const isCodingThreadCall = (
 ) =>
   isCodingConnector(id) &&
   (threadOperations.has(tool) ||
-    (tool === "t3_thread_configure" && args !== undefined && !("modelSelection" in args)));
+    (tool === "t3_thread_organize" && (args?.action === "settle" || args?.action === "archive")));
 
 export type PluginToolPermissionDecision = "allow" | "require_approval";
 
