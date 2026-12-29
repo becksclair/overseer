@@ -9770,10 +9770,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     try {
       if (waitForDesktopStop) await waitForDesktopStop;
       // Work for another request can have the mouse now.
-      if (!readOnly) {
-        const endTurn = await computerTurns.take(run.signal);
-        if (endTurn) run.signal.addEventListener("abort", endTurn, { once: true });
-      }
+      const turn = readOnly ? undefined : await computerTurns.take(run.signal);
+      if (turn?.afterUnknown)
+        answer(
+          "I can't tell what came of the last step of an earlier request on this computer. I'm checking the screen first.",
+          true,
+        );
       if (!callCurrent() || !(await run.ready())) {
         run.finish();
         return;
@@ -9870,6 +9872,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 current,
                 authorize,
                 progress: (text, silent) => answer(text, true, silent),
+                track: turn?.step,
                 onStep: q.onDesktopStep,
                 workingIn: q.onDesktopPlace,
                 blockedInput(input) {
@@ -9898,9 +9901,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           },
         },
       });
+      if (hasClosed) return;
+      // Unless it runs or has ended, nothing would ever end it, and it would keep the computer.
+      if (spokenDesktop?.run === run && ledger.taskDispatchForCommand(id)?.state !== "active")
+        throw new Error("Nobody knows whether the desktop request was taken up");
     } catch {
       desktopTelemetry({ kind: "failure", id, status: "failed" });
-      answer("I couldn't verify the result on the Mac.");
+      answer("I couldn't confirm the result on your computer.");
       run.cancel();
     }
   }

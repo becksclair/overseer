@@ -4,6 +4,7 @@ import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operat
 import { until } from "@overseer/test-support";
 import { fakeMac } from "./desktop-fixture.ts";
 import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL } from "./operator-drivers.ts";
+import type { DesktopFiles } from "./desktop-files.ts";
 import { skyDesktop } from "./sky-desktop.ts";
 import { bindUseComputer, ComputerTurns } from "./use-computer.ts";
 
@@ -32,6 +33,7 @@ async function request(steps: (ReturnType<Steps> | (() => ReturnType<Steps>))[])
   const { mac, native } = fakeMac();
   const turns = new ComputerTurns();
   const state = { isCurrent: true, hasAdded: false, hasDesktop: true };
+  const files = { opened: 0, disposed: 0 };
   const discarded: string[] = [];
   const binding = bindUseComputer(
     () => ({
@@ -46,6 +48,15 @@ async function request(steps: (ReturnType<Steps> | (() => ReturnType<Steps>))[])
       locale: "en",
       turns,
       open: () => (state.hasDesktop ? skyDesktop(native) : undefined),
+      async files() {
+        if (state.hasDesktop) return;
+        files.opened++;
+        return {
+          tools: [],
+          invoke: () => Promise.reject(new Error("No files here")),
+          dispose: () => void files.disposed++,
+        } as unknown as DesktopFiles;
+      },
     }),
     {
       isCurrent: () => state.isCurrent,
@@ -58,6 +69,7 @@ async function request(steps: (ReturnType<Steps> | (() => ReturnType<Steps>))[])
     server,
     mac,
     turns,
+    files,
     state,
     stop,
     discarded,
@@ -151,16 +163,16 @@ test("the owner's stop ends the work on the computer and frees it", async () => 
   await reached.promise;
   await asking;
   await until(() => at.discarded.length === 1);
-  const endTurn = await at.turns.take(new AbortController().signal);
-  expect(endTurn).toBeFunction();
+  expect(await at.turns.take(new AbortController().signal)).toMatchObject({ afterUnknown: false });
 });
 
 test("a request that is over by the time the computer is free does nothing there", async () => {
   const at = await request([look, "[observed] The order is on its way."]);
-  const endTurn = await at.turns.take(new AbortController().signal);
+  const other = new AbortController();
+  await at.turns.take(other.signal);
   const asking = at.ask();
   at.state.isCurrent = false;
-  endTurn!();
+  other.abort();
   expect(await asking).toMatchObject({ data: { status: "failed", inputsTried: 0 } });
   expect(at.mac.captures).toBe(0);
   expect(at.server.requests).toHaveLength(0);
@@ -172,21 +184,98 @@ test("a computer without a desktop is said to have none", async () => {
   expect(await at.ask()).toMatchObject({
     data: { status: "failed", report: "This computer has no desktop to use now." },
   });
+  expect(at.files).toEqual({ opened: 1, disposed: 1 });
+});
+
+test("a request that waits for the computer ends at once when the owner adds something", async () => {
+  const at = await request([look, "[observed] The order is on its way."]);
+  const other = new AbortController();
+  await at.turns.take(other.signal);
+  const asking = at.ask();
+  const next = at.turns.take(new AbortController().signal);
+  at.state.hasAdded = true;
+  // The other request still has the computer.
+  expect(await asking).toMatchObject({
+    data: { status: "stopped", report: expect.stringContaining("The owner added something") },
+  });
+  expect(at.server.requests).toHaveLength(0);
+  expect(await Promise.race([next, Bun.sleep(0)])).toBeUndefined();
+  other.abort();
+  expect(await next).toMatchObject({ afterUnknown: false });
+});
+
+test("whoever is next hears that nobody knows what came of the last step", async () => {
+  const at = await request([look, "[observed] The order is on its way."]);
+  const other = new AbortController();
+  const step = Promise.withResolvers<{ kind: string; dispatched: boolean }>();
+  void (await at.turns.take(other.signal))!.step(step.promise);
+  other.abort();
+  const asking = at.ask();
+  step.resolve({ kind: "cancelled", dispatched: true });
+  const told = "It may still take effect.";
+  expect(await asking).toMatchObject({
+    data: { status: "done", before: expect.stringContaining(told) },
+  });
+  expect(JSON.stringify(at.server.requests[0])).toContain(told);
+  // It has seen the screen since.
+  expect(await at.turns.take(new AbortController().signal)).toMatchObject({ afterUnknown: false });
 });
 
 test("requests take the computer in turn, and one that ended lets the next one pass", async () => {
   const turns = new ComputerTurns();
-  const live = new AbortController().signal;
-  const gone = new AbortController();
+  const [first, gone, third] = [1, 2, 3].map(() => new AbortController());
   const order: string[] = [];
-  const first = await turns.take(live);
-  const second = turns.take(gone.signal).then((end) => order.push(end ? "second" : "gone"));
-  const third = turns.take(live).then((end) => (order.push("third"), end));
-  gone.abort();
+  await turns.take(first!.signal);
+  const second = turns.take(gone!.signal).then((turn) => order.push(turn ? "second" : "gone"));
+  const last = turns.take(third!.signal).then(() => order.push("third"));
+  gone!.abort();
   await second;
   expect(order).toEqual(["gone"]);
-  first!();
-  (await third)!();
+  first!.abort();
+  await last;
+  third!.abort();
   expect(order).toEqual(["gone", "third"]);
   expect(await turns.take(AbortSignal.abort())).toBeUndefined();
+});
+
+test("a turn lasts until its last step has an answer", async () => {
+  const turns = new ComputerTurns();
+  const ended = new AbortController();
+  const { step } = (await turns.take(ended.signal))!;
+  const click = Promise.withResolvers<{ kind: string }>();
+  const clicked = step(click.promise);
+  ended.abort();
+  let isFree = false;
+  const next = turns.take(new AbortController().signal).then((turn) => ((isFree = true), turn));
+  await Bun.sleep(0);
+  expect(isFree).toBe(false);
+  click.resolve({ kind: "action" });
+  await clicked;
+  expect(await next).toMatchObject({ afterUnknown: false });
+});
+
+test.each([
+  ["was withdrawn after it was sent", [{ kind: "cancelled", dispatched: true }], true],
+  ["was withdrawn before it was sent", [{ kind: "cancelled", dispatched: false }], false],
+  ["got no confirmation", [{ kind: "action", completed: false }], true],
+  ["got no confirmation, and a later one was refused", ["lost", { kind: "refused" }], true],
+  ["got no confirmation, and the screen was seen since", ["lost", { kind: "observation" }], false],
+  ["never came back", [new Error("The service is gone")], true],
+] as const)("the last step %s", async (_what, steps, afterUnknown) => {
+  const turns = new ComputerTurns();
+  const ended = new AbortController();
+  const { step } = (await turns.take(ended.signal))!;
+  for (const result of steps)
+    await step(
+      result instanceof Error
+        ? Promise.reject(result)
+        : Promise.resolve(result === "lost" ? { kind: "action", completed: false } : result),
+    ).catch(() => undefined);
+  ended.abort();
+  // One that gives up while it waits hands on what it would have been told.
+  await turns.take(AbortSignal.abort());
+  expect(await turns.take(new AbortController().signal)).toEqual({
+    afterUnknown,
+    step: expect.any(Function),
+  });
 });

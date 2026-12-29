@@ -6,6 +6,7 @@
 import { expect, test } from "bun:test";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
+import { consumeComputerObservation } from "@overseer/operator-contract";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +18,8 @@ import {
   outcomes,
   useBrainDaemon,
 } from "./brain-driver-daemon.ts";
+import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
+import { fakeMac } from "./desktop-fixture.ts";
 import { everyTool } from "./every-tool-fixture.ts";
 import type { Ledger } from "./ledger.ts";
 import { openAiCall } from "./runtime-fixture.ts";
@@ -24,8 +27,10 @@ import { ONLY_THERE } from "./only-there.ts";
 import { SILENT_OWNER_RULES } from "./silent-owner-cards.ts";
 import { line, setup } from "./owner-line-fixture.ts";
 import { png } from "./png-fixture.ts";
-import { openCall, settledTurn } from "./phone-runtime-fixture.ts";
+import { FakePhoneRealtime, openCall, settledTurn } from "./phone-runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
+import type { SkyNative } from "./sky-desktop-native.ts";
+import { skyDesktop } from "./sky-desktop.ts";
 import { startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -572,7 +577,7 @@ test.each([
   ],
   ["call", { app: "phone" }, [...CALL, ...ON_PHONE]],
   ["call", { app: "computer" }, [...CALL, ...ON_COMPUTER]],
-  ["call", { app: "computer", isHost: true }, [...CALL, ...ON_COMPUTER]],
+  ["call", { app: "computer", isHost: true }, [...CALL, ...ON_COMPUTER, "use_computer"]],
   // An app that never said that it can open anything is asked for nothing.
   ["typed", { app: "phone", canAct: false }, TYPED],
   ["typed", { app: "computer", canAct: false }, [...TYPED, ...DESK]],
@@ -589,6 +594,15 @@ test.each([
   expect(tools.toSorted()).toEqual([...base, ...more].toSorted());
 });
 
+test("a public persona uses the computer that its call is on", async () => {
+  const there = { app: "computer", isHost: true, persona: "kate-public" } as const;
+  await onSurface("call", there, async (work) => {
+    expect(await use(work, "use_computer", { task: "Read it." })).toMatchObject({
+      data: { status: "done", report: "Nothing is open." },
+    });
+  });
+});
+
 test("a job of a public persona ends with its call", async () => {
   const from = { app: "phone", persona: "kate-public" } as const;
   await onSurface("job after the call", from, async (work) => {
@@ -597,6 +611,92 @@ test("a job of a public persona ends with its call", async () => {
       reason: expect.stringContaining("no longer active"),
     });
   });
+});
+
+/** The owner has a request at work from their phone, and is on a call on the computer. */
+async function chatAndCall(helper: Parameters<typeof makeFakeBrainFactory>[0], native?: SkyNative) {
+  const extra = await everything();
+  const calls = new FakePhoneRealtime();
+  const work = await startTypedWork(
+    (ledger) => {
+      const { desktop, ...options } = extra(ledger);
+      const open = native ? () => skyDesktop(native) : desktop!.open;
+      const brain = makeFakeBrainFactory(helper);
+      return { ...options, openAiRealtime: calls, desktop: { ...desktop!, open, brain } };
+    },
+    { isOn: true },
+    true,
+  );
+  enrollPhone(work.ledger, "pocket");
+  const release = work.keepBusy();
+  const phone = await work.owner("app", "pocket", PHONE);
+  const asking = phone.say("ask", "Look into it.", [], []);
+  await until(() => work.requests.length > 0);
+  const chat = work.bound();
+
+  const owner = await work.owner("owner", undefined, COMPUTER);
+  await openCall(work.runtime, "owner", owner.socket.epoch, { sessionChannel: "standard" });
+  const ids = { voiceSessionId: "owner", providerSessionId: "rtc_owner" };
+  expect(work.runtime.engageDesktop(ids)).toBe(true);
+  return {
+    work,
+    fromChat: () =>
+      chat.invoke("use_computer", { task: "Read it." }, { toolCallId: crypto.randomUUID() }),
+    onCall: () =>
+      work.runtime.handleDesktopRequest({
+        ...ids,
+        turnId: "turn",
+        question: "Close the window.",
+        trigger: "voice",
+        desktopMode: "on",
+      }),
+    heard: () => calls.delivered.map(({ summary }) => summary),
+    async finish() {
+      release();
+      await asking;
+    },
+  };
+}
+const inTurn = () => ({ toolCallId: "step", signal: new AbortController().signal });
+
+test("a spoken request that nobody can confirm does not keep the computer", async () => {
+  const { work, onCall, fromChat, heard, finish } = await chatAndCall(() => "Nothing is open.");
+  // It reaches the operator, and no answer says so.
+  work.loseReceipts();
+  await onCall();
+  const lost = work.bound();
+  expect(heard()).toEqual(["I couldn't confirm the result on your computer."]);
+  expect(await fromChat()).toMatchObject({ data: { status: "done" } });
+  // The operator has it after all, and can do nothing on the computer any longer.
+  await expect(lost.invoke("desktop_list_windows", {}, inTurn())).rejects.toThrow(
+    "outside the live grant",
+  );
+  await until(() =>
+    work.ledger.replay("owner", 0).events.some(({ type }) => type === "TaskCancelled"),
+  );
+  await finish();
+});
+
+test("a call hears that nobody knows what came of the last step on the computer", async () => {
+  const { native } = fakeMac();
+  native.input = async () => ({ kind: "unknown", code: "NoAnswer" });
+  const { onCall, fromChat, heard, finish } = await chatAndCall(
+    async (_id, _task, _turn, tools) => {
+      const seen = await consumeComputerObservation(
+        await tools!.invoke("desktop_observe", {}, inTurn()),
+        async ({ data }) => (data as { observation: { id: string } }).observation.id,
+        "desktop",
+      );
+      const click = { observation: seen, x: 10, y: 10, button: "left", clicks: 1 };
+      await tools!.invoke("desktop_click", click, inTurn());
+      return "I clicked it.";
+    },
+    native,
+  );
+  expect(await fromChat()).toMatchObject({ data: { inputsTried: 1 } });
+  await onCall();
+  expect(heard()[0]).toStartWith("I can't tell what came of the last step");
+  await finish();
 });
 
 const STRANGER = "+12025550177";

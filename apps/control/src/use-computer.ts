@@ -38,23 +38,69 @@ const HELPER_PROMPT = [
   "Say what you saw, what you did and what is still open. The assistant cannot see the screen, so include the names, values and texts that the task asks about.",
 ].join("\n");
 
+/** What came of a step on the computer, as far as it matters to whoever has the computer next. */
+type StepResult = { kind: string; dispatched?: boolean; completed?: boolean };
+
+/** What a request has the computer with. It ends with the request's signal and its last step. */
+export type ComputerTurn = {
+  /** Nobody knows what came of the last step before this turn. It may still take effect. */
+  readonly afterUnknown: boolean;
+  /** A step under way. The next request waits for its answer, also when this one is over. */
+  step<Result extends StepResult>(step: Promise<Result>): Promise<Result>;
+};
+
+/** How often a request that waits for the computer looks whether the owner added something. */
+const NEWS_CHECK_MS = 200;
+
 /** One request at a time has the mouse and the keyboard. The others wait for it, in order. */
 export class ComputerTurns {
-  #last: Promise<void> = Promise.resolve();
+  /** Settles once the computer is free, with whether the last step on it has an unknown outcome. */
+  #last: Promise<boolean> = Promise.resolve(false);
 
-  /** Returns what ends the turn, or nothing if the request ended before its turn came. */
-  async take(signal: AbortSignal): Promise<(() => void) | undefined> {
+  /** Returns nothing if the request ended, or the owner added to it, before its turn came. */
+  async take(signal: AbortSignal, hasNews = () => false): Promise<ComputerTurn | undefined> {
     const before = this.#last;
-    const turn = Promise.withResolvers<void>();
-    this.#last = before.then(() => turn.promise);
-    const ended = Promise.withResolvers<void>();
-    const end = () => ended.resolve();
-    signal.addEventListener("abort", end, { once: true });
-    if (!signal.aborted) await Promise.race([before, ended.promise]);
-    signal.removeEventListener("abort", end);
-    if (!signal.aborted) return turn.resolve;
-    turn.resolve();
-    return undefined;
+    const turn = Promise.withResolvers<boolean>();
+    this.#last = turn.promise;
+
+    const gaveUp = Promise.withResolvers<undefined>();
+    const giveUp = () => gaveUp.resolve(undefined);
+    signal.addEventListener("abort", giveUp, { once: true });
+    const timer = setInterval(() => hasNews() && giveUp(), NEWS_CHECK_MS);
+    if (signal.aborted) giveUp();
+    const afterUnknown = await Promise.race([gaveUp.promise, before]);
+    clearInterval(timer);
+    signal.removeEventListener("abort", giveUp);
+    if (afterUnknown === undefined || signal.aborted) {
+      turn.resolve(before);
+      return;
+    }
+
+    let isUnknown = afterUnknown;
+    let underWay = 0;
+    const settle = () => {
+      if (signal.aborted && !underWay) turn.resolve(isUnknown);
+    };
+    signal.addEventListener("abort", settle, { once: true });
+    return {
+      afterUnknown,
+      async step(step) {
+        underWay++;
+        try {
+          const result = await step;
+          if (result.kind === "cancelled") isUnknown ||= result.dispatched === true;
+          // A refusal says nothing of what was sent before it.
+          else if (result.kind !== "refused") isUnknown = result.completed === false;
+          return result;
+        } catch (error) {
+          isUnknown = true;
+          throw error;
+        } finally {
+          underWay--;
+          settle();
+        }
+      },
+    };
   }
 }
 
@@ -88,6 +134,8 @@ type Report = {
   evidence?: "observed" | "verified" | "partial";
   /** Clicks, keys and texts that were tried, whether or not the computer took them. */
   inputsTried: number;
+  /** What nobody knows of the request that had the computer before. */
+  before?: string;
 };
 
 /** Her use of the computer for one request. It ends with the request, whatever is still open there. */
@@ -125,6 +173,9 @@ const prompt = (task: string, said: readonly string[]) =>
 const ADDED =
   "The owner added something before this was finished, so it stopped there. Read what they added. Then go on from what is open now, if they still want it.";
 
+const AFTER_UNKNOWN =
+  "Nobody knows what came of the last step of the request that had this computer before, such as a click or a text being typed. It may still take effect.";
+
 async function useComputer(
   { brain, model, locale, turns, open, files: openFiles, written }: OwnComputer,
   text: string,
@@ -160,18 +211,29 @@ async function useComputer(
     finish: () => ended.abort(),
     cancel: () => ended.abort(),
   };
-  const notDone = (reason: string): Report =>
-    hasNews()
-      ? { status: "stopped", report: ADDED, inputsTried }
-      : { status: "failed", report: stopped ?? reason, inputsTried };
+  let before: string | undefined;
+  const notDone = (reason: string): Report => ({
+    ...(hasNews()
+      ? { status: "stopped", report: ADDED }
+      : { status: "failed", report: stopped ?? reason }),
+    inputsTried,
+    ...(before && { before }),
+  });
 
-  const endTurn = await turns.take(over);
-  if (!endTurn) throw new Error("The request ended before the computer was free");
+  const turn = await turns.take(over, hasNews);
+  if (!turn) {
+    if (hasNews() && !over.aborted) return notDone(ADDED);
+    throw new Error("The request ended before the computer was free");
+  }
+  if (turn.afterUnknown) before = AFTER_UNKNOWN;
   try {
     if (!(await run.ready())) return notDone("The request is no longer current.");
     const files = await openFiles?.(run);
     const native = open();
-    if (!native) return notDone("This computer has no desktop to use now.");
+    if (!native) {
+      files?.dispose();
+      return notDone("This computer has no desktop to use now.");
+    }
     desktopTelemetry({ kind: "request", id, status: "start" });
     const tools = bindDesktop(native, run, {
       readOnly: false,
@@ -183,6 +245,7 @@ async function useComputer(
       current: isCurrent,
       authorize,
       progress: () => {},
+      track: turn.step,
       onStep(step) {
         if (step === "action") inputsTried++;
       },
@@ -209,7 +272,12 @@ async function useComputer(
       try {
         const events = await operator.events(over);
         const sent = await operator.dispatch(
-          { kind: "prompt", text, commandId: id, ingestionPolicy: "exclude" },
+          {
+            kind: "prompt",
+            text: before ? `${before}\n\n${text}` : text,
+            commandId: id,
+            ingestionPolicy: "exclude",
+          },
           { tools },
         );
         if (sent.kind !== "accepted") return notDone(sent.reason);
@@ -224,6 +292,7 @@ async function useComputer(
               report: answer || "It gave no answer.",
               ...(evidence && { evidence }),
               inputsTried,
+              ...(before && { before }),
             };
         }
         return notDone("It ended without an answer.");
@@ -235,6 +304,5 @@ async function useComputer(
     }
   } finally {
     run.finish();
-    endTurn();
   }
 }

@@ -20,6 +20,7 @@ import type {
 } from "./sky-desktop.ts";
 import type { PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 import { askToBuy, askToBuyTool, purchaseRule } from "./purchase.ts";
+import type { ComputerTurn } from "./use-computer.ts";
 import type { WrittenFiles } from "./written-files.ts";
 
 type DesktopFileNoticeMap = Record<
@@ -913,6 +914,8 @@ export function bindDesktop(
     verifiedChange?: (kind: "file_moved" | "file_renamed") => void;
     /** Each step just before it reaches the Mac or its files. An action may still be refused. */
     onStep?: (step: "read" | "action") => void;
+    /** Follows each step until the computer or its files have answered. */
+    track?: ComputerTurn["step"];
     /** Where a step was just seen working. The app's name is untrusted and proves no result. */
     workingIn?: (place: { app: string } | "files") => void;
     /** A pre-dispatch refusal, valid until an input succeeds. No service text. */
@@ -928,6 +931,7 @@ export function bindDesktop(
   const reading = options.readOnly;
   const files = reading ? undefined : options.files;
   const written = reading ? undefined : options.written;
+  const track: ComputerTurn["step"] = options.track ?? ((step) => step);
   /** From the first input that could save, an empty list of written files is news too. */
   let mayHaveSaved = false;
   // A refused launch consumes the snapshot, but not earlier proof or disk observations.
@@ -1620,7 +1624,7 @@ export function bindDesktop(
           });
         }
       }
-      const result = await service.invoke(name, args, grant);
+      const result = await track(service.invoke(name, args, grant));
       return fileResponse(
         result,
         args,
@@ -1643,12 +1647,14 @@ export function bindDesktop(
     if (kind === "action") written?.input();
     const result =
       early ||
-      (await native.invoke(name, args, {
-        ...live,
-        onCause: (value) => {
-          cause = value;
-        },
-      }));
+      (await track(
+        native.invoke(name, args, {
+          ...live,
+          onCause: (value) => {
+            cause = value;
+          },
+        }),
+      ));
     if (
       browser?.kind === "safari" &&
       checkedAt !== undefined &&

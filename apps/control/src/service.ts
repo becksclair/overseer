@@ -8637,13 +8637,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             })
           : undefined;
       const theComputer = () => options.ownComputer?.(sessionId, ledger.laneOf(dispatchId));
-      // What others say on a call never gets here, and a public persona has it only in the app that
-      // runs on that computer.
+      // What others say on a phone call never gets here. A public persona has it only in the app that
+      // runs on that computer, typed or on a call there.
       const computer =
-        ownerBrain &&
+        (isPrivate ? ownerBrain : ownerApp && hasDesktopHere(sessionId)) &&
         !lookup &&
         !ephemeralReplay &&
-        (isPrivate || hasDesktopHere(sessionId)) &&
         theComputer()
           ? bindUseComputer(theComputer, {
               isCurrent: () => ownerBrainCurrent() && (isPrivate || hasDesktopHere(sessionId)),
@@ -8708,7 +8707,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             coding,
             computer,
           ]
-        : [personal, coding];
+        : [personal, coding, computer];
       const offered = options.portableRead?.bind({
         isCurrent: stillBound,
       });
