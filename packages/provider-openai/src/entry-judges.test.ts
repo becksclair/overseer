@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createEntryJudges } from "./intent.ts";
 import { partsOf, sentencesOf } from "./unheard-answers.ts";
 
-type Line = { stands?: string; by?: string; quote?: string };
+type Line = { stands?: string; by?: string };
 /** What each request in turn is answered with. The last answer serves all that follow. */
 function answering(...answers: object[]) {
   const asked: { input: { content: { text: string }[] }[] }[] = [];
@@ -24,10 +24,7 @@ function answering(...answers: object[]) {
 }
 const reading = (...lines: Line[]) =>
   Object.fromEntries(
-    lines.map((line, index) => [
-      `line_${index + 1}`,
-      { stands: "holds", by: "", quote: "", ...line },
-    ]),
+    lines.map((line, index) => [`line_${index + 1}`, { stands: "holds", by: "", ...line }]),
   );
 const entry = {
   request: "Find Nora's message and when the water is off, and move the framer.",
@@ -50,7 +47,7 @@ test("the lines, the records and their words are given by name", async () => {
     records: { record_1: entry.records[0] },
     call: [
       { she: "Give me a moment.", talked_over: true },
-      { user: "Oh, and leave the water question. I've seen the note." },
+      { user_1: "Oh, and leave the water question. I've seen the note." },
     ],
   });
 });
@@ -62,12 +59,12 @@ test.each<[string, Line, number[]]>([
   ["an earlier line", { stands: "overtaken", by: "line_1" }, []],
   ["itself", { stands: "overtaken", by: "line_2" }, []],
   ["nothing that it names", { stands: "overtaken" }, []],
-  ["their words", { stands: "withdrawn", quote: "leave the water question" }, [1]],
-  ["words that they never said", { stands: "withdrawn", quote: "forget about Nora" }, []],
+  ["their words", { stands: "withdrawn", by: "user_1" }, [1]],
   ["no words", { stands: "withdrawn" }, []],
-  ["their answer", { stands: "answered", quote: "I've seen the note" }, [1]],
-  ["words that were hers", { stands: "withdrawn", quote: "Give me a moment" }, []],
-  ["an answer that they never gave", { stands: "answered", quote: "at six" }, []],
+  ["their answer", { stands: "answered", by: "user_1" }, [1]],
+  ["a turn that is not theirs", { stands: "withdrawn", by: "line_3" }, []],
+  ["an answer that is not theirs", { stands: "answered", by: "record_1" }, []],
+  ["a turn of theirs as what came later", { stands: "overtaken", by: "user_1" }, []],
 ])("a line is gone by %s: %o", async (_, line, gone) => {
   const { judges } = answering(reading({}, line, {}));
   expect(await judges.lines(entry)).toEqual({ ...NOTHING, gone });
@@ -88,29 +85,36 @@ test.each([
   );
 });
 
-test("they took something back only if all three readings find it", async () => {
-  const withdrawn = reading({ stands: "withdrawn", quote: "leave the water question" }, {}, {});
-  const goneAfter = async (...last: Line[]) =>
-    (
-      await answering(
-        withdrawn,
-        withdrawn,
-        ...last.map((line) => reading(line, {}, {})),
-      ).judges.lines(entry)
-    ).gone;
-  expect(await goneAfter({ stands: "unheard" })).toEqual([]);
-  expect(await goneAfter({ stands: "withdrawn", quote: "leave the water question" })).toEqual([0]);
+test("one reading is enough to find that they cannot have taken it back", async () => {
+  const withdrawn = { stands: "withdrawn", by: "user_1" };
+  const goneAfter = async (stands: string) => {
+    const readings = [withdrawn, withdrawn, { stands }].map((line) => reading(line, {}, {}));
+    return (await answering(...readings).judges.lines(entry)).gone;
+  };
+  expect(await goneAfter("unheard")).toEqual([]);
+  expect(await goneAfter("holds")).toEqual([0]);
 });
 
 test("readings that take a line away for different reasons do not agree", async () => {
-  const withdrawn = reading({ stands: "withdrawn", quote: "leave the water question" }, {}, {});
+  const withdrawn = reading({ stands: "withdrawn", by: "user_1" }, {}, {});
   const overtaken = reading({ stands: "overtaken", by: "line_3" }, {}, {});
   const { judges } = answering(withdrawn, overtaken, reading({}, {}, {}));
   expect(await judges.lines(entry)).toEqual(NOTHING);
 });
 
-test("everything stays as it is without an answer", async () => {
-  const { judges, errors } = answering(new Response(null, { status: 500 }));
+test.each([
+  ["without an answer", () => new Response(null, { status: 500 })],
+  [
+    "if an answer ran out of room",
+    () =>
+      Response.json({
+        status: "incomplete",
+        incomplete_details: { reason: "max_output_tokens" },
+        output: [],
+      }),
+  ],
+])("everything stays as it is %s", async (_, answer) => {
+  const { judges, errors } = answering(answer());
   expect(await judges.lines(entry)).toEqual(NOTHING);
   expect(await judges.farewell([{ role: "user", text: "Bye" }])).toBe("unknown");
   expect(errors).toHaveLength(2);

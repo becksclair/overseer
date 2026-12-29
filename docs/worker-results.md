@@ -644,16 +644,16 @@ rules and reminders as they stand now and what both of them said since the owner
 
 - a later sentence or a record says what came of the same thing. It has to name which, and one that
   was written before it does not count.
-- they took that request back, or answered what the sentence asks them. It has to quote the words that
-  say so, and they have to be the owner's. The answer to a question that they dropped goes with it. News
+- they took that request back, or answered what the sentence asks them. It has to name the turn that
+  says so, and only turns of the owner can be named. The answer to a question that they dropped goes with it. News
   that they never heard of does not, such as that somebody waits for their decision: "never mind" can be
   said before anybody told them.
 
 A courtesy goes if nothing else is left beside it. The records hold the reminders that were set since
 the job began as well, because work that came later can have moved one.
 
-It reads three times. Two readings have to agree, and on the same reason. That the owner took something
-back all three have to find. Any other doubt or an error keeps the sentence. If the job
+It reads three times. Two readings have to agree, and on the same reason. If one of them finds that the
+owner cannot have known of it, they cannot have taken it back either, and the sentence stays. Any other doubt or an error keeps the sentence. If the job
 ended while she was still at something, that sentence stays, with a note that nothing more comes of it
 by itself. The conversation keeps every reply as it was written, and "Show in conversation" on the
 entry leads there. What a background worker found is not in the conversation, so it loses no sentence.
