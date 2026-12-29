@@ -1675,7 +1675,8 @@ describe("while only the work of the call can be meant", () => {
     const c = await call(own);
     await c.hears("And the cactus.", { intent: ["steer"], stops: ["job_1"] }, "item");
     expect(c.askedOfJobs()).toEqual([]);
-    expect(c.asked).toHaveLength(1);
+    // Besides the turn itself, only what the list of requests says is asked.
+    expect(c.asked.map(({ names: [first] }) => first).toSorted()).toEqual(["intent", "listed"]);
     expect(c.asked[0]!.input).not.toContain("These jobs");
     expect(c.calls).toMatchObject([{ name: "steer_operator" }]);
   });

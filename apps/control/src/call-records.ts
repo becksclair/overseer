@@ -465,6 +465,15 @@ export class CallRecords {
     return changes > 0;
   }
 
+  /** When a call began, whatever its connection now. */
+  beganAt(sessionId: string, callId: string): string | undefined {
+    return this.#database
+      .query<{ at: string }, [string, string]>(
+        "SELECT started_at AS at FROM call_records WHERE voice_session_id = ? AND call_id = ?",
+      )
+      .get(sessionId, callId)?.at;
+  }
+
   /** Whether a call was kept out of memory. A daemon that restarted knows it only from here. */
   isPrivate(sessionId: string, callId: string): boolean {
     return (

@@ -4,6 +4,7 @@
  */
 import type { Database } from "bun:sqlite";
 import { isParkedQuestionId, type ObjectiveState, type PhoneErrandState } from "@overseer/protocol";
+import type { UnansweredCard, WorkerCard } from "./brain-subagent-store.ts";
 import { awaitsCodingEnd, codingQuestions, isCodingAsking, questionText } from "./coding-ends.ts";
 import { openTaskRequest } from "./ledger-projections.ts";
 import type { TaskDispatchState } from "./ledger.ts";
@@ -195,6 +196,45 @@ const HELPER_ENDS: Partial<Record<string, RequestState>> = {
   cancelled: "stopped",
   closed: "stopped",
 };
+
+/** A card that a helper put up, with since when it stands like that. */
+export type HelperCard = (WorkerCard | UnansweredCard) & { by: Work; settledAt: string };
+
+/**
+ * The cards that a helper put up for these tasks. It ends with an answer of its own whether they
+ * were approved or not, so only they say what came of them.
+ */
+export function cardsOfHelper(
+  database: Database,
+  id: string,
+  tasks: readonly string[],
+): HelperCard[] {
+  const runs = tableExists(database, "brain_worker_runs")
+    ? database
+        .query<{ task: string | null; startedAt: string }, [string]>(`
+          SELECT task_id AS task, started_at AS startedAt
+          FROM brain_worker_runs WHERE agent_id = ? ORDER BY seq
+        `)
+        .all(id)
+    : [];
+  type Noted = { card: WorkerCard | UnansweredCard; shownAt: string; settledAt: string };
+  const cards = new Map<string, Noted>();
+  const events = database
+    .query<{ detail: string; at: string }, [string]>(`
+      SELECT detail_json AS detail, created_at AS at FROM brain_subagent_events
+      WHERE agent_id = ? AND event_type = 'owner_card' ORDER BY seq
+    `)
+    .all(id);
+  for (const { detail, at: settledAt } of events) {
+    const card = JSON.parse(detail) as WorkerCard | UnansweredCard;
+    cards.set(card.id, { card, shownAt: cards.get(card.id)?.shownAt ?? settledAt, settledAt });
+  }
+  return [...cards.values()].flatMap(({ card, shownAt, settledAt }) => {
+    const run = runs.findLast(({ startedAt }) => startedAt <= shownAt);
+    if (run?.task != null && !tasks.includes(run.task)) return [];
+    return Object.assign(card, { by: { kind: "helper" as const, id }, settledAt });
+  });
+}
 
 type CodingRow = {
   sessionId: string;

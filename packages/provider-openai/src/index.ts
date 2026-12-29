@@ -848,6 +848,8 @@ export type LiveGatewayOptions = {
   openWork?: (voiceSessionId: string) => readonly OpenWork[] | undefined;
   /** What the owner asked for on the call that has this connection and that is done, in their words. */
   doneWork?: (voiceSessionId: string, providerSessionId: string) => readonly string[];
+  /** What ended since the call with this connection began, of what the call was given word of. */
+  finishedWork?: (voiceSessionId: string, providerSessionId: string) => readonly OpenWork[];
   /** What is saved for the owner now, such as their standing rules and reminders. */
   kept?: (voiceSessionId: string) => readonly string[];
   /** The request that could not start, awaiting consent or held for a later attempt. */
@@ -1068,6 +1070,10 @@ type DialogueTurn = {
   lookupMode?: VisualQuestion["lookupMode"];
   /** Today's plans, which the call holds, settle it. */
   knownPlans?: boolean;
+  /** How things stand with what was asked for, which is known, settles it. */
+  knownWork?: boolean;
+  /** What she had offered to hold until these words, which ended that. */
+  offered?: OpenWork | undefined;
   /** What she had of the owner's briefing as she answered it, if that is not what she has now. */
   answeredWith?: readonly OwnerBriefingArea[] | undefined;
   sceneRouted?: true;
@@ -1174,6 +1180,7 @@ type HeardOfTurn = Pick<
   | "asksNoState"
   | "stopMacToo"
   | "knownPlans"
+  | "knownWork"
   | "lookupMode"
   | "offeredScreen"
   | "sendsMessage"
@@ -1313,6 +1320,8 @@ type HeldNote = {
   saysState?: boolean;
   /** The turn that was held. She is told which words, or she takes the note for work that runs. */
   about?: DialogueTurn;
+  /** An offer that these words ended. They can be about it, so the list still has it. */
+  offered?: OpenWork | undefined;
   /** What is open may have been changed by it, so that is not said to stand as it was. */
   mayTouchRest?: true;
   /** Says that nothing is done for these words, which holds only until something is. */
@@ -1764,6 +1773,10 @@ type ActiveCall = {
    * replies that followed on ended.
    */
   heldAgain?: { request: Request; noteId: string; since?: number };
+  /** Since a quiet has ended, until all that was held for them is given. */
+  releasing?: Promise<void>;
+  /** How things stand, for words that she did not hand over, until they no longer want quiet. */
+  workReminder?: HeldNote | undefined;
   /**
    * The words that wanted something stopped and did not tell what, and the IDs of what was open
    * then. She was to ask which.
@@ -2858,6 +2871,7 @@ export class OpenAiLiveGateway {
     call.unanswered = [];
     call.lateRequest = undefined;
     call.heldAgain = undefined;
+    call.workReminder = undefined;
     for (const turn of call.held.keys()) this.letGo(call, turn);
     call.recentDesktopAction = undefined;
     // A turn that waited for its delegation would take the one of the next request.
@@ -5703,20 +5717,32 @@ export class OpenAiLiveGateway {
    * the call cannot take it yet, so whatever makes that possible again comes here as well.
    */
   private async releaseHeld(call: ActiveCall): Promise<void> {
-    const { quiet, voiceSessionId, providerSessionId } = call;
-    // If they have gone on, the end of that turn is read as well.
-    if (!quiet.away || !this.mayJudgeHeard(call) || call.open.user) return;
-    if (this.wantsQuiet(call) !== false) {
-      if (!this.hasAskedUnread(call)) return;
-      quiet.wishes = [];
+    if (this.endQuiet(call)) {
+      this.giveNotes(call);
+      call.releasing = this.giveHeld(call);
     }
-    quiet.away = undefined;
-    this.giveNotes(call);
+    await call.releasing;
+    this.giveReminder(call);
+  }
+
+  private async giveHeld({ voiceSessionId, providerSessionId }: ActiveCall): Promise<void> {
     try {
       await this.opts.onOwnerBack?.({ voiceSessionId, providerSessionId });
     } catch (error) {
       this.opts.onError?.(error);
     }
+  }
+
+  private endQuiet(call: ActiveCall): boolean {
+    const { quiet } = call;
+    // If they have gone on, the end of that turn is read as well.
+    if (!quiet.away || !this.mayJudgeHeard(call) || call.open.user) return false;
+    if (this.wantsQuiet(call) !== false) {
+      if (!this.hasAskedUnread(call)) return false;
+      quiet.wishes = [];
+    }
+    quiet.away = undefined;
+    return true;
   }
 
   /**
@@ -7152,6 +7178,7 @@ export class OpenAiLiveGateway {
         if (insisted && turn === insisted.turn && call.heldAgain?.request === insisted) {
           call.heldAgain = undefined;
           turn.handedOverAgain = true;
+          turn.knownWork = undefined;
           call.heldBack.delete(turn);
           this.diagnose(call, "delegation.again", { delegationId, startMs: turn.startMs });
           void this.route(call, insisted, delegationId);
@@ -7394,6 +7421,8 @@ export class OpenAiLiveGateway {
       allowVisual: turn.provisionalVisual === true,
       ...(hidden && { hiddenReply: next >= 0 ? { before: heard[next]!.text } : {} }),
       ...(this.opts.openWork && this.isOwnersCall(call) && { asksState: true }),
+      // Once the call is over, nobody is there to answer from it.
+      ...(!call.closed && { standing: this.openWorkNote(call, MAX_APPEND_CHARS)?.list }),
       ...(call.sessionChannel !== "phone_call" ? { allowHangup: true } : {}),
       ...(covers?.length && !call.analysis && !this.isExternalPhone(call)
         ? { ownerBriefingCovers: covers }
@@ -7434,6 +7463,7 @@ export class OpenAiLiveGateway {
     if (turn.handedOverAgain) return "none";
     let answer: TurnAnswer | undefined;
     turn.knownPlans = false;
+    turn.knownWork = undefined;
     turn.offeredScreen = undefined;
     turn.about = undefined;
     turn.answers = undefined;
@@ -7467,6 +7497,7 @@ export class OpenAiLiveGateway {
       ...(stoppable && {
         stoppable: { ...stoppable, onVerdict: (verdict) => void (heard.aboutJobs = verdict) },
       }),
+      onKnownWork: () => (heard.knownWork = true),
       onLasting: () => (isLasting = true),
       onStopMacToo: () => (heard.stopMacToo = true),
       onKnownPlans: () =>
@@ -7549,18 +7580,22 @@ export class OpenAiLiveGateway {
       answer.calledOff?.choice !== "other";
     const isLeaning = answer?.choice !== intent;
     // It can lean to work and then find that she has been told all of what they ask for.
+    const isKnown = heard.knownPlans || heard.knownWork;
     turn.isHersToAnswer =
-      isAsked && (intent === "offer" || intent === "none") && (!isLeaning || !!heard.knownPlans);
+      isAsked && (intent === "offer" || intent === "none") && (!isLeaning || !!isKnown);
     turn.mayBeHersToAnswer = isAsked && isLeaning;
     turn.mayBeWork =
       turn.isHersToAnswer &&
-      !turn.knownPlans &&
+      !isKnown &&
       !turn.offeredScreen &&
       (!input.onAsksNoState || answer?.asksState?.choice === "no");
     if (intent === "desktop_comment" && answer?.choice === "ambient") turn.ambient = true;
     if (intent === "desktop_comment" && answer?.choice === "acknowledge")
       turn.acknowledgement = true;
-    return intent;
+    if (turn.knownWork) await this.releaseBeforeList(call, turn);
+    if (!this.isForgotten(call, turn)) return intent;
+    turn.knownWork = undefined;
+    return "none";
   }
 
   /**
@@ -7739,7 +7774,9 @@ export class OpenAiLiveGateway {
     request?: Request,
     isOffer?: boolean,
   ): HeldNote {
-    const { knownPlans, notWork, notAsked, answerHer, nothingDone } = openAiPrompts(call.locale);
+    const { knownPlans, knownWork, notWork, notAsked, answerHer, nothingDone } = openAiPrompts(
+      call.locale,
+    );
     const isOffered = this.waiting(call).waitingTask?.state === "offered";
     const again =
       request?.turn === turn &&
@@ -7754,19 +7791,50 @@ export class OpenAiLiveGateway {
       ? { text: notAsked }
       : turn.knownPlans
         ? { text: knownPlans }
-        : {
-            // Told that nothing was started for mere talk, she has denied work that was running.
-            // Where it may be more than that she has to know, or she promises what nobody does. So
-            // she does where she cannot hand it over again.
-            text:
-              again && turn.asksNothing
-                ? turn.asksNothing === "surely"
-                  ? answerHer
-                  : nothingDone
-                : notWork,
-            saysState: !turn.asksNoState,
-          };
+        : turn.knownWork
+          ? { text: knownWork, saysState: true, offered: turn.offered }
+          : {
+              // Told that nothing was started for mere talk, she has denied work that was running.
+              // Where it may be more than that she has to know, or she promises what nobody does. So
+              // she does where she cannot hand it over again.
+              text:
+                again && turn.asksNothing
+                  ? turn.asksNothing === "surely"
+                    ? answerHer
+                    : nothingDone
+                  : notWork,
+              saysState: !turn.asksNoState,
+            };
     return { ...note, about: turn, isUntilHandled: true, ...(again && { again }) };
+  }
+
+  /**
+   * She did not hand over what the list of requests answers, and may have said something else. The
+   * judge can have missed that they asked for more, so she can still hand it over.
+   */
+  private remindOfWork(call: ActiveCall, turn: DialogueTurn, note: HeldNote): void {
+    call.heldBack.set(turn, note);
+    const text = `${note.text} ${openAiPrompts(call.locale).handOverRest}`;
+    call.workReminder = { ...note, text, isIntroduced: true };
+    this.giveReminder(call);
+  }
+
+  /** While they want quiet it waits, as a silent note can make her speak too. The last one counts. */
+  private giveReminder(call: ActiveCall): void {
+    const { workReminder } = call;
+    if (workReminder && this.mayJudgeHeard(call) && !this.isOwnerAway(call))
+      this.tell(call, undefined, workReminder);
+  }
+
+  /**
+   * The list of requests answers these words, so nothing is handed over. They are there to hear it as
+   * after a handoff, which ends a quiet that could not be read. What was held for them until then
+   * goes out first, and the list then says that it has come.
+   */
+  private async releaseBeforeList(call: ActiveCall, turn: DialogueTurn): Promise<void> {
+    turn.isRequest = true;
+    if (call.quiet.away) await this.knowsQuiet(call);
+    await this.releaseHeld(call);
   }
 
   /** Nothing is started for these words, so what she says to them must not promise that it is. */
@@ -7941,14 +8009,19 @@ export class OpenAiLiveGateway {
     return began - since <= this.timing.missedDelegationMs + this.timing.orphanDelegationMs;
   }
 
-  /** Whether something that was asked for before still runs or waits. */
-  private isAnythingOpen(call: ActiveCall): boolean {
-    let open: readonly OpenWork[] | undefined;
+  /** What is not over of what the owner asked for. Undefined if it cannot be looked up. */
+  private openNow(call: ActiveCall): readonly OpenWork[] | undefined {
+    if (!this.isOwnersCall(call)) return;
     try {
-      if (this.isOwnersCall(call)) open = this.opts.openWork?.(call.voiceSessionId);
+      return this.opts.openWork?.(call.voiceSessionId);
     } catch (error) {
       this.opts.onError?.(error);
     }
+  }
+
+  /** Whether something that was asked for before still runs or waits. */
+  private isAnythingOpen(call: ActiveCall): boolean {
+    const open = this.openNow(call);
     // Only the list tells a job that is being stopped from one that goes on.
     return open
       ? open.some(({ state }) => !["ended", "cancelled", "offered", "stopping"].includes(state))
@@ -7957,23 +8030,28 @@ export class OpenAiLiveGateway {
 
   /**
    * How all stands that the owner asked for, for an answer that she gives herself. What waits for
-   * the owner comes first. `room` is what one append still holds, and what does not fit is counted.
+   * the owner comes first, and what is over last. `room` is what one append still holds, and what
+   * does not fit is counted. `offered` is an offer that has ended. `list` is the text if it has
+   * anything in it.
    */
   private openWorkNote(
     call: ActiveCall,
     room: number,
-  ): { text: string; sources: Sources } | undefined {
+    offered?: OpenWork,
+  ): { text: string; list?: string; sources: Sources } | undefined {
     if (!this.opts.openWork || !this.isOwnersCall(call)) return;
     const { openWork, openWorkUnknown, cutShort, functionOutput } = openAiPrompts(call.locale);
     const { forRequest } = functionOutput;
     let open: readonly OpenWork[] | undefined;
+    let finished: readonly OpenWork[] = [];
     try {
       open = this.opts.openWork(call.voiceSessionId);
+      finished = this.opts.finishedWork?.(call.voiceSessionId, call.providerSessionId) ?? [];
     } catch (error) {
       this.opts.onError?.(error);
     }
     if (!open) return { text: openWorkUnknown, sources: [] };
-    const works = [...open];
+    const works = [...open, ...(offered ? [offered] : [])];
     const words: OpenWork[] = [];
     for (const parts of byResult(call.unheard.awaited())) {
       const [{ request, sources, sentAt, unread, isQuestion }] = parts as [UnheardAnswer];
@@ -8000,13 +8078,17 @@ export class OpenAiLiveGateway {
           at: state === "arriving" ? undefined : sentAt,
         });
     }
+    const isOver = new Set(finished);
     const rank = (work: OpenWork) =>
       work.state === "waits_for_answer" || work.state === "waits_for_approval"
         ? 0
-        : isUnconfirmedJob(work)
-          ? 2
-          : 1;
+        : isOver.has(work)
+          ? 3
+          : isUnconfirmedJob(work)
+            ? 2
+            : 1;
     works.unshift(...words);
+    works.push(...finished);
     const ranked = works.toSorted((one, other) => rank(one) - rank(other));
     // What runs keeps its name before what she was given, however much of that there is.
     const isWord = new Set(words);
@@ -8023,20 +8105,38 @@ export class OpenAiLiveGateway {
         openWork,
         ranked
           .filter((work) => shown.has(work))
-          .map(({ by, askedOn, state, questionIs, what, at, step, question, fromBeforeToday }) => ({
-            fromBeforeToday,
-            by,
-            askedOn,
-            state,
-            questionIs,
-            what: what && clip(what, limit, cutShort),
-            question: question && clip(question, limit, cutShort),
-            seconds: at === undefined ? undefined : secondsSince(at),
-            step: step && {
-              text: clip(step.text, limit, cutShort),
-              seconds: secondsSince(step.at),
-            },
-          })),
+          .map(
+            ({
+              by,
+              askedOn,
+              state,
+              questionIs,
+              what,
+              at,
+              step,
+              question,
+              fromBeforeToday,
+              saved,
+              result,
+              hasMoved,
+            }) => ({
+              fromBeforeToday,
+              by,
+              askedOn,
+              state,
+              questionIs,
+              saved,
+              hasMoved,
+              what: what && clip(what, limit, cutShort),
+              question: question && clip(question, limit, cutShort),
+              seconds: at === undefined ? undefined : secondsSince(at),
+              step: step && {
+                text: clip(step.text, limit, cutShort),
+                seconds: secondsSince(step.at),
+              },
+              result: result && clip(result, limit, cutShort),
+            }),
+          ),
         leftOut,
       );
     };
@@ -8044,7 +8144,11 @@ export class OpenAiLiveGateway {
     let text = write(250);
     if (byteLength(text) > room) text = write(80);
     while (byteLength(text) > room && count > 1) text = write(80, (count -= 1));
-    return { text, sources: joinSources(kept.slice(0, count).map(({ sources }) => sources)) };
+    return {
+      text,
+      ...(works.length && { list: text }),
+      sources: joinSources(kept.slice(0, count).map(({ sources }) => sources)),
+    };
   }
 
   private async judgeOnce(call: ActiveCall, turn: DialogueTurn, input: TurnIntentRequest) {
@@ -8074,13 +8178,18 @@ export class OpenAiLiveGateway {
         asked: answer?.asked,
         reply: answer?.reply,
         asksState: answer?.asksState,
+        isListed: answer?.isListed,
         calledOff: answer?.calledOff,
         changesKept: answer?.changesKept,
         lastingWish: answer?.lastingWish,
         putsRight: answer?.putsRight,
         latencyMs: Math.round(performance.now() - started),
-        // The same rules with every turn would fill the log.
-        input: input.kept ? { ...input, kept: input.kept.length } : input,
+        // The same rules and requests with every turn would fill the log.
+        input: {
+          ...input,
+          ...(input.kept && { kept: input.kept.length }),
+          ...(input.standing && { standing: input.standing.length }),
+        },
       });
     try {
       const intent = await this.classify(
@@ -8847,6 +8956,7 @@ export class OpenAiLiveGateway {
             if (!request.turn.mayBeWork) call.heldBack.set(request.turn, note);
             if (!delegationId) {
               this.recordRoute(request.turn, "no_handoff", "conversation");
+              if (request.turn.knownWork) this.remindOfWork(call, request.turn, note);
               return;
             }
             this.recordRoute(request.turn, "NOT_WORK", "withheld");
@@ -8902,7 +9012,7 @@ export class OpenAiLiveGateway {
           waiting.waitingTask?.state === "offered"
             ? judged.intent
             : asHandedOver(request.turn, judged.intent);
-        this.passOffer(call, intent, waiting);
+        this.passOffer(call, request.turn, intent, waiting);
         if (this.routeCallControl(call, request.turn, intent, delegationId, folded)) return;
         if (await this.routeStop(call, request.turn, intent, delegationId, folded)) return;
         if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
@@ -9205,7 +9315,7 @@ export class OpenAiLiveGateway {
       await call.starting;
       // A late delegation may have acted on her words meanwhile.
       if (call.closed || call.claimed.has(request.turn)) return;
-      this.passOffer(call, intent, waiting);
+      this.passOffer(call, request.turn, intent, waiting);
       if (this.routeCallControl(call, request.turn, intent, delegationId, folded)) return;
       if (await this.routeStop(call, request.turn, intent, delegationId, folded)) return;
       if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
@@ -9217,6 +9327,7 @@ export class OpenAiLiveGateway {
         else this.recordRoute(request.turn, "no_handoff", "conversation");
         const note = this.answerYourself(call, request.turn, request, intent === "offer");
         if (delegationId) for (const id of [delegationId, ...folded]) this.tell(call, id, note);
+        else if (request.turn.knownWork) this.remindOfWork(call, request.turn, note);
         // Nothing was started for them, and she did not hand them over either.
         else if (intent === "unsure" && request.turn.mayBeHersToAnswer)
           request.turn.isHersToAnswer = true;
@@ -9254,9 +9365,13 @@ export class OpenAiLiveGateway {
     return waitingTask ? { waitingTask } : {};
   }
 
-  /** A turn that neither answers the offer it was judged against nor is unclear about it ends it. */
+  /**
+   * A turn that neither answers the offer it was judged against nor is unclear about it ends it. One
+   * that asks how things stand can be about it, so the list that she reads for it still has it.
+   */
   private passOffer(
     call: ActiveCall,
+    turn: DialogueTurn,
     intent: TurnIntent,
     { waitingTask }: { waitingTask?: WaitingTask },
   ) {
@@ -9269,7 +9384,14 @@ export class OpenAiLiveGateway {
       intent === "cancel"
     )
       return;
+    if (turn.knownWork) turn.offered = this.openNow(call)?.find(({ state }) => state === "offered");
     this.opts.offerPassed?.(call.voiceSessionId, waitingTask.offerId);
+  }
+
+  /** The offer that these words ended, until anything starts after them, which can be just that. */
+  private endedOffer(call: ActiveCall, { about, offered }: HeldNote): OpenWork | undefined {
+    const since = about ? call.dialogue.slice(call.dialogue.indexOf(about) + 1) : [];
+    return since.some(({ isHandled }) => isHandled) ? undefined : offered;
   }
 
   /**
@@ -13345,6 +13467,7 @@ export class OpenAiLiveGateway {
     isNews = false,
   ): void {
     const held: HeldNote = typeof note === "string" ? { text: note } : note;
+    if (held.about && held.about === call.workReminder?.about) call.workReminder = undefined;
     // As when she promised it and the work started while the line was down.
     if (held.isUntilHandled && held.about?.isHandled) {
       if (delegationId !== undefined) this.fold(call, delegationId, held.about);
@@ -13356,7 +13479,9 @@ export class OpenAiLiveGateway {
     const again = isForgotten ? undefined : held.again;
     const said = this.withWordsAhead(call, held.about, held.text);
     const state =
-      held.saysState && this.openWorkNote(call, MAX_APPEND_CHARS - byteLength(said) - 1);
+      held.saysState &&
+      !isForgotten &&
+      this.openWorkNote(call, MAX_APPEND_CHARS - byteLength(said) - 1, this.endedOffer(call, held));
     // Without that list, she is told that the rest stands.
     const text = state
       ? `${said}\n${state.text}`

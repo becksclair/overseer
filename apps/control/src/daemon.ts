@@ -51,7 +51,7 @@ import {
 import { readAloudWithOpenAi } from "@overseer/provider-openai/read-aloud";
 import { generateOpenAiVoicePreview } from "@overseer/provider-openai/voice-preview";
 import projectPackage from "../../../package.json";
-import { withoutCredentialsIn } from "./kept-for-owner.ts";
+import { withoutCredentialsIn, withoutCredentialsListed } from "./kept-for-owner.ts";
 import { localBrowse } from "./objective-browse.ts";
 import { Ledger } from "./ledger.ts";
 import { clockIn, OwnerClock } from "./owner-clock.ts";
@@ -1156,6 +1156,7 @@ async function startDaemon(
         | "activeWork"
         | "openWork"
         | "doneWork"
+        | "finishedWork"
         | "keptForCall"
         | "waitingTask"
         | "offerPassed"
@@ -1296,7 +1297,7 @@ async function startDaemon(
     log: (message) => console.log(message),
   });
   const openAiRealtime = new OpenAiLiveGateway({
-    classify: classifier,
+    classify: withoutCredentialsListed(classifier),
     judgeScreen: createScreenJudge(liveDecisions),
     judgeOpenTurn: createOpenTurnJudge(liveDecisions),
     apiKey: openAiApiKey,
@@ -1345,6 +1346,7 @@ async function startDaemon(
     activeWork: (voiceSessionId, callId) => voice?.activeWork(voiceSessionId, callId),
     openWork: (voiceSessionId) => voice?.openWork(voiceSessionId),
     doneWork: (voiceSessionId, leg) => voice?.doneWork(voiceSessionId, leg) ?? [],
+    finishedWork: (voiceSessionId, leg) => voice?.finishedWork(voiceSessionId, leg) ?? [],
     kept: (sessionId) => voice?.keptForCall(sessionId) ?? [],
     waitingTask: (voiceSessionId) => voice?.waitingTask(voiceSessionId),
     offerPassed: (voiceSessionId, offerId) => voice?.offerPassed(voiceSessionId, offerId),

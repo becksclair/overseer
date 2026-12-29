@@ -92,6 +92,7 @@ export async function conversation({
     activeWork: (session, callId) => runtime.activeWork(session, callId),
     openWork: (session) => runtime.openWork(session),
     doneWork: (session, leg) => runtime.doneWork(session, leg),
+    finishedWork: (session, leg) => runtime.finishedWork(session, leg),
     waitingTask: (session) => runtime.waitingTask(session),
     canInspectScreen: () => !camera,
     cameraOn: () => camera?.on ?? false,
