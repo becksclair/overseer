@@ -4496,6 +4496,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       unlocked.ambient = ambientFor(sessionId, ownerPersona, undefined, unlocked);
       startAmbient(unlocked, undefined, true);
       if (unlocked.ambient) readAmbient(unlocked.ambient);
+      askWaitingQuestion(sessionId);
     }
     const status = {
       type: "phone_auth_unlocked" as const,
@@ -14366,7 +14367,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /**
    * The call that handed this task over, while it still waits for the result. A question can also be
-   * asked on a later connection of the owner's, as after Analysis Mode: `isAnyConnection`.
+   * asked on a later connection, as after Analysis Mode, while the owner has it: `isAnyConnection`.
    */
   function listeningCall(task: ActiveTask, isAnyConnection = false) {
     let delegation;
@@ -14381,7 +14382,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const connection = openAiConnections.get(task.sessionId);
     return delegation?.callbackState === "waiting_terminal" &&
       connection?.state === "ready" &&
-      (isAnyConnection || connection.providerSessionId === delegation.providerSessionId)
+      ((isAnyConnection && isOwnersSession(task.sessionId)) ||
+        connection.providerSessionId === delegation.providerSessionId)
       ? { delegation, connection }
       : undefined;
   }
@@ -14418,7 +14420,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       voiceSessionId: delegation.sessionId,
       providerSessionId: connection.providerSessionId,
     };
-    const mayAsk = () => !connection.standby && !privateVoiceSession(task.sessionId);
+    const mayAsk = () =>
+      !connection.standby && !privateVoiceSession(task.sessionId) && mayTellThread(task);
     const { summary } = output;
     const hasWords = summary !== undefined || output.prompt !== undefined;
     try {

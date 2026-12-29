@@ -29,6 +29,7 @@ async function asked({
   isHeard = false,
   words = PAINT,
   device,
+  hangBeforeWork = false,
 }: {
   matchAnswer?: AnswerMatcher;
   words?: string;
@@ -36,12 +37,15 @@ async function asked({
   device?: string;
   /** What the judge finds of the results that she told on calls. */
   isHeard?: boolean;
+  /** The question comes only once they have hung up, so that call was never asked it. */
+  hangBeforeWork?: boolean;
 } = {}) {
   /** The questions that each of their words could have answered. */
   const matched: string[][] = [];
   const clientId = device && phoneClient(device);
   const at = await setup({
     device,
+    hangBeforeWork,
     extra: {
       matchAnswer(input) {
         matched.push(input.questions.map(({ question }) => question));
@@ -68,7 +72,7 @@ async function asked({
   await at.ask(words, [asks(COLOUR)]);
   await until(() => waiting() === 1, "the question");
   const first = work.requests.at(-1)!;
-  await at.hang();
+  if (!hangBeforeWork) await at.hang();
   phone.close();
   await until(() => !work.runtime.appConnected(lineSession));
 
@@ -425,4 +429,25 @@ test("a second call in the same session has it go on with its tools", async () =
   await next.asks("The dark green", [["list_reminders"], { says: "Green is ordered." }]);
   await at.ended();
   expect(at.work.requests.slice(before)[0]!.tools).toEqual(at.first.tools);
+});
+
+test("in the same session, a question that no call was asked waits until the owner is on the line", async () => {
+  const at = await asked({ hangBeforeWork: true });
+  const askedOn = () =>
+    at.calls.outputs.filter(({ output }) => JSON.stringify(output).includes(COLOUR)).length;
+  const stranger = await at.ring({
+    sessionId: lineSession,
+    from: "+12025550177",
+    unlock: false,
+  });
+  await stranger.says("Hello.");
+  expect(at.work.runtime.sessionAuthState(lineSession)).toBe("external_public");
+  expect(askedOn()).toBe(0);
+  await stranger.hang();
+
+  const owner = await at.ring({ sessionId: lineSession, unlock: false });
+  await owner.says("Hello.");
+  expect(askedOn()).toBe(0);
+  await owner.unlocks();
+  await until(() => askedOn() === 1, "the question");
 });
