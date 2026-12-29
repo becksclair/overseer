@@ -1219,6 +1219,8 @@ type WatchFact = {
   isTakenIn?: boolean;
   /** She was given it to say. "heard" once a judge found it in what she said. */
   said?: "unsure" | "heard";
+  /** What she waits for ends as she is given this, to say where it is that. */
+  endsWork?: { callId: string; as: "completed" | "failed" | "cancelled" };
   /** Whether she may still be given it. Asked right before each time. */
   isCurrent?: () => boolean;
   onDropped?: () => void;
@@ -2834,6 +2836,7 @@ export class OpenAiLiveGateway {
     call.unanswered = [];
     call.lateRequest = undefined;
     call.heldAgain = undefined;
+    if (call.work) this.endWork(call, call.work.callId, "dropped");
     for (const turn of call.held.keys()) this.letGo(call, turn);
     call.recentDesktopAction = undefined;
     // A turn that waited for its delegation would take the one of the next request.
@@ -11243,6 +11246,7 @@ export class OpenAiLiveGateway {
     if (!isAway && !isAckDue && !this.isOwnerSpeaking(call)) {
       const { toSay } = fact;
       const content = fact.isCurrent?.() === false ? undefined : toSay();
+      this.endWorkWith(call, fact);
       const isSent = content && this.append(call, "commentary", undefined, content, fact.sources);
       if (isSent) {
         fact.said = "unsure";
@@ -11258,6 +11262,11 @@ export class OpenAiLiveGateway {
       }
     }
     setTimeout(() => this.sayFact(call, key, fact), 100).unref?.();
+  }
+
+  /** What came of it follows right after. */
+  private endWorkWith(call: ActiveCall, { endsWork }: WatchFact): void {
+    if (endsWork) this.endWork(call, endsWork.callId, endsWork.as);
   }
 
   /**
@@ -11288,6 +11297,7 @@ export class OpenAiLiveGateway {
     outcomeKnownAt?: number | undefined;
     thisConnectionOnly?: boolean;
     isPassing?: boolean;
+    endsWork?: WatchFact["endsWork"];
     isCurrent?: () => boolean;
     onDropped?: () => void;
   }): boolean {
@@ -11314,6 +11324,7 @@ export class OpenAiLiveGateway {
       ...(input.toSay && { toSay: input.toSay, outcomeKnownAt: input.outcomeKnownAt }),
       ...(input.thisConnectionOnly && { thisConnectionOnly: true }),
       ...(input.isPassing && { isPassing: true }),
+      ...(input.endsWork && { endsWork: input.endsWork }),
       ...(input.isCurrent && { isCurrent: input.isCurrent }),
       ...(input.onDropped && { onDropped: input.onDropped }),
     });
@@ -11333,6 +11344,7 @@ export class OpenAiLiveGateway {
       this.dropFact(call, oldest);
     }
     call.watchPending.add(key);
+    if (live?.work && live.work.callId === input.endsWork?.callId) live.work.isDone = true;
     if (live) this.flushWatch(live);
     return true;
   }
@@ -12592,6 +12604,7 @@ export class OpenAiLiveGateway {
         // How things stand on this connection can wait for who she is and what the owner wants.
         if (fact?.thisConnectionOnly && !fact.isPassing && call.pendingInstructions.length)
           continue;
+        if (fact && !fact.toSay) this.endWorkWith(call, fact);
         if (
           fact &&
           !(fact.standing
@@ -13384,6 +13397,8 @@ export class OpenAiLiveGateway {
     isPending?: () => boolean;
     /** For an answer: the earlier request that goes on with it here, if one still does. */
     goesOnAs?: () => string | undefined;
+    /** It is of work that was not asked for on this call. */
+    isElsewhere?: boolean;
     /** What has changed since it was written that it does not know of, if anything has. */
     changedSince?: (() => string | undefined) | undefined;
     /** Since when it was known what came of something that they approved, if it tells them that. */
@@ -13784,7 +13799,7 @@ export class OpenAiLiveGateway {
         : [];
       deliverResult(outputPrompts.questionPrompt({ prompt: spoken(output.prompt), choices }));
     }
-    if (call.pendingEnd?.waitingForResult && isEnd) {
+    if (call.pendingEnd?.waitingForResult && isEnd && !input.isElsewhere) {
       this.stopWaitingForResult(call, call.pendingEnd);
       this.schedulePendingEndCheck(call);
     }

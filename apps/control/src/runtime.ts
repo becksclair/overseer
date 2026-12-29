@@ -1316,6 +1316,7 @@ export type OperatorRuntimeOptions = Omit<
         notesToHer?: readonly NoteToHer[];
         isPending?: () => boolean;
         goesOnAs?: () => string | undefined;
+        isElsewhere?: boolean;
         changedSince?: (() => string | undefined) | undefined;
         readyAt?: number;
         beforeTold?: () => void;
@@ -1415,6 +1416,8 @@ export type OperatorRuntimeOptions = Omit<
         isMinor?: boolean;
         thisConnectionOnly?: boolean;
         isPassing?: boolean;
+        /** The work that the call waits for ends with this. */
+        endsWork?: { callId: string; as: "completed" | "failed" | "cancelled" };
         isCurrent?: () => boolean;
         onDropped?: () => void;
       } & (
@@ -3284,14 +3287,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (id !== undefined) return;
     // What was answered on a call here has waited for that call as well.
     for (const [jobId, answered] of answeredOn) {
-      const isOfCall = answered.callSession === sessionId;
       if (!jobAlerts.isOpen(jobId)) answeredOn.delete(jobId);
-      else if (isOfCall) jobAlerts.changed(answered.sessionId, jobId);
-      if (!isOfCall) continue;
-      // What the work asked there may have no answer.
-      service.cardsMoved(answered.sessionId);
-      askWaitingQuestion(answered.sessionId);
+      if (answered.callSession === sessionId) noLongerAnswering(jobId, answered.sessionId);
     }
+  }
+  /** What became of work that a call had answered, and what it asked there, is told elsewhere now. */
+  function noLongerAnswering(jobId: string, sessionId: string) {
+    jobAlerts.changed(sessionId, jobId);
+    service.cardsMoved(sessionId);
+    askWaitingQuestion(sessionId);
   }
   /** The call waits for a recovery. If none comes, its card shows it as ended and alerts go out. */
   const callMediaLost = (sessionId: string, connection: OpenAiConnection) => {
@@ -5933,6 +5937,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       });
     };
     const ending = isOver ? endingBrief() : undefined;
+    const { status } = isOver ? normalizedTerminalOutput(ledger, event, prompts.leftToVoice) : {};
     options.openAiRealtime?.noteWatch?.({
       voiceSessionId,
       providerSessionId: connection.providerSessionId,
@@ -5948,6 +5953,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         toSay: () => (isPrivateNow() ? undefined : ending),
         outcomeKnownAt: outcomeKnownAt(sessionId, task.taskId),
       }),
+      ...(!isHere && status && { endsWork: { callId: workElsewhere(task), as: status } }),
       sources: isPrivate || !isOver ? [] : isHere ? sources : lentSources(sources),
       restsOn: isPrivate
         ? NOTHING
@@ -6547,7 +6553,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       lane.talk = newTalk();
       if (lane.work?.kind === "context") lane.abort?.abort();
     }
+    // The call knows nothing any more of what it had answered.
+    const answered = [...answeredOn].filter(([, { callSession }]) => callSession === sessionId);
+    for (const [jobId] of answered) answeredOn.delete(jobId);
     options.openAiRealtime?.forgetConversation?.(sessionId);
+    for (const [jobId, asker] of answered) noLongerAnswering(jobId, asker.sessionId);
     // The Reset cleared this as it was written. The gateway has just named each of them again.
     succeeds(() => clearUnheard(ledger.database, sessionId));
     clearDiagnostics(sessionId);
@@ -10905,6 +10915,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ? owing
       : undefined;
   };
+  /** While the voice sleeps, as after a new connection, only the owner's next words wake it. */
+  const isAskedNow = (answering: ReturnType<typeof answeringCall>) =>
+    !!answering && !openAiConnections.get(answering.callSession)?.standby;
   /** Whether it is the one that is up in this session. */
   const isOwedHere = (voiceSessionId: string, jobId: string) => {
     const owing = owingCall(jobId);
@@ -11509,7 +11522,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       callsUp: () => callSessions().filter(isCallUp),
       isAskedElsewhere: (card) =>
         parkedTasks(card.sessionId).some(
-          (task) => task.taskId === card.taskId && !!answeringCall(task),
+          (task) => task.taskId === card.taskId && isAskedNow(answeringCall(task)),
         ),
       liveCalls: () =>
         callSessions()
@@ -14153,8 +14166,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         found,
         listening,
       );
-      if (outcome === "dropped" || (outcome === "told" && !answering)) return;
-      if (outcome === "told") askedOn = answering?.callId;
+      if (outcome === "told") {
+        if (!answering) return;
+        askedOn = answering.callId;
+      }
+      // A Reset on the call that answered leaves the question of the other session open.
+      if (outcome === "dropped" && !(answering && stillAsks(waits))) return;
       askLater();
       // The connection it waited on was replaced meanwhile, or that call is over.
       if (listener()?.connection !== listening.connection) void ask();
@@ -14463,6 +14480,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const eventId = `standby:${change.providerSessionId}:${change.eventId}`;
     if (ledger.hasEvent(eventId)) return;
     connection.standby = change.standby;
+    for (const { callSession, sessionId } of answeredOn.values())
+      if (callSession === change.voiceSessionId) service.cardsMoved(sessionId);
     options.camera?.setStandby?.(change.voiceSessionId, change.standby);
     if (!change.standby) {
       confirmAmbient(change.voiceSessionId, connection);
@@ -14481,6 +14500,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       service.publish,
     );
   }
+
+  /** Work of another session under this name is what a call waits for that answered it. */
+  const workElsewhere = (task: Pick<ActiveTask, "taskId">) => `elsewhere:${task.taskId}`;
 
   /** The call that is told of a request. With `answering` it is one of another session. */
   type Listener = {
@@ -14597,8 +14619,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const sources = recordedSources(ledger.database, task.sessionId, task.taskId);
       const kept = await options.openAiRealtime.sendFunctionOutput({
         ...recipient,
-        // Nothing that was handed over there waits for it.
-        providerCallId: answering ? `asks:${task.taskId}` : delegation!.providerCallId,
+        providerCallId: answering ? workElsewhere(task) : delegation!.providerCallId,
+        ...(answering && { isElsewhere: true }),
         ...withNotesToHer(
           task.sessionId,
           {
@@ -16270,15 +16292,33 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
   };
 
-  /** What the call waits for once these have their answer: the request of one that it asked for. */
-  const requestGoingOn = (tasks: readonly ActiveTask[], providerSessionId: string) =>
-    tasks
+  /**
+   * What the call waits for once these have their answer: the request of one that it asked for, or
+   * else the work of another session of which it now owes the result. Live stays awake for it.
+   */
+  const requestGoingOn = (
+    tasks: readonly ActiveTask[],
+    {
+      voiceSessionId,
+      providerSessionId,
+    }: Pick<FunctionCall, "voiceSessionId" | "providerSessionId">,
+  ) => {
+    const own = tasks
       .map((task) => ledger.delegationForTask(task.sessionId, task.taskId))
       .find(
         (request) =>
           request?.callbackState === "waiting_terminal" &&
           request.providerSessionId === providerSessionId,
-      )?.providerCallId;
+      );
+    if (own) return own.providerCallId;
+    const elsewhere = tasks.find(
+      (task) =>
+        isOwedHere(voiceSessionId, task.taskId) &&
+        !ledger.taskOutcome(task.sessionId, task.taskId)?.terminalEventSequence &&
+        !parkedTasks(task.sessionId).some((other) => other.taskId === task.taskId),
+    );
+    return elsewhere && workElsewhere(elsewhere);
+  };
 
   /** Whether they hung up while their words were matched. These are then their last on that call. */
   const hasHungUp = ({ afterHangUp, providerSessionId }: FunctionCall) =>
@@ -16295,9 +16335,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (isActedOn(call)) return;
     const settled = settleAnswers(answers);
     const goingOn = [...settled.taken, ...settled.corrected.map(({ task }) => task)];
-    await tellSettled(call, answers, settled, () =>
-      requestGoingOn(goingOn, call.providerSessionId),
-    );
+    await tellSettled(call, answers, settled, () => requestGoingOn(goingOn, call));
   };
 
   /** For work that began with words which also answered what other work had asked. */
@@ -19229,7 +19267,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               output: { status },
               restsOn: NOTHING,
               isPending: isOpen,
-              goesOnAs: () => requestGoingOn([task], call.providerSessionId),
+              goesOnAs: () => requestGoingOn([task], call),
             });
           await (status === "answer_refused" ? tell() : delivered(status, tell));
           return;
