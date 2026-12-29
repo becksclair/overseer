@@ -34,6 +34,9 @@ export const DEFAULT_DTMF_PAUSE_MS = 250;
 export const AFTER_CALL_WITH_OTHERS =
   "The line is closed, so nobody on it hears your answer. It goes to the owner, who otherwise learns only what was said on the call. What you found and did not say there, such as something that they have to prepare for what was agreed, reaches them only through this answer.";
 
+/** The same where nobody writes up the call for the owner, so what was left open on it has no other place. */
+export const AFTER_CALL_WITHOUT_SUMMARY = `${AFTER_CALL_WITH_OTHERS} So does what the other party asked about the owner and nobody could answer.`;
+
 export type PhoneCallPredicate = boolean | (() => boolean);
 
 export type PhoneCallEndInput = {

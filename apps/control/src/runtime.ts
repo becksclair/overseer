@@ -387,6 +387,7 @@ import {
 import type { SessionChannel } from "./session-channel.ts";
 import {
   AFTER_CALL_WITH_OTHERS,
+  AFTER_CALL_WITHOUT_SUMMARY,
   bindPhoneCallTools,
   endPhoneCallToolName,
   sendDtmfToolName,
@@ -2905,8 +2906,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     leaveBy?: number;
     /** What callers wanted, as this call was given it. It counts as told once she spoke. */
     callers?: CallerNews | undefined;
-    /** Whether the owner is told what comes of the call, as it was when that ended. */
-    isOwnerTold?: boolean;
+    /** What an answer after the call is for, as it was when that ended. */
+    afterCall?: { note: string | undefined };
     /** The provider ended this phone call, and the line has not hung up yet. */
     isLineDead?: boolean;
     /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
@@ -4154,9 +4155,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         gate.routeReason === "owner_auth_cooldown")
     );
   };
-  /** Nobody checked who is on the line, and the owner is told what comes of the call. */
-  const isOwnerTold = (sessionId: string) =>
-    sessionAuthState(sessionId) === "external_public" && !canHoldPassphrase(sessionId);
+  /** Given where nobody checked who is on the line, and the owner is told what comes of the call. */
+  const afterCallNote = (sessionId: string) => {
+    if (sessionAuthState(sessionId) !== "external_public" || canHoldPassphrase(sessionId)) return;
+    const placed = outboundErrands?.activeCallForSession(sessionId);
+    return placed && placed.brief.targetLanguage !== "it-IT"
+      ? AFTER_CALL_WITHOUT_SUMMARY
+      : AFTER_CALL_WITH_OTHERS;
+  };
   /** Lets an errand take what a call back answered, once for each call. */
   const callbackWrapUps = new Map<string, Promise<unknown>>();
   const phoneAssistant = (sessionId: string) =>
@@ -4283,11 +4289,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ? Promise.all(lastWords.map((line) => gate.sanitizeTranscript(line)))
             : lastWords;
         },
-        afterCall: () =>
+        afterCall() {
+          if (connection.afterCall) return connection.afterCall.note;
           // A call that lost its line and may get it back is not over yet.
-          (connection.isOwnerTold ?? (connection.state === "ready" && isOwnerTold(sessionId)))
-            ? AFTER_CALL_WITH_OTHERS
-            : undefined,
+          return connection.state === "ready" ? afterCallNote(sessionId) : undefined;
+        },
         onKeypadFailure() {
           const observation = connection.phoneObservation;
           if (
@@ -8178,7 +8184,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // Before the number and the queue of its words are forgotten below.
     if (!recovering) phoneCallOver(sessionId, connection);
     if (!recovering) {
-      if (connection.isPhoneCall) connection.isOwnerTold = isOwnerTold(sessionId);
+      if (connection.isPhoneCall) connection.afterCall = { note: afterCallNote(sessionId) };
       phoneCallSessions.delete(sessionId);
       (options.phoneLineControl ?? service?.phoneLineControl)?.unbindSessionDevice(sessionId);
       clearAutoPhoneTrustGate(sessionId);

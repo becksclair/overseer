@@ -3,7 +3,7 @@ import { until } from "@overseer/test-support";
 import { connect, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { phoneLine } from "./outbound-errand-fixture.ts";
-import { AFTER_CALL_WITH_OTHERS } from "./phone-call-tools.ts";
+import { AFTER_CALL_WITH_OTHERS, AFTER_CALL_WITHOUT_SUMMARY } from "./phone-call-tools.ts";
 import { FakePhoneLines, openCall, putPhoneLineSettings } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { type Call, CARDS, openRequestsIn, startTypedWork } from "./typed-work-fixture.ts";
@@ -51,12 +51,12 @@ async function setup(callWorkWaitMs?: number) {
   return {
     work,
     /** Has her call a place for the owner, up to where it rings there. */
-    async places() {
+    async places(targetLanguage: "en" | "es-ES" | "it-IT" = "en") {
       const errand = await work.runtime.outboundErrands.executeOutboundErrand("mac", {
         goal: "Ask when the boat can be lifted.",
         venueName: "Harbour yard",
         phoneNumber: NUMBER,
-        targetLanguage: "en",
+        targetLanguage,
       });
       if (errand.status !== "dialing") throw new Error(JSON.stringify(errand));
     },
@@ -390,13 +390,30 @@ test("what she found for a call that she placed and did not say there is in its 
   await call.ask("They can lift it at nine.", [HANG_UP, { says: FOUND }]);
   await until(() => reports().length > 0);
   await call.hangUp();
-  expect(work.exchange().join("\n")).toContain(AFTER_CALL_WITH_OTHERS);
+  expect(work.exchange().join("\n")).toContain(AFTER_CALL_WITHOUT_SUMMARY);
   expect(reports()).toEqual([expect.stringContaining(`Not said on the call`)]);
   expect(reports()[0]!.split(FOUND)).toHaveLength(2);
   const [item] = work.ledger.phoneErrands.listInboxItems({ limit: 5 });
   expect(item).toMatchObject({ kind: "call_summary", summary: expect.stringContaining(FOUND) });
   expect([told(), inbox()]).toEqual([[], []]);
 });
+
+for (const [kind, language, isAsked] of [
+  ["placed in English", "en", true],
+  ["placed in Spanish", "es-ES", true],
+  // Somebody writes up these for the owner, with what is still open.
+  ["placed in Italian", "it-IT", false],
+  ["incoming", undefined, false],
+] as const)
+  test(`after a call ${kind} she is ${isAsked ? "" : "not "}asked for what was left open on it`, async () => {
+    const { work, places, rings } = await setup();
+    if (language) await places(language);
+    const call = await rings(language ? "outbound" : "inbound");
+    await call.ask("That was all.", [HANG_UP, { says: FOUND }]);
+    const read = work.exchange().join("\n");
+    expect(read).toContain(AFTER_CALL_WITH_OTHERS);
+    expect(read.includes(AFTER_CALL_WITHOUT_SUMMARY)).toBe(isAsked);
+  });
 
 for (const direction of ["inbound", "outbound"] as const)
   test(`an ${direction} call that the other person ends has her answer in what the owner is told`, async () => {
@@ -419,7 +436,7 @@ for (const direction of ["inbound", "outbound"] as const)
     const messages = () => [...reports(), ...ofCallers(), ...told()];
     await until(() => messages().some((text) => text.includes(FOUND)));
     expect(work.exchange().join("\n")).toContain(
-      `There is no active phone call to end. ${AFTER_CALL_WITH_OTHERS}`,
+      `There is no active phone call to end. ${direction === "outbound" ? AFTER_CALL_WITHOUT_SUMMARY : AFTER_CALL_WITH_OTHERS}`,
     );
     // That somebody called has a message of its own, whatever came of the work.
     expect(messages().filter((text) => text.includes(FOUND))).toHaveLength(1);
