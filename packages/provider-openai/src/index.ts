@@ -117,6 +117,7 @@ import {
   openAiPrompts,
   openWorkText,
   type DesktopHostLabelInput,
+  type CallWorkFailure,
   type OpenAiLivePrompts,
   type OpenWorkLine,
   type OpenWorkState,
@@ -137,7 +138,7 @@ export { createCodeEar, writtenCodes } from "./code-ear.ts";
 export { createPassphraseSpeller } from "./passphrase-speller.ts";
 export { withMarkedCodes, withSpokenCodes };
 export { partsOf, sentencesOf };
-export type { HeardState, LookKind, NoteToHer, StoredAnswer };
+export type { CallWorkFailure, HeardState, LookKind, NoteToHer, StoredAnswer };
 export { LiveCreditsExhausted, LiveSessionRateLimit, liveSessionRefusal, isOutOfCredits };
 export {
   evaluateForkEligibility,
@@ -2355,6 +2356,16 @@ function failureOf(output: Record<string, unknown>, locale: VoiceLocale, request
   });
 }
 
+/** The same for a call with somebody else, with all else that can come to nothing behind it. */
+function callFailureOf(output: Record<string, unknown>): CallWorkFailure | undefined {
+  const { status } = output;
+  if (status === "unavailable" || status === "steer_refused") return { outcome: "not_started" };
+  if (failedAddition(status)) return { outcome: "unconfirmed" };
+  const reason = trimmed(output.message ?? output.reason);
+  if (status === "failed" || (status === "cancelled" && reason))
+    return { outcome: output.isUntouched === true ? "not_started" : "failed", reason };
+}
+
 /** How many results one judgement takes. Each adds two questions to it. */
 const MAX_JUDGED = 8;
 
@@ -4322,9 +4333,13 @@ export class OpenAiLiveGateway {
                     }
                   : undefined,
               ),
-        ...results.flatMap(({ text, isPartial, isUnheard, whole }, index) => {
+        ...results.flatMap(({ text, isPartial, isPrivate, isUnheard, whole }, index) => {
           const marker = isPartial ? `${prompts.partialResultMarker} ` : "";
           const all = () => worded(`${marker}${cut(text, resultRoom)}`);
+          if (isPrivate)
+            return this.isExternalPhone(call)
+              ? prompts.compactionPrivateFailure(index, all())
+              : prompts.compactionResultUnheard(index, all());
           if (!isUnheard) return prompts.compactionResultTold(index, all());
           if (!whole) return prompts.compactionResultUnheard(index, all());
           // Shows some of every part, so that none is missing without a word.
@@ -10685,6 +10700,14 @@ export class OpenAiLiveGateway {
         const failed = failedAddition(error.status);
         if (failed && call.work)
           call.work.folded = call.work.folded.filter((id) => id !== providerCallId);
+        const failure = this.isExternalPhone(call) && callFailureOf({ status: error.status });
+        if (failure)
+          return this.tell(
+            call,
+            providerCallId,
+            this.privateFailure(call, failure).text,
+            "commentary",
+          );
         return this.tell(
           call,
           providerCallId,
@@ -10715,6 +10738,14 @@ export class OpenAiLiveGateway {
         call.work.folded = call.work.folded.filter((id) => id !== providerCallId);
         call.work.took.delete(words);
       }
+      const kind = delegationId ? "conclude" : "commentary";
+      if (this.isExternalPhone(call))
+        return this.tell(
+          call,
+          delegationId,
+          this.privateFailure(call, { outcome: "not_started" }).text,
+          kind,
+        );
       const { delegateFailed, delegateHeldByApproval, steerFailed } = prompts;
       let text = steerFailed;
       if (isRequest)
@@ -10722,7 +10753,6 @@ export class OpenAiLiveGateway {
           error instanceof HeldByApproval
             ? delegateHeldByApproval(error.isElsewhere)
             : delegateFailed(error instanceof HeldByWork);
-      const kind = delegationId ? "conclude" : "commentary";
       // With what goes on at hand, she takes none of it for what came to nothing.
       const note: HeldNote = { text, about: source, saysState: isRequest };
       this.tell(call, delegationId, note, kind, undefined, undefined, true);
@@ -12983,6 +13013,18 @@ export class OpenAiLiveGateway {
     return `${heldWords(clip(turn.retry?.of.request ?? turn.text, 250, cutShort))} ${text}`;
   }
 
+  /**
+   * What she is given on a call with somebody else when work behind it came to nothing. All other
+   * wording for that is for the owner, and she would tell it to whoever is on the line.
+   */
+  private privateFailure(call: ActiveCall, failure: CallWorkFailure) {
+    const { callWorkFailed, keepOffLine } = openAiPrompts(call.locale);
+    const isBusy = this.opts.activeTask?.(call.voiceSessionId) !== undefined;
+    const what = callWorkFailed(failure);
+    const howToTreatIt = keepOffLine({ isBusy, hasReason: !!failure.reason });
+    return { what, howToTreatIt, text: `${what} ${howToTreatIt}` };
+  }
+
   /** Close a held-back delegation with `note`, now or once the sideband is back. */
   private tell(
     call: ActiveCall,
@@ -13219,7 +13261,9 @@ export class OpenAiLiveGateway {
     const addedAfter =
       output.status === "partial" ? [...added, ...wordsInList(output.pendingAdditions)] : [];
     const finishedParts = trimmed(output.finishedParts);
-    const about = wordsOf(output, call, request);
+    const withOthers = this.isExternalPhone(call) ? callFailureOf(output) : undefined;
+    const privately = withOthers && this.privateFailure(call, withOthers);
+    const about = privately?.text ?? wordsOf(output, call, request);
     const reply: UnheardAnswer = {
       about,
       sources,
@@ -13302,6 +13346,7 @@ export class OpenAiLiveGateway {
       const kept: KeptResult = {
         text: result,
         isPartial: output.status === "partial",
+        isPrivate: privately !== undefined,
         isPending: input.isPending,
       };
       if (answer) {
@@ -13322,6 +13367,11 @@ export class OpenAiLiveGateway {
     };
     const deliverFailure = (failure: string) => {
       const before = finishedParts && outputPrompts.finishedBefore(finishedParts);
+      if (privately) {
+        const what = [privately.what, before].filter(Boolean).join("\n\n");
+        deliverResult(spoken(what), privately.howToTreatIt);
+        return told(what);
+      }
       if (before) deliverResult(spoken(before), spoken(failure));
       else deliverResult(spoken(failure));
       // It is cut there, so the failure goes first.
@@ -13464,9 +13514,12 @@ export class OpenAiLiveGateway {
       }
     } else if (output.status === "unavailable") {
       endWork("not_started");
-      deliver("commentary", named(outputPrompts.unavailable));
-      // By their next words the offer to hold it can be over, or taken.
-      this.followNews(call, named(prompts.notStartedYet));
+      if (privately) deliver("commentary", privately.text);
+      else {
+        deliver("commentary", named(outputPrompts.unavailable));
+        // By their next words the offer to hold it can be over, or taken.
+        this.followNews(call, named(prompts.notStartedYet));
+      }
     } else if (
       output.status === "queued" ||
       output.status === "queued_behind_card" ||
@@ -13498,9 +13551,12 @@ export class OpenAiLiveGateway {
     else if (failedAddition(output.status)) {
       // Retire only the unsuccessful addition. The operator's original task can still finish.
       if (call.work) call.work.folded = call.work.folded.filter((item) => item !== id);
-      const failure = named(prompts.acknowledged[output.status]);
-      deliver("commentary", failure);
-      this.followNews(call, failure);
+      if (privately) deliver("commentary", privately.text);
+      else {
+        const failure = named(prompts.acknowledged[output.status]);
+        deliver("commentary", failure);
+        this.followNews(call, failure);
+      }
     } else if (output.status === "partial") {
       const sent = added.flatMap((words) => requestsIn(spoken(words), REQUEST_CHARS));
       deliverResult(outputPrompts.partial(spoken(summary), sent));

@@ -23,6 +23,8 @@ export type KeptResult = {
   isUnheard?: boolean;
   /** It is only what had come in so far. */
   isPartial?: boolean;
+  /** It came to nothing behind a call with somebody else, who is not to hear of it. */
+  isPrivate?: boolean;
   /** Whether it still stands. One that was taken back is not restated. */
   isPending?: (() => boolean) | undefined;
   /** Its parts, once they have heard one of them. */
