@@ -84,6 +84,10 @@ export const goesOnAlone = ({ kind, id }: Work): string => {
       return `It is the goal ${id}, which is changed and ended with objectives.`;
     case "errand":
       return "A phone call is being made for it. It takes nothing from here, and what it asks the owner is answered on its card.";
+    case "watch":
+      return "It is a thread in T3 Code that is watched for them. How long, is changed with watch_t3_thread.";
+    case "watch_rule":
+      return "It is a rule for what they are told of, which can only be stopped.";
     default:
       return IS_OVER;
   }
@@ -153,7 +157,7 @@ export type ListedRequest = Pick<OpenWork, "what" | "sources" | "question"> & {
   id: string;
   state: OpenWork["state"];
   /** What still works on it, once the thread that began it is done. */
-  by?: "a helper" | "a coding job" | "a phone call" | undefined;
+  by?: "a helper" | "a coding job" | "a phone call" | "a watch" | undefined;
   /** The call that it was asked for on, if any. */
   call?: "up" | "over" | undefined;
   askedOn?: AskedOn | undefined;

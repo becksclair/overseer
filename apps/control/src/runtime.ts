@@ -420,9 +420,9 @@ import {
 } from "./source-labels.ts";
 import { readSharedTurns } from "./conversation-history.ts";
 import { turnsAfterHidden } from "./spoken-order.ts";
-import { T3ThreadWatcher, type T3ThreadWatcherOptions, wholeUpdate } from "./t3-thread-watcher.ts";
+import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
 import { T3WatchNews } from "./t3-watch-news.ts";
-import { createT3Watches, T3WatchStore } from "./t3-watch-store.ts";
+import { T3WatchStore, threadOfWatch, wholeUpdate } from "./t3-watch-store.ts";
 import {
   WatchRulesBroker,
   type AmbiguousEventTriager,
@@ -9968,7 +9968,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     onSaved: (sessionId, dedupeKey) => service.resultSaved(sessionId, dedupeKey),
     onError: options.onError,
   });
-  createT3Watches(ledger.database);
   const t3Watcher: T3ThreadWatcher | undefined =
     options.t3Watcher ??
     (t3Inspector
@@ -15090,6 +15089,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     helper: "a helper",
     coding: "a coding job",
     errand: "a phone call",
+    watch: "a watch",
+    watch_rule: "a watch",
   };
   /** What the records of a request do not say: whether a card of its is up. */
   const liveCards = {
@@ -15176,10 +15177,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           askedOn !== undefined &&
           openAiConnections.get(at!)?.providerSessionIds?.has(askedOn) === true &&
           liveCallId(at!) !== undefined;
+        // Outside a conversation, only a watch can be set and go on. It has a name of its own.
+        const watched = asked ? undefined : ledger.requests.wordsOf(entry);
         return {
           id: entry.id,
-          what: isShown ? what : undefined,
-          sources: joinSources([sources, (isShown && now?.question && now.sources) || []]),
+          what: isShown ? what : watched,
+          sources: joinSources([
+            sources,
+            (isShown && now?.question && now.sources) || [],
+            watched ? [{ kind: "coding" }] : [],
+          ]),
           question: now?.question,
           state: now?.state ?? stateOf(entry, first),
           by: task ? undefined : doneBy[first.kind],
@@ -15421,6 +15428,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           if (isDenied(result)) return result;
           break;
         }
+        case "watch":
+          if (!t3Watcher?.unwatch(threadOfWatch(work.id))) return nothingDone(IS_OVER);
+          break;
+        case "watch_rule":
+          if (!watchRules.removeRule(work.id)) return nothingDone(IS_OVER);
+          break;
         default:
           return nothingDone(goesOnAlone(work));
       }

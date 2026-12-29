@@ -1,11 +1,8 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
-import {
-  type T3ThreadWatcher,
-  type T3WatchEntry,
-  type T3WatchStart,
-  wholeUpdate,
-} from "./t3-thread-watcher.ts";
+import type { Work } from "./request-work.ts";
+import type { T3ThreadWatcher, T3WatchEntry, T3WatchStart } from "./t3-thread-watcher.ts";
+import { wholeUpdate } from "./t3-watch-store.ts";
 
 /** The most that T3 gives at once. */
 const NEWEST = 50;
@@ -102,6 +99,7 @@ const refused = (error: z.ZodError) => ({
 export function bindT3WatchTools(
   watcher: Pick<T3ThreadWatcher, "begin" | "listAvailableThreads" | "listWatches" | "unwatch">,
   isCurrent: () => boolean,
+  startedBy?: Work,
 ): OperatorToolBinding {
   async function list(args: unknown) {
     const input = listT3ThreadsTool.inputSchema.safeParse(args);
@@ -136,6 +134,7 @@ export function bindT3WatchTools(
     const start = await watcher.begin(id, {
       ...(keepWatching !== undefined && { once: !keepWatching }),
       isWanted: () => isCurrent() && !signal?.aborted,
+      ...(startedBy && { startedBy }),
     });
     const { watch: started, seen, requests } = start;
     return read({

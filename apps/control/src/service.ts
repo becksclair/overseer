@@ -436,6 +436,7 @@ import { handleConversationRoute, matchConversationRoute } from "./conversation-
 import { isPhoneLineSession } from "./conversation-move.ts";
 import { readableConversation } from "./main-conversation.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
+import { workOfTask } from "./request-work.ts";
 import { noteMade } from "./requests.ts";
 import { type LiveCall, restartEndsWork } from "./restart-loss.ts";
 import {
@@ -9142,7 +9143,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const changeTools = isOwnerAlone || unlocked ? reminderChangeTools : [];
       const threadWatches =
         (isOwnerAlone || unlocked) && options.t3Watcher
-          ? bindT3WatchTools(options.t3Watcher, jobContinues)
+          ? bindT3WatchTools(options.t3Watcher, jobContinues, workOfTask(expected))
           : undefined;
       const requestChanges =
         ownerRequest && bindOptions?.requestChanges

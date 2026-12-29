@@ -20,12 +20,15 @@ import {
   sessionOf,
   startedFrom,
   taskRow,
+  WATCH_ID,
+  type WatchKind,
   type Work,
   type WorkEnd,
   type WorkRecord,
 } from "./request-work.ts";
 import { readResults, type RequestResult } from "./request-results.ts";
 import type { DraftWithdrawal } from "./portable-mcp-pool.ts";
+import type { Standing } from "./heard-on-call.ts";
 import { parseUses, type WorkerPlace } from "./worker-uses.ts";
 
 /** Where they said it: typed in the chat, or on a call. "app": set there, outside the conversation. */
@@ -109,11 +112,10 @@ export function migrateRequests(database: Database): void {
     ) STRICT;
     CREATE INDEX IF NOT EXISTS requests_session ON requests (session_id);
 
-    -- Only ever added to. By code: "asked", a turn that asked for it; "work" that began, and the
-    -- "end" of work whose own record does not keep it; "made" and "gone", what that left somewhere;
-    -- "change", "stop" and "told", their receipts. By a reading of Kate's: "got_it", that the owner
-    -- has the answer. No CHECK names the types: SQLite cannot change one, and those for what is known
-    -- about telling a result are still to come.
+    -- Only ever added to: "asked", a turn that asked for it; "work" that began, and the "end" of work
+    -- whose own record does not keep it; "made" and "gone", what that left somewhere; "change", "stop"
+    -- and "told", their receipts; "news" of what is watched, and what was "heard" of it on a call.
+    -- No CHECK names them, as SQLite cannot change one.
     CREATE TABLE IF NOT EXISTS request_events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
       request_id TEXT NOT NULL REFERENCES requests(request_id) ON DELETE CASCADE,
@@ -121,7 +123,7 @@ export function migrateRequests(database: Database): void {
       ref_kind TEXT NOT NULL,
       ref_id TEXT NOT NULL,
       ref_session TEXT,
-      -- The plugin that has it.
+      -- The plugin that has a draft, or the watch that news is from.
       place TEXT,
       -- The owner's turn that asked for a change or a stop, or that a reading rests on.
       turn TEXT,
@@ -237,12 +239,13 @@ function listCodingEnds(database: Database): void {
 /**
  * Puts work on the list, once its own record is written. It joins the request that it was started
  * for, and only work that nothing else was started for makes an entry. Belongs in the transaction
- * that starts the work.
+ * that starts the work. `startedBy`: what started it, if its own record does not say so.
  */
-export function noteWork(database: Database, work: Work): void {
+export function noteWork(database: Database, work: Work, startedBy?: Work): void {
   add(database, nameOf(work), () => {
     const known = entriesOf(database, work);
-    const from = startedFrom(database, work).flatMap((one) => {
+    const origins = [...startedFrom(database, work), ...(startedBy ? [startedBy] : [])];
+    const from = origins.flatMap((one) => {
       const entries = entriesOf(database, one);
       // Its own note is missing. This one must not make another entry of the same request.
       if (entries.length > 0 || keyOf(one) === keyOf(work) || !isListed(database, one))
@@ -316,6 +319,50 @@ function saveEnd(
       INSERT INTO request_events (request_id, type, ref_kind, ref_id, content, created_at)
       SELECT DISTINCT id, 'end', 'coding', ?1, ?2, ?3 FROM begun
       WHERE (${ENDS_FOR[after]})
+type Watch = { kind: WatchKind; id: string };
+/** Notes that a watch is over. Belongs in the transaction that deletes its own record. */
+export function noteWatchEnd(database: Database, watch: Watch, state: WorkEnd["state"]): void {
+  add(database, `the end of ${nameOf(watch)}`, () => {
+    database
+      .query(`
+        INSERT INTO request_events (request_id, type, ref_kind, ref_id, content, created_at)
+        SELECT request_id, 'end', ref_kind, ref_id, ?3, ?4 FROM request_events
+        WHERE type = 'work' AND ref_kind = ?1 AND ref_id = ?2
+      `)
+      .run(watch.kind, watch.id, JSON.stringify({ state }), new Date().toISOString());
+  });
+}
+
+/** Something that happened where the owner has something watched, by the ID of that event. */
+export type News = { id: string; kind: string; at: string; text: string };
+/** Notes it for the request that the watch is for. The log of these events only keeps the newest. */
+export function noteNews(database: Database, watch: Watch, { id, ...news }: News): void {
+  add(database, `news of ${nameOf(watch)}`, () => {
+    database
+      .query(`
+        INSERT INTO request_events
+          (request_id, type, ref_kind, ref_id, place, content, created_at)
+        SELECT request_id, 'news', 'news', ?1, ref_id, ?2, ?3 FROM request_events
+        WHERE type = 'work' AND ref_kind = ?4 AND ref_id = ?5
+      `)
+      .run(id, JSON.stringify(news), new Date().toISOString(), watch.kind, watch.id);
+  });
+}
+
+/** Notes what was read of whether the owner heard news on a call that was given it. */
+export function noteHeard(database: Database, newsId: string, standing: Standing): void {
+  add(database, `how news ${newsId} was heard`, () => {
+    database
+      .query(`
+        INSERT INTO request_events
+          (request_id, type, ref_kind, ref_id, place, content, created_at)
+        SELECT request_id, 'heard', ref_kind, ref_id, place, ?2, ?3 FROM request_events
+        WHERE type = 'news' AND ref_kind = 'news' AND ref_id = ?1
+      `)
+      .run(newsId, JSON.stringify({ standing }), new Date().toISOString());
+  });
+}
+
         OR NOT EXISTS (SELECT 1 FROM request_events before
           WHERE before.request_id = begun.id AND before.type = 'end'
             AND before.ref_kind = 'coding' AND before.ref_id = ?1)
@@ -708,7 +755,7 @@ export class RequestStore {
     );
   }
 
-  /** The words of a request, or of the task that began for it. */
+  /** The words of the task that began for a request, or else the name of what is watched for it. */
   wordsOf({ id }: Pick<RequestEntry, "id">): string | undefined {
     const row = this.database
       .query<{ words: string | null }, [string]>(`
@@ -716,7 +763,13 @@ export class RequestStore {
           SELECT task.instruction FROM request_events work JOIN task_dispatches task
             ON task.task_id = work.ref_id AND task.session_id = work.ref_session
           WHERE work.request_id = requests.request_id AND work.type = 'work'
-          ORDER BY work.seq, task.rowid DESC LIMIT 1)) AS words
+          ORDER BY work.seq, task.rowid DESC LIMIT 1), (
+          SELECT coalesce(label, state_json ->> '$.title') FROM request_events work
+          JOIN t3_watches ON work.ref_kind = 'watch' AND work.ref_id = ${WATCH_ID}
+          WHERE work.request_id = requests.request_id AND work.type = 'work'
+          UNION ALL SELECT rule_json ->> '$.name' FROM request_events work
+          JOIN watch_rules ON work.ref_kind = 'watch_rule' AND work.ref_id = watch_rules.id
+          WHERE work.request_id = requests.request_id AND work.type = 'work')) AS words
         FROM requests WHERE request_id = ?
       `)
       .get(id);

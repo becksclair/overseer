@@ -156,6 +156,13 @@ async function watchedCall(before?: Pick<Conversation, "ledger" | "created">, sh
             told.match(/Which \w+|permission approval|interrupted|moved|finished/u)?.[0] ?? told,
         );
     },
+    /** What came of the request to watch it, with what was read of the owner hearing that. */
+    listed() {
+      const { requests } = talk.ledger;
+      const [entry, ...others] = requests.open().filter(({ line }) => line === "app");
+      expect(others).toEqual([]);
+      return requests.results(entry!.id).map(({ news }) => [news?.kind, news?.heard]);
+    },
     async hangUp() {
       expect((await timers.through(talk.call("DELETE"))).ok).toBe(true);
       await timers.pass(LOOK_MS);
@@ -269,6 +276,7 @@ test("what the owner heard on a call is not in the inbox afterwards", async () =
   await call.she("The map is done, but nothing says what came of it.");
   await call.hangUp();
   expect(call.inbox()).toEqual([]);
+  expect(call.listed()).toEqual([["completed", "heard"]]);
 });
 
 const DRAWN = "The harbour map is drawn. The lighthouse is on the north quay now.";
@@ -294,6 +302,7 @@ describe("what came of it", () => {
     expect(call.inbox()).toEqual([]);
     await call.hangUp();
     expect(call.inbox()).toEqual([["finished", "unread", CAME]]);
+    expect(call.listed()).toEqual([["completed", "open"]]);
     expect(call.judged).toMatchObject([
       {
         result: `Harbour map ${CAME}`,
@@ -561,6 +570,10 @@ test("a request without a call is in the inbox until it is answered", async () =
   expect(call.inbox().toSorted()).toEqual([
     ["needs_decision", "unread", question],
     ["needs_decision", "unread", approval],
+  ]);
+  expect(call.listed().toSorted()).toEqual([
+    ["waiting_approval", undefined],
+    ["waiting_question", undefined],
   ]);
   await call.stop();
 

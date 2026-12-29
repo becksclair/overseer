@@ -27,6 +27,7 @@ import {
   keyOf,
   readWork,
   type RequestState,
+  WATCH_ID,
   type Work,
 } from "../apps/control/src/request-work.ts";
 import type { RequestEntry } from "../apps/control/src/requests.ts";
@@ -139,6 +140,13 @@ function otherSigns(ledger: Ledger): { work: Work; state: OpenWorkState }[] {
     for (const { id } of [{ id: goal }, ...merged])
       signs.push({ work: { kind: "objective", id }, state });
   }
+  const watches = database
+    .query<Work, []>(`
+      SELECT 'watch' AS kind, ${WATCH_ID} AS id FROM t3_watches
+      UNION ALL SELECT 'watch_rule', id FROM watch_rules WHERE rule_json ->> '$.action' <> 'silent'
+    `)
+    .all();
+  for (const work of watches) signs.push({ work, state: "running" });
   // It is only listed as handed over. An alert still waits for its end, and its question is in the inbox.
   const jobs = database
     .query<{ id: string }, []>(`
@@ -458,6 +466,9 @@ const ENDS: Partial<Record<string, End["state"]>> = {
   done: "done",
 };
 
+/** Nothing but the list says how these ended, if they ever do. */
+const HAS_NO_END: ReadonlySet<Work["kind"]> = new Set(["reminder", "card", "watch", "watch_rule"]);
+
 /** Compares how each entry that is over ended with the ends that are shown of its work. */
 function compareEnds(ledger: Ledger, entries: readonly RequestEntry[]) {
   const [differences, toRead]: [string[], string[]] = [[], []];
@@ -472,10 +483,9 @@ function compareEnds(ledger: Ledger, entries: readonly RequestEntry[]) {
       const end = endOf(ledger, work, tasks);
       return end ? { ...end, work } : [];
     });
-    // The inbox keeps the end of a coding job for some days, and reminders and cards have none.
+    // The inbox keeps the end of a coding job for some days.
     const forgotten = entry.work.filter(
-      (work) =>
-        work.kind !== "reminder" && work.kind !== "card" && !ends.some((end) => end.work === work),
+      (work) => !HAS_NO_END.has(work.kind) && !ends.some((end) => end.work === work),
     );
     if (forgotten.length > 0)
       toRead.push(`${line(entry)}, and nothing shows how ${namesOf(forgotten)} ended`);
