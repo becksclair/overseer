@@ -3967,7 +3967,8 @@ export class OutboundErrandOrchestrator {
    *
    * Security invariant:
    * - STRICTLY requires `input.callDirection === "outbound"`; inbound calls can NEVER claim a
-   *   pending outbound errand or `owner_callback` (preventing `owner_locked` passphrase bypass).
+   *   pending outbound errand or `owner_callback` (preventing `owner_locked` passphrase bypass),
+   *   nor take over the errand of an earlier call on the session that is still being wrapped up.
    * - If `dialedNumber` is non-empty, it MUST match `candidate.phoneNumber` exactly; never falls
    *   back to an unrelated pending errand when a different dialed number was supplied.
    */
@@ -3976,10 +3977,9 @@ export class OutboundErrandOrchestrator {
     dialedNumber?: string | null;
     callDirection?: PhoneCallDirection;
   }): ActiveOutboundErrandSession | undefined {
+    if (input.callDirection !== "outbound") return undefined;
     const existing = this.#activeByPhoneSessionId.get(input.phoneSessionId);
     if (existing) return existing;
-
-    if (input.callDirection !== "outbound") return undefined;
 
     this.#pruneExpiredPending();
     if (this.#pendingByErrandId.size === 0) return undefined;

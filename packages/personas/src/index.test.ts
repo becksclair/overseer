@@ -67,10 +67,10 @@ describe("persona packages", () => {
   test("bundled package hashes stay fixed for a given revision so installed ledgers can reopen", () => {
     const released: Record<string, string> = {
       "base:7": "73bca91ae7624d8ef6316f01f3d0fb0a31585aa3f649fe216dab1184e4fff17d",
-      "kate-public:9": "5018845ac76fd5455e9eac2ee40f13499d3ac2aed8b7b491957d605125167ba2",
+      "kate-public:10": "8a39fdea5ef292e13d4f03ebc0003e5db7155d3fab0ae8d269ad464bd245c50d",
       "marta:10": "537ad5de6fca118dc23ff8a64de54668c9713ddc5cee1f208e51590a4b91d058",
-      "marta-public:15": "ad2799c4feb6efba9c4324c600a8490e424cc95af587159dc2649843c718d71a",
-      "renata-public:1": "a9cefb012cf327234db431caed6ac4b0f7a77940861f95f277a465e5ef8de1bf",
+      "marta-public:16": "515c30770f5536c53eee5db47de77ea7ce7530f19bd8d6e1288904686cead170",
+      "renata-public:2": "ca5c40904947a086553be28af103d446c4e59330a918f6bc7e38c3d85edd5eb0",
       "sky:21": "60e4f24265f92efe31ce682ea51445d322ec1609b9ea0573a6816d65d78553c4",
     };
     for (const persona of loadBundledPersonas().all()) {
@@ -101,10 +101,10 @@ describe("persona packages", () => {
   test("voice prompts are what they were before Kate's identity was shared with her text prompt", () => {
     const spoken: Record<string, string> = {
       "base:7": "14bf633e0f4303f40aabc9bd91918527e37e30d554e7b4ea70095731a8c87b70",
-      "kate-public:9": "6126bc1e9f5148d695916788e21fdf1ef5c087c16c9f2cd94cfe6d57506f7644",
+      "kate-public:10": "a56ffc8670d892d3e50b44fede77d43e6782067b1a55b1752df0e4fa6da71bee",
       "marta:10": "00c1b07f3a3bf40271e69af5010a593a69a145f94e0824401438e7fc51a93a77",
-      "marta-public:15": "651deadd57bded54e28746d22d1e07d09f149a6ecf1495a64a44d5552bf17e48",
-      "renata-public:1": "22a36a1c7b99384cf4079f9150f583d085af3543243f2ab169e17c2e2f56c851",
+      "marta-public:16": "57f7e42d871b241d688d0eaf1356a7fd82a22ad5e633f28b21079b198e510bf5",
+      "renata-public:2": "bccc97d736fb52bbda1e48542952b18256dfcbcea2edb8a9373dcce561a5bc99",
       "sky:21": "3a6e81aa03735af27321446f16e79d7ab4cf4498463ac1902daf3909be0f7146",
     };
     const now = loadBundledPersonas()
@@ -137,10 +137,10 @@ describe("persona packages", () => {
         .toSorted((a, b) => a.id.localeCompare(b.id)),
     ).toEqual([
       { id: "base", revision: 7 },
-      { id: "kate-public", revision: 9, audience: "public" },
+      { id: "kate-public", revision: 10, audience: "public" },
       { id: "marta", revision: 10 },
-      { id: "marta-public", revision: 15, audience: "public" },
-      { id: "renata-public", revision: 1, audience: "public" },
+      { id: "marta-public", revision: 16, audience: "public" },
+      { id: "renata-public", revision: 2, audience: "public" },
       { id: "sky", revision: 21 },
     ]);
     const base = registry.get("base");

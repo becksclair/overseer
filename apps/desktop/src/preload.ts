@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { OwningClientSession, ProblemReportRequest } from "@overseer/protocol";
+import type { ChatMedia } from "./chat-media.ts";
 import type { ControlBootstrap } from "./control-bootstrap.ts";
 
 type Listener = (message: string) => void;
@@ -11,6 +12,12 @@ async function problemReportReply(
   const result = await pending;
   if (!result.available) throw new Error(result.reason);
   return result.body;
+}
+
+async function mediaReply(pending: Promise<{ value?: any; failed?: string }>) {
+  const { value, failed } = await pending;
+  if (failed) throw new Error(failed);
+  return value;
 }
 
 const regionOverlay = process.argv.includes("--overseer-region-overlay");
@@ -51,6 +58,12 @@ if (regionOverlay) {
       defaultModel: () => problemReportReply(ipcRenderer.invoke("problem-report-default-model")),
       send: (report: ProblemReportRequest) =>
         problemReportReply(ipcRenderer.invoke("problem-report-send", report)),
+    },
+    media: {
+      hasShareMenu: process.platform === "darwin",
+      save: (media: ChatMedia) => mediaReply(ipcRenderer.invoke("chat-media-save", media)),
+      share: (media: ChatMedia) => mediaReply(ipcRenderer.invoke("chat-media-share", media)),
+      read: (media: ChatMedia) => mediaReply(ipcRenderer.invoke("chat-media-read", media)),
     },
     githubPreview: (href: string) => ipcRenderer.invoke("github-preview", href),
     createCall: (
