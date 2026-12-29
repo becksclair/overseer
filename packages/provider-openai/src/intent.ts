@@ -5552,7 +5552,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
               value: "none",
               description: mayAlreadyStand
                 ? "Nothing. The venue made clear that the earlier call left nothing standing, and nothing new was arranged."
-                : "Nothing. Includes a refusal, an enquiry, an offer nobody accepted, a provisional idea still being checked, something undone before the end, and confirming what was arranged before this call.",
+                : `Nothing. Includes a refusal, an enquiry, an offer nobody accepted, a provisional idea still being checked${onlyTookMessage ? " and something undone before the end" : ", something undone before the end, and confirming what was arranged before this call"}.`,
             },
             {
               value: "made",

@@ -6015,6 +6015,8 @@ export class OutboundErrandOrchestrator {
   async handleInboundCallEnded(input: {
     phoneSessionId: string;
     callerNumber?: string | null;
+    /** Who answered it. */
+    assistant?: string;
     events?: readonly EventEnvelope[];
   }): Promise<InboundCallbackWrapUpResult | undefined> {
     // Synchronous in-flight + durable wrap-up completion guard BEFORE the first await!
@@ -6073,6 +6075,9 @@ export class OutboundErrandOrchestrator {
         priorIncompleteAttempt.attempt.direction === "inbound",
       );
       if (isReconcilingReplay && priorIncompleteAttempt) {
+        // Of an earlier call in this session, which is delivered later without this one.
+        if (inboundState && priorIncompleteAttempt.attempt.createdAt < inboundState.startedAt)
+          return undefined;
         matchedErrand = this.#store.getErrand(priorIncompleteAttempt.attempt.errandId);
         const priorConf = priorIncompleteAttempt.attempt.matchConfidence;
         if (
@@ -6092,13 +6097,16 @@ export class OutboundErrandOrchestrator {
         const matches = callerMatches(pool, venueTranscript);
         if (matches.length === 1 && canMatchByPattern(matches[0]!.errand, effectiveCaller))
           matchedErrand = matches[0]!.errand;
-        else if (!pool.every((errand) => canMatchByPattern(errand, effectiveCaller)))
-          matchedErrand = await this.#readCallBack(
+        else if (!pool.every((errand) => canMatchByPattern(errand, effectiveCaller))) {
+          const picked = await this.#readCallBack(
             candidates,
             startedAt,
             await scrubbedTurns(recorded),
             input.phoneSessionId,
           );
+          // The others are listed so that a call about one of them is not taken for an Italian one.
+          if (picked && !canMatchByPattern(picked, effectiveCaller)) matchedErrand = picked;
+        }
         if (matchedErrand) {
           if (inboundState?.suggestedErrandId) {
             if (inboundState.suggestedErrandId !== matchedErrand.errandId) return undefined;
@@ -6128,6 +6136,7 @@ export class OutboundErrandOrchestrator {
       finishCallback = () => {
         if (this.#callbackQueues.get(id) === gate) this.#callbackQueues.delete(id);
         release();
+        this.#finishStoppedCallback(id);
       };
       if (previous) await previous;
       matchedErrand = this.#store.getErrand(id);
@@ -6141,6 +6150,10 @@ export class OutboundErrandOrchestrator {
         ? matchedErrand.brief?.targetLanguage
         : "it-IT";
       const isItalian = language === "it-IT";
+      const { state } = matchedErrand;
+      /** The owner or the daemon ended it while the call was being read. */
+      const hasEnded = () =>
+        this.#closed || (!isReconcilingReplay && this.#store.getErrand(id)?.state !== state);
 
       const judge = this.#options.judgeCallback;
       const snapshot = privateObjective(
@@ -6159,7 +6172,7 @@ export class OutboundErrandOrchestrator {
           this.#summarize(
             {
               callClock: callClock(startedAt, this.#options.timeZone),
-              caller: publicPersonaName("renata-public", this.#options.getPhoneLineSettings()),
+              caller: input.assistant ?? "the assistant",
               isCallBack: true,
               goal: matchedErrand.goal,
               details: matchedErrand.brief?.orderOrDetails,
@@ -6199,8 +6212,7 @@ export class OutboundErrandOrchestrator {
               : [],
           }).catch(() => undefined);
         summary = (await summarizing) || undefined;
-        if (this.#closed || this.#store.getErrand(id)?.state !== matchedErrand.state)
-          return undefined;
+        if (hasEnded()) return undefined;
       }
       const { extraction, mergedTerms } = callbackAnswers(
         matchedErrand,
@@ -6278,6 +6290,7 @@ export class OutboundErrandOrchestrator {
             turns,
             maySave: false,
           });
+      if (hasEnded()) return undefined;
       const outcome: OutboundCallOutcome = savedOutcome ?? {
         ...rawOutcome,
         ...(isGoalCall(id) && { goalTurns: turns }),
@@ -6515,15 +6528,20 @@ export class OutboundErrandOrchestrator {
         inboxUpserted: inboxRes.executed,
         hindsightRetained,
       };
-      this.#options.onWrapUpComplete?.(wrapUp, {
-        originatingSessionId: updatedErrand.originatingSessionId,
-        originatingGeneration: updatedErrand.brief?.originatingGeneration,
-        createdAt: updatedErrand.createdAt,
-        summary: reportOf(
-          CONTEXT_POINTER_SHOWN_SUMMARY_CHARS,
-          formatOwnerSummaryMessage(outcome, { isCallback: true }),
-        ),
-      });
+      try {
+        this.#options.onWrapUpComplete?.(wrapUp, {
+          originatingSessionId: updatedErrand.originatingSessionId,
+          originatingGeneration: updatedErrand.brief?.originatingGeneration,
+          createdAt: updatedErrand.createdAt,
+          summary: reportOf(
+            CONTEXT_POINTER_SHOWN_SUMMARY_CHARS,
+            formatOwnerSummaryMessage(outcome, { isCallback: true }),
+          ),
+        });
+      } catch (error) {
+        // The owner has been told, so the call must not be reported as well.
+        this.#options.onError?.(error);
+      }
       return wrapUp;
     } finally {
       finishCallback?.();

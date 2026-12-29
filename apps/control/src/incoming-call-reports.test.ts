@@ -335,7 +335,7 @@ test("an Italian call back is told by the errand it settles, once it has been re
       return errands[0]!.errand;
     },
     judgeCallback: async () => ({ verdict: "answered", evidence: 2, commitment: "none" }),
-    summarizeCall: async () => "The lamp is ready.",
+    summarizeCall: async ({ caller }) => `${caller} heard that the lamp is ready.`,
   });
   line.ledger.phoneErrands.createErrand({
     errandId: "lamp",
@@ -360,7 +360,7 @@ test("an Italian call back is told by the errand it settles, once it has been re
     {
       kind: "callback_update",
       errandId: "lamp",
-      summary: expect.stringContaining("lamp is ready"),
+      summary: expect.stringMatching(/^(Kate|Marta) [A-Z]\w+ heard/u),
     },
   ]);
 });

@@ -2324,7 +2324,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         chats,
         items: () => orch.store.listInboxItems({ nowIso: new Date().toISOString() }),
         async ring(callerNumber: string | null = italianPhone) {
-          const call = { phoneSessionId: "civetta-back", callerNumber };
+          const call = { phoneSessionId: "civetta-back", callerNumber, assistant: "Marta" };
           orch.matchInboundCallbackContext(call);
           return orch.handleInboundCallEnded(call);
         },
@@ -2389,7 +2389,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       });
       expect(judged).toMatchObject([{ onlyQuoted: true, onlyTookMessage: true }]);
       expect(summed).toMatchObject([
-        [{ isCallBack: true, caller: "Renata Valli" }, "es-ES", "civetta-back"],
+        [{ isCallBack: true, caller: "Marta" }, "es-ES", "civetta-back"],
       ]);
     });
 
@@ -2445,9 +2445,17 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       expect(chats).toMatchObject([{ text: expect.stringContaining("They will know tomorrow.") }]);
     });
 
-    test.each<[string, Partial<OutboundErrandOrchestratorOptions>]>([
+    test.each<[string, Partial<OutboundErrandOrchestratorOptions>, "bici"?]>([
       ["the reader fails", { readCallBack: () => Promise.reject(new Error("No answer")) }],
-      ["the reader names an errand that is not there", { readCallBack: async () => 3 }],
+      ["the reader names an errand that is not there", { readCallBack: async () => 4 }],
+      [
+        "the errand is one that patterns read",
+        {
+          readCallBack: async ({ errands }) =>
+            errands.find(({ venueName }) => venueName === "Talleres Quebrada")?.errand,
+        },
+        "bici",
+      ],
       ["the review fails", { judgeCallback: () => Promise.reject(new Error("No review")) }],
       ["the review is not sure", { judgeCallback: async () => ({ verdict: "unverified" }) }],
       [
@@ -2455,16 +2463,61 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         { judgeCallback: async () => ({ verdict: "answered", evidence: 0 }) },
       ],
       ["nobody reviews it", { judgeCallback: undefined }],
-    ])("settles nothing and is left to the report of the call if %s", async (_, options) => {
+    ])("settles nothing and is left to the report of the call if %s", async (_, options, only) => {
       const { orch, chats, items, ring } = civetta(options);
-      const waiting = ["civetta", "lamp"].map((id) => orch.getErrand(id));
-      expect(await ring()).toBeUndefined();
-      expect(["civetta", "lamp"].map((id) => orch.getErrand(id))).toEqual(waiting);
+      const ids = ["civetta", "lamp", "bici"];
+      orch.store.createErrand({
+        errandId: "bici",
+        originatingSessionId: "owner",
+        venueName: "Talleres Quebrada",
+        normalizedPhone: REPAIR_SHOP_NUMBER,
+        goal: "Ask when the bicycle is ready.",
+        state: "awaiting_venue_callback",
+        createdAt: new Date().toISOString(),
+      });
+      const waiting = ids.map((id) => orch.getErrand(id));
+      expect(await ring(only ? REPAIR_SHOP_NUMBER : italianPhone)).toBeUndefined();
+      expect(ids.map((id) => orch.getErrand(id))).toEqual(waiting);
       expect(chats).toEqual([]);
       expect(items()).toEqual([]);
     });
 
-    test.each(["readCallBack", "summarizeCall"] as const)(
+    test("is told once, also if what follows the message fails", async () => {
+      const errors: unknown[] = [];
+      const { chats, ring } = civetta({
+        onWrapUpComplete: () => {
+          throw new Error("No pointer");
+        },
+        onError: (error) => errors.push(error),
+      });
+      // Without a result the call would be reported as well.
+      expect(await ring()).toMatchObject({ errandId: "civetta" });
+      expect(chats).toHaveLength(1);
+      expect(errors).toHaveLength(1);
+    });
+
+    test("is not taken for an earlier call in the session that still has to be told", async () => {
+      let isReachable = false;
+      const told: string[] = [];
+      let now = Date.parse("2026-12-29T18:00:00Z");
+      const { orch, ring } = civetta({
+        now: () => new Date(now),
+        deliverOwnerChat: async ({ text }) => {
+          if (!isReachable) throw new Error("No connection");
+          told.push(text);
+          return deliveredChat();
+        },
+      });
+      expect(await ring()).toBeDefined();
+      now += 60_000;
+      isReachable = true;
+      expect(await ring("+390550000002")).toBeUndefined();
+      expect(orch.getErrand("lamp")?.state).toBe("awaiting_venue_callback");
+      await orch.processScheduledWork();
+      expect(told).toEqual([expect.stringContaining("Osteria della Civetta")]);
+    });
+
+    test.each(["readCallBack", "summarizeCall", "readBooking"] as const)(
       "does not bring back an errand that the owner ends during %s",
       async (step) => {
         const [asked, answer] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
@@ -2472,11 +2525,32 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
           asked.resolve();
           await answer.promise;
         };
-        const { orch, chats, ring } = civetta(
-          step === "readCallBack"
-            ? { readCallBack: async ({ errands }) => (await wait(), errands.length) }
-            : { summarizeCall: async () => (await wait(), "The table is yours.") },
-        );
+        const steps: Pick<
+          OutboundErrandOrchestratorOptions,
+          "readCallBack" | "summarizeCall" | "readBooking"
+        > = {
+          readCallBack: async ({ errands }) => (
+            await wait(),
+            errands.find(({ venueName }) => venueName === "Osteria della Civetta")?.errand
+          ),
+          summarizeCall: async () => (await wait(), "The table is yours."),
+          readBooking: async () => (await wait(), { appointment: "unclear" }),
+        };
+        const { orch, chats, ring } = civetta({ [step]: steps[step] });
+        orch.store.updateErrand("civetta", {
+          brief: {
+            targetLanguage: "it-IT",
+            personaId: "renata-public",
+            personaDisplayName: "Renata Valli",
+            goal: "Book a table for two on Saturday.",
+            venueName: "Osteria della Civetta",
+            phoneNumber: italianPhone,
+            orderOrDetails: "A table for two on Saturday.",
+            clientNameForExternalParty: "Rebecca",
+            mandate: { action: "transaction", requested: [] },
+            officialBusiness: false,
+          },
+        });
         const over = ring();
         await asked.promise;
         for (const errandId of ["civetta", "lamp"])

@@ -3914,6 +3914,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   /** Lets an errand take what a call back answered, once for each call. */
   const callbackWrapUps = new Map<string, Promise<unknown>>();
+  const phoneAssistant = (sessionId: string) =>
+    applyPhonePersonaSurname(
+      effectivePhonePersona(sessionId, ledger.personaSnapshot(sessionId)),
+      ledger.phoneLineSettings(),
+    ).displayName;
   const wrapUpCallback = (phoneSessionId: string) => {
     if (!outboundErrands?.hasInboundCallbackSession(phoneSessionId)) return;
     const connection = openAiConnections.get(phoneSessionId);
@@ -3921,15 +3926,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const key = callId ?? phoneSessionId;
     if (callbackWrapUps.has(key)) return;
     const callerNumber = phoneCallMeta.get(phoneSessionId)?.callerNumber;
-    const done = Promise.resolve(phoneTurnQueues.get(phoneSessionId))
-      .catch(() => undefined)
-      .then(() =>
-        outboundErrands?.handleInboundCallEnded({
+    // Looked up while the call is still known. That can fail, but the hang-up must go on.
+    const done = Promise.try(phoneAssistant, phoneSessionId)
+      .then(async (assistant) => {
+        await phoneTurnQueues.get(phoneSessionId)?.catch(() => undefined);
+        return outboundErrands?.handleInboundCallEnded({
           phoneSessionId,
           callerNumber,
+          assistant,
           ...(callId && { events: saidOnCall(ledger, phoneSessionId, callId) }),
-        }),
-      )
+        });
+      })
       .then((settled) => {
         if (settled && connection?.incomingCallId)
           incomingCalls.settled(connection.incomingCallId, "errand");
@@ -12466,10 +12473,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       sessionId,
                       voiceCall: callIdForUsage(connection),
                       number: callerNumber ?? currentPhoneMeta?.callerNumber ?? null,
-                      assistant: applyPhonePersonaSurname(
-                        effectivePhonePersona(sessionId, ledger.personaSnapshot(sessionId)),
-                        ledger.phoneLineSettings(),
-                      ).displayName,
+                      assistant: phoneAssistant(sessionId),
                       isLocked: canHoldPassphrase(sessionId),
                       startedAt,
                     });

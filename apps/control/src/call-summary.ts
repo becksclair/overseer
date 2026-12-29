@@ -46,7 +46,7 @@ const RECOGNITION =
 
 const systemPrompt = ({ caller, isCallBack }: SummarizedCall, locale: VoiceLocale) =>
   [
-    `${isCallBack ? `A venue rang back about something that ${caller} had called it about for the owner. ${caller} answered, and the call` : `A phone call that ${caller} made for the owner`} has ended. Tell the owner what came of it. They read this in place of the transcript, which they can open below it.`,
+    `${isCallBack ? `A venue rang back about something that the owner had asked it for. ${caller} answered, and the call` : `A phone call that ${caller} made for the owner`} has ended. Tell the owner what came of it. They read this in place of the transcript, which they can open below it.`,
     EVIDENCE,
     `${writeIn(locale)} Start with what they need most: the answer to what they wanted, or that there is none. Then what they have to do, bring or pay, and what is still open.`,
     VALUES,
