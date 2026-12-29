@@ -13,7 +13,7 @@ import {
   spokenWords,
   usableSpellings,
 } from "./passphrase-spellings.ts";
-import { registerRuntimePassphrase } from "./diagnostic-sanitize.ts";
+import { hasPassphraseFinder, registerPassphraseFinder } from "./diagnostic-sanitize.ts";
 
 export const PHONE_LINE_PASSPHRASE_KEY_FILE = "phone-line-passphrase.key" as const;
 export const PHONE_LINE_PASSPHRASE_ENC_FILE = "phone-line-passphrase.enc" as const;
@@ -126,10 +126,8 @@ export class PhoneLinePassphraseStore {
   readonly keyPath: string;
   readonly encryptedPath: string;
   #chain: Promise<unknown> = Promise.resolve();
-  /** Tells `keepSpellings` of a new passphrase. */
+  /** Tells `keepSpellings` that the passphrase is another one, or gone. */
   #saved: () => void = () => {};
-  /** Whether the diagnostics have been told, and have to hear of spellings written later. */
-  #wasSaid = false;
 
   constructor(
     readonly stateDirectory: string,
@@ -183,6 +181,7 @@ export class PhoneLinePassphraseStore {
   clearPassphrase(): Promise<void> {
     return this.#serial(async () => {
       await rm(this.encryptedPath, { force: true });
+      this.#saved();
     });
   }
 
@@ -210,15 +209,11 @@ export class PhoneLinePassphraseStore {
   async #find(text: string): Promise<TextSpan[]> {
     const stored = await this.#readDecrypted();
     if (!stored) return [];
-    const spans = passphraseFinder(stored.passphrase, stored.spellings?.parts)(text);
+    const find = passphraseFinder(stored.passphrase, stored.spellings?.parts);
+    const spans = find(text);
     // From here on the diagnostics find it as well, however it is said the next time.
-    if (spans.length) this.#keepFromDiagnostics(stored);
+    if (spans.length) registerPassphraseFinder(stored.passphrase, find);
     return spans;
-  }
-
-  #keepFromDiagnostics({ passphrase, spellings }: StoredPassphrase): void {
-    this.#wasSaid = true;
-    registerRuntimePassphrase(passphrase, spellings?.parts);
   }
 
   async #addSpellings(write: PassphraseSpeller, signal: AbortSignal): Promise<void> {
@@ -229,9 +224,9 @@ export class PhoneLinePassphraseStore {
     await this.#serial(async () => {
       // The owner can have saved another one, or none, while these were written.
       if (signal.aborted || (await this.#readDecrypted())?.passphrase !== passphrase) return;
-      const spelled = { passphrase, spellings: { v: SPELLINGS_VERSION, parts } };
-      await this.#write(spelled);
-      if (this.#wasSaid) this.#keepFromDiagnostics(spelled);
+      await this.#write({ passphrase, spellings: { v: SPELLINGS_VERSION, parts } });
+      if (hasPassphraseFinder(passphrase))
+        registerPassphraseFinder(passphrase, passphraseFinder(passphrase, parts));
     });
   }
 

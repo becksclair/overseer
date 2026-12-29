@@ -5,14 +5,16 @@ export type PassphraseSpelling = { part: string; spellings: string[] };
 
 export type TextSpan = { start: number; end: number };
 type SpokenWord = TextSpan & { word: string };
+/** Where a text says the passphrase. `heard` gives the words of the text, if they are shared. */
+export type PassphraseFinder = (text: string, heard?: () => readonly SpokenWord[]) => TextSpan[];
 
-/** The text with `mark` in place of each of these spans. */
+/** The text with `mark` in place of each of these spans, and one for those that overlap. */
 export function replaceSpans(text: string, spans: readonly TextSpan[], mark: string): string {
   let out = "";
   let cursor = 0;
-  for (const { start, end } of spans) {
-    out += text.slice(cursor, start) + mark;
-    cursor = end;
+  for (const { start, end } of spans.toSorted((one, other) => one.start - other.start)) {
+    if (start >= cursor) out += text.slice(cursor, start) + mark;
+    cursor = Math.max(cursor, end);
   }
   return out + text.slice(cursor);
 }
@@ -27,6 +29,13 @@ export function spokenWords(text: string): SpokenWord[] {
     return word ? [{ start: index, end: index + found.length, word }] : [];
   });
 }
+
+/** The words of a text without the gaps between them. */
+const lettersOf = (text: string) =>
+  text
+    .normalize("NFD")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, "");
 
 const wordsOf = (text: string) => spokenWords(text).map(({ word }) => word);
 
@@ -88,7 +97,7 @@ const later = (one: number | undefined, other: number | undefined) =>
 export function passphraseFinder(
   passphrase: string,
   spellings: readonly PassphraseSpelling[] = [],
-): (text: string) => TextSpan[] {
+): PassphraseFinder {
   const words = wordsOf(passphrase);
   // From each place in the passphrase, the words that can come next and the place they lead to.
   // The places past `whole` lie inside a spelling of several words.
@@ -111,9 +120,12 @@ export function passphraseFinder(
       }
   }
 
-  return (text) => {
+  return (text, wordsHeard = () => spokenWords(text)) => {
     if (!whole) return [];
-    const heard = spokenWords(text);
+    // Splitting a long text is most of the work. Without gaps, it has to hold one of the first words.
+    const letters = lettersOf(text);
+    if (!next[0]!.some(({ word }) => letters.includes(word))) return [];
+    const heard = wordsHeard();
     // How far the passphrase reaches from a place in it and one in the text, each worked out once.
     const known = new Map<string, number | undefined>();
     const once = (key: string, work: () => number | undefined) => {
@@ -163,8 +175,8 @@ export function passphraseFinder(
       // Most words of a text begin nothing, which is quickly seen.
       const begins = next[0]!.some(({ word }) => word.startsWith(first) || first.startsWith(word));
       const end = (begins ? endFrom(0, at) : undefined) ?? at;
-      const letters = heard.slice(at, end).reduce((sum, { word }) => sum + word.length, 0);
-      if (letters < PHONE_LINE_PASSPHRASE_MIN_LENGTH) at += 1;
+      const length = heard.slice(at, end).reduce((sum, { word }) => sum + word.length, 0);
+      if (length < PHONE_LINE_PASSPHRASE_MIN_LENGTH) at += 1;
       else {
         spans.push({ start: heard[at]!.start, end: heard[end - 1]!.end });
         at = end;

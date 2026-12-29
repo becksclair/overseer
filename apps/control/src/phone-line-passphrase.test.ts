@@ -380,21 +380,34 @@ describe("the spellings of a passphrase", () => {
     await until(() => opens(store, "golden harbor"));
   });
 
-  test("a new passphrase does not wait for the request for the one before", async () => {
+  test.each([
+    [
+      "a new passphrase",
+      (store: PhoneLinePassphraseStore) => store.setPassphrase("silver harbour"),
+    ],
+    ["clearing it", (store: PhoneLinePassphraseStore) => store.clearPassphrase()],
+  ])("%s gives up the request for the one before", async (_, change) => {
     const { store } = makeStore();
     await store.setPassphrase("amber harbour");
     const asked: string[] = [];
+    let givenUp = false;
     await using run = kept(store, (passphrase, signal) => {
       asked.push(passphrase);
       if (passphrase !== "amber harbour") return HARBOR(passphrase, signal);
       return new Promise((_resolve, reject) =>
-        signal.addEventListener("abort", () => reject(signal.reason)),
+        signal.addEventListener("abort", () => {
+          givenUp = true;
+          reject(signal.reason);
+        }),
       );
     });
     await until(() => asked.length);
+    await change(store);
+    expect(givenUp).toBe(true);
+
     await store.setPassphrase("silver harbour");
     await until(() => opens(store, "silver harbor"));
-    expect(asked).toEqual(["amber harbour", "silver harbour"]);
+    expect(new Set(asked)).toEqual(new Set(["amber harbour", "silver harbour"]));
     // It was given up, and did not fail.
     expect(run.errors).toEqual([]);
   });

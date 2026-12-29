@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -111,6 +111,42 @@ function makeVerifier(options: VerifierOptions = {}) {
     },
   };
 }
+
+const keptOf = (words: string) => sanitize({ text: `Was it ${words} again?` });
+
+async function withStore(work: (store: PhoneLinePassphraseStore) => Promise<void>) {
+  const directory = mkdtempSync(join(tmpdir(), "phone-trust-gate-"));
+  clearRuntimeSecrets();
+  try {
+    await work(new PhoneLinePassphraseStore(directory));
+  } finally {
+    clearRuntimeSecrets();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+async function openWith(verifier: PhoneLinePassphraseStore, said: string) {
+  const gate = await createPhoneTrustGate({
+    callId: "finders",
+    callerId: OWNER_NUMBER,
+    ownerPhoneNumbers: [OWNER_NUMBER],
+    verifier,
+  });
+  expect(await gate.handleCallerUtterance(said)).toMatchObject({ outcome: "unlocked" });
+}
+/** How often a text is split into words, and how often a word is compared. */
+function workOn(text: string) {
+  const split = spyOn(String.prototype, "matchAll");
+  const compare = spyOn(String.prototype, "startsWith");
+  try {
+    sanitize({ text });
+    return { splits: split.mock.calls.length, compared: compare.mock.calls.length };
+  } finally {
+    split.mockRestore();
+    compare.mockRestore();
+  }
+}
+const callsWith = (one: string, other: string) =>
+  Array.from({ length: 40 }, (_, call) => `${one}${",".repeat(call + 1)} ${other}`);
 
 describe("phone trust gate", () => {
   afterEach(() => {
@@ -244,6 +280,64 @@ describe("phone trust gate", () => {
       const [first] = await loggedAfter("grey harbour 42 grey harbour 42", "never");
       expect(first).toBe(HIDDEN);
     });
+  });
+
+  describe("what finds the passphrase in the diagnostics", () => {
+    const HIDDEN = { text: "Was it [redacted] again?" };
+
+    test("is one, however many calls opened with other wordings", () =>
+      withStore(async (store) => {
+        await store.setPassphrase("bluebird fireplace");
+        await openWith(store, "bluebird fireplace");
+        const text = "A blue bird sat on the bluebird box by the fire";
+        const afterOne = workOn(text);
+        expect(afterOne).toMatchObject({ splits: 1 });
+        expect(afterOne.compared).toBeGreaterThan(0);
+
+        for (const said of callsWith("bluebird", "fireplace")) await openWith(store, said);
+        expect(workOn(text)).toEqual(afterOne);
+        expect(workOn("Nothing of it is in here")).toEqual({ splits: 0, compared: 0 });
+        // None of those wordings pushed it out.
+        expect(keptOf("blue bird fire place")).toEqual(HIDDEN);
+      }));
+
+    test("splits a text once for the passphrase and the one it replaced", () =>
+      withStore(async (store) => {
+        for (const passphrase of ["copper lantern", "silver lantern", "bluebird fireplace"]) {
+          await store.setPassphrase(passphrase);
+          await openWith(store, passphrase);
+        }
+        expect(workOn("A silver bluebird").splits).toBe(1);
+        expect(keptOf("sil-ver lan-tern")).toEqual(HIDDEN);
+        expect(keptOf("blue bird fire place")).toEqual(HIDDEN);
+        // Of the one before those only the wording that was said is still known.
+        expect(keptOf("copper lantern")).toEqual(HIDDEN);
+        expect(keptOf("cop-per lan-tern")).not.toEqual(HIDDEN);
+      }));
+
+    test("stays for a cleared passphrase, and starts anew for the next", () =>
+      withStore(async (store) => {
+        await store.setPassphrase("silver lantern");
+        await openWith(store, "silver lantern");
+        await store.clearPassphrase();
+        expect(keptOf("sil-ver lan-tern")).toEqual(HIDDEN);
+
+        await store.setPassphrase("grey harbour");
+        const closing = new AbortController();
+        const before = readFileSync(store.encryptedPath, "utf8");
+        void store.keepSpellings(async () => [{ part: "grey", spellings: ["gray"] }], {
+          signal: closing.signal,
+          onError: () => {},
+        });
+        await until(() => readFileSync(store.encryptedPath, "utf8") !== before);
+        await store.hasPassphrase();
+        closing.abort();
+        // Nobody has said this one, so the diagnostics are not told of it.
+        expect(keptOf("gray harbour")).not.toEqual(HIDDEN);
+        await openWith(store, "grey harbour");
+        expect(keptOf("gray har-bour")).toEqual(HIDDEN);
+        expect(keptOf("sil-ver lan-tern")).toEqual(HIDDEN);
+      }));
   });
 
   test("defaults and input validation", async () => {

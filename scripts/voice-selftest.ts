@@ -123,7 +123,10 @@ import {
   type VoiceLocale,
 } from "../packages/protocol/src/index.ts";
 import { PhoneLinePassphraseStore } from "../apps/control/src/phone-line-passphrase.ts";
-import { passphraseFinder } from "../apps/control/src/passphrase-spellings.ts";
+import {
+  type PassphraseFinder,
+  passphraseFinder,
+} from "../apps/control/src/passphrase-spellings.ts";
 import {
   createPhoneToolsTelemetryWriter,
   readPhoneToolsTelemetrySummary,
@@ -967,8 +970,6 @@ function findLiteralSpans(text: string, pattern: RegExp): Array<{ start: number;
   }
   return spans;
 }
-
-type PassphraseFinder = ReturnType<typeof passphraseFinder>;
 
 function scrubNormalizedPassphraseText(text: string, find: PassphraseFinder): string {
   const spans = find(text);
