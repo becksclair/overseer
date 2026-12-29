@@ -49,20 +49,29 @@ const SYSTEM_PROMPT = [
 ].join("\n");
 
 /** Reads a finished call without tools, so nothing said on it can do more than describe a slot. */
-export function createBookingReader(options: {
-  brain: OneShotBrain;
-  model: (phoneSessionId: string) => OperatorModelSelection;
-  timeoutMs?: number;
-}): BookingReader {
+export function createBookingReader(
+  options:
+    | {
+        brain: OneShotBrain;
+        model: (phoneSessionId: string) => OperatorModelSelection;
+        timeoutMs?: number;
+      }
+    /** Answers a prompt without a Brain, for a lab. */
+    | { ask: (systemPrompt: string, prompt: string) => Promise<string | undefined> },
+): BookingReader {
   return async (call, phoneSessionId) => {
-    const reply = await brainReply({
-      brain: options.brain,
-      model: options.model(phoneSessionId),
-      childId: `booking-${crypto.randomUUID()}`,
-      systemPrompt: SYSTEM_PROMPT,
-      prompt: JSON.stringify(call),
-      signal: AbortSignal.timeout(options.timeoutMs ?? 60_000),
-    });
+    const prompt = JSON.stringify(call);
+    const reply =
+      "ask" in options
+        ? await options.ask(SYSTEM_PROMPT, prompt)
+        : await brainReply({
+            brain: options.brain,
+            model: options.model(phoneSessionId),
+            childId: `booking-${crypto.randomUUID()}`,
+            systemPrompt: SYSTEM_PROMPT,
+            prompt,
+            signal: AbortSignal.timeout(options.timeoutMs ?? 60_000),
+          });
     return reply ? readingSchema.parse(replyJson(reply)) : undefined;
   };
 }

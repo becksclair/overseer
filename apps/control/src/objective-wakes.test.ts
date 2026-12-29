@@ -182,7 +182,7 @@ function world(
       return result;
     },
     /** From now on every write to this table fails, until the returned function is called. */
-    refuseWrites(table: "routines" | "objectives") {
+    refuseWrites(table: "routines" | "objectives" | "objective_bookings") {
       daemon.ledger.database.run(`
         CREATE TRIGGER refuse BEFORE UPDATE ON ${table} BEGIN SELECT RAISE(ABORT, 'Disk full'); END
       `);
@@ -2559,4 +2559,629 @@ test("a grant ending without a reply wakes the goal to report", async () => {
   await w.restart(6);
   expect(messages).toEqual(["No reply from Ana."]);
   expect(w.runs).toHaveLength(1);
+});
+
+async function submittedTable(paid = false, explainStop?: ObjectiveRunner["explainStop"]) {
+  const messages: string[] = [];
+  const w = world({
+    explainStop,
+    deliver: ({ message, eventId }) => {
+      append(w.ledger, "notices", {
+        type: "AssistantTurnFinal",
+        eventId,
+        payload: { turnId: eventId, text: message! },
+      });
+      return () => void messages.push(message!);
+    },
+  });
+  startSession(w.ledger, "notices");
+  const id = await w.create({
+    title: "Dinner",
+    goal: "Two seats",
+    next: { kind: "wake", at: iso(1) },
+  });
+  const offer = "Table for two at Plum on Friday at 19:00";
+  const grant = w.store.allowGrant(
+    id,
+    {
+      expectedRevision: w.read(id).revision,
+      purchase: paid
+        ? {
+            what: "Table deposit",
+            quantity: 1,
+            maxTotal: 20,
+            currency: "EUR",
+            sellers: ["Plum"],
+            expires: iso(120),
+          }
+        : undefined,
+      grant: { what: offer, actions: ["book"], contacts: [{ role: "a nearby restaurant" }] },
+    },
+    w.asked(offer),
+  );
+  if (!grant.ok) throw Error(grant.reason);
+  await w.at(1);
+  const run = w.runs[0]!;
+  const attempt = "plum";
+  expect(
+    w.store.bookings.claim(
+      run.objective,
+      {
+        attempt,
+        order: paid
+          ? {
+              shop: "Plum",
+              items: [{ name: "Table deposit", quantity: 1 }],
+              total: 20,
+              currency: "EUR",
+            }
+          : undefined,
+        offer,
+        booking: true,
+        contact: 0,
+        destination: { kind: "site", origin: "https://plum.example" },
+      },
+      run.signal,
+    ),
+  ).toMatchObject({ kind: "claimed" });
+  await w.store.bookings.submitPage(attempt, async () => ({}));
+  return { w, id, run, messages, attempt, offer };
+}
+
+test.each(["pause", "end", "delete"] as const)(
+  "stopping after the click reaches the owner once before a restart (%s)",
+  async (mode) => {
+    const { w, id, run, messages, offer } = await submittedTable();
+    const expectedRevision = w.read(id).revision;
+    if (mode === "pause") w.store.pause(id, { expectedRevision }, owner);
+    else if (mode === "end")
+      w.store.end(id, { expectedRevision, state: "stopped", result: { text: "Stop now" } }, owner);
+    else {
+      startSession(w.ledger, "other");
+      beginDeletion(w.ledger, "other", "today")();
+    }
+    await settle();
+    expect(run.signal.aborted).toBe(true);
+    await run.finish(failed("Stopped"));
+    expect(messages).toEqual([expect.stringContaining("may have gone through")]);
+    if (mode === "delete") {
+      expect(messages[0]).not.toContain("Plum");
+      expect(messages[0]).not.toContain("plum.example");
+      expect(w.store.bookings.history(id)).toMatchObject([{ offer: null }]);
+    } else expect(messages[0]).toContain(offer);
+    await w.restart(2);
+    w.store.bookings.recoverPages();
+    await w.at(3 * 24 * 60);
+    expect(messages).toHaveLength(1);
+    expect(w.runs).toHaveLength(1);
+    expect(w.errors).toEqual([]);
+  },
+);
+
+test("the run cannot close a goal while the reservation is unresolved", async () => {
+  const { w, id, run } = await submittedTable();
+  expect(
+    run.refusal(
+      { revision: w.read(id).revision, end: { state: "done", result: { text: "Reserved" } } },
+      { sources: [] },
+    ),
+  ).toContain("reservation is unresolved");
+  expect(w.read(id).state).toBe("active");
+});
+
+test.each([true, false])(
+  "one report after a confirmed table, lost click response %s",
+  async (lost) => {
+    const { w, id, run, messages, attempt } = await submittedTable();
+    const { bookings } = w.store;
+    if (lost) bookings.interrupted(attempt);
+    bookings.settle(bookings.get(attempt)!, "booked", "Reference PLUM");
+    const message = "You have a table for two at Plum on Friday.";
+    expect(
+      run.refusal(
+        {
+          revision: w.read(id).revision,
+          message,
+          end: { state: "done", result: { text: "Booked" } },
+        },
+        { sources: [] },
+      ),
+    ).toContain("reportedBookings");
+    await run.finish({
+      ...saw("Booked"),
+      decision: {
+        revision: w.read(id).revision,
+        message,
+        reportedBookings: [{ attempt, state: "booked" }],
+        end: { state: "done", result: { text: "Booked" } },
+      },
+    });
+    expect(w.read(id).state).toBe("done");
+    expect(w.store.nextReceipt(id)).toBeNull();
+    await w.restart(2);
+    expect(messages).toEqual([message]);
+    expect(w.errors).toEqual([]);
+  },
+);
+
+test("a receipt arriving during the run wakes it even if it just chose to wait", async () => {
+  const { w, id, run, attempt } = await submittedTable();
+  w.store.bookings.interrupted(attempt);
+  await run.finish({
+    ...saw("No answer"),
+    decision: {
+      revision: w.read(id).revision,
+      progress: { next: { kind: "waiting", for: "person", text: "Waiting on Plum" } },
+    },
+  });
+  await w.restart(2);
+  expect(w.runs.at(-1)?.receipt?.evidenceId).toBe(w.read(id).evidence[0]?.id);
+  expect(w.runs.length).toBeGreaterThan(1);
+  expect(w.errors).toEqual([]);
+});
+
+test.each(["booked", "cancelled"] as const)(
+  "a stop before the report preserves a %s reservation through restart",
+  async (state) => {
+    const { w, id, run, messages, attempt } = await submittedTable();
+    const { bookings } = w.store;
+    bookings.settle(bookings.get(attempt)!, "booked", "Friday at Plum.");
+    if (state === "cancelled")
+      bookings.settle(bookings.get(attempt)!, "cancelled", "Plum confirmed cancellation.");
+    w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+    await settle();
+    await run.finish(failed("Stopped"));
+    await w.restart(2);
+    await w.at(3 * 24 * 60);
+    expect(messages).toEqual([expect.stringContaining(state + ":")]);
+    expect(w.errors).toEqual([]);
+  },
+);
+
+test.each(["quiet", "other news", "reported"])(
+  "a lost response remains news after %s only if the owner wasn't told",
+  async (mode) => {
+    const { w, id, run, messages, attempt } = await submittedTable();
+    const { bookings } = w.store;
+    bookings.interrupted(attempt);
+    const receipt = w.store.nextReceipt(id)!;
+    w.store.received(id, receipt.evidenceId);
+    const message =
+      mode === "quiet"
+        ? undefined
+        : mode === "other news"
+          ? "Ana replied."
+          : "The table may already be booked.";
+    await run.finish({
+      ...saw("No answer"),
+      decision: {
+        revision: w.read(id).revision,
+        message,
+        reportedBookings: mode === "reported" ? [{ attempt, state: "checking" }] : undefined,
+        progress: { next: { kind: "waiting", for: "person", text: "Waiting on Plum" } },
+      },
+    });
+    expect(w.store.nextReceipt(id)).toBeNull();
+    w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+    await settle();
+    await w.restart(2);
+    w.store.bookings.recoverPages();
+    await w.at(3 * 24 * 60);
+    expect(messages).toEqual([
+      ...(message ? [message] : []),
+      ...(mode === "reported" ? [] : [expect.stringContaining("may have gone through")]),
+    ]);
+    expect(w.errors).toEqual([]);
+  },
+);
+
+test("the booking reported in a failed check isn't announced again after a stop", async () => {
+  const { w, id, run, messages, attempt } = await submittedTable();
+  const message = "I couldn't verify Friday's table. It may have gone through.";
+  await run.finish({
+    ...failed("No reply"),
+    decision: {
+      revision: w.read(id).revision,
+      message,
+      reportedBookings: [{ attempt, state: "checking" }],
+    },
+  });
+  expect(messages).toEqual([message]);
+  expect(w.store.bookings.get(attempt)?.reported).toBe("checking");
+  w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+  await settle();
+  await w.restart(2);
+  expect(messages).toEqual([message]);
+  expect(w.errors).toEqual([]);
+});
+
+test("a paid table reported by the site survives stop and restart in a single notice", async () => {
+  const { w, id, run, messages, attempt } = await submittedTable(true);
+  const { bookings } = w.store;
+  const result = await bookings.offer(run.objective).binding.invoke(
+    "booking_outcome",
+    {
+      attempt,
+      outcome: "booked",
+      payment: "bought",
+      verifiedBy: "mail",
+      evidence: "Plum confirmed Friday and the deposit.",
+    },
+    { toolCallId: "result" },
+  );
+  expect(result).toMatchObject({ recorded: "booked" });
+  w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+  await settle();
+  await run.finish(failed("Stopped"));
+  await w.restart(2);
+  expect(messages).toEqual([expect.stringContaining("booking and the EUR 20 payment")]);
+  expect(w.store.bookings.get(attempt)?.reported).toBe("booked");
+  expect(w.store.purchases.updates(id)).toHaveLength(0);
+  expect(w.errors).toEqual([]);
+});
+
+test("a reported reservation never gains a new interruption or deletion receipt", async () => {
+  const { w, id, attempt } = await submittedTable();
+  const { bookings } = w.store;
+  bookings.reported(id, [{ attempt, state: "checking" }]);
+  bookings.interrupted(attempt);
+  expect(bookings.get(attempt)?.notice).toBeNull();
+  expect(bookings.deletedReceipt(id)).toBeUndefined();
+  expect(w.store.nextReceipt(id)).toBeNull();
+});
+
+test("an interrupted site after deletion records only a generic warning", async () => {
+  const { w, id, attempt, run, messages } = await submittedTable();
+  startSession(w.ledger, "other");
+  beginDeletion(w.ledger, "other", "today")();
+  await settle();
+  w.store.bookings.interrupted(attempt);
+  await run.finish(failed("Stopped"));
+  expect(w.store.bookings.get(attempt)).toMatchObject({ notice: null, offer: null });
+  expect(messages).toEqual([expect.stringContaining("before the conversation was deleted")]);
+  expect(
+    w
+      .read(id)
+      .evidence.map((f) => f.text)
+      .join(" "),
+  ).not.toContain("plum.example");
+});
+
+test("reminding after deletion never reactivates a notice containing site details", async () => {
+  const { w, id, attempt } = await submittedTable();
+  const { bookings } = w.store;
+  bookings.interrupted(attempt);
+  const receipt = w.store.nextReceipt(id)!;
+  w.store.received(id, receipt.evidenceId);
+  bookings.remind(id, true);
+  expect(w.store.nextReceipt(id)).toBeNull();
+  bookings.remind(id, false);
+  expect(w.store.nextReceipt(id)?.evidenceId).toBe(receipt.evidenceId);
+});
+
+test("reporting the interrupted checkout in this check keeps the next planned date", async () => {
+  const { w, id, run, messages, attempt } = await submittedTable();
+  w.store.bookings.interrupted(attempt);
+  const message = "The table might already be booked. I’ll check the confirmation.";
+  await run.finish({
+    ...saw("Lost the reply"),
+    decision: {
+      revision: w.read(id).revision,
+      message,
+      reportedBookings: [{ attempt, state: "checking" }],
+      progress: { next: { kind: "wake", at: iso(60) } },
+    },
+  });
+  await w.restart(2);
+  expect(messages).toEqual([message]);
+  expect(w.runs).toHaveLength(1);
+  expect(w.read(id).nextWakeAt).toBe(iso(60));
+  expect(w.store.nextReceipt(id)).toBeNull();
+  expect(w.errors).toEqual([]);
+});
+
+test("an interrupted deposit and table get one stop notice without a writing model", async () => {
+  const { w, id, run, messages, offer } = await submittedTable(true);
+  w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+  await settle();
+  await run.finish(failed("Stopped"));
+  await w.restart(2);
+  expect(messages).toHaveLength(1);
+  expect(messages[0]).toContain("EUR 20");
+  expect(messages[0]).toContain(offer);
+  expect(w.store.purchases.updates(id)).toEqual([]);
+  expect(w.store.purchases.pending(id)).toHaveLength(1);
+  expect(w.errors).toEqual([]);
+});
+
+async function reportedTableWithPendingDeposit() {
+  const table = await submittedTable(true);
+  const { w, id, run, attempt } = table;
+  const { bookings } = w.store;
+  bookings.interrupted(attempt);
+  const message = "The table and deposit are unverified. Please check the bank prompt.";
+  await run.finish({
+    ...saw("Checking"),
+    decision: {
+      revision: w.read(id).revision,
+      message,
+      reportedBookings: [{ attempt, state: "checking" }],
+      paymentQuestion: true,
+      progress: { next: purchaseQuestion(message) },
+    },
+  });
+  const payment = bookings.get(attempt)!.payment!;
+  expect(bookings.get(attempt)?.reported).toBe("checking");
+  expect(table.messages).toEqual([message]);
+  return { ...table, payment, message };
+}
+
+test.each(["bought", "failed"] as const)(
+  "a later deposit result (%s) leaves the reported table unverified even after a stop",
+  async (state) => {
+    const { w, id, payment, message, messages } = await reportedTableWithPendingDeposit();
+    w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+    await w.at(1.01);
+    const follow = w.runs[1]!;
+    expect(follow.orderOnly).toBe(true);
+    expect(w.store.purchases.settle(id, payment, state)).toBe(true);
+    await follow.finish(failed("Cut off after checking payment"));
+    await w.restart(2);
+    expect(messages).toEqual([message, expect.stringContaining("reservation is still unverified")]);
+    expect(messages[1]).toContain(
+      state === "bought" ? "EUR 20 payment is confirmed" : "No EUR 20 charge",
+    );
+    expect(w.store.purchases.updates(id)).toEqual([]);
+    expect(w.errors).toEqual([]);
+  },
+);
+
+test("a payment-only check can report the table and deposit together and finish the goal", async () => {
+  const { w, id, payment, message, messages, attempt } = await reportedTableWithPendingDeposit();
+  await w.at(1.01);
+  const follow = w.runs[1]!;
+  expect(follow.orderOnly).toBe(true);
+  const { bookings, purchases } = w.store;
+  bookings.settle(bookings.get(attempt)!, "booked", "Reference PLUM");
+  expect(purchases.settle(id, payment, "bought")).toBe(true);
+  const confirmation = "Plum confirmed the table for two and the €20 deposit.";
+  const result = {
+    ...saw("Confirmed"),
+    decision: {
+      revision: w.read(id).revision,
+      message: confirmation,
+      reportedBookings: [{ attempt, state: "booked" as const }],
+      end: { state: "done" as const, result: { text: confirmation } },
+    },
+  };
+  expect(follow.postPurchase!(result)).toBeUndefined();
+  await follow.finish(result);
+  expect(w.errors).toEqual([]);
+  expect(w.read(id).state).toBe("done");
+  expect(bookings.get(attempt)?.reported).toBe("booked");
+  expect(w.store.nextReceipt(id)).toBeNull();
+  await w.restart(2);
+  expect(messages).toEqual([message, confirmation]);
+});
+
+test.each(["active", "stopped", "reported"])(
+  "a failed deposit does not undo a confirmed table (%s)",
+  async (phase) => {
+    const { w, id, run, messages, attempt } = await submittedTable(true);
+    const { bookings, purchases } = w.store;
+    const table = bookings.get(attempt)!;
+    expect(bookings.settle(table, "booked", "Plum confirmed Friday for two.")).toBe(true);
+    if (phase === "reported") bookings.reported(id, [{ attempt, state: "booked" }]);
+    expect(purchases.settle(id, table.payment!, "failed")).toBe(true);
+    if (phase === "stopped") {
+      w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+      await settle();
+    }
+    await run.finish(failed("Cut off after checking the bank"));
+    if (phase !== "reported") expect(w.store.nextReceipt(id)).toBeNull();
+    await w.restart(2);
+    expect(messages).toEqual([expect.stringContaining("No EUR 20 charge was made")]);
+    expect(messages[0]).toContain("reservation was confirmed");
+    expect(messages[0]).not.toContain("No order");
+    expect(w.store.bookings.get(attempt)).toMatchObject({ state: "booked", reported: "booked" });
+    expect(w.store.purchases.updates(id)).toEqual([]);
+    expect(w.errors).toEqual([]);
+  },
+);
+
+test.each(["cancelled", "absent"] as const)(
+  "a paid table that is %s reports only the payment as confirmed",
+  async (state) => {
+    const { w, id, run, messages, attempt } = await submittedTable(true);
+    const { bookings, purchases } = w.store;
+    const table = bookings.get(attempt)!;
+    if (state === "cancelled")
+      expect(bookings.settle(table, "booked", "Table confirmed.")).toBe(true);
+    expect(purchases.settle(id, table.payment!, "bought")).toBe(true);
+    expect(bookings.settle(bookings.get(attempt)!, state, "The venue has no table for us.")).toBe(
+      true,
+    );
+    await run.finish(failed("Lost the answer"));
+    expect(messages).toEqual(["The EUR 20 payment is confirmed."]);
+    expect(bookings.get(attempt)?.state).toBe(state);
+    expect(purchases.updates(id)).toEqual([]);
+  },
+);
+
+test("a stop waits for a single notice about the booked table and failed deposit", async () => {
+  const ready = Promise.withResolvers<string>();
+  const reports: string[] = [];
+  const { w, id, run, messages, attempt } = await submittedTable(
+    true,
+    async (_goal, _origin, text) => {
+      reports.push(text);
+      return ready.promise;
+    },
+  );
+  const { bookings, purchases } = w.store;
+  const table = bookings.get(attempt)!;
+  bookings.settle(table, "booked", "Table confirmed at Plum.");
+  purchases.settle(id, table.payment!, "failed");
+  w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+  await run.finish(failed("Paused"));
+  expect(reports).toEqual([expect.stringContaining("Table confirmed at Plum.")]);
+  expect(reports[0]).toContain("No EUR 20 charge");
+  expect(messages).toEqual([]);
+  expect(purchases.updates(id)).toHaveLength(1);
+  const message = "Plum confirmed the table, but the deposit failed.";
+  ready.resolve(message);
+  await settle();
+  await w.restart(2);
+  expect(messages).toEqual([message]);
+  expect(w.store.purchases.updates(id)).toEqual([]);
+  expect(w.errors).toEqual([]);
+});
+
+test("forgetting the dialogue clears the page offer without freeing the submitted attempt", async () => {
+  const { w, id, attempt, offer } = await submittedTable();
+  const turn = exchange(w.ledger, "today", offer, "I'll check.");
+  w.store.readDialogue(id, [{ sessionId: "today", id: turn }]);
+  expect(w.store.bookings.get(attempt)?.offer).toBe(offer);
+  excludeTask(w.ledger, "today", turn);
+  expect(w.read(id).isUnconfirmed).toBeFalsy();
+  expect(w.store.bookings.history(id)).toMatchObject([{ attempt, offer: null, state: "checking" }]);
+});
+
+test("the stop fallback keeps both the confirmed page booking and the open deposit", async () => {
+  const { w, id, run, messages, attempt } = await submittedTable(true, async () => {
+    throw new Error("No explanation available");
+  });
+  const { bookings } = w.store;
+  expect(bookings.settle(bookings.get(attempt)!, "booked", "Table confirmed at Plum.")).toBe(true);
+  w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+  await run.finish(failed("Paused"));
+  await w.restart(2);
+  expect(messages).toEqual([
+    expect.stringContaining("Check for a bank prompt now"),
+    expect.stringContaining("reservation was confirmed"),
+  ]);
+  expect(messages[1]).toContain("EUR 20 payment or guarantee may have gone through");
+  expect(messages[1]).not.toContain("Check for a bank prompt");
+  expect(w.store.purchases.pending(id)).toHaveLength(1);
+  expect(w.store.nextReceipt(id)).toBeNull();
+  expect(w.errors).toEqual([]);
+});
+
+test("reconciliation retries a failed stop post and preserves both the table and the deposit", async () => {
+  const ready = Promise.withResolvers<string>();
+  const { w, id, run, messages, attempt } = await submittedTable(true, async () => ready.promise);
+  const { bookings, purchases } = w.store;
+  const table = bookings.get(attempt)!;
+  bookings.settle(table, "booked", "Table confirmed at Plum.");
+  purchases.settle(id, table.payment!, "failed");
+  w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+  await run.finish(failed("Paused"));
+  const restore = w.refuseWrites("objective_bookings");
+  ready.resolve("Plum confirmed the table, but the deposit failed.");
+  await settle();
+  expect(w.errors.map(String).join(" ")).toContain("Disk full");
+  expect(messages).toEqual([]);
+  expect(purchases.updates(id)).toHaveLength(1);
+  restore();
+  await w.reconcile();
+  await w.reconcile();
+  expect(messages).toEqual(["Plum confirmed the table, but the deposit failed."]);
+  expect(purchases.updates(id)).toEqual([]);
+  expect(w.store.nextReceipt(id)).toBeNull();
+});
+
+test.each(["waiting", "restarted", "settled"])(
+  "the bank prompt precedes a slow stop report and never repeats (%s)",
+  async (phase) => {
+    const ready = Promise.withResolvers<string>();
+    const reports: string[] = [];
+    const { w, id, run, messages, attempt } = await submittedTable(
+      true,
+      async (_goal, _origin, text) => {
+        reports.push(text);
+        return ready.promise;
+      },
+    );
+    const { bookings } = w.store;
+    const table = bookings.get(attempt)!;
+    bookings.settle(table, "booked", "Table confirmed at Plum.");
+    w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+    await run.finish(failed("Paused"));
+    expect(messages).toEqual([expect.stringContaining("Check for a bank prompt now")]);
+    expect(messages[0]).toContain("EUR 20");
+    expect(reports[0]).toContain("Table confirmed at Plum.");
+    expect(reports[0]).not.toContain("Check for a bank prompt");
+    if (phase === "restarted") await w.restart(2);
+    if (phase === "settled") w.store.purchases.settle(id, table.payment!, "failed");
+    await w.reconcile();
+    expect(messages).toHaveLength(1);
+    ready.resolve("The table is booked at Plum.");
+    await settle();
+    if (phase === "settled") expect(reports.at(-1)).toContain("No EUR 20 charge");
+    expect(messages).toEqual([
+      expect.stringContaining("bank prompt"),
+      "The table is booked at Plum.",
+    ]);
+    expect(w.store.nextReceipt(id)).toBeNull();
+    expect(w.errors).toEqual([]);
+  },
+);
+
+test.each(["forget", "delete"])(
+  "a bank alert and the end of payment checks both reach the ledger after %s",
+  async (mode) => {
+    const { w, id, run, messages, attempt } = await submittedTable(true, async () => undefined);
+    const origin = w.read(id).origin!;
+    const { bookings } = w.store;
+    bookings.settle(bookings.get(attempt)!, "booked", "The table is booked.");
+    w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+    await run.finish(failed("Stopped"));
+    expect(messages[0]).toContain("Check for a bank prompt now");
+    if (mode === "forget") excludeTask(w.ledger, origin.sessionId, origin.id);
+    else beginDeletion(w.ledger, "notices", "today")();
+    await settle();
+    expect(w.read(id).isUnconfirmed).toBe(true);
+    expect(w.errors).toEqual([]);
+    expect(messages.at(-1)).toContain("Checks have stopped");
+    await w.reconcile();
+    await w.restart(2);
+    expect(messages.filter((m) => m.includes("Checks have stopped"))).toHaveLength(1);
+    expect(messages.filter((m) => m.includes("bank prompt"))).toHaveLength(1);
+    expect(w.errors).toEqual([]);
+  },
+);
+
+test("an interrupted checkout keeps the payment status when the stop writer fails", async () => {
+  const { w, id, run, messages, offer } = await submittedTable(true, async () => {
+    throw new Error("Writer offline");
+  });
+  w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+  await run.finish(failed("Paused"));
+  expect(messages).toEqual([
+    expect.stringContaining("bank prompt"),
+    expect.stringContaining(offer),
+  ]);
+  expect(messages[1]).toContain("EUR 20 payment or guarantee may have gone through");
+  expect(messages[1]).not.toContain("bank prompt");
+  expect(w.errors).toEqual([]);
+});
+
+test("the order report waits for the unresolved table while the writer explains the charge", async () => {
+  const ready = Promise.withResolvers<string>();
+  const { w, id, run, messages, attempt } = await submittedTable(true, async () => ready.promise);
+  const { bookings, purchases } = w.store;
+  const payment = bookings.get(attempt)!.payment!;
+  bookings.interrupted(attempt);
+  purchases.settle(id, payment, "bought");
+  w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+  await run.finish(failed("Paused"));
+  await w.restart(2);
+  expect(messages).toEqual([]);
+  expect(w.store.purchases.updates(id)).toHaveLength(1);
+  const message = "The deposit went through, but the table is still unverified.";
+  ready.resolve(message);
+  await settle();
+  expect(messages).toEqual([message]);
+  expect(w.store.purchases.updates(id)).toEqual([]);
+  expect(w.errors).toEqual([]);
 });

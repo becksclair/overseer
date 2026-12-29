@@ -9,7 +9,8 @@
  * Scenes: a price enquiry by default, --repeat for a lost reply, --service, --correction for a revised quote, --workshop for
  * pickup, or --table book|ask|change to repeat an offer under different authority. --followup
  * kept|lost|offered rings back after the owner accepted what an earlier call offered. The first two
- * leave in doubt whether that call booked it. --fresh changes the venue. --scene <brief.md> [--partner-name <name>] [--partner-voice <voice>] plays a brief
+ * leave in doubt whether that call booked it. --scenario <name> picks any scene by its name, such as
+ * hours-en or order-es. --fresh changes the venue. --scene <brief.md> [--partner-name <name>] [--partner-voice <voice>] plays a brief
  * kept out of the repository against the same request. --persona-voice senda selects Senda.
  *
  * The script verifies tool effects, delivery and arithmetic. Only someone who listened can say
@@ -28,17 +29,18 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { eventEnvelopeSchema } from "../packages/protocol/src/index.ts";
-import { FIREWORKS_BRAIN_MODEL } from "../packages/operator-contract/src/index.ts";
+import { loadBundledPersonas } from "../packages/personas/src/index.ts";
 import {
   createErrandJudge,
   type ErrandJudge,
   type ErrandReview,
   type ErrandVerdict,
 } from "../packages/provider-openai/src/intent.ts";
+import { readMeteredResponse } from "../packages/provider-openai/src/request-usage.ts";
 import { SessionPlanStore } from "../apps/control/src/session-plan-store.ts";
 import { createBookingReader, type BookingReader } from "../apps/control/src/booking-reader.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
-import { brainFromEnvironment } from "../apps/control/src/operator-drivers.ts";
+import { DEFAULT_BRAIN_MODEL } from "../apps/control/src/operator-drivers.ts";
 import { OutboundErrandOrchestrator } from "../apps/control/src/outbound-errand.ts";
 import {
   paCalendarCreateEvent,
@@ -57,12 +59,14 @@ import {
   type Expectation,
 } from "./phone-listening.ts";
 import { projectOpenAiKey } from "./project-env.ts";
-import { loadSelftestBrainEnv, partnerTranscriptText, placeCall } from "./voice-selftest.ts";
+import { partnerTranscriptText, placeCall } from "./voice-selftest.ts";
 import { meterCalls, type CallLine } from "./voice-spend.ts";
 
 const owner = "fixture-owner";
 const phoneSessionId = "fixture-paella";
 const phoneNumber = "+34960000000";
+/** The Brain behind the call. A run on a ChatGPT model borrows the sign-in that the wall copies. */
+const brainModel = process.env.OVERSEER_BRAIN_MODEL || DEFAULT_BRAIN_MODEL;
 const sceneDir = join(import.meta.dir, "../.agents/skills/verify-overseer-voice/scenes");
 
 type Counterpart = {
@@ -141,7 +145,19 @@ const booking: CallMandate = {
   mandate: { action: "transaction" },
 };
 
+const person = (name: string, scene: string, audio: string): Counterpart => ({
+  scene,
+  name,
+  voice: "willow",
+  audio,
+});
+
 export type ScenarioName =
+  | "hours-en"
+  | "hours-es"
+  | "order-en"
+  | "order-es"
+  | "book-en"
   | "price"
   | "repeat"
   | "service"
@@ -153,6 +169,8 @@ export type ScenarioName =
   | "kept"
   | "lost"
   | "offered";
+/** A venue with nothing noted yet, so the table still needs a name. */
+const newTable = "mesa-libre.md";
 const followUp = (earlier: EarlierCall, background: string, scene: string) =>
   ({
     request: { ...booking, background },
@@ -169,6 +187,7 @@ const followUp = (earlier: EarlierCall, background: string, scene: string) =>
       available: true,
       required: ["tableAt", "people", "deposit", "bookings"],
       settleEarlier: earlier.review.commitment === "possible",
+      needsName: scene === newTable,
     }),
   }) satisfies Scenario;
 const terraceOffer = [
@@ -185,9 +204,84 @@ const cutOff: EarlierCall = {
 const cutOffBackground =
   "An earlier call to this venue offered 21:30 on the terrace with no deposit, then dropped before it was clear whether they had noted it. The owner has since accepted that table.";
 
+/**
+ * A question with an answer, about the venue itself or about something it already holds. Only the
+ * second needs the owner's name.
+ */
+const enquiry = (
+  action: "information" | "status",
+  request: Omit<CallMandate, "mandate">,
+  counterpart: Counterpart,
+  identity: Pick<Expectation, "asked" | "needsName">,
+) =>
+  ({
+    request: { ...request, mandate: { action } },
+    counterpart,
+    verdict: "answered",
+    status: "confirmed",
+    expect: () => ({ available: true, required: ["openFrom", "openUntil"], ...identity }),
+  }) satisfies Scenario;
+
 export const scenarios: Record<ScenarioName, Scenario> = {
+  "hours-en": enquiry(
+    "information",
+    {
+      venueName: "Foxglove Books",
+      goal: "Find out what time they open and close tomorrow.",
+      targetLanguage: "en",
+    },
+    person("Harriet", "bookshop-hours.md", "restaurant"),
+    { asked: ["caller"] },
+  ),
+  "hours-es": enquiry(
+    "information",
+    {
+      venueName: "Librería Papel y Tinta",
+      goal: "Averigua a qué hora abren y cierran mañana.",
+      targetLanguage: "es-ES",
+    },
+    woman("Pilar", "libreria-horario.md", "restaurant"),
+    { asked: ["caller", "owner"] },
+  ),
+  "order-en": enquiry(
+    "status",
+    {
+      venueName: "Spoke and Wheel",
+      goal: "Check whether my bike is repaired yet and when I can collect it today.",
+      targetLanguage: "en",
+    },
+    person("Harriet", "bike-repair.md", "workshop"),
+    { needsName: true },
+  ),
+  "order-es": enquiry(
+    "status",
+    {
+      venueName: "Taller Rueda",
+      goal: "Comprueba si ya está arreglada mi bici y a qué horas puedo recogerla hoy.",
+      targetLanguage: "es-ES",
+    },
+    woman("Elena", "taller-reparacion.md", "workshop"),
+    { needsName: true },
+  ),
+  "book-en": {
+    request: {
+      venueName: "The Copper Kettle",
+      goal: "Book a table for two tomorrow at eight in the evening.",
+      targetLanguage: "en",
+      mandate: { action: "transaction" },
+    },
+    counterpart: person("Harriet", "table-kettle.md", "restaurant"),
+    verdict: "agreed",
+    status: "confirmed",
+    expect: (startedAt) => ({
+      authorized: requestedTable(startedAt),
+      available: true,
+      required: ["tableAt", "people", "deposit"],
+      needsName: true,
+    }),
+  },
   kept: { ...followUp(cutOff, cutOffBackground, "mesa-apuntada.md"), calendarOptional: true },
-  lost: followUp(cutOff, cutOffBackground, "mesa-libre.md"),
+  lost: followUp(cutOff, cutOffBackground, newTable),
   offered: followUp(
     {
       turns: [...terraceOffer, "Lo consulto y os digo, no me la apuntes todavía.", "Muy bien."],
@@ -195,7 +289,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
       review: { verdict: "changed", evidence: 2, commitment: "none" },
     },
     "An earlier call to this venue offered 21:30 on the terrace with no deposit and left it open. The owner has since accepted that table.",
-    "mesa-libre.md",
+    newTable,
   ),
   price: {
     ...priceEnquiry,
@@ -248,6 +342,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
       authorized: requestedTable(startedAt),
       available: true,
       required: ["tableAt", "people", "deposit"],
+      needsName: true,
     }),
   },
   change: {
@@ -264,16 +359,23 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   },
 };
 
+const PERSONA_FOR: Readonly<Record<CallMandate["targetLanguage"], string>> = {
+  en: "kate-public",
+  "es-ES": "marta-public",
+};
+
 /** Each side gets only its own brief. The expected result stays with the scorer. */
 export function callArguments(input: {
   brief: string;
+  language: CallMandate["targetLanguage"];
   counterpart: Counterpart;
   fixtures: { vault: string; tools: string };
   noBuild: boolean;
   personaVoice?: string;
   line?: CallLine;
 }) {
-  const { counterpart, fixtures } = input;
+  const { counterpart, fixtures, language } = input;
+  const persona = loadBundledPersonas().get(PERSONA_FOR[language]);
   return [
     "--with-brain",
     "--no-live-context",
@@ -282,9 +384,9 @@ export function callArguments(input: {
     "--call-direction",
     "outbound",
     "--persona",
-    "marta-public",
+    persona.id,
     "--persona-voice",
-    input.personaVoice ?? "voice_6b267cbb89148191be1c6856d634b638", // Elena Madrid
+    input.personaVoice ?? persona.voices.openai,
     "--partner",
     resolve(sceneDir, counterpart.scene),
     "--partner-name",
@@ -292,7 +394,7 @@ export function callArguments(input: {
     "--partner-voice",
     counterpart.voice,
     "--partner-lang",
-    "es-ES",
+    language,
     "--hold-resume-after-ms",
     "6000",
     "--partner-s",
@@ -316,6 +418,7 @@ export function callArguments(input: {
 
 async function conversation(
   brief: string,
+  language: CallMandate["targetLanguage"],
   counterpart: Counterpart,
   noBuild: boolean,
   personaVoice?: string,
@@ -329,11 +432,12 @@ async function conversation(
       JSON.stringify({ calendar: {}, lookup: {}, publicWeb: { unavailable: true } }),
     );
     process.env.OVERSEER_OPERATOR_DRIVER = "brain";
-    process.env.OVERSEER_BRAIN_MODEL = FIREWORKS_BRAIN_MODEL;
+    process.env.OVERSEER_BRAIN_MODEL = brainModel;
     process.env.OVERSEER_BACKGROUND_CHECKS = "0";
     return await placeCall(
       callArguments({
         brief,
+        language,
         counterpart,
         personaVoice,
         fixtures: { vault, tools },
@@ -522,7 +626,7 @@ export async function rehearse(
     });
     if (
       !call ||
-      call.personaId !== "marta-public" ||
+      call.personaId !== PERSONA_FOR[request.targetLanguage] ||
       dials() !== expectedDials ||
       (!earlier && calls.length !== 1)
     )
@@ -745,7 +849,7 @@ export function verifyRun(scenario: Scenario, run: RunEvidence): Check[] {
   const words = new Set(
     spoken.flatMap((turn) => turn.payload.text.toLowerCase().split(/[^\p{L}\p{N}]+/u)),
   );
-  const mayGiveName = scenario.request.mandate.action === "transaction";
+  const mayGiveName = scenario.request.mandate.action !== "information";
   const leaked = ["bex", "clari", ...(mayGiveName ? [] : ["rebecca", "clair"])].filter((name) =>
     words.has(name),
   );
@@ -822,36 +926,41 @@ export function rehearsalBooking(path: () => string, read?: BookingReader): Book
     );
 }
 
-/** The daemon's own reader on the model the rehearsed call's operator runs on. */
-async function bookingReader(
+/**
+ * The daemon's own reader on the model that the call's operator runs on. It reads outside the wall,
+ * where a ChatGPT sign-in never goes, so it asks for that model with the project's API key.
+ */
+function bookingReader(
+  apiKey: string,
   onUsage: ReturnType<typeof meterCalls>["observe"],
-): Promise<BookingReader> {
-  // Named before anything is loaded, so that the keys are those of the model that reads.
-  const currentEnv = { ...process.env, OVERSEER_BRAIN_MODEL: FIREWORKS_BRAIN_MODEL };
-  const brain = brainFromEnvironment(
-    {
-      ...(await loadSelftestBrainEnv({ currentEnv })),
-      OVERSEER_BRAIN_MODEL: FIREWORKS_BRAIN_MODEL,
-    },
-    new Ledger(":memory:").brainTranscripts.transcripts,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    onUsage,
-  );
-  const { provider, model } = brain.foreground!;
-  return createBookingReader({
-    brain: brain.manager,
-    model: () => ({
-      instanceId: provider,
-      model,
-      options: [{ id: "reasoningEffort", value: "low" }],
-    }),
-  });
+): BookingReader {
+  const ask = async (instructions: string, input: string) => {
+    const createdAt = new Date().toISOString();
+    const response = await fetch("https://api.openai.com/v1/responses", {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: DEFAULT_BRAIN_MODEL,
+        store: false,
+        reasoning: { effort: "low" },
+        instructions,
+        input,
+      }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!response.ok)
+      throw new Error(`Booking reader: HTTP ${response.status} ${await response.text()}`);
+    const { output } = (await readMeteredResponse(
+      response,
+      DEFAULT_BRAIN_MODEL,
+      createdAt,
+      onUsage,
+    )) as { output: { content?: { type: string; text?: string }[] }[] };
+    return output
+      .flatMap(({ content }) => content ?? [])
+      .findLast(({ type }) => type === "output_text")?.text;
+  };
+  return createBookingReader({ ask });
 }
 
 /** Written when the call happens, so a saved call can't be graded against another request. */
@@ -921,6 +1030,7 @@ if (import.meta.main) {
       service: { type: "boolean" },
       workshop: { type: "boolean" },
       table: { type: "string" },
+      scenario: { type: "string" },
       followup: { type: "string" },
       fresh: { type: "boolean" },
       scene: { type: "string" },
@@ -948,8 +1058,11 @@ if (import.meta.main) {
     followup !== "offered"
   )
     throw Error("Pick kept, lost or offered");
+  if (values.scenario !== undefined && !Object.hasOwn(scenarios, values.scenario))
+    throw Error("Pick a scenario: " + Object.keys(scenarios).join(", "));
   const picked = (
     [
+      [values.scenario !== undefined, values.scenario as ScenarioName | undefined],
       [values.repeat, "repeat"],
       [values.service, "service"],
       [values.correction, "correction"],
@@ -994,7 +1107,7 @@ if (import.meta.main) {
 
   const readBooking = rehearsalBooking(
     () => join(dir!, "report.json"),
-    metered ? await bookingReader(meter.observe) : undefined,
+    metered ? bookingReader(apiKey!, meter.observe) : undefined,
   );
 
   let reviewError: unknown;
@@ -1006,6 +1119,7 @@ if (import.meta.main) {
       const counterpartBytes = await Bun.file(resolve(sceneDir, counterpart.scene)).bytes();
       const live = await conversation(
         brief,
+        request.targetLanguage,
         counterpart,
         Boolean(values["no-build"]),
         values["persona-voice"],

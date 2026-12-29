@@ -429,6 +429,7 @@ import { ownerReads } from "./owner-reads.ts";
 import { ObjectiveMessages } from "./objective-messages.ts";
 import { chooseObjectiveTools } from "./objective-authority.ts";
 import { objectiveLookups } from "./objective-lookups.ts";
+import { GoalCalls, isGoalCall } from "./phone-errand-goal.ts";
 import { saveJobItem } from "./job-items.ts";
 import { type EndedWork, type MayWrite, OwnPosts } from "./own-posts.ts";
 import { codingEnd, codingResultSources, isEndToldByWatch } from "./worker-jobs.ts";
@@ -528,6 +529,7 @@ import {
   createFastmailCourierEmailSource,
   VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
 } from "./courier-delivery-matcher.ts";
+import { normalizeSpokenTokens } from "./phone-line-passphrase.ts";
 import {
   createPhoneTrustGate,
   redactLockedPhoneTranscriptSync,
@@ -1232,7 +1234,12 @@ export type OperatorRuntimeOptions = Omit<
     updateSessionInstructions?(
       voiceSessionId: string,
       content: string,
-      options?: { assistantName?: string; language?: VoiceLocale; sources?: Sources },
+      options?: {
+        assistantName?: string;
+        language?: VoiceLocale;
+        sources?: Sources;
+        withOpenWork?: boolean;
+      },
     ): boolean;
     /** Scrub a buffered in-memory dialogue turn so spoken passphrases never linger. */
     scrubDialogueTurn?(
@@ -4075,6 +4082,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     personaIdOverride?: string;
     voiceOverride?: string;
     errandId?: string;
+    goalRevisions?: Map<string, number>;
     skyphoneSkills?: LoadedSkyphoneSkill[];
   };
   const phoneTrustSessions = new Map<string, RegisteredPhoneTrustSession>();
@@ -4175,8 +4183,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     options.openAiRealtime?.ownerUnlocked?.(sessionId);
     options.openAiRealtime?.updateSessionInstructions?.(
       sessionId,
-      buildOwnerUnlockedHotSwapPrompt({ ownerPersona, locale }),
-      { assistantName: ownerPersona.displayName, language: locale, sources: [] },
+      buildOwnerUnlockedHotSwapPrompt({
+        ownerPersona,
+        locale,
+        timeZone: options.phoneTimeZone,
+      }),
+      {
+        assistantName: ownerPersona.displayName,
+        language: locale,
+        // The open work names its own.
+        sources: [],
+        withOpenWork: true,
+      },
     );
     const status = {
       type: "phone_auth_unlocked" as const,
@@ -5516,6 +5534,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     };
     resultsUnderWay.set(claimed.delegationId, claimed.sessionId);
     try {
+      // The operator may have drafted a reply under the old terms. Retire that handoff
+      // without giving its words to the voice, even when the owner edits during delivery.
+      const current = goalReplyCurrent(claimed.sessionId, claimed.taskId);
       const kept = await realtime.sendFunctionOutput({
         voiceSessionId: claimed.sessionId,
         providerSessionId: claimed.providerSessionId,
@@ -5525,7 +5546,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         outcomeKnownAt: outcomeKnownAt(claimed.sessionId, claimed.taskId, event.createdAt),
         onHeard,
         onTold: () => noteAnswerSaid(claimed.sessionId, claimed.taskId),
-        ...withNotesToHer(claimed.sessionId, output, [event.payload, ...repliesOf(task)]),
+        ...(current && !current()
+          ? { output: { status: "cancelled" } }
+          : {
+              ...withNotesToHer(claimed.sessionId, output, [event.payload, ...repliesOf(task)]),
+              isPending: current,
+            }),
         responseInstructions:
           controlPrompts(sessionLocale(claimed.sessionId)).terminalResultResponseInstructions +
           (openAi.owner === "android"
@@ -7141,6 +7167,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const { id } of sessions.iterate()) if (isOwnerThere(id)) return id;
   }
 
+  const bookings = ledger.objectives.bookings;
+  bookings.recoverPages();
   const purchases = ledger.objectives.purchases;
   const objectiveMessages =
     options.objectiveBrain && options.whatsappRead && options.whatsappCall
@@ -7161,6 +7189,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           objectiveMessages?.replies.pass(objective.id, receipt.receiptId, messageWakes);
         },
         offers: objectiveLookups({
+          bookings,
+          phone: () => outboundErrands,
           ...options.objectiveBrain,
           purchases,
           grants: ledger.objectives.grants,
@@ -9843,6 +9873,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
   };
   let outboundErrands: OutboundErrandOrchestrator | undefined;
+  function currentPhoneBrief(meta?: PhoneCallBootstrapMeta, original = meta?.outboundBrief) {
+    const update =
+      meta?.errandId &&
+      isGoalCall(meta.errandId) &&
+      outboundErrands?.goalCallCorrection(meta.errandId);
+    return update ? [original, update.brief].filter(Boolean).join("\n") : original;
+  }
+  function goalReplyCurrent(sessionId: string, delegatedId: string) {
+    const meta = phoneCallMeta.get(sessionId);
+    const errand = meta?.errandId;
+    if (!errand || !isGoalCall(errand)) return;
+    const revision = meta.goalRevisions?.get(delegatedId);
+    return () => revision === outboundErrands?.goalCallCorrection(errand)?.revision;
+  }
   const ownsOutboundErrands = !options.outboundErrands;
   const outboundErrandToolEnabled = Boolean(
     options.outboundErrands ||
@@ -11454,7 +11498,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               const currentPhoneMeta = phoneCallMeta.get(sessionId);
               const effectiveCallDirection: PhoneCallDirection =
                 callDirection ?? currentPhoneMeta?.callDirection ?? "inbound";
-              const effectiveOutboundBrief = outboundBrief ?? currentPhoneMeta?.outboundBrief;
+              const effectiveOutboundBrief = currentPhoneBrief(currentPhoneMeta, outboundBrief);
               const prefetch =
                 !existingConnection && isOwnerSession ? intent?.localityRequest : undefined;
               const lookup =
@@ -11864,6 +11908,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       validatedLessons: phoneLessons(effectiveCallDirection),
                       courierCheckAvailable: hasCourierCheck(sessionId, effectiveCallDirection),
                       outboundBrief: effectiveOutboundBrief,
+                      goalCall: isGoalCall(currentPhoneMeta?.errandId ?? ""),
                       ...(currentPhoneMeta?.inboundCallbackHint
                         ? { inboundCallbackHint: currentPhoneMeta.inboundCallbackHint }
                         : {}),
@@ -12030,6 +12075,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               if (recoveringMediaConnection && isPrivateConversation(sessionId))
                 keepHungUpCall(sessionId, recoveringMediaConnection, true);
               openAiConnections.set(sessionId, connection);
+              outboundErrands?.refreshGoalCall(sessionId);
               if (!call.replacedProviderSessionId) {
                 registerCallLeg(sessionId, connection);
                 askWaitingQuestion(sessionId);
@@ -12783,6 +12829,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   outboundErrands =
     options.outboundErrands ??
     new OutboundErrandOrchestrator({
+      goalCalls: new GoalCalls(bookings, ledger.phoneErrands),
+      ownerSession,
+      stopGoalCall(sessionId) {
+        const creation = creatingOpenAiCalls.get(sessionId);
+        if (creation) {
+          creation.ended = true;
+          creation.abort.abort();
+        }
+        const connection = openAiConnections.get(sessionId);
+        if (connection) closeOpenAiConnection(sessionId, connection, false);
+      },
       sessionPlans: sharedSessionPlans,
       judgeCallback: options.judgeCallback,
       judgeErrand: options.judgeErrand,
@@ -12814,7 +12871,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       reachesOwnerPhone: () => service.reachesPhone(),
       onFullLinePhone: (sessionId) => service.onFullLinePhone(sessionId),
       nowFollowup: () => options.nowFollowup?.(),
-      injectLiveCallContext: ({ phoneSessionId, brief, trust }) => {
+      injectLiveCallContext: ({ phoneSessionId, brief, trust, withdraws }) => {
         const conn = openAiConnections.get(phoneSessionId);
         if (conn?.state !== "ready") return;
         options.openAiRealtime?.addBackground?.({
@@ -12822,6 +12879,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           providerSessionId: conn.providerSessionId,
           brief,
           trust,
+          withdraws,
           restsOn: NOTHING,
         });
       },
@@ -13432,6 +13490,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         .filter(Boolean);
       // One that was typed on a device that is withheld or was Reset since is blank.
       const added = open.map(({ instruction }) => inOneLine(instruction)).filter(Boolean);
+      const current = goalReplyCurrent(task.sessionId, task.taskId);
+      if (current && !current()) return "dropped";
       const kept = await options.openAiRealtime.sendFunctionOutput({
         ...recipient,
         providerCallId: delegation.providerCallId,
@@ -13447,7 +13507,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         createResponse: false,
         sources: recordedSources(ledger.database, task.sessionId, task.taskId),
         request: requestOf(task.commandId, open),
-        isPending,
+        isPending: current ? () => current() && isPending?.() !== false : isPending,
         ...(output.status === "partial" && {
           beforeTold: () => noteWhatIsKept(recipient, task.taskId),
         }),
@@ -17435,6 +17495,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const delegationId = crypto.randomUUID();
     const delegatedTaskId = crypto.randomUUID();
     const commandId = crypto.randomUUID();
+    const meta = phoneCallMeta.get(voiceSessionId);
+    if (meta?.errandId && isGoalCall(meta.errandId)) {
+      const current = outboundErrands?.goalCallCorrection(meta.errandId);
+      if (current) (meta.goalRevisions ??= new Map()).set(delegatedTaskId, current.revision);
+    }
     const command: Extract<CommandEnvelope, { type: "TaskSteer" }> = {
       protocolVersion: 1,
       sessionId: call.voiceSessionId,
@@ -17768,7 +17833,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const capturedEntry =
       phoneTrustSessions.get(turn.voiceSessionId) ??
       lastLine(turn.voiceSessionId, turn.providerSessionId);
-    const lockedAtEnqueue = sessionAuthState(turn.voiceSessionId) === "owner_locked";
+    const isLineLocked = sessionAuthState(turn.voiceSessionId) === "owner_locked";
+    // A turn can begin on the locked line and end once it is open.
+    const lockedAtEnqueue = isLineLocked || turn.whileLocked === true;
     const externalAtEnqueue = sessionTrustTier(turn.voiceSessionId) !== "owner";
     const prior =
       phoneTurnQueues.get(turn.voiceSessionId) ?? capturedEntry?.saving ?? Promise.resolve();
@@ -17788,8 +17855,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         phoneTrustSessions.get(turn.voiceSessionId) === capturedEntry &&
         openAiConnections.get(turn.voiceSessionId)?.providerSessionId === turn.providerSessionId;
       let sanitizedText: string;
-      let forceExclude =
-        lockedAtEnqueue || externalAtEnqueue || !capturedEntry || turn.whileLocked === true;
+      let forceExclude = lockedAtEnqueue || externalAtEnqueue || !capturedEntry;
       if (turn.text.trim().length === 0) {
         sanitizedText = "";
       } else if (
@@ -17852,6 +17918,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return;
       } else if (lockedAtEnqueue || !capturedEntry) {
         sanitizedText = REDACTED_PASSPHRASE_MARKER;
+        // They can have asked for something as the line opened, and nobody acts on it. The passphrase
+        // may still have been checked when these words ended.
+        if (
+          capturedEntry?.gate.authState === "owner_unlocked" &&
+          turn.role === "user" &&
+          !ledger.hasEvent(turnId)
+        ) {
+          const rest = await capturedEntry.gate.sanitizeTranscript(turn.text);
+          if (normalizeSpokenTokens(rest.replaceAll(REDACTED_PASSPHRASE_MARKER, " ")).length)
+            jobAlerts.spokeWhileUnlocking(turn.voiceSessionId, turnId);
+        }
       } else {
         sanitizedText = await capturedEntry.gate.sanitizeTranscript(turn.text);
       }
@@ -18420,7 +18497,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const contextBlock = buildPhoneCallContextBlock({
         callDirection,
         courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
-        outboundBrief: meta?.outboundBrief,
+        outboundBrief: currentPhoneBrief(meta),
+        goalCall: isGoalCall(meta?.errandId ?? ""),
         ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
         locale,
         allowOwnerEscalation,
@@ -18480,7 +18558,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const contextBlock = buildPhoneCallContextBlock({
         callDirection,
         courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
-        outboundBrief: meta?.outboundBrief,
+        outboundBrief: currentPhoneBrief(meta),
+        goalCall: isGoalCall(meta?.errandId ?? ""),
         ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
         locale,
         allowOwnerEscalation,

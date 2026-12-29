@@ -10,7 +10,7 @@ import { HindsightSpeech } from "./hindsight-live.ts";
 import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { addDiagnosticSink, note } from "./diagnostic-note.ts";
 import { clearRuntimeSecrets, sanitize } from "./diagnostic-sanitize.ts";
-import { loadBundledPersonas } from "@overseer/personas";
+import { loadBundledPersonas, personaContracts } from "@overseer/personas";
 import {
   DEFAULT_PASSPHRASE_MAX_ATTEMPTS,
   DEFAULT_PASSPHRASE_WINDOW_MS,
@@ -1566,23 +1566,41 @@ describe("phone trust gate", () => {
 
     const personas = loadBundledPersonas();
     const ownerPersona = personas.get("sky");
-    const unlockedEn = buildOwnerUnlockedHotSwapPrompt({
-      ownerPersona,
-      locale: "en",
-      verificationCue: lockedGate.verificationCue,
-    });
-    const unlockedEs = buildOwnerUnlockedHotSwapPrompt({
-      ownerPersona,
-      locale: "es-ES",
-      verificationCue: lockedGate.verificationCue,
-    });
-    expect(unlockedEn).toContain(OWNER_VERIFICATION_SPOKEN_PHRASES.en);
-    expect(unlockedEs).toContain(OWNER_VERIFICATION_SPOKEN_PHRASES["es-ES"]);
+    // She greets the owner in her own words. Nothing gives her a line to announce it with.
+    for (const locale of ["en", "es-ES"] as const) {
+      const greeting = buildOwnerUnlockedHotSwapPrompt({ ownerPersona, locale });
+      expect(greeting).not.toContain(OWNER_VERIFICATION_SPOKEN_PHRASES[locale]);
+      expect(buildOwnerLockedVerificationPrompt({ locale })).not.toContain(
+        OWNER_VERIFICATION_SPOKEN_PHRASES[locale],
+      );
+    }
 
     const lockedPromptEn = buildOwnerLockedVerificationPrompt({ locale: "en" });
     const lockedPromptEs = buildOwnerLockedVerificationPrompt({ locale: "es-ES" });
-    expect(lockedPromptEn).toContain("NEVER speak the owner verification cue");
-    expect(lockedPromptEs).toContain("NUNCA pronuncies la señal de verificación");
+    expect(lockedPromptEn).toContain("NEVER say or hint that a passphrase was right");
+    expect(lockedPromptEs).toContain("NUNCA digas ni des a entender que la frase era correcta");
+
+    // She mishears while she is read something. So what is no secret goes in before the line opens,
+    // under the rules of the locked line, and is not read to her again when the owner starts to talk.
+    for (const [locale, assistant] of [
+      ["en", "sky"],
+      ["es-ES", "marta"],
+    ] as const) {
+      const locked = buildOwnerLockedVerificationPrompt({ locale });
+      const update = buildOwnerUnlockedHotSwapPrompt({
+        ownerPersona: personas.get(assistant),
+        locale,
+        timeZone: "Europe/Madrid",
+      });
+      const { openAiLiveCallRules, phoneFarewellRule } = personaContracts(locale);
+      for (const rules of [openAiLiveCallRules, phoneFarewellRule]) {
+        expect(locked).toContain(rules);
+        expect(locked.indexOf(rules)).toBeLessThan(locked.indexOf("1. "));
+        expect(update).not.toContain(rules);
+      }
+      expect(locked).not.toMatch(/Bex|Rebecca/u);
+      expect(update).toContain("Europe/Madrid (UTC");
+    }
 
     const publicContextEn = buildPhoneCallContextBlock({
       courierCheckAvailable: true,
@@ -1591,7 +1609,7 @@ describe("phone trust gate", () => {
       allowOwnerEscalation: false,
     });
     expect(publicContextEn).toContain("verify_expected_delivery");
-    expect(publicContextEn).toContain("NEVER speak the owner verification cue");
+    expect(publicContextEn).toContain("NEVER say or hint to a caller that they are verified");
 
     // Cooldown lockout prompt does not leak cooldown state or timer duration.
     const cooldownLockoutPrompt = buildOwnerLockoutPrompt({ locale: "en", reason: "cooldown" });
