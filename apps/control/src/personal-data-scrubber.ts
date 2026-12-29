@@ -136,10 +136,10 @@ const BACKTICK_OPEN_FENCE_RE = /^ {0,3}(`{3,})([^`]*)$/;
 const TILDE_OPEN_FENCE_RE = /^ {0,3}(~{3,})(.*)$/;
 const CLOSE_FENCE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 
-const PEM_PRIVATE_KEY_RE =
+export const PEM_PRIVATE_KEY_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g;
 
-const TOKEN_PATTERNS: readonly RegExp[] = [
+export const TOKEN_PATTERNS: readonly RegExp[] = [
   /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g,
   /\bsk_(?:live|test)_[A-Za-z0-9]{16,}\b/g,
   /\bpk_(?:live|test)_[A-Za-z0-9]{16,}\b/g,
@@ -151,7 +151,7 @@ const TOKEN_PATTERNS: readonly RegExp[] = [
   /\bop:\/\/[^\s"'`<>)}\]]+/g,
 ];
 
-const BEARER_TOKEN_RE = /\b(Bearer)[ \t]+[A-Za-z0-9._~+/-]{8,}=*/gi;
+export const BEARER_TOKEN_RE = /\b(Bearer)[ \t]+[A-Za-z0-9._~+/-]{8,}=*/gi;
 
 // Unicode horizontal whitespace (\t + all \p{Zs} spaces like NBSP \u00A0, narrow NBSP \u202F, thin space) and dashes.
 const HSPACE_OR_DASH =
@@ -578,7 +578,7 @@ export function stripForbiddenMarkdownSections(
   return { text, strippedSections };
 }
 
-function redactMultilineCodeLists(text: string): { text: string; count: number } {
+export function redactMultilineCodeLists(text: string): { text: string; count: number } {
   const lineEnding = text.includes("\r\n") ? "\r\n" : "\n";
   const lines = text.split(/\r?\n/);
   let inCodeList = false;

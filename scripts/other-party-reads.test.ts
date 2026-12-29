@@ -28,7 +28,7 @@ const apps = [
     tool: "read_email",
     says: {
       subject: "Your table",
-      body: "Booking reference QX-7741-LM. Verification code: 480216",
+      body: "Booking reference QX-7741-LM. Customer code 88421. Verification code: 480216",
     },
   },
   {
@@ -42,6 +42,11 @@ const apps = [
     says: { text: "Prefers the quiet room at the back" },
   },
 ] as const;
+/** The mail app has the whole calendar. The phone shares only a few days round its reading. */
+const appointments = {
+  tool: "list_calendar_events",
+  nextWeek: { title: "Dentist", start: "2026-03-10T09:00:00Z", end: "2026-03-10T10:00:00Z" },
+};
 const memory = "The owner cannot eat sesame";
 const goal = {
   title: "Get the internet connection repaired",
@@ -175,8 +180,17 @@ async function startDaemon() {
     syntheticConnector(
       plugin,
       plugin,
-      [{ name: tool, description: "Read it.", inputSchema: { type: "object" } }],
-      () => says,
+      [tool, ...(plugin === "fastmail-mcp" ? [appointments.tool] : [])].map((name) => ({
+        name,
+        description: "Read it.",
+        inputSchema: { type: "object" },
+      })),
+      (name, { after, before }) => {
+        if (name !== appointments.tool) return says;
+        const { nextWeek } = appointments;
+        const inRange = nextWeek.start >= String(after) && nextWeek.start < String(before);
+        return { events: inRange ? [nextWeek] : [] };
+      },
     ),
   );
   for (const connector of connectors) await connector.setup(home);
@@ -353,8 +367,17 @@ async function startDaemon() {
 
 type Call = Awaited<ReturnType<Awaited<ReturnType<typeof startDaemon>>["call"]>>;
 
-const connected = (call: Call, { plugin, tool }: (typeof apps)[number]) =>
-  call("read_connected_app", { plugin, server: plugin, tool, argumentsJson: "{}" });
+const connected = (
+  call: Call,
+  { plugin, tool }: { plugin: string; tool: string },
+  args: Record<string, unknown> = {},
+) =>
+  call("read_connected_app", {
+    plugin,
+    server: plugin,
+    tool,
+    argumentsJson: JSON.stringify(args),
+  });
 
 const onEitherCall = [
   "end_phone_call",
@@ -388,13 +411,18 @@ test("a call with somebody else reads what the typed chat reads, whoever placed 
 
       const [mail, whatsapp, notes] = apps;
       const email = (await connected(call, mail)).output;
-      expect(email).toContain("QX-7741-LM");
+      expect(email).toContain("QX-7741-LM. Customer code 88421.");
       // A stranger who calls gets no code out of her, so none is in front of her then.
       expect(email.includes("480216")).toBe(direction === "outbound");
       expect((await connected(call, whatsapp)).output).toContain("Make it five of us");
       expect((await connected(call, notes)).output).toContain("quiet room");
 
-      expect((await call("read_phone_calendar")).output).toContain("Pottery class");
+      const phone = (await call("read_phone_calendar")).output;
+      expect(phone).toContain("Pottery class");
+      expect(phone).not.toContain("Dentist");
+      const nextWeek = { after: "2026-03-09T00:00:00Z", before: "2026-03-14T00:00:00Z" };
+      const calendar = { plugin: mail.plugin, tool: appointments.tool };
+      expect((await connected(call, calendar, nextWeek)).output).toContain("Dentist");
       expect((await call("memory_recall", { query: "sesame" })).output).toContain(memory);
 
       const matters = (await call("read_open_matters")).output;

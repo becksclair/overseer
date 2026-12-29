@@ -2,12 +2,9 @@ import { outsideSources } from "@overseer/brain-operator";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { joinSources, type PhoneCallDirection, type Sources } from "@overseer/protocol";
 import { combineOperatorToolBindings } from "./external-phone-policy.ts";
-import {
-  applyAsyncScrubber,
-  type AsyncPersonalDataScrubber,
-  scrubPersonalDataValue,
-} from "./personal-data-scrubber.ts";
+import { applyAsyncScrubber, type AsyncPersonalDataScrubber } from "./personal-data-scrubber.ts";
 import { PUBLIC_WEB_FETCH_TOOL_NAME, type WebAddresses } from "./public-web-verify.ts";
+import { withoutSecrets } from "./secrets-left-out.ts";
 import { areOnly, KEPT_BY_OWNER, PUBLIC_KINDS } from "./source-labels.ts";
 
 const HER_ADDRESS =
@@ -31,7 +28,7 @@ export function readsOnCall(options: {
   web?: OperatorToolBinding | undefined;
   /** What the public web gave on this call. Private details must not leave in an address (ADR 0003). */
   addresses: WebAddresses;
-  /** On a call that came in, codes and other secrets are taken out of what the owner's sources say. */
+  /** On a call that came in, one-time codes, passwords and keys are marked as left out. */
   callDirection: PhoneCallDirection;
   /** The phrase that opens the owner's line. It never reaches the thread of somebody else's call. */
   scrub?: AsyncPersonalDataScrubber | undefined;
@@ -92,7 +89,7 @@ export function readsOnCall(options: {
       if (isWeb(name)) return result;
       // A server can repeat an address that she gave it. What the daemon read itself is as it stood.
       if (source !== "portable-mcp") addresses.read(data);
-      const shown = callDirection === "inbound" ? scrubPersonalDataValue(data) : data;
+      const shown = callDirection === "inbound" ? withoutSecrets(data) : data;
       return { ...fieldsOf(result), data: await withoutPhrase(shown) };
     },
   };

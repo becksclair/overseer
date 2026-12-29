@@ -4,6 +4,7 @@ import type { PhoneCallDirection } from "@overseer/protocol";
 import { z } from "zod";
 import { connectedReads } from "./connected-reads.ts";
 import { readsOnCall } from "./other-party-reads.ts";
+import { CODE_LEFT_OUT } from "./secrets-left-out.ts";
 import { WebAddresses } from "./public-web-verify.ts";
 
 const call = { toolCallId: "lookup" };
@@ -42,15 +43,20 @@ const mail = (data: unknown) =>
   }));
 
 test("a code reaches her on a call that she placed, and the owner's phrase on none", async () => {
-  const message = { text: `Verification code: 480216. Reference QX-7741-LM. ${PHRASE}` };
+  const message = {
+    text: `Verification code: 480216. Ticket code 4471920, customer DNI 12345678Z. ${PHRASE}`,
+  };
   const placed = JSON.stringify(await reads(mail(message)).invoke("read_mail", {}, call));
   const cameIn = JSON.stringify(
     await reads(mail(message), "inbound").invoke("read_mail", {}, call),
   );
   expect(placed).toContain("480216");
-  expect(placed).toContain("QX-7741-LM");
   expect(cameIn).not.toContain("480216");
-  for (const seen of [placed, cameIn]) expect(seen).not.toContain(PHRASE);
+  expect(cameIn).toContain(CODE_LEFT_OUT);
+  for (const seen of [placed, cameIn]) {
+    expect(seen).toContain("Ticket code 4471920, customer DNI 12345678Z.");
+    expect(seen).not.toContain(PHRASE);
+  }
 });
 
 test("a source that carries secrets is not read, and one cannot take the name of a control", async () => {
