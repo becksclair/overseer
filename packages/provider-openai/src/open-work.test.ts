@@ -205,6 +205,10 @@ const EN = [
     { state: "over", result: "It waits for you.", hasMoved: true },
     'over 2 minutes ago, and how it went is not known here. Before that, you were told: "It waits for you.".',
   ],
+  [
+    { state: "settled", saved: "The message to Nora was accepted for sending." },
+    'over 2 minutes ago. As it is now: "The message to Nora was accepted for sending.".',
+  ],
   [{ what: undefined }, `- Something private: ${RUNNING}.`],
   [{ at: ago(90 * 24 * 60 * 60) }, "asked for 90 days ago"],
 ] as const;
@@ -623,6 +627,7 @@ describe("what may only ask how things stand", () => {
 
   const DOOR = "Hold on, the door.";
   const BACK = "Here I am.";
+  const YES = "Yes.";
 
   /** A call on which the judge hears work in what is no talk, and can be asked what the list says. */
   async function judged(
@@ -660,8 +665,12 @@ describe("what may only ask how things stand", () => {
     const live = await call({
       openWork: () => [],
       finishedWork: () => [done()],
-      classify: async (request) =>
-        [DOOR, BACK].includes(request.dialogue.at(-1)!.text) ? "none" : classify(request),
+      classify: async (request) => {
+        const { text } = request.dialogue.at(-1)!;
+        if ([DOOR, BACK].includes(text)) return "none";
+        if (text !== YES) return classify(request);
+        return request.waitingTask ? "queue" : "delegate";
+      },
       onFunctionCall: async (input) => {
         startedAt = Date.now();
         live.calls.push(input);
@@ -729,30 +738,81 @@ describe("what may only ask how things stand", () => {
     },
   );
 
+  /** She has offered to hold something, which the daemon forgets once they speak of something else. */
+  const offering = async (options: Partial<LiveGatewayOptions> = {}) => {
+    const passed: string[] = [];
+    const c = await judged(LISTED, {
+      waitingTask: () =>
+        passed.length ? undefined : { state: "offered", instruction: FERRY, offerId: "offer" },
+      offerPassed: (_, id) => void passed.push(id),
+      openWork: () => (passed.length ? [] : [work({ state: "offered", at: undefined })]),
+      ...options,
+    });
+    return { ...c, passed };
+  };
+  const OFFERED = `- "${FERRY}": not started, you offered to hold it for later and she has not said yes.`;
+
   test.each(["with", "without"])(
-    "an offer that she made stays open while she answers from the list, %s a handoff",
+    "she still reads of an offer that these words end, %s a handoff, and a yes is a new request",
     async (how) => {
-      const passed: string[] = [];
-      const c = await judged(LISTED, {
-        waitingTask: () => ({ state: "offered", instruction: FERRY, offerId: "offer" }),
-        offerPassed: (_, id) => void passed.push(id),
-        openWork: () => (passed.length ? [] : [work({ state: "offered", at: undefined })]),
-      });
+      const c = await offering();
       c.they(SORTED);
       if (how === "with") c.handsOff("first");
       else c.she("Let me think.");
       await Bun.sleep(10_000);
-      expect(c.given().at(-1)).toContain("you offered to hold it for later");
-      expect([passed, c.calls]).toEqual([[], []]);
+      expect(c.given().at(-1)).toContain(OFFERED);
+      expect([c.passed, c.calls]).toEqual([["offer"], []]);
 
-      // What she then hands over is a new request, which ends it.
       c.takes();
-      c.handsOff("again");
+      c.they(YES);
+      c.handsOff("yes");
       await Bun.sleep(3_000);
-      expect(passed).toEqual(["offer"]);
-      expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: SORTED }]);
+      expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: YES }]);
     },
   );
+
+  test.each([
+    ["is still there after a quiet", "", true],
+    ["is gone if something was started in that quiet", YES, false],
+  ])("the offer that such words end %s", async (_, asks, isThere) => {
+    let isOpen = false;
+    const c = await judged(LISTED, {
+      judgeQuiet: async (dialogue) => dialogue.at(-1)!.text !== BACK,
+      waitingTask: () =>
+        isOpen ? { state: "offered", instruction: FERRY, offerId: "offer" } : undefined,
+      offerPassed: () => void (isOpen = false),
+      openWork: () => [
+        ...(isOpen ? [work({ state: "offered", at: undefined })] : []),
+        ...c.calls.map(() => work()),
+      ],
+    });
+    c.they(DOOR);
+    await Bun.sleep(5_000);
+    isOpen = true;
+    c.they(SORTED);
+    await Bun.sleep(10_000);
+    if (asks) c.they(asks);
+    await Bun.sleep(20_000);
+    expect([isOpen, c.calls.length]).toEqual([false, asks ? 1 : 0]);
+    expect(c.given().join()).not.toContain(knownWork);
+    c.they(BACK);
+    await Bun.sleep(5_000);
+    const told = c.given().join("\n");
+    expect(told).toContain(knownWork);
+    expect(told.includes(OFFERED)).toBe(isThere);
+  });
+
+  test("what she promises on such words is not lost", async () => {
+    const promises: unknown[] = [];
+    const c = await offering({
+      judgePromise: async (asked) => (promises.push(asked), true),
+    });
+    c.they("Did the vet reminder go in, and move it to six?");
+    c.she("It's in for five, and I'll move it to six for you right now.");
+    await Bun.sleep(20_000);
+    expect(promises).toHaveLength(1);
+    expect(c.calls).toMatchObject([{ name: "delegate_to_operator" }]);
+  });
 
   test.each([
     ["it cannot be read whether they are back", false],
@@ -833,6 +893,29 @@ describe("what may only ask how things stand", () => {
     await Bun.sleep(5_000);
     expect(c.given().join()).not.toContain(knownWork);
   });
+
+  test.each(["with", "without"])(
+    "a Reset while it is being read whether the quiet is over leaves nothing to say, %s a handoff",
+    async (how) => {
+      const c = await judged(LISTED, {
+        judgeQuiet: async (dialogue) => {
+          await Bun.sleep(5_000);
+          return dialogue.at(-1)!.text === DOOR;
+        },
+      });
+      c.they(DOOR);
+      await Bun.sleep(10_000);
+      c.they(SORTED);
+      if (how === "with") c.handsOff("first");
+      while (!c.lists.length) await Bun.sleep(100);
+      expect(c.given()).toEqual([]);
+      c.gateway.forgetConversation("session");
+      await Bun.sleep(20_000);
+      expect(c.given().join()).not.toContain(knownWork);
+      expect(c.given().join()).not.toContain(REMINDER);
+      expect(c.calls).toEqual([]);
+    },
+  );
 
   test("handed over in that quiet after all, she has it at once and not again after it", async () => {
     const c = await askedAside();
