@@ -594,7 +594,7 @@ test("only what she said since the outcome was known can have told it before the
       text,
       startMs: (startMs += 1_000),
       sources: [],
-      ...(heardFrom !== undefined && { heardFrom }),
+      ...(heardFrom !== undefined && { beganAt: heardFrom, heardFrom }),
     });
   let startMs = 0;
   const before = Date.now();
@@ -655,9 +655,15 @@ test.each([
   expect(c.work.coordinator.results.saidOnCall(MAC, c.helpers()[0]!.id)).toBe("yes");
 });
 
+/** What she says on a call that tells them what came of the approval. */
+const TELLS = "So, that is what came of it, and now you know all of it.";
+
 /** The owner is on a call on the phone. What she has to say goes out at once, and nobody hears it. */
 async function elsewhere() {
-  const c = await at();
+  // After the call it goes by what she said.
+  const c = await at({
+    judgeJob: async ({ said }) => ({ told: said.includes(TELLS), stands: "done" }),
+  });
   const pocket = await c.work.owner("pocket", "phone");
   const { epoch } = pocket.socket;
   await openCall(c.runtime, "pocket", epoch);
@@ -730,6 +736,15 @@ describe("a call on another device", () => {
     const [nudge] = nudges;
     const words = () => (typeof nudge!.content === "function" ? nudge!.content() : nudge!.content);
     expect([nudges.length, nudge!.follows, words()]).toEqual([1, id, about]);
+    c.runtime.recordVoiceTurn({
+      voiceSessionId: "pocket",
+      providerSessionId: "rtc_pocket",
+      role: "assistant",
+      text: TELLS,
+      startMs: 1_000,
+      sources: [],
+      heardFrom: Date.now(),
+    });
     onTold!();
     expect([isPending!(), note.isCurrent!(), words()]).toEqual([false, false, ""]);
     await c.hangUp();

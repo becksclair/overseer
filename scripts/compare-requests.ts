@@ -147,14 +147,15 @@ function otherSigns(ledger: Ledger): { work: Work; state: OpenWorkState }[] {
     `)
     .all();
   for (const { id } of jobs) {
-    if (!awaitsCodingEnd(database, id)) continue;
     const has = (table: string, where: string) =>
       tableExists(database, table) &&
       database.query(`SELECT 1 FROM ${table} WHERE job_id = ? AND ${where}`).get(id) !== null;
     // A goal that is over has its jobs stopped, and T3 has not said yet that they are.
+    const isAsking = has("coding_questions", "content <> '' AND request_id <> ''");
+    if (!awaitsCodingEnd(database, id) && !isAsking) continue;
     const state = has("coding_job_starts", "stopping = 1")
       ? "stopping"
-      : has("coding_questions", "content <> ''")
+      : isAsking
         ? "waits_for_answer"
         : "running";
     signs.push({ work: { kind: "coding", id }, state });

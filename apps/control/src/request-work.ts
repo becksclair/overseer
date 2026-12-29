@@ -189,11 +189,12 @@ function readCoding(
   // Only T3 knows whether its agent works. Here is known whether the owner still has to hear an end,
   // which is that of the request that wrote to it last, and of each that has not had one.
   const isTheirs = row.task === null || tasks.includes(row.task) || !end;
-  const isAtIt = row.state === "launching" || (isTheirs && awaitsCodingEnd(database, id));
   const { isAsking, isStopping } = tableExists(database, "coding_job_starts")
     ? database
         .query<{ isAsking: number; isStopping: number }, [string]>(`
-          SELECT EXISTS (SELECT 1 FROM coding_questions WHERE job_id = ?1 AND content <> '') AS isAsking,
+          SELECT EXISTS (SELECT 1 FROM coding_questions WHERE job_id = ?1 AND content <> ''
+              -- The one without an ID stands for what T3 has not said yet.
+              AND request_id <> '') AS isAsking,
             EXISTS (SELECT 1 FROM coding_job_starts WHERE job_id = ?1 AND stopping = 1) AS isStopping
         `)
         .get(id)!
@@ -203,6 +204,9 @@ function readCoding(
   // The goal that it is for was stopped, and its thread is told so.
   const over = CODING_ENDS[row.state] ?? (isStopping ? "stopped" : undefined);
   if (over) return { ...began, state: over, ...(end && end.state === over && end) };
+  // A question can outlast the run that asked it, but not the conversation.
+  const isOpen = awaitsCodingEnd(database, id) || (isAsking === 1 && row.isCurrent === 1);
+  const isAtIt = row.state === "launching" || (isTheirs && isOpen);
   if (isAtIt)
     return { ...began, state: !row.isCurrent ? "stopped" : isAsking ? "waiting" : "working" };
   return { ...began, state: "done", ...end };

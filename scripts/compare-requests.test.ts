@@ -60,6 +60,15 @@ const answered = (here: World, minutes = 2) => {
   };
 };
 
+function asksInCode(here: World): Work {
+  const task = answered(here)();
+  here.code("codes", task);
+  const key = "coding:codes:question";
+  shows(here, key, "needs_decision");
+  here.database.run("INSERT INTO coding_questions VALUES (?, 'codes', 'color', 'Which?')", [key]);
+  return task;
+}
+
 /** Work that is shown in some way, how its request stands, and how it does not. */
 const SHOWN: Record<string, [(here: World) => Work, RequestState, RequestState[]]> = {
   "a request that waits its turn": [({ ask }) => ask(), "asked", ["working", "done", "stopped"]],
@@ -180,23 +189,21 @@ const SHOWN: Record<string, [(here: World) => Work, RequestState, RequestState[]
   ],
   "a coding job with a question": [
     (here) => {
-      const task = answered(here)();
-      here.code("codes", task);
       awaitCodingEnd(here.database, { job_id: "codes", session_id: SESSION });
-      const key = "coding:codes:question";
-      shows(here, key, "needs_decision");
-      here.database.run("INSERT INTO coding_questions VALUES (?, 'codes', 'color', 'Which?')", [
-        key,
-      ]);
-      return task;
+      return asksInCode(here);
     },
+    "waiting",
+    ["working", "done"],
+  ],
+  "a coding job with a question that outlasts its run": [
+    asksInCode,
     "waiting",
     ["working", "done"],
   ],
   "a coding job that is done": [
     (here) => {
       const task = answered(here)();
-      const job = here.code("codes", task) as Work & { kind: "coding" };
+      const job = here.code("codes", task);
       clock(20);
       here.endCoding(job, { state: "done", text: "It is built" });
       shows(here, "coding:codes:run", "finished");
@@ -208,7 +215,7 @@ const SHOWN: Record<string, [(here: World) => Work, RequestState, RequestState[]
   "a coding job that broke": [
     (here) => {
       const task = answered(here)();
-      const job = here.code("codes", task) as Work & { kind: "coding" };
+      const job = here.code("codes", task);
       clock(20);
       here.endCoding(job, { state: "failed", text: "It broke" });
       shows(here, "coding:codes:run", "failed");

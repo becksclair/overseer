@@ -401,12 +401,15 @@ describe.each([
     since?.(work.ledger);
     expect((await hangUp()).status).toBe(200);
     await allChecked(at);
-    return { judged, items: inInbox(work.ledger) };
+    const inbox = work.ledger.phoneErrands.listInboxItems({ kind: "job_result" });
+    const isLoud = inbox.some(({ priority }) => priority !== "normal");
+    return { judged, items: inInbox(work.ledger), isLoud };
   }
 
   test("is in the inbox after the call if nobody spoke of it", async () => {
-    const { judged, items } = await saved(NORA);
+    const { judged, items, isLoud } = await saved(NORA);
     expect(items).toEqual([thing.shown]);
+    expect(isLoud).toBeTrue();
     expect(judged.map(({ result }) => result)).toEqual([NORA, thing.kept]);
   });
 
@@ -414,18 +417,31 @@ describe.each([
     expect((await saved(`${NORA} And that is done for the ${thing.name}.`)).items).toEqual([]);
   });
 
-  test("is there if they talked over her as she said it, and no judge takes that for heard", async () => {
-    const { judged, items } = await saved(`${NORA} And that is done for the ${thing.name}.`, {
-      spokenOver: true,
-    });
-    expect(items).toEqual([thing.shown]);
-    expect(judged.map(({ result }) => result)).toEqual([NORA]);
+  test("is there if they talked over her as she said it and nothing shows that they heard", async () => {
+    const { judged, items, isLoud } = await saved(
+      `${NORA} And that is done for the ${thing.name}.`,
+      { spokenOver: true },
+    );
+    // They have perhaps heard all of it, so it waits for them there and alerts nobody.
+    expect(items).toEqual([`${thing.shown}\n\n${NORA}`]);
+    expect(isLoud).toBeFalse();
+    // What they said next can show it, so the judge gets those words of hers, marked as such.
+    const call = [
+      { role: "assistant", text: expect.stringContaining(thing.name), isTalkedOver: true },
+    ];
+    const whole = [expect.stringContaining(thing.name)];
+    expect(judged).toMatchObject([
+      { result: NORA, said: [], call },
+      { result: NORA, said: whole },
+      { result: thing.kept, said: [], call },
+      { result: thing.kept, said: whole },
+    ]);
   });
 
-  test("is not if they had heard it on the call, and nobody asks again", async () => {
-    const { judged, items } = await saved(NORA, { isHeard: true });
-    expect(items).toEqual([]);
-    expect(judged.map(({ result }) => result)).toEqual([NORA]);
+  test("is there if only the call took it for told, and not if she said it as well", async () => {
+    expect((await saved(NORA, { isHeard: true })).items).toEqual([thing.shown]);
+    const told = `${NORA} And that is done for the ${thing.name}.`;
+    expect((await saved(told, { isHeard: true })).items).toEqual([]);
   });
 
   test("is there once if the result that they missed says it too", async () => {

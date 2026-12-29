@@ -11,6 +11,7 @@ import {
 } from "@overseer/protocol";
 import { ApprovedCardStore } from "./approved-cards.ts";
 import { awaitCodingEnd } from "./coding-ends.ts";
+import { awaitQuestionList, forgetCodingEnd } from "./worker-jobs.ts";
 import { Ledger } from "./ledger.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { linkWork } from "./main-conversation.ts";
@@ -222,6 +223,17 @@ describe("an entry stands as its work does", () => {
     expect(stateOf(job)).toEqual(["waiting"]);
     database.run("UPDATE coding_questions SET content = ''");
     expect(stateOf(job)).toEqual(["working"]);
+
+    // It can still ask once its run is over, and T3 does not always say whether it does.
+    forgetCodingEnd(database, job.id);
+    noteEnd(database, job, { state: "done", text: "Which color?" });
+    awaitQuestionList(database, job.id);
+    expect(stateOf(job)).toEqual(["done"]);
+    database.run("UPDATE coding_questions SET content = 'Which color?' WHERE request_id <> ''");
+    expect(stateOf(job)).toEqual(["waiting"]);
+    database.run("UPDATE coding_worker_jobs SET thread_generation = thread_generation + 1");
+    expect(stateOf(job)).toEqual(["done"]);
+    database.run("UPDATE coding_worker_jobs SET thread_generation = thread_generation - 1");
     database.run(
       "INSERT INTO coding_job_starts (job_id, task, started_from, stopping) VALUES (?, '', 'goal', 1)",
       [job.id],
@@ -326,7 +338,7 @@ describe("an entry is done only if nothing that was tried for it was left undone
 
   test("a coding job that was stopped, or can no longer be followed", () => {
     const { database, task, code, finish, stateOf } = handedOver();
-    const job = code("codes", task) as Work & { kind: "coding" };
+    const job = code("codes", task);
     clock(2);
     finish(task, "I handed it over");
     const ends = (["stopped", "manual"] as const).map((state, index) => {
@@ -345,7 +357,7 @@ describe("an entry is done only if nothing that was tried for it was left undone
 
   test("a coding job that ended badly by the account of its own thread", () => {
     const { database, task, code, finish, stateOf } = handedOver();
-    const job = code("codes", task) as Work & { kind: "coding" };
+    const job = code("codes", task);
     clock(2);
     finish(task, "I handed it over");
     clock(20);
@@ -635,7 +647,7 @@ describe("what came of a request", () => {
     const { ask, finish, code, database } = here;
     clock(0);
     const task = ask();
-    const job = code("codes", task) as Work & { kind: "coding" };
+    const job = code("codes", task);
     clock(1);
     finish(task, "I handed it over");
     // The inbox keeps only the beginning of this.

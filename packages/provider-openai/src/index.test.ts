@@ -1360,6 +1360,30 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("commentary")).toMatchObject([{ delegation_id: "item_1" }]);
   });
 
+  // Whether they heard it was never looked at here, so she must not be told that they did.
+  test.each([
+    ["en", "That work has now finished. You were given all of its answer before."],
+    ["es-ES", "Ese trabajo ya ha terminado. Ya se te había dado toda la respuesta."],
+  ] as const)(
+    "the end without more to say is that she was given it all (%s)",
+    async (language, said) => {
+      const live = harness({ intent: "delegate", timing: { workingNudgeMs: [] }, language });
+      await live.start();
+      live.say("Please check the branch.");
+      live.delegate("item_1");
+      await Bun.sleep(30);
+      await live.gateway.sendFunctionOutput({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        providerCallId: "item_1",
+        output: { status: "completed", earlierPartsTold: true, summary: "" },
+      });
+      expect(live.appends("commentary")).toMatchObject([
+        { content: expect.stringContaining(said) },
+      ]);
+    },
+  );
+
   test("the cancelled request and current saved state go to the voice separately from the result", async () => {
     const live = dialogueHarness({
       intent: "delegate",

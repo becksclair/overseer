@@ -373,7 +373,13 @@ const BUYS: Does = async ({ opens, asks, click }) => {
 async function shopping(looks: Does, buys: Does = BUYS, writesAfterMs = 0) {
   const shop = openShop();
   const work = await startTypedWork({
-    judgeJob: async () => ({ told: false, stands: "done" }),
+    // They have heard a part if she said how it begins.
+    judgeJob: async ({ result, parts = [result], said }) => {
+      const open = [...parts.keys()].filter(
+        (index) => !said.some((text) => parts[index]!.startsWith(text)),
+      );
+      return { told: !open.length, open, stands: "done" };
+    },
     jobAlertTiming: { seenWaitMs: 60, startDelayMs: writesAfterMs },
   });
   work.ledger.plugins.setPermissionTier("messenger", "full_access");
@@ -1238,6 +1244,15 @@ describe("a later look", () => {
       await at.order([spawn("Buy"), looksFirst, meanwhileAsks, looksAgain, "answers"]);
       await begun.promise;
       if (meanwhile === "heard") {
+        runtime.recordVoiceTurn({
+          voiceSessionId: "mac",
+          providerSessionId: "rtc_mac",
+          role: "assistant",
+          text: found,
+          startMs: 1_000,
+          sources: [],
+          beganAt: Date.now(),
+        });
         const { results } = coordinator;
         const [look] = at.looks();
         const answer = answerId(results.get(look!)!);

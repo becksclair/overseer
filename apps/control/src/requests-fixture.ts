@@ -152,7 +152,7 @@ export function on(ledger: Ledger) {
   const answer = (seq: number, decision = "It is blue") =>
     helpers.file(seq, { outcome: "answered", decision, reference: "the shed" }, []);
 
-  function code(id: string, task: Work, state = "open"): Work {
+  function code(id: string, task: Work, state = "open"): Work & { kind: "coding" } {
     database.run(
       `INSERT INTO coding_worker_jobs (job_id, session_id, thread_generation, namespace, project_id,
          instance_id, model, thread_id, state, created_at)

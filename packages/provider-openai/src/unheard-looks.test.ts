@@ -56,7 +56,10 @@ async function call(
     judgeScreen: async () => "screen",
     judgeOpenTurn: async (input) => (judged.push(input), isOpen()),
     judgeHeard: async (input) => {
-      judged.push(input);
+      // Whether they are leaving is read of their own words at every turn. All else counts.
+      const isTheirsAlone = input.dialogue.every(({ role }) => role === "user");
+      if (input.results.length || !isTheirsAlone || JSON.stringify(input).includes(SEEN))
+        judged.push(input);
       return { verdicts: input.results.map(() => "awaited" as const), mayBegin: true };
     },
     onVisualQuestion: (question) => void questions.push(question),
