@@ -114,7 +114,14 @@ export function readsOnCall(options: {
       if (!outside) return withoutPhrase(result);
       if (sourcesRead(outside) === "kept-out") return { kind: "denied", reason: SECRETS };
       if (isWeb(name)) return result;
-      return { ...outside, data: await withoutPhrase(outside.data) };
+      // A picture is bytes, in which there is no phrase to find, and scrubbing could break them.
+      const { images, ...words } = fieldsOf(outside.data);
+      if (images === undefined) return { ...outside, data: await withoutPhrase(outside.data) };
+      const scrubbed = await withoutPhrase(words);
+      return {
+        ...outside,
+        data: typeof scrubbed === "string" ? scrubbed : { ...fieldsOf(scrubbed), images },
+      };
     },
   };
 }

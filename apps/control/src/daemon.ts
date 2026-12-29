@@ -154,9 +154,11 @@ import { conversationOf } from "./script-sessions.ts";
 import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
 import { PhoneReadings } from "./phone-readings.ts";
 import { PhoneContacts } from "./phone-contacts.ts";
+import { PhoneFiles } from "./phone-files.ts";
 import { PhoneTexts } from "./phone-texts.ts";
 import {
   fcmPhoneRefresh,
+  fcmPhoneFiles,
   fcmPhoneTexts,
   fcmHandoffPush,
   fcmPhoneInboxPush,
@@ -956,6 +958,13 @@ async function startDaemon(
     brain.manager
       .unavailable(instanceId, model, AbortSignal.timeout(10_000))
       .catch(() => "unreachable" as const);
+  const phoneFiles = new PhoneFiles(
+    ledger.database,
+    (id) => phoneLineControl.deviceRole(id) === "full_line",
+    process.env.OVERSEER_FCM_PROJECT_ID
+      ? fcmPhoneFiles(process.env.OVERSEER_FCM_PROJECT_ID)
+      : undefined,
+  );
   const brainSubagents = new BrainSubagentCoordinator({
     ...(helperRepl.available && { nodeRepl: helperRepl }),
     brain: brain.manager,
@@ -981,6 +990,7 @@ async function startDaemon(
     allowResults: (voiceSessionId) => voice?.canHoldWorkerResults(voiceSessionId) === true,
     ownerCardNews: (voiceSessionId, generation) => voice?.ownerCardNews(voiceSessionId, generation),
     readUpload: async (voiceSessionId, id) => voice?.readUpload(voiceSessionId, id),
+    readPhoneFile: phoneFiles.handOver,
     notesFolder:
       process.env.OVERSEER_AMBIENT_VAULT_ROOT ?? process.env.OVERSEER_OBSIDIAN_VAULT_ROOT,
   });
@@ -1658,6 +1668,7 @@ async function startDaemon(
         ? fcmPhoneTexts(process.env.OVERSEER_FCM_PROJECT_ID)
         : undefined,
     ),
+    phoneFiles,
     ownerConnections: (current) => [
       connectedReads(brainSubagents, pluginMcpPool, current),
       ownerFiles(

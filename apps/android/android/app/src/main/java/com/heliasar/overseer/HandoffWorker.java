@@ -22,6 +22,7 @@ import com.google.android.gms.tasks.Tasks;
 import com.google.firebase.FirebaseApp;
 import com.google.firebase.messaging.FirebaseMessaging;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -31,6 +32,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 import okhttp3.OkHttpClient;
+import okhttp3.RequestBody;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -54,6 +56,9 @@ public final class HandoffWorker extends Worker {
     private static final class Network {
         static final OkHttpClient HTTP = new OkHttpClient.Builder().followRedirects(false)
             .callTimeout(15, TimeUnit.SECONDS).build();
+        /** A video on a slow connection takes longer. The computer waits no longer than this either. */
+        static final OkHttpClient FILES = HTTP.newBuilder().callTimeout(2, TimeUnit.MINUTES)
+            .readTimeout(30, TimeUnit.SECONDS).writeTimeout(30, TimeUnit.SECONDS).build();
     }
 
     public HandoffWorker(@NonNull Context context, @NonNull WorkerParameters params) {
@@ -142,6 +147,10 @@ public final class HandoffWorker extends Worker {
             SecureCredentialPlugin.DeviceConfig device = SecureCredentialPlugin.config(context, pairing);
             if (isKept(operation)) {
                 BooleanSupplier current = () -> !isStopped() && pairing.equals(SecureCredentialPlugin.pairing(context));
+                if (PhoneMedia.SYNC.equals(operation)) {
+                    PhoneMedia.run(context, current, new Files(device));
+                    return Result.success();
+                }
                 PhoneTexts.Transport computer =
                     (path, method, body) -> request(Network.HTTP, device, DEVICE + path, method, body);
                 if (PhoneContacts.SYNC.equals(operation)) PhoneContacts.run(context, current, computer);
@@ -265,13 +274,29 @@ public final class HandoffWorker extends Worker {
         return false;
     }
 
-    /** Texts and contacts, which the computer keeps a copy of. */
-    private static boolean isKept(String operation) {
-        return PhoneTexts.SYNC.equals(operation) || PhoneTexts.ARRIVED.equals(operation)
-            || PhoneTexts.LATER.equals(operation) || PhoneContacts.SYNC.equals(operation);
+    private record Files(SecureCredentialPlugin.DeviceConfig device) implements PhoneMedia.Computer {
+        @Override public JSONObject send(String path, String method, JSONObject body) throws Exception {
+            return request(Network.HTTP, device, DEVICE + path, method, body);
+        }
+
+        @Override public void upload(String path, JSONObject about, RequestBody file) throws Exception {
+            SecureCredentialPlugin.executeBytes(Network.FILES, device, DEVICE + path, "PUT", file, about).close();
+        }
+
+        @Override public InputStream download(String path) throws Exception {
+            return SecureCredentialPlugin.executeBytes(Network.FILES, device, DEVICE + path, "GET", null, null)
+                .body().byteStream();
+        }
     }
 
-    /** Texts and contacts wait for the computer for as long as it takes, with ever longer pauses. */
+    /** What the owner shares of texts, contacts and files. The computer has to hear of a change. */
+    private static boolean isKept(String operation) {
+        return PhoneTexts.SYNC.equals(operation) || PhoneTexts.ARRIVED.equals(operation)
+            || PhoneTexts.LATER.equals(operation) || PhoneContacts.SYNC.equals(operation)
+            || PhoneMedia.SYNC.equals(operation);
+    }
+
+    /** These wait for the computer for as long as it takes, with ever longer pauses. */
     private Result retryTransient() {
         if (isKept(getInputData().getString("operation"))) return Result.retry();
         int attempts = INBOX.equals(getInputData().getString("operation")) ? INBOX_ATTEMPTS : 4;
@@ -296,6 +321,7 @@ public final class HandoffWorker extends Worker {
         CalendarChanges.sync(context);
         PhoneTexts.forget(context);
         PhoneContacts.forget(context);
+        PhoneMedia.forget(context);
         MessageStoreChanges.sync(context);
         PhoneReading.forget();
         clearDirections(context);

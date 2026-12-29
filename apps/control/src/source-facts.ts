@@ -7,6 +7,7 @@ import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import { errandNotes } from "./live-context-briefing.ts";
 import { obsidianFindNotesToolName } from "./obsidian-read.ts";
 import { phoneContactsTool } from "./phone-contacts.ts";
+import { findPhoneFilesTool, openPhoneFileTool, saveToPhone } from "./phone-files.ts";
 import { phoneTextsTool, WHAT_TEXTS_ARE } from "./phone-texts.ts";
 import { ambientKinds, pluginSources } from "./source-labels.ts";
 
@@ -29,6 +30,7 @@ const OTHER_READERS: Readonly<Record<string, string>> = {
   read_phone_location: "phone location",
   [phoneTextsTool.name]: "text messages",
   [phoneContactsTool.name]: "contacts",
+  [findPhoneFilesTool.name]: "phone photos and files",
   read_errand_lists: "errand lists",
   find_files: "files",
   find_vault_notes: "notes",
@@ -53,6 +55,7 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   // They open one thing by its name or path, or only count.
   "list_connected_reads",
   "read_file",
+  openPhoneFileTool.name,
   "drive_doc_modified_time",
   "gmail_label_count",
   "obsidian_read_note",
@@ -113,6 +116,7 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "remove_watch_rule",
   "run_android_intent",
   "save_procedure",
+  saveToPhone.name,
   "save_reminder",
   "send_dtmf",
   "send_walking_directions_to_phone",

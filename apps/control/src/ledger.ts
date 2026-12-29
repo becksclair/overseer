@@ -194,6 +194,7 @@ import {
 import { migrateWatchRules } from "./watch-rule-store.ts";
 import { migrateJobAlerts } from "./job-alerts.ts";
 import { forgetPhoneContacts, migratePhoneContacts } from "./phone-contacts.ts";
+import { forgetPhoneFiles, migratePhoneFiles } from "./phone-files.ts";
 import { forgetPhoneTexts, migratePhoneTexts } from "./phone-texts.ts";
 import { migrateOwnWriting, readOwnWriting, writeOwnWriting } from "./own-writing.ts";
 import {
@@ -1908,6 +1909,11 @@ export class Ledger {
         migrateRequests(this.database);
         this.database.exec("PRAGMA user_version = 100");
       });
+    if (version < 101)
+      this.transaction(() => {
+        migratePhoneFiles(this.database);
+        this.database.exec("PRAGMA user_version = 101");
+      });
   }
 
   /** Returns false if the move failed. The ledger then keeps the version it had before. */
@@ -3063,6 +3069,7 @@ export class Ledger {
       this.database.query("DELETE FROM phone_readings WHERE device_id = ?").run(deviceId);
       forgetPhoneTexts(this.database, deviceId);
       forgetPhoneContacts(this.database, deviceId);
+      forgetPhoneFiles(this.database, deviceId);
       this.database.query("DELETE FROM android_handoff_tokens WHERE device_id = ?").run(deviceId);
       this.database.query("DELETE FROM android_handoffs WHERE device_id = ?").run(deviceId);
       this.database

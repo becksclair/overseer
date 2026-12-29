@@ -133,6 +133,15 @@ import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
 import { phoneReadNames, phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
 import { contactsUpdate, phoneContactsTool, type PhoneContacts } from "./phone-contacts.ts";
 import {
+  filesAnswer,
+  filesContent,
+  filesUpdate,
+  phoneFileReadNames,
+  saveToPhone,
+  type PhoneFiles,
+  type SaveToPhone,
+} from "./phone-files.ts";
+import {
   phoneAccess,
   phoneTextsTool,
   textsAnswer,
@@ -770,6 +779,7 @@ export type ControlServiceOptions = {
   phoneReadings?: PhoneReadings;
   phoneTexts?: PhoneTexts;
   phoneContacts?: PhoneContacts;
+  phoneFiles?: PhoneFiles;
   fetchLocalWeather?: typeof fetchLocalWeather;
   findPlaces?: Parameters<typeof createDeviceActions>[0]["search"];
   resolveArea?: typeof resolveArea;
@@ -962,6 +972,12 @@ export type ControlServiceOptions = {
     files: readonly string[],
     signal?: AbortSignal,
   ) => Promise<ShowFilesResult>;
+  /** Saves files to a phone of the owner's. */
+  saveToPhone?: (
+    task: { sessionId: string; taskId: string; onLine: boolean },
+    input: SaveToPhone,
+    signal?: AbortSignal,
+  ) => Promise<unknown>;
   /** Asks about the phone screen that the owner shares, on this call or on another one of theirs. */
   lookAtPhoneScreen?: (
     sessionId: string,
@@ -2996,6 +3012,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ledger.currentSessionConnection(data.sessionId)?.connectionEpoch === data.epoch,
     )?.[0];
   }
+  /**
+   * The owner's devices, from the one they are on. That is the one they ask from, else one whose app
+   * is open, else the one that was here last. A call on the assistant's own line has the phone that
+   * carries it, and the owner is somewhere else.
+   */
+  if (options.phoneFiles)
+    options.phoneFiles.ownersPhones = (sessionId) => {
+      const now = Date.now();
+      const open = [...clients.values()]
+        .toReversed()
+        .flatMap((data) =>
+          data.principal.kind === "device" && data.sessionChannel !== "phone_call"
+            ? [{ id: data.principal.deviceId, isAsking: data.sessionId === sessionId }]
+            : [],
+        );
+      const lately = [...deviceHttp.keys()].toSorted(
+        (a, b) => (lastHttpAtMs(b, now) ?? 0) - (lastHttpAtMs(a, now) ?? 0),
+      );
+      const asking = open.filter(({ isAsking }) => sessionId !== undefined && isAsking);
+      const others = [...open.map(({ id }) => id), ...lately].filter(isOwnerPhone);
+      return [...new Set([...asking.map(({ id }) => id), ...others])];
+    };
   const NO_PHONE: PhoneResult = {
     status: "unavailable",
     message: "Their phone is not connected. Overseer has to be open on it.",
@@ -4899,6 +4937,57 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return reply
           ? json(reply)
           : errorResponse("forbidden", "Active Android device authorization required", 403);
+      }
+      const filesMatch = /^\/v1\/android\/devices\/self\/files(?:\/(answer|[a-f0-9-]{36}))?$/.exec(
+        url.pathname,
+      );
+      if (filesMatch && options.phoneFiles) {
+        if (authenticated.kind !== "device" || !handoffs.active(authenticated.deviceId))
+          return errorResponse("forbidden", "Active Android device authorization required", 403);
+        const { deviceId } = authenticated;
+        const { phoneFiles } = options;
+        const part = filesMatch[1];
+        if (!part && request.method === "PUT") {
+          const update = filesUpdate.safeParse(await request.json().catch(() => undefined));
+          if (!update.success) return errorResponse("invalid_request", "Invalid access", 400);
+          const asked = phoneFiles.accept(deviceId, update.data);
+          return asked
+            ? json({ asked })
+            : errorResponse("forbidden", "Active Android device authorization required", 403);
+        }
+        if (part === "answer" && request.method === "POST") {
+          const answer = filesAnswer.safeParse(await request.json().catch(() => undefined));
+          if (!answer.success) return errorResponse("invalid_request", "Invalid files", 400);
+          phoneFiles.answer(deviceId, answer.data);
+          return new Response(null, { status: 204 });
+        }
+        const isOver = () => errorResponse("not_found", "Nobody waits for this any more", 404);
+        if (part && part !== "answer" && request.method === "GET") {
+          const content = phoneFiles.contentFor(deviceId, part);
+          return content
+            ? new Response(content, {
+                headers: {
+                  "Content-Type": "application/octet-stream",
+                  "Cache-Control": "private, no-store",
+                },
+              })
+            : isOver();
+        }
+        if (part && part !== "answer" && request.method === "PUT") {
+          if (!phoneFiles.awaits(deviceId, part)) return isOver();
+          let about;
+          try {
+            about = filesContent.parse(
+              JSON.parse(decodeURIComponent(request.headers.get("x-file-encoded") ?? "")),
+            );
+          } catch {
+            return errorResponse("invalid_request", "Invalid file", 400);
+          }
+          const bytes = await request.bytes();
+          return phoneFiles.deliver(deviceId, part, about, bytes)
+            ? new Response(null, { status: 204 })
+            : isOver();
+        }
       }
       const handoffMatch =
         /^\/v1\/android\/devices\/self\/handoffs(?:\/([a-f0-9-]{36})(\/ack)?)?$/.exec(url.pathname);
@@ -8722,6 +8811,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           phoneReadNames.has(name) ||
           name === phoneTextsTool.name ||
           name === phoneContactsTool.name ||
+          phoneFileReadNames.has(name) ||
+          name === saveToPhone.name ||
           name === googleDriveReadToolName ||
           name === googleContactsReadToolName ||
           name === skyCuaObserveToolName ||
@@ -8804,6 +8895,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         !phoneCallSession &&
         initialTrustTier === "owner";
       const showFiles = ownerRequest ? options.showFiles : undefined;
+      const savesToPhone =
+        ownerRequest && isPrivate && options.phoneFiles?.isThere() !== false
+          ? options.saveToPhone
+          : undefined;
       const lookAtScreen = ownerRequest && isPrivate ? options.lookAtPhoneScreen : undefined;
       const sceneHost = ownerVisuals
         ? options.voiceScenes?.(sessionId, expected.connectionEpoch, "android")
@@ -9212,6 +9307,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(ownerWeb?.tools ?? []),
           ...(placesTool ? [placesTool] : []),
           ...(showFiles ? [showInConversation] : []),
+          ...(savesToPhone ? [saveToPhone] : []),
           ...(lookAtScreen ? [lookAtPhoneScreen] : []),
           ...(memory?.tools ?? []),
           ...ownerTools.flatMap((group) => group?.tools ?? []),
@@ -9318,6 +9414,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const { taskId } = expected;
             const asked = { sessionId, taskId, onLine: unlocked };
             return showFiles(asked, input.data.files, call.signal);
+          }
+          if (savesToPhone && name === saveToPhone.name) {
+            const input = saveToPhone.inputSchema.safeParse(args);
+            if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
+            if (!jobContinues()) return denied;
+            const { taskId } = expected;
+            return savesToPhone({ sessionId, taskId, onLine: unlocked }, input.data, call.signal);
           }
           if (lookAtScreen && name === lookAtPhoneScreen.name) {
             const input = lookAtPhoneScreen.inputSchema.safeParse(args);

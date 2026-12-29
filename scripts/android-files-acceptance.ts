@@ -1,0 +1,225 @@
+/**
+ * Finds, opens and saves invented files on an emulator, through the app and the daemon's own
+ * service: the newest screenshot, a PDF by name, a scan, a photo by its place, and one that is saved
+ * and found again. The app is open, closed and asleep, the phone is offline, and Android allows all,
+ * some or none of it. No file that was there may change. No time decides whether it passes.
+ *
+ *   bun scripts/android-files-acceptance.ts emulator-5580 <debug.apk> [<folder for what was seen>]
+ *
+ * It clears the debug app and the shared files of the emulator, so it accepts nothing else.
+ */
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AndroidHandoffs } from "../apps/control/src/android-handoffs.ts";
+import { Ledger } from "../apps/control/src/ledger.ts";
+import {
+  findPhoneFilesTool,
+  openPhoneFileTool,
+  PhoneFiles,
+} from "../apps/control/src/phone-files.ts";
+import { createControlService } from "../apps/control/src/service.ts";
+import { until } from "../packages/test-support/src/index.ts";
+import { filesPhone } from "./android-files-phone.ts";
+import { HARBOUR, inventedFiles } from "./phone-files-fixture.ts";
+
+const [device = "", apk, seen] = process.argv.slice(2);
+const phone = filesPhone(device);
+if (!apk) throw new Error("Give the APK to test");
+
+const folder = await mkdtemp(join(tmpdir(), "overseer-files-"));
+const ledger = new Ledger(join(folder, "ledger.sqlite"));
+/** The last of the wakes. If one fails, so do those after it, and the script. */
+let wakes = Promise.resolve();
+let push = () => {
+  wakes = phone.wake();
+  wakes.catch(() => {});
+};
+let patience = 60_000;
+const phoneFiles = new PhoneFiles(
+  ledger.database,
+  undefined,
+  // A push only leaves the computer. What the phone makes of it is seen in its answer.
+  async () => push(),
+  () => AbortSignal.timeout(patience),
+);
+const service = createControlService({
+  ledger,
+  phoneFiles,
+  authenticate(request) {
+    const credential = request.headers.get("authorization")?.replace(/^Bearer\s+/iu, "") ?? "";
+    const found = ledger.authenticateAndroidDevice(credential);
+    return found ? { kind: "device", deviceId: found.deviceId } : false;
+  },
+  exchangeAndroidEnrollment: (request, environment) =>
+    ledger.enrollAndroidDevice(request, Date.now(), environment),
+});
+
+type Data = Record<string, any>;
+const took: Record<string, string> = {};
+async function ask(what: string, tool: { name: string }, args: object): Promise<Data> {
+  const start = performance.now();
+  const result = (await phoneFiles.bind().invoke(tool.name, args, { toolCallId: what })) as Data;
+  took[what] = `${Math.round(performance.now() - start)} ms`;
+  console.log(`${what}: ${took[what]}`);
+  return result.data ?? result;
+}
+const find = (what: string, args: object) => ask(what, findPhoneFilesTool, args);
+const look = (what: string, file: string, more = {}) =>
+  ask(what, openPhoneFileTool, { file, ...more });
+const names = (data: Data) => (data.files as Data[]).map(({ name }) => name).join(", ");
+function check(what: string, holds: unknown, got: unknown) {
+  if (!holds) throw new Error(`${what}: ${JSON.stringify(got)?.slice(0, 1_500)}`);
+}
+/** Keeps a picture as she got it, for a person to look at. */
+async function keep(name: string, { images }: Data) {
+  if (!seen) return;
+  await mkdir(seen, { recursive: true });
+  await writeFile(join(seen, `${name}.jpg`), Buffer.from(images[0].data, "base64"));
+}
+
+try {
+  await phone.online(true);
+  const { payload } = ledger.createAndroidEnrollmentTicket({
+    origin: `https://127.0.0.1:${service.port}/`,
+    displayName: "Test phone",
+  });
+  await phone.pair(apk, payload);
+  new AndroidHandoffs(ledger.database).register(ledger.androidDevices()[0]!.deviceId, "stand-in");
+  const files = await inventedFiles();
+  await phone.fill(files);
+  await phone.allow("all", true);
+  await phone.open();
+  await until(() => phoneFiles.isThere());
+  const before = await phone.everything();
+  check("The files are on the phone", before.size === files.length, [...before.keys()]);
+
+  const all = await find("everything, app open", {});
+  check("All are found", all.matching === files.length && all.moreAfterThese === 0, all);
+  check("Both are shared", all.phones[0].downloadsAndFiles === "shared", all.phones);
+  const camera = await find("photos by the time they were taken", { folder: "camera" });
+  check("The boat is the last one", names(camera) === "PXL_0003.jpg, PXL_0001.jpg", camera);
+  const age = Date.now() - Date.parse(camera.files[0].takenAt);
+  check("Its time", Math.abs(age - 95 * 60_000) < 30 * 60_000, camera.files[0]);
+  const shots = await find("newest screenshot", { type: "screenshot" });
+  check("The screenshot", names(shots) === "Screenshot_0002.png", shots);
+  const shot = await look("look at the screenshot", shots.files[0].file);
+  check("It is a picture", shot.images?.[0]?.mimeType === "image/jpeg", shot.reason);
+  await keep("screenshot", shot);
+
+  await phone.sleep();
+  const tickets = await find("a PDF by name, asleep in Doze", {
+    name: "Harbour ticket",
+    folder: "download",
+  });
+  check("The ticket", names(tickets) === "ticket-harbour-museum.pdf", tickets);
+  const ticket = await look("read the PDF", tickets.files[0].file);
+  check("Its words", String(ticket.text).includes("Booking HM-5521"), ticket);
+  await phone.wakeUp();
+
+  const scans = await find("a scan", { name: "storage" });
+  const scan = await look("look at the scan", scans.files[0].file);
+  check("A page as a picture", scan.pages === 1 && scan.images?.length === 1, scan.reason);
+  await keep("scan", scan);
+  const photos = await find("photos by place", { type: "picture", near: { ...HARBOUR, km: 1 } });
+  check("The boat", names(photos) === "PXL_0003.jpg" && photos.notLookedThroughYet === 0, photos);
+  const { latitude } = photos.files[0].place;
+  check("Its place", Math.abs(latitude - HARBOUR.latitude) < 0.001, photos.files[0]);
+  await keep("photo", await look("look at the photo", photos.files[0].file));
+
+  // The bytes go to the phone as they are and come back the same.
+  const door = files.find(({ path }) => path.endsWith("PXL_0001.jpg"))!;
+  const paper = files.find(({ path }) => path.endsWith("ticket-harbour-museum.pdf"))!;
+  const given = [
+    { name: "Jardín de Kate.jpg", mime: "image/jpeg", bytes: door.bytes },
+    { name: "Plan.pdf", mime: "application/pdf", bytes: paper.bytes },
+  ];
+  const start = performance.now();
+  const saved = (await phoneFiles.save(given, {})).files as Data[];
+  took["save two files"] = `${Math.round(performance.now() - start)} ms`;
+  check(
+    "Both are saved",
+    saved.every((file) => file.saved === true),
+    saved,
+  );
+  check(
+    "In the gallery and in Downloads",
+    saved[0]!.folder.startsWith("Pictures/") && saved[1]!.folder.startsWith("Download"),
+    saved,
+  );
+  const again = await find("what was saved", { name: "jardin kate" });
+  check("Found again", again.files[0]?.file === saved[0]!.file, again);
+  const back = await phoneFiles.whole(again.files[0].file);
+  check("The same bytes", Buffer.from(back.content.bytes).equals(door.bytes), back.content.file);
+  const second = (await phoneFiles.save([given[1]!], {})).files as Data[];
+  check(
+    "Nothing is replaced",
+    second[0]!.saved === true && second[0]!.file !== saved[1]!.file,
+    second,
+  );
+  const after = await phone.everything();
+  check("Three more", after.size === before.size + 3, [...after.keys()]);
+  for (const [path, hash] of before) check(`${path} is unchanged`, after.get(path) === hash, path);
+
+  await wakes;
+  await phone.allow("all", false);
+  await phone.wake();
+  const onlyPhotos = await find("photos without all files access", {});
+  check("The PDFs are not there", !names(onlyPhotos).includes("ticket-harbour"), onlyPhotos);
+  check("The photos are", names(onlyPhotos).includes("PXL_0003.jpg"), onlyPhotos);
+  check(
+    "And why",
+    String(onlyPhotos.phones[0].downloadsAndFiles).includes("Android has not"),
+    onlyPhotos,
+  );
+  check(
+    "With their place",
+    photos.files[0].place && onlyPhotos.files.some((file: Data) => file.place),
+    onlyPhotos,
+  );
+
+  await wakes;
+  await phone.allow("picked", false);
+  await phone.wake();
+  const picked = await find("only what the owner picked", {});
+  check(
+    "That it is only some",
+    String(picked.phones[0].photosAndVideos).includes("picked"),
+    picked,
+  );
+  check("The others are not there", !names(picked).includes("PXL_0003.jpg"), picked);
+
+  await wakes;
+  await phone.allow("none", false);
+  await phone.wake();
+  const none = await find("nothing allowed", {});
+  check("Unknown, not missing", none.files === "unknown", none);
+  const kept = (await phoneFiles.save([{ ...given[0]!, name: "Still saved.jpg" }], {}))
+    .files as Data[];
+  check("Saving needs no permission", kept[0]!.saved === true, kept);
+
+  await wakes;
+  await phone.allow("all", true);
+  await phone.wake();
+  await phone.online(false);
+  await phone.adb("reverse", "--remove-all");
+  // A push does not reach a phone that is offline.
+  push = () => {};
+  patience = 5_000;
+  const offline = await find("offline", {});
+  check("The reason", String(offline.reason).includes("did not answer"), offline);
+
+  console.log(
+    JSON.stringify(
+      { android: await phone.shell("getprop ro.build.version.release"), took },
+      null,
+      2,
+    ),
+  );
+} finally {
+  await phone.wakeUp().catch(() => undefined);
+  await phone.online(true).catch(() => undefined);
+  await service.close();
+  ledger.close();
+  await rm(folder, { recursive: true, force: true });
+}
