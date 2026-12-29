@@ -94,6 +94,7 @@ When the owner pauses, the model that Kate runs on for calls gets her own prompt
 - `not listed`, when they want something stopped that has no entry. She looks for it where such things are kept, and stops nothing else instead.
 - Nothing, for talk. This is most turns.
 - Two marks: that they are leaving, and that they want quiet, have stepped away for a moment or have turned to someone else.
+- `later`, on a new or an open entry: they want this one done now and told later (section 4).
 
 **What the voice answers by itself can be cut off too.** For "what have I got on today?" she has the plans before her, nothing is started and no entry exists, so nothing would remember the question when the owner speaks into her answer. Code marks in the conversation where her voice was cut off and where the owner's words lie over hers. If the answer is still owed, the reading makes it an entry with what is missing. It goes out by the one rule, and it stands in the app if the call ends first. Mostly the owner has what they wanted, and then nothing is made of it. A sound such as "mm-hm" or "oh" is no question.
 
@@ -128,20 +129,27 @@ In a slow spell 30 of 629 readings on Terra took longer than 12 s, in 20 of 32 c
 - Requests that depend on each other keep their order through `after`.
 - A stop or correction goes to one ID. It cannot touch another entry, **also when both are being done in the same turn or by the same helper.** That run is then told what is no longer wanted and goes on. Only a run with nothing left to do is ended. In two recent lab calls, dropping one question also stopped the change of a reminder. In one of them the reminder stayed wrong, although she had said that she was fixing it.
 - A finished helper reports to its entry. It does not wait for its neighbors.
+- **A question to the owner is not a result.** On ten pairs of live calls three questions stood as "done" in the app on the new path, and five on today's. Two of the three were the notes for the voice that are described below. In one call on today's path the owner then named her station, the words were read 40 s later as nothing to do, and the train was never looked up. So whoever does the work says which of the two a message is, as a field and not by its wording. A question sets the entry to "waits for an answer" and stands there as it was asked. The owner's answer is a `change` to that entry, and the work goes on with it. Until then the entry is open, in the app and in what she says at the goodbye.
 - **A correction goes to the work together with what that work has already made.** In a live call the owner asked for a draft and gave the details a moment later. The reading was right: one entry, then a `change` to it, and the same helper got the correction. But the first draft was saved by then, nobody told the helper that it was to be replaced, and it saved a second one beside it. So the entry records what was made, from receipts, and a `change` or a `stop` hands that on as a fact: this stands already, and this is what they want now. What to do about it stays with whoever does the work: change it, replace it or, if the owner wants both, keep it. If something earlier still stands at the end, the entry shows it.
 - **News of an entry that was stopped is dropped, and news of one that was changed is written anew,** as long as the voice has not been given it.
+
+**What is to be left somewhere is done only once it stands there.** The owner asks for a message that they will send later. In 13 pairs of live calls 2 of 10 such messages on the new path, and 4 of 11 on today's, were never saved: the text was only in the answer of the work, or only spoken. In some of these she spoke of the draft as if it were there. So a draft, a reminder or a saved wish is done with the receipt in `made`, and not with a sentence about it. Without the receipt the entry stays open and goes back to the work once. If it cannot be saved, the entry says so and shows the text, and she says the same.
+
+**Nothing is handed back to the voice to answer.** Today the operator may leave a question to the voice when only the call holds the owner's calendar, inside a tag that the owner does not see. In two of ten live calls the new path did that, and the question itself was filed as the finished answer. The app said "done", nobody had looked, and in one goodbye she promised news that could no longer come. On this path Kate at work reads the calendar of the call herself, with the tool that exists for it, and is told of no such tag. An answer without a word for the owner is no answer: the entry stays open.
 
 No new kind of worker or slot is added.
 
 ### 4. Telling a result
 
-**Kate writes the news herself,** from the exact findings, with the list in view. She starts as soon as the finding is there, and needs 1.6 s at the median and 2.0 s at the 90th percentile. No separate step rewrites it. The voice gets her text and says it. In a silence it begins 0.6 s later.
+**Kate writes the news herself,** from the exact findings, with the list in view. She starts as soon as the finding is there, and needs 1.6 s at the median and 2.0 s at the 90th percentile. No separate step rewrites it. If several things wait and there is room for only one, such as in a goodbye, she puts what went wrong or needs the owner before what went well. That is her judgment and not a rule in code. The voice gets her text and says it. In a silence it begins 0.6 s later.
 
 **One rule decides when.** A result goes to the voice when the owner is not speaking, their voice ended at least 1.5 s ago, and everything they said has been read. The mark for quiet always holds it. The mark for leaving holds it only while nobody speaks, so that a result which is ready can still go into her goodbye.
 
 Apart from the mark for leaving, it makes no difference to this rule whether she is speaking. So an "espera" that the owner says into her turn holds a result back like any other words. **While the owner speaks nothing of the list goes to the voice:** no result, no cue, no status. The hum and the "still working" cues are for silences only. Notes on tone and from memory keep their present times. Two counts, over 46 and 51 recorded calls that partly overlap, found that no kind of message sets off more starts over the owner than chance.
 
 **While the owner wants quiet, nothing at all goes to her,** notes on tone and from memory included. They wait until the owner is back. In ten one-sided probes each, a result that landed after "wait" or "espera" made her break the quiet in 9 when it was given to be said, in 8 when it was given only silently, and in none when it was held. Then she told it in all ten, 3 to 11 s after the owner was back. **One line is the exception:** that they are not listening right now, and only when she already holds a result (below). In ten sessions with it she kept the result each time, said nothing more until the owner was back, and then told it. In ten without it she told it into the empty room six times (p = 0.01).
+
+**A wish about when to be told changes only that.** With "look it up, but don't tell me yet" the work begins at once and its result is written to the list in full. If the owner wants quiet altogether, that is the mark above. If the wish concerns one result, the entry is marked `later`, and nothing of that result goes to the voice until a reading takes the mark off again: they ask for it, or what they wanted to wait for has come. If the call ends first, the row stands in the app, without a notification. Whoever does the work never learns of the wish. On today's path the helper took such words as meant for itself, and returned nothing or held the result back. `later` has not been measured yet.
 
 **The list is her only source of news about what was asked.** On a call with the new path four side channels of today are shut: the results of background workers among the background facts, the receipts that something is "already done", "you were given this 12 seconds ago", and the replayed dialogue. The first calls with the prototype still had them. In one, such a receipt went in while the owner had stepped away, and four seconds later she told the news to nobody.
 
@@ -525,15 +533,22 @@ These cases must pass before the flag stays on:
 - leaving in a run of short phrases, and speaking again while the line closes
 - a pause the owner asks for, with a result that comes during it and is in the app at once
 - an interruption, and "wait", "espera" or "go ahead", while a result is ready: she stops, waits, answers what was said last, and then tells it
-- a goodbye, a "be quiet" and a "forget it" while a result waits, each before the reading of it has finished. "Oh wait, one more thing" after the goodbye.
+- a goodbye, a "be quiet" and a "forget it" while a result waits, each before the reading of it has finished, with that reading 0.5 s and 2 s late. The same where the quiet ends and the result has just come in. "Oh wait, one more thing" after the goodbye.
+- "don't tell me yet", said with a request, while the work runs and once the result is there: the work goes on to its end, the result is in the list in full, the other results are told as usual, and this one is told when they ask
 - the owner steps away just after she was given a result
+- **two results wait while the owner jokes, says "hang on" and leaves without a pause of 1.5 s in between,** in both languages. Neither result goes to her before "hang on" has been read, she says nothing about them while the owner is away, and tells them once they are back. The same with the first result 3, 8 and 12 s old when they say it, so that a shorter wait, if one is ever adopted, is tried at its weak point.
 - **words of the owner over a telling,** in both languages: a laugh, "lovely" or "thanks" (they have it); "wait, what?" (not); the end of their own sentence over her first words, with the fact in those words (not) or later in the turn (they have it); "lovely" and then "wait, what?" (not); a second overlap while the first is being read (only the first is judged); a sentence that has begun and not ended (open); a sound that the end of the call cuts off (open); told again later in a turn nobody spoke over (they have it, by that turn alone); two results in one turn, one clear and one not (each by itself); something of their own over it (not); a reading that fails, comes late or falls into a new connection (open)
+- the owner asks again about something that a `got it` has folded: she tells it in full, from the result in its row
 - a result that she tells only after the owner has gone on speaking for longer than 8 s: it counts as told
 - an answer of her own, with no entry, in which the owner cuts in: it is brought to an end or stands in the app. The same with "mm-hm" or "oh", which makes no entry.
 - a question of hers that the owner hands back, and one that she could have looked up
+- a question about a day that only the calendar of the call covers: she reads it there and answers, and nothing is left to the voice. The same when a lookup beside it fails, and when a helper asks for something that the calendar has.
+- a question of the work, and the owner's answer to it a minute later, between two other things: the work goes on with it. The same question, never answered: open in the app, without any markup, and not called finished in the goodbye.
 - a draft that is changed more than once: one draft, and its row shows the last words of it, whatever the last answer said
 - a reminder that went off while they were speaking about it: the row says so
 - a goodbye with nothing left to tell: no recap is set off by our own notes
+- a goodbye with room for one sentence, one open problem and one finished item: the problem comes first
+- a message to be sent later, and the work only writes its text: the entry stays open until a draft is there or it says why none could be saved
 - two hand-offs open and one result told. A question she cannot answer, handed over while other work runs and while none does, without going round in circles.
 - three results at once while a quick move is being made, and what that adds to the wait
 - one or two minutes of waiting, which are not silent
@@ -545,6 +560,7 @@ These cases must pass before the flag stays on:
 - a short "wait", "forget it" or "bye" with real detection at the microphone and words that come late
 - how quickly she answers again once the owner lets go
 - the two of them joke over each other: she laughs and reacts as freely as today
+- the owner begins a memory, she cuts in, and they say only something short and sad: she notices that it was left unfinished and goes back to it. That is a matter of the prompt and of no rule for timing.
 - a result that lands while the owner talks, and one that lands during the goodbye, with its place in the app
 - a result after more than 12 s of silence, with and without a hand-off, and one after two minutes with a hand-off open
 - a reading that never answers, and one that is slow, forced to 15 s: with a request, while a result waits, and with the goodbye
