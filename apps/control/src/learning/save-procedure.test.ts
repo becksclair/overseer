@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -244,10 +244,8 @@ test("a request that is over saves nothing, even if it ends while the text is wr
 test("before anything was saved, there is none to forget or bring back", async () => {
   const workspace = join(project(), "library");
   expect(await request(workspace)(forget)).toEqual(denied("not in the active skill catalog"));
-  expect(await request(join(project(), "library"))(bringBack)).toMatchObject({
-    kind: "unavailable",
-    setAside: [],
-  });
+  expect(await request(workspace)(bringBack)).toMatchObject({ kind: "unavailable", setAside: [] });
+  expect(existsSync(workspace)).toBe(false);
 });
 
 test("a procedure of an unknown source is read as one, and not as if every source were known", async () => {

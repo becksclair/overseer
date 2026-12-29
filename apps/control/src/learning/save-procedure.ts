@@ -1,5 +1,6 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { areNamed, type Sources } from "@overseer/protocol";
+import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { z } from "zod";
 import { withoutTokens } from "../context-pointers.ts";
@@ -95,6 +96,12 @@ type Written = Omit<z.infer<typeof save.inputSchema>, "name"> & { name: string; 
 const written = ({ name, description, from, procedure }: Written) =>
   `---\n${Bun.YAML.stringify({ name, description, metadata: { author: LEARNED_AUTHOR, from } }, null, 2).trim()}\n---\n\n${procedure}\n`;
 
+const noneToBringBack = (others: string[]) => ({
+  kind: "unavailable",
+  reason: "None with this name was forgotten or switched off.",
+  setAside: others,
+});
+
 /** Lets the Brain write down how it did something. The versions before can be put back. */
 export function procedureWriting(workspace: string) {
   const archived = async () => (await listArchivedSkills(workspace)).map((each) => each.name);
@@ -109,11 +116,7 @@ export function procedureWriting(workspace: string) {
       const off = (await listSkillContents(workspace)).filter(
         (each) => each.learned && isSwitchedOff(each.content),
       );
-      return {
-        kind: "unavailable",
-        reason: "None with this name was forgotten or switched off.",
-        setAside: [...aside, ...off.map((each) => each.name)],
-      };
+      return noneToBringBack([...aside, ...off.map((each) => each.name)]);
     }
     return { kind: "result", status: "back", name };
   }
@@ -222,8 +225,11 @@ export function procedureWriting(workspace: string) {
             if (tool !== change.name) return denied("Unknown procedure tool");
             const { data, error } = change.inputSchema.safeParse(args);
             if (!data) return denied(z.prettifyError(error));
-            // Before the first save there is no folder, and so none with this name.
-            await mkdir(workspace, { recursive: true, mode: 0o700 });
+            // The first save makes the folder, and looking for one must not.
+            if (!existsSync(workspace))
+              return data.action === "bring_back"
+                ? noneToBringBack([])
+                : denied(`${data.name} is not in the active skill catalog`);
             if (data.action === "bring_back") return await bringBack(data.name, onValidated);
             await archiveSkill(workspace, data.name);
             return { kind: "result", status: "forgotten", name: data.name };
