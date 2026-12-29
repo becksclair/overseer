@@ -10,6 +10,7 @@ import {
 import { joinSources, type PhoneInboxItem, type Sources } from "@overseer/protocol";
 import { z } from "zod";
 import { note } from "./diagnostic-note.ts";
+import type { Heard } from "./heard-on-call.ts";
 
 /*
  * Work can end without the owner hearing of it, also during a call. Once they are on none and write
@@ -101,10 +102,15 @@ type OwnPostsOptions = {
   recheck: (sessionId: string) => void;
   /**
    * Has a call that the owner is on told of it, once. Returns whether she knows it there, which is not
-   * yet that they heard it. `given` is called once she gets it to say, and `heard` once they have heard
-   * it, also after the call.
+   * yet that they heard it. `given` is called once she gets it to say, and `found` with the session of
+   * the call once that finds that they heard it, also after the call.
    */
-  tellCall?: (work: EndedWork, given: () => void, heard: () => void) => boolean;
+  tellCall?: (work: EndedWork, given: () => void, found: (callSession: string) => void) => boolean;
+  /**
+   * Decides whether they heard it on the call of this session that found so. Nothing while that call
+   * goes on.
+   */
+  readHeard: (work: EndedWork, callSession: string) => Promise<Heard> | undefined;
   /** Tries again once the operator is free. */
   whenFree: () => void;
   /** An idle thread answers this interrupt with an ending that belongs to no later task. */
@@ -200,6 +206,8 @@ export class OwnPosts {
   readonly #since = new Map<string, number>();
   /** The outcomes that she was given to say on a call. */
   readonly #given = new Map<string, string>();
+  /** The outcomes that a call found them to have heard, with its session, until that is decided. */
+  readonly #found = new Map<string, { outcome: string; callSession: string }>();
   readonly #checking = new Set<EndedWork>();
   readonly #interrupted = new Map<string, { outcome: string; after: number }>();
   readonly #patienceMs: number;
@@ -285,6 +293,10 @@ export class OwnPosts {
     let next = Infinity;
     for (const work of this.#ready.values()) {
       if (this.#isHers(work)) continue;
+      if (this.#isBeingRead(work)) {
+        this.#since.set(work.id, now);
+        continue;
+      }
       const may = this.options.mayWrite(work.sessionId);
       // While she can tell them there, and for as long after it as if it had just ended.
       const isOnCall = may === "wait" && this.#tellCall(work);
@@ -306,17 +318,49 @@ export class OwnPosts {
     const given = () => {
       if (this.#ready.get(id)?.outcome === outcome) this.#given.set(id, outcome);
     };
-    return this.options.tellCall?.(work, given, () => this.#heardOnCall(id, outcome)) === true;
+    const found = (callSession: string) => {
+      const now = this.#ready.get(id);
+      // It can have been posted or have changed since she was given it.
+      if (this.#closed || now?.outcome !== outcome) return;
+      this.#found.set(id, { outcome, callSession });
+      this.#isBeingRead(now);
+    };
+    return this.options.tellCall?.(work, given, found) === true;
   }
 
-  /** It can have been posted or have changed since she was given it. */
-  #heardOnCall(id: string, outcome: string) {
-    const work = this.#ready.get(id);
-    if (this.#closed || work?.outcome !== outcome) return;
-    this.options.transaction(() => work.isUntold() && work.settle("told"));
-    note("own_post.told_on_call", { session: work.sessionId, work: id });
-    // Her turn may have it by now, and is refused when she writes of it.
-    if (!this.#isHers(work)) this.#forget(work);
+  /**
+   * Whether this waits for what a call found to be decided. That can have been after their goodbye, so
+   * nothing is settled by it alone. If they may not have heard it, it goes on as if nobody had said so.
+   */
+  #isBeingRead(work: EndedWork): boolean {
+    const found = this.#found.get(work.id);
+    if (found?.outcome !== work.outcome) return false;
+    if (this.#checking.has(work)) return true;
+    const reading = this.options.readHeard(work, found.callSession);
+    if (!reading) return true;
+    this.#checking.add(work);
+    void reading
+      .then(({ standing, asksThem }) => {
+        // It can have been offered again meanwhile.
+        const now = this.#ready.get(work.id);
+        if (this.#closed || now?.outcome !== work.outcome) return;
+        const isQuiet = now.status === "finished" && !now.approved && !asksThem;
+        // Her turn may have it by now. It is then refused what they heard, and decides on the rest.
+        const isHers = this.#isHers(now);
+        if (standing !== "heard" && (standing !== "unsure" || !isQuiet || isHers)) return;
+        this.options.transaction(() => {
+          if (now.isUntold()) now.settle(standing === "heard" ? "told" : "inbox");
+        });
+        note("own_post.read_after_call", { session: now.sessionId, work: now.id, standing });
+        if (!isHers) this.#forget(now);
+      })
+      .catch((error: unknown) => this.options.onError?.(error))
+      .finally(() => {
+        if (this.#found.get(work.id) === found) this.#found.delete(work.id);
+        this.#checking.delete(work);
+        if (!this.#closed) this.options.whenFree();
+      });
+    return true;
   }
 
   /** The owner writes, calls or takes this away from her, which comes first. */
@@ -397,11 +441,14 @@ export class OwnPosts {
     this.#ready.delete(work.id);
     this.#since.delete(work.id);
     this.#given.delete(work.id);
+    this.#found.delete(work.id);
     this.#interrupted.delete(work.id);
   }
 
   #readyIn = (sessionId: string) =>
-    [...this.#ready.values()].filter((work) => work.sessionId === sessionId);
+    [...this.#ready.values()].filter(
+      (work) => work.sessionId === sessionId && !this.#isBeingRead(work),
+    );
 
   #start(sessionId: string): void {
     const release = this.options.hold(sessionId);

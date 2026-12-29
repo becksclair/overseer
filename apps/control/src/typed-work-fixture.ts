@@ -6,6 +6,7 @@ import { startCompletionsFixture } from "@overseer/brain-operator/testing/comple
 import {
   FIREWORKS_BRAIN_MODEL,
   FIREWORKS_GLM_MODEL,
+  type OperatorDispatchContext,
   type OperatorToolBinding,
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
@@ -55,6 +56,18 @@ const phoneClient = (deviceId: string) => `android:${deviceId}`;
 
 /** Only a worker is offered this. */
 const isOfWorker = (tools: string[]) => tools.includes("report_result");
+
+/** The model sees only messages and tools, and the threads of both lanes have the same tools. */
+const OF_CHAT = " Thread of the chat.";
+const markedAsChat = (context: OperatorDispatchContext | undefined) => {
+  if (!context?.tools) return context;
+  const tools = context.tools.tools.map((tool) =>
+    tool.name === addToOtherWorkTool.name
+      ? { ...tool, description: tool.description + OF_CHAT }
+      : tool,
+  );
+  return { ...context, tools: { ...context.tools, tools } };
+};
 
 /**
  * The real daemon runtime, attachment store, Brain operator, worker coordinator and plugin pool,
@@ -175,6 +188,8 @@ export async function startTypedWork(
   const outages = new Set<string>();
   /** What a request waits for before its thread gets it. */
   let mayStartRequest: Promise<void> | undefined;
+  /** The tools that the last request got, as the daemon bound them. */
+  let bound: OperatorToolBinding | undefined;
   /** Requests reach their threads, and nobody can tell. */
   let losesReceipts = false;
   let runtime: Awaited<ReturnType<typeof start>>["runtime"] | undefined;
@@ -245,10 +260,12 @@ export async function startTypedWork(
     operators.create = async (...of) => {
       const operator = await create(...of);
       const dispatch = operator.dispatch.bind(operator);
-      operator.dispatch = async (...request) => {
+      operator.dispatch = async (action, context) => {
         await mayStartRequest;
-        const sent = dispatch(...request);
-        const [{ kind, commandId }] = request;
+        if (context?.tools) bound = context.tools;
+        const { kind, commandId } = action;
+        const isOfChat = ledger.taskDispatchForCommand(commandId)?.lane === "chat";
+        const sent = dispatch(action, isOfChat ? markedAsChat(context) : context);
         if (kind !== "prompt" || !losesReceipts) return sent;
         await sent;
         return { kind: "indeterminate", commandId, reason: "No answer came back" };
@@ -286,6 +303,8 @@ export async function startTypedWork(
     tools: string[];
     sentTools: string;
     toolChoice: unknown;
+    /** Whether the thread of the chat asked, and not that of the work or a worker. */
+    isChat: boolean;
     got: string;
   }[] = [];
   let script: Step[] = [];
@@ -300,11 +319,11 @@ export async function startTypedWork(
       tools: tools.map((t) => t.function.name),
       sentTools: JSON.stringify(tools),
       toolChoice,
+      isChat: tools.some((t) => t.function.description?.endsWith(OF_CHAT)),
       got: "a failed request",
     };
     requests.push(asked);
-    const { text } = asked;
-    const isChat = asked.tools.includes(addToOtherWorkTool.name);
+    const { text, isChat } = asked;
     const own = isChat ? chatScript : isOfWorker(asked.tools) ? workerScript : script;
     const step = (own.length > 0 ? own : script).shift();
     if (step === "fails") return new Response("Broken", { status: 400 });
@@ -486,6 +505,7 @@ export async function startTypedWork(
     },
     /** Keeps the workers from reporting back once they have sent. */
     holdReports: () => void (mayReport = new Promise(() => {})),
+    bound: () => bound!,
     /** Keeps her at work on her next request until the returned function runs. */
     keepBusy: () => model.hold(),
     state: (id: string) => ledger.taskDispatchForCommand(id)?.state,

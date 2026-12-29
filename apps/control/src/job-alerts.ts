@@ -4,16 +4,32 @@ import {
   assistantMessageSequence,
   type EventEnvelope,
   joinSources,
-  PHONE_INBOX_SUMMARY_MAX,
   type PhoneErrandRecord,
   type PhoneInboxItem,
   type Sources,
+  voiceTurnLeg,
 } from "@overseer/protocol";
-import { type JobJudge, partsOf } from "@overseer/provider-openai";
+import {
+  type EntryJudges,
+  type JobJudge,
+  type LiveTurn,
+  partsOf,
+  sentencesOf,
+} from "@overseer/provider-openai";
 import { readCleared, type Cleared } from "./call-limits.ts";
+import { inSpokenOrder } from "./spoken-order.ts";
 import { readRepliesSince } from "./said-elsewhere.ts";
 import { idOf, type SavedThing } from "./done-so-far.ts";
-import { saveJobItem } from "./job-items.ts";
+import {
+  askWhile,
+  isToldBy,
+  type Heard,
+  type Late,
+  readHeard,
+  type Standing,
+  type Turn,
+} from "./heard-on-call.ts";
+import { saveJobItem, saveJobPages } from "./job-items.ts";
 import {
   isHiddenReply,
   isHiddenTask,
@@ -71,7 +87,7 @@ type JobRow = {
 };
 
 const savedOf = ({ rules }: Pick<JobRow, "rules">) =>
-  JSON.parse(rules ?? "{}") as Record<string, SavedThing>;
+  JSON.parse(rules ?? "{}") as Record<string, Saved>;
 
 /** What the background workers of a job have done. */
 export type JobWorkers = {
@@ -120,8 +136,36 @@ type Part = {
   of?: JobWorkers["finished"][number];
   /** It is from the records of their rules and reminders, whatever the answer says. */
   saved?: SavedThing;
+  /** They have perhaps heard this record. */
+  isUnsure?: boolean;
 };
+/** A call by its connections, and the sequence that it starts from. */
+type OneCall = { legs: ReadonlySet<string | undefined>; from: number };
+/** What a job saved. The call can have found that they heard it. */
+type Saved = SavedThing & { isHeard?: true };
 const isAnswer = ({ of, saved }: Part) => !of && !saved;
+const isHeardOnCall = ({ said }: JobWorkers["finished"][number]) => said === "yes";
+const textsOf = (turns: readonly Turn[]) => turns.map(({ text }) => text);
+type TurnTimes = Pick<LiveTurn, "beganAt" | "heardFrom">;
+type CallTurn = Turn & { role: "assistant" | "user" };
+/**
+ * The words of a call, for whether they told some news. `isTheirsToo` if what the owner said can settle
+ * it by itself. That they asked for something does not show that they know it is there.
+ */
+const talkOf = (
+  call: readonly CallTurn[],
+  { read = "", isTheirsToo = false }: { read?: string; isTheirsToo?: boolean },
+) => {
+  const of = (role: CallTurn["role"]) => call.filter((turn) => turn.role === role);
+  const said = of("assistant");
+  const heard = textsOf(said.filter(({ isTalkedOver }) => !isTalkedOver));
+  return {
+    said: read ? [...heard, read] : heard,
+    asked: isTheirsToo ? textsOf(of("user")) : [],
+    // Only the order shows whether they took in what they talked over.
+    ...((isTheirsToo ? heard.length < said.length : said.length > 0) && { call }),
+  };
+};
 const joined = (texts: readonly (string | false | undefined)[]) =>
   texts.filter(Boolean).join("\n\n");
 
@@ -142,6 +186,14 @@ const stateOf = (finished: JobWorkers["finished"]) =>
 type JobAlertsOptions = {
   ledger: Ledger;
   judge?: (input: Parameters<JobJudge>[0], commandId: string) => ReturnType<JobJudge>;
+  entry?: {
+    [Judge in keyof EntryJudges]: (
+      input: Parameters<EntryJudges[Judge]>[0],
+      commandId: string,
+    ) => ReturnType<EntryJudges[Judge]>;
+  };
+  /** A time by the owner's clock, for the judge to understand "this evening". */
+  localTime: (at: string) => string;
   /** Whether a call of this conversation is up, starting or reconnecting, or a caller has it. */
   callActive: (sessionId: string) => boolean;
   /** Whether an open app shows this conversation, so that it can still report it as seen. */
@@ -149,13 +201,23 @@ type JobAlertsOptions = {
   workers: (sessionId: string, taskId: string) => JobWorkers;
   /** Since when it was known what came of what the owner approved for this task, if anything. */
   outcomeKnownAt: (sessionId: string, taskId: string) => number | undefined;
+  /** What a call was not given of work that ended without a result, from the event of its end. */
+  partsBefore?: (end: EventEnvelope) => string;
   /** Shows the owner what was left for the voice, which may not have come to it. */
   leftForCall: (sessionId: string, note: string) => string;
+  /** Says of something that she was still at that the work on it has ended. */
+  nothingMoreComes: (sessionId: string) => string;
   /**
    * What became of a rule or a reminder, for the judge and for the owner. Nothing if it is no longer
    * so, as when they removed it since or the reminder has come up.
    */
   savedNews?: (sessionId: string, saved: SavedThing) => { text: string; shown: string } | undefined;
+  /** How the reminders with these IDs, and those that were set since then, stand now. */
+  remindersNow?: (
+    sessionId: string,
+    since: string,
+    ids: readonly string[],
+  ) => ReadonlyArray<{ id: string; text: string }>;
   /** What her answer cannot have told, for her to write to the owner. Without it they get it raw. */
   tell?: (work: EndedWork) => void;
   /** Whether the owner is on a call that cannot be told of this. They are not written to then. */
@@ -189,10 +251,10 @@ export class JobAlerts {
   readonly #seenWaiters = new Set<() => void>();
   readonly #checks = new Map<string, { again: boolean }>();
   /**
-   * When each turn of a call began, by its event, while a job of its session is open. The ledger
+   * When each turn of a call began, by its event, while any job is open. The ledger
    * has only when it was recorded. After a restart nobody knows that any more.
    */
-  readonly #heardFrom = new Map<string, Map<string, number>>();
+  readonly #turnTimes = new Map<string, Map<string, TurnTimes>>();
   /** When an app was last closed or lost its connection. */
   #leftAt = Number.NEGATIVE_INFINITY;
   #start: ReturnType<typeof setTimeout> | undefined;
@@ -226,19 +288,16 @@ export class JobAlerts {
     this.#updateSaved(taskId, (saved) => ({ ...saved, [idOf(what)]: what }));
   }
 
-  /** They have heard it on the call. */
+  /** The call found that they have heard it. It can have been after their goodbye. */
   savedHeard(taskId: string, what: SavedThing): void {
     const id = idOf(what);
-    this.#updateSaved(taskId, ({ [id]: known, ...others }) =>
+    this.#updateSaved(taskId, (saved) =>
       // It can have been changed once more since.
-      known && !Bun.deepEquals(known, what) ? { ...others, [id]: known } : others,
+      Bun.deepEquals(saved[id], what) ? { ...saved, [id]: { ...what, isHeard: true } } : saved,
     );
   }
 
-  #updateSaved(
-    taskId: string,
-    update: (saved: Record<string, SavedThing>) => Record<string, SavedThing>,
-  ) {
+  #updateSaved(taskId: string, update: (saved: Record<string, Saved>) => Record<string, Saved>) {
     const row = this.#database
       .query<Pick<JobRow, "rules">, [string]>("SELECT rules FROM job_alerts WHERE task_id = ?")
       .get(taskId);
@@ -364,16 +423,17 @@ export class JobAlerts {
     for (const wake of this.#seenWaiters) wake();
   }
 
-  /** Somebody spoke on a call. Without `heardFrom` it can have told nobody what came of a card. */
-  spoke(sessionId: string, eventId: string, heardFrom: number | undefined): void {
-    const isAnyOpen = this.#database
-      .query("SELECT 1 FROM job_alerts WHERE session_id = ? LIMIT 1")
-      .get(sessionId);
-    if (!isAnyOpen) return void this.#heardFrom.delete(sessionId);
-    const turns = this.#heardFrom.get(sessionId) ?? new Map<string, number>();
-    this.#heardFrom.set(sessionId, turns);
-    if (heardFrom === undefined) turns.delete(eventId);
-    else turns.set(eventId, heardFrom);
+  /**
+   * Somebody spoke on a call. Without `heardFrom` it can have told nobody what came of a card, and
+   * without `beganAt` nothing that a worker found.
+   */
+  spoke(sessionId: string, eventId: string, { beganAt, heardFrom }: TurnTimes): void {
+    // A call can be told of a job of another device.
+    if (!this.#database.query("SELECT 1 FROM job_alerts LIMIT 1").get())
+      return void this.#turnTimes.clear();
+    const turns = this.#turnTimes.get(sessionId) ?? new Map<string, TurnTimes>();
+    this.#turnTimes.set(sessionId, turns);
+    turns.set(eventId, { beganAt, heardFrom });
   }
 
   close(): void {
@@ -449,28 +509,135 @@ export class JobAlerts {
       })();
 
     const isAnswerTold = isCalledOff || (toldThrough !== null && terminal.createdAt <= toldThrough);
+    const cleared = readCleared(this.#database, sessionId);
+    const knownAt = this.options.outcomeKnownAt(sessionId, key);
+    const isOutcome = knownAt !== undefined;
+    /**
+     * The words that can have told them something. What came of an approval counts from when that was
+     * known. What a worker found counts from when it came in at `cameAt`, also if that was earlier.
+     */
+    const readWords = (cameAt?: number) => {
+      const isBefore = cameAt !== undefined && knownAt !== undefined && cameAt < knownAt;
+      const from = { cameAt, knownAt: isBefore ? undefined : knownAt };
+      return {
+        said: this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared, from),
+        asked: this.#saidSince(sessionId, since, "UserTurnFinal", cleared, from),
+      };
+    };
+    const { said, asked } = readWords();
+    // After a Reset no model reads the job or the words around it. The owner is rather told twice.
+    const isTaskReadable = () =>
+      !this.#isCleared(row) && !isHiddenTask(this.#database, sessionId, key);
+    const wasReadable = isTaskReadable();
+    /** What was found out before a Reset no longer counts, so this starts over after one. */
+    const isOutdated = () => wasReadable && !isTaskReadable();
+    let late: Promise<Late> | undefined;
+    const reading = {
+      readLate: () => (late ??= this.#saidLate(sessionId, since, commandId)),
+      onError: this.options.onError,
+    };
+    const callPlaced = ledger.phoneErrands
+      .listErrands({ sessionId })
+      .some(({ createdAt }) => createdAt >= since);
+    /** Which of these have reached them, by the words of a call. */
+    const judge =
+      (texts: readonly string[], isReadable: () => boolean) =>
+      (hers: readonly Turn[], theirs: readonly Turn[]) =>
+        this.#judgeTalk(
+          {
+            ...this.#requested(row),
+            isSpoken: isFromCall,
+            result: joined(texts),
+            ...(texts.length > 1 && { parts: texts }),
+            callPlaced,
+            ...(isOutcome && { isOutcome }),
+          },
+          this.#inOrder(sessionId, hers, theirs),
+          { isTheirsToo: true, owner: commandId, isReadable },
+        );
+
+    /** Which of these they have heard. What the same words can have told is read together. */
+    const readEach = async <Item>(
+      items: readonly Item[],
+      worker: (item: Item) => JobWorkers["finished"][number] | undefined,
+      textOf: (item: Item) => string,
+      { isFound, isReadable }: { isFound: () => boolean; isReadable: () => boolean },
+    ) => {
+      const read = items.map((item) => {
+        const of = worker(item);
+        const words = readWords(of && Date.parse(of.at));
+        const turns = [...words.said, ...words.asked].map(({ eventId }) => eventId).join();
+        return { item, of, words, turns };
+      });
+      const standings = new Map<Item, Standing>();
+      const judged = new Set<Item>();
+      let asksThem = false;
+      await Promise.all(
+        [...new Set(read.map(({ turns }) => turns))].map(async (same) => {
+          const group = read.filter(({ turns }) => turns === same);
+          const isKeptOut = group.some(({ of }) => of?.sources === "kept-out");
+          const found = await readHeard({
+            ...reading,
+            count: group.length,
+            isFound,
+            ...group[0]!.words,
+            read: isKeptOut
+              ? () => undefined
+              : judge(
+                  group.map(({ item }) => textOf(item)),
+                  isReadable,
+                ),
+            isReadable,
+          });
+          asksThem ||= found.asksThem;
+          for (const [index, { item }] of group.entries()) {
+            standings.set(item, found.standings[index]!);
+            if (found.verdict) judged.add(item);
+          }
+        }),
+      );
+      return { standings, judged, asksThem };
+    };
+
     // The answer can only cover what the job had received by then.
-    const later = workers.finished.filter(
-      ({ at, toldAt, said, isOwed }) =>
+    const received = workers.finished.filter(
+      ({ at, toldAt, isOwed }) =>
         (!isCalledOff || isOwed) &&
-        said !== "yes" &&
         (!toldAt || toldAt > terminal.createdAt) &&
         (!toldThrough || at >= toldThrough),
     );
-    if (isAnswerTold && !later.length && !row.rules) return workers.running ? undefined : settle();
+    // The chat shows nothing of what a worker found, so what the call found told is looked at again.
+    const ofFound = await readEach(
+      received.filter(isHeardOnCall),
+      (result) => result,
+      ({ text }) => text,
+      { isFound: () => true, isReadable: isTaskReadable },
+    );
+    const later = received.filter((result) => ofFound.standings.get(result) !== "heard");
+    const savedParts = Object.values(savedOf(row)).flatMap((saved): Part[] => {
+      const news = this.options.savedNews?.(sessionId, saved);
+      return news ? [{ ...news, saved }] : [];
+    });
+    if (isAnswerTold && !later.length && !savedParts.length)
+      return workers.running ? undefined : settle();
     const hasFailed = !isAnswerTold && (!!stopped || terminal.type === "TaskFailed");
     const answer = isAnswerTold
       ? undefined
       : stopped ||
         (terminal.type === "TaskFailed" ? terminal.payload.message : undefined) ||
         (terminal.type === "TaskCompleted" ? terminal.payload.summary : undefined);
+    // The owner reads what was typed in the chat.
+    const finished =
+      hasFailed && ledger.delegationForTask(sessionId, key)
+        ? this.options.partsBefore?.(terminal)
+        : undefined;
     const forVoice =
       !isAnswerTold && "forVoice" in terminal.payload ? terminal.payload.forVoice : undefined;
     // One job can hold several answers, and they can have heard one and not the next. What came in
     // since the reply goes first, because they may have read that already.
     const parts: Part[] = [
       ...later.flatMap((of) => partsOf(of.text).map((text) => ({ text, of }))),
-      ...partsOf(answer ?? "").map((text) => ({ text })),
+      ...partsOf(joined([finished, answer])).map((text) => ({ text })),
       ...(forVoice
         ? [{ text: forVoice, shown: this.options.leftForCall(sessionId, forVoice) }]
         : []),
@@ -478,79 +645,90 @@ export class JobAlerts {
     if (!parts.length && (later.length || !isAnswerTold))
       parts.push({ text: "", shown: "The job finished without a written result." });
 
+    const isFound = ({ of }: Part) => of !== undefined && isHeardOnCall(of);
+    const fresh = parts.filter((part) => !isFound(part));
     // The chat shows her answer, and not what became of a rule or a reminder.
     const isSettled =
-      !parts.length || (!later.length && (await this.#wasSeen(row, terminalSequence)));
-    if (isSettled && !row.rules) return settle();
-    const cleared = readCleared(this.#database, sessionId);
-    const knownAt = this.options.outcomeKnownAt(sessionId, key);
-    const isOutcome = knownAt !== undefined;
-    const readSaid = () =>
-      this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared, { knownAt });
-    const said = readSaid();
-    const asked = this.#saidSince(sessionId, since, "UserTurnFinal", cleared, { knownAt });
+      !fresh.length ||
+      (fresh.every(({ of }) => !of) && (await this.#wasSeen(row, terminalSequence)));
+    if (isOutdated()) return this.#check(key);
+    if (isSettled && !later.length && !savedParts.length) return settle();
     // Whether something was said about the outcome, or whether it asks the owner something, only a
     // model can tell. Without words on a call, a failure leaves nothing to decide.
     const isOpen = said.length > 0 || asked.length > 0 || later.length > 0 || !hasFailed;
-    // After a Reset no model reads the job or the words around it. The owner is rather told twice.
     const workerSources = joinSources(later.map(({ sources }) => sources));
-    const isReadable = () =>
-      !isHiddenTask(this.#database, sessionId, key) && workerSources !== "kept-out";
-    const verdict =
-      isSettled || cleared.at >= since || !isOpen || !isReadable()
-        ? undefined
-        : await this.options.judge?.(
-            {
-              request: this.#request(row),
-              result: joined(parts.map(({ text }) => text)),
-              ...(parts.length > 1 && { parts: parts.map(({ text }) => text) }),
-              said,
-              asked,
-              callPlaced: ledger.phoneErrands
-                .listErrands({ sessionId })
-                .some(({ createdAt }) => createdAt >= since),
-              ...(isOutcome && { isOutcome }),
-            },
-            commandId,
-          );
+    const isReadable = () => isTaskReadable() && workerSources !== "kept-out";
+    const isJudged = !isSettled && isOpen && isReadable();
+    const { standings, judged, asksThem } = await readEach(
+      isJudged ? fresh : [],
+      ({ of }) => of,
+      ({ text }) => text,
+      { isFound: () => false, isReadable },
+    );
     // A new call can tell them, so the job is checked again when that one ends.
     const isTooEarly = () => this.#closed || callActive(sessionId);
     if (isTooEarly()) return;
     // That it did not work out is no news to them then, but why is.
     const isReasonOwed = hasFailed && ledger.wasToldWithoutReason(terminal);
     const wasRead = () => this.#seenThrough(key) >= terminalSequence;
-    const isJudgedOpen = (part: Part) =>
-      !verdict?.told && (verdict?.open?.includes(parts.indexOf(part)) ?? true);
+    const standingOf = (part: Part): Standing =>
+      isFound(part) ? "unsure" : (standings.get(part) ?? "open");
     /**
      * The one record of what they still need word of. It goes to the phone, to her as she writes, to
      * another call and to the check of the chat, which can take from it.
      */
     let open = parts.filter((part) => {
+      const isNews = standingOf(part) !== "heard";
       // The chat shows only what she answered.
-      if (!part.of) return !wasRead() && (isReasonOwed || isJudgedOpen(part));
+      if (!part.of) return !wasRead() && (isReasonOwed || isNews);
       // On the call it was found that they have perhaps heard it, which is not enough for an outcome.
-      return (isOutcome && part.of.said === "partly") || isJudgedOpen(part);
+      return (isOutcome && part.of.said === "partly") || isNews;
     });
-    // One of two readings took it for told. What came of an approval can be that it failed, which
-    // only its words say.
-    const isDoubtful =
-      !isOutcome &&
-      open.every(
-        (part) => !part.of?.failed && verdict?.doubtful?.includes(parts.indexOf(part)) === true,
-      );
+    /** Something speaks for it that they have heard it. */
+    const isUnsure = (part: Part) => part.isUnsure ?? standingOf(part) === "unsure";
+    // What came of an approval can be that it failed, which only its words say.
+    const isDoubtful = () => !isOutcome && open.every((part) => !part.of?.failed && isUnsure(part));
     /** They can remove it, or the reminder can come up, until they are told. */
     const holds = (part: Part) =>
       !part.saved || this.options.savedNews?.(sessionId, part.saved) !== undefined;
+
+    const standing =
+      isJudged && terminal.type === "TaskCompleted" && isReadable()
+        ? await this.#stillStanding(
+            row,
+            { parts, open, saved: savedParts, isRunning: workers.running },
+            this.#inOrder(sessionId, said, asked),
+            commandId,
+          )
+        : new Map<Part, string>();
+    if (isTooEarly()) return;
+    // The chat does not show these, so they stay in the inbox, among what was read.
+    const setAside = open.filter((part) => part.of && standing.get(part) === "");
+    open = open.filter((part) => standing.get(part) !== "");
+    const wordsOf = (part: Part) => standing.get(part) ?? part.text;
+
     const openSaved = await this.#openSaved(
       row,
+      savedParts,
       // What they have read of the answer, or are about to be told, can say it as well. What only
-      // waits in the inbox tells them nothing yet.
-      joined([wasRead() && answer, ...(isDoubtful ? [] : open.map(({ text }) => text))]),
-      cleared,
-      isReadable(),
+      // waits in the inbox tells them nothing yet, and neither does a sentence that is left out.
+      joined([wasRead() && answer, ...(isDoubtful() ? [] : open.map(wordsOf))]),
+      { ...reading, cleared, isReadable },
       commandId,
     );
     if (isTooEarly()) return;
+    // From here on nothing is waited for until all of it is saved.
+    if (isOutdated()) return this.#check(key);
+    if (setAside.length)
+      this.#save(
+        this.#subject(row),
+        "finished",
+        joined(setAside.map(({ text }) => text)),
+        undefined,
+        "read",
+        toldThrough,
+        joinSources(setAside.map(({ of }) => of!.sources)),
+      );
     const saved = openSaved.filter(holds);
     open = [
       ...open.filter((part) => !isAnswer(part)),
@@ -562,7 +740,7 @@ export class JobAlerts {
     const hasSaved = saved.length > 0;
     // What is saved leaves nothing to decide, and did not fail.
     const isJobOpen = open.length > saved.length;
-    const isUndecided = isJobOpen && verdict?.stands === "needs_decision";
+    const isUndecided = isJobOpen && (asksThem || (ofFound.asksThem && open.some(isFound)));
     const status = isUndecided ? "needs_decision" : isJobOpen && hasFailed ? "failed" : "finished";
     const news = later.filter((result) => open.some(({ of }) => of === result));
     const isAnswerOpen = open.some(isAnswer);
@@ -572,7 +750,7 @@ export class JobAlerts {
       ...news.map((result) => result.sources),
       ...(isAnswerOpen || hasSaved ? [recordedSources(this.#database, sessionId, key)] : []),
     ]);
-    const textOf = () => joined(open.filter(holds).map(({ text, shown }) => shown ?? text));
+    const textOf = () => joined(open.filter(holds).map((part) => part.shown ?? wordsOf(part)));
     const save = (priority?: "normal") => {
       if (!open.some(holds)) return;
       this.#save(
@@ -586,10 +764,8 @@ export class JobAlerts {
       );
     };
     // They have probably heard it, so it is there to read, and no device alerts them. She keeps what
-    // she has of it for the chat and the next call. What an item has no room for only she can tell.
-    const isCut = isMore && textOf().length > PHONE_INBOX_SUMMARY_MAX;
-    if (isDoubtful && !hasSaved && status === "finished" && !isCut)
-      return settle(() => save("normal"));
+    // she has of it for the chat and the next call.
+    if (isDoubtful() && status === "finished") return settle(() => save("normal"));
     // The chat does not show what came in after her answer. After a Reset no model may read it.
     const last = news.at(-1);
     if (!last || !this.options.tell || this.#isCleared(row)) return settle(save);
@@ -607,7 +783,7 @@ export class JobAlerts {
         news.some(({ said: onCall }) => onCall === "partly") ||
         offeredParts.some((part) => !open.includes(part));
       if (isInPart)
-        return `They may know some of this already, from a call or the chat. Nothing clearly shows that they know this: ${JSON.stringify(open.map(({ text }) => text))}`;
+        return `They may know some of this already, from a call or the chat. Nothing clearly shows that they know this: ${JSON.stringify(open.map(wordsOf))}`;
     };
     // Only for what is done does a judge read the answers that they were given in the chat since.
     const mayHaveRead = () =>
@@ -625,13 +801,13 @@ export class JobAlerts {
       outcome: joined([
         ...news.map(({ text, report }) => report?.text ?? text),
         ...open.flatMap((part) => (part.saved ? [part.text] : [])),
-        isAnswerOpen && wholeReply(answer, forVoice),
+        isAnswerOpen && wholeReply(joined([finished, answer]), forVoice),
       ]),
       endedAt: last.at,
       ...(isOutcome && { approved: { isDone, mayHaveRead } }),
       // Read when it is told, because an answer in the chat can have settled some of it by then.
       get forCall() {
-        return joined([`${about}: ${joined(open.map(({ text }) => text))}`, stillOpen]);
+        return joined([`${about}: ${joined(open.map(wordsOf))}`, stillOpen]);
       },
       ...(stillOpen && { stillOpen }),
       get heardBefore() {
@@ -652,7 +828,7 @@ export class JobAlerts {
           !callActive(sessionId) &&
           stateOf(now.finished) === offered &&
           // What was said on a call since then may have told it, which the next check finds out.
-          readSaid().length === said.length &&
+          readWords().said.length === said.length &&
           (!isAnswerOpen || !wasRead()) &&
           open.every(holds) &&
           this.#isOpen(row)
@@ -663,10 +839,9 @@ export class JobAlerts {
       alertsAnyway: () =>
         isOutcome ||
         !isDone ||
-        hasSaved ||
+        saved.some((part) => !isUnsure(part)) ||
         ((isFromCall || said.length > 0) &&
-          verdict !== undefined &&
-          open.some((part) => !verdict.doubtful?.includes(parts.indexOf(part)))),
+          open.some((part) => judged.has(part) && !isUnsure(part))),
       // Hearing a result leaves open a decision or the reason for a failure.
       ...(isDone && {
         toldInChat: this.#chatCheck(row, about, () => open, last.at, terminalSequence, commandId, {
@@ -701,43 +876,259 @@ export class JobAlerts {
   }
 
   /**
+   * What was said since then after they had taken their leave, on each call by itself. All of a call
+   * is late if nobody can say when they did.
+   */
+  async #saidLate(sessionId: string, at: string, commandId: string): Promise<Late> {
+    const cleared = readCleared(this.#database, sessionId);
+    const late = new Set<string>();
+    const calls: OneCall[] = [];
+    for (const { eventId, sequence } of this.#saidSince(
+      sessionId,
+      at,
+      "AssistantTurnFinal",
+      cleared,
+    ))
+      if (!calls.some(({ legs }) => legs.has(voiceTurnLeg(eventId))))
+        calls.push(this.#callOf(sessionId, eventId, sequence));
+    const readCall = async ({ legs, from }: OneCall) => {
+      // They can have said goodbye before this was news.
+      const of = (turn: "AssistantTurnFinal" | "UserTurnFinal") =>
+        this.#saidSince(sessionId, at, turn, cleared, { from }).filter(({ eventId }) =>
+          legs.has(voiceTurnLeg(eventId)),
+        );
+      const turns = this.#inOrder(sessionId, of("AssistantTurnFinal"), of("UserTurnFinal"));
+      if (!turns.some(({ role }) => role === "user")) return;
+      const place = await this.options.entry?.farewell(
+        turns.map(({ role, text }) => ({ role, text })),
+        commandId,
+      );
+      if (place === "none") return;
+      const after = typeof place === "number" && turns[place] ? turns.slice(place + 1) : turns;
+      if (after.some(({ role }) => role === "assistant"))
+        for (const { eventId } of after) late.add(eventId);
+    };
+    await Promise.all(calls.map(readCall));
+    return late;
+  }
+
+  /** Both sides as they spoke. A goodbye can be on record only after what she said to it. */
+  #inOrder(sessionId: string, said: readonly Turn[], asked: readonly Turn[]): CallTurn[] {
+    const recorded = [
+      ...said.map((turn) => ({ ...turn, role: "assistant" as const })),
+      ...asked.map((turn) => ({ ...turn, role: "user" as const })),
+    ].toSorted((a, b) => b.sequence - a.sequence);
+    return [...inSpokenOrder(this.#database, sessionId, recorded)].toReversed();
+  }
+
+  /** The call that this turn belongs to: all its connections, and its first turn. */
+  #callOf(sessionId: string, eventId: string, sequence: number): OneCall {
+    const leg = voiceTurnLeg(eventId);
+    if (leg === undefined) return { legs: new Set([leg]), from: sequence };
+    const legs = this.#database
+      .query<{ leg: string; start: number | null }, [string, string]>(
+        `WITH legs (leg) AS (
+           SELECT ?2 UNION
+           SELECT other.provider_session_id FROM voice_call_usage u JOIN voice_call_usage other
+             ON other.voice_session_id = u.voice_session_id
+             AND COALESCE(other.logical_call_id, other.provider_session_id)
+               = COALESCE(u.logical_call_id, u.provider_session_id)
+           WHERE u.voice_session_id = ?1 AND u.provider_session_id = ?2)
+         SELECT leg, (SELECT min(sequence) FROM session_events e WHERE e.session_id = ?1
+           AND e.event_id > 'voice:' || leg || ':' AND e.event_id < 'voice:' || leg || ';') AS start
+         FROM legs`,
+      )
+      .all(sessionId, leg);
+    return {
+      legs: new Set(legs.map((each) => each.leg)),
+      from: Math.min(sequence, ...legs.map(({ start }) => start ?? sequence)),
+    };
+  }
+
+  /**
+   * What is left of each open part without the sentences that no longer hold. A job answers each
+   * thing as soon as it has it, and its result keeps all of these answers: "still looking" stands
+   * there next to what was found, and what they took back stands there too. The chat shows each of
+   * them whole. It shows nothing of what a worker found, so that is only ever left out as a whole.
+   */
+  async #stillStanding(
+    row: JobRow,
+    {
+      parts,
+      open,
+      saved,
+      isRunning,
+    }: {
+      parts: readonly Part[];
+      open: readonly Part[];
+      /** What the job did to their rules and reminders. */
+      saved: readonly Part[];
+      isRunning: boolean;
+    },
+    call: readonly CallTurn[],
+    commandId: string,
+  ): Promise<Map<Part, string>> {
+    const left = new Map<Part, string>();
+    // What a worker found came in after the answer. What was left for the voice is shown whole.
+    const written = [...parts.filter(isAnswer), ...parts.filter(({ of }) => of)].filter(
+      ({ text, shown }) => text && !shown,
+    );
+    const lines = written.flatMap((part) => sentencesOf(part.text).map((text) => ({ part, text })));
+    // Work that they asked for later can have changed what this job saved.
+    const others = this.options
+      .remindersNow?.(row.session_id, row.created_at, Object.keys(savedOf(row)))
+      .filter(({ id }) => !saved.some((part) => part.saved && idOf(part.saved) === id));
+    const records = [...saved, ...(others ?? [])].map(({ text }) => text);
+    const isAnyOpen = lines.some(({ part }) => open.includes(part));
+    if (!isAnyOpen || lines.length + records.length + call.length < 2) return left;
+    const request = this.#request(row);
+    const read = await askWhile(
+      () => !this.#isCleared(row),
+      () =>
+        this.options.entry?.lines(
+          { request, lines: lines.map(({ text }) => text.trim()), records, call },
+          commandId,
+        ),
+      this.options.onError,
+    );
+    if (!read) return left;
+    const { gone, unfinished, polite } = read;
+    for (const part of open) {
+      const own = [...lines.keys()].filter((index) => lines[index]!.part === part);
+      if (!own.length) continue;
+      const holding = own.filter((index) => !gone.includes(index));
+      const kept = holding.every((index) => polite.includes(index)) ? [] : holding;
+      if (part.of) {
+        if (!kept.length) left.set(part, "");
+        continue;
+      }
+      const text = kept
+        .map((index) => lines[index]!.text)
+        .join("")
+        .trim();
+      // The job is over, so what she was still at when she wrote it comes to nothing by itself.
+      const isStuck = !isRunning && kept.some((index) => unfinished.includes(index));
+      if (isStuck) left.set(part, `${text} ${this.options.nothingMoreComes(row.session_id)}`);
+      else if (kept.length < own.length) left.set(part, text);
+    }
+    return left;
+  }
+
+  /**
    * What the job did to their standing rules and reminders and nothing shows them to know: not what
    * she said on a call, and not `read`, which they have from the job in any case.
    */
   async #openSaved(
     row: JobRow,
+    parts: readonly Part[],
     read: string,
-    cleared: Cleared,
-    isReadable: boolean,
+    {
+      cleared,
+      ...reading
+    }: { cleared: Cleared } & Pick<
+      Parameters<typeof readHeard>[0],
+      "isReadable" | "readLate" | "onError"
+    >,
     commandId: string,
   ): Promise<Part[]> {
-    const { judge, savedNews } = this.options;
     const { session_id: sessionId, created_at: since } = row;
-    const parts = Object.values(savedOf(row)).flatMap((saved) => {
-      const news = savedNews?.(sessionId, saved);
-      return news ? [{ ...news, saved }] : [];
-    });
-    // No approval was needed for them, so she can have told them at any time. What they talked over
-    // did not tell them on the call either.
-    const said = this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared, {
-      isHeardWhole: true,
-    });
-    if (read) said.push(read);
-    if (!judge || !parts.length || !said.length || cleared.at >= since || !isReadable) return parts;
     const texts = parts.map(({ text }) => text);
-    const { told, open } = await judge(
-      {
-        request: this.#request(row),
-        result: joined(texts),
-        ...(texts.length > 1 && { parts: texts }),
-        said,
-        // That they asked for it does not show that they know it is saved.
-        asked: [],
-        callPlaced: false,
-      },
-      commandId,
+    const { standings } = await readHeard({
+      ...reading,
+      count: parts.length,
+      isFound: (index) => (parts[index]!.saved as Saved).isHeard === true,
+      // No approval was needed for them, so she can have told them at any time.
+      said: this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared),
+      asked: this.#saidSince(sessionId, since, "UserTurnFinal", cleared),
+      read: (hers, theirs) =>
+        hers.length || read
+          ? this.#judgeTalk(
+              {
+                ...this.#requested(row),
+                result: joined(texts),
+                ...(texts.length > 1 && { parts: texts }),
+                callPlaced: false,
+              },
+              this.#inOrder(sessionId, hers, theirs),
+              { read, owner: commandId, isReadable: reading.isReadable },
+            )
+          : undefined,
+    });
+    return parts.flatMap((part, index) =>
+      standings[index] === "heard" ? [] : [{ ...part, isUnsure: standings[index] === "unsure" }],
     );
-    return told ? [] : parts.filter((_, index) => open?.includes(index) ?? true);
+  }
+
+  /**
+   * Whether the words of a call told news. Whatever asks the judge about a call goes through here. What
+   * the owner talked over did not tell them, unless they went on to show that they had heard it. If it
+   * takes those words to tell it, they have perhaps heard it.
+   */
+  async #judgeTalk(
+    news: Omit<Parameters<JobJudge>[0], "said" | "asked" | "call">,
+    call: readonly CallTurn[],
+    {
+      owner,
+      isReadable,
+      ...how
+    }: Parameters<typeof talkOf>[1] & { owner: string; isReadable: () => boolean },
+  ): Promise<Awaited<ReturnType<JobJudge>> | undefined> {
+    const { judge, onError } = this.options;
+    const verdict = await judge?.({ ...news, ...talkOf(call, how) }, owner);
+    if (!verdict || verdict.told || !call.some(({ isTalkedOver }) => isTalkedOver)) return verdict;
+
+    const all = talkOf(
+      call.map((turn) => Object.assign({}, turn, { isTalkedOver: false })),
+      how,
+    );
+    const whole = await askWhile(isReadable, () => judge!({ ...news, ...all }, owner), onError);
+    const perhaps = [...(news.parts ?? [news.result]).keys()].filter(
+      (index) => whole && isToldBy(whole, index),
+    );
+    return { ...verdict, doubtful: [...(verdict.doubtful ?? []), ...perhaps] };
+  }
+
+  /**
+   * Whether they heard news on the calls of this conversation that no job of theirs brought there.
+   * `isFound` if the call has found that they did. `knownAt` is for what came of something that they
+   * approved: since when that was known. It is read for as long as `isStillNews`.
+   */
+  async heardSince(
+    sessionId: string,
+    at: string,
+    news: Pick<Parameters<JobJudge>[0], "request" | "result">,
+    {
+      isFound = false,
+      knownAt,
+      isStillNews = () => true,
+    }: { isFound?: boolean; knownAt?: number | undefined; isStillNews?: () => boolean } = {},
+  ): Promise<Heard> {
+    const cleared = readCleared(this.#database, sessionId);
+    const owner = `${sessionId}:${at}`;
+    const isReadable = () => readCleared(this.#database, sessionId).at < at && isStillNews();
+    const { standings, asksThem } = await readHeard({
+      count: 1,
+      isFound: () => isFound,
+      said: this.#saidSince(sessionId, at, "AssistantTurnFinal", cleared, { knownAt }),
+      asked: this.#saidSince(sessionId, at, "UserTurnFinal", cleared, { knownAt }),
+      read: (hers, theirs) =>
+        hers.length
+          ? this.#judgeTalk(
+              {
+                ...news,
+                askedAt: this.options.localTime(at),
+                callPlaced: false,
+                ...(knownAt !== undefined && { isOutcome: true }),
+              },
+              this.#inOrder(sessionId, hers, theirs),
+              { owner, isReadable },
+            )
+          : undefined,
+      readLate: () => this.#saidLate(sessionId, at, owner),
+      isReadable,
+      onError: this.options.onError,
+    });
+    return { standing: standings[0]!, asksThem };
   }
 
   /** An errand or a coding job is over, which the inbox has all of. */
@@ -907,21 +1298,33 @@ export class JobAlerts {
     status: NonNullable<PhoneInboxItem["job"]>["status"],
     text: string,
     eventSequence?: number,
-    priority?: "normal",
+    /** Only without it a device alerts them. What is saved as read is there to look up. */
+    priority?: "normal" | "read",
     after?: string | null,
     sources?: Sources,
   ) {
-    const dedupeKey = `job:${key}:${eventSequence ?? (after ? `workers:${after}` : "workers")}`;
-    if (sources) recordSources(this.#database, sessionId, dedupeKey, sources);
-    saveJobItem(this.options.ledger.phoneErrands, {
+    const part = eventSequence ?? (after ? `workers:${after}` : "workers");
+    const dedupeKey = `job:${key}:${part}${priority === "read" ? ":aside" : ""}`;
+    const store = this.options.ledger.phoneErrands;
+    const item = {
       sessionId,
       dedupeKey,
       title,
       text,
       status,
-      ...(eventSequence && { eventSequence }),
-      ...(priority && { priority }),
-    });
+      ...(priority && { priority: "normal" as const }),
+    };
+    this.#database.transaction(() => {
+      // The conversation shows the rest of an answer that is too long for an item, and of nothing else.
+      const items = eventSequence
+        ? [saveJobItem(store, { ...item, eventSequence })]
+        : saveJobPages(store, item);
+      for (const saved of items) {
+        if (sources) recordSources(this.#database, sessionId, saved.dedupeKey, sources);
+        if (priority === "read")
+          store.upsertInboxItem({ ...saved, state: "read", reviewedAt: saved.createdAt });
+      }
+    })();
     if (!priority) this.options.onSaved?.(sessionId, dedupeKey);
   }
 
@@ -946,38 +1349,56 @@ export class JobAlerts {
     return dispatch?.instruction.trim() || "Your request";
   }
 
+  /** The same with the time when they asked, for a judge. */
+  #requested(row: JobRow) {
+    return { request: this.#request(row), askedAt: this.options.localTime(row.created_at) };
+  }
+
   /**
    * What either of them said on calls of this conversation since then, for a judge to read. With
-   * `knownAt`, only what began once that was known. With `isHeardWhole`, nothing that the other
-   * talked over.
+   * `knownAt`, only what began once that was known. With `from`, also what stands on record from
+   * there on.
    */
   #saidSince(
     sessionId: string,
     at: string,
     turn: "AssistantTurnFinal" | "UserTurnFinal",
     cleared: Cleared,
-    { knownAt, isHeardWhole }: { knownAt?: number | undefined; isHeardWhole?: true } = {},
-  ): string[] {
-    const heardFrom = this.#heardFrom.get(sessionId);
+    {
+      knownAt,
+      cameAt,
+      from,
+    }: { knownAt?: number | undefined; cameAt?: number | undefined; from?: number } = {},
+  ): Turn[] {
+    const times = this.#turnTimes.get(sessionId);
     return this.#database
       .query<
-        { eventId: string; sequence: number; text: string },
-        [string, string, string, boolean]
+        Omit<Turn, "isTalkedOver"> & { isTalkedOver: 0 | 1 },
+        [string, string, string, number | null]
       >(
-        `SELECT event_id AS eventId, sequence, envelope_json->>'$.payload.text' AS text
+        `SELECT event_id AS eventId, sequence, created_at AS createdAt,
+           envelope_json->>'$.payload.text' AS text,
+           envelope_json->>'$.payload.spokenOver' IS TRUE AS isTalkedOver
          FROM session_events
-         WHERE session_id = ? AND event_type = ? AND created_at >= ?
+         WHERE session_id = ? AND event_type = ? AND (created_at >= ? OR sequence >= ?)
            AND envelope_json->>'$.source' = 'openai'
            AND envelope_json->>'$.ingestionPolicy' IS NOT 'exclude'
-           AND NOT (? AND envelope_json->>'$.payload.spokenOver' IS TRUE)
          ORDER BY sequence`,
       )
-      .all(sessionId, turn, at, isHeardWhole === true)
+      .all(sessionId, turn, at, from ?? null)
       .flatMap((said) => {
         if (cleared.hides(said)) return [];
-        if (knownAt !== undefined && (heardFrom?.get(said.eventId) ?? -Infinity) < knownAt)
-          return [];
-        return isHiddenReply(this.#database, sessionId, said.eventId) ? REPLY_NOT_SHOWN : said.text;
+        const { beganAt = -Infinity, heardFrom = -Infinity } = times?.get(said.eventId) ?? {};
+        if (knownAt !== undefined && heardFrom < knownAt) return [];
+        if (cameAt !== undefined && beganAt < cameAt) return [];
+        const isHidden = isHiddenReply(this.#database, sessionId, said.eventId);
+        return {
+          eventId: said.eventId,
+          sequence: said.sequence,
+          createdAt: said.createdAt,
+          text: isHidden ? REPLY_NOT_SHOWN : said.text,
+          isTalkedOver: said.isTalkedOver === 1,
+        };
       });
   }
 

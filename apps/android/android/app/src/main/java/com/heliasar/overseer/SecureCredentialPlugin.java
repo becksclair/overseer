@@ -31,6 +31,7 @@ import androidx.appcompat.app.AlertDialog;
 import androidx.annotation.NonNull;
 import androidx.activity.result.ActivityResult;
 import com.getcapacitor.JSObject;
+import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
@@ -53,6 +54,7 @@ import java.net.URLEncoder;
 import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.Set;
 import java.util.UUID;
@@ -81,7 +83,10 @@ import org.json.JSONObject;
     name = "SecureCredential",
     permissions = {
         @Permission(alias = "microphone", strings = Manifest.permission.RECORD_AUDIO),
-        @Permission(alias = "calendar", strings = Manifest.permission.READ_CALENDAR)
+        @Permission(alias = "calendar", strings = Manifest.permission.READ_CALENDAR),
+        @Permission(alias = "texts", strings = {Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS}),
+        @Permission(alias = "contacts", strings = Manifest.permission.READ_CONTACTS),
+        @Permission(alias = "phoneNumber", strings = Manifest.permission.READ_PHONE_NUMBERS)
     }
 )
 public class SecureCredentialPlugin extends Plugin {
@@ -148,6 +153,11 @@ public class SecureCredentialPlugin extends Plugin {
     private Runnable handshakeDeadline;
     private volatile WebSocket controlSocket;
     private CallCalendarWatch callCalendar;
+    /**
+     * Asks again once the owner is back from the page where Android lifts its restriction. Android
+     * can end this page in the meantime. `PhoneTexts.askAgain` outlives that.
+     */
+    private PluginCall messagesAfterSettings;
     private final ConnectivityManager.NetworkCallback networkChanges = new ConnectivityManager.NetworkCallback() {
         @Override public void onAvailable(@NonNull Network network) {
             boolean changed;
@@ -345,6 +355,8 @@ public class SecureCredentialPlugin extends Plugin {
         cipher.init(Cipher.ENCRYPT_MODE, key());
         byte[] ciphertext = cipher.doFinal(value.toString().getBytes(StandardCharsets.UTF_8));
         CallCalendar.enable(context, false);
+        PhoneTexts.forget(context);
+        PhoneContacts.forget(context);
         if (!preferences(context).edit().putString(PAIRING, UUID.randomUUID().toString()).putString(
             VALUE,
             Base64.encodeToString(CredentialEnvelope.pack(cipher.getIV(), ciphertext), Base64.NO_WRAP)
@@ -940,6 +952,7 @@ public class SecureCredentialPlugin extends Plugin {
     private static void resolveEnrollment(Context context, PairingQueue.Reply reply, DeviceConfig config) {
         HandoffWorker.sync(context);
         CalendarChanges.sync(context);
+        MessageStoreChanges.sync(context);
         PhoneReading.syncLocation(context);
         JSObject result = new JSObject();
         result.put("enrolled", true);
@@ -1065,8 +1078,7 @@ public class SecureCredentialPlugin extends Plugin {
                 return;
             }
             if (Boolean.TRUE.equals(call.getBoolean("settings"))) {
-                activity.startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.fromParts("package", activity.getPackageName(), null)));
+                openAppPage(activity);
             }
             Boolean enabled = call.getBoolean("enabled");
             if (enabled != null) activity.phoneActions.enableCallLocation(enabled);
@@ -1083,8 +1095,7 @@ public class SecureCredentialPlugin extends Plugin {
                 return;
             }
             if (Boolean.TRUE.equals(call.getBoolean("settings"))) {
-                activity.startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.fromParts("package", activity.getPackageName(), null)));
+                openAppPage(activity);
             }
             Boolean enabled = call.getBoolean("enabled");
             if (enabled != null) activity.phoneActions.enableCallMotion(enabled);
@@ -1100,8 +1111,7 @@ public class SecureCredentialPlugin extends Plugin {
                 return;
             }
             if (call.getBoolean("settings", false)) {
-                activity.startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.fromParts("package", activity.getPackageName(), null)));
+                openAppPage(activity);
             } else if (call.getBoolean("enabled", false) && !CallCalendar.permitted(activity)) {
                 requestPermissionForAlias("calendar", call, "calendarDecision");
                 return;
@@ -1118,6 +1128,130 @@ public class SecureCredentialPlugin extends Plugin {
         }
         call.resolve(new JSObject().put("enabled", CallCalendar.enabled(getContext()))
             .put("permission", CallCalendar.permitted(getContext()) ? "allowed" : "off"));
+    }
+
+    /** Android's page about this app, with its permissions. */
+    private static void openAppPage(Activity activity) {
+        activity.startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", activity.getPackageName(), null)));
+    }
+
+    /** Texts and contacts are asked for together, so that the owner decides once. */
+    @PluginMethod public void phoneMessages(PluginCall call) {
+        controlTimer.post(() -> {
+            if (!(getActivity() instanceof MainActivity activity) || activity.isDestroyed()) {
+                call.reject("Open Overseer to manage texts and contacts.");
+                return;
+            }
+            Boolean texts = call.getBoolean("texts");
+            Boolean contacts = call.getBoolean("contacts");
+            if (texts != null) PhoneTexts.enable(activity, texts);
+            if (contacts != null) PhoneContacts.enable(activity, contacts);
+            boolean settings = call.getBoolean("settings", false);
+            boolean offer = call.getBoolean("offer", false) && !activity.phoneActions.permissionDialog;
+            if (Boolean.TRUE.equals(texts) || Boolean.TRUE.equals(contacts)
+                    || (settings || offer && PhoneTexts.shouldAskAgain(activity)) && (lacksTexts() || lacksContacts())) {
+                requestMessages(call);
+                return;
+            }
+            if (settings) {
+                openAppPage(activity);
+            } else if (offer && PhoneTexts.offer(activity)) {
+                offerMessages(activity, call);
+                return;
+            }
+            resolveMessages(call);
+        });
+    }
+
+    private void offerMessages(MainActivity activity, PluginCall call) {
+        new AlertDialog.Builder(activity)
+            .setTitle("Text messages and contacts")
+            .setMessage("Let your assistant read the text messages and contacts on this phone, such as a code, "
+                + "a message from a friend or a birthday? Your paired computer keeps a copy of your contacts and "
+                + "of each new text. Your assistant can also look up earlier texts on this phone. Overseer never "
+                + "sends, changes or deletes any.")
+            .setPositiveButton("Continue", (dialog, which) -> {
+                PhoneTexts.enable(activity, true);
+                PhoneContacts.enable(activity, true);
+                requestMessages(call);
+            })
+            .setNegativeButton("No thanks", (dialog, which) -> resolveMessages(call))
+            .setOnCancelListener(dialog -> resolveMessages(call))
+            .show();
+    }
+
+    private boolean lacksTexts() { return PhoneTexts.wanted(getContext()) && !PhoneTexts.permitted(getContext()); }
+
+    private boolean lacksContacts() {
+        return PhoneContacts.wanted(getContext()) && !PhoneContacts.permitted(getContext());
+    }
+
+    private void requestMessages(PluginCall call) {
+        PhoneTexts.askAgain(getContext(), false);
+        var aliases = new ArrayList<String>();
+        if (lacksTexts()) aliases.add("texts");
+        if (lacksContacts()) aliases.add("contacts");
+        // Once the phone line has the phone permission, Android adds this one without a question.
+        if (PhoneTexts.wanted(getContext()) && getPermissionState("phoneNumber") != PermissionState.GRANTED
+                && getContext().checkSelfPermission(Manifest.permission.READ_PHONE_STATE)
+                    == PackageManager.PERMISSION_GRANTED)
+            aliases.add("phoneNumber");
+        if (aliases.isEmpty()) messagesDecision(call);
+        else requestPermissionForAliases(aliases.toArray(new String[0]), call, "messagesDecision");
+    }
+
+    @PermissionCallback private void messagesDecision(PluginCall call) {
+        MessageStoreChanges.sync(getContext());
+        Activity activity = getActivity();
+        // Android refuses without a question after two refusals, and texts also where the owner has to
+        // allow them on its own page first.
+        boolean texts = lacksTexts() && isRefused(activity, Manifest.permission.READ_SMS);
+        boolean contacts = lacksContacts() && isRefused(activity, Manifest.permission.READ_CONTACTS);
+        if (!texts && !contacts) {
+            resolveMessages(call);
+            return;
+        }
+        String what = texts && contacts ? "texts and contacts" : texts ? "texts" : "contacts";
+        new AlertDialog.Builder(activity)
+            .setTitle("Android has not allowed " + what + " yet")
+            .setMessage(texts
+                ? "Android blocks this for apps that did not come from a store. To allow it:\n\n"
+                    + "1. Tap “Open the page”.\n"
+                    + "2. Tap ⋮ at the top right, then “Allow restricted settings”. Android may ask for your "
+                    + "PIN or fingerprint.\n"
+                    + "3. Come back here and tap Allow when Android asks.\n\n"
+                    + "No ⋮ there? Then open Permissions on that page and allow "
+                    + (contacts ? "SMS and Contacts." : "SMS.")
+                : "On the page that opens, tap Permissions › Contacts and choose Allow.")
+            .setPositiveButton("Open the page", (dialog, which) -> {
+                messagesAfterSettings = call;
+                PhoneTexts.askAgain(activity, true);
+                openAppPage(activity);
+            })
+            .setNegativeButton("Not now", (dialog, which) -> resolveMessages(call))
+            .setOnCancelListener(dialog -> resolveMessages(call))
+            .show();
+    }
+
+    private static boolean isRefused(Activity activity, String permission) {
+        return activity != null && !activity.isFinishing()
+            && !activity.shouldShowRequestPermissionRationale(permission);
+    }
+
+    @Override protected void handleOnResume() {
+        super.handleOnResume();
+        PluginCall call = messagesAfterSettings;
+        messagesAfterSettings = null;
+        if (call != null) requestMessages(call);
+    }
+
+    private void resolveMessages(PluginCall call) {
+        Context app = getContext();
+        call.resolve(new JSObject()
+            .put("texts", PhoneTexts.available(app) ? PhoneTexts.state(PhoneTexts.wanted(app), PhoneTexts.permitted(app)) : null)
+            .put("contacts", PhoneTexts.state(PhoneContacts.wanted(app), PhoneContacts.permitted(app)))
+            .put("codesHeldBack", PhoneTexts.codesHeldBack(app)));
     }
 
     private void watchCallCalendar(WebSocket socket, long generation, ControlResume target) {
@@ -2136,6 +2270,17 @@ public class SecureCredentialPlugin extends Plugin {
             }
         };
         controlTimer.postDelayed(retry, immediately ? 0 : target.nextDelayMillis());
+    }
+
+    static void reportOwnerSpeech(String callId, OwnerSpeech event) {
+        SecureCredentialPlugin plugin = current;
+        if (plugin == null) return;
+        synchronized (plugin) {
+            ControlResume session = plugin.resume;
+            if (session == null || !session.ownerSpeech || plugin.controlSocket == null ||
+                    !plugin.ownsMedia(session.sessionId, session.epoch, callId)) return;
+            plugin.controlSocket.send(OwnerSpeechCapture.frame(session.sessionId, session.epoch, event).toString());
+        }
     }
 
     private synchronized boolean ownsMedia(String sessionId, int epoch, String voiceCallId) {

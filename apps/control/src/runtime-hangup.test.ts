@@ -170,6 +170,11 @@ async function delegatedJob(
       );
     },
     hangUp: () => openAiCall(runtime, "DELETE", { connectionEpoch }),
+    /** The app goes away. Its end of the connection closes once the daemon has let go of it. */
+    async leave() {
+      inbox.socket.close();
+      await until(() => inbox.socket.readyState === WebSocket.CLOSED, "the app to be gone");
+    },
     dropMedia: () => openAiCall(runtime, "DELETE", { connectionEpoch, reason: "media-recovery" }),
     reminders: () => ledger.reminders.scheduled().map(({ title }) => title),
     async [Symbol.asyncDispose]() {
@@ -185,8 +190,7 @@ test("a delegated job keeps the tools it needs after the owner hangs up and leav
   expect(await job.recall()).not.toMatchObject({ kind: "denied" });
   await job.hangUp();
   expect(await job.recall()).not.toMatchObject({ kind: "denied" });
-  job.inbox.socket.close();
-  await Bun.sleep(20);
+  await job.leave();
   expect(await job.recall()).not.toMatchObject({ kind: "denied" });
   expect(await job.remind("Book the hotel")).toMatchObject({ saved: true });
   expect(job.reminders()).toEqual(["Book the hotel"]);
@@ -197,30 +201,18 @@ test("a delegated job keeps the tools it needs after the owner hangs up and leav
   expect(job.reminders()).toEqual([]);
 });
 
-test("what needs a card, a screen or the call itself ends with the call", async () => {
+test("only what acts on the call itself ends with it", async () => {
   await using job = await delegatedJob();
   await job.hangUp();
-  job.inbox.socket.close();
-  await Bun.sleep(20);
-  const usable: string[] = [];
+  await job.leave();
+  const ended: string[] = [];
   for (const name of job.offered()) {
     // A tool that is still bound rejects these arguments instead.
     const result = await job.invoke(name, {}).catch(() => "reached");
-    if (!JSON.stringify(result).includes("no longer active")) usable.push(name);
+    if (JSON.stringify(result).includes("no longer active")) ended.push(name);
   }
-  expect(usable.toSorted()).toEqual([
-    "add_standing_instruction",
-    "change_reminder",
-    "delete_reminder",
-    "delete_standing_instruction",
-    "list_reminders",
-    "list_standing_instructions",
-    "peek_context",
-    "save_reminder",
-    "search_pointers",
-    "update_standing_instruction",
-  ]);
-  expect(job.offered()).toContain("end_voice_call");
+  expect(ended).toEqual(["end_voice_call"]);
+  expect(job.offered().length).toBeGreaterThan(30);
   // Their cards would be on no other device.
   for (const retired of ["pause_reminder", "move_reminder"])
     expect(job.offered()).not.toContain(retired);
@@ -248,8 +240,7 @@ test("hanging up before the job has started leaves it the same tools", async () 
   const { promise: opened, resolve: open } = Promise.withResolvers<void>();
   await using job = await delegatedJob({ opened });
   await job.hangUp();
-  job.inbox.socket.close();
-  await Bun.sleep(20);
+  await job.leave();
   open();
   await job.given();
   expect(await job.remind("Book the hotel")).toMatchObject({ saved: true });
@@ -404,8 +395,7 @@ test("what she asked for just before hanging up starts afterwards, for the same 
   const { accepted, lastWords } = job;
   await job.hangUp();
   await job.finish();
-  job.inbox.socket.close();
-  await Bun.sleep(20);
+  await job.leave();
   await lastWords("Look up the museum's hours");
   expect(accepted()).toHaveLength(2);
   expect(
@@ -454,8 +444,7 @@ test.each(["nothing", "a Reset", "a withdrawal of the access", "another owner"])
       .instructions[0]!;
     await job.hangUp();
     await job.finish();
-    job.inbox.socket.close();
-    await Bun.sleep(20);
+    await job.leave();
     await job.lastWords("The Marlin, not the Heron.");
     expect(job.accepted()).toHaveLength(2);
     expect(await job.change("list_standing_instructions")).toMatchObject({

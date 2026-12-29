@@ -138,12 +138,12 @@ public final class PhoneLineDuplexHealthTest {
         monitor.onTxFrameWritten(960, speechRms, 52_260L);
 
         // Caller interrupts assistant at 52_400 -> assistant stops playback at 52_515 -> barge-in = 115 ms.
-        monitor.onRxFrame(960, speechRms, 52_400L);
+        assertEquals(new OwnerSpeech("start", 52_390L, 52_400L), monitor.onRxFrame(960, speechRms, 52_400L));
         monitor.onAssistantPlaybackStopped(52_515L);
 
         // Caller finishes speaking (last speech at 52_800, silence confirmed at 53_150) -> assistant replies at 53_420 -> turn = 620 ms.
-        monitor.onRxFrame(960, speechRms, 52_800L);
-        monitor.onRxFrame(960, silenceRms, 53_150L);
+        assertNull(monitor.onRxFrame(960, speechRms, 52_800L));
+        assertEquals(new OwnerSpeech("end", 52_800L, 53_150L), monitor.onRxFrame(960, silenceRms, 53_150L));
         monitor.onTxFrameWritten(960, speechRms, 53_420L);
 
         PhoneLineDuplexMonitor.LatencyMetricsSnapshot snap = monitor.snapshotMetrics(54_000L);
@@ -152,6 +152,7 @@ public final class PhoneLineDuplexHealthTest {
         assertEquals(Long.valueOf(260L), snap.activeToFirstGreetingMs());
         assertEquals(List.of(115L), snap.bargeInLatencyMs());
         assertEquals(List.of(620L), snap.turnLatencyMs());
+        assertEquals(new OwnerSpeech("quiet", 54_150L, 54_150L), monitor.onRxFrame(960, silenceRms, 54_150L));
         assertFalse(snap.duplexFallbackTriggered());
         assertNull(snap.duplexFailureReason());
         assertFalse("Zero audio retention invariant: recordCalls must be false", snap.recordCalls());

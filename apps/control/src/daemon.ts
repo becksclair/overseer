@@ -27,8 +27,10 @@ import {
   createPromiseJudge,
   createDecisionsClassifier,
   createOpenTurnJudge,
+  createQuietJudge,
   createPassphraseSpeller,
   createScreenJudge,
+  createEntryJudges,
   createJobJudge,
   createNarrationJudge,
   createCallEndJudge,
@@ -76,8 +78,6 @@ import { configureNowFollowupWrite } from "./now-followup-tool.ts";
 import {
   createBrainPersonalLookupRunner,
   createPersonalLookupSubagent,
-  createPhoneSafeObsidianBinding,
-  type PersonalLookupSourceBindings,
 } from "./personal-lookup-subagent.ts";
 import { createPublicWebVerifyBinding, type WebAddresses } from "./public-web-verify.ts";
 import {
@@ -96,7 +96,6 @@ import { LEARNING_EXECUTOR } from "./learning-executor.ts";
 import { configureDaemonLearning, daemonLearningExecutors } from "./learning/daemon.ts";
 import { currentOwner } from "./routine-transcripts.ts";
 import { hindsightProfile, linuxHindsightProfile } from "./hindsight-profile.ts";
-import { recalledSources } from "./hindsight-recall.ts";
 import { configureHindsight, offersMemory, startLedgerCapture } from "./hindsight-daemon.ts";
 import { connectedReads } from "./connected-reads.ts";
 import { ownerFiles } from "./owner-reads.ts";
@@ -154,8 +153,11 @@ import { LANES } from "./operator-lanes.ts";
 import { conversationOf } from "./script-sessions.ts";
 import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
 import { PhoneReadings } from "./phone-readings.ts";
+import { PhoneContacts } from "./phone-contacts.ts";
+import { PhoneTexts } from "./phone-texts.ts";
 import {
   fcmPhoneRefresh,
+  fcmPhoneTexts,
   fcmHandoffPush,
   fcmPhoneInboxPush,
   fcmPhoneLineWakePush,
@@ -355,16 +357,14 @@ async function startDaemon(
   } catch (error) {
     throw new StartupError(errorMessage(error), { cause: error });
   }
-  if (fastmailRead)
-    console.log("The desktop Brain can search subjects in the selected Fastmail mailbox");
+  if (fastmailRead) console.log("The Brain can search subjects in the selected Fastmail mailbox");
   if (googleCalendarRead)
     console.log("Typed chat can list upcoming events in the selected Google calendar");
   if (googleContactsRead)
-    console.log("The desktop Brain can look up names within the selected Google contact group");
+    console.log("The Brain can look up names within the selected Google contact group");
   if (googleDriveRead)
-    console.log("The desktop Brain can check when the selected Google Doc was last modified");
-  if (gmailLabelRead)
-    console.log("The desktop Brain can count messages with the selected Gmail label");
+    console.log("The Brain can check when the selected Google Doc was last modified");
+  if (gmailLabelRead) console.log("The Brain can count messages with the selected Gmail label");
   let obsidian: Awaited<ReturnType<typeof configureObsidianRead>>;
   let dashboard: Awaited<ReturnType<typeof configureObsidianRead>>;
   const errandVault = phoneErrandVault(process.env);
@@ -1118,6 +1118,7 @@ async function startDaemon(
         | "handleOpenAiMemoryRecall"
         | "handleOpenAiContextCompacted"
         | "handleOpenAiSidebandReconnected"
+        | "handleOwnerBack"
         | "handleVisualQuestion"
         | "desktopMode"
         | "desktopWaiting"
@@ -1286,6 +1287,8 @@ async function startDaemon(
     judgePromise: withoutCredentialsIn(createPromiseJudge(decisions)),
     onRequestDropped: (request) => voice?.handleLastWordsDropped(request),
     onSidebandReconnected: (call) => voice?.handleOpenAiSidebandReconnected(call),
+    judgeQuiet: createQuietJudge(decisions),
+    onOwnerBack: (call) => voice?.handleOwnerBack(call),
     desktopMode: (sessionId, providerSessionId) => voice?.desktopMode(sessionId, providerSessionId),
     onSceneSpeechStarted: (edge) => voice?.sceneSpeechStarted(edge),
     onPhoneSceneCommand: (turn) => voice?.phoneSceneCommand(turn),
@@ -1489,7 +1492,8 @@ async function startDaemon(
     void sweepSkyCuaObservations().catch(() => {
       console.error("Could not clean up expired window observations");
     });
-  const publicWebBySession = new Map<string, { callKey: string; binding: OperatorToolBinding }>();
+  /** One for each thread of a call. It goes with what that thread knows of addresses. */
+  const publicWebOfCalls = new WeakMap<WebAddresses, OperatorToolBinding>();
   let phoneCallLearning: PhoneCallLearningStore | undefined;
   if (daemonLearning.enabled) {
     try {
@@ -1616,6 +1620,7 @@ async function startDaemon(
     judgeReply: createReplyJudge(decisions),
     judgeNarration: createNarrationJudge(decisions),
     judgeJob: createJobJudge(decisions),
+    judgeEntry: createEntryJudges(decisions),
     pickAnswers: createAnswerPicker(decisions),
     triageWatchEvent: createWatchTriage(decisions),
     judgeWhatsAppReply: createWhatsAppReplyJudge(decisions),
@@ -1644,6 +1649,13 @@ async function startDaemon(
       (id) => phoneLineControl.deviceRole(id) !== "full_line",
       process.env.OVERSEER_FCM_PROJECT_ID
         ? fcmPhoneRefresh(process.env.OVERSEER_FCM_PROJECT_ID)
+        : undefined,
+    ),
+    phoneContacts: new PhoneContacts(ledger.database),
+    phoneTexts: new PhoneTexts(
+      ledger.database,
+      process.env.OVERSEER_FCM_PROJECT_ID
+        ? fcmPhoneTexts(process.env.OVERSEER_FCM_PROJECT_ID)
         : undefined,
     ),
     ownerConnections: (current) => [
@@ -1756,64 +1768,16 @@ async function startDaemon(
         ? observePhoneToolBinding(bound, sessionId, phoneToolsTelemetry)
         : bound;
     },
+    // Only the self-test's fixture answers through this. A real call reads the sources themselves.
     personalLookup: (sessionId) => {
-      const fixtureSources = phoneToolsFixture ? createFixtureLookupSources(phoneToolsFixture) : {};
-      const sources: PersonalLookupSourceBindings = {
-        ...(obsidian
-          ? {
-              obsidian: (isCurrent) =>
-                obsidian ? createPhoneSafeObsidianBinding(obsidian, isCurrent) : undefined,
-            }
-          : {}),
-        ...(fixtureSources.email
-          ? { email: fixtureSources.email }
-          : fastmailRead
-            ? { email: (isCurrent) => fastmailRead.bind(isCurrent) }
-            : {}),
-        ...(fixtureSources.whatsapp ? { whatsapp: fixtureSources.whatsapp } : {}),
-        ...(fixtureSources.hindsight
-          ? { hindsight: fixtureSources.hindsight }
-          : hindsight
-            ? {
-                hindsight: (isCurrent) => {
-                  const generation = ledger.operatorGeneration(sessionId)?.threadGeneration ?? 1;
-                  const bound = hindsight.bind({
-                    scope: { sessionId, threadGeneration: generation },
-                    trigger: "read-only",
-                    isCurrent,
-                    claimRetain: () => false,
-                  });
-                  return {
-                    tools: bound.tools,
-                    async invoke(name, args, call) {
-                      const res = await bound.invoke(name, args, call.toolCallId, call.signal);
-                      if (res.kind === "recall") {
-                        return {
-                          kind: "untrusted",
-                          source: "hindsight",
-                          sourceLabels: recalledSources(res.value.results),
-                          data: { results: res.value.results, ...res.value.page },
-                        };
-                      }
-                      return res.kind === "retain"
-                        ? { kind: "denied", reason: "Retain is blocked in read-only lookup" }
-                        : res;
-                    },
-                  };
-                },
-              }
-            : {}),
-      };
-      if (Object.keys(sources).length === 0) return undefined;
+      if (!phoneToolsFixture) return;
       const brainRunner = createBrainPersonalLookupRunner({
         brain: brain.manager,
         model: defaultGeneralSubagentModel,
       });
       const subagent = createPersonalLookupSubagent({
-        sources,
-        runner: phoneToolsFixture
-          ? createFixtureLookupRunner(phoneToolsFixture, brainRunner)
-          : brainRunner,
+        sources: createFixtureLookupSources(phoneToolsFixture),
+        runner: createFixtureLookupRunner(phoneToolsFixture, brainRunner),
         asyncScrubber: phoneDataScrubber,
       });
       return {
@@ -1826,23 +1790,24 @@ async function startDaemon(
       };
     },
     ownerWeb,
+    placeSearch: unattended.search,
     // Security invariant (PR #264): NEVER pass PhoneLinePassphraseStore into public-web-verify!
-    // Cached per active phone call (`callId`) so the 8-lookup-per-call cap holds across turns.
-    publicWebVerify: (sessionId) => {
-      const callKey = voice?.phoneTrustGate(sessionId)?.callId ?? sessionId;
-      const cached = publicWebBySession.get(sessionId);
-      if (cached && cached.callKey === callKey) return cached.binding;
-      const ownerPhoneNumbers = ledger.phoneLineSettings().ownerPhoneNumbers;
+    // Kept with the addresses of the call, so that a page can be read on in a later turn.
+    publicWebVerify: (sessionId, addresses) => {
+      const known = publicWebOfCalls.get(addresses);
+      if (known) return known;
       const raw = phoneToolsFixture
-        ? createFixturePublicWebVerifyBinding(phoneToolsFixture, ownerPhoneNumbers)
-        : createPublicWebVerifyBinding({
-            braveSearchApiKey: process.env.BRAVE_SEARCH_API_KEY,
-            ownerPhoneNumbers,
-          });
+        ? createFixturePublicWebVerifyBinding(
+            phoneToolsFixture,
+            ledger.phoneLineSettings().ownerPhoneNumbers,
+            false,
+            addresses,
+          )
+        : ownerWeb(undefined, addresses);
       const binding = process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG
         ? observePhoneToolBinding(raw, sessionId, phoneToolsTelemetry)
         : raw;
-      publicWebBySession.set(sessionId, { callKey, binding });
+      publicWebOfCalls.set(addresses, binding);
       return binding;
     },
     phoneCallControl:
@@ -1856,7 +1821,6 @@ async function startDaemon(
                 args: { reason },
                 outcome: "completed",
               });
-              publicWebBySession.delete(sessionId);
               openAiRealtime.closeCall(sessionId);
             },
             sendDtmf({ sessionId, digits, pauseMs }) {
@@ -1883,7 +1847,6 @@ async function startDaemon(
         : {
             async endCall(input) {
               await phoneLineAdapter.endCall(input);
-              publicWebBySession.delete(input.sessionId);
               openAiRealtime.closeCall(input.sessionId);
             },
             async sendDtmf(input) {

@@ -34,7 +34,7 @@ const prefixSchema = z
       !loneSurrogate.test(value) &&
       !control.test(value),
   );
-/** On a call the owner speaks the prefix instead of selecting it in a form. */
+/** The owner says the prefix in their request instead of selecting it in a form. */
 export function spokenContactLookup(
   select: (prefix: string) => OperatorToolBinding | undefined,
 ): OperatorToolBinding {
@@ -43,8 +43,7 @@ export function spokenContactLookup(
     tools: [
       {
         name: googleContactsReadToolName,
-        description:
-          "Look up the name prefix the owner gave on this call in the selected contact group.",
+        description: "Look up the name prefix the owner gave in the selected contact group.",
         inputSchema: spoken,
         validateRawArguments: true,
       },

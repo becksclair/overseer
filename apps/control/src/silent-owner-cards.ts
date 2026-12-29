@@ -47,6 +47,8 @@ import { obsidianFindNotesToolName, obsidianReadNoteToolName } from "./obsidian-
 import { OP_LIST_ITEMS_TOOL_NAME, OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
 import { placeOutboundPhoneErrandToolName } from "./outbound-errand.ts";
 import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
+import { phoneContactsTool } from "./phone-contacts.ts";
+import { phoneTextsTool } from "./phone-texts.ts";
 import type {
   OwnCallOutcome,
   PhoneActionOpen,
@@ -59,6 +61,7 @@ import {
   SESSION_PLAN_UPDATE_TOOL_NAME,
 } from "./session-plan-store.ts";
 import { addToOtherWorkTool, stopOtherWorkTool } from "./other-work.ts";
+import { lookAtPhoneScreen } from "./phone-screen.ts";
 import { showInConversation } from "./show-files.ts";
 import {
   listT3ThreadsTool,
@@ -81,6 +84,8 @@ const ONLY_READ: ReadonlySet<string> = new Set([
   "memory_recall",
   "read_phone_location",
   "read_phone_calendar",
+  phoneTextsTool.name,
+  phoneContactsTool.name,
   "read_errand_lists",
   "find_files",
   "read_file",
@@ -99,6 +104,7 @@ const ONLY_READ: ReadonlySet<string> = new Set([
   "find_android_intents",
   "find_nearby_place",
   voicePlaces.name,
+  lookAtPhoneScreen.name,
   listT3ThreadsTool.name,
   LIST_PLUGINS_TOOL_NAME,
   LIST_AGENTS_TOOL_NAME,

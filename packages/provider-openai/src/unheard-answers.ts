@@ -46,6 +46,7 @@ export type StoredAnswer = Pick<
   | "request"
   | "task"
   | "waitsForUser"
+  | "needsTap"
   | "changesRule"
   | "notesToHer"
   | "isPending"
@@ -145,8 +146,12 @@ export type UnheardAnswer = {
    * else brings it back. She gets it once silently and once as a cue, and in doubt it is let go.
    */
   isAsked?: true;
+  /** The judge was not sure that they asked for anything, so it is not pressed on her. */
+  isUnsure?: boolean;
   /** It says that something waits for their tap on a card, which is all that they have to know. */
   waitsForUser?: true;
+  /** Nothing moves before they tap its card, so it does not help that it also waits in the app. */
+  needsTap?: true;
   /** It says that a standing rule of theirs was saved, changed or removed. */
   changesRule?: true;
   /** What of it was not written for them, but left for her to deal with, such as a question. */
@@ -312,6 +317,11 @@ function paragraphsOf(text: string): string[] {
   }
   return paragraphs.map((paragraph) => paragraph.trim()).filter(Boolean);
 }
+
+const sentences = new Intl.Segmenter(undefined, { granularity: "sentence" });
+/** The sentences of a text, each with the space after it. Joined, they are that text again. */
+export const sentencesOf = (text: string): string[] =>
+  [...sentences.segment(text)].map(({ segment }) => segment);
 
 /**
  * The parts of a result by its own blank lines and the items of its lists. One text can answer
@@ -635,13 +645,14 @@ export class UnheardAnswers {
   }
 
   /** They asked her this, up to `atMs`. It is hers to answer as long as `isPending`. */
-  asked(turn: { text: string }, atMs: number, isPending: () => boolean): void {
+  asked(turn: { text: string }, atMs: number, isPending: () => boolean, isUnsure: boolean): void {
     const about = turn.text;
     const requestedIn = new Map([[about, [turn]]]);
     this.#answers.add({
       about,
       sources: [],
       isAsked: true,
+      isUnsure,
       atMs,
       turns: 0,
       isPending,
@@ -838,7 +849,8 @@ export class UnheardAnswers {
    * was read or is among the `visible` last ones. A silence is broken once for each, and never for
    * one that is kept out: nobody should hear a password read out into a quiet room. What was left
    * for her to deal with is not theirs to hear either. While they `wait` for something else the
-   * silence is broken anyway, so there it is no matter if one was brought up before.
+   * silence is broken anyway, so there it is no matter if one was brought up before. But what may
+   * be no question does not take the place of a sound over the work.
    */
   before(ms: number, visible: number, at: "turn" | "silence" | "wait"): UnheardAnswer[] {
     return [...this.#answers].filter(
@@ -848,7 +860,7 @@ export class UnheardAnswers {
         (answer.turns ?? 0) <= visible &&
         !(answer.isAsked && answer.isRaised) &&
         (at === "turn" ||
-          ((at === "wait" || !answer.isRaised) &&
+          ((at === "wait" ? !answer.isUnsure : !answer.isRaised) &&
             !answer.isLeftToHer &&
             !isProbablyTold(answer) &&
             !answer.isForHer &&

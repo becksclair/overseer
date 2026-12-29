@@ -108,7 +108,6 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceOther:
     "Overseer no tiene ningún dispositivo de conversación activo. Una acción en el dispositivo necesita un propietario conectado.",
   surfaceAndroidPhone: "teléfono Android",
-  surfaceMac: "Mac (macOS)",
   surfaceDesktop: "ordenador de escritorio",
   surfaceIpad: "iPad (iPadOS)",
   surfaceWatch: "reloj Wear OS (teléfono Android emparejado)",
@@ -133,12 +132,14 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     `Fecha y hora local ahora: ${formatted}${zone ? ` (${zone}, ${offset})` : ""}.${until.map(({ at, hours, minutes }) => ` Hasta las ${at} quedan ${hours} h ${minutes} min.`).join("")} Es solo para que lo sepas.`,
   conversationDeviceIdentity: (surface, detail, delivery, clock) =>
     `Dispositivo de conversación de Overseer: ${surface}.${detail}${delivery}${clock}`,
-  directionsMacMaps:
-    "Para indicaciones a pie en este Mac, usa por defecto Google Maps en el navegador. Usa la app nativa Apple Maps cuando lo pida. Envía indicaciones a pie al teléfono Android vinculado solo cuando lo pida explícitamente. Indica las indicaciones en cola como pendientes. Di que la notificación está lista para pulsar solo cuando el teléfono confirme que la ha mostrado.",
+  directionsComputer:
+    "Para indicaciones a pie en este ordenador, usa por defecto Google Maps en el navegador. En un Mac, usa la app nativa Apple Maps cuando lo pida. Para tener las indicaciones a pie en su teléfono Android cuando las pida allí, llama a send_walking_directions_to_phone. Indica las indicaciones en cola como pendientes. Di que la notificación está lista para pulsar solo cuando el teléfono confirme que la ha mostrado.",
   directionsWrist:
     "El teléfono emparejado gestiona las acciones compatibles del dispositivo cuando esté disponible.",
   directionsDefault:
     "Para indicaciones, usa el dispositivo actual cuando admita la acción solicitada.",
+  phoneFallback:
+    " Lo que el dispositivo seguro que no pudo abrir pasa por sí solo a su teléfono vinculado, y el resultado lo dice.",
   nearbyPlaces:
     " Para el negocio más cercano o un sitio cerca de mí, usa find_nearby_place de Overseer sin centro para que el dispositivo aporte una ubicación reciente. Usa un centro cuando la usuaria nombre otra zona de búsqueda. Para indicaciones a un resultado, llama a walk_to_place con su placeId. Para ir de otra forma, o para enseñar un sitio en el mapa, llama a open_map.",
   visitHours: (hasMaps) =>
@@ -458,6 +459,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   firstPartWithdrawn:
     "La parte anterior a lo que has añadido se ha detenido porque se ha eliminado algo que estaba usando. Puede que algo ya esté hecho. Puedes volver a pedirla.",
   leftForCall: (note) => `Esto era para tu llamada y puede que no lo hayas oído:\n\n${note}`,
+  nothingMoreComes:
+    "(Este trabajo ya ha terminado, así que la respuesta a eso no llegará por sí sola.)",
   savedForOwner: (saved) => {
     if (saved.kind === "rule")
       return saved.did === "deleted"

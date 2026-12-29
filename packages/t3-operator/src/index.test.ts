@@ -461,6 +461,15 @@ describe("T3OperatorManager", () => {
     await expect(manager.threadModel("thread-1")).rejects.toThrow();
   });
 
+  test("reads the whole text of an item that T3 gives in pages", async () => {
+    const t3 = setup();
+    const text = Array.from({ length: 9_000 }, (_, index) => index).join(" ");
+    const { itemId } = t3.item("run-1", "assistant_message", "completed", text);
+    const inspector = t3.manager().readOnlyInspector();
+    expect(await inspector.readItemText!("thread-1", itemId)).toBe(text);
+    expect(await inspector.readItemText!("thread-1", "gone")).toBe("");
+  });
+
   test("deletion archives and verifies", async () => {
     const t3 = setup();
     const result = await t3.manager().deleteTarget(target);

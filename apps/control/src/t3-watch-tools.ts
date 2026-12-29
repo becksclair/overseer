@@ -1,6 +1,11 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
-import type { T3ThreadWatcher, T3WatchEntry, T3WatchStart } from "./t3-thread-watcher.ts";
+import {
+  type T3ThreadWatcher,
+  type T3WatchEntry,
+  type T3WatchStart,
+  wholeUpdate,
+} from "./t3-thread-watcher.ts";
 
 /** The most that T3 gives at once. */
 const NEWEST = 50;
@@ -136,7 +141,7 @@ export function bindT3WatchTools(
     return read({
       isWatched: !!started,
       ...(seen && { title: seen.title, status: seen.lastStatus, isRunning: !!seen.lastBusy }),
-      ...(requests.length && { waitsForTheOwnerNow: requests.map(({ summary }) => summary) }),
+      ...(requests.length && { waitsForTheOwnerNow: requests.map(wholeUpdate) }),
       ...(started
         ? { watchedUntil: untilWhen(started), howTold: HOW_TOLD }
         : { reason: whyNot(start) }),

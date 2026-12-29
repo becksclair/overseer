@@ -1,0 +1,145 @@
+import { expect, test } from "bun:test";
+import { createEntryJudges } from "./intent.ts";
+import { partsOf, sentencesOf } from "./unheard-answers.ts";
+
+type Line = { stands?: string; by?: string };
+/** What each request in turn is answered with. The last answer serves all that follow. */
+function answering(...answers: object[]) {
+  const asked: { input: { content: { text: string }[] }[] }[] = [];
+  const errors: unknown[] = [];
+  const judges = createEntryJudges({
+    apiKey: "fixture",
+    onError: (error) => errors.push(error),
+    fetch: (async (_url, init) => {
+      const answer = answers[Math.min(asked.length, answers.length - 1)];
+      asked.push(JSON.parse(String(init?.body)));
+      if (answer instanceof Response) return answer.clone();
+      return Response.json({
+        status: "completed",
+        output: [{ content: [{ type: "output_text", text: JSON.stringify(answer) }] }],
+      });
+    }) as typeof fetch,
+  });
+  return { judges, errors, sent: () => JSON.parse(asked[0]!.input[0]!.content[0]!.text) };
+}
+const reading = (...lines: Line[]) =>
+  Object.fromEntries(
+    lines.map((line, index) => [`line_${index + 1}`, { stands: "holds", by: "", ...line }]),
+  );
+const entry = {
+  request: "Find Nora's message and when the water is off, and move the framer.",
+  lines: ["I'm still looking for Nora.", "Nora wrote: Friday at six.", "The framer is at five."],
+  records: ["The reminder is due at 17:30."],
+  call: [
+    { role: "assistant" as const, text: "Give me a moment.", isTalkedOver: true },
+    { role: "user" as const, text: "Oh, and leave the water question. I've seen the note." },
+  ],
+};
+
+const NOTHING = { gone: [], unfinished: [], polite: [] };
+
+test("the lines, the records and their words are given by name", async () => {
+  const { judges, sent } = answering(reading({}, {}, {}));
+  expect(await judges.lines(entry)).toEqual(NOTHING);
+  expect(sent()).toEqual({
+    request: entry.request,
+    lines: { line_1: entry.lines[0], line_2: entry.lines[1], line_3: entry.lines[2] },
+    records: { record_1: entry.records[0] },
+    call: [
+      { she: "Give me a moment.", talked_over: true },
+      { user_1: "Oh, and leave the water question. I've seen the note." },
+    ],
+  });
+});
+
+/** Only what is on record after a line can have overtaken it, and only their words take it back. */
+test.each<[string, Line, number[]]>([
+  ["a later line", { stands: "overtaken", by: "line_3" }, [1]],
+  ["a record", { stands: "overtaken", by: "record_1" }, [1]],
+  ["an earlier line", { stands: "overtaken", by: "line_1" }, []],
+  ["itself", { stands: "overtaken", by: "line_2" }, []],
+  ["nothing that it names", { stands: "overtaken" }, []],
+  ["their words", { stands: "withdrawn", by: "user_1" }, [1]],
+  ["no words", { stands: "withdrawn" }, []],
+  ["their answer", { stands: "answered", by: "user_1" }, [1]],
+  ["a turn that is not theirs", { stands: "withdrawn", by: "line_3" }, []],
+  ["an answer that is not theirs", { stands: "answered", by: "record_1" }, []],
+  ["a turn of theirs as what came later", { stands: "overtaken", by: "user_1" }, []],
+])("a line is gone by %s: %o", async (_, line, gone) => {
+  const { judges } = answering(reading({}, line, {}));
+  expect(await judges.lines(entry)).toEqual({ ...NOTHING, gone });
+});
+
+test.each([
+  ["two readings of three find it", 2, true],
+  ["one reading of three finds it", 1, false],
+])("%s", async (_, times, isFound) => {
+  const found = reading(
+    { stands: "overtaken", by: "line_2" },
+    { stands: "polite" },
+    { stands: "unfinished" },
+  );
+  const readings = [0, 1, 2].map((at) => (at < times ? found : reading({}, {}, {})));
+  expect(await answering(...readings).judges.lines(entry)).toEqual(
+    isFound ? { gone: [0], polite: [1], unfinished: [2] } : NOTHING,
+  );
+});
+
+test("one reading is enough to find that they cannot have taken it back", async () => {
+  const withdrawn = { stands: "withdrawn", by: "user_1" };
+  const goneAfter = async (stands: string) => {
+    const readings = [withdrawn, withdrawn, { stands }].map((line) => reading(line, {}, {}));
+    return (await answering(...readings).judges.lines(entry)).gone;
+  };
+  expect(await goneAfter("unheard")).toEqual([]);
+  expect(await goneAfter("holds")).toEqual([0]);
+});
+
+test("readings that take a line away for different reasons do not agree", async () => {
+  const withdrawn = reading({ stands: "withdrawn", by: "user_1" }, {}, {});
+  const overtaken = reading({ stands: "overtaken", by: "line_3" }, {}, {});
+  const { judges } = answering(withdrawn, overtaken, reading({}, {}, {}));
+  expect(await judges.lines(entry)).toEqual(NOTHING);
+});
+
+test.each([
+  ["without an answer", () => new Response(null, { status: 500 })],
+  [
+    "if an answer ran out of room",
+    () =>
+      Response.json({
+        status: "incomplete",
+        incomplete_details: { reason: "max_output_tokens" },
+        output: [],
+      }),
+  ],
+])("everything stays as it is %s", async (_, answer) => {
+  const { judges, errors } = answering(answer());
+  expect(await judges.lines(entry)).toEqual(NOTHING);
+  expect(await judges.farewell([{ role: "user", text: "Bye" }])).toBe("unknown");
+  expect(errors).toHaveLength(2);
+});
+
+test("the goodbye is a turn of theirs, by its place in the whole call", async () => {
+  const turns = Array.from({ length: 60 }, (_, index) => ({
+    role: index % 2 ? ("assistant" as const) : ("user" as const),
+    text: `Turn ${index}`,
+  }));
+  const at = async (turn: number) => {
+    const { judges, sent } = answering({ turn });
+    return { found: await judges.farewell(turns), first: sent().turns[0] };
+  };
+  expect(await at(39)).toEqual({ found: 58, first: { turn: 1, role: "user", text: "Turn 20" } });
+  // Hers cannot be it, so that reading says nothing. 0 says that there is none.
+  expect((await at(40)).found).toBe("unknown");
+  expect((await at(0)).found).toBe("none");
+});
+
+test("the sentences of a part are the part again", () => {
+  const text = "Nora wrote: “Friday, at six. Could you?” She did.\n\n- one\n- two. Three";
+  for (const part of partsOf(text)) expect(sentencesOf(part).join("")).toBe(part);
+  expect(sentencesOf("It is set. I am still looking.")).toEqual([
+    "It is set. ",
+    "I am still looking.",
+  ]);
+});

@@ -137,6 +137,9 @@ export class ControlSocket {
   async start(
     sessionId: string,
     extra?: {
+      /** For a session that the daemon has already. */
+      type?: "resume";
+      afterSequence?: number;
       sessionChannel?: "standard" | "phone_call";
       callerNumber?: string | null;
       callDirection?: "inbound" | "outbound";
@@ -255,11 +258,16 @@ export async function openCall(
     callDirection?: "inbound" | "outbound";
     outboundBrief?: string;
     desktopAttemptId?: string;
+    voiceCallId?: string;
   },
+  clientId?: string,
 ): Promise<void> {
   const response = await fetch(`http://127.0.0.1:${runtime.port!}/v1/openai/calls`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      ...(clientId !== undefined && { "x-client-id": clientId }),
+    },
     body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n", ...extra }),
   });
   if (!response.ok)

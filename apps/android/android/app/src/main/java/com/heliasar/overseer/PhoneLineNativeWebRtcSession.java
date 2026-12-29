@@ -593,6 +593,7 @@ final class PhoneLineNativeWebRtcSession {
     private volatile double outputGainDb = 0.0;
     private volatile String sessionId;
     private volatile int connectionEpoch = -1;
+    private volatile boolean ownerSpeech;
     private volatile boolean openAiCallCreated;
 
     private volatile WebSocket controlSocket;
@@ -957,6 +958,7 @@ final class PhoneLineNativeWebRtcSession {
                 if (closed.get()) return;
                 this.sessionId = ack.sessionId;
                 this.connectionEpoch = ack.connectionEpoch;
+                this.ownerSpeech = ack.ownerSpeech;
             }
             duplexMonitor.setSessionId(ack.sessionId);
 
@@ -1209,12 +1211,13 @@ final class PhoneLineNativeWebRtcSession {
         }
     }
 
-    private record SessionAck(String sessionId, int connectionEpoch) {}
+    private record SessionAck(String sessionId, int connectionEpoch, boolean ownerSpeech) {}
 
     static JSONObject buildControlStart(String allocatedSessionId, String callId, String callerNumber, String callDirection)
             throws JSONException {
         JSONObject start = new JSONObject();
         start.put("type", "start");
+        start.put("ownerSpeech", 1);
         start.put("sessionId", allocatedSessionId);
         start.put("provider", "openai");
         start.put("owner", "android");
@@ -1272,7 +1275,7 @@ final class PhoneLineNativeWebRtcSession {
                             && allocatedSessionId.equals(msg.optString("sessionId", ""))) {
                         int epoch = msg.optInt("connectionEpoch", -1);
                         if (epoch > 0) {
-                            ackRef.set(new SessionAck(allocatedSessionId, epoch));
+                            ackRef.set(new SessionAck(allocatedSessionId, epoch, Integer.valueOf(1).equals(msg.opt("ownerSpeech"))));
                             ackLatch.countDown();
                         }
                     } else if ("error".equals(type)) {
@@ -1578,7 +1581,12 @@ final class PhoneLineNativeWebRtcSession {
         }
         if (offset > 0) {
             double rms = PhoneLineDuplexMonitor.computePcm16Rms(chunk, 0, offset);
-            duplexMonitor.onRxFrame(offset, rms, System.currentTimeMillis());
+            OwnerSpeech event = duplexMonitor.onRxFrame(offset, rms, System.currentTimeMillis());
+            if (ownerSpeech && event != null) mainHandler.post(() -> {
+                WebSocket socket = controlSocket;
+                if (!closed.get() && socket != null && mediaGate.allowCaptureToModel())
+                    socket.send(OwnerSpeechCapture.frame(sessionId, connectionEpoch, event).toString());
+            });
         }
         if (offset < capacity) {
             for (int i = offset; i < capacity; i++) {

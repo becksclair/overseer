@@ -1511,6 +1511,7 @@ describe("PhoneLineBridge outputGainDb, session release, and shutdown health flu
   });
 
   it("promotes a ringing-prewarmed local peer on active (calling createCall strictly on active), avoids false TX stall during quiet listening, and fires automatic duplex watchdog", async () => {
+    const reports: unknown[] = [];
     let clockMs = 10_000;
     const gateway = new FakeVocalisGateway();
     await gateway.start();
@@ -1554,7 +1555,13 @@ describe("PhoneLineBridge outputGainDb, session release, and shutdown health flu
           return peer;
         },
       },
-      allocateSession: () => ({ ...SIGNALING_SESSION }),
+      allocateSession: () => ({
+        ...SIGNALING_SESSION,
+        reportSpeech(report) {
+          reports.push(report);
+          if (report.phase === "start") throw new Error("control disconnected");
+        },
+      }),
       nowMs: () => clockMs,
       silenceHoldMs: 200,
       duplexStallThresholdMs: 3_000,
@@ -1605,6 +1612,7 @@ describe("PhoneLineBridge outputGainDb, session release, and shutdown health flu
 
       // 4. Caller barges in 100ms into assistant speech, assistant drops to silence 250ms later -> barge-in latency!
       clockMs += 100;
+      const heard = clockMs;
       gateway.sendBinary(speechFrame);
       await until(() => peers[0]!.callerAudio.length >= 1, "barge-in caller frame");
       clockMs += 250;
@@ -1640,6 +1648,13 @@ describe("PhoneLineBridge outputGainDb, session release, and shutdown health flu
       expect(metrics.ringToPrewarmReadyMs).toBe(180);
       expect(metrics.activeToMediaGateOpenMs).toBe(15);
       expect(metrics.activeToFirstGreetingMs).toBe(265);
+      const identity = { type: "client.owner-speech", ...SIGNALING_SESSION };
+      const quiet = (atMs: number) => ({ ...identity, phase: "quiet", atMs, detectedAtMs: atMs });
+      expect(reports).toEqual([
+        { ...identity, phase: "start", atMs: heard - 20, detectedAtMs: heard },
+        { ...identity, phase: "end", atMs: heard, detectedAtMs: heard + 500 },
+        ...[1, 2, 3, 4].map((i) => quiet(heard + 820 + i * 1500)),
+      ]);
       expect(metrics.bargeInLatencyMs).toEqual([250]);
       expect(metrics.turnLatencyMs).toEqual([820]);
       expect(metrics.duplexFallbackTriggered).toBe(true);

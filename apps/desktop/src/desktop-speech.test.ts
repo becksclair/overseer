@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { SpeechEdgeDetector } from "./desktop-speech-detector.ts";
 import {
   DesktopSpeechEdges,
@@ -209,21 +210,25 @@ function graph(addModule: () => Promise<void>) {
   globalThis.AudioWorkletNode = FakeNode as never;
   const taps = new Set<unknown>();
   const source = {
-    context: { audioWorklet: { addModule } },
+    context: { currentTime: 9, audioWorklet: { addModule } },
     connect: (node: unknown) => taps.add(node),
     disconnect: (node: unknown) => taps.delete(node),
   } as unknown as AudioNode;
   const sent: string[] = [];
+  const reports: unknown[] = [];
   const monitor = monitorDesktopSpeech(source, {} as AudioNode, "worklet.js", {
     identity: () => ({ sessionId: "call", connectionEpoch: 1 }),
+    report: async (report) => reports.push(report),
     send: async (edge) => {
       sent.push(edge.phase);
       return { sent: true };
     },
   });
   const say = (phase: string) =>
-    nodes[0]!.port.dispatchEvent(new MessageEvent("message", { data: phase }));
-  return { monitor, nodes, taps, sent, say };
+    nodes[0]!.port.dispatchEvent(
+      new MessageEvent("message", { data: { phase, lagMs: 60, audioTime: 7 } }),
+    );
+  return { monitor, nodes, taps, sent, say, reports };
 }
 
 describe("speech monitor", () => {
@@ -243,6 +248,30 @@ describe("speech monitor", () => {
     expect(sent).toEqual(["start"]);
     expect(taps.size).toBe(0);
     expect(nodes[0]).toMatchObject({ connected: false, port: { closed: true } });
+  });
+
+  test("reports the audio clock time even when the renderer is two seconds behind", async () => {
+    const { monitor, reports, sent, say } = graph(async () => {});
+    await monitor.ready;
+    const clock = spyOn(Date, "now").mockReturnValue(10_000);
+    try {
+      say("start");
+      say("speaking");
+      monitor.close();
+      say("end");
+    } finally {
+      clock.mockRestore();
+    }
+    expect(sent).toEqual(["start"]);
+    expect(reports).toHaveLength(2);
+    expect(reports[0]).toMatchObject({
+      type: "client.owner-speech",
+      sessionId: "call",
+      connectionEpoch: 1,
+      phase: "start",
+      atMs: 7940,
+      detectedAtMs: 8000,
+    });
   });
 
   test("a call that ends while the detector loads never starts it", async () => {
@@ -268,7 +297,7 @@ describe("speech monitor", () => {
   });
 });
 
-test("the bundled worklet runs alone and posts only edges", async () => {
+test("the bundled worklet reports edges and liveness only while samples arrive", async () => {
   const build = await Bun.build({
     entrypoints: [join(import.meta.dir, "desktop-speech-worklet.ts")],
     target: "browser",
@@ -282,16 +311,24 @@ test("the bundled worklet runs alone and posts only edges", async () => {
     port = { postMessage: (message: unknown) => posted.push(message) };
   }
   // Stands in for the audio thread's global scope.
-  new Function("sampleRate", "AudioWorkletProcessor", "registerProcessor", code)(
-    RATE,
-    Processor,
-    (name: string, processor: never) => registered.set(name, processor),
-  );
+  const scope = {
+    currentFrame: 0,
+    sampleRate: RATE,
+    AudioWorkletProcessor: Processor,
+    registerProcessor: (name: string, processor: never) => registered.set(name, processor),
+  };
+  runInNewContext(code, scope);
   const processor = new (registered.get("overseer-desktop-speech")!)();
-  for (let offset = 0; offset < RATE * 2; offset += 128) {
+  for (let offset = 0; offset < RATE * 4; offset += 128) {
+    scope.currentFrame = offset;
     const block = Float32Array.from({ length: 128 }, (_, i) => voice((offset + i) / RATE));
-    // The microphone goes away after a second: the input then has no channels.
-    expect(processor.process(offset < RATE ? [[block]] : [[]])).toBe(true);
+    // The microphone goes away after two seconds: the input then has no channels.
+    expect(processor.process(offset < RATE * 2 ? [[block]] : [[]])).toBe(true);
   }
-  expect(posted).toEqual(["start", "end"]);
+  expect(posted).toMatchObject([
+    { phase: "quiet", lagMs: 0 },
+    { phase: "start", lagMs: 60 },
+    { phase: "speaking", lagMs: 0 },
+    { phase: "end", lagMs: 300 },
+  ]);
 });

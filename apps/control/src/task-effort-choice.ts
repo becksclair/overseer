@@ -4,8 +4,8 @@ import type { TandemPicker, UsageOwner } from "@overseer/provider-openai";
 import type { ResolvedTandem, TandemSelection } from "./subagents-config.ts";
 
 /**
- * One reasoning effort chosen per task, on the brain's bound model. A typed task the desktop owner
- * submits may have a picker choose among same-model tandems before its first send. The choice is
+ * One reasoning effort chosen per task, on the brain's bound model. A typed task the owner submits
+ * may have a picker choose among same-model tandems before its first send. The choice is
  * reserved before anything is asked, settled once, and then reused for every prompt that task
  * sends: follow-ups, steers, send-backs and redelivery after restart. A choice is never made
  * twice; a reservation a previous process left open settles as abandoned.

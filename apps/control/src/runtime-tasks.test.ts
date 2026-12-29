@@ -7557,7 +7557,10 @@ describe("queueing work while T3 is down", () => {
           .events.filter((event) => event.taskId === held.task_id)
           .map(({ type, payload }) => ({ type, payload }));
       expect(events()).toEqual([
-        { type: "TaskAccepted", payload: { title: "Fix the failing build", queued: true } },
+        {
+          type: "TaskAccepted",
+          payload: { title: "Fix the failing build", queued: true, heard: { turns: [""] } },
+        },
         { type: "TaskProgress", payload: { message: "Waiting for T3 Code to be available" } },
       ]);
 

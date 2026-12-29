@@ -40,7 +40,8 @@ import {
   SESSION_PLAN_UPDATE_TOOL_NAME,
 } from "./session-plan-store.ts";
 import { showInConversation } from "./show-files.ts";
-import { HEARD, placeOf } from "./source-facts.ts";
+import { WHAT_TEXTS_ARE } from "./phone-texts.ts";
+import { HEARD, NO_SMS, placeOf, sourceFacts } from "./source-facts.ts";
 import { standingTools } from "./standing-instructions.ts";
 import { t3WatchTools } from "./t3-watch-tools.ts";
 import { endVoiceCallToolName } from "./voice-call-tools.ts";
@@ -62,6 +63,7 @@ import { OverseerMcpOAuthProvider } from "./portable-mcp-oauth.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { REPLY_IS_FOR_VOICE } from "./voice-note.ts";
 import { z } from "zod";
 
 useBrainDaemon();
@@ -228,12 +230,33 @@ const NO_TOOLS =
   "This turn has no tools, so it cannot look anything up, start or ask a worker, or act.";
 const OUT_OF_REACH =
   "It cannot reach the owner's calendar, mail, or notes. What this conversation does not already hold of them is unknown here, not empty.";
-// These clients offer no map actions. Typed requests get visit guidance after the device.
+/** What it hears of texts is the same for each of these turns, and has a test of its own. */
+const TEXTS = `${WHAT_TEXTS_ARE} ${NO_SMS}`;
+// Typed requests get visit guidance after the device, and requests from a call who the reply is for.
 const factsOf = (deviceContext: string) => {
-  const [, ...parts] = deviceContext.split("\n\n");
-  if (parts[0] === controlPrompts("en").visitHours(false)) parts.shift();
-  return parts.join("\n\n");
+  const [, ...parts] = deviceContext.split("\n\n").filter((part) => part !== REPLY_IS_FOR_VOICE);
+  const { visitHours } = controlPrompts("en");
+  if ([true, false].some((hasMaps) => parts[0] === visitHours(hasMaps))) parts.shift();
+  return parts.join("\n\n").replace(` ${TEXTS}`, "");
 };
+
+const factsWith = (...tools: string[]) =>
+  sourceFacts({
+    tools: new Set(tools),
+    hadNoToolsBefore: false,
+    connected: { calendar: false, mail: false, notes: false },
+    workerReads: { files: false, notes: false },
+    listsInNotes: false,
+    usablePlugins: [],
+    voiceHas: [],
+    voiceAnswersCalendar: true,
+  });
+test("a turn that can look things up knows what the owner calls a text, and whether SMS are there", () => {
+  expect(factsWith("list_reminders")).toEndWith(TEXTS);
+  expect(factsWith("read_phone_texts")).toEndWith(WHAT_TEXTS_ARE);
+  expect(factsWith("read_phone_texts")).toContain("own tools (text messages)");
+  expect(factsWith()).not.toContain("SMS");
+});
 
 /** Asks one thing, typed or on a call, and returns what the Brain was told about its turn. */
 async function asked(
@@ -318,9 +341,7 @@ test("it is known of every tool whether it searches something of the owner's", (
     ...PUBLIC_WEB_TOOL_NAMES,
     ...reminderChangeTools.map(({ name }) => name),
     ...t3WatchTools.map(({ name }) => name),
-    ...(["android", "desktop"] as const).flatMap((owner) =>
-      deviceTools(owner, true).map(({ name }) => name),
-    ),
+    ...deviceTools.map(({ name }) => name),
     saveReminderTool.name,
     "draft_message",
     showInConversation.name,

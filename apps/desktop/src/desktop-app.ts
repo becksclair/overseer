@@ -3816,7 +3816,9 @@ function watchDesktopSpeech(source: AudioNode, sink: AudioNode, sessionId: strin
       running && call === callGeneration && identity?.sessionId === sessionId
         ? identity
         : undefined,
+    report: (message) => window.overseer.control.send(message),
     async send(edge) {
+      if (!window.overseer.localCommands) return { sent: false };
       // Scripted runs compare these times with the recording and the Mac's own actions.
       const trace = (step: string) =>
         syntheticMicrophone?.record({ type: `overseer.desktop-speech.${edge.phase}.${step}` });
@@ -3826,7 +3828,10 @@ function watchDesktopSpeech(source: AudioNode, sink: AudioNode, sessionId: strin
       return result;
     },
   });
-  desktopSpeech.ready.catch(() => entry("error", "Computer Use can't hear when you start talking"));
+  desktopSpeech.ready.catch(() => {
+    if (window.overseer.localCommands)
+      entry("error", "Computer Use can't hear when you start talking");
+  });
 }
 
 function activeOutputGainDb(): number {
@@ -4225,9 +4230,7 @@ async function captureOpenAiMicrophone(
     open(sessionId: string) {
       if (signal.aborted) return;
       command("open");
-      // Only the owned daemon receives speech edges, and only after activation.
-      if (window.overseer.localCommands)
-        watchDesktopSpeech(microphoneSource, mutedMonitor, sessionId);
+      watchDesktopSpeech(microphoneSource, mutedMonitor, sessionId);
     },
   };
 }

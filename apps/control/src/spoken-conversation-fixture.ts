@@ -1,5 +1,7 @@
 import {
   createWatchTriage,
+  type EntryJudges,
+  type JobJudge,
   OpenAiLiveGateway,
   type LiveGatewayOptions,
 } from "@overseer/provider-openai";
@@ -17,6 +19,12 @@ import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts"
 
 const ADMIN_TOKEN = "admin-token";
 
+/** Reads no goodbye in a call, and finds nothing to leave out of what a job wrote. */
+export const NO_GOODBYE: EntryJudges = {
+  lines: async () => ({ gone: [], unfinished: [], polite: [] }),
+  farewell: async () => "none",
+};
+
 /** A call through the real gateway, runtime and ledger, with made-up verdicts. */
 export async function conversation({
   judgeScreen,
@@ -33,6 +41,7 @@ export async function conversation({
   answer,
   onError,
   phoneLinePassphrase,
+  judgeJob,
 }: {
   judgeScreen: NonNullable<LiveGatewayOptions["judgeScreen"]>;
   classify?: LiveGatewayOptions["classify"];
@@ -57,6 +66,8 @@ export async function conversation({
   answer?: () => Promise<void> | undefined;
   onError?: (error: unknown) => void;
   phoneLinePassphrase?: PhoneLinePassphraseStore;
+  /** Reads what they were told on a call that is over. */
+  judgeJob?: JobJudge;
 }) {
   const ledger = goesOn?.ledger ?? new Ledger(":memory:");
   const created = goesOn?.created ?? [];
@@ -114,6 +125,7 @@ export async function conversation({
     liveContextEnabled: isBriefed,
     ...(onError && { onError }),
     ...(phoneLinePassphrase && { phoneLinePassphrase }),
+    ...(judgeJob && { judgeJob, judgeEntry: NO_GOODBYE }),
     ...(liveContext && { liveContextFixture: liveContext }),
     ...(t3Inspector && {
       t3Inspector,
@@ -174,14 +186,14 @@ export async function conversation({
     });
     if (!response.ok) throw new Error(await response.text());
   };
-  const say = (role: "input" | "output", delta: string, start_ms: number) =>
+  const say = (role: "input" | "output", delta: string, start_ms: number, lasts = 50) =>
     receive(
       JSON.stringify({
         type: `session.${role}_transcript.delta`,
         event_id: `${role}-${start_ms}`,
         delta,
         start_ms,
-        end_ms: start_ms + 50,
+        end_ms: start_ms + lasts,
       }),
     );
   /** The provider ends the call, before the app does. */

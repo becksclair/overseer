@@ -10,6 +10,8 @@ import type { Ledger } from "./ledger.ts";
 import { errandNotes } from "./live-context-briefing.ts";
 import { obsidianReadNoteToolName } from "./obsidian-read.ts";
 import { phoneReadNames } from "./phone-readings.ts";
+import { phoneContactsTool } from "./phone-contacts.ts";
+import { phoneTextsTool } from "./phone-texts.ts";
 import type { ControlServiceOptions } from "./service.ts";
 import { pluginSources } from "./source-labels.ts";
 import { workerFiles } from "./worker-files.ts";
@@ -64,10 +66,14 @@ type Options = Pick<
   | "hindsight"
   | "portableRead"
   | "phoneReadings"
+  | "phoneTexts"
+  | "phoneContacts"
   | "ownerConnections"
 >;
 type Run =
   | { sessionId: string; signal: AbortSignal }
+  /** A call with somebody else. The owner is not on the line, so it has none of their cards. */
+  | { sessionId: string; isCurrent: () => boolean }
   | {
       sessionId: string;
       scope: DaemonToolScope;
@@ -133,7 +139,13 @@ function extraReads(
   return combineOperatorToolBindings([
     binding,
     {
-      tools: portable.tools.filter((tool) => !own.has(tool.name) && !phoneReadNames.has(tool.name)),
+      tools: portable.tools.filter(
+        ({ name }) =>
+          !own.has(name) &&
+          !phoneReadNames.has(name) &&
+          name !== phoneTextsTool.name &&
+          name !== phoneContactsTool.name,
+      ),
       async invoke(name, args, call) {
         const result = await portable.invoke(name, args, call);
         if (result.kind !== "result") return result;
@@ -149,8 +161,9 @@ function extraReads(
   ]);
 }
 
-/** One read surface for the owner's private conversation, objectives and wakes. The caller
- * supplies the lifetime of that work. No connection is needed to read the daemon's sources. */
+/** One read surface for the owner's private conversation, objectives, wakes and calls with
+ * somebody else. The caller supplies the lifetime of that work. No connection is needed to read the
+ * daemon's sources. */
 export function ownerReads(options: Options, ledger: Ledger, run: Run): OperatorToolBinding {
   const { sessionId } = run;
   const isCurrent = "signal" in run ? () => !run.signal.aborted : run.isCurrent;
@@ -179,6 +192,8 @@ export function ownerReads(options: Options, ledger: Ledger, run: Run): Operator
     options.fastmailRead?.bind(isCurrent),
     options.gmailLabelRead?.bind(scope, isCurrent),
     options.phoneReadings?.bind(),
+    options.phoneTexts?.bind(isCurrent),
+    options.phoneContacts?.bind(isCurrent),
     ...(options.ownerConnections?.(isCurrent) ?? []),
     ...("scope" in run
       ? [run.callCalendar?.bind(isCurrent)]

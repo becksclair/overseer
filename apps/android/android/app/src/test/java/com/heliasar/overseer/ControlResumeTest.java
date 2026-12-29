@@ -6,6 +6,18 @@ import org.junit.Test;
 public class ControlResumeTest {
     private final ControlResume call = new ControlResume("thread", "openai", "service", 11);
 
+    @Test public void speechNeedsAnAcknowledgementOnEachConnection() throws Exception {
+        var request = call.bootstrap("start", "phone", null);
+        assertEquals(1, request.getInt("ownerSpeech"));
+        assertTrue(call.session(request.put("connectionEpoch", 1), null));
+        assertTrue(call.ownerSpeech);
+        call.beginAttempt();
+        assertFalse(call.ownerSpeech);
+        request.remove("ownerSpeech");
+        assertTrue(call.session(request.put("connectionEpoch", 2), null));
+        assertFalse(call.ownerSpeech);
+    }
+
     @Test public void wristCoPresenceKeepsTheOriginalCallDeviceAndAdvertisesAvailablePhoneActions() throws Exception {
         WearCallBinding wrist = new WearCallBinding("watch", "thread", "wrist-call", 3);
         var coPresence = new ControlResume("thread", "openai", null, 8).bootstrap("resume", "My Galaxy", wrist);

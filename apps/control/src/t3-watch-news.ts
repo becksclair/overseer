@@ -1,7 +1,10 @@
 import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS } from "@overseer/protocol";
 import { newestOwnerSession } from "./caller-messages.ts";
-import { type JobStatus, saveJobItem } from "./job-items.ts";
+import type { Heard, Standing } from "./heard-on-call.ts";
+import { type JobStatus, saveJobPages } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
+import { recordSources } from "./source-labels.ts";
+import { wholeUpdate } from "./t3-thread-watcher.ts";
 import type { WatchEventRecord, WatchRulesBroker } from "./watch-rules.ts";
 import { codingEnd } from "./worker-jobs.ts";
 
@@ -29,18 +32,29 @@ type T3WatchNewsOptions = {
   openRequests: () => string[];
   /** Whether a call that the owner is on was given this event, and can still tell them. */
   isOnCall: (eventId: string) => boolean;
+  /** Reads whether they heard it on the calls of this session. */
+  readHeard: (event: WatchEventRecord, sessionId: string) => Promise<Heard>;
   /** Decides which devices a saved update alerts. */
   onSaved: (sessionId: string, dedupeKey: string) => void;
+  onError?: ((error: unknown) => void) | undefined;
 };
+
+const UNHEARD: Heard = { standing: "open", asksThem: false };
 
 /**
  * Puts what a watched T3 thread had to tell into the owner's inbox, from where it alerts their
  * devices, unless they heard it on a call. Until a call that was given it is over, it can still be
- * told there.
+ * told there. After it, what she said is read for it: that a run has ended does not tell them what
+ * came of it.
  */
 export class T3WatchNews {
   /** The items that ask for something in T3, by their keys. */
   readonly #asking: Map<string, string>;
+  /** The sessions whose calls gave her an event to say. */
+  readonly #given = new Map<string, Set<string>>();
+  /** What was read of it there. Missing while that is still being read. */
+  readonly #heard = new Map<string, Heard | undefined>();
+  #isClosed = false;
 
   constructor(private readonly options: T3WatchNewsOptions) {
     this.#asking = new Map(
@@ -52,6 +66,37 @@ export class T3WatchNews {
         )
         .map(({ dedupeKey, itemId }) => [dedupeKey, itemId]),
     );
+  }
+
+  /** She has it to say on the call of this session. */
+  given(eventId: string, sessionId: string): void {
+    this.#given.set(eventId, (this.#given.get(eventId) ?? new Set()).add(sessionId));
+  }
+
+  close(): void {
+    this.#isClosed = true;
+  }
+
+  #heardOf(event: WatchEventRecord): Heard | undefined {
+    const { eventId } = event;
+    const sessions = this.#given.get(eventId);
+    if (!sessions) return UNHEARD;
+    if (this.#heard.has(eventId)) return this.#heard.get(eventId);
+    this.#heard.set(eventId, undefined);
+    const { readHeard, onError } = this.options;
+    void Promise.all([...sessions].map((sessionId) => readHeard(event, sessionId)))
+      .catch((error: unknown) => void onError?.(error))
+      .then((all = []) => {
+        const has = (standing: Standing) => all.some((heard) => heard.standing === standing);
+        this.#heard.set(eventId, {
+          standing: has("heard") ? "heard" : has("unsure") ? "unsure" : "open",
+          asksThem: all.some(({ asksThem }) => asksThem),
+        });
+        if (!this.#isClosed) this.update();
+      })
+      .catch((error: unknown) => onError?.(error))
+      // It holds for now. If a new call has the news, that one has to be read as well.
+      .finally(() => this.#heard.delete(eventId));
   }
 
   /** Called after each look at the watched threads. */
@@ -80,21 +125,46 @@ export class T3WatchNews {
       const end = codingEnd(ledger.database, event);
       if (end === "awaited") continue;
       if (isNews && isOnCall(event.eventId)) continue;
-      if (isNews && !end) this.#save(sessionId, event, isRequest);
-      rules.acknowledgeUnread(event.eventId);
+      const heard = isNews && !end ? this.#heardOf(event) : UNHEARD;
+      if (!heard) continue;
+      try {
+        ledger.database.transaction(() => {
+          if (isNews && !end && heard.standing !== "heard")
+            this.#save(sessionId, event, isRequest, heard);
+          rules.acknowledgeUnread(event.eventId);
+        })();
+      } catch (error) {
+        // It stays unread, and keeps no other news from them.
+        this.options.onError?.(error);
+        continue;
+      }
+      this.#given.delete(event.eventId);
+      this.#heard.delete(event.eventId);
     }
   }
 
-  #save(sessionId: string, event: WatchEventRecord, isRequest: boolean) {
+  #save(
+    sessionId: string,
+    event: WatchEventRecord,
+    isRequest: boolean,
+    { standing, asksThem }: Heard,
+  ) {
+    const { ledger } = this.options;
     const dedupeKey = keyOf(event.eventId);
-    const { itemId } = saveJobItem(this.options.ledger.phoneErrands, {
+    const isQuestion = event.kind === "completed" && asksThem;
+    // They have perhaps heard it, so it is there to read and alerts nobody.
+    const isUnsure = standing === "unsure" && event.kind === "completed" && !isQuestion;
+    const items = saveJobPages(ledger.phoneErrands, {
       sessionId,
       dedupeKey,
       title: event.title || "A thread in T3 Code",
-      text: event.summary,
-      status: STATUSES[event.kind],
+      text: wholeUpdate(event),
+      status: isQuestion ? "needs_decision" : STATUSES[event.kind],
+      ...(isUnsure && { priority: "normal" }),
     });
-    if (isRequest && isFromWatch(event)) this.#asking.set(dedupeKey, itemId);
-    this.options.onSaved(sessionId, dedupeKey);
+    for (const item of items)
+      recordSources(ledger.database, sessionId, item.dedupeKey, [{ kind: "coding" }]);
+    if (isRequest && isFromWatch(event)) this.#asking.set(dedupeKey, items[0]!.itemId);
+    if (!isUnsure) this.options.onSaved(sessionId, dedupeKey);
   }
 }

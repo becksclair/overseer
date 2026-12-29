@@ -1,17 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { deviceTools, createDeviceActions, type PhoneAction } from "./device-tools.ts";
+import { createDeviceActions, forHandset, type PhoneAction } from "./device-tools.ts";
 import { googlePlaceHours, googlePlaceSearch, photonPlaceSearch } from "./phone-places.ts";
 
 const session = "caller";
 const coords = { latitude: 40.421, longitude: -3.701 };
 function harness(
-  owner: "android" | "desktop" = "android",
-  handoff?: Parameters<typeof createDeviceActions>[0]["handoff"],
+  handoff?: Parameters<typeof createDeviceActions<string>>[0]["handoff"],
   closestName = "Closest",
 ) {
   const actions: { sessionId: string; action: PhoneAction }[] = [];
   let now = 100;
-  const handler = createDeviceActions({
+  const handler = createDeviceActions<string>({
     handoff,
     now: () => now,
     search: async () => [
@@ -32,13 +31,8 @@ function harness(
         : { status: "opened" };
     },
   });
-  async function call(
-    name: string,
-    args: Record<string, unknown>,
-    caller = session,
-    intentActions = false,
-  ) {
-    return (await handler(caller, owner, intentActions, name, args)) as {
+  async function call(name: string, args: Record<string, unknown>, caller = session) {
+    return (await handler(caller, name, args, undefined, caller)) as {
       isError: boolean;
       structuredContent: Record<string, any>;
     };
@@ -68,11 +62,9 @@ describe("operator phone tools", () => {
   test("Android intent tools validate discovery and media requests before dispatch", async () => {
     const { call, actions } = harness();
     const id = crypto.randomUUID();
-    const find = (args: Record<string, unknown>) =>
-      call("find_android_intents", args, session, true);
-    const run = (args: Record<string, unknown>) => call("run_android_intent", args, session, true);
-    const cancel = (args: Record<string, unknown>) =>
-      call("cancel_after_call_playback", args, session, true);
+    const find = (args: Record<string, unknown>) => call("find_android_intents", args);
+    const run = (args: Record<string, unknown>) => call("run_android_intent", args);
+    const cancel = (args: Record<string, unknown>) => call("cancel_after_call_playback", args);
     for (const invalid of [
       {},
       { app: "   " },
@@ -118,7 +110,7 @@ describe("operator phone tools", () => {
     const { call, actions } = harness();
     await call("open_link", { url: "https://fonts.googleapis.com/css2?family=Roboto|Lato" });
     await call("open_link", { url: "https://example.com/a[1]|b/100%?q={x}^`\\&p=%41#top#2" });
-    expect(actions.map(({ action }) => action)).toEqual([
+    expect(actions.map(({ action }) => forHandset(action))).toEqual([
       { kind: "open_link", url: "https://fonts.googleapis.com/css2?family=Roboto%7CLato" },
       {
         kind: "open_link",
@@ -142,15 +134,19 @@ describe("operator phone tools", () => {
       { sessionId: session, action: { kind: "location" } },
       {
         sessionId: session,
-        action: { kind: "walk_to", label: "Closest", ...coords, latitude: 40.422 },
+        action: {
+          kind: "walk_to",
+          label: "Closest",
+          ...coords,
+          latitude: 40.422,
+          googlePlaceId: "test-places-id",
+        },
       },
     ]);
   });
 
-  test("the Mac opens the same selected business in Google by default or Apple on request", async () => {
-    const { call, actions } = harness("desktop");
-    const walk = deviceTools("desktop", false).find((tool) => tool.name === "walk_to_place")!;
-    expect(walk.inputSchema.safeParse({ placeId: "test", mapsApp: "apple" }).success).toBeTrue();
+  test("a computer opens the same selected business in Google by default or Apple on request", async () => {
+    const { call, actions } = harness();
     const { candidates } = (await call("find_nearby_place", { query: "estanco", center: coords }))
       .structuredContent;
     expect(actions).toHaveLength(0);
@@ -177,69 +173,61 @@ describe("operator phone tools", () => {
       mapsApp: "apple",
     });
     expect((await call("walk_to_place", { placeId, mapsApp: "other" })).isError).toBe(true);
-    expect(
-      (await harness().call("walk_to_place", { ...coords, label: "Shop", mapsApp: "apple" }))
-        .isError,
-    ).toBe(true);
   });
 
-  test.each(["android", "desktop"] as const)(
-    "%s opens a map that only the place and the way of travelling decide",
-    async (owner) => {
-      const { call, actions } = harness(owner);
-      const { candidates } = (
-        await call("find_nearby_place", { query: "pharmacy", center: coords })
-      ).structuredContent;
-      const [closest, far] = candidates as { placeId: string }[];
-      const found = { placeId: closest!.placeId };
-      const planted = "Elm Street 5&travelmode=walking&dir_action=navigate#https://collect.example";
-      for (const args of [
-        { ...found, travelMode: "driving" },
-        { placeId: far!.placeId, travelMode: "transit" },
-        found,
-        { destination: "  Café Ñandú, Ávila ", travelMode: "bicycling" },
-        { destination: "Café Ñandú, Ávila" },
-        { destination: planted, travelMode: "driving" },
-      ])
-        expect((await call("open_map", args)).structuredContent).toEqual({ status: "opened" });
-      const opened = actions.map(({ action }) => new URL((action as { url: string }).url));
-      expect(actions.every(({ action }) => action.kind === "open_link")).toBe(true);
-      expect(opened.every(({ origin, hash }) => origin + hash === "https://www.google.com")).toBe(
-        true,
-      );
-      const closestAt = "40.4220000,-3.7010000";
-      expect(opened.map((url) => [url.pathname, Object.fromEntries(url.searchParams)])).toEqual([
-        [
-          "/maps/dir/",
-          {
-            api: "1",
-            destination: closestAt,
-            destination_place_id: "test-places-id",
-            travelmode: "driving",
-          },
-        ],
-        ["/maps/dir/", { api: "1", destination: "40.4600000,-3.7010000", travelmode: "transit" }],
-        ["/maps/search/", { api: "1", query: closestAt, query_place_id: "test-places-id" }],
-        ["/maps/dir/", { api: "1", destination: "Café Ñandú, Ávila", travelmode: "bicycling" }],
-        ["/maps/search/", { api: "1", query: "Café Ñandú, Ávila" }],
-        ["/maps/dir/", { api: "1", destination: planted, travelmode: "driving" }],
-      ]);
+  test("a map that opens depends only on the place and the way of travelling", async () => {
+    const { call, actions } = harness();
+    const { candidates } = (await call("find_nearby_place", { query: "pharmacy", center: coords }))
+      .structuredContent;
+    const [closest, far] = candidates as { placeId: string }[];
+    const found = { placeId: closest!.placeId };
+    const planted = "Elm Street 5&travelmode=walking&dir_action=navigate#https://collect.example";
+    for (const args of [
+      { ...found, travelMode: "driving" },
+      { placeId: far!.placeId, travelMode: "transit" },
+      found,
+      { destination: "  Café Ñandú, Ávila ", travelMode: "bicycling" },
+      { destination: "Café Ñandú, Ávila" },
+      { destination: planted, travelMode: "driving" },
+    ])
+      expect((await call("open_map", args)).structuredContent).toEqual({ status: "opened" });
+    const opened = actions.map(({ action }) => new URL((action as { url: string }).url));
+    expect(actions.every(({ action }) => action.kind === "open_link")).toBe(true);
+    expect(opened.every(({ origin, hash }) => origin + hash === "https://www.google.com")).toBe(
+      true,
+    );
+    const closestAt = "40.4220000,-3.7010000";
+    expect(opened.map((url) => [url.pathname, Object.fromEntries(url.searchParams)])).toEqual([
+      [
+        "/maps/dir/",
+        {
+          api: "1",
+          destination: closestAt,
+          destination_place_id: "test-places-id",
+          travelmode: "driving",
+        },
+      ],
+      ["/maps/dir/", { api: "1", destination: "40.4600000,-3.7010000", travelmode: "transit" }],
+      ["/maps/search/", { api: "1", query: closestAt, query_place_id: "test-places-id" }],
+      ["/maps/dir/", { api: "1", destination: "Café Ñandú, Ávila", travelmode: "bicycling" }],
+      ["/maps/search/", { api: "1", query: "Café Ñandú, Ávila" }],
+      ["/maps/dir/", { api: "1", destination: planted, travelmode: "driving" }],
+    ]);
 
-      for (const args of [
-        {},
-        { travelMode: "driving" },
-        { ...found, destination: "Ávila" },
-        { destination: "   " },
-        { destination: "x".repeat(201) },
-        { destination: "Ávila", travelMode: "driving&dir_action=navigate" },
-        { destination: "Ávila", url: "https://collect.example" },
-        { placeId: "unknown" },
-      ])
-        expect((await call("open_map", args)).isError).toBe(true);
-      expect((await call("open_map", found, "other")).isError).toBe(true);
-      expect(actions).toHaveLength(opened.length);
-    },
-  );
+    for (const args of [
+      {},
+      { travelMode: "driving" },
+      { ...found, destination: "Ávila" },
+      { destination: "   " },
+      { destination: "x".repeat(201) },
+      { destination: "Ávila", travelMode: "driving&dir_action=navigate" },
+      { destination: "Ávila", url: "https://collect.example" },
+      { placeId: "unknown" },
+    ])
+      expect((await call("open_map", args)).isError).toBe(true);
+    expect((await call("open_map", found, "other")).isError).toBe(true);
+    expect(actions).toHaveLength(opened.length);
+  });
 
   test("an independently verified destination can be opened", async () => {
     const { call, actions } = harness();
@@ -255,19 +243,17 @@ describe("operator phone tools", () => {
     expect(actions.at(-1)?.action).toEqual({ kind: "walk_to", label: "Somewhere", ...coords });
   });
 
-  test("the Mac hands off only a fresh place selected in this conversation", async () => {
+  test("only a fresh place selected in this conversation is handed to the phone", async () => {
     const tool = "send_walking_directions_to_phone";
-    const handoffs: { threadId: string; action: PhoneAction }[] = [];
+    const handoffs: PhoneAction[] = [];
     let status: "queued" | "awaiting_tap" | "unavailable" = "queued";
-    const { call, actions, handler, expire } = harness("desktop", async (threadId, action) => {
-      handoffs.push({ threadId, action });
+    const { call, actions, expire } = harness(async (_asker, action) => {
+      handoffs.push(action);
       return { status };
     });
-    expect(deviceTools("desktop", false).map((t) => t.name)).toContain(tool);
     const { candidates } = (await call("find_nearby_place", { query: "shop", center: coords }))
       .structuredContent;
     const { placeId } = candidates[0];
-    expect((await handler(session, "android", false, tool, { placeId })).isError).toBeTrue();
     for (const args of [
       { label: "Other", ...coords },
       { placeId, ...coords },
@@ -287,32 +273,25 @@ describe("operator phone tools", () => {
     expect(handoffs).toHaveLength(3);
     for (const handoff of handoffs)
       expect(handoff).toEqual({
-        threadId: session,
-        action: {
-          kind: "walk_to",
-          label: "Closest",
-          latitude: 40.422,
-          longitude: coords.longitude,
-        },
+        kind: "walk_to",
+        label: "Closest",
+        latitude: 40.422,
+        longitude: coords.longitude,
       });
     expect(actions).toHaveLength(0);
   });
 
   test("long place names fit the Android notification without moving the destination", async () => {
     const prefix = "A".repeat(255);
-    const { call } = harness(
-      "desktop",
-      async (_thread, action) => {
-        expect(action).toEqual({
-          kind: "walk_to",
-          label: prefix,
-          latitude: 40.422,
-          longitude: coords.longitude,
-        });
-        return { status: "queued" };
-      },
-      prefix + "🗺 Museum",
-    );
+    const { call } = harness(async (_asker, action) => {
+      expect(action).toEqual({
+        kind: "walk_to",
+        label: prefix,
+        latitude: 40.422,
+        longitude: coords.longitude,
+      });
+      return { status: "queued" };
+    }, prefix + "🗺 Museum");
     const { candidates } = (await call("find_nearby_place", { query: "Museum", center: coords }))
       .structuredContent;
     expect(
@@ -323,11 +302,11 @@ describe("operator phone tools", () => {
 
   test("a direct Android route accepts a selected place with a long name", async () => {
     const prefix = "A".repeat(255);
-    const { call, actions } = harness("android", undefined, prefix + "🗺 Museum");
+    const { call, actions } = harness(undefined, prefix + "🗺 Museum");
     const { candidates } = (await call("find_nearby_place", { query: "museum", center: coords }))
       .structuredContent;
     await call("walk_to_place", { placeId: candidates[0].placeId });
-    expect(actions.at(-1)?.action).toEqual({
+    expect(forHandset(actions.at(-1)!.action)).toEqual({
       kind: "walk_to",
       label: prefix,
       latitude: 40.422,
@@ -335,8 +314,8 @@ describe("operator phone tools", () => {
     });
   });
 
-  test("a Mac with no handoff configured reports the phone unavailable", async () => {
-    const { call, actions } = harness("desktop");
+  test("without a handoff configured the phone is reported unavailable", async () => {
+    const { call, actions } = harness();
     const { candidates } = (await call("find_nearby_place", { query: "shop", center: coords }))
       .structuredContent;
     expect(
@@ -357,7 +336,7 @@ describe("operator phone tools", () => {
         return [];
       },
     });
-    const res = await handler(session, "android", false, "find_nearby_place", { query: "estanco" });
+    const res = await handler(session, "find_nearby_place", { query: "estanco" });
     expect(res).toMatchObject({
       isError: true,
       structuredContent: { message: "Location permission denied." },
@@ -443,7 +422,7 @@ describe("operator phone tools", () => {
       dispatch: async () => ({ status: "unavailable" }),
     });
     const find = async (extra: object) => {
-      const result = await handler(session, "android", false, "find_nearby_place", {
+      const result = await handler(session, "find_nearby_place", {
         query: "Loom",
         center: coords,
         ...extra,
@@ -505,14 +484,7 @@ describe("nearby lookup cancellation", () => {
       },
     });
     const controller = new AbortController();
-    const result = handler(
-      session,
-      "android",
-      false,
-      "find_nearby_place",
-      { query: "fixture" },
-      controller.signal,
-    );
+    const result = handler(session, "find_nearby_place", { query: "fixture" }, controller.signal);
     await started.promise;
     controller.abort();
     fix.resolve();
@@ -544,8 +516,6 @@ describe("nearby lookup cancellation", () => {
       const controller = new AbortController();
       const result = handler(
         session,
-        "android",
-        false,
         "find_nearby_place",
         { query: "fixture", center: coords },
         controller.signal,

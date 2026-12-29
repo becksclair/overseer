@@ -442,6 +442,39 @@ test("nearby places and weather use the owner's paired phone, and a place can go
   expect(phone.messages.filter((m) => m.type === "phone.action")).toEqual([]);
 });
 
+test("a link asked for on the line opens on the paired phone", async () => {
+  const { work, ask, finished } = await setup();
+  const { socket } = await work.owner("app", "pocket", { phoneActions: 1, intentActions: 1 });
+  const asked = ask("Open the timetable at https://example.com/ferry.", [
+    ["open_link", { url: "https://example.com/ferry" }],
+  ]);
+  const sent = () => socket.messages.find(({ type }) => type === "phone.action");
+  await until(() => sent() !== undefined);
+  const { requestId, action } = sent()!;
+  expect(action).toMatchObject({ url: "https://example.com/ferry" });
+  socket.send({
+    type: "phone.result",
+    requestId,
+    sessionId: "app",
+    connectionEpoch: socket.epoch,
+    result: { status: "opened" },
+  });
+  await asked;
+  await until(() => finished() === 1);
+  expect(work.requests[1]!.text).toContain("paired_phone");
+});
+
+test("a link asked for on the line is left in the chat while no phone can open it", async () => {
+  const { work, ledger, ask, finished } = await setup();
+  await ask("Open the timetable at https://example.com/ferry.", [
+    ["open_link", { url: "https://example.com/ferry" }],
+  ]);
+  await until(() => finished() === 1);
+  expect(work.requests[1]!.text).toContain("in_chat");
+  const chat = JSON.stringify(ledger.replay("chat", 0).events);
+  expect(chat).toContain("https://example.com/ferry");
+});
+
 test("after hang-up a verified request can still use places, weather and the session plan", async () => {
   const center = { latitude: 45, longitude: 10 };
   const calls: unknown[] = [];
@@ -546,11 +579,9 @@ for (const ended of [true, false])
     ]);
     release();
     await until(() => finished() === 1);
-    expect(
-      work.requests.some(
-        ({ tools, text }) => tools.includes("add_to_other_work") && text.includes(correction),
-      ),
-    ).toBe(true);
+    expect(work.requests.some(({ isChat, text }) => isChat && text.includes(correction))).toBe(
+      true,
+    );
     expect(call.errors).toEqual([]);
   });
 
@@ -616,7 +647,8 @@ test("watch news is spoken only while the owner has the line unlocked", async ()
   expect(waiting()).toBeFalsy();
   await clock.through(hang());
   await clock.pass(10_000);
-  expect(inbox()).toEqual(["Locked", "Tide table"]);
+  // She was given the map as well, and hung up on before she said a word of it.
+  expect(inbox()).toEqual(["Harbour map", "Locked", "Tide table"]);
 });
 
 for (const [which, change, brain, chat] of [
@@ -666,7 +698,7 @@ for (const [which, change, brain, chat] of [
     // The next call borrows it, and gives it back.
     await openCall(work.runtime, sessionId, typing.socket.epoch, line);
     await say(passphrase);
-    await ask("Is there a bus?", [{ says: "At nine." }], work.followInChat);
+    await ask("Is there a bus?", [{ says: "At nine." }]);
     await until(() => finished() === 3);
     expect(ranOn("Is there a bus?")).toEqual(brain);
     await openAiCall(work.runtime, "DELETE", {
@@ -697,9 +729,7 @@ for (const tool of ["add_to_other_work", "stop_other_work"] as const)
     if (tool === "add_to_other_work") {
       await until(() => outcomes(ledger, desktop).some((item) => item.taskId === job.id));
       expect(
-        work.requests.some(
-          ({ tools, text }) => !tools.includes(tool) && text.includes(`Owner: ${correction}`),
-        ),
+        work.requests.some(({ isChat, text }) => !isChat && text.includes(`Owner: ${correction}`)),
       ).toBe(true);
     }
   });

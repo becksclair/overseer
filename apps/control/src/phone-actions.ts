@@ -21,7 +21,12 @@ type Pending = {
 const uncertain = (): PhoneResult => ({
   status: "unavailable",
   message: "The device did not confirm the result. Check its state before retrying.",
+  uncertain: true,
 });
+const notSent: PhoneResult = {
+  status: "unavailable",
+  message: "The device is not connected any more.",
+};
 const motionActivities: ReadonlySet<MotionActivity> = new Set([
   "walking",
   "running",
@@ -202,9 +207,9 @@ export class PhoneActions {
             }),
           ) === 0
         )
-          finish(uncertain());
+          finish(notSent);
       } catch {
-        finish(uncertain());
+        finish(notSent);
       }
     });
   }

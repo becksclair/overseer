@@ -42,6 +42,8 @@ async function asked(
     },
     classify: async ({ dialogue }) => (dialogue.at(-1)!.text === QUESTION ? "delegate" : "none"),
     judgeHeard: async (input) => {
+      // Whether they are leaving is asked with nothing open as well.
+      if (!input.results.length) return { verdicts: [], mayBegin: false };
       judged.push(input);
       const { dialogue } = input;
       const hers = dialogue.findLastIndex(({ role }) => role === "assistant");
@@ -755,6 +757,7 @@ test("what they talk over after she has told it takes nothing back", async () =>
   const c = await asked({}, HERS, {
     // Her first turn since the question is the one that says it.
     judgeHeard: async (input) => {
+      if (!input.results.length) return { verdicts: [], mayBegin: false };
       judged.push(input);
       return {
         verdicts: [judged.length > 1 ? "awaited" : "told"],
@@ -783,17 +786,17 @@ test("the judge knows if the result can answer several requests", async () => {
   expect(c.judged[0]!.results).toEqual([{ text: RESULT, answersOneOrMoreOf: request }]);
 });
 
-test("a call that ends while it is judged is told nothing, and that is reported", async () => {
+test("a call that ends while it is judged is told nothing, so it is still to be told", async () => {
   const verdict = Promise.withResolvers<HeardVerdict>();
   const c = await asked({ heard: () => verdict.promise });
   await handedOver();
   const sent = c.answer({ summary: RESULT }).then(
-    () => "sent",
+    (outcome) => outcome,
     (error: Error) => error.message,
   );
   void c.gateway.closeCall("session");
   verdict.resolve("told");
-  expect(await sent).toBe("voice session fencing failure");
+  expect(await sent).toBe("held_back");
 });
 
 test("a result that could not be sent to her after it was judged is not taken for told", async () => {

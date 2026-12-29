@@ -1075,7 +1075,7 @@ describe("control service", () => {
     }
   });
 
-  test("silent iPad threads retain the device label without advertising phone actions", async () => {
+  test("silent iPad threads retain the device label and hear of the actions of her phone", async () => {
     const ledger = new Ledger(":memory:");
     const deviceId = crypto.randomUUID();
     enrollTestDevice(ledger, deviceId, "p".repeat(43), "Tablet");
@@ -1098,8 +1098,8 @@ describe("control service", () => {
       await client.next("session");
       const context = service.conversationDeviceContext("tablet-chat");
       expect(context).toContain("iPad (iPadOS)");
-      expect(context).not.toContain("find_nearby_place");
-      expect(context).not.toContain("find_android_intents");
+      expect(context).toContain("find_nearby_place");
+      expect(context).toContain("find_android_intents");
       client.socket.close();
     } finally {
       await service.close();
@@ -1322,7 +1322,7 @@ describe("control service", () => {
   });
 
   test.each(["android", "desktop"] as const)(
-    "delivers Brain actions only to the current capable %s owner",
+    "delivers Brain actions to the current capable %s owner, or else to a paired phone",
     async (owner) => {
       const ledger = new Ledger(":memory:");
       const deviceId = crypto.randomUUID();
@@ -1408,14 +1408,29 @@ describe("control service", () => {
                 name.includes("android_intent") || name === "cancel_after_call_playback",
             );
         };
-        expect(await intentNames()).toEqual(
-          owner === "android"
-            ? ["find_android_intents", "run_android_intent", "cancel_after_call_playback"]
-            : [],
-        );
-        expect(service.conversationDeviceContext(sessionId).includes("find_android_intents")).toBe(
-          owner === "android",
-        );
+        const everyIntent = [
+          "find_android_intents",
+          "run_android_intent",
+          "cancel_after_call_playback",
+        ];
+        expect(await intentNames()).toEqual(everyIntent);
+        expect(service.conversationDeviceContext(sessionId)).toContain("find_android_intents");
+        /** The paired phone does what a computer cannot. */
+        const onPhone = async (pending: Promise<unknown>, action: object, result: object) => {
+          const { requestId, ...request } = await other.next("phone.action");
+          expect(request).toMatchObject({ sessionId: "other-session", action });
+          const { connectionEpoch } = request;
+          other.socket.send(
+            JSON.stringify({
+              type: "phone.result",
+              sessionId: "other-session",
+              connectionEpoch,
+              requestId,
+              result,
+            }),
+          );
+          expect(await pending).toEqual({ ...result, device: "paired_phone" });
+        };
         if (owner === "android") {
           const reply = async (pending: Promise<unknown>, action: object, result: object) => {
             const request = await client.next("phone.action");
@@ -1480,9 +1495,10 @@ describe("control service", () => {
             });
           }
         } else {
-          expect(await find()).toBeUndefined();
-          expect(await run()).toBeUndefined();
-          expect(await cancel()).toBeUndefined();
+          const found = { status: "intents", candidates: [] };
+          await onPhone(find(), { kind: "find_intents", app: "Music" }, found);
+          await onPhone(run(), { kind: "run_intent", candidateId: id }, { status: "requested" });
+          await onPhone(cancel(), { kind: "cancel_after_call_playback" }, { status: "cancelled" });
         }
 
         const response = call();
@@ -1533,26 +1549,25 @@ describe("control service", () => {
         const interrupted = call();
         await client.next("phone.action");
         expect(service.conversationDeviceContext(sessionId)).toContain(
-          owner === "android" ? "Android phone" : "Mac (macOS)",
+          owner === "android" ? "Android phone" : "desktop computer",
         );
         expect(service.conversationDeviceContext(sessionId)).toContain(
           "find_nearby_place without a center",
         );
         const olderClient = await connect(sessionId, "resume", owner, false);
-        expect(service.conversationDeviceContext(sessionId)).not.toContain("find_nearby_place");
-        expect(service.conversationDeviceContext(sessionId)).toContain(
-          owner === "android" ? "Android phone" : "desktop computer",
-        );
+        const link = { url: "https://example.org/" };
         expect(await interrupted).toBeUndefined();
         expect(await service.callLocality(sessionId, 2)).toBeUndefined();
-        expect(await call()).toBeUndefined();
+        // An app without a screen for her leaves the paired phone, or the link itself.
+        if (owner === "desktop")
+          await onPhone(call(), { kind: "open_link", ...link }, { status: "awaiting_tap" });
+        else expect(await call()).toMatchObject({ status: "unavailable", ...link });
         expect(await olderClient.hasQueued("phone.action")).toBe(false);
         if (owner === "android") {
           const previousVersion = await connect(sessionId, "resume", owner, true, false);
-          expect(await intentNames()).toEqual([]);
-          expect(await find()).toBeUndefined();
-          expect(await run()).toBeUndefined();
-          expect(await cancel()).toBeUndefined();
+          expect(await intentNames()).toEqual(everyIntent);
+          for (const intent of [find, run, cancel])
+            expect(await intent()).toMatchObject({ status: "unavailable" });
           expect(await previousVersion.hasQueued("phone.action")).toBe(false);
         }
         for (const nextOwner of ["none", owner === "android" ? "desktop" : "android"] as const) {

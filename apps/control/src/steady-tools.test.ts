@@ -30,9 +30,9 @@ const work = () =>
   });
 
 test.each([
-  ["a phone", PHONE, true],
-  ["an iPad, which has no actions for her", CARDS, false],
-] as const)("%s sends the same tools while its app is open and away", async (_, cards, acts) => {
+  ["a phone", PHONE],
+  ["an iPad, which opens nothing itself", CARDS],
+] as const)("%s sends the same tools while its app is open and away", async (_, cards) => {
   const { owner, ledger, requests, runtime, state, keepBusy } = await work();
   enrollPhone(ledger, "device");
   const device = await owner("chat", "device", cards);
@@ -53,7 +53,7 @@ test.each([
 
   expect(requests).toHaveLength(4);
   expect(new Set(requests.map(({ sentTools }) => sentTools)).size).toBe(1);
-  expect(requests[0]!.sentTools.includes("open_link")).toBe(acts);
+  expect(requests[0]!.sentTools).toContain("open_link");
 });
 
 test("a computer sends the same tools whatever else is connected, and through a call", async () => {
@@ -73,14 +73,14 @@ test("a computer sends the same tools whatever else is connected, and through a 
   expect(reconnected!.sentTools).toBe(onCall!.sentTools);
 });
 
-test("the weather of a call is found by a search, which always says it may be there", async () => {
+test("the weather is found by a search, on a call or not", async () => {
   const { owner, runtime } = await work();
   const mac = await owner("chat", undefined, MAC);
-  const [alone] = await mac.say("no call", "Hello.", [], []);
-  await openCall(runtime, "chat", mac.socket.epoch, { sessionChannel: "standard" });
-  const [before, after] = await mac.say("ask", "How warm is it?", [], [find("weather")]);
-  expect(alone!.sentTools).toContain("such as the weather during a call");
-  expect(before!.sentTools).not.toContain("get_call_weather");
-  expect(before!.sentTools).toContain("such as the weather during a call");
+  const [before, after] = await mac.say("no call", "How warm is it?", [], [find("weather")]);
+  expect(before!.tools).not.toContain("get_call_weather");
+  expect(before!.sentTools).toContain("get_call_weather");
   expect(after!.tools).toContain("get_call_weather");
+  await openCall(runtime, "chat", mac.socket.epoch, { sessionChannel: "standard" });
+  const [onCall] = await mac.say("ask", "How warm is it?", [], []);
+  expect(onCall!.tools).toContain("get_call_weather");
 });

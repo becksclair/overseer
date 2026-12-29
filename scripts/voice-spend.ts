@@ -46,17 +46,28 @@ const LATER_COLUMNS = {
   other_usd: "REAL",
 };
 
+/**
+ * How long to wait for another run that is writing, which can take many seconds on a busy machine. A
+ * run that gives up on its books is cut short.
+ */
+const PATIENCE_MS = 60_000;
+
 // One connection to each record, kept: what is looked at and booked in one go is all on it.
 const records = new Map<string, Database>();
+/** Those that wait for no disk. */
+const fast = new WeakSet<Database>();
 
 function openRecord(path: string) {
   const open = records.get(path);
-  if (open) return open;
+  if (open) {
+    // Another run was in it as it was opened, and is out of it by now or has changed it itself.
+    if (!fast.has(open) && !open.inTransaction) stopWaitingForTheDisk(open);
+    return open;
+  }
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const database = new Database(path);
-  // The first statement can already meet another run that is writing, which takes many seconds on a
-  // busy machine. A run that gives up on its books is cut short.
-  database.run("PRAGMA busy_timeout = 60000");
+  // The first statement can already meet another run that is writing.
+  database.run(`PRAGMA busy_timeout = ${PATIENCE_MS}`);
   database.run(`CREATE TABLE IF NOT EXISTS calls (
     id TEXT PRIMARY KEY, day TEXT NOT NULL, started_at TEXT NOT NULL, harness TEXT NOT NULL,
     line TEXT NOT NULL, reserved_usd REAL NOT NULL, usd REAL, seconds REAL) STRICT`);
@@ -79,8 +90,37 @@ function openRecord(path: string) {
           database.run(`ALTER TABLE calls ADD COLUMN ${name} ${type}`);
       })
       .immediate();
+  stopWaitingForTheDisk(database);
   records.set(path, database);
   return database;
+}
+
+/**
+ * Every lab books in one file, before and after each model call, and all the others stand still
+ * while one writes. Synced to the disk that took 40 ms and more, so calls stalled for seconds. With
+ * a write-ahead log and no sync for each write it takes less than one. A run that dies loses nothing
+ * it has booked, and only a power cut can take the last entries. The file keeps the mode, and
+ * worktrees on older code go along with it.
+ */
+function stopWaitingForTheDisk(database: Database) {
+  const isLogged = () =>
+    database.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode ===
+    "wal";
+  if (!isLogged()) {
+    // It changes only while nobody else is in the file. Otherwise the next booking changes it.
+    database.run("PRAGMA busy_timeout = 0");
+    try {
+      database.run("PRAGMA journal_mode = WAL");
+    } catch (error) {
+      if (!(error as { code?: string }).code?.startsWith("SQLITE_BUSY")) throw error;
+    } finally {
+      database.run(`PRAGMA busy_timeout = ${PATIENCE_MS}`);
+    }
+  }
+  // Without the log this could lose more than the last entries.
+  if (!isLogged()) return;
+  database.run("PRAGMA synchronous = NORMAL");
+  fast.add(database);
 }
 
 const dayOf = (at: Date) => at.toLocaleDateString("sv-SE");

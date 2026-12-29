@@ -17,6 +17,17 @@ final class CallAudioRouting {
     private boolean near;
     private boolean focused;
 
+    // Route diagnostics must never include a product name, address or device ID.
+    static String speechRoute(int type) {
+        return switch (type) {
+            case TYPE_BUILTIN_EARPIECE -> "earpiece";
+            case TYPE_BUILTIN_SPEAKER, TYPE_BUILTIN_SPEAKER_SAFE -> "loudspeaker";
+            case TYPE_WIRED_HEADSET, TYPE_WIRED_HEADPHONES, TYPE_USB_HEADSET -> "wired";
+            case TYPE_BLUETOOTH_SCO, TYPE_BLE_HEADSET, TYPE_BLUETOOTH_A2DP, TYPE_HEARING_AID -> "bluetooth";
+            default -> "unknown";
+        };
+    }
+
     String key(Output output) {
         return switch (output.type()) {
             case TYPE_BUILTIN_EARPIECE, TYPE_BUILTIN_SPEAKER, TYPE_BUILTIN_SPEAKER_SAFE -> PHONE;
