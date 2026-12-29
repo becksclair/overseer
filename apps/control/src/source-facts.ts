@@ -139,9 +139,14 @@ export function placeOf(tool: string): string | undefined {
 /** What a turn without tools cannot do. It names no source, so any persona may hear it. */
 export const NO_TOOLS =
   "This turn has no tools, so it cannot look anything up, start or ask a worker, or act.";
+/**
+ * Without it, the Brain answered a wish for a draft with the words of one and saved it nowhere. In
+ * the chat such words stand where the owner asked for them, so what they typed goes without it.
+ */
+const KEPT_BY_TOOLS =
+  "Your reply saves nothing. A draft, a note or a reminder for later is kept only by a tool whose result says so. What long-term memory keeps by itself, such as a wish, needs none of these: whether it does stands in the description of memory_recall. A draft of a message to somebody belongs in the app that would send it, also when they want to look at it first: a worker with its plugin can save it there without sending it, and change it there later. If nothing in reach keeps what the owner wants kept, tell them plainly that it is not saved.";
 /** Goes with words of the owner that were spoken. What they typed goes without it. */
-export const HEARD =
-  "The owner said this on a call and speech recognition wrote it down, so a name in it is spelled by its sound. A spelling that they typed, or that a contact, a chat, a note or a place's own page has, is how it is written. Only the letters are in doubt: what the owner wants is as sure as they said it, also in what you save. There, a word beside a name that it was heard tells whoever reads it later to look it up. Without one, it passes for written. Other people know nothing of speech recognition, so in a message to them a doubt about a name reads as the owner's own doubt about what they want.";
+export const HEARD = `The owner said this on a call and speech recognition wrote it down, so a name in it is spelled by its sound. A spelling that they typed, or that a contact, a chat, a note or a place's own page has, is how it is written. Only the letters are in doubt: what the owner wants is as sure as they said it, also in what you save. There, a word beside a name that it was heard tells whoever reads it later to look it up. Without one, it passes for written. Other people know nothing of speech recognition, so in a message to them a doubt about a name reads as the owner's own doubt about what they want. ${KEPT_BY_TOOLS}`;
 /** For what is added to a request that already said the rest. */
 export const HEARD_TOO = "This was said on the call too.";
 export const STOPPED_MAC =
