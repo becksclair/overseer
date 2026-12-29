@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import {
+  CLAUDE_COMPACTION_CONFIG,
   COMPACTION_SUMMARY_PREFIX,
   DEFAULT_COMPACTION_CONFIG,
   effectiveCompactionThresholds,
@@ -43,6 +44,17 @@ describe("effectiveCompactionThresholds", () => {
     expect(thresholds.compactAtTokens).toBeLessThan(128_000);
     expect(thresholds.backgroundTriggerTokens).toBeLessThan(thresholds.compactAtTokens);
     expect(thresholds.keepRecentTokens).toBeLessThan(thresholds.backgroundTriggerTokens);
+  });
+
+  test.each([
+    ["stay as they are in its own window", 1_000_000, undefined, 700_000],
+    ["are clamped to a smaller one", 200_000, undefined, 170_000],
+    ["give way to a configured limit", 1_000_000, { compactAtTokens: 2_000 }, 2_000],
+  ])("Claude's limits %s", (_, contextWindow, config, expected) => {
+    const defaults = CLAUDE_COMPACTION_CONFIG;
+    const limits = effectiveCompactionThresholds("claude", contextWindow, config, defaults);
+    expect(limits.compactAtTokens).toBe(expected);
+    expect(limits.backgroundTriggerTokens).toBe(Math.floor(expected * 0.9));
   });
 
   test("applies per-model overrides over global config and clamps consistently", () => {
