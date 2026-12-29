@@ -1787,8 +1787,13 @@ type ActiveCall = {
     timer?: Timer;
     /** The question behind it, if the voice model did not hand it off and may have answered it. */
     asked?: DialogueTurn;
-    /** Settles once the last result of it was judged, so that no later report overtakes it. */
-    judging?: Promise<unknown>;
+    /**
+     * The last result of it, while that is judged. No later report overtakes it, but a question
+     * does not wait until it is known whether they want quiet, only for the `verdicts`.
+     */
+    judging?: { verdicts: Promise<unknown>; whole: Promise<unknown> };
+    /** The owner had it cancelled, so no part of it is told as if the rest still ran. */
+    isCancelled?: true;
     /** Its last result is there and waits for the owner. */
     isDone?: boolean;
   };
@@ -13154,16 +13159,25 @@ export class OpenAiLiveGateway {
     // So does word that work stopped by itself, but not that it stopped as they asked.
     const mayWait =
       output.status === "completed" || output.status === "partial" || failed !== undefined;
+    if (work && output.status === "cancelled" && !failed) work.isCancelled = true;
     let answered: "heard" | "told" | false = false;
     if (asked || work?.judging || (mayWait && this.wantsQuiet(call) !== false)) {
       const verdict = asked ? this.hasAnsweredHerself(call, asked, reply) : false;
-      const judging = Promise.all([work?.judging, verdict]);
-      // A question comes after a part before it, but it does not wait for how that is read on.
-      if (work) work.judging = judging;
-      await judging;
-      answered = await verdict;
+      const before = work?.judging;
+      const verdicts = Promise.all([before?.verdicts, verdict]);
       // They can ask for a moment or come back until the last of it is judged.
-      const isHeld = mayWait && (await this.knowsQuiet(call));
+      const whole = Promise.all([before?.whole, verdicts]).then(
+        () => mayWait && this.knowsQuiet(call),
+      );
+      const isQuestion = output.status === "question";
+      const judging = { verdicts, whole };
+      if (work && !isQuestion) work.judging = judging;
+      if (isQuestion) {
+        await verdicts;
+        if (this.wantsQuiet(call) !== undefined) await before?.whole;
+      }
+      const isHeld = !isQuestion && (await whole);
+      answered = await verdict;
       if (work?.judging === judging) delete work.judging;
       // Much can have changed meanwhile that would have kept the report from being handed over.
       if (this.resets.get(call.voiceSessionId) !== resets) {
@@ -13171,6 +13185,7 @@ export class OpenAiLiveGateway {
         return "dropped";
       }
       if (input.isPending?.() === false) return "dropped";
+      if (output.status === "partial" && work?.isCancelled) return "held_back";
       // Nothing of it has been sent, so it can still be told elsewhere or once the line is back.
       if (this.calls.get(call.voiceSessionId) !== call || !call.connected || !call.socket)
         return "held_back";
