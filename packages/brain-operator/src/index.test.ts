@@ -879,8 +879,7 @@ describe("brain operator", () => {
     test("can be found again once a summary covers it, however often and after a restart", async () => {
       const { fixture, transcripts, operator, reopen } = await opened({
         compaction: { compactAtTokens: 120, backgroundTriggerTokens: 108, keepRecentTokens: 30 },
-        describeTold: (told) =>
-          `Told up to ${told.map((mark) => (mark as { to: number }).to).join(" and ")}.`,
+        describeCovered,
       });
       fixture.answer((text) =>
         text.includes("Conversation turns to summarize:") ? "They talked." : undefined,
@@ -898,22 +897,34 @@ describe("brain operator", () => {
       const told = () =>
         fixture.requests
           .at(-1)!
-          .instructions.flatMap((text) => text.match(/Told up to [^.]*/) ?? []);
+          .instructions.flatMap((text) => text.match(/All of \S+ before \d+/) ?? []);
+      /** When the first message was sent that the last summary leaves as it was. */
+      const firstKept = () => {
+        const { threadId } = operator.target;
+        const records = transcripts.threads
+          .get(threadId)!
+          .map(({ kind, payload }) => Object.assign(JSON.parse(payload), { kind }));
+        const { firstKeptSequence } = records.findLast(({ kind }) => kind === "compaction");
+        const messages = records.filter(({ kind }) => kind === "message");
+        return `All of ${threadId} before ${messages[firstKeptSequence - 1].message.timestamp}`;
+      };
 
       const notes = [`${"The poem goes on. ".repeat(130)}and ends with a heron`];
       await askHost(operator, "c1", notes);
       await fill(operator, "first");
       expect(JSON.stringify(fixture.requests.at(-1))).not.toContain("heron");
-      expect(told()).toEqual(["Told up to 1"]);
+      const first = firstKept();
+      expect(told()).toEqual([first]);
       notes.push("lantern");
       const restarted = await reopen();
       expect(await askHost(restarted, "c2", notes)).toEqual([{ to: 1 }]);
-      expect(told()).toEqual(["Told up to 1"]);
+      expect(told()).toEqual([first]);
       await fill(restarted, "second");
       // One note for all of it.
-      expect(told()).toEqual(["Told up to 1 and 2"]);
+      expect(told()).toEqual([firstKept()]);
+      expect(firstKept()).not.toBe(first);
       await runPrompt(await reopen(), "last", "Go on");
-      expect(told()).toEqual(["Told up to 1 and 2"]);
+      expect(told()).toEqual([firstKept()]);
     });
 
     test("stays with a request that the daemon died on, before or during its run", async () => {
@@ -14702,11 +14713,11 @@ const sourcesSeenBy = async (operator: OperatorContract) => {
   return seen[0];
 };
 
-const describeTold = (told: readonly unknown[]) =>
-  `Told up to ${told.map((mark) => (mark as { to: number }).to).join(" and ")}.`;
+const describeCovered = (threadId: string, end: Date) =>
+  `All of ${threadId} before ${end.getTime()}.`;
 /** A thread whose first requests a summary covers. */
 const summarized = async () => {
-  const before = await opened({ compaction: smallContext, describeTold });
+  const before = await opened({ compaction: smallContext, describeCovered });
   before.fixture.answer((text) =>
     text.includes("Conversation turns to summarize:")
       ? "They want a letter to Ottilie Brandt, and the boiler is still open."
@@ -15033,12 +15044,12 @@ describe("a thread that goes on from another one", () => {
 
     test("does not tell again what came before the summary", async () => {
       const { notes, ...before } = await summarized();
-      const { operator } = await goOn(before, before.operator, { describeTold });
+      const { operator } = await goOn(before, before.operator, { describeCovered });
       expect(await askHost(operator, "c3", notes)).toEqual([{ to: 1 }]);
       const told = JSON.stringify(before.fixture.requests.at(-1)!.dialogue);
-      expect(told.match(/Told up to 1/g)).toHaveLength(1);
+      expect(told.match(/All of \S+ before \d+/g)).toHaveLength(1);
       // The one after it takes it from there.
-      const last = await goOn(before, operator, { describeTold });
+      const last = await goOn(before, operator, { describeCovered });
       expect(await askHost(last.operator, "c4", notes)).toEqual([{ to: 1 }]);
     });
 
