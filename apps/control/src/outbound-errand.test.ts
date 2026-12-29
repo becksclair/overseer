@@ -1,3 +1,4 @@
+import { onOwnClock } from "@overseer/test-support/clock";
 import { Database } from "bun:sqlite";
 import { SessionPlanStore, createSessionPlanToolBinding } from "./session-plan-store.ts";
 import { WorkGraphProjector } from "./work-graph.ts";
@@ -1016,6 +1017,61 @@ describe("multi-source pre-call research and zero approval friction", () => {
     expect(await call({ venueName, phoneNumber }, "second")).toMatchObject({
       data: { status: "dialing" },
     });
+  });
+
+  test.each([
+    ["answers after 10.8 s", 10_800, 10_800],
+    ["never answers", 3_600_000, 20_000],
+  ])("the call goes out when the memory %s", async (_case, answersAfter, dialedAt) => {
+    const control = new FakePhoneLineControl();
+    let from = 0;
+    let dialed = 0;
+    const placeCall = control.placeCall.bind(control);
+    control.placeCall = (...args) => {
+      dialed = performance.now() - from;
+      return placeCall(...args);
+    };
+    const result = await onOwnClock(() => {
+      from = performance.now();
+      const orchestrator = createOrchestrator({
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: control,
+        deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner-session" }),
+        preCallResearch: () => ({
+          sources: {
+            hindsight: { recall: () => Bun.sleep(answersAfter).then(() => []) },
+            places: async () => [
+              { venueName: "Galería Ejemplo", phoneNumber: KEBAB_NUMBER, snippet: "Galería" },
+            ],
+          },
+        }),
+      });
+      return orchestrator
+        .bindOwnerTool({
+          sessionId: "owner-session",
+          isCurrent: () => true,
+          getPolicyContext: () => ({ trustTier: "owner" }),
+        })
+        .invoke(
+          placeOutboundPhoneErrandToolName,
+          {
+            mandate: { action: "information" },
+            goal: "Ask about the opening hours",
+            venueName: "Galería Ejemplo",
+          },
+          { toolCallId: "call" },
+        );
+    });
+
+    expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
+    expect(dialed).toBeWithin(dialedAt, dialedAt + 100);
+    const { data } = result as { data: { status: string; couldNotRead?: unknown } };
+    expect(data.status).toBe("dialing");
+    expect(data.couldNotRead).toEqual(
+      answersAfter > dialedAt
+        ? [{ sourceId: "hindsight", reason: "It did not answer in time." }]
+        : undefined,
+    );
   });
 
   test("other places do not hide the one that was asked for when it has no number", async () => {
