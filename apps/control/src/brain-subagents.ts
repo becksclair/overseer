@@ -1616,8 +1616,9 @@ export class BrainSubagentCoordinator {
   }
 
   /**
-   * What a tool call of a request returns on these workers, and on the others of the request that have
-   * ended since without the Brain hearing of it: it would answer without knowing what came of those.
+   * What a tool call of a request returns on these workers, and on the others of the request that did
+   * not do their job, if the Brain has not heard of it yet: it would answer as if they had. What came
+   * of the others is told to the owner as news, and so is everything that a look at a purchase brings.
    */
   #returned(
     data: object,
@@ -1634,7 +1635,8 @@ export class BrainSubagentCoordinator {
     const others = workers.flatMap(({ agentId, running }) => {
       const other = running || agentIds.includes(agentId) ? undefined : store.get(agentId);
       const result = other && this.results.get(other);
-      return result && !this.results.toldAt(result) ? [other] : [];
+      const isOpen = result && !settlesJob(result) && !this.results.toldAt(result);
+      return isOpen && !this.#purchasesOf(agentId) ? [other] : [];
     });
     return {
       kind: "untrusted" as const,

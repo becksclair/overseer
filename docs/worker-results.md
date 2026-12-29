@@ -372,8 +372,9 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   do it. The Brain gets it at once, and the call only when the request ends without it. Nor does the
   call get it while another worker looks for the same thing. One for something else, or one that waits
   for the owner's answer on a card, does not count. If the job had another worker do the same after it
-  and answered with both at hand, it is not told at all. A tool call of the request also returns what
-  other workers of it have brought since (`alsoEnded`), so that no answer is written without knowing it.
+  and answered with both at hand, it is not told at all. A tool call of the request also returns the
+  other workers of it that ended since without doing their job (`alsoEnded`), so that no answer is
+  written as if they had. A look at a purchase is not among them: the owner is told of it in any case.
 - **After the answer to its request.** What comes in later is followed until the owner has heard it,
   like an answer: silently before Kate's next reply, and aloud once in a silence. It comes under its
   `about`, and between markers as text from outside. It is not followed if the owner called the
