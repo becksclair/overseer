@@ -8,6 +8,7 @@ import {
   DEFAULT_VOICE_SETTINGS,
   REDACTED_PASSPHRASE_MARKER,
   type EventEnvelope,
+  type PhoneErrandState,
   type PhoneLineCallCommandAck,
   type PhoneLineCallStateEvent,
 } from "@overseer/protocol";
@@ -2285,7 +2286,12 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     ];
     function civetta(options: Partial<OutboundErrandOrchestratorOptions> = {}) {
       const chats: OwnerChatDeliveryInput[] = [];
+      const events = said.map((line) => {
+        const [role, text] = line.split(": ", 2) as [string, string];
+        return makeTurnEvent(role === "caller" ? "UserTurnFinal" : "AssistantTurnFinal", text);
+      });
       const orch = new OutboundErrandOrchestrator({
+        readSessionEvents: () => events,
         judgeCallback: reviewAgreed,
         readCallBack: async ({ errands }) =>
           errands.find(({ venueName }) => venueName === "Osteria della Civetta")?.errand,
@@ -2320,16 +2326,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         async ring(callerNumber: string | null = italianPhone) {
           const call = { phoneSessionId: "civetta-back", callerNumber };
           orch.matchInboundCallbackContext(call);
-          return orch.handleInboundCallEnded({
-            ...call,
-            events: said.map((line) => {
-              const [role, text] = line.split(": ", 2) as [string, string];
-              return makeTurnEvent(
-                role === "caller" ? "UserTurnFinal" : "AssistantTurnFinal",
-                text,
-              );
-            }),
-          });
+          return orch.handleInboundCallEnded(call);
         },
       };
     }
@@ -2407,6 +2404,37 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         expect(text).toMatch(/otto e mezza[\s\S]+Anzi, scusi, alle nove/u);
     });
 
+    test.each<[string, PhoneErrandState, string, ErrandJudge]>([
+      ["settled", "confirmed", italianPhone, reviewAgreed],
+      // It was called on its Spanish number, so only the caller's number tells the language.
+      [
+        "left open",
+        "awaiting_venue_callback",
+        REPAIR_SHOP_NUMBER,
+        async () => ({ verdict: "callback", evidence: 1, commitment: "none" }),
+      ],
+    ])("tells the owner later of an errand %s", async (_, state, normalizedPhone, judge) => {
+      let isReachable = false;
+      const told: string[] = [];
+      const { orch, items, ring } = civetta({
+        judgeCallback: judge,
+        deliverOwnerChat: async ({ text }) => {
+          if (!isReachable) throw new Error("No connection");
+          told.push(text);
+          return deliveredChat();
+        },
+      });
+      orch.store.updateErrand("civetta", { normalizedPhone });
+      await ring();
+      expect(told).toEqual([]);
+      isReachable = true;
+      await orch.processScheduledWork();
+      await orch.processScheduledWork();
+      expect(told).toEqual([expect.stringContaining("The table is yours on Saturday")]);
+      expect(items()).toHaveLength(1);
+      expect(orch.getErrand("civetta")?.state).toBe(state);
+    });
+
     test("reaches the owner also if the place still has no answer", async () => {
       const { orch, chats, ring } = civetta({
         judgeCallback: async () => ({ verdict: "callback", evidence: 1, commitment: "none" }),
@@ -2422,6 +2450,10 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       ["the reader names an errand that is not there", { readCallBack: async () => 3 }],
       ["the review fails", { judgeCallback: () => Promise.reject(new Error("No review")) }],
       ["the review is not sure", { judgeCallback: async () => ({ verdict: "unverified" }) }],
+      [
+        "the review goes by what the assistant said",
+        { judgeCallback: async () => ({ verdict: "answered", evidence: 0 }) },
+      ],
       ["nobody reviews it", { judgeCallback: undefined }],
     ])("settles nothing and is left to the report of the call if %s", async (_, options) => {
       const { orch, chats, items, ring } = civetta(options);

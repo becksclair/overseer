@@ -6046,7 +6046,12 @@ export class OutboundErrandOrchestrator {
           })),
         );
       const startedAt = inboundState?.startedAt ?? nowIso;
-      const effectiveCaller = input.callerNumber ?? inboundState?.callerNumberNormalized ?? null;
+      const priorIncompleteAttempt = this.#store.getAttemptByPhoneSession(input.phoneSessionId);
+      const effectiveCaller =
+        input.callerNumber ??
+        inboundState?.callerNumberNormalized ??
+        priorIncompleteAttempt?.attempt.callerNumberNormalized ??
+        null;
       const recorded =
         input.events ??
         (this.#options.readSessionEvents
@@ -6062,7 +6067,6 @@ export class OutboundErrandOrchestrator {
 
       // Crash-reconciliation check: if an incomplete inbound attempt already exists for this
       // phoneSessionId (crashed mid-wrap-up after updating errand state), resume THAT exact errand.
-      const priorIncompleteAttempt = this.#store.getAttemptByPhoneSession(input.phoneSessionId);
       const isReconcilingReplay = Boolean(
         priorIncompleteAttempt &&
         !priorIncompleteAttempt.wrapupCompleted &&
@@ -6211,8 +6215,10 @@ export class OutboundErrandOrchestrator {
       if (
         isItalian &&
         !isGoalCall(id) &&
-        extraction.classification === "pending_callback" &&
-        (!review || review.verdict === "unverified")
+        // Its outcome was saved, and only the delivery is left.
+        !isReconcilingReplay &&
+        extraction.isUnverified &&
+        extraction.classification === "pending_callback"
       )
         return undefined;
       const rawOutcome = buildOutcomeFromExtraction(
