@@ -376,6 +376,20 @@ test("what is more than she can be read before they speak waits until they have 
   expect(textOf(c.taken)).toBe(PERSONA);
 });
 
+test("a second handover of the same words brings no further part", async () => {
+  const c = await call();
+  give(c);
+  await Bun.sleep(ANSWER_MS);
+  c.says("Hey, remind me of the ferry and the tide.");
+  c.handsOver("ferry");
+  await Bun.sleep(100);
+  c.handsOver("tide");
+  await Bun.sleep(ANSWER_MS);
+  expect(ruleCount(c)).toBe(IN_A_PAUSE + A_TURN);
+  await allIn(c);
+  expect(textOf(c.taken)).toBe(PERSONA);
+});
+
 test("if they go on after she took it for complete, no further part goes until they have finished", async () => {
   const c = await call();
   give(c);
@@ -483,6 +497,17 @@ test("refused parts are given again in their place", async () => {
   expect(c.diagnostics.filter(({ type }) => type === "append.refused")).toEqual(
     c.refused.map(() => expect.objectContaining({ code: "refused", isGivenAgain: true })),
   );
+});
+
+test("a refused part goes again without waiting for the next pause", async () => {
+  const c = await call();
+  give(c);
+  await until(() => ruleCount(c) === IN_A_PAUSE, "the last part before they speak");
+  const last = c.sent.findLast(isRule)!;
+  c.refusesLate(last);
+  await Bun.sleep(ANSWER_MS / 2);
+  expect(ruleCount(c)).toBe(IN_A_PAUSE + 1);
+  expect(c.sent.findLast(isRule)!.content).toBe(last.content);
 });
 
 test("a part that Live will not have does not hold up the rest", async () => {

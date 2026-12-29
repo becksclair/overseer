@@ -6583,8 +6583,8 @@ export class OpenAiLiveGateway {
     if (speaking) {
       const firstDelegation = !speaking.delegationId;
       // She took what they said for complete, which is known before their turn has settled.
+      if (!speaking.isHandedOver) this.takeTurn(call, speaking);
       speaking.isHandedOver = true;
-      this.takeTurn(call, speaking);
       this.giveNext(call);
       if (speaking.delegationId) (speaking.folded ??= []).push(delegationId);
       else speaking.delegationId = delegationId;
@@ -12458,7 +12458,7 @@ export class OpenAiLiveGateway {
     // The first part says where she stands now, so that one does not wait for them.
     if (part.place !== part.first) {
       if (this.isOwnerSaying(call) && !call.open.user?.isHandedOver) return false;
-      if (!call.partsDue.left && this.partsPauseFor(call) > 0) return false;
+      if (!part.isRefused && !call.partsDue.left && this.partsPauseFor(call) > 0) return false;
     }
     // What was refused goes again first, and by itself.
     if (call.toGiveAgain.length || (part.isRefused && this.isAnswerDue(call))) return false;
