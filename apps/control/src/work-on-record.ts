@@ -307,6 +307,7 @@ const LOOKS = [
   "list_standing_instructions",
   "list_t3_threads",
   "list_watch_rules",
+  "look_at_phone_screen",
   "memory_recall",
   "nearby_places",
   "obsidian_find_notes",

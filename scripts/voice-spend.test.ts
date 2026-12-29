@@ -275,3 +275,143 @@ test("a record from before the columns were added is kept and extended", () => {
     ["test", 0.2],
   ]);
 });
+
+/** A run on code from before the record had a write-ahead log. It leaves the file as it is. */
+function olderRun(path: string) {
+  const database = new Database(path);
+  database.run("PRAGMA busy_timeout = 60000");
+  return database;
+}
+/** An open connection learns that the mode has changed only as it reads. */
+const modeOf = (database: Database) => {
+  database.query("SELECT count(*) FROM calls").get();
+  return database.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()!.journal_mode;
+};
+const spentIn = (path: string) => spendByDay({ path }).reduce((sum, { usd }) => sum + usd, 0);
+
+/** A record as older code made it, with one call for $0.50 in it. */
+function olderRecord() {
+  const path = record();
+  const older = olderRun(path);
+  older.run("PRAGMA journal_mode = DELETE");
+  older.run(`CREATE TABLE calls (
+    id TEXT PRIMARY KEY, day TEXT NOT NULL, started_at TEXT NOT NULL, harness TEXT NOT NULL,
+    line TEXT NOT NULL, reserved_usd REAL NOT NULL, usd REAL, seconds REAL, thread TEXT,
+    branch TEXT, purpose TEXT, openai_usd REAL, other_usd REAL) STRICT`);
+  const book = (id: string, usd: number) =>
+    older.run(
+      `INSERT INTO calls (id, day, started_at, harness, line, reserved_usd, purpose)
+       VALUES (?, '2026-12-24', '2026-12-24T11:00:00Z', 'older', 'live', ?, 'both')`,
+      [id, usd],
+    );
+  book("a", 0.5);
+  return { path, older, book };
+}
+
+test("a run on older code and one on this one see what the other books in the same record", () => {
+  const { path, older, book } = olderRecord();
+  const meter = meterCalls({ limitUsd: 2, path, env: { OVERSEER_VOICE_PURPOSE: "both" } });
+  meter.add("openai", 0.25);
+  // The older run had the record open before it was changed.
+  expect(modeOf(older)).toBe("wal");
+  const all = "SELECT sum(coalesce(usd, reserved_usd) + coalesce(openai_usd, 0)) AS usd FROM calls";
+  expect(older.query<{ usd: number }, []>(all).get()!.usd).toBeCloseTo(0.75, 8);
+  book("b", 1);
+  expect(meter.left()).toBeCloseTo(0.25, 8);
+  // One that is started later finds it changed.
+  const later = olderRun(path);
+  later.run("UPDATE calls SET usd = 1.2 WHERE id = 'b'");
+  expect(meter.left()).toBeCloseTo(0.05, 8);
+  later.close();
+  older.close();
+});
+
+test("a record that somebody is in is not waited for, and the next booking changes it", () => {
+  const { path, older } = olderRecord();
+  older.run("BEGIN IMMEDIATE");
+  expect(spentIn(path)).toBe(0.5);
+  expect(modeOf(older)).toBe("delete");
+  older.run("COMMIT");
+  noteCall(call(0.2), { path, now });
+  expect(modeOf(older)).toBe("wal");
+  expect(spentIn(path)).toBeCloseTo(0.7, 8);
+  older.close();
+});
+
+test("a run that found somebody in the record stops waiting for the disk once another changes it", () => {
+  const { path, older } = olderRecord();
+  const pragmas = spyOn(Database.prototype, "run");
+  const isFast = () => pragmas.mock.calls.some(([sql]) => sql === "PRAGMA synchronous = NORMAL");
+  try {
+    older.run("BEGIN IMMEDIATE");
+    expect(spentIn(path)).toBe(0.5);
+    older.run("COMMIT");
+    expect(isFast()).toBe(false);
+    older.run("PRAGMA journal_mode = WAL");
+    noteCall(call(0.2), { path, now });
+    expect(isFast()).toBe(true);
+  } finally {
+    pragmas.mockRestore();
+  }
+  older.close();
+});
+
+/** Another run, in a process of its own. `meter` and `say` are at hand. */
+const ownProcess = (path: string, limitUsd: number, does: string) =>
+  Bun.spawn(
+    [
+      process.execPath,
+      "--no-env-file",
+      "--eval",
+      `import { meterCalls } from ${JSON.stringify(join(import.meta.dir, "voice-spend.ts"))};
+       const meter = meterCalls({ limitUsd: ${limitUsd}, path: ${JSON.stringify(path)} });
+       const say = (what) => process.stdout.write(what + "\\n");
+       ${does}`,
+    ],
+    {
+      env: { PATH: process.env.PATH, OVERSEER_VOICE_PURPOSE: "both" },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "inherit",
+    },
+  );
+
+test("a run that is killed leaves in the books all that it had booked", async () => {
+  const { path, older } = olderRecord();
+  older.close();
+  const run = ownProcess(
+    path,
+    5,
+    `for (let i = 0; i < 20; i++) meter.add("openai", 0.01);
+     await meter.hold(0.3);
+     process.kill(process.pid, "SIGKILL");`,
+  );
+  await run.exited;
+  expect(run.signalCode).toBe("SIGKILL");
+  expect(spentIn(path)).toBeCloseTo(0.5 + 0.2 + 0.3, 8);
+});
+
+test("runs that book at the same moment cannot pass the limit together", async () => {
+  const { path, older } = olderRecord();
+  const runs = Array.from({ length: 6 }, () =>
+    ownProcess(
+      path,
+      1.5,
+      `say("ready");
+       for await (const _ of console) break;
+       say((await meter.hold(0.3, 0.3)) ? "in" : "out");`,
+    ),
+  );
+  const outputs = runs.map((run) => run.stdout.pipeThrough(new TextDecoderStream()).getReader());
+  for (const output of outputs) expect((await output.read()).value).toBe("ready\n");
+  for (const { stdin } of runs) {
+    stdin.write("go\n");
+    void stdin.end();
+  }
+  const answers = await Promise.all(outputs.map(async (output) => (await output.read()).value));
+  // $1 is left of the limit.
+  expect(answers.toSorted()).toEqual(["in\n", "in\n", "in\n", "out\n", "out\n", "out\n"]);
+  await Promise.all(runs.map(({ exited }) => exited));
+  expect(spentIn(path)).toBeCloseTo(0.5 + 0.9, 8);
+  older.close();
+});
