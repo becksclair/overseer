@@ -207,7 +207,7 @@ export function bindOwnerEscalationTool(
         name: escalateToOwnerToolName,
         description:
           "During an outbound errand call, escalate to Bex a concrete decision or a critical detail that is in none of the places you can look " +
-          "(for example an unexpected fee, deposit, alternative slot, or a preference that is written nowhere). " +
+          "(for example an unexpected fee, a deposit, a time beyond what Bex left open, or a preference that is written nowhere). " +
           "Provide a concise summary of what happened and the specific question for Bex. " +
           "When the venue makes an offer, also submit it as a complete structured proposal. Bex's standing " +
           "policy may authorize it immediately. State every term in the summary and question too. For a goal booking include booking. / Para una reserva de un objetivo incluye booking con la oferta completa y si encaja en el encargo.",

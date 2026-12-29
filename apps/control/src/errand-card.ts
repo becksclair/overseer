@@ -59,14 +59,18 @@ const moment = (iso: string, timeZone?: string) =>
 /** The limits and the replacements of a purchase or booking, as the check of an offer reads them. */
 function terms(policy: PhoneErrandPolicy, action?: PhoneErrandMandate["action"]) {
   const { permittedActions = [], approvedSubstitutions = [], standingPreferences } = policy;
+  const limited = hasPolicyLimits(policy);
   const decides =
-    action === "transaction" && permittedActions.length > 0 && !standingPreferences?.length;
-  const limit = (amount: number | undefined) =>
+    limited &&
+    action === "transaction" &&
+    permittedActions.length > 0 &&
+    !standingPreferences?.length;
+  const limit = (amount: number | undefined, unset?: string) =>
     amount !== undefined
       ? euros(amount)
       : decides
         ? "Nothing. No amount was set, so whatever costs money comes back to you first."
-        : "No limit was set.";
+        : unset;
 
   const named = approvedSubstitutions.join("\n");
   const replaces = decides && named && policy.allowSubstitutions !== false;
@@ -74,10 +78,15 @@ function terms(policy: PhoneErrandPolicy, action?: PhoneErrandMandate["action"])
   return {
     "May agree to": decides
       ? `What the goal says, and ${accepted} within the limits below, without asking you again. Anything else comes back to you first.`
-      : hasPolicyLimits(policy)
+      : limited
         ? "What the goal says. Every price, fee and replacement comes back to you first."
-        : "What the goal says. An unexpected fee or a replacement comes back to you first.",
-    "Spend at most": limit(policy.maxBudgetEur),
+        : "What the goal says. A deposit, a card guarantee, a cancellation charge, an unexpected fee or a replacement comes back to you first.",
+    "Spend at most": limit(
+      policy.maxBudgetEur,
+      limited
+        ? "No amount was set. Every price comes back to you first."
+        : "No amount was set. The price of what the goal says is fine if it is paid there. Anything to pay in advance comes back to you first.",
+    ),
     "Of that in fees": limit(policy.maxFeeEur),
     Replacements: replaces
       ? `${named}\nAny other comes back to you first.`

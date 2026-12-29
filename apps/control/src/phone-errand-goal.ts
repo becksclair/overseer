@@ -214,7 +214,10 @@ export class GoalCalls {
           const { spend } = live.terms;
           const policy = phoneErrandPolicySchema.parse({
             ...(booking && { permittedActions: ["booking"] }),
-            ...(spend?.currency === "EUR" && spend.max <= 100_000 && { maxBudgetEur: spend.max }),
+            // A limit that euros cannot express lets no euro amount through.
+            ...(spend && {
+              maxBudgetEur: spend.currency === "EUR" && spend.max <= 100_000 ? spend.max : 0,
+            }),
             businessHoursWindow,
           });
           const answer = await line.executeOutboundErrand(owner, { ...input, policy }, signal, {

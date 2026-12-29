@@ -668,7 +668,8 @@ describe("what an Italian venue said", () => {
 const errandRules = (action: "information" | "transaction", maxBudgetEur?: number) =>
   italianConstraints(false, {
     mandate: { action },
-    ...(maxBudgetEur && { policy: { maxBudgetEur } }),
+    // Permission to book is there either way, and is no limit.
+    policy: { permittedActions: ["booking"], maxBudgetEur },
   }).join("\n");
 
 test("ordinary charges are accepted only where the owner set no limits", () => {

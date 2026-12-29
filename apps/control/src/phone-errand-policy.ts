@@ -219,13 +219,16 @@ export function parseLocalizedEurAmount(raw: string): number {
   return Number(trimmed.replace(",", "."));
 }
 
-/** Whether the owner set anything that a venue's terms are checked against. */
+/**
+ * Whether the owner set anything that a venue's terms are checked against. A booking alone is a
+ * permission and limits nothing. A purchase stays checked, because its amount is the owner's to set.
+ */
 export const hasPolicyLimits = (
   policy: PhoneErrandPolicy | null | undefined,
 ): policy is PhoneErrandPolicy =>
   !!policy &&
   !!(
-    policy.permittedActions?.length ||
+    policy.permittedActions?.includes("purchase") ||
     policy.maxBudgetEur !== undefined ||
     policy.maxFeeEur !== undefined ||
     policy.standingPreferences?.length ||

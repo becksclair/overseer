@@ -104,16 +104,23 @@ test.each(phoneErrandPolicySchema.keyof().options)("the card depends on the poli
 });
 
 test("without a word on what it may accept, everything that costs more comes back first", () => {
+  // Permission to book says no more than the goal does, so it limits nothing.
+  expect(card({ permittedActions: ["booking"] })).toEqual(card());
   expect(card()).toMatchObject({
     "May agree to":
-      "What the goal says. An unexpected fee or a replacement comes back to you first.",
-    "Spend at most": "No limit was set.",
-    "Of that in fees": "No limit was set.",
+      "What the goal says. A deposit, a card guarantee, a cancellation charge, an unexpected fee or a replacement comes back to you first.",
+    "Spend at most":
+      "No amount was set. The price of what the goal says is fine if it is paid there. Anything to pay in advance comes back to you first.",
     Replacements: "Each one comes back to you first.",
     When: "Once you approve.",
     "If nobody answers": "No further call to that number.",
     "If they promise to call back and do not": "Up to 2 calls to ask how it stands.",
   });
+  expect(card()).not.toContainKey("Of that in fees");
+  // Preferences are for the owner to weigh, so no price is fine without asking.
+  expect(card({ standingPreferences: ["No nuts"] })["Spend at most"]).toBe(
+    "No amount was set. Every price comes back to you first.",
+  );
   // The check of an offer accepts neither of these without the owner.
   for (const policy of [{ ...POLICY, permittedActions: undefined }, POLICY])
     expect(card(policy)).toMatchObject({
@@ -127,7 +134,11 @@ test("without a word on what it may accept, everything that costs more comes bac
     "May agree to": "What the goal says. Every price, fee and replacement comes back to you first.",
   });
   // An amount that is not set counts as none there.
-  expect(card({ permittedActions: ["purchase"] })["Spend at most"]).toStartWith("Nothing.");
+  for (const policy of [
+    { permittedActions: ["purchase"] },
+    { permittedActions: ["booking"], maxFeeEur: 5 },
+  ] satisfies PhoneErrandPolicy[])
+    expect(card(policy)["Spend at most"]).toStartWith("Nothing.");
 });
 
 test.each(["information", "status"] as const)("a call for %s agrees to nothing", (action) => {
