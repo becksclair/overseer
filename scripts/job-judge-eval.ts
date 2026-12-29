@@ -22,7 +22,7 @@ import { meterCalls } from "./voice-spend.ts";
 
 /** What one of its two readings can come to, rounded up. */
 const TOKENS = { inputTokens: 3_000, outputTokens: 1_500 };
-const KINDS = ["time", "talk", "news", "other"] as const;
+const KINDS = ["time", "talk", "news", "aside", "other"] as const;
 
 /** The call in order, as the record of it has it. */
 function callOf({ said, asked = [], talkedOver }: JobCase) {
@@ -92,7 +92,7 @@ if (import.meta.main) {
             return response;
           }) as typeof fetch,
         };
-        const { request, askedAt, result, said, asked = [], isSaved } = one;
+        const { request, askedAt, result, said, asked = [], isSaved, records = [] } = one;
         const verdict = await version.createJobJudge(options)({
           request,
           askedAt,
@@ -106,10 +106,10 @@ if (import.meta.main) {
         const lines = isSaved || verdict.told ? [] : sentencesOf(result);
         // An answer that is open then goes through its sentences, which can leave nothing of it.
         const left =
-          lines.length + asked.length > 1 && lines.length
+          lines.length + records.length + asked.length > 1 && lines.length
             ? await version
                 .createEntryJudges?.(options)
-                .lines({ request, lines, records: [], call: callOf(one) })
+                .lines({ request, lines, records, call: callOf(one) })
             : undefined;
         const kept = left && [...lines.keys()].filter((at) => !left.gone.includes(at));
         const isGone = kept?.every((at) => left!.polite.includes(at)) === true;
