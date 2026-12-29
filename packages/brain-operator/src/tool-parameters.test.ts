@@ -110,6 +110,30 @@ test("a tool is sent with its whole schema if a reference would lead nowhere", (
   });
 });
 
+test("a definition without a name is taken for nothing else", () => {
+  const text = { type: "string" };
+  const own = { type: "object", properties: { a: { $ref: "#/$defs/" }, b: { type: "number" } } };
+  const sent = toolParameters({
+    toJSONSchema: () => ({ ...own, $defs: { "": text } }),
+  } as unknown as Parameters<typeof toolParameters>[0]);
+  expect(sent).toEqual({ ...own, properties: { ...own.properties, a: text } });
+});
+
+test("a text that may not be empty is still refused when empty, though only a longer limit is sent", () => {
+  const whole = z.strictObject({ title: z.string().min(1), code: z.string().min(4) });
+  const sent = toolParameters(whole);
+  expect(sent.properties).toEqual({
+    title: { type: "string" },
+    code: { type: "string", minLength: 4 },
+  });
+
+  const parameters = sentAs(whole.toJSONSchema({ io: "input" }), sent);
+  expect(JSON.parse(JSON.stringify(parameters))).toEqual(sent);
+  expect(accepts(parameters, { title: "Tea", code: "1234" })).toBe(true);
+  expect(accepts(parameters, { title: "", code: "1234" })).toBe(false);
+  expect(accepts(parameters, { title: "Tea", code: "123" })).toBe(false);
+});
+
 test("a part that contains itself is kept, and so is a pattern that says something", () => {
   const sent = toolParameters(
     z.strictObject({ value: z.json(), currency: z.string().regex(/^[A-Z]{3}$/u) }),

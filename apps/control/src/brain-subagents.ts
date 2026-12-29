@@ -213,7 +213,7 @@ const listActionsArgsSchema = listPluginsArgsSchema.extend({
 });
 
 const HEARD_DETAILS =
-  "An address or name heard on a call can be misspelled, so say where it came from, and the worker can look it up. In a message to somebody else, a doubt about a name reads as the owner's own. So does anything else that you ask for there. Give as the owner's wish only what they said or what is known of them. An idea of your own, such as a condition or a deadline, is welcome if you name it as your suggestion: the worker leaves it out of the message and hands it back to you, for the owner to decide. If the owner means the connected account's own address, say that and let the account supply it. Pass on any other address as they gave it.";
+  "Say where an address or name heard on a call came from: it can be misspelled, and the worker can look it up. In a message to somebody else, a doubt about a name, or anything else that you ask for there, reads as the owner's own. Give as the owner's wish only what they said or what is known of them. Name an idea of your own, such as a condition or a deadline, as your suggestion: the worker leaves it out of the message and hands it back to you, for the owner to decide. If the owner means the connected account's own address, say that and let the account supply it. Pass on any other address as they gave it.";
 
 const handOverSchema = z
   .string()
@@ -221,7 +221,7 @@ const handOverSchema = z
   .min(1)
   .optional()
   .describe(
-    `Only if this plugin worker is to make the last click of a purchase that the owner approved: the ID of that approval, from ${PURCHASE_CARD_TOOL}. It says that you have not made that click: after a click there is nothing to hand over, and never do it if you cannot tell. It can be done once, and the click is only that worker's then.`,
+    `Only if this plugin worker is to make the last click of a purchase that the owner approved: the ID of that approval, from ${PURCHASE_CARD_TOOL}. It says that you have not made that click, so never do it after one, or if you cannot tell. It can be done once, and the click is only that worker's then.`,
   );
 
 const lookSchema = z
@@ -230,7 +230,7 @@ const lookSchema = z
   .min(1)
   .optional()
   .describe(
-    `Only for a plugin worker that is to look later at what became of a purchase whose click was made: the ID of its approval, from ${PURCHASE_CARD_TOOL}. That worker can only read. It waits between its looks for as long as it decides, also after this request or call has ended, and its report reaches the owner. It always runs in the background. A request has one look at a time: a second start passes its message on to the one that runs. One that has ended is over, so to look again, start a new one.`,
+    `Only for a plugin worker that is to look later at what became of a purchase whose click was made: the ID of its approval, from ${PURCHASE_CARD_TOOL}. It can only read, decides how long to wait between its looks, runs in the background, also after this request or call has ended, and its report reaches the owner. A request has one look at a time: a second start passes its message on to the one that runs. Once that has ended, start a new one to look again.`,
   );
 
 const NO_CARDS = "There are no approval cards in this session.";
@@ -250,7 +250,7 @@ const spawnAgentArgsSchema = z.strictObject({
     .min(1)
     .max(16_000)
     .describe(
-      `The job, for a worker that has seen neither the conversation nor long-term memory and can look in neither. It knows only what you write here. What neither of you knows does not hold up a message: the one who gets it can be asked in it. ${HEARD_DETAILS}`,
+      `The job, for a worker that can look neither in the conversation nor in long-term memory: it knows only what you write here. What neither of you knows does not hold up a message: the one who gets it can be asked in it. ${HEARD_DETAILS}`,
     ),
   agent_type: z.enum(["plugin", "general"]).optional(),
   plugins: z.array(z.string().trim().min(1).max(128)).max(6).optional(),
@@ -260,12 +260,12 @@ const spawnAgentArgsSchema = z.strictObject({
     .max(10)
     .optional()
     .describe(
-      'Files that a plugin worker needs to pass on, such as a photo to send. For a file on this computer give its absolute path, or one that starts with "~/". A general worker can find one whose exact name you do not know. For a file the owner attached in the app give its reference, which starts with "overseer-file:", and for one on the owner\'s phone its "phone-file:" reference. Name only what the owner\'s request calls for. The worker gets a reference to each, and the plugin gets the file itself. For a photo it also gets a copy that fits the usual limits for sending photos, is upright and has no location in it. If the owner wants the original quality, say in the message to send the original as a file.',
+      'Files that a plugin worker needs to pass on, such as a photo to send, and only what the owner\'s request calls for. Give the absolute path on this computer, or one that starts with "~/", the "overseer-file:" reference of a file attached in the app, or the "phone-file:" reference of one on the owner\'s phone. A general worker can find one whose exact name you do not know. The plugin gets the file itself, and of a photo also an upright copy that fits the usual limits for sending and has no location in it. If the owner wants the original quality, say in the message to send the original as a file.',
     ),
   profile: z
     .enum(SPAWN_PROFILE_IDS)
     .optional()
-    .describe("Which worker suits this job. It applies to plugin and general workers alike."),
+    .describe("Which worker suits this job, where profiles are offered."),
   about: z
     .string()
     .trim()
@@ -273,7 +273,7 @@ const spawnAgentArgsSchema = z.strictObject({
     .max(200)
     .optional()
     .describe(
-      "Only for a job that looks something up: what it is to find for the owner, in a few words that they would recognize. Give jobs that look for the same thing in different places the same words, and every other one its own. A result that comes after your answer is told under these words. Once one job has found it, the owner hears no more of another with the same words that finds nothing or fails.",
+      "Only for a job that looks something up: what it is to find, in a few words that the owner would recognize. A result that comes after your answer is told under them. Give jobs that look for the same thing in different places the same words, and every other one its own: once one has found it, the owner hears no more of the others with these words that find nothing or fail.",
     ),
   source: workerSourceSchema
     .optional()
@@ -286,28 +286,40 @@ const spawnAgentArgsSchema = z.strictObject({
     .boolean()
     .optional()
     .describe(
-      "True for a job that only looks something up. For this job, every tool that could change or send something is refused to the worker, so it may start although something was added to the request that you have not read yet. Leave it out for a job that saves, sends, buys or changes anything.",
+      "True for a job that only looks something up. The worker is then refused every tool that could change or send something, so it may start although something was added to the request that you have not read yet. Leave it out for any other job.",
     ),
   wait: z.boolean().optional(),
   timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
 });
 
+const AS_IN_SPAWN = `As in ${SPAWN_AGENT_TOOL_NAME}.`;
 const sendInputArgsSchema = z.strictObject({
   target: z.string().trim().min(1).max(128),
-  message: z.string().trim().min(1).max(16_000).describe(HEARD_DETAILS),
+  message: z
+    .string()
+    .trim()
+    .min(1)
+    .max(16_000)
+    .describe(
+      `What ${SPAWN_AGENT_TOOL_NAME} says in its message field of addresses, names, doubts and the owner's wishes holds here too. This worker still knows what it was told and has read.`,
+    ),
   interrupt: z.boolean().optional(),
   source_revision: workerSourceSchema.shape.revision.describe(
     "Set this when the material changed since the worker last read it.",
   ),
-  [HAND_OVER_FIELD]: handOverSchema,
+  [HAND_OVER_FIELD]: handOverSchema.describe(AS_IN_SPAWN),
   wait: z.boolean().optional(),
   timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
 });
 
 /** The same for a request in which the owner's own words can stand for a card. */
-const askedField = { owner_asked: ownerAskedSchema.optional() };
-const spawnAskedArgsSchema = spawnAgentArgsSchema.extend(askedField);
-const sendAskedInputArgsSchema = sendInputArgsSchema.extend(askedField);
+const spawnAskedArgsSchema = spawnAgentArgsSchema.extend({
+  owner_asked: ownerAskedSchema.optional(),
+});
+const sendAskedInputArgsSchema = sendInputArgsSchema.extend({
+  // Checked as in the other tool, whose definition is always beside this one and explains it.
+  owner_asked: z.looseObject({}).describe(AS_IN_SPAWN).pipe(ownerAskedSchema).optional(),
+});
 
 const waitAgentArgsSchema = z.strictObject({
   targets: z.array(z.string().trim().min(1).max(128)).min(1).max(6),
@@ -2383,27 +2395,26 @@ export class BrainSubagentCoordinator {
     const sessionContext = sessionContextOf(params);
     const takesAsked = params.authorizePluginCall?.takesAsked === true;
     const sending =
-      " A saved draft, even one marked pending, shows the owner nothing in Overseer. Only the send call can open the message card. For a message the owner wants sent, ask the worker to send it. On a connector with approval, that call puts your own wording on a card and waits for a tap before sending. If the owner only wants a draft, saving it is enough." +
+      " A saved draft, even one marked pending, shows the owner nothing in Overseer. Only the send call can open the message card, so for a message the owner wants sent, ask the worker to send it. On a connector with approval, that call puts your own wording on a card and waits for a tap. With full access or a tool without approval it can go out at once, so if they want to review it first, get the exact words back for them instead. If the owner only wants a draft, saving it is enough." +
       " Each request covers one send. If the outcome is unknown, tell the owner it may have arrived. If they ask again knowing that, have the worker send it without waiting for proof. Pass along what they were told and what they asked for, including any conditions." +
       (takesAsked
-        ? " For each message to send, put the recipient and the owner's exact text for that person in owner_asked.messages beside message as soon as both are clear. Keep their wording even when you could polish it, and keep out what they only said to you. If you also have a message to compose, leave only that one out. If several people fit, ask which one. A recent message from one of them does not settle it. Once the owner clarifies, include both parts in owner_asked on that job. Leave it out if you shape the text or they want to see it first. The same field takes what they asked a plugin to do for themselves alone, such as an entry in their calendar."
-        : "") +
-      " With full access or a tool without approval it can go out at once, so if they want to review it first, get the exact words back for them instead.";
+        ? " State each message that the owner clearly asked for in owner_asked.messages as soon as the person and the exact text are clear, also in a job with another one that you compose. Keep their wording rather than polishing it. If several people fit, ask which one: a recent message from one of them does not settle it. What they asked a plugin to do for themselves alone, such as an entry in their calendar, goes into owner_asked.actions."
+        : "");
     const profiles = this.#filesResults(sessionId)
-      ? `\n\nprofile picks the model for the job, for plugin workers too. Keep small reads yourself. When you hand a job over, judge what its hardest part is and name the profile for that, from what each is for and what has been seen of it. Without one, the job runs on a general default that was not chosen for it. Give one worker the whole job, reading and decision together: a plugin worker can compute over its records in code, while a general worker can find and read the files and notes on this computer. Tell it what to look for and where, if you know, instead of pasting it in. It has no calendar or mail. Every worker has a JavaScript session of its own, apart from one that only reads. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`
+      ? `\n\nprofile picks the model for the job, for plugin workers too. Name one for every job that you hand over. Judge what the hardest part of the job is and name the profile for that, from what each is for and what has been seen of it. Without one, the job runs on a general default that was not chosen for it. Keep small reads yourself. Give one worker the whole job, reading and decision together: a plugin worker can compute over its records in code, and a general worker can find and read the files and notes on this computer, but has no calendar or mail. Tell it what to look for and where, if you know, instead of pasting it in. Every worker has a JavaScript session of its own, apart from one that only reads. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`
       : "";
     const allTools = [
       {
         name: LIST_PLUGINS_TOOL_NAME,
         description:
-          "List installed plugins/connectors on this daemon with live enablement, OAuth status, permission tier, skills, MCP servers, and any warm active subagents for this session. Always check this before assuming an external capability is unavailable.",
+          "List the installed plugins: whether each is on and signed in, its permission tier, skills and servers, and the subagents of this session that have it. Always check this before you take an external capability for unavailable.",
         inputSchema: takesAsked ? listActionsArgsSchema : listPluginsArgsSchema,
         validateRawArguments: true as const,
       },
       {
         name: SPAWN_AGENT_TOOL_NAME,
         description:
-          "Start a dedicated subagent thread (agent_type='plugin' for connector/code-mode tasks with explicit plugins[], or 'general' for isolated helper work). Pass skills[] (e.g. ['t3-orchestration'] or ['devspace/t3-orchestration']) to preload matching plugin skills on turn 0. Scope the prompt to the output the task needs (bounded summaries for interactive checks or broad listings; full/specialized formats when warranted). Defaults to wait=true so single-step requests return directly; set wait=false to fan out parallel subagents and await them with wait_agent. The worker keeps what it read and returns its result: the decision, the records that decide it and what is still open. Answered, found nothing, not settled and failed are different outcomes. Use a result it filed as your answer. Working it out again yourself costs the owner time and is less reliable than the worker that has the records. If something new contradicts it or a detail is missing, ask the same worker with send_input." +
+          "Start a subagent for a job: agent_type 'plugin' with plugins[] for what connectors do, or 'general' for other work of its own. skills[] (such as 'devspace/t3-orchestration') gives it plugin skills from the start. Ask for no more output than the task needs. It waits for the result unless wait is false, which lets several run at once for wait_agent. The result is the decision, the records that decide it and what is still open. Answered, found nothing, not settled and failed are different outcomes. Use a result it filed as your answer. Working it out again yourself costs the owner time and is less reliable than the worker that has the records. If something new contradicts it or a detail is missing, ask the same worker with send_input." +
           sending +
           profiles,
         inputSchema: takesAsked ? spawnAskedArgsSchema : spawnAgentArgsSchema,
@@ -2414,12 +2425,12 @@ export class BrainSubagentCoordinator {
       {
         name: SEND_INPUT_TOOL_NAME,
         description:
-          "Send a follow-up instruction or steering message to an existing live subagent by agentId, preserving its loaded skills, discovered tool schemas, and prior context." +
+          "Give a subagent that you have, by its agentId, a new instruction or a correction. It keeps its skills, tools and what it has read." +
           (params.briefedOnCall
             ? ""
             : " One that was started to look something up can also save, send or change what the new job asks for.") +
           " The card that asks the owner to approve a message shows it as it was when the worker went to send it. Interrupting the worker takes that card away, and a changed message gets a new one only when the worker goes to send it again." +
-          sending,
+          ` What ${SPAWN_AGENT_TOOL_NAME} says of drafts${takesAsked ? ", messages to send and owner_asked" : " and messages to send"} holds here too.`,
         inputSchema: takesAsked ? sendAskedInputArgsSchema : sendInputArgsSchema,
         validateRawArguments: true as const,
       },
@@ -2433,14 +2444,13 @@ export class BrainSubagentCoordinator {
       {
         name: LIST_AGENTS_TOOL_NAME,
         description:
-          "List active and recent subagents for this session generation, including their agentIds, scoped plugins, loaded skills, and statuses.",
+          "List the active and recent subagents of this session with their agentIds, plugins, skills and statuses.",
         inputSchema: listAgentsArgsSchema,
         validateRawArguments: true as const,
       },
       {
         name: READ_AGENT_TOOL_NAME,
-        description:
-          "Inspect a subagent's live state, loaded skills, code-mode runs, MCP call log, errors, and transcript turns.",
+        description: "See how far a subagent is: its state, skills, calls, errors and transcript.",
         inputSchema: readAgentArgsSchema,
         validateRawArguments: true as const,
       },

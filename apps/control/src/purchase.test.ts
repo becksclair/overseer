@@ -1037,9 +1037,9 @@ test("she and her helpers know which step needs this card, and that a message ha
   for (const text of [askToBuyTool.description, work.workers[0]!.prompt])
     for (const part of [
       "Right before the click, key or command that buys, pays or places a binding order, stop and ask here",
-      "also if that step is in a messaging app and also if nothing is charged today",
-      "such as a WhatsApp or an e-mail that orders from a shop, is no such step either",
-      "with the approval that messages have",
+      "also in a messaging app, with full access or if nothing is charged today",
+      "Nor does a message that asks somebody for something, such as an order from a shop",
+      "it has the approval that messages have",
     ])
       expect(text).toContain(part);
 });

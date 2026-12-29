@@ -6,7 +6,7 @@ const SEEN_MS = 5_000;
 export const showInConversation = {
   name: "show_in_conversation",
   description:
-    "Show the owner pictures, videos, sounds or a PDF in this conversation, on the device they are using for it. During a call on their phone, that phone is the screen. What they ask for on the phone line appears in the chat of their app. Their app opens the conversation for it, and nobody else gets anything. Plugins that show things on other screens, such as a TV, do not list this device. In the answer, `onScreen` is true once the app has reported that the owner has it in view. If it is false, the file waits in the conversation.",
+    "Show the owner pictures, videos, sounds or a PDF in this conversation, on the device they are using for it. During a call on their phone, that phone is the screen, and on the phone line the chat of their app. Their app opens the conversation for it, and nobody else gets anything. Plugins for other screens, such as a TV, do not list this device. `onScreen` is true once the owner has it in view. If it is false, the file waits in the conversation.",
   inputSchema: z.strictObject({
     files: z
       .array(z.string().trim().min(1).max(4096))
