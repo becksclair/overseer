@@ -1040,11 +1040,11 @@ export function extractSpeakerAttributedOutcome(
     verdict === "partial" && evidence && !isItalian ? evidence.text : undefined;
   const { reading } = context;
   // Its answer to the whole call stands alone, also where it leaves something open. That there is no
-  // appointment says nothing of a pickup or of what the owner only asked. The hour of a promised
-  // call back is not one either.
+  // appointment says nothing of a pickup or of what the owner only asked. The hour at which they
+  // promised to call back settles nothing either.
   const noTimeFromTurns =
     (reading && (reading.appointment !== "none" || (transactional && appointment))) ||
-    (appointment && verdict === "callback");
+    verdict === "callback";
   const settlesNothing = statesNothing || verdict === "declined" || verdict === "callback";
   const isHourOpen = reading?.appointment === "unclear" && !settlesNothing;
   const previousTerms =

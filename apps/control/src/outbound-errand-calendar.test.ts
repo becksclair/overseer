@@ -604,6 +604,17 @@ test.each(["declined", "callback"] as const)("a %s call settles no time", async 
   }
 });
 
+test("the hour of a promised call back is no time of an errand that asked for none", async () => {
+  const review: ErrandReview = { verdict: "callback", commitment: "none", evidence: 0 };
+  const lines = ["I'll call you back at 5:00."];
+  const mandate = { action: "transaction" } as const;
+  const call = await bookingCall({ language: "en", lines, mandate, review });
+  expect(await call.hangUp()).not.toMatch(/- Date:|- ETA/);
+  expect(
+    call.ledger.phoneErrands.getErrand(call.errandId)?.acceptedTerms?.etaOrTime,
+  ).toBeUndefined();
+});
+
 test.each([
   ["at five", "5, morning or afternoon not clear"],
   ["at five pm", "17:00"],
