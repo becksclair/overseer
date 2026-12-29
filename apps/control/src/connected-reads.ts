@@ -6,8 +6,9 @@ import { PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
 import { PortableMcpError } from "./portable-mcp-target.ts";
 import { pluginSources } from "./source-labels.ts";
 
+export const LIST_CONNECTED_READS = "list_connected_reads";
 const list = {
-  name: "list_connected_reads",
+  name: LIST_CONNECTED_READS,
   description:
     "List connected apps and servers. Give a plugin name to see its read tools and their argument schemas, including calendars, messages, mail, maps or files.",
   inputSchema: z.strictObject({ plugin: z.string().min(1).optional() }),
