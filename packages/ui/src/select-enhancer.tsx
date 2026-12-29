@@ -18,6 +18,7 @@ const KINDS_BY_ID: Record<string, SelectKind> = {
   "settings-phone-outbound-voice": "voice",
   "settings-model": "model",
   "settings-effort": "effort",
+  "settings-chat-effort": "effort",
   "settings-speech-eagerness": "pacing",
 };
 

@@ -13,7 +13,6 @@ import {
   foregroundCatalog,
   isClaudeBrainModel,
   isForegroundModel,
-  isClaudeBrainSelection,
   BrainOperatorManager,
   type BrainOperatorOptions,
   type BrainDiagnostic,
@@ -25,11 +24,15 @@ import {
 import {
   chosenBrain,
   chosenBrainSpeed,
+  chosenChat,
+  chosenChatEffort,
   resolveBrainEffort,
   type BrainCapabilities,
   type BrainChoice,
+  type ChatUse,
   type OperatorModelChoice,
   type OperatorSettings,
+  type UnconnectedModel,
 } from "@overseer/protocol";
 import {
   CLAUDE_BRAIN_MODELS,
@@ -62,7 +65,10 @@ export type OperatorDriver = "t3" | "brain";
 /** The brain model new brain generations use unless `OVERSEER_BRAIN_MODEL` names another. */
 export const DEFAULT_BRAIN_MODEL = "gpt-6.1-terra";
 
-/** What the chat runs unless `OVERSEER_CHAT_MODEL` and `OVERSEER_CHAT_EFFORT` say otherwise. */
+/**
+ * What the chat begins with unless `OVERSEER_CHAT_MODEL` and `OVERSEER_CHAT_EFFORT` say otherwise. A
+ * choice in Settings comes before both.
+ */
 export const DEFAULT_CHAT_MODEL = "claude-sonnet-5-6";
 export const DEFAULT_CHAT_EFFORT = "medium";
 
@@ -257,15 +263,25 @@ export function brainEffortFor(selection: OperatorModelSelection, wanted: string
  * a Claude model.
  */
 export type BrainModel = { provider: string; model: string };
+/** A model for Settings to offer, or to name as one that the daemon has no account for. */
+export type OfferedModel = BrainModel & { isConnected?: boolean };
+export type ChatDriver = {
+  /** What it runs until the owner picks a model. Without one, it follows the Brain until then. */
+  starting?: OperatorModelSelection | undefined;
+  /** The effort that every model begins with in the chat, where it has that. */
+  effort?: string;
+  /** Models the owner may choose in Settings, checked again for each use. */
+  alternatives?: () => OfferedModel[];
+};
 export type BrainDriver = {
   manager: BrainOperatorManager;
   model: string;
   /** Other models new chats may choose in Settings, checked again for each use. */
-  alternatives?: () => BrainModel[];
+  alternatives?: () => OfferedModel[];
   /** The speed a model's requests ask for now, from the environment or Settings. */
   speed?: NonNullable<BrainOperatorOptions["speed"]>;
-  /** What the chat lane runs, while that is on. */
-  chat?: OperatorModelSelection;
+  /** The chat lane, unless it is switched off. */
+  chat?: ChatDriver | undefined;
   foreground?: {
     provider: typeof FOREGROUND_PROVIDER | typeof ANTHROPIC_PROVIDER;
     model: string;
@@ -352,37 +368,61 @@ export function anthropicBrainKeyFromEnvironment(environment: NodeJS.ProcessEnv)
   return file;
 }
 
-/** The model and effort that the chat's own settings name. Throws if they cannot be run. */
+/** What typed chat can run, in the order that Settings lists it. */
+const CHAT_MODELS: readonly BrainModel[] = [
+  ...CLAUDE_BRAIN_MODELS.map((model) => ({ provider: ANTHROPIC_PROVIDER, model })),
+  { provider: BRAIN_PROVIDER, model: "gpt-6.2-sol" },
+  { provider: BRAIN_PROVIDER, model: "gpt-6.3-astra" },
+];
+
+/** The chat has no choice of speed, so that of the same model for the Brain never reaches it. */
+const chatSelection = (
+  { provider, model }: BrainModel,
+  effort: string,
+): OperatorModelSelection => ({
+  instanceId: provider,
+  model,
+  options: [
+    { id: "reasoningEffort", value: effort },
+    ...(provider === BRAIN_PROVIDER ? [{ id: "serviceTier", value: "standard" }] : []),
+  ],
+});
+
+/** The model and effort that the chat begins with. Throws if they cannot be run. */
 export function chatModelFromEnvironment(environment: NodeJS.ProcessEnv): OperatorModelSelection {
-  const selection = {
-    instanceId: ANTHROPIC_PROVIDER,
-    model: environment.OVERSEER_CHAT_MODEL || DEFAULT_CHAT_MODEL,
-    options: [
-      { id: "reasoningEffort", value: environment.OVERSEER_CHAT_EFFORT || DEFAULT_CHAT_EFFORT },
-    ],
-  };
-  if (!isClaudeBrainSelection(selection))
+  const model = environment.OVERSEER_CHAT_MODEL || DEFAULT_CHAT_MODEL;
+  const effort = environment.OVERSEER_CHAT_EFFORT || DEFAULT_CHAT_EFFORT;
+  const known = CHAT_MODELS.find((entry) => entry.model === model);
+  const efforts = known && brainCapabilitiesFor(known.provider, model).effort?.values;
+  if (!known || !efforts?.includes(effort))
     throw new Error(
-      `OVERSEER_CHAT_MODEL must be one of ${CLAUDE_BRAIN_MODELS.join(", ")}, and OVERSEER_CHAT_EFFORT one of low, medium, high, xhigh or max`,
+      `OVERSEER_CHAT_MODEL must be one of ${CHAT_MODELS.map((entry) => entry.model).join(", ")}, and OVERSEER_CHAT_EFFORT one of low, medium, high, xhigh or max`,
     );
-  return selection;
+  return chatSelection(known, effort);
 }
 
+/** The chat has no model to begin with, and the owner can still pick one that runs. */
+const cannot = (problem: string) => ({ problem, canChoose: true as const });
+
 /**
- * The chat lane, decided at startup: the model it runs if it is on, and if it cannot be, why. It is
- * on unless `OVERSEER_CHAT_LANE=0` switches it off. Nothing else is off with it, so this never stops
- * the daemon.
+ * The chat lane, decided at startup: the model it begins with, and if that cannot run, why. The lane
+ * is there unless `OVERSEER_CHAT_LANE=0` switches it off, so with `canChoose` the owner can still
+ * pick a model that runs. Nothing else is off with it, so this never stops the daemon.
  */
 export async function chatLaneFromEnvironment(
   environment: NodeJS.ProcessEnv,
-): Promise<{ model?: OperatorModelSelection; problem?: string }> {
+): Promise<{ model?: OperatorModelSelection; problem?: string; canChoose?: true }> {
   const { OVERSEER_CHAT_LANE: lane } = environment;
   if (lane === "0") return {};
   if (lane && lane !== "1") return { problem: "OVERSEER_CHAT_LANE must be 0 or 1" };
   try {
     const model = chatModelFromEnvironment(environment);
+    if (model.instanceId === BRAIN_PROVIDER)
+      return holdsCredential(environment.OVERSEER_BRAIN_CREDENTIALS, BRAIN_PROVIDER)
+        ? { model }
+        : cannot("OVERSEER_BRAIN_CREDENTIALS holds no ChatGPT sign-in");
     const ambient = anthropicAmbientSettings(environment);
-    if (ambient.length > 0) return { problem: `${ambient.join(", ")} is set` };
+    if (ambient.length > 0) return cannot(`${ambient.join(", ")} is set`);
     const file = environment.OVERSEER_ANTHROPIC_CREDENTIALS;
     const reason = await claudeKeyProblem(
       file && isAbsolute(file) ? file : undefined,
@@ -392,11 +432,24 @@ export async function chatLaneFromEnvironment(
         environment.OVERSEER_OLLAMA_CREDENTIALS,
       ].flatMap((other) => other || []),
     );
-    if (reason) return { problem: `OVERSEER_ANTHROPIC_CREDENTIALS is not usable (${reason})` };
+    if (reason) return cannot(`OVERSEER_ANTHROPIC_CREDENTIALS is not usable (${reason})`);
     return { model };
   } catch (error) {
-    return { problem: error instanceof Error ? error.message : String(error) };
+    return cannot(error instanceof Error ? error.message : String(error));
   }
+}
+
+/** What Settings offers for the chat, or undefined while the lane is switched off. */
+export function chatFromEnvironment(
+  environment: NodeJS.ProcessEnv,
+  { model, canChoose }: Awaited<ReturnType<typeof chatLaneFromEnvironment>>,
+): ChatDriver | undefined {
+  if (!model && !canChoose) return undefined;
+  return {
+    starting: model,
+    effort: environment.OVERSEER_CHAT_EFFORT || DEFAULT_CHAT_EFFORT,
+    alternatives: () => offered(CHAT_MODELS, environment),
+  };
 }
 
 /**
@@ -495,7 +548,7 @@ export function brainFromEnvironment(
     ...(environment.OVERSEER_BRAIN_BASE_URL && { baseUrl: environment.OVERSEER_BRAIN_BASE_URL }),
     speed,
   });
-  const alternatives = () => brainAlternatives(environment, fireworksKeyFile);
+  const alternatives = () => offered(brainModels(), environment, fireworksKeyFile);
   if (isClaudeBrainModel(selected))
     return {
       manager,
@@ -566,11 +619,22 @@ function holdsCredential(file: string | undefined, provider: string): boolean {
   }
 }
 
-/** Every model this daemon's credentials can run for new chats, besides the configured one. */
-function brainAlternatives(
+/** Every model that calls and other work can run. */
+const brainModels = (): BrainModel[] => [
+  // A synthetic evaluation replaces the foreground provider and runs only its own model.
+  ...[FIREWORKS_BRAIN_MODEL, FIREWORKS_GLM_MODEL]
+    .filter(isForegroundModel)
+    .map((model) => ({ provider: FOREGROUND_PROVIDER, model })),
+  { provider: BRAIN_PROVIDER, model: DEFAULT_BRAIN_MODEL },
+  ...CHAT_MODELS,
+];
+
+/** Whether this daemon has an account for each of these models now. */
+function offered(
+  models: readonly BrainModel[],
   environment: NodeJS.ProcessEnv,
-  fireworksKeyFile: string | undefined,
-): BrainModel[] {
+  fireworksKeyFile?: string,
+): OfferedModel[] {
   // A loopback endpoint belongs to the configured model alone.
   if (environment.OVERSEER_BRAIN_BASE_URL) return [];
   const claude = () => {
@@ -581,20 +645,26 @@ function brainAlternatives(
       return false;
     }
   };
-  return [
-    // A synthetic evaluation replaces the foreground provider and runs only its own model.
-    ...(holdsCredential(fireworksKeyFile, FOREGROUND_PROVIDER)
-      ? [FIREWORKS_BRAIN_MODEL, FIREWORKS_GLM_MODEL]
-          .filter(isForegroundModel)
-          .map((model) => ({ provider: FOREGROUND_PROVIDER, model }))
-      : []),
-    ...(holdsCredential(environment.OVERSEER_BRAIN_CREDENTIALS, BRAIN_PROVIDER)
-      ? [{ provider: BRAIN_PROVIDER, model: DEFAULT_BRAIN_MODEL }]
-      : []),
-    ...(claude()
-      ? CLAUDE_BRAIN_MODELS.map((model) => ({ provider: ANTHROPIC_PROVIDER, model }))
-      : []),
-  ];
+  const accounts = new Map([
+    [FOREGROUND_PROVIDER, holdsCredential(fireworksKeyFile, FOREGROUND_PROVIDER)],
+    [BRAIN_PROVIDER, holdsCredential(environment.OVERSEER_BRAIN_CREDENTIALS, BRAIN_PROVIDER)],
+    [ANTHROPIC_PROVIDER, claude()],
+  ] as [string, boolean][]);
+  return models.map((entry) => ({ ...entry, isConnected: accounts.get(entry.provider) === true }));
+}
+
+const effortOf = (selection: OperatorModelSelection | undefined) =>
+  selection?.options.find(({ id }) => id === "reasoningEffort")?.value;
+
+const isConnected = (entry: OfferedModel) => entry.isConnected !== false;
+
+function unconnected(models: readonly OfferedModel[]): UnconnectedModel[] {
+  return models
+    .filter((entry) => !isConnected(entry))
+    .map(({ provider, model }) => {
+      const { effort: _effort, ...named } = brainCapabilitiesFor(provider, model);
+      return named;
+    });
 }
 
 export function brainChoice({ provider, model }: BrainModel): BrainChoice {
@@ -708,8 +778,8 @@ export class OperatorDrivers implements OperatorManagerContract {
   readonly #t3: Integrations;
   readonly #brain: BrainOperatorManager;
   readonly #configured: BrainModel;
-  readonly #alternatives: () => BrainModel[];
-  readonly #chat: OperatorModelSelection | undefined;
+  readonly #alternatives: () => OfferedModel[];
+  readonly #chat: ChatDriver | undefined;
   readonly #generationDriver: GenerationDriver;
 
   constructor(
@@ -732,7 +802,49 @@ export class OperatorDrivers implements OperatorManagerContract {
 
   /** Whether what is typed outside a call gets a thread and a model of its own. */
   get isChatLaneOn(): boolean {
-    return this.#chat !== undefined;
+    return this.#chosenChat() !== undefined;
+  }
+
+  /** What the owner can pick for the chat, or undefined while the lane is switched off. */
+  chatChoices(): Omit<ChatUse, "now"> | undefined {
+    if (!this.#chat) return undefined;
+    const { starting, alternatives } = this.#chat;
+    const begins = this.#chat.effort ?? effortOf(starting) ?? DEFAULT_CHAT_EFFORT;
+    const known = alternatives?.() ?? [];
+    const others = known.filter(({ model }) => model !== starting?.model);
+    const first = known.find(({ model }) => model === starting?.model);
+    const choices = [
+      ...(starting ? [{ provider: starting.instanceId, model: starting.model }] : []),
+      ...others.filter(isConnected),
+    ].map(({ provider, model }) => {
+      const { effort, ...named } = brainCapabilitiesFor(provider, model);
+      const usual = effort?.values.includes(begins) ? begins : effort?.default;
+      const levels = effort && { ...effort, ...(usual !== undefined && { default: usual }) };
+      return Object.assign(named, { effort: levels, speeds: [] });
+    });
+    return {
+      choices,
+      ...(!starting && { follows_brain: true as const }),
+      ...(first && !isConnected(first) && { first_unconnected: true as const }),
+      unconnected: unconnected(others),
+    };
+  }
+
+  #chosenChat(): BrainChoice | undefined {
+    const chat = this.chatChoices();
+    return chat && chosenChat(this.savedOptions?.() ?? [], chat);
+  }
+
+  /** What the chat runs now, or undefined while it runs what the work does. */
+  chatModel(): OperatorModelSelection | undefined {
+    const chat = this.#chosenChat();
+    return chat && chatSelection(chat, this.chatEffort(chat.model) ?? DEFAULT_CHAT_EFFORT);
+  }
+
+  /** The effort that Settings has now for a model in the chat. */
+  chatEffort(model: string): string | undefined {
+    const choice = this.chatChoices()?.choices.find((entry) => entry.model === model);
+    return choice && chosenChatEffort(this.savedOptions?.() ?? [], choice);
   }
 
   /**
@@ -743,9 +855,18 @@ export class OperatorDrivers implements OperatorManagerContract {
     if (this.#chat) this.#brain.standInForClaude(usual);
   }
 
+  /** The models that calls and other work cannot have for want of an account. */
+  unconnectedBrains(): UnconnectedModel[] {
+    return unconnected(
+      this.#alternatives().filter(({ model }) => model !== this.#configured.model),
+    );
+  }
+
   /** What a new chat can run, with the daemon's configured model first. */
   brainChoices(): BrainChoice[] {
-    const others = this.#alternatives().filter(({ model }) => model !== this.#configured.model);
+    const others = this.#alternatives().filter(
+      (entry) => isConnected(entry) && entry.model !== this.#configured.model,
+    );
     return [this.#configured, ...others].map(brainChoice);
   }
 
@@ -775,13 +896,14 @@ export class OperatorDrivers implements OperatorManagerContract {
 
   /**
    * The model a new thread of `lane` runs. `model` is what the session asks for; the chat has a
-   * setting of its own and ignores it. With the chat lane off, `chat` runs what `work` does.
+   * choice of its own and ignores it. With the chat lane off, `chat` runs what `work` does.
    */
   brainSelection(
     model: OperatorModelSelection,
     lane: OperatorLane = "work",
   ): OperatorModelSelection {
-    if (lane === "chat" && this.#chat) return this.#chat;
+    const chat = lane === "chat" && this.chatModel();
+    if (chat) return chat;
     const chosen = this.#chosen(model.options);
     const resolved = chosen.effort && resolveBrainEffort(model.options, chosen.effort);
     // Fireworks and Claude always need a valid effort; Codex preserves omitted effort when

@@ -468,9 +468,11 @@ describe("control service", () => {
       model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
     });
     const terra = brainChoice({ provider: "openai-codex", model: "gpt-6.1-terra" });
+    const chat = { choices: [terra], unconnected: [] };
     const service = createControlService({
       ledger,
       brainChoices: () => [deepseek, terra],
+      modelUses: () => ({ chat }),
       authenticate: (request) => {
         const value = request.headers.get("authorization");
         if (value === "Bearer device") return { kind: "device", deviceId: "android-driver" };
@@ -513,6 +515,11 @@ describe("control service", () => {
       );
       expect(offered.brain?.model).toBe(terra.model);
       expect(offered.brains).toEqual([deepseek, terra]);
+      // An app that does not ask for the chat's choice would refuse fields it does not know.
+      expect("chat" in offered).toBe(false);
+      const query = "includeBrain=1&brainChoices=1&chatChoices=1";
+      const asked = await fetch(`${base}/settings/capabilities?${query}`, { headers });
+      expect(settingsCapabilitiesSchema.parse(await asked.json()).chat).toEqual(chat);
       const device = { Authorization: "Bearer device" };
       expect((await fetch(`${base}/settings/defaults`, { headers: device })).status).toBe(200);
     } finally {

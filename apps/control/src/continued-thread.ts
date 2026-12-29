@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { BrainOperatorManager, BrainTranscriptRecord } from "@overseer/brain-operator";
+import type { OperatorLane } from "@overseer/operator-contract";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { CALENDAR_STOPPED } from "./call-calendars.ts";
 import { hasLegReads } from "./leg-reads.ts";
@@ -151,11 +152,15 @@ export function shareHistory(
     new WorkerResultStore(database).shareTold(sessionId, from);
 }
 
-/** Why a thread has to stay the current one for now: something still acts in its name. */
+/**
+ * Why a thread has to stay the current one for now: something still acts in its name. Every phone
+ * errand of the session holds the work, and only its own ones hold the chat.
+ */
 export function whatHoldsThread(
   database: Database,
   sessionId: string,
   generation: number,
+  lane: OperatorLane = "work",
 ): string | undefined {
   if (
     tableExists(database, "brain_subagents") &&
@@ -172,9 +177,10 @@ export function whatHoldsThread(
     database
       .query(`
         SELECT 1 FROM phone_errands
-        WHERE originating_session_id = ? AND state IN ('pending_dial', 'dialing', 'active') LIMIT 1
+        WHERE originating_session_id = ?1 AND state IN ('pending_dial', 'dialing', 'active')
+          AND (?2 = 'work' OR brief_json ->> '$.originatingGeneration' = ?3) LIMIT 1
       `)
-      .get(sessionId)
+      .get(sessionId, lane, generation)
   )
     return "while a phone call is being made for the owner";
 }
