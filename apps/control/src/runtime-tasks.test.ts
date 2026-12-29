@@ -1229,8 +1229,11 @@ describe("sending work back to the operator", () => {
       );
       expect(facts()[0]).toContain("Saving a draft needs no approval.");
       expect(facts()[0]).toContain("Only a send request can open a card");
-      expect(facts()[0]).toContain("A connected screen can show the card now.");
+      expect(facts()[0]).toContain("There is none before you hear of it.");
       expect(whenSending()).toBeUndefined();
+      expect(told().at(-1)?.standing?.asSending?.()).toContain(
+        "No approval card for it is open yet",
+      );
 
       // A plugin with full access sends at once, so it leaves the fact.
       senders = [{ name: "WhatsApp", draftsFreely: false }];

@@ -983,8 +983,11 @@ type DesktopSpeech = {
   unconfirmed?: boolean;
   connectionEpoch?: number;
 };
-/** A rule Overseer enforces. `whenSending` is told as she takes on a message that it stops. */
-export type StandingRule = { whenSending?: string };
+/**
+ * A rule Overseer enforces. `whenSending` is for her to say as she takes on a message that it stops.
+ * `asSending` is for her to know as she takes on one that it does not stop, if it has words then.
+ */
+export type StandingRule = { whenSending?: string; asSending?: () => string | undefined };
 type DialogueTurn = {
   whileLocked?: true;
   fromCaller?: true;
@@ -7275,7 +7278,7 @@ export class OpenAiLiveGateway {
       ...(!turn.desktopSpeech &&
         !turn.camera &&
         !this.isExternalPhone(call) && { askIfAsked: true }),
-      ...(this.blockedSend(call) && {
+      ...((this.blockedSend(call) || this.sendingFact(call)) && {
         onSendsMessage: () => {
           heard.sendsMessage = true;
         },
@@ -10567,8 +10570,11 @@ export class OpenAiLiveGateway {
       call.unrouted?.delete(source);
       this.letGo(call, source);
     }
-    if (source?.sendsMessage && (name === "delegate_to_operator" || name === "steer_operator"))
+    if (source?.sendsMessage && (name === "delegate_to_operator" || name === "steer_operator")) {
       this.tellBlockedSend(call);
+      const fact = this.sendingFact(call);
+      if (fact) this.append(call, "thinking", undefined, fact, []);
+    }
     const asked =
       source && call.unclearStop?.turn === source && name !== "cancel_operator_task"
         ? call.unclearStop
@@ -10903,12 +10909,25 @@ export class OpenAiLiveGateway {
       this.followResult(identity, answer);
   }
 
+  private mayHearOfSending(call: ActiveCall): boolean {
+    return !call.analysis && !call.privateExit && !this.isExternalPhone(call);
+  }
+
   /** What stops a message from going out now, until she has been told of it as one was asked for. */
   private blockedSend(call: ActiveCall): WatchFact | undefined {
-    if (call.analysis || call.privateExit || this.isExternalPhone(call)) return;
+    if (!this.mayHearOfSending(call)) return;
     return [...call.watchFacts.values()].find(
       ({ standing, toldWhenSending }) => standing?.whenSending && !toldWhenSending,
     );
+  }
+
+  /** How far a message is that she takes on now. Without it she can take its card for open. */
+  private sendingFact(call: ActiveCall): string | undefined {
+    if (!this.mayHearOfSending(call)) return;
+    for (const { standing } of call.watchFacts.values()) {
+      const fact = standing?.asSending?.();
+      if (fact) return fact;
+    }
   }
 
   /**

@@ -243,6 +243,7 @@ import type {
   TurnClassifier,
   FunctionCall,
   HeardState,
+  StandingRule,
   NoteToHer,
   LiveAnalysisModeChange,
   LiveAnalysisQuestion,
@@ -1314,7 +1315,7 @@ export type OperatorRuntimeOptions = Omit<
         key: string;
         brief: string;
         sources?: Sources;
-        standing?: { whenSending?: string };
+        standing?: StandingRule;
         bare?: boolean;
         isMinor?: boolean;
         thisConnectionOnly?: boolean;
@@ -13162,7 +13163,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     voiceSessionId: string,
     connection: OpenAiConnection,
     brief: string,
-    standing?: { whenSending?: string },
+    standing?: StandingRule,
   ) {
     if (notedBriefs[key].get(connection) === brief) return;
     const noted = options.openAiRealtime?.noteWatch?.({
@@ -13193,7 +13194,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       (!senders.length && !notedBriefs["send-approval"].has(connection))
     )
       return;
-    const { sendApprovalBrief, blockedSendNote } = controlPrompts(sessionLocale(sessionId));
+    const { sendApprovalBrief, blockedSendNote, messageInHand } = controlPrompts(
+      sessionLocale(sessionId),
+    );
     const screen = service.messageApprovalScreen(sessionId);
     // The same as for the jobs of this call: neither a phone line nor a public persona.
     const takesAsked =
@@ -13201,7 +13204,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const brief = sendApprovalBrief(senders, screen, takesAsked);
     noteOnce("send-approval", sessionId, connection, brief, {
       ...(senders.length &&
-        screen !== "ready" && { whenSending: blockedSendNote(senders, screen, takesAsked) }),
+        (screen === "ready"
+          ? {
+              // If one is open she has been told of it, and this can be about the same message.
+              asSending: () =>
+                service.waitingCards(sessionId).some(({ waitsFor }) => waitsFor === "approval")
+                  ? undefined
+                  : messageInHand,
+            }
+          : { whenSending: blockedSendNote(senders, screen, takesAsked) })),
     });
   }
 

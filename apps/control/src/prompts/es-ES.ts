@@ -399,6 +399,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       ...(waits.newOne ? ["Ahora espera una más reciente."] : []),
     ].join(" ");
   },
+  messageInHand:
+    "El mensaje que acaba de pedir se empieza a preparar ahora. Aún no hay ninguna tarjeta abierta para aprobarlo, ni se sabe su texto final. Si necesita una, se te avisa cuando se abra y de lo que dice.",
   blockedSendNote: (senders, screen, takesAsked) => {
     const fact = {
       later:
@@ -428,7 +430,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       `${message} requiere su aprobación. Solo al pedir el envío se abre la tarjeta con el texto. Se te avisa al abrirse y cerrarse. Solo se aprueba con un toque. Un borrador no la abre. Una pregunta sobre el borrador necesita también el texto exacto.${draft}`;
     switch (screen) {
       case "ready":
-        return `${rule(every)} Ahora hay una pantalla conectada que puede mostrar la tarjeta.`;
+        return `${rule(every)} Hasta que se te avise no hay ninguna. Hay una pantalla conectada que puede mostrarla.`;
       case "later":
         return `${rule(every)} Ahora no lo tiene abierto en ninguno: la tarjeta espera, hasta una hora, al primero en que lo abra. Quizá no lo sepa.`;
       case "no_screen":

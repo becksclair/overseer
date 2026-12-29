@@ -135,6 +135,8 @@ export interface ControlPrompts {
    * approved something for it.
    */
   readonly workEnded: (work: { outcome: string; knownSince?: string | undefined }) => string;
+  /** Told as she takes on a message that can go out, while no approval card is open. */
+  readonly messageInHand: string;
   /** Told as she takes on a message that cannot go out, once until that changes. */
   readonly blockedSendNote: (
     senders: readonly ApprovedSender[],
@@ -734,6 +736,8 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       ...(waits.newOne ? ["A newer one waits now."] : []),
     ].join(" ");
   },
+  messageInHand:
+    "The message just asked for is only now being prepared. No approval card for it is open yet, and its final words are not known. If it needs one, you hear when that opens and what it says.",
   blockedSendNote: (senders, screen, takesAsked) => {
     const fact = {
       later:
@@ -762,7 +766,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       `${message} needs the owner's approval. Only a send request can open a card with the exact text. You hear when it opens or closes. Only a tap approves it. A pending draft opens none. A question about a draft needs its exact words too.${draft}`;
     switch (screen) {
       case "ready":
-        return `${rule(every)} A connected screen can show the card now.`;
+        return `${rule(every)} There is none before you hear of it. A screen that can show one is connected.`;
       case "later":
         return `${rule(every)} None has it open now, so the card waits, for up to an hour, for the first one that does. The owner may not realise this.`;
       case "no_screen":
