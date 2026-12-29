@@ -332,10 +332,15 @@ class Read {
       .toSorted((a, b) => compareText(a.startedAt, b.startedAt));
   }
 
+  /** Those of the requests that this reader may see, as seen from this session. */
+  shownRequests<T extends { id: string }>(sessionId: string, requests: readonly T[]): T[] {
+    const drawnOn = new RequestStore(this.#database).drawnOn(requests.map(({ id }) => id));
+    return requests.filter(({ id }) => this.#showsRow(drawnOn.get(id)!, sessionId));
+  }
+
   shownCall({ sessionId }: Pick<Leg, "sessionId">, call: SessionCall): SessionCall {
     const { requests = [], ...card } = call;
-    const drawnOn = new RequestStore(this.#database).drawnOn(requests.map(({ id }) => id));
-    const left = requests.filter(({ id }) => this.#showsRow(drawnOn.get(id)!, sessionId));
+    const left = this.shownRequests(sessionId, requests);
     const seen = this.#seenOf(sessionId);
     return {
       ...card,
@@ -945,6 +950,15 @@ export class ConversationReader {
   shownCalls(reader: Reader, sessionId: string, calls: readonly SessionCall[]): SessionCall[] {
     return this.#reading(reader, sessionId, (read) =>
       calls.map((call) => read.shownCall({ sessionId }, call)),
+    );
+  }
+
+  /** Whether this reader may see all that a request of this session says. */
+  showsRequest(reader: Reader, sessionId: string, id: string): boolean {
+    return this.#reading(
+      reader,
+      sessionId,
+      (read) => read.shownRequests(sessionId, [{ id }]).length > 0,
     );
   }
 

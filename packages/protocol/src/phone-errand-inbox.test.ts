@@ -11,6 +11,8 @@ import {
   PhoneInboxItemSchema,
   PhoneInboxSnapshotSchema,
   ProvenanceRecordSchema,
+  inboxRowLink,
+  readInboxRef,
   SpeakerAttributedFactSchema,
 } from "./index.ts";
 
@@ -173,5 +175,17 @@ describe("provenance, phone-errand, and phone-inbox protocol contracts", () => {
         lockScreenSummary: "bad\nline",
       }),
     ).toThrow();
+  });
+
+  test("a reference to a row tells the items that it holds from every other one", () => {
+    const rest = "-0c37-4597-94c1-45a2f287ca84";
+    const [lead, held, alike] = ["bafeddd6", "8f27c640", "8f27c641"].map((id) => id + rest);
+    const { itemId, holds, isList } = readInboxRef(
+      inboxRowLink([lead!, held!])!.split("phone-inbox/")[1]!,
+    );
+    expect(itemId).toBe(lead!);
+    expect([lead, held, alike].map((id) => holds(id!))).toEqual([true, true, false]);
+    expect(isList).toBeTrue();
+    expect(readInboxRef(lead!).isList).toBeFalse();
   });
 });

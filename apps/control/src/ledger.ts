@@ -1309,6 +1309,7 @@ export class Ledger {
     this.conversation = new MainConversation(this.database);
     this.objectives = new ObjectiveStore(this.database);
     this.requests = new RequestStore(this.database);
+    this.phoneErrands.requestOf = (item) => this.requests.ofItem(item);
     this.standingInstructions = new StandingInstructionStore(this.database);
     this.assertPersonaRevisions();
     // Last, so a start that is refused leaves the ledger as it was.

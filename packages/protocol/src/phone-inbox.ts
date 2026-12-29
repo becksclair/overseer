@@ -47,6 +47,8 @@ export const PHONE_INBOX_JOB_STATUSES = ["finished", "failed", "needs_decision"]
 export type PhoneInboxJobStatus = (typeof PHONE_INBOX_JOB_STATUSES)[number];
 /** A longer result is cut where the item says so. The conversation keeps all of it. */
 export const PHONE_INBOX_SUMMARY_MAX = 40_000;
+const LINK_MAX = 300;
+const ITEM_LINK = "overseer://phone-inbox/";
 
 export const phoneInboxItemKindSchema = z.enum(PHONE_INBOX_ITEM_KINDS);
 export type PhoneInboxItemKind = z.infer<typeof phoneInboxItemKindSchema>;
@@ -127,7 +129,7 @@ export const phoneInboxItemSchema = z
     linkedNowFollowupId: boundedSafeString(128).optional(),
     decisionCardId: boundedSafeString(128).optional(),
     actions: z.array(phoneInboxActionSchema).max(8),
-    deepLink: boundedSafeString(300),
+    deepLink: boundedSafeString(LINK_MAX),
     createdAt: z.iso.datetime({ offset: true }),
     updatedAt: z.iso.datetime({ offset: true }),
     expiresAt: z.iso.datetime({ offset: true }),
@@ -158,7 +160,7 @@ export type PhoneInboxItem = z.infer<typeof phoneInboxItemSchema>;
  * message kind and its precise destination. Older apps can still show the title and text.
  */
 export const assistantMessageLink = (itemId: string, sequence: number) =>
-  `overseer://phone-inbox/${itemId}#message-${sequence}`;
+  `${ITEM_LINK}${itemId}#message-${sequence}`;
 
 export function assistantMessageSequence(item: PhoneInboxItem): number | undefined {
   if ((item.kind !== "job_result" && item.kind !== "assistant_message") || !item.sessionId) return;
@@ -171,6 +173,64 @@ export function assistantMessageSequence(item: PhoneInboxItem): number | undefin
   )
     return sequence;
 }
+
+const ALSO = "?also=";
+/** Tells the items of one inbox apart, and leaves room to name many in one link. */
+const shortId = (itemId: string) => itemId.slice(0, 8);
+/**
+ * The link of a row that stands for several items. It names all of them: a device can still have the
+ * notification of any, and what the owner reviews or deletes is what the row held as they saw it.
+ * Undefined if there is no room for so many.
+ */
+export function inboxRowLink([itemId, ...others]: readonly string[]): string | undefined {
+  const also = others.length ? ALSO + others.map(shortId).join(",") : "";
+  const link = `${ITEM_LINK}${itemId}${also}`;
+  return link.length > LINK_MAX ? undefined : link;
+}
+/** What a review or a removal is about: an item, or a row with all that it held on that device. */
+export const inboxRefSchema = boundedSafeString(LINK_MAX);
+export const inboxRef = ({ itemId, deepLink }: PhoneInboxItem): string =>
+  deepLink.startsWith(`${ITEM_LINK}${itemId}${ALSO}`) ? deepLink.slice(ITEM_LINK.length) : itemId;
+/** The item that it is named after, and whether it stands for another one as well and says so. */
+export function readInboxRef(ref: string) {
+  const [itemId, others] = ref.split(ALSO) as [string, string?];
+  const also = new Set(others?.split(","));
+  return {
+    itemId,
+    holds: (id: string) => id === itemId || also.has(shortId(id)),
+    isList: others !== undefined,
+  };
+}
+/** The row in which this item is to be read. */
+export const inboxRowOf = (
+  items: readonly PhoneInboxItem[],
+  itemId: string,
+): PhoneInboxItem | undefined =>
+  items.find((item) => item.itemId === itemId) ??
+  items.find((item) => readInboxRef(inboxRef(item)).holds(itemId));
+
+const LEADS = "?leads=";
+/** The link of a question that still waits, which leads the row with all that came of its request. */
+export const inboxQuestionLink = (itemId: string, rowId: string) =>
+  `${ITEM_LINK}${itemId}${LEADS}${rowId}`;
+
+/** What the inbox shows as one: a row, or a question with the row of its request `below` it. */
+export type InboxEntry = { item: PhoneInboxItem; below?: PhoneInboxItem };
+/** Both stay items of their own and alert by themselves. An app that does not know the link shows both. */
+export function inboxEntries(items: readonly PhoneInboxItem[]): InboxEntry[] {
+  const known = new Map(items.map((item) => [item.itemId, item]));
+  const rowOf = ({ deepLink }: PhoneInboxItem) => known.get(deepLink.split(LEADS)[1] ?? "");
+  const questions = new Map(items.map((item) => [rowOf(item), item]));
+  const entries = new Map<PhoneInboxItem, InboxEntry>();
+  for (const one of items) {
+    const item = questions.get(one) ?? one;
+    const below = rowOf(item);
+    entries.set(item, below ? { item, below } : { item });
+  }
+  return [...entries.values()];
+}
+export const isUnreadEntry = ({ item, below }: InboxEntry) =>
+  item.state === "unread" || below?.state === "unread";
 
 /** Decode the complete snapshot before rendering or passing it to a native app. */
 export function inboxForDisplay(snapshot: PhoneInboxSnapshot): PhoneInboxSnapshot {
@@ -324,7 +384,7 @@ export const phoneInboxWsRequestSchema = z.discriminatedUnion("action", [
   z.strictObject({
     ...inboxRequest,
     action: z.enum(["review", "remove"]),
-    itemId: phoneInboxItemSchema.shape.itemId,
+    itemId: inboxRefSchema,
   }),
   z.strictObject({
     ...inboxRequest,

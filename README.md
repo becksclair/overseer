@@ -504,7 +504,9 @@ if the line dropped. You can also type a request on any device and close the app
 
 When the job finishes, fails or needs a decision, [your devices alert you](#get-alerts-on-every-device). The alert says only whether
 a job is done, failed or needs you. Tapping it opens the result in the phone inbox, and
-**Open conversation** leads to the whole exchange. A result that you were given on the call or already
+**Open conversation** leads to the whole exchange. The inbox has one row for each request, with all that
+came of it, the newest first. If it left a reminder, a standing rule or a draft, the row begins with how
+that is now. A request that you dropped alerts no device, and what still came of it is there to look up. A result that you were given on the call or already
 had on screen, on any device, does not alert you. On the Mac that means that the chat was in view and
 you used the computer in the last minute, or spoke on a call in the last five. If you had walked away or locked it, your devices alert you.
 Phone errands keep their own notifications.
