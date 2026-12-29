@@ -179,12 +179,18 @@ export interface ControlPrompts {
   readonly toldWrong: (text: string) => string;
   /** Shows the owner what a helper did not get done, beside the answer, which came later. */
   readonly earlierInWork: (text: string) => string;
+  /** Above what came of a message with which the owner changed a request. */
+  readonly afterMessage: (words: string) => string;
   /** Follows something in a result that was still going on when it was written. */
   readonly nothingMoreComes: string;
   /** Follows a result that was saved while a card or a look was open, once the work has ended. */
   readonly endedSince: string;
   /** Tells the owner what became of a standing rule or a reminder, if nobody is known to have said it. */
   readonly savedForOwner: (saved: SavedThing) => string;
+  /** Above what a request has left somewhere, in a text that can say how it was before. */
+  readonly asItIsNow: string;
+  /** What became of something that a request has left. `savedForOwner` tells of what is still set. */
+  readonly leftBehind: (left: LeftBehind) => string;
   /** Said with a request's result: something that was added to it got lost on the way. */
   readonly additionUnconfirmed: string;
   readonly visualUnavailable: string;
@@ -196,6 +202,12 @@ export interface ControlPrompts {
   readonly visualCaptureFailed: string;
   readonly visualNoActiveCapture: string;
 }
+
+/** Something that is not there any more: a draft in another app, a rule or a reminder. */
+export type LeftBehind =
+  | { kind: "draft"; app: string; to: string }
+  | { kind: "reminder"; title?: string | undefined; wentOff?: { at: string; timezone: string } }
+  | { kind: "rule" };
 
 /** Quoted: a plugin chooses its own name, and it stays a label in what she is told. */
 export const quotedNames = (locale: string, senders: readonly ApprovedSender[]) =>
@@ -810,6 +822,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   leftForCall: (note) => `This was left for your call, and you may not have heard it:\n\n${note}`,
   toldWrong: (text) => `I got this wrong on the call. This is how it is:\n\n${text}`,
   earlierInWork: (text) => `Earlier in this work: ${text}`,
+  afterMessage: (words) => `After your message “${words}”:`,
   nothingMoreComes: "(This work has ended since, so no answer to that will follow by itself.)",
   endedSince:
     "(The work on this has ended since. If it speaks of a card or a check, that is no longer open.)",
@@ -824,6 +837,17 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     if ("pausedAt" in saved.reminder)
       return `Your reminder “${title}” is paused.${when ? ` Once resumed, it is set for ${when}.` : ""}`;
     return `Your reminder “${title}” ${cron ? `repeats${when ? `, next on ${when}` : ""}` : `is set for ${when}`}.`;
+  },
+  asItIsNow: "As it is now",
+  leftBehind: (left) => {
+    if (left.kind === "rule") return "A standing instruction that came of this no longer applies.";
+    if (left.kind === "draft")
+      return `The draft${left.to && ` to ${left.to}`} in ${left.app} is no longer there.`;
+    const { title, wentOff } = left;
+    const reminder = title ? `Your reminder “${title}”` : "A reminder that came of this";
+    return wentOff
+      ? `${reminder} went off on ${spokenTime(Date.parse(wentOff.at), wentOff.timezone)}.`
+      : `${reminder} is no longer set.`;
   },
   additionUnconfirmed:
     "Something you added may not have been taken up. You can ask again for anything that is missing.",

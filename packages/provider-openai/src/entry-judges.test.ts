@@ -102,6 +102,47 @@ test("readings that take a line away for different reasons do not agree", async 
   expect(await judges.lines(entry)).toEqual(NOTHING);
 });
 
+describe("what they changed in writing", () => {
+  const changed = {
+    ...entry,
+    changes: [
+      { words: "Only what Nora wrote today", lines: [1] },
+      { words: "And the framer at six", lines: [] },
+    ],
+  };
+  const instructions = async (input: typeof entry) => {
+    const { judges, asked } = answering(reading({}, {}, {}));
+    await judges.lines(input);
+    return JSON.stringify(asked[0]);
+  };
+
+  test("is given with the lines that were written for it, and explained only then", async () => {
+    const { judges, sent } = answering(reading({}, {}, {}));
+    expect(await judges.lines(changed)).toEqual(NOTHING);
+    expect(sent()).toMatchObject({
+      request: entry.request,
+      changes: {
+        change_1: { user_wrote: "Only what Nora wrote today", lines: ["line_2"] },
+        change_2: { user_wrote: "And the framer at six", lines: [] },
+      },
+    });
+    expect(await instructions(changed)).toContain("(changes)");
+    expect(await instructions(entry)).not.toContain("(changes)");
+  });
+
+  /** The second line was written for the first change, so that one cannot have left it behind. */
+  test.each([
+    ["withdrawn", "change_1", [0]],
+    ["withdrawn", "change_2", [0, 1]],
+    ["answered", "change_2", [0, 1]],
+    ["overtaken", "change_1", []],
+    ["withdrawn", "change_3", []],
+  ])("a line from before is %s by %s", async (stands, by, gone) => {
+    const { judges } = answering(reading({ stands, by }, { stands, by }, {}));
+    expect(await judges.lines(changed)).toEqual({ ...NOTHING, gone });
+  });
+});
+
 const found = (wrong: string, put_right = "") => ({
   part_1: { wrong: "", put_right: "" },
   part_2: { wrong, put_right },

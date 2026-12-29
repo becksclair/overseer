@@ -1,6 +1,6 @@
 import { describe, expect, it, mock } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
-import type { PhoneInboxSnapshot } from "@overseer/protocol";
+import { inboxRowLink, type PhoneInboxSnapshot } from "@overseer/protocol";
 import type { PhoneInboxApi, PhoneInboxController } from "@overseer/ui";
 import {
   createAndroidPhoneInboxClient,
@@ -187,6 +187,24 @@ describe("createAndroidPhoneInboxHost", () => {
     expect(await host.openNotificationTarget(itemTarget)).toBeTrue();
     expect(showMessage).toHaveBeenCalledWith("desk", item);
     expect(mounts[0]!.controller.open).not.toHaveBeenCalled();
+  });
+
+  it("opens the row that stands for an older result whose notification was tapped", async () => {
+    const { mount, mounts } = makeMount();
+    const row = {
+      ...itemSnapshot.items[0]!,
+      itemId: "item-2",
+      deepLink: inboxRowLink(["item-2", "item-1"])!,
+    };
+    const host = createAndroidPhoneInboxHost({
+      root: makeRoot(),
+      client: makeClient({ getSnapshot: async () => ({ ...snapshot, items: [row] }) }),
+      mount,
+      checkEligibility: () => true,
+    });
+    expect(await host.openNotificationTarget(itemTarget)).toBeTrue();
+    expect(mounts[0]!.controller.open).toHaveBeenCalledWith({ itemId: "item-2" });
+    expect(await host.openNotificationTarget({ action: "open", itemId: "item-3" })).toBeFalse();
   });
 
   it("fails closed on ineligible/error checks and clears cached content on deactivate", async () => {
@@ -714,7 +732,7 @@ describe("createAndroidPhoneInboxHost", () => {
       phoneInboxNotificationTargetMatches(
         {
           ...itemSnapshot,
-          items: [{ ...itemSnapshot.items[0]!, job: { status: "finished" }, state: "read" }],
+          items: [{ ...itemSnapshot.items[0]!, kind: "job_result", state: "read" }],
         },
         itemTarget,
       ),

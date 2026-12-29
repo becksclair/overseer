@@ -1,10 +1,13 @@
 import { afterAll, describe, expect, mock, test } from "bun:test";
-import type {
-  PhoneDecisionCard as PhoneDecisionCardData,
-  PhoneDecisionReplyRequest,
-  PhoneDecisionReplyResponse,
-  PhoneInboxItem,
-  PhoneInboxSnapshot,
+import {
+  cardItemKey,
+  inboxQuestionLink,
+  inboxRowLink,
+  type PhoneDecisionCard as PhoneDecisionCardData,
+  type PhoneDecisionReplyRequest,
+  type PhoneDecisionReplyResponse,
+  type PhoneInboxItem,
+  type PhoneInboxSnapshot,
 } from "@overseer/protocol";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { PhoneInboxDrawerProps } from "./phone-inbox.tsx";
@@ -472,6 +475,74 @@ describe("mountPhoneInbox controller", () => {
     harness.remove.mockRejectedValueOnce(new Error("remove failed"));
     await expect(lastDrawerProps().onDelete(makeItem())).rejects.toThrow("remove failed");
     expect(harness.getSnapshot).toHaveBeenCalledTimes(3);
+    controller.dispose();
+  });
+
+  test("shows a question and what came of its request as one, and handles both together", async () => {
+    roots.reset();
+    const job = { kind: "job_result", sessionId: "s1" } as const;
+    const result = makeItem({
+      ...job,
+      itemId: "result",
+      title: "Write to Alex",
+      summary: "A draft to Alex is saved.",
+      job: { status: "finished" },
+      // The row holds an earlier answer too.
+      deepLink: inboxRowLink(["result", "earlier"])!,
+      dedupeKey: "job:task:17",
+    });
+    const question = makeItem({
+      ...job,
+      itemId: "question",
+      title: "Your request",
+      summary: "Shall I send it?",
+      job: { status: "needs_decision" },
+      state: "read",
+      deepLink: inboxQuestionLink("question", "result"),
+      dedupeKey: cardItemKey({ taskId: "task", cardId: "card" }),
+    });
+    const items = [result, makeItem(), question];
+    const harness = createMountHarness(makeSnapshot({ items, pendingDecisions: [] }));
+    const controller = mountPhoneInbox({} as HTMLElement, harness.api);
+    await settle();
+    controller.open({ itemId: "result" });
+    await settle();
+
+    const html = renderToStaticMarkup(<PhoneInboxDrawer {...lastDrawerProps()} />);
+    expect(html).toContain("Item history (2)");
+    const [, entry, ...others] = html.split("<article");
+    expect(others).toHaveLength(1);
+    // It is named after the request, new as long as a part of it is, and opened for that part.
+    expect(entry).toContain('data-item-id="question"');
+    expect(entry).toContain('data-item-id="result"');
+    expect(entry).toContain('data-focused="true"');
+    expect(entry).toContain('data-unread="true"');
+    expect(entry).toContain("Job needs you");
+    expect(entry).toContain("Write to Alex");
+    expect(entry).not.toContain("Your request");
+    expect(entry!.indexOf("Shall I send it?")).toBeLessThan(entry!.indexOf("A draft to Alex"));
+
+    // Neither is louder than any other, unless the row below has something critical.
+    expect(entry).not.toContain("Critical");
+    const props = lastDrawerProps();
+    const snapshot = makeSnapshot({ items: [{ ...result, priority: "critical" }, question] });
+    const urgent = renderToStaticMarkup(<PhoneInboxDrawer {...props} snapshot={snapshot} />);
+    expect(urgent).toContain("Critical");
+    expect(new Set(urgent.match(/data-priority="[a-z]+"/g))).toEqual(
+      new Set(['data-priority="critical"']),
+    );
+
+    // The row says what it held when it was shown, so nothing that came since is taken with it.
+    const shown: [string][] = [["result?also=earlier"], ["question"]];
+    await lastDrawerProps().onReview(question, result);
+    expect(harness.review.mock.calls).toEqual(shown);
+    await lastDrawerProps().onDelete(question, result);
+    expect(harness.remove.mock.calls).toEqual(shown);
+    // The inbox was read when it was mounted and opened, and once after each of these.
+    expect(harness.getSnapshot).toHaveBeenCalledTimes(4);
+    // It does the same without a question.
+    await lastDrawerProps().onReview(result);
+    expect(harness.review.mock.calls.at(-1)).toEqual(shown[0]!);
     controller.dispose();
   });
 

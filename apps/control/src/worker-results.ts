@@ -1443,15 +1443,20 @@ const minute = (at: string) => `${at.slice(0, 16).replace("T", " ")} UTC`;
 export const MESSAGE_ANSWERED =
   "The plugin answered the call. If it says that the message was sent, that means accepted for sending. That answer does not say whether it arrived or was read";
 
+/** A draft without its number. `app` is what people call the app that has it, if that is known. */
+type LeftDraft = Omit<PendingDraft, "number" | "message"> & {
+  message?: OutgoingMessage | undefined;
+  app?: string;
+};
 /**
  * What a draft holds, for saying it. An email names no app, since the plugin is not part of it. The
  * words in it are whoever's they are, so a model gets all of them as quoted data.
  */
-function draftFacts({ message, mayBeGone }: PendingDraft) {
-  if (!message) return { mayBeSent: mayBeGone };
+function draftFacts({ message, mayBeGone, app }: LeftDraft) {
+  if (!message) return { app, mayBeSent: mayBeGone };
   const isChat = "kind" in message;
   return {
-    app: isChat ? message.service : undefined,
+    app: app ?? (isChat ? message.service : undefined),
     to: recipients(message),
     subject: isChat ? undefined : message.subject,
     text: message.text.trim() && message.text,
@@ -1730,7 +1735,7 @@ const forOwner = {
       `Done ${hasFiled ? "since then" : "before that"}: ${action}.`,
     superseded: (revision: string) =>
       `The project has moved on to ${revision} since, so this may no longer be right.`,
-    draft: (pending: PendingDraft) => {
+    draft: (pending: LeftDraft) => {
       const { app, to, mayBeSent } = draftFacts(pending);
       const draft = `draft${to ? ` to ${to}` : ""}`;
       if (pending.state === "open") return `The ${draft} is on a card that waits for you.`;
@@ -1766,7 +1771,7 @@ const forOwner = {
       `Hecho ${hasFiled ? "desde entonces" : "antes de eso"}: ${action}.`,
     superseded: (revision: string) =>
       `El proyecto va ya por ${revision}, así que puede que esto haya cambiado.`,
-    draft: (pending: PendingDraft) => {
+    draft: (pending: LeftDraft) => {
       const { app, to, mayBeSent } = draftFacts(pending);
       const draft = `borrador${to ? ` para ${to}` : ""}`;
       if (pending.state === "open") return `El ${draft} está en una tarjeta que te espera.`;
@@ -1824,7 +1829,7 @@ export function begunActions(
 }
 
 /** A draft that the job left, for the owner. The app shows what it says. */
-export const draftLeft = (draft: PendingDraft, locale: VoiceLocale = "en") =>
+export const draftLeft = (draft: LeftDraft, locale: VoiceLocale = "en") =>
   forOwner[locale].draft(draft);
 
 /** What the job was to do and did not, for the owner. */

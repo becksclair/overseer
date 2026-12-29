@@ -72,10 +72,11 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
     sites: [
       site(
         "phone-errand-store",
-        9,
+        10,
         ["store", "over", "kept"],
         "a migration, Reset, saving and its update, a device that is well again, removing, " +
-          "marking as read, what was sent on WhatsApp, and expiry",
+          "marking as read, what was sent on WhatsApp, expiry, and that what came of one request " +
+          "expires together",
       ),
     ],
   },
@@ -105,7 +106,7 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
     pattern: /\.markInboxItemReviewed\(/g,
     sites: [
       site("job-alerts", 1, "owner", "the conversation was open in front of them"),
-      site("service", 2, "owner", "they marked it, in an app or by command"),
+      site("inbox-rows", 2, "owner", "they marked its row, in an app or by command"),
       site("card-alerts", 1, "over", "the card was answered or taken down"),
       site("t3-watch-news", 1, "over", "the request was answered"),
       site(
@@ -119,7 +120,7 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
   {
     what: "removes an inbox entry",
     pattern: /\.removeInboxItem\(/g,
-    sites: [site("service", 2, "owner", "they removed it, in an app or by command")],
+    sites: [site("inbox-rows", 1, "owner", "they removed its row, in an app or by command")],
   },
   {
     what: "writes an inbox entry, which can also set it to read or keep it from alerting",
@@ -130,9 +131,9 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
       site(
         "job-alerts",
         7,
-        ["read", "kept"],
+        ["read", "over", "kept"],
         "the answer, a post, a priority and a note that the work has ended; only what the reading " +
-          "set aside is saved as read",
+          "set aside is saved as read, and what came of something that the owner had called off",
       ),
       site("t3-watch-news", 1, ["read", "kept"], "unread, quiet only if the reading was unsure"),
       site("worker-jobs", 2, "kept", "how a coding job ended, and a question of it"),
@@ -181,9 +182,11 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
       ),
       site(
         "job-alerts",
-        11,
+        13,
         ["read", "over", "kept"],
-        "`#check` after its reading, also of the call where they answered its question, with the entry unless all was heard; `#checkItem` in the inbox",
+        "`#check` after its reading, also of the call where they answered its question, with the " +
+          "entry unless all was heard; `#checkItem` in the inbox; both without an alert if the " +
+          "owner had called off what it was for",
       ),
       site("runtime", 1, "kept", "another `settle`, of how much effort a task takes"),
       site("live-context-briefing", 1, "kept", "another `settle`, of a source that loads"),

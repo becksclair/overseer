@@ -4,7 +4,9 @@
  * read from those each time. Nothing here is a copy that could fall behind them.
  */
 import type { Database } from "bun:sqlite";
-import type { OutgoingMessage } from "@overseer/protocol";
+import type { OutgoingMessage, PhoneInboxItem } from "@overseer/protocol";
+import { codingJobOf } from "./coding-ends.ts";
+import { taskOfItem } from "./job-items.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import { ASKED_BY_CALLER, tableExists } from "./main-conversation.ts";
 import type { ThreadOf } from "./operator-lanes.ts";
@@ -71,6 +73,11 @@ export type MadeNow = { id: string; stands: boolean } & (
   | { kind: "reminder"; title?: string; dueAt?: string; wentOffAt?: string }
   | { kind: "rule"; text?: string }
 );
+
+/** What people call the app of a plugin, if that is known. */
+export type AppNames = (plugin: string) => string | undefined;
+export const shownApp = (plugin: string, appName?: AppNames) =>
+  appName?.(plugin) ?? plugin.replaceAll("-", " ");
 
 /** Whether a place that was searched was read. An answer such as "that is all" depends on it. */
 export type LookedAt = { place: WorkerPlace; state: "reading" | "read" | "unread" };
@@ -660,7 +667,8 @@ type Piece = WorkRecord & { work: Work };
  * not say how the request ended. That is known in two ways. Other work began for the request after
  * the piece was over. Or the task or the goal that had started the piece ended after it, and so knew
  * of it. If nobody wrote down when the piece was over, nothing is known to have come after it. Of one
- * that says what it did not do, the task can have told the owner just that.
+ * that says what it did not do, the task can have told the owner just that. And a task only starts a
+ * coding job. Nobody tells it how that ended, so its answer can still say that the job is under way.
  */
 function wasReplaced(database: Database, piece: Piece, pieces: readonly Piece[]): boolean {
   const { work, endedAt, isUndone } = piece;
@@ -669,7 +677,10 @@ function wasReplaced(database: Database, piece: Piece, pieces: readonly Piece[])
     (other) =>
       other !== piece &&
       (other.at >= endedAt ||
-        (!isUndone && (other.endedAt ?? "") >= endedAt && comesFrom(database, work, other.work))),
+        (!isUndone &&
+          !(work.kind === "coding" && other.work.kind === "task") &&
+          (other.endedAt ?? "") >= endedAt &&
+          comesFrom(database, work, other.work))),
   );
 }
 
@@ -739,6 +750,43 @@ export class RequestStore {
   of(work: Work, live?: Live): RequestEntry[] {
     if (!hasList(this.database)) return [];
     return entriesOf(this.database, work).map((id) => this.get(id, live)!);
+  }
+
+  /** The request that an item of the inbox is about, unless its work was for several. */
+  ofItem({
+    kind,
+    sessionId,
+    dedupeKey,
+  }: Pick<PhoneInboxItem, "kind" | "sessionId" | "dedupeKey">): string | undefined {
+    if (kind !== "job_result" || !sessionId || !hasList(this.database)) return;
+    const task = taskOfItem(dedupeKey);
+    const job = codingJobOf(dedupeKey);
+    const work: Work | undefined =
+      task !== undefined
+        ? { kind: "task", id: task, sessionId }
+        : job
+          ? { kind: "coding", id: job }
+          : undefined;
+    const ids = work ? entriesOf(this.database, work) : [];
+    return ids.length === 1 ? ids[0] : undefined;
+  }
+
+  /** Whether the owner changed or stopped a request after that, or something new began for it. */
+  wentOnAfter(id: string, at: string): boolean {
+    return (
+      this.database
+        .query(`
+          SELECT 1 FROM request_events
+          WHERE request_id = ? AND type IN ('change', 'stop', 'work') AND created_at > ?
+        `)
+        .get(id, at) !== null
+    );
+  }
+
+  /** Whether the owner has called off all that this work was for. */
+  isCalledOff(work: Work): boolean {
+    const ids = hasList(this.database) ? entriesOf(this.database, work) : [];
+    return ids.length > 0 && ids.every((id) => isCalledOff(this.database, id));
   }
 
   /** What is not over, oldest first. That can also be what was asked for on a call with somebody else. */
@@ -825,20 +873,24 @@ export class RequestStore {
   }
 
   /**
-   * What the workers of a task did for it: in its own `tasks`, which are itself and each message that
-   * was passed on to one of them since. What a worker in `lent` finds is told with the request that
-   * this task passed a message on to.
+   * What the workers of a task did for it: in its own `tasks`, which are itself and then each message
+   * that was passed on to one of them since, in that order. What a worker in `lent` finds is told
+   * with the request that this task passed a message on to.
    */
   jobOf(sessionId: string, taskId: string): { tasks: string[]; lent: string[] } {
     if (!hasList(this.database)) return { tasks: [taskId], lent: [] };
     const ids = entriesOf(this.database, { kind: "task", id: taskId, sessionId });
-    const messages = this.database.query<{ id: string }, [string]>(MESSAGES_OF("?1"));
+    const messages = this.database.query<{ id: string }, [string]>(
+      `${MESSAGES_OF("?1")} ORDER BY request_events.seq`,
+    );
     const lent = this.database.query<{ id: string }, [string]>(`
       SELECT DISTINCT ref_id AS id FROM request_events event
       WHERE request_id = ? AND type = 'work' AND ref_kind = 'helper' AND ${IS_ANOTHERS}
     `);
+    // A message can have several receipts: it steered the task as well, or went to two workers.
+    const given = ids.flatMap((id) => messages.all(id).map((message) => message.id));
     return {
-      tasks: [taskId, ...ids.flatMap((id) => messages.all(id).map((message) => message.id))],
+      tasks: [...new Set([taskId, ...given])],
       lent: ids.flatMap((id) => lent.all(id).map((worker) => worker.id)),
     };
   }

@@ -1,5 +1,5 @@
 import type { PhoneInboxApi, PhoneInboxController } from "@overseer/ui";
-import { alertedCard, type PhoneInboxSnapshot } from "@overseer/protocol";
+import { alertedCard, inboxRowOf, type PhoneInboxSnapshot } from "@overseer/protocol";
 import type { AndroidPhoneInboxClient } from "./phone-inbox-client.ts";
 
 export type AndroidPhoneInboxNotificationTarget = {
@@ -106,14 +106,15 @@ export function phoneInboxNotificationTargetMatches(
 ): boolean {
   if (!snapshot || !target) return false;
   if (target.itemId !== undefined) {
-    return snapshot.items.some(
-      (item) =>
-        item.itemId === target.itemId &&
-        // Reconnecting to its conversation marks a job's result read before the tap is handled.
-        (item.state === "unread" ||
-          ((item.job || item.kind === "assistant_message") && item.state === "read") ||
-          // It says that the card was answered in the meantime.
-          alertedCard(item) !== undefined),
+    const item = inboxRowOf(snapshot.items, target.itemId);
+    return (
+      !!item &&
+      // Reconnecting to its conversation marks a job's result read before the tap is handled.
+      (item.state === "unread" ||
+        ((item.kind === "job_result" || item.kind === "assistant_message") &&
+          item.state === "read") ||
+        // It says that the card was answered in the meantime.
+        alertedCard(item) !== undefined)
     );
   }
   if (target.cardId !== undefined) {
@@ -268,7 +269,8 @@ export function createAndroidPhoneInboxHost(
     const snapshot = await readSnapshot(token);
     if (controller === null || token !== mountToken) throw new Error(INTERRUPTED);
     if (!phoneInboxNotificationTargetMatches(snapshot, target)) return false;
-    const item = snapshot.items.find(({ itemId }) => itemId === target.itemId);
+    const { itemId } = target;
+    const item = itemId === undefined ? undefined : inboxRowOf(snapshot.items, itemId);
     if (item?.kind === "assistant_message" && item.sessionId && options.showMessage) {
       controller.close();
       await options.showMessage(item.sessionId, item);
@@ -276,9 +278,7 @@ export function createAndroidPhoneInboxHost(
     }
     const cardId = item && alertedCard(item);
     if (cardId !== undefined && options.showCard?.(cardId)) return true;
-    controller.open(
-      target.itemId !== undefined ? { itemId: target.itemId } : { cardId: target.cardId },
-    );
+    controller.open(item ? { itemId: item.itemId } : { cardId: target.cardId });
     return true;
   };
 

@@ -3275,6 +3275,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     try {
       for (const [sessionId, callId] of callRecords.callsOf(requests))
         publishCall(sessionId, callId, true);
+      service.requestsMoved(requests);
     } catch (error) {
       options.onError?.(error);
     }
@@ -3517,7 +3518,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }, Date.now)
     : undefined;
   const callEpisodes = new CallEpisodeStore(ledger.database);
-  const callRecords = new CallRecords(ledger.database);
+  const callRecords = new CallRecords(ledger.database, (plugin) =>
+    options.brainSubagents?.appName(plugin),
+  );
   /** Calls that ended while their last words, and so the request for a brief, are still to come. */
   const briefsDue = new Set<string>();
   /** Calls that a stop of the daemon cut short, or their brief, until it is known that they are over. */
@@ -7794,6 +7797,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     toldWrong: (sessionId, text) => controlPrompts(sessionLocale(sessionId)).toldWrong(text),
     earlierInWork: (sessionId, text) =>
       controlPrompts(sessionLocale(sessionId)).earlierInWork(text),
+    afterMessage: (sessionId, words) =>
+      controlPrompts(sessionLocale(sessionId)).afterMessage(words),
     nothingMoreComes: (sessionId) => controlPrompts(sessionLocale(sessionId)).nothingMoreComes,
     endedSince: (sessionId) => controlPrompts(sessionLocale(sessionId)).endedSince,
     savedNews: (sessionId, saved) => {
@@ -11520,7 +11525,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         noteApprovalCard(change);
       },
       onWorkDone: (done) => noteWorkDone(done),
-      onRemindersMoved: () => moveCards(),
+      onRemindersMoved() {
+        moveCards();
+        ledger.phoneErrands.inboxMoved();
+      },
       onCardsMoved(waiting) {
         for (const change of waiting) noteApprovalCard(change, true);
       },
@@ -17899,9 +17907,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const end = sequence ? ledger.eventAt(sessionId, sequence) : undefined;
     if (end?.type !== "TaskCompleted") return;
     // One of them can have been given a change to it in a message of its own.
-    const { tasks } = ledger.requests.jobOf(sessionId, task);
+    const { tasks, lent } = ledger.requests.jobOf(sessionId, task);
     for (const each of tasks)
       for (const result of results.list(sessionId, ledger.currentGenerations(sessionId), each)) {
+        // What it found belongs to the request that this one passed a message on to.
+        if (lent.includes(result.handle)) continue;
         const turn = results.turnFor(result.handle, each);
         const toldAt = turn ? turn.receivedAt : results.toldAt(result);
         if (toldAt && toldAt <= end.createdAt)

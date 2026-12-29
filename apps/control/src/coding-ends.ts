@@ -4,6 +4,11 @@ import { tableExists } from "./main-conversation.ts";
 
 /** The owner has to hear once of the end, so a row waits for it from when the worker is instructed. */
 export const awaited = (jobId: string) => `coding:${jobId}`;
+/** The job that an inbox item is about. */
+export function codingJobOf(dedupeKey: string): string | undefined {
+  const [kind, jobId, run] = dedupeKey.split(":");
+  return kind === "coding" && run ? jobId : undefined;
+}
 
 export function awaitCodingEnd(
   database: Database,
