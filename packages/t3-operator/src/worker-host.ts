@@ -256,6 +256,17 @@ export function codingWorkerHost(
     return { ...reply, requestId };
   }
 
+  /** Nothing if T3 does not say which are pending. How the run stands can be told all the same. */
+  async function pendingQuestions(thread: Record<string, unknown>, threadId: string) {
+    if (!mayAsk(thread)) return thread.pendingRequestCount === 0 ? [] : undefined;
+    try {
+      const ids = await pendingQuestionIds(client, threadId);
+      return await Promise.all(ids.map((id) => question(threadId, id)));
+    } catch (error) {
+      if (!isAmbiguousWorkerFailure(error)) throw error;
+    }
+  }
+
   /** Whether the owner has written to a thread themselves. What Overseer sends is from an agent. */
   async function readMessages(threadId: string, isNewestOnly = false) {
     let beforePosition: number | undefined;
@@ -358,15 +369,10 @@ export function codingWorkerHost(
           typeof item.text === "string",
       )?.text;
       const status = typeof thread.status === "string" ? thread.status : "unknown";
+      const questions = await pendingQuestions(thread, threadId);
       return {
         status,
-        ...(mayAsk(thread)
-          ? {
-              questions: await Promise.all(
-                (await pendingQuestionIds(client, threadId)).map((id) => question(threadId, id)),
-              ),
-            }
-          : thread.pendingRequestCount === 0 && { questions: [] }),
+        ...(questions && { questions }),
         running:
           (status !== "idle" && !TERMINAL_STATUSES.has(status)) || thread.activeRunId !== null,
         ...(latest && {

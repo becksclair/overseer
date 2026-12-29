@@ -23,6 +23,7 @@ import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 import { codingTask } from "./purchase.ts";
 import {
   awaitCodingEnd,
+  awaitQuestionList,
   awaitsCodingEnd,
   dropPendingSend,
   forgetCodingEnd,
@@ -564,22 +565,24 @@ export function createCodingWorkerLane(options: {
   ): Promise<void> {
     const job = row(jobId)!;
     const isAwaited = awaitsCodingEnd(database, jobId);
-    // A question can outlast the run that asked it. Reading the thread closes it once T3 does.
+    // A question can outlast the run that asked it, and another can follow. Reading the thread closes
+    // each once T3 does.
     if (!isAwaited && !isStopped && !hasOpenQuestions(database, jobId)) return;
     const worker = read ?? (await readBound(job));
     const isCalledOff = isStopped || !!origin(job.job_id)?.stopping;
-    if (worker?.questions && isAwaited && !isCalledOff) {
+    const runId = worker?.runId;
+    const isSettled =
+      runId !== undefined &&
+      (settledRuns.get(jobId) === runId || isCodingEndSaved(database, jobId, runId));
+    // What another run of the thread asks is between the owner and T3.
+    if (worker?.questions && (isAwaited || isSettled) && !isCalledOff) {
       for (const question of worker.questions)
         if (saveCodingQuestion(ledger, { ...job, thread_id: job.thread_id! }, question))
           options.onEnded?.(job.session_id);
     }
     if (!worker || worker.running || worker.status === "idle") return;
     if (!isAwaited && !isStopped) return;
-    const { runId } = worker;
     // Without a run since then, an instruction that T3 never confirmed did not arrive.
-    const isSettled =
-      runId !== undefined &&
-      (settledRuns.get(jobId) === runId || isCodingEndSaved(database, jobId, runId));
     const isOwed = isAwaited && !isSettled;
     const wasCutOff =
       worker.status === "interrupted" &&
@@ -588,6 +591,7 @@ export function createCodingWorkerLane(options: {
     const end = wasCutOff ? { ...worker, status: STOPPED_WITH_REQUEST } : worker;
     inOneTransaction(database, () => {
       if (isCalledOff) closeCodingQuestions(ledger, jobId);
+      else if (!worker.questions) awaitQuestionList(database, jobId);
       if (isStopped) update(jobId, { state: "stopped" });
       if (isOwed) saveCodingEnd(ledger, { ...job, thread_id: job.thread_id! }, end);
       else forgetCodingEnd(database, jobId);

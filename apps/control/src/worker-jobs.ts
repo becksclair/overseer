@@ -258,6 +258,19 @@ export function saveCodingQuestion(ledger: Ledger, job: StartedJob, question: Co
   })();
 }
 
+/**
+ * The run ended and T3 did not say which questions are pending. The row stands for that and shows the
+ * owner nothing. No question has a blank ID, so the first whole list closes it.
+ */
+export function awaitQuestionList(database: Database, jobId: string): void {
+  database.run(
+    `INSERT INTO coding_questions VALUES (?, ?, '', 'unknown')
+     ON CONFLICT DO UPDATE SET content = excluded.content`,
+    [endedKey(jobId, "questions"), jobId],
+  );
+}
+
+/** Whether a question of the job is pending, or can be for all that T3 has said. */
 export const hasOpenQuestions = (database: Database, jobId: string): boolean =>
   database.query("SELECT 1 FROM coding_questions WHERE job_id=? AND content<>''").get(jobId) !==
   null;

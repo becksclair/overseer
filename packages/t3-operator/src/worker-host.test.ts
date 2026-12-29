@@ -561,7 +561,9 @@ test("nothing shows that a question is gone unless T3 gives a count or a whole l
     { requests: [null] },
   ]) {
     const { host: unclear } = fakeT3([{ thread: { ...running, pendingRequestCount: 1 } }, list]);
-    await expect(unclear.read(threadId)).rejects.toMatchObject({ kind: "ambiguous" });
+    const read = await unclear.read(threadId);
+    expect(read).toMatchObject({ status: "running", running: true });
+    expect(read).not.toHaveProperty("questions");
   }
 });
 

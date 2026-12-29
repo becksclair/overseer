@@ -734,7 +734,10 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   answer it directly through this tool from what she knows or ask the owner in chat with an
   alert. A question that leaves the thread’s pending list closes even if the answer’s receipt
   was lost. That its run ended closes nothing: the thread is read until T3 no longer lists the
-  question or the owner has the job stopped. If T3 does not say which are pending, it stays open. The job still reports how it ends. For other outcomes she writes a message and names
+  question or the owner has the job stopped. A question of the same run that T3 lists only in the
+  meantime is saved as well. If T3 does not say which are pending, what is open stays open, and the
+  thread is read again, also after a restart, until T3 gives a whole list. The end of the run does not
+  wait for that and is told once. The job still reports how it ends. For other outcomes she writes a message and names
   the work it covers, says that the owner knows something already, or leaves it in the inbox. If she thinks they already know, the
   result still stays unread in the inbox without an alert, just as when she decides it needs no
   message. Only ordinary news can wait there like that because she finds it not worth a message. A
