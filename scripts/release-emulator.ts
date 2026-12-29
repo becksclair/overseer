@@ -289,6 +289,9 @@ function ui(emulator: Emulator) {
       const nodes = await screen();
       last = nodes;
       const prompt = permissionPrompt(nodes);
+      // The app offers on its first launch to read texts. A dialog can show its button in capitals.
+      const offer = nodes.find(({ text }) => text?.toLowerCase() === "no thanks");
+      if (offer) return void (await tap(offer));
       if (!prompt) return await pick(nodes);
       if (prompt.calendar) throw new Error("Android asked for the calendar without an opt-in");
       // A dialog that is still opening has no button yet. The next look finds it.
