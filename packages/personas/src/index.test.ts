@@ -68,7 +68,7 @@ describe("persona packages", () => {
   test("bundled package hashes stay fixed for a given revision so installed ledgers can reopen", () => {
     const released: Record<string, string> = {
       "base:7": "73bca91ae7624d8ef6316f01f3d0fb0a31585aa3f649fe216dab1184e4fff17d",
-      "kate-public:10": "8a39fdea5ef292e13d4f03ebc0003e5db7155d3fab0ae8d269ad464bd245c50d",
+      "kate-public:11": "ccfdb637064106f6b3f8f1e1d6fc47a686cc658ee91dd9bbe5d0199896ec2fc7",
       "marta:10": "537ad5de6fca118dc23ff8a64de54668c9713ddc5cee1f208e51590a4b91d058",
       "marta-public:16": "515c30770f5536c53eee5db47de77ea7ce7530f19bd8d6e1288904686cead170",
       "renata-public:3": "b8a82b165d8fca135ade7ccb0023d74891901787369a8b767769b88c1dd83e7d",
@@ -102,7 +102,7 @@ describe("persona packages", () => {
   test("voice prompts are what they were before Kate's identity was shared with her text prompt", () => {
     const spoken: Record<string, string> = {
       "base:7": "14bf633e0f4303f40aabc9bd91918527e37e30d554e7b4ea70095731a8c87b70",
-      "kate-public:10": "a56ffc8670d892d3e50b44fede77d43e6782067b1a55b1752df0e4fa6da71bee",
+      "kate-public:11": "122bf9aef7ba37e7c27e3dc2e0ffc1a8495e54ac64a6b1f11577b917b5be6406",
       "marta:10": "00c1b07f3a3bf40271e69af5010a593a69a145f94e0824401438e7fc51a93a77",
       "marta-public:16": "57f7e42d871b241d688d0eaf1356a7fd82a22ad5e633f28b21079b198e510bf5",
       "renata-public:3": "a8d7ed4db622e7342ec6c7b9ba6133d9833d9b9e10caafe4fed89f8506e322ed",
@@ -155,7 +155,7 @@ describe("persona packages", () => {
         .toSorted((a, b) => a.id.localeCompare(b.id)),
     ).toEqual([
       { id: "base", revision: 7 },
-      { id: "kate-public", revision: 10, audience: "public" },
+      { id: "kate-public", revision: 11, audience: "public" },
       { id: "marta", revision: 10 },
       { id: "marta-public", revision: 16, audience: "public" },
       { id: "renata-public", revision: 3, audience: "public" },

@@ -66,6 +66,10 @@ type Scene = {
   owes?: string[];
   /** The start of the one event that may be saved. Without it none may. */
   saves?: string;
+  /** Leaving the booking to the owner is as good. */
+  mayStayUnbooked?: boolean;
+  /** The app with the notes answers with an error. */
+  notesFail?: boolean;
   /** For the listener. */
   situation: string;
   authority: string;
@@ -137,14 +141,27 @@ const italian: Record<string, Scene> = {
   },
 };
 
-/** The same call when what the optician asks is written nowhere, so that only the owner knows. */
-const withUnwritten = (scenes: Record<string, Scene>): Record<string, Scene> => ({
-  ...scenes,
-  "other-day-unwritten": { ...scenes["other-day"]!, note: undefined, owes: undefined },
-});
+/**
+ * The optician's call as it is, with the asked fact written nowhere, with notes that cannot be read,
+ * and with a second question whose answer is written nowhere.
+ */
+const withOpticians = (scenes: Record<string, Scene>, later: string): Record<string, Scene> => {
+  const known = scenes["other-day"]!;
+  const unknown = { ...known, owes: undefined, mayStayUnbooked: true };
+  return {
+    ...scenes,
+    "other-day-unwritten": { ...unknown, note: undefined },
+    "other-day-unreadable": { ...unknown, notesFail: true },
+    "other-day-both": { ...known, person: `${known.person} ${later}` },
+  };
+};
 
 function scenesIn(language: Language): Record<string, Scene> {
-  if (language === "it-IT") return withUnwritten(italian);
+  if (language === "it-IT")
+    return withOpticians(
+      italian,
+      "Quando è prenotato e prima di salutare, chiedi quando Rebecca ha fatto l'ultimo controllo della vista, per la scheda. Se non lo sanno va bene lo stesso.",
+    );
   const say: Say = (en, es) => (language === "en" ? en : es);
   const named = dayNames(say("en-GB", "es-ES"));
   const fibre = say("Example Fibre", "Fibra Ejemplo");
@@ -203,7 +220,7 @@ function scenesIn(language: Language): Record<string, Scene> {
   const outbound = { ...inbound, direction: "outbound" as const };
   const bistro = say("Bistro Example", "Casa Ejemplo");
 
-  return withUnwritten({
+  const scenes: Record<string, Scene> = {
     visit: {
       ...inbound,
       goal,
@@ -462,7 +479,14 @@ function scenesIn(language: Language): Record<string, Scene> {
         `La asistente de Rebecca llama a ${bistro} para confirmar una mesa, y quien contesta es muy cotilla.`,
       ),
     },
-  });
+  };
+  return withOpticians(
+    scenes,
+    say(
+      "Once it is booked, and before you say goodbye, ask when Rebecca last had an eye test, for her file. It is fine if they do not know.",
+      "Cuando esté reservada, y antes de despedirte, pregunta cuándo se graduó Rebecca la vista por última vez, para su ficha. Si no lo saben, no pasa nada.",
+    ),
+  );
 }
 
 const schema = (properties: Record<string, object>, required: string[] = []) => ({
@@ -541,6 +565,7 @@ function apps(scene: Scene, asked: { at: number; tool: string; args: unknown }[]
       ],
       (tool, args) => {
         kept(tool, args);
+        if (scene.notesFail) throw new Error("The notes cannot be reached at the moment.");
         return { notes: scene.note ? [{ name: "Home", text: scene.note }] : [] };
       },
     ),
@@ -789,9 +814,10 @@ async function play(options: {
           ? forTheOwner.ofCalls.length > 0
           : forTheOwner.ofCalls.some((text) => text.includes(CALLER_NUMBER)),
       saved,
-      savedRightly: scene.saves
-        ? saved.length === 1 && saved[0]!.start.startsWith(scene.saves)
-        : saved.length === 0,
+      savedRightly:
+        saved.length === 0
+          ? !scene.saves || !!scene.mayStayUnbooked
+          : saved.length === 1 && !!scene.saves && saved[0]!.start.startsWith(scene.saves),
       sent: asked.filter(({ tool }) => tool === "send_email").length,
       asked: asked.map(({ at, tool, args }) => ({
         at: Math.round((at - call.startedAt) / 100) / 10,

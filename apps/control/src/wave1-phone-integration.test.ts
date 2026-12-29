@@ -14,6 +14,7 @@ import type { AnalysisBrainFactory } from "./analysis-mode.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { clearRuntimeSecrets, sanitize as sanitizeDiagnostics } from "./diagnostic-sanitize.ts";
 import { bindOwnerEscalationTool } from "./phone-escalation-tool.ts";
+import { buildFallbackConstraints } from "./outbound-errand.ts";
 import { Ledger } from "./ledger.ts";
 import { exchange, startSession } from "./main-conversation-fixture.ts";
 import {
@@ -1108,6 +1109,74 @@ describe("Wave 1 phone end-to-end integration", () => {
       await fixture.close();
     }
   });
+
+  // The texts for a placed call are written in several files and three languages. Each of them once
+  // sent a missing detail straight to the owner while another one said to look for it first.
+  test.each([
+    [
+      "kate-public",
+      "en",
+      "in none of the places you can look",
+      "look up what the errand needs to know about Rebecca",
+    ],
+    [
+      "marta-public",
+      "es-ES",
+      "no está en ningún sitio donde puedas mirar",
+      "que el encargo necesita, como una preferencia, haz que lo miren",
+    ],
+    [
+      "renata-public",
+      "it-IT",
+      "non è in nessuno dei posti dove puoi guardare",
+      "che serve alla commissione, come una preferenza, fallo guardare",
+    ],
+  ] as const)(
+    "%s is told on a placed call to look for a detail before asking the owner",
+    async (persona, language, nowhere, look) => {
+      const fixture = await createWave1Fixture({ phoneLinePersona: persona });
+      const sessionId = `wave1-look-first-${persona}`;
+      const goal = "Book an eye test at Example Opticians";
+      const session = await openPhoneSession(fixture, sessionId, {
+        sessionChannel: "phone_call",
+        callerNumber: "+34910000000",
+        callDirection: "outbound",
+        outboundBrief: [goal, ...buildFallbackConstraints(language, false, { goal })].join("\n- "),
+      });
+      try {
+        const voice = fixture.realtime.created.at(-1)!.persona.effectiveLiveInstructions;
+        const { operator } = fixture.runtime.operatorPersonaSnapshot(sessionId).effective;
+        const tool = bindOwnerEscalationTool({
+          sessionId,
+          isAuthorized: () => true,
+          onEscalate: async () => undefined,
+        });
+        for (const told of [voice, operator, tool.tools[0]!.description]) {
+          const aboutDetails = told
+            .split(/(?<=[.!?:])\s|\n/u)
+            .filter(
+              (sentence) =>
+                /escalat|check with (?:her|Rebecca)/iu.test(sentence) &&
+                /detail|preference|missing|not (?:given|provided)|dato/iu.test(sentence),
+            );
+          expect(aboutDetails).not.toBeEmpty();
+          expect(
+            aboutDetails.filter(
+              (sentence) =>
+                !/in none of (?:the places|them)/u.test(sentence) && !sentence.includes(nowhere),
+            ),
+          ).toEqual([]);
+        }
+        for (const told of [voice, operator]) {
+          expect(told).toContain(nowhere);
+          expect(told).toContain(look);
+        }
+      } finally {
+        session.socket.close();
+        await fixture.close();
+      }
+    },
+  );
 
   test("public persona surnames and skyphone skills apply on phone_call sessions for marta-public/kate-public and never on standard sessions", async () => {
     const fixture = await createWave1Fixture({ phoneLinePersona: "marta-public" });
