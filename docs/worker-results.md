@@ -651,6 +651,10 @@ item, it goes on in the next, numbered in the title, and only the first one aler
 
 A worker that waits for the owner's answer to a card can wait for days. It holds back neither the
 answer to the job nor what the others found. What comes of it later is told by itself.
+The item saved until then can say that a message waits for approval. Once its worker has gone on, a judge
+reads the unread items of the job beside what came later (`#settleOvertaken`). A sentence that this
+overtook goes, and an item with nothing else in it is dealt with. If the judge fails or finds nothing
+overtaken, the item stays as it was.
 
 **Who decides that they heard it.** One place does, `readHeard` in `apps/control/src/heard-on-call.ts`,
 for the answer, what a worker found, a rule or a reminder, what came of a watched thread, and work that
@@ -777,6 +781,12 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
 - **Heard on a call.** A worker's result that she told on a call is not posted. One that they may have
   heard only in part is still given to her, with a note that says so. Her last words are judged after
   the hang-up, and a verdict that comes in while she writes counts too.
+- **An update of something watched.** On a call she gets it to say in the first pause. Something else can
+  come up right then, so from there on it is followed like a result: she learns that nothing shows they
+  heard it, and when she tells it is hers to decide. A newer update of the same thing takes its place.
+- **A message in hand.** When she takes on a message for which a card could open, she learns that it is
+  only being prepared, that no card for it is open yet and that its final words are not known
+  (`messageInHand`). Once one opens, she is given that and its text.
 - **A coding job that is also watched.** Its end is told once, as the end of the job, since a watch knows
   only that the run is over. The watch leaves its event unread until then. If the job cannot be
   followed any more, the watch tells it. If the owner had the end from a watch before, nothing is
