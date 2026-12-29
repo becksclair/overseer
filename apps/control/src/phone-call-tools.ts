@@ -30,6 +30,10 @@ export const sendDtmfArgsSchema = z.strictObject({
 
 export const DEFAULT_DTMF_PAUSE_MS = 250;
 
+/** Whoever reads the report of a call has only what was said on it. */
+export const AFTER_CALL_WITH_OTHERS =
+  "The line is closed, so nobody on it hears your answer. It goes to the owner, who otherwise learns only what was said on the call. What you found and did not say there, such as something that they have to prepare for what was agreed, reaches them only through this answer.";
+
 export type PhoneCallPredicate = boolean | (() => boolean);
 
 export type PhoneCallEndInput = {
@@ -74,6 +78,8 @@ export type BindPhoneCallToolsOptions = {
   /** Lets speech end. Returns the last words if the other party is still waiting for something. */
   finishSpeech?: () => Promise<readonly string[] | undefined> | undefined;
   onEvent?: (event: PhoneCallToolEvent) => void;
+  /** What an answer that is written once the line is closed is for. Read before that. */
+  afterCall?: () => string | undefined;
   /** Only after an attempted bridge operation, never on invalid arguments or denied access. */
   onKeypadFailure?: () => string | undefined;
   now?: () => Date;
@@ -97,6 +103,14 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
   const now = options.now ?? (() => new Date());
   let ended = false;
   let ending: Promise<unknown> | undefined;
+  /** Kept for whoever asks again: once the line is closed, nobody can tell any more whose call it was. */
+  let afterCall: string | undefined;
+  const hungUp = (reason: string) => ({
+    ok: true as const,
+    ended: true as const,
+    reason,
+    ...(afterCall && { note: afterCall }),
+  });
 
   const emit = (event: Omit<PhoneCallToolEvent, "sessionId" | "at">) => {
     try {
@@ -165,7 +179,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
       }
       if (ended) {
         emit({ name: endPhoneCallToolName, outcome: "idempotent", reason });
-        return { ok: true as const, ended: true as const, reason };
+        return hungUp(reason);
       }
       if (!readPredicate(options.isPhoneCallSession)) {
         emit({
@@ -182,7 +196,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
           | { kind: "denied"; reason: string };
         if ("ok" in shared && shared.ok) {
           emit({ name: endPhoneCallToolName, outcome: "idempotent", reason });
-          return { ok: true as const, ended: true as const, reason };
+          return hungUp(reason);
         }
         return shared;
       }
@@ -193,9 +207,15 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
           reason,
           detail: "There is no active phone call to end.",
         });
-        return denied("There is no active phone call to end.");
+        // Mostly the other person hung up first, and the answer still to come is as much worth.
+        return denied(
+          ["There is no active phone call to end.", options.afterCall?.()]
+            .filter(Boolean)
+            .join(" "),
+        );
       }
       const attempt = (async () => {
+        afterCall = options.afterCall?.();
         try {
           await adapter.endCall({ sessionId, reason });
         } catch {
@@ -209,7 +229,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         }
         ended = true;
         emit({ name: endPhoneCallToolName, outcome: "completed", reason });
-        return { ok: true as const, ended: true as const, reason };
+        return hungUp(reason);
       })();
       ending = attempt;
       try {

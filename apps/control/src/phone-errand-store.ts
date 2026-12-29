@@ -1210,6 +1210,15 @@ export class PhoneErrandStore {
     return row ? (JSON.parse(row.pending_outcome_json) as OutboundCallOutcome) : undefined;
   }
 
+  /** Only while its report is not finished. */
+  updatePendingOutcome(phoneSessionId: string, outcome: OutboundCallOutcome): void {
+    this.#database
+      .query(
+        "UPDATE phone_errand_attempts SET pending_outcome_json = ? WHERE phone_session_id = ? AND wrapup_completed = 0",
+      )
+      .run(JSON.stringify(outcome), phoneSessionId);
+  }
+
   isLatestVenueAttempt(errandId: string, sessionId: string) {
     const row = this.#database
       .query<{ id: string }, [string]>(

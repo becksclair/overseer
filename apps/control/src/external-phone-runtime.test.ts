@@ -55,6 +55,7 @@ import {
   SwitchableManager,
   SwitchableOperator,
 } from "./runtime-fixture.ts";
+import { AFTER_CALL_WITH_OTHERS } from "./phone-call-tools.ts";
 import { HEARD, HEARD_IN_PUBLIC } from "./source-facts.ts";
 import { until } from "@overseer/test-support";
 import { inBothLanes } from "./test-support.ts";
@@ -1693,7 +1694,7 @@ describe("external phone runtime integration", () => {
             name: "end_phone_call",
             arguments: { reason: "Goodbye" },
           }),
-        ).toEqual({ ok: true, ended: true, reason: "Goodbye" });
+        ).toEqual({ ok: true, ended: true, reason: "Goodbye", note: AFTER_CALL_WITH_OTHERS });
         expect(endedCalls).toEqual([{ sessionId, reason: "Goodbye" }]);
         expect(fixture.runtime.sessionTrustTier(sessionId)).toBe("external_phone");
         expect(dtmfCalls).toEqual([]);

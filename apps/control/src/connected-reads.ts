@@ -139,35 +139,31 @@ export function connectedReads(
               "No connected server for that plugin. Call list_connected_reads without a plugin for the installed names.",
           };
         const catalog = async (id: (typeof servers)[number]) => {
-          const tools = await pool.listTools(id, { signal, background: "cancel" });
+          const all = await pool.listTools(id, { signal, background: "cancel" });
+          const kindOf = ({ annotations, sendsMessage }: (typeof all)[number]) => {
+            if (annotations?.destructiveHint || sendsMessage) return "change";
+            if (annotations?.readOnlyHint === undefined) return "unmarked";
+            return annotations.readOnlyHint ? "read" : "change";
+          };
+          const namesOf = (kind: ReturnType<typeof kindOf>) =>
+            all.filter((tool) => kindOf(tool) === kind).map((tool) => tool.name);
           return {
-            tools: tools
-              .filter(
-                (tool) =>
-                  tool.annotations?.readOnlyHint &&
-                  !tool.annotations.destructiveHint &&
-                  !tool.sendsMessage,
-              )
+            tools: all
+              .filter((tool) => kindOf(tool) === "read")
               .map(({ name: tool, description, inputSchema }) => ({
                 name: tool,
                 description,
                 inputSchema,
               })),
-            unmarked: tools
-              .filter(
-                (tool) =>
-                  tool.annotations?.readOnlyHint === undefined &&
-                  !tool.annotations?.destructiveHint &&
-                  !tool.sendsMessage,
-              )
-              .map((tool) => tool.name),
+            unmarked: namesOf("unmarked"),
+            changes: namesOf("change"),
           };
         };
         if (!request) {
           const listings = await Promise.all(
             servers.map(async (id) => {
               try {
-                const { tools, unmarked } = await catalog(id);
+                const { tools, unmarked, changes } = await catalog(id);
                 return {
                   ...id,
                   tools,
@@ -175,6 +171,11 @@ export function connectedReads(
                     unmarked,
                     reason:
                       "The server has not marked these tools read-only. These require a plugin worker, if this turn allows delegation.",
+                  }),
+                  ...(changes.length && {
+                    changes,
+                    aboutChanges:
+                      "These change something or send a message. They require a plugin worker, if this turn allows delegation. What no tool in this list does, such as changing an entry once it is saved, cannot be done in this app.",
                   }),
                 };
               } catch (error) {

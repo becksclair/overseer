@@ -1979,17 +1979,33 @@ export class BrainSubagentCoordinator {
    * last look, or names none if there is no valid one, and looks again for the next time.
    */
   usablePlugins(): string[] {
+    return this.#pluginsAtLastLook()
+      .filter(({ isSignedIn }) => isSignedIn)
+      .map(({ name }) => name);
+  }
+
+  /** The same for those with an app to read, and those that the owner has to sign in to first. */
+  connectedApps(): { open: string[]; signedOut: string[] } {
+    const apps = this.#pluginsAtLastLook().filter(({ hasServers }) => hasServers);
+    const names = (isSignedIn: boolean) =>
+      apps.filter((app) => app.isSignedIn === isSignedIn).map(({ name }) => name);
+    return { open: names(true), signedOut: names(false) };
+  }
+
+  #pluginsAtLastLook() {
     void this.lookAtPlugins();
     const now = this.#options.now?.() ?? Date.now();
     return (this.#pluginInventoryCache?.entries ?? [])
       .filter(
-        ({ pkg, oauthStatus, signInEndsAtMs }) =>
+        ({ pkg }) =>
           pluginEnabled(pkg, this.#options.stateStore.getInstallation(pkg.name)) &&
-          portablePluginAvailableInSession(pkg) &&
-          oauthStatus !== "disconnected" &&
-          signInEndsAtMs > now,
+          portablePluginAvailableInSession(pkg),
       )
-      .map(({ pkg }) => pkg.name);
+      .map(({ pkg, mcpServers, oauthStatus, signInEndsAtMs }) => ({
+        name: pkg.name,
+        hasServers: mcpServers.length > 0,
+        isSignedIn: oauthStatus !== "disconnected" && signInEndsAtMs > now,
+      }));
   }
 
   /** Live catalog of discovered plugins merged with SQLite state, OAuth status, and active workers. */

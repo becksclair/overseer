@@ -13,6 +13,7 @@ function fixture(
     isCallActive?: boolean;
     fail?: "endCall" | "sendDtmf";
     finishSpeech?: () => Promise<readonly string[] | undefined>;
+    afterCall?: string;
   } = {},
 ) {
   const calls: Array<
@@ -39,6 +40,8 @@ function fixture(
     isCallActive: () => active,
     adapter,
     finishSpeech: options.finishSpeech,
+    // Only an open line can tell it.
+    afterCall: () => (active ? options.afterCall : undefined),
     onEvent: (event) => events.push(event),
     now: () => new Date("2026-12-18T10:00:00.000Z"),
   });
@@ -99,6 +102,17 @@ test("end_phone_call ends an active phone-call session once and is idempotent af
     outcome: "idempotent",
     reason: "Already hung up.",
   });
+});
+
+test("whoever asks for the hang-up hears what the answer after it is for", async () => {
+  const { binding, calls } = fixture({ afterCall: "It goes to the owner." });
+  const end = (toolCallId: string) =>
+    binding.invoke(endPhoneCallToolName, { reason: "done" }, { toolCallId });
+  const told = { ok: true, ended: true, reason: "done", note: "It goes to the owner." };
+  // The owner hangs up, and she asks for the same before and after the line is closed.
+  expect(await Promise.all([end("owner-hangup:manual"), end("meanwhile")])).toEqual([told, told]);
+  expect(await end("later")).toEqual(told);
+  expect(calls).toHaveLength(1);
 });
 
 test("send_dtmf validates digits and default/custom pause, then forwards to the adapter", async () => {

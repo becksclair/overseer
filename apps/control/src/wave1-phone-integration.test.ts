@@ -44,6 +44,7 @@ import {
   lookupPersonalContextToolName,
   type PersonalLookupRunner,
 } from "./personal-lookup-subagent.ts";
+import { AFTER_CALL_WITH_OTHERS } from "./phone-call-tools.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import type { OwnerPhoneEscalation } from "./phone-escalation-tool.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
@@ -2126,6 +2127,7 @@ describe("Wave 1 phone end-to-end integration", () => {
           ok: true,
           ended: true,
           reason: "Errand complete",
+          note: AFTER_CALL_WITH_OTHERS,
         });
         expect(ended).toEqual([{ sessionId, reason: "Errand complete" }]);
         expect(

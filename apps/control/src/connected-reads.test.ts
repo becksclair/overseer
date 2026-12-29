@@ -32,6 +32,9 @@ function fixture(
           [
             { name: "find", annotations: { readOnlyHint: true } },
             { name: "search_catalog" },
+            { name: "lend", annotations: { readOnlyHint: false } },
+            { name: "remove", annotations: { readOnlyHint: true, destructiveHint: true } },
+            { name: "remind", annotations: { readOnlyHint: true }, sendsMessage: true },
           ] as never,
         callReadOnlyTool: async () => ({
           data: answer(),
@@ -68,6 +71,27 @@ test("an unmarked tool can be found and delegated, but never invoked as a direct
     },
   });
   expect(await read({ ...request, tool: "search_catalog" })).toMatchObject({ kind: "unavailable" });
+  expect(called).toBe(false);
+});
+
+test("the list names what the app can change, which a direct read cannot do", async () => {
+  let called = false;
+  const read = fixture(() => {
+    called = true;
+  });
+  expect(await read({ plugin: id.plugin }, "list_connected_reads")).toMatchObject({
+    data: {
+      servers: [
+        {
+          tools: [{ name: "find" }],
+          changes: ["lend", "remove", "remind"],
+          aboutChanges: expect.stringContaining("cannot be done in this app"),
+        },
+      ],
+    },
+  });
+  for (const tool of ["lend", "remove", "remind"])
+    expect(await read({ ...request, tool })).toMatchObject({ kind: "unavailable" });
   expect(called).toBe(false);
 });
 

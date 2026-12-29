@@ -33,11 +33,13 @@ import { resolveSharpModulePath } from "../apps/control/src/image-fit.ts";
 import { NOW_FOLLOWUP_NOTE_PATH } from "../apps/control/src/now-followup-tool.ts";
 import { PERSONAL_REFERENCE_NOTE_PATH } from "../apps/control/src/personal-reference-tool.ts";
 import { saveReminderTool } from "../apps/control/src/voice-reminders.ts";
-import type {
-  OpenAiSpeechEagerness,
-  PhoneCallDirection,
-  CallLanguage,
-  VoiceLocale,
+import { loadBundledPersonas } from "../packages/personas/src/index.ts";
+import {
+  ownerMessageEventId,
+  type OpenAiSpeechEagerness,
+  type PhoneCallDirection,
+  type CallLanguage,
+  type VoiceLocale,
 } from "../packages/protocol/src/index.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
 import {
@@ -1389,6 +1391,14 @@ export async function openLab(options: {
             .filter((message) => message.role === "assistant")
             .map(({ id, createdAt, text }) => ({ id, at: Date.parse(createdAt), text }))
             .toSorted((a, b) => a.at - b.at),
+          // The messages above are without these: the apps show them as rows of their own.
+          ofCalls: ledger
+            .query<{ text: string }, [string]>(`
+              SELECT envelope_json ->> '$.payload.text' AS text FROM session_events
+              WHERE event_type = 'AssistantTurnFinal' AND instr(event_id, ?) = 1 ORDER BY created_at
+            `)
+            .all(ownerMessageEventId(""))
+            .map(({ text }) => text),
           alerts: all("SELECT payload_json FROM phone_inbox_items").map(
             ({ payload_json }) => JSON.parse(String(payload_json)) as Record<string, unknown>,
           ),
@@ -1611,8 +1621,12 @@ export async function openLab(options: {
         );
         if (!other && phone.session.callCalendar !== 1)
           throw new Error("The daemon did not ask for the device calendar");
-        const assistantName =
-          (phone.session.persona as { displayName?: string })?.displayName ?? "Kate";
+        // On the phone line somebody else than in the owner's app can answer, by their first name.
+        const persona =
+          other && phoneLinePersonaId
+            ? loadBundledPersonas().get(phoneLinePersonaId)
+            : (phone.session.persona as { displayName?: string } | undefined);
+        const assistantName = persona?.displayName?.replace(" (Public)", "") ?? "Kate";
         shareCalendar = () =>
           socket.send(
             JSON.stringify({

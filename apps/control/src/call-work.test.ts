@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { connect, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
+import { phoneLine } from "./outbound-errand-fixture.ts";
+import { AFTER_CALL_WITH_OTHERS } from "./phone-call-tools.ts";
 import { FakePhoneLines, openCall, putPhoneLineSettings } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { type Call, openRequestsIn, startTypedWork } from "./typed-work-fixture.ts";
@@ -14,12 +16,18 @@ const OWNER_NUMBER = "+34600333444";
 type Direction = "inbound" | "outbound";
 
 /** The daemon with the owner at their desktop app, and a line on which others can be. */
-async function setup() {
+async function setup(callWorkWaitMs?: number) {
   const realtime = new FakePhoneLines();
   const work = await startTypedWork({
     openAiRealtime: realtime,
     jobAlertTiming: { seenWaitMs: 1, reconnectWaitMs: 1, startDelayMs: 0 },
+    phoneLineControl: phoneLine,
+    phoneCallControl: { endCall: async () => realtime.closeCall("line"), async sendDtmf() {} },
+    outboundResearchSources: {},
+    callWorkWaitMs,
   });
+  // The report of a call is then posted as it is.
+  work.ledger.setOwnWriting(1, false);
   const { socket: app } = await work.owner("mac", undefined, {
     messageApprovalCards: 1,
     conversationCards: 1,
@@ -33,8 +41,26 @@ async function setup() {
     return JSON.stringify(run).includes('"ok":true') ? `Done: ${text}` : JSON.stringify(run);
   });
   let calls = 0;
+  const messages = (turn: string) =>
+    work.ledger
+      .replay("mac", 0)
+      .events.flatMap(({ type, payload }) =>
+        type === "AssistantTurnFinal" && payload.turnId.startsWith(turn) ? payload.text : [],
+      );
   return {
     work,
+    /** Has her call a place for the owner, up to where it rings there. */
+    async places() {
+      const errand = await work.runtime.outboundErrands.executeOutboundErrand("mac", {
+        goal: "Ask when the boat can be lifted.",
+        venueName: "Harbour yard",
+        phoneNumber: NUMBER,
+        targetLanguage: "en",
+      });
+      if (errand.status !== "dialing") throw new Error(JSON.stringify(errand));
+    },
+    /** The reports of the calls that she placed. */
+    reports: () => messages("errand-summary:"),
     calls: realtime,
     screen: cardScreen(app, "mac", "desktop"),
     /** Somebody calls, or is called. */
@@ -69,14 +95,9 @@ async function setup() {
       };
     },
     /** What the owner reads of the work of calls. */
-    told: () =>
-      work.ledger
-        .replay("mac", 0)
-        .events.flatMap(({ type, payload }) =>
-          type === "AssistantTurnFinal" && payload.turnId.startsWith("call-work:")
-            ? payload.text
-            : [],
-        ),
+    told: () => messages("call-work:"),
+    /** The messages about somebody who called. */
+    ofCallers: () => messages("caller-message:"),
     inbox: () =>
       work.ledger.phoneErrands
         .listInboxItems({ limit: 50 })
@@ -355,4 +376,117 @@ test("the owner sees the work of a call in the chat, cannot change it from there
   await until(() => tracked.get() === null);
   expect(told()).toEqual([]);
   expect(work.notes).toEqual([]);
+});
+
+const HANG_UP: Call = ["end_phone_call", { reason: "Agreed" }];
+const FOUND = "The mooring has to be free by nine. Your notes say that the dinghy is still on it.";
+
+test("what she found for a call that she placed and did not say there is in its report, once", async () => {
+  const { work, places, rings, reports, told, inbox } = await setup();
+  await places();
+  const call = await rings("outbound");
+  await call.ask("They can lift it at nine.", [HANG_UP, { says: FOUND }]);
+  await until(() => reports().length > 0);
+  await call.hangUp();
+  expect(work.exchange().join("\n")).toContain(AFTER_CALL_WITH_OTHERS);
+  expect(reports()).toEqual([expect.stringContaining(`Not said on the call`)]);
+  expect(reports()[0]!.split(FOUND)).toHaveLength(2);
+  const [item] = work.ledger.phoneErrands.listInboxItems({ limit: 5 });
+  expect(item).toMatchObject({ kind: "call_summary", summary: expect.stringContaining(FOUND) });
+  expect([told(), inbox()]).toEqual([[], []]);
+});
+
+for (const direction of ["inbound", "outbound"] as const)
+  test(`an ${direction} call that the other person ends has her answer in what the owner is told`, async () => {
+    const { work, places, rings, reports, told, ofCallers } = await setup();
+    if (direction === "outbound") await places();
+    const call = await rings(direction);
+    let release: (() => void) | undefined;
+    const asked = call.ask("They can lift it at nine.", [
+      () => {
+        release = work.keepBusy();
+        return ["list_reminders"];
+      },
+      HANG_UP,
+      { says: FOUND },
+    ]);
+    await until(() => release !== undefined);
+    await call.hangUp();
+    release!();
+    await asked;
+    const messages = () => [...reports(), ...ofCallers(), ...told()];
+    await until(() => messages().some((text) => text.includes(FOUND)));
+    expect(work.exchange().join("\n")).toContain(
+      `There is no active phone call to end. ${AFTER_CALL_WITH_OTHERS}`,
+    );
+    // That somebody called has a message of its own, whatever came of the work.
+    expect(messages().filter((text) => text.includes(FOUND))).toHaveLength(1);
+    if (direction === "outbound") expect(messages()).toEqual(reports());
+  });
+
+test("the report of a call does not wait for good, and what it lacks is told after it", async () => {
+  const { work, places, rings, reports, told } = await setup(1);
+  await places();
+  const call = await rings("outbound");
+  let release: (() => void) | undefined;
+  const asked = call.ask("They can lift it at nine.", [
+    () => {
+      release = work.keepBusy();
+      return ["list_reminders"];
+    },
+    { says: FOUND },
+  ]);
+  await until(() => release !== undefined);
+  await call.hangUp();
+  await until(() => reports().length > 0);
+  expect(told()).toEqual([]);
+  release!();
+  await asked;
+  await until(() => told().length > 0);
+  expect(told()).toEqual([expect.stringContaining(FOUND)]);
+  expect(reports()).toEqual([expect.not.stringContaining(FOUND)]);
+});
+
+test("a helper that is still at work does not hold the report up, and is told of once it is done", async () => {
+  const { work, places, rings, reports, told } = await setup();
+  await places();
+  const call = await rings("outbound");
+  const release = work.holdWorkers();
+  await call.ask("They can lift it at nine.", [
+    has("remember The boat is lifted at nine"),
+    HANG_UP,
+    { says: FOUND },
+  ]);
+  await until(() => reports().length > 0);
+  expect(reports()).toEqual([expect.stringContaining(FOUND)]);
+  await call.hangUp();
+  release();
+  await until(() => told().length > 0);
+  expect(told()).toEqual([expect.stringContaining("The boat is lifted at nine")]);
+  expect(told()[0]).not.toContain(FOUND);
+  expect(reports()).toHaveLength(1);
+});
+
+test("a restart before the report has what she found leaves one report", async () => {
+  const { work, places, rings, reports, told } = await setup();
+  await places();
+  const call = await rings("outbound");
+  let isBusy = false;
+  void call
+    .ask("They can lift it at nine.", [
+      () => {
+        isBusy = true;
+        work.keepBusy();
+        return ["list_reminders"];
+      },
+    ])
+    .catch(() => {});
+  await until(() => isBusy);
+  await call.hangUp();
+  await until(() => work.ledger.phoneErrands.pendingOutcome("line") !== undefined);
+  expect(reports()).toEqual([]);
+  await work.kill();
+  await work.runtime.outboundErrands.processScheduledWork();
+  expect(reports()).toHaveLength(1);
+  expect(told()).toEqual([]);
 });
