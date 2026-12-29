@@ -78,10 +78,34 @@ test("a failure is said plainly, also after the picture was closed, and can be t
   await settle();
   expect(view.note()!.props).toMatchObject({
     "data-failed": true,
-    children: "Not saved. Check the connection.",
+    children: "First: Not saved. Check the connection.",
   });
   view.setProps({ media: first });
   expect(view.button("Save").props["aria-disabled"]).toBe(false);
+});
+
+test("each picture keeps how its own save went", async () => {
+  const written = new Map([first, second].map(({ url }) => [url, Promise.withResolvers<string>()]));
+  const view = viewer(({ url }) => written.get(url)!.promise);
+  view.button("Save").props.onClick();
+  await settle();
+
+  view.setProps({ media: second });
+  expect(view.button("Save").props).toMatchObject({ "aria-disabled": false, "aria-busy": false });
+  view.button("Save").props.onClick();
+  await settle();
+  written.get(first.url)!.reject(new Error("Not saved."));
+  await settle();
+  expect(view.button("Save").props["aria-busy"]).toBe(true);
+  expect(view.note()!.props.children).toBeUndefined();
+  written.get(second.url)!.resolve("Saved to the gallery");
+  await settle();
+  expect(view.note()!.props.children).toBe("Saved to the gallery");
+
+  view.setProps({ media: first });
+  expect(view.note()!.props).toMatchObject({ "data-failed": true, children: "Not saved." });
+  view.setProps({ media: undefined });
+  expect(view.note()!.props.children).toBe("First: Not saved.");
 });
 
 test("a title becomes a file name that fits the type", () => {

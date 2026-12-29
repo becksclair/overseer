@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ChevronLeft, ChevronRight, Download, Expand, File, RefreshCw, X } from "lucide-react";
 import { useDark } from "../halo-shell.tsx";
@@ -20,7 +20,8 @@ function Viewer({
   onKey?: (key: string) => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
+  // It closes while it is still on the page. Only then does the focus go back to what opened it.
+  useLayoutEffect(() => {
     const modal = ref.current!;
     modal.showModal();
     return () => modal.close();
@@ -67,7 +68,7 @@ export function PreviewableImage({
   const [gallery, setGallery] = useState<OpenMedia[]>([]);
   const [index, setIndex] = useState(0);
   const selected = gallery[index];
-  const { buttons, note, failed } = useMediaActions(selected, options);
+  const { buttons, note } = useMediaActions(selected, options);
   function step(delta: number) {
     setIndex((i) => (i + delta + gallery.length) % gallery.length);
   }
@@ -103,7 +104,7 @@ export function PreviewableImage({
         <img src={url} alt={title} data-mime={mime} onError={onError} />
       </button>
       {/* It can still fail after the reader closed the picture. */}
-      {!selected && failed && note}
+      {!selected && note}
       {selected && (
         <Viewer
           title={selected.title}

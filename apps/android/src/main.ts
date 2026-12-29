@@ -379,7 +379,7 @@ type NativeBridge = {
 const isIPad = Capacitor.getPlatform() === "ios";
 const Native = registerPlugin<NativeBridge>("SecureCredential");
 const ChatMedia = registerPlugin<{
-  save(media: { url: string; title: string }): Promise<void>;
+  save(media: { url: string; title: string }): Promise<{ gallery: boolean }>;
   share(media: { url: string; title: string }): Promise<void>;
 }>("ChatMedia");
 const Screen = registerPlugin<{
@@ -1252,8 +1252,8 @@ const androidMediaActions: MediaAction[] = [
     label: "Save",
     icon: "save",
     async run({ url, title }) {
-      await ChatMedia.save({ url, title });
-      return "Saved to the gallery";
+      const { gallery } = await ChatMedia.save({ url, title });
+      return gallery ? "Saved to the gallery" : "Saved to Downloads";
     },
   },
   {

@@ -8,11 +8,17 @@ import android.net.Uri;
 import android.provider.MediaStore;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
+import com.getcapacitor.JSObject;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
+import okhttp3.MediaType;
+import okhttp3.Protocol;
+import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
 import org.junit.After;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -71,6 +77,22 @@ public class PhoneFilesTest {
         assertEquals(40, saved.stream().map(file -> row(file)[0]).distinct().count());
     }
 
+    @Test public void aPictureWithAnOddOrLongTitleIsSavedAsOftenAsAsked() throws Exception {
+        String odd = ChatMediaPlugin.fileName(title + " A/B: \"dusk\"?\n", "image/png");
+        assertEquals(title + " A_B_ _dusk___.png", odd);
+        assertEquals(odd, row(save(odd, "image/png", new byte[] {1}, PhoneFiles.Place.GALLERY))[0]);
+
+        // Enough copies that Android runs out of numbers and the name also gets the time.
+        for (String letter : new String[] {"a", "é", "🌅"}) {
+            String name = ChatMediaPlugin.fileName(title + letter.repeat(300), "image/png");
+            for (int copy = 0; copy < 40; copy++) {
+                Uri file = save(name, "image/png", new byte[] {(byte) copy}, PhoneFiles.Place.GALLERY);
+                assertArrayEquals(new byte[] {(byte) copy}, read(file));
+                assertTrue(row(file)[0].endsWith(".png"));
+            }
+        }
+    }
+
     @Test public void aFileThatBreaksOffLeavesNothing() {
         InputStream broken = new InputStream() {
             private boolean started;
@@ -92,6 +114,29 @@ public class PhoneFilesTest {
         try (var rows = context.getContentResolver().query(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI, COLUMNS, query, null)) {
             assertEquals(0, rows.getCount());
+        }
+    }
+
+    private static Response answer(int status, String type, String body) {
+        return new Response.Builder()
+            .request(new Request.Builder().url("https://pictures.invalid/portrait.jpg?size=2").build())
+            .protocol(Protocol.HTTP_1_1).code(status).message("")
+            .body(ResponseBody.create(body, type == null ? null : MediaType.get(type))).build();
+    }
+
+    @Test public void onlyAWholeFileIsUsed() throws Exception {
+        ChatMediaPlugin.MediaUse use = (name, mime, bytes) ->
+            new JSObject().put("mime", mime).put("body", new String(bytes.readAllBytes()));
+        for (Response other : List.of(answer(206, "image/jpeg", "part"), answer(200, "image/jpeg", ""),
+                answer(200, "text/html; charset=utf-8", "<p>Sign in"), answer(204, "image/jpeg", "")))
+            assertThrows(IOException.class, () -> ChatMediaPlugin.whole(other, title, use));
+
+        // A type that is unusual or missing is no reason to refuse a real file.
+        assertEquals("image/x-odd", ChatMediaPlugin.whole(answer(200, "image/x-odd", "a"), title, use).getString("mime"));
+        for (String type : new String[] {null, "application/octet-stream"}) {
+            var used = ChatMediaPlugin.whole(answer(200, type, "whole"), title, use);
+            assertEquals("image/jpeg", used.getString("mime"));
+            assertEquals("whole", used.getString("body"));
         }
     }
 

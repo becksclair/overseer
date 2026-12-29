@@ -16,6 +16,7 @@ export function installMedia() {
     (name, said) =>
     async ({ url, title }) => {
       asked.asked.push({ name, url, title });
+      await asked.waits;
       if (asked.refuses) throw new Error(asked.refuses);
       return said;
     };
@@ -40,7 +41,9 @@ export function installMedia() {
   bridge.PluginHeaders.push({ name: "ChatMedia", methods });
   const shared = bridge.nativePromise;
   bridge.nativePromise = (plugin, method, options) =>
-    plugin === "ChatMedia" ? act(method)(options) : shared(plugin, method, options);
+    plugin === "ChatMedia"
+      ? act(method, { gallery: true })(options)
+      : shared(plugin, method, options);
 }
 
 export const proveMedia =
@@ -63,7 +66,10 @@ export const proveMedia =
     const button = (label) => viewer.getByRole("button", { name: label, exact: true });
     const note = viewer.getByRole("status");
     const asked = () => page.evaluate(() => window.qaMedia.asked);
-    await page.getByRole("button", { name: "Expand Portrait" }).click();
+    const opens = page.getByRole("button", { name: "Expand Portrait" });
+    // The gallery has the pictures that are there when it opens, and a drawing takes a moment.
+    await page.getByRole("button", { name: "Expand Mermaid diagram" }).waitFor();
+    await opens.click();
     await button("Save").click();
     await note.filter({ hasText: said }).waitFor();
     await button("Next image").click();
@@ -76,6 +82,26 @@ export const proveMedia =
         [second.split(" ")[0].toLowerCase(), tablet, "Tablet"],
       ],
     );
+
+    // Each picture has its own save, and only that one says how it went.
+    const refusal = "Not saved. Check the connection and the free space, then try again.";
+    await button("Previous image").click();
+    await page.evaluate(() => {
+      window.qaMedia.waits = new Promise((done) => (window.qaMedia.finish = done));
+    });
+    await button("Save").click();
+    await button("Next image").click();
+    assert.equal(await button("Save").getAttribute("aria-disabled"), "false");
+    await page.evaluate((message) => {
+      window.qaMedia.refuses = message;
+      window.qaMedia.waits = undefined;
+      window.qaMedia.finish();
+    }, refusal);
+    await button("Previous image").click();
+    await note.filter({ hasText: refusal }).waitFor();
+    await button("Next image").click();
+    assert.equal(await note.filter({ hasText: refusal }).count(), 0);
+    await page.evaluate(() => (window.qaMedia.refuses = undefined));
 
     // No gallery shows SVG, and the other side cannot read an address of this page.
     await button("Next image").click();
@@ -92,7 +118,6 @@ export const proveMedia =
     assert.notEqual(drawn[0], drawn[1], "A saved drawing has the colors of the app");
     await button("Next image").click();
 
-    const refusal = "Not saved. Check the connection and the free space, then try again.";
     for (const appearance of ["light", "dark"]) {
       await theme(appearance);
       await page.evaluate(() => (window.qaMedia.refuses = undefined));
@@ -105,11 +130,17 @@ export const proveMedia =
       await picture(`media-${name}-${appearance}-failed`);
     }
     await button("Close preview").click();
+    assert.ok(await opens.evaluate((opened) => opened === document.activeElement));
 
     // The address of a video on the web says nothing about its type, and no clipboard takes one.
     await page.evaluate(() => (window.qaMedia.refuses = undefined));
     const player = page.locator(".chat-player").filter({ hasText: "Clip" });
-    await player.getByRole("button", { name: "Save", exact: true }).click();
+    const save = player.getByRole("button", { name: "Save", exact: true });
+    if (await page.evaluate(() => matchMedia("(pointer: coarse)").matches)) {
+      const { width, height } = await save.boundingBox();
+      assert.ok(width >= 44 && height >= 44, `Save on a video is ${width} by ${height}`);
+    }
+    await save.click();
     await player.getByRole("status").filter({ hasText: said }).waitFor();
     const { name: did, url } = (await asked()).at(-1);
     assert.deepEqual([did, url], ["save", clip]);

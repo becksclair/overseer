@@ -6,6 +6,7 @@ import { mediaFileName } from "@overseer/ui/media-file-name";
 /** The picture or video that the owner has open in the chat. */
 export type ChatMedia = { url: string; title: string };
 type Read = (url: string) => Promise<Response>;
+const CONNECTION = "Check the connection, then try again.";
 
 export function isChatMedia(value: unknown): value is ChatMedia {
   const media = value as Partial<ChatMedia> | null | undefined;
@@ -16,14 +17,39 @@ export function isChatMedia(value: unknown): value is ChatMedia {
   );
 }
 
+/** Reads the picture or video. Fails, also while it is read, unless this is the whole file. */
 export async function openChatMedia(read: Read, { url, title }: ChatMedia) {
   const response = await read(url).catch(() => {
-    throw new Error("Check the connection, then try again.");
+    throw new Error(CONNECTION);
   });
-  if (!response.ok || !response.body)
+  // 206 is a part of a file.
+  if (response.status !== 200 || !response.body)
     throw new Error(`The file is not available (HTTP ${response.status}).`);
   const mime = response.headers.get("content-type")?.split(";", 1)[0]!.trim();
-  return { name: mediaFileName(title, mime), mime, body: response.body };
+  if (mime?.toLowerCase() === "text/html")
+    throw new Error("The address gives a web page instead of the file.");
+  return {
+    name: mediaFileName(title, mime),
+    mime,
+    body: response.body.pipeThrough(whole(response)),
+  };
+}
+
+function whole({ headers }: Response) {
+  // The length of a compressed answer is not the length of the file.
+  const announced = headers.has("content-encoding") ? null : headers.get("content-length");
+  let size = 0;
+  return new TransformStream<Uint8Array, Uint8Array>({
+    transform(block, controller) {
+      size += block.byteLength;
+      controller.enqueue(block);
+    },
+    flush() {
+      if (size === 0) throw new Error("The file is empty.");
+      if (announced !== null && size !== Number(announced))
+        throw new Error("The file is not complete. Try again.");
+    },
+  });
 }
 
 /** Writes the whole file or nothing. A name that is taken gets a number. */
@@ -37,6 +63,9 @@ export async function saveChatMedia(read: Read, media: ChatMedia, folder: string
   } catch (error) {
     await handle.close().catch(() => {});
     await rm(file, { force: true });
+    // The name that Chromium has for a connection that was lost on the way.
+    if (error instanceof Error && error.message.startsWith("net::"))
+      throw new Error(CONNECTION, { cause: error });
     throw error;
   }
   return file;

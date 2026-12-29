@@ -17,6 +17,7 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.PushbackInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Locale;
@@ -31,17 +32,28 @@ import okhttp3.Response;
 /** Saves and shares the picture or video that the owner has open in the chat. */
 @CapacitorPlugin(name = "ChatMedia")
 public final class ChatMediaPlugin extends Plugin {
+    /** Android takes names of up to 255 bytes. This leaves room for what {@link PhoneFiles} and the media store add. */
+    private static final int MOST_NAME_BYTES = 225;
     private static final OkHttpClient WEB = new OkHttpClient();
     private final ExecutorService io = Executors.newCachedThreadPool();
 
-    private interface MediaUse {
-        void with(String title, String mime, InputStream bytes) throws Exception;
+    interface MediaUse {
+        JSObject with(String title, String mime, InputStream bytes) throws Exception;
+    }
+
+    /** An answer that is not the file. The message is for the owner. */
+    private static final class NotTheFile extends IOException {
+        NotTheFile(String message) { super(message); }
     }
 
     @PluginMethod
     public void save(PluginCall call) {
-        run(call, "Not saved.", (title, mime, bytes) ->
-            PhoneFiles.save(getContext(), title, mime, bytes, PhoneFiles.Place.GALLERY));
+        run(call, "Not saved.", (title, mime, bytes) -> {
+            // The gallery takes only pictures and videos. A file of another type is saved all the same.
+            boolean gallery = mime.startsWith("image/") || mime.startsWith("video/");
+            PhoneFiles.save(getContext(), fileName(title, mime), mime, bytes);
+            return new JSObject().put("gallery", gallery);
+        });
     }
 
     @PluginMethod
@@ -49,6 +61,7 @@ public final class ChatMediaPlugin extends Plugin {
         run(call, "Not shared.", (title, mime, bytes) -> {
             Intent send = shareIntent(getContext(), title, mime, bytes);
             getActivity().startActivity(Intent.createChooser(send, null));
+            return new JSObject();
         });
     }
 
@@ -57,8 +70,7 @@ public final class ChatMediaPlugin extends Plugin {
         String title = call.getString("title", "");
         io.execute(() -> {
             try {
-                open(url, title, use);
-                call.resolve();
+                call.resolve(open(url, title, use));
             } catch (Exception error) {
                 // Exception messages can contain private URLs. Only record the failure class.
                 Log.w("OverseerChat", failure + " " + error.getClass().getSimpleName());
@@ -68,26 +80,44 @@ public final class ChatMediaPlugin extends Plugin {
     }
 
     static String advice(Exception error) {
+        if (error instanceof NotTheFile) return error.getMessage();
         String code = SecureCredentialPlugin.safeCode(error);
         if (code.startsWith("HTTP_")) return "The file is not available (" + code.replace('_', ' ') + ").";
         return "Check the connection and the free space, then try again.";
     }
 
     /** Files of the chat come from the computer with the credential of this phone, as in {@link ChatAssetClient}. */
-    private void open(String url, String title, MediaUse use) throws Exception {
+    private JSObject open(String url, String title, MediaUse use) throws Exception {
         if (url.startsWith("data:")) {
             int comma = url.indexOf(";base64,");
             if (comma < 0) throw new IOException("Unknown data");
             byte[] bytes = Base64.decode(url.substring(comma + ";base64,".length()), Base64.DEFAULT);
-            use.with(title, url.substring("data:".length(), comma), new ByteArrayInputStream(bytes));
-            return;
+            return use.with(title, url.substring("data:".length(), comma), new ByteArrayInputStream(bytes));
         }
         Uri uri = Uri.parse(url);
         try (Response response = ChatAssetClient.isAsset(uri) ? asset(uri) : web(url)) {
-            var type = response.body().contentType();
-            if (type == null) throw new IOException("Unknown type");
-            use.with(title, type.type() + "/" + type.subtype(), response.body().byteStream());
+            return whole(response, title, use);
         }
+    }
+
+    /** Only a whole file is used. OkHttp itself refuses one that is shorter than the length it was announced with. */
+    static JSObject whole(Response response, String title, MediaUse use) throws Exception {
+        if (response.code() != 200) throw new IOException("HTTP_" + response.code());
+        var type = response.body().contentType();
+        String mime = type == null ? "" : type.type() + "/" + type.subtype();
+        if (mime.equals("text/html")) throw new NotTheFile("The address gives a web page instead of the file.");
+        if (!mime.startsWith("image/") && !mime.startsWith("video/")) {
+            // Some servers do not say what a file is. Its address often does.
+            String extension = MimeTypeMap.getFileExtensionFromUrl(response.request().url().toString());
+            String known = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension.toLowerCase(Locale.ROOT));
+            if (known != null) mime = known;
+            else if (mime.isEmpty()) mime = "application/octet-stream";
+        }
+        var bytes = new PushbackInputStream(response.body().byteStream());
+        int first = bytes.read();
+        if (first < 0) throw new NotTheFile("The file is empty.");
+        bytes.unread(first);
+        return use.with(title, mime, bytes);
     }
 
     private Response asset(Uri uri) throws Exception {
@@ -142,7 +172,8 @@ public final class ChatMediaPlugin extends Plugin {
         }
     }
 
-    private static String fileName(String title, String mime) {
+    /** The title as a file name that fits the type. */
+    static String fileName(String title, String mime) {
         String name = title.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").strip();
         MimeTypeMap types = MimeTypeMap.getSingleton();
         int dot = name.lastIndexOf('.');
@@ -154,8 +185,8 @@ public final class ChatMediaPlugin extends Plugin {
             String known = types.getExtensionFromMimeType(mime);
             extension = known == null ? "" : "." + known;
         }
-        // Android takes names of up to 255 bytes.
-        while ((name + extension).getBytes(StandardCharsets.UTF_8).length > 255) name = name.substring(0, name.length() - 1);
+        while ((name + extension).getBytes(StandardCharsets.UTF_8).length > MOST_NAME_BYTES)
+            name = name.substring(0, name.offsetByCodePoints(name.length(), -1));
         return (name.isEmpty() ? "Overseer" : name) + extension;
     }
 

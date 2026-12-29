@@ -1,48 +1,74 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Check, Copy, Download, Share2 } from "lucide-react";
 import type { ChatTimelineOptions, MediaAction, OpenMedia } from "./model.ts";
 
 const icons = { save: Download, share: Share2, copy: Copy };
 const SAID_MS = 3000;
 
-/** Buttons for a picture or video, and a line that says how the last one went. */
+/** The last save or share of one picture. Without `said` it still runs. */
+interface Attempt {
+  label: string;
+  title: string;
+  said?: string;
+  failed?: true;
+}
+
+/**
+ * Buttons for a picture or video, and a line that says how the last one went. Each picture keeps its
+ * own, because the reader can go on to the next one before it is done. Without a picture the line
+ * says what failed.
+ */
 export function useMediaActions(media: OpenMedia | undefined, options: ChatTimelineOptions) {
-  const [running, setRunning] = useState<string>();
-  const [result, setResult] = useState<{ said: string; label: string; failed: boolean }>();
-  useEffect(() => {
-    if (!result || result.failed) return;
-    const reset = setTimeout(() => setResult(undefined), SAID_MS);
-    return () => clearTimeout(reset);
-  }, [result]);
+  const [attempts, setAttempts] = useState<Record<string, Attempt | undefined>>({});
 
   async function run({ label, run: act }: MediaAction, target: OpenMedia) {
-    setRunning(label);
-    setResult(undefined);
+    const { url, title } = target;
+    const put = (attempt?: Attempt) => setAttempts((all) => ({ ...all, [url]: attempt }));
+    put({ label, title });
     try {
-      const said = await act({ ...target, url: await portableUrl(target.url) });
-      if (said) setResult({ said, label, failed: false });
+      const said = await act({ ...target, url: await portableUrl(url) });
+      if (!said) return put();
+      const done = { label, title, said };
+      put(done);
+      setTimeout(
+        () => setAttempts((all) => (all[url] === done ? { ...all, [url]: undefined } : all)),
+        SAID_MS,
+      );
     } catch (error) {
       const said = error instanceof Error && error.message;
-      setResult({ said: said || `${label} did not work. Try again.`, label, failed: true });
-    } finally {
-      setRunning(undefined);
+      put({ label, title, said: said || `${label} did not work. Try again.`, failed: true });
     }
   }
 
-  const actions = media ? (options.mediaActions?.(media) ?? []) : [];
+  if (!media) {
+    const failures = Object.values(attempts).filter((attempt) => attempt?.failed);
+    const note = failures.length > 0 && (
+      <span className="chat-media-note" role="status" data-failed>
+        {failures
+          .map((attempt) => [attempt!.title, attempt!.said].filter(Boolean).join(": "))
+          .join("\n")}
+      </span>
+    );
+    return { buttons: [], note };
+  }
+
+  const attempt = attempts[media.url];
+  const running = attempt !== undefined && attempt.said === undefined;
+  const actions = options.mediaActions?.(media) ?? [];
   const buttons = actions.map((action) => {
-    const Icon = result?.label === action.label && !result.failed ? Check : icons[action.icon];
+    const own = attempt?.label === action.label;
+    const Icon = own && attempt.said && !attempt.failed ? Check : icons[action.icon];
     return (
       <button
         key={action.label}
         type="button"
         aria-label={action.label}
         title={action.label}
-        aria-busy={running === action.label}
+        aria-busy={own && running}
         // A disabled button would lose the focus, and with it the keys of the viewer.
-        aria-disabled={running !== undefined}
+        aria-disabled={running}
         onClick={() => {
-          if (running === undefined) void run(action, media!);
+          if (!running) void run(action, media);
         }}
       >
         <Icon />
@@ -50,12 +76,12 @@ export function useMediaActions(media: OpenMedia | undefined, options: ChatTimel
     );
   });
   // A screen reader announces only what changes in a line that is there already.
-  const note = (actions.length > 0 || result) && (
-    <span className="chat-media-note" role="status" data-failed={result?.failed || undefined}>
-      {result?.said}
+  const note = actions.length > 0 && (
+    <span className="chat-media-note" role="status" data-failed={attempt?.failed}>
+      {attempt?.said}
     </span>
   );
-  return { buttons, note, failed: result?.failed ?? false };
+  return { buttons, note };
 }
 
 /** The source of each diagram on the page, by the address of its image. */
