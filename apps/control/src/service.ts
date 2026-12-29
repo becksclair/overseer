@@ -472,7 +472,7 @@ import {
   parseSessionChannel,
   type SessionChannel,
 } from "./session-channel.ts";
-import { areOnly, OWNERS_OWN, pluginSources } from "./source-labels.ts";
+import { areOnly, OWNERS_OWN, pluginSources, recordSources } from "./source-labels.ts";
 import {
   bindPhoneCallTools,
   type PhoneCallControlAdapter,
@@ -8421,7 +8421,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const saves = name === paCalendarCreateEventToolName;
             const over = saves ? callEndedBeforeSave : denied;
             const isOwn = ownTools?.tools.some((tool) => tool.name === name) === true;
-            const lives = isOwn ? goesOn : isCurrent;
+            // A call that is over cannot be ended, but the refusal says what the answer is still for.
+            const isLate = () =>
+              name === "end_phone_call" && options.isPhoneCallActive?.(sessionId) === false;
+            const lives = () => (isOwn || isLate() ? goesOn() : isCurrent());
             if (call.signal?.aborted || !lives()) return over;
             if (!(await admissionAccepted) || call.signal?.aborted || !lives()) return over;
             const result = await combined.invoke(name, args, call);
@@ -10457,11 +10460,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const liveClients = target?.liveClients ?? 0;
       if (target) {
         try {
+          const eventId = deterministicEventId ?? `owner-msg:${crypto.randomUUID()}`;
+          if (input.sources)
+            recordSources(ledger.database, target.sessionId, eventId, input.sources);
           ledger.appendEvent(
             target.sessionId,
             target.connectionEpoch,
             {
-              eventId: deterministicEventId ?? `owner-msg:${crypto.randomUUID()}`,
+              eventId,
               source: "system",
               ingestionPolicy: "exclude",
               type: "AssistantTurnFinal",

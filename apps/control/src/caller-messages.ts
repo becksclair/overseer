@@ -410,15 +410,19 @@ export function nameOfCall(
   return venue ? `Call to ${venue}` : "A call that you had me make";
 }
 
+/** What the work for a call drew on, as in the message about a caller, or the owner would not get it. */
+export const toldSources = (sources: Sources): Sources =>
+  joinSources([[{ kind: "outside" }], sources === "kept-out" ? CALLER_READS : sources]);
+
 const CALL_WORK = "call-work:";
 /**
  * Puts what came of the work for a call with somebody else, and none of its answers had, into the
- * owner's chat. A call that they had made says nothing of it in its own report. Belongs in a
+ * owner's chat. The report of a call that they had made has what was finished by then. Belongs in a
  * transaction. Returns the message with a name of the call for the inbox.
  */
 export function tellOwnerOfCallWork(
   ledger: Ledger,
-  { sessionId, commandIds, at, text: found, sources: from }: CallWork,
+  { sessionId, commandIds, at, text: found, sources }: CallWork,
 ): { chat: string; about: string; text: string; event: EventEnvelope } {
   const { database } = ledger;
   const commandId = commandIds[0]!;
@@ -428,9 +432,7 @@ export function tellOwnerOfCallWork(
   const eventId = ownerMessageEventId(turnId);
   const chat = newestOwnerSession(database) ?? sessionId;
   const { connectionEpoch } = ledger.currentSessionConnection(chat)!;
-  // As in the message about a caller, or the owner would not get it.
-  const sources = from === "kept-out" ? CALLER_READS : from;
-  recordSources(database, chat, eventId, joinSources([[{ kind: "outside" }], sources]));
+  recordSources(database, chat, eventId, toldSources(sources));
   // She has yet to bring this up, also if she did so with what the caller had wanted.
   database.query("UPDATE caller_requests SET told_by = NULL WHERE command_id = ?").run(commandId);
   const event = ledger.appendEvent(chat, connectionEpoch, {

@@ -1787,7 +1787,7 @@ describe("sending work back to the operator", () => {
           { reason: "Already hung up" },
           { toolCallId: "operator-end-again" },
         ),
-      ).toEqual({ ok: true, ended: true, reason: "Already hung up" });
+      ).toEqual({ ok: true, ended: true, reason: "Already hung up", note: AFTER_CALL_WITH_OTHERS });
       // Cross-path shared binding: direct/bridge end is idempotent after operator end, and DTMF
       // through either path is refused once the call has ended.
       expect(
@@ -1797,7 +1797,12 @@ describe("sending work back to the operator", () => {
           name: "end_phone_call",
           arguments: { reason: "Direct bridge repeat" },
         }),
-      ).toEqual({ ok: true, ended: true, reason: "Direct bridge repeat" });
+      ).toEqual({
+        ok: true,
+        ended: true,
+        reason: "Direct bridge repeat",
+        note: AFTER_CALL_WITH_OTHERS,
+      });
       expect(
         await runtime.invokePhoneCallTool({
           sessionId: "voice-1",

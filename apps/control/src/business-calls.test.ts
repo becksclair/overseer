@@ -426,7 +426,8 @@ test("a call to a business gets its task and nothing else of the owner's", async
   await t.dial();
   await t.connect("phone-1", t.outbound);
   await t.work("phone-1", "Check the price");
-  expect(t.runtime.canHoldWorkerResults("phone-1")).toBe(false);
+  // Until the call has its answer, work for it is still open.
+  await until(() => !t.runtime.canHoldWorkerResults("phone-1"), "the call to have its answer");
   expect(t.runtime.canHoldWorkerResults(OWNER)).toBe(true);
   const [sent] = t.codex.requests;
   expect(JSON.stringify(sent)).not.toContain("Nube Violeta");

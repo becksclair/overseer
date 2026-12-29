@@ -103,6 +103,14 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
   const now = options.now ?? (() => new Date());
   let ended = false;
   let ending: Promise<unknown> | undefined;
+  /** Kept for whoever asks again: once the line is closed, nobody can tell any more whose call it was. */
+  let afterCall: string | undefined;
+  const hungUp = (reason: string) => ({
+    ok: true as const,
+    ended: true as const,
+    reason,
+    ...(afterCall && { note: afterCall }),
+  });
 
   const emit = (event: Omit<PhoneCallToolEvent, "sessionId" | "at">) => {
     try {
@@ -171,7 +179,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
       }
       if (ended) {
         emit({ name: endPhoneCallToolName, outcome: "idempotent", reason });
-        return { ok: true as const, ended: true as const, reason };
+        return hungUp(reason);
       }
       if (!readPredicate(options.isPhoneCallSession)) {
         emit({
@@ -188,7 +196,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
           | { kind: "denied"; reason: string };
         if ("ok" in shared && shared.ok) {
           emit({ name: endPhoneCallToolName, outcome: "idempotent", reason });
-          return { ok: true as const, ended: true as const, reason };
+          return hungUp(reason);
         }
         return shared;
       }
@@ -199,10 +207,15 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
           reason,
           detail: "There is no active phone call to end.",
         });
-        return denied("There is no active phone call to end.");
+        // Mostly the other person hung up first, and the answer still to come is as much worth.
+        return denied(
+          ["There is no active phone call to end.", options.afterCall?.()]
+            .filter(Boolean)
+            .join(" "),
+        );
       }
       const attempt = (async () => {
-        const note = options.afterCall?.();
+        afterCall = options.afterCall?.();
         try {
           await adapter.endCall({ sessionId, reason });
         } catch {
@@ -216,7 +229,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         }
         ended = true;
         emit({ name: endPhoneCallToolName, outcome: "completed", reason });
-        return { ok: true as const, ended: true as const, reason, ...(note && { note }) };
+        return hungUp(reason);
       })();
       ending = attempt;
       try {
