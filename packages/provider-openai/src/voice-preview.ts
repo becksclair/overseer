@@ -6,8 +6,8 @@ import {
   LiveSessionRateLimit,
 } from "./live-session-rate-limit.ts";
 
-const LIVE_SOCKET_URL = "wss://api.openai.com/v1/live/sessions";
-const SAMPLE_RATE_HZ = 24_000;
+export const LIVE_SOCKET_URL = "wss://api.openai.com/v1/live/sessions";
+export const SAMPLE_RATE_HZ = 24_000;
 const BYTES_PER_MS = (SAMPLE_RATE_HZ * 2) / 1_000;
 
 const FRAME_MS = 20;
@@ -27,7 +27,7 @@ const END_SILENCE_BYTES = 1_000 * BYTES_PER_MS;
 const LEAD_IN_BYTES = 120 * BYTES_PER_MS;
 const TAIL_BYTES = 300 * BYTES_PER_MS;
 
-const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+export const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
 const SAMPLES = defineLocaleCatalog({
   en: {
@@ -124,12 +124,12 @@ class PreviewAudio {
 }
 
 /** Provider messages can quote the key, so only a plain error code is kept. */
-function providerError(event: Record<string, any>): Error {
+export function providerError(event: Record<string, any>, what = "Voice preview"): Error {
   if (isOutOfCredits(event.error)) return new LiveCreditsExhausted();
   const code = event.error?.code;
   if (code === "rate_limit_exceeded") return new LiveSessionRateLimit(null);
   return new Error(
-    `Voice preview failed${typeof code === "string" && /^[a-z_]{1,64}$/.test(code) ? `: ${code}` : ""}`,
+    `${what} failed${typeof code === "string" && /^[a-z_]{1,64}$/.test(code) ? `: ${code}` : ""}`,
   );
 }
 

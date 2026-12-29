@@ -42,9 +42,9 @@ public class MainActivity extends BridgeActivity {
     private final ActivityResultLauncher<Intent> updateInstaller = registerForActivityResult(
         new ActivityResultContracts.StartActivityForResult(), result -> ReleaseUpdates.installerClosed(this));
 
-    final OnBackPressedCallback objectivesBack = new OnBackPressedCallback(false) {
+    final OnBackPressedCallback viewBack = new OnBackPressedCallback(false) {
         @Override public void handleOnBackPressed() {
-            bridge.triggerWindowJSEvent("overseer-objectives-back");
+            bridge.triggerWindowJSEvent("overseer-back");
         }
     };
 
@@ -86,7 +86,7 @@ public class MainActivity extends BridgeActivity {
         bridgeBuilder.addWebViewListener(new WebViewListener() {
             @Override
             public void onPageStarted(WebView view) {
-                objectivesBack.setEnabled(false);
+                viewBack.setEnabled(false);
             }
 
             @Override
@@ -98,7 +98,7 @@ public class MainActivity extends BridgeActivity {
                 });
             }
         });
-        getOnBackPressedDispatcher().addCallback(this, objectivesBack);
+        getOnBackPressedDispatcher().addCallback(this, viewBack);
         registerPlugin(SecureCredentialPlugin.class);
         registerPlugin(AssistantScreenPlugin.class);
         registerPlugin(CallAudioPlugin.class);

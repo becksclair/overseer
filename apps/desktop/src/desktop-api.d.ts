@@ -278,6 +278,7 @@ interface Window {
     conversation: {
       page(options: { limit: number; before?: string }): Promise<SettingsResponse>;
       updates(after: string): Promise<SettingsResponse>;
+      readAloud(options: import("@overseer/protocol").ReadAloudRequest): Promise<SettingsResponse>;
     };
     history: {
       page(options?: { limit?: number; cursor?: string }): Promise<SettingsResponse>;

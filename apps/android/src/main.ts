@@ -41,6 +41,8 @@ import {
   type ConversationLeg,
   type DeviceSceneRequest,
   type DefaultSettingsRecord,
+  readAloudChunkSchema,
+  type ReadAloudRequest,
   type VoicePreviewRequest,
   type EventEnvelope,
   MAX_ATTACHMENT_BYTES,
@@ -69,7 +71,7 @@ import {
   AcceptanceTaskEventProjection,
   type AcceptanceTaskEvent,
 } from "./acceptance-task-events.ts";
-import { mountChatPreferences, mountChatTimeline } from "@overseer/ui/chat";
+import { mountChatPreferences, mountChatTimeline, readAloudProblem } from "@overseer/ui/chat";
 import { createConversation, type Reach } from "@overseer/ui/conversation";
 import { createSeenReporter } from "@overseer/ui/seen-reporter";
 import { createAttentionReporter } from "@overseer/ui/attention";
@@ -273,7 +275,8 @@ type NativeBridge = {
   resumeReminder(options: { reminderId: string; revision: number }): Promise<unknown>;
   sendProblemReport(report: ProblemReportRequest): Promise<unknown>;
   objectives(request: import("@overseer/ui").ObjectiveRequest): Promise<unknown>;
-  setObjectivesOpen(options: { open: boolean }): Promise<void>;
+  /** Android only. Whether Back closes what is open in the page, which hears `overseer-back`. */
+  takeBack(options: { open: boolean }): Promise<void>;
   getSessionPlan(options: { sessionId: string }): Promise<unknown>;
   replaceSessionPlan(options: { sessionId: string } & Record<string, unknown>): Promise<unknown>;
   patchSessionPlanItem(
@@ -285,6 +288,8 @@ type NativeBridge = {
     settings: VoiceSettings;
   }): Promise<DefaultSettingsRecord>;
   previewVoice(options: VoicePreviewRequest): Promise<unknown>;
+  /** Android only. */
+  readAloud(options: ReadAloudRequest): Promise<unknown>;
   getOwnWriting(): Promise<unknown>;
   putOwnWriting(options: import("@overseer/protocol").OwnWritingUpdate): Promise<unknown>;
   getPhoneLineSettings(): Promise<PhoneLineSettings>;
@@ -962,6 +967,7 @@ window.addEventListener("keydown", (event) => {
 });
 
 function onVoicePhaseChanged() {
+  if (voiceCall.phase !== "idle") chatTimeline.stopReading();
   sceneActivity.update();
   callShell.setPhase(voiceCall.phase);
   renderActivity();
@@ -1273,12 +1279,14 @@ function checkView() {
 }
 document.addEventListener("overseer-panel-change", checkView);
 document.addEventListener("toggle", checkView, true);
+const isAndroid = Capacitor.getPlatform() === "android";
+function takeBack(open: boolean) {
+  if (isAndroid) void Native.takeBack({ open });
+}
 const objectives = mountObjectives($("#objectives-root"), {
   request: (request) => Native.objectives(request),
   showMessage: (id, eventId) => chat.findObjective(id, eventId),
-  onOpenChange(open) {
-    if (Capacitor.getPlatform() === "android") void Native.setObjectivesOpen({ open });
-  },
+  onOpenChange: takeBack,
 });
 const chatTimeline = mountChatTimeline(conversation, {
   objectives,
@@ -1292,6 +1300,13 @@ const chatTimeline = mountChatTimeline(conversation, {
     () => voiceCall.phase === "active",
   ),
   sceneActivity,
+  onMenuOpen: takeBack,
+  ...(isAndroid && {
+    readAloud: {
+      request: readAloud,
+      blocked: () => (voiceCall.phase === "idle" ? undefined : "Not during a call"),
+    },
+  }),
   downloadAsset: (asset, sessionId) => {
     if (!sessionId) return;
     void Native.saveChatAsset({
@@ -1322,6 +1337,14 @@ const chatTimeline = mountChatTimeline(conversation, {
     if (!sent) throw new Error("Control is disconnected");
   },
 });
+async function readAloud(request: ReadAloudRequest) {
+  try {
+    return readAloudChunkSchema.parse(await Native.readAloud(request));
+  } catch (error) {
+    const status = /^HTTP_(\d{3})$/.exec(String((error as { code?: unknown } | null)?.code))?.[1];
+    throw status ? readAloudProblem(Number(status)) : error;
+  }
+}
 /** Reads the shared conversation. A device that was removed keeps nothing of it. */
 async function readConversation<T>(read: Promise<unknown>, schema: { parse(input: unknown): T }) {
   // The answer can come when this device is paired anew already.

@@ -34,3 +34,20 @@ Before shipping a provider, check these on every client:
 - Interrupting, muting and hanging up work, and the microphone is released.
 - Transcripts, usage and cost are recorded.
 - Phone-call restrictions still apply, or the provider is not offered for phone calls.
+
+## Reading a message aloud
+
+The desktop and Android apps can read a message aloud outside a call, in the voice and at the gain of
+the persona of its session. `POST /v1/read-aloud` returns the clip in parts as it is spoken: each
+request names the position it has and waits for what follows. Nothing is added to the conversation,
+the memory or the tasks.
+
+[`read-aloud.ts`](../../packages/provider-openai/src/read-aloud.ts) opens a GPT-Live session for each
+piece of about a minute, because only the call model has the voices of the personas. It compares the
+transcript with the text while she speaks. A session that says something else ends the reading with an
+error, and one that falls silent is continued by another. GPT-Live speaks in real time, so the first
+sound takes two to three seconds and a reading costs as much as the same time on a call.
+
+[`apps/control/src/read-aloud.ts`](../../apps/control/src/read-aloud.ts) keeps finished clips in
+memory only, for a day at most, and drops them when history is deleted. A reading that nobody asks
+for any more stops after 30 seconds.

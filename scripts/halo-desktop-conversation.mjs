@@ -151,6 +151,10 @@ export function installDesktop(data) {
     }),
     "conversation.page": (request) => read("page", request),
     "conversation.updates": (after) => read("updates", after),
+    async "conversation.readAloud"(request) {
+      const { chunk, status } = await window.answerReading(request);
+      return chunk ? { available: true, body: chunk } : { available: false, reason: "", status };
+    },
     "control.disconnect": () => void (isUp = false),
     async "control.connect"({ sessionId, provider, mode, afterSequence, visit }) {
       if (qa.offline) return away;

@@ -483,7 +483,8 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
   await breakStorage("database", "texts");
   await call("revoke");
   await scan.waitFor();
-  await page.getByText("was removed from Overseer").waitFor();
+  // Android starts the page again, and with it goes what it said.
+  if (name !== "phone") await page.getByText("was removed from Overseer").waitFor();
   assert(await page.evaluate(() => localStorage.getItem("qa-unenrolled") === "1"), "Unenrolled");
   await set({ offline: false });
   await scan.click();
@@ -495,6 +496,9 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
   assert.equal(await input.inputValue(), "");
   assert.equal(await waiting.getByText("Private").count(), 0);
   assert.equal(worked("Private and waiting").length, 0);
+
+  // The page of an Android phone starts again when an enrolment ends, so nothing of it goes on.
+  if (name === "phone") return;
 
   // A request of the last enrolment is refused after the next one began, which stays.
   await page.evaluate(() => {

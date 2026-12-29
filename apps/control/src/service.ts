@@ -26,7 +26,11 @@ import {
   type VoiceScenes,
 } from "./voice-scenes.ts";
 import { z } from "zod";
-import { personaLanguage, resolvePersonaVoice } from "@overseer/personas";
+import {
+  personaLanguage,
+  resolvePersonaVoice,
+  resolvePersonaVoiceOutputGainDb,
+} from "@overseer/personas";
 import {
   apparitionRequestSchema,
   deviceSceneRequestSchema,
@@ -337,6 +341,8 @@ import {
   OPERATOR_RUNTIME_MODES,
   SETTINGS_CAPABILITIES_BASE,
   settingsCapabilitiesSchema,
+  READ_ALOUD_REQUEST_BYTES,
+  readAloudRequestSchema,
   voicePreviewRequestSchema,
   operatorModelChoiceSchema,
   cameraSettingsUpdateSchema,
@@ -418,6 +424,12 @@ import {
   type ContextPointerPeekResolvers,
 } from "./context-pointer-peek.ts";
 import { refreshOpenPointers, refreshScopedPointers } from "./context-pointer-sources.ts";
+import {
+  createReadings,
+  NothingToRead,
+  ReadingGone,
+  type GenerateReadAloud,
+} from "./read-aloud.ts";
 import { createVoicePreviewer, type GenerateVoicePreview } from "./voice-preview.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
 import { handleObjectiveRoute, matchObjectiveRoute } from "./objective-routes.ts";
@@ -991,6 +1003,7 @@ export type ControlServiceOptions = {
   /** What Settings offers for the chat, and which model each lane has now. */
   modelUses?: () => Pick<SettingsCapabilities, "brain_use" | "chat">;
   generateVoicePreview?: GenerateVoicePreview;
+  generateReadAloud?: GenerateReadAloud;
   prepareSession?: (session: SessionBootstrap) => Promise<PreparedSession>;
   /** Ends work that would block this Reset although its outcome can no longer be known. */
   beforeReset?: (command: Extract<CommandEnvelope, { type: "SessionReset" }>) => Promise<void>;
@@ -1792,6 +1805,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const scripts = new ScriptSessions(options.nodeRepl);
   const previewVoice =
     options.generateVoicePreview && createVoicePreviewer(options.generateVoicePreview);
+  const readings = options.generateReadAloud && createReadings(options.generateReadAloud);
+  /** The voice of a conversation on its calls. */
+  function openAiVoiceOf(sessionId: string) {
+    const persona = ledger.personaSnapshot(sessionId);
+    try {
+      const { desired } = ledger.sessionSettings(sessionId);
+      return resolvePersonaVoice(persona, "openai", desired.realtime.voice, {
+        fallbackToDefault: true,
+      });
+    } catch {
+      return persona.voices.openai;
+    }
+  }
   const callUsage = (sessionId: string, logicalCallId?: string) => {
     const rollup = ledger.usage.callRollup(sessionId, logicalCallId);
     if (logicalCallId && options.hasPendingCallUsage?.(sessionId, logicalCallId)) {
@@ -5316,6 +5342,46 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("unavailable", "Could not generate voice preview", 502);
         }
       }
+      if (url.pathname === "/v1/read-aloud" && request.method === "POST") {
+        if (!readings) return errorResponse("unavailable", "Reading aloud is unavailable", 503);
+        let input;
+        try {
+          input = readAloudRequestSchema.parse(
+            JSON.parse(await readBoundedRequestBody(request, READ_ALOUD_REQUEST_BYTES)),
+          );
+        } catch (error) {
+          return error instanceof RequestBodyTooLarge
+            ? errorResponse("too_long", "This message is too long to read aloud.", 413)
+            : errorResponse("invalid_request", "Invalid reading", 400);
+        }
+        let voice;
+        try {
+          const id = openAiVoiceOf(input.sessionId);
+          const persona = ledger.personaSnapshot(input.sessionId);
+          voice = {
+            voice: id,
+            outputGainDb: resolvePersonaVoiceOutputGainDb(persona, "openai", id),
+          };
+        } catch (error) {
+          if (busy(error)) return ledgerBusy();
+          return errorResponse("not_found", "Session not found", 404);
+        }
+        // An answer waits until something is said.
+        bunServer.timeout(request, 30);
+        try {
+          return privateJson(await readings.read(input, voice));
+        } catch (error) {
+          if (error instanceof NothingToRead)
+            return errorResponse("nothing_to_read", error.message, 422);
+          if (error instanceof ReadingGone) return errorResponse("interrupted", error.message, 410);
+          if (error instanceof LiveCreditsExhausted)
+            return errorResponse("out_of_credits", error.message, 402);
+          if (error instanceof LiveSessionRateLimit)
+            return errorResponse("rate_limited", "Too much is read or said at once.", 429);
+          options.onError?.(error);
+          return errorResponse("unavailable", "Could not read this message aloud", 502);
+        }
+      }
       if (url.pathname === "/v1/settings/worker-profiles") {
         const store = options.brainSubagents?.profiles;
         if (!store) return errorResponse("not_found", "No worker profiles here", 404);
@@ -6698,21 +6764,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (snapshots.clear(init.sessionId)) options.onSnapshotCleared?.(init.sessionId);
             notifyDecisionWaiters();
             const persona = ledger.personaSnapshot(init.sessionId);
-            const openAiVoice = (() => {
-              try {
-                const sessionSettings = ledger.sessionSettings(init.sessionId);
-                return resolvePersonaVoice(
-                  persona,
-                  "openai",
-                  sessionSettings.desired.realtime.voice,
-                  {
-                    fallbackToDefault: true,
-                  },
-                );
-              } catch {
-                return persona.voices.openai;
-              }
-            })();
+            const openAiVoice = openAiVoiceOf(init.sessionId);
             const generation = ledger.operatorGeneration(init.sessionId);
             data.thread = generation;
             data.isVisit = init.visit;
@@ -7666,6 +7718,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               data.clientId,
               data.principal.kind === "device" ? data.principal.deviceId : undefined,
             );
+            readings?.forget();
             if (command.type === "HistoryDeleteAll") webAddressesBySession.clear();
             else webAddressesBySession.delete(command.sessionId);
             notifyDecisionWaiters();
@@ -10361,6 +10414,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (closed) return;
       closed = true;
       liveVideoTelemetry.clear();
+      readings?.close();
       if (ownsPhoneLineControl) phoneLineControl.close();
       stopSessionPlanBroadcast();
       conversationFeed?.close();

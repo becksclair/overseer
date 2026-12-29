@@ -122,6 +122,9 @@ public class SecureCredentialPlugin extends Plugin {
         static final OkHttpClient CONTROL = REQUEST.newBuilder().pingInterval(5, TimeUnit.SECONDS).build();
         static final OkHttpClient REPORT = REQUEST.newBuilder().readTimeout(2, TimeUnit.MINUTES).build();
         static final OkHttpClient SCENE = REQUEST.newBuilder().readTimeout(3, TimeUnit.MINUTES).build();
+        // An answer waits up to 20 seconds for something to be said.
+        static final OkHttpClient READ_ALOUD = REQUEST.newBuilder()
+            .readTimeout(30, TimeUnit.SECONDS).callTimeout(40, TimeUnit.SECONDS).build();
         static final OkHttpClient PREVIEW = REQUEST.newBuilder()
             .readTimeout(20, TimeUnit.SECONDS).callTimeout(20, TimeUnit.SECONDS).build();
     }
@@ -1603,10 +1606,10 @@ public class SecureCredentialPlugin extends Plugin {
 
 
     @PluginMethod
-    public void setObjectivesOpen(PluginCall call) {
+    public void takeBack(PluginCall call) {
         MainActivity activity = (MainActivity) getActivity();
         activity.runOnUiThread(() -> {
-            activity.objectivesBack.setEnabled(Boolean.TRUE.equals(call.getBoolean("open")));
+            activity.viewBack.setEnabled(Boolean.TRUE.equals(call.getBoolean("open")));
             call.resolve();
         });
     }
@@ -1828,6 +1831,14 @@ public class SecureCredentialPlugin extends Plugin {
                 .put("voice", voice);
             return executeRequest(Clients.PREVIEW, device, "/v1/settings/voice-preview", "POST", body, null);
         });
+    }
+
+    /** Goes on while the screen is locked, because what is read aloud does. */
+    @PluginMethod
+    public void readAloud(PluginCall call) {
+        runHttp(call, previewIo, device ->
+            executeRequest(Clients.READ_ALOUD, device, "/v1/read-aloud", "POST",
+                new JSONObject(call.getData().toString()), null));
     }
 
     private void runPluginHttp(PluginCall call, String path, String method, JSONObject body) {

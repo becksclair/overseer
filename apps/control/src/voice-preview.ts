@@ -16,9 +16,7 @@ export type GenerateVoicePreview = (voice: string, language: VoiceLocale) => Pro
 const RATE = 24_000;
 const ENCODE_CHUNK = 10 * 1152;
 
-async function encode(bytes: Uint8Array, gainDb: number): Promise<Audio> {
-  if (!bytes.length || bytes.length % 2 || bytes.length > 15 * RATE * 2)
-    throw new Error("Invalid voice preview");
+export function amplified(bytes: Uint8Array, gainDb: number): Int16Array {
   const pcm = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const samples = new Int16Array(bytes.length / 2);
   const gain = dbToLinearGain(gainDb);
@@ -26,6 +24,13 @@ async function encode(bytes: Uint8Array, gainDb: number): Promise<Audio> {
     const level = Math.round(pcm.readInt16LE(i * 2) * gain);
     samples[i] = Math.max(-32768, Math.min(32767, level));
   }
+  return samples;
+}
+
+async function encode(bytes: Uint8Array, gainDb: number): Promise<Audio> {
+  if (!bytes.length || bytes.length % 2 || bytes.length > 15 * RATE * 2)
+    throw new Error("Invalid voice preview");
+  const samples = amplified(bytes, gainDb);
   const levels = loudnessLevels(samples);
   if (!levels.some(Boolean)) throw new Error("Silent voice preview");
   const encoder = new Mp3Encoder(1, RATE, 96);

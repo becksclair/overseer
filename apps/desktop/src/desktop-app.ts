@@ -1,7 +1,12 @@
 import { renderPhoneChoice } from "@overseer/ui/phone-choice";
 import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer/ui/voice-defaults";
 import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
-import { mountChatPreferences, mountChatTimeline, type ChatTimelineRow } from "@overseer/ui/chat";
+import {
+  mountChatPreferences,
+  mountChatTimeline,
+  readAloudProblem,
+  type ChatTimelineRow,
+} from "@overseer/ui/chat";
 import { createConversation, type Reach } from "@overseer/ui/conversation";
 import { createDraft } from "@overseer/ui/draft";
 import { createLegConnection, type Route } from "@overseer/ui/leg-connection";
@@ -63,6 +68,7 @@ import {
   MAX_ATTACHMENT_FILES,
   owningClientSessionSchema,
   pluginsChangedControlMessageSchema,
+  readAloudChunkSchema,
   resolveVoiceOptionOutputGainDb,
   sessionPlanControlMessageSchema,
   sessionPlanMutationResultSchema,
@@ -1671,6 +1677,14 @@ const chatTimeline = mountChatTimeline(timeline, {
   searchButton: element("#search-chat"),
   resolveAssetUrl: assetUrl,
   githubPreview: (href) => window.overseer.githubPreview(href),
+  readAloud: {
+    async request(request) {
+      const result = await window.overseer.conversation.readAloud(request);
+      if (result.available) return readAloudChunkSchema.parse(result.body);
+      throw result.status ? readAloudProblem(result.status) : new Error(result.reason);
+    },
+    blocked: () => (running ? "Not during a call" : undefined),
+  },
   assistantName: "Kate",
   onPinnedChange: (pinned) => {
     jumpLatestButton.hidden = pinned;
@@ -4442,6 +4456,7 @@ async function startSession() {
   dismissCallReceipt();
   const tapAtMs = performance.now();
   running = true;
+  chatTimeline.stopReading();
   callLifetime = new AbortController();
   callGeneration += 1;
   renderUpdateButton();
