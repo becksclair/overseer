@@ -8,10 +8,10 @@ import { command } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { MAC, session, working } from "./chat-lane-fixture.ts";
 import type { Ledger } from "./ledger.ts";
-import { addToOtherWorkTool } from "./other-work.ts";
 import { passphrase, setup } from "./owner-line-fixture.ts";
 import { FakePhoneRealtime } from "./phone-runtime-fixture.ts";
-import type { Call, Step } from "./typed-work-fixture.ts";
+import { changeRequestTool, stopRequestTool } from "./request-tools.ts";
+import { type Call, openRequestsIn, type Step } from "./typed-work-fixture.ts";
 import { voiceNoteTag } from "./voice-note.ts";
 
 useBrainDaemon();
@@ -28,13 +28,10 @@ const passesOnTo =
         Array.isArray(content) ? content.map((part) => part.text ?? "") : [content ?? ""],
       )
       .join("\n");
-    const line = words
-      .split("\n")
-      .findLast((one) => one.includes(`"asks_the_owner":"${question}"`));
-    return [
-      addToOtherWorkTool.name,
-      { work_id: (JSON.parse(line!) as { work_id: string }).work_id },
-    ];
+    const { request_id, question_id } = openRequestsIn(words).findLast(
+      (one) => one.question === question,
+    )!;
+    return [changeRequestTool.name, { request_id, question_id }];
   };
 const never: AnswerMatcher = async () => ({ answered: [] });
 
@@ -74,6 +71,8 @@ async function onCall(options: Parameters<typeof session>[0] = {}) {
     return { taskId: taskId!, providerCallId };
   };
   const openWork = () => work.runtime.openWork(MAC);
+  const requestOf = (id: string) =>
+    work.ledger.requests.of({ kind: "task", id, sessionId: MAC })[0]!.id;
   return {
     ...chat,
     socket,
@@ -86,6 +85,16 @@ async function onCall(options: Parameters<typeof session>[0] = {}) {
     /** How the list of requests has it. */
     listed: (id: string) =>
       work.ledger.requests.of({ kind: "task", id, sessionId: MAC }).map(({ state }) => state),
+    requestOf: (id: string) => work.ledger.requests.of({ kind: "task", id, sessionId: MAC })[0]!.id,
+    /** What is on record of the messages that were for this work's request. */
+    receipts: (id: string) =>
+      work.ledger.database
+        .query<{ type: string }, [string]>(
+          `SELECT type FROM request_events WHERE turn GLOB 'accepted:*' AND request_id = ?
+             AND type IN ('change', 'stop', 'told', 'passing', 'late') ORDER BY seq`,
+        )
+        .all(requestOf(id))
+        .map(({ type }) => type),
     waiting: () => openWork()?.filter(({ state }) => state === "waits_for_answer"),
     /** Has them ask for work that comes back with this question. */
     async asked(instruction: string, question: string, before: Step[] = []) {
@@ -242,9 +251,17 @@ test("what they type after the call can be the answer", async () => {
   const paint = await call.asked("Order the paint for the shed", COLOUR);
   await call.hangUp();
   const prompt = await call.typed("The dark green", "It goes on.", [passesOnTo(COLOUR)]);
-  expect(prompt).toContain("asks_the_owner");
+  const { questionId } = call.questions()[0]!.payload as { questionId: string };
+  // The call that passes it on is in there too.
+  expect(openRequestsIn(prompt.replaceAll('\\"', '"'))[0]).toMatchObject({
+    state: "waits_for_answer",
+    question: COLOUR,
+    question_id: questionId,
+    takes_changes: true,
+  });
   await until(() => call.endOf(paint.taskId), "the result");
   expect(call.endOf(paint.taskId)?.type).toBe("TaskCompleted");
+  expect(call.receipts(paint.taskId)).toEqual(["change"]);
 });
 
 test("without an answer it stays open and is asked once", async () => {
@@ -591,7 +608,7 @@ test("a typed answer that comes after the card goes to the work in no way", asyn
   let heard = "";
   const again: Step = (text) => {
     heard = text;
-    return [addToOtherWorkTool.name, { work_id: paint.taskId }];
+    return [changeRequestTool.name, { request_id: call.requestOf(paint.taskId) }];
   };
   call.work.followInChat([passesOnTo(COLOUR), again, { says: "It has light green." }]);
   const typing = owner.say("colour", "Dark green", [], []);
@@ -604,7 +621,71 @@ test("a typed answer that comes after the card goes to the work in no way", asyn
   expect(call.answered(paint.taskId)).toEqual([[CARD]]);
   expect(call.ledger.delegationSteers(delegationId)).toEqual([]);
   expect(heard).toContain("was settled before this message came");
+  expect(call.receipts(paint.taskId)).toEqual(["late"]);
   release();
+});
+
+test("a typed answer to a request that is over by then goes nowhere, and they hear how it ended", async () => {
+  const call = await onCall();
+  const paint = await call.asked("Order the paint for the shed", COLOUR);
+  await call.hangUp();
+  const owner = await call.owner();
+  const before = call.requests.length;
+  const goOn = call.work.keepBusy();
+  call.work.followInChat([passesOnTo(COLOUR), { says: "It was stopped." }]);
+  const typing = owner.say("colour", "Dark green", [], []);
+  await until(() => call.requests.length > before, "the message");
+  owner.socket.send({
+    ...command(MAC, owner.socket.epoch, "cancel-paint"),
+    type: "TaskCancel",
+    taskId: paint.taskId,
+    payload: {},
+  });
+  await until(() => call.endOf(paint.taskId), "the end");
+  goOn();
+  await typing;
+  const { text } = call.requests.at(-1)!;
+  expect(text).toContain("was settled before this message came");
+  expect(text).toContain("That request is over: stopped.");
+  expect(call.receipts(paint.taskId)).toEqual(["late"]);
+  expect(call.answered(paint.taskId)).toBeUndefined();
+});
+
+test("the list shows a question while it is open, and no longer once it is answered", async () => {
+  const call = await onCall();
+  const paint = await call.asked("Order the paint for the shed", COLOUR);
+  const release = call.work.holdWorkers();
+  await call.say("Find a bus", [working("bus")]);
+  await until(() => call.helpers().length > 0);
+  const owner = await call.owner();
+  const listed = async (id: string) => {
+    call.work.followInChat([{ says: "Good." }]);
+    await owner.say(id, "Good morning", [], []);
+    return openRequestsIn(call.requests.at(-1)!.text.replaceAll('\\"', '"')).findLast(
+      ({ request_id }) => request_id === call.requestOf(paint.taskId),
+    );
+  };
+  expect(await listed("one")).toMatchObject({ state: "waits_for_answer", question: COLOUR });
+  // The other work goes first, so this one has its answer and is not over yet.
+  call.answer(paint.taskId, "Dark green", owner.socket);
+  await until(() => call.answered(paint.taskId), "the card");
+  const after = await listed("two");
+  expect(after?.state).not.toBe("waits_for_answer");
+  expect(after).not.toHaveProperty("question");
+  expect(after).not.toHaveProperty("question_id");
+  release();
+});
+
+test("they can stop from the chat what waits for an answer", async () => {
+  const call = await onCall();
+  const paint = await call.asked("Order the paint for the shed", COLOUR);
+  await call.hangUp();
+  await call.typed("Forget the paint", "Stopped.", [
+    [stopRequestTool.name, { request_id: call.requestOf(paint.taskId) }],
+  ]);
+  expect(call.endOf(paint.taskId)?.type).toBe("TaskCancelled");
+  expect(call.receipts(paint.taskId)).toEqual(["stop"]);
+  expect(call.listed(paint.taskId)).toEqual(["stopped"]);
 });
 
 test("an addition to work that asks something meanwhile is not taken for the answer", async () => {
@@ -614,13 +695,14 @@ test("an addition to work that asks something meanwhile is not taken for the ans
   const { questionId } = call.questions()[0]!.payload as { questionId: string };
   call.work.followInChat([
     // As it was listed before it asked.
-    [addToOtherWorkTool.name, { work_id: paint.taskId }],
+    [changeRequestTool.name, { request_id: call.requestOf(paint.taskId) }],
     { says: "It asks for the colour." },
   ]);
   await owner.say("tins", "Make it two tins", [], []);
   expect(call.answered(paint.taskId)).toBeUndefined();
-  expect(call.requests.at(-1)!.text).toContain(`waits for that`);
+  expect(call.requests.at(-1)!.text).toContain("It waits for the owner to answer this");
   expect(call.requests.at(-1)!.text).toContain(questionId);
+  expect(call.receipts(paint.taskId)).toEqual([]);
 });
 
 test("a typed message that is passed on twice reaches the work once, also while the call has other work", async () => {

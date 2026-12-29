@@ -6,6 +6,8 @@ export type SummarizedCall = Readonly<{
   /** When the call began, where it was made from. */
   callClock: string;
   caller: string;
+  /** The venue rang back and `caller` answered. */
+  isCallBack?: boolean;
   goal: string;
   details?: string;
   ownerDecisions?: readonly string[];
@@ -42,9 +44,9 @@ const VALUES =
 const RECOGNITION =
   'Speech recognition wrote the words down and can have misheard or cut some. In Italian "sei" is both "six" and "you are". Where a value that matters was not clearly settled, say so and what was heard, and never choose one yourself.';
 
-const systemPrompt = (caller: string, locale: VoiceLocale) =>
+const systemPrompt = ({ caller, isCallBack }: SummarizedCall, locale: VoiceLocale) =>
   [
-    `A phone call that ${caller} made for the owner has ended. Tell the owner what came of it. They read this in place of the transcript, which they can open below it.`,
+    `${isCallBack ? `A venue rang back about something that the owner had asked it for. ${caller} answered, and the call` : `A phone call that ${caller} made for the owner`} has ended. Tell the owner what came of it. They read this in place of the transcript, which they can open below it.`,
     EVIDENCE,
     `${writeIn(locale)} Start with what they need most: the answer to what they wanted, or that there is none. Then what they have to do, bring or pay, and what is still open.`,
     VALUES,
@@ -56,13 +58,7 @@ export const createCallSummarizer =
   (reader: CallReader): CallSummarizer =>
   async (call, locale, phoneSessionId) =>
     (
-      await readCall(
-        reader,
-        "call-summary",
-        systemPrompt(call.caller, locale),
-        call,
-        phoneSessionId,
-      )
+      await readCall(reader, "call-summary", systemPrompt(call, locale), call, phoneSessionId)
     )?.trim() || undefined;
 
 const incomingPrompt = (assistant: string, locale: VoiceLocale) =>

@@ -1,5 +1,4 @@
 /** Requests as the daemon puts them on the list, without a daemon. */
-import type { Database } from "bun:sqlite";
 import { afterEach, setSystemTime } from "bun:test";
 import type { PhoneErrandState } from "@overseer/protocol";
 import { type HeardOnCall, Ledger } from "./ledger.ts";
@@ -227,11 +226,3 @@ export function on(ledger: Ledger) {
     stateOf,
   };
 }
-
-/** Nothing writes a stop or a change yet. */
-export const receipt = (database: Database, id: string, type: "stop" | "change") =>
-  database.run(
-    `INSERT INTO request_events (request_id, type, ref_kind, ref_id, turn, created_at)
-     VALUES (?, ?, 'turn', 'voice:nine', 'voice:nine', ?)`,
-    [id, type, new Date().toISOString()],
-  );

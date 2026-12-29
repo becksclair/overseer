@@ -135,7 +135,7 @@ async function everything(from: From) {
             () => undefined,
             () => false,
           ),
-          otherWork: { add: noted("add_to_other_work"), stop: noted("stop_other_work") },
+          requestChanges: { change: noted("change_request"), stop: noted("stop_request") },
           callCalendar: callCalendarRead(() => undefined),
         }),
       },

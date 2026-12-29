@@ -38,7 +38,11 @@ function doneByWorkers(
   sessionId: string,
   taskId: string,
   drawn: Sources,
-  { toldOf, mayName }: { toldOf: ReadonlySet<string> | undefined; mayName: MayName },
+  {
+    toldOf,
+    mayName,
+    only,
+  }: { toldOf: ReadonlySet<string> | undefined; mayName: MayName; only?: ReadonlySet<string> },
 ) {
   const found = {
     cards: [] as string[],
@@ -67,7 +71,8 @@ function doneByWorkers(
       FROM brain_worker_runs r JOIN brain_subagents s USING (agent_id)
       WHERE r.voice_session_id = ? AND r.task_id = ? ORDER BY r.seq
     `)
-    .all(sessionId, taskId);
+    .all(sessionId, taskId)
+    .filter(({ agentId }) => !only || only.has(agentId));
   found.workers = new Set(runs.map(({ agentId }) => agentId)).size;
   for (const { agentId, startedAt, until, isRunning } of runs) {
     let isCompleted = false;
@@ -294,6 +299,7 @@ const LOOKS = [
   "fastmail_search_subjects",
   "find_android_intents",
   "find_nearby_place",
+  "find_phone_files",
   "find_procedures",
   "get_call_weather",
   "get_current_model",
@@ -314,6 +320,7 @@ const LOOKS = [
   "obsidian_read_note",
   "op_list_items",
   "op_resolve_secret",
+  "open_phone_file",
   "peek_context",
   "read_call_calendar",
   "phone_calendar_list",
@@ -344,9 +351,9 @@ const HARMLESS_AGAIN: ReadonlySet<string> = new Set([
   "spawn_agent",
   "wait_agent",
   // The same twice is as good as once, or a card comes first.
-  "add_to_other_work",
   "cancel_after_call_playback",
   "change_procedure",
+  "change_request",
   "draft_message",
   "end_phone_call",
   "end_voice_call",
@@ -358,7 +365,7 @@ const HARMLESS_AGAIN: ReadonlySet<string> = new Set([
   "save_procedure",
   "session_plan_update",
   "show_in_conversation",
-  "stop_other_work",
+  "stop_request",
   "stop_watching_t3_thread",
   "unsubscribe_connector_event",
   "walk_to_place",
@@ -449,7 +456,8 @@ function countSame(calls: readonly string[]): string {
  * workers in `toldOf` are left out, because their results are told beside this and state them. What
  * names somebody or something stays out if nobody recorded where it came from, or without
  * `allowOutside` if it came from outside. `waiting` are the cards of its workers that the owner has
- * not answered, and `stated` the approvals that the text or those results tell of.
+ * not answered, and `stated` the approvals that the text or those results tell of. With `only`, it is
+ * what these workers did, as the rest of the request was about something else.
  */
 export function workOnRecord(
   database: Database,
@@ -461,22 +469,24 @@ export function workOnRecord(
     toldOf,
     waiting = [],
     allowOutside = true,
+    only,
   }: {
     timeZone?: string | undefined;
     isElsewhere?: boolean;
     toldOf?: ReadonlySet<string> | undefined;
     waiting?: readonly OwnerCard[] | undefined;
     allowOutside?: boolean;
+    only?: ReadonlySet<string> | undefined;
   } = {},
 ): { text: string; sources: Sources; stated: readonly string[] } {
   const drawn = recordedSources(database, sessionId, taskId);
   const mayName: MayName = (sources) => areNamed(sources) && (allowOutside || sources.length === 0);
-  const workers = doneByWorkers(database, sessionId, taskId, drawn, { toldOf, mayName });
+  const workers = doneByWorkers(database, sessionId, taskId, drawn, { toldOf, mayName, only });
   const isNamed = mayName(drawn);
   const clock = clockIn(timeZone, true);
-  const ownCards = isElsewhere ? ownCardsOf(database, sessionId, taskId) : [];
+  const ownCards = isElsewhere && !only ? ownCardsOf(database, sessionId, taskId) : [];
   const kept = [
-    ...doneByOverseer(database, sessionId, taskId, isNamed),
+    ...(only ? [] : doneByOverseer(database, sessionId, taskId, isNamed)),
     ...ownCards.map((card) => ownerCardBrief(isNamed ? card : { ...card, to: undefined }, clock)),
   ];
   // One of the workers that are still at it chose the words that name the recipient.
@@ -485,11 +495,12 @@ export function workOnRecord(
   const waits = waiting.map((card) =>
     ownerCardBrief(isWaitingNamed ? card : { ...card, to: undefined }, clock),
   );
-  const own = isElsewhere
-    ? (ownCalls(database, sessionId, taskId) ?? []).map(
-        ({ name, ended }) => `${name} (${ended ? HOW_ENDED[ended] : "was cut off"})`,
-      )
-    : [];
+  const own =
+    isElsewhere && !only
+      ? (ownCalls(database, sessionId, taskId) ?? []).map(
+          ({ name, ended }) => `${name} (${ended ? HOW_ENDED[ended] : "was cut off"})`,
+        )
+      : [];
   const text = [
     ...workers.cards,
     ...kept,

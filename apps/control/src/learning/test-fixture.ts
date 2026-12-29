@@ -14,12 +14,14 @@ export function cleanup() {
     rmSync(directory, { recursive: true, force: true });
 }
 
-export function fixture() {
+/** With a rollback journal a writer can still keep everyone from reading the ledger. */
+export function fixture(journal: "WAL" | "DELETE" = "WAL") {
   const base = mkdtempSync(join(tmpdir(), "overseer-learn-"));
   directories.push(base);
   const file = join(base, "ledger.sqlite");
   const ledger = new Database(file, { create: true });
   databases.push(ledger);
+  ledger.exec(`PRAGMA journal_mode = ${journal}`);
   ledger.exec(`
     CREATE TABLE operator_thread_bindings(voice_session_id, opencode_session_id, directory, context_start_sequence, status, agent, thread_generation INTEGER NOT NULL DEFAULT 1);
     CREATE TABLE session_events(event_id, session_id, event_type, created_at, sequence, command_id, envelope_json, history_generation INTEGER NOT NULL DEFAULT 1);
