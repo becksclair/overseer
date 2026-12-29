@@ -7260,7 +7260,9 @@ describe("queued ledger contention", () => {
   test.each(["initial read", "post-probe read", "claim"])(
     "a busy %s backs off to 30 seconds, then sends once when the lock clears",
     async (stage) => {
-      const { voice, lock, claim, errors } = await heldCall();
+      const { voice, ledger, lock, claim, errors } = await heldCall();
+      // A read waits for a writer only in a ledger that kept its rollback journal.
+      if (stage !== "claim") ledger.database.exec("PRAGMA journal_mode = DELETE");
       const probe = spyOn(voice.manager, "probe");
       if (stage === "post-probe read") {
         probe.mockImplementationOnce(async () => {

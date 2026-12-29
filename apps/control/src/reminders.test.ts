@@ -1468,44 +1468,79 @@ describe("manual runs", () => {
   });
 });
 
+/** The routes over a ledger of its own, for a desktop and a phone. */
+async function served() {
+  const path = await ledgerPath();
+  const ledger = new Ledger(path);
+  ledger.database.exec("PRAGMA busy_timeout = 50");
+  const qr = androidEnrollmentQrSchema.parse(
+    JSON.parse(
+      ledger.createAndroidEnrollmentTicket({
+        origin: "https://overseer.example.ts/",
+        displayName: "Test phone",
+      }).payload,
+    ),
+  );
+  ledger.enrollAndroidDevice({
+    ticket: qr.ticket,
+    deviceId: "8aacdf44-29aa-4a1f-bd7d-45f5d62c9c4e",
+    displayName: qr.displayName,
+    credential: PHONE,
+  });
+  const service = createControlService({
+    ledger,
+    authenticate: (request) => {
+      const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
+      if (token === DESKTOP) return { kind: "admin" };
+      const device = ledger.authenticateAndroidDevice(token);
+      return device ? { kind: "device", deviceId: device.deviceId } : false;
+    },
+  });
+  cleanups.push(async () => {
+    await service.close();
+    ledger.close();
+  });
+  const base = `http://127.0.0.1:${service.server.port}`;
+  return { path, ledger, base };
+}
+
 describe("ledger contention", () => {
-  test("a held ledger lock is a retryable 503 on every route, never a client error", async () => {
-    const path = await ledgerPath();
-    const ledger = new Ledger(path);
-    ledger.database.exec("PRAGMA busy_timeout = 50");
-    const qr = androidEnrollmentQrSchema.parse(
-      JSON.parse(
-        ledger.createAndroidEnrollmentTicket({
-          origin: "https://overseer.example.ts/",
-          displayName: "Test phone",
-        }).payload,
-      ),
-    );
-    ledger.enrollAndroidDevice({
-      ticket: qr.ticket,
-      deviceId: "8aacdf44-29aa-4a1f-bd7d-45f5d62c9c4e",
-      displayName: qr.displayName,
-      credential: PHONE,
-    });
-    const service = createControlService({
-      ledger,
-      authenticate: (request) => {
-        const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
-        if (token === DESKTOP) return { kind: "admin" };
-        const device = ledger.authenticateAndroidDevice(token);
-        return device ? { kind: "device", deviceId: device.deviceId } : false;
-      },
-    });
-    cleanups.push(async () => {
-      await service.close();
-      ledger.close();
-    });
-    const base = `http://127.0.0.1:${service.server.port}`;
-    const busy = {
-      error: { code: "unavailable", message: "The ledger is busy; retry the request" },
-    };
-    const rule = JSON.stringify({ name: "Builds", source: "any", action: "badge" });
-    const create = JSON.stringify({ title: "Daily", cron: "0 9 * * *", clientRequestId: "c1" });
+  const BUSY = {
+    error: { code: "unavailable", message: "The ledger is busy; retry the request" },
+  };
+  const RULE = JSON.stringify({ name: "Builds", source: "any", action: "badge" });
+  const CREATE = JSON.stringify({ title: "Daily", cron: "0 9 * * *", clientRequestId: "c1" });
+
+  test("with the log, a peer that writes keeps no read waiting, and one that reads no write", async () => {
+    const { path, base } = await served();
+    const peer = new Database(path);
+    const create = () => call(base, DESKTOP, "/v1/reminders", { method: "POST", body: CREATE });
+
+    peer.exec("BEGIN EXCLUSIVE");
+    try {
+      for (const token of [DESKTOP, PHONE])
+        expect((await call(base, token, "/v1/reminders")).status).toBe(200);
+      const blocked = await create();
+      expect(blocked.status).toBe(503);
+      expect(await blocked.json()).toEqual(BUSY);
+    } finally {
+      peer.exec("ROLLBACK");
+    }
+
+    peer.exec("BEGIN");
+    peer.query("SELECT count(*) FROM routines").get();
+    try {
+      expect((await create()).status).toBe(201);
+    } finally {
+      peer.exec("COMMIT");
+      peer.close();
+    }
+  });
+
+  // A ledger keeps its rollback journal if someone was in it when the daemon started.
+  test("without the log, a held lock is a retryable 503 on every route, never a client error", async () => {
+    const { path, ledger, base } = await served();
+    ledger.database.exec("PRAGMA journal_mode = DELETE");
 
     // Unlocked, malformed requests and unknown tokens keep their own answers.
     const malformed = await call(base, DESKTOP, "/v1/watch-rules", { method: "POST", body: "{" });
@@ -1521,14 +1556,14 @@ describe("ledger contention", () => {
       for (const [token, route, init] of [
         [DESKTOP, "/v1/reminders", {}],
         [PHONE, "/v1/reminders", {}],
-        [DESKTOP, "/v1/watch-rules", { method: "POST", body: rule }],
+        [DESKTOP, "/v1/watch-rules", { method: "POST", body: RULE }],
         // Session-scoped routes whose own checks used to answer 404 and 403.
         [DESKTOP, "/v1/sessions/voice-1/assets/asset-1", {}],
         [DESKTOP, "/v1/sessions/voice-1/operator-model", {}],
       ] as const) {
         const response = await call(base, token, route, init);
         expect(response.status).toBe(503);
-        expect(await response.json()).toEqual(busy);
+        expect(await response.json()).toEqual(BUSY);
       }
       // A body that never reaches the ledger is still the caller's fault.
       expect(
@@ -1542,16 +1577,16 @@ describe("ledger contention", () => {
     peer.exec("BEGIN");
     peer.query("SELECT count(*) FROM routines").get();
     try {
-      const blocked = await call(base, DESKTOP, "/v1/reminders", { method: "POST", body: create });
+      const blocked = await call(base, DESKTOP, "/v1/reminders", { method: "POST", body: CREATE });
       expect(blocked.status).toBe(503);
-      expect(await blocked.json()).toEqual(busy);
+      expect(await blocked.json()).toEqual(BUSY);
     } finally {
       peer.exec("COMMIT");
       peer.close();
     }
-    const retried = await call(base, DESKTOP, "/v1/reminders", { method: "POST", body: create });
+    const retried = await call(base, DESKTOP, "/v1/reminders", { method: "POST", body: CREATE });
     expect(retried.status).toBe(201);
-    const again = await call(base, DESKTOP, "/v1/reminders", { method: "POST", body: create });
+    const again = await call(base, DESKTOP, "/v1/reminders", { method: "POST", body: CREATE });
     expect(again.status).toBe(200);
     expect(
       ((await (await call(base, PHONE, "/v1/reminders")).json()) as { reminders: [] }).reminders,
@@ -1563,6 +1598,8 @@ test("attachments recover when the ledger was busy during their startup sweep", 
   const path = await ledgerPath();
   const ledger = new Ledger(path);
   ledger.database.exec("PRAGMA busy_timeout = 50");
+  // With the log the sweep's read would not have to wait.
+  ledger.database.exec("PRAGMA journal_mode = DELETE");
   const service = createControlService({
     ledger,
     authenticate: (request) =>

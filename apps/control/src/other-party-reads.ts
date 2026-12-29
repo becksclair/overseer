@@ -134,7 +134,15 @@ export function toolsOnCall(options: {
       if (sourcesRead(outside) === "kept-out") return { kind: "denied", reason: SECRETS };
       if (isWeb(name)) return result;
       const data = APP_LISTS.has(name) ? openApps(outside.data) : outside.data;
-      return { ...outside, data: await withoutPhrase(data) };
+      const { images, ...words } = fieldsOf(data);
+      if (outside.source !== "phone_files" || images === undefined)
+        return { ...outside, data: await withoutPhrase(data) };
+      // A photo is bytes, in which there is no phrase to find, and scrubbing could break them.
+      const scrubbed = await withoutPhrase(words);
+      return {
+        ...outside,
+        data: typeof scrubbed === "string" ? scrubbed : { ...fieldsOf(scrubbed), images },
+      };
     },
   };
 }

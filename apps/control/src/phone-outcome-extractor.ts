@@ -78,6 +78,8 @@ export type PhoneOutcomeExtraction = Readonly<{
   learnedMemoryProvenance?: ProvenanceRecord;
   isVoicemail: boolean;
   hasVenueEvidence: boolean;
+  /** Nothing said what came of the call, or not by the venue's own words. */
+  isUnverified: boolean;
 }>;
 
 // Only fixed field labels can cross the public callback boundary.
@@ -1612,6 +1614,7 @@ export function extractSpeakerAttributedOutcome(
     ...(learnedMemoryProvenance ? { learnedMemoryProvenance } : {}),
     isVoicemail,
     hasVenueEvidence: lastPositiveVenueTurn >= 0 || venueAcceptedFacts.length > 0,
+    isUnverified: verdict === "unverified",
   };
 }
 

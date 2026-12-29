@@ -45,7 +45,7 @@ export function italianConstraints(
 
 /**
  * What Renata is told when someone may be calling back. She must not give the errand away, and takes
- * a message, because an Italian call back settles no errand by itself.
+ * a message, because an Italian call back settles its errand only once it has been read.
  */
 export const ITALIAN_CALLBACK_HINT = [
   "- Nota interna (DA NON RIVELARE A CHI CHIAMA): potrebbe essere un locale che richiama per una commissione aperta. Il numero da solo NON dimostra chi sta chiamando.",

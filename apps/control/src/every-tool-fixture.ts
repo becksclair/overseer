@@ -21,6 +21,7 @@ import { ownerFiles } from "./owner-reads.ts";
 import { bindPhoneCallTools } from "./phone-call-tools.ts";
 import { phoneContactsTool } from "./phone-contacts.ts";
 import { phoneTools } from "./phone-readings.ts";
+import { findPhoneFilesTool, openPhoneFileTool } from "./phone-files.ts";
 import { phoneTextsTool } from "./phone-texts.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import type { ControlServiceOptions } from "./service.ts";
@@ -88,7 +89,10 @@ export async function everyTool(onCleanup: (cleanup: () => unknown) => void) {
     });
     onCleanup(() => lane[Symbol.dispose]());
     void lane.start();
-    const memory = new HindsightIntegration({} as never, { database: ledger.database } as never);
+    const memory = new HindsightIntegration(
+      {} as never,
+      { database: ledger.database, captureDestination: () => null } as never,
+    );
     const subscription = {
       id: "subscription",
       plugin: "fixture",
@@ -100,7 +104,13 @@ export async function everyTool(onCleanup: (cleanup: () => unknown) => void) {
     return {
       codingWorkers: lane,
       ownerConnections: (current) => [
-        recorded([...Object.values(phoneTools), phoneTextsTool, phoneContactsTool]),
+        recorded([
+          ...Object.values(phoneTools),
+          phoneTextsTool,
+          phoneContactsTool,
+          findPhoneFilesTool,
+          openPhoneFileTool,
+        ]),
         recorded(ownerFiles(current, ledger, directory).tools),
         recorded(connectedReads(workers, {} as never, current).tools),
       ],
@@ -172,6 +182,7 @@ export async function everyTool(onCleanup: (cleanup: () => unknown) => void) {
       apparition: { callReadOnlyTool: never, callTool: never } as never,
       voiceScenes: () => ({ phoneActive: () => true, control: noted("scene") }) as never,
       showFiles: noted("files"),
+      saveToPhone: noted("save"),
       lookAtPhoneScreen: noted("screen"),
       ownerWeb: () => recorded(createPublicWebVerifyBinding({ ownerResearch: true }).tools),
       phoneCallBinding: (sessionId) =>

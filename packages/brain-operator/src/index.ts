@@ -5108,6 +5108,9 @@ function agentTools(
   };
   const definitions = binding.tools.map(buildDefinition);
   const adaptedByName = new Map<string, AgentTool>(definitions.map((tool) => [tool.name, tool]));
+  // What a tool says of itself can change during a run, as when a conversation leaves memory.
+  const isUpToDate = ({ name, description }: OperatorToolBinding["tools"][number]) =>
+    adaptedByName.get(name)?.description === description;
   let syncedNames = definitions.map((tool) => tool.name);
   const syncTools = observation
     ? undefined
@@ -5115,14 +5118,14 @@ function agentTools(
         const currentTools = binding.tools;
         if (
           currentTools.length === syncedNames.length &&
-          currentTools.every((tool, index) => tool.name === syncedNames[index])
+          currentTools.every((tool, index) => tool.name === syncedNames[index] && isUpToDate(tool))
         ) {
           return undefined;
         }
         const next: AgentTool[] = [];
         for (const tool of currentTools) {
           let existing = adaptedByName.get(tool.name);
-          if (!existing) {
+          if (!existing || !isUpToDate(tool)) {
             if (tool.name.startsWith("desktop_") || tool.name === OBSERVE) {
               continue;
             }
@@ -5177,7 +5180,7 @@ function toolResult(result: unknown, nonce: string): AgentToolResult | Promise<A
       typeof result.source === "string" && SOURCE.test(result.source) ? result.source : "unknown";
     if (source === COMPUTER_SOURCE) return toolText(ANSWER_LOST, true);
     const rawData = "data" in result ? result.data : null;
-    if (source === "node-repl" && isRecord(rawData) && Array.isArray(rawData.images)) {
+    if (WITH_PICTURES.has(source) && isRecord(rawData) && Array.isArray(rawData.images)) {
       const pictures: Picture[] = [];
       const images = rawData.images.map((image) => {
         if (
@@ -5227,12 +5230,15 @@ function argumentRefusal(content: AgentToolResult["content"]): string {
   return text.split("\n\nReceived arguments:")[0]!;
 }
 
+/** What gives back pictures for the model to see. Their bytes are no part of the text. */
+const WITH_PICTURES: ReadonlySet<string> = new Set(["node-repl", "phone_files"]);
+
 type Picture = Extract<ToolResult["content"][number], { type: "image" }>;
 
 const PICTURES_NOT_KEPT =
-  "[System update: The pictures of this result are not kept with it. To look at one again, emit it again.]";
+  "[System update: The pictures of this result are not kept with it. To look at one again, open or emit it again.]";
 const PICTURE_LEFT_OUT =
-  "[System update: A picture of this result is not shown in this request. To look at it again, emit it again.]";
+  "[System update: A picture of this result is not shown in this request. To look at it again, open or emit it again.]";
 /** Claude takes 32 MB and 100 pictures in one request. */
 const MAX_PICTURE_CHARS = 20_000_000;
 const MAX_PICTURES = 50;

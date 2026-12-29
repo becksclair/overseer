@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GIVE_UP_MS } from "@overseer/test-support";
-import { SCHEMA_VERSION } from "./ledger.ts";
+import { Ledger, SCHEMA_VERSION } from "./ledger.ts";
 import { migratePortableMcpGrants, PortableMcpGrants } from "./portable-mcp-grants.ts";
 
 function fixture() {
@@ -29,6 +29,9 @@ function fixture() {
       });
   }
   function list(...extra: string[]) {
+    return run(true, ...extra);
+  }
+  function run(isUntouched: boolean, ...extra: string[]) {
     const before = snapshot();
     const result = Bun.spawnSync(
       [
@@ -48,7 +51,7 @@ function fixture() {
         timeout: GIVE_UP_MS,
       },
     );
-    expect(snapshot()).toEqual(before);
+    if (isUntouched) expect(snapshot()).toEqual(before);
     const stderr = result.stderr.toString();
     expect(stderr).not.toContain(path);
     return { exit: result.exitCode, stdout: result.stdout.toString(), stderr };
@@ -56,6 +59,8 @@ function fixture() {
   return {
     path,
     list,
+    /** For a ledger with a log. A reader changes the shared memory beside it, or makes both files. */
+    listInUse: () => run(false),
     [Symbol.dispose]() {
       rmSync(home, { recursive: true, force: true });
     },
@@ -115,29 +120,40 @@ test("grants distinguishes a missing database from empty results and refuses inc
   expect(files.list()).toMatchObject({ exit: 1, stdout: "" });
 });
 
-test("grants rejects sidecars and WAL headers before SQLite can create or update shared memory", () => {
+const listed = (plugin: string) => ({
+  exit: 0,
+  stdout: expect.stringContaining(plugin),
+  stderr: "",
+});
+
+test("grants reads the ledger beside a running daemon, and after it ended or was killed", () => {
   using files = fixture();
-  {
-    using db = new Database(files.path, { create: true });
-    migratePortableMcpGrants(db);
-    db.exec("PRAGMA user_version = 38");
+  const daemon = new Ledger(files.path);
+  try {
+    const grants = new PortableMcpGrants(daemon.database);
+    grants.enable({ plugin: "early", server: "only" }, "private");
+    // This one is only in the log.
+    expect(files.listInUse()).toMatchObject(listed("early"));
+    // The daemon has just emptied it.
+    daemon.database.run("PRAGMA wal_checkpoint(TRUNCATE)");
+    expect(statSync(`${files.path}-wal`).size).toBe(0);
+    expect(files.listInUse()).toMatchObject(listed("early"));
+    grants.enable({ plugin: "next", server: "only" }, "private");
+    expect(files.listInUse()).toMatchObject(listed("next"));
+    // The daemon was killed here.
+    const left = files.path + ".left";
+    for (const suffix of ["", "-wal"]) copyFileSync(files.path + suffix, left + suffix);
+    grants.disable({ plugin: "early", server: "only" });
+    grants.enable({ plugin: "late", server: "only" }, "private");
+    daemon.close();
+
+    expect(files.listInUse()).toMatchObject(listed("late"));
+    for (const suffix of ["-wal", "-shm"]) rmSync(files.path + suffix, { force: true });
+    expect(files.listInUse()).toMatchObject(listed("late"));
+
+    for (const suffix of ["", "-wal"]) copyFileSync(left + suffix, files.path + suffix);
+    expect(files.listInUse()).toMatchObject(listed("early"));
+  } finally {
+    daemon.close();
   }
-  for (const suffix of ["-wal", "-shm", "-journal"]) {
-    writeFileSync(files.path + suffix, "existing");
-    expect(files.list()).toMatchObject({ exit: 1, stdout: "" });
-    rmSync(files.path + suffix);
-  }
-  using writer = new Database(files.path + ".source", { create: true });
-  writer.exec("PRAGMA journal_mode = WAL; PRAGMA user_version = 38");
-  migratePortableMcpGrants(writer);
-  writer.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-  new PortableMcpGrants(writer).enable({ plugin: "wal", server: "only" }, "private");
-  copyFileSync(files.path + ".source", files.path);
-  expect(files.list()).toMatchObject({
-    exit: 1,
-    stdout: "",
-    stderr: expect.stringContaining("WAL"),
-  });
-  copyFileSync(files.path + ".source-wal", files.path + "-wal");
-  expect(files.list()).toMatchObject({ exit: 1, stdout: "" });
 });

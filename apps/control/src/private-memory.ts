@@ -1,7 +1,9 @@
+import type { Database } from "bun:sqlite";
 import { isPrivatePersona } from "@overseer/personas";
 import { areNamed, type SourceLabel, type Sources } from "@overseer/protocol";
 import { isEligibleEpisodeText } from "./call-episodes.ts";
 import { isPhoneLineSession } from "./conversation-move.ts";
+import { EVENT_TASK, KEEPS_TASK_OUT } from "./main-conversation.ts";
 import { generationsSinceReset, goesOnStill } from "./operator-lanes.ts";
 import { hasSecretRequest } from "./secret-stretches.ts";
 import type { HindsightScope } from "./hindsight-receipts.ts";
@@ -52,3 +54,13 @@ export function isWithheldFromMemory(
     hasSecretRequest(ledger.database, sessionId, from, through)
   );
 }
+
+/** Whether the owner has kept this one request out of memory, or anything of it. */
+export const isTaskKeptOut = (database: Database, sessionId: string, taskId: string): boolean =>
+  database
+    .query(`
+      SELECT 1 FROM session_events hidden INDEXED BY session_events_kept_out
+      WHERE hidden.session_id = ? AND ${KEEPS_TASK_OUT("hidden")} AND ${EVENT_TASK("hidden")} = ?
+      LIMIT 1
+    `)
+    .get(sessionId, taskId) !== null;

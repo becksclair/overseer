@@ -761,9 +761,18 @@ export async function openLab(options: {
   before?: (database: string) => void;
   /** Who speaks to other people on the phone line. The keys she presses and her hanging up are kept. */
   phoneLinePersonaId?: string;
+  /** Hears of each push to a phone, which goes nowhere else. Without it none can be sent. */
+  pushes?: { url: string; port: number } | undefined;
 }) {
   const { root, evidence, personaId, zone, day, rehearsal, speechEagerness, programTool } = options;
-  const { connectors = [], clockOffsetMs, spend, refusesClaude, phoneLinePersonaId } = options;
+  const {
+    connectors = [],
+    clockOffsetMs,
+    spend,
+    pushes,
+    refusesClaude,
+    phoneLinePersonaId,
+  } = options;
   assertWall();
   const home = join(root, "h", crypto.randomUUID().slice(0, 8));
   const vault = join(home, "vault");
@@ -877,6 +886,7 @@ export async function openLab(options: {
       ...(spend ? ["--preload", join(import.meta.dir, "lab-spend-gate.ts")] : []),
       // After the gate, which what this one answers does not reach.
       ...(refusedKey ? ["--preload", join(import.meta.dir, "lab-refused-claude.ts")] : []),
+      ...(pushes ? ["--preload", join(import.meta.dir, "lab-phone-push.ts")] : []),
       "apps/control/src/main.ts",
     ];
     options.before?.(database);
@@ -890,6 +900,7 @@ export async function openLab(options: {
         ...connectors.map((connector) => connector.port),
         ...(rehearsal ? [Number(new URL(rehearsal.url("assistant")).port)] : []),
         ...(spend ? [spend.port] : []),
+        ...(pushes ? [pushes.port] : []),
       ],
       serves: [port],
       output: log.fd,
@@ -910,6 +921,7 @@ export async function openLab(options: {
         OVERSEER_DIAGNOSTICS: "1",
         ...(clockOffsetMs && { OVERSEER_LAB_CLOCK_OFFSET_MS: String(clockOffsetMs) }),
         ...(spend && { OVERSEER_LAB_SPEND_URL: spend.url }),
+        ...(pushes && { OVERSEER_LAB_PUSH_URL: pushes.url }),
         ...(refusedKey && {
           OVERSEER_ANTHROPIC_CREDENTIALS: refusedKey,
           OVERSEER_LAB_REFUSES_CLAUDE: "1",
@@ -1296,9 +1308,20 @@ export async function openLab(options: {
         changed(note, what, reaches);
         await writeNote(note, text);
       },
-      /** What the lab's phone sends of its texts or contacts, as the app does. */
-      fromPhone: (kind: "texts" | "contacts", update: object) =>
+      /** What the lab's phone sends of its texts, contacts or files, as the app does. */
+      fromPhone: (kind: "texts" | "contacts" | "files", update: object) =>
         request(`/v1/android/devices/self/${kind}`, "PUT", update, credential),
+      /** For a phone that hands over files too, whose bytes are no JSON. */
+      phone: { url: `${origin}/v1/android/devices/self`, credential },
+      /** Lets another phone be paired, such as an emulator, and woken as `lab-emulator`. */
+      async pairPhone(displayName: string, pair: (payload: string) => Promise<unknown>) {
+        const { payload } = await request<{ payload: string }>(
+          "/v1/android/enrollment-tickets",
+          "POST",
+          { origin: `https://127.0.0.1:${port}/`, displayName },
+        );
+        await pair(payload);
+      },
       /** The phone reads its calendar again and shares the whole of it, as on every change. */
       setCalendar(events: readonly LabEvent[], what: string, reaches: string[][]) {
         changed("deviceCalendar", what, reaches);
@@ -1498,6 +1521,22 @@ export async function openLab(options: {
           });
       },
 
+      /** The tools that she and her workers called since a moment, in order. */
+      callsSince(since: number) {
+        using ledger = labDatabase(database);
+        return ledger
+          .query<{ name: string; input: string }, [string]>(`
+            SELECT part.value ->> '$.name' AS name, part.value ->> '$.arguments' AS input
+            FROM brain_transcript_entries AS entry, json_each(
+              iif(json_type(entry.payload, '$.message.content') = 'array', entry.payload, '{}'),
+              '$.message.content'
+            ) AS part
+            WHERE entry.kind = 'message' AND entry.committed_at >= ?
+              AND part.value ->> '$.type' = 'toolCall'
+            ORDER BY entry.committed_at
+          `)
+          .all(new Date(since).toISOString());
+      },
       /** The owner types to her, with no call up. */
       chat: openChat,
       async turnOffOwnWriting() {
