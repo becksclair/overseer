@@ -341,6 +341,54 @@ describe("what an Italian venue said", () => {
     }
   });
 
+  test("the owner reads what was said in the order it was said, so a correction comes last", () => {
+    for (const [first, asked, last, stated] of [
+      [
+        "No, aspetti, per venerdì alle nove non ho posto, solo alle otto.",
+        "E in terrazza?",
+        "In terrazza sì, le confermo il tavolo per due alle nove.",
+        { date: 0, etaOrTime: 2 },
+      ],
+      [
+        "Il pezzo costa ottanta euro.",
+        "Ottanta euro con il montaggio?",
+        "No, montato sono centoventi. Allora confermo.",
+        { price: 0 },
+      ],
+    ] as const) {
+      const turns = [first, asked, last];
+      for (const review of [
+        { verdict: "agreed", commitment: "made" },
+        { verdict: "answered", commitment: "none" },
+        { verdict: "declined", commitment: "none" },
+        { verdict: "callback", commitment: "none" },
+        { verdict: "changed", commitment: "possible" },
+      ] as const) {
+        const { notes } = extractSpeakerAttributedOutcome(
+          turns.map(
+            (text, i) =>
+              ({
+                type: i === 1 ? "AssistantTurnFinal" : "UserTurnFinal",
+                payload: { turnId: `voice:${i}`, text },
+              }) as Parameters<typeof extractSpeakerAttributedOutcome>[0][number],
+          ),
+          true,
+          {
+            ...context,
+            mandate: { action: "transaction", requested: ["date", "etaOrTime", "price"] },
+            review: { evidence: 2, supportingTurns: [2, 0], stated, ...review } as Review,
+          },
+        );
+        expect(notes.indexOf(first)).toBeGreaterThanOrEqual(0);
+        expect(notes.indexOf(last)).toBeGreaterThan(notes.indexOf(first));
+        expect(notes.split(first)).toHaveLength(2);
+        expect(notes.split(last)).toHaveLength(2);
+        if (review.verdict === "agreed")
+          expect(notes).toEndWith(`Venue: “${first}” Assistant: “${asked}” Venue: “${last}”`);
+      }
+    }
+  });
+
   const awaited = (callbackWithin?: number) =>
     outcomeOf(["Il codice è 4702. La richiamo tra venti minuti."], {
       verdict: "callback",

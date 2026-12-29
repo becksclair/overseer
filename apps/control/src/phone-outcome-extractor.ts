@@ -759,6 +759,9 @@ export function conditionCandidates(
   return conditions;
 }
 
+/** Live transcription can start a turn with the punctuation of the previous one. */
+const wordsOf = ({ text }: TranscriptTurn) => text.replace(/^[\s.,;…]+/u, "");
+
 const plainCode = (text = "") => text.toUpperCase().replaceAll(/[^A-Z0-9]/gu, "");
 
 type KnownCodes = Pick<
@@ -1371,22 +1374,28 @@ export function extractSpeakerAttributedOutcome(
       .join(" · ");
   }
 
-  /** Everything the review relied on in an Italian call. Patterns read only the other languages. */
-  const reliedOn =
-    isItalian && classification !== "failed" && classification !== "unanswered"
-      ? [
-          ...new Set([
-            ...(evidence ? [evidence.turnIndex] : []),
-            ...(review?.supportingTurns ?? []),
-            ...selectedConditions.map((condition) => condition.turn),
-            ...statedTurns,
-          ]),
-        ]
-          .toSorted((a, b) => a - b)
-          .flatMap((i) =>
-            turns[i]?.speaker === "venue" ? [turns[i].text.replace(/^[\s.,;…]+/u, "")] : [],
-          )
-      : [];
+  /**
+   * Everything the review relied on in an Italian call, where no pattern reads a price, a time or a
+   * code. It stays in the order it was said, because what comes last is what holds.
+   */
+  const relied = new Set<number>();
+  if (isItalian && classification !== "failed" && classification !== "unanswered") {
+    for (const turn of [
+      ...(review?.supportingTurns ?? []),
+      ...selectedConditions.map((condition) => condition.turn),
+      ...statedTurns,
+    ])
+      if (turns[turn]?.speaker === "venue") relied.add(turn);
+    if (evidence) {
+      relied.add(evidence.turnIndex);
+      // A bare "yes" means little without what was read back to them.
+      if (
+        turns[evidence.turnIndex - 1]?.speaker === "assistant" &&
+        (concern || verdict === "agreed")
+      )
+        relied.add(evidence.turnIndex - 1);
+    }
+  }
   // The open question has its own line in every summary, so notes never repeat it.
   const notesParts: string[] = [];
   const venueQuotes = (label = "Venue") => {
@@ -1394,13 +1403,19 @@ export function extractSpeakerAttributedOutcome(
     if (evidence?.speaker === "venue") chosen.add(evidence.turnIndex);
     const venue = turns.filter((t) => t.speaker === "venue");
     const material = venue.filter((t) => chosen.has(t.turnIndex));
-    const quotes = (material.length ? material : venue.slice(-1)).map(
-      // Live transcription can start a turn with the punctuation of the previous one.
-      (t) => t.text.replace(/^[\s.,;…]+/u, ""),
-    );
+    const quotes = (material.length ? material : venue.slice(-1)).map(wordsOf);
     return quotes.length ? `${label}: “${quotes.join("” · “")}”` : undefined;
   };
-  if (
+  if (relied.size) {
+    if (verdict === "agreed") notesParts.push("The venue confirmed the requested action.");
+    for (const turn of turns)
+      if (relied.has(turn.turnIndex))
+        notesParts.push(`${turn.speaker === "venue" ? "Venue" : "Assistant"}: “${wordsOf(turn)}”`);
+    if (verdict === "answered" && classification !== "uncertain")
+      notesParts.push("Information only. No new commitment.");
+    if (classification === "declined" && nothingAgreed)
+      notesParts.push("Nothing was agreed, booked or ordered on this call.");
+  } else if (
     concern ||
     unchecked ||
     verdict === "changed" ||
@@ -1478,18 +1493,15 @@ export function extractSpeakerAttributedOutcome(
   } else if (classification === "declined" && latestDeclineText) {
     notesParts.push(venueQuotes("Venue declined")!);
     if (nothingAgreed) notesParts.push("Nothing was agreed, booked or ordered on this call.");
-  } else if (turns.length > 0 && !reliedOn.length) {
+  } else if (turns.length > 0) {
     const tail = turns
       .slice(-3)
       .map((t) => `${t.speaker === "venue" ? "Venue" : "Assistant"}: ${t.text}`)
       .join(" | ");
     notesParts.push(truncateChars(tail, 320));
-  } else if (!reliedOn.length) {
+  } else {
     notesParts.push("Call finished.");
   }
-  // Charges, limits and answers that no field holds are only in the venue's own words.
-  const unquoted = reliedOn.filter((text) => !notesParts.some((note) => note.includes(text)));
-  if (unquoted.length) notesParts.push(`Venue: “${unquoted.join("” · “")}”`);
 
   const spanish = context.language === "es-ES";
   const codeNotes = [
