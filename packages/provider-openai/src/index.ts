@@ -4317,9 +4317,13 @@ export class OpenAiLiveGateway {
                     }
                   : undefined,
               ),
-        ...results.flatMap(({ text, isPartial, isUnheard, whole }, index) => {
+        ...results.flatMap(({ text, isPartial, isPrivate, isUnheard, whole }, index) => {
           const marker = isPartial ? `${prompts.partialResultMarker} ` : "";
           const all = () => worded(`${marker}${cut(text, resultRoom)}`);
+          if (isPrivate)
+            return this.isExternalPhone(call)
+              ? prompts.compactionPrivateFailure(index, all())
+              : prompts.compactionResultUnheard(index, all());
           if (!isUnheard) return prompts.compactionResultTold(index, all());
           if (!whole) return prompts.compactionResultUnheard(index, all());
           // Shows some of every part, so that none is missing without a word.
@@ -13314,6 +13318,7 @@ export class OpenAiLiveGateway {
       const kept: KeptResult = {
         text: result,
         isPartial: output.status === "partial",
+        isPrivate: privately !== undefined,
         isPending: input.isPending,
       };
       if (answer) {
@@ -13335,7 +13340,7 @@ export class OpenAiLiveGateway {
     const deliverFailure = (failure: string) => {
       const before = finishedParts && outputPrompts.finishedBefore(finishedParts);
       if (privately) {
-        const what = [before, privately.what].filter(Boolean).join("\n\n");
+        const what = [privately.what, before].filter(Boolean).join("\n\n");
         deliverResult(spoken(what), privately.howToTreatIt);
         return told(what);
       }

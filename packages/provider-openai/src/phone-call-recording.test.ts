@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import {
   AcknowledgementFailed,
+  APPEND_TOKENS,
   HeldByWork,
   openAiPrompts,
   OpenAiLiveGateway,
@@ -1023,6 +1024,57 @@ describe("direct phone-call function events", () => {
       const given = socket.sent.slice(before).map(({ content }) => String(content));
       expect(given.join(" ")).toContain(what);
       expect(given.join(" ")).not.toMatch(/Tell her|Phone call handoff/u);
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  test.each([
+    ["en", false, false],
+    ["en", false, true],
+    ["en", true, false],
+    ["en", true, true],
+    ["es-ES", false, false],
+    ["es-ES", false, true],
+    ["es-ES", true, false],
+    ["es-ES", true, true],
+  ] as const)(
+    "says whole in the part that makes her speak that it is private (%s, busy %p, reason %p)",
+    (locale, isBusy, hasReason) => {
+      const { functionOutput, keepOffLine } = openAiPrompts(locale);
+      const last = functionOutput.lastPart(10_000, keepOffLine({ isBusy, hasReason }));
+      expect(new TextEncoder().encode(last).length).toBeLessThanOrEqual(APPEND_TOKENS);
+    },
+  );
+
+  test("restates it as private once the call was compacted, also with what had come in", async () => {
+    const { gateway, socket, told } = await handOver({ activeTask: () => task });
+    try {
+      await gateway.sendFunctionOutput({
+        voiceSessionId: "sess-phone",
+        providerSessionId: "live_phone_1",
+        providerCallId: "del-failed",
+        output: { status: "failed", message: reason, finishedParts: "The table is at eight." },
+      });
+      expect(told().at(-1)).toEndWith(forHerOnly({ outcome: "failed", reason }, true).how);
+      for (const usage_ratio of [0.92, 0.31])
+        socket.emit({
+          type: "session.usage.updated",
+          usage: { seconds: 60 },
+          context_window: { usage_ratio },
+        });
+      const restated = () =>
+        socket.sent.flatMap(({ type, content }) =>
+          type === "session.instructions.append" && String(content).includes(reason)
+            ? [String(content)]
+            : [],
+        );
+      await until(() => restated().length > 0);
+      const { what } = forHerOnly({ outcome: "failed", reason });
+      const { compactionPrivateFailure } = openAiPrompts("en");
+      expect(restated().join()).toContain(compactionPrivateFailure(0, what));
+      expect(restated().join()).toContain("The table is at eight.");
+      expect(restated().join()).not.toContain("she was told");
     } finally {
       gateway.closeAll();
     }

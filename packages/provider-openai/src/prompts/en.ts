@@ -318,6 +318,8 @@ export type OpenAiLivePrompts = {
   readonly compactionNoWork: (waiting?: { state: WaitingStatus; instruction: string }) => string;
   readonly compactionResultTold: (index: number, result: string) => string;
   readonly compactionResultUnheard: (index: number, result: string) => string;
+  /** What came to nothing behind a call with somebody else, who was told nothing of it. */
+  readonly compactionPrivateFailure: (index: number, failure: string) => string;
   /** How many more results there are that they may not have heard. */
   readonly compactionOthersUnheard: (count: number) => string;
   /** Oldest first. `leftOut` did not fit. */
@@ -358,7 +360,10 @@ export type OpenAiLivePrompts = {
   readonly notStartedYet: string;
   /** What became of work behind a call with somebody else. `keepOffLine` goes after it. */
   readonly callWorkFailed: (failure: CallWorkFailure) => string;
-  /** `isBusy`: other work of the call still runs, and may yet bring what they wait for. */
+  /**
+   * `isBusy`: other work of the call still runs, and may yet bring what they wait for. It has to fit
+   * into the last part of a long note, as that is what makes her speak.
+   */
   readonly keepOffLine: (state: { isBusy: boolean; hasReason: boolean }) => string;
   readonly delegateHeldByApproval: (isElsewhere: boolean) => string;
   readonly workStarted: string;
@@ -844,6 +849,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   compactionResultTold: (index, result) => `Result ${index + 1} she was told: ${result}`,
   compactionResultUnheard: (index, result) =>
     `Result ${index + 1} she may not have heard: ${result}`,
+  compactionPrivateFailure: (index, failure) =>
+    `Result ${index + 1} is only for you, so tell the person on the line nothing of it: ${failure}`,
   compactionOthersUnheard: (count) =>
     `Not listed here: ${count} more ${count === 1 ? "result" : "results"} she may not have heard.`,
   compactionUpdates: (updates, leftOut) =>
@@ -1119,7 +1126,7 @@ speech>>>`,
       }[outcome]
     }${reason ? ` The reason given: ${reason}` : ""}`,
   keepOffLine: ({ isBusy, hasReason }) =>
-    `This is only for you. The person on the line knows nothing of the work behind this call, so tell them nothing of it or of its failure. Go on with the call, and don't call anything done that depended on it. ${isBusy ? "Other work of this call is still going on, so if they are waiting for something, ask them for a moment." : "If they are waiting for it, say only that you can't do it right now."}${hasReason ? " If the reason says that the owner has their message, you can tell them that." : ""}`,
+    `This is only for you: tell the person on the line nothing of this work or its failure${hasReason ? ", except that the owner has their message if the reason says so" : ""}. Go on with the call, and call nothing done that depended on it. ${isBusy ? "Other work of this call still runs, so if they are waiting, ask them for a moment." : "If they are waiting for it, say only that you can't do it right now."}`,
   notStartedYet: "Nothing has been started for this so far.",
   delegateHeldByApproval: (isElsewhere) =>
     `That request could not be started, because earlier work is waiting for her approval on a card. ${isElsewhere ? "Because of a secret, the card opens only on the device she asked from, not on this one" : "The card is in the conversation on the device she is using, too"}. Tell her so in a few words, and that she can ask again once she has answered it.`,

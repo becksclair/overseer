@@ -428,6 +428,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     `Resultado ${index + 1} que ya se le comunicó: ${result}`,
   compactionResultUnheard: (index, result) =>
     `Resultado ${index + 1} que quizá no ha oído: ${result}`,
+  compactionPrivateFailure: (index, failure) =>
+    `El resultado ${index + 1} es solo para ti; a quien está al teléfono no le digas nada de él: ${failure}`,
   compactionOthersUnheard: (count) =>
     count === 1
       ? "Falta aquí 1 resultado más que quizá no ha oído."
@@ -695,7 +697,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
       }[outcome]
     }${reason ? ` El motivo que consta: ${reason}` : ""}`,
   keepOffLine: ({ isBusy, hasReason }) =>
-    `Esto es solo para ti. Quien está al teléfono no sabe nada del trabajo que hay detrás de esta llamada, así que no le hables de él ni de que ha fallado. Sigue con la llamada y no digas que está hecho nada que dependiera de ello. ${isBusy ? "Aún hay otro trabajo de esta llamada en marcha, así que, si están esperando algo, pide un momento." : "Si lo están esperando, di solo que ahora mismo no puedes hacerlo."}${hasReason ? " Si el motivo dice que la persona titular tiene su mensaje, puedes decírselo." : ""}`,
+    `Esto es solo para ti: a quien está al teléfono no le hables de este trabajo ni de que ha fallado${hasReason ? ", salvo que su mensaje ya ha llegado, si el motivo lo dice" : ""}. Sigue con la llamada y no des por hecho nada que dependiera de ello. ${isBusy ? "Aún hay otro trabajo en marcha: si están esperando, pide un momento." : "Si lo están esperando, di solo que ahora mismo no puedes."}`,
   notStartedYet: "De momento no se ha iniciado nada para esto.",
   delegateHeldByApproval: (isElsewhere) =>
     `Esa petición no se ha podido iniciar, porque un trabajo anterior espera su aprobación en una tarjeta. ${isElsewhere ? "Por un secreto, la tarjeta solo se abre en el dispositivo desde el que lo pidió, no en este" : "La tarjeta está también en la conversación del dispositivo que está usando"}. Díselo en pocas palabras y que puede volver a pedirlo cuando la haya respondido.`,
