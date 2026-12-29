@@ -93,7 +93,9 @@ export const isSharedEvent = (event: string, leg: string, keepsOut: (hidden: str
  * asks for it. Only the legs that are being deleted are gone for them too, and what an objective
  * works out stays in its own place. The phone line and public personas have no leg.
  */
-export const isShownLeg = (leg: string) => `${leg}.kind <> 'objective' AND NOT EXISTS (
+export const isShownLeg = (leg: string) => `${leg}.kind <> 'objective' AND ${isKeptLeg(leg)}`;
+/** Of an objective too. */
+export const isKeptLeg = (leg: string) => `NOT EXISTS (
   SELECT 1 FROM deletion_operation_sessions frozen
   JOIN deletion_operations o ON o.deletion_operation_id = frozen.deletion_operation_id
   WHERE frozen.session_id = ${leg}.session_id AND o.state <> 'finalized')`;
@@ -289,6 +291,10 @@ export function hasLegs(database: Database): boolean {
   if (isThere) withLegs.add(database);
   return isThere;
 }
+
+export const isLeg = (database: Database, sessionId: string): boolean =>
+  hasLegs(database) &&
+  database.query("SELECT 1 FROM conversation_legs WHERE session_id = ?").get(sessionId) !== null;
 
 /**
  * The conversation whose other legs this session may read, if any. A phone revoked a moment ago

@@ -58,6 +58,7 @@ import {
   tableExists,
 } from "./main-conversation.ts";
 import { fingerprint } from "./portable-mcp-target.ts";
+import { recordChanged } from "./request-changes.ts";
 import { noteWork } from "./requests.ts";
 import { recordedSources } from "./source-labels.ts";
 import { upcomingSlots } from "./reminders.ts";
@@ -1392,6 +1393,13 @@ function saveObjective(database: Database, changed: Objective): Objective {
   writePointer(database, objective);
   alarms.get(database)?.follow(objective);
   announce(database, id);
+  // One that was merged into it stands as it does.
+  for (const { one } of database
+    .query<{ one: string }, [string]>(
+      "SELECT ?1 AS one UNION SELECT objective_id FROM objectives WHERE body ->> '$.mergedInto' = ?1",
+    )
+    .all(id))
+    recordChanged(database, { kind: "objective", id: one });
   return objective;
 }
 

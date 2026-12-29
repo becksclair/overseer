@@ -442,6 +442,16 @@ const writtenReply = (eventId: string, at: number, text: string) => ({
   payload: { text },
 });
 
+/** A request on the card of a call, with the message of the chat that answered it. */
+const requestOnCard = (eventId: string, isTold: boolean) => ({
+  id: eventId,
+  state: "done",
+  isTold,
+  results: [{ at: new Date(9_000).toISOString(), by: "answer", isTold, eventIds: [eventId] }],
+  made: [],
+  lookedAt: [],
+});
+
 test("the chat after a call keeps questions written during it unless the call card took them", async () => {
   const record = {
     scenario: "held-out",
@@ -488,7 +498,8 @@ test("the chat after a call keeps questions written during it unless the call ca
       legs: [],
       startedAt: new Date(1_000).toISOString(),
       endedAt: new Date(20_000).toISOString(),
-      answers: [{ eventIds: ["known"] }],
+      // What they have not heard stands open on the card.
+      requests: [requestOnCard("known", true), requestOnCard("open", false)],
     },
   ];
   // On the live line only the call record may know when they hung up.

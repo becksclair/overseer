@@ -7,7 +7,12 @@
  */
 import type { EventEnvelope, SessionCall } from "../packages/protocol/src/index.ts";
 import { createChatProjection } from "../packages/ui/src/chat-events.ts";
-import { withCallCards, type IdentifiedRow } from "../packages/ui/src/chat/model.ts";
+import {
+  type IdentifiedRow,
+  latestResults,
+  standsOpen,
+  withCallCards,
+} from "../packages/ui/src/chat/model.ts";
 import type { AwarenessCheck } from "./live-awareness-checks.ts";
 import { askModel, REHEARSAL_MODEL } from "./voice-rehearsal.ts";
 
@@ -130,7 +135,7 @@ export function wasSent(spoken: readonly SpokenLine[], line: number, sentAt = Na
 }
 
 /**
- * A result or a failure in the chat. `inCard` is one that the call card holds instead, and `given`
+ * A result or a failure in the chat. `inCard` is one that only an opened card shows, and `given`
  * is when her voice was given it, where the log shows that. From `givenFrom` she can have had it.
  */
 export type ChatMessage = {
@@ -164,7 +169,8 @@ export type JobFacts = {
 
 /**
  * The assistant's messages as the chat shows them after the call, by the same code that draws it. A
- * spoken turn belongs to the call card. So does anything else that the product decides to keep there.
+ * spoken turn belongs to the call card. So does anything else that the product decides to keep there,
+ * unless it stands open on the card for them to read.
  */
 export function chatMessages(
   events: readonly EventEnvelope[],
@@ -172,11 +178,17 @@ export function chatMessages(
 ): ChatMessage[] {
   const projection = createChatProjection();
   const rows = events.flatMap((event) => projection.rows(event) as IdentifiedRow[]);
-  const outside = new Set<unknown>(withCallCards(rows, calls));
+  const shown = new Set<unknown>();
+  for (const entry of withCallCards(rows, calls)) {
+    shown.add(entry);
+    if ("kind" in entry && entry.kind === "call")
+      for (const result of entry.requests.filter(standsOpen).flatMap(latestResults))
+        for (const row of result.rows) shown.add(row);
+  }
   return rows
     .filter(({ role }) => role === "assistant" || role === "error")
     .map((row) => {
-      const message: ChatMessage = { text: row.text, inCard: !outside.has(row) };
+      const message: ChatMessage = { text: row.text, inCard: !shown.has(row) };
       if (row.createdAt) message.at = Date.parse(row.createdAt);
       return message;
     });

@@ -4,7 +4,7 @@
  */
 import type { Database } from "bun:sqlite";
 import { isParkedQuestionId, type ObjectiveState, type PhoneErrandState } from "@overseer/protocol";
-import { awaitsCodingEnd, isCodingAsking } from "./coding-ends.ts";
+import { awaitsCodingEnd, codingQuestions, isCodingAsking, questionText } from "./coding-ends.ts";
 import { openTaskRequest } from "./ledger-projections.ts";
 import type { TaskDispatchState } from "./ledger.ts";
 import { tableExists } from "./main-conversation.ts";
@@ -320,6 +320,25 @@ function readObjective(database: Database, id: string): WorkRecord | undefined {
     endedAt: row.endedAt,
   };
   return { at: row.createdAt, sessionId: row.askedIn ?? undefined, state, endedAt };
+}
+
+/** What this needs to know from the owner now, if it asks that in words and not with a card. */
+export function questionOf(database: Database, work: Work): string | undefined {
+  switch (work.kind) {
+    case "task": {
+      const event = openTaskRequest(database, work.sessionId, work.id)?.event;
+      return event?.type === "TaskQuestion" ? event.payload.prompt : undefined;
+    }
+    case "coding":
+      return codingQuestions(database, work.id).map(questionText).join("\n\n");
+    case "objective":
+      return database
+        .query<{ text: string }, [string]>(`
+          SELECT body ->> '$.waitingFor.text' AS text FROM objectives
+          WHERE objective_id = ? AND body ->> '$.waitingFor.kind' = 'owner'
+        `)
+        .get(work.id)?.text;
+  }
 }
 
 /** Those that take an answer of the owner's wait for one, also after a call that settled only a part. */

@@ -1140,7 +1140,8 @@ dialog.chat-asset-card:modal .chat-block-toolbar {
 .chat-call-answers > li {
   border-top: 1px solid var(--t3-border);
 }
-.chat-timeline .chat-call-answers > li > button {
+.chat-timeline .chat-call-answers > li > button,
+.chat-call-request {
   display: flex;
   align-items: flex-start;
   justify-content: flex-start;
@@ -1166,6 +1167,24 @@ dialog.chat-asset-card:modal .chat-block-toolbar {
 }
 .chat-call-answers > li > button[aria-expanded="true"] > svg {
   transform: rotate(90deg);
+}
+/* In line with those that can be opened. */
+.chat-call-request {
+  box-sizing: border-box;
+  padding-inline-start: 2.35rem;
+}
+.chat-call-state {
+  flex: none;
+  color: var(--t3-foreground-muted);
+  font-size: 0.8125rem;
+  line-height: calc(1.4 * 0.9375rem);
+}
+[data-state="waiting"] > * > .chat-call-state {
+  color: var(--t3-primary-text);
+  font-weight: 600;
+}
+[data-state="failed"] > * > .chat-call-state {
+  color: var(--t3-danger-foreground);
 }
 /* The request and the first words share one place, so that the request can always be measured. */
 .chat-call-line {
@@ -1204,9 +1223,76 @@ button[aria-expanded="true"] .chat-call-asked {
 .chat-call-answer .chat-prose > ul {
   list-style-type: disc;
 }
-.chat-timeline .chat-call-all {
+.chat-call-answer .chat-call-note {
+  padding: 0;
+}
+.chat-call-asks {
+  margin: 0;
+  color: var(--t3-foreground);
+  font-size: 0.9375rem;
+  font-weight: 600;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.chat-call-made {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  margin: 0;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--t3-border);
+  border-radius: 0.7rem;
+  color: var(--t3-foreground);
+  font-size: 0.9375rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.chat-call-made strong {
+  font-weight: 600;
+}
+.chat-call-made span {
+  white-space: pre-line;
+}
+.chat-call-made[data-gone] :is(strong, span) {
+  color: var(--t3-foreground-muted);
+}
+.chat-call-result {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: 0;
+}
+:is(.chat-call-result, .chat-call-made) > small {
+  color: var(--t3-foreground-muted);
+  font-size: 0.8125rem;
+}
+.chat-call-earlier > summary {
+  min-height: 2.75rem;
+  align-content: center;
+  color: var(--t3-primary-text);
+  font-size: 0.875rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.chat-call-earlier[open] {
+  display: grid;
+  gap: 0.8rem;
+}
+.chat-timeline :is(.chat-call-all, .chat-call-jump) {
   color: var(--t3-primary-text);
   font-weight: 600;
+}
+.chat-timeline .chat-call-jump {
+  align-self: flex-start;
+  min-height: 2.75rem;
+  margin: -0.35rem -0.6rem;
+  padding-inline: 0.6rem;
+  font-size: 0.9375rem;
 }
 
 /* The transcript covers the chat, which stays laid out beneath it at its own scroll position. */

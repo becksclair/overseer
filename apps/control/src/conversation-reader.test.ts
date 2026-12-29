@@ -17,6 +17,7 @@ import {
 import {
   askForSecret,
   connectCall,
+  toldOn,
   conversationReader,
   converse,
   countReads,
@@ -41,7 +42,10 @@ import {
   startSession,
 } from "./main-conversation-fixture.ts";
 import { limitCall } from "./call-limits.ts";
-import { recordSources } from "./source-labels.ts";
+import type { Work } from "./request-work.ts";
+import { noteMade, noteReceipt, noteWork } from "./requests.ts";
+import { helperSource, recordSources } from "./source-labels.ts";
+import { WorkerResultStore } from "./worker-results.ts";
 
 const directories = temporaryDirectories("overseer-conversation-");
 const DESKTOP: Reader = {};
@@ -557,7 +561,7 @@ describe("calls", () => {
     const answers = () => {
       const page = conversationReader(ledger).page(DESKTOP);
       return [
-        page.calls.flatMap(({ call }) => call.answers ?? []),
+        page.calls.flatMap(({ call }) => toldOn(call) ?? []),
         new CallRecords(ledger.database).given("desk-one", ["call"]).map(({ text }) => text),
       ];
     };
@@ -767,6 +771,49 @@ const shownTo = (conversation: ConversationReader, reader: Reader) => {
   };
 };
 
+/** One that was asked for on the call of `openSecret`. Nobody recorded what it has read. */
+function ask(taskId: string) {
+  append(ledger, "desk-one", { type: "TaskAccepted", taskId, payload: { title: taskId } });
+  return onCall(taskId);
+}
+function onCall(taskId: string, sessionId = "desk-one"): Work {
+  delegate(ledger, sessionId, "call", taskId);
+  return { kind: "task", id: taskId, sessionId };
+}
+/** A request on a call with nothing secret in its leg. */
+function openCall() {
+  startLegs(ledger);
+  connectCall(ledger, "desk-one", "call", at(1));
+  const free = exchange(ledger, "desk-one", "The weather?", "Sunny.");
+  recordSources(ledger.database, "desk-one", free, [{ kind: "web" }]);
+  return { free, task: onCall(free) };
+}
+/** Has a helper answer for a task, which reads the web for it and what else is named. */
+function helped(agentId: string, task: Work, ...read: Parameters<typeof recordSources>[3][]) {
+  const helper = {
+    agentId,
+    voiceSessionId: "desk-one",
+    threadGeneration: ledger.operatorGeneration("desk-one")!.threadGeneration,
+  };
+  ledger.subagents.create({
+    ...helper,
+    taskName: agentId,
+    agentType: "general",
+    plugins: [],
+    model: { instanceId: "test", model: "test-model", options: [] },
+    taskId: task.id,
+  });
+  const helpers = new WorkerResultStore(ledger.database);
+  const run = helpers.begin(helper, { taskId: task.id });
+  for (const sources of [[{ kind: "web" }] as const, ...read])
+    recordSources(ledger.database, "desk-one", helperSource(agentId), sources as never);
+  helpers.file(run, { outcome: "answered", decision: "Sunny", reference: "the web" }, []);
+}
+const rowsOf = (reader: Reader) => {
+  const { calls } = conversationReader(ledger).page(reader);
+  return calls[0]!.call.requests?.map(({ words }) => words) ?? [];
+};
+
 describe("after a secret was opened in a leg", () => {
   test("its own device shows all of it, the others what is known to be free of it", () => {
     const { free, secret, show } = openSecret();
@@ -919,6 +966,140 @@ describe("after a secret was opened in a leg", () => {
     // The weather is three events. The door code comes right after it.
     const [first] = conversation.page(PHONE_READER).events;
     expect(conversation.readThrough(PHONE_READER, "desk-one", 99)).toBe(first!.sequence + 2);
+  });
+
+  describe("a request on the card of a call", () => {
+    test("is kept back as a whole while something that it says may hold the secret", () => {
+      const { free, secret, show } = openSecret();
+      const draft = { kind: "draft", plugin: "mail", id: "1" } as const;
+      onCall(free);
+      onCall(secret);
+      // Nothing came of this one, but its words and its draft are of a call that has the secret.
+      noteMade(ledger.database, ask("nothing yet"), draft);
+      const all = [free, secret, "nothing yet"];
+      expect(rowsOf(PHONE_READER)).toEqual(all);
+
+      show();
+      expect(rowsOf(DESKTOP)).toEqual(all);
+      expect(rowsOf(PHONE_READER)).toEqual([free]);
+    });
+
+    test("is shown with what a helper found that is known to be free of it", () => {
+      const { free, show } = openSecret();
+      const task = onCall(free);
+      helped("weather", task);
+      show();
+      expect(rowsOf(PHONE_READER)).toEqual([free]);
+      const [{ call }] = conversationReader(ledger).page(PHONE_READER).calls as [
+        ConversationPage["calls"][number],
+      ];
+      expect(call.requests![0]!.results.map(({ by }) => by).toSorted()).toEqual([
+        "answer",
+        "helper",
+      ]);
+
+      // What this one has read is not all known.
+      helped("codes", task, "kept-out");
+      expect(rowsOf(PHONE_READER)).toEqual([]);
+      expect(rowsOf(DESKTOP)).toEqual([free]);
+    });
+
+    test("goes with a draft that another one wrote the secret into", () => {
+      const { free, secret, show } = openSecret();
+      const draft = { kind: "draft", plugin: "mail", id: "1" } as const;
+      noteMade(ledger.database, onCall(free), draft);
+      show();
+      expect(rowsOf(PHONE_READER)).toEqual([free]);
+      noteMade(ledger.database, onCall(secret), draft);
+      expect(rowsOf(PHONE_READER)).toEqual([]);
+      expect(rowsOf(DESKTOP)).toEqual([free, secret]);
+    });
+
+    test("is kept back also on a call of which nothing else is", () => {
+      const { free, task } = openCall();
+      ledger.conversation.withhold("desk-one");
+      expect(rowsOf(PHONE_READER)).toEqual([free]);
+      helped("codes", task, "kept-out");
+      expect(rowsOf(PHONE_READER)).toEqual([]);
+      expect(rowsOf(DESKTOP)).toEqual([free]);
+    });
+
+    /** What another session can do for a request, each of which its row then has the words of. */
+    const ways = {
+      "wrote to its draft": (task: Work, other: Work) => {
+        for (const by of [task, other])
+          noteMade(ledger.database, by, { kind: "draft", plugin: "mail", id: "1" });
+      },
+      "went on with it": (task: Work, other: Work) => noteWork(ledger.database, other, task),
+      "had words for its helper": (task: Work, other: Work) => {
+        helped("weather", task);
+        noteReceipt(ledger.database, ledger.requests.of(task)[0]!.id, "change", {
+          to: { kind: "helper", id: "weather" },
+          turn: `accepted:${other.id}`,
+        });
+      },
+    };
+    const sessions = [
+      { from: "desk-two", other: PHONE_READER, own: DESKTOP },
+      { from: "phone-one", other: DESKTOP, own: PHONE_READER },
+    ];
+    describe.each(Object.entries(ways))("on which a session that opened a secret %s", (_, goOn) => {
+      test.each(sessions)("is kept from the other devices ($from)", ({ from, other, own }) => {
+        const { free, task } = openCall();
+        const later = exchange(ledger, from, "Put the door code in", "It says 1234.");
+        goOn(task, onCall(later, from));
+        const conversation = conversationReader(ledger);
+        const { through } = conversation.page(other);
+        const [{ call }] = conversation.page(own).calls as [ConversationPage["calls"][number]];
+        /** By each way that a card gets to a device. */
+        const rows = (reader: Reader) =>
+          [
+            conversation.page(reader).calls[0]!.call,
+            conversation.call(reader, "desk-one", "call")!,
+            ...conversation.shownCalls(reader, "desk-one", [call]),
+          ].map(({ requests = [] }) => requests.map(({ words }) => words));
+        for (const reader of [other, own]) expect(rows(reader)).toEqual([[free], [free], [free]]);
+
+        ledger.conversation.withhold(from);
+        expect(rows(other)).toEqual([[], [], []]);
+        expect(rows(own)).toEqual([[free], [free], [free]]);
+        expect(conversation.updates(other, through)).toEqual({ state: "reload" });
+      });
+    });
+
+    test("is shown with what a goal did for it, unless the goal opened a secret", () => {
+      const { free, task } = openCall();
+      const step = exchange(ledger, "desk-two", "Step", "Finding");
+      noteWork(ledger.database, onCall(step, "desk-two"), task);
+      ledger.database.run(
+        "UPDATE conversation_legs SET kind = 'objective' WHERE session_id = 'desk-two'",
+      );
+      expect(rowsOf(PHONE_READER)).toEqual([free]);
+      ledger.conversation.withhold("desk-two");
+      expect(rowsOf(PHONE_READER)).toEqual([]);
+      expect(rowsOf(DESKTOP)).toEqual([free]);
+    });
+
+    test("is shown with what they said of it on the phone line, unless that opened a secret", () => {
+      const { free, task } = openCall();
+      startSession(ledger, "line", { phoneCall: true });
+      noteWork(ledger.database, onCall("a day later", "line"), task);
+      expect(rowsOf(PHONE_READER)).toEqual([free]);
+      askForSecret(ledger, "line");
+      expect(rowsOf(PHONE_READER)).toEqual([]);
+      expect(rowsOf(DESKTOP)).toEqual([free]);
+    });
+
+    test("is gone with a leg that is being deleted, except on the device that had it", () => {
+      const { free, task } = openCall();
+      const later = exchange(ledger, "desk-two", "And tomorrow?", "Rain.");
+      noteWork(ledger.database, onCall(later, "desk-two"), task);
+      ledger.database.run("DELETE FROM delegations WHERE task_id = ?", [later]);
+      expect(rowsOf(PHONE_READER)).toEqual([free]);
+      beginDeletion(ledger, "desk-one", "desk-two");
+      expect(rowsOf(PHONE_READER)).toEqual([]);
+      expect(rowsOf(DESKTOP)).toEqual([free]);
+    });
   });
 });
 

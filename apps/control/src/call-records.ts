@@ -1,9 +1,14 @@
+import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
 import { spokenRichReply } from "@overseer/operator-contract/display";
-import { voiceTurnLeg, type SessionCall } from "@overseer/protocol";
+import { voiceTurnLeg, type SessionCall, type SessionRequest } from "@overseer/protocol";
 import type { HeardState, LookKind } from "@overseer/provider-openai";
 import { readCleared } from "./call-limits.ts";
 import { isEligibleEpisodeText, migrateCallEpisodeStore } from "./call-episodes.ts";
+import type { UnsettledCall } from "./conversation-snapshot.ts";
+import { tableExists } from "./main-conversation.ts";
+import { questionOf } from "./request-work.ts";
+import { type Live, type MadeNow, RequestStore } from "./requests.ts";
 import { canBeRolledBack } from "./settled-reads.ts";
 
 type RecordRow = {
@@ -44,9 +49,17 @@ type AnswerRow = {
   policy: string;
   text: string | null;
 };
-type Answer = NonNullable<SessionCall["answers"]>[number];
 /** An answer that the call was given to tell, and all of it as the chat has it. */
-export type GivenAnswer = Answer & { id: string; leg: string; taskId: string; text: string };
+export type GivenAnswer = {
+  id: string;
+  leg: string;
+  taskId: string;
+  text: string;
+  /** Its events: each message, then the end of the task. */
+  eventIds: string[];
+  /** What the owner asked for, unless it is kept out of memory. */
+  request?: string;
+};
 /** By answer, whether she told all of it that matters. One without a verdict is not in here. */
 export type Told = Readonly<Record<string, boolean>>;
 /**
@@ -74,8 +87,24 @@ type Call = {
   episode?: EpisodeRow;
   userTurns: number;
   turns: number;
-  answers: GivenAnswer[];
+  requests: string[];
 };
+/** Selects the requests that began on the calls of a session, each with the leg that it began on. */
+const BEGUN = (where: string) => `
+  SELECT event.request_id AS id, given.provider_session_id AS leg, min(event.seq) AS first
+  FROM delegations given JOIN request_events event ON event.ref_kind = 'task'
+    AND event.ref_id = given.task_id AND event.type = 'work' AND event.ref_session = given.session_id
+  WHERE given.session_id = ?1 ${where} GROUP BY event.request_id`;
+const ON_LEGS = "AND given.provider_session_id IN (SELECT value FROM json_each(?2))";
+const RESULT_OF = {
+  task: "answer",
+  helper: "helper",
+  coding: "coding",
+  errand: "call",
+  objective: "goal",
+  watch: "watch",
+  watch_rule: "watch",
+} as const;
 /**
  * The answer of each delegated task that was handed over, or null if the chat keeps it, by session.
  * The calls are listed often, and once a result was handed over nothing about it changes.
@@ -83,16 +112,25 @@ type Call = {
 const handedOver = new WeakMap<Database, Map<string, Map<string, GivenAnswer | null>>>();
 /** So many starts of the daemon may write a brief that a stop cut short. */
 const BRIEF_STARTS = 2;
+/** What is known of whether the owner has heard the answers of a call, by the task of each. */
+type Heard = {
+  wasTold: (task: string) => boolean;
+  /** Until the call was read, nobody knows it of the rest. */
+  wasRead: boolean;
+};
 /** What the ledger does not hold about the calls of a session. */
-type Now = { liveCallId?: string; writing: (callId: string) => boolean; canWrite: boolean };
+type Now = Live & {
+  liveCallId?: string;
+  writing: (callId: string) => boolean;
+  canWrite: boolean;
+};
 
 /** Forgets the calls of a deleted session. Safe before the table exists. */
 export function purgeCallRecords(database: Database, sessionId: string): void {
   handedOver.get(database)?.delete(sessionId);
-  const exists = database
-    .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'call_records'")
-    .get();
-  if (exists) database.query("DELETE FROM call_records WHERE voice_session_id = ?").run(sessionId);
+  for (const table of ["call_records", "call_cards"])
+    if (tableExists(database, table))
+      database.query(`DELETE FROM ${table} WHERE voice_session_id = ?`).run(sessionId);
 }
 
 /**
@@ -202,15 +240,41 @@ function partsOf(messages: readonly AnswerRow[], result: string): AnswerRow[] {
   return messages.filter((message) => found.has(message));
 }
 
+/** Something that a request has left, as the apps show it. The app that has a draft knows its ID. */
+function shownMade(made: MadeNow): SessionRequest["made"][number] {
+  const { stands } = made;
+  switch (made.kind) {
+    case "draft":
+      return {
+        kind: "draft",
+        stands,
+        plugin: made.plugin,
+        ...(made.message && { message: made.message }),
+      };
+    case "reminder":
+      return {
+        kind: "reminder",
+        stands,
+        ...(made.title && { text: made.title }),
+        ...(made.dueAt && { dueAt: made.dueAt }),
+        ...(made.wentOffAt && { wentOffAt: made.wentOffAt }),
+      };
+    case "rule":
+      return { kind: "rule", stands, ...(made.text && { text: made.text }) };
+  }
+}
+
 /**
  * What the chat shows about each voice call. It lives beside the session events, not among them, so
  * nothing here can reach a prompt, a transcript tail, a context snapshot or memory.
  */
 export class CallRecords {
   readonly #database: Database;
+  readonly #requests: RequestStore;
 
   constructor(database: Database) {
     this.#database = database;
+    this.#requests = new RequestStore(database);
     migrateCallEpisodeStore(database);
     database.exec(`
       CREATE TABLE IF NOT EXISTS call_records (
@@ -220,6 +284,14 @@ export class CallRecords {
         ended_at TEXT,
         private INTEGER NOT NULL DEFAULT 0 CHECK (private IN (0, 1)),
         brief TEXT,
+        PRIMARY KEY (voice_session_id, call_id)
+      ) STRICT;
+      -- A digest of the requests of a call as the apps were last told of them. An app that was away
+      -- reads again once it is another one. The oldest calls have one too, and no record.
+      CREATE TABLE IF NOT EXISTS call_cards (
+        voice_session_id TEXT NOT NULL,
+        call_id TEXT NOT NULL,
+        requests TEXT NOT NULL,
         PRIMARY KEY (voice_session_id, call_id)
       ) STRICT;
     `);
@@ -358,6 +430,38 @@ export class CallRecords {
       .run(sessionId);
   }
 
+  /** The calls whose cards have these requests. */
+  callsOf(requests: readonly string[]): UnsettledCall[] {
+    if (!requests.length || !tableExists(this.#database, "request_events")) return [];
+    return this.#database
+      .query(`
+        SELECT DISTINCT began.session, coalesce(leg.logical_call_id, began.leg) FROM (
+          SELECT given.session_id AS session, given.provider_session_id AS leg, min(event.seq)
+          FROM json_each(?) request
+          -- Or SQLite reads all the work of the list first.
+          CROSS JOIN request_events event ON event.request_id = request.value
+            AND event.ref_kind = 'task' AND event.type = 'work'
+          JOIN delegations given ON given.session_id = event.ref_session
+            AND given.task_id = event.ref_id
+          GROUP BY event.request_id) began
+        LEFT JOIN voice_call_usage leg ON leg.voice_session_id = began.session
+          AND leg.provider_session_id = began.leg
+      `)
+      .values(JSON.stringify(requests)) as [string, string][];
+  }
+
+  /** Notes how the apps are told of the requests of a call. Returns whether that is news to them. */
+  noteShown(sessionId: string, { callId, requests = [] }: SessionCall): boolean {
+    const digest = createHash("sha256").update(JSON.stringify(requests)).digest("base64url");
+    const { changes } = this.#database
+      .query(`
+        INSERT INTO call_cards (voice_session_id, call_id, requests) VALUES (?, ?, ?)
+        ON CONFLICT DO UPDATE SET requests = excluded.requests WHERE requests <> excluded.requests
+      `)
+      .run(sessionId, callId, digest);
+    return changes > 0;
+  }
+
   /** Whether a call was kept out of memory. A daemon that restarted knows it only from here. */
   isPrivate(sessionId: string, callId: string): boolean {
     return (
@@ -437,8 +541,8 @@ export class CallRecords {
     });
   }
 
-  /** An answer with anything to see in it is none of the card, whichever of its messages has it. */
-  #answer(sessionId: string, { id, leg, task, end, instruction }: HandoverRow): GivenAnswer | null {
+  /** The messages of the chat that make up what a task answered, and whether its request is shown. */
+  #messages(sessionId: string, task: string, end: number) {
     const events = this.#database
       .query<AnswerRow, [string, string, number]>(`
         SELECT sequence, event_id, event_type, envelope_json ->> '$.ingestionPolicy' AS policy,
@@ -451,24 +555,113 @@ export class CallRecords {
       `)
       .all(sessionId, task, end);
     const ended = events.at(-1);
-    if (ended?.sequence !== end || ended.event_type !== "TaskCompleted" || !ended.text) return null;
+    if (ended?.sequence !== end || ended.event_type !== "TaskCompleted" || !ended.text) return;
     const parts = partsOf(
       events.filter(({ event_type, text }) => event_type === "AssistantTurnFinal" && text),
       ended.text,
     );
-    if (![...new Set([...parts, ended].map(({ text }) => text!))].every(isPlain)) return null;
-
-    // Kept out of memory, a request is what the daemon wrote for the operator of a phone call, with
-    // all that was said there, or one that a passphrase was taken out of. The chat shows neither.
     const accepted = events.find(({ event_type }) => event_type === "TaskAccepted");
+    return {
+      messages: [...parts, ended],
+      text: ended.text,
+      // Kept out of memory, a request is what the daemon wrote for the operator of a phone call, with
+      // all that was said there, or one that a passphrase was taken out of. The chat shows neither.
+      isRequestShown: accepted?.policy === "eligible",
+    };
+  }
+
+  /** With anything to see in it, whichever of its messages has it, no words can have told it. */
+  #answer(sessionId: string, { id, leg, task, end, instruction }: HandoverRow): GivenAnswer | null {
+    const answer = this.#messages(sessionId, task, end);
+    if (!answer) return null;
+    const { messages, text, isRequestShown } = answer;
+    if (![...new Set(messages.map((message) => message.text!))].every(isPlain)) return null;
     return {
       id,
       leg,
       taskId: task,
-      text: ended.text,
-      eventIds: [...parts, ended].map(({ event_id }) => event_id),
-      ...(instruction && accepted?.policy === "eligible" && { request: instruction }),
+      text,
+      eventIds: messages.map(({ event_id }) => event_id),
+      ...(instruction && isRequestShown && { request: instruction }),
     };
+  }
+
+  /**
+   * The requests that began on these legs, by the leg, in the order in which they began. One that
+   * goes on in a later call stays with the first.
+   */
+  #requestsOf(sessionId: string, legs?: string): { id: string; leg: string }[] {
+    if (!tableExists(this.#database, "request_events")) return [];
+    return this.#database
+      .query<{ id: string; leg: string }, string[]>(`
+        SELECT id, leg
+        FROM (${BEGUN(legs ? `AND event.request_id IN (SELECT id FROM (${BEGUN(ON_LEGS)}))` : "")})
+        ORDER BY first
+      `)
+      .all(sessionId, ...(legs ? [legs] : []));
+  }
+
+  /** One request as the card has it. The words of its answers stay with the messages of the chat. */
+  #request(id: string, now: Now, { wasTold, wasRead }: Heard): SessionRequest {
+    const { state, work, goingOn, made } = this.#requests.get(id, now)!;
+    const first = work.find((one) => one.kind === "task");
+    const isShown =
+      first &&
+      this.#database
+        .query(`
+          SELECT 1 FROM session_events INDEXED BY session_events_task_projection
+          WHERE session_id = ? AND event_type = 'TaskAccepted'
+            AND json_extract(envelope_json, '$.taskId') = ?
+            AND envelope_json ->> '$.ingestionPolicy' = 'eligible'
+        `)
+        .get(first.sessionId, first.id) !== null;
+    const words = isShown ? this.#requests.wordsOf({ id }) : undefined;
+    const results = this.#requests
+      .results(id)
+      .flatMap(({ by, at, text, uncertain, eventId }): SessionRequest["results"] => {
+        if (by.kind === "card" || by.kind === "reminder") return [];
+        const isTold = by.kind === "task" && wasTold(by.id);
+        return [
+          {
+            at,
+            by: RESULT_OF[by.kind],
+            ...(by.kind === "task" && (isTold || wasRead) && { isTold }),
+            ...(eventId && by.kind === "task"
+              ? { eventIds: this.#eventsOf(by.sessionId, by.id, eventId) }
+              : { text }),
+            ...(uncertain && { uncertain }),
+          },
+        ];
+      });
+    const lookedAt = this.#requests.lookedAt(id).map(({ place, state: how }) => ({
+      place: typeof place === "string" ? place : place.plugin,
+      state: how,
+    }));
+    const questions =
+      state === "waiting" ? goingOn.flatMap((one) => questionOf(this.#database, one) || []) : [];
+    // What came in after her last answer is in none of them.
+    const isTold =
+      results.at(-1)?.by === "answer" && results.every((one) => one.by !== "answer" || one.isTold);
+    return {
+      id,
+      ...(words && { words }),
+      state,
+      ...(questions.length > 0 && { asks: questions.join("\n\n") }),
+      ...(results.length > 0 && (isTold || wasRead) && { isTold }),
+      results,
+      made: made.map(shownMade),
+      lookedAt,
+    };
+  }
+
+  #eventsOf(sessionId: string, task: string, eventId: string): string[] {
+    const { sequence } = this.#database
+      .query<{ sequence: number }, [string, string]>(
+        "SELECT sequence FROM session_events WHERE session_id = ? AND event_id = ?",
+      )
+      .get(sessionId, eventId)!;
+    const messages = this.#messages(sessionId, task, sequence)?.messages;
+    return messages?.map(({ event_id }) => event_id) ?? [eventId];
   }
 
   /** Every call of the session, oldest first, including those from before this table. */
@@ -478,18 +671,25 @@ export class CallRecords {
 
   /** One call as the list has it, without reading the others. */
   get(sessionId: string, callId: string, now: Now): SessionCall | undefined {
+    return this.named(sessionId, [callId], now)[0];
+  }
+
+  /** These calls as the list has them, without reading the others. */
+  named(sessionId: string, callIds: readonly string[], now: Now): SessionCall[] {
+    if (!callIds.length) return [];
     const legs = this.#database
       .query<{ leg: string }, [string, string]>(`
         SELECT provider_session_id AS leg FROM voice_call_usage
-        WHERE voice_session_id = ?1 AND (logical_call_id = ?2 OR provider_session_id = ?2)
-          AND ${CALL_ID("voice_call_usage")} = ?2
+        WHERE voice_session_id = ?1
+          AND ${CALL_ID("voice_call_usage")} IN (SELECT value FROM json_each(?2))
         UNION ALL
-        SELECT ?2 WHERE NOT EXISTS (
-          SELECT 1 FROM voice_call_usage WHERE voice_session_id = ?1 AND provider_session_id = ?2)
+        SELECT value FROM json_each(?2) WHERE NOT EXISTS (
+          SELECT 1 FROM voice_call_usage
+          WHERE voice_session_id = ?1 AND provider_session_id = value)
       `)
-      .all(sessionId, callId)
+      .all(sessionId, JSON.stringify(callIds))
       .map(({ leg }) => leg);
-    return this.#calls(sessionId, now, legs)[0];
+    return this.#calls(sessionId, now, legs);
   }
 
   /** Every call, or only the one that has these legs. */
@@ -501,7 +701,7 @@ export class CallRecords {
     const addLeg = (leg: string, callId: string) => {
       let call = calls.get(callId);
       if (!call) {
-        call = { callId, legs: [], times: [], userTurns: 0, turns: 0, answers: [] };
+        call = { callId, legs: [], times: [], userTurns: 0, turns: 0, requests: [] };
         calls.set(callId, call);
       }
       call.legs.push(leg);
@@ -552,8 +752,11 @@ export class CallRecords {
       call.times.push(episode.started_at, episode.ended_at);
     }
 
-    for (const answer of this.#answers(sessionId, legsJson))
-      byLeg.get(answer.leg)?.answers.push(answer);
+    for (const { id, leg } of this.#requestsOf(sessionId, legsJson))
+      byLeg.get(leg)?.requests.push(id);
+    const given = new Map(
+      this.#answers(sessionId, legsJson).map(({ taskId, id }) => [taskId, id] as const),
+    );
 
     const records = new Map(
       this.#database
@@ -569,9 +772,10 @@ export class CallRecords {
       const live = now.liveCallId === call.callId;
       const times = call.times.toSorted();
       const told = typeof record?.told === "string" ? (JSON.parse(record.told) as Told) : undefined;
-      const answers = call.answers.flatMap(({ id, eventIds, request }) =>
-        !told || told[id] ? { eventIds, ...(request && { request }) } : [],
-      );
+      const wasTold = (task: string) =>
+        given.has(task) && (!told || told[given.get(task)!] === true);
+      const wasRead = !live && !now.writing(call.callId);
+      const asked = call.requests.map((id) => this.#request(id, now, { wasTold, wasRead }));
       return {
         callId: call.callId,
         legs: call.legs,
@@ -579,7 +783,7 @@ export class CallRecords {
         // A daemon that stopped mid-call recorded no end, so the last sign of the call stands in.
         endedAt: live ? null : (record?.ended_at ?? times.at(-1)!),
         brief: briefOf(call, record, now),
-        ...(answers.length > 0 && { answers }),
+        ...(asked.length > 0 && { requests: asked }),
       };
     }).toSorted((a, b) => a.startedAt.localeCompare(b.startedAt));
   }

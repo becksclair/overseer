@@ -127,11 +127,17 @@ type NamedLeg = {
   isDisputed: boolean;
 };
 
+/** How much is known of what was asked for on a call. It only ever grows. */
+const knownOf = ({ requests = [] }: SessionCall) =>
+  requests.reduce(
+    (count, { results, isTold }) => count + 1 + results.length + Number(isTold !== undefined),
+    0,
+  );
 /** Whether a call has got further than in the other account of it, whenever they were given. */
 const isFurther = (call: SessionCall, than: SessionCall) =>
   (call.endedAt !== null && than.endedAt === null) ||
   call.legs.length > than.legs.length ||
-  (call.answers?.length ?? 0) > (than.answers?.length ?? 0) ||
+  knownOf(call) > knownOf(than) ||
   (call.brief.state === "ready" && than.brief.state !== "ready");
 
 /** Rejects what waits for something that will not come any more. */
