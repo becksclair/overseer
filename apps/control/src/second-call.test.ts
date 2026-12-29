@@ -5,8 +5,15 @@
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
-import type { AnswerMatcher, FunctionCall, PurchaseJudge } from "@overseer/provider-openai";
+import {
+  type AnswerMatcher,
+  type FunctionCall,
+  type HeardJudge,
+  OpenAiLiveGateway,
+  type PurchaseJudge,
+} from "@overseer/provider-openai";
 import { connect, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { command } from "./brain-driver-fixture.ts";
 import { line, lineSession, passphrase, setup } from "./owner-line-fixture.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { openCall, settledTurn } from "./phone-runtime-fixture.ts";
@@ -18,6 +25,8 @@ useBrainDaemon();
 
 const PAINT = "Order the paint for the shed";
 const COLOUR = "Which colour is it to be?";
+const FINISH = "Is it to be matt or glossy?";
+const DOOR = "Hold on, somebody is at the door.";
 const NEXT = "phone-line-next";
 const CALL_RECOVERY_MS = 60_000;
 const PICK_UP = {
@@ -43,6 +52,7 @@ async function asked({
   isLeft = true,
   first: firstSteps = [asks(COLOUR)],
   thenAsks,
+  live,
   extra,
 }: {
   matchAnswer?: AnswerMatcher;
@@ -59,14 +69,19 @@ async function asked({
   first?: Step[];
   /** What else they ask for on that call, which asks them something as well. */
   thenAsks?: { words: string; question: string };
+  /** In place of calls that only keep what they are given. */
+  live?: ReturnType<typeof liveCalls>;
   extra?: Options["extra"] & object;
 } = {}) {
   /** The questions that each of their words could have answered. */
   const matched: string[][] = [];
   const clientId = device && phoneClient(device);
+  live?.dials(lineSession);
   const at = await setup({
     device,
     hangBeforeWork,
+    gateway: live?.gateway,
+    before: async ({ runtime }) => live?.serves(runtime),
     extra: {
       matchAnswer(input) {
         matched.push(input.questions.map(({ question }) => question));
@@ -125,6 +140,7 @@ async function asked({
     known.add(sessionId);
     // The desktop gives each call an ID. The phone has none to give.
     const desktopAttemptId = device ? undefined : crypto.randomUUID();
+    live?.dials(sessionId);
     await openCall(work.runtime, sessionId, next.epoch, { ...call, desktopAttemptId }, clientId);
     const providerSessionId = `rtc_${sessionId}`;
     async function speaks(role: "user" | "assistant", text: string) {
@@ -173,10 +189,20 @@ async function asked({
   /** Their call in the app of the Mac. */
   async function callOnMac() {
     const { socket } = await work.owner("mac");
+    live?.dials("mac");
     await openCall(work.runtime, "mac", socket.epoch);
+    let providerSessionId = "rtc_mac";
     return {
+      /** The line drops, and the same call goes on with a new connection. */
+      async reconnects() {
+        const call = { sessionId: "mac", connectionEpoch: socket.epoch };
+        await openAiCall(work.runtime, "DELETE", { ...call, reason: "media-recovery" });
+        providerSessionId = "rtc_mac_again";
+        live?.dials("mac", providerSessionId);
+        await openCall(work.runtime, "mac", socket.epoch);
+      },
       async asks(instruction: string, steps: Step[], more: Partial<FunctionCall> = {}) {
-        const turn = { providerSessionId: "rtc_mac", role: "user" as const };
+        const turn = { providerSessionId, role: "user" as const };
         const said = [{ ...turn, startMs: (time += 1000) }];
         work.runtime.recordVoiceTurn({
           ...said[0]!,
@@ -188,7 +214,7 @@ async function asked({
         if (steps.length) work.follow(steps);
         await work.runtime.handleOpenAiFunctionCall({
           voiceSessionId: "mac",
-          providerSessionId: "rtc_mac",
+          providerSessionId,
           providerCallId: crypto.randomUUID(),
           name: "delegate_to_operator",
           instruction,
@@ -201,6 +227,21 @@ async function asked({
           sessionId: "mac",
           connectionEpoch: socket.epoch,
         }),
+      async reset() {
+        const { threadGeneration, contextEpoch } = ledger.operatorGeneration("mac")!;
+        socket.send({
+          ...command("mac", socket.epoch, "reset"),
+          type: "SessionReset",
+          payload: {
+            expectedThreadGeneration: threadGeneration,
+            expectedContextEpoch: contextEpoch,
+          },
+        });
+        await until(
+          () => ledger.operatorGeneration("mac")!.threadGeneration > threadGeneration,
+          "the Reset",
+        );
+      },
     };
   }
   return {
@@ -568,6 +609,455 @@ test.each([
     expect(at.posts()).toEqual([ORDERED]);
   },
 );
+
+/**
+ * The real gateway for all calls. It keeps what each is given to say, and whether that came while the
+ * owner wanted quiet. `reads` has the readings of that which the test holds back.
+ */
+function liveCalls({ judgeHeard }: { judgeHeard?: HeardJudge } = {}) {
+  const given: { on: string; words: string; isQuiet: boolean; awakeFor: string[] }[] = [];
+  /** What the calls were given silently. */
+  const read: { leg: string; words: string }[] = [];
+  const eventOn = new Map<string, (type: string, data?: object) => void>();
+  /** The handoffs that keep a call awake. Live lets go of one with the words that answer it. */
+  const open = new Set<string>();
+  const all = { given, isQuiet: false, reads: undefined as Promise<void> | undefined };
+  let runtime!: Awaited<ReturnType<typeof setup>>["work"]["runtime"];
+  let dialed!: string;
+  let leg!: string;
+  let handOver: ((call: FunctionCall) => Promise<void>) | undefined;
+  let at = 0;
+  const hears = (on: string, delta: string) =>
+    eventOn.get(on)!("session.input_transcript.delta", {
+      delta,
+      start_ms: (at += 1000),
+      end_ms: at + 500,
+    });
+  const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
+    apiKey: "fixture",
+    timing: { userTurnGapMs: 1, missedDelegationMs: 1 },
+    fetch: async () => Response.json({ session: { id: leg }, transport: { sdp: "v=0\r\nanswer" } }),
+    socketFactory: async () => {
+      const on = dialed;
+      const here = leg;
+      return {
+        on(event, callback) {
+          if (event === "open") queueMicrotask(callback);
+          if (event !== "message") return;
+          eventOn.set(on, (type, data) =>
+            callback(JSON.stringify({ type, event_id: crypto.randomUUID(), ...data })),
+          );
+        },
+        send(data) {
+          const { type, content, delegation_id } = JSON.parse(String(data));
+          if (type === "session.thinking.append") read.push({ leg: here, words: content });
+          if (type !== "session.commentary.append") return;
+          open.delete(delegation_id);
+          given.push({ on, words: content, isQuiet: all.isQuiet, awakeFor: [...open] });
+        },
+        close() {},
+      };
+    },
+    classify: async () => (handOver ? "delegate" : "none"),
+    judgeQuiet: async (dialogue) => {
+      const isAsked = dialogue.at(-1)?.text === DOOR;
+      await all.reads;
+      return isAsked;
+    },
+    judgeHeard,
+    onFunctionCall: (call) => handOver?.(call),
+    onStandby: (change) => runtime.recordVoiceStandby(change),
+    onOwnerBack: (call) => runtime.handleOwnerBack(call),
+    isPhoneAuthLocked: (id) => runtime.sessionAuthState(id) === "owner_locked",
+    isExternalPhoneSession: (id) => runtime.sessionTrustTier(id) === "external_phone",
+  });
+  return Object.assign(all, {
+    gateway,
+    read,
+    dials(sessionId: string, providerSessionId = `rtc_${sessionId}`) {
+      dialed = sessionId;
+      leg = providerSessionId;
+    },
+    serves: (daemon: typeof runtime) => void (runtime = daemon),
+    hears,
+    isAwakeFor: (id: string) => open.has(id),
+    /** Live hands over what they say, and `takes` gives it to the daemon as that handoff. */
+    async handsOver(on: string, words: string, takes: (id: string) => Promise<void>) {
+      const id = crypto.randomUUID();
+      const { promise, resolve } = Promise.withResolvers<void>();
+      handOver = async ({ providerCallId }) => {
+        expect(providerCallId).toBe(id);
+        handOver = undefined;
+        await takes(id);
+        resolve();
+      };
+      open.add(id);
+      hears(on, words);
+      eventOn.get(on)!("session.delegation.created", { delegation: { id } });
+      await promise;
+      return id;
+    },
+    sleeps: (on: string, isAsleep: boolean) =>
+      eventOn.get(on)!(isAsleep ? "session.paused" : "session.resumed"),
+    /** What the calls were given to say with these words in it. */
+    asked: (words: string) => given.filter((each) => each.words.includes(words)),
+  });
+}
+
+/** They have answered the first question on `where`, a call that the real gateway has. */
+async function onLiveCall(where: string, options: Parameters<typeof asked>[0] = {}) {
+  const live = liveCalls();
+  const at = await asked({ ...options, live });
+  const isOfLine = where === "the phone line";
+  return {
+    live,
+    at,
+    on: isOfLine ? NEXT : "mac",
+    next: isOfLine ? await at.ring() : await at.callOnMac(),
+  };
+}
+
+test.each(["the phone line", "their call in the app"])(
+  "what the work asks after an answer on %s is asked there once, alerts nobody and is answered there",
+  async (where) => {
+    const { at, live, on, next } = await onLiveCall(where);
+    using clock = stoppedClock();
+    await next.asks("The dark green", [asks(FINISH)]);
+    await clock.until(() => live.asked(FINISH).length > 0, "the next question");
+    // The alert to a card would be long out.
+    await clock.pass(50);
+    expect(at.inbox().map(({ summary }) => summary)).not.toContain(FINISH);
+    expect(live.asked(FINISH)).toMatchObject([{ on, words: expect.stringContaining(PAINT) }]);
+    await next.asks("Matt", [{ says: "Green is ordered." }]);
+    await clock.until(() => live.asked("Green is ordered.").length > 0, "the result");
+    expect(at.waiting()).toBe(0);
+    expect(at.matched.at(-1)).toEqual([FINISH]);
+    expect(outcomes(at.ledger, on)).toEqual([]);
+    expect(live.asked(FINISH)).toHaveLength(1);
+    expect(live.asked("Green is ordered.")).toMatchObject([{ on }]);
+  },
+);
+
+test("the same words are asked again if the work needs them answered again", async () => {
+  const { at, live, next } = await onLiveCall("the phone line");
+  await next.asks("The dark green", [asks(FINISH)]);
+  await until(() => live.asked(FINISH).length === 1, "the question");
+  await next.asks("Matt", [asks(FINISH)]);
+  await until(() => live.asked(FINISH).length === 2, "the question again");
+  await next.asks("Glossy", [{ says: "Green is ordered." }]);
+  await at.ended();
+  expect(at.waiting()).toBe(0);
+});
+
+test("what the work wrote before it asked is told with the question", async () => {
+  const { live, next } = await onLiveCall("the phone line");
+  const [tool, input] = asks(FINISH);
+  const found = "The shop has two kinds of it.";
+  await next.asks("The dark green", [{ says: found, call: [tool, input] }]);
+  await until(() => live.asked(FINISH).length > 0, "the question");
+  expect(live.asked(FINISH)).toMatchObject([{ words: expect.stringContaining(found) }]);
+});
+
+test.each([
+  ["they want quiet", false],
+  ["it is still read whether they want quiet", true],
+])("the next question waits while %s, and is asked once they are back", async (_, isReading) => {
+  const { live, at, next, on } = await onLiveCall("the phone line");
+  const [before] = at.questionIds();
+  const reading = Promise.withResolvers<void>();
+  const release = at.work.keepBusy();
+  await next.asks("The dark green", [asks(FINISH)]);
+  live.isQuiet = true;
+  if (isReading) live.reads = reading.promise;
+  live.hears(on, isReading ? "Take your time." : DOOR);
+  release();
+  await until(() => at.questionIds().some((id) => id !== before), "the question");
+  await until(() => live.gateway.holdsResults(on), "that it waits");
+  live.isQuiet = false;
+  if (isReading) reading.resolve();
+  else live.hears(on, "I am back.");
+  await until(() => live.asked(FINISH).length > 0, "the question on the call");
+  expect(live.asked(FINISH)).toMatchObject([{ on, isQuiet: false }]);
+  await next.asks("Matt", [{ says: "Green is ordered." }]);
+  await at.ended();
+  expect(live.asked(FINISH)).toHaveLength(1);
+});
+
+test.each(["answered it elsewhere", "hung up"])(
+  "a question that waited while they wanted quiet is not asked any more once they have %s",
+  async (what) => {
+    const { live, at, next, on } = await onLiveCall("the phone line");
+    const [before] = at.questionIds();
+    const release = at.work.keepBusy();
+    await next.asks("The dark green", [asks(FINISH)]);
+    live.hears(on, DOOR);
+    release();
+    await until(() => at.questionIds().some((id) => id !== before), "the question");
+    if (what === "hung up") {
+      await next.hang();
+      await until(() => at.unread().includes(FINISH), "it in the inbox");
+      expect(at.waiting()).toBe(1);
+    } else {
+      const [questionId] = at.questionIds();
+      at.work.follow([{ says: "Green is ordered." }]);
+      at.screen.elsewhere(
+        at.screen.respond(
+          await at.screen.sees(questionId),
+          "QuestionRespond",
+          { questionId, answers: [["Matt"]] },
+          "answer",
+        ),
+      );
+      await at.ended();
+      live.hears(on, "I am back.");
+      await until(() => live.asked("Green is ordered.").length > 0, "the result");
+    }
+    expect(live.asked(FINISH)).toEqual([]);
+  },
+);
+
+test.each(["the phone line", "their call in the app"])(
+  "the voice on %s stays awake for the work that goes on there, until it asks and until it ends",
+  async (where) => {
+    const { live, at, next, on } = await onLiveCall(where);
+    const answers = (words: string, steps: Step[]) =>
+      live.handsOver(on, words, (providerCallId) => next.asks(words, steps, { providerCallId }));
+    const asksNext = at.work.keepBusy();
+    const first = await answers("The dark green", [asks(FINISH)]);
+    expect(live.isAwakeFor(first)).toBe(true);
+    asksNext();
+    await until(() => live.asked(FINISH).length > 0, "the question");
+    expect(live.isAwakeFor(first)).toBe(false);
+
+    const ends = at.work.keepBusy();
+    const second = await answers("Matt", [{ says: "Green is ordered." }]);
+    expect(live.isAwakeFor(second)).toBe(true);
+    ends();
+    await until(() => live.asked("Green is ordered.").length > 0, "the result");
+    expect(live.isAwakeFor(second)).toBe(false);
+  },
+);
+
+test.each(["they stop it", "a Reset"])(
+  "the voice stays awake for that work until %s",
+  async (what) => {
+    const live = liveCalls();
+    const at = await asked({ live });
+    const next = await at.callOnMac();
+    const release = at.work.keepBusy();
+    const [work] = at.work.runtime.openWork("mac")!;
+    const id = await live.handsOver("mac", "The dark green", (providerCallId) =>
+      next.asks("The dark green", [{ says: "Green is ordered." }], { providerCallId }),
+    );
+    expect(live.isAwakeFor(id)).toBe(true);
+    if (what === "a Reset") await next.reset();
+    else
+      await next.asks("Forget the paint", [], {
+        name: "cancel_operator_task",
+        taskId: work!.job!.id,
+      });
+    await until(() => !live.isAwakeFor(id), "the end of the handoff");
+    release();
+  },
+);
+
+test("the voice stays awake until the last of the work that the same words answered has ended", async () => {
+  const live = liveCalls();
+  const at = await asked({ live });
+  const mac = await at.callOnMac();
+  at.matches(async () => ({ answered: [] }));
+  await mac.asks("Book a table for Friday", [asks("At what time?")]);
+  await until(() => at.ledger.waitingForAnswer("mac").length === 1, "the other question");
+  await mac.hang();
+  const next = await at.ring();
+  at.matches(async () => ({ answered: [0, 1] }));
+  const words = "Dark green, and at eight";
+  const id = await live.handsOver(NEXT, words, (providerCallId) =>
+    next.asks(words, [{ says: "The first is done." }, { says: "So is the other." }], {
+      providerCallId,
+    }),
+  );
+  await until(() => live.asked("So is the other.").length > 0, "the second result");
+  expect(live.asked("The first is done.")).toMatchObject([{ awakeFor: [id] }]);
+  expect(live.isAwakeFor(id)).toBe(false);
+});
+
+test("a question that was asked before the line dropped is still hers to ask on the new connection", async () => {
+  const live = liveCalls({
+    judgeHeard: async ({ results }) => ({
+      verdicts: results.map(() => "awaited"),
+      mayBegin: true,
+    }),
+  });
+  const at = await asked({ live });
+  const next = await at.callOnMac();
+  await next.asks("The dark green", [asks(FINISH)]);
+  await until(() => live.asked(FINISH).length > 0, "the question");
+  await next.reconnects();
+  expect(at.unread()).not.toContain(FINISH);
+  live.hears("mac", "Are you still there?");
+  await until(
+    () => live.read.some(({ leg, words }) => leg === "rtc_mac_again" && words.includes(FINISH)),
+    "the question on the new connection",
+  );
+  await next.asks("Matt", [{ says: "Green is ordered." }]);
+  await at.ended();
+  expect(at.waiting()).toBe(0);
+});
+
+test("what the work asks while the voice sleeps alerts them, and is asked once it wakes", async () => {
+  const { live, at, next, on } = await onLiveCall("the phone line");
+  const release = at.work.keepBusy();
+  await next.asks("The dark green", [asks(FINISH)]);
+  live.sleeps(on, true);
+  release();
+  await until(() => at.unread().includes(FINISH), "it in the inbox");
+  expect(live.asked(FINISH)).toEqual([]);
+  live.sleeps(on, false);
+  await until(() => live.asked(FINISH).length > 0, "the question on the call");
+  await next.asks("Matt", [{ says: "Green is ordered." }]);
+  await at.ended();
+  expect(live.asked(FINISH)).toHaveLength(1);
+});
+
+test("a question that is there already alerts them as the voice falls asleep before it is asked", async () => {
+  using clock = stoppedClock();
+  const { live, at, next, on } = await onLiveCall("the phone line");
+  const [before] = at.questionIds();
+  const release = at.work.keepBusy();
+  await next.asks("The dark green", [asks(FINISH)]);
+  live.hears(on, DOOR);
+  release();
+  await clock.until(() => at.questionIds().some((id) => id !== before), "the question");
+  await clock.until(() => live.gateway.holdsResults(on), "that it waits");
+  // The alert has looked by now, and leaves it to the call.
+  await clock.pass(50);
+  expect(at.unread()).not.toContain(FINISH);
+  live.sleeps(on, true);
+  await clock.until(() => at.unread().includes(FINISH), "it in the inbox");
+  expect(live.asked(FINISH)).toEqual([]);
+});
+
+test.each([
+  ["they want quiet", false],
+  ["it is still read whether they want quiet", true],
+])(
+  "a Reset on the call that answered, while %s, leaves the next question to the rest",
+  async (_, isReading) => {
+    const live = liveCalls();
+    const at = await asked({ live });
+    const next = await at.callOnMac();
+    const [before] = at.questionIds();
+    const reading = Promise.withResolvers<void>();
+    const release = at.work.keepBusy();
+    await next.asks("The dark green", [asks(FINISH)]);
+    if (isReading) live.reads = reading.promise;
+    live.hears("mac", isReading ? "Take your time." : DOOR);
+    release();
+    await until(() => at.questionIds().some((id) => id !== before), "the question");
+    await until(() => live.gateway.holdsResults("mac"), "that it waits");
+    await next.reset();
+    reading.resolve();
+    await until(() => at.unread().includes(FINISH), "it in the inbox");
+    expect(live.asked(FINISH)).toEqual([]);
+    // It is asked on the next call of its own session, as if there had been no other one.
+    const later = await at.ring({ sessionId: lineSession });
+    await until(() => live.asked(FINISH).length > 0, "the question");
+    expect(live.asked(FINISH)).toMatchObject([{ on: lineSession }]);
+    await later.asks("Matt", [{ says: "Green is ordered." }]);
+    await at.ended();
+    expect(at.waiting()).toBe(0);
+  },
+);
+
+test("of two calls, the one that gave the answer is asked, and the other one only after it", async () => {
+  const { live, at, next } = await onLiveCall("their call in the app");
+  const other = await at.ring({ sessionId: lineSession });
+  await next.asks("The dark green", [asks(FINISH)]);
+  await until(() => live.asked(FINISH).length > 0, "the question");
+  expect(live.asked(FINISH)).toMatchObject([{ on: "mac" }]);
+  await next.hang();
+  await until(() => live.asked(FINISH).length > 1, "the question on the other call");
+  expect(live.asked(FINISH)).toMatchObject([{ on: "mac" }, { on: lineSession }]);
+  await other.asks("Matt", [{ says: "Green is ordered." }]);
+  await at.ended();
+  expect(at.waiting()).toBe(0);
+});
+
+test.each(["answers what the work asked next", "corrects the answer"])(
+  "once another call %s, the first one waits for that work no more",
+  async (what) => {
+    const isNext = what !== "corrects the answer";
+    const live = liveCalls();
+    const at = await asked({ live });
+    const [colour] = at.questionIds();
+    const first = await at.callOnMac();
+    const asksNext = at.work.keepBusy();
+    const steps: Step[] = [{ says: "Green is ordered." }];
+    const id = await live.handsOver("mac", "The dark green", (providerCallId) =>
+      first.asks("The dark green", isNext ? [asks(FINISH)] : steps, { providerCallId }),
+    );
+    let ends = asksNext;
+    if (isNext) {
+      live.hears("mac", DOOR);
+      asksNext();
+      await until(() => at.questionIds().some((each) => each !== colour), "the question");
+      await until(() => live.gateway.holdsResults("mac"), "that it waits");
+      ends = at.work.keepBusy();
+    }
+    expect(live.isAwakeFor(id)).toBe(true);
+
+    const second = await at.ring();
+    const more = isNext ? {} : { askedThen: [colour!], beganAt: Date.now() };
+    await second.asks(isNext ? "Matt" : "No, the light green", steps, more);
+    await until(() => !live.isAwakeFor(id), "the end of the handoff");
+    expect(live.given.at(-1)).toMatchObject({
+      on: "mac",
+      words: expect.stringContaining("No separate reply"),
+    });
+    ends();
+    await until(() => live.asked("Green is ordered.").length > 0, "the result");
+    expect(live.asked("Green is ordered.")).toMatchObject([{ on: NEXT }]);
+    expect(live.asked(FINISH)).toEqual([]);
+  },
+);
+
+test("a call that starts in the session of the work is not asked what another one has been asked", async () => {
+  const { live, at, next } = await onLiveCall("their call in the app");
+  await next.asks("The dark green", [asks(FINISH)]);
+  await until(() => live.asked(FINISH).length > 0, "the question");
+  await at.ring({ sessionId: lineSession });
+  await next.asks("Matt", [{ says: "Green is ordered." }]);
+  await at.ended();
+  expect(live.asked(FINISH)).toMatchObject([{ on: "mac" }]);
+});
+
+test("what they were asked on that call and did not answer is in the inbox after it", async () => {
+  const { live, at, next } = await onLiveCall("the phone line");
+  await next.asks("The dark green", [asks(FINISH)]);
+  await until(() => live.asked(FINISH).length > 0, "the question");
+  await next.hang();
+  await until(() => at.unread().includes(FINISH), "it in the inbox");
+  const later = await at.ring({ sessionId: "phone-line-later" });
+  await later.asks("Matt", [{ says: "Green is ordered." }]);
+  await at.ended();
+  expect(at.waiting()).toBe(0);
+});
+
+test.each([
+  ["they have hung up", undefined],
+  ["somebody else has the line", { from: "+12025550177", unlock: false }],
+])("what the work asks once %s waits in the inbox, and no call is told", async (_, stranger) => {
+  const { live, at, next } = await onLiveCall("the phone line");
+  const release = at.work.keepBusy();
+  await next.asks("The dark green", [asks(FINISH)]);
+  await next.hang();
+  if (stranger) await at.ring(stranger);
+  release();
+  await until(() => at.unread().includes(FINISH), "it in the inbox");
+  expect(at.waiting()).toBe(1);
+  expect(live.asked(FINISH)).toEqual([]);
+});
 
 test("a question waits on their other devices and in the inbox, whoever calls in its session", async () => {
   const at = await asked({ isLeft: false });

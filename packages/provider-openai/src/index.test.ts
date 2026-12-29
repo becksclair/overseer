@@ -4468,6 +4468,116 @@ describe("OpenAiLiveGateway", () => {
       }
     });
 
+    describe("for work of other sessions that these words answered", () => {
+      const says = "The nine o'clock ferry is booked.";
+      async function answering(alsoWaitsFor: string[], isRequest = false) {
+        const call = await waitingCall();
+        const id = "item_1";
+        call.delegate(id);
+        while (!call.calls.length) await Bun.sleep(10);
+        await call.gateway.sendFunctionOutput({
+          voiceSessionId: "voice-1",
+          providerSessionId: "live_1",
+          providerCallId: id,
+          output: { status: "answered" },
+          goesOnAs: () => (isRequest ? id : undefined),
+          alsoWaitsFor: () => alsoWaitsFor,
+        });
+        return {
+          ...call,
+          ends: (callId: string) =>
+            call.gateway.noteWatch({
+              voiceSessionId: "voice-1",
+              providerSessionId: "live_1",
+              key: `end:${callId}`,
+              brief: "It has ended.",
+              sources: [],
+              bare: true,
+              toSay: () => says,
+              endsWork: { callId, as: "completed" },
+            }),
+          /** Live sleeps in a silence once nothing holds the handoff. */
+          isAwake: () => !call.appends("commentary").some((append) => append.delegation_id === id),
+          told: () => call.appends("commentary").filter(({ content }) => content === says).length,
+        };
+      }
+
+      test.each([false, true])(
+        "she waits until the last has ended, and theirs too if they asked for more: %p",
+        async (isRequest) => {
+          const call = await answering(["one", "other"], isRequest);
+          try {
+            if (isRequest) await call.output({ status: "completed", summary: "It is a fine day." });
+            for (const each of ["other", "one"]) {
+              await Bun.sleep(1_000);
+              expect(call.isAwake()).toBe(true);
+              call.ends(each);
+            }
+            await Bun.sleep(1_000);
+            expect(call.told()).toBe(2);
+            expect(call.isAwake()).toBe(false);
+          } finally {
+            call.gateway.closeAll();
+          }
+        },
+      );
+
+      test("she still waits for it once what they asked for meanwhile is done", async () => {
+        const call = await answering(["one"]);
+        try {
+          call.push({
+            type: "session.input_transcript.delta",
+            delta: "And how is the weather there?",
+            start_ms: 60_000,
+            end_ms: 61_000,
+          });
+          call.delegate("item_2");
+          while (call.calls.length < 2) await Bun.sleep(10);
+          await call.gateway.sendFunctionOutput({
+            voiceSessionId: "voice-1",
+            providerSessionId: "live_1",
+            providerCallId: "item_2",
+            output: { status: "completed", summary: "It is a fine day." },
+          });
+          await Bun.sleep(1_000);
+          expect(call.isAwake()).toBe(true);
+          await call.cue();
+          call.gateway.leaveWork("voice-1", "one");
+          expect(call.isAwake()).toBe(false);
+          // Now there is nothing that she could say how it stands with.
+          const told = call.appends("commentary").length;
+          await Bun.sleep(60_000);
+          expect(call.appends("commentary")).toHaveLength(told);
+        } finally {
+          call.gateway.closeAll();
+        }
+      });
+
+      test("while the line is down they stay awake for the result, and it follows right after", async () => {
+        const call = await answering(["one"]);
+        try {
+          call.socket().readyState = 0;
+          call.ends("one");
+          await Bun.sleep(30_000);
+          expect(call.isAwake()).toBe(true);
+          const before = call.sent.length;
+          call.socket().readyState = 1;
+          while (call.isAwake()) await Bun.sleep(1);
+          await Bun.sleep(200);
+          expect(call.sent.slice(before)).toMatchObject([
+            { content: "It has ended." },
+            {
+              delegation_id: "item_1",
+              content: expect.stringContaining("What came of it follows"),
+            },
+            { content: says },
+          ]);
+        } finally {
+          call.gateway.closeAll();
+        }
+      });
+    });
+
     test("the same goes for a wait in which no step was reported", async () => {
       const call = await waitingCall();
       try {
