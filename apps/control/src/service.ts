@@ -837,7 +837,7 @@ export type ControlServiceOptions = {
   /** How far word of such a card has got on the call that is up. */
   cardOnCall?: CardOnCall;
   /** A screen of this conversation came or went. `messageApprovalScreen` says what is left. */
-  onApprovalScreen?: (sessionId: string) => void;
+  onApprovalScreen?: () => void;
   /** The sessions with a call that is up, starting or reconnecting. */
   callsUp?: () => readonly string[];
   /** The calls that a restart would end. One whose hang-up the provider has yet to confirm is none. */
@@ -3135,7 +3135,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           (socket as any).send(JSON.stringify({ type: "event", event }));
           if (event.type === "SessionOwnerChanged") {
             sendApprovalCards(socket);
-            options.onApprovalScreen?.(event.sessionId);
+            options.onApprovalScreen?.();
           }
         } catch {
           /* closed concurrently */
@@ -6294,7 +6294,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             cardAlerts.gone(socket);
             options.onAppLeft?.(closedData.sessionId);
             cardsChanged(closedData.sessionId);
-            options.onApprovalScreen?.(closedData.sessionId);
+            options.onApprovalScreen?.();
           }
         }
         phoneActions.disconnect(socket);
@@ -6668,7 +6668,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             mark("session-ready-sent");
             attachDesktop(socket);
             cardsChanged(init.sessionId);
-            options.onApprovalScreen?.(init.sessionId);
+            options.onApprovalScreen?.();
             return;
           }
           if (value?.type === "client.computer-use" || value?.type === "client.desktop-speech") {

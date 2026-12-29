@@ -10433,9 +10433,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       onCardsMoved(waiting) {
         for (const change of waiting) noteApprovalCard(change, true);
       },
-      onApprovalScreen: (sessionId) => {
-        const connection = openAiConnections.get(sessionId);
-        if (connection)
+      // A call on the phone line has its cards on the screens of the app, which are other sessions.
+      onApprovalScreen: () => {
+        for (const [sessionId, connection] of openAiConnections)
           noteSendApproval(sessionId, connection).catch((error: unknown) =>
             options.onError?.(error),
           );
@@ -17535,7 +17535,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     hiddenBefore?: TurnPlace;
     heardFrom?: number;
     sources?: Sources;
-    beganLocked?: true;
+    whileLocked?: true;
   }): Promise<void> => {
     if (turn.analysis) return Promise.resolve();
     // Snapshot the gate and locked state synchronously at enqueue time so unregister or unlock
@@ -17564,7 +17564,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         openAiConnections.get(turn.voiceSessionId)?.providerSessionId === turn.providerSessionId;
       let sanitizedText: string;
       let forceExclude =
-        lockedAtEnqueue || externalAtEnqueue || !capturedEntry || turn.beganLocked === true;
+        lockedAtEnqueue || externalAtEnqueue || !capturedEntry || turn.whileLocked === true;
       if (turn.text.trim().length === 0) {
         sanitizedText = "";
       } else if (
@@ -18305,7 +18305,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       hiddenBefore?: TurnPlace;
       heardFrom?: number;
       sources?: Sources;
-      beganLocked?: true;
+      whileLocked?: true;
     }) {
       const connection = openAiConnections.get(turn.voiceSessionId);
       if (connection) connection.lastTurnAtMs = Date.now();

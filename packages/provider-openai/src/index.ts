@@ -431,8 +431,8 @@ export type LiveTurn = {
   heardFrom?: number;
   /** The outside sources it may draw on. */
   sources: Sources;
-  /** She began it before the owner had unlocked the phone line, so it can go back to what came then. */
-  beganLocked?: true;
+  /** She began it on the owner's locked line, so it can go back to what came then. */
+  whileLocked?: true;
 };
 
 export type LiveStandbyChange = {
@@ -957,6 +957,7 @@ type DesktopSpeech = {
 /** A rule Overseer enforces. `whenSending` is told as she takes on a message that it stops. */
 export type StandingRule = { whenSending?: string };
 type DialogueTurn = {
+  whileLocked?: true;
   fromCaller?: true;
   role: "user" | "assistant";
   text: string;
@@ -1301,6 +1302,8 @@ type CausalReply = {
   status?: "interrupted" | "superseded";
 };
 type OpenTurn = {
+  /** She began it on the owner's locked line, also if that is open by now. */
+  whileLocked?: true;
   /** An unlock later in this call cannot turn these words into an owner request. */
   fromCaller?: true;
   /** Assistant overlap held until we know whether this caller turn requests private recall. */
@@ -1567,8 +1570,6 @@ type ActiveCall = {
   seen: Set<string>;
   /** The outside sources that the model has been given something of. */
   sources: ContextSources;
-  /** Where she was in her words when the owner unlocked the phone line. */
-  lockedUntilMs?: number;
   open: { user?: OpenTurn; assistant?: OpenTurn };
   /** Finished turns, oldest first. */
   dialogue: Dialogue;
@@ -4778,6 +4779,14 @@ export class OpenAiLiveGateway {
     return true;
   }
 
+  /** The owner's line, before they have said the passphrase. */
+  private isLineLocked(call: ActiveCall): boolean {
+    return (
+      call.sessionChannel === "phone_call" &&
+      this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true
+    );
+  }
+
   private appendTranscript(
     call: ActiveCall,
     role: "user" | "assistant",
@@ -4786,6 +4795,12 @@ export class OpenAiLiveGateway {
     held?: OpenTurn,
     receivedAt = Date.now(),
   ) {
+    const isLocked = this.isLineLocked(call);
+    // What she says once the line is open is no longer part of what she said while it was locked.
+    // Only the sentence that she is in goes on without a gap, and it still belongs to that.
+    const begun = role === "assistant" ? call.open.assistant : undefined;
+    if (begun?.whileLocked && !isLocked && (Number(event.start_ms) || 0) > begun.endMs)
+      this.finishTurn(call, "assistant");
     let turn = call.open[role];
     const answering =
       role === "assistant"
@@ -4793,6 +4808,7 @@ export class OpenAiLiveGateway {
         : undefined;
     if (!turn) {
       turn = { text: "", startMs: Number(event.start_ms) || 0, endMs: 0, startedAt: receivedAt };
+      if (isLocked && role === "assistant") turn.whileLocked = true;
       if (role === "user" && this.isExternalPhone(call)) turn.fromCaller = true;
       if (role === "user" && call.visualArm && Date.now() <= call.visualArm.armedUntil) {
         turn.armedCapture = call.visualArm;
@@ -4828,9 +4844,6 @@ export class OpenAiLiveGateway {
       if (call.analysis) turn.analysis = true;
       call.open[role] = turn;
       const other = call.open[role === "user" ? "assistant" : "user"];
-      const phoneLocked =
-        call.sessionChannel === "phone_call" &&
-        this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true;
       if (!held)
         this.diagnose(call, "turn.start", {
           role,
@@ -4840,7 +4853,7 @@ export class OpenAiLiveGateway {
           ...(other &&
             !other.analysis &&
             !call.analysis &&
-            (phoneLocked ? { interruptsLength: other.text.length } : { interrupts: other.text })),
+            (isLocked ? { interruptsLength: other.text.length } : { interrupts: other.text })),
         });
     }
     if (call.analysis) turn.analysis = true;
@@ -5918,13 +5931,6 @@ export class OpenAiLiveGateway {
     return heardFrom === undefined ? {} : { heardFrom };
   }
 
-  private beganLocked(
-    { lockedUntilMs = 0 }: ActiveCall,
-    { role, startMs = 0 }: DialogueTurn,
-  ): Pick<LiveTurn, "beganLocked"> {
-    return role === "assistant" && startMs < lockedUntilMs ? { beganLocked: true } : {};
-  }
-
   /** Some of their words were over hers, so they may not have heard them. */
   private isTalkedOver(
     call: ActiveCall,
@@ -6094,6 +6100,7 @@ export class OpenAiLiveGateway {
     const finished: DialogueTurn = {
       role,
       ...(turn.fromCaller && { fromCaller: true }),
+      ...(turn.whileLocked && { whileLocked: true }),
       text: phoneLocked && role === "user" ? "[REDACTED_PASSPHRASE]" : text,
       startMs: turn.startMs,
       endMs: turn.endMs,
@@ -6226,7 +6233,7 @@ export class OpenAiLiveGateway {
         ...recordedAfterHidden(finished, call.providerSessionId),
         ...this.heardFrom(call, finished),
         sources: finished.sources ?? "unknown",
-        ...this.beganLocked(call, finished),
+        ...(finished.whileLocked && { whileLocked: true }),
       });
     }
     if (role === "assistant" && !answers.length && finished.recorded)
@@ -7829,11 +7836,7 @@ export class OpenAiLiveGateway {
   private splitAnswer(call: ActiveCall, turn: OpenTurn, finished: DialogueTurn): DialogueTurn[] {
     const { ranOn, exchanges = [] } = turn;
     const [first, ...later] = exchanges;
-    if (!first || !ranOn) return [finished];
-    // What she began before the unlock is kept for nobody, and what she went on to say is.
-    const { lockedUntilMs = 0 } = call;
-    const isUnlockedBetween = turn.startMs < lockedUntilMs && ranOn.startMs >= lockedUntilMs;
-    if (!isUnlockedBetween && later.every((exchange) => this.isExchangeKept(call, exchange)))
+    if (!first || !ranOn || later.every((exchange) => this.isExchangeKept(call, exchange)))
       return [finished];
     const before = turn.text.slice(0, ranOn.length).trim();
     const after = turn.text.slice(ranOn.length).trim();
@@ -7963,7 +7966,7 @@ export class OpenAiLiveGateway {
       ...(this.isTalkedOver(call, turn) && { spokenOver: true }),
       ...recordedAfterHidden(turn, call.providerSessionId),
       ...this.heardFrom(call, turn),
-      ...this.beganLocked(call, turn),
+      ...(turn.whileLocked && { whileLocked: true }),
       sources: turn.sources ?? "unknown",
     });
   }
@@ -13113,7 +13116,6 @@ export class OpenAiLiveGateway {
     const call = this.calls.get(voiceSessionId);
     if (!call || call.closed) return;
     call.sources = this.newSources(call);
-    if (call.open.assistant) call.lockedUntilMs = call.open.assistant.endMs;
   }
 
   /** Scrubs a previously buffered in-memory dialogue turn so spoken secrets never linger. */

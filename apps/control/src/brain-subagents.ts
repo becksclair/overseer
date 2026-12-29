@@ -2414,6 +2414,18 @@ export class BrainSubagentCoordinator {
           );
           if (!parsed.success) return { kind: "denied", reason: "Invalid spawn_agent arguments." };
           const { input, authorize } = asWorkerInput(parsed.data, params.authorizePluginCall);
+          const purchase = input[LOOK_FIELD];
+          let leftOut: string[] = [];
+          if (purchase && input.plugins) {
+            // A look goes on after the call and then reports, which no worker with one of these can.
+            const callOnly = await this.#loadPhoneCallOnlyPlugins();
+            leftOut = input.plugins.filter((name) => callOnly.has(name));
+            input.plugins = input.plugins.filter((name) => !callOnly.has(name));
+            if (leftOut.length && !input.plugins.length)
+              return noLook(
+                `It needs a plugin that also works after the call, unlike ${leftOut.join(", ")}.`,
+              );
+          }
           if (
             !(await this.#whenReplaced(sessionId, parsed.data.plugins ?? [], call.signal)) ||
             !isCurrent()
@@ -2431,9 +2443,8 @@ export class BrainSubagentCoordinator {
               params.taskId,
               call.ownerAdded,
             );
-          const purchase = input[LOOK_FIELD];
           if (!purchase) return spawn();
-          return this.#oneLook(sessionId, params.taskId, async (running) => {
+          const look = await this.#oneLook(sessionId, params.taskId, async (running) => {
             if (!running) return spawn();
             const allowed = authorize?.lookAfter?.(purchase, input.plugins ?? []);
             if (typeof allowed !== "function") return noLook(allowed ?? NO_CARDS);
@@ -2449,6 +2460,9 @@ export class BrainSubagentCoordinator {
             if (joined.kind !== "denied") allowed.joins();
             return joined;
           });
+          if (look.kind === "denied" || !leftOut.length) return look;
+          const pluginsLeftOut = `${leftOut.join(", ")}, which works only during a phone call`;
+          return { ...look, data: { ...look.data, pluginsLeftOut } };
         }
 
         if (name === SEND_INPUT_TOOL_NAME) {

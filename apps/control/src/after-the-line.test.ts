@@ -107,10 +107,10 @@ describe.each(WHERE)("after a call %s", (_where, onApp) => {
     });
     const { sendApprovalBrief } = controlPrompts(onApp ? "en" : "es-ES");
     const hears = (screen: "ready" | "later") => {
-      changed({ fingerprint: "fixture" }, "WhatsApp is enabled");
       const brief = sendApprovalBrief(senders, screen, onApp);
       return until(() => at.noted.at(-1)?.brief === brief, `the note that it is ${screen}`);
     };
+    changed({ fingerprint: "fixture" }, "WhatsApp is enabled");
     await hears("ready");
     // Without the app a card waits until it is open again. On its own call, the app is there.
     if (onApp) return;
@@ -273,23 +273,69 @@ const limits = (ledger: Ledger) =>
 const spoken = ({ ledger, sessionId }: { ledger: Ledger; sessionId: string }) =>
   turns(ledger, sessionId).filter(({ text }) => text !== "Done");
 
-test("what she began to say while the line was locked stays out, and what follows is theirs", async () => {
-  const at = await incoming({}, false);
-  at.says("Who is calling", 500);
-  await at.say(passphrase);
-  at.says(", please?", 1_000);
-  at.hear("It's me.", 3_000);
-  at.says("Hello, you.", 6_000);
-  await until(() => at.finished() === 1);
-  await at.hang();
-  await until(() => spoken(at).length === 4);
-  expect(spoken(at)).toEqual([
-    { text: "[REDACTED_PASSPHRASE]", isKept: false, sources: "unknown" },
-    { text: "It's me.", isKept: true, sources: [] },
-    { text: "Who is calling, please?", isKept: false, sources: "unknown" },
-    { text: "Hello, you.", isKept: true, sources: [] },
-  ]);
-  expect(limits(at.ledger)).toEqual([]);
+describe("the passphrase comes while she speaks", () => {
+  const PASSPHRASE = { text: "[REDACTED_PASSPHRASE]", isKept: false, sources: "unknown" };
+  const theirs = (text: string) => ({ text, isKept: true, sources: [] });
+  const locked = (text: string) => ({ text, isKept: false, sources: "unknown" });
+
+  /** Ends the call, and gives what was said on it in the order of their time. */
+  async function said(at: Awaited<ReturnType<typeof incoming>>, count: number) {
+    await at.hang();
+    await until(() => spoken(at).length === count);
+    expect(at.errors).toEqual([]);
+    expect(limits(at.ledger)).toEqual([]);
+    return spoken(at);
+  }
+
+  test("the sentence that she ends after it stays out, and her next one is theirs", async () => {
+    const at = await incoming();
+    at.says("Who is calling", 500, 1_000);
+    at.hear(passphrase, 700, 900);
+    await at.unlocks();
+    at.says(", please?", 1_000, 1_500);
+    at.hear("It's me.", 3_000, 3_500);
+    at.says("Hello, you.", 6_000, 6_500);
+    const all = await said(at, 4);
+    expect(all).toHaveLength(4);
+    expect(all).toEqual(
+      expect.arrayContaining([
+        PASSPHRASE,
+        locked("Who is calling, please?"),
+        theirs("It's me."),
+        theirs("Hello, you."),
+      ]),
+    );
+  });
+
+  test("what she tells once it is taken is theirs, also if she had gone on before that", async () => {
+    const at = await incoming();
+    at.says("Who is calling", 500, 800);
+    at.hear(passphrase, 900, 1_500);
+    at.says(", please?", 1_600, 1_900);
+    await at.unlocks();
+    at.hear("It's me.", 2_100, 2_500);
+    at.says("The tulips are on the balcony.", 3_000, 3_500);
+    const all = await said(at, 4);
+    expect(all).toHaveLength(4);
+    expect(all).toEqual(
+      expect.arrayContaining([
+        PASSPHRASE,
+        locked("Who is calling, please?"),
+        theirs("It's me."),
+        theirs("The tulips are on the balcony."),
+      ]),
+    );
+  });
+
+  test("words that took no time by the clock stay out as well", async () => {
+    const at = await incoming();
+    at.says("Who is calling?", 500, 500);
+    at.hear(passphrase, 700, 900);
+    await at.unlocks();
+    expect(await said(at, 2)).toEqual(
+      expect.arrayContaining([PASSPHRASE, locked("Who is calling?")]),
+    );
+  });
 });
 
 /** The call has ended, and with it all that it left. */

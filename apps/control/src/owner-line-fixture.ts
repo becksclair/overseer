@@ -1,5 +1,6 @@
 import { expect } from "bun:test";
 import { OpenAiLiveGateway } from "@overseer/provider-openai";
+import { until } from "@overseer/test-support";
 import { connect, enrollPhone, onCleanup, outcomes } from "./brain-driver-daemon.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import {
@@ -164,17 +165,27 @@ export async function incoming(
   });
   const result = await setup({ onApp, unlock: false, from, gateway, extra });
   runtime = result.work.runtime;
-  const transcribe = (side: "input" | "output", delta: string, start_ms: number) =>
+  const transcribe = (
+    side: "input" | "output",
+    delta: string,
+    start_ms: number,
+    end_ms = start_ms + 500,
+  ) =>
     receive(
       JSON.stringify({
         type: `session.${side}_transcript.delta`,
         event_id: crypto.randomUUID(),
         delta,
         start_ms,
-        end_ms: start_ms + 500,
+        end_ms,
       }),
     );
-  const hear = (delta: string, startMs = 1000) => transcribe("input", delta, startMs);
-  const says = (delta: string, startMs: number) => transcribe("output", delta, startMs);
-  return { ...result, hear, says, errors };
+  const hear = (delta: string, startMs = 1000, endMs?: number) =>
+    transcribe("input", delta, startMs, endMs);
+  const says = (delta: string, startMs: number, endMs?: number) =>
+    transcribe("output", delta, startMs, endMs);
+  /** The line takes the passphrase that the gateway has heard. */
+  const unlocks = () =>
+    until(() => runtime.sessionAuthState(result.sessionId) === "owner_unlocked");
+  return { ...result, hear, says, unlocks, errors };
 }
