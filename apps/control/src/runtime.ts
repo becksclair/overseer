@@ -1881,6 +1881,9 @@ const isOfThread = (task: ThreadOf, thread: ThreadOf) =>
 
 const isAt = (entry: RequestEntry, work: Work) =>
   entry.goingOn.some((one) => isSameWork(one, work));
+/** How it stands without its task. A helper waits only on a card, and the others ask something. */
+const stateOf = ({ state }: RequestEntry, { kind }: Work): OpenWork["state"] =>
+  state !== "waiting" ? "running" : kind === "helper" ? "waits_for_approval" : "waits_for_answer";
 /** A task takes its helpers along when it is stopped. */
 const tasksFirst = (one: Work, other: Work) =>
   Number(other.kind === "task") - Number(one.kind === "task");
@@ -15178,7 +15181,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           what: isShown ? what : undefined,
           sources: joinSources([sources, (isShown && now?.question && now.sources) || []]),
           question: now?.question,
-          state: now?.state ?? (entry.state === "waiting" ? "waits_for_answer" : "running"),
+          state: now?.state ?? stateOf(entry, first),
           by: task ? undefined : doneBy[first.kind],
           askedOn: now?.job?.askedOn,
           call: askedOn === undefined ? undefined : isUp ? ("up" as const) : ("over" as const),

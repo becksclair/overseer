@@ -30,6 +30,7 @@ import {
   type Call,
   type Card,
   codingLane,
+  openRequestsIn,
   type Step,
   waitsAgain,
   write,
@@ -141,12 +142,10 @@ async function onCall(options: Parameters<typeof session>[0] = {}) {
 
 /** The open requests that one is given beside its message. */
 const listed = (text: string) =>
-  (JSON.parse(text) as { content: unknown }[])
-    .flatMap(({ content }) => {
-      const words = typeof content === "string" ? content : JSON.stringify(content);
-      return words.replaceAll('\\"', '"').match(/\{"request_id":[^}]*\}/gu) ?? [];
-    })
-    .map((line) => JSON.parse(line) as { request_id: string; request: string; state: string });
+  (JSON.parse(text) as { content: unknown }[]).flatMap(({ content }) => {
+    const words = typeof content === "string" ? content : JSON.stringify(content);
+    return openRequestsIn(words.replaceAll('\\"', '"'));
+  });
 /** What its last tool call came to. */
 const resultOf = (text: string) => {
   const { content } = (JSON.parse(text) as { role: string; content: unknown }[]).findLast(
