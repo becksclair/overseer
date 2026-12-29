@@ -164,6 +164,7 @@ import {
 } from "@overseer/provider-openai";
 import { hasInboundAudioStarted, untilCallEnds, waitForMicrophoneAccess } from "./call-media.ts";
 import { createCommandDelivery, type SendResult } from "./command-delivery.ts";
+import { copyImage } from "./copy-image.ts";
 import { readAnswer } from "./conversation-answer.ts";
 import { createOtherComputer, HAS_CONVERSATION, IS_IN_CALL } from "./other-computer.ts";
 import { commandChooser } from "./command-chooser.ts";
@@ -1670,6 +1671,19 @@ const chatTimeline = mountChatTimeline(timeline, {
   composer: element(".composer"),
   searchButton: element("#search-chat"),
   resolveAssetUrl: assetUrl,
+  mediaActions(media) {
+    const { hasShareMenu, save, share, read } = window.overseer.media;
+    const copy = async (picture: typeof media) => copyImage(await read(picture));
+    return [
+      { label: "Save", icon: "save", run: save },
+      ...(hasShareMenu
+        ? [{ label: "Share", icon: "share", run: share } as const]
+        : // No system clipboard takes a video.
+          media.kind === "video"
+          ? []
+          : [{ label: "Copy image", icon: "copy", run: copy } as const]),
+    ];
+  },
   githubPreview: (href) => window.overseer.githubPreview(href),
   assistantName: "Kate",
   onPinnedChange: (pinned) => {
@@ -2139,7 +2153,7 @@ const computerUseButton = bindComputerUseButton(
   () => computerUse.toggle(),
 );
 const computerUse = createComputerUseController({
-  supported: Boolean(window.overseer.localComputerUse),
+  supported: () => window.overseer.localComputerUse(),
   ensureControl: () => ensureComposerControl(),
   send: (message) => window.overseer.control.send(message),
   onRender: (view) => computerUseButton.render(view),
@@ -3818,7 +3832,7 @@ function watchDesktopSpeech(source: AudioNode, sink: AudioNode, sessionId: strin
         : undefined,
     report: (message) => window.overseer.control.send(message),
     async send(edge) {
-      if (!window.overseer.localCommands) return { sent: false };
+      if (!window.overseer.isDaemonHere()) return { sent: false };
       // Scripted runs compare these times with the recording and the Mac's own actions.
       const trace = (step: string) =>
         syntheticMicrophone?.record({ type: `overseer.desktop-speech.${edge.phase}.${step}` });
@@ -3829,7 +3843,7 @@ function watchDesktopSpeech(source: AudioNode, sink: AudioNode, sessionId: strin
     },
   });
   desktopSpeech.ready.catch(() => {
-    if (window.overseer.localCommands)
+    if (window.overseer.isDaemonHere())
       entry("error", "Computer Use can't hear when you start talking");
   });
 }
@@ -4623,7 +4637,7 @@ const lookPicker = windowPicker({
     lookRefresh.disabled = false;
     lookConfirm.disabled = !view.canConfirm;
     lookStatus.textContent = view.selectedKey
-      ? "One window selected. Confirm to share one image with Fireworks."
+      ? "One window selected. Confirm to share one image with the Brain model."
       : "Choose one eligible window below.";
     if (renderedLookWindows !== view.windows) {
       renderedLookWindows = view.windows;
@@ -5022,7 +5036,7 @@ taskForm.addEventListener("submit", (event) => {
   try {
     const lookup = lookupCommand(
       instruction,
-      window.overseer.localCommands,
+      instruction === "/look" ? window.overseer.windows.canLook() : window.overseer.isDaemonHere(),
       composerAttachments.size > 0,
     );
     if (lookup) void submitLookup(lookup, instruction).catch(showError);

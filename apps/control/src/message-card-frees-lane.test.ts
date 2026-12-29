@@ -12,6 +12,7 @@ import { MAC, note as noting, session } from "./chat-lane-fixture.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
 import type { Realtime } from "./outbound-errand-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { controlPrompts } from "./prompts/index.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { recordSources } from "./source-labels.ts";
 import { type Call, send, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
@@ -750,7 +751,11 @@ describe("a call on another device", () => {
     await c.hangUp();
     await Bun.sleep(300);
     // The answer to the request itself is another matter.
-    expect([toTell(c), c.inbox()]).toEqual(["", ["Tell Nora when it closes: It waits."]]);
+    const { endedSince } = controlPrompts("en");
+    expect([toTell(c), c.inbox()]).toEqual([
+      "",
+      [`Tell Nora when it closes: It waits.\n\n${endedSince}`],
+    ]);
   });
 
   test("goes on being asked whether they have heard it once it is given again", async () => {

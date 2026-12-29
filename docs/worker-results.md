@@ -670,6 +670,10 @@ item, it goes on in the next, numbered in the title, and only the first one aler
 
 A worker that waits for the owner's answer to a card can wait for days. It holds back neither the
 answer to the job nor what the others found. What comes of it later is told by itself.
+The item saved until then can say that a message waits for approval. Once all workers of the job have
+ended, a fixed note under each such unread item says so (`#noteWorkEnded`), also if the owner stopped
+them. It is saved together with what came of the work, so not while a call can still tell that. No model
+reads the item, and nothing is taken out of it.
 
 **Who decides that they heard it.** One place does, `readHeard` in `apps/control/src/heard-on-call.ts`,
 for the answer, what a worker found, a rule or a reminder, what came of a watched thread, and work that
@@ -756,10 +760,12 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   answer it directly through this tool from what she knows or ask the owner in chat with an
   alert. A question that leaves the thread’s pending list closes even if the answer’s receipt
   was lost. That its run ended closes nothing: the thread is read until T3 no longer lists the
-  question or the owner has the job stopped. A question of the same run that T3 lists only in the
-  meantime is saved as well. If T3 does not say which are pending, what is open stays open, and the
-  thread is read again, also after a restart, until T3 gives a whole list. The end of the run does not
-  wait for that and is told once. The job still reports how it ends. For other outcomes she writes a message and names
+  question or the owner has the job stopped. Whoever reads the thread takes over the whole list: what is
+  not on it closes, and a new question of the same run is saved, also if Kate looks at the job or one
+  of two is answered. A run that T3 does not name can be another one, so nothing new is taken from it.
+  If T3 does not say which are pending, what is open stays open. The thread is
+  read again, also after a restart, until T3 lists none. The end of the run does not wait for that and
+  is told once. The job still reports how it ends. For other outcomes she writes a message and names
   the work it covers, says that the owner knows something already, or leaves it in the inbox. If she thinks they already know, the
   result still stays unread in the inbox without an alert, just as when she decides it needs no
   message. Only ordinary news can wait there like that because she finds it not worth a message. A
@@ -795,6 +801,13 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
 - **Heard on a call.** A worker's result that she told on a call is not posted. One that they may have
   heard only in part is still given to her, with a note that says so. Her last words are judged after
   the hang-up, and a verdict that comes in while she writes counts too.
+- **An update of something watched.** On a call she gets it to say in the first pause. Something else can
+  come up right then, so from there on it is followed like a result: she learns that nothing shows they
+  heard it, and when she tells it is hers to decide. A newer update of the same thing takes its place,
+  also one that she is not given, as in standby.
+- **A message in hand.** When she takes on a message for which a card could open, she learns that it is
+  only being prepared, that no card for it is open yet and that its final words are not known
+  (`messageInHand`). Once one opens, she is given that and its text.
 - **A coding job that is also watched.** Its end is told once, as the end of the job, since a watch knows
   only that the run is over. The watch leaves its event unread until then. If the job cannot be
   followed any more, the watch tells it. If the owner had the end from a watch before, nothing is

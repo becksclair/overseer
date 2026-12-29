@@ -209,16 +209,35 @@ function printScore(scenario: Scenario, score: FarewellScore): void {
   if (score.status !== "pass") process.exitCode = 1;
 }
 
+/** A call that failed is no pass, whatever was said on it. */
+const scoreCall = (
+  scenario: Scenario,
+  error: unknown,
+  events: VoiceEvent[],
+  assessment?: unknown,
+): FarewellScore =>
+  error ? { status: "fail", detail: String(error) } : scoreFarewell(scenario, events, assessment);
+
 /** Settles an earlier run from each scenario's `assessment.json`, placing no call. */
 async function rescore(dir: string, cases: readonly Scenario[]): Promise<void> {
   for (const scenario of cases) {
     const events = await readFile(join(dir, scenario, "events.json"), "utf8").catch(() => "");
     if (!events) continue;
-    const assessment = await readFile(join(dir, scenario, "assessment.json"), "utf8").then(
-      (text) => JSON.parse(text) as unknown,
-      () => undefined,
+    const saved = (name: string) =>
+      readFile(join(dir, scenario, name), "utf8").then(
+        (text) => JSON.parse(text) as unknown,
+        () => undefined,
+      );
+    const call = (await saved("call.json")) as { error?: unknown } | undefined;
+    printScore(
+      scenario,
+      scoreCall(
+        scenario,
+        call?.error,
+        JSON.parse(events) as VoiceEvent[],
+        await saved("assessment.json"),
+      ),
     );
-    printScore(scenario, scoreFarewell(scenario, JSON.parse(events) as VoiceEvent[], assessment));
   }
 }
 
@@ -258,9 +277,8 @@ if (import.meta.main) {
       const sceneDir = join(outDir, scenario);
       await mkdir(sceneDir, { recursive: true });
       await writeJson(join(sceneDir, "events.json"), events);
-      const score: FarewellScore = report.error
-        ? { status: "fail", detail: String(report.error) }
-        : scoreFarewell(scenario, events);
+      await writeJson(join(sceneDir, "call.json"), { evidence, error: report.error });
+      const score = scoreCall(scenario, report.error, events);
       // Someone independent fills a copy in as `assessment.json`; `--rescore <dir>` settles it.
       if (score.form) await writeJson(join(sceneDir, "assessment-form.json"), score.form);
       printScore(scenario, score);

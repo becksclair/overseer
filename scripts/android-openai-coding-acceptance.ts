@@ -79,7 +79,8 @@ async function synthesizeInstruction() {
       "content-type": "application/json",
     },
     body: JSON.stringify({
-      model: "gpt-4o-mini-tts",
+      // The service wants a name, and speaks with the model it is set up for if it knows no such one.
+      model: "gpt-default",
       input: fixture.prompt,
       response_format: "wav",
       speed: 1,

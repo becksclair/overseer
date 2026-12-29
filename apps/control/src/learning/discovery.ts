@@ -2,7 +2,7 @@ import { type FileHandle, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
-import { SOURCE_KINDS, type SourceLabel } from "@overseer/protocol";
+import { SOURCE_KINDS, type Sources } from "@overseer/protocol";
 import { z } from "zod";
 import { ContainedDirectory } from "../contained-directory.ts";
 import { parseSkillModelEffort, type SkillModelEffortOverride } from "../skill-model-effort.ts";
@@ -84,10 +84,13 @@ const untrusted = (data: unknown) =>
   ({ kind: "untrusted", source: PROCEDURE_SOURCE, data }) as const;
 
 /** Whoever reads a procedure also draws on what it was written from. */
-export const procedureLabels = (from: readonly string[] = []): SourceLabel[] => [
-  { kind: "connector", ref: PROCEDURE_SOURCE },
-  ...SOURCE_KINDS.filter((kind) => from.includes(kind)).map((kind) => ({ kind })),
-];
+export const procedureLabels = (from: readonly string[] = []): Sources =>
+  from.includes("unknown")
+    ? "unknown"
+    : [
+        { kind: "connector", ref: PROCEDURE_SOURCE },
+        ...SOURCE_KINDS.filter((kind) => from.includes(kind)).map((kind) => ({ kind })),
+      ];
 
 type Procedure = {
   name: string;

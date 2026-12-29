@@ -81,6 +81,9 @@ const call = z.strictObject({
   businessHoursWindow: phoneErrandBusinessHoursWindowSchema.optional(),
   additional: another,
 });
+export const WITHDRAW_GOAL_CALL = "withdraw_goal_call";
+const withdrawal = z.strictObject({ attempt: z.string() });
+const waitingReceipt = (id: string, plannedAt: string) => `phone:${id}:waiting:${plannedAt}`;
 
 const GOAL_TERMS: CallLanguageCatalog<string> = {
   "es-ES":
@@ -158,9 +161,10 @@ export class GoalCalls {
   ): ObjectiveToolOffer {
     const { grants } = this.bookings.store;
     const permission = () => grants.permission(goal, "call");
+    const queued = this.#queued(goal.id);
     return {
       grant: { id: goal.id, allows: () => !!permission() },
-      effectOf: (name) => (name === GOAL_CALL ? "grant" : undefined),
+      effectOf: (name) => (name === GOAL_CALL || name === WITHDRAW_GOAL_CALL ? "grant" : undefined),
       binding: {
         tools: [
           {
@@ -170,8 +174,27 @@ export class GoalCalls {
             description:
               "Call for this goal. Choose the exact number for a named contact or a venue within an agreed role. Include the relevant context, limits and known hours. A booking needs call and book. Wait for the result to wake the goal. After an interruption check a confirmation or call for status only, then record booking_outcome. / Llama para este objetivo al número concreto del contacto o del local que elijas dentro del encargo. Incluye contexto, límites y horario conocido. Para reservar hacen falta call y book. Espera el resultado. Si se corta, comprueba la reserva sin repetirla.",
           },
+          ...(queued.length
+            ? [
+                {
+                  name: WITHDRAW_GOAL_CALL,
+                  inputSchema: withdrawal,
+                  validateRawArguments: true as const,
+                  description:
+                    "Take back a call for this goal that is still waiting to go out, for instance because it is too late for it or another way is better. The venue never hears of it. / Retira una llamada de este objetivo que aún espera para salir, por ejemplo si ya es tarde o hay otra opción mejor.\n" +
+                    JSON.stringify(queued),
+                },
+              ]
+            : []),
         ],
-        invoke: async (_, args, ctx) => {
+        invoke: async (name, args, ctx) => {
+          if (name === WITHDRAW_GOAL_CALL) {
+            const { attempt } = withdrawal.parse(args);
+            const isOurs = this.bookings.get(attempt)?.objective === goal.id;
+            return !ctx.signal?.aborted && isOurs && line.withdrawWaitingCall(attempt)
+              ? { withdrawn: attempt }
+              : { kind: "denied", reason: "This call is not waiting any more. Check its result." };
+          }
           const live = permission();
           const owner = session();
           const signal = ctx.signal ? AbortSignal.any([ctx.signal, run]) : run;
@@ -421,6 +444,44 @@ export class GoalCalls {
     };
   }
 
+  /** This goal's calls that have not gone out yet. */
+  #queued(objective: string) {
+    return this.waiting().flatMap((attempt) => {
+      const errand = this.errands.getErrand(attempt);
+      if (this.bookings.get(attempt)?.objective !== objective) return [];
+      if (errand?.state !== "scheduled_retry") return [];
+      return [{ attempt, venue: errand.venueName, goal: errand.goal, next: errand.nextRetryAt }];
+    });
+  }
+
+  /** Wakes the goal with a call whose opening has passed. The goal decides what is too late. */
+  stillWaiting(errand: PhoneErrandRecord, plannedAt: string, text: string) {
+    const row = this.bookings.get(errand.errandId);
+    if (!row) return;
+    this.bookings.store.recordReceipt(row.objective, {
+      receiptId: waitingReceipt(errand.errandId, plannedAt),
+      text: [
+        errand.venueName,
+        text,
+        `It stays queued and goes out when the phone and the venue can both be reached, unless you withdraw it (attempt ${errand.errandId}). Reconsider it against the goal: let it wait, change the plan or tell the owner.`,
+      ].join(" · "),
+      sources: [{ kind: "phone" }],
+    });
+  }
+
+  /** Whether the goal has yet to look at news that this call is still waiting. */
+  isReconsidering(id: string) {
+    const row = this.bookings.get(id);
+    return (
+      !!row &&
+      !!this.bookings.db
+        .query(
+          "SELECT 1 FROM objective_receipts WHERE objective_id=? AND pending=1 AND receipt_id GLOB ?",
+        )
+        .get(row.objective, waitingReceipt(id, "*"))
+    );
+  }
+
   /** Replay the gap between the phone store's commit and publishing its result. */
   waiting() {
     return this.bookings.db
@@ -497,6 +558,13 @@ export class GoalCalls {
       this.bookings.db
         .query("UPDATE objective_bookings SET state=?, notice=? WHERE attempt=?")
         .run(state, notice, id);
+      // A call that has ended or was taken back is not waiting any more.
+      if (state !== "working")
+        this.bookings.db
+          .query(
+            "UPDATE objective_receipts SET pending=0 WHERE objective_id=? AND receipt_id GLOB ?",
+          )
+          .run(row.objective, waitingReceipt(id, "*"));
       this.bookings.store.recordReceipt(row.objective, {
         receiptId: notice ?? `phone:${id}:${errand?.state}:${last?.attemptId}`,
         explain: !!notice || !!exchange?.length,

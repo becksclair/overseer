@@ -32,6 +32,12 @@ test("names each source that answers, shows no contents and changes nothing", as
     "Mail",
     [
       { name: "read_thread", description: "Read.", inputSchema: { ...schema, required: ["id"] } },
+      // It needs an argument too, and says so in another way.
+      {
+        name: "get_attachment",
+        description: "Get.",
+        inputSchema: { ...schema, oneOf: [{ required: ["id"] }, { required: ["name"] }] },
+      },
       { name: "list_mail", description: "List.", inputSchema: schema },
       {
         name: "send_mail",
@@ -138,7 +144,7 @@ test("names each source that answers, shows no contents and changes nothing", as
       expect(row("read_file")[direction]).toBe("there, not asked");
     }
     expect(row("fastmail-mcp").tools).toEqual({
-      reads: ["list_mail", "read_thread"],
+      reads: ["get_attachment", "list_mail", "read_thread"],
       unmarked: [],
       writes: ["send_mail"],
     });

@@ -17,6 +17,8 @@
 	<string>$(OVERSEER_ARCORE_IOS_API_KEY)</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Scan an Overseer pairing code, attach a photo, or share live camera frames with Kate when you turn on the camera during a voice call.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Save a picture or video from the chat to your photo library when you choose Save Image in the share sheet.</string>
 	<key>NSMotionUsageDescription</key>
 	<string>Measure device orientation and stability while you explicitly share the live camera during a voice call.</string>
 	<key>NSMicrophoneUsageDescription</key>

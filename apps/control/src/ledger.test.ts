@@ -5500,23 +5500,29 @@ describe("SQLite ledger", () => {
         package: "76aefe63f1fa13ad2db6c25e910097050d7be944682be9b1860799b8836ff684",
       },
     });
+    const personas = loadBundledPersonas();
+    const revisionOf = (id: string) => personas.get(id).revision;
     expect(ledger.personaCatalog()).toEqual([
-      expect.objectContaining({ id: "base", revision: 7 }),
+      expect.objectContaining({ id: "base", revision: revisionOf("base") }),
       expect.objectContaining({
         id: "kate-public",
-        revision: 9,
+        revision: revisionOf("kate-public"),
         language: "en",
         audience: "public",
       }),
-      expect.objectContaining({ id: "marta", revision: 10, language: "es-ES" }),
+      expect.objectContaining({ id: "marta", revision: revisionOf("marta"), language: "es-ES" }),
       expect.objectContaining({
         id: "marta-public",
-        revision: 15,
+        revision: revisionOf("marta-public"),
         language: "es-ES",
         audience: "public",
       }),
-      expect.objectContaining({ id: "renata-public", revision: 1, audience: "public" }),
-      expect.objectContaining({ id: "sky", revision: 21 }),
+      expect.objectContaining({
+        id: "renata-public",
+        revision: revisionOf("renata-public"),
+        audience: "public",
+      }),
+      expect.objectContaining({ id: "sky", revision: revisionOf("sky") }),
     ]);
     ledger.database.query("DELETE FROM sessions WHERE session_id = ?").run("legacy-persona");
     expect(
