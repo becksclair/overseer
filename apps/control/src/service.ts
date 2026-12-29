@@ -166,6 +166,8 @@ import {
 } from "./phone-line-live-routes.ts";
 import {
   actionToJudge,
+  judgedDispatch,
+  sourceLabels,
   needsNameCheck,
   ownerGaveFullName,
   statementKey,
@@ -216,7 +218,6 @@ import {
   TOOL_INTENT_LIMITS,
   type ToolIntentJudge,
 } from "@overseer/provider-openai";
-import { CodingApprovals, judgedDispatch, sourceLabels } from "./coding-approvals.ts";
 import {
   brainSubagentToolNames,
   REQUEST_OVER,
@@ -505,7 +506,6 @@ type SocketData = {
   intentActions?: boolean;
   desktopSnapshotActions?: boolean;
   actionApprovalCards?: boolean;
-  codingApprovalCards?: boolean;
   pluginApprovalCards?: boolean;
   messageApprovalCards?: boolean;
   chatApprovalCards?: boolean;
@@ -765,11 +765,12 @@ export type ControlServiceOptions = {
   googleDriveRead?: GoogleDriveReadBinding;
   googleContactsRead?: GoogleContactsReadBinding;
   gmailLabelRead?: GmailLabelReadBinding;
-  /** The owner-configured coding worker lane, offered only to the desktop owner's typed tasks. */
+  /** The owner-configured coding worker lane, for the owner's requests. */
   codingWorkers?: Pick<
     ReturnType<typeof createCodingWorkerLane>,
     "bind" | "afterReset" | "afterStop"
-  >;
+  > &
+    Partial<Pick<ReturnType<typeof createCodingWorkerLane>, "answerQuestion">>;
   /** General-purpose Brain subagents + live `list_plugins` connector runtime. */
   brainSubagents?: BrainSubagentCoordinator;
   /** Her JavaScript sessions (`node_repl`), bound wherever she works for the owner. */
@@ -913,7 +914,6 @@ export type ControlServiceOptions = {
    * Without it no procedure is offered, and no task is recorded as evidence to learn from.
    */
   procedureDiscovery?: ReturnType<typeof procedureDiscovery>;
-  judgeToolIntent?: ToolIntentJudge;
   /** Whether the owner's own words call for a change to a standing rule. */
   judgeRuleChange?: RuleChangeJudge;
   judgePurchase?: PurchaseJudge;
@@ -1108,7 +1108,7 @@ const ANSWERED_BY = {
   pause: "reminderPauseCards",
   create: "reminderCreateCards",
   move: "reminderMoveCards",
-  coding: "codingApprovalCards",
+  coding: "actionApprovalCards",
   plugin: "pluginApprovalCards",
   watch: "actionApprovalCards",
 } as const satisfies Record<CardAnswer["kind"], keyof SocketData>;
@@ -1819,7 +1819,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
     if (ownsLedger) ledger.close();
     throw error;
   }
-  const codingApprovals = new CodingApprovals(ledger, options.judgeToolIntent);
   const pluginApprovals = new PluginApprovals(
     ledger,
     options.onPluginApproval,
@@ -2438,13 +2437,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
 
   function approvalScreen(
     socket: ServerWebSocket<SocketData> | undefined,
-    active: readonly DaemonToolScope[],
     shown: ShownCall,
   ): PluginApprovalScreen {
     if (socket && !socket.data.pluginApprovalCards) return "no_screen";
     if (socket && !showsCall(socket.data, shown) && !anyShowsCards(isLongSummary(shown)))
       return "outdated_app";
-    if (active.some((scope) => codingApprovals.currentCard(scope))) return "busy";
     return socket ? "ready" : "no_screen";
   }
 
@@ -2511,14 +2508,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
   const cardOwner = (sessionId: string) =>
     daemonToolOwner(sessionId) ?? ownerOnLine(sessionId) ?? awayContext(sessionId, "work");
-  const codingCard = (scopes: readonly DaemonToolScope[]) =>
-    cardIn(scopes, (scope) => scope && codingApprovals.currentCard(scope));
   /** The request that has a card up, also through a helper. Only one card is up at a time. */
   const requestWithCard = (sessionId: string): string | undefined => {
     const [plugin] = pluginApprovals.waitingIn(new Set([sessionId]));
     const scope = daemonToolScopes(sessionId).find(
-      (each) =>
-        codingApprovals.currentCard(each) || drafts.currentCard(each, each)?.state === "pending",
+      (each) => drafts.currentCard(each, each)?.state === "pending",
     );
     return (plugin ?? scope)?.taskId;
   };
@@ -2580,7 +2574,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
     const scopes = lineCard ? [lineCard.scope] : daemonToolScopes(sessionId);
     // Every kind that can open is here, or the owner's other devices would not know that it waits.
     const kept = {
-      coding: { kind: "action", card: codingCard(scopes) },
       plugin: { kind: "action", card: pluginApprovals.currentCard(owner) },
       draft: { kind: "draft", card: cardIn(scopes, (scope) => drafts.currentCard(owner, scope)) },
     } satisfies Record<Exclude<CardAnswer["kind"], RetiredCardKind>, object>;
@@ -2660,7 +2653,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
     pauses: reminderPauses,
     createReceipt: (command, owner) => reminderCreateReceipt(ledger, command, owner),
     moves: reminderMoves,
-    coding: codingApprovals,
+    codingReceipt(command) {
+      const receipt = ledger.commandResult(command);
+      if (!receipt) throw new Error("This card is no longer available");
+      return receipt;
+    },
     plugins: pluginApprovals,
     watchReceipt: (command, owner) => watchRemovalReceipt(ledger, command, owner),
     onReminder: () => reminders.changed(),
@@ -2808,9 +2805,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           type: "action.approval",
           sessionId,
           connectionEpoch: epoch,
-          approval:
-            (socket.data.codingApprovalCards ? codingCard(scopes) : undefined) ??
-            (plugin && showsCall(socket.data, plugin.args) ? plugin : null),
+          approval: plugin && showsCall(socket.data, plugin.args) ? plugin : null,
         };
         socket.send(JSON.stringify(message));
       }
@@ -3930,7 +3925,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const authorize = pluginApprovals.bind(
             scope,
             current,
-            (shown) => approvalScreen(socket, daemonToolScopes(sessionId, socket), shown),
+            (shown) => approvalScreen(socket, shown),
             () => cardsChanged(sessionId),
             { signal: request.signal },
           );
@@ -6461,11 +6456,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             );
             ownerClock.seenIn(data.callDevice?.timeZone);
             data.actionApprovalCards = value.actionApprovalCards === 1;
-            data.codingApprovalCards =
-              data.actionApprovalCards &&
-              init.owner === "desktop" &&
-              data.principal.kind === "admin" &&
-              value.codingApprovalCards === 1;
             data.pluginApprovalCards = data.actionApprovalCards && value.pluginApprovalCards === 1;
             data.messageApprovalCards =
               data.pluginApprovalCards && value.messageApprovalCards === 1;
@@ -7428,14 +7418,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!data.epoch) throw new Error("Control session is incomplete");
             ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
             const owner = daemonToolOwner(command.sessionId, socket);
-            const isCoding = answer.kind === "coding";
-            if (!owner || (isCoding && !hasDesktopBrainOwner(command.sessionId)))
-              throw new Error("This card is outside the current owner");
+            if (!owner) throw new Error("This card is outside the current owner");
             // Only an app that shows such a card can answer one.
             const shows =
               data[ANSWERED_BY[answer.kind]] === true &&
               !ownerOnLine(command.sessionId, answeredCard(command));
-            if (!shows && (!lookup || isCoding)) throw new Error("No such card is available");
+            if (!shows && !lookup) throw new Error("No such card is available");
             const scope = () => scopeOfTask(command, socket);
             await settleAnswer(socket, command, () =>
               answerCard(answer, owner, scope, lookup, data.messageApprovalReasons),
@@ -8290,11 +8278,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ? anyShowsCards(isLongSummary(shown))
                 ? "ready"
                 : "no_screen"
-              : approvalScreen(
-                  targetFor(ledger.actionSession(sessionId), false)?.socket,
-                  daemonToolScopes(sessionId),
-                  shown,
-                ),
+              : approvalScreen(targetFor(ledger.actionSession(sessionId), false)?.socket, shown),
           refreshCards,
           {
             fromOwnerLine,
@@ -8395,14 +8379,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
           : undefined;
       const ownerBrainCurrent = () =>
         unlocked ? stillUnlocked() : isCurrent() && hasDesktopBrainOwner(sessionId);
-      // Coding work and what waits on a card do not happen on the owner's Mac, so they go on without
-      // it, and after they hung up.
-      const cardsContinue = () =>
-        ownerBrainCurrent() ||
-        (fromOwnerLine && cardsLive() && lineShowsCards()) ||
-        (cardsLive() &&
-          ownerReturns(expected) &&
-          ledger.operatorGeneration(sessionId)?.driver === "brain");
       const ownerBrain = unlocked || (trigger === "user" && hasDesktopBrainOwner(sessionId));
       // The owner's own voice call: not the phone line, another person's or a sandbox.
       const ownCall = ownerApp && allowVoicePlugins;
@@ -8419,26 +8395,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
           "Get current weather for a public place the owner names (area), or where the owner's paired phone is now.",
         inputSchema: voicePlaces.inputSchema.pick({ area: true }),
       };
-      // A coding call without a card needs the app that asked too, which may be away.
-      const codesAlone = () => cardsContinue() && stillBound();
       const coding =
-        ownerBrain && !ephemeralReplay
+        ownerRequest && ledger.operatorGeneration(sessionId)?.driver === "brain"
           ? options.codingWorkers?.bind(
-              expected,
-              cardsContinue,
-              codingApprovals.bind(
-                expected,
-                cardsContinue,
-                () =>
-                  (fromOwnerLine
-                    ? lineShowsCards()
-                    : cardsReachOwner(sessionId, dispatchId, "codingApprovalCards")) &&
-                  !pluginApprovals.currentCard(expected),
-                refreshCards,
-                codesAlone,
-                turnForCard,
-              ),
-              codesAlone,
+              {
+                ...expected,
+                startedFrom: fromOwnerLine ? "phone line" : ownCall ? "app call" : "chat",
+              },
+              cardsLive,
               progress,
             )
           : undefined;
@@ -8503,7 +8467,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : []),
             coding,
           ]
-        : [personal];
+        : [personal, coding];
       const offered = options.portableRead?.bind({
         isCurrent: stillBound,
       });
@@ -8553,9 +8517,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       function refreshCards() {
         if (fromOwnerLine) {
           const draft = drafts.currentCard(expected, expected);
-          const id =
-            codingApprovals.currentCard(expected)?.approvalId ??
-            (draft?.state === "pending" ? draft.draftId : undefined);
+          const id = draft?.state === "pending" ? draft.draftId : undefined;
           if (id) lineCards.set(sessionId, { scope: expected, id });
           else if (lineCards.get(sessionId)?.scope === expected) lineCards.delete(sessionId);
         }
@@ -9040,7 +9002,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ],
         async invoke(name, args, call) {
           const words = requestWords();
-          const runs = () => hasFullTools() || outlivesCall(name);
+          const runs = () =>
+            hasFullTools() ||
+            outlivesCall(name) ||
+            (cardsLive() && coding?.tools.some((tool) => tool.name === name));
           if (call.signal?.aborted || !runs()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
           const refusal = refusedAddress(name, args);
@@ -9260,10 +9225,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             group?.tools.some((tool) => tool.name === name),
           );
           if (ownerTool) {
-            // What the owner approved on another device was started, whether or not a desktop is here.
             const mayRun =
               ownerTool === coding
-                ? cardsContinue
+                ? cardsLive
                 : ownerTool === personal
                   ? readsCurrent
                   : ownerBrainCurrent;
@@ -9751,17 +9715,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const owner = socket ? daemonToolOwner(sessionId, socket) : undefined;
       const scopes = owner && socket ? daemonToolScopes(sessionId, socket) : [];
       const items: WorkGraphApprovalInput[] = [];
-      const coding = codingCard(scopes);
-      if (coding) {
-        items.push({
-          approvalId: coding.approvalId,
-          title: `Approve ${coding.tool}`,
-          waitingReason: codingApprovals.exactReason(coding),
-          taskId: coding.taskId,
-          updatedAt: new Date(coding.expiresAt).toISOString(),
-          metadata: { kind: "coding", expiresAt: new Date(coding.expiresAt).toISOString() },
-        });
-      }
       if (owner) {
         const plugin = pluginApprovals.currentCard(owner);
         if (plugin) {
@@ -10192,7 +10145,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       cardAlerts.close();
       options.desktopAccess?.close();
       options.camera?.closeAll();
-      codingApprovals.close();
       pluginApprovals.close();
       notifyDecisionWaiters();
       reminders.stop();

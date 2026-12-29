@@ -1119,7 +1119,6 @@ async function startDaemon(
         | "sceneSpeechStarted"
         | "phoneSceneCommand"
         | "desktopJudging"
-        | "allowDesktopPhrase"
         | "handleDesktopRequest"
         | "hasDesktopSnapshotCapability"
         | "activeTaskInstruction"
@@ -1195,12 +1194,6 @@ async function startDaemon(
       console.error("Spellings of the phone line passphrase", errorMessage(error)),
     ),
   });
-  const judgeToolIntent =
-    process.env.OVERSEER_TOOL_INTENT_DECISIONS === "1" ? toolIntentJudge : undefined;
-  if (judgeToolIntent)
-    console.log(
-      "Intent checks send eligible owner requests and action metadata to the metered OpenAI Decisions API",
-    );
   // On unless OVERSEER_MESSAGE_CHECK=0. Without it, a clearly stated message shows a card as soon as
   // the request has read anything by somebody else, and goes unchecked before that.
   const judgeAskedMessage =
@@ -1296,11 +1289,6 @@ async function startDaemon(
     onDesktopRequest: (question) => voice?.handleDesktopRequest(question),
     desktopWaiting: (sessionId) => voice?.desktopWaiting(sessionId),
     onDesktopStatus: desktopStatusEvidence,
-    // Off unless OVERSEER_DESKTOP_PHRASES=1: runs a few exact spoken commands without the Brain.
-    allowDesktopPhrase:
-      process.env.OVERSEER_DESKTOP_PHRASES === "1"
-        ? (request) => voice?.allowDesktopPhrase(request) ?? false
-        : undefined,
     async onVisualQuestion(question) {
       if (!voice) return;
       await voice.handleVisualQuestion(question);
@@ -1948,7 +1936,6 @@ async function startDaemon(
       isWithheldFromMemory(ledger, { sessionId, threadGeneration }),
     isSessionExcludedFromHindsight: (sessionId, threadGeneration) =>
       isWithheldFromMemory(ledger, { sessionId, threadGeneration }),
-    judgeToolIntent,
     judgePurchase: createPurchaseJudge(decisions),
     judgeRuleChange: createRuleChangeJudge(decisions),
     judgeAskedMessage,

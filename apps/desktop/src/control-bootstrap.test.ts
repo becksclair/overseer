@@ -26,7 +26,6 @@ test("the daemon hears whether the conversation goes on in the leg of a connecti
 test("the daemon hears that the window shows every kind of card, also of other devices", () => {
   expect(frame(bootstrap)).toMatchObject({
     actionApprovalCards: 1,
-    codingApprovalCards: 1,
     pluginApprovalCards: 1,
     messageApprovalCards: 1,
     chatApprovalCards: 1,

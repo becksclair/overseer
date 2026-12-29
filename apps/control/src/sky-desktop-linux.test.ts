@@ -17,14 +17,12 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { arrival } from "@overseer/test-support";
-import { desktopObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import { stableDesktopWindowId } from "@overseer/protocol";
-import { createDesktopPhrases } from "./desktop-phrases.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
 import { captureSkyCuaWindow } from "./sky-cua-client.ts";
 import { skyNative, type MacOperation, type SkyEffect } from "./sky-desktop-native.ts";
-import { skyDesktop, type SkyDesktopObservation, type SkyDesktopResult } from "./sky-desktop.ts";
-import { owner, webp } from "./sky-desktop-fixture.ts";
+import { skyDesktop } from "./sky-desktop.ts";
+import { webp } from "./sky-desktop-fixture.ts";
 
 type Json = Record<string, any>;
 
@@ -554,96 +552,6 @@ test("overseerLedgerPath uses Linux XDG_DATA_HOME and the default data directory
     expect(await overseerLedgerPath({}, true, home, "linux")).toBe(defaultLedger);
   } finally {
     rmSync(home, { recursive: true, force: true });
-  }
-});
-
-function phraseHarness(appId: string) {
-  const calls: { name: string; args: unknown }[] = [];
-  let title = "Start";
-  const view = (): SkyDesktopObservation => ({
-    id: "obs-1",
-    window: {
-      pid: 42,
-      window_id: 456,
-      app: appId,
-      bundle_id: appId,
-      title,
-      focused: true,
-      hidden: false,
-    },
-    width: 800,
-    height: 600,
-    elements: [],
-    omitted: 0,
-    accessibility: "complete",
-    png: new Uint8Array(),
-  });
-  const binding: OperatorToolBinding = {
-    desktop: {
-      isCurrent: () => true,
-      beforeSend: async () => true,
-      canReport: () => true,
-    },
-    tools: [],
-    invoke: async (name, args) => {
-      calls.push({ name, args });
-      if (name === "desktop_observe") {
-        const observation = view();
-        return desktopObservation({
-          png: observation.png,
-          data: { kind: "observation", observation } satisfies SkyDesktopResult,
-          isCurrent: () => true,
-        });
-      }
-      if (name === "desktop_press_key") {
-        title = "Next";
-        return desktopObservation({
-          data: {
-            kind: "action",
-            action: "desktop_press_key",
-            completed: true,
-            effect: "changed",
-            observation: view(),
-          } satisfies SkyDesktopResult,
-          isCurrent: () => true,
-        });
-      }
-      throw new Error(`Unexpected tool ${name}`);
-    },
-  };
-  return { binding, calls };
-}
-
-test("desktop phrases send Linux keys for Linux browsers and defer Linux terminals to Brain", async () => {
-  const cases = [
-    ["brave-browser", "next_tab", "Ctrl+Tab"],
-    ["brave-browser", "back", "Alt+Left"],
-    ["brave-browser", "reload", "Ctrl+R"],
-    ["firefox", "previous_tab", "Ctrl+Shift+Tab"],
-  ] as const;
-  for (const [appId, command, key] of cases) {
-    const { binding, calls } = phraseHarness(appId);
-    const phrases = createDesktopPhrases();
-    const result = await phrases.run(
-      { kind: "key", command },
-      owner,
-      binding,
-      new AbortController().signal,
-    );
-    expect(result?.answer).toBeDefined();
-    expect(calls.map(({ name }) => name)).toEqual(["desktop_observe", "desktop_press_key"]);
-    expect(calls[1]?.args).toEqual({ observation: "obs-1", key });
-  }
-
-  const phrases = createDesktopPhrases();
-  for (const terminalApp of ["org.kde.konsole", "org.gnome.terminal", "alacritty", "kitty"]) {
-    expect(
-      phrases.allows(
-        owner,
-        { kind: "key", command: "next_tab" },
-        { pid: 10, windowId: 1, appId: terminalApp, observedAtMs: Date.now() },
-      ),
-    ).toBe(false);
   }
 });
 

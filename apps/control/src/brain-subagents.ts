@@ -46,6 +46,8 @@ import { readPortableMcpSignIn, type PortableMcpOAuthStatus } from "./portable-m
 import {
   awaitWithAbort,
   evaluatePluginToolPermission,
+  isCodingConnector,
+  isCodingThreadCall,
   type PortableMcpCallAuthorization,
   type PortableMcpPool,
   type PurchaseLook,
@@ -1892,14 +1894,20 @@ export class BrainSubagentCoordinator {
           const from = { plugin, ...(mcpServers.length > 1 && { server }) };
           if (!enabled) return { ...from, error: "It is not enabled." };
           if (permissionTier === "ask")
-            return { ...from, note: "The owner has set that this plugin asks every time." };
+            return {
+              ...from,
+              note: isCodingConnector({ plugin, server })
+                ? "This plugin asks every time except for coding thread operations."
+                : "The owner has set that this plugin asks every time.",
+            };
           try {
             const tools = await pool.listTools({ plugin, server }, signal && { signal });
             return {
               ...from,
               tools: tools
                 .filter(
-                  ({ sendsMessage, annotations }) =>
+                  ({ name, sendsMessage, annotations }) =>
+                    !isCodingThreadCall({ plugin, server }, name) &&
                     !sendsMessage &&
                     annotations?.destructiveHint !== true &&
                     evaluatePluginToolPermission(permissionTier, annotations) !== "allow",

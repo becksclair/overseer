@@ -850,13 +850,6 @@ describe("external phone runtime integration", () => {
           expect(fixture.counters.visionInspections).toBe(0);
 
           expect(fixture.runtime.desktopMode(sessionId, session.providerSessionId)).toBeUndefined();
-          expect(
-            fixture.runtime.allowDesktopPhrase({
-              voiceSessionId: sessionId,
-              providerSessionId: session.providerSessionId,
-              phrase: { kind: "again" },
-            }),
-          ).toBe(false);
 
           // A locked line takes no request, so there the work is from before it was locked.
           fixture.runtime.registerPhoneTrustGate(

@@ -2129,7 +2129,7 @@ const KINDS_OF_CALL: Record<string, CallMoment> = {
   },
   "a screen to look at": { allowVisual: true, askIfAsked: true },
   "a camera and an offered screen": { allowVisual: true, cameraOn: true, screenOffered: true },
-  "the Mac": { desktopMode: "on", allowVisual: true, allowHangup: true, desktopPhrases: true },
+  "the Mac": { desktopMode: "on", allowVisual: true, allowHangup: true },
   "the Mac, only looking": { desktopMode: "read", allowVisual: true },
   "the Mac, only looking, beside work": {
     desktopMode: "read",
@@ -2202,7 +2202,6 @@ const cameTo = async (
     onKnownPlans: () => !!told.push(["plans"]),
     onOfferedScreen: (which) => void told.push(["screen", which]),
     onLookupMode: (mode) => void told.push(["lookup", mode]),
-    onDesktopPhrase: (phrase) => void told.push(["phrase", phrase]),
     onSendsMessage: () => void told.push(["sends"]),
     onAsksNoState: () => void told.push(["no state"]),
   });
@@ -2416,3 +2415,26 @@ test("a call request stays in the dialogue before a later withdrawal", async () 
   expect(input.indexOf(price)).toBeGreaterThan(input.indexOf(text));
   expect(input.indexOf(stop)).toBeGreaterThan(input.lastIndexOf(price));
 });
+
+test.each(["ordinary", "fresh", "poll"] as const)(
+  "a spoken scroll uses the normal desktop route and lookup mode %s",
+  async (mode) => {
+    const { bodies, fetcher } = answering([
+      { choice: "desktop", confidence: 0.99 },
+      { choice: mode, confidence: 0.97 },
+    ]);
+    const classify = createDecisionsClassifier({ apiKey: "dummy", fetch: fetcher });
+    const modes: string[] = [];
+    expect(
+      await classify({
+        dialogue: [{ role: "user", text: "Scroll down." }],
+        desktopMode: "on",
+        onLookupMode: (choice) => modes.push(choice),
+      }),
+    ).toBe("desktop");
+    expect(modes).toEqual([mode]);
+    expect(bodies).toMatchObject([
+      { questions: [{ name: "intent" }, { name: "lookup" }, { name: "called_off" }] },
+    ]);
+  },
+);

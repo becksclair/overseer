@@ -299,6 +299,12 @@ export const calendarOutdatesCalls: Record<VoiceLocale, string> = {
   "es-ES":
     "La agenda es posterior a ellas: si en una se canceló un plan que la agenda aún muestra, o ha vuelto a ponerse o nunca se quitó",
 };
+/** Without it she takes the list for all that is open, and says that nobody else owes Bex a reply. */
+export const openInNow: Record<VoiceLocale, string> = {
+  en: "What Bex has open, from the Now list alone, as last read. That list does not cover WhatsApp or mail",
+  "es-ES":
+    "Lo que Bex tiene abierto, solo según la última lectura de su lista Now. Esa lista no cubre WhatsApp ni el correo",
+};
 
 const titles: Record<VoiceLocale, Record<AmbientSource, string>> = {
   en: {
@@ -308,7 +314,7 @@ const titles: Record<VoiceLocale, Record<AmbientSource, string>> = {
     episodes: `Recent calls & open loops. These are summaries and may omit details. ${calendarOutdatesCalls.en}`,
     reminders: "Reminders",
     work: "Active work",
-    now: "Open items in Now",
+    now: openInNow.en,
     groceries: "Open groceries",
     shopping: "Open shopping",
     recall: "Recalled memories about Bex & us",
@@ -327,7 +333,7 @@ const titles: Record<VoiceLocale, Record<AmbientSource, string>> = {
     episodes: `Llamadas recientes e hilos abiertos. Son resúmenes y pueden faltar detalles. ${calendarOutdatesCalls["es-ES"]}`,
     reminders: "Recordatorios",
     work: "Trabajo activo",
-    now: "Pendientes de Now",
+    now: openInNow["es-ES"],
     groceries: "Compra pendiente",
     shopping: "Otras compras pendientes",
     recall: "Recuerdos sobre Bex y vuestra relación",

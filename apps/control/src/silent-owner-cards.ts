@@ -155,8 +155,6 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
 
   [PURCHASE_CARD_TOOL, "own_card"],
   ["draft_message", "own_card"],
-  ["delegate_coding", "own_card"],
-  ["coding_steer", "own_card"],
   [placeOutboundPhoneErrandToolName, "own_card"],
 
   [learnFromPreviousToolName, "refused"],
@@ -179,6 +177,8 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [SUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME, "free"],
   [UPDATE_CONNECTOR_EVENT_SUBSCRIPTION_TOOL_NAME, "free"],
   [UNSUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME, "free"],
+  ["delegate_coding", "free"],
+  ["coding_steer", "free"],
   ["coding_cancel", "free"],
   ["run_android_intent", "free"],
   [sendDtmfToolName, "free"],

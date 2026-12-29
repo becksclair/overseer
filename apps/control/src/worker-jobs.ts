@@ -1,3 +1,4 @@
+import type { CodingQuestion } from "@overseer/t3-operator";
 import type { Database } from "bun:sqlite";
 import { itemAlert } from "./job-alerts.ts";
 import { saveJobItem } from "./job-items.ts";
@@ -174,13 +175,14 @@ export function codingEnd(
   database: Database,
   { kind, thread }: Pick<WatchEventRecord, "kind" | "thread">,
 ): "awaited" | "told" | undefined {
-  if (!thread || !RUN_ENDS.includes(kind)) return;
+  if (!thread || (!RUN_ENDS.includes(kind) && kind !== "waiting_question")) return;
   const job = database
     .query<{ id: string }, [string]>(
       "SELECT job_id AS id FROM coding_worker_jobs WHERE thread_id = ?",
     )
     .get(thread.threadId);
   if (!job) return;
+  if (kind === "waiting_question") return awaitsCodingEnd(database, job.id) ? "awaited" : undefined;
   const key = endedKey(job.id, thread.runId);
   if (
     database
@@ -218,6 +220,68 @@ export function forgetCodingEnd(database: Database, jobId: string): void {
   database.run("DELETE FROM job_alerts WHERE task_id = ?", [awaited(jobId)]);
 }
 
+/** Questions have their own receipts. The run is still owed a completion notice. */
+export function saveCodingQuestion(ledger: Ledger, job: StartedJob, question: CodingQuestion) {
+  const { database } = ledger;
+  if (!ledger.isCurrentGeneration(job.session_id, job.thread_generation)) return false;
+  const key = endedKey(job.job_id, `question:${question.requestId}`);
+  const content = JSON.stringify(question);
+  return database.transaction(() => {
+    const { changes } = database.run("INSERT OR IGNORE INTO coding_questions VALUES(?,?,?,?)", [
+      key,
+      job.job_id,
+      question.requestId,
+      content,
+    ]);
+    if (!changes) return false;
+    saveJobItem(ledger.phoneErrands, {
+      sessionId: job.session_id,
+      dedupeKey: key,
+      title: "A coding job has a question",
+      text:
+        [
+          question.prompt,
+          ...(question.questions ?? []).map((q) =>
+            [q.question, ...(q.options ?? []).map((o) => o.label)].join("\n"),
+          ),
+        ]
+          .filter(Boolean)
+          .join("\n") || content,
+      status: "needs_decision",
+      priority: "normal",
+    });
+    database.run(
+      "INSERT OR IGNORE INTO job_alerts (task_id,session_id,created_at) VALUES (?,?,?)",
+      [itemAlert(key), job.session_id, new Date().toISOString()],
+    );
+    return true;
+  })();
+}
+
+/** An answer or stop can overtake a pending alert. Keep its receipt so it cannot be offered twice. */
+export function closeCodingQuestions(
+  ledger: Ledger,
+  jobId: string,
+  close: (requestId: string) => boolean = () => true,
+) {
+  const { database, phoneErrands } = ledger;
+  const keys = database
+    .query<{ key: string; requestId: string }, [string]>(
+      "SELECT dedupe_key AS key, request_id AS requestId FROM coding_questions WHERE job_id=? AND content<>''",
+    )
+    .all(jobId)
+    .filter(({ requestId }) => close(requestId));
+  if (!keys.length) return;
+  inOneTransaction(database, () => {
+    for (const { key } of keys) {
+      database.run("UPDATE coding_questions SET content='' WHERE dedupe_key=?", [key]);
+      database.run("DELETE FROM job_alerts WHERE task_id=?", [itemAlert(key)]);
+      const item = phoneErrands.unreadInboxItem(key);
+      if (item) phoneErrands.markInboxItemReviewed(item.itemId, "read");
+    }
+  });
+}
+
 /** Puts how the job ended into the inbox, for `JobAlerts` to see that the owner hears of it. */
 export function saveCodingEnd(
   ledger: Ledger,
@@ -245,10 +309,11 @@ export function saveCodingEnd(
       dedupeKey,
       title: request?.instruction.trim() || "A coding job",
       text: [CODING_END[status] ?? `It ended as ${status}.`, latest].filter(Boolean).join("\n\n"),
-      ...(status !== STOPPED_WITH_REQUEST && {
-        status:
-          status === "completed" ? "finished" : status === MANUAL ? "needs_decision" : "failed",
-      }),
+      ...(status !== STOPPED_WITH_REQUEST &&
+        status !== STOPPED_WITH_GOAL && {
+          status:
+            status === "completed" ? "finished" : status === MANUAL ? "needs_decision" : "failed",
+        }),
       priority: "normal",
     });
     database.run(
@@ -259,6 +324,7 @@ export function saveCodingEnd(
 }
 
 const MANUAL = "manual";
+export const STOPPED_WITH_GOAL = "stopped_with_goal";
 export const STOPPED_WITH_REQUEST = "stopped_with_request";
 const CODING_END: Record<string, string> = {
   completed: "The coding job is done.",
@@ -266,6 +332,8 @@ const CODING_END: Record<string, string> = {
   interrupted: "The coding job was interrupted.",
   cancelled: "The coding job was cancelled in T3 Code.",
   rolled_back: "The coding job was rolled back.",
+  [STOPPED_WITH_GOAL]:
+    "The coding job stopped with its goal. The thread and its work are still available.",
   [STOPPED_WITH_REQUEST]:
     "The coding job was stopped along with the request that had started it. Its thread in T3 Code and what it had done so far are still there, so it can be taken up again.",
   [MANUAL]:
@@ -309,13 +377,14 @@ export function dropPendingSend(database: Database, job: PendingSend): void {
 
 /**
  * Drops what still waits to be sent for the running request `taskId`, and returns how many
- * instructions that was. Belongs in the transaction that records the request's Cancel.
+ * instructions that was. Only the dispatch belongs to the cancelling session. The job it
+ * steered can belong to another device. Belongs in the transaction that records Cancel.
  */
 export function dropCancelledSends(database: Database, sessionId: string, taskId: string): number {
   const waiting = database
     .query<PendingSend, [string, string]>(`
       SELECT job_id, session_id, thread_id FROM coding_worker_jobs
-      WHERE session_id = ?1 AND send_id IS NOT NULL AND send_task IN (
+      WHERE send_id IS NOT NULL AND send_task IN (
         SELECT command_id FROM task_dispatches
         WHERE session_id = ?1 AND task_id = ?2
           AND state NOT IN ('completed', 'failed', 'cancelled'))

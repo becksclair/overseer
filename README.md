@@ -399,8 +399,6 @@ When you start speaking, Kate holds new input while she listens. Ask for progres
 
 Kate cannot type into web pages in Safari. Safari does not report whether a text box is protected, and Sky CUA refuses input it cannot check. Use a Chromium browser such as Brave or Chrome for forms and web apps.
 
-With `OVERSEER_DESKTOP_PHRASES=1`, a few exact requests run without a model call while Computer Use is on: scroll up or down, optionally by a page or half a page, next tab, previous tab, back, forward, reload and again. Back, forward and reload need a known browser in front. Tabs also work in Finder and Terminal. Again repeats a scroll that came right before, in the same window. Only the case, outer punctuation, “please” and Kate's name are ignored. Kate handles any other wording, an open dialog or a request during other work as usual.
-
 The released Mac app keeps a private [local diagnostics log](docs/diagnostics-log.md) of its calls, with their transcripts and tool results, to explain failures. Nothing sends it anywhere. Set `OVERSEER_DIAGNOSTICS=0` to turn it off.
 
 **Move a file from Finder.** With Computer Use on, bring the folder that contains
@@ -762,7 +760,6 @@ Overseer sets speech wake at Live's default threshold of 0.5 when opening the ca
 | `OVERSEER_RECORD_CALLS_DIR`  | Record every OpenAI call. OpenAI stores it for 30 days; a stereo WAV (user left, assistant right) is saved here after hang-up. Off unless set.                                                                                                                                                                                        |
 | `OVERSEER_REGISTER_ROUTING`  | Set to `0` to turn register routing off. On by default: after each user turn the Decisions API judges whether the user is flirting, chatting, asking for work or upset, and when that changes the voice model gets one standing instruction on how to pitch itself.                                                                   |
 | `OVERSEER_MESSAGE_CHECK`     | Set to `0` to turn off the check that a [message](#messages-to-other-people) is what you asked for. On by default.                                                                                                                                                                                                                    |
-| `OVERSEER_DESKTOP_PHRASES`   | Set to `1` on `overseerd` to run a few exact spoken scroll, tab and browser requests without a Brain turn while Computer Use is on. Off by default.                                                                                                                                                                                   |
 | `OVERSEER_BACKGROUND_CHECKS` | Set to `0` to turn background look-ups off. On by default.                                                                                                                                                                                                                                                                            |
 | `OVERSEER_CODE_EAR`          | Set to `0` to stop checking codes said aloud. On by default: when the voice says a code or long number, the daemon sends those few seconds of its own voice to OpenAI transcription and has it correct a digit, or a letter spelled with a word, that came out wrong. The other person's voice is not sent, and the clip is not kept. |
 | `OVERSEER_WHATSAPP_UNREAD`   | Set to `0` to skip the read-only startup check. On by default with the WhatsApp plugin enabled.                                                                                                                                                                                                                                       |
@@ -1425,37 +1422,25 @@ No fork, second host or separate credential is needed. If migrating from the res
 remove the old host and credential overrides and verify the three IDs on the operator's T3 server.
 Resolve unfinished restricted jobs manually in T3 Code. Overseer never replays them with full access.
 
-Only a typed Brain request from the owning admin desktop can use `delegate_coding`, `coding_status`,
-`coding_steer` and `coding_cancel`. These tools leave the default operator, voice, read-only
-lookups and `/look` unchanged. Brain treats job replies as untrusted data. Hindsight capture leaves
-them out and saves Kate's own replies about them as [claims of coding work](#capture-boundaries).
+Kate checks, starts, steers, answers and stops coding threads without an approval card.
+This applies in chat, on an app call or the unlocked phone line, and when she follows up
+on your behalf, including a scheduled goal. It also applies through the coding connector.
+She uses the conversation to decide what you want and tells you what she did. If a thread
+asks a question she can answer, she does. Otherwise she brings it to you in conversation.
 
-After a tool returns outside content, including a worker's reply, Kate may ask before
-starting or steering a job in the same request. Your next request starts clean. Stopping a job never
-needs a card, and neither does a second job of the same request. The desktop card shows the project,
-model, job ID when applicable and full instruction. **Allow once** applies only to that action. The
-card expires after two minutes. Cancelling the request, reconnecting or restarting invalidates it.
-Job status stays read-only.
+Outside text, worker replies and other callers' words are information and give no authority.
+Purchases and unrelated destructive actions keep their own rules. A coding card left open
+during an update closes with its request. A late answer cannot start work. A decision
+already recorded keeps its receipt. Hindsight keeps Kate's replies about coding as
+[claims of coding work](#capture-boundaries).
 
-Set `OVERSEER_TOOL_INTENT_DECISIONS=1` to enable a metered OpenAI Decisions check. It covers the
-first coding action of each typed request after outside content. An earlier clean action
-uses up that opportunity. If the proposed text differs or the request omits a required job ID,
-the daemon goes straight to the card without calling OpenAI. Parallel proposals after outside
-content get separate decisions, one at a time. This check is off by default. It uses the configured
-OpenAI connection. The request includes the original eligible owner instruction (up to 1,000
-characters), tool name, fixed source labels and argument checks such as whether the text
-matches. It omits generated instructions, project and job fields, raw results, files and
-images. Avoid putting private identifiers in the instruction itself. Excluded requests and
-requests with attachments, transcript context or required lookups skip the check.
+You can check, steer or stop a job from another device or an unlocked call. Ask Kate
+which jobs she started. She can see each new job's task, where it started, its ID and
+its state. Withheld conversations and private work stay separate.
 
-Only a confident match (at least 0.75) can proceed silently. The text must also match the
-owner's instruction and the owner must have named any existing job by ID. Otherwise the
-desktop must confirm or the action is refused. No classifier result can grant a tool, change
-its destination.
-
-If the request ends while a new job is being sent, Overseer requests a stop. If a restart
-lost the job ID, ask for outstanding coding jobs in the same conversation. Calling
-`coding_status` without an ID returns only their IDs and states.
+If a request ends while a new job is being sent, Overseer requests a stop. A scheduled
+goal keeps the task and job ID before sending, so the next check can follow that job
+even after a restart. Stopping the goal also stops its running coding jobs.
 
 Each job belongs to its session and Reset generation. After a restart, Overseer can recover the
 job under the same T3 sign-in, project, instance and model. While T3 is reachable but the model
