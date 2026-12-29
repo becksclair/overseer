@@ -51,10 +51,15 @@ type Found = {
   texts: { text: string; at: string; from?: string; to?: string; name?: string; phone: object }[];
   contacts: Record<string, unknown>[];
   next?: string;
+  newest: string;
   phones: Record<string, unknown>[];
 };
 /** Two paired phones, without a service. */
-function phones(push?: PhoneTextsPush, deadline?: () => AbortSignal) {
+function phones(
+  push?: PhoneTextsPush,
+  deadline?: () => AbortSignal,
+  patience: () => AbortSignal = () => new AbortController().signal,
+) {
   const ledger = new Ledger(":memory:");
   cleanups.push(() => ledger.close());
   /** At different times, because they are listed in the order in which they were paired. */
@@ -77,7 +82,7 @@ function phones(push?: PhoneTextsPush, deadline?: () => AbortSignal) {
     return deviceId;
   };
   const [first, second] = [pair("Blue phone", "a", 1_000), pair("Red phone", "b", 2_000)];
-  const messages = new PhoneTexts(ledger.database, push, deadline);
+  const messages = new PhoneTexts(ledger.database, push, deadline, patience);
   const contacts = new PhoneContacts(ledger.database);
   const read = async (args: object = {}, tool: string = TEXTS) => {
     const binding = tool === TEXTS ? messages.bind() : contacts.bind();
@@ -255,6 +260,44 @@ test("a phone whose push fails, or that has none, is not waited for", async () =
   const without = phones();
   without.messages.accept(without.first, texts());
   expect((await without.read({ askPhone: true })).phones).toMatchObject([{ answered: false }]);
+});
+
+test("a read can wait for a text that is on its way", async () => {
+  const patience = new AbortController();
+  const f = phones(undefined, undefined, () => patience.signal);
+  f.messages.accept(f.first, texts());
+  const { newest: nothing } = await f.read();
+  const early = f.read({ wait: nothing });
+  f.messages.accept(f.first, texts([text(1, "10:00:00", "On its way")]));
+  expect(said(await early)).toEqual(["On its way"]);
+
+  const { newest } = await f.read();
+  const pending = f.read({ from: "ParcelBox", wait: newest });
+  // Neither somebody else's text nor one that was here before ends it.
+  f.messages.accept(f.first, texts([text(1, "10:00:00", "On its way")]));
+  f.messages.accept(f.second, texts([text(1, "10:01:00", "Dinner?", { address: "+34600111222" })]));
+  await f.read();
+  f.messages.accept(f.first, texts([text(2, "10:02:00", "The code is 4071")]));
+  expect(said(await pending)).toEqual(["The code is 4071", "On its way"]);
+
+  // One that came between two reads is there at once.
+  expect(said(await f.read({ from: "ParcelBox", wait: newest }))).toHaveLength(2);
+  // A phone that was offline sends one that is older than what is here.
+  const late = f.read({ from: "Bank", wait: (await f.read()).newest });
+  f.messages.accept(f.second, texts([text(2, "09:00:00", "Code 5510", { address: "Bank" })]));
+  expect(said(await late)).toEqual(["Code 5510"]);
+
+  const none = f.read({ from: "Nobody", wait: newest });
+  patience.abort();
+  expect(said(await none)).toEqual([]);
+});
+
+test("a read does not wait for a phone that shares no texts", async () => {
+  const f = phones();
+  f.messages.accept(f.first, texts([], { state: "off" }));
+  expect((await f.read({ wait: (await f.read()).newest })).phones).toMatchObject([
+    { texts: "unavailable" },
+  ]);
 });
 
 test("a read that ended or is malformed says nothing", async () => {

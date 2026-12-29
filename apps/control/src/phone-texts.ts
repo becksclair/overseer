@@ -53,6 +53,8 @@ type Query = {
 };
 type Asked = { device: string; query: Query; answer: (rows?: Page) => void };
 type Page = { texts: Row[]; more: boolean };
+/** Looks at texts that have just come in. */
+type Waiting = (rows: readonly Row[]) => void;
 export type PhoneTextsPush = (token: string) => Promise<void>;
 
 /** As long as a page of any connected app. Texts are never cut, and the rest is on the next page. */
@@ -64,6 +66,8 @@ const place = z
   .transform((value) => value.split("|"))
   .pipe(z.tuple([time, z.uuid(), z.string().regex(/^\d{1,16}$/u)]))
   .transform(([at, device, id]): Place => ({ at, device, id: Number(id) }));
+const written = ({ at, device, id }: Place) => [at, device, id].join("|");
+const NO_PHONE = "00000000-0000-0000-0000-000000000000";
 /** How the owner speaks, for the model to reason with. */
 export const WHAT_TEXTS_ARE =
   "By a text the owner means an SMS or a WhatsApp message, more often WhatsApp. Whether somebody texted them is known once both were looked at, and an answer says in which it was. What could not be read is unknown, not empty. One person can have another name in WhatsApp than in the contacts, and the number joins them. Overseer can read SMS but not send any.";
@@ -72,6 +76,7 @@ const inputSchema = z.strictObject({
   after: z.iso.datetime({ offset: true }).optional(),
   before: z.iso.datetime({ offset: true }).optional(),
   askPhone: z.boolean().optional(),
+  wait: z.string().optional(),
   next: z.string().optional(),
 });
 export const phoneTextsTool = {
@@ -79,7 +84,8 @@ export const phoneTextsTool = {
   description:
     "Read the owner's SMS, newest first, with the phone and number each came to. " +
     `${WHAT_TEXTS_ARE} ` +
-    "New texts arrive here by themselves, so to wait for one, such as a code, read again. " +
+    "New texts arrive here by themselves. For one that is on its way, such as a code, " +
+    "pass newest of your last answer as wait. That answers as soon as a later one that fits is here, or after 30 seconds. " +
     "By default this answers at once from the texts received since receivedSince of each phone. " +
     "askPhone: true reads the phones themselves, which takes some seconds and adds earlier texts and those the owner sent. " +
     "from is a number or a name: the sender's, or the one in the owner's contacts. after and before are times with an offset. " +
@@ -200,16 +206,20 @@ export const phoneAccess = (database: Database) =>
  */
 export class PhoneTexts {
   readonly #asked = new Map<string, Asked>();
+  readonly #waiting = new Set<Waiting>();
   constructor(
     private readonly database: Database,
     private readonly push?: PhoneTextsPush,
     private readonly deadline = () => AbortSignal.timeout(15_000),
+    /** How long a read stays open for a text that is on its way. */
+    private readonly patience = () => AbortSignal.timeout(30_000),
   ) {}
 
   /** Returns what the phone is being asked for, or nothing if it is not paired. */
   accept(device: string, update: z.infer<typeof textsUpdate>): Query[] | undefined {
     const { revision, state, names, since, texts } = update;
-    return this.database.transaction(() => {
+    const added: Row[] = [];
+    const asked = this.database.transaction(() => {
       const { changes } = this.database
         .query(`
           INSERT INTO phone_text_access(device_id, revision, state, names, since)
@@ -230,8 +240,9 @@ export class PhoneTexts {
         INSERT INTO phone_texts(device_id, at, id, address, name, text, number, sim)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
       `);
-      for (const { id, at, address, name, text, number, sim } of texts)
-        add.run(
+      for (const item of texts) {
+        const { id, at, address, name, text, number, sim } = item;
+        const { changes: isNew } = add.run(
           device,
           Date.parse(at),
           id,
@@ -241,10 +252,14 @@ export class PhoneTexts {
           number ?? null,
           sim ?? null,
         );
-      return [...this.#asked.values()].flatMap((asked) =>
-        asked.device === device ? [asked.query] : [],
+        if (isNew) added.push(item);
+      }
+      return [...this.#asked.values()].flatMap((open) =>
+        open.device === device ? [open.query] : [],
       );
     })();
+    if (added.length) for (const look of this.#waiting) look(added);
+    return asked;
   }
 
   answer(device: string, { id, texts, more }: z.infer<typeof textsAnswer>) {
@@ -298,6 +313,54 @@ export class PhoneTexts {
     }
   }
 
+  /** The newest text that is here, as a place that a later read can start waiting from. */
+  #newest(): Place {
+    const last = this.database
+      .query<{ at: number; device: string; id: number }, []>(
+        "SELECT at, device_id AS device, id FROM phone_texts ORDER BY at DESC, device_id DESC, id DESC LIMIT 1",
+      )
+      .get();
+    return {
+      at: new Date(last?.at ?? 0).toISOString(),
+      device: last?.device ?? NO_PHONE,
+      id: last?.id ?? 0,
+    };
+  }
+
+  /** Until a text later than that place is here that fits, or for as long as `patience` lasts. */
+  async #arrival(
+    { from, after, before }: z.infer<typeof inputSchema>,
+    seen: Place,
+    signal?: AbortSignal,
+  ) {
+    const phones = this.#phones().filter(({ state }) => state === "on");
+    const since = [seen.at, ...(after ? [new Date(after).toISOString()] : [])].toSorted().at(-1)!;
+    const isHere = ({ id: device }: Phone) =>
+      this.#received(device, {
+        after: since,
+        ...(from && { from }),
+        ...(before && { before }),
+      }).texts.some(({ at, id }) => newestFirst({ at, device, id }, seen) < 0);
+    if (!phones.length || phones.some(isHere)) return;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    // One that comes in now is new, also if its phone was offline and it was sent earlier.
+    const look: Waiting = (rows) => {
+      const inTime = rows.filter(
+        ({ at }) =>
+          (!after || Date.parse(at) >= Date.parse(after)) &&
+          (!before || Date.parse(at) < Date.parse(before)),
+      );
+      if (inTime.some((item) => !from || isFrom(from, item))) resolve();
+    };
+    this.#waiting.add(look);
+    this.patience().addEventListener("abort", () => resolve(), { once: true });
+    try {
+      await (signal ? untilAborted(promise, signal) : promise);
+    } finally {
+      this.#waiting.delete(look);
+    }
+  }
+
   /** What the phone itself answers. Nothing if it cannot be reached. */
   async #ask({ id: device, token }: Phone, query: Omit<Query, "id">, signal?: AbortSignal) {
     if (!this.push || !token) return;
@@ -336,8 +399,11 @@ export class PhoneTexts {
   }
 
   async #read(input: z.infer<typeof inputSchema>, signal?: AbortSignal) {
+    if (input.wait !== undefined) await this.#arrival(input, place.parse(input.wait), signal);
     const start = input.next === undefined ? undefined : place.parse(input.next);
     const phones = this.#phones();
+    // Taken first, so that a text that comes in meanwhile counts as later.
+    const newest = written(this.#newest());
     const pages = await Promise.all(phones.map((phone) => this.#page(phone, input, start, signal)));
 
     const found = pages
@@ -363,8 +429,9 @@ export class PhoneTexts {
       })),
       ...(last &&
         (shown.length < found.length || known.length > 0) && {
-          next: [last.at, last.device, last.id].join("|"),
+          next: written(last),
         }),
+      newest,
       phones: pages.map(({ phone, answered }) =>
         stateOf(phone, input.askPhone ? answered : undefined),
       ),
@@ -381,7 +448,9 @@ export class PhoneTexts {
         if (
           name !== phoneTextsTool.name ||
           !input.success ||
-          (input.data.next !== undefined && !place.safeParse(input.data.next).success)
+          [input.data.next, input.data.wait].some(
+            (value) => value !== undefined && !place.safeParse(value).success,
+          )
         )
           return { kind: "denied", reason: "Invalid read of texts." };
         if (signal?.aborted || !isCurrent()) return over;
