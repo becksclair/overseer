@@ -112,7 +112,12 @@ import {
 } from "./phone-outcome-extractor.ts";
 import type { BookingCall, BookingReader } from "./booking-reader.ts";
 import { quoted } from "./caller-messages.ts";
-import type { CallSummarizer, CallWorkWriter, SummarizedCall } from "./call-summary.ts";
+import type {
+  CallFinding,
+  CallSummarizer,
+  CallWorkWriter,
+  SummarizedCall,
+} from "./call-summary.ts";
 import type { CallBackReader } from "./callback-reader.ts";
 import { callClock } from "./call-clock.ts";
 import { callEndedBeforeSave, paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
@@ -377,10 +382,8 @@ export type ActiveOutboundErrandSession = PendingOutboundCallContext &
 export type UnsaidWork = Readonly<{
   text: string;
   sources: Sources;
-  /** Something in it failed or was left undone. */
-  hasFailed?: boolean;
-  /** The text is what the work found, and is yet to be put into words for the report. */
-  isRaw?: boolean;
+  /** Until it has been put into words for the report: what the text is from. */
+  findings?: readonly CallFinding[] | undefined;
   /** The language of the report. */
   locale?: VoiceLocale;
 }>;
@@ -1701,6 +1704,15 @@ function inboxDetail(outcome: OutboundCallOutcome): string {
     .join(" ");
 }
 
+/** What the inbox says of a call, without what was not said on it. */
+function inboxReport(outcome: OutboundCallOutcome, language: string | undefined): string {
+  const detail = inboxDetail(outcome);
+  // Whole, because the end of a call can correct its start.
+  if (language === "it-IT") return detail;
+  const agreed = agreedTerms(outcome);
+  return truncateChars(agreed ? `${agreed} (${detail})` : detail, 1_100);
+}
+
 const REST_IN_CHAT = "\n\nThe rest is in the chat, in the report of this call.";
 
 /** Nobody on the call heard it, so it must not read like something that was said or agreed there. */
@@ -2901,7 +2913,15 @@ export class OutboundErrandOrchestrator {
   /** Whether a call that was placed is still to be reported to the owner, with what came of its work. */
   isReportDue(phoneSessionId: string): boolean {
     const pending = this.#store.pendingOutcome(phoneSessionId);
-    if (pending) return pending.unsaid === undefined || pending.unsaid?.isRaw === true;
+    if (pending)
+      return (
+        pending.unsaid === undefined ||
+        pending.unsaid?.findings !== undefined ||
+        // What comes later goes by what the report says, and not before it.
+        (!isGoalCall(pending.errandId) &&
+          this.#store.getEffect(`inbox_upsert:${pending.errandId}:${phoneSessionId}`)?.status !==
+            "completed")
+      );
     if (this.#store.hasCompletedWrapupForPhoneSession(phoneSessionId)) return false;
     return (
       this.#inFlightOutboundSessions.has(phoneSessionId) ||
@@ -5895,16 +5915,7 @@ export class OutboundErrandOrchestrator {
           : resultPriority(persistedErrand);
 
       const agreed = agreedTerms(outcome);
-      const inboxSummary = withUnsaid(
-        active.brief.targetLanguage === "it-IT"
-          ? // Whole, because the end of a call can correct its start.
-            inboxDetail(outcome)
-          : truncateChars(
-              agreed ? `${agreed} (${inboxDetail(outcome)})` : inboxDetail(outcome),
-              1_100,
-            ),
-        outcome,
-      );
+      const inboxSummary = withUnsaid(inboxReport(outcome, active.brief.targetLanguage), outcome);
       const fitsInbox = inboxSummary.length <= PHONE_INBOX_SUMMARY_MAX;
 
       // 1. Post concise structured outcome summary to Bex's originating Overseer chat (idempotent).
@@ -6069,7 +6080,8 @@ export class OutboundErrandOrchestrator {
     {
       phoneSessionId,
       originatingSessionId,
-    }: { phoneSessionId: string; originatingSessionId: string },
+      brief,
+    }: Pick<ActiveOutboundErrandSession, "phoneSessionId" | "originatingSessionId" | "brief">,
     waitMs: number,
   ): Promise<OutboundCallOutcome | undefined> {
     const { callWork, writeCallWork, ownerLocale } = this.#options;
@@ -6082,22 +6094,27 @@ export class OutboundErrandOrchestrator {
     };
     if (callWork && unsaid === undefined)
       await callWork.intoReport(phoneSessionId, waitMs, (work) => void save(work ?? null));
-    if (!unsaid?.isRaw)
+    if (!unsaid?.findings)
       return callWork && unsaid === undefined ? undefined : { ...outcome, unsaid };
 
     // It is on record by now, so a restart starts over from here and loses nothing.
-    const { isRaw: _, ...found } = unsaid;
-    const { hasFailed = false } = found;
+    const { findings, ...found } = unsaid;
     const locale = ownerLocale?.(originatingSessionId) ?? "en";
     const written = await writeCallWork?.(
       {
         isPlaced: true,
         place: outcome.venueName,
         goal: outcome.goal,
-        toldAlready: formatOwnerSummaryMessage({ ...outcome, unsaid: null }),
+        // Not all of it goes to the chat, and all of them get this.
+        toldAlready: [
+          outcome.venueName,
+          inboxReport(outcome, brief.targetLanguage),
+          outcome.openQuestion,
+        ]
+          .filter(Boolean)
+          .join("\n"),
         isPartOfReport: true,
-        findings: found.text,
-        hasFailed,
+        findings,
       },
       locale,
       phoneSessionId,
@@ -6106,11 +6123,7 @@ export class OutboundErrandOrchestrator {
       return undefined;
     });
     if (this.#closed) return undefined;
-    if (written?.report === null) {
-      note("call_work.told_before", { session: phoneSessionId });
-      return save(null);
-    }
-    return save({ ...found, locale, text: written?.report ?? found.text });
+    return save({ ...found, locale, text: written ?? found.text });
   }
 
   /** The owner may not speak the language of the call. Without a summary they read the call itself. */
@@ -6708,6 +6721,7 @@ export class OutboundErrandOrchestrator {
     } finally {
       finishCallback?.();
       this.#inFlightInboundSessions.delete(input.phoneSessionId);
+      this.#options.callWork?.reported(input.phoneSessionId);
       if (inboundState) this.#finishStoppedCallback(this.#callbackGoal(inboundState));
     }
   }

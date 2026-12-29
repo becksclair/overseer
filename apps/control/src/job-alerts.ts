@@ -20,7 +20,7 @@ import {
   sentencesOf,
 } from "@overseer/provider-openai";
 import { readCleared, type Cleared } from "./call-limits.ts";
-import type { CallWorkWriter } from "./call-summary.ts";
+import type { CallFinding } from "./call-summary.ts";
 import { isCallToOthers } from "./caller-messages.ts";
 import { inSpokenOrder, startOf } from "./spoken-order.ts";
 import { readRepliesSince } from "./said-elsewhere.ts";
@@ -95,7 +95,7 @@ type Writing = {
   of: string;
   done: Promise<void>;
   isDone: boolean;
-  written?: WrittenWork;
+  report?: string | undefined;
 };
 
 type JobRow = {
@@ -133,6 +133,8 @@ export type JobWorkers = {
     at: string;
     /** The parent can finish successfully even when this worker failed. */
     failed?: boolean;
+    /** What is on record of how it ended. */
+    outcome?: CallFinding["outcome"];
     /** The job was to do something here and did not. Its answer can fail to say so. */
     isUndone?: boolean;
     /** The job went on after this one, which had not done what it was for, and got something done. */
@@ -158,10 +160,10 @@ export type CallWork = {
   at: string;
   status: JobStatus;
   text: string;
+  /** The same one by one. */
+  findings: readonly CallFinding[];
   sources: Sources;
 };
-
-type WrittenWork = Awaited<ReturnType<CallWorkWriter>>;
 
 /** A message that she wrote to the owner unasked, which they may not have seen yet. */
 const POST = "post:";
@@ -366,12 +368,9 @@ type JobAlertsOptions = {
   /** Where the owner's chat gets how this job ended, if the session of the job is no part of it. */
   chatFor?: (sessionId: string, taskId: string) => string | undefined;
   /** Puts what no call took in any more into words for the owner, if somebody can. */
-  writeOfCall?: (work: CallWork) => Promise<WrittenWork | undefined>;
-  /**
-   * Saves it, unless they have read all of it before. The returned function tells the devices, once
-   * it is committed.
-   */
-  tellOfCall?: (work: CallWork, written: WrittenWork | undefined) => (() => void) | undefined;
+  writeOfCall?: (work: CallWork) => Promise<string | undefined>;
+  /** Saves it. The returned function tells the devices, once it is committed. */
+  tellOfCall?: (work: CallWork, report: string | undefined) => () => void;
   /** Whether a placed call is still to be reported, which then has what came of its requests. */
   isReportDue?: (sessionId: string) => boolean;
   /** Whether the owner is on a call that cannot be told of this. They are not written to then. */
@@ -1261,14 +1260,22 @@ export class JobAlerts {
         return { text: terminal.payload.message, failed: true };
       return answer ? { text: answer, failed: false } : [];
     });
-    const told = [...ends, ...news];
+    const told: readonly Pick<JobWorkers["finished"][number], "text" | "failed" | "outcome">[] = [
+      ...ends,
+      ...news,
+    ];
     if (!told.length) return undefined;
+    const noWords = "The job finished without a written result.";
     return {
       sessionId,
       commandIds: requests.map(({ commandId }) => commandId),
       at: checkedAt,
       status: told.some(({ failed }) => failed) ? "failed" : "finished",
-      text: joined(told.map(({ text }) => text)) || "The job finished without a written result.",
+      text: joined(told.map(({ text }) => text)) || noWords,
+      findings: told.map(({ text, failed, outcome = failed ? "failed" : "unrecorded" }) => ({
+        outcome,
+        text: text || noWords,
+      })),
       sources: joinSources([
         ...news.map(({ sources }) => sources),
         ...(ends.length
@@ -1294,13 +1301,13 @@ export class JobAlerts {
 
   /** Has this put into words, once for all requests of the call. */
   #writingOf(call: string, work: CallWork): Writing {
-    const of = JSON.stringify([work.status, work.text]);
+    const of = JSON.stringify(work.findings);
     const known = this.#writings.get(call);
     if (known?.of === of) return known;
     const writing: Writing = { of, isDone: false, done: Promise.resolve() };
     writing.done = (async () => {
       try {
-        writing.written = await this.options.writeOfCall?.(work);
+        writing.report = await this.options.writeOfCall?.(work);
       } catch (error) {
         // They get it as it is.
         if (!this.#closed) this.options.onError?.(error);
@@ -1344,7 +1351,7 @@ export class JobAlerts {
     }
     this.#writings.delete(call);
     // Without a wait since they were read, or another request of the call could tell the same.
-    this.#settleCall(requests, checkedAt, () => work && tellOfCall?.(work, writing?.written))?.();
+    this.#settleCall(requests, checkedAt, () => work && tellOfCall?.(work, writing?.report))?.();
   }
 
   /**

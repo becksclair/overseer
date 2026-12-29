@@ -1188,6 +1188,30 @@ export class PhoneErrandStore {
     };
   }
 
+  /** The errand of the call that this session had then. It can have had others. */
+  errandOfCallAt(phoneSessionId: string, at: string): PhoneErrandRecord | undefined {
+    const row = this.#database
+      .query<{ id: string }, [string, string]>(`
+        SELECT errand_id AS id FROM phone_errand_attempts
+        WHERE phone_session_id = ?1 AND started_at <= ?2 AND (ended_at IS NULL OR ended_at >= ?2)
+        ORDER BY started_at DESC LIMIT 1
+      `)
+      .get(phoneSessionId, at);
+    return row ? this.getErrand(row.id) : undefined;
+  }
+
+  /** What the inbox has about a call of this errand, oldest first. */
+  inboxItemsOfCall(errandId: string, phoneSessionId: string): PhoneInboxItem[] {
+    return this.#database
+      .query<PhoneInboxItemRow, [string, string]>(`
+        SELECT * FROM phone_inbox_items
+        WHERE errand_id = ? AND payload_json ->> '$.callSessionId' = ? AND state <> 'expired'
+        ORDER BY created_at
+      `)
+      .all(errandId, phoneSessionId)
+      .map(rowToInboxItem);
+  }
+
   /** Store the scrubbed delivery payload with the state transition, not the raw call. */
   commitAttempt(
     input: Parameters<PhoneErrandStore["recordAttemptIfAbsent"]>[0],

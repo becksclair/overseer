@@ -414,10 +414,20 @@ export const CALL_NAMES = {
 } as const satisfies Record<VoiceLocale, unknown>;
 
 type CallRecords = Pick<Ledger, "database" | "phoneErrands">;
-const errandOf = ({ phoneErrands }: CallRecords, sessionId: string | undefined) => {
-  const call = sessionId === undefined ? null : phoneErrands.getAttemptByPhoneSession(sessionId);
-  return call ? phoneErrands.getErrand(call.attempt.errandId) : null;
-};
+/** The errand of the call that this request was made on. Its session can have had other calls. */
+function errandOf(
+  { database, phoneErrands }: CallRecords,
+  sessionId: string | undefined,
+  commandId: string,
+) {
+  const request = database
+    .query<{ at: string }, [string]>(
+      "SELECT created_at AS at FROM delegations WHERE command_id = ?",
+    )
+    .get(commandId);
+  if (sessionId === undefined || !request) return undefined;
+  return phoneErrands.errandOfCallAt(sessionId, request.at);
+}
 
 /** How the owner knows the call that a request was made on. */
 export function nameOfCall(
@@ -428,7 +438,9 @@ export function nameOfCall(
 ): string {
   const { number, isOutbound } = callerRequest(records.database, commandId);
   const names = CALL_NAMES[locale];
-  return isOutbound ? names.to(errandOf(records, sessionId)?.venueName) : names.from(number);
+  return isOutbound
+    ? names.to(errandOf(records, sessionId, commandId)?.venueName)
+    : names.from(number);
 }
 
 /** What the work for a call drew on, as in the message about a caller, or the owner would not get it. */
@@ -441,8 +453,8 @@ const CALL_WORK_IDS = ownerMessageEventId(CALL_WORK);
 /** The requests on the call that this one was made on, and the connections that it had. */
 function requestsOfCall(database: Database, { sessionId, commandIds }: CallWork) {
   const all = database
-    .query<{ commandId: string; leg: string; at: string }, [string]>(`
-      SELECT command_id AS commandId, provider_session_id AS leg, created_at AS at
+    .query<{ commandId: string; leg: string }, [string]>(`
+      SELECT command_id AS commandId, provider_session_id AS leg
       FROM delegations WHERE session_id = ? ORDER BY created_at, rowid
     `)
     .all(sessionId);
@@ -452,16 +464,26 @@ function requestsOfCall(database: Database, { sessionId, commandIds }: CallWork)
   return all.filter(({ leg }) => callOf(database, sessionId, leg) === call);
 }
 
-/** All that the owner has read about this call: its report, and each message about its work. */
-function toldOfCall({ database, phoneErrands }: CallRecords, work: CallWork): string[] {
+/** All that the owner was sent about this call: its report, and each message about its work. */
+function toldOfCall(records: CallRecords, work: CallWork): string[] {
+  const { database, phoneErrands } = records;
+  const { sessionId } = work;
   const requests = requestsOfCall(database, work);
-  const since = requests[0]?.at ?? work.at;
-  const reports = phoneErrands
-    .listInboxItems({ includeExpired: true, limit: 200 })
-    .filter(
-      ({ callSessionId, createdAt }) => callSessionId === work.sessionId && createdAt >= since,
+  const [first] = requests;
+  if (!first) return [];
+  const errand = errandOf(records, sessionId, first.commandId);
+  const reports = errand
+    ? phoneErrands
+        .inboxItemsOfCall(errand.errandId, sessionId)
+        .map(({ title, summary, openItems = [] }) => [title, summary, ...openItems].join("\n"))
+    : [];
+  // The report of a call that came in is a message under the ID of the call.
+  const incoming = database
+    .query<{ id: string }, [string, string]>(
+      "SELECT call_id AS id FROM incoming_calls WHERE session_id = ? AND voice_call = ?",
     )
-    .map(({ title, summary, openItems = [] }) => [title, summary, ...openItems].join("\n"));
+    .all(sessionId, callOf(database, sessionId, first.leg));
+  const ids = [...incoming.map(({ id }) => id), ...requests.map(({ commandId }) => commandId)];
   const messages = database
     .query<{ text: string }, [string, string, string]>(`
       SELECT e.envelope_json ->> '$.payload.text' AS text
@@ -469,7 +491,7 @@ function toldOfCall({ database, phoneErrands }: CallRecords, work: CallWork): st
         OR (e.event_id > ?3 || one.value || ':' AND e.event_id < ?3 || one.value || ';')
       ORDER BY e.created_at, e.sequence
     `)
-    .all(JSON.stringify(requests.map(({ commandId }) => commandId)), EVENT_IDS, CALL_WORK_IDS);
+    .all(JSON.stringify(ids), EVENT_IDS, CALL_WORK_IDS);
   return [...reports, ...messages.map(({ text }) => text)];
 }
 
@@ -478,7 +500,7 @@ export function findingsOfCall(ledger: Ledger, work: CallWork): CallFindings {
   const { database } = ledger;
   const commandId = work.commandIds[0]!;
   const { number, isOutbound } = callerRequest(database, commandId);
-  const errand = isOutbound ? errandOf(ledger, work.sessionId) : null;
+  const errand = isOutbound ? errandOf(ledger, work.sessionId, commandId) : undefined;
   // A caller can have tried the passphrase, and has a report of their own that says what they said.
   const last = isOutbound ? requestsOfCall(database, work).at(-1) : undefined;
   const words = last && saidWith(database, last.commandId);
@@ -488,8 +510,7 @@ export function findingsOfCall(ledger: Ledger, work: CallWork): CallFindings {
     goal: errand?.goal,
     dialogue: words && phoneHandoffDialogue(words),
     toldAlready: toldOfCall(ledger, work).join("\n\n") || undefined,
-    findings: work.text,
-    hasFailed: work.status === "failed",
+    findings: work.findings,
   };
 }
 

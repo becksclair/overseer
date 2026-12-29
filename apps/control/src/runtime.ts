@@ -7786,14 +7786,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           localeForOwner(work.sessionId),
           work.sessionId,
         )),
-    tellOfCall: (work, written) => {
-      if (written?.report === null) {
-        note("call_work.told_before", { session: work.sessionId, task: work.commandIds[0] });
-        return;
-      }
+    tellOfCall: (work, report) => {
       const { chat, about, text, event } = tellOwnerOfCallWork(ledger, work, {
         locale: localeForOwner(work.sessionId),
-        report: written?.report,
+        report,
       });
       const alert = jobAlerts.posted(chat, event, text, [{ about, status: work.status }]);
       return () => {
@@ -13905,7 +13901,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             if (!work) return save(undefined);
             const sources = toldSources(work.sources);
             recordSources(ledger.database, sessionId, CALL_REPORT, sources);
-            save({ text: work.text, sources, hasFailed: work.status === "failed", isRaw: true });
+            save({ text: work.text, sources, findings: work.findings });
           }),
         reported: (sessionId) => jobChanged(sessionId),
       },
