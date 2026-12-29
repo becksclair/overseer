@@ -1841,6 +1841,8 @@ type ActiveCall = {
     /** Its last result is there and waits for the owner. */
     isDone?: boolean;
   };
+  /** Work that a newer request took the place of, by its call id, until its last result is told. */
+  earlierWork?: Map<string, NonNullable<ActiveCall["work"]>>;
   workEndedAt?: number;
   appends: number;
   /** The id of the last one. */
@@ -2827,6 +2829,7 @@ export class OpenAiLiveGateway {
     call.quiet = newQuiet();
     call.asked = undefined;
     if (call.work) call.work.askedInWords = undefined;
+    call.earlierWork = undefined;
     call.replies = [];
     call.unanswered = [];
     call.lateRequest = undefined;
@@ -10739,9 +10742,12 @@ export class OpenAiLiveGateway {
     const { interrupted } = call;
     if (name === "delegate_to_operator" || name === "steer_operator") call.interrupted = undefined;
     if (isRequest) {
-      if (call.work?.timer) clearTimeout(call.work.timer);
+      const { work: earlier } = call;
+      if (earlier?.timer) clearTimeout(earlier.timer);
+      if (earlier && earlier.callId !== providerCallId)
+        (call.earlierWork ??= new Map()).set(earlier.callId, earlier);
       // Those of an earlier one that still waits are closed along with this one.
-      const before = call.work?.folded.filter((id) => id !== providerCallId) ?? [];
+      const before = earlier?.folded.filter((id) => id !== providerCallId) ?? [];
       call.work = {
         callId: providerCallId,
         folded: [...before, ...folded],
@@ -10756,7 +10762,8 @@ export class OpenAiLiveGateway {
       };
       this.scheduleNudge(call, call.work);
     } else if (name === "steer_operator" && call.work) {
-      // The result answers more than that question from here on.
+      // The result answers more than that question from here on. It can be that of earlier work too.
+      for (const earlier of call.earlierWork?.values() ?? []) earlier.asked = undefined;
       call.work.asked = undefined;
       call.work.askedInWords = undefined;
       call.work.took.set(words, "unconfirmed");
@@ -10978,7 +10985,11 @@ export class OpenAiLiveGateway {
       call.lastWordsAt ?? call.lastTranscriptAt,
       call.outputPlayoutUntil ?? 0,
     );
-    if (this.isLeaving(call)) return;
+    // Nor while they are muted, or once the call is about to end. One that only ends after the
+    // result goes on until then.
+    const { confirmedMuted, desiredMuted } = call.muteController;
+    const isEnding = call.pendingEnd?.waitingForResult === false;
+    if (this.isLeaving(call) || isEnding || confirmedMuted || desiredMuted) return;
     const active = this.opts.activeWork?.(call.voiceSessionId, work.callId);
     const { waitsFor } = active ?? {};
     // A step and the name of a helper can say what is private, and are not worded for other people.
@@ -12855,6 +12866,7 @@ export class OpenAiLiveGateway {
   }
 
   private endWork(call: ActiveCall, callId: string, end: WorkEnd): void {
+    call.earlierWork?.delete(callId);
     const work = call.work;
     if (work?.callId !== callId) return;
     if (work.timer) clearTimeout(work.timer);
@@ -13427,6 +13439,8 @@ export class OpenAiLiveGateway {
       notesToHer,
       outcomeKnownAt,
       onGiven: input.onGiven,
+      isPending: input.isPending,
+      changedSince: input.changedSince,
       ...(addedAfter.length && { addedAfter }),
     };
     reply.requestedIn = turnsOf(call, reply, id);
@@ -13441,8 +13455,6 @@ export class OpenAiLiveGateway {
         answer = {
           ...reply,
           about: about || summary,
-          isPending: input.isPending,
-          changedSince: input.changedSince,
           atMs: inputClockOrigin === undefined ? -Infinity : Date.now() - inputClockOrigin,
           turns: 0,
           onHeard: input.onHeard,
@@ -13487,8 +13499,6 @@ export class OpenAiLiveGateway {
       answer = {
         ...reply,
         about: about || summary,
-        isPending: input.isPending,
-        changedSince: input.changedSince,
         isQuestion: output.status === "question",
         unread: unread.add(last),
         isPassing: !this.opts.judgeHeard || !this.isOwnersCall(call),
@@ -13542,7 +13552,9 @@ export class OpenAiLiveGateway {
       output.status === "failed" ||
       output.status === "cancelled" ||
       output.status === "unavailable";
-    const work = call.work?.callId === id ? call.work : undefined;
+    // A newer request can have taken its place before this one was told.
+    const current = call.work?.callId === id ? call.work : undefined;
+    const work = current ?? call.earlierWork?.get(id);
     const summary = trimmed(output.summary);
     const asked =
       summary && (output.status === "completed" || output.status === "partial")
@@ -13611,6 +13623,12 @@ export class OpenAiLiveGateway {
       this.endWork(call, id, end);
       appendsBefore = call.appends;
     };
+    const noteWhenItCame = () => {
+      const { readyAt } = input;
+      const seconds = readyAt === undefined ? 0 : secondsSince(readyAt);
+      if (seconds > 0 && !isKeptBack && this.hasSpokenSince(call, readyAt!))
+        deliver("thinking", named(outputPrompts.cameInBefore(seconds)));
+    };
     if (asked && answered) {
       if (output.status === "completed") endWork("completed");
       // Hers to add to what she said. It does not make her speak. It is followed like any other, from
@@ -13637,15 +13655,14 @@ export class OpenAiLiveGateway {
     } else if (output.status === "completed" && output.earlierPartsTold) {
       endWork("completed");
       if (summary) {
+        noteWhenItCame();
         deliverResult(outputPrompts.completedRest(spoken(summary)));
         told(summary);
       } else deliver("conclude", outputPrompts.completedAlreadyGiven);
     } else if (output.status === "completed") {
       endWork("completed");
       if (summary && !isKeptBack) {
-        const { readyAt } = input;
-        if (readyAt !== undefined && this.hasSpokenSince(call, readyAt))
-          deliver("thinking", named(outputPrompts.cameInBefore(secondsSince(readyAt))));
+        noteWhenItCame();
         deliver("thinking", outputPrompts.completedWrapUpThinking);
       }
       deliverResult(spoken(summary) || outputPrompts.completedDefault);
@@ -13662,12 +13679,12 @@ export class OpenAiLiveGateway {
           const open = this.openWorkNote(call, APPEND_TOKENS);
           if (open) send("thinking", undefined, open.text, open.sources);
           if (
-            work?.stoppedBy &&
+            current?.stoppedBy &&
             request &&
             sources !== "kept-out" &&
-            !this.isForgotten(call, work.stoppedBy)
+            !this.isForgotten(call, current.stoppedBy)
           )
-            call.interrupted = { stop: work.stoppedBy, request };
+            call.interrupted = { stop: current.stoppedBy, request };
           if (request || input.stillSaved) {
             const facts = JSON.stringify({
               interruptedRequest: request,

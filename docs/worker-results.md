@@ -461,10 +461,11 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     back. It is not followed after a reply that is kept back, about the camera or the Mac's screen, in
     Analysis Mode, for a caller who is not the owner, or over a restart of the daemon.
   - A result that says what she had already told them by herself is given to her silently, also if
-    the voice model had handed the request over. A hand-off of its own is then closed without a
-    reply. If she had finished and they had not talked over her, it is closed with that, and no
-    later reading opens it again. One in several parts stays open until each part is found told, and
-    one text that answers several requests until she has given each answer in it.
+    the voice model had handed the request over, and also if they have asked for something else
+    since. A hand-off of its own is then closed without a reply. If she had finished and they had not
+    talked over her, it is closed with that, and no later reading opens it again. One in several parts
+    stays open until each part is found told, and one text that answers several requests until she has
+    given each answer in it.
   - A result can wait while they want quiet. If somebody has begun to speak since it came in, a
     silent note right before it says how long ago that was, on which words of theirs it is, and that
     what they already have of it from her is no news.
@@ -533,7 +534,10 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     she reads of it again right before each later cue on the work, which says that it need not wait
     for that. Where they want quiet the cues are as they would be without it.
   - On a line with somebody else she gets the cue as well. The step and the names are left out
-    there, since they can say what is private to the owner.
+    there, since they can say what is private to the owner. The words that the work is for stand
+    between the marks for data there, since they are not the owner's.
+  - While the owner's microphone is muted there is no cue, nor once the call is about to end. If the
+    end waits for a result, the cues go on until that is there.
   - A long result reaches her in several appends, and only the last one makes her speak. One that
     answers several requests comes silently as a whole, and what makes her speak names the requests.
     So no answer passes for all of it.
