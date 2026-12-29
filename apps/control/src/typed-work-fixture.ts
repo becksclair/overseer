@@ -6,6 +6,7 @@ import { startCompletionsFixture } from "@overseer/brain-operator/testing/comple
 import {
   FIREWORKS_BRAIN_MODEL,
   FIREWORKS_GLM_MODEL,
+  type OperatorContract,
   type OperatorDispatchContext,
   type OperatorEvent,
   type OperatorToolBinding,
@@ -60,6 +61,9 @@ export const phoneClient = (deviceId: string) => `android:${deviceId}`;
 
 /** Only a worker is offered this. */
 const isOfWorker = (tools: string[]) => tools.includes("report_result");
+
+/** Only she is offered this, when nobody waits for her and she tells the owner of ended work. */
+const isOnHerOwn = (tools: string[]) => tools.includes("write_to_owner");
 
 /** The model sees only messages and tools, and the threads of both lanes have the same tools. */
 const OF_CHAT = " Thread of the chat.";
@@ -271,9 +275,20 @@ export async function startTypedWork(
       if (outages.has(id)) throw new OperatorUnavailableError("unreachable");
       await probe(id, generation);
     };
+    /** Marks what the thread of the chat asks, also once its model has changed. */
+    const marked = (operator: OperatorContract) => {
+      const dispatch = operator.dispatch.bind(operator);
+      operator.dispatch = (action, context) => {
+        const isOfChat = ledger.taskDispatchForCommand(action.commandId)?.lane === "chat";
+        return dispatch(action, isOfChat ? markedAsChat(context) : context);
+      };
+      return operator;
+    };
+    const bind = operators.bind.bind(operators);
+    operators.bind = async (...of) => marked(await bind(...of));
     const create = operators.create.bind(operators);
     operators.create = async (...of) => {
-      const operator = await create(...of);
+      const operator = marked(await create(...of));
       const dispatch = operator.dispatch.bind(operator);
       const events = operator.events.bind(operator);
       operator.events = async (signal) => {
@@ -294,8 +309,7 @@ export async function startTypedWork(
           return { kind: "accepted", commandId };
         }
         if (context?.tools) bound = context.tools;
-        const isOfChat = ledger.taskDispatchForCommand(commandId)?.lane === "chat";
-        const sent = dispatch(action, isOfChat ? markedAsChat(context) : context);
+        const sent = dispatch(action, context);
         if (kind !== "prompt" || !losesReceipts) return sent;
         await sent;
         return { kind: "indeterminate", commandId, reason: "No answer came back" };
@@ -339,6 +353,11 @@ export async function startTypedWork(
     got: string;
   }[] = [];
   let script: Step[] = [];
+  /**
+   * The script is for words that the model has not had yet. They stop what she writes on her own,
+   * but its request can be on its way already, and must not take a step of theirs.
+   */
+  let isForWords = false;
   /** What the thread of the chat does while another works beside it. */
   let chatScript: Step[] = [];
   /** What the workers do, whatever her own thread asks the model meanwhile. */
@@ -356,7 +375,8 @@ export async function startTypedWork(
     requests.push(asked);
     const { text, isChat } = asked;
     const own = isChat ? chatScript : isOfWorker(asked.tools) ? workerScript : script;
-    const step = (own.length > 0 ? own : script).shift();
+    if (!isOnHerOwn(asked.tools)) isForWords = false;
+    const step = isForWords ? undefined : (own.length > 0 ? own : script).shift();
     if (step === "fails") return new Response("Broken", { status: 400 });
     const spoken = typeof step === "object" && "says" in step ? step : undefined;
     const next =
@@ -404,6 +424,7 @@ export async function startTypedWork(
       async say(id: string, words: string, uploads: string[], calls: Step[]) {
         const asked = requests.length;
         script = calls;
+        isForWords = true;
         const input = task(sessionId, socket.epoch, id, words);
         input.payload.attachmentIds.push(...uploads);
         socket.send(from(input));
@@ -411,6 +432,7 @@ export async function startTypedWork(
         const outcome = () =>
           outcomes(ledger, sessionId).findLast(({ taskId }) => taskId === input.taskId);
         await until(() => outcome() || socket.errors.length > 0);
+        isForWords = false;
         expect(socket.errors).toEqual([]);
         expect(outcome()?.type).toBe("TaskCompleted");
         return requests.slice(asked);
@@ -511,7 +533,10 @@ export async function startTypedWork(
         return `${isOfWorker(tools) ? "A worker" : "She"} had ${JSON.stringify(news)} and got ${got}`;
       }),
     /** Scripts what the model does next. */
-    follow: (steps: Step[]) => void (script = steps),
+    follow(steps: Step[]) {
+      script = steps;
+      isForWords = false;
+    },
     /** The same for the thread of the chat alone, whatever another thread asks the model meanwhile. */
     followInChat: (steps: Step[]) => void (chatScript = steps),
     /** The same for the workers alone. */
