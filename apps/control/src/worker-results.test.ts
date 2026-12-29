@@ -1281,6 +1281,24 @@ describe("the workers of one job", () => {
     },
   );
 
+  test("file a corrected result together with its place, also as a part of another step", async () => {
+    const work = await working("files", "posts");
+    const { database } = work.ledger;
+    const [run] = database.query<{ seq: number }, []>("SELECT seq FROM brain_worker_runs").all();
+    const corrected = { ...answered, decision: "The page is posted" };
+    const file = () => work.coordinator.results.file(run!.seq, corrected, []);
+    const before = pageIn(work);
+    database.run(`CREATE TRIGGER full BEFORE INSERT ON brain_subagent_events
+      WHEN NEW.event_type = 'filed' BEGIN SELECT RAISE(ABORT, 'full'); END`);
+    expect(file).toThrow("full");
+    expect(pageIn(work)).toEqual(before);
+
+    database.run("DROP TRIGGER full");
+    expect(database.transaction(file)()).toBeUndefined();
+    // It speaks for what was done between the two.
+    expect(pageIn(await work.stop("restart")).found.text).toBe("The page is posted");
+  });
+
   test("bring what they had done if the daemon ends before they file anything", async () => {
     const { found } = pageIn(await (await working("posts")).stop("restart"));
     expect(found).toMatchObject({ failed: true, toldAt: undefined });

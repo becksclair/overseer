@@ -695,35 +695,39 @@ export class WorkerResultStore {
         [run.state, run.decision, run.reference, run.uncertain, run.undone],
         [report.outcome, ...words],
       );
-    // The answer that this one takes the place of was given too, and may have been told.
-    if (isOther)
-      this.#db().run(
-        `UPDATE brain_worker_runs SET received_at = NULL, earlier = json_insert(coalesce(earlier, '[]'), '$[#]', json_object(
-           'at', finished_at, 'outcome', state, 'decision', decision, 'reference', reference,
-           'uncertain', uncertain, 'undone', undone, 'sources', json(sources))) WHERE seq = ?`,
+    const database = this.#db();
+    // One step, or a kill in between could leave this result with the place of the one before it.
+    database.transaction(() => {
+      // The answer that this one takes the place of was given too, and may have been told.
+      if (isOther)
+        database.run(
+          `UPDATE brain_worker_runs SET received_at = NULL, earlier = json_insert(coalesce(earlier, '[]'), '$[#]', json_object(
+             'at', finished_at, 'outcome', state, 'decision', decision, 'reference', reference,
+             'uncertain', uncertain, 'undone', undone, 'sources', json(sources))) WHERE seq = ?`,
+          [seq],
+        );
+      database.run(
+        `UPDATE brain_worker_runs SET state = ?, lookup = NULL, decision = ?, reference = ?, uncertain = ?,
+           undone = ?, sources = ?, used = coalesce(used, '[]'), project = ?, used_revision = ?, finished_at = ? WHERE seq = ?`,
+        [
+          report.outcome,
+          ...words,
+          JSON.stringify(sources),
+          run.project ?? source?.project ?? null,
+          source?.revision ?? run.asked_revision,
+          new Date().toISOString(),
+          seq,
+        ],
+      );
+      // Its place among what the worker did says what the result can speak for.
+      database.run(
+        `INSERT INTO brain_subagent_events
+           (agent_id, voice_session_id, event_type, detail_json, created_at)
+         SELECT agent_id, voice_session_id, 'filed', json_object('run', seq), finished_at
+         FROM brain_worker_runs WHERE seq = ?`,
         [seq],
       );
-    this.#db().run(
-      `UPDATE brain_worker_runs SET state = ?, lookup = NULL, decision = ?, reference = ?, uncertain = ?,
-         undone = ?, sources = ?, used = coalesce(used, '[]'), project = ?, used_revision = ?, finished_at = ? WHERE seq = ?`,
-      [
-        report.outcome,
-        ...words,
-        JSON.stringify(sources),
-        run.project ?? source?.project ?? null,
-        source?.revision ?? run.asked_revision,
-        new Date().toISOString(),
-        seq,
-      ],
-    );
-    // Its place among what the worker did says what the result can speak for.
-    this.#db().run(
-      `INSERT INTO brain_subagent_events
-         (agent_id, voice_session_id, event_type, detail_json, created_at)
-       SELECT agent_id, voice_session_id, 'filed', json_object('run', seq), finished_at
-       FROM brain_worker_runs WHERE seq = ?`,
-      [seq],
-    );
+    })();
   }
 
   /** A card can outlive a read. Only a new instruction can ask again for a settled answer. */
