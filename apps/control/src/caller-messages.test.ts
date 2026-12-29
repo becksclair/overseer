@@ -608,13 +608,18 @@ describe("a caller whose call is over before the answer", () => {
     expect(messages[1]).toContain("> Somebody can call back then.");
   });
 
-  test("leaves nothing if the owner had made the call", async () => {
+  test("leaves the answer alone if the owner had made the call", async () => {
     const line = await phoneLine();
     const caller = await cutOff(line);
     line.ledger.database.run("UPDATE caller_requests SET is_outbound = 1");
     await line.restart(() => line.follow([{ says: FOUND }]));
     await caller.ended();
-    expect(await line.chat()).toEqual([]);
+    // No caller had wanted anything, so there is only what was found.
+    expect(await line.chat()).toEqual([
+      expect.stringMatching(
+        /^A call that you had me make: this was finished after .*lemon trees/su,
+      ),
+    ]);
   });
 
   test("leaves the same if they hung up", async () => {

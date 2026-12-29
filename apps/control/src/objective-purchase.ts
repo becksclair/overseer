@@ -26,7 +26,7 @@ export const allowPurchaseSchema = objectiveUpdateSchema
       .string()
       .optional()
       .describe(
-        "Only on a retry after reading newer owner messages. Use the readThrough value returned with them. Solo al reintentar después de leer mensajes nuevos, con el valor readThrough recibido.",
+        "Only on a retry after reading newer owner messages. Use the readThrough value returned with them.",
       ),
     anotherOrder: z
       .boolean()
@@ -45,7 +45,7 @@ export const allowGrantSchema = allowPurchaseSchema
       .string()
       .optional()
       .describe(
-        "Chat ID only when the owner confirms the earlier uncertain message never arrived and asks you to send it again. Solo si confirma que no llegó y te pide reenviarlo.",
+        "Chat ID only when the owner confirms the earlier uncertain message never arrived and asks you to send it again.",
       ),
     terms: purchaseTermsSchema
       .optional()

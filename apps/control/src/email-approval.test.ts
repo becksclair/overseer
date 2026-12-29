@@ -36,7 +36,7 @@ import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 import { quotedLabel, withQuotedNames } from "./prompts/en.ts";
 import { controlPrompts } from "./prompts/index.ts";
-import { workerResultText } from "./worker-results.ts";
+import { draftText, workerResultText } from "./worker-results.ts";
 
 const REVIEW = "heliasar/message-review";
 const ACTION = "heliasar/action-review";
@@ -84,7 +84,7 @@ async function mailbox(
 ) {
   const root = mkdtempSync(join(tmpdir(), "overseer-email-"));
   const state = {
-    draft: syntheticDraft() as Record<string, unknown>,
+    draft: syntheticDraft() as Record<string, unknown> | undefined,
     chat: syntheticChatDraft() as Record<string, unknown> | undefined,
     sent: [] as string[],
     deleted: [] as string[],
@@ -93,6 +93,10 @@ async function mailbox(
     cancelled: 0,
     refuseCancel: false,
     saved: 0,
+    /** What the answer to a save waits for. */
+    saving: undefined as undefined | Promise<void>,
+    /** How often it was said that what is told of the drafts has changed. */
+    draftNews: 0,
     dropSend: false,
     /** Holds a sent email until it resolves, and says when one is held. */
     sending: undefined as undefined | { started(): void; delivered: Promise<void> },
@@ -124,7 +128,14 @@ async function mailbox(
       },
       async () => {
         state.saved += 1;
-        return text("Saved");
+        await state.saving;
+        const expectedDraftDigest = String(state.draft?.digest);
+        const structuredContent = {
+          status: "awaiting_confirmation",
+          draftId: "D1",
+          expectedDraftDigest,
+        };
+        return { ...text("Saved"), structuredContent };
       },
     );
     server.registerTool(
@@ -139,7 +150,7 @@ async function mailbox(
         _meta: { [REVIEW]: review },
       },
       async ({ expectedDraftDigest }) => {
-        if (state.draft.digest !== expectedDraftDigest)
+        if (state.draft?.digest !== expectedDraftDigest)
           return { ...text("The draft changed since it was reviewed."), isError: true };
         state.sending?.started();
         await state.sending?.delivered;
@@ -302,23 +313,54 @@ async function mailbox(
     () => {},
     { ownerStays: () => state.ownerStays },
   );
-  const runtime = await createPluginSubagentRuntime({
-    agentId: "ag_mail",
-    voiceSessionId: sessionId,
-    plugins: (await discoverPortablePluginPackages([pluginsRoot])).plugins,
-    pool,
-    store: ledger.subagents,
-    authorize: authorizePluginCall,
-    ...(options.scriptMs && { timeoutMs: options.scriptMs }),
-  });
+  const { plugins } = await discoverPortablePluginPackages([pluginsRoot]);
+  async function startWorker() {
+    const runtime = await createPluginSubagentRuntime({
+      agentId: "ag_mail",
+      voiceSessionId: sessionId,
+      plugins,
+      pool,
+      store: ledger.subagents,
+      authorize: authorizePluginCall,
+      draftsChanged: () => void (state.draftNews += 1),
+      ...(options.scriptMs && { timeoutMs: options.scriptMs }),
+    });
+    workers.push(runtime);
+    return {
+      /** What is told of its drafts. */
+      drafts: () => runtime.pendingDrafts().map((draft) => draftText(draft)),
+      async run(code: string, signal?: AbortSignal) {
+        const reply = (await runtime.binding.invoke(
+          "codemode",
+          { code },
+          { toolCallId: crypto.randomUUID(), ...(signal && { signal }) },
+        )) as {
+          data: {
+            ok: boolean;
+            error?: { kind: string; message: string };
+            ownerApprovals?: { tool: string; at: string; answer: string; cameTo?: string }[];
+          };
+        };
+        return reply.data;
+      },
+    };
+  }
+  const workers: Awaited<ReturnType<typeof createPluginSubagentRuntime>>[] = [];
+  const worker = await startWorker();
 
   return {
     state,
     changes,
     ledger,
-    coordinator(worker: Parameters<typeof makeFakeBrainFactory>[0]) {
+    ...worker,
+    /** Another worker at the same plugin. */
+    startWorker,
+    coordinator(
+      turns: Parameters<typeof makeFakeBrainFactory>[0],
+      onChanged?: (voiceSessionId: string) => void,
+    ) {
       return new BrainSubagentCoordinator({
-        brain: makeFakeBrainFactory(worker),
+        brain: makeFakeBrainFactory(turns),
         store: ledger.subagents,
         stateStore: ledger.plugins,
         pool,
@@ -327,6 +369,7 @@ async function mailbox(
         resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
         ownerCardNews: (session, generation) => approvals.news(session, generation),
         allowResults: () => true,
+        onChanged,
       });
     },
     cards: (generation: number) => approvals.cards(sessionId, generation),
@@ -338,20 +381,6 @@ async function mailbox(
     goOn: (from: number, to: number) => approvals.goOn(sessionId, from, to),
     cardSince: (approvalId: string) => approvals.cardSince({ sessionId, approvalId }),
     binding: { sessionId, threadGeneration: 1, isCurrent: () => true, authorizePluginCall },
-    async run(code: string, signal?: AbortSignal) {
-      const reply = (await runtime.binding.invoke(
-        "codemode",
-        { code },
-        { toolCallId: crypto.randomUUID(), ...(signal && { signal }) },
-      )) as {
-        data: {
-          ok: boolean;
-          error?: { kind: string; message: string };
-          ownerApprovals?: { tool: string; at: string; answer: string; cameTo?: string }[];
-        };
-      };
-      return reply.data;
-    },
     /** The plugin forgets its sessions, and a call finds out. */
     async disconnect() {
       sessions.clear();
@@ -384,7 +413,7 @@ async function mailbox(
       );
     },
     async [Symbol.asyncDispose]() {
-      await runtime.close();
+      await Promise.all(workers.map((one) => one.close()));
       approvals.close();
       await pool.close();
       http.stop(true);
@@ -578,6 +607,78 @@ test.each<[string, Record<string, unknown>, string]>([
   expect((await mail.run(send)).error?.message).toContain(reason);
   expect(mail.changes).toEqual([]);
   expect(mail.state.sent).toEqual([]);
+});
+
+const saveDraft = `return await tools.mail.save_draft({ text: "Hi" });`;
+
+test.each<[string, Record<string, unknown> | undefined, string[]]>([
+  ["was sent there", { submissionStatus: "sent" }, []],
+  ["is being sent there", { submissionStatus: "pending" }, ["Thursday works.", "Nobody knows"]],
+  ["is not shown there any more", undefined, ["Thursday works.", "Nobody knows"]],
+  ["was changed there", { digest: "v2", text: "Friday works." }, ["Friday works.", "from here"]],
+  ["cannot be read there now", { digest: "v2", complete: false }, ["1 was saved. It", "from here"]],
+  [
+    "cannot be read there now and may have gone out",
+    { complete: false, submissionStatus: "uncertain" },
+    ["Thursday works.", "It may have been sent already."],
+  ],
+])("a saved draft that %s is told as the app has it", async (_case, change, told) => {
+  await using mail = await mailbox();
+  const saver = await mail.startWorker();
+  await mail.run(saveDraft);
+  await saver.run(saveDraft);
+  for (const { drafts } of [mail, saver])
+    expect(drafts()).toEqual([expect.stringContaining("Thursday works.")]);
+
+  const news = mail.state.draftNews;
+  mail.state.draft = change && { ...syntheticDraft(), ...change };
+  expect((await mail.run(send)).ok).toBe(false);
+  expect(mail.changes).toEqual([]);
+  // Also of the worker that only saved it.
+  for (const drafts of [mail.drafts(), saver.drafts()]) {
+    expect(drafts).toHaveLength(told.length ? 1 : 0);
+    for (const words of told) expect(drafts[0]).toContain(words);
+    if (change?.digest) expect(drafts[0]).not.toContain("Thursday works.");
+  }
+  expect(mail.state.draftNews).toBeGreaterThan(news);
+});
+
+test.each([
+  [{ digest: "v2", text: "Friday works." }, "Friday works."],
+  [{ digest: "v1", submissionStatus: "uncertain" }, "It may have been sent already."],
+])("a draft is told as the owner was shown it on a card: %p", async (change, told) => {
+  await using mail = await mailbox();
+  const saver = await mail.startWorker();
+  await saver.run(saveDraft);
+  mail.state.draft = { ...syntheticDraft(), ...change };
+  const sending = mail.run(send.replace("v1", change.digest));
+  mail.answer((await mail.card()).approvalId, "deny");
+  await sending;
+  expect(saver.drafts()).toEqual([expect.stringContaining(told)]);
+});
+
+test("a draft whose earlier send came to nobody knows what is not called unsent", async () => {
+  await using mail = await mailbox();
+  mail.state.draft = { ...syntheticDraft(), submissionStatus: "uncertain" };
+  await mail.run(saveDraft);
+  expect(mail.drafts()).toEqual([expect.stringContaining("It may have been sent already.")]);
+});
+
+test("a draft that is saved after its worker was stopped is told all the same", async () => {
+  await using mail = await mailbox();
+  const { promise, resolve } = Promise.withResolvers<void>();
+  mail.state.saving = promise;
+  const worker = new AbortController();
+  const run = mail.run(saveDraft, worker.signal).catch(() => undefined);
+  await until(() => mail.state.saved === 1);
+  worker.abort();
+  await run;
+  expect(mail.drafts()).toEqual([]);
+
+  const news = mail.state.draftNews;
+  resolve();
+  await until(() => mail.drafts()[0]?.includes("Thursday works."));
+  expect(mail.state.draftNews).toBeGreaterThan(news);
 });
 
 test("a send with nothing to show names the one that can be shown", async () => {
@@ -857,6 +958,45 @@ test("a job only waits for the owner once none of its workers can go on without 
     mail.answer(card.approvalId, "approve");
     await until(() => !job().running);
     expect(job().onCard).toBe(false);
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("what became of a draft is news in every session that tells of it, and in no other", async () => {
+  await using mail = await mailbox();
+  const changed: string[] = [];
+  const coordinator = mail.coordinator(
+    async (_id, prompt, _turn, tools) => {
+      if (prompt !== "Look") {
+        const code = prompt === "Save" ? saveDraft : send;
+        await tools!.invoke("codemode", { code }, { toolCallId: prompt });
+        if (prompt === "Send") changed.push("sent");
+      }
+      return "done";
+    },
+    (session) => void changed.push(session),
+  );
+  const works = async (sessionId: string, message: string) => {
+    mail.ledger.startSessionConnection(sessionId, "openai", "desktop");
+    recordTaskSources(mail.ledger.database, sessionId, message, []);
+    await coordinator
+      .bind({ ...mail.binding, sessionId, taskId: message })
+      .invoke(
+        "spawn_agent",
+        { agent_type: "plugin", task_name: message, message, plugins: ["mail"] },
+        { toolCallId: message },
+      );
+  };
+  try {
+    await works("desk", "Save");
+    await works("kitchen", "Look");
+    changed.length = 0;
+    // The owner has sent it in the app, and the worker on the phone finds that out.
+    mail.state.draft = { ...syntheticDraft(), submissionStatus: "sent" };
+    await works("phone", "Send");
+    const untilSent = new Set(changed.slice(0, changed.indexOf("sent")));
+    expect(untilSent).toEqual(new Set(["phone", "desk"]));
   } finally {
     await coordinator.close();
   }

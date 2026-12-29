@@ -8,6 +8,7 @@ import {
   type CodeModeDiscoveryNamespace,
   type CodeModeDiscoveryTool,
 } from "@overseer/brain-operator/codemode";
+import { toolParameters } from "@overseer/brain-operator";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { z } from "zod";
@@ -126,7 +127,7 @@ const toolSearchTool = (deferred: readonly ToolDefinition[]) => ({
       .filter((name) => !PER_REQUEST_TOOLS.has(name))
       .toSorted()
       .join(", ")}. Some requests have more, which a search finds. ` +
-    "Returns matching tools with parameter schemas; loaded tools can be called directly. " +
+    "The matching tools are yours right after it, to be called directly. " +
     "`alreadyYours` names matching tools that you have without a search.",
   inputSchema: toolSearchArgsSchema,
   validateRawArguments: true as const,
@@ -194,15 +195,6 @@ function categoryForTool(name: string): string {
   return "general";
 }
 
-function schemaOf(definition: ToolDefinition): Record<string, unknown> {
-  const raw = definition.inputSchema.toJSONSchema({ io: "input" }) as Record<string, unknown>;
-  const schema: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(raw)) {
-    if (key !== "$schema") schema[key] = value;
-  }
-  return schema;
-}
-
 function catalogOf(tools: CodeModeDiscoveryTool[]): CodeModeDiscoveryCatalog {
   const used = new Set(tools.map((tool) => tool.namespace));
   return { tools, namespaces: CATEGORY_NAMESPACES.filter(({ name }) => used.has(name)) };
@@ -242,16 +234,13 @@ export class DeferredToolRegistry {
     }
     if (deferred.length === 0) return binding;
 
-    const schemas = new Map<string, Record<string, unknown>>();
     const deferredByName = new Map<string, ToolDefinition>();
     const discoveryTools: CodeModeDiscoveryTool[] = deferred.map((tool) => {
-      const parameters = schemaOf(tool);
-      schemas.set(tool.name, parameters);
       deferredByName.set(tool.name, tool);
       return {
         name: tool.name,
         description: tool.description,
-        inputSchema: parameters,
+        inputSchema: toolParameters(tool.inputSchema),
         namespace: categoryForTool(tool.name),
       };
     });
@@ -307,11 +296,8 @@ export class DeferredToolRegistry {
             activeTools.push(...newlyLoaded);
             options.onToolsLoaded?.(newlyLoaded.map((tool) => tool.name));
           }
-          const loadedEntries = matched.map((match) => ({
-            name: match.name,
-            description: match.description,
-            parameters: schemas.get(match.name) ?? {},
-          }));
+          // The next request has their definitions, so the result does not repeat them.
+          const loadedEntries = matched.map(({ name: match }) => ({ name: match }));
           const totalDeferredRemaining = deferred.filter((tool) => !loaded.has(tool.name)).length;
           // A search for a tool that is in sight anyway must not read as if there were none.
           const alreadyYours = codeModeSearchCatalog(

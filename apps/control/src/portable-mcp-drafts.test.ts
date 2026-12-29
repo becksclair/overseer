@@ -33,7 +33,6 @@ async function startPool() {
           ({ key } = draft);
           heard.push(state);
         },
-        onDraftRead: () => void heard.push("read"),
       },
     );
     return { heard, saving };
@@ -81,6 +80,20 @@ test.each(["", ", also with a send in between"])(
     expect(at.standing()).not.toHaveProperty("mayBeGone");
   },
 );
+
+test("what a draft said before it was saved again is not told of it", async () => {
+  await using at = await startPool();
+  await at.save("v1").saving;
+  expect(at.standing()?.message?.text).toBe(text);
+  const show = at.app.holdShown();
+  const { heard, saving } = at.save("v2");
+  await until(() => heard.length > 0);
+  expect(at.standing()).toBeDefined();
+  expect(at.standing()).not.toHaveProperty("message");
+  show();
+  await saving;
+  expect(at.standing()?.message?.text).toBe(text);
+});
 
 test("a draft that is saved again after a send stands", async () => {
   await using at = await startPool();

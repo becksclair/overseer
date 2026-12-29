@@ -19,8 +19,11 @@ function startMessenger() {
   let mayAnswer: Promise<void> | undefined;
   /** The same for what it shows of a message. */
   let mayShow: Promise<void> | undefined;
+  /** Ends each hold of its answers that is still on. */
+  const held = new Set<() => void>();
   /** Whether the answer to a message that arrived gets lost on its way back. */
-  let losesAnswers = false;
+  /** The tool that does its work and whose answer gets lost. */
+  let losesAnswers: string | undefined;
   const done = (name: string, text = "") => {
     calls.push(`${name} ${text}`.trim());
     return { content: [{ type: "text" as const, text: `${name} ${calls.length}` }] };
@@ -238,9 +241,9 @@ function startMessenger() {
       );
       const transport = new WebStandardStreamableHTTPServerTransport({});
       await server.connect(transport);
-      const isSending = losesAnswers && (await request.clone().text()).includes('"send_message"');
+      const isLost = losesAnswers && (await request.clone().text()).includes(`"${losesAnswers}"`);
       const answer = await transport.handleRequest(request);
-      if (!isSending) return answer;
+      if (!isLost) return answer;
       await answer.text();
       return new Response("No reply from the plugin", { status: 502 });
     },
@@ -253,10 +256,17 @@ function startMessenger() {
     holdAnswers() {
       const { promise, resolve } = Promise.withResolvers<void>();
       mayAnswer = promise;
-      return () => {
+      const release = () => {
         mayAnswer = undefined;
+        held.delete(release);
         resolve();
       };
+      held.add(release);
+      return release;
+    },
+    /** Lets it answer all that a test has left open. Work that ends waits for these answers. */
+    answerHeld() {
+      for (const release of held) release();
     },
     /** The same for what it shows of a message. */
     holdShown() {
@@ -264,7 +274,7 @@ function startMessenger() {
       mayShow = promise;
       return resolve;
     },
-    loseAnswers: () => void (losesAnswers = true),
+    loseAnswers: (tool = "send_message") => void (losesAnswers = tool),
     stop: () => http.stop(true),
   };
 }
@@ -312,6 +322,7 @@ export async function installMessenger(dir: string, ledger: Ledger) {
     /** The other tools that reached it, in order. */
     calls: messenger.calls,
     holdAnswers: messenger.holdAnswers,
+    answerHeld: messenger.answerHeld,
     holdShown: messenger.holdShown,
     loseAnswers: messenger.loseAnswers,
     /** The same tools once more, as another plugin that the owner gives full access. */

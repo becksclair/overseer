@@ -319,6 +319,7 @@ export async function startTypedWork(
   }
   await startDaemon();
   onCleanup(async () => {
+    messenger.answerHeld();
     await runtime!.close();
     await messenger.close();
     ledger.close();
@@ -488,6 +489,7 @@ export async function startTypedWork(
     /** The harmless plugin tools that a worker used. */
     notes: messenger.calls,
     holdAnswers: messenger.holdAnswers,
+    holdShown: messenger.holdShown,
     loseAnswers: messenger.loseAnswers,
     installBrowser: messenger.installBrowser,
     workers,
@@ -555,6 +557,7 @@ export async function startTypedWork(
     state: (id: string) => ledger.taskDispatchForCommand(id)?.state,
     async restart(whileDown?: () => void) {
       await runtime!.close();
+      ledger.subagents.abandonUnsettled();
       whileDown?.();
       await startDaemon();
     },

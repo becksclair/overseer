@@ -88,7 +88,7 @@ const limitFields = {
 const condition = text
   .optional()
   .describe(
-    "What must be true before acting, in the owner's words. Include what has to change, if anything. Lo que tiene que cumplirse para actuar, en palabras de quien te lo pidió. Incluye qué debe cambiar, si procede.",
+    "What must be true before acting, in the owner's words. Include what has to change, if anything.",
   );
 
 /** Terms the owner confirmed for a single order. A plain spending limit never grants this. */
@@ -105,7 +105,7 @@ export const purchaseTermsSchema = z.strictObject({
   currency: z.string().regex(/^[A-Z]{3}$/),
   sellers: z.array(text).min(1).describe("Sellers or kinds of seller the owner accepts."),
   expires: instant.describe(
-    "Deadline to place the order. A delivery deadline belongs in condition. Plazo para hacer el pedido. Si hay una fecha de entrega obligatoria, guárdala en condition.",
+    "Deadline to place the order. A delivery deadline belongs in condition.",
   ),
 });
 export type PurchaseTerms = z.infer<typeof purchaseTermsSchema>;

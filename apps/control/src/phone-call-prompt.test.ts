@@ -20,3 +20,24 @@ test.each(["en", "es-ES", "it-IT"] as const)(
     expect(context("inbound", false)).not.toContain(given);
   },
 );
+
+test.each([
+  {
+    locale: "en",
+    told: ["you can say who you are and that you can help", "you look after the matter for her"],
+  },
+  {
+    locale: "es-ES",
+    told: ["le puedes decir quién eres y que puedes ayudar", "te ocupas del asunto por ella"],
+  },
+  { locale: "it-IT", told: ["puoi dire chi sei e che puoi aiutare tu", "te ne occupi per lei"] },
+] as const)("only on a call that came in she says for whom she answers ($locale)", (one) => {
+  const { locale, told } = one;
+  const context = (callDirection: "inbound" | "outbound", goalCall = false) =>
+    buildPhoneCallContextBlock({ callDirection, goalCall, locale, allowOwnerEscalation: false });
+  for (const words of told) {
+    expect(context("inbound")).toContain(words);
+    for (const goalCall of [false, true])
+      expect(context("outbound", goalCall)).not.toContain(words);
+  }
+});

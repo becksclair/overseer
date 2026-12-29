@@ -1230,8 +1230,12 @@ Once you agree that Kate can call and book for a goal, she can settle a table or
 Set `OVERSEER_PHONE_ERRAND_VAULT_ROOT` to the absolute vault root in the
 daemon environment and restart. This enables scoped business and preference
 lookups and tracked errand follow-ups in `00 System/Now.md`. It does not give
-a caller a note reader or a direct follow-up writer, or enable the general
-desktop note tools. Leave it unset to disable this integration. An explicitly
+a caller a direct follow-up writer or enable the general desktop note tools.
+On calls, Kate, Marta and Renata read your contact details from
+`30 Areas/Personal/Agents - Personal Reference.md` in this vault. The general vault
+comes first if you set one, and `OVERSEER_AMBIENT_VAULT_ROOT` is used if neither is set.
+Banking, accounts and documents are left out of what they read. They give your phone
+number or email when a booking or order needs it. Leave it unset to disable this integration. An explicitly
 configured general vault below takes precedence. Phone tool fixtures ignore
 the errand-only setting.
 

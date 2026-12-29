@@ -678,3 +678,9 @@ test("ordinary charges are accepted only where the owner set no limits", () => {
   // An enquiry accepts nothing.
   expect(errandRules("information")).not.toContain("coperto");
 });
+
+test("a booking may get the owner's contact details, an enquiry may not", () => {
+  expect(errandRules("transaction")).toContain("read_personal_reference");
+  expect(errandRules("transaction", 30)).toContain("read_personal_reference");
+  expect(errandRules("information")).not.toContain("read_personal_reference");
+});

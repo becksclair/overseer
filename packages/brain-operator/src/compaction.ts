@@ -20,6 +20,17 @@ export type CompactionConfig = Partial<CompactionThresholds> & {
   summarize?: (input: CompactionSummarizeInput) => Promise<string>;
   /** For all the requests of one summary together, because a turn may be waiting for it. */
   limitMs?: number;
+  whileAway?: Partial<AwayTimes>;
+};
+
+/** When a chat that the owner has left is condensed. */
+export type AwayTimes = {
+  /** How long after the last request a summary is written. The provider's cache still has it all. */
+  prepareAfterMs: number;
+  /** How long after the last message the summary takes the place of what it covers. */
+  applyAfterMs: number;
+  /** A summary that saves less is not worth what is lost of the words. */
+  minFreedTokens: number;
 };
 
 export type CompactionCut<T = unknown> = {
@@ -31,6 +42,11 @@ export type CompactionCut<T = unknown> = {
 export type CompactionRecordPayload = {
   summary: string;
   firstKeptSequence: number;
+  /**
+   * The last message that the summary was written with, if it had more at hand than what it covers.
+   * If anything up to there is taken back, the summary goes too.
+   */
+  readThrough?: number;
   tokensBefore: number;
   tokensAfter: number;
   compactedAt: string;
@@ -48,6 +64,24 @@ export const DEFAULT_COMPACTION_CONFIG: Readonly<CompactionThresholds> = {
   backgroundTriggerTokens: 360_000,
   compactAtTokens: 400_000,
   keepRecentTokens: 40_000,
+};
+
+/**
+ * Claude reads its whole window well and what it has cached costs little, so its chats stay whole
+ * for longer. The rest of the million is room for the answer, and for an estimate that is too low
+ * because the last request went to another model.
+ */
+export const CLAUDE_COMPACTION_CONFIG: Readonly<CompactionThresholds> = {
+  backgroundTriggerTokens: 630_000,
+  compactAtTokens: 700_000,
+  keepRecentTokens: 40_000,
+};
+
+/** Claude keeps what it has cached for five minutes. */
+export const DEFAULT_AWAY_TIMES: Readonly<AwayTimes> = {
+  prepareAfterMs: 4 * 60_000,
+  applyAfterMs: 60 * 60_000,
+  minFreedTokens: 50_000,
 };
 
 export const COMPACTION_SUMMARY_PREFIX = "[Compacted conversation summary]\n";
@@ -111,25 +145,23 @@ function finiteNonNegative(value: unknown): number {
 /**
  * Resolves effective compaction thresholds for `modelId` and `contextWindow`, applying per-model
  * overrides and clamping safely when `contextWindow` is smaller than the configured ceiling.
+ * `defaults` are those of the model's provider.
  */
 export function effectiveCompactionThresholds(
   modelId: string,
   contextWindow: number,
   config?: CompactionConfig,
+  defaults: Readonly<CompactionThresholds> = DEFAULT_COMPACTION_CONFIG,
 ): CompactionThresholds {
   const override = config?.modelOverrides?.[modelId];
   let compactAtTokens =
-    override?.compactAtTokens ??
-    config?.compactAtTokens ??
-    DEFAULT_COMPACTION_CONFIG.compactAtTokens;
+    override?.compactAtTokens ?? config?.compactAtTokens ?? defaults.compactAtTokens;
   let backgroundTriggerTokens =
     override?.backgroundTriggerTokens ??
     config?.backgroundTriggerTokens ??
-    DEFAULT_COMPACTION_CONFIG.backgroundTriggerTokens;
+    defaults.backgroundTriggerTokens;
   let keepRecentTokens =
-    override?.keepRecentTokens ??
-    config?.keepRecentTokens ??
-    DEFAULT_COMPACTION_CONFIG.keepRecentTokens;
+    override?.keepRecentTokens ?? config?.keepRecentTokens ?? defaults.keepRecentTokens;
 
   if (Number.isFinite(contextWindow) && contextWindow > 0) {
     compactAtTokens = Math.min(compactAtTokens, Math.floor(contextWindow * 0.85));

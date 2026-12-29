@@ -504,6 +504,7 @@ export class FakeOpenAiRealtime {
     changedSince?: (() => string | undefined) | undefined;
     onGiven?: (arrival: Arrival) => void;
     outcomeKnownAt?: number | undefined;
+    readyAt?: number;
   }> = [];
   /** What the device of the call gives her itself. */
   readonly late: StillUnheard["answers"][number][] = [];
