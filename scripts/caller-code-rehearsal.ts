@@ -735,7 +735,9 @@ async function rehearse(options: { language: Language; scene: string; runs: numb
             ({ kind, delegationId }) => kind === "commentary" && delegationId,
           );
           const working = handedOver > new Set(answers.map((entry) => entry.delegationId)).size;
-          return (!reading && !working && Date.now() - saidAt > 4_000) || undefined;
+          // An answer that has just come in is still to be said.
+          const last = Math.max(saidAt, ...answers.map(({ at }) => Number(at)));
+          return (!reading && !working && Date.now() - last > 4_000) || undefined;
         }).then(
           () => true,
           () => false,
