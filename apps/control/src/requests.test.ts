@@ -11,6 +11,7 @@ import {
 } from "@overseer/protocol";
 import { ApprovedCardStore } from "./approved-cards.ts";
 import { awaitCodingEnd } from "./coding-ends.ts";
+import { saveJobItem } from "./job-items.ts";
 import { awaitQuestionList, forgetCodingEnd } from "./worker-jobs.ts";
 import { Ledger } from "./ledger.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
@@ -336,23 +337,53 @@ describe("an entry is done only if nothing that was tried for it was left undone
     expect(stateOf(task)).toEqual(["failed"]);
   });
 
-  test("a coding job that was stopped, or can no longer be followed", () => {
+  test.each([
+    ["was stopped", "stopped", "stopped"],
+    ["can no longer be followed", "manual", "failed"],
+  ] as const)("a coding job that %s", (_, state, ended) => {
     const { database, task, code, finish, stateOf } = handedOver();
     const job = code("codes", task);
     clock(2);
     finish(task, "I handed it over");
-    const ends = (["stopped", "manual"] as const).map((state, index) => {
-      clock(20 + index);
-      database.run("UPDATE coding_worker_jobs SET state = ?", [state]);
-      const bare = stateOf(task);
-      noteEnd(database, job, { state: state === "manual" ? "failed" : "stopped" });
-      return [bare, stateOf(task)];
-    });
+    clock(20);
+    database.run("UPDATE coding_worker_jobs SET state = ?", [state]);
     // Without a note of when it ended, too.
-    expect(ends).toEqual([
-      [["stopped"], ["stopped"]],
-      [["failed"], ["failed"]],
+    expect(stateOf(task)).toEqual([ended]);
+    noteEnd(database, job, { state: ended });
+    expect(stateOf(task)).toEqual([ended]);
+  });
+
+  test.each([
+    ["was stopped", "stopped", "stopped"],
+    ["can no longer be followed", "manual", "failed"],
+  ] as const)("a later request, and not the first, if its coding job %s", (_, state, ended) => {
+    const { database, task, ask, code, finish, stateOf, requests } = handedOver();
+    const job = code("codes", task);
+    const sends = (by: Work) =>
+      database.run("UPDATE coding_worker_jobs SET send_task = ?", [commandOf(by)]);
+    sends(task);
+    clock(2);
+    finish(task, "I handed it over");
+    clock(20);
+    noteEnd(database, job, { state: "done", text: "It is built" });
+    clock(30);
+    const later = ask();
+    linkWork(database, { sessionId: SESSION, kind: "t3_thread", refId: "thread-codes" }, [
+      later.id,
     ]);
+    noteWork(database, job);
+    sends(later);
+    awaitCodingEnd(database, { job_id: job.id, session_id: SESSION });
+    finish(later, "I passed it on");
+    expect([task, later].map(stateOf)).toEqual([["done"], ["working"]]);
+    clock(40);
+    database.run("UPDATE coding_worker_jobs SET state = ?", [state]);
+    noteEnd(database, job, { state: ended });
+    forgetCodingEnd(database, job.id);
+    expect([task, later].map(stateOf)).toEqual([["done"], [ended]]);
+    expect(requests.results(requests.of(task)[0]!.id).at(-1)).toMatchObject({
+      text: "It is built",
+    });
   });
 
   test("a coding job that ended badly by the account of its own thread", () => {
@@ -1193,6 +1224,45 @@ describe("the list lasts", () => {
           .map(({ id }) => id),
       ).toEqual(ids);
     });
+
+  test.each(["with", "without"])(
+    "an update gives each end of a coding job to the request of that time (%s questions)",
+    (questions) => {
+      const { ledger, database, ask, code, finish, stateOf, requests } = world();
+      const tasks = ([[5, "finished"], [25, "failed"], [45]] as const).map(([at, status]) => {
+        clock(at);
+        const task = ask();
+        const job = at === 5 ? code("codes", task) : ({ kind: "coding", id: "codes" } as const);
+        linkWork(database, { sessionId: SESSION, kind: "t3_thread", refId: "thread-codes" }, [
+          task.id,
+        ]);
+        database.run("UPDATE coding_worker_jobs SET send_task = ?", [commandOf(task)]);
+        finish(task, "I passed it on");
+        clock(at + 10);
+        if (status)
+          saveJobItem(ledger.phoneErrands, {
+            sessionId: SESSION,
+            dedupeKey: `coding:${job.id}:${at}`,
+            title: "A job",
+            text: status,
+            status,
+          });
+        else database.run("UPDATE coding_worker_jobs SET state = 'stopped'");
+        return task;
+      });
+      database.run("DELETE FROM requests");
+      if (questions === "without") database.run("DROP TABLE coding_questions");
+      migrateRequests(database);
+      expect(tasks.map(stateOf)).toEqual([["done"], ["failed"], ["stopped"]]);
+      const resultsOf = (task: Work) =>
+        requests.results(requests.of(task)[0]!.id).map(({ text }) => text);
+      expect(tasks.map(resultsOf)).toEqual([
+        ["I passed it on", "finished"],
+        ["I passed it on", "failed"],
+        ["I passed it on"],
+      ]);
+    },
+  );
 
   test("an update writes the entries that would have been written along the way", () => {
     const path = join(directory(), "ledger.sqlite");

@@ -4,6 +4,7 @@ import { awaitCodingEnd } from "../apps/control/src/coding-ends.ts";
 import { itemAlert } from "../apps/control/src/job-alerts.ts";
 import { saveJobItem } from "../apps/control/src/job-items.ts";
 import type { Ledger } from "../apps/control/src/ledger.ts";
+import { linkWork } from "../apps/control/src/main-conversation.ts";
 import { epochOf } from "../apps/control/src/main-conversation-fixture.ts";
 import type { RequestState, Work } from "../apps/control/src/request-work.ts";
 import { noteWork } from "../apps/control/src/requests.ts";
@@ -236,6 +237,54 @@ const SHOWN: Record<string, [(here: World) => Work, RequestState, RequestState[]
     "stopped",
     ["done", "failed", "working"],
   ],
+  "a coding job that was closed after it had finished": [
+    (here) => {
+      const task = answered(here)();
+      const job = here.code("codes", task);
+      clock(20);
+      here.endCoding(job, { state: "done", text: "It is built" });
+      shows(here, "coding:codes:run", "finished");
+      here.database.run("UPDATE coding_worker_jobs SET state = 'stopped'");
+      return task;
+    },
+    "done",
+    ["failed", "working"],
+  ],
+  "a helper that waits with one card and has another ready": [
+    (here) => {
+      const task = answered(here)();
+      const helper = here.help("reads", task);
+      for (const [id, state] of [
+        ["first", "waiting"],
+        ["next", "queued"],
+      ] as const)
+        here.ledger.subagents.noteOwnerCard(helper.id, SESSION, {
+          id,
+          plugin: "mail",
+          tool: "send",
+          sendsMessage: true,
+          at: new Date().toISOString(),
+          state,
+        });
+      return task;
+    },
+    "waiting",
+    ["working", "done"],
+  ],
+  "a call for a goal that asks them something": [
+    (here) => {
+      const goal = here.pursue();
+      here.database.run(
+        `INSERT INTO objective_bookings (attempt, objective, grant_id, contact, destination, booking, state)
+         VALUES ('calls', ?, 'grant', 1, '+34900111222', 1, 'open')`,
+        [goal.id],
+      );
+      here.phone("calls", "awaiting_owner_input");
+      return goal;
+    },
+    "waiting",
+    ["working", "done"],
+  ],
   "a phone call that nobody answered": [
     (here) => {
       const task = answered(here)();
@@ -325,6 +374,52 @@ function full() {
   const idOf = (work: Work) => here.requests.of(work)[0]!.id;
   return { ...here, ids: [idOf(one), idOf(two)] as const, one, two };
 }
+
+/** Two requests that had the same coding job, the first of which has its end. */
+function sharesJob(here: World) {
+  const { ask, finish, code, endCoding, database } = here;
+  clock(0);
+  const [first, later] = [ask(), ask()];
+  const job = code("codes", first);
+  finish(first, "I handed it over");
+  clock(5);
+  endCoding(job, { state: "done", text: "It is built" });
+  shows(here, "coding:codes:one", "finished");
+  clock(10);
+  // This one was only written then.
+  database.run("UPDATE task_dispatches SET created_at = ? WHERE task_id = ?", [
+    new Date().toISOString(),
+    later.id,
+  ]);
+  linkWork(database, { sessionId: SESSION, kind: "t3_thread", refId: "thread-codes" }, [later.id]);
+  noteWork(database, job);
+  database.run("UPDATE coding_worker_jobs SET send_task = ?", [commandOf(later)]);
+  finish(later, "I passed it on");
+  clock(20);
+  return { first, later, job };
+}
+
+test("a coding job that was stopped for a later request only", () => {
+  const here = world();
+  const { first, later, job } = sharesJob(here);
+  here.endCoding(job, { state: "stopped" });
+  here.database.run("UPDATE coding_worker_jobs SET state = 'stopped'");
+  expect([first, later].map(here.stateOf)).toEqual([["done"], ["stopped"]]);
+  expect(compareRecorded(here.ledger)).toMatchObject({ differences: [], toRead: [] });
+  claim(here.ledger, first, "stopped");
+  expect(compareRecorded(here.ledger).differences).toHaveLength(1);
+});
+
+test("a coding job whose second end is only that of a later request", () => {
+  const here = world();
+  const { first, later, job } = sharesJob(here);
+  here.endCoding(job, { state: "failed", text: "It broke" });
+  shows(here, "coding:codes:two", "failed");
+  expect([first, later].map(here.stateOf)).toEqual([["done"], ["failed"]]);
+  expect(compareRecorded(here.ledger)).toMatchObject({ differences: [], toRead: [] });
+  claim(here.ledger, first, "failed");
+  expect(compareRecorded(here.ledger).differences).toHaveLength(1);
+});
 
 test("a helper that was stopped for one request, and cut off at the next", () => {
   const { ask, finish, help, turnOf, ledger, database, stateOf } = world();

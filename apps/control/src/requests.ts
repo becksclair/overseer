@@ -211,20 +211,24 @@ export function listMissing(database: Database): void {
 
 /** The ends of coding jobs from before the list, as far as the inbox still has them. */
 function listCodingEnds(database: Database): void {
-  if (!tableExists(database, "coding_questions")) return;
+  const questions = tableExists(database, "coding_questions")
+    ? "AND dedupe_key NOT IN (SELECT dedupe_key FROM coding_questions)"
+    : "";
   const ends = database
     .query<{ job: string; text: string; status: string | null; at: string }, []>(`
       SELECT substr(dedupe_key, 8, instr(substr(dedupe_key, 8), ':') - 1) AS job,
         payload_json ->> '$.summary' AS text, payload_json ->> '$.job.status' AS status,
         created_at AS at
-      FROM phone_inbox_items item WHERE dedupe_key GLOB 'coding:*:*'
-        AND dedupe_key NOT IN (SELECT dedupe_key FROM coding_questions) ORDER BY created_at
+      FROM phone_inbox_items item WHERE dedupe_key GLOB 'coding:*:*' ${questions}
+      ORDER BY created_at
     `)
     .all();
   for (const { job: id, text, status, at } of ends) {
     // One that they had stopped has no status, and one that can no longer be followed needs them.
     const state = status === null ? "stopped" : status === "finished" ? "done" : "failed";
-    noteEnd(database, { kind: "coding", id }, { state, text }, at);
+    add(database, `the end of coding ${id}`, () =>
+      saveEnd(database, id, { state, text }, "past work", at),
+    );
   }
 }
 
@@ -259,40 +263,61 @@ export function noteWork(database: Database, work: Work): void {
 }
 
 /**
- * Notes how a coding job ended, for the requests that wait for that: the one that wrote to it last,
- * and each that has not had an end of it. Its row does not say how, and the inbox forgets it.
+ * Notes how a coding job ended, for the requests that this is the end of. Its row does not say how,
+ * and the inbox forgets it. `after`: what the job was at until then.
  */
 export function noteEnd(
   database: Database,
   job: { kind: "coding"; id: string },
   end: WorkEnd,
-  at = new Date().toISOString(),
+  after: Exclude<keyof typeof ENDS_FOR, "past work"> = "work",
 ): void {
-  add(database, `the end of ${nameOf(job)}`, () => {
-    database
-      .query(`
-        WITH begun AS (
-          SELECT DISTINCT request_id AS id FROM request_events
-          WHERE type = 'work' AND ref_kind = 'coding' AND ref_id = ?1
-        ), wrote AS (
-          SELECT begun.id FROM coding_worker_jobs job
-          JOIN task_dispatches sent ON sent.command_id = job.send_task
-          JOIN request_events task ON task.ref_kind = 'task' AND task.ref_id = sent.task_id
-            AND task.ref_session = sent.session_id AND task.type = 'work'
-          JOIN begun ON begun.id = task.request_id
-          WHERE job.job_id = ?1
-        )
-        INSERT INTO request_events (request_id, type, ref_kind, ref_id, content, created_at)
-        SELECT id, 'end', 'coding', ?1, ?2, ?3 FROM begun
-        WHERE id IN wrote
-          -- Nobody knows which of them wrote to it last.
-          OR NOT EXISTS (SELECT 1 FROM wrote)
-          OR NOT EXISTS (SELECT 1 FROM request_events before
-            WHERE before.request_id = begun.id AND before.type = 'end'
-              AND before.ref_kind = 'coding' AND before.ref_id = ?1)
-      `)
-      .run(job.id, JSON.stringify(end), at);
-  });
+  add(database, `the end of ${nameOf(job)}`, () => saveEnd(database, job.id, end, after));
+}
+
+/** Of the requests that had a job `begun`, those that it ends for. It also does for each without an end. */
+const ENDS_FOR = {
+  /** The one that wrote to it last, and all of them if nobody knows which that is. */
+  work: "id IN sender OR NOT EXISTS (SELECT 1 FROM sender)",
+  /** The one that was told that it is stopped, which can turn out otherwise. */
+  "a stop": `id IN sender AND 'stopped' = (SELECT content ->> '$.state' FROM request_events told
+    WHERE told.request_id = begun.id AND told.type = 'end' AND told.ref_kind = 'coding'
+      AND told.ref_id = ?1 ORDER BY seq DESC LIMIT 1)`,
+  /** Its work was over, and what becomes of the job then changes nothing of that. */
+  nothing: "FALSE",
+  /** Only the last message of all is on record. Before that, it was the last request that joined. */
+  "past work": "since = (SELECT max(since) FROM begun)",
+};
+/** `at`: when that was, if it is long over. What began later did not end with it. */
+function saveEnd(
+  database: Database,
+  jobId: string,
+  end: WorkEnd,
+  after: keyof typeof ENDS_FOR,
+  at?: string,
+): void {
+  database
+    .query(`
+      WITH begun AS (
+        SELECT request_id AS id, created_at AS since FROM request_events
+        WHERE type = 'work' AND ref_kind = 'coding' AND ref_id = ?1
+          AND (?4 IS NULL OR created_at <= ?4)
+      ), sender AS (
+        SELECT begun.id FROM coding_worker_jobs job
+        JOIN task_dispatches sent ON sent.command_id = job.send_task
+        JOIN request_events task ON task.ref_kind = 'task' AND task.ref_id = sent.task_id
+          AND task.ref_session = sent.session_id AND task.type = 'work'
+        JOIN begun ON begun.id = task.request_id
+        WHERE job.job_id = ?1
+      )
+      INSERT INTO request_events (request_id, type, ref_kind, ref_id, content, created_at)
+      SELECT DISTINCT id, 'end', 'coding', ?1, ?2, ?3 FROM begun
+      WHERE (${ENDS_FOR[after]})
+        OR NOT EXISTS (SELECT 1 FROM request_events before
+          WHERE before.request_id = begun.id AND before.type = 'end'
+            AND before.ref_kind = 'coding' AND before.ref_id = ?1)
+    `)
+    .run(jobId, JSON.stringify(end), at ?? new Date().toISOString(), at ?? null);
 }
 
 /** Notes what some work has left somewhere, for the requests that it is for. */

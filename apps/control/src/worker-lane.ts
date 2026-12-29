@@ -16,7 +16,7 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { refreshOpenPointers } from "./context-pointer-sources.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { Ledger } from "./ledger.ts";
-import { awaitCodingEnd, awaitsCodingEnd } from "./coding-ends.ts";
+import { awaitCodingEnd, awaitsCodingEnd, isCodingAsking } from "./coding-ends.ts";
 import { ledgerHint } from "./ledger-hint.ts";
 import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
 import { isPrivateWork, linkWork, settleDelivery } from "./main-conversation.ts";
@@ -247,14 +247,18 @@ export function createCodingWorkerLane(options: {
     hasChanged ||= fields.state !== undefined || fields.thread_id !== undefined;
     const end = fields.state && ENDS[fields.state];
     inOneTransaction(database, () => {
-      const isNews = end !== undefined && row(jobId)?.state !== fields.state;
+      const before = row(jobId)?.state;
+      const isNews = end !== undefined && before !== fields.state;
       database
         .query(
           `UPDATE coding_worker_jobs SET ${keys.map((key) => `${key} = ?`).join(", ")} WHERE job_id = ?`,
         )
         .run(...keys.map((key) => fields[key] ?? null), jobId);
+      if (!isNews) return;
       // The row does not say when that was.
-      if (isNews) noteEnd(database, { kind: "coding", id: jobId }, { state: end });
+      const isAtWork = awaitsCodingEnd(database, jobId) || isCodingAsking(database, jobId);
+      const after = isAtWork ? "work" : before === "cancelling" ? "a stop" : "nothing";
+      noteEnd(database, { kind: "coding", id: jobId }, { state: end }, after);
     });
   };
   const isCurrent = (job: JobRow) =>

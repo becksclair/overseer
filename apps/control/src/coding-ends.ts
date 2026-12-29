@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { tableExists } from "./main-conversation.ts";
 
 /** The owner has to hear once of the end, so a row waits for it from when the worker is instructed. */
 export const awaited = (jobId: string) => `coding:${jobId}`;
@@ -15,3 +16,12 @@ export function awaitCodingEnd(
 
 export const awaitsCodingEnd = (database: Database, jobId: string): boolean =>
   database.query("SELECT 1 FROM job_alerts WHERE task_id = ?").get(awaited(jobId)) !== null;
+
+/** Whether the job asks the owner something. The row without an ID stands for what T3 has not said yet. */
+export const isCodingAsking = (database: Database, jobId: string): boolean =>
+  tableExists(database, "coding_questions") &&
+  database
+    .query(
+      "SELECT 1 FROM coding_questions WHERE job_id = ? AND content <> '' AND request_id <> '' LIMIT 1",
+    )
+    .get(jobId) !== null;

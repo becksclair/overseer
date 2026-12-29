@@ -4,7 +4,7 @@
  */
 import type { Database } from "bun:sqlite";
 import type { ObjectiveState, PhoneErrandState } from "@overseer/protocol";
-import { awaitsCodingEnd } from "./coding-ends.ts";
+import { awaitsCodingEnd, isCodingAsking } from "./coding-ends.ts";
 import { openTaskRequest } from "./ledger-projections.ts";
 import type { TaskDispatchState } from "./ledger.ts";
 import { tableExists } from "./main-conversation.ts";
@@ -186,30 +186,25 @@ function readCoding(
         ORDER BY seq DESC LIMIT 1
       `)
       .get(entry, id);
+  const began = { at: at(row.createdAt), sessionId: row.sessionId };
+  // The goal that it is for was stopped, and its thread is told so.
+  const isStopping =
+    tableExists(database, "coding_job_starts") &&
+    database.query("SELECT 1 FROM coding_job_starts WHERE job_id = ? AND stopping = 1").get(id) !==
+      null;
+  const over = CODING_ENDS[row.state] ?? (isStopping ? "stopped" : undefined);
   // Only T3 knows whether its agent works. Here is known whether the owner still has to hear an end,
   // which is that of the request that wrote to it last, and of each that has not had one.
   const isTheirs = row.task === null || tasks.includes(row.task) || !end;
-  const { isAsking, isStopping } = tableExists(database, "coding_job_starts")
-    ? database
-        .query<{ isAsking: number; isStopping: number }, [string]>(`
-          SELECT EXISTS (SELECT 1 FROM coding_questions WHERE job_id = ?1 AND content <> ''
-              -- The one without an ID stands for what T3 has not said yet.
-              AND request_id <> '') AS isAsking,
-            EXISTS (SELECT 1 FROM coding_job_starts WHERE job_id = ?1 AND stopping = 1) AS isStopping
-        `)
-        .get(id)!
-    : { isAsking: 0, isStopping: 0 };
-
-  const began = { at: at(row.createdAt), sessionId: row.sessionId };
-  // The goal that it is for was stopped, and its thread is told so.
-  const over = CODING_ENDS[row.state] ?? (isStopping ? "stopped" : undefined);
-  if (over) return { ...began, state: over, ...(end && end.state === over && end) };
+  const isAsking = isCodingAsking(database, id);
   // A question can outlast the run that asked it, but not the conversation.
-  const isOpen = awaitsCodingEnd(database, id) || (isAsking === 1 && row.isCurrent === 1);
-  const isAtIt = row.state === "launching" || (isTheirs && isOpen);
-  if (isAtIt)
-    return { ...began, state: !row.isCurrent ? "stopped" : isAsking ? "waiting" : "working" };
-  return { ...began, state: "done", ...end };
+  const isOpen = awaitsCodingEnd(database, id) || (isAsking && row.isCurrent === 1);
+  if (row.state === "launching" || (isTheirs && isOpen)) {
+    const now = !row.isCurrent ? "stopped" : isAsking ? "waiting" : "working";
+    return { ...began, state: over ?? now };
+  }
+  // What becomes of the job after that is not how this request ended.
+  return { ...began, ...(end || { state: over ?? "done" }) };
 }
 
 /** A reminder that is set is done as a request, and stays to be changed. */

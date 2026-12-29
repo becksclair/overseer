@@ -172,7 +172,7 @@ function otherSigns(ledger: Ledger): { work: Work; state: OpenWorkState }[] {
     .all();
   for (const { id, state } of errands) {
     const shown = ERRANDS[state];
-    const isLeftToGoal = shown === "waits_for_answer" && isOfGoal(database, id);
+    const isLeftToGoal = (state === "partial" || state === "uncertain") && isOfGoal(database, id);
     if (shown && !isLeftToGoal) signs.push({ work: { kind: "errand", id }, state: shown });
   }
   return signs;
@@ -282,6 +282,8 @@ type End = {
   at: string;
   /** The inbox says "failed" of a job that somebody stopped in T3 Code, too. */
   isLoose?: boolean;
+  /** The job was closed at some time after that, which nothing else shows. */
+  closed?: End["state"];
 };
 
 /** How a piece of work is shown to have ended. Undefined if nothing says so. */
@@ -334,27 +336,19 @@ function endOf(ledger: Ledger, work: Work, tasks: readonly string[]): End | unde
       return { state: ENDS[last] ?? "done", at: helper.at };
     }
     case "coding": {
+      const { item, isLast } = codingItem(database, work.id, tasks);
       const job = database
         .query<{ state: string }, [string]>("SELECT state FROM coding_worker_jobs WHERE job_id = ?")
         .get(work.id);
-      const questions = tableExists(database, "coding_questions")
-        ? "AND dedupe_key NOT IN (SELECT dedupe_key FROM coding_questions)"
-        : "";
-      const item = database
-        .query<{ status: string | null; at: string }, [string]>(`
-          SELECT payload_json ->> '$.job.status' AS status, created_at AS at FROM phone_inbox_items
-          WHERE dedupe_key GLOB 'coding:' || ? || ':*' ${questions}
-          ORDER BY created_at DESC, rowid DESC LIMIT 1
-        `)
-        .get(work.id);
-      const row = job && ENDS[job.state];
-      if (row) return { state: row, at: item?.at ?? "" };
-      if (!item) return;
+      // What became of the job for a later request is nothing of this one.
+      const closed = isLast ? job && ENDS[job.state] : undefined;
+      if (!item) return closed ? { state: closed, at: "" } : undefined;
       const isFailed = item.status === "failed";
       return {
         state: item.status === null ? "stopped" : item.status === "finished" ? "done" : "failed",
         at: item.at,
         ...(isFailed && { isLoose: true }),
+        ...(closed && { closed }),
       };
     }
     case "errand": {
@@ -385,6 +379,39 @@ function endOf(ledger: Ledger, work: Work, tasks: readonly string[]): End | unde
       return;
   }
 }
+/**
+ * What the inbox says of the end of a coding job for some requests, and whether they were the last to
+ * instruct it. It says nothing of requests, so the end is the last one before somebody else instructed
+ * the job. If there is none, theirs ended together with what was asked next.
+ */
+function codingItem(database: Database, jobId: string, tasks: readonly string[]) {
+  const sent = database
+    .query<{ task: string; at: string }, [string]>(`
+      SELECT DISTINCT task.task_id AS task, task.created_at AS at FROM coding_worker_jobs job
+      JOIN task_dispatches task ON task.command_id = job.send_task OR EXISTS (
+        SELECT 1 FROM work_sources link WHERE link.session_id = job.session_id
+          AND link.kind = 't3_thread' AND link.ref_id = job.thread_id
+          AND task.session_id = link.session_id AND task.task_id = link.source)
+      WHERE job_id = ? ORDER BY task.created_at
+    `)
+    .all(jobId);
+  const last = sent.findLastIndex(({ task }) => tasks.includes(task));
+  const [from = "", until] = [sent[last]?.at, sent[last + 1]?.at];
+  const isLast = until === undefined;
+  const questions = tableExists(database, "coding_questions")
+    ? "AND dedupe_key NOT IN (SELECT dedupe_key FROM coding_questions)"
+    : "";
+  const items = database
+    .query<{ status: string | null; at: string }, [string, string]>(`
+      SELECT payload_json ->> '$.job.status' AS status, created_at AS at FROM phone_inbox_items
+      WHERE dedupe_key GLOB 'coding:' || ? || ':*' ${questions} AND created_at >= ?
+      ORDER BY created_at, rowid
+    `)
+    .all(jobId, from);
+  const item = isLast ? items.at(-1) : (items.findLast(({ at }) => at < until) ?? items[0]);
+  return { item, isLast };
+}
+
 /** The words that each kind of record has for an end. */
 const ENDS: Partial<Record<string, End["state"]>> = {
   TaskCompleted: "done",
@@ -437,7 +464,12 @@ function compareEnds(ledger: Ledger, entries: readonly RequestEntry[]) {
         (state === entry.state && (state !== "done" || at === last)) ||
         (isLoose && entry.state === "stopped"),
     );
-    if (!isSo && !isCutOff(ledger, entry)) differences.push(`${line(entry)}, and shown is ${said}`);
+    // The same request can have had it work again before it was closed, or not.
+    const isClosed = ends.some(({ closed }) => closed === entry.state);
+    if (!isSo && isClosed)
+      toRead.push(`${line(entry)}, and shown is ${said}, before the job was closed`);
+    else if (!isSo && !isCutOff(ledger, entry))
+      differences.push(`${line(entry)}, and shown is ${said}`);
     else if (entry.state === "done" && ends.some(({ state }) => state !== "done"))
       toRead.push(`${line(entry)}, although not all of it is: ${said}`);
   }
@@ -668,7 +700,7 @@ export function compareRecorded(ledger: Ledger): Found & { counts: string } {
       offered: undefined,
       isOwners: (id) => sessions.includes(id),
       isOwnersTask: ({ commandId }) => !ledger.isAskedByCaller(commandId),
-      isHelperAwaitingApproval: (agentId) => lastCard(database, agentId)?.state === "waiting",
+      isHelperAwaitingApproval: (agentId) => hasCard(database, agentId),
       canStopIn: () => true,
       helpersJob: () => undefined,
       isToday: () => true,
@@ -685,13 +717,16 @@ export function compareRecorded(ledger: Ledger): Found & { counts: string } {
   };
 }
 
-const lastCard = (database: Database, agentId: string) =>
-  database
-    .query<{ state: string }, [string]>(`
-      SELECT detail_json ->> 'state' AS state FROM brain_subagent_events
-      WHERE agent_id = ? AND event_type = 'owner_card' ORDER BY seq DESC LIMIT 1
+/** Whether a card of this helper is up. Another one can wait behind it. */
+function hasCard(database: Database, agentId: string): boolean {
+  const cards = database
+    .query<{ id: string; state: string }, [string]>(`
+      SELECT detail_json ->> 'id' AS id, detail_json ->> 'state' AS state
+      FROM brain_subagent_events WHERE agent_id = ? AND event_type = 'owner_card' ORDER BY seq
     `)
-    .get(agentId);
+    .all(agentId);
+  return [...new Map(cards.map(({ id, state }) => [id, state])).values()].includes("waiting");
+}
 
 /** Every entry, with the words that its work was given. */
 function describeEntries(ledger: Ledger): string[] {

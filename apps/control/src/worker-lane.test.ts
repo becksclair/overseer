@@ -2405,6 +2405,30 @@ describe("how a coding job ended is on the list of requests", () => {
     },
   );
 
+  test.each([
+    ["cancelled", undefined],
+    ["left to T3 Code", new CodingThreadChanged()],
+  ])("when its work was finished before it was %s", async (_, refusal) => {
+    using local = fixture();
+    runningRequest(local);
+    const { lane, tools, jobId } = await startedFor(local);
+    answered(local);
+    Object.assign(local.state, { running: false, endedAs: "completed" });
+    await lane.start();
+    const before = [entryOf(local).state, resultsOf(local)];
+    expect(before[0]).toBe("done");
+    if (refusal)
+      local.during.interrupt = () => {
+        throw refusal;
+      };
+    await tools(local.scope()).invoke("coding_cancel", { jobId }, call("stop"));
+    await lane.start();
+    expect(local.ledger.database.query("SELECT state FROM coding_worker_jobs").get()).toEqual({
+      state: refusal ? "manual" : "stopped",
+    });
+    expect([entryOf(local).state, resultsOf(local)]).toEqual(before);
+  });
+
   test("when it was stopped and another one did the work", async () => {
     using local = fixture();
     runningRequest(local);
