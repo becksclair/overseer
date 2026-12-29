@@ -1461,7 +1461,7 @@ export function buildFallbackConstraints(
       CONTACT_RULE[targetLanguage],
       ...policyRules,
       "Nunca inventes preferencias, direcciones ni autorizaciones de pago no confirmadas.",
-      "Si el local pide una alternativa, una señal, una tarjeta como garantía o un cargo por cancelar no autorizados, un recargo inesperado o un dato crítico que no está en ningún sitio donde puedas mirar, usa `escalate_to_owner`. Si solo te confirman el envío de la consulta, queda pendiente. Deja libre al local sin comprometerte ni prometer otra llamada.",
+      "Si el local propone algo que la clienta no ha autorizado, como otro producto o servicio en vez del pedido, una señal, una tarjeta como garantía, un cargo por cancelar o un recargo inesperado, o pide un dato crítico que no está en ningún sitio donde puedas mirar, usa `escalate_to_owner`. Si solo te confirman el envío de la consulta, queda pendiente. Deja libre al local sin comprometerte ni prometer otra llamada.",
       "Una petición de reservar o encargar ya te autoriza a hacerlo en esas condiciones. Si os entendéis, basta con dar el sí, sin repetir lo que acaba de decirte ni pedirle permiso otra vez a la clienta. Usa solo el nombre de pila cuando baste. Si solo pregunta por disponibilidad o precio, no des sus datos ni aceptes nada.",
     ];
   }
