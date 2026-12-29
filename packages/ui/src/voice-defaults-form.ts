@@ -1,9 +1,13 @@
 import type { SettingsCapabilities } from "@overseer/protocol";
 import {
   bindBrainDefaults,
+  bindChatDefaults,
   brainSelection,
+  chatSelection,
   fillSelect,
+  inUseText,
   type BrainSelection,
+  type ChatSelection,
 } from "./operator-picker.ts";
 import {
   DEFAULTS_FIELDS,
@@ -25,6 +29,15 @@ export type VoiceDefaultsElements = {
   brainModel: HTMLSelectElement;
   effort: HTMLSelectElement;
   note: HTMLElement;
+  /** Says which model calls and other work have now. */
+  brainNow: HTMLElement;
+  /** The fields for typed chat are hidden while it has no model of its own. */
+  chatModelField: HTMLElement;
+  chatModel: HTMLSelectElement;
+  chatEffortField: HTMLElement;
+  chatEffort: HTMLSelectElement;
+  chatNote: HTMLElement;
+  chatNow: HTMLElement;
 };
 
 const FIELD_NAMES: Record<DefaultsField, string> = {
@@ -32,9 +45,20 @@ const FIELD_NAMES: Record<DefaultsField, string> = {
   model: "voice model",
   pacing: "reply pacing",
   brain: "Brain settings",
+  chat: "chat settings",
 };
 
 const REDRAW_MS = 50;
+
+function withoutNow(capabilities: SettingsCapabilities | undefined) {
+  if (!capabilities) return undefined;
+  const { brain_use, chat, ...others } = capabilities;
+  return {
+    ...others,
+    brain_use: { ...brain_use, now: undefined },
+    chat: chat && { ...chat, now: undefined },
+  };
+}
 
 const sentence = (text: string) => (/[.!?…]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`);
 
@@ -52,10 +76,11 @@ export function defaultsProblem(field: DefaultsFieldState | undefined): string {
 }
 
 /** The one-line status for the whole group. Problems are explained beside their own field. */
-export function defaultsStatus({ fields, justSaved }: DefaultsView): string {
+export function defaultsStatus({ fields, justSaved, lastSaved }: DefaultsView): string {
   const states = Object.values(fields).map(({ state }) => state);
   if (states.includes("saving")) return "Saving…";
   if (states.length) return "Some changes are not saved";
+  if (lastSaved === "chat") return "Saved for your next message";
   return justSaved ? "Saved for the next time you talk" : "";
 }
 
@@ -70,8 +95,11 @@ export function bindVoiceDefaults(options: {
 }) {
   const { defaults, elements } = options;
   const { persona, voiceField, voice, model, pacing, brainModel, effort } = elements;
+  const { chatModel, chatEffort } = elements;
   let capabilities: SettingsCapabilities | undefined;
   let pickedBrain: (() => BrainSelection) | undefined;
+  let pickedChat: (() => ChatSelection) | undefined;
+  let reads = 0;
 
   const fill = (
     select: HTMLSelectElement,
@@ -113,6 +141,37 @@ export function bindVoiceDefaults(options: {
     );
     brainModel.removeEventListener("change", onBrainPick);
     brainModel.addEventListener("change", onBrainPick);
+  };
+
+  const onChatPick = () => {
+    if (pickedChat) defaults.pick("chat", pickedChat());
+  };
+  const showChat = (view: DefaultsView) => {
+    if (!capabilities) return;
+    pickedChat = bindChatDefaults(
+      {
+        model: chatModel,
+        modelField: elements.chatModelField,
+        effort: chatEffort,
+        note: elements.chatNote,
+      },
+      () => (defaults.view() ?? view).picked.operator,
+      capabilities,
+      () => [chatModel, chatEffort].forEach(options.refreshSelect),
+    );
+    chatModel.removeEventListener("change", onChatPick);
+    chatModel.addEventListener("change", onChatPick);
+  };
+  const showNow = ({ brain_use, chat }: SettingsCapabilities) => {
+    for (const [element, use] of [
+      [elements.brainNow, brain_use],
+      [elements.chatNow, chat],
+    ] as const) {
+      const text = inUseText(use?.now);
+      if (element.textContent !== text) element.textContent = text;
+      element.hidden = !text;
+    }
+    for (const element of [elements.chatEffortField, elements.chatNote]) element.hidden = !chat;
   };
 
   const problems = new Map<DefaultsField, ReturnType<typeof problemRow>>();
@@ -194,6 +253,9 @@ export function bindVoiceDefaults(options: {
     }
     const brain = JSON.stringify(brainSelection(picked.operator, capabilities));
     if (!pickedBrain || JSON.stringify(pickedBrain()) !== brain) showBrain(view);
+    const chat = JSON.stringify(chatSelection(picked.operator, capabilities));
+    if (!pickedChat || JSON.stringify(pickedChat()) !== chat) showChat(view);
+    showNow(capabilities);
     showProblems(view.fields);
     options.status(defaultsStatus(view));
   };
@@ -215,12 +277,14 @@ export function bindVoiceDefaults(options: {
     defaults.pick("pacing", pacing.value as DefaultsValues["pacing"]),
   );
   effort.addEventListener("change", onBrainPick);
+  chatEffort.addEventListener("change", onChatPick);
 
   const controls: Record<DefaultsField, HTMLSelectElement> = {
     persona,
     model,
     pacing,
     brain: effort,
+    chat: chatEffort,
   };
   for (const field of DEFAULTS_FIELDS) {
     const control = controls[field];
@@ -229,12 +293,25 @@ export function bindVoiceDefaults(options: {
   }
   defaults.subscribe(show);
 
-  return {
-    /** Offers the choices the service reports now. */
-    show(next: SettingsCapabilities) {
-      capabilities = next;
+  /** Offers the choices the service reports now. */
+  const offer = (next: SettingsCapabilities) => {
+    // Another model that answers now is no reason to fill a list again that may be open.
+    if (JSON.stringify(withoutNow(next)) !== JSON.stringify(withoutNow(capabilities))) {
       pickedBrain = undefined;
-      show();
+      pickedChat = undefined;
+    }
+    capabilities = next;
+    show();
+  };
+  return {
+    show: offer,
+    /** Asks again for the choices and for the models that answer now. Only the newest answer counts. */
+    async refresh(read: () => Promise<SettingsCapabilities>, adopt: typeof offer) {
+      const own = ++reads;
+      const next = await read();
+      if (own !== reads) return;
+      adopt(next);
+      offer(next);
     },
   };
 }

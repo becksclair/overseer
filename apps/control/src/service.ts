@@ -963,12 +963,14 @@ export type ControlServiceOptions = {
   operatorAvailabilitySnapshot?: () => OperatorAvailability | undefined;
   reportDefaultModel?: () => Promise<OperatorModelChoice>;
   threadModel?: (sessionId: string, choice?: OperatorModelChoice) => Promise<SessionModel>;
-  /** Has the owner's thread in this session take over the model that Settings has now, if it can. */
-  followSettings?: (sessionId: string) => void;
+  /** Has the owner's threads in this session take over the models that Settings has now, if they can. */
+  followSettings?: (sessionId: string, lanes: readonly OperatorLane[]) => void;
   /** Live operator model catalog for the settings capabilities response. */
   operatorCatalog?: (search?: string) => Promise<SettingsCapabilities["operator"]["providers"]>;
   /** Brain models new chats can run, with the daemon's configured one first. */
   brainChoices?: () => BrainChoice[];
+  /** What Settings offers for the chat, and which model each lane has now. */
+  modelUses?: () => Pick<SettingsCapabilities, "brain_use" | "chat">;
   generateVoicePreview?: GenerateVoicePreview;
   prepareSession?: (session: SessionBootstrap) => Promise<PreparedSession>;
   /** Ends work that would block this Reset although its outcome can no longer be known. */
@@ -2381,28 +2383,41 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
 
   /** Lets what belongs to the thread `from` go on with the one that has taken its place, if any. */
-  function goOnFrom(sessionId: string, from: number | undefined): boolean {
-    const to = ledger.operatorGeneration(sessionId)?.threadGeneration;
+  function goOnFrom(
+    sessionId: string,
+    from: number | undefined,
+    lane: OperatorLane = "work",
+  ): boolean {
+    const to = ledger.operatorGeneration(sessionId, lane)?.threadGeneration;
     if (!from || !to || from === to) return false;
-    goOn(sessionId, from, to);
+    goOn(sessionId, from, to, lane);
     return true;
   }
 
-  /** Before the owner's work begins there, so that it runs on the model that they have picked. */
-  function followSettings(sessionId: string): void {
+  /** Before what the owner asks for begins there, so that it runs on the model that they have picked. */
+  function followSettings(sessionId: string, lanes: readonly OperatorLane[] = LANES): void {
     if (!options.followSettings) return;
-    const from = ledger.operatorGeneration(sessionId)?.threadGeneration;
-    options.followSettings(sessionId);
-    if (goOnFrom(sessionId, from)) notifySettingsChanged([sessionId]);
+    const before = lanes.map(
+      (lane) => [lane, ledger.operatorGeneration(sessionId, lane)?.threadGeneration] as const,
+    );
+    options.followSettings(sessionId, lanes);
+    const moved = before.filter(([lane, from]) => goOnFrom(sessionId, from, lane));
+    if (moved.length) notifySettingsChanged([sessionId]);
   }
 
   /** Gives the thread of another model what is open of the one before, apart from what is stored. */
-  function goOn(sessionId: string, from: number, to: number): void {
+  function goOn(sessionId: string, from: number, to: number, lane: OperatorLane): void {
     pluginApprovals.goOn(sessionId, from, to);
     options.brainSubagents?.goOn(sessionId, from, to);
-    options.desktopAccess?.close(sessionId);
-    const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
-    if (socket) attachDesktop(socket);
+    // An address in a message that still waits for its turn stays one that the owner typed.
+    const known = webAddressesBySession.get(sessionId);
+    if (known?.generation === from) known.generation = to;
+    // Only the work can have the Mac.
+    if (lane === "work") {
+      options.desktopAccess?.close(sessionId);
+      const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
+      if (socket) attachDesktop(socket);
+    }
     options.workGraph?.markDirty(sessionId);
   }
 
@@ -5038,12 +5053,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
         // An installed phone app from before model choices refuses fields it does not know.
         const { speeds: _speeds, note: _note, ...brain } = chosen ?? {};
         const offered = url.searchParams.get("brainChoices") === "1" && brains.length > 0;
+        // One from before the chat had a choice of its own does not know these either.
+        const uses = includeBrain && url.searchParams.get("chatChoices") === "1";
         return json({
           ...SETTINGS_CAPABILITIES_BASE,
           personas: ledger.personaCatalog(),
           operator,
           ...(chosen && { brain }),
           ...(offered && { brains }),
+          ...(uses && options.modelUses?.()),
         });
       }
       if (url.pathname === "/v1/settings/standing-instructions") {
@@ -7672,6 +7690,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   return {
     server,
     ledger,
+    followSettings,
     conversationDeviceContext,
     connectedCallDevice,
     messageApprovalScreen,

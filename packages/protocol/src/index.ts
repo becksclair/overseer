@@ -1203,7 +1203,8 @@ export const operatorSettingsSchema = z
       .array(
         z.object({ id: z.string().min(1).max(128), value: operatorOptionValueSchema }).strict(),
       )
-      .max(16)
+      // Each model that the owner has used keeps its effort and its speed here.
+      .max(128)
       .refine((options) => new Set(options.map((option) => option.id)).size === options.length, {
         message: "Operator option ids must be unique",
       }),
@@ -1351,6 +1352,39 @@ export const brainChoiceSchema = brainCapabilitiesSchema.extend({
 });
 export type BrainChoice = z.infer<typeof brainChoiceSchema>;
 
+/** A model that the daemon knows and has no account for. */
+export const unconnectedModelSchema = brainCapabilitiesSchema.omit({ effort: true });
+export type UnconnectedModel = z.infer<typeof unconnectedModelSchema>;
+
+/** The model that answers now, and if it is not the picked one, why. */
+export const modelInUseSchema = z.strictObject({
+  model: brainCapabilitiesSchema.shape.model,
+  model_label: brainCapabilitiesSchema.shape.model_label,
+  /** The picked one: work in progress goes on without it, it was unavailable, or it has no account. */
+  instead_of: z
+    .strictObject({
+      model_label: brainCapabilitiesSchema.shape.model_label,
+      because: z.enum(["busy", "unavailable", "not_connected"]),
+    })
+    .optional(),
+});
+export type ModelInUse = z.infer<typeof modelInUseSchema>;
+
+const modelUseSchema = z.strictObject({
+  unconnected: z.array(unconnectedModelSchema).max(16),
+  now: modelInUseSchema.optional(),
+});
+export type ModelUse = z.infer<typeof modelUseSchema>;
+/**
+ * What typed chat can run, with the model that it begins with first. While it begins with none,
+ * `follows_brain` says that the Brain's model answers until the owner picks one.
+ */
+export const chatUseSchema = modelUseSchema.extend({
+  choices: z.array(brainChoiceSchema).max(16),
+  follows_brain: z.literal(true).optional(),
+});
+export type ChatUse = z.infer<typeof chatUseSchema>;
+
 export const settingsCapabilitiesSchema = z
   .object({
     schema_version: z.literal(SETTINGS_SCHEMA_VERSION),
@@ -1447,6 +1481,10 @@ export const settingsCapabilitiesSchema = z
     brain: brainCapabilitiesSchema.optional(),
     /** Every model new chats can run, the daemon's configured one first. */
     brains: z.array(brainChoiceSchema).min(1).max(16).optional(),
+    /** What `brains` leaves out for want of an account, and the model that calls and work have now. */
+    brain_use: modelUseSchema.optional(),
+    /** Missing where the chat has no model of its own. */
+    chat: chatUseSchema.optional(),
     application: z
       .object({
         live: z.array(z.string().min(1)),
@@ -1507,20 +1545,23 @@ export function resolveBrainEffort(
   return { id, values, value, hasOption: raw !== undefined };
 }
 
-const BRAIN_MODEL_OPTION = "brainModel";
+/** Calls and other work have one model, and what the owner types can have another. */
+const MODEL_OPTION = { brain: "brainModel", chat: "chatModel" } as const;
 /** Each model keeps its own speed, so switching models never carries a speed across. */
 const brainSpeedOption = (model: string) => `brainSpeed:${model}`;
 const brainEffortOption = (model: string) => `brainEffort:${model}`;
+const chatEffortOption = (model: string) => `chatEffort:${model}`;
 
 /**
- * The Brain model these settings name, if the daemon can run it. The older `provider_instance_id`
- * and `model` fields never name it.
+ * The Brain model these settings name, or that of the chat, if it is one of `choices`. The older
+ * `provider_instance_id` and `model` fields never name it.
  */
 export function namedBrain<T extends { model: string }>(
   options: OperatorSettings["options"],
   choices: readonly T[],
+  of: keyof typeof MODEL_OPTION = "brain",
 ): T | undefined {
-  const model = options.find((option) => option.id === BRAIN_MODEL_OPTION)?.value;
+  const model = options.find((option) => option.id === MODEL_OPTION[of])?.value;
   return choices.find((choice) => choice.model === model);
 }
 
@@ -1569,8 +1610,36 @@ export function withBrainChoice(
   model: string,
   speed: string | undefined,
 ): OperatorSettings {
-  const chosen = withOperatorOption(operator, BRAIN_MODEL_OPTION, model);
+  const chosen = withOperatorOption(operator, MODEL_OPTION.brain, model);
   return speed ? withOperatorOption(chosen, brainSpeedOption(model), speed) : chosen;
+}
+
+/** What the chat runs with these settings. Undefined while it follows the Brain. */
+export function chosenChat(
+  options: OperatorSettings["options"],
+  { choices, follows_brain }: Pick<ChatUse, "choices" | "follows_brain">,
+): BrainChoice | undefined {
+  return namedBrain(options, choices, "chat") ?? (follows_brain ? undefined : choices[0]);
+}
+
+/** The effort last saved for a model in the chat, or else the one that it begins with there. */
+export function chosenChatEffort(
+  options: OperatorSettings["options"],
+  { model, effort }: Pick<BrainChoice, "model" | "effort">,
+): string | undefined {
+  if (!effort) return undefined;
+  const saved = options.find((option) => option.id === chatEffortOption(model));
+  return resolveBrainEffort(saved ? [{ id: effort.id, value: saved.value }] : [], effort).value;
+}
+
+/** Each model keeps its own effort in the chat, and the Brain's choice stays as it is. */
+export function withChatChoice(
+  operator: OperatorSettings,
+  model: string,
+  effort: string | undefined,
+): OperatorSettings {
+  const chosen = withOperatorOption(operator, MODEL_OPTION.chat, model);
+  return effort ? withOperatorOption(chosen, chatEffortOption(model), effort) : chosen;
 }
 
 /**

@@ -20,6 +20,7 @@ import {
 import {
   FIXTURE_ANTHROPIC_KEY,
   fixtureAnthropicCredentials,
+  startAnthropicFixture,
 } from "@overseer/brain-operator/testing/anthropic";
 import {
   OPENAI_LIVE_CALL_RULES,
@@ -33,6 +34,7 @@ import {
   DEFAULT_VOICE_SETTINGS,
   type OperatorSettings,
   withBrainChoice,
+  withChatChoice,
 } from "@overseer/protocol";
 import { PROCEDURE_DISCOVERY_PROMPT } from "./learning/discovery.ts";
 import { Ledger } from "./ledger.ts";
@@ -45,6 +47,7 @@ import {
   brainForegroundPrompt,
   brainFromEnvironment,
   brainSpeedLookup,
+  chatFromEnvironment,
   chatLaneFromEnvironment,
   chatModelFromEnvironment,
   DEFAULT_BRAIN_MODEL,
@@ -138,6 +141,35 @@ const claudeChat = (model: string, effort: string) => ({
   options: [{ id: "reasoningEffort", value: effort }],
 });
 
+/** The drivers as the daemon makes them, with what Settings has saved. */
+async function chatDrivers(environment: NodeJS.ProcessEnv, manager?: BrainOperatorManager) {
+  let saved = DEFAULT_OPERATOR_SETTINGS;
+  const lane = await chatLaneFromEnvironment(environment);
+  const configured = brainFromEnvironment(environment, NO_TRANSCRIPTS);
+  if (manager) await configured.manager.close();
+  const drivers = new OperatorDrivers(
+    fakeT3().manager,
+    {
+      ...configured,
+      ...(manager && { manager }),
+      chat: chatFromEnvironment(environment, lane),
+    },
+    () => "brain",
+    undefined,
+    () => saved.options,
+  );
+  return {
+    drivers,
+    save: (change: (operator: OperatorSettings) => OperatorSettings) => (saved = change(saved)),
+    chat: () => drivers.chatModel(),
+    work: () => drivers.brainSelection({ ...T3_MODEL, options: saved.options }),
+  };
+}
+const accounts = async () => ({
+  OVERSEER_ANTHROPIC_CREDENTIALS: await fixtureAnthropicCredentials(),
+  OVERSEER_BRAIN_CREDENTIALS: await fixtureCredentials(),
+});
+
 describe("operator drivers", () => {
   test("a partial Fireworks selection cannot switch to an unrelated credential or endpoint", () => {
     const selected = {
@@ -178,6 +210,8 @@ describe("operator drivers", () => {
         DEFAULT_BRAIN_MODEL,
         latest,
         glm,
+        "gpt-6.2-sol",
+        "gpt-6.3-astra",
       ]);
       // A session that began on Fireworks keeps its model and has a key for it.
       const model = {
@@ -349,7 +383,11 @@ describe("operator drivers", () => {
     );
     // The lane is on, and by the time of the request there is no key.
     const chat = chatModelFromEnvironment({ OVERSEER_CHAT_EFFORT: "low" });
-    const drivers = new OperatorDrivers(fakeT3().manager, { ...configured, chat }, () => "brain");
+    const drivers = new OperatorDrivers(
+      fakeT3().manager,
+      { ...configured, chat: { starting: chat } },
+      () => "brain",
+    );
     try {
       expect(drivers.isChatLaneOn).toBe(true);
       expect(drivers.brainSelection(T3_MODEL, "chat")).toEqual(chat);
@@ -370,6 +408,166 @@ describe("operator drivers", () => {
       await drivers.close();
     }
   });
+  describe("the chat's choice in Settings", () => {
+    const CHAT_MODELS = ["claude-sonnet-5-6", "claude-opus-5-6", "gpt-6.2-sol", "gpt-6.3-astra"];
+    const LABELS = ["Claude Sonnet 5.6", "Claude Opus 5.6", "GPT-6.2 Sol", "GPT-6.3 Astra"];
+    const LEVELS = ["low", "medium", "high", "xhigh", "max"];
+
+    test("begins with the environment's, and wins over it once there is one", async () => {
+      const environment = {
+        ...(await accounts()),
+        OVERSEER_CHAT_MODEL: "claude-opus-5-6",
+        OVERSEER_CHAT_EFFORT: "high",
+      };
+      const { drivers, save, chat, work } = await chatDrivers(environment);
+      try {
+        expect(chat()).toEqual(claudeChat("claude-opus-5-6", "high"));
+        expect(drivers.chatChoices()).toMatchObject({
+          choices: [1, 0, 2, 3].map((index) => ({
+            model: CHAT_MODELS[index],
+            model_label: LABELS[index],
+            effort: { values: LEVELS, default: "high" },
+            speeds: [],
+          })),
+          unconnected: [],
+        });
+
+        const before = work();
+        save((operator) => withChatChoice(operator, "claude-sonnet-5-6", "low"));
+        expect(chat()).toEqual(claudeChat("claude-sonnet-5-6", "low"));
+        expect(work()).toEqual(before);
+
+        // The Brain can have the same model at another effort and speed.
+        save((operator) => withChatChoice(operator, "gpt-6.2-sol", undefined));
+        save((operator) => withBrainChoice(operator, "gpt-6.2-sol", "priority"));
+        expect(chat()).toEqual({
+          instanceId: "openai-codex",
+          model: "gpt-6.2-sol",
+          options: [
+            { id: "reasoningEffort", value: "high" },
+            { id: "serviceTier", value: "standard" },
+          ],
+        });
+        expect(work()).toMatchObject({ model: "gpt-6.2-sol", options: before.options });
+      } finally {
+        await drivers.close();
+      }
+    });
+
+    test("names what has no account, and never runs it", async () => {
+      const { OVERSEER_ANTHROPIC_CREDENTIALS, OVERSEER_BRAIN_CREDENTIALS } = await accounts();
+      const claudeOnly = await chatDrivers({ OVERSEER_ANTHROPIC_CREDENTIALS });
+      try {
+        expect(claudeOnly.drivers.chatChoices()).toMatchObject({
+          choices: [{ model: "claude-sonnet-5-6" }, { model: "claude-opus-5-6" }],
+          unconnected: [
+            { provider: "openai-codex", model_label: "GPT-6.2 Sol" },
+            { provider: "openai-codex", model_label: "GPT-6.3 Astra" },
+          ],
+        });
+        claudeOnly.save((operator) => withChatChoice(operator, "gpt-6.3-astra", "max"));
+        expect(claudeOnly.chat()).toEqual(claudeChat("claude-sonnet-5-6", "medium"));
+        expect(claudeOnly.drivers.unconnectedBrains().map(({ model }) => model)).toEqual([
+          latest,
+          glm,
+          "gpt-6.2-sol",
+          "gpt-6.3-astra",
+        ]);
+      } finally {
+        await claudeOnly.drivers.close();
+      }
+
+      // Nothing can begin it here, so the Brain's model answers until the owner picks one.
+      const chatGptOnly = await chatDrivers({ OVERSEER_BRAIN_CREDENTIALS });
+      try {
+        expect(chatGptOnly.drivers.isChatLaneOn).toBe(false);
+        expect(chatGptOnly.drivers.chatChoices()).toMatchObject({
+          choices: [{ model: "gpt-6.2-sol" }, { model: "gpt-6.3-astra" }],
+          follows_brain: true,
+          unconnected: [{ model: "claude-sonnet-5-6" }, { model: "claude-opus-5-6" }],
+        });
+        chatGptOnly.save((operator) => withChatChoice(operator, "gpt-6.3-astra", undefined));
+        expect(chatGptOnly.drivers.isChatLaneOn).toBe(true);
+        expect(chatGptOnly.chat()).toMatchObject({
+          model: "gpt-6.3-astra",
+          options: [{ value: "medium" }, { value: "standard" }],
+        });
+      } finally {
+        await chatGptOnly.drivers.close();
+      }
+    });
+
+    test("is not there while the lane is switched off", async () => {
+      const off = await chatDrivers({ ...(await accounts()), OVERSEER_CHAT_LANE: "0" });
+      try {
+        off.save((operator) => withChatChoice(operator, "claude-opus-5-6", "high"));
+        expect(off.drivers.chatChoices()).toBeUndefined();
+        expect(off.drivers.isChatLaneOn).toBe(false);
+      } finally {
+        await off.drivers.close();
+      }
+    });
+
+    test("can begin with a ChatGPT model, if its sign-in is there", async () => {
+      const wanted = { OVERSEER_CHAT_MODEL: "gpt-6.3-astra", OVERSEER_CHAT_EFFORT: "xhigh" };
+      const { OVERSEER_BRAIN_CREDENTIALS } = await accounts();
+      expect(await chatLaneFromEnvironment({ ...wanted, OVERSEER_BRAIN_CREDENTIALS })).toEqual({
+        model: chatModelFromEnvironment(wanted),
+      });
+      expect(await chatLaneFromEnvironment(wanted)).toEqual({
+        problem: "OVERSEER_BRAIN_CREDENTIALS holds no ChatGPT sign-in",
+        canChoose: true,
+      });
+    });
+
+    test("reaches each provider as that model at that effort, never at the Brain's speed", async () => {
+      const chatGpt = startCodexSseFixture();
+      const claude = startAnthropicFixture();
+      const environment = await accounts();
+      const manager = new BrainOperatorManager({
+        projectId: BRAIN_PROJECT_ID,
+        systemPrompt: "Synthetic",
+        anthropicKeyFile: environment.OVERSEER_ANTHROPIC_CREDENTIALS,
+        anthropicTestBaseUrl: claude.baseUrl,
+        credentialsFile: environment.OVERSEER_BRAIN_CREDENTIALS,
+        baseUrl: chatGpt.baseUrl,
+        speed: () => "priority",
+      });
+      const { drivers, save } = await chatDrivers(environment, manager);
+      try {
+        for (const model of CHAT_MODELS)
+          for (const effort of LEVELS) {
+            save((operator) => withChatChoice(operator, model, effort));
+            const operator = await drivers.create(
+              `voice-${model}-${effort}`.replaceAll(".", "-"),
+              1,
+              T3_MODEL,
+              "full-access",
+              { lane: "chat" },
+            );
+            await runOnce(operator, `${model} ${effort}`);
+          }
+        expect(claude.requests.map((request) => [request.model, request.effort])).toEqual(
+          CHAT_MODELS.slice(0, 2).flatMap((model) => LEVELS.map((effort) => [model, effort])),
+        );
+        expect(
+          chatGpt.requests.map(({ model, reasoningEffort, serviceTier }) => [
+            model,
+            reasoningEffort,
+            serviceTier,
+          ]),
+        ).toEqual(
+          CHAT_MODELS.slice(2).flatMap((model) =>
+            LEVELS.map((effort) => [model, effort, undefined]),
+          ),
+        );
+      } finally {
+        await drivers.close();
+        chatGpt.stop();
+        await claude.stop();
+      }
+    });
+  });
   test("the session's usual model answers for a chat that Anthropic cannot serve", async () => {
     const fixture = startCodexSseFixture();
     const configured = brainFromEnvironment(
@@ -380,7 +578,11 @@ describe("operator drivers", () => {
       NO_TRANSCRIPTS,
     );
     const chat = chatModelFromEnvironment({});
-    const drivers = new OperatorDrivers(fakeT3().manager, { ...configured, chat }, () => "brain");
+    const drivers = new OperatorDrivers(
+      fakeT3().manager,
+      { ...configured, chat: { starting: chat } },
+      () => "brain",
+    );
     const asked: string[] = [];
     drivers.answerForClaude((threadId) => {
       asked.push(threadId);
@@ -579,6 +781,8 @@ describe("operator drivers", () => {
         latest,
         glm,
         "gpt-6.1-terra",
+        "gpt-6.2-sol",
+        "gpt-6.3-astra",
       ]);
       expect(drivers.brainChoices()[0]).toMatchObject({
         provider: FIREWORKS_PROVIDER,

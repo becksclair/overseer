@@ -1,3 +1,4 @@
+import { effortLabel } from "./operator-picker.ts";
 import { settingsScopeFeed, type SettingsScope } from "./voice-defaults.ts";
 import {
   ArrowLeft,
@@ -88,11 +89,19 @@ export function SessionSummary({ active, session, next }: SettingsScope & { acti
             {effort && (
               <>
                 <dt>Effort</dt>
-                <SummaryValue>
-                  {effort === "xhigh"
-                    ? "Extra High"
-                    : effort.charAt(0).toUpperCase() + effort.slice(1)}
-                </SummaryValue>
+                <SummaryValue>{effortLabel(effort)}</SummaryValue>
+              </>
+            )}
+            {next.chat && (
+              <>
+                <dt>Chat</dt>
+                <SummaryValue>{next.chat}</SummaryValue>
+              </>
+            )}
+            {next.chat && next.chatEffort && (
+              <>
+                <dt>Chat effort</dt>
+                <SummaryValue>{effortLabel(next.chatEffort)}</SummaryValue>
               </>
             )}
           </dl>

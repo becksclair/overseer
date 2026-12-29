@@ -2,13 +2,18 @@ import {
   brainSettingsFor,
   chosenBrain,
   chosenBrainSpeed,
+  chosenChat,
+  chosenChatEffort,
   operatorReasoningChoice,
   withBrainChoice,
   withBrainEffort,
+  withChatChoice,
   withOperatorOption,
+  type ModelInUse,
   type OperatorModelChoice,
   type OperatorSettings,
   type SettingsCapabilities,
+  type UnconnectedModel,
 } from "@overseer/protocol";
 type Providers = SettingsCapabilities["operator"]["providers"];
 
@@ -34,19 +39,30 @@ export async function includeCurrentModel(
   return providers;
 }
 
-const effortLabel = (value: string) =>
+export const effortLabel = (value: string) =>
   value === "xhigh" ? "Extra High" : value.charAt(0).toUpperCase() + value.slice(1);
+
+type SelectEntry = {
+  id: string;
+  label: string;
+  speed?: string | undefined;
+  description?: string;
+  disabled?: boolean;
+};
 
 export function fillSelect(
   select: HTMLSelectElement,
-  entries: ReadonlyArray<{ id: string; label: string }>,
+  entries: readonly SelectEntry[],
   value: string | undefined,
 ) {
   select.replaceChildren(
-    ...entries.map(({ id, label }) => {
+    ...entries.map(({ id, label, speed, description, disabled }) => {
       const option = select.ownerDocument.createElement("option");
       option.value = id;
       option.textContent = label;
+      if (speed) option.dataset.speed = speed;
+      if (description) option.dataset.description = description;
+      if (disabled) option.disabled = true;
       return option;
     }),
   );
@@ -54,15 +70,20 @@ export function fillSelect(
 }
 
 /** Settings reload into the same fields, so a new binding ends the earlier one. */
-const brainBindings = new WeakMap<HTMLSelectElement, AbortController>();
+const modelBindings = new WeakMap<HTMLSelectElement, AbortController>();
 
-type BrainDefaultsFields = Record<"model" | "effort", HTMLSelectElement> &
+type ModelFields = Record<"model" | "effort", HTMLSelectElement> &
   Record<"modelField" | "note", HTMLElement>;
 
-type BrainCatalog = Pick<SettingsCapabilities, "brain" | "brains" | "operator">;
+type BrainCatalog = Pick<
+  SettingsCapabilities,
+  "brain" | "brains" | "brain_use" | "chat" | "operator"
+>;
 
 /** What the Settings fields for the Brain show or pick, apart from everything else saved for it. */
 export type BrainSelection = { model?: string; speed?: string; effort?: string };
+/** The same for typed chat, which has no choice of speed. */
+export type ChatSelection = Omit<BrainSelection, "speed">;
 
 export function brainSelection(
   operator: OperatorSettings,
@@ -97,17 +118,99 @@ export function withBrainSelection(
   return reasoning && effort !== undefined ? withOperatorOption(next, reasoning.id, effort) : next;
 }
 
+/** Empty while the chat follows the Brain, or where the daemon offers no choice for it. */
+export function chatSelection(
+  operator: OperatorSettings,
+  { chat }: Pick<BrainCatalog, "chat">,
+): ChatSelection {
+  const choice = chat && chosenChat(operator.options, chat);
+  if (!choice) return {};
+  return { model: choice.model, effort: chosenChatEffort(operator.options, choice) };
+}
+
+/** Applies a pick for the chat to `operator`. Nothing that the Brain has changes with it. */
+export function withChatSelection(
+  operator: OperatorSettings,
+  { model, effort }: ChatSelection,
+  { chat }: Pick<BrainCatalog, "chat">,
+): OperatorSettings {
+  const choice = chat?.choices.find((entry) => entry.model === model);
+  if (!choice) return operator;
+  const isNew = effort !== chosenChatEffort(operator.options, choice);
+  return withChatChoice(operator, choice.model, isNew ? effort : undefined);
+}
+
+/** Which model answers now, and why it is not the picked one if it is another. */
+export function inUseText(now: ModelInUse | undefined): string {
+  if (!now) return "";
+  const { model_label, instead_of } = now;
+  const usual = instead_of?.model_label;
+  switch (instead_of?.because) {
+    case "busy":
+      return `Now: ${model_label}, until its present work is done. Then ${usual}.`;
+    case "unavailable":
+      return `Now: ${model_label}, because ${usual} was unavailable.`;
+    case "not_connected":
+      return `Now: ${model_label}, because the account for ${usual} is not connected.`;
+    default:
+      return `Now: ${model_label}.`;
+  }
+}
+
+/** Shown for what it is, and nobody can pick it. */
+const unconnectedEntries = (models: readonly UnconnectedModel[] = []): SelectEntry[] =>
+  models.map(({ model, model_label }) => ({
+    id: model,
+    label: model_label,
+    description: "Account not connected",
+    disabled: true,
+  }));
+
 /**
- * Fills the Settings fields for the Brain's model and effort, refilling the effort when the model
- * changes. Each speed a model runs at is its own entry. Returns a reader for what they pick.
+ * Fills a field for a model and the one for its effort, which is filled again when the model
+ * changes. Returns a reader for the effort that they pick.
+ */
+function bindModelFields(
+  fields: ModelFields,
+  entries: readonly SelectEntry[],
+  current: string | undefined,
+  /** For the entry that is picked now. */
+  describe: () => { efforts?: { values: string[]; value: string | undefined }; note: string },
+  changed: () => void,
+): () => string | undefined {
+  let hasEffort = false;
+  const sync = () => {
+    const { efforts, note } = describe();
+    hasEffort = efforts !== undefined;
+    const levels = (efforts?.values ?? []).map((id) => ({ id, label: effortLabel(id) }));
+    fillSelect(fields.effort, levels, efforts?.value);
+    fields.effort.disabled = !hasEffort;
+    fields.note.textContent = note;
+    changed();
+  };
+  fields.modelField.hidden = !entries.length;
+  fillSelect(fields.model, entries, current);
+
+  modelBindings.get(fields.model)?.abort();
+  const binding = new AbortController();
+  modelBindings.set(fields.model, binding);
+  fields.model.addEventListener("change", sync, { signal: binding.signal });
+  sync();
+  return () => (hasEffort ? fields.effort.value : undefined);
+}
+
+/**
+ * Fills the Settings fields for the Brain's model and effort. Each speed a model runs at is its own
+ * entry. Returns a reader for what they pick.
  */
 export function bindBrainDefaults(
-  fields: BrainDefaultsFields,
+  fields: ModelFields,
   /** The latest settings with every pick so far applied, read again on each change. */
   latest: () => OperatorSettings,
-  { brain, brains = [], operator: catalog }: BrainCatalog,
+  capabilities: BrainCatalog,
   changed: () => void = () => {},
 ): () => BrainSelection {
+  const { brain, brains = [], brain_use, chat, operator: catalog } = capabilities;
   const entries = brains.flatMap((choice) =>
     (choice.speeds.length ? choice.speeds : [undefined]).map((speed) => ({
       id: [choice.model, speed?.id].filter(Boolean).join(" "),
@@ -117,56 +220,69 @@ export function bindBrainDefaults(
     })),
   );
   const picked = () => entries.find(({ id }) => id === fields.model.value);
-  let reasoning: ReturnType<typeof operatorReasoningChoice>;
-  const sync = () => {
-    const { choice, speed } = picked() ?? {};
-    const settings = choice ? brainSettingsFor(latest(), choice.model, brains) : latest();
-    reasoning = operatorReasoningChoice(settings, catalog, choice ?? brain);
-    const efforts = (reasoning?.values ?? []).map((id) => ({ id, label: effortLabel(id) }));
-    fillSelect(fields.effort, efforts, reasoning?.value);
-    fields.effort.disabled = !reasoning;
-
-    const label = (choice ?? brain)?.model_label;
-    fields.note.textContent = [
-      !choice && label && `Uses ${label}.`,
-      choice?.note,
-      speed?.note,
-      // Whether typed chat has its own depends on how the daemon was started, which no app knows.
-      (choice || reasoning) &&
-        "The Brain model and effort are for calls and other work. Typed chat can have its own.",
-      brains.length > 1 && "Another model applies the next time you talk.",
-      reasoning && "A new effort applies from the next request.",
-      speed && "A new speed also applies to work that is going on with this model.",
-    ]
-      .filter(Boolean)
-      .join(" ");
-    changed();
-  };
-
-  const current = brainSelection(latest(), { brain, brains, operator: catalog });
-  fields.modelField.hidden = !entries.length;
-  fillSelect(
-    fields.model,
-    entries,
+  const current = brainSelection(latest(), capabilities);
+  const effort = bindModelFields(
+    fields,
+    [
+      ...entries.map(({ id, label, speed }) => ({ id, label, speed: speed?.id })),
+      ...unconnectedEntries(entries.length ? brain_use?.unconnected : []),
+    ],
     entries.find(
       ({ choice, speed }) => choice.model === current.model && speed?.id === current.speed,
     )?.id,
+    () => {
+      const { choice, speed } = picked() ?? {};
+      const settings = choice ? brainSettingsFor(latest(), choice.model, brains) : latest();
+      const efforts = operatorReasoningChoice(settings, catalog, choice ?? brain);
+      const label = (choice ?? brain)?.model_label;
+      const note = [
+        !choice && label && `Uses ${label}.`,
+        choice?.note,
+        speed?.note,
+        (choice || efforts) && "The Brain model and effort are for calls and other work.",
+        // A daemon from before the chat had a choice here does not say whether it has its own.
+        (choice || efforts) && !chat && "Typed chat can have its own.",
+        brains.length > 1 && "Another model applies the next time you talk.",
+        efforts && "A new effort applies from the next request.",
+        speed && "A new speed also applies to work that is going on with this model.",
+      ];
+      return { efforts, note: note.filter(Boolean).join(" ") };
+    },
+    changed,
   );
-  entries.forEach((entry, index) => {
-    if (entry.speed) fields.model.options[index]!.dataset.speed = entry.speed.id;
-  });
-
-  brainBindings.get(fields.model)?.abort();
-  const binding = new AbortController();
-  brainBindings.set(fields.model, binding);
-  fields.model.addEventListener("change", sync, { signal: binding.signal });
-  sync();
   return () => {
     const entry = picked();
-    return {
-      model: entry?.choice.model,
-      speed: entry?.speed?.id,
-      effort: reasoning && fields.effort.value,
-    };
+    return { model: entry?.choice.model, speed: entry?.speed?.id, effort: effort() };
   };
+}
+
+/** The same for typed chat, whose fields are only there where it has a model of its own. */
+export function bindChatDefaults(
+  fields: ModelFields,
+  latest: () => OperatorSettings,
+  capabilities: BrainCatalog,
+  changed: () => void = () => {},
+): () => ChatSelection {
+  const { choices = [], unconnected } = capabilities.chat ?? {};
+  const picked = () => choices.find(({ model }) => model === fields.model.value);
+  const { model: current } = chatSelection(latest(), capabilities);
+  const effort = bindModelFields(
+    fields,
+    [
+      ...(capabilities.chat && !current ? [{ id: "", label: "Same as the Brain" }] : []),
+      ...choices.map(({ model, model_label }) => ({ id: model, label: model_label })),
+      ...unconnectedEntries(unconnected),
+    ],
+    current ?? "",
+    () => {
+      const choice = picked();
+      const values = choice?.effort?.values.map(String);
+      return {
+        efforts: choice && values && { values, value: chosenChatEffort(latest().options, choice) },
+        note: "The chat model and effort are for what you type, for checks on your goals and for deciding whether an incoming message is worth telling you about. A new choice applies from your next message.",
+      };
+    },
+    changed,
+  );
+  return () => ({ model: picked()?.model, effort: effort() });
 }

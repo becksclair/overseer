@@ -1,6 +1,6 @@
 # A lane of her own
 
-Design for the rest of stage 3 of [ADR 0005](adr/0005-one-continuous-conversation.md): Kate answers in the chat while a long job runs, and can change model. Built so far are her prompt for what the owner types, and steps 1, 2, 3, 4 and 6 of the [order](#order-each-step-shipping-alone) below: the chat has its own thread and its own model where there is a usable Anthropic key, and goes on while a call is up and while a job of a call runs. Without a key, or with `OVERSEER_CHAT_LANE=0`, everything runs in `work`, and what is typed during a call waits for the work of that call.
+Design for the rest of stage 3 of [ADR 0005](adr/0005-one-continuous-conversation.md): Kate answers in the chat while a long job runs, and can change model. Built so far are her prompt for what the owner types, and steps 1, 2, 3, 4 and 6 of the [order](#order-each-step-shipping-alone) below: the chat has its own thread and its own model where that model has a usable account, and goes on while a call is up and while a job of a call runs. Without one, or with `OVERSEER_CHAT_LANE=0`, everything runs in `work`, and what is typed during a call waits for the work of that call.
 
 In the whole daemon one foreground task may be unfinished in each lane. One `OperatorSlot` and one event subscription per lane enforce that. So a job left over from a call holds up the next work of a call, and no chat.
 
@@ -101,6 +101,8 @@ All of it is saved in one transaction with the new binding (`continued-thread.ts
 
 **The owner is told to wait** during a call, while a task of the session is unfinished, while a helper is running and while a phone errand is being dialled or is on the line. Those last two act with the permission of the thread that they began in. A model saved in Settings waits for the same things without a word, and then takes over with the next request.
 
+**The chat's own choice in Settings** changes only the `chat` thread. An unfinished request keeps the model and effort it began with, and what was typed behind it begins on the new model, also after a restart. Only the chat's own helpers, waiting cards and phone errands hold its thread. A call and the work in the other lane do not.
+
 **What it costs.** The new model has nothing cached, so its first request writes the whole history to its cache.
 
 **The binding records why it began:** with the session, a Reset, the owner unlocking a phone call, a move from T3, a model change or the first `chat` thread. Only the last two go on from the conversation before. An unlock counts as a Reset, and so does a reason that was never recorded. If a model change did too, it would forget the conversation and lift a block on memory.
@@ -116,7 +118,7 @@ The `chat` thread of an existing session begins in the same way, from its presen
 3. **The `chat` thread, still one task at a time.** Built. _Tests:_ something agreed on a call is known in text and the other way round. Each thing is told once, also after a stop at any commit. Still open: in rehearsal calls, work is no worse without the typed history in its thread.
 4. **Both lanes at once.** Built. _Tests:_ a typed question is answered while a job from a call runs. A Cancel, crash, lost connection or waiting approval in one lane leaves the other and its helpers alone. The owner stops either job or both by voice, and an unclear stop leads to a question. Mac control turned off during a chat. A reused helper stops with its present task only.
 5. **Joining a run, and handing over.** _Tests:_ a second question during her own long job. A helper that finishes after a restart is reported once.
-6. **The model for the chat:** Claude Sonnet 5.6 at medium effort, set apart from the work's model ([ADR 0002](adr/0002-model-routing-and-fail-closed-auth.md)). Built. The lane is on when there is a usable Anthropic key, and `OVERSEER_CHAT_LANE=0` switches it off. `scripts/chat-model-lab.ts` tries the model against a stand-in.
+6. **The model for the chat:** Claude Sonnet 5.6 at medium effort, set apart from the work's model ([ADR 0002](adr/0002-model-routing-and-fail-closed-auth.md)). Built. The environment gives the starting value and the owner's choice in Settings wins. The lane is on when the chosen or the starting model has a usable account, and `OVERSEER_CHAT_LANE=0` switches it off. `scripts/chat-model-lab.ts` tries the model against a stand-in.
 
 ## Waits for "one chat on every device"
 

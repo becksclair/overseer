@@ -140,6 +140,7 @@ import {
   anthropicBrainKeyFromEnvironment,
   anthropicFromEnvironment,
   brainFromEnvironment,
+  chatFromEnvironment,
   chatLaneFromEnvironment,
   fireworksKeyFromEnvironment,
   fireworksServiceTierFromEnvironment,
@@ -489,10 +490,15 @@ async function startDaemon(
   // only why it failed.
   const chatLane = await chatLaneFromEnvironment(process.env);
   if (chatLane.problem)
-    console.error("Chat configuration", `The chat lane is off: ${chatLane.problem}`);
+    console.error(
+      "Chat configuration",
+      chatLane.canChoose
+        ? `The Brain's model answers typed chat until another one is picked in Settings: ${chatLane.problem}`
+        : `The chat lane is off: ${chatLane.problem}`,
+    );
   else if (chatLane.model) {
     const { model, options } = chatLane.model;
-    console.log(`The chat lane is on: ${model} at ${options![0]!.value} effort`);
+    console.log(`The chat lane is on and begins with ${model} at ${options[0]!.value} effort`);
   }
 
   const ledgerPath = await overseerLedgerPath(process.env, macAppOwned);
@@ -1065,9 +1071,9 @@ async function startDaemon(
     transcripts: ledger.routineTranscripts,
     owner: routineOwner,
   });
-  const operators = new OperatorDrivers(
+  const operators: OperatorDrivers = new OperatorDrivers(
     t3Operators,
-    { ...brain, chat: chatLane.model },
+    { ...brain, chat: chatFromEnvironment(process.env, chatLane) },
     (voiceSessionId, threadGeneration) =>
       ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
     (id, generation) => {
@@ -1077,7 +1083,7 @@ async function startDaemon(
       }
       // It has begun, but no request has been sent to it yet.
       if (ledger.operatorGeneration(id, "chat")?.threadGeneration === generation)
-        return chatLane.model?.instanceId;
+        return operators.chatModel()?.instanceId;
       return businessCalls.model(id)?.instanceId;
     },
     savedOperatorOptions,
@@ -1519,7 +1525,7 @@ async function startDaemon(
   };
   const unattended: import("./objective-runner.ts").ObjectiveBrain = {
     brain: brain.manager,
-    model: chatLane.model ?? defaultGeneralSubagentModel,
+    model: () => operators.chatModel() ?? defaultGeneralSubagentModel,
     web: (addresses, limit) => ownerWeb(undefined, addresses, limit),
     ...(!phoneToolsFixture && {
       search: process.env.OVERSEER_GOOGLE_PLACES_API_KEY

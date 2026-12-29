@@ -16,6 +16,7 @@ import {
   type OperatorTarget,
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
+import type { BrainUsageEvent } from "@overseer/brain-operator";
 import { DEFAULT_VOICE_SETTINGS, type VoiceSettings } from "@overseer/protocol";
 import { type ReplyJudge } from "@overseer/provider-openai";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
@@ -24,6 +25,7 @@ import { command } from "./brain-driver-fixture.ts";
 import { Ledger, type OperatorDriverName } from "./ledger.ts";
 import { brainFromEnvironment, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
+import { resolveUsageVoiceSessionId } from "./usage-store.ts";
 
 /** The session's own operator setting names a T3 model; the driver comes from the daemon. */
 export const SETTINGS: VoiceSettings = {
@@ -116,6 +118,14 @@ export class RecordingT3 implements OperatorManagerContract {
   }
 }
 
+/** Keeps who answered what, as the daemon does. */
+export const recordsUsage = (ledger: Ledger) => (event: BrainUsageEvent) =>
+  void ledger.usage.recordLlmUsage({
+    ...event,
+    voiceSessionId: resolveUsageVoiceSessionId(event.threadId),
+    createdAt: event.timestamp,
+  });
+
 let cleanups: Array<() => unknown> = [];
 /** Runs what the calling file's tests left to clean up, newest first, after each of them. */
 export function useBrainDaemon() {
@@ -161,6 +171,14 @@ export async function daemonParts(
         ...(chat && { OVERSEER_ANTHROPIC_CREDENTIALS: join(directory, "anthropic.json") }),
       },
       ledger.brainTranscripts.transcripts,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      recordsUsage(ledger),
     );
     ledger.retireLegacyOperators();
     wrapBrain?.(brain.manager);
@@ -169,11 +187,13 @@ export async function daemonParts(
         t3,
         {
           ...brain,
-          ...(chat && { chat }),
+          ...(chat && { chat: { starting: chat } }),
           alternatives: () => otherModels.map((model) => ({ provider: "openai-codex", model })),
         },
         (voiceSessionId, threadGeneration) =>
           ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
+        undefined,
+        () => ledger.defaultSettings().settings.operator.options,
       ),
       ledger,
       authenticate,

@@ -3151,13 +3151,17 @@ export class Ledger {
     );
   }
 
-  /** The session of each lane that is settling. None is known for one from before schema 32. */
-  private settlingOwnersInside(): (string | null)[] {
+  /**
+   * The session of each lane that is settling, or of one lane. None is known for one from before
+   * schema 32.
+   */
+  private settlingOwnersInside(lane?: OperatorLane): (string | null)[] {
     return this.database
-      .query<{ owner: string | null }, []>(
-        "SELECT settling_session_id AS owner FROM operator_runtime_state WHERE settling = 1",
-      )
-      .all()
+      .query<{ owner: string | null }, [OperatorLane | null]>(`
+        SELECT settling_session_id AS owner FROM operator_runtime_state
+        WHERE settling = 1 AND (?1 IS NULL OR lane = ?1)
+      `)
+      .all(lane ?? null)
       .map(({ owner }) => owner);
   }
 
@@ -3649,13 +3653,41 @@ export class Ledger {
    * Why the thread of a session has to keep its model for now. Each reason ends once nothing runs.
    * A result that a call was to be told is none: it is on record for the session, whichever thread
    * goes on, and one that a call may not have heard would otherwise count for good.
+   * The chat waits only for what it does itself, so neither a call nor its work delays it. A typed
+   * request that waits for its turn has not begun, and begins in the new thread.
    */
-  whatHoldsModel(sessionId: string, threadGeneration: number): string | undefined {
+  whatHoldsModel(
+    sessionId: string,
+    threadGeneration: number,
+    lane: OperatorLane = "work",
+  ): string | undefined {
     return (
-      this.openWorkInside(sessionId) ??
-      this.settlingInside(sessionId) ??
-      whatHoldsThread(this.database, sessionId, threadGeneration)
+      (lane === "chat" ? this.openChatInside(sessionId) : this.openWorkInside(sessionId)) ??
+      this.settlingInside(sessionId, lane === "chat" ? lane : undefined) ??
+      whatHoldsThread(this.database, sessionId, threadGeneration, lane)
     );
+  }
+
+  /** What the chat has begun and not ended. Calls and their helpers never belong to it. */
+  private openChatInside(sessionId: string): string | undefined {
+    const isAnswering = this.database
+      .query<{ found: number }, [string]>(`
+        SELECT 1 AS found FROM task_dispatches
+        WHERE session_id = ? AND lane = 'chat'
+          AND state IN ('pending', 'dispatching', 'active', 'indeterminate') LIMIT 1
+      `)
+      .get(sessionId);
+    if (isAnswering) return "by outstanding operator work";
+    const isAsked = this.database
+      .query<{ found: number }, [string]>(`
+        SELECT 1 AS found FROM operator_actions action
+        JOIN task_dispatches request ON request.session_id = action.session_id
+          AND request.task_id = action.task_id AND request.lane = 'chat'
+        WHERE action.session_id = ? AND action.state IN ('pending', 'dispatching', 'indeterminate')
+        LIMIT 1
+      `)
+      .get(sessionId);
+    if (isAsked) return "by an outstanding operator action";
   }
 
   /**
@@ -3673,7 +3705,7 @@ export class Ledger {
   ): OperatorGeneration {
     return this.transaction(() => {
       this.assertSessionNotFrozenInside(sessionId);
-      const held = this.whatHoldsModel(sessionId, from);
+      const held = this.whatHoldsModel(sessionId, from, lane);
       if (held) throw new Error(`Changing the model is blocked ${held}`);
       const old = this.database
         .query<
@@ -3703,6 +3735,41 @@ export class Ledger {
         throw new Error("The new thread could not be recorded");
       return begun;
     });
+  }
+
+  /**
+   * The thread that the owner's conversation used last in this lane, and the model that gave its
+   * last answer.
+   */
+  lastUsedThread(lane: OperatorLane) {
+    return this.database
+      .query<
+        {
+          sessionId: string;
+          threadGeneration: number;
+          provider: string;
+          model: string;
+          answeredByProvider: string | null;
+          answeredByModel: string | null;
+        },
+        [OperatorLane]
+      >(`
+        SELECT b.voice_session_id AS sessionId, b.thread_generation AS threadGeneration,
+          b.provider_id AS provider, b.model_id AS model,
+          answer.provider AS answeredByProvider, answer.model AS answeredByModel
+        FROM operator_thread_bindings b
+        JOIN conversation_legs leg ON leg.session_id = b.voice_session_id AND leg.withheld = 0
+        LEFT JOIN usage_events answer ON answer.id = (
+          SELECT id FROM usage_events
+          WHERE voice_session_id = b.voice_session_id AND thread_id = b.opencode_session_id
+            AND surface = 'brain' AND failed = 0 AND aborted = 0
+          ORDER BY created_at DESC, id DESC LIMIT 1
+        )
+        WHERE b.lane = ? AND b.status = 'active' AND b.driver = 'brain'
+          AND b.opencode_session_id IS NOT NULL
+        ORDER BY max(b.updated_at, COALESCE(answer.created_at, '')) DESC LIMIT 1
+      `)
+      .get(lane);
   }
 
   /** Whether the work of this session goes on in a thread that was made for somebody who called. */
@@ -8265,8 +8332,8 @@ export class Ledger {
       return "by an outstanding delegation steer";
   }
 
-  private settlingInside(sessionId: string): string | undefined {
-    if (this.settlingOwnersInside().some((settling) => !settling || settling === sessionId))
+  private settlingInside(sessionId: string, lane?: OperatorLane): string | undefined {
+    if (this.settlingOwnersInside(lane).some((settling) => !settling || settling === sessionId))
       return "while the operator is settling";
   }
 

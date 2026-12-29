@@ -2452,6 +2452,7 @@ ipcMain.handle(
     if (includeBrain) {
       params.set("includeBrain", "1");
       params.set("brainChoices", "1");
+      params.set("chatChoices", "1");
     }
     const query = params.toString();
     return controlHttpRequest(`/v1/settings/capabilities${query ? `?${query}` : ""}`);
