@@ -9,6 +9,7 @@ import {
 } from "@overseer/protocol";
 import type { AfterCallTurn, AskAfterCall } from "./after-call-turn.ts";
 import type { BookingCall, BookingReading } from "./booking-reader.ts";
+import { errandTexts } from "./errand-texts.ts";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { paCalendarCreateEvent, paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
@@ -40,6 +41,8 @@ async function bookingCall(
     review?: ErrandReview;
     /** What the post-call reader answers. An error stands for a reader that failed. */
     reading?: BookingReading | Error;
+    /** What the owner is told of the call. Without it nobody could write that. */
+    summary?: string | undefined;
     onRead?: () => void;
     /** Answers each event the calendar is sent. */
     google?: (attempt: number) => Response | Promise<Response>;
@@ -96,6 +99,7 @@ async function bookingCall(
     calendarSaveWaitMs: options.calendarSaveWaitMs,
     getPhoneLineSettings: () => ledger.phoneLineSettings(),
     judgeErrand: async () => review,
+    summarizeCall: async () => options.summary,
     readBooking: async (call) => {
       read.push(call);
       options.onRead?.();
@@ -558,6 +562,36 @@ for (const { ownerLocale, settled: day, confirmedAs, open, hour } of owners) {
     },
   );
 }
+
+test.each([
+  { ownerLocale: "en", result: "Confirmed: Taberna del Mar, Thursday 7 January, 17:00." },
+  { ownerLocale: "es-ES", result: "Confirmado: Taberna del Mar, el jueves 7 de enero, 17:00." },
+] as const)(
+  "the inbox opens with what came of a call, in $ownerLocale",
+  async ({ ownerLocale, result }) => {
+    const calendar = `${errandTexts(ownerLocale).report.calendar}: `;
+    for (const { language, lines } of calls)
+      for (const written of ["The eye test is on Thursday at 17:00.", undefined]) {
+        const review: ErrandReview = { ...confirmed, evidence: 2 };
+        const call = await bookingCall({
+          language,
+          ownerLocale,
+          lines: [...lines],
+          review,
+          mandate: eyeTest,
+          reading: atFive,
+          summary: written,
+        });
+        await call.hangUp();
+        const [item] = call.ledger.phoneErrands.listInboxItems({ nowIso: now });
+        // How it stands in the calendar comes next, and only then any words of the call.
+        expect(item!.summary).toStartWith(`${written ?? result} `);
+        const [before, after] = item!.summary.split(calendar);
+        expect(before).not.toContain(lines[2]);
+        expect(after!.includes(lines[2])).toBe(!written);
+      }
+  },
+);
 
 test("an appointment read in UTC is saved and told on the clock of the phone line", async () => {
   const event = { ...slot, start: "2026-12-24T19:00:00Z", end: "2026-12-24T20:30:00Z" };

@@ -3,7 +3,12 @@ import { loadBundledPersonas } from "@overseer/personas";
 import { phoneHandoff } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { connect, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
-import { type CallFindings, type CallWorkWriter, createCallWorkWriter } from "./call-summary.ts";
+import {
+  type CallFindings,
+  type CallWorkWriter,
+  createCallWorkWriter,
+  type WrittenCallWork,
+} from "./call-summary.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { phoneLine } from "./outbound-errand-fixture.ts";
 import { AFTER_CALL_WITH_OTHERS, AFTER_CALL_WITHOUT_SUMMARY } from "./phone-call-tools.ts";
@@ -643,11 +648,12 @@ test("a restart before the report has what she found leaves one report", async (
 });
 
 /** Puts the work for a call into words as `write` says, and keeps what it was given. */
-function writer(write: (work: CallFindings) => ReturnType<CallWorkWriter>) {
+function writer(write: (work: CallFindings) => Promise<string | WrittenCallWork | undefined>) {
   const given: (CallFindings & { locale: string })[] = [];
-  const writeCallWork: CallWorkWriter = (work, locale) => {
+  const writeCallWork: CallWorkWriter = async (work, locale) => {
     given.push({ ...work, locale });
-    return write(work);
+    const written = await write(work);
+    return typeof written === "string" ? { report: written } : written;
   };
   return { given, writeCallWork };
 }
@@ -985,7 +991,7 @@ test("the writer has how each finding ended, and always has something to say", a
     findings: [{ outcome: "uncertain", text: FOUND }],
     toldAlready: "It is agreed.",
   } as const;
-  expect(await write(work, "es-ES", "phone")).toBe("Lista.");
+  expect(await write(work, "es-ES", "phone")).toEqual({ report: "Lista." });
   expect(asked[0]).toContain("Spanish");
   expect(JSON.parse(asked[1]!)).toEqual(work);
   // The findings are told as they are then.
@@ -1002,6 +1008,25 @@ const AGREED: Partial<OperatorRuntimeOptions> = {
   judgeErrand: async () => ({ verdict: "agreed", commitment: "made", evidence: 0 }),
   readBooking: async () => SETTLED,
 };
+
+test("the writer sets how the calendar stands apart, but only for the report of the call", async () => {
+  const asked: string[] = [];
+  const write = createCallWorkWriter({
+    ask: async (system) => {
+      asked.push(system);
+      return JSON.stringify({ calendar: "It is in there.", report: "" });
+    },
+  });
+  const look = { outcome: "unrecorded", text: SAVED, isLastLook: true } as const;
+  const work = { isPlaced: true, findings: [look] };
+  expect(await write({ ...work, isPartOfReport: true }, "en", "phone")).toEqual({
+    calendar: "It is in there.",
+    report: "",
+  });
+  // A message of its own has it in its one text, and cannot be empty.
+  await expect(write(work, "en", "phone")).rejects.toThrow();
+  expect(asked.map((system) => system.includes('"calendar"'))).toEqual([true, false]);
+});
 
 /** A call on which the yard agrees to a slot, with an app at hand that could save it. */
 async function books(options: Partial<OperatorRuntimeOptions> = {}) {
@@ -1054,6 +1079,25 @@ test("whoever writes the report knows which finding is the last look at the cale
   ]);
   // The report around it claims nothing else about the calendar.
   expect(given[0]!.toldAlready).not.toContain("alendar");
+});
+
+const RESULT = "Harbour yard lifts your boat on Friday at five.";
+test.each([
+  { rest: "Bring the key.", isAddedBelow: true },
+  { rest: "", isAddedBelow: false },
+])("how the calendar stands comes right after the result, above '$rest'", async (written) => {
+  const { rest, isAddedBelow } = written;
+  const calendar = "It is in there until six.";
+  const { writeCallWork } = writer(async () => ({ calendar, report: rest }));
+  const { work, call, reports } = await books({ writeCallWork, summarizeCall: async () => RESULT });
+  work.follow([{ says: SAVED }]);
+  await call.hangUp();
+  await until(() => reports().length > 0);
+  const [item] = work.ledger.phoneErrands.listInboxItems({ limit: 1 });
+  const [result, ...below] = item!.summary.split("\n\n");
+  expect(result).toBe(`${RESULT} Calendar: ${calendar}`);
+  expect(below).toHaveLength(isAddedBelow ? 2 : 0);
+  if (isAddedBelow) expect(below[1]).toBe(`> ${rest}`);
 });
 
 test("a slow look at the calendar does not hold the report up, and is told of after it", async () => {

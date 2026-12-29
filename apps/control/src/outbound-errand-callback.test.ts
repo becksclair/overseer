@@ -2861,13 +2861,14 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
   );
 
   test.each([
-    ["is told in the owner's language, with the call below it", "+390550000000", "written"],
-    ["is quoted if nobody could sum it up", "+390550000000", "failed"],
-    ["in Spanish is reported as before", "+34910000333", "written"],
-  ])("what came of a call %s", async (_, phoneNumber, writer) => {
+    ["to Italy is told in the owner's language, with the call below it", "Renata Valli", "written"],
+    ["to Italy is quoted if nobody could sum it up", "Renata Valli", "failed"],
+    ["to Spain is told in the owner's language too", "Marta Serrano", "written"],
+    ["to Spain is quoted if nobody could sum it up", "Marta Serrano", "failed"],
+  ])("what came of a call %s", async (_, caller, writer) => {
+    const phoneNumber = caller === "Marta Serrano" ? "+34910000333" : "+390550000000";
     const said = "Il codice è 4720. Anzi no, scusi: 4702.";
     const summary = "The code of the front door is 4702.";
-    const isItalian = phoneNumber.startsWith("+39");
     const asked: Parameters<CallSummarizer>[] = [];
     const messages: string[] = [];
     const orch = new OutboundErrandOrchestrator({
@@ -2903,19 +2904,11 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       connected: true,
       events: [makeTurnEvent("UserTurnFinal", said)],
     });
-    expect(asked).toMatchObject(
-      isItalian
-        ? [
-            [
-              { caller: "Renata Valli", turns: [{ speaker: "venue", text: said }] },
-              "es-ES",
-              "locanda",
-            ],
-          ]
-        : [],
-    );
+    expect(asked).toMatchObject([
+      [{ caller, turns: [{ speaker: "venue", text: said }] }, "es-ES", "locanda"],
+    ]);
     const [item] = orch.store.listInboxItems({ nowIso: new Date().toISOString() });
-    const isSummed = isItalian && writer === "written";
+    const isSummed = writer === "written";
     for (const text of [item?.summary, messages.join(" ")]) {
       expect(text?.includes(summary)).toBe(isSummed);
       expect(text?.includes("4720")).toBe(!isSummed);

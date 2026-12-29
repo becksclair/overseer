@@ -7827,12 +7827,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     lookUnfinished: (sessionId) => errandTexts(localeForOwner(sessionId)).calendar.unfinished,
     writeOfCall:
       options.writeCallWork &&
-      ((work) =>
-        options.writeCallWork!(
+      (async (work) => {
+        const written = await options.writeCallWork!(
           findingsOfCall(ledger, work),
           localeForOwner(work.sessionId),
           work.sessionId,
-        )),
+        );
+        return written?.report;
+      }),
     tellOfCall: (work, report) => {
       const { chat, about, text, event } = tellOwnerOfCallWork(ledger, work, {
         locale: localeForOwner(work.sessionId),
