@@ -234,6 +234,11 @@ function isDialableVenuePhone(
   return normalized;
 }
 
+function italianPremiumNumber(rawPhone: string | undefined): string | undefined {
+  const normalized = normalizeE164PhoneNumber(rawPhone);
+  return normalized?.startsWith("+39") && isPremiumRatePhone(normalized) ? normalized : undefined;
+}
+
 export function extractIndependentRegistrableDomain(
   rawUrl: string | undefined,
 ): string | undefined {
@@ -296,7 +301,7 @@ export type PreCallRawHit = {
   phoneNumber?: string;
   /**
    * A number that a listing prints without a clear end, so it may carry a few digits too many. It is
-   * never dialled or shown, and only tells whether the listing is about the number found elsewhere.
+   * never dialled or shown, and only counts against another number found for the venue.
    */
   listedNumber?: string;
   orderDetails?: string;
@@ -412,7 +417,7 @@ export type PreCallResearchResult = Readonly<{
   venueName?: ProvenancedFact<string>;
   /** Verified/trusted dialable phone number ONLY (`owner_instruction` or `independent_verification`). */
   phoneNumber?: ProvenancedFact<string>;
-  /** Two independent sites list the venue under a number other than `phoneNumber`. */
+  /** A trusted source or two independent sites give the venue a number other than `phoneNumber`. */
   listedUnderAnotherNumber?: boolean;
   /** Unverified phone candidates (`external_claim` / `inference`) requiring owner confirmation. */
   unverifiedPhoneCandidates: readonly ProvenancedFact<string>[];
@@ -499,7 +504,8 @@ function linkParentSignal(parent: AbortSignal | undefined, child: AbortControlle
 type FieldBuckets = {
   venueNames: ProvenancedFact<string>[];
   phones: ProvenancedFact<string>[];
-  listedNumbers: { domain: string; number: string }[];
+  /** Numbers that are never dialled or shown, kept to compare with the one that was found. */
+  listedNumbers: { source: string; number: string; trusted?: true }[];
   usualOrders: ProvenancedFact<string>[];
   openingHours: ProvenancedFact<string>[];
   addresses: ProvenancedFact<string>[];
@@ -644,6 +650,9 @@ function ingestObsidianBusinessContext(
     if (safePhone) {
       buckets.phones.push({ value: safePhone, provenance: ctx.phoneNumber.provenance });
     }
+    const premium = italianPremiumNumber(ctx.phoneNumber.value);
+    if (premium && canVerifyVenueFact(ctx.phoneNumber.provenance))
+      buckets.listedNumbers.push({ source: ctx.path, number: premium, trusted: true });
   }
   if (ctx.usualOrder) {
     buckets.usualOrders.push(ctx.usualOrder);
@@ -963,7 +972,7 @@ async function ingestPublicWebHits(
     }
 
     if (raw.listedNumber && domain)
-      buckets.listedNumbers.push({ domain, number: raw.listedNumber });
+      buckets.listedNumbers.push({ source: domain, number: raw.listedNumber });
     const safePhone = isDialableVenuePhone(raw.phoneNumber, ownerPhoneNumbers);
     if (safePhone && domain) {
       recordDomainFact(phoneDomains, safePhone, {
@@ -1297,11 +1306,10 @@ export async function runFastPreCallResearch(
     });
 
     const found = phoneRes.winner?.value;
-    const disagreeing = new Set(
-      buckets.listedNumbers.flatMap(({ domain, number }) =>
-        found && !number.startsWith(found) ? [domain] : [],
-      ),
-    );
+    const disagreeing = buckets.listedNumbers.filter(({ number }) => found && number !== found);
+    const listedUnderAnotherNumber =
+      disagreeing.some(({ trusted }) => trusted) ||
+      new Set(disagreeing.map(({ source }) => source)).size >= 2;
 
     const usualRes = resolveFieldWithConflicts("usual_order", buckets.usualOrders, {
       requireVerifier: (f) => canAuthorizeStandingPreference(f.provenance),
@@ -1399,7 +1407,7 @@ export async function runFastPreCallResearch(
       referencesTheUsual,
       ...(venueSorted[0] ? { venueName: venueSorted[0] } : {}),
       ...(phoneRes.winner ? { phoneNumber: phoneRes.winner } : {}),
-      ...(disagreeing.size >= 2 ? { listedUnderAnotherNumber: true } : {}),
+      ...(listedUnderAnotherNumber ? { listedUnderAnotherNumber } : {}),
       unverifiedPhoneCandidates: dedupeFactsDeterministically(
         phoneRes.unverified,
         (v) => normalizeE164PhoneNumber(v) ?? v,
@@ -1661,6 +1669,9 @@ export async function runFastPreCallResearch(
               ? collapseWhitespace(await scrubStrict(raw.address, scrubOpts))
               : undefined;
             const safePhone = isDialableVenuePhone(raw.phoneNumber, ownerPhoneNumbers);
+            const premium = italianPremiumNumber(raw.phoneNumber);
+            if (premium)
+              localBuckets.listedNumbers.push({ source: sourceId, number: premium, trusted: true });
 
             if (venue) {
               localBuckets.venueNames.push({

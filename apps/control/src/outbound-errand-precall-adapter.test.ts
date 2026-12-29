@@ -750,7 +750,15 @@ describe("createDaemonPreCallSources", () => {
   test.each([
     ["a namesake in Madrid", "+34910000001", "auto", "+39 055 0000000", 2, false],
     ["a namesake in Rome", "+390600000000", "auto", "+39 055 0000000", 2, false],
-    ["the number both sites list", "+390550000000", "auto", "+39 055 0000000 24 ore", 2, true],
+    ["the number both sites list", "+390550000000", "auto", "+39 055 0000000", 2, true],
+    [
+      "a number both sites list with more digits",
+      "+39055000000",
+      "auto",
+      "+39 055 0000000",
+      2,
+      false,
+    ],
     ["one site against Places", "+34910000001", "auto", "+39 055 0000000", 1, true],
     ["a foreign number for an Italian call", "+34910000001", "it-IT", "", 2, false],
     ["an Italian number for an Italian call", "+390550000000", "it-IT", "", 2, true],
