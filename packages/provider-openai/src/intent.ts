@@ -4838,8 +4838,6 @@ export type ErrandReview = {
   acceptedReadback?: boolean;
   /** Where the venue gave each of the `statedFields`. One that it did not give is absent. */
   stated?: Partial<Record<StatedField, number>>;
-  /** Venue turns with a code, or with a piece or a correction of one. */
-  codeTurns?: number[];
   /** Minutes after the call by which the venue should have rung back. Absent when it gave no time. */
   callbackWithin?: number;
   price?: ErrandPrice | null;
@@ -5191,17 +5189,6 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
                   })),
                 ],
               },
-              ...venueTurns.map((index) => ({
-                name: "gives_code_" + index,
-                instructions: `Does the venue say a code in turn ${index}, such as a booking reference, an order or part number, or the code of a door or a key box? A piece of one counts, and so does a correction.`,
-                choices: [
-                  { value: "yes", description: "All or part of a code, or a correction of one" },
-                  {
-                    value: "no",
-                    description: "No code. A price, date, time, quantity or phone number is none.",
-                  },
-                ],
-              })),
             ]
           : []),
         ...codes.map((code, index) => ({
@@ -5320,8 +5307,6 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         wait && wait.confidence >= 0.4
           ? CALLBACK_WAITS[wait.choice as keyof typeof CALLBACK_WAITS]?.[0]
           : undefined;
-      const givesCode = onlyQuoted ? extra.splice(0, venueTurns.length) : [];
-      const codeTurns = venueTurns.filter((_, i) => givesCode[i]?.choice === "yes");
       const settled = extra.splice(0, codes.length);
       const withdrawn = extra.splice(0, codes.length);
       const given = codes.flatMap((code, i) => {
@@ -5410,7 +5395,6 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           verdict: "unverified",
           ...(known ? { commitment: known } : {}),
           ...(codes.length ? { codes: given } : {}),
-          ...(codeTurns.length ? { codeTurns } : {}),
           ...(supportingTurns.length ? { supportingTurns } : {}),
         };
       }
@@ -5426,7 +5410,6 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         ...(noticeRequired ? { noticeRequired: true } : {}),
         ...(statedFields.length ? { stated } : {}),
         ...(callbackWithin ? { callbackWithin } : {}),
-        ...(codeTurns.length ? { codeTurns } : {}),
         ...(supportingTurns.length ? { supportingTurns } : {}),
         evidence,
         ...(objective

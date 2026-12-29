@@ -219,7 +219,6 @@ describe("what an Italian venue said", () => {
     for (const verdict of ["answered", "unverified"] as const) {
       const { notes } = outcomeOf(["Certo, può arrivare a mezzanotte.", box, "A domani!"], {
         verdict,
-        codeTurns: [1],
       });
       expect(notes).toContain(box);
       expect(notes).not.toContain("318");
@@ -458,7 +457,7 @@ describe("what an Italian venue said", () => {
     ] as const;
     for (const evidence of [1, 2])
       expect(quoted(tax, evidence)).toStartWith(
-        "Venue: “La tassa di soggiorno è 2,50 euro a persona a notte.” Info",
+        "Venue: “Buongiorno. La tassa di soggiorno è 2,50 euro a persona a notte.” Info",
       );
     for (const evidence of [0, 1])
       expect(quoted(notConfirmed, evidence)).toStartWith(
@@ -517,7 +516,22 @@ describe("what an Italian venue said", () => {
     expect(notes).toContain("Venue: “La prenotazione non è confermata.”");
   });
 
-  test("a yes never seems to confirm an older code than the one it was asked about", () => {
+  test("a yes is never read without what it was said to", () => {
+    // The venue confirms that this code has expired.
+    const expired = [
+      ["V", "Pronto."],
+      ["A", "Buonasera, mi conferma che è scaduto il codice della mail?"],
+      ["V", "Mi legge cosa c'è scritto?"],
+      ["A", "Per entrare digiti 4720."],
+      ["V", "Sì, esatto, è quello."],
+      ["A", "Grazie, buona serata."],
+    ] as const;
+    expect(quoted(expired, 4, [4])).toBe(
+      expired
+        .map(([speaker, text]) => `${speaker === "V" ? "Venue" : "Assistant"}: “${text}”`)
+        .join(" ") + " Information only. No new commitment.",
+    );
+
     const old = "Per entrare digiti 4720.";
     const yes = "Sì, esatto, confermo.";
     for (const asked of [

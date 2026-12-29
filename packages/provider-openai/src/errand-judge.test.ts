@@ -600,48 +600,6 @@ const reviewOfCallback = async (onlyQuoted: boolean, choice = "two_hours", confi
   return { asked: names.includes("callback_within"), result };
 };
 
-const reviewOfCodes = async (onlyQuoted: boolean, sure = 0.99) => {
-  let names: string[] = [];
-  const result = await createErrandJudge({
-    apiKey: "fixture",
-    fetch: (async (_url, opts) => {
-      names = JSON.parse(String(opts?.body)).questions.map(({ name }: { name: string }) => name);
-      const answers: Record<string, { choice: string; confidence: number }> = {
-        outcome: { choice: "answered", confidence: sure },
-        evidence: { choice: "turn_0", confidence: 1 },
-        gives_code_2: { choice: "yes", confidence: 0.6 },
-        commitment: { choice: "none", confidence: 1 },
-      };
-      return Response.json({
-        answers: names.map((name) => answers[name] ?? { choice: "no", confidence: 1 }),
-      });
-    }) as typeof fetch,
-  })({
-    goal: "Chiedi come si entra a mezzanotte",
-    onlyQuoted,
-    turns: [
-      { speaker: "venue", text: "C'è una cassettina accanto alla porta." },
-      { speaker: "assistant", text: "E il codice?" },
-      { speaker: "venue", text: "Tre uno otto, sei a posto così." },
-    ],
-  });
-  return { asked: names.filter((name) => name.startsWith("gives_code_")), result };
-};
-
-test("every venue turn with a code is found where only the venue's words count", async () => {
-  expect(await reviewOfCodes(true)).toMatchObject({
-    asked: ["gives_code_0", "gives_code_2"],
-    result: { verdict: "answered", codeTurns: [2] },
-  });
-  expect((await reviewOfCodes(true, 0.3)).result).toMatchObject({
-    verdict: "unverified",
-    codeTurns: [2],
-  });
-  const { asked, result } = await reviewOfCodes(false);
-  expect(asked).toEqual([]);
-  expect(result).not.toHaveProperty("codeTurns");
-});
-
 test("the wait for a call back is chosen by the review, and only where it is asked for", async () => {
   expect(await reviewOfCallback(true)).toMatchObject({
     asked: true,

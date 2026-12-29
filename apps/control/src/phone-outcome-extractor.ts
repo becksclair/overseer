@@ -757,27 +757,13 @@ export function conditionCandidates(
 const wordsOf = ({ text }: TranscriptTurn) => text.replace(/^[\s.,;…]+/u, "");
 
 /**
- * What was said on a call from this turn on, with nothing left out: a later "yes, exactly" can
- * confirm something else than the last number that a selection would show. It starts where both sides
- * had finished, because live transcription splits "La prenotazione non è confermata" anywhere, also
- * around a "sì", and it never starts with an answer without its question.
+ * The whole call in both sides' words. Any selection can turn its meaning round: a "yes, exactly" can
+ * confirm that a code has expired, and live transcription splits "La prenotazione non è confermata".
  */
-function quotesFrom(turns: readonly TranscriptTurn[], first: number): string {
-  const isFinished = (speaker: TranscriptTurn["speaker"], before: number) => {
-    const last = turns.findLast((turn) => turn.turnIndex < before && turn.speaker === speaker);
-    // Dots trail off.
-    return !last || /(?<![.…])[.!?]["”»\s]*$/u.test(last.text);
-  };
-  const isStart = ({ speaker, text, turnIndex }: TranscriptTurn) =>
-    /^["“«¿¡\s]*\p{Lu}/u.test(text) &&
-    isFinished("venue", turnIndex) &&
-    isFinished("assistant", turnIndex) &&
-    !(speaker === "venue" && turns[turnIndex - 1]?.speaker === "assistant");
-
-  const start = turns.findLastIndex((turn) => turn.turnIndex <= first && isStart(turn));
+function exchange(turns: readonly TranscriptTurn[]): string {
   let quotes = "";
   let speaker: TranscriptTurn["speaker"] | undefined;
-  for (const turn of turns.slice(Math.max(start, 0))) {
+  for (const turn of turns) {
     const text = quotes ? turn.text.trim() : wordsOf(turn);
     if (turn.speaker !== speaker)
       quotes += `${quotes && "” "}${turn.speaker === "venue" ? "Venue" : "Assistant"}: “${text}`;
@@ -1204,7 +1190,6 @@ export function extractSpeakerAttributedOutcome(
   /** Facts that the review found in the venue's words. They are quoted, not rewritten as fields. */
   const stated = review && review.verdict !== "unverified" ? review.stated : undefined;
   const statedKeys = requested.filter((key) => stated && Object.hasOwn(stated, key));
-  const statedTurns = new Set(statedKeys.map((key) => stated![key as StatedField]!));
   const missing: string[] = requested
     .filter(
       (key) =>
@@ -1409,24 +1394,13 @@ export function extractSpeakerAttributedOutcome(
       .join(" · ");
   }
 
-  /**
-   * Everything the review relied on in an Italian call, where no pattern reads a price, a time or a
-   * code. Without a review it is the last thing the venue said. Nothing may show only a part of the
-   * notes, because an earlier price or time must not stand without its correction.
-   */
-  const relied = new Set<number>();
-  if (isItalian && classification !== "failed" && classification !== "unanswered") {
-    for (const turn of [
-      ...(review?.supportingTurns ?? []),
-      ...selectedConditions.map((condition) => condition.turn),
-      ...statedTurns,
-      ...(review?.codeTurns ?? []),
-    ])
-      if (turns[turn]?.speaker === "venue") relied.add(turn);
-    if (evidence) relied.add(evidence.turnIndex);
-    const last = turns.findLast(({ speaker }) => speaker === "venue");
-    if (!relied.size && last) relied.add(last.turnIndex);
-  }
+  // No pattern reads a price, a time or a code in Italian, so the owner reads the call. Nothing may
+  // show only a part of the notes, where an old price could stand without its correction.
+  const isQuotedWhole =
+    isItalian &&
+    classification !== "failed" &&
+    classification !== "unanswered" &&
+    turns.some(({ speaker }) => speaker === "venue");
   // The open question has its own line in every summary, so notes never repeat it.
   const notesParts: string[] = [];
   const venueQuotes = (label = "Venue") => {
@@ -1437,9 +1411,9 @@ export function extractSpeakerAttributedOutcome(
     const quotes = (material.length ? material : venue.slice(-1)).map(wordsOf);
     return quotes.length ? `${label}: “${quotes.join("” · “")}”` : undefined;
   };
-  if (relied.size) {
+  if (isQuotedWhole) {
     if (verdict === "agreed") notesParts.push("The venue confirmed the requested action.");
-    notesParts.push(quotesFrom(turns, Math.min(...relied)));
+    notesParts.push(exchange(turns));
     if (verdict === "answered" && classification !== "uncertain")
       notesParts.push("Information only. No new commitment.");
     if (classification === "declined" && nothingAgreed)
