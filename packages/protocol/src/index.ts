@@ -763,6 +763,10 @@ export const androidEnrollmentExchangeSchema = z
   })
   .strict();
 
+/** Whether a phone lets the assistant read its texts or contacts, and if not, whose choice that is. */
+export const phoneAccessSchema = z.enum(["on", "off", "notAllowed"]);
+export type PhoneAccess = z.infer<typeof phoneAccessSchema>;
+
 export const enrolledAndroidDeviceSchema = z
   .object({
     deviceId: z.uuid(),
@@ -770,6 +774,9 @@ export const enrolledAndroidDeviceSchema = z
     status: z.enum(["active", "revoked"]),
     createdAt: z.iso.datetime({ offset: true }),
     revokedAt: z.iso.datetime({ offset: true }).optional(),
+    /** Only for a reader that asks for them. Absent when the phone never said. */
+    texts: phoneAccessSchema.optional(),
+    contacts: phoneAccessSchema.optional(),
   })
   .strict();
 

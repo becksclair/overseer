@@ -345,6 +345,7 @@ public class MainActivity extends BridgeActivity {
         if (SecureCredentialPlugin.hasStoredEnrollment(this)) {
             HandoffWorker.sync(this);
             CalendarChanges.sync(this);
+            MessageStoreChanges.sync(this);
             PhoneReading.syncLocation(this);
         }
         SecureCredentialPlugin.foregroundChanged(true, outcome.autoStart(), outcome.autoStart() ? outcome.id() : 0L);

@@ -151,8 +151,11 @@ import {
 import { LANES } from "./operator-lanes.ts";
 import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
 import { PhoneReadings } from "./phone-readings.ts";
+import { PhoneContacts } from "./phone-contacts.ts";
+import { PhoneTexts } from "./phone-texts.ts";
 import {
   fcmPhoneRefresh,
+  fcmPhoneTexts,
   fcmHandoffPush,
   fcmPhoneInboxPush,
   fcmPhoneLineWakePush,
@@ -1644,6 +1647,13 @@ async function startDaemon(
       (id) => phoneLineControl.deviceRole(id) !== "full_line",
       process.env.OVERSEER_FCM_PROJECT_ID
         ? fcmPhoneRefresh(process.env.OVERSEER_FCM_PROJECT_ID)
+        : undefined,
+    ),
+    phoneContacts: new PhoneContacts(ledger.database),
+    phoneTexts: new PhoneTexts(
+      ledger.database,
+      process.env.OVERSEER_FCM_PROJECT_ID
+        ? fcmPhoneTexts(process.env.OVERSEER_FCM_PROJECT_ID)
         : undefined,
     ),
     ownerConnections: (current) => [

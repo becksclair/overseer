@@ -40,7 +40,8 @@ import {
   SESSION_PLAN_UPDATE_TOOL_NAME,
 } from "./session-plan-store.ts";
 import { showInConversation } from "./show-files.ts";
-import { HEARD, placeOf } from "./source-facts.ts";
+import { WHAT_TEXTS_ARE } from "./phone-texts.ts";
+import { HEARD, NO_SMS, placeOf, sourceFacts } from "./source-facts.ts";
 import { standingTools } from "./standing-instructions.ts";
 import { t3WatchTools } from "./t3-watch-tools.ts";
 import { endVoiceCallToolName } from "./voice-call-tools.ts";
@@ -229,11 +230,31 @@ const NO_TOOLS =
 const OUT_OF_REACH =
   "It cannot reach the owner's calendar, mail, or notes. What this conversation does not already hold of them is unknown here, not empty.";
 // These clients offer no map actions. Typed requests get visit guidance after the device.
+/** What it hears of texts is the same for each of these turns, and has a test of its own. */
+const TEXTS = `${WHAT_TEXTS_ARE} ${NO_SMS}`;
 const factsOf = (deviceContext: string) => {
   const [, ...parts] = deviceContext.split("\n\n");
   if (parts[0] === controlPrompts("en").visitHours(false)) parts.shift();
-  return parts.join("\n\n");
+  return parts.join("\n\n").replace(` ${TEXTS}`, "");
 };
+
+const factsWith = (...tools: string[]) =>
+  sourceFacts({
+    tools: new Set(tools),
+    hadNoToolsBefore: false,
+    connected: { calendar: false, mail: false, notes: false },
+    workerReads: { files: false, notes: false },
+    listsInNotes: false,
+    usablePlugins: [],
+    voiceHas: [],
+    voiceAnswersCalendar: true,
+  });
+test("a turn that can look things up knows what the owner calls a text, and whether SMS are there", () => {
+  expect(factsWith("list_reminders")).toEndWith(TEXTS);
+  expect(factsWith("read_phone_texts")).toEndWith(WHAT_TEXTS_ARE);
+  expect(factsWith("read_phone_texts")).toContain("own tools (text messages)");
+  expect(factsWith()).not.toContain("SMS");
+});
 
 /** Asks one thing, typed or on a call, and returns what the Brain was told about its turn. */
 async function asked(

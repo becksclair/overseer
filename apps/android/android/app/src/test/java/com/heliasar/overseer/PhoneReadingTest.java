@@ -9,7 +9,7 @@ import org.junit.Test;
 public class PhoneReadingTest {
     @Test public void silentPushCarriesOnlyAnOpaqueWake() {
         String id = UUID.randomUUID().toString();
-        for (String kind : new String[]{"phoneLocation", "phoneCalendar"}) {
+        for (String kind : new String[]{"phoneLocation", "phoneCalendar", "phoneTexts"}) {
             assertEquals(kind, HandoffMessagingService.reading(Map.of(kind, id)));
             assertNull(HandoffMessagingService.reading(Map.of(kind, "a place")));
             assertNull(HandoffMessagingService.reading(Map.of(kind, id, "title", "meeting")));

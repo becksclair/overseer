@@ -5,6 +5,8 @@ export const SOURCE_KINDS = [
   "calendar",
   "notes",
   "whatsapp",
+  /** Text messages of the owner's phones. */
+  "texts",
   "mail",
   "contacts",
   "location",

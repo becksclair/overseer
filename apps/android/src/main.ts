@@ -48,6 +48,7 @@ import {
   MAX_ATTACHMENT_TOTAL_BYTES,
   type OwningClientSession,
   type ConversationSeen,
+  type PhoneAccess,
   type PhoneInboxItem,
   type PhoneInboxSnapshot,
   type ProblemReportRequest,
@@ -203,6 +204,11 @@ type EnrollmentStatus = {
   appVersion?: string;
 };
 type CallLocationPreferences = { enabled: boolean; permission: "precise" | "approximate" | "off" };
+type PhoneMessagesPreferences = {
+  /** Absent on a device that cannot receive texts. */
+  texts?: PhoneAccess;
+  contacts: PhoneAccess;
+};
 type CallMotionPreferences = { enabled: boolean; permission: "allowed" | "off" };
 type NativeBridge = {
   musicPlaybackAccess(options: { settings?: boolean }): Promise<{ enabled: boolean }>;
@@ -226,6 +232,12 @@ type NativeBridge = {
     enabled?: boolean;
     settings?: boolean;
   }): Promise<{ enabled: boolean; permission: "allowed" | "off" }>;
+  phoneMessages(options: {
+    texts?: boolean;
+    contacts?: boolean;
+    offer?: boolean;
+    settings?: boolean;
+  }): Promise<PhoneMessagesPreferences>;
   callMotion(options: {
     enabled?: boolean;
     offer?: boolean;
@@ -3194,6 +3206,42 @@ calendarPermission.addEventListener("click", () => {
   void configureCalendar({ settings: true }).catch(showError);
 });
 
+const messageSwitches = {
+  texts: $<HTMLInputElement>("#phone-texts-enabled"),
+  contacts: $<HTMLInputElement>("#phone-contacts-enabled"),
+};
+const messagesPermission = $<HTMLButtonElement>("#phone-messages-permission");
+async function configureMessages(options: Parameters<typeof Native.phoneMessages>[0] = {}) {
+  if (isIPad) return;
+  const { texts, contacts } = await Native.phoneMessages(options);
+  $("#phone-texts-label").hidden = $("#phone-texts-help").hidden = !texts;
+  messageSwitches.texts.checked = texts === "on";
+  messageSwitches.contacts.checked = contacts === "on";
+  const waiting = [
+    texts === "notAllowed" ? "text messages" : [],
+    contacts === "notAllowed" ? "contacts" : [],
+  ].flat();
+  messagesPermission.textContent = waiting.length
+    ? `Android has not allowed ${waiting.join(" and ")} yet`
+    : "Android permissions for texts and contacts";
+}
+for (const [kind, input] of Object.entries(messageSwitches))
+  input.addEventListener("change", () => {
+    const enabled = input.checked;
+    input.disabled = true;
+    void configureMessages({ [kind]: enabled })
+      .catch((error) => {
+        input.checked = !enabled;
+        showError(error);
+      })
+      .finally(() => {
+        input.disabled = false;
+      });
+  });
+messagesPermission.addEventListener("click", () => {
+  void configureMessages({ settings: true }).catch(showError);
+});
+
 const callMotionEnabled = $<HTMLInputElement>("#call-motion-enabled");
 const motionPermission = $<HTMLButtonElement>("#motion-permission");
 function renderCallMotion(value: CallMotionPreferences) {
@@ -3459,7 +3507,10 @@ async function displayApp(status: EnrollmentStatus | { pending: true }, paired =
     if (enrolled) openChat();
     finishInitialScreen();
   }
-  if (enrolled) void configureCalendar().catch(showError);
+  if (enrolled) {
+    void configureCalendar().catch(showError);
+    void configureMessages().catch(showError);
+  }
   if (isIPad) {
     appReady = true;
     if (!enrolled) return setSessionConnection();
@@ -3503,7 +3554,10 @@ async function displayApp(status: EnrollmentStatus | { pending: true }, paired =
     startBackgroundReads: () => {
       void Promise.all(startupBackgroundReads());
     },
-    offerNotifications: () => callAudio.offerNotifications(),
+    offerNotifications: async () => {
+      await callAudio.offerNotifications();
+      await configureMessages({ offer: true }).catch(showError);
+    },
     startAssistantVoice: assistantStarter(),
     discardCapture: discardScreen,
   });
@@ -4043,7 +4097,10 @@ void Native.addListener("foregroundReady", (event) => {
   deactivatePhoneInbox("Device resumed.");
   if (enrolled && thread.ready) void phoneInboxHost?.sync().then(phoneInboxOpener.run);
   if (enrolled) document.dispatchEvent(new CustomEvent("overseer-plugins-changed"));
-  if (enrolled) void configureCalendar().catch(showError);
+  if (enrolled) {
+    void configureCalendar().catch(showError);
+    void configureMessages().catch(showError);
+  }
   if (enrolled || !isIPad) void Native.callLocation({}).then(renderCallLocation).catch(showError);
   if (!isIPad) void Native.callMotion?.({}).then(renderCallMotion).catch(showError);
   if (enrolled && !isIPad) {

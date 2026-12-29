@@ -22,7 +22,7 @@ public final class HandoffMessagingService extends FirebaseMessagingService {
 
     static String reading(Map<String, String> data) {
         if (data.size() != 1) return null;
-        for (String key : new String[]{PhoneReading.CALENDAR, PhoneReading.LOCATION})
+        for (String key : new String[]{PhoneReading.CALENDAR, PhoneReading.LOCATION, PhoneTexts.SYNC})
             if (PhoneAction.validId(data.get(key))) return key;
         return null;
     }
@@ -36,12 +36,12 @@ public final class HandoffMessagingService extends FirebaseMessagingService {
             }
             return;
         }
+        boolean urgent = message.getPriority() == RemoteMessage.PRIORITY_HIGH;
         String operation = reading(data);
         if (operation != null) {
-            HandoffWorker.enqueue(this, operation, false);
+            HandoffWorker.enqueue(this, operation, urgent);
             return;
         }
-        boolean urgent = message.getPriority() == RemoteMessage.PRIORITY_HIGH;
         if (data.containsKey(KEY_PHONE_INBOX)) HandoffWorker.fetchInbox(this, urgent);
         else HandoffWorker.fetch(this, data.get(KEY_HANDOFF_ID), urgent);
     }

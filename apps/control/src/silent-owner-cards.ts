@@ -47,6 +47,8 @@ import { obsidianFindNotesToolName, obsidianReadNoteToolName } from "./obsidian-
 import { OP_LIST_ITEMS_TOOL_NAME, OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
 import { placeOutboundPhoneErrandToolName } from "./outbound-errand.ts";
 import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
+import { phoneContactsTool } from "./phone-contacts.ts";
+import { phoneTextsTool } from "./phone-texts.ts";
 import type {
   OwnCallOutcome,
   PhoneActionOpen,
@@ -81,6 +83,8 @@ const ONLY_READ: ReadonlySet<string> = new Set([
   "memory_recall",
   "read_phone_location",
   "read_phone_calendar",
+  phoneTextsTool.name,
+  phoneContactsTool.name,
   "read_errand_lists",
   "find_files",
   "read_file",

@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.content.pm.ResolveInfo;
 import androidx.annotation.NonNull;
 import androidx.core.app.NotificationCompat;
+import androidx.work.BackoffPolicy;
 import androidx.work.Constraints;
 import androidx.work.Data;
 import androidx.work.ExistingWorkPolicy;
@@ -26,6 +27,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 import okhttp3.OkHttpClient;
@@ -98,6 +100,8 @@ public final class HandoffWorker extends Worker {
             .setInputData(new Data.Builder().putString("operation", operation).putString("pairing", pairing)
                 .putBoolean("urgent", urgent).build())
             .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build());
+        // These wait for the computer for as long as it takes. Exponential delays grow to hours.
+        if (isKept(operation)) work.setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.SECONDS);
         if (urgent) {
             work.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST);
         }
@@ -122,6 +126,14 @@ public final class HandoffWorker extends Worker {
     private Result run(Context context, String operation, String pairing) {
         try {
             SecureCredentialPlugin.DeviceConfig device = SecureCredentialPlugin.config(context, pairing);
+            if (isKept(operation)) {
+                BooleanSupplier current = () -> !isStopped() && pairing.equals(SecureCredentialPlugin.pairing(context));
+                PhoneTexts.Transport computer =
+                    (path, method, body) -> request(Network.HTTP, device, DEVICE + path, method, body);
+                if (PhoneContacts.SYNC.equals(operation)) PhoneContacts.run(context, current, computer);
+                else PhoneTexts.run(context, operation, current, computer);
+                return Result.success();
+            }
             if (PhoneReading.CALENDAR.equals(operation) || PhoneReading.LOCATION.equals(operation)
                     || PhoneReading.LAST.equals(operation)) {
                 JSONObject update = PhoneReading.read(context, pairing, operation, getRunAttemptCount() == 0);
@@ -235,7 +247,14 @@ public final class HandoffWorker extends Worker {
         return false;
     }
 
+    /** Texts and contacts, which the computer keeps a copy of. */
+    private static boolean isKept(String operation) {
+        return PhoneTexts.SYNC.equals(operation) || PhoneTexts.ARRIVED.equals(operation)
+            || PhoneContacts.SYNC.equals(operation);
+    }
+
     private Result retryTransient() {
+        if (isKept(getInputData().getString("operation"))) return Result.retry();
         int attempts = INBOX.equals(getInputData().getString("operation")) ? INBOX_ATTEMPTS : 4;
         return getRunAttemptCount() < attempts ? Result.retry() : Result.failure();
     }
@@ -256,6 +275,9 @@ public final class HandoffWorker extends Worker {
     static void forgetPairing(Context context) {
         Network.HTTP.dispatcher().cancelAll();
         CalendarChanges.sync(context);
+        PhoneTexts.forget(context);
+        PhoneContacts.forget(context);
+        MessageStoreChanges.sync(context);
         PhoneReading.forget();
         clearDirections(context);
     }
