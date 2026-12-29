@@ -78,6 +78,7 @@ import {
 } from "./personal-lookup-subagent.ts";
 import {
   authorizeProposalByStandingPolicy,
+  CONTACT_RULE,
   formatPolicyPromptConstraints,
   hasPolicyLimits,
   isWithinBusinessHours,
@@ -1412,7 +1413,8 @@ function buildFallbackConstraints(
         ? "Si hace falta tomar una decisión, déjala pendiente para la clienta."
         : "Leave any decision for the owner.",
     ];
-  if (checkStatusRule.length) return [...checkStatusRule, nameRule, enquiryLimits];
+  if (checkStatusRule.length)
+    return [...checkStatusRule, nameRule, CONTACT_RULE[targetLanguage], enquiryLimits];
   const policyRules = formatPolicyPromptConstraints(options?.policy, targetLanguage);
   const earlierCallRule = !options.mayAlreadyStand
     ? []
@@ -1429,6 +1431,7 @@ function buildFallbackConstraints(
       ...checkStatusRule,
       ...earlierCallRule,
       nameRule,
+      CONTACT_RULE[targetLanguage],
       ...policyRules,
       "Nunca inventes preferencias, direcciones ni autorizaciones de pago no confirmadas.",
       "Si el local pide una alternativa no autorizada, un recargo inesperado o un dato crítico que falta, usa `escalate_to_owner`. Si solo te confirman el envío de la consulta, queda pendiente. Deja libre al local sin comprometerte ni prometer otra llamada.",
@@ -1439,6 +1442,7 @@ function buildFallbackConstraints(
     ...checkStatusRule,
     ...earlierCallRule,
     nameRule,
+    CONTACT_RULE[targetLanguage],
     ...policyRules,
     "Never invent unconfirmed preferences, addresses, or payment authorizations.",
     "If the venue asks for an unapproved substitution, unexpected fee, or missing critical detail, call `escalate_to_owner`. If all you have is a delivery receipt, the decision is pending. Let the venue go without committing or promising a callback.",
@@ -4854,7 +4858,7 @@ export class OutboundErrandOrchestrator {
         ? goalCallPrompt(
             options.goalGrant,
             target.targetLanguage,
-            mandate?.action === "transaction",
+            mandate?.action,
             options.purchase?.terms,
           )
         : options?.rehearsal
@@ -7618,7 +7622,7 @@ export class OutboundErrandOrchestrator {
           ? goalCallPrompt(
               grant.terms,
               target.targetLanguage,
-              !options.checkStatusFirst && errand.brief?.mandate?.action === "transaction",
+              options.checkStatusFirst ? "status" : errand.brief?.mandate?.action,
               purchase?.terms,
             )
           : buildFallbackConstraints(target.targetLanguage, officialBusiness, {

@@ -141,7 +141,12 @@ import { desktopWindowObservation } from "./mac-window-observation.ts";
 import { skyCuaClient, sweepSkyCuaObservations } from "./sky-cua-client.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
 import { watchWrittenFiles } from "./written-files.ts";
-import { controlListener, phoneErrandVault, StartupError } from "./daemon-config.ts";
+import {
+  controlListener,
+  personalReferenceVault,
+  phoneErrandVault,
+  StartupError,
+} from "./daemon-config.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
 import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
 import {
@@ -2099,7 +2104,7 @@ async function startDaemon(
       })
       .catch(() => undefined),
     configurePersonalReferenceRead(
-      vaultRoot,
+      personalReferenceVault(process.env),
       () => console.error("Personal Reference note reading is unavailable"),
       { asyncScrubber: phoneDataScrubber },
     )

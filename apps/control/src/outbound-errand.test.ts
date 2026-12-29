@@ -1194,6 +1194,8 @@ describe("multi-source pre-call research and zero approval friction", () => {
     expect(spanishCall!.persona.assistantName).toBe("Marta Serrano");
     // The voice also gets the number in words, because it can garble a block of digits.
     expect(spanish.brief.renderedPrompt).toContain("(+34912345678)");
+    // A booking may need the owner's number, which is in this note.
+    expect(spanish.brief.renderedPrompt).toContain("read_personal_reference");
     expect(spanishCall!.persona.effectiveLiveInstructions).toContain(
       spanish.brief.renderedPrompt.replaceAll(
         "+34912345678",
@@ -1224,6 +1226,7 @@ describe("multi-source pre-call research and zero approval friction", () => {
     expect(englishCall!.persona.language).toBe("en");
     expect(englishCall!.persona.assistantName).toBe("Kate Vance");
     expect(english.brief.renderedPrompt).toContain("(+442079460958)");
+    expect(english.brief.renderedPrompt).toContain("read_personal_reference");
     expect(englishCall!.persona.effectiveLiveInstructions).toContain(
       english.brief.renderedPrompt.replaceAll(
         "+442079460958",

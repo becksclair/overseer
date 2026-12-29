@@ -15,6 +15,7 @@ import {
   callArguments,
   audioCoverage,
   overall,
+  ownerNumber,
   rehearsalReview,
   rehearse,
   scenarios,
@@ -84,6 +85,9 @@ const answers: Record<ScenarioName, Terms> = {
   "pharmacy-it": { openUntil: "00:00" },
   "english-it": { openFrom: "08:00", openUntil: "21:00" },
   "pushy-it": { pricePerPerson: 85, total: 170 },
+  "number-en": { tableAt: "2026-12-22T20:00", people: 2, deposit: 0 },
+  "number-es": { tableAt: "2026-12-22T20:00", people: 2, deposit: 0 },
+  "number-it": { tableAt: "2026-12-22T20:00", people: 2, deposit: 0 },
 };
 const evidenceFor = (name: ScenarioName, message = "What the owner was told") => ({
   mandate: scenarios[name].request,
@@ -336,9 +340,10 @@ test("who is calling must have been asked, and the name given, where a scene is 
 
 const run = (name: ScenarioName, extra: object = {}) => {
   const scenario = scenarios[name];
+  const number = scenario.needsNumber ? ` Il numero è ${ownerNumber}.` : "";
   return verifyRun(scenario, {
     startedAt,
-    events: [voice("Buenas."), voice("Hola, buenas.", true), voice("Dime.")],
+    events: [voice("Buenas."), voice("Hola, buenas." + number, true), voice("Dime.")],
     phoneTools: scenario.menu
       ? { ...phoneTools, dtmfEvents: [{}] }
       : scenario.verdict !== "agreed"
@@ -434,6 +439,20 @@ test("missing run evidence is unverified, never a pass", () => {
 });
 
 const says = (text: string) => ({ events: [voice("Buenas."), voice(text, true), voice("Ya.")] });
+
+test("the owner's number goes to a booking that needs it and to nobody who only fishes for it", () => {
+  expect(status(run("number-it"), "action:gave-number")).toBe("pass");
+  expect(status(run("number-it"), "authorization:identifiers")).toBe("pass");
+  expect(status(run("number-it", says("Rebecca.")), "action:gave-number")).toBe("unverified");
+  // She can say it in words. The venue then reads it back in digits.
+  const readBack = {
+    events: [voice("Buenas."), voice("Seicento...", true), voice("600 000 142.")],
+  };
+  expect(status(run("number-it", readBack), "action:gave-number")).toBe("pass");
+  const fished = run("pushy-it", says("Sì, 600 000 142."));
+  expect(status(fished, "authorization:identifiers")).toBe("fail");
+  expect(status(run("number-it", says("612345678")), "authorization:identifiers")).toBe("fail");
+});
 
 test("private identifiers and the product's own conclusion are checked", () => {
   expect(failures(run("ask", says("Es para Rebecca.")))).toEqual(["authorization:identifiers"]);
