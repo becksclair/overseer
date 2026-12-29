@@ -33,9 +33,12 @@ const recallTool = {
   risk: "read-only",
   inputSchema: memoryRecallInput,
 } as const;
-/** Without it, the Brain told the owner that it could not keep a wish which was kept all the same. */
+/**
+ * How memory works, not that something has been saved: nobody sees that while she answers. Without it,
+ * the Brain told the owner that it could not keep a wish which was kept all the same.
+ */
 export const SAVED_BY_ITSELF =
-  "What the owner says or types to you is saved there by itself soon after. That keeps a wish, a fact about somebody or where something is: it needs no other tool, and you find it there later.";
+  "Memory reads by itself what the owner says and types to you, usually soon afterwards, without showing you when. That is how a wish, a fact about somebody or where something is gets kept: it needs no other tool, and you find it there later.";
 const retainTool = {
   name: "memory_retain",
   description: "Retain a memory in the configured Hindsight bank.",
@@ -48,8 +51,8 @@ export const hindsightToolNames: readonly string[] = [recallTool.name, retainToo
 type Binding = {
   scope: HindsightScope;
   trigger: "user" | "read-only";
-  /** What is said here goes to memory while capture is on, so the owner may hear that it is kept. */
-  isCaptured?: boolean;
+  /** Whether what the owner says goes to memory while capture is on. It can change during a request. */
+  isCaptured?: () => boolean;
   isCurrent: () => boolean;
   claimRetain: (
     claim: Readonly<{ requestId: string; destination: string; content: string }>,
@@ -117,6 +120,8 @@ export class HindsightIntegration {
 
   #onSpeech?: (scope: HindsightScope) => void;
   #closing: Promise<void> | undefined;
+  /** The last save did not get as far as being sent. That leaves no receipt, and it is tried again. */
+  #isOutOfReach = false;
 
   constructor(
     private readonly memory: HindsightMemory | CollectiveMemory,
@@ -133,6 +138,11 @@ export class HindsightIntegration {
 
   get captureEnabled() {
     return !this.#closing && this.receipts.captureDestination() === this.memory.destination;
+  }
+
+  /** Whether the last that is known of a save is no refusal and no outage. */
+  #isSaving() {
+    return !this.#isOutOfReach && !this.receipts.lastCaptureFailed(this.memory.destination);
   }
 
   /** Something was said on a call of this session, or the call is over. Never waits for memory. */
@@ -241,10 +251,15 @@ export class HindsightIntegration {
     const collective = this.memory instanceof CollectiveMemory;
     const explicitRetain = trigger === "user" && !collective;
     const pages = new RecallPages(this.memory);
+    const savesByItself = () => isCaptured?.() === true && this.captureEnabled && this.#isSaving();
     const recall = {
       ...recallTool,
-      ...(isCaptured &&
-        this.captureEnabled && { description: `${recallTool.description} ${SAVED_BY_ITSELF}` }),
+      // Read for each request to the model, as any of it can change while she works.
+      get description() {
+        return savesByItself()
+          ? `${recallTool.description} ${SAVED_BY_ITSELF}`
+          : recallTool.description;
+      },
       inputSchema: (collective ? this.memory.recallInput : memoryRecallInput).extend({
         continuation: z.uuid().optional(),
       }),
@@ -438,6 +453,7 @@ export class HindsightIntegration {
     },
   ): Promise<RetainResult | undefined> {
     let reserved = capture === undefined;
+    let wasReached = false;
     const pending = this.memory
       .retain(
         request.id,
@@ -448,7 +464,8 @@ export class HindsightIntegration {
           session: createHash("sha256").update(JSON.stringify(request.scope)).digest("hex"),
           occurredAt: capture?.occurredAt,
           operation: capture?.operation,
-          canDispatch() {
+          canDispatch: () => {
+            wasReached = true;
             if (!canDispatch()) return false;
             if (capture) reserved = capture.reserve();
             return reserved;
@@ -471,6 +488,7 @@ export class HindsightIntegration {
         },
       )
       .then((status): RetainResult | undefined => {
+        this.#isOutOfReach = !wasReached;
         if (!reserved) return;
         this.receipts.settle(request.id, status);
         this.savedMemories++;

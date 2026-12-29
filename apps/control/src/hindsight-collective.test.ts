@@ -8,10 +8,9 @@ import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { collectiveSettings, type CollectiveFetch } from "./hindsight-collective.ts";
-import { SAVED_BY_ITSELF, type HindsightIntegration } from "./hindsight-capture.ts";
+import { SAVED_BY_ITSELF } from "./hindsight-capture.ts";
 import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
 import { HindsightMemory } from "./hindsight-memory.ts";
-import { startTypedWork } from "./typed-work-fixture.ts";
 import { hindsightProfile, linuxHindsightProfile } from "./hindsight-profile.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import { claimLine } from "./claim-line.ts";
@@ -321,6 +320,54 @@ test("an offline Collective backs off, then a fresh turn wakes the pending captu
   }
 });
 
+test("what she hears of memory leaves out that it saves while a refusal or an outage is known", async () => {
+  using source = setup();
+  const operation_id = crypto.randomUUID();
+  let status: "completed" | "refused" | "offline" = "refused";
+  const open = () =>
+    configureHindsight(
+      source.ledger.database,
+      development,
+      fail,
+      "development",
+      async (url, init) => {
+        if (status === "offline") return new Response(null, { status: 503 });
+        if (url.endsWith("/identity")) return Response.json({ ...identity, role: "capture" });
+        if (!url.endsWith("/retain"))
+          return Response.json({ bank_id: bank, operation_id, terminal: true, status });
+        const document_ids = JSON.parse(String(init.body)).items.map(
+          (item: { document_id: string }) => item.document_id,
+        );
+        return Response.json({ bank_id: bank, operation_id, document_ids }, { status: 202 });
+      },
+    )!;
+  let memory = open();
+  let [recall] = memory.bind({ ...binding, isCaptured: () => true }).tools;
+  const say = async (text: string, now: typeof status) => {
+    status = now;
+    source.commit(text);
+    await memory.capture(
+      scope,
+      (_, after, limit) => source.read(after, limit),
+      () => true,
+    );
+    return recall!.description.includes(SAVED_BY_ITSELF);
+  };
+  expect(recall!.description).toContain(SAVED_BY_ITSELF);
+
+  expect(await say("A yarn bowl", "refused")).toBe(false);
+  await memory.close();
+  memory = open();
+  [recall] = memory.bind({ ...binding, isCaptured: () => true }).tools;
+  expect(recall!.description).not.toContain(SAVED_BY_ITSELF);
+
+  expect(await say("The northern lights", "completed")).toBe(true);
+  expect(await say("The spare key", "offline")).toBe(false);
+  // The one that waited is saved as well, with the next.
+  expect(await say("No nuts", "completed")).toBe(true);
+  await memory.close();
+});
+
 test("invalid Collective queries are denied before grant checks, not reported as outages", async () => {
   using source = setup();
   let requests = 0;
@@ -373,7 +420,7 @@ test.each([
     memory.capture(scope, (_, after, limit) => source.read(after, limit), binding.isCurrent),
   ).rejects.toThrow("Collective memory settings");
   expect(memory.captureEnabled).toBe(false);
-  expect(memory.bind({ ...binding, isCaptured: true }).tools[0]!.description).not.toContain(
+  expect(memory.bind({ ...binding, isCaptured: () => true }).tools[0]!.description).not.toContain(
     SAVED_BY_ITSELF,
   );
   expect(paths).toEqual(["/overseer/ext/overseer/v1/identity"]);
@@ -457,7 +504,7 @@ test("same logical alias and endpoint, independent destinations, no backfill or 
   expect(receipts.cursor(scope)).toBe(1);
   expect(dev.bind(binding).tools.map((t) => t.name)).toEqual(["memory_recall"]);
   expect(dev.bind(binding).tools[0]!.description).not.toContain(SAVED_BY_ITSELF);
-  expect(dev.bind({ ...binding, isCaptured: true }).tools[0]!.description).toContain(
+  expect(dev.bind({ ...binding, isCaptured: () => true }).tools[0]!.description).toContain(
     SAVED_BY_ITSELF,
   );
   commit("New question");
@@ -1759,22 +1806,4 @@ describe("a reply with outside sources", () => {
       [mira, { kind: "whatsapp", isCarried: true }],
     ]);
   });
-});
-
-test("the Brain hears that memory saves by itself only where what is said goes to memory", async () => {
-  const captured: unknown[] = [];
-  const work = await startTypedWork({
-    hindsight: {
-      bind(given: Parameters<HindsightIntegration["bind"]>[0]) {
-        captured.push(given.isCaptured);
-      },
-      spoke() {},
-    } as unknown as HindsightIntegration,
-  });
-  const owner = await work.owner("desk");
-  await owner.say("wish", "I'd love a yarn bowl for my birthday.", [], []);
-  expect(new Set(captured.splice(0))).toEqual(new Set([true]));
-  work.ledger.conversation.withhold("desk");
-  await owner.say("nuts", "Remember that Ines can't have nuts.", [], []);
-  expect(new Set(captured)).toEqual(new Set([false]));
 });
