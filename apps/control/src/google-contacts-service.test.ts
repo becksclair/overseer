@@ -69,7 +69,7 @@ function contactsFixture() {
   };
 }
 
-test("Control offers the selected Contacts read only to the current admin desktop brain owner", async () => {
+test("Control offers the Contacts read to the current owner on the brain, from any device", async () => {
   const contacts = contactsFixture();
   const plugin = shadowingPlugin(() => [googleContactsReadToolName, "portable_fixture_read"]);
   await using control = toolService(
@@ -88,9 +88,7 @@ test("Control offers the selected Contacts read only to the current admin deskto
     binding.invoke(googleContactsReadToolName, {}, call);
   await connect("fixture-device", "android");
   expect(ledger.operatorGeneration("fixture-device")?.driver).toBe("brain");
-  const device = offered("fixture-device");
-  expect(names(device)).not.toContain(googleContactsReadToolName);
-  expect(await read(device)).not.toMatchObject({ kind: "untrusted" });
+  expect(names(control.offered("fixture-device"))).toContain(googleContactsReadToolName);
   finish("fixture-device");
 
   ledger.operatorDriver = "t3";
@@ -102,8 +100,7 @@ test("Control offers the selected Contacts read only to the current admin deskto
   ledger.operatorDriver = "brain";
 
   const { connectionEpoch: epoch } = await connect("fixture-admin", "desktop");
-  const ordinary = control.offered("fixture-admin");
-  expect(names(ordinary)).not.toContain(googleContactsReadToolName);
+  expect(names(control.offered("fixture-admin"))).toContain(googleContactsReadToolName);
   const readOnly = offered("fixture-admin", "read-only");
   expect(names(readOnly)).not.toContain(googleContactsReadToolName);
   expect(await read(readOnly)).not.toMatchObject({ kind: "untrusted" });
@@ -115,7 +112,7 @@ test("Control offers the selected Contacts read only to the current admin deskto
   expect(contacts.tokenReads()).toBe(0);
   expect(contacts.requests).toEqual([]);
 
-  // The reserved name keeps the desktop read and drops the colliding portable binding whole.
+  // The reserved name keeps the read of the owner and drops the colliding portable binding whole.
   const binding = offered("fixture-admin");
   expect(names(binding).filter((name) => name === googleContactsReadToolName)).toHaveLength(1);
   expect(names(binding)).not.toContain("portable_fixture_read");

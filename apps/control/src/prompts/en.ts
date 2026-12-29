@@ -17,7 +17,6 @@ export interface ControlPrompts {
   readonly noDeviceBrain: string;
   readonly noDeviceOther: string;
   readonly surfaceAndroidPhone: string;
-  readonly surfaceMac: string;
   readonly surfaceDesktop: string;
   readonly surfaceIpad: string;
   readonly surfaceWatch: string;
@@ -35,9 +34,10 @@ export interface ControlPrompts {
     delivery: string,
     clock: string,
   ) => string;
-  readonly directionsMacMaps: string;
+  readonly directionsComputer: string;
   readonly directionsWrist: string;
   readonly directionsDefault: string;
+  readonly phoneFallback: string;
   readonly nearbyPlaces: string;
   readonly visitHours: (hasMaps: boolean) => string;
   readonly androidIntents: string;
@@ -432,7 +432,6 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceOther:
     "Overseer has no current conversation device. A device action needs a connected owner.",
   surfaceAndroidPhone: "Android phone",
-  surfaceMac: "Mac (macOS)",
   surfaceDesktop: "desktop computer",
   surfaceIpad: "iPad (iPadOS)",
   surfaceWatch: "Wear OS watch (paired Android phone)",
@@ -457,11 +456,13 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     `Local date and time now: ${formatted}${zone ? ` (${zone}, ${offset})` : ""}.${until.map(({ at, hours, minutes }) => ` Until ${at} it is ${hours} h ${minutes} min.`).join("")} This is only for you to know.`,
   conversationDeviceIdentity: (surface, detail, delivery, clock) =>
     `Overseer conversation device: ${surface}.${detail}${delivery}${clock}`,
-  directionsMacMaps:
-    "For walking directions on this Mac, default to Google Maps in the browser. Use the native Apple Maps app when requested. Only send walking directions to the enrolled Android phone when explicitly asked. Report queued directions as pending. Say the notification is ready to tap only after the phone confirms posting it.",
+  directionsComputer:
+    "For walking directions on this computer, default to Google Maps in the browser. On a Mac, use the native Apple Maps app when requested. To have walking directions on their Android phone when they ask for them there, call send_walking_directions_to_phone. Report queued directions as pending. Say the notification is ready to tap only after the phone confirms posting it.",
   directionsWrist: "The paired phone handles supported device actions when available.",
   directionsDefault:
     "For directions, use the current device when it supports the requested action.",
+  phoneFallback:
+    " What the device surely could not open goes to their paired phone by itself, and the result says so.",
   nearbyPlaces:
     " For the nearest business or a place near me, use Overseer’s find_nearby_place without a center so the device supplies a fresh fix. Use a center when the user names a different search area. For directions to a search result, call walk_to_place with its placeId. For another way of travelling, or to show a place on the map, call open_map.",
   visitHours: (hasMaps) =>
