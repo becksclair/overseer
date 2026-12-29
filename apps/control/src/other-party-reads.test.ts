@@ -3,7 +3,7 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import { connectedReads } from "./connected-reads.ts";
 import { combineOperatorToolBindings } from "./external-phone-policy.ts";
-import { followAddresses, readsOnCall } from "./other-party-reads.ts";
+import { followAddresses, toolsOnCall } from "./other-party-reads.ts";
 import { WebAddresses } from "./public-web-verify.ts";
 import { pluginSources } from "./source-labels.ts";
 
@@ -30,7 +30,7 @@ const reads = (own: OperatorToolBinding, others?: OperatorToolBinding) =>
   followAddresses(
     combineOperatorToolBindings([
       others,
-      readsOnCall({
+      toolsOnCall({
         own,
         web,
         scrub: async (text) => text.replaceAll(PHRASE, "[REDACTED]"),
@@ -84,23 +84,25 @@ test("a source that carries secrets is not read, and one cannot take the name of
   expect(await reads(vault).invoke("read_vault", {}, call)).toMatchObject({ kind: "denied" });
 
   const asked: unknown[] = [];
-  const connected = source("read_connected_app", (args) => asked.push(args));
-  const args = { plugin: "onepassword", server: "onepassword", tool: "read_item" };
-  expect(await reads(connected).invoke("read_connected_app", args, call)).toMatchObject({
-    kind: "denied",
-  });
+  const asks = (name: string, args: unknown) =>
+    reads(source(name, (given) => asked.push(given))).invoke(name, args, call);
+  const item = { plugin: "onepassword", server: "onepassword", tool: "read_item" };
+  expect(await asks("read_connected_app", item)).toMatchObject({ kind: "denied" });
+  const job = { task: "Look it up", plugins: ["fastmail-mcp", "onepassword"] };
+  expect(await asks("spawn_agent", job)).toMatchObject({ kind: "denied" });
   // Its server never hears of it.
   expect(asked).toEqual([]);
 
-  const servers = ["fastmail-mcp", "onepassword"].map((plugin) => ({ plugin, server: plugin }));
-  const apps = source("list_connected_reads", () => ({
-    kind: "untrusted",
-    source: "daemon",
-    data: { servers },
-  }));
-  expect(await reads(apps).invoke("list_connected_reads", {}, call)).toMatchObject({
-    data: { servers: [servers[0]] },
-  });
+  const given = {
+    servers: ["fastmail-mcp", "onepassword"].map((plugin) => ({ plugin, server: plugin })),
+    plugins: ["fastmail-mcp", "onepassword"].map((name) => ({ name })),
+  };
+  for (const list of ["list_connected_reads", "list_plugins"]) {
+    const apps = source(list, () => ({ kind: "untrusted", source: "daemon", data: given }));
+    expect(await reads(apps).invoke(list, {}, call)).toMatchObject({
+      data: { servers: [given.servers[0]], plugins: [given.plugins[0]] },
+    });
+  }
 
   expect(reads(source("end_phone_call", () => 1)).tools.map(({ name }) => name)).toEqual([
     "public_web_fetch",
@@ -120,15 +122,24 @@ test.each([
   });
   const args = { plugin, server: plugin, tool: "observe" };
   expect(await reads(connected).invoke("read_connected_app", args, call)).toMatchObject({ kind });
+  // Nor does a helper get it.
+  const helpers = source("spawn_agent", (job) => {
+    asked.push(job);
+    return answer;
+  });
+  const job = { message: "Look at it", plugins: [plugin] };
+  expect(await reads(helpers).invoke("spawn_agent", job, call)).toMatchObject({ kind });
   // One that is closed never hears of it.
   const isOpen = kind === "untrusted";
-  expect(asked).toEqual(isOpen ? [args] : []);
+  expect(asked).toEqual(isOpen ? [args, job] : []);
 
-  const servers = [{ plugin, server: plugin }];
-  const apps = source("list_connected_reads", () => ({ ...answer, data: { servers } }));
-  expect(await reads(apps).invoke("list_connected_reads", {}, call)).toMatchObject({
-    data: { servers: isOpen ? servers : [] },
-  });
+  const listed = { servers: [{ plugin, server: plugin }], plugins: [{ name: plugin }] };
+  for (const list of ["list_connected_reads", "list_plugins"]) {
+    const apps = source(list, () => ({ ...answer, data: listed }));
+    expect(await reads(apps).invoke(list, {}, call)).toMatchObject({
+      data: isOpen ? listed : { servers: [], plugins: [] },
+    });
+  }
 });
 
 test("she still remembers what the owner once showed her", async () => {

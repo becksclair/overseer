@@ -330,8 +330,13 @@ describe("the passphrase comes while she speaks", () => {
 });
 
 /** The call has ended, and with it all that it left. Only the report of it is in the inbox. */
-async function over(at: Awaited<ReturnType<typeof incoming>>, report: object) {
-  expect(at.work.runtime.canHoldWorkerResults(at.sessionId)).toBe(false);
+async function over(
+  at: Awaited<ReturnType<typeof incoming>>,
+  report: object,
+  { workers = 0 } = {},
+) {
+  // What a worker of the call found is held until the call is over.
+  expect(at.work.runtime.canHoldWorkerResults(at.sessionId)).toBe(workers > 0);
   at.hear("The proofs come on Thursday.", 3_000);
   at.says("I'll note that.", 6_000);
   await at.hang();
@@ -344,7 +349,7 @@ async function over(at: Awaited<ReturnType<typeof incoming>>, report: object) {
   expect(inbox(at)).toMatchObject([{ kind: "call_summary", state: "unread", ...report }]);
   expect(at.screen.shown()).toEqual({ open: [], withheld: [], decided: [] });
   expect(at.work.notes).toEqual([]);
-  expect(at.work.workers).toEqual([]);
+  expect(at.work.workers).toHaveLength(workers);
 }
 
 describe("a call that nobody unlocked", () => {
@@ -362,9 +367,14 @@ describe("a call that nobody unlocked", () => {
     const at = await incoming({ jobAlertTiming: SOON }, false, "+12025550177");
     await at.ask("Write to Nora.", [write(TEXT)]);
     await until(() => at.finished() === 1);
-    await over(at, {
-      priority: "high",
-      summary: expect.stringContaining("Caller: The proofs come on Thursday."),
-    });
+    await over(
+      at,
+      {
+        priority: "high",
+        summary: expect.stringContaining("Caller: The proofs come on Thursday."),
+      },
+      // She may start one there too. It shows and sends nothing here.
+      { workers: 1 },
+    );
   });
 });

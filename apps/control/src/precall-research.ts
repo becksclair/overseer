@@ -124,8 +124,8 @@ export function compareProvenancedFactsDeterministically(
 // Constants & Helpers
 // ============================================================================
 
-export const DEFAULT_PRECALL_PER_SOURCE_TIMEOUT_MS = 4_500;
-export const DEFAULT_PRECALL_TOTAL_TIMEOUT_MS = 8_000;
+export const DEFAULT_PRECALL_PER_SOURCE_TIMEOUT_MS = 10_000;
+export const DEFAULT_PRECALL_TOTAL_TIMEOUT_MS = 15_000;
 export const DEFAULT_PRECALL_HINDSIGHT_VENUE_TIMEOUT_MS = 2_000;
 
 const MAX_SNIPPET_CHARS = 600;
@@ -309,6 +309,8 @@ export type PreCallRawHit = {
   address?: string;
   observedAt?: string;
   verifiedBy?: string;
+  /** A place that was found under another name than the one looked for. */
+  isOtherName?: boolean;
 };
 
 export type PreCallSourceFn = (
@@ -440,6 +442,10 @@ export type PreCallResearchResult = Readonly<{
   sourcesSkipped: readonly string[];
   sourcesAborted: readonly string[];
   sourcesFailed: readonly Readonly<{ sourceId: string; reason: string }>[];
+  /** Every source that was asked and gave no answer, and why. One that was not needed is none. */
+  sourcesUnread: readonly Readonly<{ sourceId: string; reason: string }>[];
+  /** Places of another name, if there was none of the name looked for. Nothing is taken from them. */
+  otherPlaces: readonly PreCallRawHit[];
   /** All extracted facts merged in strict deterministic priority order regardless of resolution order. */
   allFacts: readonly ProvenancedFact<string>[];
   synthesizerInvoked: boolean;
@@ -1087,8 +1093,8 @@ async function ingestPublicWebHits(
  *   immediately when trusted fresh venue + phone (+ usual order if requested) are already satisfied.
  * - **Stage 1 (Concurrent Independent Lookups)**: resolves venue name fast (with tight 2s
  *   Hindsight budget if needed), then runs all independent sources concurrently via
- *   `Promise.allSettled` with per-source `AbortController` timeouts (4.5s) and a bounded total
- *   deadline (8s), cancelling unneeded stragglers cleanly and merging in strict deterministic
+ *   `Promise.allSettled` with per-source `AbortController` timeouts (10s, as the memory can take 6s)
+ *   and a bounded total deadline (15s), cancelling unneeded stragglers cleanly and merging in strict deterministic
  *   priority order regardless of promise completion order.
  */
 export async function runFastPreCallResearch(
@@ -1120,6 +1126,8 @@ export async function runFastPreCallResearch(
   const sourcesSkipped: string[] = [];
   const sourcesAborted: string[] = [];
   const sourcesFailed: { sourceId: string; reason: string }[] = [];
+  const unneeded = new Set<string>();
+  const otherPlaces: PreCallRawHit[] = [];
 
   // --------------------------------------------------------------------------
   // Stage 0: Scrub Owner Input + Canonical Obsidian Index/Note/Scoped Prefs
@@ -1433,6 +1441,13 @@ export async function runFastPreCallResearch(
       sourcesSkipped,
       sourcesAborted: [...new Set(sourcesAborted)].toSorted(),
       sourcesFailed: sourcesFailed.toSorted((a, b) => a.sourceId.localeCompare(b.sourceId)),
+      sourcesUnread: [
+        ...sourcesFailed,
+        ...[...new Set(sourcesAborted)]
+          .filter((sourceId) => !unneeded.has(sourceId))
+          .map((sourceId) => ({ sourceId, reason: "It did not answer in time." })),
+      ].toSorted((a, b) => a.sourceId.localeCompare(b.sourceId)),
+      otherPlaces,
       allFacts,
       synthesizerInvoked,
     };
@@ -1632,7 +1647,10 @@ export async function runFastPreCallResearch(
         id: "places",
         run: async (sig) => {
           const localBuckets = createEmptyBuckets();
-          const hits = await placesFn(query, sig);
+          const found = await placesFn(query, sig);
+          const hits = found.filter((hit) => !hit.isOtherName);
+          // Beside the very place that was asked for, others are no help, even if it has no number.
+          if (!hits.length) otherPlaces.push(...found);
           const locations = new Set(
             hits.flatMap((hit) => (hit.address ? [normalizeComparisonText(hit.address)] : [])),
           );
@@ -1899,6 +1917,7 @@ export async function runFastPreCallResearch(
       for (const pendingId of ["email", "whatsapp"] as const) {
         const controller = activeControllers.get(pendingId);
         if (controller && !controller.signal.aborted) {
+          unneeded.add(pendingId);
           controller.abort(
             new SourceAbortError(`Cancelled unverified messaging straggler ${pendingId}`),
           );

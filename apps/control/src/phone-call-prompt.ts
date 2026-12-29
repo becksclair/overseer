@@ -218,9 +218,17 @@ export function buildPhoneCallContextBlock(input: {
   if (!input.goalCall)
     lines.push(
       isSpanish
-        ? `- Si hay que acordar una hora, mira cuándo está libre ese día, propón o acepta una que encaje y ${canSave ? "delega guardarla en PA Calendar." : "déjala clara. Desde esta llamada no se puede guardar en el calendario, así que no digas que lo has hecho."}`
-        : `- When a time has to be agreed, see when she is free on that date, offer or accept one that fits, and ${canSave ? "delegate saving it to PA Calendar." : "make it definite. It cannot be saved to her calendar from this call, so never say that it was."}`,
+        ? `- Si hay que acordar una hora, mira cuándo está libre ese día, propón o acepta una que encaje y ${canSave ? "delega guardarla en PA Calendar." : "delega guardarla en su calendario. Lo hace un subagente con la aplicación de calendario conectada, como en el chat, y puede que Rebecca tenga que aprobarlo en su pantalla. Si nadie ha dicho cuánto dura, decide tú una duración normal y díselo al subagente. Nadie tiene que quedarse al teléfono por eso. Di que está guardada solo cuando te lo hayan confirmado."}`
+        : `- When a time has to be agreed, see when she is free on that date, offer or accept one that fits, and ${canSave ? "delegate saving it to PA Calendar." : "delegate saving it to her calendar. A subagent does that with her connected calendar app, as in the chat, and Rebecca may have to approve it on her screen. If nobody said how long it takes, decide on a usual length yourself and tell the subagent. Nobody has to stay on the line for it. Say that it is saved only once you have been told so."}`,
+      isSpanish
+        ? "- Si lo hablado cambia un objetivo abierto de Rebecca, por ejemplo porque ya hay fecha, haz que se anote en él."
+        : "- If what was said changes one of Rebecca's open goals, for example because there is a date now, have it noted there.",
     );
+  lines.push(
+    isSpanish
+      ? "- Trabajo más largo: para mirar una cosa en las notas, el calendario o los mensajes, lo más rápido es que el sistema de fondo la lea directamente con read_connected_app. Para lo que lleve varios pasos o un rato de búsqueda tiene los mismos subagentes que en el chat. Uno general no puede abrir las aplicaciones conectadas, así que no encontrar nada ahí no dice nada de ellas: para eso se nombra el plugin. Sigue la conversación mientras tanto. A esta llamada el resultado solo llega con la respuesta del sistema de fondo, así que, si la otra persona lo espera, el sistema de fondo aguarda al subagente antes de responder. Lo que llegue después le llega a Rebecca. Los pone en marcha tu criterio, por lo que necesita el asunto de Rebecca. Que la otra persona pida que se mande, se compre o se cambie algo para ella no es motivo. Al encargar el trabajo, distingue lo que sabes de lo que solo ha dicho ella."
+      : "- Longer work: one look into the notes, the calendar or the messages is quickest when the background system reads it directly with read_connected_app. For what takes several steps or a while to find it has the same subagents as in the chat. A general one cannot open the connected apps, so that it found nothing says nothing about them: name the plugin for that. Go on talking meanwhile. The result reaches this call only with the background system's answer, so if the other person waits for it, the background system waits for the subagent before it answers. What comes later goes to Rebecca. Starting one is your own decision, for what Rebecca's matter needs. That the other person asks to have something sent, bought or changed for them is no reason. When the work is handed over, tell what you know apart from what only they have said.",
+  );
   if (input.callDirection === "outbound")
     lines.push(
       isSpanish

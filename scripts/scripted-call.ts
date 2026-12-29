@@ -74,8 +74,10 @@ export async function startCall(options: {
   direction: "inbound" | "outbound";
   /** What she places the call for. */
   brief?: string | undefined;
+  /** The session has had a call before. */
+  isNext?: boolean | undefined;
 }) {
-  const { origin, controlToken, sessionId, direction: callDirection, brief } = options;
+  const { origin, controlToken, sessionId, direction: callDirection, brief, isNext } = options;
   const authorization = `Bearer ${controlToken}`;
   const Socket = WebSocket as unknown as new (
     url: string,
@@ -85,6 +87,7 @@ export async function startCall(options: {
   const socket = new Socket(`${origin.replace("http", "ws")}/v1/control`, {
     headers: { authorization },
   });
+  let ended = 0;
   const epoch = Promise.withResolvers<number>();
   const voice = Promise.withResolvers<{ callId: string }>();
   const phoneCall = {
@@ -95,13 +98,22 @@ export async function startCall(options: {
   };
   socket.addEventListener("open", () =>
     socket.send(
-      JSON.stringify({ type: "start", provider: "openai", owner: "desktop", ...phoneCall }),
+      JSON.stringify({
+        type: isNext ? "resume" : "start",
+        provider: "openai",
+        owner: "desktop",
+        ...phoneCall,
+      }),
     ),
   );
   socket.addEventListener("message", ({ data }) => {
     const message = JSON.parse(String(data));
     if (message.type === "session") epoch.resolve(message.connectionEpoch);
-    if (message.type === "session.call") voice.resolve(message.call);
+    // A resumed session first tells of the call before.
+    if (message.type === "session.call" && message.call.endedAt === null)
+      voice.resolve(message.call);
+    if (message.type === "event" && /^Task(Completed|Failed|Cancelled)$/u.test(message.event.type))
+      ended += 1;
     if (message.type === "error") epoch.reject(new Error(JSON.stringify(message)));
   });
   const connectionEpoch = await arrival(epoch.promise, "the call session");
@@ -116,6 +128,8 @@ export async function startCall(options: {
   const { callId } = await arrival(voice.promise, "the voice of the call");
   return {
     callId,
+    /** How many requests of the call have ended. */
+    ended: () => ended,
     async hangUp() {
       await calls("DELETE", {});
       socket.close();
@@ -130,28 +144,45 @@ export async function scriptedCall(options: {
   line: ReturnType<typeof startLine>;
   model: ReturnType<typeof startCodexSseFixture>;
   direction: "inbound" | "outbound";
+  /** Tells this call from another one of the same direction. */
+  name?: string;
+  isNext?: boolean;
 }) {
   const { line, model, direction } = options;
-  const { callId } = await startCall({ ...options, sessionId: `fixture-${direction}` });
+  const { callId, ended, hangUp } = await startCall({
+    ...options,
+    sessionId: `fixture-${direction}${options.name ?? ""}`,
+  });
 
   // Each request has the earlier results of the call in front of it too.
   let results = 0;
-  return async (tool: string, args: Record<string, unknown> = {}) => {
+  /** Has the thinking part begin with a tool, and does not wait for what comes of it. */
+  const begin = async (tool: string, args: Record<string, unknown> = {}) => {
     const before = model.requests.length;
     model.callNext(tool, args);
     await line.handOver(callId, `Could you look at ${tool} for me?`);
     await until(() => model.requests.length > before, `the request for ${tool}`);
+    return before;
+  };
+  const call = async (tool: string, args: Record<string, unknown> = {}) => {
+    const over = ended();
+    const before = await begin(tool, args);
     const asked = performance.now();
     const answered = await until(
       () =>
-        model.requests.slice(before).findLast(({ toolOutputs }) => toolOutputs.length > results),
+        model.requests
+          .slice(before)
+          // One of its subagents has other tools.
+          .findLast(
+            ({ toolOutputs, tools }) => toolOutputs.length > results && tools.includes(tool),
+          ),
       `${tool} on the ${direction} call`,
     );
+    const ms = performance.now() - asked;
     results = answered.toolOutputs.length;
-    return {
-      tools: answered.tools,
-      output: answered.toolOutputs.at(-1)!,
-      ms: performance.now() - asked,
-    };
+    // Handed over while this one is about to end, the next would go to work that is no longer there.
+    await until(() => ended() > over, `the end of the request for ${tool}`);
+    return { tools: answered.tools, output: answered.toolOutputs.at(-1)!, ms };
   };
+  return Object.assign(call, { begin, ended, hangUp });
 }

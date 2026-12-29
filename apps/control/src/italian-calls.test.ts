@@ -129,18 +129,26 @@ test("she is told about her call in Italian, without Marta's or Kate's rules", (
 });
 
 test.each(["it-IT", "es-ES", "en"] as const)(
-  "a call in %s is told what it can look up, and saves a time only where it can",
+  "a call in %s is told what it can look up, and who saves a time that was agreed",
   (locale) => {
     const words = {
-      "it-IT": ["Cosa puoi consultare", "non si può salvare in agenda", "I codici usa e getta"],
+      "it-IT": [
+        "Cosa puoi consultare",
+        "Lo fa un subagente con l'app di calendario",
+        "I codici usa e getta",
+      ],
       "es-ES": [
         "Lo que puedes consultar",
-        "no se puede guardar en el calendario",
+        "Lo hace un subagente con la aplicación de calendario",
         "Los códigos de un solo uso",
       ],
-      en: ["What you can look up", "cannot be saved to her calendar", "One-time codes"],
+      en: [
+        "What you can look up",
+        "A subagent does that with her connected calendar app",
+        "One-time codes",
+      ],
     } as const;
-    const [reads, unsaved, codes] = words[locale];
+    const [reads, bySubagent, codes] = words[locale];
     for (const callDirection of ["inbound", "outbound"] as const)
       for (const canSaveToCalendar of [true, false])
         for (const goalCall of [true, false]) {
@@ -153,7 +161,7 @@ test.each(["it-IT", "es-ES", "en"] as const)(
           });
           expect(rules).toContain(reads);
           expect(rules.includes("PA Calendar")).toBe(canSaveToCalendar && !goalCall);
-          expect(rules.includes(unsaved)).toBe(!canSaveToCalendar && !goalCall);
+          expect(rules.includes(bySubagent)).toBe(!canSaveToCalendar && !goalCall);
           expect(rules.includes(codes)).toBe(callDirection === "inbound");
         }
   },

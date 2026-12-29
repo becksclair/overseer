@@ -578,7 +578,7 @@ async function ffmpeg(...args: string[]) {
 }
 
 /** Everything the listener gets. The scenario, the changes and the checks stay out of it. */
-async function listenerPacket(
+export async function listenerPacket(
   directory: string,
   wav: Uint8Array,
   {

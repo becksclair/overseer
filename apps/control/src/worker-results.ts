@@ -1081,6 +1081,17 @@ export class WorkerResultStore {
       );
   }
 
+  /** The threads whose workers took a turn for this job. A later call on the line has another one. */
+  threadsOf(voiceSessionId: string, taskId: string): number[] {
+    return this.#db()
+      .query<{ generation: number }, [string, string]>(
+        `SELECT DISTINCT thread_generation AS generation FROM brain_worker_runs
+         WHERE voice_session_id = ? AND task_id = ?`,
+      )
+      .all(voiceSessionId, taskId)
+      .map(({ generation }) => generation);
+  }
+
   /**
    * Whether the request went on once this worker was over, and had another job done. That can have been
    * the same one or not, which only their words say. With `task` it is about what the worker did for

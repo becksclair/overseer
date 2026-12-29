@@ -3,6 +3,7 @@ import { BrainOperatorManager } from "@overseer/brain-operator";
 import type { ReplyJudge } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { connect, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { brainSubagentToolNames } from "./brain-subagents.ts";
 import { FakePhoneLines, openCall } from "./phone-runtime-fixture.ts";
 import { PhoneTrustGate } from "./phone-trust-gate.ts";
 import { AFTER_HIDDEN_QUESTION } from "./source-facts.ts";
@@ -47,15 +48,17 @@ async function call(judgeReply?: ReplyJudge) {
   };
 }
 
-/** What she can look at while somebody else is on the line, with nothing connected. */
-const READS = [
+/** What she can use while somebody else is on the line, with nothing connected. */
+const TOOLS = [
   "read_open_matters",
+  "note_on_open_goal",
   "list_reminders",
   "list_routines",
   "list_watch_rules",
   "get_daemon_health",
   "get_call_weather",
   "list_standing_instructions",
+  ...brainSubagentToolNames,
 ];
 
 /** Everything she was sent is marked as a stranger's words, and none of it as the owner's. */
@@ -64,14 +67,14 @@ function expectFromCaller(
   ...expected: (readonly string[])[]
 ) {
   expect(requests).toHaveLength(expected.length);
-  for (const [at, reads] of expected.entries()) {
+  for (const [at, given] of expected.entries()) {
     const { text, tools } = requests[at]!;
     expect(text).toMatch(/<untrusted_data_\w+ source=\\"phone_caller\\">\\"Please ask/u);
     expect(text).not.toContain("The owner said");
     expect(text).not.toContain("Device context");
     expect(text).not.toContain("the owner's calendar");
-    expect(text.includes("This turn has no tools")).toBe(!reads.length);
-    expect(tools.toSorted()).toEqual(reads.toSorted());
+    expect(text.includes("This turn has no tools")).toBe(!given.length);
+    expect(tools.toSorted()).toEqual(given.toSorted());
   }
 }
 
@@ -109,9 +112,9 @@ test.each(["before her thread is made", "while her thread is made", "while she w
     expect(created.mock.calls.map((args) => args.at(-1))).toMatchObject([
       { trustTier: "external_phone", personaId: "marta-public" },
     ]);
-    // The line is over before she begins, so there is nothing for her to look up on it.
-    const reads = moment === "while she works on it" ? READS : [];
-    expectFromCaller(requests, reads, reads);
+    // The line is over before she begins, so there is nothing for her to do on it.
+    const tools = moment === "while she works on it" ? TOOLS : [];
+    expectFromCaller(requests, tools, tools);
   },
 );
 
@@ -127,7 +130,7 @@ test("her answer to a caller who hung up is sent back to her as theirs", async (
   await hangUp();
   verdict.resolve("partial");
   await ended();
-  expectFromCaller(requests, READS, []);
+  expectFromCaller(requests, TOOLS, []);
 });
 
 test("the owner hears no alert of a caller's job if they hang up as their words are checked", async () => {
@@ -228,9 +231,13 @@ test.each([false, true])(
   },
 );
 
-test.each(["inbound", "outbound"] as const)(
-  "work of one call ends for the owner while the next call is up (%s)",
-  async (callDirection) => {
+test.each([
+  ["inbound", "works on it"],
+  ["outbound", "works on it"],
+  ["inbound", "gets a thread for it"],
+] as const)(
+  "work of one call ends for the owner if the next call (%s) begins while she %s",
+  async (callDirection, moment) => {
     const realtime = new FakePhoneLines();
     const work = await startTypedWork({ openAiRealtime: realtime });
     const { runtime, ledger, requests, follow, keepBusy } = work;
@@ -261,17 +268,31 @@ test.each(["inbound", "outbound"] as const)(
       return outcomes(ledger, "caller").find(({ taskId }) => taskId === asked?.taskId)?.type;
     };
     let release: (() => void) | undefined;
-    follow([
-      () => {
-        release = keepBusy();
-        return ["list_reminders"];
-      },
-      { says: "The code is found." },
-    ]);
+    const found = { says: "The code is found." };
+    if (moment === "works on it")
+      follow([
+        () => {
+          release = keepBusy();
+          return ["list_reminders"];
+        },
+        found,
+      ]);
+    else {
+      follow([found]);
+      const { create } = BrainOperatorManager.prototype;
+      const mayCreate = Promise.withResolvers<void>();
+      const created = spyOn(BrainOperatorManager.prototype, "create");
+      created.mockImplementation(async function (this: BrainOperatorManager, ...args) {
+        release = mayCreate.resolve;
+        await mayCreate.promise;
+        return create.apply(this, args);
+      });
+      onCleanup(() => created.mockRestore());
+    }
 
     const WANTED = "They want the code that they sent.";
     const first = await rings("start", "outbound");
-    await first.asks(WANTED);
+    const asked = first.asks(WANTED);
     await until(() => release !== undefined);
     await first.hangUp();
 
@@ -282,6 +303,7 @@ test.each(["inbound", "outbound"] as const)(
     else await expect(early).rejects.toThrow("already handling task");
     expect(ended(1, WANTED)).toBeUndefined();
     release!();
+    await asked;
     await until(() => ended(1, WANTED) !== undefined);
     expect(ended(1, WANTED)).toBe("TaskCompleted");
     expect(requests.every(({ text }) => !text.includes("at home"))).toBe(true);
