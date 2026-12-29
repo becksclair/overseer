@@ -517,7 +517,7 @@ export class ObjectiveWakes {
         )
           continue;
         const at = this.#isoNow();
-        const runId = `${payment.attempt}:checking`;
+        const runId = `${payment.attempt}:checking:${crypto.randomUUID()}`;
         const text = `Check for a bank prompt now. I haven't verified the ${payment.currency} ${payment.total} payment or guarantee yet.`;
         const notify = this.#database
           .transaction(() => {
@@ -649,10 +649,11 @@ export class ObjectiveWakes {
           return;
         const next = decision?.progress?.next;
         const question = next?.kind === "waiting" && next.for === "owner";
-        // The bank alert may already be in the ledger when the owner removes the request.
+        // The same state can recur after the owner resumes checks. The transaction records delivery.
         const noticeState =
           objective.isUnconfirmed && last?.state === "checking" ? "stopped" : last?.state;
-        const runId = result?.check.runId ?? `${last!.attempt}:${noticeState}`;
+        const runId =
+          result?.check.runId ?? `${last!.attempt}:${noticeState}:${crypto.randomUUID()}`;
         const eventId = `own-post:objective:${id}:${runId}`;
         let recipient = shown;
         const revisit =

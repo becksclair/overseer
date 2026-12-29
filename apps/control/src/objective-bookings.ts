@@ -73,6 +73,31 @@ export function deletedBookingReport(receiptId: string, warning?: string) {
   if (receiptId === warning) return deletedBookingNotice;
 }
 
+function pageWarning(destination: string, offer?: string | null) {
+  return `The booking on ${JSON.parse(destination).origin} may have gone through. ${offer ? offer + " " : ""}Check the existing page or a confirmation before trying again.`;
+}
+
+/** Keep the attempt and any warning, but neither copy of the owner's words. */
+export function forgetPageOffers(db: Database, objective: Objective): Objective {
+  db.query(
+    "DELETE FROM objective_page_offers WHERE attempt IN (SELECT attempt FROM objective_bookings WHERE objective=?)",
+  ).run(objective.id);
+  const warnings = db
+    .query<{ evidence_id: string; destination: string }, [string]>(`
+      SELECT r.evidence_id, b.destination FROM objective_bookings b
+      JOIN objective_receipts r ON r.objective_id=b.objective
+        AND r.receipt_id='booking-interrupted:' || b.attempt
+      WHERE b.objective=?`)
+    .all(objective.id);
+  if (!warnings.length) return objective;
+  const byId = new Map(warnings.map((row) => [row.evidence_id, pageWarning(row.destination)]));
+  const evidence = objective.evidence.map((fact) => {
+    const text = byId.get(fact.id);
+    return text ? { ...fact, text } : fact;
+  });
+  return { ...objective, evidence };
+}
+
 /** A single record across channels. A broken connection does not free the goal to book elsewhere. */
 export class ObjectiveBookings {
   readonly #clicking = new Set<string>();
@@ -258,7 +283,7 @@ export class ObjectiveBookings {
     this.store.recordReceipt(row.objective, {
       receiptId,
       explain: true,
-      text: `The booking on ${JSON.parse(row.destination).origin} may have gone through. ${row.offer ?? ""} Check the existing page or a confirmation before trying again.`,
+      text: pageWarning(row.destination, row.offer),
       sources: [{ kind: "web" }],
     });
   }

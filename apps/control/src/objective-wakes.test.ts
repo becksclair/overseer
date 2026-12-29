@@ -3185,3 +3185,60 @@ test("the order report waits for the unresolved table while the writer explains 
   expect(w.store.purchases.updates(id)).toEqual([]);
   expect(w.errors).toEqual([]);
 });
+
+test("a second stop after removing and resuming a request reports the table before the bank settles", async () => {
+  const { w, id, run, messages, attempt } = await submittedTable(true, async () => undefined);
+  const origin = w.read(id).origin!;
+  const pause = () => w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+  expect(pause().ok).toBe(true);
+  await run.finish(failed("Stopped"));
+  expect(messages[0]).toContain("bank prompt");
+
+  excludeTask(w.ledger, origin.sessionId, origin.id);
+  await settle();
+  expect(messages.at(-1)).toContain("Checks have stopped");
+
+  const resume = w.asked("Keep checking the deposit and table.");
+  expect((await w.update(id, { next: { kind: "wake", at: iso(30) } }, resume)).ok).toBe(true);
+  const { bookings } = w.store;
+  expect(bookings.settle(bookings.get(attempt)!, "booked", "Table confirmed.")).toBe(true);
+  expect(pause().ok).toBe(true);
+  await settle();
+  expect(w.errors).toEqual([]);
+  expect(messages.at(-1)).toContain("reservation was confirmed");
+  expect(w.store.purchases.pending(id)).toHaveLength(1);
+
+  excludeTask(w.ledger, resume.turn.sessionId, resume.turn.id);
+  await settle();
+  expect(messages.at(-1)).toContain("Checks have stopped");
+
+  await w.reconcile();
+  await w.restart(2);
+  expect(messages.filter((text) => text.includes("Checks have stopped"))).toHaveLength(2);
+  expect(messages.filter((text) => text.includes("bank prompt"))).toHaveLength(2);
+  expect(messages.filter((text) => text.includes("reservation was confirmed"))).toHaveLength(1);
+  expect(w.errors).toEqual([]);
+});
+
+test("a saved warning still reaches the owner without the forgotten offer", async () => {
+  const { w, id, attempt, offer, messages } = await submittedTable();
+  const turn = exchange(w.ledger, "today", offer, "I'll check.");
+  w.store.readDialogue(id, [{ sessionId: "today", id: turn }]);
+
+  await w.restart(2);
+  w.store.bookings.recoverPages();
+  const evidenceId = w.store.nextReceipt(id)!.evidenceId;
+  const warning = () => w.read(id).evidence.find((item) => item.id === evidenceId)!.text;
+  expect(warning()).toContain(offer);
+
+  excludeTask(w.ledger, "today", turn);
+  expect(warning()).not.toContain(offer);
+
+  expect(w.store.pause(id, { expectedRevision: w.read(id).revision }, owner).ok).toBe(true);
+  await settle();
+  await w.restart(3);
+  expect(messages).toEqual([expect.stringContaining("may have gone through")]);
+  expect(messages[0]).not.toContain(offer);
+  expect(w.store.bookings.get(attempt)).toMatchObject({ state: "checking", offer: null });
+  expect(w.errors).toEqual([]);
+});

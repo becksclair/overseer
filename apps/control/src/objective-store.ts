@@ -31,7 +31,7 @@ import {
   type TurnRef,
 } from "@overseer/protocol";
 import { z } from "zod";
-import { ObjectiveBookings, type BookingReports } from "./objective-bookings.ts";
+import { ObjectiveBookings, forgetPageOffers, type BookingReports } from "./objective-bookings.ts";
 import { ObjectiveGrants, checkWithdrawals } from "./objective-grants.ts";
 import {
   ObjectivePurchases,
@@ -1513,20 +1513,10 @@ function forget(
   const canStillBeRead = (turn: TurnRef) => availableSource(database, turn);
   const kept = withoutTurns(objective, (turn) => gone.has(turnKey(turn)), now, canStillBeRead);
   const hidden = new Set(context.map(turnKey));
-  const cleaned = withoutTurns(
-    kept,
-    (turn) => hidden.has(turnKey(turn)),
-    now,
-    canStillBeRead,
-    true,
-  );
+  let cleaned = withoutTurns(kept, (turn) => hidden.has(turnKey(turn)), now, canStillBeRead, true);
   // A checkout offer can repeat the owner's words. Keep the attempt to prevent a second click.
   if (context.length || (cleaned.isUnconfirmed && !objective.isUnconfirmed))
-    database
-      .query(
-        "DELETE FROM objective_page_offers WHERE attempt IN (SELECT attempt FROM objective_bookings WHERE objective=?)",
-      )
-      .run(id);
+    cleaned = forgetPageOffers(database, cleaned);
   if (context.length && !cleaned.isUnconfirmed) {
     // Match a quoted reply or an uncertain send without retaining the original words.
     const remember = database.query(
