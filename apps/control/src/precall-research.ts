@@ -444,7 +444,7 @@ export type PreCallResearchResult = Readonly<{
   sourcesFailed: readonly Readonly<{ sourceId: string; reason: string }>[];
   /** Every source that was asked and gave no answer, and why. One that was not needed is none. */
   sourcesUnread: readonly Readonly<{ sourceId: string; reason: string }>[];
-  /** Places of another name than the one looked for. Nothing is taken from them. */
+  /** Places of another name, if there was none of the name looked for. Nothing is taken from them. */
   otherPlaces: readonly PreCallRawHit[];
   /** All extracted facts merged in strict deterministic priority order regardless of resolution order. */
   allFacts: readonly ProvenancedFact<string>[];
@@ -1648,8 +1648,9 @@ export async function runFastPreCallResearch(
         run: async (sig) => {
           const localBuckets = createEmptyBuckets();
           const found = await placesFn(query, sig);
-          otherPlaces.push(...found.filter((hit) => hit.isOtherName));
           const hits = found.filter((hit) => !hit.isOtherName);
+          // Beside the very place that was asked for, others are no help, even if it has no number.
+          if (!hits.length) otherPlaces.push(...found);
           const locations = new Set(
             hits.flatMap((hit) => (hit.address ? [normalizeComparisonText(hit.address)] : [])),
           );
