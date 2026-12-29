@@ -2,6 +2,7 @@
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import type { Ledger } from "./ledger.ts";
@@ -156,6 +157,14 @@ const draft = (text: string, stands: boolean) => ({
   message: expect.objectContaining({ recipient: expect.anything(), text }),
 });
 
+const withdrawalOf = ({ requests }: Ledger, id: string) =>
+  requests.withdrawalOf({ plugin: "messenger", id });
+const cancelling = (text: string) => ({
+  server: "messenger",
+  tool: "confirm_draft",
+  arguments: { text, proof: "v1", decision: "cancel" },
+});
+
 const saveFirst = `await tools.messenger.save_draft({ text: ${JSON.stringify(saved)} });`;
 const sendFirst = `await tools.messenger.send_message({text: ${JSON.stringify(saved)}, proof: "v1"});`;
 const saveSecond = `await tools.messenger.save_draft({ text: ${JSON.stringify(offered)} });`;
@@ -218,8 +227,90 @@ for (const mode of ["approved", "direct", "full", "archive", "two"] as const) {
       ...(mode === "archive" ? [] : [draft(saved, false)]),
       ...(mode === "two" ? [draft(offered, true)] : []),
     ]);
+    // What takes a draft back is kept for as long as there is one to take back, and shown to nobody.
+    expect(withdrawalOf(work.ledger, saved)).toBeUndefined();
+    expect(withdrawalOf(work.ledger, offered)).toEqual(
+      mode === "two" ? cancelling(offered) : undefined,
+    );
+    expect(JSON.stringify(drafts(work.ledger))).not.toContain("proof");
   });
 }
+
+test("what a plugin did as its request was stopped is on the list all the same", async () => {
+  const work = await startTypedWork();
+  const owner = await work.owner("desk", undefined, cards);
+  /** Stops a request once the plugin has done its part, and before it answers. */
+  async function stopDuring(id: string, code: string) {
+    const before = work.notes.length;
+    work.helpWith(async (tools, _given, signal) => {
+      await tools.invoke("codemode", { code }, { toolCallId: id, signal });
+      return "Done.";
+    });
+    work.follow([write(saved), "answers"]);
+    const release = work.holdAnswers();
+    owner.socket.send(task("desk", owner.socket.epoch, id, "Handle my messages."));
+    await until(() => work.notes.length > before);
+    owner.cancel(id);
+    await until(() => work.state(id) === "cancelled");
+    return release;
+  }
+
+  const saves = await stopDuring("write", saveFirst + saveSecond);
+  expect(drafts(work.ledger)).toEqual([]);
+  saves();
+  await until(() => drafts(work.ledger).some((made) => "message" in made));
+  expect<unknown>(drafts(work.ledger)).toEqual([draft(saved, true)]);
+  expect(withdrawalOf(work.ledger, saved)).toEqual(cancelling(saved));
+
+  const { arguments: cancel } = cancelling(saved);
+  const cancels = await stopDuring(
+    "discard",
+    `await tools.messenger.confirm_draft(${JSON.stringify(cancel)});`,
+  );
+  expect(drafts(work.ledger)).toMatchObject([{ stands: true }]);
+  cancels();
+  await until(() => drafts(work.ledger).every(({ stands }) => !stands));
+  expect(withdrawalOf(work.ledger, saved)).toBeUndefined();
+  // Nothing more was begun for a request that is stopped.
+  expect(work.notes).toEqual([`save_draft ${saved}`, `cancel ${saved}`]);
+});
+
+test("a change that interrupts a helper as it saves leaves the draft on the list", async () => {
+  const work = await startTypedWork();
+  const owner = await work.owner("desk", undefined, cards);
+  const [name, args] = write(saved);
+  let turns = 0;
+  work.helpWith(async (tools, _given, signal) => {
+    const code = (turns += 1) === 1 ? saveFirst : "return 1;";
+    await tools.invoke("codemode", { code }, { toolCallId: `turn-${turns}`, signal });
+    return "Done.";
+  });
+  const release = work.holdAnswers();
+  const steps: Step[] = [
+    [name, { ...args, wait: false }],
+    () => {
+      // Nothing begins for a request that is over.
+      void until(() => work.notes.length > 0).then(work.keepBusy());
+      return ["list_plugins"];
+    },
+    "answers",
+  ];
+  await owner.say("first", "Write to Nora.", [], steps);
+  const target = work.ledger.subagents.listForSession("desk")[0]!.agentId;
+  await owner.say(
+    "second",
+    "Make it shorter.",
+    [],
+    [["send_input", { target, message: "Shorter.", interrupt: true }], "answers"],
+  );
+  expect(turns).toBe(2);
+  expect(drafts(work.ledger)).toEqual([]);
+  release();
+  await until(() => drafts(work.ledger).some((made) => "message" in made));
+  const first = { kind: "task", id: "task-first", sessionId: "desk" } as const;
+  expect(work.ledger.requests.of(first)[0]!.made).toEqual([draft(saved, true)] as never);
+  expect(withdrawalOf(work.ledger, saved)).toEqual(cancelling(saved));
+});
 
 test("a message that went out counts as sent, also if the ledger cannot note that", async () => {
   const { work, voice, say, ask } = await onCall();
@@ -608,4 +699,15 @@ test("startup keeps an unfiled worker's telling visible after the live draft is 
   expect(item?.isHidden).toBeUndefined();
   expect(row().told_at).toBe(before.told_at);
   expect(store.toldAt(store.list("desk", 1)[0]!)).toBe(before.told_at);
+});
+
+test("each start puts on the list of requests what is missing there", async () => {
+  const work = await startTypedWork();
+  const owner = await work.owner("desk", undefined, cards);
+  await owner.say("ask", "What is new?", [], ["answers"]);
+  const entries = () =>
+    work.ledger.requests.of({ kind: "task", id: "task-ask", sessionId: "desk" });
+  expect(entries()).toMatchObject([{ state: "done" }]);
+  await work.restart(() => work.ledger.database.run("DELETE FROM requests"));
+  expect(entries()).toMatchObject([{ state: "done", turns: ["accepted:ask"] }]);
 });

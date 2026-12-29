@@ -5,6 +5,8 @@ import { itemAlert } from "./job-alerts.ts";
 import { saveJobItem } from "./job-items.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import type { Ledger } from "./ledger.ts";
+import type { WorkEnd } from "./request-work.ts";
+import { noteEnd } from "./requests.ts";
 import { settleDelivery, tableExists } from "./main-conversation.ts";
 import { codingWorkSources } from "./source-labels.ts";
 import type { WatchEventRecord } from "./watch-rules.ts";
@@ -288,13 +290,22 @@ export function saveCodingEnd(
     )
     .get(sessionId, threadId);
   const dedupeKey = endedKey(job.job_id, runId ?? status);
+  const said = [CODING_END[status] ?? `It ended as ${status}.`, latest]
+    .filter(Boolean)
+    .join("\n\n");
   inOneTransaction(database, () => {
     forgetCodingEnd(database, job.job_id);
+    // The inbox keeps its beginning, and only for some days.
+    noteEnd(
+      database,
+      { kind: "coding", id: job.job_id },
+      { state: ENDED_AS[status] ?? "failed", text: said },
+    );
     saveJobItem(ledger.phoneErrands, {
       sessionId,
       dedupeKey,
       title: request?.instruction.trim() || "A coding job",
-      text: [CODING_END[status] ?? `It ended as ${status}.`, latest].filter(Boolean).join("\n\n"),
+      text: said,
       ...(status !== STOPPED_WITH_REQUEST &&
         status !== STOPPED_WITH_GOAL && {
           status:
@@ -324,6 +335,14 @@ const CODING_END: Record<string, string> = {
     "The coding job was stopped along with the request that had started it. Its thread in T3 Code and what it had done so far are still there, so it can be taken up again.",
   [MANUAL]:
     "The coding job can no longer be followed from here, so how it ended is not known. It is in T3 Code.",
+};
+
+/** Any other end is a failure for the request that the job was for. */
+const ENDED_AS: Record<string, WorkEnd["state"]> = {
+  completed: "done",
+  cancelled: "stopped",
+  [STOPPED_WITH_GOAL]: "stopped",
+  [STOPPED_WITH_REQUEST]: "stopped",
 };
 
 /** The jobs that were handed to the owner before they ended. */

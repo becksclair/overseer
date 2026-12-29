@@ -1,209 +1,36 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { readFileSync, rmSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { OutgoingMessage, PhoneErrandState } from "@overseer/protocol";
-import { awaitCodingEnd } from "./coding-ends.ts";
-import { type HeardOnCall, Ledger } from "./ledger.ts";
-import { linkWork } from "./main-conversation.ts";
+import type { Database } from "bun:sqlite";
 import {
-  beginDeletion,
-  epochOf,
-  exchange,
-  reset,
-  startSession,
-} from "./main-conversation-fixture.ts";
+  callOutcomeTurnId,
+  ownerMessageEventId,
+  type OutgoingMessage,
+  type PhoneErrandState,
+} from "@overseer/protocol";
+import { ApprovedCardStore } from "./approved-cards.ts";
+import { awaitCodingEnd } from "./coding-ends.ts";
+import { Ledger } from "./ledger.ts";
+import { SCHEMA_VERSION } from "./ledger-schema.ts";
+import { linkWork } from "./main-conversation.ts";
+import { beginDeletion, epochOf, reset, startSession } from "./main-conversation-fixture.ts";
 import type { RequestState, Work } from "./request-work.ts";
-import { migrateRequests, noteGone, noteMade, noteWork } from "./requests.ts";
+import { listMissing, migrateRequests, noteEnd, noteGone, noteMade, noteWork } from "./requests.ts";
+import {
+  BRIEF,
+  clock,
+  commandOf,
+  on,
+  onCleanup,
+  receipt,
+  SESSION,
+  useRequests,
+  world,
+} from "./requests-fixture.ts";
 import { WorkerResultStore } from "./worker-results.ts";
 
-const SESSION = "monday";
-const BRIEF = {
-  goal: "Book a visit",
-  venueName: "Vet",
-  phoneNumber: "+34900111222",
-  targetLanguage: "en",
-  personaId: "kate-public",
-  personaDisplayName: "Kate",
-  orderOrDetails: "Any morning",
-  officialBusiness: false,
-  clientNameForExternalParty: "Alex",
-} as const;
-const cleanups: (() => void)[] = [];
-afterEach(() => {
-  for (const cleanup of cleanups.splice(0).toReversed()) cleanup();
-});
-
-function world(path = ":memory:") {
-  const ledger = new Ledger(path);
-  cleanups.push(() => ledger.close());
-  startSession(ledger, SESSION);
-  return on(ledger);
-}
-
-const commandOf = ({ id }: Work) => id.slice("task-".length);
-
-/** What the daemon does for a request, through the functions with which it does it. */
-function on(ledger: Ledger) {
-  const { database, requests } = ledger;
-  let count = 0;
-
-  /** Commits a request and returns its task. A typed one has no `heard`. */
-  function ask({
-    id = `ask-${++count}`,
-    heard,
-    isCallers = false,
-    repeats,
-    queued = true,
-    sessionId = SESSION,
-  }: {
-    id?: string;
-    heard?: string[];
-    isCallers?: boolean;
-    repeats?: string;
-    queued?: boolean;
-    sessionId?: string;
-  } = {}): Work {
-    const taskId = `task-${id}`;
-    const isSpoken = heard !== undefined;
-    ledger.commitCommand(
-      {
-        protocolVersion: 1,
-        sessionId,
-        provider: "openai",
-        connectionEpoch: epochOf(ledger, sessionId),
-        eventId: `event-${id}`,
-        commandId: id,
-        taskId,
-        source: isSpoken ? "openai" : "desktop",
-        ingestionPolicy: "eligible",
-        createdAt: new Date().toISOString(),
-        type: "TaskSteer",
-        payload: {
-          instruction: "Look it up",
-          ...(isCallers && { includeTranscriptTail: false }),
-          ...(repeats && { repeats }),
-        },
-      },
-      () => [
-        {
-          eventId: `accepted:${id}`,
-          source: "operator",
-          ingestionPolicy: "eligible",
-          taskId,
-          type: "TaskAccepted",
-          payload: { title: id },
-        },
-      ],
-      undefined,
-      undefined,
-      undefined,
-      { queued, ...(heard && { heard: { turns: heard } as HeardOnCall }) },
-    );
-    return { kind: "task", id: taskId, sessionId };
-  }
-  const generation = () => ledger.operatorGeneration(SESSION)!.threadGeneration;
-
-  const helpers = new WorkerResultStore(database);
-  function help(agentId: string, ...tasks: Work[]): Work {
-    ledger.subagents.create({
-      agentId,
-      voiceSessionId: SESSION,
-      threadGeneration: generation(),
-      taskName: agentId,
-      agentType: "general",
-      plugins: [],
-      model: { instanceId: "test", model: "test-model", options: [] },
-      ...(tasks[0] && { taskId: tasks[0].id }),
-    });
-    ledger.subagents.updateStatus(agentId, "running");
-    return { kind: "helper", id: agentId };
-  }
-  const turnOf = ({ id: agentId }: Work, task: Work) => {
-    ledger.subagents.contribute(
-      { voiceSessionId: SESSION, threadGeneration: generation(), agentId },
-      task.id,
-    );
-    return helpers.begin(
-      { agentId, voiceSessionId: SESSION, threadGeneration: generation() },
-      { taskId: task.id },
-    );
-  };
-  const answer = (seq: number, outcome: "answered" | "empty" = "answered") =>
-    helpers.file(seq, { outcome, decision: "It is blue", reference: "the shed" }, []);
-
-  function code(id: string, task: Work, state = "open"): Work {
-    database.run(
-      `INSERT INTO coding_worker_jobs (job_id, session_id, thread_generation, namespace, project_id,
-         instance_id, model, thread_id, state, created_at)
-       VALUES (?, ?, ?, 'local', 'project', 'test', 'test-model', ?, ?, ?)`,
-      [id, SESSION, generation(), `thread-${id}`, state, Date.now()],
-    );
-    linkWork(database, { sessionId: SESSION, kind: "t3_thread", refId: `thread-${id}` }, [task.id]);
-    noteWork(database, { kind: "coding", id });
-    return { kind: "coding", id };
-  }
-
-  /** `by` names the command of the request that saves it. Calls had another prefix for that. */
-  function remind(by?: Work, prefix = "request"): Work {
-    const { reminder } = ledger.reminders.create(
-      {
-        title: "Water the basil",
-        dueAt: "2099-01-03T18:00:00Z",
-        ...(by && { clientRequestId: `${prefix}:${commandOf(by)}:call-1` }),
-      },
-      Date.now(),
-    );
-    return { kind: "reminder", id: reminder.id };
-  }
-
-  /** Without a request, one that is from before the tasks of this ledger. */
-  function pursue(by?: Work): Work {
-    const goal = "Find a used bike";
-    const id = by?.id ?? exchange(ledger, SESSION, goal, "I will keep looking.");
-    const made = ledger.objectives.create(
-      { title: "Bike", goal, seenOpen: [], next: { kind: "wake" } },
-      { by: "kate", turn: { sessionId: SESSION, id }, sources: [] },
-    );
-    if (!made.ok) throw new Error(made.reason);
-    return { kind: "objective", id: made.objective.id };
-  }
-
-  function phone(errandId: string, state: PhoneErrandState, by?: Work, session = SESSION): Work {
-    ledger.phoneErrands.createErrand({
-      errandId,
-      originatingSessionId: session,
-      venueName: "Vet",
-      normalizedPhone: "+34900111222",
-      goal: "Book a visit",
-      state,
-      ...(by && { brief: { ...BRIEF, originatingTaskId: by.id } }),
-    });
-    return { kind: "errand", id: errandId };
-  }
-
-  const all = () =>
-    database
-      .query<{ id: string }, []>("SELECT request_id AS id FROM requests ORDER BY rowid")
-      .all()
-      .map(({ id }) => requests.get(id)!);
-  const stateOf = (work: Work) => requests.of(work).map(({ state }) => state);
-  return {
-    ledger,
-    database,
-    requests,
-    ask,
-    help,
-    turnOf,
-    answer,
-    code,
-    remind,
-    pursue,
-    phone,
-    all,
-    stateOf,
-  };
-}
+useRequests();
 
 describe("each kind of work makes one entry", () => {
   test("a request that was typed", () => {
@@ -346,9 +173,10 @@ describe("an entry stands as its work does", () => {
     scheduled_retry: "working",
     awaiting_owner_input: "waiting",
     confirmed: "done",
-    partial: "done",
+    // Both take an answer of the owner's.
+    partial: "waiting",
+    uncertain: "waiting",
     declined: "done",
-    uncertain: "done",
     unanswered: "failed",
     failed: "failed",
     cancelled: "stopped",
@@ -368,9 +196,10 @@ describe("an entry stands as its work does", () => {
   } as const;
   for (const [state, expected] of Object.entries(JOBS))
     test(`a coding job that is ${state}, once its request is answered`, () => {
-      const { ask, code, database, stateOf } = world();
-      const job = code("codes", ask(), state);
-      database.run("UPDATE task_dispatches SET state = 'completed', completed_at = '2026-01-01'");
+      const { ask, finish, code, stateOf } = world();
+      const task = ask();
+      const job = code("codes", task, state);
+      finish(task, "I handed it over");
       expect(stateOf(job)).toEqual([expected]);
     });
 
@@ -463,15 +292,419 @@ describe("an entry stands as its work does", () => {
   });
 
   test("a reminder is done once it is set, and does not say how its request ended", () => {
-    const { ask, remind, database, stateOf, requests } = world();
+    const { ask, finish, remind, stateOf, requests } = world();
     const alone = remind();
     expect(stateOf(alone)).toEqual(["done"]);
     const task = ask();
     remind(task);
-    database.run("UPDATE task_dispatches SET state = 'failed', completed_at = '2026-01-01'");
+    finish(task, undefined);
     expect(stateOf(task)).toEqual(["failed"]);
     expect(requests.open()).toEqual([]);
   });
+});
+
+/** A request whose own task was answered while something that it started went on. */
+function handedOver() {
+  const now = world();
+  clock(0);
+  const task = now.ask();
+  clock(1);
+  return { ...now, task };
+}
+
+describe("an entry is done only if nothing that was tried for it was left undone", () => {
+  test("a phone call that nobody answered, after the chat had said that it calls", () => {
+    const { ledger, task, phone, finish, stateOf } = handedOver();
+    const errand = phone("calls", "active", task);
+    clock(2);
+    finish(task, "I am calling them");
+    expect(stateOf(task)).toEqual(["working"]);
+    clock(10);
+    ledger.phoneErrands.updateErrand(errand.id, { state: "unanswered" });
+    expect(stateOf(task)).toEqual(["failed"]);
+  });
+
+  test("a coding job that was stopped, or can no longer be followed", () => {
+    const { database, task, code, finish, stateOf } = handedOver();
+    const job = code("codes", task) as Work & { kind: "coding" };
+    clock(2);
+    finish(task, "I handed it over");
+    const ends = (["stopped", "manual"] as const).map((state, index) => {
+      clock(20 + index);
+      database.run("UPDATE coding_worker_jobs SET state = ?", [state]);
+      const bare = stateOf(task);
+      noteEnd(database, job, { state: state === "manual" ? "failed" : "stopped" });
+      return [bare, stateOf(task)];
+    });
+    // Without a note of when it ended, too.
+    expect(ends).toEqual([
+      [["stopped"], ["stopped"]],
+      [["failed"], ["failed"]],
+    ]);
+  });
+
+  test("a coding job that ended badly by the account of its own thread", () => {
+    const { database, task, code, finish, stateOf } = handedOver();
+    const job = code("codes", task) as Work & { kind: "coding" };
+    clock(2);
+    finish(task, "I handed it over");
+    clock(20);
+    noteEnd(database, job, { state: "failed", text: "The build broke" });
+    expect(stateOf(task)).toEqual(["failed"]);
+    clock(30);
+    // Whoever wrote to it last can be missing from the list.
+    database.run("UPDATE coding_worker_jobs SET send_task = 'unknown'");
+    noteEnd(database, job, { state: "done", text: "It is fixed" });
+    expect(stateOf(task)).toEqual(["done"]);
+  });
+
+  test("work that was all stopped in the same instant that it began", () => {
+    const { ledger, database, task, help, code, stateOf } = handedOver();
+    const now = new Date().toISOString();
+    code("codes", task, "stopped");
+    noteEnd(database, { kind: "coding", id: "codes" }, { state: "stopped" });
+    help("reads", task);
+    ledger.subagents.updateStatus("reads", "cancelled");
+    database.run("UPDATE task_dispatches SET state = 'cancelled', completed_at = ?", [now]);
+    expect(stateOf(task)).toEqual(["stopped"]);
+  });
+
+  test("a helper that failed, whatever another one found", () => {
+    const { task, help, turnOf, answer, finish, ledger, stateOf } = handedOver();
+    const [broken, other] = [help("breaks", task), help("reads", task)];
+    turnOf(broken, task);
+    const run = turnOf(other, task);
+    clock(2);
+    finish(task, "Two of them are looking");
+    clock(5);
+    ledger.subagents.updateStatus("breaks", "failed");
+    ledger.database.run(
+      "UPDATE brain_worker_runs SET state = 'failed', finished_at = ? WHERE agent_id = 'breaks'",
+      [new Date().toISOString()],
+    );
+    clock(9);
+    answer(run);
+    ledger.subagents.updateStatus("reads", "idle");
+    expect(stateOf(task)).toEqual(["failed"]);
+  });
+
+  test("what came after it says how it ended", () => {
+    const { ledger, task, phone, finish, ask, stateOf } = handedOver();
+    const call = phone("calls", "active", task);
+    clock(3);
+    ledger.phoneErrands.updateErrand(call.id, { state: "failed" });
+    // The task knew of that when it gave its answer.
+    clock(4);
+    finish(task, "They are closed, so I wrote to them");
+    expect(stateOf(task)).toEqual(["done"]);
+
+    const other = ask();
+    const first = phone("first", "active", other);
+    clock(5);
+    finish(other, "I am calling them");
+    clock(6);
+    ledger.phoneErrands.updateErrand(first.id, { state: "unanswered" });
+    expect(stateOf(other)).toEqual(["failed"]);
+    clock(7);
+    phone("second", "confirmed", other);
+    expect(stateOf(other)).toEqual(["done"]);
+  });
+
+  test("a call that settled only a part waits for the owner, also after a restart", () => {
+    const { ledger, task, phone, finish, stateOf, requests } = handedOver();
+    phone("calls", "active", task);
+    clock(2);
+    finish(task, "I am calling them");
+    clock(3);
+    ledger.phoneErrands.recoverOnStartup(new Date().toISOString());
+    expect(ledger.phoneErrands.getErrand("calls")!.state).toBe("uncertain");
+    expect(stateOf(task)).toEqual(["waiting"]);
+    expect(requests.open()).toMatchObject([{ state: "waiting" }]);
+  });
+
+  test("a goal decides what to do about a call of its own that left something open", () => {
+    const { ledger, database, pursue, phone, stateOf, all } = handedOver();
+    const goal = pursue();
+    database.run(
+      `INSERT INTO objective_bookings (attempt, objective, grant_id, contact, destination, booking, state)
+       VALUES ('calls', ?, 'grant', 1, '+34900111222', 1, 'open')`,
+      [goal.id],
+    );
+    const call = phone("calls", "active");
+    ledger.phoneErrands.updateErrand(call.id, { state: "partial" });
+    expect(all().filter(({ work }) => work.length > 1)).toMatchObject([{ work: [goal, call] }]);
+    expect(stateOf(call)).toEqual(["working"]);
+    const { revision } = ledger.objectives.read(goal.id)!;
+    const result = { text: "The other one had one" };
+    ledger.objectives.end(
+      goal.id,
+      { expectedRevision: revision, state: "done", result },
+      { by: "user" },
+    );
+    expect(stateOf(call)).toEqual(["done"]);
+  });
+
+  test("a helper that was closed was stopped, unless it had finished", () => {
+    const { ledger, ask, help, turnOf, answer, finish, stateOf } = handedOver();
+    const { subagents } = ledger;
+    const closed = (name: string, before: (task: Work, helper: Work) => void) => {
+      clock(1);
+      const task = ask();
+      const helper = help(name, task);
+      clock(2);
+      finish(task, "I am looking");
+      clock(3);
+      before(task, helper);
+      clock(4);
+      subagents.updateStatus(name, "closed");
+      return stateOf(task);
+    };
+    const ended = (name: string, type: "completed" | "failed" | "cancelled") =>
+      subagents.appendEvent(name, SESSION, type, {});
+    expect({
+      atWork: closed("at-work", () => {}),
+      inTurn: closed("in-turn", (task, helper) => void turnOf(helper, task)),
+      completed: closed("completed", () => ended("completed", "completed")),
+      failed: closed("failed", () => ended("failed", "failed")),
+      cancelled: closed("cancelled", () => ended("cancelled", "cancelled")),
+      filed: closed("filed", (task, helper) => void answer(turnOf(helper, task))),
+    }).toEqual({
+      atWork: ["stopped"],
+      inTurn: ["stopped"],
+      completed: ["done"],
+      failed: ["failed"],
+      cancelled: ["stopped"],
+      filed: ["done"],
+    });
+  });
+
+  test("a helper that the end of the daemon cut off has failed, as nobody had stopped it", () => {
+    const { ledger, database, task, help, turnOf, finish, stateOf } = handedOver();
+    turnOf(help("reads", task), task);
+    clock(2);
+    finish(task, "I am looking");
+    clock(3);
+    // As the daemon files each when it ends.
+    const file = "UPDATE brain_worker_runs SET state = 'cancelled', finished_at = ?";
+    database.run(file, [new Date().toISOString()]);
+    ledger.subagents.updateStatus("reads", "interrupted");
+    expect(stateOf(task)).toEqual(["failed"]);
+    ledger.subagents.updateStatus("reads", "cancelled");
+    expect(stateOf(task)).toEqual(["stopped"]);
+  });
+
+  test("a Reset stops what goes on for it, and leaves how the rest ended", () => {
+    const { ledger, database, ask, help, turnOf, answer, code, finish, stateOf } = world();
+    const tasks = [ask(), ask(), ask()] as const;
+    const [reads, codes, ready] = tasks;
+    help("reads", reads);
+    code("codes", codes);
+    awaitCodingEnd(database, { job_id: "codes", session_id: SESSION });
+    answer(turnOf(help("ready", ready), ready));
+    ledger.subagents.updateStatus("ready", "idle");
+    clock(2);
+    for (const task of tasks) finish(task, "I am on it");
+    const states = () => tasks.flatMap(stateOf);
+    expect(states()).toEqual(["working", "working", "done"]);
+    clock(3);
+    reset(ledger, SESSION);
+    expect(states()).toEqual(["stopped", "stopped", "done"]);
+  });
+});
+
+test("work that comes late brings back nothing that was called off, and a change does", () => {
+  const { ask, finish, help, turnOf, answer, database, requests } = world();
+  clock(0);
+  const task = ask();
+  const { id } = requests.of(task)[0]!;
+  clock(1);
+  receipt(database, id, "stop");
+  clock(2);
+  // Whoever started it had not heard of the stop.
+  const helper = help("late", task);
+  const run = turnOf(helper, task);
+  expect(requests.get(id)).toMatchObject({ state: "stopped", work: [task, helper] });
+  answer(run);
+  finish(task, "It is blue");
+  expect(requests.get(id)!.state).toBe("stopped");
+  expect(requests.open()).toEqual([]);
+
+  clock(3);
+  receipt(database, id, "change");
+  expect(requests.get(id)!.state).toBe("working");
+  expect(requests.open()).toMatchObject([{ id }]);
+});
+
+test("a request that nothing has begun for is open", () => {
+  const { ask, finish, requests, database } = world();
+  const task = ask();
+  finish(task, "It is blue");
+  const { id } = requests.of(task)[0]!;
+  expect(requests.open()).toEqual([]);
+  database.run("DELETE FROM request_events WHERE type = 'work'");
+  expect(requests.open()).toMatchObject([{ id, state: "asked", work: [] }]);
+});
+
+test("a request for a draft, a reminder or a rule is done once there is one", () => {
+  const { ask, finish, remind, ledger, database, requests } = world();
+  const kinds = ["draft", "reminder", "rule"] as const;
+  const [draft, reminder, rule] = kinds.map((kind) => {
+    const task = ask();
+    // Only a reading of the owner's words can tell, and nothing reads them yet.
+    database.run("UPDATE requests SET to_make = ? WHERE request_id = ?", [
+      kind,
+      requests.of(task)[0]!.id,
+    ]);
+    finish(task, "Here are the words for it");
+    return task;
+  }) as [Work, Work, Work];
+  const standing = () =>
+    [draft, reminder, rule].map((task) => requests.of(task)[0]!.state).join(" ");
+  expect(standing()).toBe("asked asked asked");
+  expect(requests.open()).toHaveLength(3);
+
+  noteMade(database, draft, { kind: "draft", plugin: "mail", id: "1" });
+  const { id } = remind(reminder);
+  noteMade(database, rule, { kind: "rule", id: "metric" });
+  expect(standing()).toBe("done done done");
+  // They took it back later, which does not leave the request undone.
+  noteGone(database, { kind: "draft", plugin: "mail", id: "1" });
+  ledger.reminders.cancel(id, Date.now());
+  expect(standing()).toBe("done done done");
+  expect(requests.open()).toEqual([]);
+});
+
+test("the same task ID in two sessions is two requests, and each repeat joins its own", () => {
+  const { ask, finish, ledger, all } = world();
+  startSession(ledger, "kitchen");
+  const lost = (id: string, sessionId: string) => {
+    const task = ask({ id, sessionId, taskId: "task-lost" });
+    finish(task, undefined, id);
+    return task;
+  };
+  const here = lost("here", SESSION);
+  const there = lost("there", "kitchen");
+  const again = ask({ sessionId: "kitchen", repeats: "task-lost" });
+  expect(all().map(({ work }) => work)).toEqual([[here], [there, again]]);
+});
+
+const texts = ({ requests }: ReturnType<typeof world>, task: Work) =>
+  requests.results(requests.of(task)[0]!.id).map(({ text }) => text);
+
+describe("what came of a request", () => {
+  test("a second report of a helper leaves the first one", () => {
+    const here = world();
+    const { ask, help, turnOf, answer, requests } = here;
+    const [task, other] = [ask(), ask()];
+    const helper = help("reads", task);
+    const run = turnOf(helper, task);
+    const first = clock(1);
+    answer(run, "It is blue");
+    const second = clock(2);
+    answer(run, "It is green, and was painted over");
+    // The same report once more is no other answer.
+    answer(run, "It is green, and was painted over");
+    clock(3);
+    answer(turnOf(helper, task), "It is red now");
+    clock(4);
+    answer(turnOf(helper, other), "It has two doors");
+
+    expect(requests.results(requests.of(task)[0]!.id)).toEqual([
+      { by: helper, at: first, text: "It is blue", reference: "the shed" },
+      { by: helper, at: second, text: "It is green, and was painted over", reference: "the shed" },
+      { by: helper, at: expect.any(String), text: "It is red now", reference: "the shed" },
+    ]);
+    expect(texts(here, other)).toEqual(["It has two doors"]);
+  });
+
+  test("two answers under one task ID", () => {
+    const here = world();
+    const { ask, finish, requests } = here;
+    const task = ask({ id: "one", taskId: "task-same" });
+    finish(task, "It is blue", "one");
+    finish(ask({ id: "two", taskId: "task-same" }), "It is green", "two");
+    expect(texts(here, task)).toEqual(["It is blue", "It is green"]);
+    expect(requests.results(requests.of(task)[0]!.id)[0]).toMatchObject({
+      by: task,
+      eventId: "ended:one",
+    });
+  });
+
+  test("two runs of a coding job, in full", () => {
+    const here = world();
+    const { ask, finish, code, database } = here;
+    clock(0);
+    const task = ask();
+    const job = code("codes", task) as Work & { kind: "coding" };
+    clock(1);
+    finish(task, "I handed it over");
+    // The inbox keeps only the beginning of this.
+    const long = "The whole account. ".repeat(2_000);
+    clock(2);
+    noteEnd(database, job, { state: "done", text: long });
+    clock(3);
+    noteEnd(database, job, { state: "done", text: "And the tests" });
+    expect(texts(here, task)).toEqual(["I handed it over", long, "And the tests"]);
+  });
+
+  test("every call of an errand, in the words of the chat if it has some", () => {
+    const here = world();
+    const { ask, phone, ledger } = here;
+    const task = ask();
+    const { id: errandId } = phone("calls", "active", task);
+    const call = (minutes: number, direction: "outbound" | "inbound", scrubbedSummary: string) =>
+      ledger.phoneErrands.recordAttempt({
+        errandId,
+        direction,
+        phoneSessionId: `call-${minutes}`,
+        startedAt: clock(minutes),
+        endedAt: clock(minutes + 1),
+        connected: true,
+        scrubbedSummary,
+      });
+    call(1, "outbound", "They will call back");
+    call(5, "inbound", "Tuesday at nine");
+    expect(texts(here, task)).toEqual(["They will call back", "Tuesday at nine"]);
+    ledger.appendEvent(SESSION, epochOf(ledger, SESSION), {
+      eventId: ownerMessageEventId(callOutcomeTurnId("callback", errandId, "call-5")),
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "AssistantTurnFinal",
+      payload: { turnId: "told", text: "The vet has you on Tuesday at nine." },
+    });
+    expect(texts(here, task)).toEqual([
+      "They will call back",
+      "The vet has you on Tuesday at nine.",
+    ]);
+  });
+});
+
+const withdrawal = (proof: string) => ({
+  server: "messages",
+  tool: "send_message",
+  arguments: { proposal_id: "proposal-1", proof, decision: "cancel" },
+});
+
+test("the call that takes a draft back stays in the ledger, for as long as the draft stands", () => {
+  const { ask, database, requests, all } = world();
+  const task = ask();
+  const draft = { kind: "draft", plugin: "chat", id: "1" } as const;
+  const secrets = ["first-key", "second-key"] as const;
+  noteMade(database, task, { ...draft, withdrawal: withdrawal(secrets[0]) });
+  noteMade(database, task, { ...draft, withdrawal: withdrawal(secrets[1]), message: says("Hi") });
+  expect(requests.withdrawalOf(draft)).toEqual(withdrawal(secrets[1]));
+  expect(requests.withdrawalOf({ ...draft, plugin: "mail" })).toBeUndefined();
+
+  const shown = JSON.stringify([all(), requests.open(), requests.results(all()[0]!.id)]);
+  for (const secret of [...secrets, "proposal-1"]) expect(shown).not.toContain(secret);
+
+  noteGone(database, draft);
+  expect(requests.withdrawalOf(draft)).toBeUndefined();
+  const rows = JSON.stringify(database.query("SELECT * FROM request_events").all());
+  for (const secret of secrets) expect(rows).not.toContain(secret);
+  // Saved again, but by a connector that does not say how to take it back.
+  noteMade(database, task, draft);
+  expect(requests.withdrawalOf(draft)).toBeUndefined();
 });
 
 test("a reminder from a call before v16.5.2 is on the request that saved it", () => {
@@ -555,6 +788,11 @@ describe("made", () => {
     noteGone(database, draft);
     const sent = { ...now, stands: false };
     expect(made()).toEqual([[sent], [sent]]);
+    // Only the request that they were written for has them, so they go with its conversation.
+    const holders = database
+      .query("SELECT count(*) AS n FROM request_events WHERE content LIKE '%At ten%'")
+      .get();
+    expect(holders).toEqual({ n: 1 });
     // It was saved again, and what it says now could not be read. The old words are not those.
     noteMade(database, first, draft);
     expect(made()[0]).toEqual([{ ...draft, stands: true }]);
@@ -639,7 +877,7 @@ test("where it was looked for, and what could not be read", () => {
 
 const directory = () => {
   const path = mkdtempSync(join(tmpdir(), "overseer-requests-"));
-  cleanups.push(() => rmSync(path, { recursive: true }));
+  onCleanup(() => rmSync(path, { recursive: true }));
   return path;
 };
 
@@ -677,6 +915,154 @@ test("work finds its request without a look through all there is", () => {
   }
 });
 
+/** Everything that puts something on the list, in a ledger of its own. */
+function doAll({ ledger, database, ...now }: ReturnType<typeof world>) {
+  const [task, second] = [now.ask({ id: "one" }), now.ask({ id: "two", heard: ["voice:two"] })];
+  const helper = now.help("reads", task);
+  now.answer(now.turnOf(helper, task));
+  now.turnOf(helper, second);
+  now.code("codes", task);
+  const reminder = now.remind(task);
+  now.pursue(task);
+  now.phone("calls", "active", second);
+  new ApprovedCardStore(database).add({
+    approvalId: "card",
+    sessionId: SESSION,
+    threadGeneration: ledger.operatorGeneration(SESSION)!.threadGeneration,
+    taskId: task.id,
+    plugin: "mail",
+    tool: "send",
+    sendsMessage: true,
+    at: Date.now(),
+    state: "approved",
+    since: Date.now(),
+    matches: [],
+  });
+  noteMade(database, task, { kind: "draft", plugin: "mail", id: "1" });
+  noteGone(database, { kind: "draft", plugin: "mail", id: "1" });
+  noteEnd(database, { kind: "coding", id: "codes" }, { state: "done", text: "Done" });
+  ledger.reminders.update(reminder.id, { revision: 1, title: "Water both" }, Date.now());
+}
+/** What the records of the work hold, and which work each entry has. IDs are new in each. */
+const TABLES = [
+  "command_receipts",
+  "task_dispatches",
+  "work_sources",
+  "brain_subagents",
+  "brain_worker_runs",
+  "coding_worker_jobs",
+  "routines",
+  "objectives",
+  "phone_errands",
+  "approved_cards",
+];
+const saved = (database: Database, tables = TABLES) =>
+  tables.map((table) => [
+    table,
+    database.query<{ n: number }, []>(`SELECT count(*) AS n FROM ${table}`).get()!.n,
+  ]);
+const listed = ({ all }: ReturnType<typeof world>) =>
+  all().map(({ turns, line, work }) => ({
+    turns,
+    line,
+    work: work
+      .map(({ kind, id }) => (kind === "reminder" || kind === "objective" ? kind : id))
+      .toSorted(),
+  }));
+const refuse = (database: Database, how: "ABORT" | "ROLLBACK", table = "request_events") =>
+  database.run(`CREATE TRIGGER refuses BEFORE INSERT ON ${table}
+    BEGIN SELECT RAISE(${how}, 'the disk is full'); END`);
+
+describe("a note that fails", () => {
+  test("costs only the note, and the next start makes up for it", () => {
+    const [good, bad] = [world(), world()];
+    doAll(good);
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    refuse(bad.database, "ABORT");
+    doAll(bad);
+    // One for each piece of work, and nothing of what was in it.
+    expect(errors.mock.calls.length).toBeGreaterThan(8);
+    expect(errors.mock.calls.map(([text]) => text as string)).toEqual(
+      errors.mock.calls.map(() => expect.stringMatching(/^The list of requests could not note /)),
+    );
+    errors.mockRestore();
+    expect(saved(bad.database)).toEqual(saved(good.database));
+    expect(bad.all()).toEqual([]);
+
+    bad.database.run("DROP TRIGGER refuses");
+    listMissing(bad.database);
+    expect(listed(bad)).toEqual(listed(good));
+    const before = bad.all();
+    listMissing(bad.database);
+    expect(bad.all()).toEqual(before);
+  });
+
+  test("is made up for with the entry of the request that instructed a helper second", () => {
+    const here = world();
+    const { ask, help, turnOf, answer, code, database, ledger } = here;
+    const [one, two] = [ask(), ask()];
+    const helper = help("reads", one);
+    answer(turnOf(helper, one));
+    turnOf(helper, two);
+    code("codes", one);
+    linkWork(database, { sessionId: SESSION, kind: "t3_thread", refId: "thread-codes" }, [two.id]);
+    noteWork(database, { kind: "coding", id: "codes" });
+    const whole = listed(here);
+    expect(whole.map(({ work }) => work)).toEqual([
+      ["codes", "reads", one.id],
+      ["codes", "reads", two.id],
+    ]);
+    database.run(
+      `DELETE FROM request_events WHERE ref_kind IN ('helper', 'coding')
+         AND request_id = (SELECT request_id FROM request_events WHERE ref_id = ?)`,
+      [two.id],
+    );
+    expect(listed(here)).not.toEqual(whole);
+    listMissing(ledger.database);
+    expect(listed(here)).toEqual(whole);
+  });
+
+  test("makes no second entry for a request whose own note is missing", () => {
+    const { ask, help, database, all } = world();
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    refuse(database, "ABORT", "requests");
+    const task = ask();
+    database.run("DROP TRIGGER refuses");
+    errors.mockRestore();
+    expect(all()).toEqual([]);
+    const helper = help("reads", task);
+    expect(all().map(({ work }) => work)).toEqual([[task, helper]]);
+  });
+
+  test("leaves nothing in pieces if it ends the transaction that it is in", () => {
+    const { ask, database } = world();
+    refuse(database, "ROLLBACK");
+    const records = () =>
+      saved(database, ["command_receipts", "session_events", "task_dispatches"]);
+    const before = records();
+    expect(() => ask()).toThrow("the disk is full");
+    expect(records()).toEqual(before);
+    database.run("DROP TRIGGER refuses");
+    ask();
+    expect(records()).not.toEqual(before);
+  });
+});
+
+const formOf = ({ database }: Ledger) => ({
+  version: database.query("PRAGMA user_version").get(),
+  // A column that was added later comes last.
+  tables: database
+    .query(`
+      SELECT held.name, (SELECT group_concat(name, ' ') FROM (
+        SELECT name FROM pragma_table_info(held.name) ORDER BY name)) AS columns
+      FROM sqlite_schema held WHERE type = 'table' ORDER BY held.name
+    `)
+    .all(),
+  others: database
+    .query("SELECT name, sql FROM sqlite_schema WHERE type <> 'table' ORDER BY name")
+    .all(),
+});
+
 describe("the list lasts", () => {
   test("a restart in the middle settles it from the receipts of the work", () => {
     const path = join(directory(), "ledger.sqlite");
@@ -688,7 +1074,7 @@ describe("the list lasts", () => {
     before.ledger.close();
 
     const after = on(new Ledger(path));
-    cleanups.push(() => after.ledger.close());
+    onCleanup(() => after.ledger.close());
     // Its thread was never made, so it cannot have been sent.
     after.ledger.recoverTaskDispatches();
     expect(after.all().map(({ id, work }) => ({ id, work }))).toEqual(
@@ -699,10 +1085,10 @@ describe("the list lasts", () => {
   });
 
   test("a Reset takes none of it", () => {
-    const { ledger, ask, help, database, all } = world();
+    const { ledger, ask, finish, help, all } = world();
     const task = ask();
     help("reads", task);
-    database.run("UPDATE task_dispatches SET state = 'completed', completed_at = '2026-01-01'");
+    finish(task, "I am looking");
     const [before] = all();
     expect(before!.state).toBe("working");
     reset(ledger, SESSION);
@@ -730,11 +1116,11 @@ describe("the list lasts", () => {
     const old = readFileSync(new URL("./ledger-v15.25.1.sqlite.gz", import.meta.url));
     writeFileSync(path, Bun.gunzipSync(old));
     const { ledger, all, database } = on(new Ledger(path));
-    cleanups.push(() => ledger.close());
+    onCleanup(() => ledger.close());
 
     const count = (table: string) =>
       database.query<{ n: number }, []>(`SELECT count(*) AS n FROM ${table}`).get()!.n;
-    const listed = (kind: Work["kind"]) =>
+    const onList = (kind: Work["kind"]) =>
       new Set(
         all().flatMap(({ work }) => work.filter((one) => one.kind === kind).map(({ id }) => id)),
       ).size;
@@ -747,8 +1133,54 @@ describe("the list lasts", () => {
       errand: count("phone_errands"),
     }).toEqual(kinds);
     for (const [kind, n] of Object.entries(kinds))
-      expect({ kind, n: listed(kind as Work["kind"]) }).toEqual({ kind, n });
+      expect({ kind, n: onList(kind as Work["kind"]) }).toEqual({ kind, n });
   });
+
+  /** Takes away what each version brought, back to that version. */
+  const back = {
+    99: `DROP TABLE request_events; DROP TABLE requests; DROP INDEX task_dispatches_task;
+      DROP INDEX reminder_request_tombstones_routine;
+      ALTER TABLE brain_worker_runs DROP COLUMN earlier; PRAGMA user_version = 99;`,
+    98: `DROP TABLE phone_texts; DROP TABLE phone_text_access; DROP TABLE phone_contacts;
+      PRAGMA user_version = 98;`,
+  };
+  for (const version of [99, 98] as const)
+    test(`a ledger at ${version} gets the list, and all that lies between`, () => {
+      const path = join(directory(), "ledger.sqlite");
+      const before = world(path);
+      const { ask, help, turnOf, answer, remind, pursue, phone, database } = before;
+      const [one, two] = [ask(), ask({ heard: ["voice:one"] })];
+      answer(turnOf(help("reads", one), one));
+      pursue(one);
+      remind(two);
+      phone("calls", "active", two);
+      const isHere = (table: string) =>
+        database.query("SELECT 1 FROM sqlite_schema WHERE name = ?").get(table) !== null;
+      const [entries, whole] = [listed(before), formOf(before.ledger)];
+      expect(whole.version).toEqual({ user_version: SCHEMA_VERSION });
+      database.exec(back[99]);
+      if (version === 98) database.exec(back[98]);
+      expect(["requests", "phone_texts"].map(isHere)).toEqual([false, version === 99]);
+      before.ledger.close();
+
+      const reopened = () => {
+        const after = on(new Ledger(path));
+        onCleanup(() => after.ledger.close());
+        return after;
+      };
+      const after = reopened();
+      expect(formOf(after.ledger)).toEqual(whole);
+      expect(listed(after)).toEqual(entries);
+      const { requests } = after.ledger;
+      expect(requests.results(requests.of(one)[0]!.id)).toMatchObject([{ text: "It is blue" }]);
+      const ids = after.all().map(({ id }) => id);
+      after.ledger.close();
+      expect(
+        reopened()
+          .all()
+          .map(({ id }) => id),
+      ).toEqual(ids);
+    });
 
   test("an update writes the entries that would have been written along the way", () => {
     const path = join(directory(), "ledger.sqlite");

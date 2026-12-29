@@ -21,7 +21,8 @@ import { ledgerHint } from "./ledger-hint.ts";
 import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
 import { isPrivateWork, linkWork, settleDelivery } from "./main-conversation.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
-import { noteWork } from "./requests.ts";
+import type { WorkEnd } from "./request-work.ts";
+import { noteEnd, noteWork } from "./requests.ts";
 import { codingTask } from "./purchase.ts";
 import {
   dropPendingSend,
@@ -137,6 +138,12 @@ function pendingQuestions(worker: CodingWorkerState) {
   return new Set(worker.questions?.map(({ requestId }) => requestId));
 }
 
+/** How a job that is no longer worked on from here ended for its requests. */
+const ENDS: Partial<Record<JobRow["state"], WorkEnd["state"]>> = {
+  cancelling: "stopped",
+  stopped: "stopped",
+  manual: "failed",
+};
 const isOutstanding = ({ state }: JobRow) => state === "open" || state === "cancelling";
 /** One that was stopped takes up its work again with that. */
 const maySteer = (job: JobRow) =>
@@ -237,11 +244,17 @@ export function createCodingWorkerLane(options: {
   const update = (jobId: string, fields: Partial<JobRow>) => {
     const keys = Object.keys(fields) as (keyof JobRow)[];
     hasChanged ||= fields.state !== undefined || fields.thread_id !== undefined;
-    database
-      .query(
-        `UPDATE coding_worker_jobs SET ${keys.map((key) => `${key} = ?`).join(", ")} WHERE job_id = ?`,
-      )
-      .run(...keys.map((key) => fields[key] ?? null), jobId);
+    const end = fields.state && ENDS[fields.state];
+    inOneTransaction(database, () => {
+      const isNews = end !== undefined && row(jobId)?.state !== fields.state;
+      database
+        .query(
+          `UPDATE coding_worker_jobs SET ${keys.map((key) => `${key} = ?`).join(", ")} WHERE job_id = ?`,
+        )
+        .run(...keys.map((key) => fields[key] ?? null), jobId);
+      // The row does not say when that was.
+      if (isNews) noteEnd(database, { kind: "coding", id: jobId }, { state: end });
+    });
   };
   const isCurrent = (job: JobRow) =>
     ledger.isCurrentGeneration(job.session_id, job.thread_generation);
@@ -830,6 +843,7 @@ export function createCodingWorkerLane(options: {
                 [expected.taskId],
               );
               update(jobId, { thread_id: threadId });
+              noteWork(database, { kind: "coding", id: jobId });
             });
             const delivered = await deliver(row(jobId)!, {
               id: `${launchId}:task`,

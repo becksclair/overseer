@@ -9,16 +9,23 @@ import { inOneTransaction } from "./leg-reads.ts";
 import { ASKED_BY_CALLER, tableExists } from "./main-conversation.ts";
 import {
   allWork,
+  comesFrom,
   GOING_ON,
+  isListed,
   isOpenRequest,
+  keyOf,
   type RequestState,
   readSetReminder,
   readWork,
+  sessionOf,
   startedFrom,
   taskRow,
   type Work,
+  type WorkEnd,
   type WorkRecord,
 } from "./request-work.ts";
+import { readResults, type RequestResult } from "./request-results.ts";
+import type { DraftWithdrawal } from "./portable-mcp-pool.ts";
 import { parseUses, type WorkerPlace } from "./worker-uses.ts";
 
 /** Where they said it: typed in the chat, or on a call. "app": set there, outside the conversation. */
@@ -48,8 +55,17 @@ export type RequestEntry = {
 
 /** Something that outlives the work that made it. */
 export type Made =
-  /** The app that has it keeps no record here, so its words are noted each time it is saved. */
-  | { kind: "draft"; plugin: string; id: string; message?: OutgoingMessage }
+  /**
+   * The app that has it keeps no record here, so its words are noted each time it is saved, and the
+   * call that takes it back.
+   */
+  | {
+      kind: "draft";
+      plugin: string;
+      id: string;
+      message?: OutgoingMessage;
+      withdrawal?: DraftWithdrawal;
+    }
   /** A reminder, or a wish of the owner's that is kept as a rule. */
   | { kind: "reminder" | "rule"; id: string };
 
@@ -85,14 +101,17 @@ export function migrateRequests(database: Database): void {
       request TEXT,
       kind TEXT CHECK (kind IN ('errand', 'question', 'preference')),
       after TEXT CHECK (json_valid(after)),
+      -- What has to stand somewhere before it is done. An answer with the words of it is not enough.
+      to_make TEXT CHECK (to_make IN ('draft', 'reminder', 'rule')),
       created_at TEXT NOT NULL
     ) STRICT;
     CREATE INDEX IF NOT EXISTS requests_session ON requests (session_id);
 
-    -- Only ever added to. By code: "asked", a turn that asked for it; "work" that began; "made" and
-    -- "gone", what that left somewhere; "change" and "stop", their receipts. By a reading of Kate's:
-    -- "got_it", that the owner has the answer. No CHECK names the types: SQLite cannot change one,
-    -- and those for what is known about telling a result are still to come.
+    -- Only ever added to. By code: "asked", a turn that asked for it; "work" that began, and the
+    -- "end" of work whose own record does not keep it; "made" and "gone", what that left somewhere;
+    -- "change" and "stop", their receipts. By a reading of Kate's: "got_it", that the owner has the
+    -- answer. No CHECK names the types: SQLite cannot change one, and those for what is known about
+    -- telling a result are still to come.
     CREATE TABLE IF NOT EXISTS request_events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
       request_id TEXT NOT NULL REFERENCES requests(request_id) ON DELETE CASCADE,
@@ -104,8 +123,11 @@ export function migrateRequests(database: Database): void {
       place TEXT,
       -- The owner's turn that asked for a change or a stop, or that a reading rests on.
       turn TEXT,
-      -- The words of a draft as it was saved.
+      -- The words of a draft as it was saved, or how work ended and what it said then.
       content TEXT CHECK (json_valid(content)),
+      -- The call that takes a draft back, while it stands. It holds a key to that draft, so it never
+      -- leaves this ledger: no entry has it, and neither a model, an app nor a log gets to see it.
+      withdrawal TEXT CHECK (json_valid(withdrawal)),
       created_at TEXT NOT NULL
     ) STRICT;
     CREATE INDEX IF NOT EXISTS request_events_request ON request_events (request_id, seq);
@@ -113,28 +135,97 @@ export function migrateRequests(database: Database): void {
     -- Work names the task that it is for.
     CREATE INDEX IF NOT EXISTS task_dispatches_task ON task_dispatches (task_id, session_id);
   `);
+  // `WorkerResultStore` creates this one on first use, and the list reads it from now on.
+  if (tableExists(database, "brain_worker_runs")) {
+    const has = database.query(
+      "SELECT 1 FROM pragma_table_info('brain_worker_runs') WHERE name = ?",
+    );
+    for (const column of ["task_id", "used", "earlier"])
+      if (!has.get(column))
+        database.exec(`ALTER TABLE brain_worker_runs ADD COLUMN ${column} TEXT`);
+  }
+  if (tableExists(database, "reminder_request_tombstones"))
+    database.exec(`
+      CREATE INDEX IF NOT EXISTS reminder_request_tombstones_routine
+        ON reminder_request_tombstones (routine_id);
+    `);
   listMissing(database);
+  listCodingEnds(database);
 }
 
 /** A ledger whose move to the main conversation failed works on without the list, until one succeeds. */
 const hasList = (database: Database) => tableExists(database, "requests");
 
 /**
- * Puts all work on the list that is on no entry. Deleting a session takes the requests made in it,
- * and an objective or a reminder goes on without the words that it came from.
+ * Writes a note on the list, in the transaction of what it is about if there is one. That happened
+ * whether or not the list knows of it, so a failure here must not undo it, and only costs the note.
+ */
+function add(database: Database, about: string, write: () => void): void {
+  const wasInside = database.inTransaction;
+  try {
+    if (hasList(database)) inOneTransaction(database, write);
+  } catch (error) {
+    // Some errors end the whole transaction. Whatever goes on after that would be saved in pieces.
+    if (wasInside && !database.inTransaction) throw error;
+    console.error(`The list of requests could not note ${about}`, error);
+  }
+}
+
+/**
+ * Puts work on the list that should be there and is not. A note can fail, and the daemon can stop
+ * before one, so each start does this. Deleting a session takes the requests made in it, and an
+ * objective or a reminder goes on without the words that it came from.
  */
 export function listMissing(database: Database): void {
-  if (!hasList(database)) return;
-  const listed = new Set(
-    database
-      .query<{ key: string }, []>(`
-        SELECT json_array(ref_kind, ref_id, ref_session) AS key FROM request_events
-        WHERE type = 'work'
+  add(database, "the work that is missing", () => {
+    const listed = new Set(
+      database
+        .query<{ key: string }, []>(`
+          SELECT json_array(ref_kind, ref_id, ref_session) AS key FROM request_events
+          WHERE type = 'work'
+        `)
+        .all()
+        .map(({ key }) => key),
+    );
+    for (const work of allWork(database)) if (!listed.has(keyOf(work))) noteWork(database, work);
+    if (!tableExists(database, "work_sources")) return;
+    // It is on the entry of one request, and another one instructed it too.
+    const unjoined = database
+      .query<Work, []>(`
+        SELECT DISTINCT work.kind, work.id FROM work_sources link
+        JOIN (
+          SELECT 'helper' AS kind, agent_id AS id, voice_session_id AS session, 'subagent' AS link,
+            agent_id AS ref FROM brain_subagents
+          UNION ALL SELECT 'coding', job_id, session_id, 't3_thread', thread_id FROM coding_worker_jobs
+        ) work ON link.session_id = work.session AND link.kind = work.link AND link.ref_id = work.ref
+        JOIN request_events task ON task.ref_kind = 'task' AND task.ref_id = link.source
+          AND task.ref_session = link.session_id AND task.type = 'work'
+        WHERE NOT EXISTS (SELECT 1 FROM request_events own
+          WHERE own.request_id = task.request_id AND own.type = 'work'
+            AND own.ref_kind = work.kind AND own.ref_id = work.id)
       `)
-      .all()
-      .map(({ key }) => key),
-  );
-  for (const work of allWork(database)) if (!listed.has(keyOf(work))) noteWork(database, work);
+      .all();
+    for (const work of unjoined) noteWork(database, work);
+  });
+}
+
+/** The ends of coding jobs from before the list, as far as the inbox still has them. */
+function listCodingEnds(database: Database): void {
+  if (!tableExists(database, "coding_questions")) return;
+  const ends = database
+    .query<{ job: string; text: string; status: string | null; at: string }, []>(`
+      SELECT substr(dedupe_key, 8, instr(substr(dedupe_key, 8), ':') - 1) AS job,
+        payload_json ->> '$.summary' AS text, payload_json ->> '$.job.status' AS status,
+        created_at AS at
+      FROM phone_inbox_items item WHERE dedupe_key GLOB 'coding:*:*'
+        AND dedupe_key NOT IN (SELECT dedupe_key FROM coding_questions) ORDER BY created_at
+    `)
+    .all();
+  for (const { job: id, text, status, at } of ends) {
+    // One that they had stopped has no status, and one that can no longer be followed needs them.
+    const state = status === null ? "stopped" : status === "finished" ? "done" : "failed";
+    noteEnd(database, { kind: "coding", id }, { state, text }, at);
+  }
 }
 
 /**
@@ -143,55 +234,108 @@ export function listMissing(database: Database): void {
  * that starts the work.
  */
 export function noteWork(database: Database, work: Work): void {
-  if (!hasList(database)) return;
-  inOneTransaction(database, () => {
+  add(database, nameOf(work), () => {
     const known = entriesOf(database, work);
-    const askedFor = startedFrom(database, work).flatMap((from) => entriesOf(database, from));
+    const askedFor = startedFrom(database, work).flatMap((from) => {
+      const entries = entriesOf(database, from);
+      // Its own note is missing. This one must not make another entry of the same request.
+      if (entries.length > 0 || keyOf(from) === keyOf(work) || !isListed(database, from))
+        return entries;
+      noteWork(database, from);
+      return entriesOf(database, from);
+    });
     if (askedFor.length === 0 && known.length > 0) return;
     const record = readWork(database, work);
     if (!record) return;
 
     const entries = askedFor.length > 0 ? new Set(askedFor) : [entryFor(database, work, record)];
-    const add = database.query(`
+    const join = database.query(`
       INSERT INTO request_events (request_id, type, ref_kind, ref_id, ref_session, created_at)
       SELECT request_id, 'work', ?2, ?3, ?4, max(created_at, ?5) FROM requests WHERE request_id = ?1
     `);
     for (const id of entries)
-      if (!known.includes(id)) add.run(id, work.kind, work.id, sessionOf(work), record.at);
+      if (!known.includes(id)) join.run(id, work.kind, work.id, sessionOf(work), record.at);
+  });
+}
+
+/**
+ * Notes how a coding job ended, for the requests that wait for that: the one that wrote to it last,
+ * and each that has not had an end of it. Its row does not say how, and the inbox forgets it.
+ */
+export function noteEnd(
+  database: Database,
+  job: { kind: "coding"; id: string },
+  end: WorkEnd,
+  at = new Date().toISOString(),
+): void {
+  add(database, `the end of ${nameOf(job)}`, () => {
+    database
+      .query(`
+        WITH begun AS (
+          SELECT DISTINCT request_id AS id FROM request_events
+          WHERE type = 'work' AND ref_kind = 'coding' AND ref_id = ?1
+        ), wrote AS (
+          SELECT begun.id FROM coding_worker_jobs job
+          JOIN task_dispatches sent ON sent.command_id = job.send_task
+          JOIN request_events task ON task.ref_kind = 'task' AND task.ref_id = sent.task_id
+            AND task.ref_session = sent.session_id AND task.type = 'work'
+          JOIN begun ON begun.id = task.request_id
+          WHERE job.job_id = ?1
+        )
+        INSERT INTO request_events (request_id, type, ref_kind, ref_id, content, created_at)
+        SELECT id, 'end', 'coding', ?1, ?2, ?3 FROM begun
+        WHERE id IN wrote
+          -- Nobody knows which of them wrote to it last.
+          OR NOT EXISTS (SELECT 1 FROM wrote)
+          OR NOT EXISTS (SELECT 1 FROM request_events before
+            WHERE before.request_id = begun.id AND before.type = 'end'
+              AND before.ref_kind = 'coding' AND before.ref_id = ?1)
+      `)
+      .run(job.id, JSON.stringify(end), at);
   });
 }
 
 /** Notes what some work has left somewhere, for the requests that it is for. */
 export function noteMade(database: Database, by: Work, made: Made): void {
-  if (!hasList(database)) return;
-  const add = database.query(`
-    INSERT INTO request_events (request_id, type, ref_kind, ref_id, place, content, created_at)
-    VALUES (?, 'made', ?, ?, ?, ?, ?)
-  `);
-  const words = made.kind === "draft" && made.message ? JSON.stringify(made.message) : null;
-  const now = new Date().toISOString();
-  for (const id of entriesOf(database, by))
-    add.run(id, made.kind, made.id, placeOf(made), words, now);
+  add(database, nameOf(made), () => {
+    const save = database.query(`
+      INSERT INTO request_events
+        (request_id, type, ref_kind, ref_id, place, content, withdrawal, created_at)
+      VALUES (?, 'made', ?, ?, ?, ?, ?, ?)
+    `);
+    const { message, withdrawal } = made.kind === "draft" ? made : {};
+    const words = message ? JSON.stringify(message) : null;
+    const back = withdrawal ? JSON.stringify(withdrawal) : null;
+    const now = new Date().toISOString();
+    for (const id of entriesOf(database, by))
+      save.run(id, made.kind, made.id, placeOf(made), words, back, now);
+  });
 }
 
 /** Notes that something is no longer there, whichever request saw to that: a draft that was sent. */
 export function noteGone(database: Database, made: Made): void {
-  if (!hasList(database)) return;
-  database
-    .query(`
-      INSERT INTO request_events (request_id, type, ref_kind, ref_id, place, content, created_at)
-      SELECT request_id, 'gone', ref_kind, ref_id, place, (
-        SELECT content FROM request_events WHERE type = 'made' AND ref_kind = ?1 AND ref_id = ?2
-          AND place IS ?3 ORDER BY seq DESC LIMIT 1), ?4 FROM request_events
-      WHERE type = 'made' AND ref_kind = ?1 AND ref_id = ?2 AND place IS ?3 GROUP BY request_id
-    `)
-    .run(made.kind, made.id, placeOf(made), new Date().toISOString());
+  add(database, nameOf(made), () => {
+    database
+      .query(`
+        INSERT INTO request_events (request_id, type, ref_kind, ref_id, place, created_at)
+        SELECT request_id, 'gone', ref_kind, ref_id, place, ?4 FROM request_events
+        WHERE type = 'made' AND ref_kind = ?1 AND ref_id = ?2 AND place IS ?3 GROUP BY request_id
+      `)
+      .run(made.kind, made.id, placeOf(made), new Date().toISOString());
+    database
+      .query(`
+        UPDATE request_events SET withdrawal = NULL
+        WHERE type = 'made' AND ref_kind = ? AND ref_id = ? AND place IS ?
+      `)
+      .run(made.kind, made.id, placeOf(made));
+  });
 }
 
-const placeOf = (made: Made) => ("plugin" in made ? made.plugin : null);
+/** For a log. What identifies a draft can be taken from it, so of that only its app is named. */
+const nameOf = (about: Work | Made) =>
+  about.kind === "draft" ? `a draft in ${about.plugin}` : `${about.kind} ${about.id}`;
 
-const sessionOf = (work: Work) => ("sessionId" in work ? work.sessionId : null);
-const keyOf = (work: Work) => JSON.stringify([work.kind, work.id, sessionOf(work)]);
+const placeOf = (made: Made) => ("plugin" in made ? made.plugin : null);
 
 /** The entries that some work is for. A helper can have several requests one after the other. */
 function entriesOf(database: Database, work: Work): string[] {
@@ -281,52 +425,103 @@ function askedWith(
   };
 }
 
+/**
+ * Whether the owner called a request off. Work can still begin for it after that, by whoever had not
+ * heard of the stop, and does not bring it back. Only a change of theirs does.
+ */
+const isCalledOff = (database: Database, id: string): boolean =>
+  database
+    .query<{ type: "stop" | "change" }, [string]>(`
+      SELECT type FROM request_events WHERE request_id = ? AND type IN ('stop', 'change')
+      ORDER BY seq DESC LIMIT 1
+    `)
+    .get(id)?.type === "stop";
+
+function workOf(database: Database, id: string): Work[] {
+  return database
+    .query<{ kind: Work["kind"]; id: string; sessionId: string | null }, [string]>(`
+      SELECT ref_kind AS kind, ref_id AS id, ref_session AS sessionId FROM request_events
+      WHERE request_id = ? AND type = 'work' ORDER BY seq
+    `)
+    .all(id)
+    .map(({ kind, id: ref, sessionId }) =>
+      kind === "task" ? { kind, id: ref, sessionId: sessionId! } : { kind, id: ref },
+    );
+}
+const tasksOf = (work: readonly Work[]) =>
+  work.flatMap((one) => (one.kind === "task" ? one.id : []));
+
+type Piece = WorkRecord & { work: Work };
+
+/**
+ * Whether the request went on after this piece of its work had failed or was stopped, so that it does
+ * not say how the request ended. That is known in two ways. Other work began for the request after
+ * the piece was over. Or the task or the goal that had started the piece ended after it, and so knew
+ * of it. If nobody wrote down when the piece was over, nothing is known to have come after it.
+ */
+function wasReplaced(database: Database, piece: Piece, pieces: readonly Piece[]): boolean {
+  const { work, endedAt } = piece;
+  if (!endedAt) return false;
+  return pieces.some(
+    (other) =>
+      other !== piece &&
+      (other.at >= endedAt ||
+        ((other.endedAt ?? "") >= endedAt && comesFrom(database, work, other.work))),
+  );
+}
+
+/** Whether something of this kind was left somewhere for a request, also if it is gone by now. */
+const HAS_MADE = (id: string, kind: string) => `EXISTS (
+  SELECT 1 FROM request_events made WHERE made.request_id = ${id} AND made.ref_kind = ${kind}
+    AND (made.type = 'made' OR (made.type = 'work' AND made.ref_kind = 'reminder')))`;
+
+/** Whether a request is for something that has to stand somewhere, and does not. */
+const lacksWhatItIsFor = (database: Database, id: string): boolean =>
+  database
+    .query(`
+      SELECT 1 FROM requests WHERE request_id = ? AND to_make IS NOT NULL
+        AND NOT ${HAS_MADE("request_id", "to_make")}
+    `)
+    .get(id) !== null;
+
 /** How a request stands now, by all that was started for it. */
 function standingOf(
   database: Database,
   id: string,
   { isWaiting }: Live = {},
 ): { state: RequestState; work: Work[] } {
-  const events = database
-    .query<EventRow, [string]>(`
-      SELECT type, ref_kind AS kind, ref_id AS id, ref_session AS sessionId FROM request_events
-      WHERE request_id = ? AND type IN ('work', 'stop') ORDER BY seq
-    `)
-    .all(id);
-  const work = events.flatMap(({ type, kind, id: ref, sessionId }) =>
-    type === "work" ? [{ kind, id: ref, ...(sessionId !== null && { sessionId }) } as Work] : [],
-  );
-  const tasks = work.flatMap((one) => (one.kind === "task" ? one.id : []));
-  const records = work.flatMap((one) => {
-    const record = readWork(database, one, tasks);
+  const work = workOf(database, id);
+  const tasks = tasksOf(work);
+  const pieces = work.flatMap((one): Piece | [] => {
+    const record = readWork(database, one, { tasks, entry: id });
     if (!record) return [];
     const isAsking =
       record.state === "working" && one.kind === "task" && isWaiting?.(one.sessionId, one.id);
-    return { kind: one.kind, ...record, ...(isAsking && { state: "waiting" as const }) };
+    return { work: one, ...record, ...(isAsking && { state: "waiting" }) };
   });
 
   const state = (): RequestState => {
-    // They called it off, although what does it can go on for another request.
-    if (events.at(-1)?.type === "stop") return "stopped";
-    const states = new Set(records.map((record) => record.state));
+    // What does it can go on for another request.
+    if (isCalledOff(database, id)) return "stopped";
+    if (work.length === 0) return "asked";
+    const states = new Set(pieces.map((piece) => piece.state));
     const open = (["waiting", "working", "asked"] as const).find((one) => states.has(one));
     if (open) return open;
     // What was saved on the way says how the request ended only if there was nothing else to it.
-    const ended = records.filter((record) => record.state !== undefined);
-    const others = ended.filter(({ kind }) => kind !== "reminder");
-    const last = (others.length > 0 ? others : ended).toSorted((one, other) =>
-      (one.endedAt ?? one.at).localeCompare(other.endedAt ?? other.at),
-    );
-    return last.at(-1)?.state ?? (work.length > 0 ? "done" : "asked");
+    const ended = pieces.filter((piece) => piece.state !== undefined);
+    const others = ended.filter((piece) => piece.work.kind !== "reminder");
+    const said = others.length > 0 ? others : ended;
+    // It is done only if nothing that was tried for it ended otherwise and was left at that.
+    // What ended in the same instant can replace each other, and none of that makes it done.
+    const undone = said.filter((piece) => piece.state !== "done");
+    const left = undone.filter((piece) => !wasReplaced(database, piece, said));
+    const ends = left.length > 0 || undone.length < said.length ? left : undone;
+    if (ends.length > 0)
+      return ends.some((piece) => piece.state === "failed") ? "failed" : "stopped";
+    return lacksWhatItIsFor(database, id) ? "asked" : "done";
   };
   return { state: state(), work };
 }
-type EventRow = {
-  type: "work" | "stop";
-  kind: Work["kind"];
-  id: string;
-  sessionId: string | null;
-};
 
 type RequestRow = {
   id: string;
@@ -360,14 +555,40 @@ export class RequestStore {
     if (!hasList(this.database)) return [];
     return this.database
       .query<RequestRow, []>(`
-        SELECT ${ROW} FROM requests WHERE is_verified = 1 AND request_id IN (
+        SELECT ${ROW} FROM requests WHERE is_verified = 1 AND (request_id IN (
           SELECT event.request_id FROM (${GOING_ON}) work CROSS JOIN request_events event
             ON event.ref_kind = work.kind AND event.ref_id = work.id AND event.type = 'work'
-        ) ORDER BY created_at, rowid
+        ) OR NOT EXISTS (
+          -- Nothing has begun for it yet.
+          SELECT 1 FROM request_events event
+          WHERE event.request_id = requests.request_id AND event.type = 'work'
+        ) OR (to_make IS NOT NULL AND NOT ${HAS_MADE("requests.request_id", "to_make")})) ORDER BY created_at, rowid
       `)
       .all()
       .map((row) => this.#entry(row, live))
       .filter(({ state }) => isOpenRequest(state));
+  }
+
+  /**
+   * The call that takes a draft back, while it stands. Only for the code that makes that call: what is
+   * in it is a key.
+   */
+  withdrawalOf({ plugin, id }: { plugin: string; id: string }): DraftWithdrawal | undefined {
+    if (!hasList(this.database)) return;
+    const last = this.database
+      .query<{ withdrawal: string | null }, [string, string]>(`
+        SELECT withdrawal FROM request_events
+        WHERE ref_kind = 'draft' AND ref_id = ? AND place = ? ORDER BY seq DESC LIMIT 1
+      `)
+      .get(id, plugin);
+    return last?.withdrawal ? (JSON.parse(last.withdrawal) as DraftWithdrawal) : undefined;
+  }
+
+  /** What came of it, oldest first. A later answer replaces none. */
+  results(id: string): RequestResult[] {
+    if (!hasList(this.database)) return [];
+    const work = workOf(this.database, id);
+    return readResults(this.database, { entry: id, work, tasks: tasksOf(work) });
   }
 
   /** Where its helpers looked for it, in the order in which they first went there. */
@@ -439,7 +660,10 @@ export class RequestStore {
   #draft(id: string, plugin: string): MadeNow {
     const { type, content } = this.database
       .query<{ type: "made" | "gone"; content: string | null }, [string, string]>(`
-        SELECT type, content FROM request_events
+        SELECT type, (SELECT content FROM request_events saved
+          WHERE saved.type = 'made' AND saved.ref_kind = last.ref_kind AND saved.ref_id = last.ref_id
+            AND saved.place = last.place ORDER BY seq DESC LIMIT 1) AS content
+        FROM request_events last
         WHERE ref_kind = 'draft' AND ref_id = ? AND place = ? ORDER BY seq DESC LIMIT 1
       `)
       .get(id, plugin)!;

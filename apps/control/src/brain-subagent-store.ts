@@ -445,10 +445,12 @@ export class BrainSubagentStore {
     taskId?: string,
   ): void {
     const work = { sessionId, kind: "subagent", refId } as const;
-    if (taskId) linkWork(this.#ready(), work, [taskId]);
-    const threadId = brainThreadId(sessionId, threadGeneration);
-    lendLegReads(this.#ready(), { sessionId, threadId }, work);
-    noteWork(this.#ready(), { kind: "helper", id: refId });
+    inOneTransaction(this.#ready(), () => {
+      if (taskId) linkWork(this.#ready(), work, [taskId]);
+      const threadId = brainThreadId(sessionId, threadGeneration);
+      lendLegReads(this.#ready(), { sessionId, threadId }, work);
+      noteWork(this.#ready(), { kind: "helper", id: refId });
+    });
   }
 
   /** The outside sources this subagent has read until now, by its own records. */

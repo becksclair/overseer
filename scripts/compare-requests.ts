@@ -233,7 +233,7 @@ function describeEntries({ database, requests }: Ledger): string[] {
             (SELECT title FROM routines WHERE routine_id = ?1)) AS words
         `)
         .get(work.id)!;
-      const state = readWork(database, work, tasks)?.state ?? "told with its work";
+      const state = readWork(database, work, { tasks })?.state ?? "told with its work";
       lines.push(`    ${nameOf(work)}: ${state}${words ? `, ${JSON.stringify(words)}` : ""}`);
     }
     for (const { kind, stands, ...made } of entry.made)

@@ -359,6 +359,8 @@ export class WorkerResultStore {
           decision TEXT,
           reference TEXT,
           uncertain TEXT,
+          -- What it had filed in this run before that, as JSON, oldest first.
+          earlier TEXT,
           error TEXT,
           -- What the worker drew on when it filed the result, as JSON. Null if nobody recorded it.
           sources TEXT,
@@ -562,22 +564,42 @@ export class WorkerResultStore {
    */
   file(seq: number, report: WorkerReport, sources: Sources): string | undefined {
     const run = this.#db()
-      .query<Pick<RunRow, "state" | "project" | "asked_revision">, [number]>(
-        "SELECT state, project, asked_revision FROM brain_worker_runs WHERE seq = ?",
+      .query<
+        Pick<
+          RunRow,
+          "state" | "project" | "asked_revision" | "decision" | "reference" | "uncertain"
+        >,
+        [number]
+      >(
+        `SELECT state, project, asked_revision, decision, reference, uncertain
+         FROM brain_worker_runs WHERE seq = ?`,
       )
       .get(seq);
     if (!run || (run.state !== "running" && !filed(run.state))) return "This turn is over.";
     const { source } = report;
     if (source && run.project && source.project !== run.project)
       return `This job is about project "${run.project}". Records of "${source.project}" cannot answer it.`;
+    const words = [clean(report.decision), clean(report.reference), clean(report.uncertain)];
+    const isOther =
+      filed(run.state) &&
+      !Bun.deepEquals(
+        [run.state, run.decision, run.reference, run.uncertain],
+        [report.outcome, ...words],
+      );
+    // The answer that this one takes the place of was given too, and may have been told.
+    if (isOther)
+      this.#db().run(
+        `UPDATE brain_worker_runs SET earlier = json_insert(coalesce(earlier, '[]'), '$[#]', json_object(
+           'at', finished_at, 'outcome', state, 'decision', decision, 'reference', reference,
+           'uncertain', uncertain, 'sources', json(sources))) WHERE seq = ?`,
+        [seq],
+      );
     this.#db().run(
       `UPDATE brain_worker_runs SET state = ?, lookup = NULL, decision = ?, reference = ?, uncertain = ?,
          sources = ?, used = coalesce(used, '[]'), project = ?, used_revision = ?, finished_at = ? WHERE seq = ?`,
       [
         report.outcome,
-        clean(report.decision),
-        clean(report.reference),
-        clean(report.uncertain),
+        ...words,
         JSON.stringify(sources),
         run.project ?? source?.project ?? null,
         source?.revision ?? run.asked_revision,

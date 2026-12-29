@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,6 +36,7 @@ import { finishGoalCodingCheck } from "./coding-starts.ts";
 import { codingThreadOf, codingEnd, dropPendingSend } from "./worker-jobs.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
 import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
+import { listMissing } from "./requests.ts";
 import { codingTask } from "./purchase.ts";
 
 const operatorBinding = (threadGeneration: number) =>
@@ -2217,6 +2218,100 @@ test("a coding job is listed with the request that started it, once it has its t
   expect(listed()).toEqual([["task"]]);
   await tools.invoke("delegate_coding", { task: "Fix it" }, call("start"));
   expect(listed()).toEqual([["task", "coding"]]);
+});
+
+const entryOf = ({ ledger }: ReturnType<typeof fixture>) =>
+  ledger.requests.of({ kind: "coding", id: jobOf(ledger) })[0]!;
+const jobOf = ({ database }: Ledger) =>
+  database.query<{ id: string }, []>("SELECT job_id AS id FROM coding_worker_jobs").get()!.id;
+/** The request says that it handed the job over, and is answered with that. */
+const answered = ({ ledger }: ReturnType<typeof fixture>) =>
+  ledger.appendTaskEvent(
+    "dispatch-1",
+    {
+      eventId: "answered",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskCompleted",
+      payload: { summary: "I handed it over" },
+    },
+    "completed",
+  );
+const resultsOf = (local: ReturnType<typeof fixture>) =>
+  local.ledger.requests.results(entryOf(local).id).map(({ text }) => text);
+
+describe("how a coding job ended is on the list of requests", () => {
+  test.each([
+    ["completed", "done"],
+    ["failed", "failed"],
+    ["cancelled", "stopped"],
+  ] as const)("when its thread says %s", async (endedAs, state) => {
+    using local = fixture();
+    runningRequest(local);
+    const { lane } = await startedFor(local);
+    answered(local);
+    expect(entryOf(local).state).toBe("working");
+    Object.assign(local.state, { running: false, endedAs });
+    await lane.start();
+    expect(entryOf(local).state).toBe(state);
+    expect(resultsOf(local)).toEqual([
+      "I handed it over",
+      expect.stringMatching(/^The coding job .+\n\nWorking on it$/su),
+    ]);
+  });
+
+  test.each(["stopped", "failed"] as const)(
+    "when it can no longer go on here (%s)",
+    async (state) => {
+      using local = fixture();
+      runningRequest(local);
+      const { lane, tools, jobId } = await startedFor(local);
+      answered(local);
+      // Somebody works on it in T3 Code, so it is left to them.
+      if (state === "failed")
+        local.during.interrupt = () => {
+          throw new CodingThreadChanged();
+        };
+      await tools(local.scope()).invoke("coding_cancel", { jobId }, call("stop"));
+      await lane.start();
+      expect(entryOf(local).state).toBe(state);
+    },
+  );
+
+  test("when it was stopped and another one did the work", async () => {
+    using local = fixture();
+    runningRequest(local);
+    const { lane, tools, jobId } = await startedFor(local);
+    answered(local);
+    await tools(local.scope()).invoke("coding_cancel", { jobId }, call("stop"));
+    await lane.start();
+    Object.assign(local.state, { launched: "second-thread", running: true });
+    await tools(local.scope()).invoke("delegate_coding", { task: "Fix it" }, call("again"));
+    expect(entryOf(local).state).toBe("working");
+    Object.assign(local.state, { running: false, endedAs: "completed" });
+    await lane.start();
+    expect(entryOf(local)).toMatchObject({ state: "done", work: [{}, {}, {}] });
+  });
+
+  test("when it could not be noted, which neither loses the end nor the job", async () => {
+    using local = fixture();
+    runningRequest(local);
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    local.ledger.database.run(`CREATE TRIGGER refuses BEFORE INSERT ON request_events
+      BEGIN SELECT RAISE(ABORT, 'the disk is full'); END`);
+    const { lane } = await startedFor(local);
+    answered(local);
+    Object.assign(local.state, { running: false, endedAs: "completed" });
+    await lane.start();
+    expect(errors).toHaveBeenCalled();
+    errors.mockRestore();
+    expect(local.names()).toEqual(["launch", "send", "read"]);
+    expect(savedEnds(local.ledger)).toHaveLength(1);
+    expect(local.ledger.requests.of({ kind: "coding", id: jobOf(local.ledger) })).toEqual([]);
+    local.ledger.database.run("DROP TRIGGER refuses");
+    listMissing(local.ledger.database);
+    expect(entryOf(local)).toMatchObject({ work: [{ kind: "task" }, { kind: "coding" }] });
+  });
 });
 
 test("a Cancel leaves an instruction of another request to be sent again", async () => {

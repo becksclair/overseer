@@ -28,10 +28,11 @@ import { isCodingConnector } from "./portable-mcp-pool.ts";
 import type {
   AllowedCallOutcome,
   CardToAnswer,
+  DraftWithdrawal,
   OwnerAnswer,
-  PluginDraft,
   PortableMcpCallAuthorization,
   PortableMcpPool,
+  SavedDraft,
 } from "./portable-mcp-pool.ts";
 import {
   portablePluginAvailableInSession,
@@ -54,7 +55,12 @@ import {
 } from "./purchase-look.ts";
 
 /** With what it says, once that has been read. */
-export type NotedDraft = { plugin: string; id: string; message?: OutgoingMessage };
+export type NotedDraft = {
+  plugin: string;
+  id: string;
+  message?: OutgoingMessage;
+  withdrawal?: DraftWithdrawal;
+};
 
 const CODEMODE_TOOL_NAME = "codemode";
 const LOAD_SKILL_TOOL_NAME = "load_plugin_skill";
@@ -889,8 +895,14 @@ export async function createPluginSubagentRuntime(
             called.add(pkg.name);
             let requested: { key: string; number: number } | undefined;
             const noteDraft = options.noteDraft?.();
-            function onDraft({ key, id }: PluginDraft, state: "saved" | "requested" | "gone") {
-              if (state !== "requested") noteDraft?.({ plugin: pkg.name, id }, state);
+            const noted = ({ id, withdrawal }: SavedDraft): NotedDraft => ({
+              plugin: pkg.name,
+              id,
+              ...(withdrawal && { withdrawal }),
+            });
+            function onDraft(draft: SavedDraft, state: "saved" | "requested" | "gone") {
+              const { key } = draft;
+              if (state !== "requested") noteDraft?.(noted(draft), state);
               if (state === "gone") return;
               const known = drafts.get(key);
               if (state === "saved") {
@@ -1064,8 +1076,8 @@ export async function createPluginSubagentRuntime(
                   }),
                   onDraft,
                   ...(noteDraft && {
-                    onDraftRead: ({ id }, message) =>
-                      noteDraft({ plugin: pkg.name, id, message }, "saved"),
+                    onDraftRead: (draft, message) =>
+                      noteDraft({ ...noted(draft), message }, "saved"),
                   }),
                   isStopped,
                   ...(options.files && { files: options.files }),

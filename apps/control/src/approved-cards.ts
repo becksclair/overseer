@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
+import { inOneTransaction } from "./leg-reads.ts";
 import type { OwnerCard } from "./plugin-approvals.ts";
 import { noteWork } from "./requests.ts";
 import { tableExists } from "./main-conversation.ts";
@@ -116,36 +117,38 @@ export class ApprovedCardStore {
   }
 
   add(card: OwnerCard): void {
-    this.database
-      .query(`
-        INSERT INTO approved_cards (
-          approval_id, voice_session_id, thread_generation, task_id, plugin, tool, sends_message,
-          recipient, approved_at, state, since, matches, addresses, is_own_tool, is_untracked, is_asked,
-          cut_off, told, told_on_call
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `)
-      .run(
-        card.approvalId,
-        card.sessionId,
-        card.threadGeneration,
-        card.taskId,
-        card.plugin,
-        card.tool,
-        Number(card.sendsMessage),
-        card.to ?? null,
-        card.at,
-        card.state,
-        card.since,
-        JSON.stringify(card.matches),
-        card.addresses ? JSON.stringify(card.addresses) : null,
-        Number(card.isOwnTool ?? false),
-        Number(card.isUntracked ?? false),
-        Number(card.isAsked ?? false),
-        card.cutOff ?? null,
-        toldJson(card),
-        card.toldOnCall ? JSON.stringify(card.toldOnCall) : null,
-      );
-    noteWork(this.database, { kind: "card", id: card.approvalId });
+    inOneTransaction(this.database, () => {
+      this.database
+        .query(`
+          INSERT INTO approved_cards (
+            approval_id, voice_session_id, thread_generation, task_id, plugin, tool, sends_message,
+            recipient, approved_at, state, since, matches, addresses, is_own_tool, is_untracked, is_asked,
+            cut_off, told, told_on_call
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          card.approvalId,
+          card.sessionId,
+          card.threadGeneration,
+          card.taskId,
+          card.plugin,
+          card.tool,
+          Number(card.sendsMessage),
+          card.to ?? null,
+          card.at,
+          card.state,
+          card.since,
+          JSON.stringify(card.matches),
+          card.addresses ? JSON.stringify(card.addresses) : null,
+          Number(card.isOwnTool ?? false),
+          Number(card.isUntracked ?? false),
+          Number(card.isAsked ?? false),
+          card.cutOff ?? null,
+          toldJson(card),
+          card.toldOnCall ? JSON.stringify(card.toldOnCall) : null,
+        );
+      noteWork(this.database, { kind: "card", id: card.approvalId });
+    });
   }
 
   /** Does nothing for a card that a Reset or a deletion has taken since. */
