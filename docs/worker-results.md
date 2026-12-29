@@ -52,6 +52,25 @@ Declining a request to cancel a draft also leaves it saved.
 Once the send or cancellation proceeds, the saved status goes away, even with full access or
 if the outcome is unknown.
 
+A worker that gets further words for its job also gets what it has left in its apps. If its run was
+stopped right after a save, it never read the plugin's answer, and it would leave a second draft
+beside the first. For each draft that it saved and that still stands, it gets the ID and the call
+that takes it back. The plugin pool keeps track of that for all workers, so a draft that another one
+has sent is left out, and one whose sending or cancellation had no clear answer is marked. An answer
+counts from when its call went out, so a save that is answered late does not bring back a draft that
+was sent since. A call that was cut off before the plugin answered is named as well, since it may
+have saved a draft.
+
+On a call, each private request comes with the note that a reply saves nothing and that a draft of a
+message belongs in the app that would send it. Without that note, the Brain wrote the draft into its
+reply, and it was saved nowhere.
+
+The description of `memory_recall` tells her that memory keeps by itself what the owner says. It is
+worked out for each request to the model. She does not get it for a conversation or a request that is
+kept out of memory, on the phone line, or while the last save is known to have failed.
+The note on a call's request points there, because without that it reads as if only a tool could keep a
+wish, and the Brain went looking for a note to write instead.
+
 Calls, typed chat and turns she takes to write to the owner all get the same version of a report.
 A change in a draft's state changes that version even if the worker has filed nothing new. A
 separate update announces a card opening or being answered, including on another device. After

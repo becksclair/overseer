@@ -81,7 +81,10 @@ test.each(["typed", "call", "independent", "objective"])(
     );
     const { ledger } = control;
     const collision = shadowingPlugin(() => ["list_reminders", "obsidian_read_note"]);
-    memory = new HindsightIntegration({} as never, { database: ledger.database } as never);
+    memory = new HindsightIntegration(
+      {} as never,
+      { database: ledger.database, captureDestination: () => null } as never,
+    );
     const messenger = await installMessenger(dir, ledger);
     await using installed = { ...messenger, [Symbol.asyncDispose]: messenger.close };
     const apps = new BrainSubagentCoordinator({
