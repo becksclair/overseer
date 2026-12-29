@@ -131,7 +131,13 @@ const STATES: Partial<Record<SessionRequest["state"], string>> = {
   failed: "Did not work",
   stopped: "Stopped",
 };
-const NOT_OVER: ReadonlySet<SessionRequest["state"]> = new Set(["asked", "working", "waiting"]);
+/** They have to see these, however many requests there are. */
+const ALWAYS_LISTED: ReadonlySet<SessionRequest["state"]> = new Set([
+  "asked",
+  "working",
+  "waiting",
+  "failed",
+]);
 /** Where a result is from, if she did not write it to them herself. */
 const FROM: Partial<Record<CallResult["by"], string>> = {
   helper: "Found by a helper",
@@ -208,17 +214,25 @@ function MadeNow({ made }: { made: Made }) {
 function Results({
   results,
   renderRow,
+  onShow,
 }: {
   results: readonly CallResult[];
   renderRow: (row: IdentifiedRow) => ReactNode;
+  onShow: (id: string) => void;
 }) {
-  return results.map(({ by, at, rows, uncertain }) => (
+  return results.map(({ by, at, rows, isHere, uncertain }) => (
     <div className="chat-call-result" key={rows[0]!.id}>
       <small>
         {FROM[by] && `${FROM[by]} · `}
         <time dateTime={at}>{dayAndTime(at)}</time>
       </small>
-      {rows.map(renderRow)}
+      {isHere ? (
+        rows.map(renderRow)
+      ) : (
+        <button type="button" className="chat-call-jump" onClick={() => onShow(rows[0]!.id)}>
+          Show the answer in the chat
+        </button>
+      )}
       {uncertain && (
         <p className="chat-call-note" dir="auto">
           Still open: {uncertain}
@@ -246,12 +260,14 @@ function Request({
   request,
   found,
   renderRow,
+  onShow,
   onResized,
 }: {
   request: CallRequest;
   /** A search led to one of its results. */
   found?: object;
   renderRow: (row: IdentifiedRow) => ReactNode;
+  onShow: (id: string) => void;
   onResized: () => void;
 }) {
   const { words, state, results, made, lookedAt } = request;
@@ -263,9 +279,11 @@ function Request({
     setOpenedFor(found);
     setOpen(true);
   }
-  const hasMore = results.length > 0 || made.length > 0 || lookedAt.length > 0;
-  const open = hasMore && (chosen ?? isOpenByItself);
   const [fits, setFits] = useState(true);
+  const hasMore = results.length > 0 || made.length > 0 || lookedAt.length > 0;
+  // All of the words can be read as well, also where nothing came of them yet.
+  const canOpen = hasMore || !fits;
+  const open = canOpen && (chosen ?? isOpenByItself);
   const asked = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
     const element = asked.current;
@@ -275,22 +293,21 @@ function Request({
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [open, words]);
+  }, [open, canOpen, words]);
 
   function toggle() {
     flushSync(() => setOpen(!open));
     onResized();
   }
 
+  const last = results.at(-1);
   const text =
-    results
-      .at(-1)
-      ?.rows.map((row) => row.text)
-      .join("\n\n") || made.map(madeLine).join("\n\n");
+    (last?.isHere && last.rows.map((row) => row.text).join("\n\n")) ||
+    made.map(madeLine).join("\n\n");
   const showsRequest = Boolean(words) && (open || fits || !text);
   const latest = latestResults(request);
-  // What her last words rest on.
-  const earlier = results.slice(0, results.length - latest.length);
+  // What her last words rest on, or what they have heard.
+  const earlier = results.filter((result) => !latest.includes(result));
   const line = (
     <>
       <span className="chat-call-line" data-asked={showsRequest || undefined}>
@@ -312,7 +329,7 @@ function Request({
   );
   return (
     <li data-state={state}>
-      {hasMore ? (
+      {canOpen ? (
         <button type="button" aria-expanded={open} onClick={toggle}>
           <ChevronRight aria-hidden="true" />
           {line}
@@ -320,16 +337,16 @@ function Request({
       ) : (
         <div className="chat-call-request">{line}</div>
       )}
-      {open && (
+      {open && hasMore && (
         <div className="chat-call-answer">
           {made.map((one, index) => (
             <MadeNow key={index} made={one} />
           ))}
-          <Results results={latest} renderRow={renderRow} />
+          <Results results={latest} renderRow={renderRow} onShow={onShow} />
           {earlier.length > 0 && (
             <details className="chat-call-earlier" onToggle={onResized}>
               <summary>Earlier ({earlier.length})</summary>
-              <Results results={earlier} renderRow={renderRow} />
+              <Results results={earlier} renderRow={renderRow} onShow={onShow} />
             </details>
           )}
           <LookedAt places={lookedAt} />
@@ -391,6 +408,7 @@ export function CallCard({
   onOpen,
   onRetry,
   renderRow,
+  onShow,
   onResized,
   onShifted,
 }: {
@@ -402,6 +420,8 @@ export function CallCard({
   onOpen: (callId: string) => void;
   onRetry?: (callId: string) => Promise<void>;
   renderRow: (row: IdentifiedRow) => ReactNode;
+  /** Goes to a message in the chat. */
+  onShow: (id: string) => void;
   /** The reader opened or closed something here. */
   onResized: () => void;
   /** Something above the answer the reader is at changed, and it is this many pixels lower now. */
@@ -437,10 +457,10 @@ export function CallCard({
     list.current?.children[FIRST_REQUESTS]?.querySelector("button")?.focus({ preventScroll: true });
   }
 
-  // What stands open or is not over is never behind the button.
+  // What stands open, goes on or did not work is never behind the button.
   const shown = requests.filter(
     (request, index) =>
-      showAll || index < FIRST_REQUESTS || standsOpen(request) || NOT_OVER.has(request.state),
+      showAll || index < FIRST_REQUESTS || standsOpen(request) || ALWAYS_LISTED.has(request.state),
   );
   return (
     <article
@@ -484,6 +504,7 @@ export function CallCard({
               request={request}
               found={request === requests[foundAt] ? found : undefined}
               renderRow={renderRow}
+              onShow={onShow}
               onResized={onResized}
             />
           ))}

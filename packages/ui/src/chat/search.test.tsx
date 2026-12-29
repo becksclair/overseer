@@ -31,7 +31,7 @@ const told = (eventId: string): SessionRequest => ({
   id: `request for ${eventId}`,
   state: "done",
   isTold: true,
-  results: [{ at: at(13), by: "answer", eventIds: [eventId] }],
+  results: [{ at: at(13), by: "answer", isTold: true, eventIds: [eventId] }],
   made: [],
   lookedAt: [],
 });

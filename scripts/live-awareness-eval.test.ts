@@ -447,7 +447,7 @@ const requestOnCard = (eventId: string, isTold: boolean) => ({
   id: eventId,
   state: "done",
   isTold,
-  results: [{ at: new Date(9_000).toISOString(), by: "answer", eventIds: [eventId] }],
+  results: [{ at: new Date(9_000).toISOString(), by: "answer", isTold, eventIds: [eventId] }],
   made: [],
   lookedAt: [],
 });

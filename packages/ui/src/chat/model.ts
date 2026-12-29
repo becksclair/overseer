@@ -170,12 +170,14 @@ export interface TimeDivider {
   newDay: boolean;
 }
 /** Something that came of a request, as rows of the chat. */
-export type CallResult = SessionRequest["results"][number] & { rows: IdentifiedRow[] };
+export type CallResult = SessionRequest["results"][number] & {
+  rows: IdentifiedRow[];
+  /** Its place is the card. The messages of any other are read in the chat, and only there. */
+  isHere: boolean;
+};
 /** What the owner asked for on a call. */
 export interface CallRequest extends Omit<SessionRequest, "results"> {
   results: CallResult[];
-  /** Its messages have their place in the card, and not in the chat. */
-  isHere: boolean;
 }
 /** The row or card that a search led to, and the words it was for. A new choice is a new object. */
 export interface Found {
@@ -190,7 +192,9 @@ export interface CallCard {
 }
 /** The messages that have their place in a card and not in the chat. */
 export const messagesIn = ({ requests }: Pick<CallCard, "requests">): IdentifiedRow[] =>
-  requests.flatMap(({ isHere, results }) => (isHere ? results.flatMap(({ rows }) => rows) : []));
+  requests.flatMap(({ results }) =>
+    results.flatMap(({ isHere, eventIds, rows }) => (isHere && eventIds ? rows : [])),
+  );
 /** A call between the assistant and someone else, from the phone inbox. */
 export interface OutsideCall {
   callId: string;
@@ -221,15 +225,17 @@ export type FeedItem =
   | { kind: "row"; row: IdentifiedRow }
   | { kind: "work"; rows: IdentifiedRow[]; taskId?: string };
 
-/** What nothing shows that they have heard stands open. One that they called off does not. */
-export const standsOpen = ({ isTold, isHere, state, results }: CallRequest) =>
-  isTold === false && state !== "stopped" && (isHere || results.some(({ eventIds }) => !eventIds));
-
-/** What she said last, and what came in after it. */
+/** What she said last, what came in after it, and each answer that nothing shows they have heard. */
 export function latestResults({ results }: CallRequest): CallResult[] {
   const answered = results.findLastIndex(({ by }) => by === "answer");
-  return results.slice(Math.max(answered, 0));
+  return results.filter(({ isTold }, index) => index >= answered || isTold === false);
 }
+
+/** What nothing shows that they have heard stands open. One that they called off does not. */
+export const standsOpen = (request: CallRequest) =>
+  request.isTold === false &&
+  request.state !== "stopped" &&
+  latestResults(request).some(({ isHere }) => isHere);
 
 /** Without case and accents, which nobody types into a search. */
 export const foldText = (text: string) =>
@@ -291,35 +297,42 @@ export const rowTime = (row: IdentifiedRow): number | undefined => {
 
 /** Which messages belong to the results of each call, and which of these its card has by now. */
 function placeAnswers(rows: readonly IdentifiedRow[], calls: readonly SessionCall[]) {
-  const callOf = new Map(
-    calls.flatMap((call) =>
-      (call.requests ?? []).flatMap((request) =>
-        request.results.flatMap(({ eventIds = [] }) =>
-          eventIds.map((id) => [id, { call, isRead: request.isTold !== undefined }] as const),
+  const resultOf = new Map(
+    calls.flatMap(({ callId, requests = [] }) =>
+      requests.flatMap(({ results }) =>
+        results.flatMap((result) =>
+          (result.eventIds ?? []).map((id) => [id, { callId, result }] as const),
         ),
       ),
     ),
   );
   const messages = new Map<string, IdentifiedRow>();
   const taken = new Map<string, string>();
-  if (!callOf.size) return { messages, taken };
+  if (!resultOf.size) return { messages, taken };
 
   // An answer that came after they had gone on in the chat is news there, however old the call is.
+  // It is all in one place, so one part that stays there keeps the others.
+  const staying = new Set<SessionRequest["results"][number]>();
   const left = new Set<string>();
   const ended = calls.flatMap(({ callId, endedAt }) =>
     endedAt === null ? [] : [{ callId, at: Date.parse(endedAt) }],
   );
-  const tasks = new Map<string, { lines: string[]; messages: string[] }>();
   for (const row of rows) {
-    const owner = callOf.get(row.id);
-    const callId = owner?.call.callId;
-    if (callId !== undefined && row.role === "assistant") {
+    const of = resultOf.get(row.id);
+    if (of && row.role === "assistant") {
       messages.set(row.id, row);
-      if (owner!.isRead && !left.has(callId)) taken.set(row.id, callId);
+      if (of.result.isTold === undefined || left.has(of.callId)) staying.add(of.result);
     } else if (row.voiceLeg === undefined && isMessage(row)) {
       const at = rowTime(row) ?? row.seenAt;
       for (const call of ended) if (at !== undefined && at > call.at) left.add(call.callId);
     }
+  }
+
+  const tasks = new Map<string, { lines: string[]; messages: string[] }>();
+  for (const row of rows) {
+    const { callId, result } = resultOf.get(row.id) ?? {};
+    if (callId !== undefined && messages.has(row.id) && !staying.has(result!))
+      taken.set(row.id, callId);
     if (row.taskId === undefined) continue;
     const task = tasks.get(row.taskId) ?? { lines: [], messages: [] };
     tasks.set(row.taskId, task);
@@ -349,16 +362,23 @@ function callRequests(rows: readonly IdentifiedRow[], calls: readonly SessionCal
           if (!eventIds) {
             const id = `request:${request.id}:${index}`;
             return text
-              ? [{ ...result, rows: [{ id, role: "assistant", text, createdAt: at }] }]
+              ? [
+                  {
+                    ...result,
+                    rows: [{ id, role: "assistant", text, createdAt: at }],
+                    isHere: true,
+                  },
+                ]
               : [];
           }
           const found = eventIds.flatMap((id) => messages.get(id) ?? []);
           const last = found.at(-1);
           // An ending that is a message of its own repeats everything before it.
-          return last ? [{ ...result, rows: last.endsTask ? [last] : found }] : [];
+          return last
+            ? [{ ...result, rows: last.endsTask ? [last] : found, isHere: taken.has(last.id) }]
+            : [];
         });
-        const isHere = shown.some((result) => result.rows.some(({ id }) => taken.has(id)));
-        return { ...request, results: shown, isHere };
+        return { ...request, results: shown };
       }),
     ]),
   );

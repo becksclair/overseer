@@ -58,8 +58,7 @@ export function findables(
     all.push({ id: cardId(call), source: call, call });
     const turns = call.legs.flatMap((leg) => spoken.get(leg) ?? []);
     const inTranscript = new Set(turns);
-    // What a helper found on its own is no message, and has no place among them.
-    const answers = messagesIn({ requests }).filter((row) => places.has(row));
+    const answers = messagesIn({ requests });
     for (const row of [...turns, ...answers].toSorted((a, b) => places.get(a)! - places.get(b)!))
       all.push({ id: row.id, source: row, call, inTranscript: inTranscript.has(row) });
   }

@@ -1272,9 +1272,16 @@ button[aria-expanded="true"] .chat-call-asked {
   display: grid;
   gap: 0.8rem;
 }
-.chat-timeline .chat-call-all {
+.chat-timeline :is(.chat-call-all, .chat-call-jump) {
   color: var(--t3-primary-text);
   font-weight: 600;
+}
+.chat-timeline .chat-call-jump {
+  align-self: flex-start;
+  min-height: 2.75rem;
+  margin: -0.35rem -0.6rem;
+  padding-inline: 0.6rem;
+  font-size: 0.9375rem;
 }
 
 /* The transcript covers the chat, which stays laid out beneath it at its own scroll position. */
