@@ -605,7 +605,16 @@ describe.each(["completed", "failed", "interrupted"])(
     const size = { requestId: "next", prompt: "Which size?" };
     /** Without questions T3 does not say which are pending. */
     type Questions = CodingWorkerState["questions"];
-    async function asked({ before = [], atEnd }: { before?: Questions; atEnd?: Questions }) {
+    async function asked({
+      before = [],
+      atEnd,
+      endedAs,
+    }: {
+      before?: Questions;
+      atEnd?: Questions;
+      /** The name of the run at its end, which T3 can leave out. */
+      endedAs?: string | null;
+    }) {
       const local = fixture();
       const { database, phoneErrands } = local.ledger;
       let state: CodingWorkerState;
@@ -618,8 +627,13 @@ describe.each(["completed", "failed", "interrupted"])(
           },
           answer: async () => true,
         });
-      const lists = (questions: Questions, runId = "run-1") =>
-        (state = { status, running: false, runId, ...(questions && { questions }) });
+      const lists = (questions: Questions, runId: string | null = "run-1") =>
+        (state = {
+          status,
+          running: false,
+          ...(runId !== null && { runId }),
+          ...(questions && { questions }),
+        });
       state = { status: "waiting", running: true, runId: "run-1", questions: before };
       let lane = await open();
       const tools = lane.bind(local.scope(), () => true)!;
@@ -629,7 +643,7 @@ describe.each(["completed", "failed", "interrupted"])(
         call("start"),
       )) as Started;
       await lane.start();
-      lists(atEnd);
+      lists(atEnd, endedAs);
       await lane.start();
       const items = () => phoneErrands.listInboxItems();
       const isOwed = database.query("SELECT 1 FROM job_alerts WHERE task_id = ?");
@@ -669,6 +683,7 @@ describe.each(["completed", "failed", "interrupted"])(
             })
             .map(({ summary }) => summary)
             .toSorted(),
+        has: (prompt: string) => items().some(({ summary }) => summary === prompt),
         ends: () => items().filter(({ job }) => job?.status !== "needs_decision").length,
         reads: () => reads,
       };
@@ -760,6 +775,23 @@ describe.each(["completed", "failed", "interrupted"])(
       using at = await asked({ atEnd: [color] });
       await at.lists([color, size], "run-2");
       expect([at.open(), at.ends()]).toEqual([[color.prompt], 1]);
+    });
+
+    test("is not taken from a run that T3 does not name, which can be another one", async () => {
+      using unnamed = await asked({ atEnd: [color], endedAs: null });
+      for (const runId of [null, "run-2"]) {
+        await unnamed.lists([color, size], runId);
+        expect([unnamed.open(), unnamed.has(size.prompt)]).toEqual([[color.prompt], false]);
+      }
+      await unnamed.lists([]);
+      expect([unnamed.open(), unnamed.ends()]).toEqual([[], 1]);
+
+      using later = await asked({ atEnd: [color] });
+      await later.lists([color, size], null);
+      expect(later.has(size.prompt)).toBeFalse();
+      // It is found as soon as T3 says that it is of this run.
+      await later.lists([color, size]);
+      expect(later.open()).toEqual([color.prompt, size.prompt]);
     });
 
     test("goes with the job if that is called off", async () => {

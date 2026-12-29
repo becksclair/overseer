@@ -743,7 +743,8 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   was lost. That its run ended closes nothing: the thread is read until T3 no longer lists the
   question or the owner has the job stopped. Whoever reads the thread takes over the whole list: what is
   not on it closes, and a new question of the same run is saved, also if Kate looks at the job or one
-  of two is answered. If T3 does not say which are pending, what is open stays open. The thread is
+  of two is answered. A run that T3 does not name can be another one, so nothing new is taken from it.
+  If T3 does not say which are pending, what is open stays open. The thread is
   read again, also after a restart, until T3 lists none. The end of the run does not wait for that and
   is told once. The job still reports how it ends. For other outcomes she writes a message and names
   the work it covers, says that the owner knows something already, or leaves it in the inbox. If she thinks they already know, the

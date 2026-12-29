@@ -262,7 +262,7 @@ export function saveCodingQuestion(ledger: Ledger, job: StartedJob, question: Co
  * This run has ended and can still have questions, or T3 did not say. The row names the run and shows
  * the owner nothing. It has a blank request ID, which no question has, and goes once T3 lists none.
  */
-export function followQuestions(database: Database, jobId: string, runId: string): void {
+export function followQuestions(database: Database, jobId: string, runId = "unknown"): void {
   database.run(
     `INSERT INTO coding_questions VALUES (?, ?, '', ?)
      ON CONFLICT DO UPDATE SET content = excluded.content`,
@@ -270,7 +270,9 @@ export function followQuestions(database: Database, jobId: string, runId: string
   );
 }
 
-export const followsQuestions = (database: Database, jobId: string, runId: string): boolean =>
+/** A run that T3 does not name can be another one of the thread, so it is never taken for this one. */
+export const followsQuestions = (database: Database, jobId: string, runId?: string): boolean =>
+  runId !== undefined &&
   database
     .query("SELECT 1 FROM coding_questions WHERE job_id = ? AND request_id = '' AND content = ?")
     .get(jobId, runId) !== null;

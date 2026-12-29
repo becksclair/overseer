@@ -135,8 +135,6 @@ const stopOfRun = (job: JobRow, runId: string) =>
   stopIdOf(job, new Bun.CryptoHasher("sha256").update(runId).digest("hex"));
 const boundTo = (job: JobRow, current: CodingWorkerBinding) =>
   job.stock_full_access === 1 && sameTarget(job, current);
-/** T3 does not always name the run. */
-const runOf = ({ runId = "unknown" }: CodingWorkerState) => runId;
 
 const isOutstanding = ({ state }: JobRow) => state === "open" || state === "cancelling";
 /** One that was stopped takes up its work again with that. */
@@ -299,7 +297,7 @@ export function createCodingWorkerLane(options: {
     const job = row(jobId)!;
     // What another run of the thread asks is between the owner and T3.
     const isOurs =
-      awaitsCodingEnd(database, jobId) || followsQuestions(database, jobId, runOf(worker));
+      awaitsCodingEnd(database, jobId) || followsQuestions(database, jobId, worker.runId);
     const isListed = (id: string) => questions.some(({ requestId }) => requestId === id);
     const isAnyNew = inOneTransaction(database, () => {
       closeCodingQuestions(ledger, jobId, (id) => (id ? !isListed(id) : !questions.length));
@@ -604,7 +602,7 @@ export function createCodingWorkerLane(options: {
     const end = wasCutOff ? { ...worker, status: STOPPED_WITH_REQUEST } : worker;
     inOneTransaction(database, () => {
       if (isCalledOff(job)) closeCodingQuestions(ledger, jobId);
-      else if (worker.questions?.length !== 0) followQuestions(database, jobId, runOf(worker));
+      else if (worker.questions?.length !== 0) followQuestions(database, jobId, worker.runId);
       if (isStopped) update(jobId, { state: "stopped" });
       if (isOwed) saveCodingEnd(ledger, { ...job, thread_id: job.thread_id! }, end);
       else forgetCodingEnd(database, jobId);
