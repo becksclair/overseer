@@ -7330,6 +7330,34 @@ describe("a result that comes while they have asked for a moment", () => {
     return { ...c, back, outcome: await give(c) };
   };
 
+  test("is not brought up either if it came before, while they speak to somebody else", async () => {
+    const c = await call(() => "awaited", {
+      judgeQuiet: async (dialogue) => !/tulips|I am/u.test(dialogue.at(-1)!.text),
+    });
+    c.owner(0, 900, "What do the tulips cost?");
+    await turnEnds();
+    c.she(1_500, 2_000, "Let me look.");
+    await turnEnds();
+    await c.result(TULIPS, 5_000);
+    c.owner(5_100, 5_600, MOMENT);
+    await turnEnds();
+    const before = c.sent().length;
+    for (const at of [12_000, 20_000]) {
+      c.owner(at, at + 500, "Put it over ");
+      await verdict();
+      c.owner(at + 600, at + 900, "there, please.");
+      await turnEnds();
+    }
+    await longSilence();
+    expect(c.sent()).toHaveLength(before);
+    c.owner(50_000, 50_500, "Here I am.");
+    await longSilence();
+    expect(c.sent().slice(before)).toContainEqual({
+      kind: "commentary",
+      content: expect.stringContaining(TULIPS),
+    });
+  });
+
   test.each(["completed", "failed", "partial"])("waits as a whole (%s)", async (status) => {
     const c = await call(() => "awaited", { judgeQuiet: isMoment });
     c.owner(0, 500, MOMENT);
@@ -7633,7 +7661,7 @@ describe("a result that comes while they have asked for a moment", () => {
     const onFunctionCall = jest.fn();
     const back = jest.fn();
     const c = await call(() => "awaited", {
-      classify: async () => "delegate",
+      classify: async ({ dialogue }) => (dialogue.at(-1)!.text === MOMENT ? "delegate" : "none"),
       onFunctionCall,
       onOwnerBack: back,
       ...(judgeQuiet && { judgeQuiet }),

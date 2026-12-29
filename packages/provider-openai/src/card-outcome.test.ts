@@ -21,7 +21,9 @@ const TELL = `${FAILED} Tell them.`;
 const RULE = "The camera stays off.";
 
 async function call(sources: Sources = [], options: Partial<LiveGatewayOptions> = {}) {
-  const socket = new FakeSocket();
+  const sockets: FakeSocket[] = [];
+  const emit = (event: Record<string, unknown>) => sockets.at(-1)!.emit(event);
+  const sent = () => sockets.flatMap((socket) => socket.sent);
   const judged: unknown[] = [];
   let verdict: HeardVerdict = "awaited";
   const gateway = new OpenAiLiveGateway({
@@ -32,8 +34,14 @@ async function call(sources: Sources = [], options: Partial<LiveGatewayOptions> 
       return { verdicts: input.results.map(() => verdict), mayBegin: true };
     },
     onFunctionCall: async () => {},
-    fetch: async () => Response.json({ session: { id: "live_1" }, transport: { sdp: "v=0\r\n" } }),
+    fetch: async () =>
+      Response.json({
+        session: { id: `live_${sockets.length + 1}` },
+        transport: { sdp: "v=0\r\n" },
+      }),
     async socketFactory() {
+      const socket = new FakeSocket();
+      sockets.push(socket);
       socket.readyState = 1;
       setTimeout(() => socket.onopen?.(), 0);
       return socket;
@@ -41,24 +49,31 @@ async function call(sources: Sources = [], options: Partial<LiveGatewayOptions> 
     ...options,
   });
   open.push(gateway);
-  const connect = async (isMediaReconnect: boolean) => {
+  let swaps = 0;
+  const connect = async (isMediaReconnect: boolean, analysisSwap?: "enter" | "exit") => {
     await gateway.createCall({
       voiceSessionId: "session",
       sdp: "v=0\r\n",
       isMediaReconnect,
       callDevice: { kind: "desktop" },
+      supportsAnalysisSwap: true,
+      ...(analysisSwap && { analysisSwap, swapGeneration: ++swaps }),
       persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
     });
     await Bun.sleep(10);
   };
   await connect(false);
+  const ids = () => ({
+    voiceSessionId: "session",
+    providerSessionId: `live_${sockets.length}`,
+  });
   let isOutdated = false;
   const startedAt = Date.now();
   const now = () => Date.now() - startedAt;
   return {
     judged,
     handsOff: () =>
-      socket.emit({
+      emit({
         type: "session.delegation.created",
         event_id: "handoff",
         delegation: { id: "handoff" },
@@ -66,7 +81,7 @@ async function call(sources: Sources = [], options: Partial<LiveGatewayOptions> 
     /** The owner says this, and their turn ends. */
     async says(delta: string) {
       const start_ms = now();
-      socket.emit({
+      emit({
         type: "session.input_transcript.delta",
         event_id: crypto.randomUUID(),
         delta,
@@ -80,20 +95,26 @@ async function call(sources: Sources = [], options: Partial<LiveGatewayOptions> 
       const start_ms = now();
       const event_id = crypto.randomUUID();
       const end_ms = start_ms + 100;
-      socket.emit({ type: "session.input_transcript.delta", event_id, delta, start_ms, end_ms });
+      emit({ type: "session.input_transcript.delta", event_id, delta, start_ms, end_ms });
     },
     /** Live falls asleep in a silence, and their words wake it. */
     sleeps: (isAsleep: boolean) =>
-      socket.emit({
+      emit({
         type: isAsleep ? "session.paused" : "session.resumed",
         event_id: crypto.randomUUID(),
       }),
+    async analyses(isOn: boolean) {
+      gateway.setAnalysisMode("session", isOn, { source: "ui" });
+      await connect(false, isOn ? "enter" : "exit");
+    },
+    /** She may not use their computer any more. */
+    withdraws: () => gateway.clearVisualSnapshot({ voiceSessionId: "session" }),
     /** Somebody talks for this long. Live sends the words as they are said. */
     async talks(side: "input" | "output", ms: number) {
       for (let said = 0; said < ms; said += 200) {
         const startMs = now();
         await Bun.sleep(200);
-        socket.emit({
+        emit({
           type: `session.${side}_transcript.delta`,
           event_id: crypto.randomUUID(),
           delta: "la ",
@@ -104,8 +125,7 @@ async function call(sources: Sources = [], options: Partial<LiveGatewayOptions> 
     },
     fails: () =>
       gateway.noteWatch({
-        voiceSessionId: "session",
-        providerSessionId: "live_1",
+        ...ids(),
         key: "approval-card:1",
         brief: FAILED,
         sources,
@@ -115,8 +135,7 @@ async function call(sources: Sources = [], options: Partial<LiveGatewayOptions> 
     /** A card that waits, which she is told of silently. */
     waits: (onGiven?: () => void) =>
       gateway.noteWatch({
-        voiceSessionId: "session",
-        providerSessionId: "live_1",
+        ...ids(),
         key: "approval-card:1",
         brief: "A card is open.",
         bare: true,
@@ -124,19 +143,17 @@ async function call(sources: Sources = [], options: Partial<LiveGatewayOptions> 
       }),
     rules: () =>
       gateway.noteWatch({
-        voiceSessionId: "session",
-        providerSessionId: "live_1",
+        ...ids(),
         key: "rule",
         brief: RULE,
         standing: {},
       }),
     nudges: (content: string) =>
       gateway.enqueueIdleNudge({ voiceSessionId: "session", content, sources: [] }),
-    reports: (output: Record<string, unknown>) =>
+    reports: (output: Record<string, unknown>, providerCallId = "work") =>
       gateway.sendFunctionOutput({
-        voiceSessionId: "session",
-        providerSessionId: "live_1",
-        providerCallId: "work",
+        ...ids(),
+        providerCallId,
         output,
         sources: [],
       }),
@@ -146,23 +163,22 @@ async function call(sources: Sources = [], options: Partial<LiveGatewayOptions> 
     reconnects: () => connect(true),
     /** Live takes what she was given silently. */
     takes() {
-      for (const { type, event_id } of socket.sent)
+      for (const { type, event_id } of sent())
         if (type === "session.thinking.append")
-          socket.emit({ type: "session.thinking.appended", client_event_id: event_id });
+          emit({ type: "session.thinking.appended", client_event_id: event_id });
     },
-    takesAnother: () =>
-      socket.emit({ type: "session.thinking.appended", client_event_id: "another" }),
+    takesAnother: () => emit({ type: "session.thinking.appended", client_event_id: "another" }),
     outdate: (value: boolean) => void (isOutdated = value),
-    givenAll: () => socket.sent.flatMap(({ content }) => (content ? [String(content)] : [])),
+    givenAll: () => sent().flatMap(({ content }) => (content ? [String(content)] : [])),
     given: (kind: string) =>
-      socket.sent.flatMap(({ type, content }) =>
+      sent().flatMap(({ type, content }) =>
         type === `session.${kind}.append` ? [String(content)] : [],
       ),
     /** Live puts what it was sent at `atMs` of the call. */
     place(atMs: number) {
-      for (const { type, event_id } of socket.sent)
+      for (const { type, event_id } of sent())
         if (/commentary/u.test(String(type)))
-          socket.emit({ type: `${type}ed`, client_event_id: event_id, start_ms: atMs });
+          emit({ type: `${type}ed`, client_event_id: event_id, start_ms: atMs });
     },
   };
 }
@@ -396,6 +412,24 @@ const MEANWHILE: Record<string, (c: Call) => unknown> = {
   },
 };
 
+/** What keeps her from being given anything once they are back, and how that ends. */
+const NOT_NOW: Record<
+  string,
+  { back?: string; begins: (c: Call) => unknown; ends: (c: Call) => unknown }
+> = {
+  "she is asleep": { begins: (c) => c.sleeps(true), ends: (c) => c.sleeps(false) },
+  "Analysis Mode is on": { begins: (c) => c.analyses(true), ends: (c) => c.analyses(false) },
+  "they speak to the computer, which is taken back": {
+    begins: (c) => c.begins("Scroll "),
+    ends: (c) => c.withdraws(),
+  },
+  "a turn follows that has only the end of a laugh": {
+    back: "Here I am. [laugh ",
+    begins: (c) => c.begins("]"),
+    ends: () => {},
+  },
+};
+
 describe.each(Object.keys(SENDERS))("while they are away: %s", (sender) => {
   const { words, send } = SENDERS[sender]!;
   const reached = (c: Call) =>
@@ -433,6 +467,75 @@ describe.each(Object.keys(SENDERS))("while they are away: %s", (sender) => {
     await c.says("Here I am.");
     await Bun.sleep(60_000);
     expect(reached(c)).toHaveLength(isRefused ? 0 : 1);
+  });
+
+  test.each(
+    Object.keys(NOT_NOW).flatMap((what) =>
+      [true, false].map((isFirst) => [isFirst ? "before" : "after", what, isFirst] as const),
+    ),
+  )("it is known %s the end that they are back: %s", async (_, what, isFirst) => {
+    const { back = "Here I am.", begins, ends } = NOT_NOW[what]!;
+    const reading = Promise.withResolvers<boolean>();
+    let isHeld = false;
+    const sends = async () => void (isHeld = (await send(c)) === "held_back");
+    const c = await call([], {
+      desktopMode: () => (what.includes("computer") ? "on" : undefined),
+      judgeQuiet: async (dialogue) => dialogue.at(-1)!.text === DOOR || reading.promise,
+      onOwnerBack: () => (isHeld ? sends() : undefined),
+    });
+    await c.says(DOOR);
+    await sends();
+    await c.says(back);
+    await begins(c);
+    if (isFirst) reading.resolve(false);
+    await Bun.sleep(500);
+    expect(reached(c)).toEqual([]);
+
+    await ends(c);
+    if (!isFirst) reading.resolve(false);
+    await Bun.sleep(20_000);
+    expect(reached(c)).toHaveLength(1);
+  });
+
+  test.each([
+    ["once", 1, undefined, 1],
+    ["twice", 2, undefined, 0],
+    ["twice, but they have asked for something", 2, 0, 1],
+    ["twice, and only then it is known that they have asked", 2, 20_000, 1],
+  ] as const)("their return cannot be read: %s", async (_, failures, askedMs, count) => {
+    let failed = 0;
+    let isHeld = false;
+    const sends = async () => void (isHeld = (await send(c)) === "held_back");
+    const c = await call([], {
+      classify: async () => {
+        if (askedMs === undefined) return "none";
+        await Bun.sleep(askedMs);
+        return "delegate";
+      },
+      judgeQuiet: async (dialogue) => {
+        const { text } = dialogue.at(-1)!;
+        if (text === DOOR) return true;
+        if (text !== "Here I am." || ++failed > failures) return false;
+        // It fails at once or comes too late.
+        if (failed % 2) throw new Error("down");
+        return new Promise<boolean>(() => {});
+      },
+      onOwnerBack: () => (isHeld ? sends() : undefined),
+      onError() {},
+    });
+    await c.says(DOOR);
+    await sends();
+    const said = c.says("Here I am.");
+    if (askedMs !== undefined) c.handsOff();
+    await said;
+    // While work runs, nothing that waits for a pause is said.
+    await Bun.sleep(askedMs ?? 0);
+    if (askedMs !== undefined) await c.reports({ status: "cancelled" }, "handoff");
+    await Bun.sleep(60_000);
+    expect(reached(c)).toHaveLength(count);
+    await c.says("Are you there?");
+    await Bun.sleep(20_000);
+    expect(reached(c)).toHaveLength(1);
   });
 
   test.each([true, false])(

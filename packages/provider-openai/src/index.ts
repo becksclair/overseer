@@ -1106,6 +1106,8 @@ type DialogueTurn = {
   isFollowed?: true;
   /** She was told that these words were held, and handed them over once more. */
   handedOverAgain?: true;
+  /** They were handed over to be worked on, by themselves or as an addition. */
+  isRequest?: true;
   /** Something was started, changed or called off for these words. */
   isHandled?: true;
   /** The look that was started for these words. */
@@ -3699,6 +3701,7 @@ export class OpenAiLiveGateway {
           this.flushWatch(call);
           this.flushBackground(call);
           this.scheduleIdleNudge(call);
+          void this.releaseHeld(call);
         }
         return {
           answerSdp,
@@ -4508,6 +4511,7 @@ export class OpenAiLiveGateway {
         }
       }
     }
+    void this.releaseHeld(call);
   }
 
   /**
@@ -5561,26 +5565,37 @@ export class OpenAiLiveGateway {
     // On a new connection they have said nothing yet that changes it.
     if (said && quiet.words !== said) {
       quiet.words = said;
-      const readAs = ++quiet.readings;
+      quiet.again = undefined;
       const request = wishAfter(quiet, 0)?.words;
       // It can be longer ago than what is read, or on the connection before.
       if (request && !theirs.some((text) => text.includes(request)))
         dialogue.unshift({ role: "user", text: request });
       const last = theirs.at(-1)!;
-      quiet.open.add(readAs);
-      void this.askForQuiet(call, judgeQuiet, dialogue).then((isAsked) => {
+      const read = async (isAgain: boolean) => {
+        const readAs = ++quiet.readings;
+        quiet.open.add(readAs);
+        const isAsked = await this.askForQuiet(call, judgeQuiet, dialogue);
         const wasKnown = isQuietKnown(quiet);
         endReading(quiet, { readAs, words: last }, isAsked);
+        if (isAsked === undefined && !isAgain && quiet.words === said)
+          quiet.again = () => void read(true);
         if (wasKnown || !isQuietKnown(quiet)) return;
+        if (quiet.wishes.length) {
+          quiet.away = "asked";
+          // They can have come back with the words that could not be read.
+          const { again } = quiet;
+          quiet.again = undefined;
+          if (again) return again();
+        }
         quiet.known?.resolve();
         quiet.known = undefined;
-        if (quiet.wishes.length) return void (quiet.away = "asked");
         // Something can have come to wait for this, whoever asked for it to be read.
         const now = this.calls.get(call.voiceSessionId);
         if (now?.quiet !== quiet) return;
         if (!this.isAwayStill(now)) this.giveNotes(now);
         void this.releaseHeld(now);
-      });
+      };
+      void read(false);
     }
     return isQuietKnown(quiet) ? quiet.wishes.length > 0 : undefined;
   }
@@ -5645,7 +5660,8 @@ export class OpenAiLiveGateway {
    * work runs too. What waits already is given now if they are back.
    */
   private async followQuiet(call: ActiveCall): Promise<void> {
-    if (!(await this.knowsQuiet(call))) await this.releaseHeld(call);
+    await this.knowsQuiet(call);
+    await this.releaseHeld(call);
   }
 
   private giveNotes(call: ActiveCall): void {
@@ -5653,11 +5669,18 @@ export class OpenAiLiveGateway {
     this.scheduleIdleNudge(call);
   }
 
-  /** They want no quiet, so what waits is given. */
+  /**
+   * The one place where a quiet ends and what waits is given. That they are back can be known while
+   * the call cannot take it yet, so whatever makes that possible again comes here as well.
+   */
   private async releaseHeld(call: ActiveCall): Promise<void> {
     const { quiet, voiceSessionId, providerSessionId } = call;
     // If they have gone on, the end of that turn is read as well.
     if (!quiet.away || !this.mayJudgeHeard(call) || call.open.user) return;
+    if (this.wantsQuiet(call) !== false) {
+      if (!this.hasAskedUnread(call)) return;
+      quiet.wishes = [];
+    }
     quiet.away = undefined;
     this.giveNotes(call);
     try {
@@ -5665,6 +5688,16 @@ export class OpenAiLiveGateway {
     } catch (error) {
       this.opts.onError?.(error);
     }
+  }
+
+  /**
+   * Their last words could not be read, also not at the second try, but they were handed over as a
+   * request. So they are there to hear what comes of it.
+   */
+  private hasAskedUnread(call: ActiveCall): boolean {
+    const { quiet } = call;
+    const last = call.dialogue.findLast(({ role }) => role === "user");
+    return isQuietKnown(quiet) && quiet.answered < quiet.readings && last?.isRequest === true;
   }
 
   /**
@@ -5802,6 +5835,8 @@ export class OpenAiLiveGateway {
       !call.open.assistant &&
       // Anything added now would cancel what she is about to acknowledge.
       (call.ackDueUntil ?? 0) <= Date.now() &&
+      // They can be speaking to somebody else.
+      !this.isAwayStill(call) &&
       this.mayJudgeHeard(call)
     );
   }
@@ -6516,7 +6551,7 @@ export class OpenAiLiveGateway {
       this.discardOverlap(call, turn);
     if (role === "user" && (!text || recall))
       this.closeExchange(call, turn, recall ? "dropped" : "empty");
-    if (!text) return;
+    if (!text) return void this.releaseHeld(call);
     if (recall) {
       if (!route || call.privateExit || !call.exitSwapTakeaway) return;
       if (call.desktopSpeech) this.endDesktopSpeech(call, "cancel");
@@ -9964,6 +9999,7 @@ export class OpenAiLiveGateway {
         });
         for (const id of [user.delegationId, ...(user.folded ?? [])])
           if (id) this.tell(call, id, openAiPrompts(call.locale).desktopRetired);
+        void this.releaseHeld(call);
       } else if (user) this.armTurn(call, "user", user);
     } else {
       call.recentDesktopAction = undefined;
@@ -10754,6 +10790,10 @@ export class OpenAiLiveGateway {
       source.isHersToAnswer = false;
       call.handedOver ??= new Map();
       for (const id of [providerCallId, ...folded]) call.handedOver.set(id, source);
+      if (name === "delegate_to_operator" || name === "steer_operator") {
+        source.isRequest = true;
+        void this.releaseHeld(call);
+      }
     }
     // What goes to work that takes no words from this call is a request of its own, which waits.
     const isRequest =

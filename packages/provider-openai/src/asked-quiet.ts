@@ -10,6 +10,8 @@ export type Quiet = {
   answered: number;
   /** The wishes found since they last wanted none, oldest first, as far as they can still count. */
   wishes: Wish[];
+  /** Reads once more what they said last, since that failed. */
+  again?: (() => void) | undefined;
   /** Settles once it is known whether they want quiet. */
   known?: ReturnType<typeof Promise.withResolvers<void>>;
   /**
