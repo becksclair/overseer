@@ -1022,6 +1022,26 @@ test("the call that waits for work of another session can say how that stands, a
   expect(stands("mac")).toBeUndefined();
 });
 
+test("what that work has drawn on is not named to the call, and private work not at all", async () => {
+  const at = await asked();
+  const [{ taskId } = { taskId: "" }] = at.ledger.waitingForAnswer(lineSession);
+  const stands = () => at.work.runtime.activeWork("mac", `elsewhere:${taskId}`);
+  const draws = (sources: Parameters<typeof recordSources>[3]) =>
+    recordSources(at.ledger.database, lineSession, taskId, sources);
+  const call = await at.callOnMac();
+  const goOn = at.work.keepBusy();
+  await call.asks("The dark green", [{ says: "Green is ordered." }]);
+  await until(() => stands() !== undefined, "that it waits for the work");
+
+  draws([{ kind: "mail", ref: "private-box" }]);
+  expect(stands()!.sources).toContainEqual({ kind: "mail" });
+  expect(JSON.stringify(stands())).not.toContain("private-box");
+  draws("kept-out");
+  expect(stands()).toBeUndefined();
+  goOn();
+  await at.ended();
+});
+
 test.each(["answers what the work asked next", "corrects the answer"])(
   "once another call %s, the first one waits for that work no more",
   async (what) => {

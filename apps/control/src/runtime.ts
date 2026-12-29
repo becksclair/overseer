@@ -5937,6 +5937,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const id of new Set([...openAiConnections.keys(), ...creatingOpenAiCalls.keys()]))
       noteForCall(id, task, event);
   };
+  /** Whether the owner's other devices may not show this work. */
+  const isHiddenElsewhere = (task: ActiveTask) =>
+    task.ingestionPolicy === "exclude" || service.showsTask(task.sessionId, task.taskId) !== true;
+  /** Whether a call in another session gets nothing of it, also not of what it has drawn on. */
+  const isPrivateElsewhere = (task: ActiveTask) =>
+    isHiddenElsewhere(task) ||
+    !areNamed(recordedSources(ledger.database, task.sessionId, task.taskId));
   /** `event` is the one that accepted or ended the task. */
   const noteForCall = (voiceSessionId: string, task: ActiveTask, event: EventEnvelope): void => {
     const { sessionId, commandId } = task;
@@ -5966,10 +5973,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const isPrivateNow = () =>
       // Nothing has worked on it as it comes in, so there are only their own words.
       (isOver && !areNamed(sourcesNow())) ||
-      task.ingestionPolicy === "exclude" ||
       (isHere
-        ? service.isWithheldTask(sessionId, task.taskId)
-        : service.showsTask(sessionId, task.taskId) !== true);
+        ? task.ingestionPolicy === "exclude" || service.isWithheldTask(sessionId, task.taskId)
+        : isHiddenElsewhere(task));
     const sources = sourcesNow();
     const isPrivate = isPrivateNow();
     const prompts = controlPrompts(sessionLocale(voiceSessionId));
@@ -20216,7 +20222,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const jobElsewhere = callId?.startsWith(ELSEWHERE) && callId.slice(ELSEWHERE.length);
     if (jobElsewhere) {
       const owed = isOwedHere(sessionId, jobElsewhere) ? taskAt(jobElsewhere) : undefined;
-      return owed && standingOf(owed);
+      return owed && !isPrivateElsewhere(owed) ? standingOf(owed, true) : undefined;
     }
     const task = workKnownToCall(sessionId);
     if (!task) return undefined;
@@ -20229,7 +20235,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   /** How it stands with a running task, as far as the operator has said. */
-  function standingOf(task: ActiveTask): ActiveWork {
+  function standingOf(task: ActiveTask, isElsewhere = false): ActiveWork {
     const { sessionId, step, awaitsApproval } = task;
     const waitsFor = openQuestion(task)
       ? "answer"
@@ -20240,13 +20246,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       task.taskId,
       sessionId,
       ledger.currentGenerations(sessionId),
-      (agentId) => helperNameSources({ ledger, service }, sessionId, agentId),
+      (agentId) => {
+        const sources = helperNameSources({ ledger, service }, sessionId, agentId, isElsewhere);
+        return sources && isElsewhere ? lentSources(sources) : sources;
+      },
     );
+    const sources = recordedSources(ledger.database, sessionId, task.taskId);
     return {
       ...(step && { step: { text: step.text, at: step.at } }),
       ...(waitsFor && { waitsFor }),
       ...(helpers && helpers.running.length + helpers.unnamed > 0 && { helpers }),
-      sources: recordedSources(ledger.database, sessionId, task.taskId),
+      sources: isElsewhere ? lentSources(sources) : sources,
     };
   }
 
