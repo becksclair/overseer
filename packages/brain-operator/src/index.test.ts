@@ -12404,7 +12404,7 @@ describe("Fireworks foreground Brain", () => {
     // At the pinned route's input boundary the complete result still fits,
     // but appending either the file reminder or a correction would spend reply space.
     const empty = { ...entries, entries: [], complete: true };
-    const large = { ...empty, padding: "q".repeat(400512 + 952000 - 41) };
+    const large = { ...empty, padding: "q".repeat(400512 + 952000 + 140) };
     const t = await fileSetup([fileList, fileList], [large, empty]);
     expect((await t.run()).at(-1)?.kind).toBe("completed");
     expect(t.fixture.requests.map((r) => r.maxTokens)).toEqual([8192, 8192, 8192]);
@@ -12520,7 +12520,7 @@ describe("Fireworks foreground Brain", () => {
 
   test("desktop keeps the general guidance when dictated file names do not fit", async () => {
     const empty = { ...entries, entries: [], complete: true };
-    const large = { ...empty, padding: "q".repeat(399762 + 952000 - 41) };
+    const large = { ...empty, padding: "q".repeat(399762 + 952000 + 140) };
     const h = await fileSetup([fileList, fileList], [large, empty]);
     const events = await subscribe(h.operator);
     await h.operator.dispatch(
@@ -12556,7 +12556,7 @@ describe("Fireworks foreground Brain", () => {
     // Close to the input boundary the result and one host message still fit,
     // but not the optional line as well. It returns once the result is released.
     const empty = { ...entries, entries: [], complete: true };
-    const large = { ...empty, padding: "q".repeat(400162 + 952000 - 41) };
+    const large = { ...empty, padding: "q".repeat(400162 + 952000 + 140) };
     const h = await fileSetup([fileList, badId, fileList], [large, empty]);
     const events = await subscribe(h.operator);
     const text = "Save it as budget dash draft dot PNG.";
@@ -16138,13 +16138,7 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
           activeTools.push(deferredPing);
           return {
             kind: "result",
-            loaded: [
-              {
-                name: deferredPing.name,
-                description: deferredPing.description,
-                parameters: { type: "object", properties: {}, additionalProperties: false },
-              },
-            ],
+            loaded: [{ name: deferredPing.name }],
             alreadyYours: ["tool_search"],
             totalDeferredRemaining: 0,
           };
