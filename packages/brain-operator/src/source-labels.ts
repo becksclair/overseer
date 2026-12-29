@@ -22,6 +22,8 @@ const KINDS: Readonly<Record<string, readonly SourceKind[]>> = {
   personal_reference: ["notes"],
   whatsapp: ["whatsapp"],
   "connector-whatsapp-connector": ["whatsapp"],
+  phone_texts: ["texts"],
+  phone_contacts: ["contacts"],
   fastmail: ["mail"],
   gmail: ["mail"],
   "google-contacts": ["contacts"],
