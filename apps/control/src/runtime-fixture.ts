@@ -32,7 +32,13 @@ import {
 } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
-import type { FactReach, HeardState, StandingRule, StillUnheard } from "@overseer/provider-openai";
+import type {
+  Arrival,
+  FactReach,
+  HeardState,
+  StandingRule,
+  StillUnheard,
+} from "@overseer/provider-openai";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 
@@ -496,7 +502,7 @@ export class FakeOpenAiRealtime {
     request?: string;
     isPending?: () => boolean;
     changedSince?: (() => string | undefined) | undefined;
-    onGiven?: (atMs?: number) => void;
+    onGiven?: (arrival: Arrival) => void;
     outcomeKnownAt?: number | undefined;
   }> = [];
   /** What the device of the call gives her itself. */

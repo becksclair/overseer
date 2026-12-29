@@ -88,6 +88,7 @@ import {
 } from "./intent.ts";
 import { endReading, isQuietKnown, newQuiet, wishAfter, type Quiet } from "./asked-quiet.ts";
 import {
+  type Arrival,
   forJudge,
   type HeardState,
   byResult,
@@ -138,7 +139,7 @@ export { createCodeEar, writtenCodes } from "./code-ear.ts";
 export { createPassphraseSpeller } from "./passphrase-speller.ts";
 export { withMarkedCodes, withSpokenCodes };
 export { partsOf, sentencesOf };
-export type { CallWorkFailure, HeardState, LookKind, NoteToHer, StoredAnswer };
+export type { Arrival, CallWorkFailure, HeardState, LookKind, NoteToHer, StoredAnswer };
 export { LiveCreditsExhausted, LiveSessionRateLimit, liveSessionRefusal, isOutOfCredits };
 export {
   evaluateForkEligibility,
@@ -1516,7 +1517,7 @@ type BackgroundPart = {
   isCurrent?: () => boolean;
   sources: Sources;
   onSent?: () => void;
-  onPlaced?: ((atMs: number) => void) | undefined;
+  onGiven?: UnheardAnswer["onGiven"];
 };
 
 /**
@@ -10258,8 +10259,8 @@ export class OpenAiLiveGateway {
     isCurrent?: () => boolean;
     /** Fired after the final queued part actually reaches the socket. */
     onSent?: () => void;
-    /** Learns where Live put that part on the clock of the call. That of a day is told to nobody. */
-    onPlaced?: (atMs: number) => void;
+    /** The same for that part as for an `UnheardAnswer`. That of a day is told to nobody. */
+    onGiven?: (arrival: Arrival) => void;
     /** Fired after an earlier part does, so its sender knows that the rest may never follow. */
     onPartial?: () => void;
     voiceSessionId: string;
@@ -10333,7 +10334,7 @@ export class OpenAiLiveGateway {
         ...(!isTrusted && { isPrivate: true }),
         sources,
         onSent: index === parts.length - 1 ? input.onSent : input.onPartial,
-        ...(index === parts.length - 1 && { onPlaced: input.onPlaced }),
+        ...(index === parts.length - 1 && { onGiven: input.onGiven }),
       });
     }
     this.flushBackground(call);
@@ -10474,8 +10475,8 @@ export class OpenAiLiveGateway {
     }
   }
 
-  private backgroundSent(call: ActiveCall, { onSent, onPlaced }: BackgroundPart): void {
-    this.oncePlaced(call, onPlaced);
+  private backgroundSent(call: ActiveCall, { onSent, onGiven }: BackgroundPart): void {
+    this.onceGiven(call, onGiven);
     onSent?.();
   }
 
@@ -12821,15 +12822,13 @@ export class OpenAiLiveGateway {
     if (sent) sent.again = { send };
   }
 
-  /** Learns where Live puts what she was just sent on the clock of the call. */
-  private oncePlaced(call: ActiveCall, onPlaced?: (atMs: number) => void): void {
-    const sent = call.unansweredAppends.get(call.lastAppend ?? "");
-    if (sent && onPlaced) sent.onPlaced = onPlaced;
-  }
-
+  /** She was just sent this, perhaps on a later connection than the one it was meant for. */
   private onceGiven(call: ActiveCall, onGiven: UnheardAnswer["onGiven"]): void {
-    onGiven?.();
-    this.oncePlaced(call, onGiven);
+    if (!onGiven) return;
+    const { providerSessionId: leg } = call;
+    onGiven({ leg });
+    const sent = call.unansweredAppends.get(call.lastAppend ?? "");
+    if (sent) sent.onPlaced = (startMs) => onGiven({ leg, startMs });
   }
 
   /** A silent note that nobody else follows, for as long as it holds. */
@@ -13232,7 +13231,7 @@ export class OpenAiLiveGateway {
     /** Learns that they have heard all of it or want no word of it, also once the call has ended. */
     onTold?: () => void;
     /** As for an `UnheardAnswer`. Not called while it is kept back since they have said goodbye. */
-    onGiven?: (atMs?: number) => void;
+    onGiven?: (arrival: Arrival) => void;
   }): Promise<"held_back" | "dropped" | void> {
     const call = this.reportedCall(input);
     const resets = this.resets.get(call.voiceSessionId);

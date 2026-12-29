@@ -259,6 +259,7 @@ import type {
   LiveAnalysisReadoutReady,
   LiveAnalysisSwapCancelled,
   LiveAnalysisTelemetryEvent,
+  Arrival,
   LiveCallStateSnapshot,
   LiveStandbyChange,
   TurnPlace,
@@ -1267,7 +1268,7 @@ export type OperatorRuntimeOptions = Omit<
         beforeTold?: () => void;
         onHeard?: (states: readonly HeardState[]) => void;
         onTold?: () => void;
-        onGiven?: (atMs?: number) => void;
+        onGiven?: (arrival: Arrival) => void;
       } & ({ sources?: undefined; outcomeKnownAt?: undefined } | ({ sources?: Sources } & Known)),
     ): Promise<"held_back" | "dropped" | void>;
     /** Whether results have to wait for the owner, also between two connections of a call. */
@@ -1329,7 +1330,7 @@ export type OperatorRuntimeOptions = Omit<
       isCurrent?: () => boolean;
       onPartial?: () => void;
       onSent?: () => void;
-      onPlaced?: (atMs: number) => void;
+      onGiven?: (arrival: Arrival) => void;
       voiceSessionId: string;
       providerSessionId: string;
       brief: string;
@@ -2172,8 +2173,6 @@ type CallAmbient = BriefingCall & {
   slots: AmbientSlots;
   /** The results of background workers as she last got them. */
   results?: readonly ResultItem[];
-  /** The `answerId` of each of them, by its worker. */
-  resultIds?: Map<string, string>;
   /** Those that no answer held, by `answerId`. That stays so once a later request has them. */
   leftOut?: Set<string>;
   /** Those that the owner still has to hear of by themselves. */
@@ -5903,8 +5902,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         outcomeKnownAt: outcomeKnownAt(claimed.sessionId, claimed.taskId, event.createdAt),
         onHeard,
         onTold: () => noteAnswerSaid(claimed.sessionId, claimed.taskId),
-        onGiven: (startMs) =>
-          jobAlerts.cameIn(event.eventId, { leg: claimed.providerSessionId, startMs }),
+        onGiven: (arrival) => jobAlerts.cameIn(event.eventId, arrival),
         ...(current && !current()
           ? { output: { status: "cancelled" } }
           : {
@@ -16499,8 +16497,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         // A recap that says it is unknown is told as at the start of a call.
         const isUnrecorded = !withdraws && source === "episodes" && found === "unknown";
         const results = source === "results" && !withdraws ? items : [];
-        const cameIn = (startMs?: number) =>
-          noteResultsCameIn(ambient, results, { leg: providerSessionId, startMs });
         const sources = isUnrecorded ? [] : found;
         options.openAiRealtime?.addBackground?.({
           voiceSessionId: sessionId,
@@ -16543,11 +16539,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             return false;
           },
           onPartial: message.onPartial,
-          onSent() {
-            message.onSent();
-            cameIn();
-          },
-          onPlaced: cameIn,
+          onSent: message.onSent,
+          onGiven: (arrival) => noteResultsCameIn(results, arrival),
         });
       },
       onDelivered() {
@@ -16718,7 +16711,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       pruneAmbient(ambient);
       noteWorkerResults(ambient);
       const { providerSessionId: leg } = connection;
-      noteResultsCameIn(ambient, included.get("results") ?? [], { leg, startMs: 0 });
+      noteResultsCameIn(included.get("results") ?? [], { leg, startMs: 0 });
     }
     // The startup context has the time, but not how long is left until each plan.
     if (ambient && androidCallIntents.get(ambient.sessionId)?.calendar) ambient.clockAtMs = 0;
@@ -16837,9 +16830,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ...(results && { isCurrent: () => canPeekContext(sessionId) }),
     });
     ambient.results = state.items;
-    const ids = (ambient.resultIds ??= new Map());
-    for (const result of results ?? [])
-      if (!keptAsTold.has(result.handle)) ids.set(result.handle, answerId(result));
     ambient.openResults = new Set(open.map(({ id }) => id));
     slots.update(state);
     if (call)
@@ -16852,14 +16842,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /** The call was given these results of workers. */
   function noteResultsCameIn(
-    { resultIds }: CallAmbient,
-    results: readonly Pick<ResultItem, "key">[],
-    arrival: Parameters<typeof jobAlerts.cameIn>[1],
+    results: readonly Pick<ResultItem, "key" | "answerId">[],
+    arrival: Arrival,
   ) {
-    for (const { key } of results) {
-      const id = resultIds?.get(key);
-      if (id) jobAlerts.cameIn(id, arrival);
-    }
+    for (const { answerId: id } of results) if (id) jobAlerts.cameIn(id, arrival);
   }
 
   /** What no answer on this call holds is followed by itself until the owner has heard it. */

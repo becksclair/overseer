@@ -285,6 +285,8 @@ export type ResultItem = AmbientItem & {
   isHidden?: true;
   whole?: string;
   isInterim?: true;
+  /** Names what it says, also once its worker has filed something else. */
+  answerId?: string;
 };
 /** Which facts of this filing a thread was told with their words, if any. */
 const TOLD_WHOLE = `CASE WHEN told_json ->> '$.number' = $number THEN COALESCE(told_json ->> '$.whole',
@@ -1593,6 +1595,7 @@ export function workerResultItem(result: WorkerResult, locale: VoiceLocale = "en
     sources,
     ...(result.isHidden && { isHidden: true }),
     ...(interim && isYetToCome(result) && { isInterim: true }),
+    answerId: answerId(result),
   };
 }
 

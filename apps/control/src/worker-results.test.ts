@@ -3435,6 +3435,8 @@ async function onRealCall() {
   let at: Awaited<ReturnType<typeof delegated>> | undefined;
   let receive!: (data: string) => void;
   let nowMs = 0;
+  /** What Live has not said yet of where it put things, while a test holds that back. */
+  let places: (() => void)[] | undefined;
   const push = (type: string, data: object) =>
     receive(JSON.stringify({ type, event_id: crypto.randomUUID(), ...data }));
   const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
@@ -3468,7 +3470,9 @@ async function onRealCall() {
         if (!type.endsWith(".append") || content === undefined) return;
         reached.push(content);
         const start_ms = nowMs;
-        queueMicrotask(() => push(`${type}ed`, { client_event_id, start_ms }));
+        const place = () => push(`${type}ed`, { client_event_id, start_ms });
+        if (places) places.push(place);
+        else queueMicrotask(place);
       },
       close() {},
     }),
@@ -3510,6 +3514,14 @@ async function onRealCall() {
     she: says("output"),
     /** What went to the voice with these words. */
     reached: (words: string) => reached.filter((text) => text.includes(words)),
+    /** Live says where it put things only once the returned function is called. */
+    holdPlaces() {
+      const held: (() => void)[] = (places = []);
+      return () => {
+        places = undefined;
+        for (const place of held) place();
+      };
+    },
     async hangUp() {
       await openAiCall(call.runtime, "DELETE", { connectionEpoch: call.session.connectionEpoch });
       call.inbox.socket.close();
@@ -4278,6 +4290,37 @@ describe("a result that the call is about to be given to say", () => {
       BYE,
     ]);
     expect([neverCameIn, orderUnknown]).toEqual([[], []]);
+  });
+
+  test("keeps its own place if its worker had filed something else just before", async () => {
+    const at = await onRealCall();
+    const { files, use, answer, reached } = at;
+    await at.owner("What am I still waiting for?");
+    const { data } = await use("spawn_agent", { ...spawn, wait: false });
+    await until(() => files.length === 1);
+    const tellPlaces = at.holdPlaces();
+    files[0]!(FRAMER);
+    await until(() => reached(FRAMER).length > 0);
+    await at.she("The framer still has your picture.");
+    const target = (data as { agentId: string }).agentId;
+    await use("send_input", { target, message: "Ask again", wait: false });
+    await until(() => files.length === 2);
+    const FETCHED = "Nora has fetched the picture.";
+    files[1]!(FETCHED);
+    await until(() => reached(FETCHED).length > 0);
+    tellPlaces();
+    await at.she("One moment.");
+    answer("That is all.");
+    await until(() => reached("That is all.").length > 0);
+    await at.owner(BYE);
+    await at.hangUp();
+    await until(() => at.judged.length > 0);
+    const { parts, call } = at.judged[0]!;
+    const fetched = parts.findIndex((part) => part.includes(FETCHED));
+    const placeOf = (what: (step: (typeof call)[number]) => boolean) => call.findIndex(what);
+    expect(placeOf((step) => "cameIn" in step && step.cameIn.includes(fetched))).toBe(
+      placeOf((step) => "text" in step && step.text.startsWith("The framer")) + 1,
+    );
   });
 
   test("is known at once when the request goes on working with it", async () => {

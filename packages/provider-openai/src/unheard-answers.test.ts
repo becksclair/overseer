@@ -9,6 +9,7 @@ import type { ContextSnapshot } from "@overseer/protocol";
 import { budget, FakeSocket } from "./gateway-fixture.ts";
 import {
   APPEND_TOKENS,
+  type Arrival,
   type HeardState,
   type LiveGatewayOptions,
   type TurnIntent,
@@ -4398,12 +4399,30 @@ describe("whoever sent it learns when it reached her on the clock of the call", 
 
   test("of an answer as it goes out, and with the place once Live gives that", async () => {
     const c = await call(() => "awaited");
-    const given: (number | undefined)[] = [];
-    const onGiven = (atMs?: number) => void given.push(atMs);
+    const given: Arrival[] = [];
+    const onGiven = (arrival: Arrival) => void given.push(arrival);
     await c.result(TULIPS, undefined, { onGiven });
-    expect(given).toEqual([undefined]);
+    const leg = "provider";
+    expect(given).toEqual([{ leg }]);
     await c.result(ROSES, 5_000, { onGiven });
-    expect(given).toEqual([undefined, undefined, 5_000]);
+    expect(given).toEqual([{ leg }, { leg }, { leg, startMs: 5_000 }]);
+  });
+
+  test("of an answer that she gets again on a new connection, with the place on that one", async () => {
+    const legs = ["provider", "next"];
+    const c = await call(() => "awaited", {
+      fetch: async () =>
+        Response.json({ session: { id: legs.shift() }, transport: { sdp: "v=0\r\n" } }),
+    });
+    const given: Arrival[] = [];
+    await c.result(TULIPS, undefined, { onGiven: (arrival) => given.push(arrival) });
+    await c.reconnect(snapshot("So?"));
+    c.owner(1_000, 1_500, "So?");
+    await verdict();
+    expect(c.notes()).toEqual([expect.stringContaining(TULIPS)]);
+    const client_event_id = c.ids("thinking").at(-1);
+    c.push("session.thinking.appended", { client_event_id, start_ms: 2_000 });
+    expect(given).toEqual([{ leg: "provider" }, { leg: "next" }, { leg: "next", startMs: 2_000 }]);
   });
 
   test("of what she reads in the background only with its last part", async () => {
@@ -4416,14 +4435,14 @@ describe("whoever sent it learns when it reached her on the clock of the call", 
       brief,
       sources: [],
       onSent: () => given.push("sent"),
-      onPlaced: (atMs) => given.push(`placed at ${atMs}`),
+      onGiven: ({ startMs = "some time" }) => given.push(`given at ${startMs}`),
     });
     const parts = c.ids("instructions").slice(length);
     expect(parts.length).toBeGreaterThan(1);
-    expect(given).toEqual(["sent"]);
+    expect(given).toEqual(["given at some time", "sent"]);
     for (const [part, client_event_id] of parts.entries())
       c.push("session.instructions.appended", { client_event_id, start_ms: 1_000 * (part + 1) });
-    expect(given).toEqual(["sent", `placed at ${1_000 * parts.length}`]);
+    expect(given.slice(2)).toEqual([`given at ${1_000 * parts.length}`]);
   });
 
   test("and of one that is kept back because they said goodbye there is nothing to learn", async () => {
