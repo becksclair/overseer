@@ -79,6 +79,24 @@ test.each([
   });
 });
 
+/** The hour of a reminder is missing if they talked over just that. */
+test.each([
+  ["", false],
+  [" … Oh, nine is good", true],
+  [" … Remind me", false],
+])("a reminder of which they talked over the hour, quoted with “%s”", async (more, isTold) => {
+  const { judge } = reading({ evidence: `It's on the list … for nine sharp${more}`, heard: "yes" });
+  const call = [
+    { role: "user" as const, text: "Remind me of the bread." },
+    { role: "assistant" as const, text: "It's on the list." },
+    { role: "assistant" as const, text: "It comes up for nine sharp.", isTalkedOver: true },
+    { role: "user" as const, text: more.includes("good") ? "Oh, nine is good." : "Which hotel?" },
+  ];
+  const parts = ["The reminder is set for 09:00."];
+  const { told } = await judge({ ...job, parts, said: ["It's on the list."], asked: [], call });
+  expect(told).toBe(isTold);
+});
+
 /** Their own words can settle what a job came to. What they talked over still needs both. */
 test.each([
   ["their own words", "Leave the hotel, we sleep at Ilse's", { isTold: true, ofOutcome: false }],
@@ -93,6 +111,17 @@ test.each([
     "that and what they said before",
     "The Alba wins … Leave the hotel",
     { isTold: false, ofOutcome: false },
+  ],
+  [
+    "that and what nobody talked over",
+    "The Alba wins … Ilse wrote",
+    { isTold: false, ofOutcome: false },
+  ],
+  ["both in one quote", "The Alba wins. And Ilse wrote", { isTold: false, ofOutcome: false }],
+  [
+    "both, and what they said to it",
+    "The Alba wins … Ninety-two, fine … Ilse wrote",
+    { isTold: true, ofOutcome: true },
   ],
 ])("a result that they talked over in part counts as told by %s", async (_, evidence, expected) => {
   const call = [

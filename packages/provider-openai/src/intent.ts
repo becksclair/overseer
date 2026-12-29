@@ -4144,13 +4144,26 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
     const isSaid = (evidence: string) => {
       if (isQuoteOf(evidence, isOutcome ? said : [...said, ...asked])) return true;
       if (!call || !isQuoteOf(evidence, [...said, ...call.map(({ text }) => text)])) return false;
+      const theirs = (turns: readonly CallTurn[]) =>
+        turns.flatMap(({ role, text }) => (role === "user" ? [text] : []));
       const pieces = evidence.split(/…|\.{3}/u);
-      const isIn = (turns: readonly string[]) => pieces.some((piece) => isQuoteOf(piece, turns));
-      if (isIn(said)) return true;
-      // What they talked over needs words of theirs after it as well, and those never do alone.
-      const first = call.findIndex(({ role, text }) => role === "assistant" && isIn([text]));
-      const after = first < 0 ? [] : call.slice(first + 1);
-      return isIn(after.flatMap(({ role, text }) => (role === "user" ? [text] : [])));
+      const isAnyIn = (turns: readonly string[]) => pieces.some((piece) => isQuoteOf(piece, turns));
+      const missed = pieces.filter(
+        (piece) => lettersOf(piece) && !isQuoteOf(piece, said) && !isQuoteOf(piece, theirs(call)),
+      );
+      // Their own words never do alone.
+      if (!missed.length) return isAnyIn(said);
+      // If it takes words that they talked over, only what they said after all of these shows that they
+      // heard them. What she said clearly besides does not.
+      const last = call.findIndex((_, at) =>
+        missed.every((piece) =>
+          isQuoteOf(
+            piece,
+            call.slice(0, at + 1).map(({ text }) => text),
+          ),
+        ),
+      );
+      return last >= 0 && isAnyIn(theirs(call.slice(last + 1)));
     };
     const readParts = async () => {
       const read = (await answerInJson(
