@@ -17,15 +17,23 @@ import { Ledger } from "./ledger.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { linkWork } from "./main-conversation.ts";
 import { beginDeletion, epochOf, reset, startSession } from "./main-conversation-fixture.ts";
+import { HAS_STOPPED, stopOutcome } from "./request-tools.ts";
 import type { RequestState, Work } from "./request-work.ts";
-import { listMissing, migrateRequests, noteEnd, noteGone, noteMade, noteWork } from "./requests.ts";
+import {
+  listMissing,
+  migrateRequests,
+  noteEnd,
+  noteGone,
+  noteMade,
+  noteReceipt,
+  noteWork,
+} from "./requests.ts";
 import {
   BRIEF,
   clock,
   commandOf,
   on,
   onCleanup,
-  receipt,
   SESSION,
   useRequests,
   world,
@@ -33,6 +41,8 @@ import {
 import { WorkerResultStore } from "./worker-results.ts";
 
 useRequests();
+
+const sorted = (works: Work[]) => works.map((work) => JSON.stringify(work)).toSorted();
 
 describe("each kind of work makes one entry", () => {
   test("a request that was typed", () => {
@@ -48,6 +58,7 @@ describe("each kind of work makes one entry", () => {
         createdAt: expect.any(String),
         state: "asked",
         work: [task],
+        goingOn: [task],
         made: [],
       },
     ]);
@@ -560,8 +571,10 @@ test("work that comes late brings back nothing that was called off, and a change
   clock(0);
   const task = ask();
   const { id } = requests.of(task)[0]!;
+  const say = (type: "stop" | "change") =>
+    noteReceipt(database, id, type, { to: task, turn: "voice:nine" });
   clock(1);
-  receipt(database, id, "stop");
+  say("stop");
   clock(2);
   // Whoever started it had not heard of the stop.
   const helper = help("late", task);
@@ -573,48 +586,9 @@ test("work that comes late brings back nothing that was called off, and a change
   expect(requests.open()).toEqual([]);
 
   clock(3);
-  receipt(database, id, "change");
+  say("change");
   expect(requests.get(id)!.state).toBe("working");
   expect(requests.open()).toMatchObject([{ id }]);
-});
-
-test("a request that nothing has begun for is open", () => {
-  const { ask, finish, requests, database } = world();
-  const task = ask();
-  finish(task, "It is blue");
-  const { id } = requests.of(task)[0]!;
-  expect(requests.open()).toEqual([]);
-  database.run("DELETE FROM request_events WHERE type = 'work'");
-  expect(requests.open()).toMatchObject([{ id, state: "asked", work: [] }]);
-});
-
-test("a request for a draft, a reminder or a rule is done once there is one", () => {
-  const { ask, finish, remind, ledger, database, requests } = world();
-  const kinds = ["draft", "reminder", "rule"] as const;
-  const [draft, reminder, rule] = kinds.map((kind) => {
-    const task = ask();
-    // Only a reading of the owner's words can tell, and nothing reads them yet.
-    database.run("UPDATE requests SET to_make = ? WHERE request_id = ?", [
-      kind,
-      requests.of(task)[0]!.id,
-    ]);
-    finish(task, "Here are the words for it");
-    return task;
-  }) as [Work, Work, Work];
-  const standing = () =>
-    [draft, reminder, rule].map((task) => requests.of(task)[0]!.state).join(" ");
-  expect(standing()).toBe("asked asked asked");
-  expect(requests.open()).toHaveLength(3);
-
-  noteMade(database, draft, { kind: "draft", plugin: "mail", id: "1" });
-  const { id } = remind(reminder);
-  noteMade(database, rule, { kind: "rule", id: "metric" });
-  expect(standing()).toBe("done done done");
-  // They took it back later, which does not leave the request undone.
-  noteGone(database, { kind: "draft", plugin: "mail", id: "1" });
-  ledger.reminders.cancel(id, Date.now());
-  expect(standing()).toBe("done done done");
-  expect(requests.open()).toEqual([]);
 });
 
 test("the same task ID in two sessions is two requests, and each repeat joins its own", () => {
@@ -722,32 +696,16 @@ describe("what came of a request", () => {
   });
 });
 
-const withdrawal = (proof: string) => ({
-  server: "messages",
-  tool: "send_message",
-  arguments: { proposal_id: "proposal-1", proof, decision: "cancel" },
-});
-
-test("the call that takes a draft back stays in the ledger, for as long as the draft stands", () => {
-  const { ask, database, requests, all } = world();
-  const task = ask();
-  const draft = { kind: "draft", plugin: "chat", id: "1" } as const;
-  const secrets = ["first-key", "second-key"] as const;
-  noteMade(database, task, { ...draft, withdrawal: withdrawal(secrets[0]) });
-  noteMade(database, task, { ...draft, withdrawal: withdrawal(secrets[1]), message: says("Hi") });
-  expect(requests.withdrawalOf(draft)).toEqual(withdrawal(secrets[1]));
-  expect(requests.withdrawalOf({ ...draft, plugin: "mail" })).toBeUndefined();
-
-  const shown = JSON.stringify([all(), requests.open(), requests.results(all()[0]!.id)]);
-  for (const secret of [...secrets, "proposal-1"]) expect(shown).not.toContain(secret);
-
-  noteGone(database, draft);
-  expect(requests.withdrawalOf(draft)).toBeUndefined();
+test("no key to a draft that 19.2.0 has saved is left after the next start", () => {
+  const { ask, database } = world();
+  noteMade(database, ask(), { kind: "draft", plugin: "chat", id: "1" });
+  database.run("UPDATE request_events SET withdrawal = ? WHERE type = 'made'", [
+    JSON.stringify({ arguments: { proof: "first-key" } }),
+  ]);
+  listMissing(database);
   const rows = JSON.stringify(database.query("SELECT * FROM request_events").all());
-  for (const secret of secrets) expect(rows).not.toContain(secret);
-  // Saved again, but by a connector that does not say how to take it back.
-  noteMade(database, task, draft);
-  expect(requests.withdrawalOf(draft)).toBeUndefined();
+  expect(rows).toContain('"made"');
+  expect(rows).not.toContain("first-key");
 });
 
 test("a reminder from a call before v16.5.2 is on the request that saved it", () => {
@@ -868,6 +826,50 @@ describe("made", () => {
     ]);
   });
 
+  test("what a shared helper makes is not for the request that was called off by then", () => {
+    const { ask, help, turnOf, database, requests } = world();
+    const [ferns, ferry] = [ask(), ask()];
+    const helper = help("shared", ferns);
+    turnOf(helper, ferry);
+    const save = (id: string) => noteMade(database, helper, { kind: "draft", plugin: "mail", id });
+    const made = () => [ferns, ferry].map((task) => requests.of(task)[0]!.made.map(({ id }) => id));
+    save("before");
+    const callOff = (task: Work) =>
+      noteReceipt(database, requests.of(task)[0]!.id, "stop", { to: helper, turn: "voice:9" });
+    callOff(ferry);
+    save("after");
+    expect(made()).toEqual([["before", "after"], ["before"]]);
+
+    // With nobody left who wants it, it is still what these requests have left behind.
+    callOff(ferns);
+    save("late");
+    expect(made()).toEqual([
+      ["before", "after", "late"],
+      ["before", "late"],
+    ]);
+  });
+
+  test("is named by a stop with what became of it, also what is no longer there", () => {
+    const { ask, remind, ledger, database, requests } = world();
+    const task = ask();
+    const [rang, dropped] = [remind(task), remind(task, "voice")];
+    const drafts = ["sent", "saved"].map((id) => ({ kind: "draft", plugin: "mail", id }) as const);
+    for (const draft of drafts) noteMade(database, task, draft);
+    noteGone(database, drafts[0]!);
+    ledger.reminders.cancel(dropped!.id, Date.now());
+    const due = Date.parse("2099-01-03T18:00:00.000Z");
+    ledger.reminders.fireDue(due, due - 1);
+
+    const { note } = stopOutcome([HAS_STOPPED], requests.of(task)[0]!.made, "") as { note: string };
+    const lines = [...note.matchAll(/\{[^}]*\}/gu)].map(([line]) => JSON.parse(line) as object);
+    expect(lines).toEqual([
+      { made: "draft", id: "saved", in: "mail", state: "saved, not sent" },
+      { made: "reminder", id: rang!.id, went_off: "2099-01-03T18:00:00.000Z" },
+      { made: "reminder", id: dropped!.id, state: "cancelled" },
+      { made: "draft", id: "sent", in: "mail", state: "sent or cancelled" },
+    ]);
+  });
+
   test("a draft of another plugin by the same ID is another one", () => {
     const { ask, database, requests } = world();
     const task = ask();
@@ -879,23 +881,6 @@ describe("made", () => {
       { plugin: "chat", stands: false },
     ]);
   });
-});
-
-test("a reading that they have the answer is kept as a reading, and moves nothing", () => {
-  const { ask, database, requests } = world();
-  const [task, other] = [ask(), ask()];
-  const { id, ...before } = requests.of(task)[0]!;
-  expect(before).not.toHaveProperty("gotIt");
-  const at = new Date().toISOString();
-  // Nothing writes one yet.
-  database.run(
-    `INSERT INTO request_events (request_id, type, ref_kind, ref_id, turn, created_at)
-     VALUES (?, 'got_it', 'reading', 'reading-1', 'voice:one', ?)`,
-    [id, at],
-  );
-  const gotIt = { reading: "reading-1", turn: "voice:one", at };
-  expect(requests.get(id)).toEqual({ id, ...before, gotIt });
-  expect(requests.of(other)[0]).not.toHaveProperty("gotIt");
 });
 
 test("where it was looked for, and what could not be read", () => {
@@ -1136,7 +1121,7 @@ describe("the list lasts", () => {
     expect(before!.state).toBe("working");
     reset(ledger, SESSION);
     // What the helper finds would reach nobody.
-    expect(all()).toEqual([{ ...before!, state: "stopped" }]);
+    expect(all()).toEqual([{ ...before!, state: "stopped", goingOn: [] }]);
   });
 
   test("a deleted session takes its requests, but not what goes on without it", () => {
@@ -1181,6 +1166,7 @@ describe("the list lasts", () => {
 
   /** Takes away what each version brought, back to that version. */
   const back = {
+    100: "DROP TABLE phone_file_access; PRAGMA user_version = 100;",
     99: `DROP TABLE request_events; DROP TABLE requests; DROP INDEX task_dispatches_task;
       DROP INDEX reminder_request_tombstones_routine;
       ALTER TABLE brain_worker_runs DROP COLUMN earlier; PRAGMA user_version = 99;`,
@@ -1201,9 +1187,13 @@ describe("the list lasts", () => {
         database.query("SELECT 1 FROM sqlite_schema WHERE name = ?").get(table) !== null;
       const [entries, whole] = [listed(before), formOf(before.ledger)];
       expect(whole.version).toEqual({ user_version: SCHEMA_VERSION });
-      database.exec(back[99]);
+      database.exec(back[100] + back[99]);
       if (version === 98) database.exec(back[98]);
-      expect(["requests", "phone_texts"].map(isHere)).toEqual([false, version === 99]);
+      expect(["phone_file_access", "requests", "phone_texts"].map(isHere)).toEqual([
+        false,
+        false,
+        version === 99,
+      ]);
       before.ledger.close();
 
       const reopened = () => {
@@ -1286,8 +1276,8 @@ describe("the list lasts", () => {
         on(before.ledger)
           .all()
           .map((entry) => {
-            const work = entry.work.map((each) => JSON.stringify(each)).toSorted();
-            return JSON.stringify({ ...entry, id: undefined, work });
+            const [work, goingOn] = [sorted(entry.work), sorted(entry.goingOn)];
+            return JSON.stringify({ ...entry, id: undefined, work, goingOn });
           }),
       );
     const written = entries();

@@ -4,7 +4,8 @@ import type { Heard, Standing } from "./heard-on-call.ts";
 import { type JobStatus, saveJobPages } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
 import { recordSources } from "./source-labels.ts";
-import { wholeUpdate } from "./t3-thread-watcher.ts";
+import { noteHeard } from "./requests.ts";
+import { wholeUpdate } from "./t3-watch-store.ts";
 import type { WatchEventRecord, WatchRulesBroker } from "./watch-rules.ts";
 import { codingEnd } from "./worker-jobs.ts";
 
@@ -131,6 +132,9 @@ export class T3WatchNews {
         ledger.database.transaction(() => {
           if (isNews && !end && heard.standing !== "heard")
             this.#save(sessionId, event, isRequest, heard);
+          // Without a call that was given it, nothing was read of that.
+          if (isNews && !end && this.#given.has(event.eventId))
+            noteHeard(ledger.database, event.eventId, heard.standing);
           rules.acknowledgeUnread(event.eventId);
         })();
       } catch (error) {

@@ -1056,7 +1056,8 @@ Choose one owner per host.
 For a Finder launch, put the daemon settings in `~/.overseer/daemon.env` (mode `0600`).
 The Mac app creates new databases at `~/Library/Application Support/Overseer/overseer.sqlite`.
 If that file is absent, the app falls back to an existing checkout database.
-Set `OVERSEER_DATABASE` to use a specific file.
+Set `OVERSEER_DATABASE` to use a specific file. The last changes are in a `-wal` file beside it, so
+[copy it with SQLite](docs/vesper-updates.md#copy-move-or-put-back-a-ledger).
 Set `OPENAI_API_KEY` there and sign in to T3 as described above. The default listener is
 `127.0.0.1:8787`. Use `OVERSEER_PORT` to select another port. The packaged app follows its
 helper's listener and reads the local admin token. When using `bun run android:enroll:qr` with
@@ -1494,9 +1495,8 @@ Both flags can be true. The command does not check current availability or
 authorize a tool call. Use the names with `plugins mcp disable PLUGIN SERVER`
 to revoke a grant even after the package is gone. Neither command needs `--root`.
 
-Only an empty grants table returns `[]`. A missing or incompatible ledger, WAL
-mode or SQLite sidecar files cause an error. Listing never creates or migrates
-a ledger. If a write is in progress, retry after it finishes.
+Only an empty grants table returns `[]`. A missing or incompatible ledger causes an
+error. Listing never creates or migrates a ledger, and works while the daemon runs.
 
 Enablement records the resolved stdio command, its executable contents and configuration,
 or the Streamable HTTP endpoint and headers. Listing plugins and enabling a server

@@ -1,6 +1,7 @@
 import { GoogleAuth } from "google-auth-library";
 import type { HandoffPush, PhoneLineWakePush } from "./android-handoffs.ts";
 import type { PhoneRefresh } from "./phone-readings.ts";
+import type { PhoneFilesPush } from "./phone-files.ts";
 import type { PhoneTextsPush } from "./phone-texts.ts";
 import type { PhoneInboxPush } from "./phone-inbox-delivery.ts";
 
@@ -84,6 +85,13 @@ export function fcmPhoneTexts(projectId: string): PhoneTextsPush {
   const send = phonePush(projectId);
   return (token) =>
     send(token, "phoneTexts", crypto.randomUUID(), { ttlSeconds: 15, urgent: true });
+}
+
+/** The same for a search, a look or a save on a phone. It names none of them. */
+export function fcmPhoneFiles(projectId: string): PhoneFilesPush {
+  const send = phonePush(projectId);
+  return (token) =>
+    send(token, "phoneFiles", crypto.randomUUID(), { ttlSeconds: 20, urgent: true });
 }
 
 /** A silent, collapsible request. The answer travels over the paired device connection. */

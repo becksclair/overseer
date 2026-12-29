@@ -264,6 +264,12 @@ async function startDaemon() {
       { revision: 1, state: "on", readAt: at, version: "1", contacts: [contact] },
       PHONE_CREDENTIAL,
     );
+    await requestJson(
+      origin,
+      "/v1/android/devices/self/files",
+      { revision: 1, photos: "on", files: "on" },
+      PHONE_CREDENTIAL,
+    );
   } catch (error) {
     await stop();
     throw new Error(log, { cause: error });
@@ -298,6 +304,8 @@ const onEitherCall = [
   "read_phone_calendar",
   "read_phone_texts",
   "read_phone_contacts",
+  "find_phone_files",
+  "open_phone_file",
   "list_connected_reads",
   "read_connected_app",
   "find_files",
@@ -340,6 +348,8 @@ test("a call with somebody else reads what the typed chat reads, whoever placed 
       const texts = (await call("read_phone_texts", { from: "Priya" })).output;
       expect(texts).toContain(visitText);
       expect((await call("read_phone_contacts")).output).toContain(contact.numbers[0]!);
+      // This daemon cannot wake a phone, and says so.
+      expect((await call("find_phone_files")).output).toContain("not set up to wake phones");
       const opened = async (url: string) => (await call("public_web_fetch", { url })).output;
       expect(await opened("https://example.org/confirm")).toContain("Nothing was opened.");
 

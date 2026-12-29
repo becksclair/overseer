@@ -33,6 +33,7 @@ const KINDS: Readonly<Record<string, readonly SourceKind[]>> = {
   nearby_places: ["location", "web"],
   "google-drive": ["files"],
   "local-files": ["files"],
+  phone_files: ["files"],
   "phone-screen": ["shown"],
   "coding-worker": ["coding"],
   "t3-code": ["coding"],

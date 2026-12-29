@@ -50,6 +50,7 @@ import { OP_LIST_ITEMS_TOOL_NAME, OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassw
 import { placeOutboundPhoneErrandToolName } from "./outbound-errand.ts";
 import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
 import { phoneContactsTool } from "./phone-contacts.ts";
+import { phoneFileReadNames, saveToPhone } from "./phone-files.ts";
 import { phoneTextsTool } from "./phone-texts.ts";
 import type {
   OwnCallOutcome,
@@ -62,8 +63,8 @@ import {
   SESSION_PLAN_READ_TOOL_NAME,
   SESSION_PLAN_UPDATE_TOOL_NAME,
 } from "./session-plan-store.ts";
-import { addToOtherWorkTool, stopOtherWorkTool } from "./other-work.ts";
 import { lookAtPhoneScreen } from "./phone-screen.ts";
+import { requestTools } from "./request-tools.ts";
 import { showInConversation } from "./show-files.ts";
 import {
   listT3ThreadsTool,
@@ -89,6 +90,7 @@ export const ONLY_READ: ReadonlySet<string> = new Set([
   "read_phone_calendar",
   phoneTextsTool.name,
   phoneContactsTool.name,
+  ...phoneFileReadNames,
   "read_errand_lists",
   "find_files",
   "read_file",
@@ -169,8 +171,7 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [markCorrectionToolName, "refused"],
   [watchT3ThreadTool.name, "refused"],
   [stopWatchingT3ThreadTool.name, "refused"],
-  [addToOtherWorkTool.name, "refused"],
-  [stopOtherWorkTool.name, "refused"],
+  ...requestTools.map(({ name }) => [name, "refused"] as const),
 
   // The owner is never asked about an address. After a private read, service.ts opens only one that
   // somebody gave.
@@ -200,6 +201,8 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [SEND_INPUT_TOOL_NAME, "free"],
   [WAIT_AGENT_TOOL_NAME, "free"],
   [CLOSE_AGENT_TOOL_NAME, "free"],
+  // It adds a file to the owner's own phone and replaces none.
+  [saveToPhone.name, "free"],
   // On the owner's own screen, or in this conversation alone.
   [showInConversation.name, "free"],
   [sceneHostTool.name, "free"],

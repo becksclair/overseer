@@ -93,6 +93,13 @@ public class PhoneFilesTest {
         }
     }
 
+    @Test public void aNameKeepsAnExtensionThatTheTypeDoesNotContradict() {
+        assertEquals("Plan.pdf", ChatMediaPlugin.fileName("Plan.pdf", "application/pdf"));
+        assertEquals("backup.xyz", ChatMediaPlugin.fileName("backup.xyz", "application/octet-stream"));
+        assertEquals("Kept. " + "a".repeat(215) + ".png",
+            ChatMediaPlugin.fileName("Kept. " + "a".repeat(300), "image/png"));
+    }
+
     @Test public void aFileThatBreaksOffLeavesNothing() {
         InputStream broken = new InputStream() {
             private boolean started;
