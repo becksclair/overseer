@@ -4194,10 +4194,12 @@ const lettersOf = (text: string) =>
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
-const LEFT_OUT = /…|\.{3}/u;
 /** Whether somebody said these words. A quote can leave out what stands between them. */
 function isQuoteOf(quote: string, turns: readonly string[]): boolean {
-  const pieces = quote.split(LEFT_OUT).map(lettersOf).filter(Boolean);
+  const pieces = quote
+    .split(/…|\.{3}/u)
+    .map(lettersOf)
+    .filter(Boolean);
   const spoken = lettersOf(turns.join(" "));
   return pieces.length > 0 && pieces.every((piece) => spoken.includes(piece));
 }
@@ -4235,17 +4237,10 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
       asks: oneOf(ASKS_ANSWERS),
       alone: oneOf(["yes", "no"]),
     };
-    const spoken = [...said, ...asked, ...(call ?? []).map(({ text }) => text)];
-    const isSaid = (quote: string) => {
-      // A result can take up something that they said as they asked, and then its evidence does so too.
-      // These words are their own. They show nothing of what came of it, and spoil nothing that does.
-      const evidence = quote
-        .split(LEFT_OUT)
-        .filter((piece) => !isQuoteOf(piece, [request]) || isQuoteOf(piece, spoken))
-        .join("…");
+    const isSaid = (evidence: string) => {
       if (isQuoteOf(evidence, isOutcome ? said : [...said, ...asked])) return true;
       if (!call || !isQuoteOf(evidence, [...said, ...call.map(({ text }) => text)])) return false;
-      const pieces = evidence.split(LEFT_OUT);
+      const pieces = evidence.split(/…|\.{3}/u);
       const isAnyIn = (turns: readonly string[]) => pieces.some((piece) => isQuoteOf(piece, turns));
       const missed = pieces.filter(
         (piece) =>
@@ -4380,7 +4375,7 @@ stands:
 - overtaken: A later line or a record deals with the same matter, and beside it this line is untrue by now or adds nothing. That is so for a line that only says how far she had come with something that a later line answers, and for one that a later line or a record contradicts. A record is newer than every line. So a line that says of a rule or a reminder what a record says is overtaken as well, however it words the day and the time. A line that leaves a question open is overtaken only by one that answers this question, and not by one that found something else in the same place. Give the name of that later line or record in by.
 - answered: The line asks the user something, and what they said answers it, before she wrote it or since. Give the name of the turn in which they answer it in by.
 - unfinished: The line says that she is still at something, waits for it or will come back with it, no later line says what came of that, and the user has not taken it back.
-- polite: The line is only a courtesy or an aside, such as thanks, a wish, a goodbye, or a kind word or a joke about what they said. It gives no fact, no opinion or advice that they could want, and does not say that anything was done. A joke that is worded as a fact is still one, if nothing in it could be meant as what came of their request.
+- polite: The line is only a courtesy or an aside, such as thanks, a wish, a goodbye, a kind word about what they said, or a joke or a tease that carries nothing they could use, whatever its form. It gives no fact, no warning, no opinion or advice that they could want, and does not say that anything was done. A line that does any of that is not polite, whatever its tone, and also if it is about something that they only mentioned.
 - holds: None of these applies, or you are not sure.
 
 A line that also holds another matter, which they would miss, is neither overtaken nor withdrawn. Nor is one without which another that stays cannot be understood. Leave by empty where it is not asked for.`;

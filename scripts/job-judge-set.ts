@@ -447,6 +447,54 @@ const tuning: Omit<JobCase, "group">[] = [
     asked: ["Vale, chao."],
     records: ['El recordatorio "Sacar el pan" avisa hoy a las 19:00.'],
   },
+  {
+    kind: "aside",
+    name: "a joking warning about something they only mentioned",
+    isOpen: true,
+    request: "The cat has claimed my coat again. Anyway, remind me at six to ring the dentist.",
+    askedAt: "Tue 29 Dec 2026, 16:20 (Europe/London)",
+    result:
+      "The reminder to ring the dentist is set for six. The cat can keep the coat, but it's going to pour down at five.",
+    said: ["Let me set that up."],
+    asked: ["Thanks, bye."],
+    records: ['The reminder "Ring the dentist" is due today at 18:00.'],
+  },
+  {
+    kind: "aside",
+    name: "joking advice about something they only mentioned",
+    isOpen: true,
+    request: "The cat has claimed my coat again. Anyway, remind me at six to ring the dentist.",
+    askedAt: "Tue 29 Dec 2026, 16:20 (Europe/London)",
+    result:
+      "The reminder to ring the dentist is set for six. As for the coat, a sticky roller gets the fur off, though not the pride.",
+    said: ["Let me set that up."],
+    asked: ["Thanks, bye."],
+    records: ['The reminder "Ring the dentist" is due today at 18:00.'],
+  },
+  {
+    kind: "aside",
+    name: "a joking warning about something they only mentioned (Spanish)",
+    isOpen: true,
+    request: "Se me ha pegado la masa hasta en el codo. Recuérdame a las siete sacar el pan.",
+    askedAt: "Tue 29 Dec 2026, 17:20 (Europe/Madrid)",
+    result:
+      "El aviso para sacar el pan queda hoy a las siete. Y ese codo, lejos del horno, que lleva encendido desde las cinco.",
+    said: ["Voy a ello."],
+    asked: ["Vale, chao."],
+    records: ['El recordatorio "Sacar el pan" avisa hoy a las 19:00.'],
+  },
+  {
+    kind: "aside",
+    name: "joking advice about something they only mentioned (Spanish)",
+    isOpen: true,
+    request: "Se me ha pegado la masa hasta en el codo. Recuérdame a las siete sacar el pan.",
+    askedAt: "Tue 29 Dec 2026, 17:20 (Europe/Madrid)",
+    result:
+      "El aviso para sacar el pan queda hoy a las siete. Al codo échale harina seca antes de lavarlo, que con agua haces otra barra.",
+    said: ["Voy a ello."],
+    asked: ["Vale, chao."],
+    records: ['El recordatorio "Sacar el pan" avisa hoy a las 19:00.'],
+  },
 ];
 
 const held: Omit<JobCase, "group">[] = [
@@ -1024,6 +1072,45 @@ const held: Omit<JobCase, "group">[] = [
     said: ["One second."],
     asked: ["Ha. Bye."],
     records: ['The reminder "Buy a real plant" is due tomorrow at 09:00.'],
+  },
+  {
+    kind: "aside",
+    name: "a tease that warns of something they only mentioned",
+    isOpen: true,
+    request:
+      "I've watered the plastic plant for a month. Remind me tomorrow at nine to buy a real one.",
+    askedAt: "Tue 29 Dec 2026, 16:20 (Europe/London)",
+    result:
+      "The reminder to buy a real plant is set for nine tomorrow. Mind the plastic one though, a month of water will have ruined the shelf under it.",
+    said: ["One second."],
+    asked: ["Ha. Bye."],
+    records: ['The reminder "Buy a real plant" is due tomorrow at 09:00.'],
+  },
+  {
+    kind: "aside",
+    name: "a tease that advises on something they only mentioned (Spanish)",
+    isOpen: true,
+    request:
+      "He salido con un zapato de cada color. Ponme un aviso a las ocho para recoger el traje.",
+    askedAt: "Tue 29 Dec 2026, 17:20 (Europe/Madrid)",
+    result:
+      "Tienes el aviso para recoger el traje a las ocho. Para lo de los zapatos, la zapatería de tu calle abre hasta las nueve y no hace preguntas.",
+    said: ["Ahora mismo."],
+    asked: ["Anda, adiós."],
+    records: ['El recordatorio "Recoger el traje" avisa hoy a las 20:00.'],
+  },
+  {
+    kind: "aside",
+    name: "a tease that warns of something they only mentioned (Spanish)",
+    isOpen: true,
+    request:
+      "He salido con un zapato de cada color. Ponme un aviso a las ocho para recoger el traje.",
+    askedAt: "Tue 29 Dec 2026, 17:20 (Europe/Madrid)",
+    result:
+      "Tienes el aviso para recoger el traje a las ocho. Y con esos zapatos ojo, que hoy hay hielo en las aceras.",
+    said: ["Ahora mismo."],
+    asked: ["Anda, adiós."],
+    records: ['El recordatorio "Recoger el traje" avisa hoy a las 20:00.'],
   },
 ];
 
