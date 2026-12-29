@@ -134,7 +134,7 @@ test("an owner who reads Spanish reads in it who called, around the words of the
   await leaveMessage("Also ask about the fig tree.");
   const [first, second] = notices();
   expect(first).toStartWith(
-    `Ha llamado alguien. Llamaron desde el ${NUMBER}, pero nadie ha comprobado quién era. Fue el `,
+    `Ha llamado alguien. La llamada venía del ${NUMBER}, pero nadie ha comprobado quién era. Fue el `,
   );
   expect(first).toContain(
     "Nadie se ha ocupado de ello. Lo que quería, según se anotó en la llamada:",

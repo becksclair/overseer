@@ -520,6 +520,8 @@ export type OutboundErrandOrchestratorOptions = {
   preCallResearch?: () => Pick<PreCallResearchOptions, "sources" | "obsidianStore">;
   /** The phone line's zone, which places "tomorrow" on a call. Defaults to this computer's. */
   timeZone?: string;
+  /** Where the owner is, which can be another zone than that of the phone line. */
+  ownerTimeZone?: () => string | undefined;
   /** Finds the appointment a finished call settled. It has no tools. */
   readBooking?: BookingReader;
   /** Finds the errand that a call in Italian answers, which no pattern can. It has no tools. */
@@ -3646,6 +3648,7 @@ export class OutboundErrandOrchestrator {
       card.cardId,
       disposition === "status",
       true,
+      [selected?.label, scrubbedFreeText].filter(Boolean).join(" — "),
     );
     return {
       ...response,
@@ -3688,6 +3691,8 @@ export class OutboundErrandOrchestrator {
     decisionKey: string,
     statusOnly = false,
     answersCallQuestion = false,
+    /** The answer as the owner chose or wrote it. */
+    shownAnswer = cleanAnswer,
   ): Promise<{
     resumed: boolean;
     action: "dialing" | "scheduled_retry" | "cancelled" | "updated" | "ignored";
@@ -3714,7 +3719,7 @@ export class OutboundErrandOrchestrator {
         kind: "errand_update",
         priority: "normal",
         title: `${errand.venueName} — ${text.title.cancelled}`,
-        summary: text.inbox.cancelled(cleanAnswer),
+        summary: text.inbox.cancelled(shownAnswer),
         lockScreenSummary: text.lockScreen.cancelled,
         agreements: [],
         openItems: [],
@@ -7083,13 +7088,13 @@ export class OutboundErrandOrchestrator {
     return true;
   }
 
-  /** A day and time as the owner writes them. */
+  /** A day and time as the owner writes them, by their own clock, whose zone it names. */
   #when(errand: Pick<PhoneErrandRecord, "originatingSessionId">, at: string): string {
     const locale = this.#ownerLocale(errand);
-    const timeZone = this.#timeZone();
+    const timeZone = this.#options.ownerTimeZone?.() ?? this.#timeZone();
     if (locale !== "es-ES") return clockIn(timeZone).full(at);
     const style = { dateStyle: "full", timeStyle: "short", timeZone } as const;
-    return new Intl.DateTimeFormat(locale, style).format(new Date(at));
+    return `${new Intl.DateTimeFormat(locale, style).format(new Date(at))} (${timeZone})`;
   }
 
   #timeZone() {

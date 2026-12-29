@@ -1459,11 +1459,11 @@ test("an English owner reads a Spanish quote in English around the venue's words
   // The next call is given the same labels, whoever the owner is.
   const missingAnswers = ["minimum", "advance notice"];
   expect(read("en")).toEqual({
-    openQuestion: "Still missing: minimum, advance notice",
+    openQuestion: "Still missing: minimum and advance notice",
     missingAnswers,
   });
   expect(read("es-ES")).toEqual({
-    openQuestion: "Falta confirmar el mínimo, la antelación",
+    openQuestion: "Falta confirmar el mínimo y la antelación",
     missingAnswers,
   });
 });

@@ -1073,6 +1073,15 @@ describe("a job that left work to background workers", () => {
       lockScreenSummary: "Un trabajo no se ha podido terminar.",
     });
     expect(told.get("Pide limones")!.summary).toStartWith("Lo dijiste al colgar");
+
+    alerts.notStarted("voice-1", undefined, "unreadable");
+    expect(jobs(ledger).map(({ title }) => title)).toContain("Lo último que pediste por teléfono");
+
+    alerts.posted("voice-1", { eventId: "post", sequence: 1 }, "Ya hay limones.");
+    const title = `${ledger.personaSnapshot("voice-1").displayName} te ha escrito.`;
+    expect(jobs(ledger)).toContainEqual(
+      expect.objectContaining({ title, lockScreenSummary: title, summary: "Ya hay limones." }),
+    );
   });
 
   test.each([

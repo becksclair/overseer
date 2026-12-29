@@ -1299,7 +1299,7 @@ export function extractSpeakerAttributedOutcome(
     openQuestion = context.lastEscalationQuestion ?? text.needsOwner;
   } else if (classification === "partial") {
     if (missing.length && groupEnquiry && (verdict === "answered" || verdict === "partial"))
-      openQuestion = text.stillMissing(missingWords.join(", "));
+      openQuestion = text.stillMissing(allMissing);
     else
       openQuestion = latestPartialText
         ? truncateChars(text.partialOpen(latestPartialText), 560)

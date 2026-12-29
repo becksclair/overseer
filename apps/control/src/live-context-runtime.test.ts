@@ -10,6 +10,8 @@ import { onOwnClock, stoppedClock } from "@overseer/test-support/clock";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
 import { renderPointerIndex } from "./context-pointers.ts";
 import { Ledger } from "./ledger.ts";
+import { startSession } from "./main-conversation-fixture.ts";
+import { OwnerClock } from "./owner-clock.ts";
 import { OPERATOR_MODEL } from "./runtime-fixture.ts";
 import { createOperatorRuntime, isQuietNothingRelevant } from "./runtime.ts";
 
@@ -1369,6 +1371,47 @@ test("a provider context-window drop restores current ambient facts and hot and 
     socket.close();
     await runtime.close();
     gw.closeAll();
+    ledger.close();
+  }
+});
+
+test("tells of a call that waits by the clock of the owner, not that of the phone line", async () => {
+  const ledger = new Ledger(":memory:");
+  const ownerClock = new OwnerClock();
+  const runtime = await createOperatorRuntime({
+    ledger,
+    port: 0,
+    operators: new IdleOperatorManager(),
+    ownerClock,
+    phoneTimeZone: "Asia/Tokyo",
+  });
+  try {
+    // Their device tells where they are only once it connects.
+    ownerClock.seenIn("America/New_York");
+    startSession(ledger, "origin", { persona: "marta" });
+    ledger.phoneErrands.createErrand({
+      errandId: "waiting",
+      originatingSessionId: "origin",
+      venueName: "Taberna del Mar",
+      normalizedPhone: "+34960000000",
+      goal: "Preguntar por la paella",
+      state: "scheduled_retry",
+      nextRetryAt: "2026-12-21T08:00:00.000Z",
+      policy: {
+        maxRetryAttempts: 1,
+        businessHoursWindow: {
+          openMinuteOfDay: 540,
+          closeMinuteOfDay: 1_020,
+          timezone: "Europe/Madrid",
+        },
+      },
+      createdAt: "2026-12-20T08:00:00.000Z",
+    });
+    await runtime.outboundErrands.processScheduledWork(new Date("2026-12-22T17:00:00.000Z"));
+    const [item] = ledger.phoneErrands.listInboxItems({ nowIso: new Date().toISOString() });
+    expect(item!.summary).toContain("el lunes, 21 de diciembre de 2026, 3:00 (America/New_York).");
+  } finally {
+    await runtime.close();
     ledger.close();
   }
 });

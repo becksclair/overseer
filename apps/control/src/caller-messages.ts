@@ -141,15 +141,15 @@ const TEXTS = {
     first: "Ha llamado alguien.",
     again: "Quien llamó ha pedido algo más.",
     later: "Esto es de una llamada de la que ya te informé.",
-    from: (number: string) => `Llamaron desde el ${number}, pero nadie ha comprobado quién era.`,
+    from: (number: string) => `La llamada venía del ${number}, pero nadie ha comprobado quién era.`,
     unknown: "No se sabe quién era ni desde qué número llamó.",
     at: (clock: string) => `Fue el ${clock}.`,
     work: {
       untouched: "Nadie se ha ocupado de ello.",
-      unfinished: "El trabajo en ello se detuvo antes de terminar.",
+      unfinished: "Se dejó de trabajar en ello antes de terminar.",
       call_ended: "La asistente terminó la llamada, y nadie se ha ocupado de ello.",
       unheard:
-        "El trabajo en ello ha terminado, pero la llamada acabó antes de que quien llamó oyera la respuesta.",
+        "Ya se ha terminado de trabajar en ello, pero la llamada acabó antes de que quien llamó oyera la respuesta.",
       cut_off:
         "Overseer se reinició mientras se trabajaba en ello. El trabajo ya ha terminado, pero quien llamó no ha oído la respuesta.",
     },
@@ -157,7 +157,7 @@ const TEXTS = {
     help: {
       done: "La asistente ya se ha ocupado de una parte anterior de esta llamada, y puede que su respuesta esté abajo. Nadie se ha ocupado del resto.",
       underway:
-        "La asistente todavía se estaba ocupando entonces de una parte anterior de esta llamada, y puede que su respuesta esté abajo. Nadie se ha ocupado del resto.",
+        "En ese momento la asistente todavía se estaba ocupando de una parte anterior de esta llamada, y puede que su respuesta esté abajo. Nadie se ha ocupado del resto.",
     },
     helpStopped:
       "La asistente todavía se estaba ocupando de esta parte de la llamada cuando quien llamó pidió algo más. Ese trabajo se detuvo antes de terminar, y no habrá respuesta.",

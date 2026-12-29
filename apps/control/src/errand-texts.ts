@@ -239,9 +239,10 @@ const ES: ErrandTexts = {
     saidYes: (offer) => `Dijiste que sí a: ${offer}`,
     unsaid: "No se dijo en la llamada, viene del trabajo que se hizo para ella:",
     restInChat: "El resto está en el chat, en el informe de esta llamada.",
-    wholeInInbox: "Lo que se dijo, con sus correcciones, está en la bandeja del teléfono.",
+    wholeInInbox:
+      "Lo que se dijo, con las correcciones que hubiera, está en la bandeja del teléfono.",
     wholeWithGoal:
-      "Lo que se dijo, con sus correcciones, está en la llamada guardada con el objetivo.",
+      "Lo que se dijo, con las correcciones que hubiera, está en la llamada guardada con el objetivo.",
   },
   label: {
     received: "Información recibida",
@@ -315,7 +316,7 @@ const ES: ErrandTexts = {
   },
   inbox: {
     cancelled: (answer) => `Encargo cancelado como pediste: ${answer}`,
-    scheduled: (at) => `Está cerrado ahora. La llamada queda programada para: ${at}.`,
+    scheduled: (at) => `Está cerrado ahora. La llamada queda programada para el ${at}.`,
     scheduledItem: (at) => `Llamada programada: ${at}`,
     decisionFor: (venue) => `Necesita tu decisión — ${venue}`,
     noConfirmedAnswer: (venue, goal) =>
@@ -328,9 +329,9 @@ const ES: ErrandTexts = {
     nobodyAnswered: (venue, retries, goal) =>
       `${venue} no contestó. Reintentos: ${retries}. Objetivo: ${goal}`,
     notPlacedYet: "Aún no se ha llamado.",
-    lineAway: (since) => `La línea de teléfono no está disponible desde: ${since}.`,
+    lineAway: (since) => `La línea de teléfono no está disponible desde el ${since}.`,
     notInTime: "El teléfono no pudo hacer la llamada a tiempo.",
-    plannedFor: (at) => `La llamada estaba prevista para: ${at}.`,
+    plannedFor: (at) => `La llamada estaba prevista para el ${at}.`,
     stillGoesOut: "Se hará cuando el teléfono esté disponible y el local abierto.",
     stopped: "Overseer se detuvo antes de que saliera la llamada, así que no se hizo.",
     planChanged:
@@ -342,7 +343,7 @@ const ES: ErrandTexts = {
     cutOffOnCall:
       "Overseer se reinició durante esta llamada, así que no se sabe cómo acabó. Puede que el local ya haya hecho algo. Pregúntales antes de repetir el encargo.",
     cutOffOnDial:
-      "Overseer se reinició mientras hacía esta llamada, así que no se sabe si llegó al local. Pregúntales antes de repetir el encargo.",
+      "Overseer se reinició mientras hacía esta llamada, así que no se sabe si llegó a contactar con el local. Pregúntales antes de repetir el encargo.",
   },
   outcome: {
     and: (items) =>
@@ -358,7 +359,7 @@ const ES: ErrandTexts = {
       minimum: "el mínimo",
       "advance notice": "la antelación",
     },
-    awaiting: (missing, venue) => `A la espera de que ${venue} diga ${missing}`,
+    awaiting: (missing, venue) => `A la espera de que ${venue} confirme ${missing}`,
     awaitingWithin: (venue, window) => `A la espera de que ${venue} llame (${window})`,
     awaitingAbout: (venue, goal) => `A la espera de que ${venue} llame. Objetivo: ${goal}`,
     needsOwner: "Hace falta tu decisión para terminar el encargo",
@@ -375,7 +376,7 @@ const ES: ErrandTexts = {
     pleaseCheck: (doubts) => `Compruébalo: ${doubts}.`,
     doubts: {
       time: "puede que el día o la hora sean de los que habías descartado",
-      cost: "puede que un precio, una señal, un cargo o una garantía con tarjeta vayan más allá de lo que aceptaste",
+      cost: "puede que un precio, una señal, un cargo o una garantía con tarjeta vaya más allá de lo que aceptaste",
       extra: "puede que también se haya reservado o pedido algo que no habías encargado",
     },
     someDoubt: "puede que no sea exactamente lo que pediste",
@@ -391,16 +392,16 @@ const ES: ErrandTexts = {
     questionOpen: (question) => `La pregunta de la llamada sigue pendiente: ${question}`,
     wentAhead: "El local dice que salió adelante.",
     confirmed: "El local confirmó lo que se pedía.",
-    onlyAsked: "Solo consulté, sin compromiso.",
+    onlyAsked: "Solo consulté, sin ningún compromiso nuevo.",
     venue: "Local",
     assistant: "Asistente",
     venueDeclined: "El local dijo que no",
     quotes: (words) => `«${words.join("» · «")}»`,
     nothingTranscribed: "No se transcribió nada de lo que dijo el local.",
     noTranscript:
-      "La llamada se conectó, pero no hay una transcripción que sirva para confirmar el resultado.",
+      "La llamada se estableció, pero no hay una transcripción que sirva para confirmar el resultado.",
     voicemail: "Saltó el buzón de voz. Nadie lo confirmó en persona.",
-    unanswered: "La llamada no se conectó o nadie contestó.",
+    unanswered: "La llamada no llegó a establecerse o nadie contestó.",
     endedWaiting: "La llamada terminó mientras se esperaba tu decisión.",
     promisedCallback: (words) => `El local dijo que llamaría: ${words}`,
     finished: "La llamada terminó.",
@@ -410,7 +411,7 @@ const ES: ErrandTexts = {
     totalFor: (price, people) => `${price} en total para ${people}`,
     euroFor: (euro, people) => `${euro} € para ${people}`,
     minimumOpen: "no pude confirmar el mínimo",
-    noticeNeeded: "hay que encargarla con antelación, pero no pude confirmar con cuánto tiempo",
+    noticeNeeded: "requiere encargo previo, pero no pude confirmar con cuánta antelación",
     noticeOpen: "no pude confirmar la antelación",
   },
 };

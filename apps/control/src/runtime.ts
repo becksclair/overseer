@@ -13910,6 +13910,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       writeCallWork: options.writeCallWork,
       ownerLocale: sessionLocale,
       timeZone: options.phoneTimeZone,
+      ownerTimeZone: () => options.ownerClock?.timeZone,
       bookingCalendar: (phoneSessionId, isAuthorized) =>
         options.phoneCalendar?.(phoneSessionId, ledger.phoneLineSettings(), isAuthorized),
       callWork: {
@@ -19000,7 +19001,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!line) return jobAlerts.notStarted(sessionId, text, callId);
     void line.gate.sanitizeTranscript(text).then(
       (title) => jobAlerts.notStarted(sessionId, title, callId),
-      () => jobAlerts.notStarted(sessionId, "Your last phone request", callId),
+      () => jobAlerts.notStarted(sessionId, undefined, callId),
     );
   };
 
