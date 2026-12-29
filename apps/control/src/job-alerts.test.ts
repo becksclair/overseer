@@ -944,6 +944,63 @@ describe("a job that left work to background workers", () => {
     expect(jobs(ledger).map(({ summary }) => summary)).toEqual([letter]);
   });
 
+  test.each([
+    ["it-IT", true],
+    ["es-ES", false],
+  ] as const)("a call is told of an errand in %s only whole: %p", async (language, onlyWhole) => {
+    const offered: EndedWork[] = [];
+    const { ledger, alerts } = await handedOn(
+      () => false,
+      (work) => offered.push(work),
+    );
+    const call = {
+      goal: "Ask for the door code",
+      venueName: "Locanda del Girasole Blu",
+      personaId: "renata-public" as const,
+    };
+    ledger.phoneErrands.createErrand({
+      ...call,
+      errandId: "errand-door",
+      originatingSessionId: "voice-1",
+      normalizedPhone: "+390550000000",
+      state: "confirmed",
+      brief: {
+        ...call,
+        phoneNumber: "+390550000000",
+        targetLanguage: language,
+        personaDisplayName: "Renata",
+        orderOrDetails: "The code of the front door",
+        officialBusiness: false,
+        clientNameForExternalParty: "Mia",
+        originatingGeneration: 1,
+      },
+    });
+    const now = new Date();
+    ledger.phoneErrands.upsertInboxItem({
+      itemId: "inbox-door",
+      kind: "call_summary",
+      priority: "normal",
+      state: "unread",
+      errandId: "errand-door",
+      sessionId: "voice-1",
+      title: "Locanda del Girasole Blu",
+      summary: "Venue: “4720. No, 4702.”",
+      lockScreenSummary: "Phone errand confirmed",
+      actions: [],
+      deepLink: "overseer://phone-inbox/inbox-door",
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+      expiresAt: new Date(now.getTime() + 3_600_000).toISOString(),
+      dedupeKey: "door",
+    });
+    alerts.tellItem("voice-1", "door");
+    await until(() => offered.length > 0);
+    expect(offered[0]).toMatchObject({
+      forCall: "Locanda del Girasole Blu\nVenue: “4720. No, 4702.”",
+      onlyWhole,
+    });
+  });
+
   test("only her answer is left to tell, and nobody closes it with what they heard", async () => {
     const offered: EndedWork[] = [];
     const { ledger, workers, alerts, about } = await handedOn(
@@ -1324,6 +1381,10 @@ describe("a job that left work to background workers", () => {
     await until(() => jobs(ledger).length > 1);
     const first = () => jobs(ledger).find(({ summary }) => summary.includes(RESULT))!;
     const { summary } = first();
+    /** What the list of requests has noted of each, as how it ended. */
+    const noted = () => ledger.database.query("SELECT * FROM request_events").all();
+    const before = noted();
+    expect(before).not.toBeEmpty();
     // Another worker is done while the card still waits.
     const at = new Date().toISOString();
     workers.finished = [...workers.finished, { at, text: SENT, said: "no", sources: [] }];
@@ -1338,6 +1399,8 @@ describe("a job that left work to background workers", () => {
     expect(jobs(ledger).find(({ itemId }) => itemId === card.itemId)).toEqual(card);
     expect(said.flat().join()).not.toContain(secret);
     expect(jobs(ledger).filter(({ state }) => state === "unread")).toHaveLength(3);
+    // The sentence is no new end of the request.
+    expect(noted()).toEqual(before);
   });
 
   test("says it only as what came of the work is saved, and not if a call can tell that", async () => {

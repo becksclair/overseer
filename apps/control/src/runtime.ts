@@ -35,6 +35,7 @@ import {
   type SeenListeners,
   type ShowFilesResult,
 } from "./show-files.ts";
+import { NO_PHONE_SCREEN, PHONE_SCREEN_SHARED, type PhoneScreenAnswer } from "./phone-screen.ts";
 import { handFiles } from "./worker-files.ts";
 import { chooseLeg } from "./conversation-leg.ts";
 import { ConversationReader } from "./conversation-reader.ts";
@@ -45,6 +46,7 @@ import {
   isPrivatePersona,
   isPublicPersona,
   personaContracts,
+  personaCallLanguage,
   personaLanguage,
   resolvePersonaVoice,
   resolvePersonaVoiceOutputGainDb,
@@ -96,6 +98,7 @@ import {
   type ActivePhoneCallRuntimeRecord,
 } from "./phone-line-live-routes.ts";
 import {
+  inferLanguageFromPhoneNumber,
   OutboundErrandOrchestrator,
   type OutboundErrandOrchestratorOptions,
   type OutboundResearchSources,
@@ -281,6 +284,7 @@ import {
   type PhoneAuthState,
   type PhoneCallDirection,
   type TrustTier,
+  type CallLanguage,
   type VoiceLocale,
   voiceTurnId,
   voiceTurnLeg,
@@ -434,6 +438,7 @@ import { brainObjectiveRunner, type ObjectiveBrain } from "./objective-runner.ts
 import { MessageWakes } from "./message-wakes.ts";
 import { considerMessages } from "./message-runner.ts";
 import { ownerReads } from "./owner-reads.ts";
+import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { ObjectiveMessages } from "./objective-messages.ts";
 import { chooseObjectiveTools } from "./objective-authority.ts";
 import { goalCoding, objectiveLookups } from "./objective-lookups.ts";
@@ -452,6 +457,7 @@ import {
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import type { createVisionLane } from "./vision-lane.ts";
+import { listMissing } from "./requests.ts";
 import { helperNameSources, isVisualTask, mayName, nameOf, openWork } from "./open-work.ts";
 import { describeOtherWork, nothingDone, type OtherWork } from "./other-work.ts";
 import { OperatorSlot } from "./operator-slot.ts";
@@ -540,6 +546,7 @@ import {
 import { normalizeSpokenTokens } from "./phone-line-passphrase.ts";
 import {
   createPhoneTrustGate,
+  isEnrolledOwnerNumber,
   redactLockedPhoneTranscriptSync,
   shouldExcludePhoneTurnFromHindsight,
   type PhoneAuthLockoutEvent,
@@ -1183,7 +1190,7 @@ export type OperatorRuntimeOptions = Omit<
         effectiveLiveInstructions: string;
         voice: string;
         assistantName?: string;
-        language?: VoiceLocale;
+        language?: CallLanguage;
       };
       /** The conversation so far. Only a call of the owner's has it. */
       contextSnapshot?: ContextSnapshot;
@@ -1317,6 +1324,8 @@ export type OperatorRuntimeOptions = Omit<
         sources?: Sources;
         standing?: StandingRule;
         bare?: boolean;
+        /** Refused if it is too long to go out uncut. */
+        onlyWhole?: boolean | undefined;
         isMinor?: boolean;
         thisConnectionOnly?: boolean;
         isPassing?: boolean;
@@ -1458,6 +1467,7 @@ export type OperatorRuntimeOptions = Omit<
   /** Whether a request on a phone call is only to end that call. */
   judgeCallEnd?: import("@overseer/provider-openai").CallEndJudge;
   readBooking?: import("./booking-reader.ts").BookingReader;
+  summarizeCall?: import("./call-summary.ts").CallSummarizer;
   /** The zone the phone line's calendar is kept in. */
   phoneTimeZone?: string;
   whatsappRead?: WhatsAppRead;
@@ -2226,6 +2236,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return ledger.recoverTaskDispatches();
       },
     );
+    listMissing(ledger.database);
     recoveredActions = ledger.recoverOperatorActions();
     recoveredSteers = ledger.recoverDelegationSteers();
     if (new Set(recovered.map(({ lane }) => lane)).size < recovered.length)
@@ -3892,7 +3903,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return [];
     }
   };
-  const phoneOperatorLessons = (direction: PhoneCallDirection, locale: VoiceLocale) =>
+  const phoneOperatorLessons = (direction: PhoneCallDirection, locale: CallLanguage) =>
     buildValidatedPhoneCallLessonsSection(phoneLessons(direction), { direction, locale });
   const finishPhoneObservation = (
     connection: OpenAiConnection,
@@ -4129,6 +4140,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ?.phoneBindings?.some((binding) =>
         binding?.tools.some((tool) => tool.name === VERIFY_EXPECTED_DELIVERY_TOOL_NAME),
       ) === true;
+  const canSaveToCalendar = (sessionId: string) =>
+    options
+      .phoneCalendar?.(sessionId, ledger.phoneLineSettings(), () => true)
+      ?.tools.some((tool) => tool.name === paCalendarCreateEventToolName) === true;
   const phoneCallMeta = new Map<string, PhoneCallBootstrapMeta>();
   const phoneTurnQueues = new Map<string, Promise<unknown>>();
   const hasExplicitCallerMeta = (meta?: PhoneCallBootstrapMeta): boolean =>
@@ -4833,11 +4848,71 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       isFromCall ? voiceNoteTag(sessionId) : undefined,
     );
     const reader = driver === "brain" && isFromCall && REPLY_IS_FOR_VOICE;
+    const screen =
+      driver === "brain" &&
+      options.visionLane &&
+      taskTrustTier(task) === "owner" &&
+      mayUsePrivateMemory(ledger, sessionId) &&
+      callWithScreen(sessionId) !== undefined &&
+      PHONE_SCREEN_SHARED;
     return {
-      deviceContext: [local, calendar, reader, scene].filter(Boolean).join("\n\n"),
+      deviceContext: [local, calendar, reader, screen, scene].filter(Boolean).join("\n\n"),
       ...(scene && { deviceSources: from("shown") }),
     };
   };
+
+  /** Whether the phone of this call shares its screen, which it can take back at any time. */
+  const sharesScreen = (sessionId: string, voice: OpenAiConnection) =>
+    !!voice.screen &&
+    !voice.screen.signal.aborted &&
+    voice.state === "ready" &&
+    openAiConnections.get(sessionId) === voice &&
+    voice.connectionEpoch === voice.screen.connectionEpoch &&
+    ledger.currentSessionConnection(sessionId)?.connectionEpoch === voice.connectionEpoch;
+  /** The private call on which the owner shares their phone screen: this one, or else another. */
+  const callWithScreen = (sessionId: string) =>
+    [sessionId, ...openAiConnections.keys()].find((id) => {
+      const voice = isPrivateConversation(id) && openAiConnections.get(id);
+      return voice && sharesScreen(id, voice);
+    });
+  /**
+   * What the reader makes of the phone screen that this call shares. It has no tools, and nobody
+   * else is given the text of the screen. Nothing comes back once the phone has taken it back.
+   */
+  async function readPhoneScreen(sessionId: string, question: string, stop?: AbortSignal) {
+    const { visionLane } = options;
+    const voice = openAiConnections.get(sessionId);
+    const screen = voice?.screen;
+    if (!visionLane || !voice || !screen) return;
+    const isShared = () => voice.screen === screen && sharesScreen(sessionId, voice);
+    if (!isShared()) return;
+    const locale = sessionLocale(sessionId);
+    const screenText = await screen.read();
+    if (!isShared()) return;
+    if (!screenText) return { ok: false, text: controlPrompts(locale).visualNoScreenText };
+    const result = await visionLane.inspect({
+      usageOwner: { voiceSessionId: sessionId, providerSessionId: voice.providerSessionId },
+      question,
+      snapshots: [],
+      screenText,
+      locale,
+      signal: stop ? AbortSignal.any([screen.signal, stop]) : screen.signal,
+    });
+    if (isShared()) return { ok: result.ok, text: result.ok ? result.summary : result.message };
+  }
+  /** The same for work that finds that it needs the screen, whatever was made of the words before. */
+  async function lookAtPhoneScreen(
+    sessionId: string,
+    question: string,
+    signal?: AbortSignal,
+  ): Promise<PhoneScreenAnswer> {
+    const call = callWithScreen(sessionId);
+    const answer = call !== undefined && (await readPhoneScreen(call, question, signal));
+    if (!answer) return NO_PHONE_SCREEN;
+    return answer.ok
+      ? { kind: "untrusted", source: "phone-screen", data: { answer: answer.text } }
+      : { kind: "denied", reason: answer.text };
+  }
 
   /** By session, whether the last turn of its Brain thread had no tools. Lost with the daemon. */
   const lastTools = new Map<string, { generation: number; hadNone: boolean }>();
@@ -7178,6 +7253,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           sources,
           restsOn,
           bare: true,
+          onlyWhole: work.onlyWhole,
           isCurrent: isPending,
         });
         if (isNoted) {
@@ -10671,6 +10747,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // Work that has ended does not wait with a card, whichever of them came first.
       onCardsChanged: () => drainSoon(),
       showFiles,
+      ...(options.visionLane && { lookAtPhoneScreen }),
       writeInChat(askedIn, text, sources) {
         const sessionId = ownerSession(askedIn);
         if (sessionId) postToOwner(sessionId, text, sources, undefined)();
@@ -11637,14 +11714,24 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     !isPublicPersona(persona)
                   ) {
                     const phoneLine = ledger.phoneLineSettings();
-                    const configuredPersonaId =
-                      effectiveInitDirection === "outbound"
-                        ? phoneLine.outboundPersonaId
-                        : phoneLine.inboundPersonaId;
-                    const configuredVoice =
-                      effectiveInitDirection === "outbound"
-                        ? phoneLine.outboundVoice
-                        : phoneLine.inboundVoice;
+                    const isInbound = effectiveInitDirection !== "outbound";
+                    // Renata rings Italian places, so she is the one they call back. The owner's own
+                    // Italian number still gets the persona from the settings.
+                    const caller = callerNumber ?? existingMeta?.callerNumber;
+                    const isItalianCaller =
+                      isInbound &&
+                      !isEnrolledOwnerNumber(caller, phoneLine.ownerPhoneNumbers) &&
+                      inferLanguageFromPhoneNumber(caller) === "it-IT";
+                    const configuredPersonaId = isItalianCaller
+                      ? "renata-public"
+                      : isInbound
+                        ? phoneLine.inboundPersonaId
+                        : phoneLine.outboundPersonaId;
+                    const configuredVoice = isItalianCaller
+                      ? undefined
+                      : isInbound
+                        ? phoneLine.inboundVoice
+                        : phoneLine.outboundVoice;
                     mergePhoneCallMeta(sessionId, {
                       personaIdOverride: configuredPersonaId,
                       ...(configuredVoice ? { voiceOverride: configuredVoice } : {}),
@@ -12094,6 +12181,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       callDirection: effectiveCallDirection,
                       validatedLessons: phoneLessons(effectiveCallDirection),
                       courierCheckAvailable: hasCourierCheck(sessionId, effectiveCallDirection),
+                      canSaveToCalendar: canSaveToCalendar(sessionId),
                       outboundBrief: effectiveOutboundBrief,
                       goalCall: isGoalCall(currentPhoneMeta?.errandId ?? ""),
                       ...(currentPhoneMeta?.inboundCallbackHint
@@ -13047,6 +13135,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       researchSources: options.outboundResearchSources,
       preCallResearch: options.preCallResearch,
       readBooking: options.readBooking,
+      summarizeCall: options.summarizeCall,
+      ownerLocale: sessionLocale,
       timeZone: options.phoneTimeZone,
       bookingCalendar: (phoneSessionId, isAuthorized) =>
         options.phoneCalendar?.(phoneSessionId, ledger.phoneLineSettings(), isAuthorized),
@@ -17133,6 +17223,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       {
         queued: true,
         transcriptTailOf: offeredCommandId,
+        heard: ledger.heardOnCall(offeredCommandId),
       },
     );
     if (isPrivateConversation(call.voiceSessionId))
@@ -18739,10 +18830,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ? meta.allowOwnerEscalation
           : entry?.allowOwnerEscalation || callDirection === "outbound",
       );
-      const locale = personaLanguage(snapshot);
+      const locale = personaCallLanguage(snapshot);
       const contextBlock = buildPhoneCallContextBlock({
         callDirection,
         courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
+        canSaveToCalendar: canSaveToCalendar(sessionId),
         outboundBrief: currentPhoneBrief(meta),
         goalCall: isGoalCall(meta?.errandId ?? ""),
         ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
@@ -18800,10 +18892,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ? meta.allowOwnerEscalation
           : entry?.allowOwnerEscalation || callDirection === "outbound",
       );
-      const locale = personaLanguage(snapshot);
+      const locale = personaCallLanguage(snapshot);
       const contextBlock = buildPhoneCallContextBlock({
         callDirection,
         courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
+        canSaveToCalendar: canSaveToCalendar(sessionId),
         outboundBrief: currentPhoneBrief(meta),
         goalCall: isGoalCall(meta?.errandId ?? ""),
         ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
@@ -18938,31 +19031,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (voice?.state !== "ready" || voice.providerSessionId !== question.providerSessionId)
           return;
         if (question.androidScreen) {
-          const screen = question.androidScreen;
-          const valid = () =>
-            voice.screen === screen &&
-            !screen.signal.aborted &&
-            voice.state === "ready" &&
-            openAiConnections.get(question.voiceSessionId) === voice &&
-            voice.connectionEpoch === screen.connectionEpoch &&
-            ledger.currentSessionConnection(question.voiceSessionId)?.connectionEpoch ===
-              screen.connectionEpoch;
-          if (!valid()) return;
-          const text = await screen.read();
-          if (!valid()) return;
-          if (!text) {
-            deliver(visualCopy.visualNoScreenText);
-            return;
-          }
-          const result = await options.visionLane.inspect({
-            usageOwner,
-            question: question.question,
-            snapshots: [],
-            screenText: text,
-            locale,
-            signal: screen.signal,
-          });
-          if (valid()) deliver(result.ok ? result.summary : result.message);
+          if (voice.screen !== question.androidScreen) return;
+          const answer = await readPhoneScreen(question.voiceSessionId, question.question);
+          if (answer) deliver(answer.text);
           return;
         }
         if (voice.owner === "desktop" && options.desktop) {

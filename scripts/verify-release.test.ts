@@ -21,6 +21,7 @@ import {
   type Run,
   sectionButton,
   Skipped,
+  textsOffer,
 } from "./release-emulator.ts";
 import { check, exitStatus, judgeMac, readStableRelease, type Result } from "./verify-release.ts";
 
@@ -339,6 +340,14 @@ test("recognizes the calendar prompt and both ways Android offers to deny it", (
   );
   expect(permissionPrompt(location)?.calendar).toBe(false);
   expect(permissionPrompt(parseScreen(node({ text: "Share calendar" })))).toBeUndefined();
+});
+
+test("declines only the app's own offer to read texts", () => {
+  const button = node({ class: "android.widget.Button", text: "NO THANKS" });
+  const offer = parseScreen(node({ text: "Text messages and contacts" }) + button);
+  expect(textsOffer(offer)?.decline).toBe(offer[1]);
+  const calendar = parseScreen(node({ text: "Share your calendar?" }) + button);
+  expect(textsOffer(calendar)).toBeUndefined();
 });
 
 test("finds a button by name on Android 16 and 17", () => {

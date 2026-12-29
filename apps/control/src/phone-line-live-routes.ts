@@ -1,3 +1,4 @@
+import { DEFAULT_PUBLIC_SURNAMES } from "@overseer/personas";
 import {
   activePhoneCallSnapshotSchema,
   phoneLineHangupRequestSchema,
@@ -553,6 +554,7 @@ export function resolvePhonePersonaDisplayName(input: {
   kateSurname: string;
 }): string | null {
   const id = (input.personaId ?? "").toLowerCase();
+  if (id === "renata-public") return `Renata ${DEFAULT_PUBLIC_SURNAMES[id]}`;
   const base = (input.displayName ?? "").trim();
   if (id.includes("marta") || base.toLowerCase() === "marta") {
     return `Marta ${input.martaSurname}`.trim();

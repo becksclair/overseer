@@ -306,7 +306,12 @@ function rankMemories(texts: string[], query: string) {
 }
 
 /** Collective memory on loopback. What was saved stays word for word. */
-export async function collective(home: string, memories: readonly LabMemory[], keeps = false) {
+export async function collective(
+  home: string,
+  memories: readonly LabMemory[],
+  keeps = false,
+  profile: "development" | "production" = "development",
+) {
   const [key, cert] = [join(home, "tls.key"), join(home, "tls.pem")];
   const made = Bun.spawnSync(
     // prettier-ignore
@@ -316,7 +321,7 @@ export async function collective(home: string, memories: readonly LabMemory[], k
   );
   if (!made.success) throw new Error("No test certificate: " + made.stderr.toString());
   const [token, writing] = [crypto.randomUUID(), crypto.randomUUID()];
-  const [bank, peer] = ["live-awareness-lab", "kate-dev"];
+  const [bank, peer] = ["live-awareness-lab", profile === "production" ? "kate" : "kate-dev"];
   const domains = ["private", "relationship"].map((domain) => `${domain}:${peer}`);
   const queries: { at: number; query: string }[] = [];
   /** What was saved here, oldest first, each with the record that says whose words it holds. */
@@ -340,7 +345,7 @@ export async function collective(home: string, memories: readonly LabMemory[], k
           peer_id: peer,
           role,
           bank_id: bank,
-          scope: "development",
+          scope: profile,
           private_only: true,
         });
       if (role === "capture" && pathname.endsWith("/retain")) {
@@ -398,6 +403,7 @@ export async function collective(home: string, memories: readonly LabMemory[], k
       });
     },
   });
+  const prefix = `OVERSEER_HINDSIGHT_${profile === "production" ? "PRODUCTION" : "DEV"}_`;
   return {
     queries,
     port: server.port!,
@@ -412,13 +418,13 @@ export async function collective(home: string, memories: readonly LabMemory[], k
       }),
     env: {
       NODE_EXTRA_CA_CERTS: cert,
-      OVERSEER_HINDSIGHT_DEV_BASE_URL: `https://127.0.0.1:${server.port}`,
-      OVERSEER_HINDSIGHT_DEV_PEER_ID: peer,
-      OVERSEER_HINDSIGHT_DEV_BANK_ID: bank,
-      OVERSEER_HINDSIGHT_DEV_COMPANION_TOKEN: token,
+      [`${prefix}BASE_URL`]: `https://127.0.0.1:${server.port}`,
+      [`${prefix}PEER_ID`]: peer,
+      [`${prefix}BANK_ID`]: bank,
+      [`${prefix}COMPANION_TOKEN`]: token,
       // Both are always named, so that none of this computer's own can stand in their place.
-      OVERSEER_HINDSIGHT_DEV_CAPTURE: keeps ? "1" : "0",
-      OVERSEER_HINDSIGHT_DEV_CAPTURE_TOKEN: keeps ? writing : "",
+      [`${prefix}CAPTURE`]: keeps ? "1" : "0",
+      [`${prefix}CAPTURE_TOKEN`]: keeps ? writing : "",
     },
   };
 }

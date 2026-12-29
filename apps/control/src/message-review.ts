@@ -133,6 +133,14 @@ export function cancelledDraft(tool: Tool, args: Record<string, unknown>) {
   return { cancel, hints };
 }
 
+/** What this tool takes to cancel a draft, from the fields that its connector returned on saving it. */
+export function cancelSavedDraft(tool: Tool, saved: Record<string, unknown>) {
+  const review = reviewedSend.safeParse(tool["_meta"]?.[META_KEY]).data;
+  if (!review) return;
+  const fields = Object.fromEntries(review.arguments.map((name) => [name, saved[name]]));
+  return cancelledDraft(tool, { ...fields, decision: "send" })?.cancel;
+}
+
 /** The fields by which a send tool recognises one draft, without its revision. */
 export function draftSubject(
   meta: Record<string, unknown> | undefined,

@@ -16,14 +16,15 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { refreshOpenPointers } from "./context-pointer-sources.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { Ledger } from "./ledger.ts";
+import { awaitCodingEnd, awaitsCodingEnd, isCodingAsking } from "./coding-ends.ts";
 import { ledgerHint } from "./ledger-hint.ts";
 import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
 import { isPrivateWork, linkWork, settleDelivery } from "./main-conversation.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
+import type { WorkEnd } from "./request-work.ts";
+import { noteEnd, noteWork } from "./requests.ts";
 import { codingTask } from "./purchase.ts";
 import {
-  awaitCodingEnd,
-  awaitsCodingEnd,
   dropPendingSend,
   followQuestions,
   followsQuestions,
@@ -136,6 +137,12 @@ const stopOfRun = (job: JobRow, runId: string) =>
 const boundTo = (job: JobRow, current: CodingWorkerBinding) =>
   job.stock_full_access === 1 && sameTarget(job, current);
 
+/** How a job that is no longer worked on from here ended for its requests. */
+const ENDS: Partial<Record<JobRow["state"], WorkEnd["state"]>> = {
+  cancelling: "stopped",
+  stopped: "stopped",
+  manual: "failed",
+};
 const isOutstanding = ({ state }: JobRow) => state === "open" || state === "cancelling";
 /** One that was stopped takes up its work again with that. */
 const maySteer = (job: JobRow) =>
@@ -236,11 +243,21 @@ export function createCodingWorkerLane(options: {
   const update = (jobId: string, fields: Partial<JobRow>) => {
     const keys = Object.keys(fields) as (keyof JobRow)[];
     hasChanged ||= fields.state !== undefined || fields.thread_id !== undefined;
-    database
-      .query(
-        `UPDATE coding_worker_jobs SET ${keys.map((key) => `${key} = ?`).join(", ")} WHERE job_id = ?`,
-      )
-      .run(...keys.map((key) => fields[key] ?? null), jobId);
+    const end = fields.state && ENDS[fields.state];
+    inOneTransaction(database, () => {
+      const before = row(jobId)?.state;
+      const isNews = end !== undefined && before !== fields.state;
+      database
+        .query(
+          `UPDATE coding_worker_jobs SET ${keys.map((key) => `${key} = ?`).join(", ")} WHERE job_id = ?`,
+        )
+        .run(...keys.map((key) => fields[key] ?? null), jobId);
+      if (!isNews) return;
+      // The row does not say when that was.
+      const isAtWork = awaitsCodingEnd(database, jobId) || isCodingAsking(database, jobId);
+      const after = isAtWork ? "work" : before === "cancelling" ? "a stop" : "nothing";
+      noteEnd(database, { kind: "coding", id: jobId }, { state: end }, after);
+    });
   };
   const isCurrent = (job: JobRow) =>
     ledger.isCurrentGeneration(job.session_id, job.thread_generation);
@@ -422,6 +439,7 @@ export function createCodingWorkerLane(options: {
                 // An earlier stop is not about this.
                 stop_id: null,
               });
+              noteWork(database, { kind: "coding", id: job.job_id });
             });
         }),
       );
@@ -847,6 +865,7 @@ export function createCodingWorkerLane(options: {
                 [expected.taskId],
               );
               update(jobId, { thread_id: threadId });
+              noteWork(database, { kind: "coding", id: jobId });
             });
             const delivered = await deliver(row(jobId)!, {
               id: `${launchId}:task`,

@@ -3,12 +3,15 @@ import type { ServerWebSocket } from "bun";
 
 type Socket = Pick<ServerWebSocket, "send">;
 
-/** One user-offered assist capture. Only the phone retains its text until the reader asks. */
+/**
+ * One user-offered assist capture. Only the phone retains its text until the reader asks. It gives
+ * the text once, so whoever asks again gets it from here, for as long as the capture is on offer.
+ */
 export class AndroidScreenCapture implements AndroidScreenOffer {
   readonly #abort = new AbortController();
   readonly signal = this.#abort.signal;
   #read?: { id: string; resolve: (text: string) => void };
-  #requested = false;
+  #text?: Promise<string>;
 
   constructor(
     readonly sessionId: string,
@@ -36,12 +39,16 @@ export class AndroidScreenCapture implements AndroidScreenOffer {
     this.onFinish();
     this.#read?.resolve("");
     this.#read = undefined;
+    this.#text = undefined;
     this.send("android.screen.consumed");
   }
 
   async read(): Promise<string> {
-    if (this.signal.aborted || this.#requested) return "";
-    this.#requested = true;
+    if (this.signal.aborted) return "";
+    return (this.#text ??= this.request());
+  }
+
+  private request(): Promise<string> {
     const requestId = crypto.randomUUID();
     const result = Promise.withResolvers<string>();
     this.#read = { id: requestId, resolve: result.resolve };

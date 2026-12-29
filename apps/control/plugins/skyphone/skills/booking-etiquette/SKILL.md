@@ -1,6 +1,6 @@
 ---
 name: booking-etiquette
-description: Handle restaurant, clinic, and appointment reservation calls. Check availability without exposing private calendar titles or whereabouts, confirm all booking fields, and save confirmed bookings to PA Calendar.
+description: Handle restaurant, clinic, and appointment reservation calls. Check availability without exposing private calendar titles or whereabouts, confirm all booking fields, and keep the confirmed booking for the owner.
 ---
 
 # Booking Etiquette
@@ -35,6 +35,6 @@ If any field conflicts with the owner's request, resolve it before agreeing. If 
 
 ## After Confirmation
 
-- Save a confirmed booking to PA Calendar with the venue/clinic name, confirmed date and time, party size or appointment type, confirmation/reference number if given, and any deposit or cancellation note.
+- If this call has `pa_calendar_create_event`, save a confirmed booking with it. If not, keep the same details for the result and never say that it was saved. The details are the venue/clinic name, confirmed date and time, party size or appointment type, confirmation/reference number if given, and any deposit or cancellation note.
 - If the booking is only tentative or unconfirmed, do not present it as booked; report what still needs confirmation.
 - Summarize the result for the owner: what was booked, when, where, under which name, and any caveats.

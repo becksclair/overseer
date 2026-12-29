@@ -3,7 +3,12 @@ import { ownClock } from "@overseer/test-support/clock";
 import { GIVE_UP_MS } from "@overseer/test-support";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
-import { createDaemonPreCallSources, type DaemonOutboundResearchDeps } from "./outbound-errand.ts";
+import {
+  createDaemonPreCallSources,
+  OutboundErrandOrchestrator,
+  type DaemonOutboundResearchDeps,
+} from "./outbound-errand.ts";
+import { makeSettings, OWNER_SYNTHETIC_NUMBER } from "./outbound-errand-fixture.ts";
 import type { PlaceSearch } from "./phone-places.ts";
 import { runFastPreCallResearch } from "./precall-research.ts";
 
@@ -716,6 +721,95 @@ describe("createDaemonPreCallSources", () => {
       { sources },
     );
     expect(result.phoneNumber).toBeUndefined();
+  });
+  test.each([
+    "+39 055 1234567",
+    "+39 335 121 212 4,7 (325 recensioni)",
+    "+39 055 123 45 67 ore 9-18",
+  ])("no Italian number is read from a listing: %s", async (listed) => {
+    const sources = createDaemonPreCallSources({
+      publicWebBinding: () =>
+        makeToolBinding("public_web_search", async () => ({
+          kind: "untrusted",
+          source: "public_web",
+          data: {
+            results: ["one.test", "two.test"].map((host) => ({
+              url: "https://" + host + "/listing",
+              title: "Osteria della Civetta",
+              snippet: "Osteria della Civetta tel " + listed,
+            })),
+          },
+        })),
+    });
+    const result = await runFastPreCallResearch(
+      { venueName: "Osteria della Civetta", goal: "Chiedi gli orari" },
+      { sources },
+    );
+    expect(result.phoneNumber).toBeUndefined();
+  });
+  test.each([
+    ["a namesake in Madrid", "+34910000001", "auto", "+39 055 0000000", 2, false],
+    ["a namesake in Rome", "+390600000000", "auto", "+39 055 0000000", 2, false],
+    ["the number both sites list", "+390550000000", "auto", "+39 055 0000000", 2, true],
+    [
+      "a number both sites list with more digits",
+      "+39055000000",
+      "auto",
+      "+39 055 0000000",
+      2,
+      false,
+    ],
+    ["one site against Places", "+34910000001", "auto", "+39 055 0000000", 1, true],
+    ["a foreign number for an Italian call", "+34910000001", "it-IT", "", 2, false],
+    ["an Italian number for an Italian call", "+390550000000", "it-IT", "", 2, true],
+  ] as const)("whether to dial: %s", async (_case, found, targetLanguage, listed, sites, dials) => {
+    const venueName = "Pizzeria Luna Blu";
+    const calls: string[] = [];
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: {
+        placeCall: async (number: string) => {
+          calls.push(number);
+          return { commandId: "dial", ok: true, timestamp: new Date().toISOString() };
+        },
+        snapshot: () => ({ connected: true, deviceId: "dev", callState: null, updatedAt: null }),
+        isCellularCallInProgress: () => false,
+        onCallStateChange: () => () => {},
+      },
+      preCallResearch: () => ({
+        sources: {
+          ...createDaemonPreCallSources({
+            publicWebBinding: () =>
+              makeToolBinding("public_web_search", async () => ({
+                kind: "untrusted",
+                source: "public_web",
+                data: {
+                  results: ["one.test", "two.test"].slice(0, sites).map((host) => ({
+                    url: "https://" + host + "/listing",
+                    title: venueName,
+                    snippet: listed ? venueName + " Tel. " + listed : venueName + ", Firenze",
+                  })),
+                },
+              })),
+          }),
+          places: async () => [{ venueName, snippet: venueName, phoneNumber: found }],
+        },
+      }),
+      schedulerIntervalMs: 0,
+    });
+    const result = await orch.executeOutboundErrand("owner", {
+      goal: "Ask if they have a table for two tonight.",
+      venueName,
+      targetLanguage,
+    });
+    orch.close();
+    // Without a chat to ask in, the question itself is a call to the owner.
+    expect(calls).toEqual([dials ? found : OWNER_SYNTHETIC_NUMBER]);
+    if (!dials)
+      expect(result).toMatchObject({
+        status: "needs_owner_confirmation",
+        candidatePhoneNumbers: [found],
+      });
   });
   test("independent web evidence conflicts with a different Places number", async () => {
     const sources = createDaemonPreCallSources({
