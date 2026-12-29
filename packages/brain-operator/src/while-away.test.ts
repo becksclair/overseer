@@ -115,6 +115,7 @@ async function prepared(whileAway?: object) {
   await until(() => now().includes("prepared"), "the summary to be on record");
   return { chat, manager };
 }
+const isInUse = () => until(() => now().includes("compaction"), "the summary to be in use");
 const last = () => JSON.stringify(fixture.requests.at(-1)!.messages);
 
 /** Without the marks for the cache, which move on, and the effort, which always comes last. */
@@ -307,7 +308,7 @@ const isGoneAfterCutAt = (words: string) =>
 
 test("a summary in use goes with anything that it was written with, also if that stayed", async () => {
   const { chat, manager } = await prepared({ applyAfterMs: 0 });
-  await until(() => now().includes("compaction"), "the summary to be in use");
+  await isInUse();
   await say(chat, "It is warm today.");
   expect(last()).toContain("the fern");
   expect(isGoneAfterCutAt("the last thing was the fern")).toBe(true);
@@ -321,32 +322,65 @@ test("a summary in use goes with anything that it was written with, also if that
 /** What takes about 200 tokens, with its answer. */
 const turn = (words: string) => `${words}. ${"And so on. ".repeat(35)}`;
 
-test("a later summary goes with anything that the one before it was written with", async () => {
+/** A summary in use, written after the fern or after the moss, and the next one after the oak. */
+async function twoSummaries(firstAfter: "fern" | "moss") {
   // Two of the turns stay.
   const compaction = {
     keepRecentTokens: 420,
     whileAway: { prepareAfterMs: 0, minFreedTokens: 500, applyAfterMs: 0 },
   };
   const { chat, manager } = await start({}, { compaction });
+  isAtRest = false;
+  fixture.answer((text) => {
+    // By now what waited for the turn before is over, however slow this machine is.
+    if (text.includes(firstAfter)) isAtRest = true;
+    return isAsked(text) ? SUMMARY : undefined;
+  });
   await say(chat, LONG);
   await say(chat, turn("The fern is dry"));
+  if (firstAfter === "fern") {
+    await isInUse();
+    isAtRest = false;
+  }
   await say(chat, turn("The moss is wet"));
-  await until(() => now().includes("compaction"), "the summary to be in use");
+  await isInUse();
   await manager.close();
 
   const sooner = { ...compaction, compactAtTokens: 100_000, backgroundTriggerTokens: 1 };
   const { chat: again } = await start({}, { compaction: { ...sooner, whileAway: {} } });
-  fixture.answer((text) =>
-    text.includes("Conversation turns to summarize:") ? SUMMARY : undefined,
-  );
+  let request = "";
+  fixture.answer((text) => {
+    if (!text.includes("Conversation turns to summarize:")) return undefined;
+    request = text;
+    return SUMMARY;
+  });
   await say(again, turn("The oak is old"));
   await until(() => now().at(-1) === "prepared", "the next summary");
   const [first, next] = ["compaction", "prepared"].map((kind) =>
     JSON.parse(records[now().lastIndexOf(kind)]!.payload),
   );
+  return { first, next, request };
+}
+
+test("a later summary goes with anything that the one before it was written with", async () => {
+  const { first, next } = await twoSummaries("moss");
   expect(next.firstKeptSequence).toBeGreaterThan(first.firstKeptSequence);
   expect(next.firstKeptSequence).toBeLessThanOrEqual(first.readThrough);
   expect(next.readThrough).toBe(first.readThrough);
+});
+
+test("nothing is lost between a later summary and what stays", async () => {
+  const { first, next, request } = await twoSummaries("fern");
+  // The first one had read no further than what the later one covers.
+  expect(next.firstKeptSequence).toBe(first.readThrough + 1);
+  expect(request).toContain(SUMMARY);
+  expect(request).toContain("The fern is dry");
+
+  const messages = records.filter(({ kind }) => kind === "message");
+  const kept = JSON.stringify(messages.slice(next.firstKeptSequence - 1));
+  expect(kept).toContain("The moss is wet");
+  expect(kept).toContain("The oak is old");
+  expect(kept).not.toContain("The fern is dry");
 });
 
 test("a summary that cannot be put on record waits for the next request", async () => {
