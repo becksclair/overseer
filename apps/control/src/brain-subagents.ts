@@ -89,6 +89,7 @@ import { isTaskStopped } from "./stopped-tasks.ts";
 import { askedRule, ownerAskedSchema, type OwnerAsked } from "./owner-asked.ts";
 import {
   answerId,
+  begunActions,
   draftLeft,
   draftText,
   forLaterReader,
@@ -1542,8 +1543,11 @@ export class BrainSubagentCoordinator {
           );
           const said = this.results.saidOnCall(voiceSessionId, agentId, task);
           const toldAt = turn ? (turn.receivedAt ?? undefined) : this.results.toldAt(result);
-          // What came of a card since is not in what the job was told of that turn.
-          const hasNews = turn && messages.some(({ settledAt }) => settledAt > (toldAt ?? ""));
+          // What came of a card since is not in what the job was told of that turn, nor is what the
+          // worker did after it had filed that and before it was stopped.
+          const later = messages.map(({ settledAt }) => settledAt);
+          if (result.stoppedAt && !result.isHidden) later.push(result.stoppedAt);
+          const hasNews = turn && later.some((at) => at > (toldAt ?? ""));
           const text = [
             ...(result.drafts ?? []).map((draft) => draftLeft(draft, locale)),
             result.decision ?? (result.outcome === "unfiled" ? summary : undefined),
@@ -1553,6 +1557,7 @@ export class BrainSubagentCoordinator {
               ? result.error
               : result.outcome === "failed" && `A part of it failed. ${result.error ?? ""}`.trim(),
             ...recorded.map((card) => messageOutcome(card, locale)),
+            ...(result.isHidden ? [] : begunActions(result, locale)),
           ];
           const report = workerResultItem(result);
           // When it filed nothing, the worker's own last words are all we have besides its status.
@@ -1563,16 +1568,17 @@ export class BrainSubagentCoordinator {
           return {
             id: answerId(result),
             // Closing a worker changes its record, but not what it had found.
-            at: [filedAt, ...messages.map(({ settledAt }) => settledAt)].toSorted().at(-1)!,
+            at: [filedAt, ...later].toSorted().at(-1)!,
             failed:
               result.outcome === "failed" ||
               result.undone !== undefined ||
+              result.cutOff !== undefined ||
               recorded.some(({ state }) => state !== "done"),
             isUndone: result.undone !== undefined,
             wentOn: !settlesJob(result) && this.results.wentOnAfter(agentId, task, tasks),
             isOwed: purchases !== undefined,
             toldAt: hasNews ? undefined : toldAt,
-            said: messages.length && said === "yes" ? "partly" : said,
+            said: later.length && said === "yes" ? "partly" : said,
             text: text.filter(Boolean).join("\n"),
             report,
             // A filed report keeps its original sources. Its helper may have been withheld since.
@@ -1775,6 +1781,14 @@ export class BrainSubagentCoordinator {
     } catch {
       // Work graph / observer notifications must never disrupt subagent execution.
     }
+  }
+
+  /** A worker of another session can be the one that tells of this draft. */
+  #noteDraftNews(voiceSessionId: string, key: string): void {
+    const sessions = new Set([voiceSessionId]);
+    for (const live of this.#live.values())
+      if (live.pluginRuntime?.tellsOfDraft(key)) sessions.add(live.voiceSessionId);
+    for (const session of sessions) this.#notifyChanged(session);
   }
 
   /**
@@ -3051,7 +3065,7 @@ export class BrainSubagentCoordinator {
             authorizeCalls,
             () => this.#notifyChanged(sessionId),
           ),
-          draftsChanged: () => this.#notifyChanged(sessionId),
+          draftsChanged: (key) => this.#noteDraftNews(sessionId, key),
           noteUse: this.#notePluginUse(() => liveRef),
           noteDraft: this.#noteDraft(() => liveRef),
           noteStop: () => this.#noteStop(liveRef),
@@ -3526,7 +3540,7 @@ export class BrainSubagentCoordinator {
             authorizePluginCall,
             () => this.#notifyChanged(sessionId),
           ),
-          draftsChanged: () => this.#notifyChanged(sessionId),
+          draftsChanged: (key) => this.#noteDraftNews(sessionId, key),
           noteUse: this.#notePluginUse(() => liveRef),
           noteDraft: this.#noteDraft(() => liveRef),
           noteStop: () => this.#noteStop(liveRef),

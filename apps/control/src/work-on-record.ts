@@ -27,7 +27,19 @@ type WorkerEvent =
   | { type: "completed"; at: string; detail: unknown }
   | { type: "owner_card"; at: string; detail: WorkerCard | UnansweredCard }
   | { type: "mcp_call"; at: string; detail: McpCall };
-type McpCall = { plugin: string; tool: string; isError: boolean; mayChange?: boolean };
+type McpCall = {
+  plugin: string;
+  tool: string;
+  isError: boolean;
+  mayChange?: boolean;
+  /** Nobody knows what came of it. */
+  isUnsettled?: boolean;
+};
+
+const howEnded = ({ isUnsettled, isError }: McpCall) => {
+  if (isUnsettled) return "ended before an answer, so it may have gone through";
+  return isError ? "ended with an error" : "answered";
+};
 
 /** Whether something that draws on these sources may be named. */
 type MayName = (sources: Sources) => boolean;
@@ -106,8 +118,7 @@ function doneByWorkers(
       } else if (isInRun) {
         const card = asked.indexOf(tool);
         if (card >= 0) asked.splice(card, 1);
-        else if (detail.mayChange)
-          found.calls.push(`${tool} (${detail.isError ? "ended with an error" : "answered"})`);
+        else if (detail.mayChange) found.calls.push(`${tool} (${howEnded(detail)})`);
       }
     }
     if (!isCompleted) found.mayHaveUnrecorded = true;

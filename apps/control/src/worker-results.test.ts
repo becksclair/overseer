@@ -52,6 +52,7 @@ import {
 } from "./source-labels.ts";
 import {
   answerId,
+  begunActions,
   draftLeft,
   messageOutcome,
   REPORT_RESULT_TOOL_NAME,
@@ -66,6 +67,7 @@ import {
   type WorkerReport,
   type WorkerResult,
 } from "./worker-results.ts";
+import { workOnRecord } from "./work-on-record.ts";
 
 const SESSION = "voice-1";
 type Tools = OperatorDispatchContext["tools"];
@@ -818,6 +820,98 @@ const noteCard = ({ ledger }: Pick<ReturnType<typeof reused>, "ledger">, agentId
     state: "not_run",
   });
 
+/** What the worker below files for something else that it is given later. */
+const filesAgain: Handler = async (_id, _prompt, _turn, tools) => {
+  await report(tools, { ...answered, decision: "The balcony is free" });
+  return "Done";
+};
+
+type Deed = "shares" | "posts" | "pins" | "files" | "is asked again" | "within a moment";
+/**
+ * A worker that did these one after the other, and whose turn goes on. "shares" had no answer,
+ * "posts" had one, and "pins" is still under way. Time passes between them, unless all that is left
+ * happens within a moment. Its job asks it for more once its first turn is over.
+ */
+async function working(...steps: Deed[]) {
+  cleanups.push(() => setSystemTime());
+  const path = ledgerPath();
+  const mayFile = Promise.withResolvers<void>();
+  const never = new Promise<string>(() => {});
+  let turns = 0;
+  const made = session(
+    async (_id, _prompt, _turn, tools) => {
+      turns += 1;
+      if (turns > 1) return never;
+      await mayFile.promise;
+      await report(tools, { ...answered, decision: "The page is ready" });
+      return steps.includes("is asked again") ? "Done" : never;
+    },
+    { path },
+  );
+  const { agentId } = (await hand(made, "page", "Write the page and post it")).data;
+  const { results } = made.coordinator;
+  const { subagents } = made.ledger;
+  await until(() => made.brain.created.length === 1);
+  const ends = (tool: string, came: object) => {
+    const detail = { id: tool, plugin: "messenger", tool, mayChange: true, ...came };
+    subagents.appendEvent(agentId, SESSION, "mcp_call", detail);
+  };
+  const unknown = { isError: true, isUnsettled: true };
+  const begins = (tool: string) =>
+    subagents.noteBegun(agentId, SESSION, { id: tool, plugin: "messenger", tool });
+  const isRunning = () => subagents.get(agentId)?.status === "running";
+  let isStill = false;
+  for (const step of steps) {
+    if (!isStill) pass();
+    if (step === "within a moment") {
+      isStill = true;
+      continue;
+    }
+    if (step === "is asked again") {
+      await until(() => !isRunning());
+      const more = { target: agentId, message: "And post it", wait: false };
+      await made.call("send_input", more, 1, "page");
+      await until(isRunning);
+      continue;
+    }
+    if (step === "files") {
+      mayFile.resolve();
+      await until(() => results.list(SESSION, 1).length === 1);
+      made.coordinator.nextResults(SESSION, 1)!.accepted();
+      continue;
+    }
+    begins(step);
+    if (step !== "pins") ends(step, step === "posts" ? { isError: false, isBegun: true } : unknown);
+  }
+  if (!isStill) pass();
+  return {
+    ...made,
+    agentId,
+    path,
+    begins,
+    ends,
+    /** Returns the workers as they are then. What they are given next has a result as well. */
+    async stop(how: "restart" | "cancel") {
+      if (how === "cancel") {
+        // A call notes this itself when it is cancelled. A daemon that ends leaves it open.
+        if (steps.includes("pins")) ends("pins", unknown);
+        await made.call("close_agent", { target: agentId });
+        return made;
+      }
+      const next = workers(filesAgain, { path });
+      next.ledger.subagents.abandonUnsettled();
+      return next;
+    },
+  };
+}
+const HAS_POSTED = 'Done since then: the "messenger" action "posts".';
+const mayHave = (tool: string) => `Nobody knows whether the "messenger" action "${tool}" was done.`;
+const pageIn = ({ coordinator }: Pick<ReturnType<typeof workers>, "coordinator">) => {
+  const [found] = coordinator.jobWorkers(SESSION, 1, "page").finished;
+  const [result] = coordinator.results.list(SESSION, 1);
+  return { found: found!, item: workerResultItem(result!) };
+};
+
 describe("the workers of one job", () => {
   test("are kept apart from those of another job on the same call", async () => {
     const made = background();
@@ -1105,6 +1199,127 @@ describe("the workers of one job", () => {
     await second.call("send_input", given, 1, "balcony");
     expect(suitcase()).toMatchObject([{ failed: true, text: before!.text }]);
   });
+
+  test.each([
+    ["restart", ["shares", "posts", "files"]],
+    ["cancel", ["shares", "posts", "files"]],
+    ["restart", ["within a moment", "shares", "posts", "files"]],
+    ["cancel", ["within a moment", "shares", "posts", "files"]],
+    // The answer to a stop names what was done by then.
+    ["cancel", ["files", "posts"]],
+  ] as const)("are no news if a %s adds nothing to what they filed: %j", async (how, steps) => {
+    const work = await working(...steps);
+    const before = pageIn(work);
+    expect(before.found).toMatchObject({ failed: false, toldAt: expect.any(String) });
+    expect(pageIn(await work.stop(how))).toEqual(before);
+  });
+
+  test.each([
+    ["restart", ["shares", "posts", "files", "pins"], [mayHave("pins")]],
+    ["cancel", ["shares", "posts", "files", "pins"], [mayHave("pins")]],
+    ["restart", ["pins", "files"], [mayHave("pins")]],
+    ["cancel", ["pins", "files"], [mayHave("pins")]],
+    ["restart", ["within a moment", "pins", "files"], [mayHave("pins")]],
+    ["cancel", ["within a moment", "pins", "files"], [mayHave("pins")]],
+    ["restart", ["files", "posts", "shares"], [HAS_POSTED, mayHave("shares")]],
+    ["restart", ["files", "posts"], [HAS_POSTED]],
+    ["restart", ["within a moment", "files", "posts"], [HAS_POSTED]],
+    ["restart", ["files", "is asked again", "posts"], [HAS_POSTED]],
+    ["restart", ["files", "is asked again", "pins"], [mayHave("pins")]],
+  ] as const)("bring what ended after they had filed, by a %s: %j", async (how, steps, told) => {
+    const { found, item } = pageIn(await (await working(...steps)).stop(how));
+    const isUnclear = told.some((one) => one !== HAS_POSTED);
+    expect(found).toMatchObject({ failed: isUnclear, toldAt: undefined });
+    expect(found.text.split("\n")).toEqual(["The page is ready", ...told]);
+    const inWords = "Answered without an error between that result and the stop";
+    expect(item.text.includes(inWords)).toBe(told.includes(HAS_POSTED));
+  });
+
+  test.each([
+    [["shares", "posts", "files"], []],
+    [
+      ["files", "posts", "pins"],
+      [HAS_POSTED, mayHave("pins")],
+    ],
+  ] as const)("go by the time if an older release has filed: %j", async (steps, told) => {
+    const work = await working(...steps);
+    work.ledger.database.run("DELETE FROM brain_subagent_events WHERE event_type = 'filed'");
+    const { found } = pageIn(await work.stop("restart"));
+    expect(found.text.split("\n")).toEqual(["The page is ready", ...told]);
+  });
+
+  test.each([
+    ["pins", mayHave("pins"), ["files"]],
+    ["posts", HAS_POSTED, ["files"]],
+    ["pins", mayHave("pins"), ["files", "is asked again"]],
+    ["posts", HAS_POSTED, ["files", "is asked again"]],
+  ] as const)(
+    "bring what %s also if the owner had heard the result: %s %j",
+    async (tool, told, steps) => {
+      const work = await working(...steps);
+      const { results } = work.coordinator;
+      results.noteSaid(SESSION, work.agentId, answerId(results.list(SESSION, 1)[0]!), "yes");
+      const before = pageIn(work).found;
+      expect(before).toMatchObject({ failed: false, said: "yes", toldAt: expect.any(String) });
+      work.begins(tool);
+      if (tool === "posts") work.ends(tool, { isError: false, isBegun: true });
+      const next = await work.stop("restart");
+      const after = pageIn(next).found;
+      const failed = tool === "pins";
+      expect(after).toMatchObject({ failed, said: "partly", toldAt: undefined });
+      expect(after.at > before.toldAt!).toBeTrue();
+      expect(after.text).toContain(told);
+      // So it stays when the worker is given something else and files what came of that.
+      pass();
+      const given = { target: work.agentId, message: "And the balcony?" };
+      await next.call("send_input", given, 1, "balcony");
+      expect(next.coordinator.jobWorkers(SESSION, 1, "balcony").finished).toMatchObject([
+        { failed: false, text: "The balcony is free" },
+      ]);
+      expect(pageIn(next).found).toMatchObject({ failed, said: "partly", toldAt: undefined });
+      expect(pageIn(next).found.text).toBe(after.text);
+    },
+  );
+
+  test("bring what they had done if the daemon ends before they file anything", async () => {
+    const { found } = pageIn(await (await working("posts")).stop("restart"));
+    expect(found).toMatchObject({ failed: true, toldAt: undefined });
+    expect(found.text).toContain('Done before that: the "messenger" action "posts".');
+  });
+
+  test.each([
+    ["had no result", []],
+    ["had one", ["files"]],
+  ] as const)(
+    "bring what an older release left open under its request, which %s",
+    async (_, more) => {
+      const { agentId, path } = await working("pins", ...more);
+      // That release stops the worker and gives it something else, and does not know the entry.
+      const second = workers(() => Promise.withResolvers<string>().promise, { path });
+      const { database, subagents } = second.ledger;
+      const rename = (from: string, to: string) =>
+        database.run("UPDATE brain_subagent_events SET event_type = ? WHERE event_type = ?", [
+          to,
+          from,
+        ]);
+      rename("mcp_begun", "unknown");
+      subagents.abandonUnsettled();
+      pass();
+      const given = { target: agentId, message: "And the balcony?", wait: false };
+      await second.call("send_input", given, 1, "balcony");
+      await until(() => subagents.get(agentId)?.status === "running");
+      // The next one knows it. This worker is cut off too, and had begun nothing.
+      rename("unknown", "mcp_begun");
+      for (let start = 0; start < 2; start += 1) subagents.abandonUnsettled();
+      const told = (taskId: string) =>
+        second.coordinator.jobWorkers(SESSION, 1, taskId).finished.map(({ text }) => text);
+      expect(told("page")).toEqual([expect.stringContaining(mayHave("pins"))]);
+      expect(told("balcony")).toEqual([expect.not.stringContaining("pins")]);
+      const onRecord = (taskId: string) => workOnRecord(database, SESSION, taskId).text;
+      expect(onRecord("page").match(/"pins"/gu)).toHaveLength(1);
+      expect(onRecord("balcony")).not.toContain("pins");
+    },
+  );
 
   test("bring what a read that they put off for a change finds under the request that was changed", async () => {
     using clock = stoppedClock();
@@ -3391,6 +3606,44 @@ describe("a live call's slot", () => {
     expect(text).not.toContain(result.decision!);
   });
 
+  test("says to everybody what its worker had begun when it was cut off", () => {
+    const failed = { ...result, outcome: "failed" as const, decision: undefined };
+    const begun = {
+      ...failed,
+      cutOff: [{ plugin: "social", tool: "post" }],
+      doneBefore: [{ plugin: "shop", tool: "open" }],
+    };
+    for (const one of [begun, withoutWords(begun)]) {
+      const text = workerResultText(one);
+      expect(text).toContain(
+        'Stopped after it had begun the "social" action "post", so that may have gone through.',
+      );
+      expect(text).toContain('Answered without an error before that: the "shop" action "open".');
+    }
+    expect(begunActions(begun)).toEqual([
+      'Done before that: the "shop" action "open".',
+      'Nobody knows whether the "social" action "post" was done.',
+    ]);
+    expect(begunActions(begun, "es-ES")).toEqual([
+      'Hecho antes de eso: la acción "open" de "shop".',
+      'No se sabe si la acción "post" de "social" se ha hecho.',
+    ]);
+    expect(begunActions(failed)).toEqual([]);
+
+    // Beside a result it was done after that, since the result speaks for what was done before.
+    const since = { ...result, doneBefore: begun.doneBefore };
+    expect(workerResultText(since)).toEndWith(
+      'Answered without an error between that result and the stop: the "shop" action "open".',
+    );
+    expect(workerResultText(since, "es-ES")).toEndWith(
+      'Con respuesta y sin errores entre ese resultado y la parada: la acción "open" de "shop".',
+    );
+    expect(begunActions(since)).toEqual(['Done since then: the "shop" action "open".']);
+    expect(begunActions(since, "es-ES")).toEqual([
+      'Hecho desde entonces: la acción "open" de "shop".',
+    ]);
+  });
+
   test("speaks Spanish to Marta", () => {
     const text = workerResultText({ ...result, supersededBy: "export-8" }, "es-ES");
     expect(text).toContain("Desactualizado: el proyecto va por export-8.");
@@ -4966,15 +5219,15 @@ describe("a draft that a worker has saved", () => {
   test.each([
     [
       "en",
-      'Draft 1 is saved in "Messenger" for "Nora". Its text, as saved: "I\'ll listen for the bell at six". It has not been sent from here, and goes out only when the owner sends it or asks for that.',
-      'Draft 2 is saved for "Nora", with the subject "Samples". Its text, as saved: "Thank you!". Attached: "kiln.jpg". It has not been sent from here',
-      "Draft 3 is saved. It has not been sent from here",
+      'Draft 1 was saved in "Messenger" for "Nora". Its text, as saved: "I\'ll listen for the bell at six". It has not been sent from here, and goes out only when the owner sends it or asks for that.',
+      'Draft 2 was saved for "Nora", with the subject "Samples". Its text, as saved: "Thank you!". Attached: "kiln.jpg". It has not been sent from here',
+      "Draft 3 was saved. It has not been sent from here",
     ],
     [
       "es-ES",
-      'El borrador 1 está guardado en "Messenger" para "Nora". Su texto, tal como se guardó: "I\'ll listen for the bell at six". Desde aquí no se ha enviado, y solo sale cuando ella lo envíe o lo pida.',
-      'El borrador 2 está guardado para "Nora", con el asunto "Samples". Su texto, tal como se guardó: "Thank you!". Adjuntos: "kiln.jpg". Desde aquí no se ha enviado',
-      "El borrador 3 está guardado. Desde aquí no se ha enviado",
+      'El borrador 1 se guardó en "Messenger" para "Nora". Su texto, tal como se guardó: "I\'ll listen for the bell at six". Desde aquí no se ha enviado, y solo sale cuando ella lo envíe o lo pida.',
+      'El borrador 2 se guardó para "Nora", con el asunto "Samples". Su texto, tal como se guardó: "Thank you!". Adjuntos: "kiln.jpg". Desde aquí no se ha enviado',
+      "El borrador 3 se guardó. Desde aquí no se ha enviado",
     ],
   ] as const)("is told with where it is and what it says (%s)", (locale, chatted, mailed, bare) => {
     const drafts: PendingDraft[] = [
