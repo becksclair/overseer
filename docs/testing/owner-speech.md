@@ -52,7 +52,9 @@ tail -f "$log" | jq --unbuffered 'select(.type == "owner.speech" or .type == "ow
    loss. Look for `stopped` on the last known route, a fresh observation and
    no gap. Hang up muted, then call again on a different route. Listen for
    returning echo at the start. Check route counts after backgrounding the app
-   and hanging up after five seconds of quiet.
+   and hanging up after five seconds of quiet. On the first phone run, record
+   the `OverseerSpeech` lines from Android logcat for each hangup, including
+   one call cancelled during setup.
    A separate run with an older daemon should yield no errors and no reports.
 
 ### Physical acceptance
@@ -187,16 +189,24 @@ The native hook supplies a direct buffer. The observer retains no samples.
 
 Android WebRTC 150 exposes one process-wide processor for the capture hook.
 At hangup we mute and stop physical input. WebRTC can restart its input loop
-when we apply raw options, so we disable access to AudioRecord first. We
-check that all four software components are off. The next call applies
-WebRTC's defaults to fresh filters. If the check fails, subsequent calls in
-that process use their own default processors without the observer.
+when we apply raw options, so we disable access to AudioRecord first and
+pace the remaining silent callbacks at one 10 ms frame per iteration.
 
-The opt-in `OwnerSpeechCaptureTest` runs three consecutive local calls on a
-disposable Android 16 emulator with `-e speechLoopback 1`. Each negotiates,
-detects a tone after software cancellation, mutes and resumes. The test
-checks WebRTC's native reinitialization callback at both muted and live
-hangup. No remote service or acoustic echo is involved.
+The Android logcat tag `OverseerSpeech` reports `processingReset` and
+`durationMs` for the reset step, including stopping input. When present,
+`applyMs` isolates applying and checking the filter settings. `UNUSED`
+means setup ended before capture or remote audio could leave any history.
+`CLEARED` means WebRTC confirmed all four software components were off.
+Both allow reuse. `STILL_ACTIVE` means a component remained on and
+`UNAVAILABLE` means the reset could not be verified. In either case later
+calls in that process use their own default processors without the observer.
+
+The opt-in `OwnerSpeechCaptureTest` cancels setup before the local offer,
+then runs three consecutive local calls on a disposable Android 16 emulator
+with `-e speechLoopback 1`. Each negotiates, detects a tone after software
+cancellation, mutes and resumes. The test checks WebRTC's native
+reinitialization callback at both muted and live hangup. No remote service
+or acoustic echo is involved.
 
 To repeat the desktop WebRTC 150.7871.3.5 replay, feed 25 seconds of audio
 through a 48 kHz mono processor. Use 10 ms frames, 100 ms of leading

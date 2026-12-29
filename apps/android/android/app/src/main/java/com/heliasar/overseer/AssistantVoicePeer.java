@@ -29,6 +29,7 @@ final class AssistantVoicePeer extends OpenAiRtcPeer {
                 @Override public void onWebRtcAudioRecordError(String message) { failed(); }
             });
         audio.setAudioBufferCallback((buffer, format, channels, rate, bytes, timestamp) -> {
+            if (!acceptInputFrame()) return timestamp;
             speech.timestamp(timestamp);
             return timestamp;
         });

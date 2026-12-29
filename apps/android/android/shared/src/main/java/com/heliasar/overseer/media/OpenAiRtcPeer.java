@@ -3,6 +3,7 @@ package com.heliasar.overseer.media;
 import android.content.Context;
 import android.os.Handler;
 import android.os.SystemClock;
+import android.util.Log;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -76,6 +77,7 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
     private volatile boolean videoSending;
     private boolean terminal;
     private volatile boolean closed;
+    private volatile boolean receivedInput;
     private double outputGain = 1.0;
     private Consumer<String> pendingOffer;
 
@@ -117,26 +119,56 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
         }
     }
 
-    private boolean resetProcessing() {
-        if (processing == null || peer == null || microphone == null) return true;
-        try {
-            // WebRTC only applies options on an enabled sender. It can restart its input loop
-            // on a track change, so stop recording and prevent the loop from opening AudioRecord.
-            devices.setMicrophoneMute(true);
-            peer.setAudioRecording(false);
-            devices.setAudioRecordEnabled(false);
-            microphone.setAudioProcessingOptions(AudioProcessingOptions.raw());
-            if (!microphone.enabled()) microphone.setEnabled(true);
+    /** Called from the input thread before passing a frame to the app. */
+    protected final boolean acceptInputFrame() {
+        if (!receivedInput) receivedInput = true;
+        if (!closed) return true;
+        // The silent input loop restarted by reset has no AudioRecord read to pace it.
+        SystemClock.sleep(10);
+        return false;
+    }
 
-            // STORED alone does not mean applied. Switching off the active software components
-            // reinitializes WebRTC's buffers and filters before the next call applies its defaults.
-            var state = factory.getAudioProcessingState();
-            return state.hasAudioProcessingModule && !state.echoCancellation.isSoftwareActive &&
-                !state.noiseSuppression.isSoftwareActive && !state.autoGainControl.isSoftwareActive &&
-                !state.highPassFilter.isSoftwareActive;
+    private enum Reset { UNUSED, CLEARED, STILL_ACTIVE, UNAVAILABLE }
+
+    private boolean resetProcessing() {
+        if (processing == null) return false;
+        long started = SystemClock.elapsedRealtime();
+        long applying = -1;
+        Reset result = Reset.UNUSED;
+        try {
+            if (peer != null && microphone != null) {
+                // A track change can restart the input loop. Stop recording and prevent the
+                // loop from opening AudioRecord before applying any processing options.
+                devices.setMicrophoneMute(true);
+                peer.setAudioRecording(false);
+                devices.setAudioRecordEnabled(false);
+
+                // Without input frames or a remote answer there is no audio history to clear.
+                if (receivedInput || peer.getRemoteDescription() != null) {
+                    applying = SystemClock.elapsedRealtime();
+                    result = clearFilters();
+                }
+            }
         } catch (RuntimeException | LinkageError unavailable) {
-            return false;
+            result = Reset.UNAVAILABLE;
         }
+        long finished = SystemClock.elapsedRealtime();
+        Log.i("OverseerSpeech", "processingReset=" + result + " durationMs=" + (finished - started) +
+            (applying < 0 ? "" : " applyMs=" + (finished - applying)));
+        return result == Reset.UNUSED || result == Reset.CLEARED;
+    }
+
+    private Reset clearFilters() {
+        // Only enabled senders apply stored options. Verify that WebRTC actually switched off
+        // all software components before letting the next call reuse the processor.
+        microphone.setAudioProcessingOptions(AudioProcessingOptions.raw());
+        if (!microphone.enabled()) microphone.setEnabled(true);
+        var state = factory.getAudioProcessingState();
+        if (!state.hasAudioProcessingModule) return Reset.UNAVAILABLE;
+        if (state.echoCancellation.isSoftwareActive || state.noiseSuppression.isSoftwareActive ||
+            state.autoGainControl.isSoftwareActive || state.highPassFilter.isSoftwareActive)
+            return Reset.STILL_ACTIVE;
+        return Reset.CLEARED;
     }
 
     private void releaseProcessing(boolean reusable) {

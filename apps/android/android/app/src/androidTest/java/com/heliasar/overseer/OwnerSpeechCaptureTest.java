@@ -27,11 +27,28 @@ public class OwnerSpeechCaptureTest {
         var context = inst.getTargetContext();
         inst.getUiAutomation().grantRuntimePermission(context.getPackageName(), Manifest.permission.RECORD_AUDIO);
         try (var scenario = ActivityScenario.launch(MainActivity.class)) {
+            // Stop before setLocalDescription, without racing the signaling thread. The next
+            // call must still be able to acquire the observer.
+            scenario.onActivity(activity -> {
+                class CancelOffer extends RuntimeException {}
+                var cancelled = new Sender() {
+                    @Override protected void mark(String stage) {
+                        if ("peerReady".equals(stage)) throw new CancelOffer();
+                    }
+                };
+                try {
+                    assertThrows(CancelOffer.class, () -> cancelled.start(context, false));
+                } finally {
+                    cancelled.close();
+                }
+                assertFalse(cancelled.reset);
+            });
+
             // Reuse after both muted and live teardown must start with software cancellation.
             for (int call = 0; call < 3; call++) {
                 var sender = new Sender();
                 try {
-                    scenario.onActivity(activity -> sender.start(context));
+                    scenario.onActivity(activity -> sender.start(context, true));
                     OwnerSpeech start = sender.next();
                     assertEquals("start", start.phase());
                     assertEquals("software", start.echoCancellation());
@@ -48,7 +65,7 @@ public class OwnerSpeechCaptureTest {
         }
     }
 
-    private static final class Sender extends OpenAiRtcPeer {
+    private static class Sender extends OpenAiRtcPeer {
         final LinkedBlockingQueue<OwnerSpeech> events = new LinkedBlockingQueue<>();
         final OwnerSpeechCapture speech = new OwnerSpeechCapture(this::post, this::echoCancellation, event -> {
             if ("start".equals(event.phase()) || "stopped".equals(event.phase())) events.add(event);
@@ -66,10 +83,10 @@ public class OwnerSpeechCaptureTest {
             return event;
         }
 
-        void start(Context context) {
+        void start(Context context, boolean input) {
             initialize(context);
             var adm = JavaAudioDeviceModule.builder(context).setAudioBufferCallback((b, fmt, ch, rate, n, t) -> {
-                if (closing) return t;
+                if (!acceptInputFrame()) return t;
                 speech.timestamp(t);
                 b.order(ByteOrder.nativeOrder());
                 for (int i = 0; i < n / 2; i++)
@@ -84,7 +101,7 @@ public class OwnerSpeechCaptureTest {
                 public void reset(int rate) { speech.reset(rate); }
                 public void process(int bands, int frames, ByteBuffer buffer) { speech.process(bands, frames, buffer); }
             }));
-            open(adm, true, true, false, this::answer);
+            open(adm, true, input, false, this::answer);
         }
 
         void enable(boolean enabled) {
