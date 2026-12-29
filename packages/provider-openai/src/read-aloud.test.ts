@@ -318,6 +318,30 @@ test("a piece that is misread before its turn is made anew, and nobody hears of 
   expect(heard()).toEqual(Buffer.concat([pcm(100, 1_000), pcm(100, 2_000)]));
 });
 
+test("a piece that is misread twice before its turn is heard by nobody", async () => {
+  using clock = stoppedClock();
+  const first = "The garden is long and green. ".repeat(20);
+  const live = provider((session) => {
+    if (!session.text.startsWith("Later")) {
+      session.send(caption(session.text));
+      session.send(audio(100, 1_000));
+      void until(() => live.texts().filter(Boolean).length === 3, "the second try").then(() =>
+        setTimeout(() => session.send(audio(3_000)), 1_000),
+      );
+      return;
+    }
+    session.send(caption("Later"));
+    session.send(audio(100, 9_000));
+    say(session, " nobody will come here at all.", 100, 9_000);
+  });
+  const { done, heard } = read(live.url, {
+    text: `${first}\n\n${"Later we will all go there. ".repeat(20)}`,
+  });
+  expect(await clock.over(failure(done))).toBeInstanceOf(NotReadAsWritten);
+  expect(live.texts()).toHaveLength(3);
+  expect(heard()).toEqual(pcm(100, 1_000));
+});
+
 test("stopping ends the session, passes on nothing more and is still billed", async () => {
   const stop = new AbortController();
   const live = provider(({ send }) => {
@@ -411,7 +435,7 @@ test("a session that sends anything but a reading times out as well", async () =
   for (let second = 1; second <= 8; second += 1) {
     talk!({ type: "session.usage.updated", usage: { seconds: second } });
     talk!(audio(10));
-    talk!(caption(" "));
+    talk!(caption(second % 2 ? " " : "…"));
     const bytes = heard().length;
     if (second < 8) await until(() => heard().length > bytes, "the silence");
     await clock.pass(1_000);

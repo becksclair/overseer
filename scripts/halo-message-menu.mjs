@@ -67,7 +67,8 @@ export async function proveMessageMenu(page, { served, theme, picture, name, rea
   const requests = [];
   let answer;
   /** Like the daemon: the clip comes in parts, as if it was being said. */
-  const speak = ({ from }) => {
+  const speak = (request) => {
+    const from = request.from === "start" ? 0 : request.from;
     const next = Math.min(clip.length, from + LEAST);
     const audio = clip.subarray(from, next).toString("base64");
     return { chunk: { audio, next, done: next === clip.length, leftOut: false } };
@@ -166,13 +167,13 @@ export async function proveMessageMenu(page, { served, theme, picture, name, rea
     // It opens again at once, also while the last one is still going.
     await page.keyboard.press("Enter");
     await menu.waitFor();
+    await menu.evaluate((element) => element.setAttribute("data-last", ""));
     await button.evaluate((element) => {
       const escape = { key: "Escape", bubbles: true, cancelable: true };
       document.activeElement.dispatchEvent(new KeyboardEvent("keydown", escape));
       setTimeout(() => element.click());
     });
-    await page.waitForTimeout(500);
-    assert(await menu.isVisible(), "The menu opens again");
+    await page.locator('[role="menu"]:not([data-last])').waitFor();
     await page.keyboard.press("Escape");
     await closed();
   }
@@ -205,19 +206,14 @@ export async function proveMessageMenu(page, { served, theme, picture, name, rea
   // The whole message is played from the first part on, and the way to stop is in view.
   const waiting = Promise.withResolvers();
   answer = async (request) => {
-    if (request.from) await waiting.promise;
+    if (request.from !== "start") await waiting.promise;
     return speak(request);
   };
   await open(reply);
   await item("Read aloud").click();
   await pill.getByText("Reading aloud").waitFor();
-  assert.deepEqual(Object.keys(requests[0]).toSorted(), [
-    "from",
-    "reading",
-    "sessionId",
-    "start",
-    "text",
-  ]);
+  assert.deepEqual(Object.keys(requests[0]).toSorted(), ["from", "reading", "sessionId", "text"]);
+  assert.equal(requests[0].from, "start");
   assert.equal(requests[0].text, "Nine o'clock from Kennacraig, back at six.");
   const stopButton = pill.getByRole("button", { name: "Stop reading" });
   const target = await stopButton.boundingBox();
@@ -232,7 +228,7 @@ export async function proveMessageMenu(page, { served, theme, picture, name, rea
   assert(!requests.some(({ stop }) => stop), "A finished reading has nothing to stop");
 
   // Another message replaces the first one. Its own menu, and the pill, end it.
-  answer = (request) => (request.from ? new Promise(() => {}) : speak(request));
+  answer = (request) => (request.from !== "start" ? new Promise(() => {}) : speak(request));
   await open(reply);
   await item("Read aloud").click();
   await pill.getByText("Reading aloud").waitFor();
@@ -252,18 +248,18 @@ export async function proveMessageMenu(page, { served, theme, picture, name, rea
   await item("Read aloud").click();
   await pill.getByText("Your OpenAI account is out of credits.").waitFor();
   await shot("reading-failed");
-  answer = (request) => (request.from ? new Promise(() => {}) : speak(request));
+  answer = (request) => (request.from !== "start" ? new Promise(() => {}) : speak(request));
   await pill.getByRole("button", { name: "Try again" }).click();
   await pill.getByText("Reading aloud").waitFor();
 
   // A misreading is cut off and told, and can be tried again as well.
-  answer = (request) => (request.from ? { status: 409 } : speak(request));
+  answer = (request) => (request.from !== "start" ? { status: 409 } : speak(request));
   await open(asked);
   await item("Read aloud").click();
   await pill.getByText("The voice misread this message.").waitFor();
   assert(await page.evaluate(() => window.qaAudio.every(({ paused }) => paused)));
   await shot("reading-misread");
-  answer = (request) => (request.from ? new Promise(() => {}) : speak(request));
+  answer = (request) => (request.from !== "start" ? new Promise(() => {}) : speak(request));
   await pill.getByRole("button", { name: "Try again" }).click();
   await pill.getByText("Reading aloud").waitFor();
 

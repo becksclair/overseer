@@ -52,9 +52,14 @@ class FakeAudio extends EventTarget {
     const length = FakeSource.all[this.source]!.buffer?.bytes.length ?? 0;
     return { length: length ? 1 : 0, end: () => length / BYTES_PER_SECOND };
   }
+  /** Everything that is here was heard, so it needs more before it goes on. */
+  isEmpty = false;
+  refuses: Error | undefined;
   play() {
+    if (this.refuses) return Promise.reject(this.refuses);
     this.playing = true;
-    this.dispatchEvent(new Event("playing"));
+    this.dispatchEvent(new Event("play"));
+    if (!this.isEmpty) this.dispatchEvent(new Event("playing"));
     return Promise.resolve();
   }
   pause() {
@@ -119,13 +124,11 @@ test("plays once enough is there, asks for the rest, and is over with the last w
   reader.subscribe(() => seen.push(phase(reader)));
   reader.start(message);
   expect(reader.read()).toEqual({ message, phase: "loading", leftOut: false });
-  expect(asked[0]).toMatchObject({ sessionId: "chat", text: message.text, from: 0, start: true });
+  expect(asked[0]).toMatchObject({ sessionId: "chat", text: message.text, from: "start" });
 
   asked[0]!.answer(part(0, 20));
   const second = await next(2);
   expect(second.from).toBe(20);
-  // Only the first request begins it.
-  expect(second.start).toBeUndefined();
   expect(phase(reader)).toBe("loading");
   second.answer({ ...part(20, 40), leftOut: true });
   const third = await next(3);
@@ -160,7 +163,7 @@ test("another message, another sound and stopping each end the reading, also at 
   reader.start(other);
   expect(FakeAudio.all[0]!.playing).toBe(false);
   expect(asked[2]).toMatchObject({ text: message.text, from: 60, stop: true });
-  expect(asked[3]).toMatchObject({ text: other.text, verbatim: true, from: 0 });
+  expect(asked[3]).toMatchObject({ text: other.text, verbatim: true, from: "start" });
   expect(reader.read()).toMatchObject({ message: other, phase: "loading" });
 
   // What still comes for the first one is dropped.
@@ -271,6 +274,46 @@ test("while it is paused nothing more is asked for", async () => {
   expect(asked.slice(4)).toEqual([expect.objectContaining({ from: 100, stop: true })]);
 });
 
+test("going on asks for more at once, also when there is nothing left to play", async () => {
+  const { reader, next } = daemon();
+  reader.start(message);
+  (await next(1)).answer(part(0, 60));
+  await until(() => phase(reader) === "playing", "the voice");
+  const [audio] = FakeAudio.all;
+  audio!.pause();
+  (await next(2)).answer(part(60, 20));
+  await until(() => FakeSource.all[0]!.buffer!.bytes.length === 80, "what was still on its way");
+  audio!.isEmpty = true;
+  reader.resume();
+  expect(phase(reader)).toBe("loading");
+  expect(await next(3)).toMatchObject({ from: 80 });
+
+  // The system paused it again, and then does not let it play at all.
+  audio!.pause();
+  audio!.refuses = new DOMException("Interrupted", "AbortError");
+  reader.resume();
+  await Bun.sleep(0);
+  expect(phase(reader)).toBe("paused");
+  audio!.refuses = new DOMException("No", "NotAllowedError");
+  reader.resume();
+  await until(() => phase(reader) === "failed", "the reason");
+  expect(reader.read()!.problem).toBe("This device could not play the voice.");
+});
+
+test("a connection that breaks while it is paused is tried again only once it goes on", async () => {
+  const { reader, asked, next } = daemon();
+  reader.start(message);
+  (await next(1)).answer(part(0, 60));
+  await until(() => phase(reader) === "playing", "the voice");
+  FakeAudio.all[0]!.pause();
+  (await next(2)).refuse(new Error("fetch failed"));
+  await Bun.sleep(0);
+  expect(asked).toHaveLength(2);
+  expect(phase(reader)).toBe("paused");
+  reader.resume();
+  expect(await next(3)).toMatchObject({ from: 60 });
+});
+
 test("what goes wrong while it is paused is told at once", async () => {
   const { reader, next } = daemon();
   reader.start(message);
@@ -303,7 +346,7 @@ test("a misreading ends the voice at once, and trying again is another reading",
 
   reader.start(message);
   const again = asked.at(-1)!;
-  expect(again).toMatchObject({ from: 0, start: true });
+  expect(again).toMatchObject({ from: "start" });
   expect(again.reading).not.toBe(asked[0]!.reading);
 });
 

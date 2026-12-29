@@ -203,9 +203,10 @@ export function createReadings(generate: GenerateReadAloud) {
 
   return {
     async read(
-      { reading: id, text, verbatim, from, start, stop }: ReadAloudRequest,
+      { reading: id, text, verbatim, from: place, stop }: ReadAloudRequest,
       voice: ReadAloudVoice,
     ): Promise<ReadAloudChunk> {
+      const from = place === "start" ? 0 : place;
       const spoken = readAloudText(text, { verbatim });
       if (!spoken.text) throw new NothingToRead();
       if (stop) {
@@ -213,7 +214,7 @@ export function createReadings(generate: GenerateReadAloud) {
         return { audio: "", next: from, done: true, leftOut: spoken.leftOut };
       }
 
-      if (start && !readings.has(id))
+      if (place === "start" && !readings.has(id))
         readings.set(id, { clip: begin(voice, spoken.text), usedAt: Date.now() });
       const reading = readings.get(id);
       if (!reading?.clip || from > reading.clip.audio.length) throw new ReadingGone();

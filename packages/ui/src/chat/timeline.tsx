@@ -90,6 +90,9 @@ const LONG_PRESS_MS = 350;
 const LONG_PRESS_MOVE_LIMIT_PX = 10;
 /** These have something of their own to do when they are pressed. */
 const PRESSED_ITSELF = ".chat-message-meta, button, a, input, textarea, summary, audio, video";
+/** React also tells a message of what happens in an opened picture, which covers the whole page. */
+const isElsewhere = ({ currentTarget, target }: React.SyntheticEvent) =>
+  !currentTarget.contains(target as Node);
 const NOTHING_SENDING: ReadonlySet<string> = new Set();
 const CHAT_MEDIA = ".chat-timeline :is(audio, video)";
 
@@ -223,6 +226,7 @@ export const Message = memo(function Message({
 
   function handlePointerDown(event: ReactPointerEvent<HTMLElement>) {
     cancelLongPress();
+    if (isElsewhere(event)) return;
     const { pointerType: type, pointerId, clientX: x, clientY: y, currentTarget } = event;
     const selection = window.getSelection();
     const selected = selection?.containsNode(currentTarget, true) ? selection.toString() : "";
@@ -242,7 +246,7 @@ export const Message = memo(function Message({
   }
 
   function handleContextMenu(event: React.MouseEvent<HTMLElement>) {
-    if (!hasMenu || selecting) return;
+    if (!hasMenu || selecting || isElsewhere(event)) return;
     // A keyboard has no pointer type, and WebKit does not tell.
     const { pointerType = press.current.type } = event.nativeEvent as PointerEvent;
     if (pointerType && (event.target as Element).closest(PRESSED_ITSELF)) return;

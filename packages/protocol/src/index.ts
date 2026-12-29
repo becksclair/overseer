@@ -277,9 +277,11 @@ export const readAloudRequestSchema = z.strictObject({
   text: z.string().min(1),
   /** The chat shows the text as it is, and not as Markdown. */
   verbatim: z.boolean().optional(),
-  from: z.number().int().min(0),
-  /** Only the first request begins a reading. Without it, one that ended or failed stays so. */
-  start: z.boolean().optional(),
+  /**
+   * Where to go on. Only the first request begins a reading, and has `"start"` instead. After that,
+   * one that ended or failed stays so.
+   */
+  from: z.union([z.literal("start"), z.number().int().min(0)]),
   /** This reading is not listened to any more. Another one of the same words goes on. */
   stop: z.boolean().optional(),
 });

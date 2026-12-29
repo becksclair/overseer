@@ -16,7 +16,7 @@ import { createControlService } from "./service.ts";
 const KATE_VOICE = "voice_6b268b111f54819186c1060a73ff5165";
 const VOICE = { voice: "senda", outputGainDb: 0 };
 const more = { reading: "one", sessionId: "chat", text: "See you at eight.", from: 0 };
-const ask = { ...more, start: true };
+const ask = { ...more, from: "start" as const };
 const tone = (ms: number) =>
   new Uint8Array(Int16Array.from({ length: 24 * ms }, (_, i) => Math.sin(i / 10) * 4_000).buffer);
 
@@ -332,7 +332,10 @@ test("only a paired app and a known conversation reach the voice", async () => {
   open("chat", "sky", KATE_VOICE);
   expect((await read(ask, "stranger")).status).toBe(401);
   expect((await read({ ...ask, sessionId: "nobody" })).status).toBe(404);
-  expect((await read({ ...ask, from: -1 })).status).toBe(400);
+  for (const from of [-1, "1", undefined]) expect((await read({ ...ask, from })).status).toBe(400);
+  // A start has no other place.
+  expect((await read({ ...ask, start: true, from: 1 })).status).toBe(400);
+  expect((await read({ ...ask, from: 1 })).status).toBe(410);
   expect((await read({ ...ask, voice: "marin" })).status).toBe(400);
   expect((await read({ ...ask, text: "a".repeat(1_100_000) })).status).toBe(413);
   expect((await read({ ...ask, text: "![a](a.png)" })).status).toBe(422);

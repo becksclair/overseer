@@ -9,8 +9,12 @@ type Token = {
   word: string;
   end: number;
   digits: string;
+  /** Goes on with the number before it, like the "05" of "1.05". */
+  goesOn: boolean;
   /** Can be short for a longer word that goes through its letters: "Dr.", "CET", "vs". */
   short: boolean;
+  /** Each letter can stand for a word: "CET". */
+  isCapitals: boolean;
   /** Can be short for any words: the "lb" of "5 lb", the letters of "e.g." */
   unit: boolean;
 };
@@ -32,6 +36,8 @@ const SYMBOL = /[\p{S}%‰&@#*/\\_§]/gu;
 /** A mark without a space around it, like the dot of an address or the hyphen of a code. */
 const JOINT = /^\p{P}$/u;
 const LETTERS_IN_SHORT = 5;
+/** A period that does not end a sentence, like the one of "approx. 5". */
+const INSIDE = /^\.\s*[\p{Ll}\p{Nd}]/u;
 const NO_VOWEL = /^[b-df-hj-np-tv-xz]+$/u;
 
 /** What a digit or a symbol takes in words, at most: "ninety nine", "degrees", "por ciento". */
@@ -77,20 +83,15 @@ function read(text: string): Source {
     const word = fold(written);
     const end = found[index]!.index + written.length;
     const isCapitals = word.length > 1 && written === written.toUpperCase() && written !== word;
-    const isDotted = gaps[index + 1]!.startsWith(".");
+    const isDotted = INSIDE.test(text.slice(end));
     const unit =
       Boolean(digits[index - 1]) ||
       (word.length === 1 && (isJoint(index) || isJoint(index + 1))) ||
       (isCapitals && isDotted);
     const short =
-      word.length <= LETTERS_IN_SHORT &&
-      (unit ||
-        isCapitals ||
-        NO_VOWEL.test(word) ||
-        isDotted ||
-        room[index]! > 0 ||
-        room[index + 1]! > 0);
-    return { word, end, digits: digits[index]!, short, unit: unit && short };
+      word.length <= LETTERS_IN_SHORT && (unit || isCapitals || NO_VOWEL.test(word) || isDotted);
+    const goesOn = isJoint(index) && Boolean(digits[index - 1] && digits[index]);
+    return { word, end, digits: digits[index]!, goesOn, short, isCapitals, unit: unit && short };
   });
   return { tokens, room, points };
 }
@@ -119,9 +120,11 @@ function common(text: readonly Token[], said: readonly Token[]): [number, number
 const joined = (tokens: readonly Token[]) => tokens.map(({ word }) => word).join("");
 
 /** Whether some words can stand for a short form. */
-function spellsOut({ word, short, unit }: Token, words: readonly Token[]) {
+function spellsOut({ word, short, isCapitals, unit }: Token, words: readonly Token[]) {
   if (!short) return false;
   if (unit && joined(words).length >= 3 * word.length) return true;
+  // "DO" is no short form of "don't".
+  if (isCapitals && !NO_VOWEL.test(word) && words.length < 2) return false;
   return words.some((_, from) => {
     const letters = joined(words.slice(from));
     let at = 0;
@@ -141,31 +144,58 @@ const isSpelled = (word: string, words: readonly Token[]) =>
     return !left;
   });
 
-const withoutLeadingZeros = (parts: readonly string[]) =>
-  parts.map((digits) => digits.replace(/^0+(?=.)/u, "")).join("");
-
-const hasSameDigits = (written: readonly Token[], said: readonly Token[]) => {
-  const [text, voice] = [written, said].map((tokens) =>
-    tokens.map(({ digits }) => digits).filter(Boolean),
-  ) as [string[], string[]];
-  // "06:45" can be said as "6 45", and "480913" as "480 913".
-  return (
-    text.join("") === voice.join("") || withoutLeadingZeros(text) === withoutLeadingZeros(voice)
-  );
+/** The letters of a code or of an amount with its unit: the "x" of "X123", the "kg" of "5kg". */
+const lettersOf = (token: Token): Token[] => {
+  if (!token.digits) return [token];
+  const word = token.word.replace(/\p{N}/gu, "");
+  const unit = /^\p{N}/u.test(token.word) && word.length <= LETTERS_IN_SHORT;
+  return word ? [{ ...token, word, digits: "", unit, short: unit || NO_VOWEL.test(word) }] : [];
 };
+
+/** Where one number ends and another begins. A decimal point does so, and one before thousands not. */
+function borders(numbers: readonly Token[]) {
+  const all = new Set<number>();
+  const firm: number[] = [];
+  let at = 0;
+  for (const { digits, goesOn } of numbers) {
+    all.add(at);
+    if (goesOn && at && digits.length !== 3) firm.push(at);
+    at += digits.length;
+  }
+  return { all, firm };
+}
+
+/** "06:45" can be said as "6 45", and "480913" as "480 913". But "1.05" is neither "1.5" nor "10.5". */
+function hasSameDigits(written: readonly Token[], said: readonly Token[]) {
+  const [text, voice] = [written, said].map((tokens) => tokens.filter(({ digits }) => digits)) as [
+    Token[],
+    Token[],
+  ];
+  const ways = (numbers: readonly Token[]) => [
+    numbers.map(({ digits }) => digits).join(""),
+    numbers
+      .map(({ digits, goesOn }) => (goesOn ? digits : digits.replace(/^0+(?=.)/u, "")))
+      .join(""),
+  ];
+  const [exact] = ways(text);
+  if (exact !== ways(voice)[0]) return ways(text).some((way) => ways(voice).includes(way));
+  const [a, b] = [borders(text), borders(voice)];
+  return a.firm.every((at) => b.all.has(at)) && b.firm.every((at) => a.all.has(at));
+}
 
 /** Whether `said` is a way to say this part of the text, of which no word was said as written. */
 function isSaid(written: readonly Token[], room: number, said: readonly Token[]): boolean {
-  if (joined(written) === joined(said)) return true;
   const digits = joined(written.filter((token) => token.digits)).replace(/\D/gu, "");
+  if (!digits && joined(written) === joined(said)) return true;
   const inWords = digits.length > 0 && !said.some((token) => token.digits);
   if (!inWords && !hasSameDigits(written, said)) return false;
 
-  const words = said.filter((token) => !token.digits);
+  const words = said.flatMap(lettersOf);
   // Every digit takes a letter at least, but for the zeros of a round number.
   if (inWords && joined(words).length < Math.max(1, digits.replace(/0+$/u, "").length))
     return false;
-  const plain = written.filter((token) => !token.digits);
+  // In words, "3rd" is "third".
+  const plain = inWords ? written.filter((token) => !token.digits) : written.flatMap(lettersOf);
   const shorts = plain.filter(({ word }) => !isSpelled(word, words));
   if (!shorts.every((token) => spellsOut(token, words))) return false;
   const most =
@@ -183,6 +213,8 @@ export type ReadingMatch = {
   reach: number;
   /** The text was said to its end, and nothing else. */
   complete: boolean;
+  /** How many words were said. */
+  words: number;
   /** Something else was said, or something was left out. */
   strayed: boolean;
   /** If nothing more comes, something else was said. Without it, the voice only stopped early. */
@@ -253,6 +285,7 @@ export function matchReading(text: string, transcript: string): ReadingMatch {
   });
   return {
     reach: tokens[pairs.at(-1)?.[0] ?? -1]?.end ?? 0,
+    words: said.length,
     complete: Boolean(transcript.trim()) && !open.length,
     strayed:
       differences.some(isFollowed) ||

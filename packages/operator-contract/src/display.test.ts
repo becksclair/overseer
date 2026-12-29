@@ -178,6 +178,7 @@ test.each([
   ["a formula", "So:\n\n$$\nx\n$$", "So:"],
   ["nothing but code", "```\nvoid 0\n```", ""],
   ["an indented paragraph", "Like this:\n\n    void 0", "Like this:"],
+  ["a message that begins with code", "    echo example\n\nRun it.", "Run it."],
   ["a formula in a sentence", "So $a^2 + b$ is small.", "So  is small."],
   ["a formula on its own line", "So:\n\n$$a^2$$", "So:"],
   ["what is ticked", "- [x] Milk\n- [ ] Eggs", "Milk\n\nEggs"],

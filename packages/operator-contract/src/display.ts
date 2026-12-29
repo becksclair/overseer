@@ -200,7 +200,9 @@ export function readAloudText(
 ): { text: string; leftOut: boolean } {
   if (verbatim) return { text: withSpokenAddresses(text).trim(), leftOut: false };
 
-  const projected = withoutApparition(text);
+  // The spaces at the beginning can make it code.
+  const indent = /^\s*/u.exec(text)![0];
+  const projected = indent + withoutApparition(text);
   const document = parseShown(projected);
   const definitions = definitionsIn(document);
   const media = new Set(documentMediaLinks(document, definitions).map((link) => link.start));
@@ -211,7 +213,7 @@ export function readAloudText(
       .toReversed()
       .map((node) => [node.identifier, node]),
   );
-  let leftOut = projected !== text.trim();
+  let leftOut = projected !== text.trimEnd();
   const leave = () => {
     leftOut = true;
     return "";

@@ -245,11 +245,14 @@ function speak(
       return begin(startedAt);
     }
     if (event.type === "session.output_transcript.delta") {
-      if (typeof event.delta !== "string" || !event.delta.trim()) return;
-      progress();
+      if (typeof event.delta !== "string") return;
+      const { words } = match;
       said += event.delta;
-      speech.word();
       match = matchReading(text, said);
+      // Marks alone say nothing, and too many words that are not in the text are a misreading.
+      if (match.words <= words) return;
+      progress();
+      speech.word();
       if (match.strayed) throw new NotReadAsWritten();
     } else if (event.type === "session.output_audio.delta") {
       if (speech.append(event.delta ?? event.audio, match.complete)) progress();
@@ -330,10 +333,16 @@ function inAdvance(make: (emit: Emit) => Promise<void>) {
       if (pass) pass(pcm);
       else waiting.push(pcm);
     });
+  const dropUnheard = (error: unknown) => {
+    if (error instanceof NotReadAsWritten) waiting = [];
+  };
   const made = attempt().catch((error: unknown) => {
+    dropUnheard(error);
     if (pass || !(error instanceof NotReadAsWritten)) throw error;
-    waiting = [];
-    return attempt();
+    return attempt().catch((again: unknown) => {
+      dropUnheard(again);
+      throw again;
+    });
   });
   // Its turn may never come.
   made.catch(() => {});

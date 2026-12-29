@@ -40,7 +40,7 @@ Before shipping a provider, check these on every client:
 The desktop and Android apps can read a message aloud outside a call, in the voice and at the gain of
 the persona of its session. `POST /v1/read-aloud` returns the clip in parts as it is spoken: each
 request names its reading and the position it has, and waits for what follows. Only the first request of
-a reading, which says `start`, can begin a voice. One that failed or was stopped stays so, and trying
+a reading, which says `start` instead of a position, can begin a voice. One that failed or was stopped stays so, and trying
 again is another reading. Nothing is added to the conversation, the memory or the tasks.
 
 What is read is what the chat shows, by the same Markdown. Tables, code, formulas, files, scenes and
