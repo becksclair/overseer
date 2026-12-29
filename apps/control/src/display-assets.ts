@@ -109,12 +109,19 @@ function assetKind(mime: string): DisplayAsset["kind"] {
   return mime === "text/html" ? "html" : "file";
 }
 
+export type DisplayAssetImport = {
+  /** The session that shows it. */
+  sessionId: string;
+  /** The session that the thread works for, if that is not the one that shows it. */
+  threadSession?: string;
+  threadId: string;
+  source: OperatorAssetSource;
+};
 export async function importDisplayAsset(
   ledger: Ledger,
   roots: DisplayAssetRoots,
-  input: { sessionId: string; threadId: string; source: OperatorAssetSource },
+  { sessionId, threadSession = sessionId, threadId, source }: DisplayAssetImport,
 ): Promise<DisplayAsset> {
-  const { sessionId, threadId, source } = input;
   // It names a folder or a file prefix below, except for bytes. The Brain's threads have a "/".
   if (source.type !== "bytes" && !/^[a-zA-Z0-9_][a-zA-Z0-9_:-]{0,255}$/.test(threadId))
     throw new Error("Invalid operator thread identity");
@@ -178,7 +185,9 @@ export async function importDisplayAsset(
   }
   if (!mime) throw new Error("Unsupported display media type");
   if (
-    !LANES.some((lane) => ledger.operatorBinding(sessionId, lane)?.opencodeSessionId === threadId)
+    !LANES.some(
+      (lane) => ledger.operatorBinding(threadSession, lane)?.opencodeSessionId === threadId,
+    )
   )
     throw new Error("Display asset belongs to another operator thread");
   const id = createHash("sha256")

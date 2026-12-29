@@ -2,10 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { renameSync } from "node:fs";
 import { lstat, open, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import type { OperatorAssetSource, OperatorUploads } from "@overseer/operator-contract";
+import type { OperatorUploads } from "@overseer/operator-contract";
 import {
   localDisplayAssetRoots,
   importDisplayAsset,
+  type DisplayAssetImport,
   mediaMime,
   safeFilename,
   sessionAssetResponse,
@@ -200,7 +201,7 @@ export class AttachmentStore {
     }
   }
 
-  importDisplayAsset(input: { sessionId: string; threadId: string; source: OperatorAssetSource }) {
+  importDisplayAsset(input: DisplayAssetImport) {
     return importDisplayAsset(this.ledger, this.displayRoots, input);
   }
 

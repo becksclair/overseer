@@ -221,7 +221,7 @@ test("a phone action needed while the phone is away says so, and is not taken fo
   away.follow([["find_android_intents", { app: "Clock" }]]);
   finish();
   await until(() => away.state("next") === "completed");
-  expect(away.lastRequest()).toContain("Open this conversation in a supported Overseer app.");
+  expect(away.lastRequest()).toContain("Their phone is not connected.");
   expect(away.lastRequest()).not.toContain("the request they belonged to has ended");
 });
 

@@ -38,9 +38,7 @@ async function onCall(options: Parameters<typeof session>[0] = {}) {
   const ended = (id: string) =>
     outcomes(work.ledger, MAC).find(({ taskId }) => taskId === `task-${id}`);
   const requestsOf = (lane: "chat" | "call") =>
-    work.requests
-      .filter(({ tools }) => tools.includes(addToOtherWorkTool.name) === (lane === "chat"))
-      .map(({ text }) => text);
+    work.requests.filter(({ isChat }) => isChat === (lane === "chat")).map(({ text }) => text);
   let saidAt = 0;
   /** Says something on the call, which its request then takes along. */
   const say = (text: string, sources: Sources = []) => {

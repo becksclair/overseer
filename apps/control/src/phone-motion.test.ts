@@ -219,6 +219,7 @@ describe("phone local_context motion validation", () => {
     ).toEqual({
       status: "unavailable",
       message: "The device did not confirm the result. Check its state before retrying.",
+      uncertain: true,
     });
     expect(await request({ status: "local_context", motion: null })).toMatchObject({
       status: "unavailable",

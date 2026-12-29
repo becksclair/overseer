@@ -596,7 +596,7 @@ export function bindBrainEvidence(
             SELECT session_id, command_id, ?, ?, ?, ? FROM command_receipts
             WHERE session_id = ? AND command_id = ? AND command_type = 'TaskSteer'
               AND envelope_json ->> '$.ingestionPolicy' = 'eligible'
-              AND envelope_json ->> '$.source' = 'desktop'
+              AND envelope_json ->> '$.source' IN ('desktop', 'android')
               AND envelope_json ->> '$.taskId' = ?
               AND envelope_json ->> '$.connectionEpoch' = ?`).run(
             ownerId,
@@ -706,7 +706,7 @@ export function installBrainHistory(db: Database) {
       AND c.content_erased_at IS NULL AND c.envelope_json IS NOT NULL
       AND c.envelope_json ->> '$.commandId' = d.command_id
       AND c.envelope_json ->> '$.sessionId' = d.session_id
-      AND c.envelope_json ->> '$.source' = 'desktop'
+      AND c.envelope_json ->> '$.source' IN ('desktop', 'android')
       AND c.envelope_json ->> '$.ingestionPolicy' = 'eligible'
       AND c.envelope_json ->> '$.taskId' = d.task_id
       AND c.envelope_json ->> '$.connectionEpoch' = d.connection_epoch

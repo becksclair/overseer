@@ -354,7 +354,7 @@ async function startAndroidUnreadLookup({ runtime, manager, operator }: LocalCal
 }
 
 describe("local context at call startup", () => {
-  test("iPad shares local time and late weather with Live and Brain without Android actions", async () => {
+  test("iPad shares local time and late weather with Live and Brain, and names the abilities of a phone", async () => {
     const fixture = await localCallFixture(
       {
         fetchLocalWeather: async () => observation("Clear, 17 °C."),
@@ -376,8 +376,8 @@ describe("local context at call startup", () => {
           new Date(),
         ),
       );
-      expect(instructions).not.toContain("find_nearby_place");
-      expect(instructions).not.toContain("find_android_intents");
+      expect(instructions).toContain("find_nearby_place");
+      expect(instructions).toContain("find_android_intents");
       await first.located();
       await until(() => gateway.backgrounds.some((item) => item.brief.includes("17 °C")));
       expect(gateway.backgrounds[0]!.brief).toContain("Test Borough");
@@ -2236,7 +2236,7 @@ describe("operator runtime", () => {
   });
 
   test.each([true, false])(
-    "creates the fenced OpenAI call with Mac map capability %s",
+    "creates the fenced OpenAI call with map capability %s",
     async (isMac) => {
       const openAiRealtime = new FakeOpenAiRealtime();
       const manager = managerFor(new FakeOperator());
@@ -2266,13 +2266,13 @@ describe("operator runtime", () => {
           language: "en",
           // An OpenAI call gets the persona's own text with the Live call rules, not its tool contract.
           effectiveLiveInstructions: expect.stringContaining(
-            `${sky.raw.live}\n\n${liveStandingGuidance}\n${runtime.ledger.standingInstructions.prompt(clockIn(undefined))}\n\n${OPENAI_LIVE_CALL_RULES}\n\n${SPOKEN_FAREWELL_RULE}\n\nOverseer conversation device: ${isMac ? "Mac (macOS)" : "desktop computer"}.`,
+            `${sky.raw.live}\n\n${liveStandingGuidance}\n${runtime.ledger.standingInstructions.prompt(clockIn(undefined))}\n\n${OPENAI_LIVE_CALL_RULES}\n\n${SPOKEN_FAREWELL_RULE}\n\nOverseer conversation device: desktop computer.`,
           ),
           voice: "voice_6b268b111f54819186c1060a73ff5165",
         });
-        expect(
-          openAiRealtime.created[0]!.persona.effectiveLiveInstructions.includes("Apple Maps"),
-        ).toBe(isMac);
+        expect(openAiRealtime.created[0]!.persona.effectiveLiveInstructions).toContain(
+          "Apple Maps",
+        );
         expect(openAiRealtime.created[0]!.contextSnapshot).toMatchObject({
           voiceSessionId: "voice-1",
           threadGeneration: 1,
@@ -2527,7 +2527,7 @@ describe("operator runtime", () => {
     }
   });
 
-  test("an enrolled iPad supplies its call identity without Android actions", async () => {
+  test("an enrolled iPad supplies its call identity", async () => {
     const { control, call, gateway, close } = await androidVoiceFixture();
     try {
       const id = crypto.randomUUID();
@@ -2538,7 +2538,7 @@ describe("operator runtime", () => {
       const instructions = gateway.created[0]!.persona.effectiveLiveInstructions;
       expect(instructions).toContain("Overseer conversation device: iPad (iPadOS)");
       expect(instructions).toContain('"Test iPad"');
-      expect(instructions).not.toContain("find_android_intents");
+      expect(instructions).toContain("find_android_intents");
       expect((await call("DELETE", epoch, id)).ok).toBeTrue();
     } finally {
       await close();
@@ -5887,7 +5887,7 @@ describe("operator runtime", () => {
 });
 
 test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-send"])(
-  "a spoken watch lookup is read-only and its terminal result goes to the originating call once (%s)",
+  "a spoken watch lookup keeps its tools through a reconnect, and its terminal result goes to the originating call once (%s)",
   async (scenario) => {
     const countOnly = scenario === "count-only";
     const connected = scenario === "connected" || countOnly || scenario === "standby";
@@ -6061,6 +6061,8 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
       expect(runtime.ledger.taskDispatchForCommand(admitted.commandId)?.state).toBe("active");
       expect(foreground.tools.map(({ name }) => name)).toEqual([
         "list_watch_rules",
+        "remove_watch_rule",
+        "get_daemon_health",
         "list_standing_instructions",
         "add_standing_instruction",
         "update_standing_instruction",
@@ -6069,25 +6071,23 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
         "change_reminder",
         "delete_reminder",
         "list_reminders",
+        "add_to_other_work",
+        "stop_other_work",
+        "nearby_places",
         "show_in_conversation",
         "end_voice_call",
+        "session_plan_read",
+        "session_plan_update",
         "peek_context",
         "search_pointers",
       ]);
-      expect(
-        await foreground.invoke(
-          "remove_watch_rule",
-          { ruleId: rule?.id ?? "missing" },
-          { toolCallId: "voice-remove" },
-        ),
-      ).toMatchObject({ kind: "denied" });
 
       const closed = new Promise<void>((resolve) =>
         original.socket.addEventListener("close", () => resolve(), { once: true }),
       );
       original.socket.close();
       await closed;
-      // The job goes on while the app is away, until another connection takes the call's place.
+      // The job goes on while the app is away, and once it is back.
       expect(
         await foreground.invoke("list_watch_rules", {}, { toolCallId: "after-disconnect" }),
       ).toEqual({ kind: "result", rules: rule ? [rule] : [] });
@@ -6099,7 +6099,7 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
       expect(resumed.connectionEpoch).toBeGreaterThan(connectionEpoch);
       expect(
         await foreground.invoke("list_watch_rules", {}, { toolCallId: "late-voice-read" }),
-      ).toMatchObject({ kind: "denied" });
+      ).toEqual({ kind: "result", rules: rule ? [rule] : [] });
 
       // Hold the answer through both busy cues. Neither may suggest a finding.
       if (connected) await until(() => commentary().length >= 2);
@@ -6223,9 +6223,10 @@ test.each([
     ).toMatchObject({ kind: "result" });
     if (scenario === "provider-ended") {
       openAiRealtime.closeCall(voiceCall.voiceSessionId);
+      // The call has ended, but not the job.
       expect(
         await tools.invoke("list_watch_rules", {}, { toolCallId: "after-provider-close" }),
-      ).toMatchObject({ kind: "denied" });
+      ).toMatchObject({ kind: "result" });
     }
     operatorReply(operator, "old-call-result", "The old lookup finished.");
     operatorFinish(operator, "old-call-completed");
@@ -6481,7 +6482,7 @@ test("get_call_weather reads a measurement arriving after the typed Brain reques
     const [first, second] = fixture.requests;
     expect(first!.tools).toContain("get_call_weather");
     expect(first!.deviceContext).toContain(
-      "Device context: Overseer conversation device: Mac (macOS).",
+      "Device context: Overseer conversation device: desktop computer.",
     );
     expect(first!.tools).toContain("find_nearby_place");
     expect(first!.deviceContext).toContain("find_nearby_place");
@@ -6551,7 +6552,11 @@ test.each([
         payload: { owner },
       });
   };
-  const unavailable = { kind: "untrusted", source: "weather", data: { status: "unavailable" } };
+  // Without the measurement of this very call it needs a place, and never uses another call's.
+  const unavailable = {
+    kind: "unavailable",
+    reason: "No fresh location. Ask which place they mean.",
+  };
   try {
     await call.signal("POST");
     if (scenario !== "pending") {
@@ -6581,20 +6586,20 @@ test.each([
       manager.gate.resolve();
     }
     const tools = await captured.promise;
-    const hidden =
+    const isStale =
       scenario === "replacement at create" ||
       scenario === "handoff before dispatch" ||
       scenario === "resumed" ||
       scenario === "reset" ||
       scenario === "no live evidence";
-    expect(tools.tools.some((t) => t.name === "get_call_weather")).toBe(!hidden);
+    expect(tools.tools.some((t) => t.name === "get_call_weather")).toBeTrue();
     const read = (args: unknown = {}) =>
       tools.invoke("get_call_weather", args, { toolCallId: crypto.randomUUID() });
     const result = read();
     if (scenario === "replacement at admission") await replace();
     admission.resolve();
-    if (hidden || scenario === "replacement at admission") {
-      expect(await result).toMatchObject({ kind: "denied" });
+    if (isStale || scenario === "replacement at admission") {
+      expect(await result).toEqual(unavailable);
       return;
     }
     if (scenario === "pending" || scenario === "warm") {
@@ -6614,7 +6619,7 @@ test.each([
     }
     if (scenario === "released") await call.command("SessionRelease");
     if (scenario === "handoff") handOffAndBack();
-    expect(await read()).toMatchObject({ kind: "denied" });
+    expect(await read()).toMatchObject(scenario === "released" ? { kind: "denied" } : unavailable);
   } finally {
     manager.gate?.resolve();
     admission.resolve();
@@ -6687,11 +6692,11 @@ test("a typed desktop Brain task receives only fenced anonymous routine schedule
 });
 
 test.each(["list_routines", "get_call_weather"])(
-  "%s requires an admitted current desktop Brain owner even on portable name collision",
-  checkDesktopBrainRead,
+  "%s requires an admitted current request of the owner even on portable name collision",
+  checkOwnersRead,
 );
 
-async function checkDesktopBrainRead(name: string) {
+async function checkOwnersRead(name: string) {
   const { createControlService } = await import("./service.ts");
   const ledger = new Ledger(":memory:");
   const deviceId = crypto.randomUUID();
@@ -6706,7 +6711,11 @@ async function checkDesktopBrainRead(name: string) {
     displayName: "Routine fixture",
   });
   const call = { toolCallId: "routine-call" };
-  const weather = { isCurrent: () => true, read: () => ({ status: "unavailable" }) as const };
+  const measured = { observedAt: "2099-01-01T09:00:00.000Z", temperatureC: 17 };
+  const weather = {
+    isCurrent: () => true,
+    read: () => ({ ...measured, apparentTemperatureC: 16, wmoCode: 61 }),
+  };
   const reads =
     name === "list_routines"
       ? spyOn(ledger.reminders, "foregroundRoutines")
@@ -6757,7 +6766,7 @@ async function checkDesktopBrainRead(name: string) {
   try {
     ledger.operatorDriver = "brain";
     await connect("routine-phone", "android");
-    await hidden(bind("user"));
+    expect(bind("user").tools.filter((tool) => tool.name === name)).toHaveLength(1);
     ledger.transitionTaskDispatch("routine-phone", "pending", "completed");
     ledger.operatorDriver = "t3";
     await connect("routine-t3", "desktop");

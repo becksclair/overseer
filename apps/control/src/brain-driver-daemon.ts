@@ -261,12 +261,14 @@ export async function connect(
   );
   const errors: string[] = [];
   const messages: Record<string, unknown>[] = [];
+  const listeners: ((message: Record<string, unknown>) => void)[] = [];
   const session = Promise.withResolvers<number>();
   socket.addEventListener("message", ({ data }) => {
     const message = JSON.parse(String(data));
     messages.push(message);
     if (message.type === "session") session.resolve(message.connectionEpoch);
     if (message.type === "error") errors.push(message.error.message);
+    for (const listener of listeners) listener(message);
   });
   socket.send(JSON.stringify({ sessionId, provider: "openai", ...init }));
   const epoch = await session.promise;
@@ -274,6 +276,8 @@ export async function connect(
     epoch,
     errors,
     messages,
+    /** Hears each message from now on. */
+    listen: (listener: (typeof listeners)[number]) => void listeners.push(listener),
     send: (message: unknown) => socket.send(JSON.stringify(message)),
     close: () => socket.close(),
   };
