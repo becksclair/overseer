@@ -7,6 +7,7 @@ import { readCleared } from "./call-limits.ts";
 import { isEligibleEpisodeText, migrateCallEpisodeStore } from "./call-episodes.ts";
 import type { UnsettledCall } from "./conversation-snapshot.ts";
 import { tableExists } from "./main-conversation.ts";
+import { questionOf } from "./request-work.ts";
 import { type Live, type MadeNow, RequestStore } from "./requests.ts";
 import { canBeRolledBack } from "./settled-reads.ts";
 
@@ -602,7 +603,7 @@ export class CallRecords {
 
   /** One request as the card has it. The words of its answers stay with the messages of the chat. */
   #request(id: string, now: Now, { wasTold, wasRead }: Heard): SessionRequest {
-    const { state, work, made } = this.#requests.get(id, now)!;
+    const { state, work, goingOn, made } = this.#requests.get(id, now)!;
     const first = work.find((one) => one.kind === "task");
     const isShown =
       first &&
@@ -636,6 +637,8 @@ export class CallRecords {
       place: typeof place === "string" ? place : place.plugin,
       state: how,
     }));
+    const questions =
+      state === "waiting" ? goingOn.flatMap((one) => questionOf(this.#database, one) || []) : [];
     // What came in after her last answer is in none of them.
     const isTold =
       results.at(-1)?.by === "answer" && results.every((one) => one.by !== "answer" || one.isTold);
@@ -643,6 +646,7 @@ export class CallRecords {
       id,
       ...(words && { words }),
       state,
+      ...(questions.length > 0 && { asks: questions.join("\n\n") }),
       ...(results.length > 0 && (isTold || wasRead) && { isTold }),
       results,
       made: made.map(shownMade),

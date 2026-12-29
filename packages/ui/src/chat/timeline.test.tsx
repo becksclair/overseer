@@ -854,6 +854,9 @@ test("a request says how it stands, and what it left as that is now", () => {
     ["stopped", "Stopped"],
   ] as const)
     expect(shown({ state })).toContain(words);
+  const waiting = shown({ state: "waiting", asks: "Which fern?", isTold: true });
+  expect(waiting).toContain('aria-expanded="true"');
+  expect(waiting).toContain("Which fern?");
   // There is nothing to open yet.
   const begun = { state: "working", results: [], made: [], lookedAt: [] } as const;
   expect(shown({ ...begun, results: [], made: [], lookedAt: [] })).not.toContain("aria-expanded");

@@ -11068,8 +11068,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         void ownPosts.stop();
         drainSoon();
       },
-      // Work that has ended does not wait with a card, whichever of them came first.
-      onCardsChanged: () => drainSoon(),
+      onCardsChanged(sessionId) {
+        // Work that has ended does not wait with a card, whichever of them came first.
+        drainSoon();
+        moveCards(sessionId);
+      },
       showFiles,
       ...(options.phoneFiles && { saveToPhone }),
       ...(options.visionLane && { lookAtPhoneScreen }),

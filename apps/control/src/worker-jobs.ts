@@ -1,6 +1,6 @@
 import type { CodingQuestion } from "@overseer/t3-operator";
 import type { Database } from "bun:sqlite";
-import { awaitCodingEnd, awaited, awaitsCodingEnd } from "./coding-ends.ts";
+import { awaitCodingEnd, awaited, awaitsCodingEnd, questionText } from "./coding-ends.ts";
 import { itemAlert } from "./job-alerts.ts";
 import { saveJobItem } from "./job-items.ts";
 import { inOneTransaction } from "./leg-reads.ts";
@@ -227,15 +227,7 @@ export function saveCodingQuestion(ledger: Ledger, job: StartedJob, question: Co
       sessionId: job.session_id,
       dedupeKey: key,
       title: "A coding job has a question",
-      text:
-        [
-          question.prompt,
-          ...(question.questions ?? []).map((q) =>
-            [q.question, ...(q.options ?? []).map((o) => o.label)].join("\n"),
-          ),
-        ]
-          .filter(Boolean)
-          .join("\n") || content,
+      text: questionText(question) || content,
       status: "needs_decision",
       priority: "normal",
     });

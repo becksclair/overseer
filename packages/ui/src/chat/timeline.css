@@ -1226,6 +1226,17 @@ button[aria-expanded="true"] .chat-call-asked {
 .chat-call-answer .chat-call-note {
   padding: 0;
 }
+.chat-call-asks {
+  margin: 0;
+  color: var(--t3-foreground);
+  font-size: 0.9375rem;
+  font-weight: 600;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+  user-select: text;
+  -webkit-user-select: text;
+}
 .chat-call-made {
   display: flex;
   flex-direction: column;

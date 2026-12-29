@@ -37,6 +37,8 @@ export const sessionRequestSchema = z.object({
   /** What they asked for. Missing if the chat does not show it either. */
   words: z.string().min(1).optional(),
   state: requestStateSchema,
+  /** What it needs to know from them. Missing if it waits for a tap on a card, which says so itself. */
+  asks: z.string().min(1).optional(),
   /**
    * Whether they have heard all that came of it. It only decides whether that is folded, and never
    * whether it is shown. Missing until the call was read.

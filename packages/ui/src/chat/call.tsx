@@ -270,7 +270,7 @@ function Request({
   onShow: (id: string) => void;
   onResized: () => void;
 }) {
-  const { words, state, results, made, lookedAt } = request;
+  const { words, state, asks, results, made, lookedAt } = request;
   const isOpenByItself = standsOpen(request);
   // Until they fold or unfold it themselves, it follows what is known of the request.
   const [chosen, setOpen] = useState<boolean>();
@@ -280,7 +280,7 @@ function Request({
     setOpen(true);
   }
   const [fits, setFits] = useState(true);
-  const hasMore = results.length > 0 || made.length > 0 || lookedAt.length > 0;
+  const hasMore = Boolean(asks) || results.length > 0 || made.length > 0 || lookedAt.length > 0;
   // All of the words can be read as well, also where nothing came of them yet.
   const canOpen = hasMore || !fits;
   const open = canOpen && (chosen ?? isOpenByItself);
@@ -302,6 +302,7 @@ function Request({
 
   const last = results.at(-1);
   const text =
+    asks ||
     (last?.isHere && last.rows.map((row) => row.text).join("\n\n")) ||
     made.map(madeLine).join("\n\n");
   const showsRequest = Boolean(words) && (open || fits || !text);
@@ -339,6 +340,11 @@ function Request({
       )}
       {open && hasMore && (
         <div className="chat-call-answer">
+          {asks && (
+            <p className="chat-call-asks" dir="auto">
+              {asks}
+            </p>
+          )}
           {made.map((one, index) => (
             <MadeNow key={index} made={one} />
           ))}

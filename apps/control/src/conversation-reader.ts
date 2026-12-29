@@ -28,6 +28,7 @@ import {
 import { readEvent } from "./objective-refs.ts";
 import { CHAT_MESSAGE_EVENT_SQL } from "./ledger-projections.ts";
 import { hasLegs, isKeptLeg, isLeg, isShownLeg } from "./main-conversation.ts";
+import type { Work } from "./request-work.ts";
 import { RequestStore } from "./requests.ts";
 import { HEARD, hasSecretRequest } from "./secret-stretches.ts";
 import { canBeRolledBack, readAtOnce } from "./settled-reads.ts";
@@ -332,15 +333,16 @@ class Read {
   }
 
   shownCall({ sessionId }: Pick<Leg, "sessionId">, call: SessionCall): SessionCall {
-    const { requests, ...card } = call;
-    const left = requests?.filter(({ id }) => this.#showsRequest(id, sessionId));
+    const { requests = [], ...card } = call;
+    const drawnOn = new RequestStore(this.#database).drawnOn(requests.map(({ id }) => id));
+    const left = requests.filter(({ id }) => this.#showsRow(drawnOn.get(id)!, sessionId));
     const seen = this.#seenOf(sessionId);
     return {
       ...card,
       // It was written from the whole call, so it goes with anything of it that is kept back.
       ...(typeof seen === "object" &&
         seen.firstHidden(call.callId) && { brief: { state: "none" } }),
-      ...(left?.length && { requests: left }),
+      ...(left.length > 0 && { requests: left }),
     };
   }
 
@@ -350,8 +352,8 @@ class Read {
    * as when a draft was changed there. It is shown as a whole or not at all, because one that is
    * missing something would say that nothing came of it.
    */
-  #showsRequest(id: string, from: string): boolean {
-    return new RequestStore(this.#database).drawnOn(id).every((work) => {
+  #showsRow(drawnOn: readonly Work[], from: string): boolean {
+    return drawnOn.every((work) => {
       switch (work.kind) {
         case "task":
           return isShownIn(this.#seenOf(work.sessionId), work.id);

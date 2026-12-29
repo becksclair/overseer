@@ -494,13 +494,15 @@ const IS_ANOTHERS = `EXISTS (
     AND receipt.request_id <> event.request_id
     AND own.request_id = event.request_id)`;
 
+/** A receipt of a message that a worker of a request was given, and the task that message began. */
+const GAVE_MESSAGE = "type IN ('change', 'told', 'passing') AND turn GLOB 'accepted:*'";
+const TASK_OF_MESSAGE = "command_id = substr(turn, 10)";
 /** Selects the tasks of a request, and those of the messages that a worker of its was given since. */
 const TASKS_OF = (request: string) => `
   SELECT ref_id AS id FROM request_events
     WHERE request_id = ${request} AND type = 'work' AND ref_kind = 'task'
-  UNION ALL SELECT task_id FROM request_events CROSS JOIN task_dispatches ON command_id = substr(turn, 10)
-    WHERE request_id = ${request} AND type IN ('change', 'told', 'passing')
-      AND turn GLOB 'accepted:*'`;
+  UNION ALL SELECT task_id FROM request_events CROSS JOIN task_dispatches ON ${TASK_OF_MESSAGE}
+    WHERE request_id = ${request} AND ${GAVE_MESSAGE}`;
 
 /** The entries that some work is for. A helper can have several requests one after the other. */
 function entriesOf(database: Database, work: Work): string[] {
@@ -617,10 +619,10 @@ function workOf(database: Database, id: string): Work[] {
       WHERE request_id = ? AND type = 'work' AND NOT ${IS_ANOTHERS} ORDER BY seq
     `)
     .all(id)
-    .map(({ kind, id: ref, sessionId }) =>
-      kind === "task" ? { kind, id: ref, sessionId: sessionId! } : { kind, id: ref },
-    );
+    .map(({ kind, id: ref, sessionId }) => asWork(kind, ref, sessionId));
 }
+const asWork = (kind: Work["kind"], id: string, sessionId: string | null): Work =>
+  kind === "task" ? { kind, id, sessionId: sessionId! } : { kind, id };
 const tasksOf = (database: Database, id: string): string[] =>
   database
     .query<{ id: string }, [string]>(TASKS_OF("?1"))
@@ -754,22 +756,34 @@ export class RequestStore {
   }
 
   /**
-   * The work whose words can be in what is shown of it: its own, and that of each request that wrote
-   * to what it left somewhere, as a draft is shown as it was last saved.
+   * For each of these requests, the work whose words can be in what is shown of it: its own, and that
+   * of each request that wrote to what it left somewhere, as a draft is shown as it was last saved.
    */
-  drawnOn(id: string): Work[] {
-    if (!hasList(this.database)) return [];
-    const requests = this.database
-      .query<{ id: string }, [string]>(`
-        SELECT ?1 AS id UNION SELECT other.request_id FROM request_events made
-          JOIN request_events other ON other.ref_kind = made.ref_kind AND other.ref_id = made.ref_id
-            AND other.place IS made.place AND other.type IN ('made', 'work')
-        WHERE made.request_id = ?1 AND made.ref_kind IN ('draft', 'rule', 'reminder')
+  drawnOn(requests: readonly string[]): Map<string, Work[]> {
+    const drawn = new Map(requests.map((id): [string, Work[]] => [id, []]));
+    if (!requests.length || !hasList(this.database)) return drawn;
+    const rows = this.database
+      .query(`
+        WITH writer AS (
+          SELECT value AS shown, value AS id FROM json_each(?)
+          UNION SELECT made.request_id, other.request_id
+          FROM json_each(?1) CROSS JOIN request_events made ON made.request_id = value
+            AND made.ref_kind IN ('draft', 'rule', 'reminder')
+          CROSS JOIN request_events other ON other.ref_kind = made.ref_kind
+            AND other.ref_id = made.ref_id AND other.place IS made.place
+            AND other.type IN ('made', 'work')
+        )
+        SELECT shown, ref_kind, ref_id, ref_session
+        FROM writer CROSS JOIN request_events event ON request_id = writer.id AND type = 'work'
+        WHERE ref_kind = 'task' OR NOT ${IS_ANOTHERS}
+        UNION SELECT shown, 'task', task_id, session_id
+        FROM writer CROSS JOIN request_events ON request_id = writer.id AND ${GAVE_MESSAGE}
+          CROSS JOIN task_dispatches ON ${TASK_OF_MESSAGE}
       `)
-      .all(id);
-    const tasks = requests.flatMap((request) => this.tasks(request.id));
-    const others = requests.flatMap((request) => workOf(this.database, request.id));
-    return [...tasks, ...others.filter(({ kind }) => kind !== "task")];
+      .values(JSON.stringify(requests)) as [string, Work["kind"], string, string | null][];
+    for (const [shown, kind, id, sessionId] of rows)
+      drawn.get(shown)!.push(asWork(kind, id, sessionId));
+    return drawn;
   }
 
   /** The tasks that something was done for it in, also those of messages that its workers were given. */

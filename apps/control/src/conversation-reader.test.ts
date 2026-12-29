@@ -43,7 +43,7 @@ import {
 } from "./main-conversation-fixture.ts";
 import { limitCall } from "./call-limits.ts";
 import type { Work } from "./request-work.ts";
-import { noteMade, noteWork } from "./requests.ts";
+import { noteMade, noteReceipt, noteWork } from "./requests.ts";
 import { helperSource, recordSources } from "./source-labels.ts";
 import { WorkerResultStore } from "./worker-results.ts";
 
@@ -1031,6 +1031,13 @@ describe("after a secret was opened in a leg", () => {
           noteMade(ledger.database, by, { kind: "draft", plugin: "mail", id: "1" });
       },
       "went on with it": (task: Work, other: Work) => noteWork(ledger.database, other, task),
+      "had words for its helper": (task: Work, other: Work) => {
+        helped("weather", task);
+        noteReceipt(ledger.database, ledger.requests.of(task)[0]!.id, "change", {
+          to: { kind: "helper", id: "weather" },
+          turn: `accepted:${other.id}`,
+        });
+      },
     };
     const sessions = [
       { from: "desk-two", other: PHONE_READER, own: DESKTOP },

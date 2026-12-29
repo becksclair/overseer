@@ -231,11 +231,15 @@ export function latestResults({ results }: CallRequest): CallResult[] {
   return results.filter(({ isTold }, index) => index >= answered || isTold === false);
 }
 
-/** What nothing shows that they have heard stands open. One that they called off does not. */
+/**
+ * What it asks them stands open, and so does what nothing shows that they have heard, unless they
+ * called it off.
+ */
 export const standsOpen = (request: CallRequest) =>
-  request.isTold === false &&
-  request.state !== "stopped" &&
-  latestResults(request).some(({ isHere }) => isHere);
+  request.asks !== undefined ||
+  (request.isTold === false &&
+    request.state !== "stopped" &&
+    latestResults(request).some(({ isHere }) => isHere));
 
 /** Without case and accents, which nobody types into a search. */
 export const foldText = (text: string) =>

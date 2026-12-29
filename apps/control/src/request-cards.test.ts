@@ -10,7 +10,9 @@ import {
   type SessionRequest,
 } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
+import { askOwnerTool } from "./ask-owner.ts";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
+import { command } from "./brain-driver-fixture.ts";
 import { MAC, session, working } from "./chat-lane-fixture.ts";
 import { changeReminderTool, deleteReminderTool } from "./reminder-changes.ts";
 import { append, enrollPhone, exchange } from "./main-conversation-fixture.ts";
@@ -20,6 +22,7 @@ import { changeRequestTool, stopRequestTool } from "./request-tools.ts";
 import { noteGone, noteMade, noteWork } from "./requests.ts";
 import { on } from "./requests-fixture.ts";
 import { type Call, openRequestsIn, type Step, waitsAgain, write } from "./typed-work-fixture.ts";
+import { recordSources } from "./source-labels.ts";
 import { saveReminderTool } from "./voice-reminders.ts";
 import { closeCodingQuestions, saveCodingQuestion } from "./worker-jobs.ts";
 
@@ -107,6 +110,8 @@ const movesReminder =
     return [changeReminderTool.name, { reminderId, revision, dueAt: onDay("04") }];
   };
 
+const asks = (question: string): Call => [askOwnerTool.name, { question }];
+
 /** Names the open request that is about these words. */
 const about =
   (name: string, words: string): Step =>
@@ -153,10 +158,41 @@ describe("the card of a call", () => {
     const all = await onCall();
     await all.ask("Tell Nora about eight", [write("See you at eight"), waitsAgain]);
     const card = await all.owner.card();
-    await all.shows("waiting");
+    // The card itself says what they are asked.
+    expect(await all.shows("waiting")).not.toHaveProperty("asks");
     all.owner.approve(card);
     await all.shows("done");
     expect(all.statesOf("Tell Nora about eight").slice(-3)).toEqual(["waiting", "working", "done"]);
+  });
+
+  test("has what a request asks them, until it has the answer", async () => {
+    const all = await onCall();
+    await all.ask("Order the paint", [asks("Which colour is it to be?")]);
+    const { asks: question, results } = await all.shows("waiting");
+    expect(question).toBe("Which colour is it to be?");
+    expect(results).toEqual([]);
+    await all.hangUp();
+
+    // It can need to know more once it has that.
+    const answer = async (words: string, steps: Step[]) => {
+      const { events } = all.ledger.replay(MAC, 0);
+      const { payload, taskId } = events.findLast(({ type }) => type === "TaskQuestion")!;
+      const { questionId } = payload as { questionId: string };
+      all.work.follow(steps);
+      all.owner.socket.send({
+        ...command(MAC, all.owner.socket.epoch, `answer-${questionId}`),
+        type: "QuestionRespond",
+        taskId,
+        payload: { questionId, answers: [[words]] },
+      });
+    };
+    await answer("Green", [asks("How many tins?")]);
+    await until(() => all.rows()[0]!.asks === "How many tins?");
+    await answer("Two", [{ says: "Two tins of green are on their way." }]);
+    const done = await all.shows("done");
+    expect(done).not.toHaveProperty("asks");
+    expect(all.rows()).toHaveLength(1);
+    expect(all.textsOf(done.results[0]!)).toContain("Two tins of green are on their way.");
   });
 
   test("has one row for a request that two workers are at", async () => {
@@ -294,7 +330,7 @@ describe("the card of a call", () => {
       requestId: "color",
       prompt: "Which color?",
     });
-    await all.shows("waiting");
+    expect(await all.shows("waiting")).toMatchObject({ asks: "Which color?" });
     closeCodingQuestions(ledger, id);
     await all.shows("done");
   });
@@ -313,7 +349,7 @@ describe("the card of a call", () => {
     const goal = made.objective.id;
     noteWork(ledger.database, { kind: "objective", id: goal }, task);
     const revision = () => ({ expectedRevision: objectives.read(goal)!.revision });
-    await all.shows("waiting");
+    expect(await all.shows("waiting")).toMatchObject({ asks: "Which size?" });
     const result = { text: "Bought" };
     objectives.end(goal, { ...revision(), state: "done", result }, { by: "user" });
     await all.shows("done");
@@ -352,8 +388,12 @@ describe("the card of a call", () => {
     enrollPhone(ledger, "phone");
     await work.owner("hand", "phone");
     ledger.conversation.withhold("hand");
-    const said = { heard: ["Put the door code in"], sessionId: "hand" };
-    noteMade(ledger.database, on(ledger, "hand").ask(said), rule);
+    const { ask, finish } = on(ledger, "hand");
+    const later = ask({ heard: ["Put the door code in"], sessionId: "hand" });
+    // Before the daemon could take it for one that it has to do.
+    finish(later, "It is in there.");
+    recordSources(ledger.database, "hand", later.id, "kept-out");
+    noteMade(ledger.database, later, rule);
     ledger.standingInstructions.change(
       { action: "update", ...instructions[0]!, text: "The door code is 1234." },
       "owner",

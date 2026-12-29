@@ -1065,7 +1065,7 @@ export type ControlServiceOptions = {
   /** The owner chose whether she may write to them unasked. */
   onOwnWritingChanged?: () => void;
   /** A card appeared, was answered or is gone. */
-  onCardsChanged?: () => void;
+  onCardsChanged?: (sessionId: string) => void;
   onSettingsChanged?: (affectedSessionIds?: readonly string[]) => void | Promise<void>;
   onAndroidDeviceRevoked?: (
     deviceId: string,
@@ -2729,7 +2729,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   function cardsMoved(sessionId: string): void {
     conversationFeed?.cards(sessionId);
     cardAlerts.changed(sessionId);
-    options.onCardsChanged?.();
+    options.onCardsChanged?.(sessionId);
   }
   const showsTask = (sessionId: string, taskId: string) =>
     options.conversation?.showsTask(NO_DEVICE, sessionId, taskId);

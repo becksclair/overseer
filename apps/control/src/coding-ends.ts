@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import type { CodingQuestion } from "@overseer/t3-operator";
 import { tableExists } from "./main-conversation.ts";
 
 /** The owner has to hear once of the end, so a row waits for it from when the worker is instructed. */
@@ -17,11 +18,26 @@ export function awaitCodingEnd(
 export const awaitsCodingEnd = (database: Database, jobId: string): boolean =>
   database.query("SELECT 1 FROM job_alerts WHERE task_id = ?").get(awaited(jobId)) !== null;
 
-/** Whether the job asks the owner something. The row without an ID stands for what T3 has not said yet. */
+/** What a job asks the owner. A row without an ID stands for what T3 has not said yet. */
+const OPEN_QUESTIONS =
+  "SELECT content FROM coding_questions WHERE job_id = ? AND content <> '' AND request_id <> ''";
 export const isCodingAsking = (database: Database, jobId: string): boolean =>
-  tableExists(database, "coding_questions") &&
-  database
-    .query(
-      "SELECT 1 FROM coding_questions WHERE job_id = ? AND content <> '' AND request_id <> '' LIMIT 1",
-    )
-    .get(jobId) !== null;
+  tableExists(database, "coding_questions") && database.query(OPEN_QUESTIONS).get(jobId) !== null;
+export const codingQuestions = (database: Database, jobId: string): CodingQuestion[] =>
+  isCodingAsking(database, jobId)
+    ? database
+        .query<{ content: string }, [string]>(OPEN_QUESTIONS)
+        .all(jobId)
+        .map(({ content }) => JSON.parse(content))
+    : [];
+
+/** One question as the owner reads it, with what there is to choose from. */
+export const questionText = ({ prompt, questions = [] }: CodingQuestion): string =>
+  [
+    prompt,
+    ...questions.map(({ question, options = [] }) =>
+      [question, ...options.map(({ label }) => label)].join("\n"),
+    ),
+  ]
+    .filter(Boolean)
+    .join("\n");
