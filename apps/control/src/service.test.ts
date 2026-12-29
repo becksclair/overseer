@@ -319,7 +319,7 @@ describe("control service", () => {
         expect.objectContaining({ id: "base", revision: 7 }),
         expect.objectContaining({
           id: "kate-public",
-          revision: 9,
+          revision: 10,
           language: "en",
           audience: "public",
           voices: kateVoices,
@@ -344,7 +344,7 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "marta-public",
-          revision: 15,
+          revision: 16,
           language: "es-ES",
           audience: "public",
           voices: [
@@ -366,7 +366,7 @@ describe("control service", () => {
             { id: "voice_6b249545b0e881918315b31f2c7ba90b", label: "Norte Clara" },
           ],
         }),
-        expect.objectContaining({ id: "renata-public", revision: 1, audience: "public" }),
+        expect.objectContaining({ id: "renata-public", revision: 2, audience: "public" }),
         expect.objectContaining({
           id: "sky",
           revision: 21,
