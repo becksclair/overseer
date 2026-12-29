@@ -968,14 +968,18 @@ export function extractSpeakerAttributedOutcome(
     (verdict === "answered" || verdict === "agreed") && evidence ? evidence.turnIndex : -1;
   for (const turn of turns) {
     const prior = turns[turn.turnIndex - 1];
-    const rawFacts = extractFactsFromTurn(
-      turn,
-      !appointment && requested.includes("etaOrTime"),
-      lastAcceptedValueByField.has("eta_or_time") ||
-        Boolean(context.previousTerms?.etaOrTime) ||
-        Boolean(prior?.speaker === "assistant" && requested.includes("etaOrTime")),
-      groupEnquiry && requested.includes("price"),
-    );
+    // No pattern knows Italian: "a parte 3 euro" would pass for a job ticket, a "parte" in Spanish.
+    // There only the review says what is a fact.
+    const rawFacts = isItalian
+      ? []
+      : extractFactsFromTurn(
+          turn,
+          !appointment && requested.includes("etaOrTime"),
+          lastAcceptedValueByField.has("eta_or_time") ||
+            Boolean(context.previousTerms?.etaOrTime) ||
+            Boolean(prior?.speaker === "assistant" && requested.includes("etaOrTime")),
+          groupEnquiry && requested.includes("price"),
+        );
     for (const candidate of candidates) {
       if (
         candidate.turn === turn.turnIndex &&
@@ -1004,18 +1008,13 @@ export function extractSpeakerAttributedOutcome(
           rawFacts.push({ field: "terms", value: condition.value });
       }
     }
-    if (appointment) {
+    if (appointment && !isItalian) {
       for (let i = rawFacts.length - 1; i >= 0; i--) {
         if (["date", "eta_or_time", "confirmation_ref"].includes(rawFacts[i]!.field))
           rawFacts.splice(i, 1);
       }
       rawFacts.push(...appointmentUpdate(appointmentFragment(turns, turn)));
     }
-    // The patterns for these know no Italian. A stray match is no answer, and could be an old one.
-    if (isItalian)
-      for (let i = rawFacts.length - 1; i >= 0; i--)
-        if (["date", "eta_or_time", "part_number", "price"].includes(rawFacts[i]!.field))
-          rawFacts.splice(i, 1);
 
     if (turn.speaker === "assistant") {
       // A caller cannot turn its own suggestion into a fact.

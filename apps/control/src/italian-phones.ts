@@ -8,24 +8,27 @@ const RUN = new RegExp(
 );
 /** "09.00-18.00", "07.01.2027" and "07 01 2027" start like a landline. */
 const DATE_OR_HOURS = /^\d{2}(?:[.-]\d{2}(?!\d)| \d{2} (?:19|20)\d{2}(?!\d))/u;
-/** Nothing after the run can belong to it or change what its last digits count. */
-const ENDS_THERE = /^[^\S\n]*(?:$|[\n,;)|]|\.(?!\d)|[-–—]\s+(?!\d))/u;
+/** The next digits, with no word or line in between that keeps them apart from the number. */
+const NEXT_DIGITS = /^[^\p{L}\d\n]*(\d+)/u;
 
 /**
  * The one number that a run starts with. A mobile has ten digits, a freephone line nine, and a
- * landline eight to ten with the zero it keeps after +39. Listings print hours, dates and counts
- * right behind a landline, so it has none unless its end is beyond doubt.
+ * landline eight to ten with the zero it keeps after +39. Listings print hours, ratings and counts
+ * right behind a landline. So it is only read when it ends in a group of four digits or more, and
+ * the digits that come next would make it too long.
  */
 function oneNumber(run: string, after: string): string | undefined {
   const groups = run.match(/\d+/gu)!;
-  const starts = groups.map((_, i) => groups.slice(0, i + 1).join(""));
-  if (!run.startsWith("0")) return starts.find((digits) => /^(?:3\d{9}|80\d{7})$/u.test(digits));
-  const possible = starts.filter((digits) => /^0[1-9]\d{6,8}$/u.test(digits));
-  const longest = possible.at(-1);
-  if (longest === groups.join("") && ENDS_THERE.test(after)) return longest;
-  return possible.length === 1 && groups[starts.indexOf(longest!)]!.length >= 4
-    ? longest
-    : undefined;
+  let digits = "";
+  for (const [i, group] of groups.entries()) {
+    digits += group;
+    if (/^(?:3\d{9}|80\d{7})$/u.test(digits)) return digits;
+    if (!/^0[1-9]\d{6,8}$/u.test(digits)) continue;
+    const next = groups[i + 1] ?? NEXT_DIGITS.exec(after)?.[1] ?? "";
+    const isWhole = !next || digits.length + next.length > 10;
+    return isWhole && group.length >= 4 ? digits : undefined;
+  }
+  return undefined;
 }
 
 /** The Italian numbers in a text, with or without +39. One without a `number` is in doubt. */

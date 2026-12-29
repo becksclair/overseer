@@ -724,6 +724,7 @@ describe("createDaemonPreCallSources", () => {
     ["+39 055 123 45 67 ore 9-18", undefined],
     ["+39 055 12345 09 — 18", undefined],
     ["+39 055 12345 24 camere", undefined],
+    ["+39 055 123456 4,7 (325 recensioni)", undefined],
   ])("hours beside an Italian number never reach the dialler: %s", async (listed, phoneNumber) => {
     const sources = createDaemonPreCallSources({
       publicWebBinding: () =>

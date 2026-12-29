@@ -73,7 +73,7 @@ describe("Italian numbers", () => {
     expect(find("Cell. 333 000 0000")).toBe("+393330000000");
     expect(find("Tel. +39 055 0000000")).toBe("+390550000000");
     expect(find("055/0000000")).toBe("+390550000000");
-    expect(find("06 00 00 00 00")).toBe("+390600000000");
+    expect(find("06 0000 0000")).toBe("+390600000000");
   });
 
   test("what stands beside a number is not taken for part of it", () => {
@@ -89,7 +89,9 @@ describe("Italian numbers", () => {
       ["+39 055 1234567 09.00-18.00", "+390551234567"],
       ["+39 055 1234567 24 ore su 24", "+390551234567"],
       ["+39 055 1234567 12/01/2027", "+390551234567"],
-      ["+39 055 123 45 67, ore 9-18", "+390551234567"],
+      ["+39 055 123 4567 ore 9-18", "+390551234567"],
+      ["Tel. 055 123456 (chiuso il lunedì, 4 sale)", "+39055123456"],
+      ["Tel. 055 123456\n4 sale", "+39055123456"],
       ["+39 055 123456 24/7", "+39055123456"],
       ["+39 055 123456 50122 Firenze", "+39055123456"],
       ["+39 333 1234567 055 1234567", "+393331234567"],
@@ -100,6 +102,10 @@ describe("Italian numbers", () => {
       ["Numero verde 800 000 000", "+39800000000"],
       // Hours, counts and extensions that could be the end of the number.
       ["+39 055 123 45 67 ore 9-18", undefined],
+      ["+39 055 123456 4,7 (325 recensioni)", undefined],
+      ["+39 055 123456, 4,7 stelle", undefined],
+      ["+39 055 12345 09 –  18", undefined],
+      ["+39 055 12345  67", undefined],
       ["+39 055 12345 09 — 18", undefined],
       ["+39 055 12345 24 camere", undefined],
       ["+39 055 12345 10-13 15-19", undefined],
@@ -198,6 +204,28 @@ describe("what an Italian venue said", () => {
     expect(outcome.classification).toBe("confirmed");
     expect(outcome.missingAnswers).toEqual([]);
     expect(outcome.notes).toContain(quote);
+  });
+
+  test("a code is one the review found, never a charge beside it", () => {
+    const said =
+      "Prenotazione confermata, codice 4702. Sono 100 euro a notte, a parte 3 euro di tassa di soggiorno.";
+    const booked = (codes?: Review["codes"]) =>
+      outcomeOf(
+        [said],
+        { verdict: "agreed", commitment: "made", ...(codes && { codes }) },
+        { action: "transaction", requested: ["confirmationReference"] },
+      );
+    const given = booked([{ code: "4702", sure: true }]);
+    expect(given.missingAnswers).toEqual([]);
+    expect(given.notes).toContain("Codes they gave: 4702.");
+    const none = booked();
+    expect(none.missingAnswers).toEqual(["reference number"]);
+    for (const outcome of [given, none]) {
+      expect(outcome.facts).toEqual([]);
+      expect(outcome.confirmationReference).toBeUndefined();
+      expect(mergeAcceptedTerms(null, outcome).summary).toBeUndefined();
+      expect(outcome.notes).toContain(said);
+    }
   });
 
   test("a price reaches the owner in the venue's words, and never as a figure of ours", () => {
