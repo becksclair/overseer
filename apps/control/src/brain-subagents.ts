@@ -1494,11 +1494,8 @@ export class BrainSubagentCoordinator {
           const record = this.#options.store.get(agentId);
           if (!result || !record) return [];
           const purchases = this.#purchasesOf(agentId);
-          // The record of a worker that had other jobs too is about the last of them.
-          const turn = this.results.turnFor(agentId, task, tasks);
           // The payment was made all the same, so what became of it is still open for the owner.
-          // One that was only cut short to be given a change tells that with the change.
-          if (result.outcome === "cancelled" && (!purchases || turn?.goesOn)) return [];
+          if (result.outcome === "cancelled" && !purchases) return [];
           // What a newer look at all of them found takes the place of this one.
           const index = all.findIndex(({ handle }) => handle === agentId);
           const isReplaced = all.slice(index + 1).some((later) => {
@@ -1506,6 +1503,8 @@ export class BrainSubagentCoordinator {
             return covered && purchases?.every((one) => one !== null && covered.includes(one));
           });
           if (isReplaced) return [];
+          // The record of a worker that had other jobs too is about the last of them.
+          const turn = this.results.turnFor(agentId, task);
           const summary = turn ? turn.words : record.summary;
           const filedAt = turn
             ? (turn.filedAt ?? turn.until ?? record.updatedAt)

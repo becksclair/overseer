@@ -370,8 +370,6 @@ type Span = { from: string; until: string | null };
 type TurnFor = Span & {
   /** The turn that brought what it has for the task. */
   seq: number;
-  /** Whether it was given more since for the request that the task is part of. */
-  goesOn: number;
   /** When what it brought was filed, and when the Brain thread was told of that. */
   filedAt: string | null;
   receivedAt: string | null;
@@ -892,27 +890,22 @@ export class WorkerResultStore {
     );
   }
 
-  /**
-   * Nothing if all that the worker ever did was for this task. `tasks` are all those of the request
-   * that it is part of.
-   */
-  turnFor(agentId: string, task: string, tasks: readonly string[] = []): TurnFor | undefined {
+  /** Nothing if all that the worker ever did was for this task. */
+  turnFor(agentId: string, task: string): TurnFor | undefined {
     return (
       this.#db()
-        .query<TurnFor, [string, string, string]>(`
+        .query<TurnFor, [string, string]>(`
           WITH all_of_it AS (SELECT * FROM brain_worker_runs WHERE agent_id = ?1),
             theirs AS (SELECT * FROM all_of_it WHERE task_id = ?2)
           SELECT last.started_at AS "from",
             (SELECT started_at FROM all_of_it WHERE seq > last.seq ORDER BY seq LIMIT 1) AS until,
-            EXISTS (SELECT 1 FROM all_of_it WHERE seq > last.seq
-              AND task_id IN (SELECT value FROM json_each(?3))) AS goesOn,
             brought.seq, brought.finished_at AS filedAt, brought.received_at AS receivedAt,
             brought.words
           FROM (SELECT * FROM theirs ORDER BY seq DESC LIMIT 1) last
           JOIN (SELECT * FROM theirs ORDER BY ${FILED} DESC, seq DESC LIMIT 1) brought
           WHERE (SELECT count(*) FROM theirs) < (SELECT count(*) FROM all_of_it)
         `)
-        .get(agentId, task, JSON.stringify(tasks)) ?? undefined
+        .get(agentId, task) ?? undefined
     );
   }
 
