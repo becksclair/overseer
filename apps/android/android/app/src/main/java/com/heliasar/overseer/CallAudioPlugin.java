@@ -75,6 +75,8 @@ public final class CallAudioPlugin extends Plugin {
             });
     }
 
+    static CallAudioDevices audioDevices(String id) { return ownsCall(id) ? current.devices : null; }
+
     static boolean isInterrupted(String id) { return ownsCall(id) && current.interrupted; }
 
     static void setCameraActive(boolean active) {

@@ -31,6 +31,7 @@ export class SpeechEdgeDetector {
   #smoothed: number | undefined;
   #bucketFrames = 0;
   #loudFrames = 0;
+  #onsetFrames = 0;
   #quietFrames = 0;
   #speaking = false;
 
@@ -40,7 +41,7 @@ export class SpeechEdgeDetector {
     this.#lowPass = 1 - Math.exp((-2 * Math.PI * 8_000) / sampleRate);
   }
 
-  push(input: Float32Array, emit: (phase: SpeechPhase) => void): void {
+  push(input: Float32Array, emit: (phase: SpeechPhase, lagMs: number) => void): void {
     for (const value of input) {
       const sample = Number.isFinite(value) ? value : 0;
       // Two high-pass stages drop hum and rumble. The low-pass keeps the hiss that opens a word
@@ -61,22 +62,24 @@ export class SpeechEdgeDetector {
     }
   }
 
-  #frame(level: number, emit: (phase: SpeechPhase) => void): void {
+  #frame(level: number, emit: (phase: SpeechPhase, lagMs: number) => void): void {
     const floor = this.#trackFloor(level);
     if (this.#speaking) {
       this.#quietFrames = level < floor * HOLD_RATIO ? this.#quietFrames + 1 : 0;
       if (this.#quietFrames < HANGOVER_FRAMES) return;
       this.#speaking = false;
       this.#loudFrames = 0;
-      emit("end");
+      emit("end", HANGOVER_FRAMES * FRAME_SECONDS * 1000);
       return;
     }
     const loud = level >= Math.max(MIN_ONSET_LEVEL, floor * ONSET_RATIO);
     this.#loudFrames = Math.max(0, this.#loudFrames + (loud ? 1 : -1));
+    this.#onsetFrames = this.#loudFrames === 0 ? 0 : this.#onsetFrames + 1;
     if (this.#loudFrames < ONSET_FRAMES) return;
     this.#speaking = true;
     this.#quietFrames = 0;
-    emit("start");
+    emit("start", this.#onsetFrames * FRAME_SECONDS * 1000);
+    this.#onsetFrames = 0;
   }
 
   #trackFloor(level: number): number {

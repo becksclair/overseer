@@ -283,6 +283,7 @@ import {
   type SourceKind,
   type SourceLabel,
   type Sources,
+  type OwnerSpeech,
   type TaskSteerTranscriptTail,
   type ChatUse,
   type ModelInUse,
@@ -1008,6 +1009,7 @@ export type OperatorRuntimeOptions = Omit<
   | "onAndroidDeviceRevoked"
   | "onDeletionPreviewCreated"
   | "desktopAccess"
+  | "onOwnerSpeech"
   | "onDesktopEdge"
   | "onOwnWritingChanged"
   | "onCardsChanged"
@@ -1325,6 +1327,7 @@ export type OperatorRuntimeOptions = Omit<
       preserveArm?: boolean;
       minClientGeneration?: number;
     }): boolean;
+    ownerSpeech?(report: OwnerSpeech, providerSessionId: string): void;
     desktopSpeechStarted?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     desktopSpeechEnded?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     noteDesktopMode?(voiceSessionId: string): boolean;
@@ -10711,6 +10714,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           if (!intent.pendingMotion || observedAtMs >= intent.pendingMotion.observedAtMs)
             intent.pendingMotion = { motion, observedAtMs };
         }
+      },
+      onOwnerSpeech(report) {
+        const call = openAiConnections.get(report.sessionId);
+        if (call?.state === "ready" && call.connectionEpoch === report.connectionEpoch)
+          options.openAiRealtime?.ownerSpeech?.(report, call.providerSessionId);
       },
       onDesktopEdge(owner, phase) {
         const c = openAiConnections.get(owner.sessionId);

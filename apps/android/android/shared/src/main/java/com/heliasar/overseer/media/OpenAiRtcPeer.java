@@ -17,6 +17,7 @@ import livekit.org.webrtc.DataChannel;
 import livekit.org.webrtc.DefaultVideoDecoderFactory;
 import livekit.org.webrtc.DefaultVideoEncoderFactory;
 import livekit.org.webrtc.EglBase;
+import livekit.org.webrtc.ExternalAudioProcessingFactory;
 import livekit.org.webrtc.IceCandidate;
 import livekit.org.webrtc.MediaConstraints;
 import livekit.org.webrtc.MediaStream;
@@ -34,6 +35,7 @@ import livekit.org.webrtc.SessionDescription;
 import livekit.org.webrtc.VideoFrame;
 import livekit.org.webrtc.VideoSource;
 import livekit.org.webrtc.VideoTrack;
+import livekit.org.webrtc.audio.AudioProcessingOptions;
 import livekit.org.webrtc.audio.JavaAudioDeviceModule;
 
 /** One native OpenAI media connection. Its owner drives it, and receives events, on the main looper. */
@@ -59,6 +61,7 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
     private JavaAudioDeviceModule devices;
     private EglBase eglBase;
     private PeerConnectionFactory factory;
+    private ExternalAudioProcessingFactory processing;
     protected PeerConnection peer;
     protected AudioSource source;
     protected AudioTrack microphone;
@@ -88,6 +91,73 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
         initialized = true;
     }
 
+    // WebRTC 150 exposes one process-wide APM. Its destroy() clears an initialized callback
+    // through a null pointer. Keep one factory for the process and unlink the peer after disposal.
+    private static ExternalAudioProcessingFactory sharedProcessing;
+    private static boolean processingAvailable = true;
+    private static final ExternalAudioProcessingFactory.AudioProcessing IDLE =
+        new ExternalAudioProcessingFactory.AudioProcessing() {
+            @Override public void initialize(int rate, int channels) {}
+            @Override public void reset(int rate) {}
+            @Override public void process(int bands, int frames, ByteBuffer buffer) {}
+        };
+
+    protected final boolean observeCapture(ExternalAudioProcessingFactory.AudioProcessing observer) {
+        synchronized (OpenAiRtcPeer.class) {
+            if (!processingAvailable) return false;
+            try {
+                if (sharedProcessing == null) sharedProcessing = new ExternalAudioProcessingFactory();
+                sharedProcessing.setCapturePostProcessing(observer);
+                processing = sharedProcessing;
+                processingAvailable = false;
+                return true;
+            } catch (RuntimeException | LinkageError unavailable) {
+                return false;
+            }
+        }
+    }
+
+    private boolean resetProcessing() {
+        if (processing == null || peer == null || microphone == null) return true;
+        try {
+            // WebRTC only applies options on an enabled sender. It can restart its input loop
+            // on a track change, so stop recording and prevent the loop from opening AudioRecord.
+            devices.setMicrophoneMute(true);
+            peer.setAudioRecording(false);
+            devices.setAudioRecordEnabled(false);
+            microphone.setAudioProcessingOptions(AudioProcessingOptions.raw());
+            if (!microphone.enabled()) microphone.setEnabled(true);
+
+            // STORED alone does not mean applied. Switching off the active software components
+            // reinitializes WebRTC's buffers and filters before the next call applies its defaults.
+            var state = factory.getAudioProcessingState();
+            return state.hasAudioProcessingModule && !state.echoCancellation.isSoftwareActive &&
+                !state.noiseSuppression.isSoftwareActive && !state.autoGainControl.isSoftwareActive &&
+                !state.highPassFilter.isSoftwareActive;
+        } catch (RuntimeException | LinkageError unavailable) {
+            return false;
+        }
+    }
+
+    private void releaseProcessing(boolean reusable) {
+        synchronized (OpenAiRtcPeer.class) {
+            if (processing == null) return;
+            processing.setCapturePostProcessing(IDLE);
+            // A failed reset leaves subsequent calls on their usual per-call processor.
+            processingAvailable = reusable;
+            processing = null;
+        }
+    }
+
+    protected final String echoCancellation() {
+        if (factory == null || processing == null) return "unknown";
+        try {
+            return factory.getAudioProcessingState().echoCancellation.effective.name().toLowerCase(java.util.Locale.ROOT);
+        } catch (RuntimeException | LinkageError unavailable) {
+            return "unknown";
+        }
+    }
+
     /** Takes ownership of the supplied ADM, including on partial setup failure. Strictly audio-only. */
     protected final void open(JavaAudioDeviceModule audio, boolean sendOnly, boolean input, boolean output,
                               Consumer<String> offered) {
@@ -109,6 +179,7 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
         PeerConnectionFactory.Builder builder = PeerConnectionFactory.builder()
             .setFieldTrials(TRIALS)
             .setAudioDeviceModule(devices);
+        if (processing != null) builder.setAudioProcessingFactory(processing);
         if (enableVideo) {
             eglBase = EglBase.create();
             builder
@@ -514,6 +585,7 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
             channel.close();
             channel.dispose();
         }
+        boolean reusable = resetProcessing();
         if (peer != null) peer.dispose(); // also disposes the transceivers
         if (microphone != null) microphone.dispose();
         if (source != null) source.dispose();
@@ -526,6 +598,7 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
             videoSource = null;
         }
         if (factory != null) factory.dispose();
+        releaseProcessing(reusable);
         if (devices != null) devices.release();
         if (eglBase != null) {
             eglBase.release();

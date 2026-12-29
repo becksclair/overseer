@@ -22,6 +22,7 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
     final String callId;
     private final NativeOpenAiMediaPlugin plugin;
     private final OpenAiMediaStats metrics;
+    private final OwnerSpeechCapture speech;
     private final long startedAt;
     private final Set<PluginCall> pendingStats = new HashSet<>();
     private boolean sessionStarted;
@@ -41,6 +42,8 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
         this.callId = callId;
         this.plugin = plugin;
         this.startedAt = startedAt;
+        speech = new OwnerSpeechCapture(this::post, this::echoCancellation,
+            event -> SecureCredentialPlugin.reportOwnerSpeech(callId, event));
         metrics = new OpenAiMediaStats(startedAt);
         metrics.mark("sdkReady");
     }
@@ -53,10 +56,14 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
         videoAllowed = enableVideo;
         Double outputGain = call.getDouble("outputGain");
         if (outputGain != null) setOutputGain(outputGain);
-        JavaAudioDeviceModule.Builder audio = JavaAudioDeviceModule.builder(context)
-            .setAudioBufferCallback(metrics::measureInput);
+        JavaAudioDeviceModule.Builder audio = JavaAudioDeviceModule.builder(context);
+        audio.setAudioBufferCallback((buffer, format, channels, rate, bytes, timestamp) -> {
+            speech.timestamp(timestamp);
+            return metrics.measureInput(buffer, format, channels, rate, bytes, timestamp);
+        });
         if (BuildConfig.DEBUG && call.getBoolean("measurePlayback", false))
             audio.setPlaybackSamplesReadyCallback(metrics::measurePlayout);
+        if (!observeCapture(speech)) speech.unavailable();
         boolean focus = callId != null && !CallAudioPlugin.isInterrupted(callId);
         open(audio.createAudioDeviceModule(), sendOnly, focus && inputEnabled, focus && outputEnabled,
             enableVideo, sdp -> {
@@ -85,6 +92,7 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
 
     void applyAudio() {
         boolean focus = callId != null && !CallAudioPlugin.isInterrupted(callId);
+        speech.enabled(answerApplied && focus && inputEnabled, CallAudioPlugin.audioDevices(callId));
         setAudio(focus && inputEnabled, focus && outputEnabled);
     }
 
