@@ -133,7 +133,7 @@ import type {
 } from "@overseer/protocol";
 import type { ServerWebSocket } from "bun";
 import { SQLiteError } from "bun:sqlite";
-import { bindOtherWorkTools, type OtherWork } from "./other-work.ts";
+import { bindRequestTools, type RequestChanges } from "./request-tools.ts";
 import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
 import { phoneReadNames, phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
 import { contactsUpdate, phoneContactsTool, type PhoneContacts } from "./phone-contacts.ts";
@@ -464,6 +464,7 @@ import { handleConversationRoute, matchConversationRoute } from "./conversation-
 import { isPhoneLineSession } from "./conversation-move.ts";
 import { readableConversation } from "./main-conversation.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
+import { workOfTask } from "./request-work.ts";
 import { noteMade } from "./requests.ts";
 import { type LiveCall, restartEndsWork } from "./restart-loss.ts";
 import {
@@ -808,7 +809,7 @@ export type ControlServiceOptions = {
     ReturnType<typeof createCodingWorkerLane>,
     "bind" | "afterReset" | "afterStop"
   > &
-    Partial<Pick<ReturnType<typeof createCodingWorkerLane>, "answerQuestion">>;
+    Partial<Pick<ReturnType<typeof createCodingWorkerLane>, "answerQuestion" | "stopJob">>;
   /** General-purpose Brain subagents + live `list_plugins` connector runtime. */
   brainSubagents?: BrainSubagentCoordinator;
   /** Her JavaScript sessions (`node_repl`), bound wherever she works for the owner. */
@@ -8130,8 +8131,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         promisedAt?: () => number | undefined;
         /** Where the owner's words for it are. */
         said?: () => RequestWords;
-        /** Other work that the owner can reach from this request. */
-        otherWork?: OtherWork | undefined;
+        /** What this message of the owner's can do with their other requests. */
+        requestChanges?: RequestChanges | undefined;
         /** For what the owner typed while they are on a call that a device shares its calendar with. */
         callCalendar?: CallCalendarRead | undefined;
         /** Present only for an eligible typed owner dispatch. */
@@ -9339,11 +9340,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const changeTools = isOwnerAlone || unlocked ? reminderChangeTools : [];
       const threadWatches =
         (isOwnerAlone || unlocked) && options.t3Watcher
-          ? bindT3WatchTools(options.t3Watcher, jobContinues)
+          ? bindT3WatchTools(options.t3Watcher, jobContinues, workOfTask(expected))
           : undefined;
-      const otherWork =
-        ownerRequest && bindOptions?.otherWork
-          ? bindOtherWorkTools(bindOptions.otherWork, cardsLive)
+      const requestChanges =
+        ownerRequest && bindOptions?.requestChanges
+          ? bindRequestTools(bindOptions.requestChanges, cardsLive, (...use) =>
+              registry.invoke(...use),
+            )
           : undefined;
       // On a call the reminders are read without the connection, which can end before the job does.
       const callReminders = isSpoken ? daemonTools.bindReminderRead() : undefined;
@@ -9385,7 +9388,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...changeTools,
           ...(callReminders?.tools ?? []),
           ...(threadWatches?.tools ?? []),
-          ...(otherWork?.tools ?? []),
+          ...(requestChanges?.tools ?? []),
           ...(weatherTool ? [weatherTool] : []),
           ...(onlyThere("Pictures on the screen of a call.", {
             tools: sceneHost?.phoneActive() ? [sceneHostTool] : [],
@@ -9478,8 +9481,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               webAddresses.read(result.data);
             return result;
           }
-          if (otherWork?.tools.some((tool) => tool.name === name))
-            return otherWork.invoke(name, args, call);
+          if (requestChanges?.tools.some((tool) => tool.name === name))
+            return requestChanges.invoke(name, args, call);
           if (actions.tools.some((tool) => tool.name === name))
             return actions.invoke(name, args, call);
           if (standingTools.some((tool) => tool.name === name))
