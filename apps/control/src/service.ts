@@ -207,7 +207,7 @@ import {
   askAboutMessage,
 } from "./owner-asked.ts";
 import { isKeptOutTask } from "./said-reads.ts";
-import { isWithheldFromMemory, mayUsePrivateMemory } from "./private-memory.ts";
+import { isTaskKeptOut, isWithheldFromMemory, mayUsePrivateMemory } from "./private-memory.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore, UnsupportedAttachmentError } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
@@ -8629,6 +8629,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ? options.hindsight?.bind({
             scope: { sessionId, threadGeneration: expected.threadGeneration },
             trigger: "read-only",
+            // What is said on the phone line stays out of memory, as it is no leg.
+            isCaptured: () =>
+              ledger.conversation.has(sessionId) &&
+              !isWithheldFromMemory(ledger, expected) &&
+              !isTaskKeptOut(ledger.database, sessionId, expected.taskId),
             isCurrent: stillBound,
             claimRetain: () => false,
           })
