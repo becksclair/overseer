@@ -8,10 +8,25 @@ import { DEFAULT_SFACE_MODEL_NAME } from "../../packages/camera-vision/src/owner
 const SFACE_SHA256 = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79";
 const SFACE_SOURCE = `https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_recognition_sface/${DEFAULT_SFACE_MODEL_NAME}`;
 
+/** A server that sends nothing for this long has gone away; a slow one keeps sending. */
+const SILENCE_MS = 30_000;
+
 async function downloadSFace(): Promise<Uint8Array> {
-  const response = await fetch(SFACE_SOURCE);
-  if (!response.ok) throw new Error(`Failed to download SFace (HTTP ${response.status})`);
-  return new Uint8Array(await response.arrayBuffer());
+  const silent = new AbortController();
+  const timer = setTimeout(() => silent.abort(new Error("The SFace download stopped")), SILENCE_MS);
+  try {
+    const response = await fetch(SFACE_SOURCE, { signal: silent.signal });
+    if (!response.ok) throw new Error(`Failed to download SFace (HTTP ${response.status})`);
+
+    const parts: Uint8Array[] = [];
+    for await (const part of response.body!) {
+      timer.refresh();
+      parts.push(part);
+    }
+    return Buffer.concat(parts);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function bundleSFace(): Plugin {
