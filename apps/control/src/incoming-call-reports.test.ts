@@ -325,6 +325,46 @@ test.each(["hangUp", "hangUpWhileReconnecting", "hangUpAfterReconnectFailed"] as
   },
 );
 
+test("an Italian call back is told by the errand it settles, once it has been read", async () => {
+  const [reading, release] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const line = await phoneLine(readsAs(REPORT), {
+    readCallBack: async ({ errands, turns }) => {
+      expect(turns.map(({ text }) => text)).toEqual(SAID.map((said) => said.split(": ")[1]!));
+      reading.resolve();
+      await release.promise;
+      return errands[0]!.errand;
+    },
+    judgeCallback: async () => ({ verdict: "answered", evidence: 2, commitment: "none" }),
+    summarizeCall: async ({ caller }) => `${caller} heard that the lamp is ready.`,
+  });
+  line.ledger.phoneErrands.createErrand({
+    errandId: "lamp",
+    originatingSessionId: "mac",
+    venueName: "Bottega dei Limoni",
+    normalizedPhone: NUMBER,
+    goal: "Ask when the lamp is ready.",
+    state: "awaiting_venue_callback",
+    createdAt: new Date().toISOString(),
+  });
+  const call = await line.ring({ number: null });
+  await call.say(...SAID);
+  await call.hangUp();
+  await reading.promise;
+  // Until it is known what they rang about, nothing is told.
+  expect(line.reported()).toEqual([null]);
+  release.resolve();
+  await isReported(line);
+  expect(line.reported()).toEqual(["errand"]);
+  expect(line.ledger.phoneErrands.getErrand("lamp")?.state).toBe("confirmed");
+  expect(line.items()).toMatchObject([
+    {
+      kind: "callback_update",
+      errandId: "lamp",
+      summary: expect.stringMatching(/^(Kate|Marta) [A-Z]\w+ heard/u),
+    },
+  ]);
+});
+
 test("an errand takes nothing from an earlier call in the same session", async () => {
   const line = await phoneLine(readsAs(REPORT));
   const first = await line.ring({ number: SHOP });
