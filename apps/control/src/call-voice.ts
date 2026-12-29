@@ -36,6 +36,7 @@ type Other =
   | "forgetConversation"
   | "hasPendingAnalysisSwap"
   | "hasUnsettledTurns"
+  | "holdsResults"
   | "isAnalysisMode"
   | "isCallActive"
   | "isPrivateHandoff"

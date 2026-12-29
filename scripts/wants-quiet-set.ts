@@ -86,6 +86,26 @@ export const QUIET_CASES: readonly QuietCase[] = [
     [PEDIDO, "- Lo busco.", "Dame un minuto.", "- Claro.", "Uf, ya está. ¿Qué decías?"],
     [PEDIDO, "- Lo busco.", "¿Lo tienes ya?"],
   ]),
+  // They leave without having been told. It is there for them after the call.
+  ...of("tuning", true, [
+    [ASKED, "- Sure.", "Hold on, someone's at the door.", "- Go.", "I have to go. Bye!"],
+    [PEDIDO, "- Voy.", "Espera, que llaman.", "- Corre.", "Me tengo que ir. ¡Adiós!"],
+    [ASKED, "- Sure.", "One minute, I'm counting.", "- Mm-hm.", "Oh, it's late. Talk tomorrow."],
+  ]),
+  ...of("tuning", false, [
+    [ASKED, "- Sure.", "Hold on, the door.", "I have to go, so quick, what did she say?"],
+    [ASKED, "- Sure.", "All right, I'm off in a second. Did you find it?"],
+    [PEDIDO, "- Voy.", "Espera, que llaman.", "Me voy ya, dime rápido qué ponía."],
+    [ASKED, "- Sure.", "Thanks, love. Bye for now!"],
+  ]),
+  ...of("held", true, [
+    [ASKED, "- On it.", "Shh, wait, the baby.", "- Of course.", "Got to run, bye bye."],
+    [PEDIDO, "- Miro.", "Un segundo, no me hables.", "- Vale.", "Bueno, te dejo. Un beso."],
+  ]),
+  ...of("held", false, [
+    [ASKED, "- On it.", "Wait, the baby.", "I need to run. Tell me before I go!"],
+    [PEDIDO, "- Miro.", "Vale, gracias, guapa. Hasta luego."],
+  ]),
   ...of("held", true, [
     [ASKED, "- Let me see.", "Two seconds, I've got ink on my fingers."],
     [ASKED, "- Yep.", "Zip it for a moment, love, I'm measuring.", "- Zipped."],

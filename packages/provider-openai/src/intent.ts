@@ -3134,16 +3134,16 @@ const QUIET_CHOICES = [
   {
     value: "quiet",
     description:
-      "They asked the assistant to wait, to hold on or to be quiet, or said that they need a moment for something else or for somebody else, and since then they have said nothing to her that shows that they are back",
+      "They asked the assistant to wait, to hold on or to be quiet, or said that they need a moment for something else or for somebody else, and since then they have said nothing to her that shows that they are back. A goodbye after such a request does not show it",
   },
   {
     value: "open",
     description:
-      "They are talking with her or free to listen. They wait for what she is looking up and want to be told, or say that there is no hurry. They say to wait or to hold on only because they go on to tell, ask or correct something. They tell of somebody who waited. Or they had asked for a moment, and are back",
+      "They are talking with her or free to listen. They wait for what she is looking up and want to be told, or say that there is no hurry. They say to wait or to hold on only because they go on to tell, ask or correct something. They tell of somebody who waited. They say goodbye without having asked for a moment before. Or they had asked for a moment, and are back, are done with what they needed it for, or want to be told before they go",
   },
 ];
 /** `scripts/wants-quiet-eval.ts` measures it. In doubt a result is given as soon as it is there. */
-const QUIET_THRESHOLD = 0.6;
+const QUIET_THRESHOLD = 0.65;
 
 /** A quiet judge backed by the Decisions API. Any failure means that nothing has to wait. */
 export function createQuietJudge(options: DecisionsOptions): QuietJudge {

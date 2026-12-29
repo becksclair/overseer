@@ -57,6 +57,7 @@ async function call(
     },
     judgeQuiet,
     onOwnerBack: (back) => runtime.handleOwnerBack(back),
+    onSidebandReconnected: (back) => runtime.handleOpenAiSidebandReconnected(back),
     onTurn: (turn) => runtime.recordVoiceTurn(turn),
     onAnalysisModeChanged: (change) => runtime.recordVoiceAnalysisMode(change),
     onStandby: (change) => runtime.recordVoiceStandby(change),
@@ -69,6 +70,7 @@ async function call(
     openAiRealtime: gateway,
     authenticate: authenticateDesktop,
     partialReplyDelayMs,
+    jobAlertTiming: { seenWaitMs: 0, reconnectWaitMs: 0, startDelayMs: 0 },
     onError: (error) => void errors.push(error),
   });
   // Live can send something before the daemon has taken a new connection up.
@@ -651,43 +653,108 @@ test("no Reset comes between a result and the call that waits to be given it", a
 
 describe("while they have asked for a moment", () => {
   const MOMENT = "Hold on, someone is at the door.";
-  /** They want quiet from the moment they ask for it until they speak again. */
-  const quietCall = async (partialReplyDelayMs = 0) => {
-    const c = await call(
-      {},
-      partialReplyDelayMs,
-      async (dialogue) => dialogue.findLast(({ role }) => role === "user")?.text === MOMENT,
-    );
-    const says = (delta: string, start_ms: number) =>
-      c.push("session.input_transcript.delta", { delta, start_ms, end_ms: start_ms + 500 });
+  const BACK = "I am back.";
+  type Judge = NonNullable<GatewayOptions["judgeQuiet"]>;
+  type Call = Awaited<ReturnType<typeof quietCall>>;
+  /** They want quiet from the moment they ask for it until they say anything else. */
+  const isMoment: Judge = async (dialogue) => dialogue.at(-1)?.text === MOMENT;
+  const quietCall = async ({
+    partialReplyDelayMs = 2 ** 30,
+    isDecided = true,
+    judge = isMoment,
+  } = {}) => {
+    const c = await call({ quietJudgeMs: 2 ** 30 }, partialReplyDelayMs, judge);
+    const says = (delta: string, start_ms: number, connection = 0) =>
+      c.sockets[connection]!.emit({
+        type: "session.input_transcript.delta",
+        event_id: crypto.randomUUID(),
+        delta,
+        start_ms,
+        end_ms: start_ms + 500,
+      });
     const hasEnded = (words: string) =>
       until(() =>
         c.ledger
           .replay(SESSION, 0)
           .events.some(({ type, payload }) => type === "UserTurnFinal" && payload.text === words),
       );
-    c.decide();
+    if (isDecided) c.decide();
     await hasEnded(QUESTION);
     says(MOMENT, 60_000);
     await hasEnded(MOMENT);
     const given = c.sockets[0]!.sent.length;
-    return { ...c, says, sinceThen: () => c.sockets[0]!.sent.slice(given) };
+    return {
+      ...c,
+      says,
+      hasEnded,
+      finish() {
+        operatorReply(c.operator, "reply", RESULT);
+        operatorFinish(c.operator, "done");
+      },
+      sinceThen: () => c.sockets[0]!.sent.slice(given),
+      /** How often she, or the app for her, was given the result to say, on all connections. */
+      told: () =>
+        c.sockets
+          .flatMap(({ sent }) => sent)
+          .filter(
+            ({ type, content }) =>
+              type === "session.commentary.append" && String(content).includes(RESULT),
+          ).length +
+        c.messages.filter(
+          ({ type, delivery }) =>
+            type === "client.delivery" && JSON.stringify(delivery).includes(RESULT),
+        ).length,
+      inbox: () => c.ledger.phoneErrands.listInboxItems({ kind: "job_result" }),
+    };
+  };
+  /** A judge that has not decided on `words` until it is told what they want. */
+  const undecidedOn = (words: string) => {
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    const asked = Promise.withResolvers<void>();
+    const judge: Judge = (dialogue) => {
+      if (dialogue.at(-1)?.text !== words) return isMoment(dialogue);
+      asked.resolve();
+      return promise;
+    };
+    return { judge, resolve, isAsked: asked.promise };
+  };
+  /** After the call the owner finds it once in the inbox, and no Reset is held up by it. */
+  const isKeptForLater = async (c: Call) => {
+    await until(() => c.inbox().length > 0);
+    expect(c.inbox()).toHaveLength(1);
+    expect(c.sockets.flatMap(({ sent }) => sent).map(({ content }) => content)).not.toContain(
+      RESULT,
+    );
+    await until(() => c.callback() === "eligible");
+    expect(c.errors).toEqual([]);
   };
 
   test("a result waits, and she knows nothing of it until they are back", async () => {
-    await using c = await quietCall(2 ** 30);
-    operatorReply(c.operator, "reply", RESULT);
-    operatorFinish(c.operator, "done");
+    await using c = await quietCall();
+    c.finish();
     await until(() => c.callback() === "eligible");
     expect(JSON.stringify(c.sinceThen())).not.toContain(RESULT);
-    c.says("I am back.", 90_000);
+    c.says(BACK, 90_000);
     await until(() => c.callback() === "sent");
-    expect(c.spoken().filter((text) => text.includes(RESULT))).toHaveLength(1);
+    expect(c.told()).toBe(1);
     expect(c.errors).toEqual([]);
   });
 
+  test("a result is told if they came back while it was compared with what she had said", async () => {
+    await using c = await quietCall({ isDecided: false });
+    c.finish();
+    await c.isJudged();
+    c.says(BACK, 90_000);
+    await c.hasEnded(BACK);
+    await Bun.sleep(0);
+    expect(c.spoken()).toEqual([]);
+    c.decide();
+    await until(() => c.callback() === "sent");
+    expect(c.told()).toBe(1);
+  });
+
   test("so does a failure", async () => {
-    await using c = await quietCall(2 ** 30);
+    await using c = await quietCall();
     operatorReply(c.operator, "reply", COURIERS);
     operatorFail(c.operator, "failed", "The site is down.");
     // It is tried once more before it is told.
@@ -695,13 +762,13 @@ describe("while they have asked for a moment", () => {
     operatorFail(c.operator, "failed again", "The site is down.");
     await until(() => c.callback() === "eligible");
     expect(c.spoken()).toEqual([]);
-    c.says("I am back.", 90_000);
+    c.says(BACK, 90_000);
     await until(() => c.callback() === "sent");
     expect(c.spoken()).toEqual([expect.stringContaining("The site is down.")]);
   });
 
   test("a part of what still runs waits as well, and is told before the rest", async () => {
-    await using c = await quietCall();
+    await using c = await quietCall({ partialReplyDelayMs: 0 });
     const held = Promise.withResolvers<void>();
     const give = c.gateway.sendFunctionOutput.bind(c.gateway);
     c.gateway.sendFunctionOutput = async (input) => {
@@ -712,29 +779,153 @@ describe("while they have asked for a moment", () => {
     operatorReply(c.operator, "first", COURIERS);
     await held.promise;
     expect(c.spoken()).toEqual([]);
-    c.says("I am back.", 90_000);
+    c.says(BACK, 90_000);
     await until(() => c.spoken().length === 1);
     expect(c.spoken()[0]).toContain(COURIERS);
     operatorReply(c.operator, "second", RESULT);
     operatorFinish(c.operator, "done");
     await until(() => c.callback() === "sent");
     expect(c.spoken().filter((text) => text.includes(COURIERS))).toHaveLength(1);
-    expect(c.spoken().filter((text) => text.includes(RESULT))).toHaveLength(1);
+    expect(c.told()).toBe(1);
   });
 
   test("a question that the work cannot go on without is asked all the same", async () => {
-    await using c = await quietCall(2 ** 30);
+    await using c = await quietCall();
     await c.ask();
     await until(() => c.spoken().some((text) => text.includes(WHICH)));
   });
 
-  test("a result is kept for after the call if they never come back", async () => {
-    await using c = await quietCall(2 ** 30);
-    operatorReply(c.operator, "reply", RESULT);
-    operatorFinish(c.operator, "done");
+  test("it is kept for after the call if they never come back", async () => {
+    await using c = await quietCall();
+    c.finish();
     await until(() => c.callback() === "eligible");
     expect((await c.desktop.endCall()).ok).toBeTrue();
-    await until(() => c.ledger.database.query("SELECT 1 FROM late_outcome_candidates").get());
-    expect(c.spoken()).toEqual([]);
+    await isKeptForLater(c);
+  });
+
+  test("so it is if they hang up while it is read whether they want quiet", async () => {
+    const { judge, resolve, isAsked } = undecidedOn(MOMENT);
+    await using c = await quietCall({ judge });
+    c.finish();
+    await isAsked;
+    await until(() => c.callback() === "sending");
+    expect((await c.desktop.endCall()).ok).toBeTrue();
+    resolve(true);
+    await isKeptForLater(c);
+  });
+
+  test.each([true, false])(
+    "it outlasts a lost line to the voice, also while that is read (%s)",
+    async (isRead) => {
+      const { judge, resolve, isAsked } = undecidedOn(MOMENT);
+      if (!isRead) resolve(true);
+      await using c = await quietCall({ judge });
+      c.finish();
+      if (isRead) await isAsked;
+      await until(() => c.callback() === (isRead ? "sending" : "eligible"));
+      c.sockets[0]!.close();
+      resolve(true);
+      await until(() => c.callback() === "eligible");
+      await until(() => c.sockets.length > 1);
+      await c.gateway.waitUntilConnected({ voiceSessionId: SESSION, providerSessionId: "live_1" });
+      expect(c.told()).toBe(0);
+      c.says(BACK, 90_000, 1);
+      await until(() => c.callback() === "sent");
+      expect(c.told()).toBe(1);
+      expect(c.errors).toEqual([]);
+    },
+  );
+
+  /** They want quiet, and the app connects again. `when` says when the result is there. */
+  const reconnected = async (when: "before" | "read" | "between") => {
+    const { judge, resolve, isAsked } = undecidedOn(MOMENT);
+    if (when !== "read") resolve(true);
+    const c = await quietCall({ judge });
+    if (when !== "between") c.finish();
+    if (when === "before") await until(() => c.callback() === "eligible");
+    if (when === "read") {
+      await isAsked;
+      await until(() => c.callback() === "sending");
+    }
+    // While something runs, it is read as they say it.
+    await isAsked;
+    expect((await c.desktop.endCall({ reason: "media-recovery" })).ok).toBeTrue();
+    if (when === "between") {
+      c.finish();
+      await until(() => c.isRecorded("TaskCompleted"));
+    }
+    const starts: string[] = [];
+    const create = c.gateway.createCall.bind(c.gateway);
+    c.gateway.createCall = async (...input) => {
+      starts.push(JSON.stringify(input[0].contextSnapshot));
+      return create(...input);
+    };
+    await c.reconnect();
+    resolve(true);
+    return { ...c, starts, [Symbol.asyncDispose]: c[Symbol.asyncDispose] };
+  };
+
+  describe("a new connection for the same call", () => {
+    test.each(["before", "read", "between"] as const)(
+      "is given nothing of it until they are back (%s)",
+      async (when) => {
+        await using c = await reconnected(when);
+        await until(() => c.ledger.database.query("SELECT 1 FROM late_outcome_candidates").get());
+        expect(c.starts.join()).not.toContain(RESULT);
+        expect(c.starts.at(-1)).toContain('"status":"active"');
+        expect(c.told()).toBe(0);
+        c.says("[hum]", 5_000, 1);
+        await c.hasEnded("[hum]");
+        c.says(BACK, 9_000, 1);
+        await until(() => c.told() > 0);
+        expect(c.told()).toBe(1);
+        expect(c.errors).toEqual([]);
+      },
+    );
+
+    test("gives it at once if they were back with their last words before it", async () => {
+      await using c = await quietCall();
+      c.finish();
+      await until(() => c.callback() === "eligible");
+      c.says(BACK, 90_000);
+      expect((await c.desktop.endCall({ reason: "media-recovery" })).ok).toBeTrue();
+      await c.reconnect();
+      await until(() => c.told() > 0);
+      expect(c.told()).toBe(1);
+      expect(c.errors).toEqual([]);
+    });
+
+    test("for Analysis Mode and after it keeps it back as well", async () => {
+      await using c = await quietCall();
+      c.finish();
+      await until(() => c.callback() === "eligible");
+      expect((await c.desktop.setAnalysis({ active: true })).ok).toBeTrue();
+      await c.swap("enter", 1);
+      expect((await c.desktop.setAnalysis({ active: false })).ok).toBeTrue();
+      await c.swap("exit", 2);
+      await c.gateway.waitUntilConnected({ voiceSessionId: SESSION, providerSessionId: "live_3" });
+      expect(c.told()).toBe(0);
+      c.says(BACK, 9_000, 2);
+      await until(() => c.told() > 0);
+      expect(c.told()).toBe(1);
+      expect(c.errors).toEqual([]);
+    });
+
+    test("leaves it for after the call if they never come back", async () => {
+      await using c = await reconnected("before");
+      expect(c.told()).toBe(0);
+      expect((await c.desktop.endCall()).ok).toBeTrue();
+      await isKeptForLater(c);
+    });
+
+    test("that never comes leaves it for after the call as well", async () => {
+      await using c = await quietCall();
+      c.finish();
+      await until(() => c.callback() === "eligible");
+      expect((await c.desktop.endCall({ reason: "media-recovery" })).ok).toBeTrue();
+      expect(c.told()).toBe(0);
+      expect((await c.desktop.endCall()).ok).toBeTrue();
+      await isKeptForLater(c);
+    });
   });
 });

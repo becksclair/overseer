@@ -6673,6 +6673,55 @@ describe("a result that comes while they have asked for a moment", () => {
     expect(c.contents("commentary")).toEqual([TULIPS]);
   });
 
+  test("waits if they asked for a moment while it was read what they had said before", async () => {
+    const first = Promise.withResolvers<boolean>();
+    const c = await call(() => "awaited", {
+      judgeQuiet: (dialogue) => (dialogue.length === 1 ? first.promise : isMoment(dialogue)),
+    });
+    c.owner(0, 500, "And the vase?");
+    await turnEnds();
+    const given = give(c);
+    c.owner(9_000, 9_500, MOMENT);
+    first.resolve(false);
+    expect(await given).toBe("held_back");
+    expect(c.contents("commentary")).toEqual([]);
+  });
+
+  test("still waits after a dozen hums, with what they had asked for before them", async () => {
+    const c = await held({
+      judgeQuiet: async (dialogue) => dialogue.some(({ text }) => text === MOMENT),
+    });
+    for (let i = 1; i <= 15; i++) {
+      c.owner(i * 3_000, i * 3_000 + 500, "[hum]");
+      await turnEnds();
+    }
+    expect(c.back).not.toHaveBeenCalled();
+    expect(await give(c)).toBe("held_back");
+  });
+
+  test("waits also if the call is about to end, but not if it ends only with it", async () => {
+    const c = await held();
+    c.gateway.requestCallEnd({ voiceSessionId: "session" });
+    expect(await give(c)).toBe("held_back");
+    const staying = await held();
+    staying.gateway.requestCallEnd({ voiceSessionId: "session" }, { waitForResult: true });
+    await turnEnds();
+    expect(staying.back).toHaveBeenCalledTimes(1);
+    expect(await give(staying)).toBeUndefined();
+  });
+
+  test("is given if the call comes to wait for it while it is read whether they want quiet", async () => {
+    const quiet = Promise.withResolvers<boolean>();
+    const c = await call(() => "awaited", { judgeQuiet: () => quiet.promise });
+    c.owner(0, 500, MOMENT);
+    await turnEnds();
+    const given = give(c);
+    c.gateway.requestCallEnd({ voiceSessionId: "session" }, { waitForResult: true });
+    quiet.resolve(true);
+    expect(await given).toBeUndefined();
+    expect(c.contents("commentary")).toEqual([TULIPS]);
+  });
+
   test.each<[string, LiveGatewayOptions["judgeQuiet"]]>([
     ["it cannot be read", () => Promise.reject(new Error("offline"))],
     ["it takes too long to read", () => Promise.withResolvers<boolean>().promise],

@@ -8980,10 +8980,12 @@ export class Ledger {
    * other replies may be hidden from it. `whyEnded` gives the reason of work without a result, if the
    * call may hear it.
    */
+  /** `isHeld`: what this task came to is not to be known yet, so it is still under way. */
   captureContextSnapshot(
     input: unknown,
     later?: LaterCall,
     whyEnded?: (event: EventEnvelope) => string | undefined,
+    isHeld?: (taskId: string) => boolean,
   ): {
     duplicate: boolean;
     snapshot: ContextSnapshot;
@@ -9013,13 +9015,18 @@ export class Ledger {
         };
       }
 
-      const dialogueRows = this.newestTurnsInside(
+      const newestRows = this.newestTurnsInside(
         request.voiceSessionId,
         boundary,
         session.last_event_sequence,
         CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems,
         { cleared, withTyped: true },
       );
+      const dialogueRows = isHeld
+        ? newestRows.filter(
+            ({ type, taskId }) => type !== "AssistantTurnFinal" || !taskId || !isHeld(taskId),
+          )
+        : newestRows;
       // What is left may still hold what a camera or a screen showed.
       if (later) {
         for (const { eventId, payload } of dialogueRows) {
@@ -9109,6 +9116,11 @@ export class Ledger {
         const isStopped = event.type === "TaskCancelled" && event.payload.reason;
         if (reason || isStopped) row.summary = lateOutcome(event, reason) ?? null;
       }
+      for (const row of taskRows)
+        if (isHeld?.(row.task_id)) {
+          row.event_type = "TaskProgress";
+          row.summary = null;
+        }
       // Fork admission needs the latest state of every eligible task, not
       // just those that fit in the presentation budget.
       const taskState = this.database
@@ -9127,7 +9139,7 @@ export class Ledger {
         boundary,
         session.last_event_sequence,
         dialogueRows,
-        dialogueCount,
+        dialogueCount - (newestRows.length - dialogueRows.length),
         taskRows,
         taskState.count,
         cleared,
@@ -9152,7 +9164,7 @@ export class Ledger {
       return {
         duplicate: false,
         snapshot: this.markTurns(snapshot, cleared, later?.timeZone),
-        allTasksTerminal: taskState.outstanding === 0,
+        allTasksTerminal: taskState.outstanding === 0 && !isHeld,
       };
     });
   }
