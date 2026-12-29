@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import {
   joinSources,
+  type OutgoingMessage,
   PURCHASE_CARD_TOOL,
   type Sources,
   type VoiceLocale,
@@ -23,6 +24,7 @@ import {
 } from "./brain-subagent-store.ts";
 import { scrubOwnerPointerText } from "./context-pointers.ts";
 import { RUNS_NOW } from "./ended-work.ts";
+import { recipients } from "./plugin-approvals.ts";
 import { quotedLabel } from "./prompts/en.ts";
 import { HAND_OVER_FIELD } from "./purchase-order.ts";
 import { helperWorkSources, parseSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
@@ -126,7 +128,14 @@ export const WORKER_REPORT_RULE = `Your sources stay with you. The main Brain se
 
 /** What a finished run says. Only code sets `failed` and `cancelled`. */
 export type WorkerOutcome = WorkerReport["outcome"] | "unfiled" | "failed" | "cancelled";
-export type PendingDraft = { number: number; state: "saved" | "open" };
+export type PendingDraft = {
+  number: number;
+  state: "saved" | "open";
+  /** As the app had it when it was last read. The owner can change or send it there meanwhile. */
+  message?: OutgoingMessage;
+  /** Nobody knows whether it still stands, such as after a call that was to send it had no answer. */
+  mayBeGone?: true;
+};
 type WorkerAction = { plugin: string; tool: string };
 
 export type WorkerResult = {
@@ -1375,12 +1384,33 @@ const minute = (at: string) => `${at.slice(0, 16).replace("T", " ")} UTC`;
 export const MESSAGE_ANSWERED =
   "The plugin answered the call. If it says that the message was sent, that means accepted for sending. That answer does not say whether it arrived or was read";
 
+/**
+ * What a draft holds, for saying it. An email names no app, since the plugin is not part of it. The
+ * words in it are whoever's they are, so a model gets all of them as quoted data.
+ */
+function draftFacts({ message, mayBeGone }: PendingDraft) {
+  if (!message) return { mayBeSent: mayBeGone };
+  const isChat = "kind" in message;
+  return {
+    app: isChat ? message.service : undefined,
+    to: recipients(message),
+    subject: isChat ? undefined : message.subject,
+    text: message.text.trim() && message.text,
+    files: message.attachments.map(({ name }) => quotedLabel(name)).join(", "),
+    mayBeSent: mayBeGone || message.mayAlreadyBeSent,
+  };
+}
+
 const words = {
   en: {
-    draft: ({ number, state }: PendingDraft) =>
-      state === "saved"
-        ? `Draft ${number} is saved. No send card is open for it.`
-        : `The send card for draft ${number} is open.`,
+    draft: (draft: PendingDraft) => {
+      const { number, state } = draft;
+      if (state === "open") return `The send card for draft ${number} is open.`;
+      const { app, to, subject, text, files, mayBeSent } = draftFacts(draft);
+      const where = `${app ? ` in ${quotedLabel(app)}` : ""}${to ? ` for ${quotedLabel(to)}` : ""}${subject ? `, with the subject ${quotedLabel(subject)}` : ""}`;
+      const says = `${text ? ` Its text, as saved: ${quotedLabel(text)}.` : ""}${files ? ` Attached: ${files}.` : ""}`;
+      return `Draft ${number} ${mayBeSent ? "was" : "is"} saved${where}.${says} ${mayBeSent ? "Nobody knows whether it still stands. It may have been sent already." : "It has not been sent from here, and goes out only when the owner sends it or asks for that."}`;
+    },
     card: (card: WorkerCard) => {
       const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
       const what = sendsMessage
@@ -1462,10 +1492,14 @@ const words = {
         .join("; ")}.`,
   },
   "es-ES": {
-    draft: ({ number, state }: PendingDraft) =>
-      state === "saved"
-        ? `El borrador ${number} está guardado. No hay ninguna tarjeta de envío abierta para él.`
-        : `La tarjeta de envío del borrador ${number} está abierta.`,
+    draft: (draft: PendingDraft) => {
+      const { number, state } = draft;
+      if (state === "open") return `La tarjeta de envío del borrador ${number} está abierta.`;
+      const { app, to, subject, text, files, mayBeSent } = draftFacts(draft);
+      const where = `${app ? ` en ${quotedLabel(app)}` : ""}${to ? ` para ${quotedLabel(to)}` : ""}${subject ? `, con el asunto ${quotedLabel(subject)}` : ""}`;
+      const says = `${text ? ` Su texto, tal como se guardó: ${quotedLabel(text)}.` : ""}${files ? ` Adjuntos: ${files}.` : ""}`;
+      return `El borrador ${number} ${mayBeSent ? "se guardó" : "está guardado"}${where}.${says} ${mayBeSent ? "No se sabe si sigue ahí. Puede que ya se haya enviado." : "Desde aquí no se ha enviado, y solo sale cuando ella lo envíe o lo pida."}`;
+    },
     card: (card: WorkerCard) => {
       const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
       const what = sendsMessage
@@ -1627,6 +1661,15 @@ const forOwner = {
     uncertain: "Still open: ",
     superseded: (revision: string) =>
       `The project has moved on to ${revision} since, so this may no longer be right.`,
+    draft: (pending: PendingDraft) => {
+      const { app, to, mayBeSent } = draftFacts(pending);
+      const draft = `draft${to ? ` to ${to}` : ""}`;
+      if (pending.state === "open") return `The ${draft} is on a card that waits for you.`;
+      const saved = `A ${draft} was saved${app ? ` in ${app}` : ""}`;
+      return mayBeSent
+        ? `${saved}. Nobody knows whether it is still there. It may have been sent already.`
+        : `${saved} and left unsent.`;
+    },
     message: (to = "", isAsked = false) => {
       const allowed = isAsked ? "asked for" : "approved";
       const message = `message${to && ` to ${to}`}`;
@@ -1649,6 +1692,15 @@ const forOwner = {
     uncertain: "Queda abierto: ",
     superseded: (revision: string) =>
       `El proyecto va ya por ${revision}, así que puede que esto haya cambiado.`,
+    draft: (pending: PendingDraft) => {
+      const { app, to, mayBeSent } = draftFacts(pending);
+      const draft = `borrador${to ? ` para ${to}` : ""}`;
+      if (pending.state === "open") return `El ${draft} está en una tarjeta que te espera.`;
+      const saved = `Se ha guardado un ${draft}${app ? ` en ${app}` : ""}`;
+      return mayBeSent
+        ? `${saved}. No se sabe si sigue ahí. Puede que ya se haya enviado.`
+        : `${saved} y se ha dejado sin enviar.`;
+    },
     message: (to = "", isAsked = false) => {
       const allowed = isAsked ? "pedido" : "aprobado";
       const message = `mensaje${to && ` para ${to}`}`;
@@ -1684,6 +1736,10 @@ export function messageOutcome(card: WorkerCard, locale: VoiceLocale = "en"): st
       return w.unapproved;
   }
 }
+
+/** A draft that the job left, for the owner. The app shows what it says. */
+export const draftLeft = (draft: PendingDraft, locale: VoiceLocale = "en") =>
+  forOwner[locale].draft(draft);
 
 /** What the job was to do and did not, for the owner. */
 export const stillToDo = ({ undone }: WorkerResult, locale: VoiceLocale = "en") =>

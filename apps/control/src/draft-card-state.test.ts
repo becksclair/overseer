@@ -15,6 +15,8 @@ const cards = { ...CARDS, chatApprovalCards: 1, conversationCards: 1 };
 const offered = "Thanks so much for the samples!";
 const saved = "Hi Nora, thank you for the samples. I'll look through them tonight.";
 const question = "Shall I send it as it stands?";
+const unsent =
+  "It has not been sent from here, and goes out only when the owner sends it or asks for that.";
 
 async function onCall() {
   const updates: string[] = [];
@@ -93,8 +95,11 @@ test("a worker calls a saved draft pending, but the voice gets the real state an
   expect(updates).toEqual([]);
   expect(note()).toContain(saved);
   expect(note()).toContain(question);
-  expect(note()).toContain("Draft 1 is saved. No send card is open for it.");
-  expect(JSON.stringify(toolResult)).toContain("Draft 1 is saved. No send card is open for it.");
+  const standing = `Draft 1 is saved in "Messenger" for "Nora". Its text, as saved: "${saved}". ${unsent}`;
+  expect(note()).toContain(standing);
+  expect(toolResult).toMatchObject({
+    data: { messageApproval: expect.stringContaining(standing) },
+  });
   expect(work.requests[0]!.sentTools).toContain("Only the send call");
 });
 
@@ -172,8 +177,6 @@ const listed = (text: string) => ({
 const saveFirst = `await tools.messenger.save_draft({ text: ${JSON.stringify(saved)} });`;
 const sendFirst = `await tools.messenger.send_message({text: ${JSON.stringify(saved)}, proof: "v1"});`;
 const saveSecond = `await tools.messenger.save_draft({ text: ${JSON.stringify(offered)} });`;
-const noCard = "No send card is open for it.";
-
 for (const mode of ["approved", "direct", "full", "archive", "two"] as const) {
   test(`only unsent drafts get a no-card fact in the worker and voice results (${mode})`, async () => {
     const { work, owner, voice, say, ask } = await onCall();
@@ -223,8 +226,13 @@ for (const mode of ["approved", "direct", "full", "archive", "two"] as const) {
       expect(text).not.toContain("No message approval was requested");
       expect(text).not.toContain("This worker has no card waiting");
       expect(text).not.toContain("Draft 1 is saved.");
-      if (mode === "two") expect(text).toContain(`Draft 2 is saved. ${noCard}`);
-      else expect(text).not.toContain(noCard);
+      // Its quotes are escaped where it is part of some JSON.
+      const words = text.replaceAll(/\\+"/g, '"');
+      if (mode === "two")
+        expect(words).toContain(
+          `Draft 2 is saved in "Messenger" for "Nora". Its text, as saved: "${offered}". ${unsent}`,
+        );
+      else expect(words).not.toContain(unsent);
     }
     // The request keeps what was left in the app, also what is no longer there.
     expect<unknown>(drafts(work.ledger)).toEqual([
@@ -432,7 +440,7 @@ test.each(["sent", "cancelled", "unanswered"] as const)(
       expect(given[2]).not.toContain(saved);
     }
     expect(drafts(work.ledger)).toMatchObject([{ id: saved, stands: fate === "unanswered" }]);
-    expect(JSON.stringify(work.exchange())).not.toContain(noCard);
+    expect(JSON.stringify(work.exchange())).not.toContain(unsent);
     answerNext();
   },
 );
@@ -490,15 +498,15 @@ test("a filed result changes as the card opens and closes, without a second fili
   try {
     await ask(request, [write(saved), "answers"]);
     await until(latest);
-    expect(latest()).toContain(noCard);
+    expect(latest()).toContain(unsent);
     go.resolve();
     const card = await owner.card();
     await until(() => latest()?.includes("The send card for draft 1 is open."));
-    expect(latest()).not.toContain(noCard);
+    expect(latest()).not.toContain(unsent);
     owner.approve(card, "deny");
     await until(() => latest()?.includes("declined"));
     expect(latest()).not.toContain("The send card for draft 1 is open.");
-    expect(latest()).not.toContain(noCard);
+    expect(latest()).not.toContain(unsent);
     expect(work.notes).toEqual([`save_draft ${saved}`]);
     // It was not sent, so it is still in the app.
     expect(drafts(work.ledger)).toMatchObject([{ id: saved, stands: true }]);
@@ -603,15 +611,15 @@ test("typed chat gets changes to a filed draft as the card opens and closes", as
     const [first] = await owner.say("saved", "What have you written?", [], ["answers"]);
     expect(first!.text).toContain("BEGIN WORKER RESULTS");
     expect(first!.text).toContain(question);
-    expect(first!.text).toContain(noCard);
+    expect(first!.text).toContain(unsent);
     const before = told()!;
-    expect(before.text).toContain(noCard);
+    expect(before.text).toContain(unsent);
     send.resolve();
     const card = await owner.card();
     await owner.say("open", "Can I see it yet?", [], ["answers"]);
     const opened = told()!;
     expect(opened.text).toContain("The send card for draft 1 is open.");
-    expect(opened.text).not.toContain(noCard);
+    expect(opened.text).not.toContain(unsent);
     expect(opened.version).not.toBe(before.version);
     expect(opened.reportVersion).toBe(before.reportVersion);
     owner.approve(card, "deny");
@@ -640,9 +648,9 @@ test("a writing turn gets the draft fact with the worker's question, also on the
   const writing = work.requests.find(({ tools }) => tools.includes("write_to_owner"))!.text;
   expect(writing).toContain("BEGIN ENDED WORK");
   expect(writing).toContain(question);
-  expect(writing).toContain(noCard);
+  expect(writing).toContain(unsent);
   const other = new WorkerResultStore(work.ledger.database).forOtherThread.told(thread)[0]!;
-  expect(other.text).toContain(noCard);
+  expect(other.text).toContain(unsent);
   expect(told()).toBeUndefined();
   const desk = await work.owner("desk", undefined, cards);
   await desk.say("again", "What did you write?", [], ["answers"]);
@@ -660,7 +668,7 @@ for (const state of ["saved", "open"] as const) {
     else await until(() => work.ledger.subagents.listForSession("desk")[0]?.status === "completed");
     await owner.say("before", "What have you written?", [], ["answers"]);
     expect(told()?.text).toContain(
-      state === "open" ? "The send card for draft 1 is open." : noCard,
+      state === "open" ? "The send card for draft 1 is open." : unsent,
     );
     const previous = told()!.version;
     await work.kill();
@@ -669,7 +677,7 @@ for (const state of ["saved", "open"] as const) {
     expect(next!.text).toContain("BEGIN WORKER RESULTS");
     expect(told()?.version).not.toBe(previous);
     expect(told()?.text).toContain(question);
-    expect(told()?.text).not.toContain(noCard);
+    expect(told()?.text).not.toContain(unsent);
     expect(told()?.text).not.toContain("The send card for draft 1 is open.");
     expect(work.notes).toEqual(["save_draft " + saved]);
   });
@@ -710,8 +718,8 @@ for (const why of ["stale", "too long"] as const) {
     expect(JSON.stringify(result)).toContain(
       why === "stale" ? "changed since it was last read" : "too long to show",
     );
-    expect(JSON.stringify(result)).toContain(noCard);
-    expect(requests.at(-1)!.text).toContain(noCard);
+    expect(JSON.stringify(result)).toContain(unsent);
+    expect(requests.at(-1)!.text).toContain(unsent);
     const [check] = await owner.say("check", "What happened?", [], ["answers"]);
     expect(check!.text).not.toContain("BEGIN WORKER RESULTS");
     expect(work.notes.map((note) => note.split(" ")[0])).toEqual(["save_draft"]);
@@ -834,7 +842,7 @@ for (const decision of ["deny", "approve"] as const) {
     await answer;
     const store = new WorkerResultStore(work.ledger.database);
     const [item] = store.told("desk/1");
-    expect(item?.text.includes(noCard)).toBe(decision === "deny");
+    expect(item?.text.includes(unsent)).toBe(decision === "deny");
     expect(work.notes).toEqual([
       "save_draft " + saved,
       ...(decision === "approve" ? ["cancel " + saved] : []),
@@ -854,7 +862,7 @@ test("startup keeps an unfiled worker's telling visible after the live draft is 
       )
       .get()!;
   const before = row();
-  expect(before.told_json).toContain(noCard);
+  expect(before.told_json).toContain(unsent);
   // A fresh store runs the same startup privacy check without a live plugin worker.
   const store = new WorkerResultStore(work.ledger.database);
   const [item] = store.told("desk/1");
