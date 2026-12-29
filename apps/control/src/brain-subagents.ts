@@ -679,14 +679,19 @@ function openCards(live: LiveSubagent | undefined) {
 }
 
 /**
- * The drafts that a worker saved and that still stand. A run that is stopped right after a save ends
+ * What a worker has left in its apps, before it goes on. A run that is stopped right after a save ends
  * before the worker reads what the plugin answered, and it then saved a second draft beside the first.
  */
-function stillSaved({ pluginRuntime }: LiveSubagent) {
-  const drafts = pluginRuntime?.savedDrafts() ?? [];
-  return drafts.length
-    ? `\n\nYou have saved these drafts, and nothing here has sent or withdrawn them since, each with the call that takes it back if its app has one: ${JSON.stringify(drafts)}. If a draft that you save now replaces one of them, withdraw that one, or the owner finds both.`
-    : "";
+function leftInApps({ pluginRuntime }: LiveSubagent) {
+  const { drafts, unanswered } = pluginRuntime?.leftInApps() ?? { drafts: [], unanswered: [] };
+  return [
+    drafts.length &&
+      `\n\nYou have saved these drafts, and as far as is known here they are still in the app, not sent: ${JSON.stringify(drafts)}. takesBack is the call that withdraws one. With mayBeGone, somebody has tried to send or withdraw it since, and it is not clear what came of that. If a draft that you save now replaces one of them, withdraw that one, or the owner finds both.`,
+    unanswered.length &&
+      `\n\nThese calls of yours were cut off before the app answered: ${JSON.stringify(unanswered)}. Each may have done its work all the same, so a draft may have been saved. Look in the app before you make another one.`,
+  ]
+    .filter(Boolean)
+    .join("");
 }
 
 /** The job as the worker gets it, and what it may do without asking. */
@@ -3191,7 +3196,7 @@ export class BrainSubagentCoordinator {
           (draftStatus
             ? `\n\nEarlier card withdrawn before the owner answered.${draftStatus}`
             : "") +
-          stillSaved(live),
+          leftInApps(live),
         {
           ...(project &&
             input.source_revision && { source: { project, revision: input.source_revision } }),

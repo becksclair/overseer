@@ -334,11 +334,9 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   initialScratchpad?: Record<string, unknown>;
 };
 
+type PluginCall = { tool: string; arguments: unknown };
 /** A draft in an app, with the call that takes it back if the app has one. */
-type SavedByWorker = {
-  id: string;
-  takesBack?: { tool: string; arguments: Record<string, unknown> };
-};
+type SavedByWorker = { id: string; takesBack?: PluginCall; mayBeGone?: true };
 
 export type PluginSubagentRuntime = {
   readonly systemPrompt: string;
@@ -346,8 +344,11 @@ export type PluginSubagentRuntime = {
   readonly namespaces: readonly string[];
   readonly loadedSkills: () => string[];
   pendingDrafts(): PendingDraft[];
-  /** Drafts that it saved and that still stand, for the worker itself. */
-  savedDrafts(): SavedByWorker[];
+  /**
+   * For the worker itself, before it goes on: the drafts that it saved and that still stand, whoever
+   * has worked with them since, and its calls that may have saved one, as no answer to them has come.
+   */
+  leftInApps(): { drafts: SavedByWorker[]; unanswered: PluginCall[] };
   /** Returns and clears any skill override activated during single-skill init for turn 1. */
   consumeInitSkillOverride(): SkillModelEffortOverride | undefined;
   /** Restores default execution state when a subagent turn ends, fails, or aborts. */
@@ -386,7 +387,11 @@ export async function createPluginSubagentRuntime(
   const restarting = Symbol("restarting");
   // Only a pending draft needs extra context. After a decision the card record speaks for
   // itself. Even an uncertain send must never turn back into a suggestion to send.
-  const drafts = new Map<string, PendingDraft & { saved?: SavedByWorker }>();
+  const drafts = new Map<string, PendingDraft>();
+  /** Every draft that it saved, with the namespace of the app. The pool knows which still stand. */
+  const saved = new Map<string, string>();
+  /** Its calls that may have saved a draft and have no answer yet. */
+  const cutOff = new Set<PluginCall>();
   let draftNumber = 0;
   let asking = new AbortController();
   /** Ends a question with its call, or with the worker's turn. */
@@ -914,17 +919,8 @@ export async function createPluginSubagentRuntime(
               if (state === "gone") return;
               const known = drafts.get(key);
               if (state === "saved") {
-                const takesBack = draft.withdrawal && {
-                  tool: `${bindingForNs!.namespace}__${draft.withdrawal.tool}`,
-                  arguments: draft.withdrawal.arguments,
-                };
-                // Saved again, it can have another revision.
-                if (known?.state !== "open")
-                  drafts.set(key, {
-                    number: known?.number ?? ++draftNumber,
-                    state,
-                    saved: { id: draft.id, ...(takesBack && { takesBack }) },
-                  });
+                if (!known) drafts.set(key, { number: ++draftNumber, state });
+                saved.set(key, bindingForNs!.namespace);
                 savedHere.add(key);
               } else if (known) {
                 requested = { key, number: known.number };
@@ -1097,6 +1093,14 @@ export async function createPluginSubagentRuntime(
                     onDraftRead: (draft, message) =>
                       noteDraft({ ...noted(draft), message }, "saved"),
                   }),
+                  onUnanswered() {
+                    const made = {
+                      tool: `${bindingForNs!.namespace}__${matched.name}`,
+                      arguments: args,
+                    };
+                    cutOff.add(made);
+                    return () => void cutOff.delete(made);
+                  },
                   isStopped,
                   ...(options.files && { files: options.files }),
                 },
@@ -1247,8 +1251,20 @@ export async function createPluginSubagentRuntime(
     binding,
     namespaces: pendingNamespaces,
     loadedSkills: () => [...loadedSkillKeys],
-    pendingDrafts: () => [...drafts.values()].map(({ number, state }) => ({ number, state })),
-    savedDrafts: () => [...drafts.values()].flatMap(({ saved }) => saved ?? []),
+    pendingDrafts: () => [...drafts.values()],
+    leftInApps: () => ({
+      drafts: [...saved].flatMap(([key, namespace]) => {
+        const draft = options.pool.standingDraft(key);
+        if (!draft) return [];
+        const { id, withdrawal, mayBeGone } = draft;
+        const takesBack = withdrawal && {
+          tool: `${namespace}__${withdrawal.tool}`,
+          arguments: withdrawal.arguments,
+        };
+        return [{ id, ...(takesBack && { takesBack }), ...(mayBeGone && { mayBeGone }) }];
+      }),
+      unanswered: [...cutOff],
+    }),
     consumeInitSkillOverride() {
       const override = pendingInitSkillOverride;
       pendingInitSkillOverride = undefined;

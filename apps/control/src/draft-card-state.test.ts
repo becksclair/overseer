@@ -165,6 +165,12 @@ const cancelling = (text: string) => ({
   arguments: { text, proof: "v1", decision: "cancel" },
 });
 
+/** A draft as the worker that saved it is told of it. */
+const listed = (text: string) => ({
+  id: text,
+  takesBack: { tool: "messenger__confirm_draft", arguments: cancelling(text).arguments },
+});
+
 const saveFirst = `await tools.messenger.save_draft({ text: ${JSON.stringify(saved)} });`;
 const sendFirst = `await tools.messenger.send_message({text: ${JSON.stringify(saved)}, proof: "v1"});`;
 const saveSecond = `await tools.messenger.save_draft({ text: ${JSON.stringify(offered)} });`;
@@ -280,7 +286,9 @@ test("a change that interrupts a helper as it saves leaves the draft on the list
   const owner = await work.owner("desk", undefined, cards);
   const [name, args] = write(saved);
   let turns = 0;
-  work.helpWith(async (tools, _given, signal) => {
+  let given = "";
+  work.helpWith(async (tools, job, signal) => {
+    given = job;
     const code = (turns += 1) === 1 ? saveFirst : "return 1;";
     await tools.invoke("codemode", { code }, { toolCallId: `turn-${turns}`, signal });
     return "Done.";
@@ -305,12 +313,58 @@ test("a change that interrupts a helper as it saves leaves the draft on the list
   );
   expect(turns).toBe(2);
   expect(drafts(work.ledger)).toEqual([]);
+  // The app has it, and has not said so yet. Without a word of it the helper saves a second one.
+  const call = JSON.stringify([{ tool: "messenger__save_draft", arguments: { text: saved } }]);
+  expect(given).toContain(call);
+  expect(given).not.toContain("takesBack");
   release();
   await until(() => drafts(work.ledger).some((made) => "message" in made));
   const first = { kind: "task", id: "task-first", sessionId: "desk" } as const;
   expect(work.ledger.requests.of(first)[0]!.made).toEqual([draft(saved, true)] as never);
   expect(withdrawalOf(work.ledger, saved)).toEqual(cancelling(saved));
+  await owner.say(
+    "third",
+    "Make it kinder.",
+    [],
+    [["send_input", { target, message: "Kinder.", interrupt: true }], "answers"],
+  );
+  expect(given).not.toContain(call);
+  expect(given).toContain(JSON.stringify([listed(saved)]));
 });
+
+test.each(["sent", "lost"] as const)(
+  "a worker is not told that its draft stands once another one has sent it (%s)",
+  async (answer) => {
+    const { work, owner, finish } = await typedDraft(false);
+    finish();
+    const target = work.ledger.subagents.listForSession("desk")[0]!.agentId;
+    work.ledger.plugins.upsertInstallation({
+      plugin: "messenger",
+      enabled: true,
+      permissionTier: "full_access",
+    });
+    const given: string[] = [];
+    work.helpWith(async (tools, job) => {
+      given.push(job);
+      if (given.length === 1)
+        await tools.invoke("codemode", { code: sendFirst }, { toolCallId: "send" });
+      return "Done.";
+    });
+    if (answer === "lost") work.loseAnswers();
+    const [name, args] = write("Send the draft.");
+    await owner.say("other", "Send it.", [], [[name, { ...args, wait: true }], "answers"]);
+    expect(work.notes).toContain(`send_message ${saved}`);
+    await owner.say(
+      "again",
+      "Make it shorter.",
+      [],
+      [["send_input", { target, message: "Shorter.", interrupt: true }], "answers"],
+    );
+    expect(given[1]).toContain("Shorter.");
+    if (answer === "sent") expect(given[1]).not.toContain(saved);
+    else expect(given[1]).toContain(JSON.stringify([{ ...listed(saved), mayBeGone: true }]));
+  },
+);
 
 test("a message that went out counts as sent, also if the ledger cannot note that", async () => {
   const { work, voice, say, ask } = await onCall();
@@ -466,13 +520,7 @@ test("a worker stopped right after a save is told of the draft with the next wor
     ],
   );
   expect(given.at(-1)).toContain("Make it Friday.");
-  for (const text of [saved, offered])
-    expect(given.at(-1)).toContain(
-      JSON.stringify({
-        id: text,
-        takesBack: { tool: "messenger__confirm_draft", arguments: cancelling(text).arguments },
-      }),
-    );
+  for (const text of [saved, offered]) expect(given.at(-1)).toContain(JSON.stringify(listed(text)));
 });
 
 test("typed chat gets changes to a filed draft as the card opens and closes", async () => {

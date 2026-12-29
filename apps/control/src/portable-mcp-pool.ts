@@ -588,6 +588,8 @@ export type PluginDraft = { key: string; id: string };
 export type DraftWithdrawal = { server: string; tool: string; arguments: Record<string, unknown> };
 /** A draft as its connector has just saved it. */
 export type SavedDraft = PluginDraft & { withdrawal?: DraftWithdrawal };
+/** One that no call from here has ended. `mayBeGone`: a call to send or cancel it had no clear answer. */
+export type StandingDraft = SavedDraft & { mayBeGone?: true };
 
 function draftOf({ plugin, server }: PortableMcpServerId, subject: string[]): PluginDraft {
   const [, ...fields] = subject;
@@ -708,6 +710,8 @@ export class PortableMcpPool {
   readonly #unended = new Set<PooledConnection>();
   readonly #activeWork = new Map<string, Set<Work>>();
   readonly #replacements = new Map<string, Promise<void>>();
+  /** What any call from here saved and none has ended, as it was saved last. */
+  readonly #drafts = new Map<string, StandingDraft>();
   #closed = false;
 
   constructor(options: PortableMcpPoolOptions) {
@@ -726,6 +730,11 @@ export class PortableMcpPool {
     this.#secretPlane = options.secretPlane;
     this.#protectSecret = options.protectSecret;
     this.#eventCache = options.eventCache;
+  }
+
+  /** A draft that a call from here saved, whichever job made it, unless one has ended it since. */
+  standingDraft(key: string): Readonly<StandingDraft> | undefined {
+    return this.#drafts.get(key);
   }
 
   /**
@@ -1320,6 +1329,11 @@ export class PortableMcpPool {
       onDraft?: (draft: SavedDraft, state: "saved" | "requested" | "gone") => void;
       /** What it says, as a card would show it. Follows "saved" if it could be read. */
       onDraftRead?: (draft: SavedDraft, message: OutgoingMessage) => void;
+      /**
+       * A call that can save a draft goes out. What it returns is called once it is known what came of
+       * the call, also when nobody waits for that any more.
+       */
+      onUnanswered?: () => () => void;
       /** Files an argument may name by reference. Only the server receives their bytes. */
       files?: readonly HandedFile[];
       /** Whether the job that this call belongs to was stopped, so that it may begin nothing more. */
@@ -1480,9 +1494,17 @@ export class PortableMcpPool {
     // A send card takes over from the saved label once review succeeds. A cancellation
     // can need approval too, but the draft stays saved until the cancellation goes out.
     const noteDraft = (state: "requested" | "gone") => {
-      if (!options.onDraft) return;
       const subject = draftSubject(rawTool["_meta"], args.sent);
-      if (subject) options.onDraft(draftOf(id, subject), state);
+      if (!subject) return;
+      const draft = draftOf(id, subject);
+      if (state === "gone") this.#drafts.delete(draft.key);
+      options.onDraft?.(draft, state);
+    };
+    /** Until it is clear what came of a call that sends or cancels a draft, nobody knows if it stands. */
+    const doubtDraft = () => {
+      const subject = draftSubject(rawTool["_meta"], args.sent);
+      const draft = subject && this.#drafts.get(draftOf(id, subject).key);
+      if (draft) draft.mayBeGone = true;
     };
     const otherHints = hintsWithoutSending(rawTool["_meta"], args.sent);
     const tool = otherHints
@@ -1588,6 +1610,7 @@ export class PortableMcpPool {
               validator.getValidator(rawTool.inputSchema)(cleanup.cancel).valid
             ) {
               draftStatus = "Overseer could not confirm cancellation of the draft.";
+              doubtDraft();
               const cancelled = await this.#callOnServer(
                 conn,
                 { name: rawTool.name, arguments: cleanup.cancel },
@@ -1733,6 +1756,7 @@ export class PortableMcpPool {
     const timeoutMs = card.reviewed ? MAX_CALL_TIMEOUT_MS : limitMs;
     const started = performance.now();
     if (!asksToSend) noteDraft("requested");
+    doubtDraft();
     /** What an answer says of a draft: that it was saved, or that it is no longer there. */
     const noteAnswer = async ({
       isError,
@@ -1753,6 +1777,7 @@ export class PortableMcpPool {
           return cancel ? [{ server: id.server, tool: sender.name, arguments: cancel }] : [];
         });
         const draft = { ...draftOf(id, subject), ...(withdrawal && { withdrawal }) };
+        this.#drafts.set(draft.key, { ...draft });
         options.onDraft(draft, "saved");
         // It is saved all the same if it cannot be read, and stays there if the job is stopped.
         const read =
@@ -1794,6 +1819,7 @@ export class PortableMcpPool {
               limits,
               // Nobody waits for the answer any more, and the draft is there or gone all the same.
               noteAnswer,
+              options.onUnanswered,
             )
           : await this.#callOnServer(conn, params, timeoutMs, limits);
       const durationMs = Math.round(performance.now() - started);
@@ -1891,12 +1917,30 @@ export class PortableMcpPool {
     call: (limits: CallLimits) => Promise<T>,
     { signal, isStopped }: CallLimits,
     onLate: (answer: T) => Promise<void>,
+    onUnanswered?: () => () => void,
   ): Promise<T> {
+    const settle = onUnanswered?.();
     const answer = call({ isStopped: () => signal?.aborted === true || isStopped?.() === true });
     try {
-      return await awaitWithAbort(answer, signal);
+      const inTime = await awaitWithAbort(answer, signal);
+      settle?.();
+      return inTime;
     } catch (error) {
-      if (signal?.aborted) answer.then(onLate).catch(() => undefined);
+      // Whoever waits for it is told of the failure. Nobody is told of one that comes after a stop.
+      if (!signal?.aborted) settle?.();
+      else
+        answer
+          .then(
+            (late) => {
+              settle?.();
+              return onLate(late);
+            },
+            (failure) => {
+              const didNothing = failure instanceof JobStoppedError || wasUnsent(failure);
+              if (didNothing || answerBehind(failure) === "error") settle?.();
+            },
+          )
+          .catch(() => undefined);
       throw error;
     }
   }
