@@ -7,7 +7,7 @@ import {
   type PhoneInboxItem,
   type VoiceLocale,
 } from "@overseer/protocol";
-import { cardLanguage } from "./card-reasons.ts";
+import { cardLanguage } from "./card-language.ts";
 import { beginningOf, isAside, isPageAmong, LOCK_SCREEN } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
 import { asItIsNow, cameOfCard, settledCards } from "./made-now.ts";

@@ -130,7 +130,7 @@ import {
   type Told,
   type UnheardChange,
 } from "./call-records.ts";
-import { cardLanguage } from "./card-reasons.ts";
+import { cardLanguage } from "./card-language.ts";
 import {
   partsTold,
   repliesNotGiven,

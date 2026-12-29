@@ -23,7 +23,7 @@ import {
 import { readCleared, type Cleared } from "./call-limits.ts";
 import type { CallFinding } from "./call-summary.ts";
 import { isCallToOthers } from "./caller-messages.ts";
-import { cardLanguage } from "./card-reasons.ts";
+import { cardLanguage } from "./card-language.ts";
 import { inSpokenOrder, startOf } from "./spoken-order.ts";
 import { readRepliesSince } from "./said-elsewhere.ts";
 import { idOf, type SavedThing } from "./done-so-far.ts";

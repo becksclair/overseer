@@ -18,11 +18,11 @@ import { forCard, HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-disp
 import { brainThreadId } from "./brain-transcript-store.ts";
 import type { ActionDetails } from "./action-review.ts";
 import { ApprovedCardStore } from "./approved-cards.ts";
+import { cardLanguage } from "./card-language.ts";
 import {
   approvedRepeat,
   askedBut,
   boughtBefore,
-  cardLanguage,
   declinedBefore,
   doneBefore,
   DOUBTS,

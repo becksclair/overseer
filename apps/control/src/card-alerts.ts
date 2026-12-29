@@ -8,8 +8,8 @@ import {
   type PhoneInboxItem,
   type VoiceLocale,
 } from "@overseer/protocol";
+import { cardLanguage } from "./card-language.ts";
 import {
-  cardLanguage,
   HOW_TO_ANSWER,
   messageWaits,
   ownTitle,

@@ -15,7 +15,7 @@ import { phoneHandoffDialogue } from "@overseer/provider-openai";
 import { callClock } from "./call-clock.ts";
 import { readCleared } from "./call-limits.ts";
 import type { CallFindings } from "./call-summary.ts";
-import { cardLanguage } from "./card-reasons.ts";
+import { cardLanguage } from "./card-language.ts";
 import type { CallWork } from "./job-alerts.ts";
 import type { EventDraft, Ledger, TaskDispatch } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";

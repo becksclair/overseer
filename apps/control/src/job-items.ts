@@ -5,7 +5,7 @@ import {
   type PhoneInboxItem,
   type VoiceLocale,
 } from "@overseer/protocol";
-import { cardLanguage } from "./card-reasons.ts";
+import { cardLanguage } from "./card-language.ts";
 import type { Ledger } from "./ledger.ts";
 
 type Job = NonNullable<PhoneInboxItem["job"]>;
