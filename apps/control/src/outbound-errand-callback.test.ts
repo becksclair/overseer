@@ -722,6 +722,51 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
     }
   });
 
+  test("what an earlier caller said does not keep a later caller's appointment out of the calendar", async () => {
+    const earlier = makeTurnEvent("UserTurnFinal", "Taller Ciclos Norte, ticket BK-4820.");
+    const own = makeTurnEvent("UserTurnFinal", "Can I see the flat tomorrow at six?");
+    let isSameCall = true;
+    const orch = new OutboundErrandOrchestrator({
+      readSessionEvents: (_, call) => (call === "current" && !isSameCall ? [own] : [earlier, own]),
+      getPhoneLineSettings: () => makeSettings(),
+      schedulerIntervalMs: 0,
+      now: () => new Date("2026-12-19T11:00:00.000Z"),
+    });
+    cleanups.push(() => orch.close());
+    orch.store.createErrand({
+      errandId: "bike",
+      originatingSessionId: "owner-1",
+      venueName: "Taller Ciclos Norte",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
+      goal: "Replace brake pads on bike ticket BK-4820",
+      state: "awaiting_venue_callback",
+      createdAt: "2026-12-19T09:00:00.000Z",
+    });
+    const phoneSessionId = "phone-line";
+    orch.matchInboundCallbackContext({
+      phoneSessionId,
+      callerNumber: UNRELATED_CALLER_NUMBER,
+      locale: "en",
+    });
+    const saved = { kind: "untrusted" as const, source: "pa_calendar", data: { eventId: "flat" } };
+    const calendar = orch.wrapPhoneCalendarBinding(phoneSessionId, {
+      tools: [],
+      invoke: async () => saved,
+    });
+    const slot = {
+      title: "Viewing",
+      start: "2026-12-20T17:00:00.000Z",
+      end: "2026-12-20T17:30:00.000Z",
+    };
+    const save = () =>
+      calendar.invoke(paCalendarCreateEventToolName, slot, { toolCallId: "viewing" });
+    // Somebody who names the errand on this call has to be matched to it first.
+    expect(await save()).toMatchObject({ kind: "denied" });
+    isSameCall = false;
+    expect(await save()).toEqual(saved);
+    expect(orch.getErrand("bike")?.calendarEventId).toBeFalsy();
+  });
+
   test("unrelated caller leaves ALL open errands untouched with zero notifications or Now.md edits", async () => {
     const vault = await createIsolatedVault("# Now\n\n## Waiting\n- keep manual\n");
     const chats: OwnerChatDeliveryInput[] = [];
