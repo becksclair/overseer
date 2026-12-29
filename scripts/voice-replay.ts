@@ -13,7 +13,7 @@
  */
 import { mkdir, readFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import { resolveVoiceLocale, type VoiceLocale } from "../packages/protocol/src/index.ts";
+import { resolveCallLanguage, type CallLanguage } from "../packages/protocol/src/index.ts";
 import {
   codesIn,
   createCodeEar,
@@ -104,7 +104,7 @@ export function utterances(
 export async function replay(folder: string, out: string, apiKey: string) {
   const report = JSON.parse(await readFile(join(folder, "report.json"), "utf8")) as {
     voiceEvents?: Word[];
-    persona?: { language?: VoiceLocale };
+    persona?: { language?: CallLanguage };
   };
   const recordings = [...new Bun.Glob("desktop-*.wav").scanSync(folder)];
   if (recordings.length !== 1)
@@ -121,7 +121,7 @@ export async function replay(folder: string, out: string, apiKey: string) {
     )
   )
     throw new Error(`${folder} does not say when each of her words was said, so call again`);
-  const locale = resolveVoiceLocale(report.persona?.language);
+  const language = resolveCallLanguage(report.persona?.language);
   const pcm = assistantChannel(await readFile(join(folder, recordings[0]!)));
   const spoken = utterances(words, pausesIn(pcm)).filter(({ said }) => codesIn(said).length);
 
@@ -145,7 +145,7 @@ export async function replay(folder: string, out: string, apiKey: string) {
     const clip = pcm.subarray(Math.round(fromMs) * BYTES_PER_MS, Math.round(toMs) * BYTES_PER_MS);
     const path = join(out, `${index + 1}.wav`);
     await Bun.write(path, wav(clip));
-    const slip = await ear({ pcm: clip, said, locale, allowed: () => true });
+    const slip = await ear({ pcm: clip, said, language, allowed: () => true });
     if (slip)
       slips.push(
         `SLIP ${(fromMs / 1_000).toFixed(1)} s  ${slip.code}\n  she meant  ${said.trim()}\n  came out   ${slip.heard}\n  ${path}`,

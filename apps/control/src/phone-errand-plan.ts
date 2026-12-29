@@ -62,7 +62,7 @@ export function phoneProgress(errand: PhoneErrandRecord) {
     errand.state.replaceAll("_", " "),
     errand.acceptedTerms?.summary,
     errand.pendingQuestion,
-    errand.callbackExpectedUntil && "Callback by " + errand.callbackExpectedUntil,
+    errand.callbackExpectedUntil && "Checking on the callback at " + errand.callbackExpectedUntil,
     errand.nextRetryAt && "Retry at " + errand.nextRetryAt,
     status !== "done" && open.length && "Outstanding: " + open.join(", "),
     errand.brief?.ownerInstructions?.at(-1),

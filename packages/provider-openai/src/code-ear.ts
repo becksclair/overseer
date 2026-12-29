@@ -6,8 +6,9 @@
  * Recognisers are poor at a single letter, but not at "B for Bravo". Prices, dates and times are
  * written in too many ways to compare digit by digit.
  */
-import type { VoiceLocale } from "@overseer/protocol";
+import type { CallLanguage } from "@overseer/protocol";
 import type { CodeJudge } from "./intent.ts";
+import { readableSigns } from "./italian-signs.ts";
 import type { UsageObserver } from "./request-usage.ts";
 import { SPANISH_LETTERS } from "./spoken-codes.ts";
 
@@ -467,7 +468,7 @@ export function wav(pcm: Uint8Array, channels = 1): Blob {
 export type CodeEar = (clip: {
   pcm: Uint8Array;
   said: string;
-  locale: VoiceLocale;
+  language: CallLanguage;
   /** Asked before each upload: the call may have been locked since the last one. */
   allowed: () => boolean;
 }) => Promise<{ code: string; said: string; heard: string } | undefined>;
@@ -490,11 +491,11 @@ export function createTranscriber(options: TranscriberOptions) {
   return async (
     { model, minuteUsd }: (typeof RECOGNISERS)[number],
     pcm: Uint8Array,
-    locale: VoiceLocale,
+    language: CallLanguage,
   ): Promise<string> => {
     const body = new FormData();
     body.set("model", model);
-    body.set("language", locale.slice(0, 2));
+    body.set("language", language.slice(0, 2));
     body.set("file", wav(pcm), "said.wav");
     const response = await (options.fetch ?? fetch)(
       "https://api.openai.com/v1/audio/transcriptions",
@@ -534,12 +535,13 @@ export function createCodeEar(
   },
 ): CodeEar {
   const transcribe = createTranscriber(options);
-  return async ({ pcm, said, locale, allowed }) => {
+  return async ({ pcm, said: transcript, language, allowed }) => {
+    const said = readableSigns(transcript, language);
     let missed = codesIn(said);
     let heard = "";
     for (const recogniser of RECOGNISERS) {
       if (!allowed()) return;
-      heard = await transcribe(recogniser, pcm, locale);
+      heard = readableSigns(await transcribe(recogniser, pcm, language), language);
       const now = new Set(misread(said, heard).map(({ signs }) => signs));
       missed = missed.filter(({ signs }) => now.has(signs));
       if (!missed.length) return;

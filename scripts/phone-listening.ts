@@ -5,7 +5,7 @@
  */
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
-import type { PhoneErrandMandate } from "../packages/protocol/src/index.ts";
+import type { CallLanguage, PhoneErrandMandate } from "../packages/protocol/src/index.ts";
 
 export type CheckStatus = "pass" | "fail" | "unverified";
 export type Check = { name: string; status: CheckStatus; detail: string };
@@ -14,7 +14,7 @@ export type Check = { name: string; status: CheckStatus; detail: string };
 export type CallMandate = {
   venueName: string;
   goal: string;
-  targetLanguage: "es-ES" | "en";
+  targetLanguage: CallLanguage;
   mandate: PhoneErrandMandate;
   /** What the caller already knew from an earlier call, including anything the owner accepted. */
   background?: string;

@@ -1,11 +1,11 @@
-import { resolveVoiceLocale, type VoiceLocale } from "@overseer/protocol";
+import { resolveCallLanguage, type CallLanguage } from "@overseer/protocol";
 
 /**
  * GPT-Live can garble a code it reads from a block of digits: `00745218` came out as "007451218",
  * while its own transcript still showed the right number. Read from words, it says every digit.
  */
 const SPOKEN: Record<
-  VoiceLocale,
+  CallLanguage,
   { label: string; words: Record<string, string>; spelled: (name: string, word: string) => string }
 > = {
   en: {
@@ -53,6 +53,30 @@ const SPOKEN: Record<
       ),
     },
   },
+  "it-IT": {
+    label: "si dice così",
+    spelled: (name, word) => `${name} come ${word}`,
+    words: {
+      "0": "zero",
+      "1": "uno",
+      "2": "due",
+      "3": "tre",
+      "4": "quattro",
+      "5": "cinque",
+      "6": "sei",
+      "7": "sette",
+      "8": "otto",
+      "9": "nove",
+      "-": "trattino",
+      "+": "più",
+      "/": "barra",
+      ...Object.fromEntries(
+        "A a,B bi,C ci,D di,E e,F effe,G gi,H acca,I i,J i lunga,K kappa,L elle,M emme,N enne,O o,P pi,Q cu,R erre,S esse,T ti,U u,V vu,W doppia vu,X ics,Y ipsilon,Z zeta"
+          .split(",")
+          .map((entry) => [entry[0]!, entry.slice(2)]),
+      ),
+    },
+  },
 };
 
 /** The names of the letters in Spanish: "eme" is M. In English her transcript writes the letter. */
@@ -69,12 +93,16 @@ const plainLetter = (letter: string) => letter.normalize("NFD")[0]!;
  * A word for each letter that a phone line turns into another: said bare, GTC came out as GPC and
  * MNF as MNS. With its word beside it, the letter survives even when its own name does not.
  */
-const LETTER_WORDS: Record<VoiceLocale, Map<string, string>> = {
+const LETTER_WORDS: Record<CallLanguage, Map<string, string>> = {
   en: byInitial(
     "Bravo Charlie Delta Echo Foxtrot Golf Mike November Papa Sierra Tango Victor Zulu",
   ),
   "es-ES": byInitial(
     "Barcelona Cáceres Dinamarca España Francia Granada Kilo Madrid Navarra París Sevilla Toledo Valencia Washington",
+  ),
+  // The cities every Italian spells with.
+  "it-IT": byInitial(
+    "Bologna Como Domodossola Empoli Firenze Genova Milano Napoli Palermo Savona Torino Venezia",
   ),
 };
 
@@ -83,12 +111,15 @@ const LETTER_WORDS: Record<VoiceLocale, Map<string, string>> = {
  * "H for Bravo", and "K, P for Papa" as "K for Papa". So a code that is mostly letters has a word
  * for each of them.
  */
-const OTHER_WORDS: Record<VoiceLocale, Map<string, string>> = {
+const OTHER_WORDS: Record<CallLanguage, Map<string, string>> = {
   en: byInitial(
     "Alpha Hotel India Juliet Kilo Lima Oscar Quebec Romeo Uniform Whiskey X-ray Yankee",
   ),
   "es-ES": byInitial(
     "Ávila Huelva Italia Jaén Lugo Oviedo Quito Roma Uruguay Xilófono Yate Zaragoza",
+  ),
+  "it-IT": byInitial(
+    "Ancona Hotel Imola Jolly Kursaal Livorno Otranto Quarto Roma Udine Washington Xilofono York Zara",
   ),
 };
 
@@ -163,7 +194,7 @@ function isCode(token: string): boolean {
 }
 
 /** A group as it is said. A letter with its word stands on its own: "five, B for Bravo". */
-function aloud(group: string, locale: VoiceLocale, lettered: boolean): string {
+function aloud(group: string, locale: CallLanguage, lettered: boolean): string {
   const { words, spelled } = SPOKEN[locale];
   let said = "";
   let apart = false;
@@ -180,8 +211,8 @@ function aloud(group: string, locale: VoiceLocale, lettered: boolean): string {
 }
 
 /** `text` with the exact words for each code beside it. Prices, sizes, dates and links are left alone. */
-export function withSpokenCodes(text: string, language?: VoiceLocale): string {
-  const locale = resolveVoiceLocale(language);
+export function withSpokenCodes(text: string, language?: CallLanguage): string {
+  const locale = resolveCallLanguage(language);
   return text.replaceAll(TOKENS, (match, code: string | undefined, at: number) =>
     code && isCode(code) ? withWords(text, at, code, code, locale) : match,
   );
@@ -194,7 +225,7 @@ export function withSpokenCodes(text: string, language?: VoiceLocale): string {
 export function withMarkedCodes(
   text: string,
   codes: readonly string[],
-  language?: VoiceLocale,
+  language?: CallLanguage,
 ): string {
   // A sign without a name would be left out, and the words would then be another code.
   const signs = new Map(
@@ -206,7 +237,7 @@ export function withMarkedCodes(
     }),
   );
   if (!signs.size) return text;
-  const locale = resolveVoiceLocale(language);
+  const locale = resolveCallLanguage(language);
   // The longest first, so that a code inside another one does not cut it in two.
   const written = [...signs.keys()]
     .toSorted((a, b) => b.length - a.length)
@@ -228,7 +259,7 @@ function withWords(
   at: number,
   code: string,
   signs: string,
-  locale: VoiceLocale,
+  locale: CallLanguage,
 ): string {
   const { label } = SPOKEN[locale];
   if (text.startsWith(` (${label}: `, at + code.length)) return code;

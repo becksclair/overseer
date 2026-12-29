@@ -366,6 +366,7 @@ describe("control service", () => {
             { id: "voice_6b249545b0e881918315b31f2c7ba90b", label: "Norte Clara" },
           ],
         }),
+        expect.objectContaining({ id: "renata-public", revision: 1, audience: "public" }),
         expect.objectContaining({
           id: "sky",
           revision: 21,

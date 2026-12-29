@@ -1,4 +1,8 @@
-import type { PhoneErrandMandate, PhoneErrandPolicy } from "@overseer/protocol";
+import type {
+  CallLanguageCatalog,
+  PhoneErrandMandate,
+  PhoneErrandPolicy,
+} from "@overseer/protocol";
 import type { ActionDetails } from "./action-review.ts";
 import type { OutboundCallBrief } from "./outbound-errand.ts";
 import { formatPolicyPromptConstraints } from "./phone-errand-policy.ts";
@@ -16,6 +20,12 @@ const ASKED: Record<NonNullable<PhoneErrandMandate["requested"]>[number], string
 const COMMITMENTS: Record<NonNullable<PhoneErrandPolicy["permittedActions"]>[number], string> = {
   purchase: "a purchase",
   booking: "a booking",
+};
+
+const LANGUAGE_NAMES: CallLanguageCatalog<string> = {
+  en: "English",
+  "es-ES": "Spanish",
+  "it-IT": "Italian",
 };
 
 const euros = (amount: number) =>
@@ -129,7 +139,7 @@ export function errandCard(
     "Latest time for their call back":
       callbackDeadlineAt &&
       moment(callbackDeadlineAt, businessHoursWindow && knownZone(businessHoursWindow.timezone)),
-    Speaks: `${brief.targetLanguage === "es-ES" ? "Spanish" : "English"}, as ${brief.personaDisplayName}`,
+    Speaks: `${LANGUAGE_NAMES[brief.targetLanguage]}, as ${brief.personaDisplayName}`,
   };
   return Object.entries(lines).flatMap(([label, value]) => (value ? { label, value } : []));
 }

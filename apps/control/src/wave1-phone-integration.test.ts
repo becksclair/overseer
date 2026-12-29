@@ -1197,6 +1197,34 @@ describe("Wave 1 phone end-to-end integration", () => {
       } finally {
         kate.socket.close();
       }
+
+      // 4. Renata (it-IT), with the same tools and what she may do with them, in each direction.
+      setPhoneLinePersona(fixture.ledger, "renata-public");
+      for (const callDirection of ["inbound", "outbound"] as const) {
+        const renataSessionId = `wave1-renata-${callDirection}`;
+        const renata = await openPhoneSession(fixture, renataSessionId, {
+          sessionChannel: "phone_call",
+          callerNumber: "+390550000000",
+          callDirection,
+        });
+        try {
+          const { persona } = fixture.realtime.created.at(-1)!;
+          expect(persona.language).toBe("it-IT");
+          const { operator } = fixture.runtime.operatorPersonaSnapshot(renataSessionId).effective;
+          for (const rules of [persona.effectiveLiveInstructions, operator]) {
+            expect(rules).toContain("Cosa puoi consultare");
+            expect(rules).toContain("delega il salvataggio in PA Calendar");
+            expect(rules.includes("I codici usa e getta")).toBe(callDirection === "inbound");
+            expect(rules).not.toContain(PASSPHRASE);
+          }
+          const tools = inspectOperatorBinding(fixture, renataSessionId, renata);
+          expect(toolNames(tools!)).toEqual(
+            expect.arrayContaining(["phone_calendar_list", "public_web_search"]),
+          );
+        } finally {
+          renata.socket.close();
+        }
+      }
     } finally {
       await fixture.close();
     }

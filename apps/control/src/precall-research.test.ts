@@ -710,6 +710,54 @@ describe("runFastPreCallResearch", () => {
     }
   });
 
+  test.each([
+    ["Places, against two sites", "places"],
+    ["an old saved note, against Places", "note"],
+  ] as const)("an Italian premium number is kept as evidence from %s", async (_case, from) => {
+    const fixedNow = new Date("2026-12-19T12:00:00.000Z");
+    const venueName = "Officina Fittizia Aurora";
+    const premium = "+39892018";
+    const other = from === "places" ? "+34910000001" : "+390600000000";
+    const store = await configureObsidianBusinessStore(await makeTempVault(), () => {}, {
+      now: () => fixedNow,
+    });
+    try {
+      if (from === "note")
+        await store!.upsertBusinessNote({
+          writeAuthority: OBSIDIAN_WRITE_AUTHORITY,
+          businessName: venueName,
+          category: "Repairs & Services",
+          verifiedDetails: {
+            phoneNumber: { value: premium, observedAt: "2024-01-15", verifiedBy: "owner_note" },
+          },
+        });
+      const hit = { venueName, snippet: venueName, observedAt: "2026-12-19" };
+      const res = await runFastPreCallResearch(
+        { goal: `Call ${venueName} about brakes`, venueName, forceFreshLookup: true },
+        {
+          obsidianStore: store,
+          sources: {
+            places: async () => [{ ...hit, phoneNumber: from === "places" ? premium : other }],
+            public_web: async () =>
+              from === "places"
+                ? ["uno.example.es", "dos.example.com"].map((host) => ({
+                    snippet: venueName,
+                    url: `https://${host}/a`,
+                    phoneNumber: other,
+                  }))
+                : [],
+          },
+          now: () => fixedNow,
+        },
+      );
+      expect(res.phoneNumber?.value).toBe(other);
+      expect(res.listedUnderAnotherNumber).toBe(true);
+      expect(JSON.stringify(res)).not.toContain(premium);
+    } finally {
+      store![Symbol.dispose]();
+    }
+  });
+
   test("regression S3/Bugbot-4989528799: public_web fails closed without concrete venue tokens", async () => {
     const fixedNow = new Date("2026-12-19T12:00:00.000Z");
     let webCalls = 0;
