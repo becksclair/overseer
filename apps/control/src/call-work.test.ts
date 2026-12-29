@@ -1399,9 +1399,9 @@ async function callsOff(
   before?: (line: Awaited<ReturnType<typeof setup>>) => Promise<void>,
 ) {
   const line = await setup({
-    ...options,
     judgeCallback: async () => ({ verdict: "declined", commitment: "none", evidence: 0 }),
     readBooking: async () => ({ appointment: "none" }),
+    ...options,
   });
   await before?.(line);
   const errand = {
@@ -1536,4 +1536,23 @@ test("a slow look does not hold up the report of a call back, and is told of aft
   await until(() => told().length > 0);
   expect(told()).toEqual([expect.stringContaining(TAKEN_OUT)]);
   expect(told()[0]).toStartWith("Call to Harbour yard");
+});
+
+test("what an earlier caller said matches no later caller to an open errand", async () => {
+  const { work, back, rings } = await callsOff({
+    // They will ring again, so the errand stays open.
+    judgeCallback: async () => ({ verdict: "callback", commitment: "none", evidence: 0 }),
+  });
+  const matches = async (call: typeof back, isMatched: boolean) => {
+    const before = work.exchange().length;
+    const found: Call = ["match_pending_callback", { venueName: "Harbour yard" }];
+    await call.ask("They ask about their call.", [found, { says: "I will pass it on." }]);
+    const heard = work.exchange().slice(before).join("\n");
+    expect(/matched\\+":(true|false)/u.exec(heard)?.[1]).toBe(String(isMatched));
+  };
+  await matches(back, true);
+  await back.hangUp();
+  const other = await rings("inbound", "+34600555666");
+  other.says("user", "Is anybody there?", 2_000);
+  await matches(other, false);
 });

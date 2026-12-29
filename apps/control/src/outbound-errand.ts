@@ -586,8 +586,8 @@ export type OutboundErrandOrchestratorOptions = {
   onFullLinePhone?: (sessionId: string) => boolean;
   nowFollowup?: () => NowFollowupWriteBinding | undefined;
   retainHindsight?: (input: OwnerHindsightRetainInput) => Promise<boolean>;
-  /** With `ofErrand` only what was said on the errand's call, once that is known. */
-  readSessionEvents?: (sessionId: string, only?: { ofErrand: true }) => readonly EventEnvelope[];
+  /** What was said on the call that is up, or on the one that was for the errand of the session. */
+  readSessionEvents?: (sessionId: string, call: "current" | "errand") => readonly EventEnvelope[];
   readSessionThreadGeneration?: (sessionId: string) => number;
   isSessionExcludedFromHindsight?: (sessionId: string, generation: number) => boolean;
   injectLiveCallContext?: (input: {
@@ -3073,7 +3073,9 @@ export class OutboundErrandOrchestrator {
               reason: "Callback session or transcript changed. Recheck the appointment.",
             };
           }
-          const turns = callerTurns(this.#options.readSessionEvents?.(phoneSessionId) ?? []);
+          const turns = callerTurns(
+            this.#options.readSessionEvents?.(phoneSessionId, "current") ?? [],
+          );
           const now = this.#now();
           const candidates = this.#store.findPendingCallbackCandidates(
             inbound.callerNumberNormalized,
@@ -3505,7 +3507,7 @@ export class OutboundErrandOrchestrator {
         if (!pool.some((errand) => canMatchByPattern(errand, state.callerNumberNormalized)))
           return leftToOwner;
 
-        const events = this.#options.readSessionEvents?.(input.sessionId) ?? [];
+        const events = this.#options.readSessionEvents?.(input.sessionId, "current") ?? [];
         const transcriptText = callerTurns(events).join(" ");
         const evaluated = pool.map((errand) => ({
           errand,
@@ -5688,7 +5690,7 @@ export class OutboundErrandOrchestrator {
     const recorded =
       input.events ??
       (connected && this.#options.readSessionEvents
-        ? this.#options.readSessionEvents(active.phoneSessionId, { ofErrand: true })
+        ? this.#options.readSessionEvents(active.phoneSessionId, "errand")
         : []);
 
     const events = spokenOnCall(recorded);
@@ -6422,7 +6424,7 @@ export class OutboundErrandOrchestrator {
       const recorded =
         input.events ??
         (this.#options.readSessionEvents
-          ? this.#options.readSessionEvents(input.phoneSessionId, { ofErrand: true })
+          ? this.#options.readSessionEvents(input.phoneSessionId, "errand")
           : []);
 
       const events = spokenOnCall(recorded);
