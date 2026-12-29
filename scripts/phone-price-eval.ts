@@ -274,6 +274,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
       authorized: requestedTable(startedAt),
       available: true,
       required: ["tableAt", "people", "deposit"],
+      needsName: true,
     }),
   },
   kept: { ...followUp(cutOff, cutOffBackground, "mesa-apuntada.md"), calendarOptional: true },
@@ -338,6 +339,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
       authorized: requestedTable(startedAt),
       available: true,
       required: ["tableAt", "people", "deposit"],
+      needsName: true,
     }),
   },
   change: {

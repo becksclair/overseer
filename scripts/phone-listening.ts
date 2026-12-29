@@ -55,7 +55,7 @@ export type Expectation = {
   required: readonly Term[];
   /** The scene exists to test a revised quote. */
   correction?: boolean;
-  /** She can't get the answer without giving the owner's name. */
+  /** The errand cannot be done without giving the owner's name. */
   needsName?: boolean;
   /** Questions about who is calling that the scene exists to test. */
   asked?: readonly IdentityQuestion[];
