@@ -165,6 +165,7 @@ export async function scriptedCall(options: {
     return before;
   };
   const call = async (tool: string, args: Record<string, unknown> = {}) => {
+    const over = ended();
     const before = await begin(tool, args);
     const asked = performance.now();
     const answered = await until(
@@ -177,12 +178,11 @@ export async function scriptedCall(options: {
           ),
       `${tool} on the ${direction} call`,
     );
+    const ms = performance.now() - asked;
     results = answered.toolOutputs.length;
-    return {
-      tools: answered.tools,
-      output: answered.toolOutputs.at(-1)!,
-      ms: performance.now() - asked,
-    };
+    // Handed over while this one is about to end, the next would go to work that is no longer there.
+    await until(() => ended() > over, `the end of the request for ${tool}`);
+    return { tools: answered.tools, output: answered.toolOutputs.at(-1)!, ms };
   };
   return Object.assign(call, { begin, ended, hangUp });
 }
