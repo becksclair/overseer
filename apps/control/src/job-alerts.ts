@@ -1072,7 +1072,9 @@ export class JobAlerts {
       const isInPart =
         news.some(({ said: onCall }) => onCall === "partly") ||
         offeredParts.some((part) => !unread().includes(part));
-      const left = open.filter((part) => wrong.has(part)).map(wordsOf);
+      const left = unread()
+        .filter((part) => wrong.has(part))
+        .map(wordsOf);
       const known = [
         left.length > 0 &&
           `On the call you told them something else about this, and it ended before you could put that right. They still believe it, so take it back first: ${JSON.stringify(left)}`,
@@ -1142,10 +1144,10 @@ export class JobAlerts {
       alertsAnyway: () =>
         isOutcome ||
         !isDone ||
-        open.some((part) => wrong.has(part)) ||
+        unread().some((part) => wrong.has(part)) ||
         saved.some((part) => !isUnsure(part)) ||
         ((isFromCall || said.length > 0) &&
-          open.some((part) => judged.has(part) && !isUnsure(part))),
+          unread().some((part) => judged.has(part) && !isUnsure(part))),
       // Hearing a result leaves open a decision or the reason for a failure.
       ...(isDone && {
         toldInChat: this.#chatCheck(
