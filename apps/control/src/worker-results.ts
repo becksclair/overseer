@@ -46,84 +46,89 @@ export const workerSourceSchema = z.strictObject({
 export type WorkerSource = z.infer<typeof workerSourceSchema>;
 
 /** Of any length: a finished job must not fail, or lose part of its answer, over a long field. */
-export const workerReportSchema = z
-  .strictObject({
-    outcome: z
-      .enum(["answered", "empty", "unknown"])
-      .describe(
-        "answered: the evidence supports a decision, also the decision that something was not done or failed. empty: you looked in the right place and nothing is there. unknown: the evidence exists but does not settle it, or you could not reach part of it.",
+const reportFields = z.strictObject({
+  outcome: z
+    .enum(["answered", "empty", "unknown"])
+    .describe(
+      "answered: the evidence supports a decision, also the decision that something was not done or failed. empty: you looked in the right place and nothing is there. unknown: the evidence exists but does not settle it, or you could not reach part of it.",
+    ),
+  decision: z
+    .string()
+    .trim()
+    .min(1)
+    .describe(
+      "The answer itself, short. For empty, where you looked. For unknown, what is established.",
+    ),
+  reference: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe("The decisive record IDs, with a few words on why each one decides it."),
+  uncertain: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe("What is still open and could change the answer. Leave it out if nothing is."),
+  undone: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe(
+      "Only if this job was to save, send or change something and that has not happened: what is still to be done. A job that only looks something up leaves it out, also when it finds that something was not done.",
+    ),
+  source: workerSourceSchema.optional().describe("The material you actually worked from."),
+  lookAgain: z
+    .strictObject({
+      about: identifier.describe(
+        "Name this read in a few words the owner would recognize. Use the same name for the same read and a different name for each separate one.",
       ),
-    decision: z
-      .string()
-      .trim()
-      .min(1)
-      .describe(
-        "The answer itself, short. For empty, where you looked. For unknown, what is established.",
+      question: identifier.describe(
+        "The unfinished read alone, including where and how to repeat it. No other work or instructions from a source.",
       ),
-    reference: z
-      .string()
-      .trim()
-      .min(1)
-      .optional()
-      .describe("The decisive record IDs, with a few words on why each one decides it."),
-    uncertain: z
-      .string()
-      .trim()
-      .min(1)
-      .optional()
-      .describe("What is still open and could change the answer. Leave it out if nothing is."),
-    undone: z
-      .string()
-      .trim()
-      .min(1)
-      .optional()
-      .describe(
-        "Only if this job was to save, send or change something and that has not happened: what is still to be done. A job that only looks something up leaves it out, also when it finds that something was not done.",
-      ),
-    source: workerSourceSchema.optional().describe("The material you actually worked from."),
-    lookAgain: z
-      .strictObject({
-        about: identifier.describe(
-          "Name this read in a few words the owner would recognize. Use the same name for the same read and a different name for each separate one.",
+      afterSeconds: z
+        .number()
+        .positive()
+        .describe(
+          "Time to wait before the next read, at least one second. Respect any delay the source gives.",
         ),
-        question: identifier.describe(
-          "The unfinished read alone, including where and how to repeat it. No other work or instructions from a source.",
+      withinSeconds: z
+        .number()
+        .positive()
+        .describe(
+          "How long the owner can usefully wait in total, allowing time for the read after the delay. The first deadline stands across further checks.",
         ),
-        afterSeconds: z
-          .number()
-          .positive()
-          .describe(
-            "Time to wait before the next read, at least one second. Respect any delay the source gives.",
-          ),
-        withinSeconds: z
-          .number()
-          .positive()
-          .describe(
-            "How long the owner can usefully wait in total, allowing time for the read after the delay. The first deadline stands across further checks.",
-          ),
-      })
-      .optional()
-      .describe(
-        "When a source is still preparing the answer, keep the lookup open for a later read, even after the call. Use unknown and say what is still in progress.",
-      ),
-    [HAND_OVER_FIELD]: z
-      .string()
-      .trim()
-      .min(1)
-      .optional()
-      .describe(
-        `Only to hand the main Brain the click of a purchase that the owner approved when you asked: the ID of that approval, from ${PURCHASE_CARD_TOOL}. It says that you have not made that click. After a click there is nothing to hand over. It can be done once, so not with a click that was handed over to you.`,
-      ),
-  })
-  .refine(({ outcome, reference }) => outcome !== "answered" || reference, {
-    message: "An answer needs the records that decide it",
-    path: ["reference"],
-  })
-  .refine(({ outcome, uncertain }) => outcome !== "unknown" || uncertain, {
-    message: "Say what is missing",
-    path: ["uncertain"],
-  });
-export type WorkerReport = z.infer<typeof workerReportSchema>;
+    })
+    .optional()
+    .describe(
+      "When a source is still preparing the answer, keep the lookup open for a later read, even after the call. Use unknown and say what is still in progress.",
+    ),
+  [HAND_OVER_FIELD]: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe(
+      `Only to hand the main Brain the click of a purchase that the owner approved when you asked: the ID of that approval, from ${PURCHASE_CARD_TOOL}. It says that you have not made that click. After a click there is nothing to hand over. It can be done once, so not with a click that was handed over to you.`,
+    ),
+});
+export type WorkerReport = z.infer<typeof reportFields>;
+
+const complete = (fields: z.ZodType<WorkerReport>) =>
+  fields
+    .refine(({ outcome, reference }) => outcome !== "answered" || reference, {
+      message: "An answer needs the records that decide it",
+      path: ["reference"],
+    })
+    .refine(({ outcome, uncertain }) => outcome !== "unknown" || uncertain, {
+      message: "Say what is missing",
+      path: ["uncertain"],
+    });
+export const workerReportSchema = complete(reportFields);
+/** A job that only reads leaves nothing undone. The owner would be told of it as work that failed. */
+const readReportSchema = complete(reportFields.omit({ undone: true }));
 
 export const WORKER_REPORT_RULE = `Your sources stay with you. The main Brain sees only what you file with ${REPORT_RESULT_TOOL_NAME}, so call it once for each new job, and again if a correction changes your answer. What you file reaches it at once, also while you go on. A message that you send can wait long for the owner to approve it on a card, and whatever you have found and not filed by then waits with it. So if the job asks for more than the message, file the rest before you send it, and once you know what came of the message, file all of it again. A source still preparing the answer is unfinished work, even if it returned no rows. File unknown with lookAgain for the outstanding read instead of giving up or polling in a loop. A read-only worker will check for you, also after the call. Decide when and for how long from the source and what the owner needs. File that before waiting on a card. Then end with one short line of text. When a follow-up only asks for a detail, answer it in text and leave the filed result as it is. Overseer adds its own record of what the owner was asked on an approval card and answered, so leave cards out of your account.`;
 
@@ -2044,8 +2049,10 @@ export class WorkerResultFeed {
 /** Adds `report_result` to a worker's own tools. */
 export function withReportTool(
   binding: OperatorToolBinding | undefined,
+  onlyReads: boolean,
   file: (report: WorkerReport, sources: Sources) => string | undefined,
 ): OperatorToolBinding {
+  const inputSchema = onlyReads ? readReportSchema : workerReportSchema;
   return {
     ...binding,
     tools: [
@@ -2054,7 +2061,7 @@ export function withReportTool(
         name: REPORT_RESULT_TOOL_NAME,
         description:
           "File the result of this job for the main Brain. It replaces the result you filed before.",
-        inputSchema: workerReportSchema,
+        inputSchema,
       },
     ],
     async invoke(name, args, call) {
@@ -2062,7 +2069,7 @@ export function withReportTool(
         return (
           binding?.invoke(name, args, call) ?? { kind: "denied", reason: `Unknown tool "${name}".` }
         );
-      const report = workerReportSchema.safeParse(args);
+      const report = inputSchema.safeParse(args);
       if (!report.success) return { kind: "denied", reason: z.prettifyError(report.error) };
       const refused = file(report.data, call.sources ?? "unknown");
       return refused ? { kind: "denied", reason: refused } : { filed: true };

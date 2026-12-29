@@ -674,7 +674,7 @@ const forWorker = (authorize: PortableMcpCallAuthorization | undefined, asked?: 
 
 /** It goes with each job that only reads. The worker can be given another one later. */
 const JOB_ONLY_READS =
-  "This job only reads. Every tool that could change or send something is refused to you: report what you found, and what would still have to be done.";
+  "This job only reads. Every tool that could change or send something is refused to you: report what you found.";
 const MAY_DO_MORE =
   "Your earlier job only read. This one may also save, send or change what it asks for.";
 
@@ -3763,7 +3763,7 @@ export class BrainSubagentCoordinator {
     const tools =
       runId === undefined
         ? own
-        : withReportTool(own, (report, read) => {
+        : withReportTool(own, live.readsOnly, (report, read) => {
             if (live.activeAbort !== abort || live.closing) return "This turn is over.";
             if (live.look?.also.isOver) return LOOK_FILED.reason;
             const { [HAND_OVER_FIELD]: approvalId, ...result } = report;

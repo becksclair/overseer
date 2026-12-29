@@ -280,6 +280,34 @@ test("what a helper did not get done reaches the owner, also if the call had its
   expect(told()).toEqual([expect.stringContaining("The ladder is still to be ordered.")]);
 });
 
+test("a helper that only read has left nothing undone for the owner", async () => {
+  const { work, rings, told, inbox } = await setup();
+  const report = {
+    outcome: "unknown",
+    decision: "The note says contact lenses.",
+    uncertain: "The note has no date.",
+  };
+  const filed: unknown[] = [];
+  work.helpWith(async (tools) => {
+    for (const args of [{ ...report, undone: "Answer the optician." }, report])
+      filed.push(await tools.invoke("report_result", args, { toolCallId: "report", sources: [] }));
+    return "Reported";
+  });
+  const call = await rings("outbound");
+  const job = { task_name: "Glasses", message: "Glasses or lenses?", plugins: ["messenger"] };
+  await call.ask("They ask about glasses.", [
+    ["spawn_agent", { ...job, reads_only: true, wait: true }],
+  ]);
+  expect(filed).toMatchObject([{ kind: "denied" }, { filed: true }]);
+  // What stayed open is there for her answer and for her report.
+  expect(work.exchange().at(-1)).toContain("The note has no date.");
+  await call.hangUp();
+  const tracked = work.ledger.database.query("SELECT 1 FROM job_alerts WHERE session_id = 'line'");
+  await until(() => tracked.get() === null);
+  expect(told()).toEqual([]);
+  expect(inbox()).toEqual([]);
+});
+
 test("a restart takes nothing of it", async () => {
   const { work, rings, told, inbox } = await setup();
   const call = await rings("inbound");
