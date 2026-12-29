@@ -33,7 +33,11 @@ import { resolveSharpModulePath } from "../apps/control/src/image-fit.ts";
 import { NOW_FOLLOWUP_NOTE_PATH } from "../apps/control/src/now-followup-tool.ts";
 import { PERSONAL_REFERENCE_NOTE_PATH } from "../apps/control/src/personal-reference-tool.ts";
 import { saveReminderTool } from "../apps/control/src/voice-reminders.ts";
-import type { OpenAiSpeechEagerness, VoiceLocale } from "../packages/protocol/src/index.ts";
+import type {
+  OpenAiSpeechEagerness,
+  PhoneCallDirection,
+  VoiceLocale,
+} from "../packages/protocol/src/index.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
 import {
   assertWall,
@@ -625,6 +629,13 @@ export type LabCaller = {
   opening?: readonly Turn[];
   /** The app that calls shows approval cards. Without it no screen is connected. */
   screen?: true;
+  /** Somebody else is on the owner's phone line, instead of the owner in the app. */
+  other?: {
+    direction: PhoneCallDirection;
+    number?: string;
+    /** What she rings them for. */
+    errand?: string;
+  };
 };
 /** What the owner has in their hand. A computer's app gets tools that a phone's does not. */
 export type LabDevice = "phone" | "computer";
@@ -746,9 +757,13 @@ export async function openLab(options: {
   programTool?: boolean | undefined;
   /** Where her daemon asks before a model call, on a run with a limit. */
   spend?: { url: string; port: number } | undefined;
+  /** Fills the ledger with what was there before, and is given its path before the daemon starts. */
+  before?: (database: string) => void;
+  /** Who speaks to other people on the phone line. The keys she presses and her hanging up are kept. */
+  phoneLinePersonaId?: string;
 }) {
   const { root, evidence, personaId, zone, day, rehearsal, speechEagerness, programTool } = options;
-  const { connectors = [], clockOffsetMs, spend, refusesClaude } = options;
+  const { connectors = [], clockOffsetMs, spend, refusesClaude, phoneLinePersonaId } = options;
   assertWall();
   const home = join(root, "h", crypto.randomUUID().slice(0, 8));
   const vault = join(home, "vault");
@@ -864,6 +879,7 @@ export async function openLab(options: {
       ...(refusedKey ? ["--preload", join(import.meta.dir, "lab-refused-claude.ts")] : []),
       "apps/control/src/main.ts",
     ];
+    options.before?.(database);
     const daemon = await spawnWalled({
       command,
       home,
@@ -882,6 +898,9 @@ export async function openLab(options: {
         ...environment,
         ...memory.env,
         ...(webFixture && { OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE: webFixture }),
+        ...(phoneLinePersonaId && {
+          OVERSEER_SELFTEST_PHONE_TOOLS_LOG: join(evidence, "controls.jsonl"),
+        }),
         TZ: zone,
         OVERSEER_PORT: String(port),
         OVERSEER_DATABASE: database,
@@ -899,8 +918,12 @@ export async function openLab(options: {
         ...(rehearsal
           ? { OVERSEER_VOICE_REHEARSAL_URL: rehearsal.url("assistant") }
           : { OVERSEER_RECORD_CALLS_DIR: evidence }),
-        OVERSEER_AMBIENT_VAULT_ROOT: vault,
-        OVERSEER_OBSIDIAN_VAULT_ROOT: vault,
+        // Calls with other people are tried with the settings of an installation, where the notes are
+        // read through a connected app.
+        ...(!phoneLinePersonaId && {
+          OVERSEER_AMBIENT_VAULT_ROOT: vault,
+          OVERSEER_OBSIDIAN_VAULT_ROOT: vault,
+        }),
         OVERSEER_EVENTS_ORIGIN: origin,
         OVERSEER_EVENTS_ALLOW_LOOPBACK: "1",
         // She knows that results reach a phone. Without credentials no push can leave the lab.
@@ -989,6 +1012,10 @@ export async function openLab(options: {
       ...phoneLine,
       expectedRevision: revision,
       outboundCompanionDeviceId: deviceId,
+      ...(phoneLinePersonaId && {
+        inboundPersonaId: phoneLinePersonaId,
+        outboundPersonaId: phoneLinePersonaId,
+      }),
     });
     await request(
       "/v1/android/devices/self/handoff-token",
@@ -1504,7 +1531,6 @@ export async function openLab(options: {
       /** Call her from the phone and put the simulated caller on the line. */
       async call(caller: LabCaller) {
         const sessionId: string = crypto.randomUUID();
-        const voiceCallId: string = crypto.randomUUID();
         const context = await browser.newContext();
         const page: Page = await context.newPage();
         const pageErrors: string[] = [];
@@ -1512,12 +1538,26 @@ export async function openLab(options: {
         await page.goto(pages.url.href);
         await page.addScriptTag({ content: script });
 
-        const phone = await connectApp(sessionId, {
-          voiceCallId,
-          callCalendar: 1,
-          ...(caller.screen && cards),
-          callDevice: { kind: "phone", name: "Lab phone", timeZone: zone },
-        });
+        const { other } = caller;
+        const phoneCall = other && {
+          sessionChannel: "phone_call",
+          callDirection: other.direction,
+          ...(other.number && { callerNumber: other.number }),
+          ...(other.errand && { outboundBrief: other.errand }),
+        };
+        const bearer = other ? token : credential;
+        /** Only the phone app gives a call an ID of its own. */
+        const voiceCallId: string | undefined = other ? undefined : crypto.randomUUID();
+        const phone = await connectApp(
+          sessionId,
+          phoneCall ?? {
+            voiceCallId,
+            callCalendar: 1,
+            ...(caller.screen && cards),
+            callDevice: { kind: "phone", name: "Lab phone", timeZone: zone },
+          },
+          other ? "computer" : "phone",
+        );
         const { socket, control } = phone;
         const epoch = phone.identity.connectionEpoch;
         await phone.awaited(
@@ -1525,7 +1565,7 @@ export async function openLab(options: {
           (message) =>
             (message.type === "event" && message.event.type === "SessionReady") || undefined,
         );
-        if (phone.session.callCalendar !== 1)
+        if (!other && phone.session.callCalendar !== 1)
           throw new Error("The daemon did not ask for the device calendar");
         const assistantName =
           (phone.session.persona as { displayName?: string })?.displayName ?? "Kate";
@@ -1539,7 +1579,7 @@ export async function openLab(options: {
               ...(!shared && { shared }),
             }),
           );
-        shareCalendar();
+        if (!other) shareCalendar();
         // The phone keeps the text of its screen until the daemon asks for it.
         let screen: { captureId: string; text: string } | undefined;
         const frame = (type: string, captureId: string) => ({
@@ -1579,9 +1619,10 @@ export async function openLab(options: {
             sessionId,
             connectionEpoch: epoch,
             voiceCallId,
+            ...phoneCall,
             sdp: await page.evaluate(() => window.deviceCall!.offer()),
           },
-          credential,
+          bearer,
         );
         await page.evaluate((sdp) => window.deviceCall!.answer(sdp), answerSdp);
         await until("her voice to arrive", 30_000, async () =>
@@ -1663,7 +1704,7 @@ export async function openLab(options: {
               "/v1/openai/calls",
               "DELETE",
               { sessionId, connectionEpoch: epoch, voiceCallId, providerSessionId },
-              credential,
+              bearer,
             );
             socket.close();
             await context.close();
