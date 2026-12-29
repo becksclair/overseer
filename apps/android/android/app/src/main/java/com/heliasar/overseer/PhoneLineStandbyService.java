@@ -49,7 +49,10 @@ public final class PhoneLineStandbyService extends Service {
         PhoneLineStandbyService current = running;
         if (!needed) {
             // One that is still starting has to reach startForeground first and then checks again.
-            if (current != null) current.stopSelf();
+            if (current == null) return;
+            // Its end takes a moment. If the line comes back meanwhile, a new one has to start.
+            running = null;
+            current.stopSelf();
             return;
         }
         if (current != null) return;

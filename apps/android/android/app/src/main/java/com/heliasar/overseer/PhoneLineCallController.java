@@ -490,6 +490,7 @@ final class PhoneLineCallController {
     private volatile String manualFallbackCallId;
     private volatile PhoneLineDuplexMonitor.LatencyMetricsSnapshot lastCallLatencyMetrics;
 
+    private final Object standbyLock = new Object();
     private final Object companionObserverLock = new Object();
     private IPhoneLineNativeAudioService companionShizukuService;
     private Shizuku.UserServiceArgs companionShizukuArgs;
@@ -575,12 +576,15 @@ final class PhoneLineCallController {
 
     /** Call this after anything that decides whether this phone is the full line. */
     void syncStandby() {
-        PhoneLineStandbyService.sync(appContext, PhoneLineStandbyService.isNeeded(
-            remoteDeviceRole,
-            isDialerRoleHeld(appContext),
-            SecureCredentialPlugin.hasStoredEnrollment(appContext),
-            daemonTransport.isTurnedAway()
-        ));
+        // The last look decides, also when two threads get here at once.
+        synchronized (standbyLock) {
+            PhoneLineStandbyService.sync(appContext, PhoneLineStandbyService.isNeeded(
+                remoteDeviceRole,
+                isDialerRoleHeld(appContext),
+                SecureCredentialPlugin.hasStoredEnrollment(appContext),
+                daemonTransport.isTurnedAway()
+            ));
+        }
     }
 
     private void registerShizukuBinderListeners() {
