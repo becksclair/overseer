@@ -58,6 +58,7 @@ import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { createBookingReader } from "./booking-reader.ts";
 import type { CallReader } from "./brain-reply.ts";
 import { createCallSummarizer, createIncomingCallReader } from "./call-summary.ts";
+import { createCallBackReader } from "./callback-reader.ts";
 import { BusinessCallModels } from "./business-calls.ts";
 import type { ModelAvailability } from "./worker-profiles.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
@@ -1630,6 +1631,7 @@ async function startDaemon(
     judgeErrand: createErrandJudge(decisions),
     judgeCallEnd: createCallEndJudge(decisions),
     readBooking: createBookingReader(callReader),
+    readCallBack: createCallBackReader(callReader),
     summarizeCall: createCallSummarizer(callReader),
     readIncomingCall: createIncomingCallReader(callReader),
     phoneTimeZone: phoneCalendarStartup?.timeZone,

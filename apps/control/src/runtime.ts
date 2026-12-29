@@ -1462,6 +1462,7 @@ export type OperatorRuntimeOptions = Omit<
   /** Whether a request on a phone call is only to end that call. */
   judgeCallEnd?: import("@overseer/provider-openai").CallEndJudge;
   readBooking?: import("./booking-reader.ts").BookingReader;
+  readCallBack?: import("./callback-reader.ts").CallBackReader;
   summarizeCall?: import("./call-summary.ts").CallSummarizer;
   readIncomingCall?: import("./call-summary.ts").IncomingCallReader;
   /** The zone the phone line's calendar is kept in. */
@@ -13192,6 +13193,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       researchSources: options.outboundResearchSources,
       preCallResearch: options.preCallResearch,
       readBooking: options.readBooking,
+      readCallBack: options.readCallBack,
       summarizeCall: options.summarizeCall,
       ownerLocale: sessionLocale,
       timeZone: options.phoneTimeZone,

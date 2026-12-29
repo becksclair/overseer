@@ -11,6 +11,8 @@ import {
   type PhoneLineCallCommandAck,
   type PhoneLineCallStateEvent,
 } from "@overseer/protocol";
+import type { ErrandJudge } from "@overseer/provider-openai";
+import type { CallBack } from "./callback-reader.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { renderPointerIndex } from "./context-pointers.ts";
 import { Ledger } from "./ledger.ts";
@@ -25,6 +27,7 @@ import {
   OutboundErrandOrchestrator,
   type OwnerChatDeliveryInput,
   type OwnerChatDeliveryResult,
+  type OutboundErrandOrchestratorOptions,
   type OwnerHindsightRetainInput,
 } from "./outbound-errand.ts";
 import type { CallSummarizer } from "./call-summary.ts";
@@ -2208,7 +2211,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     );
   });
 
-  test("an Italian call back settles no errand and is left for the owner", async () => {
+  test("she matches no Italian call back on the line, and one that the reader cannot place settles nothing", async () => {
     const italianPhone = "+390550000001";
     const said =
       "Sono dell'Osteria della Civetta, per la cena, ticket 35. Avremmo un tavolo domani dalle otto alle dieci, va bene?";
@@ -2221,6 +2224,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       const transcript = [makeTurnEvent("UserTurnFinal", said)];
       const orch = new OutboundErrandOrchestrator({
         judgeCallback: reviewUpdate,
+        readCallBack: async () => undefined,
         readSessionEvents: () => transcript,
         getPhoneLineSettings: () => makeSettings(),
         schedulerIntervalMs: 0,
@@ -2269,6 +2273,188 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       expect(await orch.handleInboundCallEnded(call)).toBeUndefined();
       expect(orch.getErrand("civetta")).toEqual(waiting);
     }
+  });
+
+  describe("an Italian call back, once it has been read", () => {
+    const italianPhone = "+390550000001";
+    const said = [
+      "assistant: Pronto, sono Renata Valli.",
+      "caller: Buonasera, sono quelli della Civetta. Per sabato alle otto e mezza ci siamo.",
+      "caller: Anzi, scusi, alle nove. Il tavolo è vostro, codice K7.",
+      "assistant: Alle nove, codice K7. Riferisco.",
+    ];
+    function civetta(options: Partial<OutboundErrandOrchestratorOptions> = {}) {
+      const chats: OwnerChatDeliveryInput[] = [];
+      const orch = new OutboundErrandOrchestrator({
+        judgeCallback: reviewAgreed,
+        readCallBack: async ({ errands }) =>
+          errands.find(({ venueName }) => venueName === "Osteria della Civetta")?.errand,
+        summarizeCall: async () => "The table is yours on Saturday at 21:00, code K7.",
+        getPhoneLineSettings: () => makeSettings(),
+        deliverOwnerChat: async (input) => {
+          chats.push(input);
+          return deliveredChat();
+        },
+        schedulerIntervalMs: 0,
+        ...options,
+      });
+      cleanups.push(() => orch.close());
+      for (const [errandId, venueName, normalizedPhone, goal] of [
+        ["civetta", "Osteria della Civetta", italianPhone, "Book a table for two on Saturday."],
+        ["lamp", "Bottega dei Limoni", "+390550000002", "Ask when the lamp is ready."],
+      ] as const)
+        orch.store.createErrand({
+          errandId,
+          originatingSessionId: "owner",
+          venueName,
+          normalizedPhone,
+          goal,
+          state: "awaiting_venue_callback",
+          pendingQuestion: "Is there a table?",
+          createdAt: new Date().toISOString(),
+        });
+      return {
+        orch,
+        chats,
+        items: () => orch.store.listInboxItems({ nowIso: new Date().toISOString() }),
+        async ring(callerNumber: string | null = italianPhone) {
+          const call = { phoneSessionId: "civetta-back", callerNumber };
+          orch.matchInboundCallbackContext(call);
+          return orch.handleInboundCallEnded({
+            ...call,
+            events: said.map((line) => {
+              const [role, text] = line.split(": ", 2) as [string, string];
+              return makeTurnEvent(
+                role === "caller" ? "UserTurnFinal" : "AssistantTurnFinal",
+                text,
+              );
+            }),
+          });
+        },
+      };
+    }
+
+    test.each([
+      ["from its number", italianPhone],
+      ["from a number that it never gave", "+393330000009"],
+      ["without a number", null],
+    ])("settles its errand, %s", async (_, callerNumber) => {
+      const read: CallBack[] = [];
+      const judged: Parameters<ErrandJudge>[0][] = [];
+      const summed: Parameters<CallSummarizer>[] = [];
+      const { orch, chats, items, ring } = civetta({
+        readCallBack: async (call) => {
+          read.push(call);
+          return call.errands.find(({ goal }) => goal.includes("table"))?.errand;
+        },
+        judgeCallback: async (input) => {
+          judged.push(input);
+          return reviewAgreed(input);
+        },
+        summarizeCall: async (...input) => {
+          summed.push(input);
+          return "The table is yours on Saturday at 21:00, code K7.";
+        },
+        ownerLocale: () => "es-ES",
+      });
+      const lamp = orch.getErrand("lamp");
+      expect(await ring(callerNumber)).toMatchObject({ errandId: "civetta" });
+
+      expect(orch.getErrand("civetta")).toMatchObject({
+        state: "confirmed",
+        pendingQuestion: null,
+      });
+      expect(orch.getErrand("lamp")).toEqual(lamp);
+      expect(chats).toHaveLength(1);
+      expect(chats[0]!.text).toContain("The table is yours on Saturday at 21:00, code K7.");
+      expect(items()).toMatchObject([
+        {
+          kind: "callback_update",
+          errandId: "civetta",
+          summary: expect.stringContaining("The table is yours on Saturday at 21:00, code K7."),
+          scrubbedTranscript: said.map((line) => ({ text: line.split(": ")[1] })),
+        },
+      ]);
+
+      expect(read).toHaveLength(1);
+      expect(read[0]!.turns.map(({ speaker }) => speaker)).toEqual([
+        "assistant",
+        "venue",
+        "venue",
+        "assistant",
+      ]);
+      expect(read[0]!.errands).toHaveLength(2);
+      expect(
+        read[0]!.errands.find(({ venueName }) => venueName === "Osteria della Civetta"),
+      ).toMatchObject({
+        stillOpen: "Is there a table?",
+        isItsNumber: callerNumber === italianPhone,
+      });
+      expect(judged).toMatchObject([{ onlyQuoted: true, onlyTookMessage: true }]);
+      expect(summed).toMatchObject([
+        [{ isCallBack: true, caller: "Renata Valli" }, "es-ES", "civetta-back"],
+      ]);
+    });
+
+    test("quotes the whole call if nobody could sum it up", async () => {
+      const { chats, items, ring } = civetta({
+        summarizeCall: async () => {
+          throw new Error("No summary");
+        },
+      });
+      await ring();
+      for (const text of [chats[0]!.text, items()[0]!.summary])
+        expect(text).toMatch(/otto e mezza[\s\S]+Anzi, scusi, alle nove/u);
+    });
+
+    test("reaches the owner also if the place still has no answer", async () => {
+      const { orch, chats, ring } = civetta({
+        judgeCallback: async () => ({ verdict: "callback", evidence: 1, commitment: "none" }),
+        summarizeCall: async () => "They will know tomorrow.",
+      });
+      await ring();
+      expect(orch.getErrand("civetta")?.state).toBe("awaiting_venue_callback");
+      expect(chats).toMatchObject([{ text: expect.stringContaining("They will know tomorrow.") }]);
+    });
+
+    test.each<[string, Partial<OutboundErrandOrchestratorOptions>]>([
+      ["the reader fails", { readCallBack: () => Promise.reject(new Error("No answer")) }],
+      ["the reader names an errand that is not there", { readCallBack: async () => 3 }],
+      ["the review fails", { judgeCallback: () => Promise.reject(new Error("No review")) }],
+      ["the review is not sure", { judgeCallback: async () => ({ verdict: "unverified" }) }],
+      ["nobody reviews it", { judgeCallback: undefined }],
+    ])("settles nothing and is left to the report of the call if %s", async (_, options) => {
+      const { orch, chats, items, ring } = civetta(options);
+      const waiting = ["civetta", "lamp"].map((id) => orch.getErrand(id));
+      expect(await ring()).toBeUndefined();
+      expect(["civetta", "lamp"].map((id) => orch.getErrand(id))).toEqual(waiting);
+      expect(chats).toEqual([]);
+      expect(items()).toEqual([]);
+    });
+
+    test.each(["readCallBack", "summarizeCall"] as const)(
+      "does not bring back an errand that the owner ends during %s",
+      async (step) => {
+        const [asked, answer] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+        const wait = async () => {
+          asked.resolve();
+          await answer.promise;
+        };
+        const { orch, chats, ring } = civetta(
+          step === "readCallBack"
+            ? { readCallBack: async ({ errands }) => (await wait(), errands.length) }
+            : { summarizeCall: async () => (await wait(), "The table is yours.") },
+        );
+        const over = ring();
+        await asked.promise;
+        for (const errandId of ["civetta", "lamp"])
+          orch.store.updateErrand(errandId, { state: "cancelled" });
+        answer.resolve();
+        expect(await over).toBeUndefined();
+        expect(orch.getErrand("civetta")?.state).toBe("cancelled");
+        expect(chats).toEqual([]);
+      },
+    );
   });
 
   test("an Italian errand still makes a call back ambiguous", async () => {
@@ -3710,6 +3896,13 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
     expect(liveInjections[0]!.phoneSessionId).toBe("phone-fallback-session");
     expect(liveInjections[0]!.brief).toContain("approve 80 EUR");
   });
+});
+
+const reviewAgreed: ErrandJudge = async () => ({
+  verdict: "agreed",
+  evidence: 2,
+  commitment: "made",
+  stated: { date: 1, etaOrTime: 2 },
 });
 
 async function reviewUpdate({
