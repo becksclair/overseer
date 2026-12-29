@@ -475,12 +475,13 @@ import {
   type RequestChanges,
   type ListedRequest,
   type RequestToolResult,
+  requestOver,
   stopOutcome,
   type UseTool,
   whatStands,
 } from "./request-tools.ts";
-import { isOpenRequest, isSameWork, readWork, type Work, workOfTask } from "./request-work.ts";
-import { noteReceipt, type RequestEntry, type RequestReceipt, settleReceipt } from "./requests.ts";
+import { isOpenRequest, isSameWork, type Work, workOfTask } from "./request-work.ts";
+import { notePassing, noteReceipt, type RequestEntry, settlePassing } from "./requests.ts";
 import { OperatorSlot } from "./operator-slot.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { DaemonToolTrigger } from "./daemon-tool-policy.ts";
@@ -15282,14 +15283,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const entry = ledger.requests.get(id, liveCards);
       if (!entry || !isReached(request, entry, fromOwnerLine)) return refused.unknown;
       if (isOpenRequest(entry.state)) return entry;
-      const left = whatStands(entry.made);
-      return `That request is over: ${entry.state}.${left ? ` This still stands from it: ${left}.` : ""}`;
+      return requestOver(entry.state, entry.made, doneFor(entry));
     };
     /** The words can go to another session only as far as those of a request may. */
     const isPrivateFor = ({ sessionId: at = sessionId }: RequestEntry) =>
       !mayName({ service }, sessionId, request, at !== sessionId && !fromOwnerLine);
-    const receive = (entry: RequestEntry, type: RequestReceipt["type"], to: RequestReceipt["to"]) =>
-      noteReceipt(ledger.database, entry.id, { type, to, turn });
+    /**
+     * Sends the message to some work. The receipts come first, and only an answer settles them, so
+     * that no request which the work is for loses it when nobody hears how that went.
+     */
+    async function sendWords(
+      { id }: RequestEntry,
+      others: readonly RequestEntry[],
+      to: Work,
+      type: "change" | "stop",
+      send: () => Promise<RequestToolResult>,
+    ): Promise<RequestToolResult> {
+      const ids = [id, ...others.map((other) => other.id)];
+      const passing = notePassing(ledger.database, ids, { to, turn });
+      const told = await send();
+      if (isDenied(told)) settlePassing(ledger.database, passing);
+      else if (told.status !== "unconfirmed") settlePassing(ledger.database, passing, { id, type });
+      return told;
+    }
 
     /** Passes the message on to a task, word for word. */
     async function tellTask(task: ActiveTask, entry: RequestEntry): Promise<RequestToolResult> {
@@ -15314,7 +15330,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             connectionEpoch: task.connectionEpoch,
             instruction: said,
           }).steer;
-        receive(entry, "change", { kind: "steer", id: addition.steerId });
+        noteReceipt(ledger.database, entry.id, "change", {
+          to: { kind: "steer", id: addition.steerId },
+          turn,
+        });
         return addition;
       });
       if (steer.state === "pending" && isBeforeStart(task.state))
@@ -15347,20 +15366,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           [{ kind: "session" }],
         ]);
       }
-      const outcome = await commitControl(task, {
-        type: "QuestionRespond",
-        payload: { questionId: waiting.requestId, answers: waiting.questions.map(() => [said]) },
+      return sendWords(entry, [], workOfTask(task), "change", async () => {
+        const outcome = await commitControl(task, {
+          type: "QuestionRespond",
+          payload: { questionId: waiting.requestId, answers: waiting.questions.map(() => [said]) },
+        });
+        if (outcome === "accepted")
+          return { status: "answered", note: "It has the message as the answer to its question." };
+        const isStillOpen =
+          ledger.pendingTaskRequest(task.sessionId, task.taskId)?.requestId === waiting.requestId;
+        if (isStillOpen) task.question ??= waiting;
+        return outcome === "rejected"
+          ? nothingDone("The answer was refused.")
+          : { status: "unconfirmed", note: "Nobody knows whether the work has the answer." };
       });
-      if (outcome === "accepted") {
-        receive(entry, "change", workOfTask(task));
-        return { status: "answered", note: "It has the message as the answer to its question." };
-      }
-      const isStillOpen =
-        ledger.pendingTaskRequest(task.sessionId, task.taskId)?.requestId === waiting.requestId;
-      if (isStillOpen) task.question ??= waiting;
-      return outcome === "rejected"
-        ? nothingDone("The answer was refused.")
-        : { status: "unconfirmed", note: "Nobody knows whether the work has the answer." };
     }
 
     /** Passes the message on to a helper or a coding job, as this request itself could. */
@@ -15372,7 +15391,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     ): Promise<RequestToolResult> {
       const others = alsoFor(work, entry);
       const isHelper = work.kind === "helper";
-      const hasCard = isHelper && readWork(ledger.database, work)?.state === "waiting";
+      const hasCard = isHelper && options.brainSubagents?.hasOpenCard(work.id) === true;
       // A message interrupts a helper, which takes away a card that can be the other request's.
       if (others.length > 0 && hasCard)
         return nothingDone(
@@ -15388,26 +15407,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         .filter(Boolean)
         .join("\n\n");
 
-      // Noted before it goes out, so that the work stays with this request if the daemon ends now.
-      receive(entry, "passing", work);
-      const result = await (isHelper
-        ? use(SEND_INPUT_TOOL_NAME, { target: work.id, message, interrupt: true, wait: false })
-        : use("coding_steer", { jobId: work.id, message }));
-      const told = isDenied(result)
-        ? result
-        : isHelper
+      return sendWords(entry, others, work, type, async () => {
+        const result = await (isHelper
+          ? use(SEND_INPUT_TOOL_NAME, { target: work.id, message, interrupt: true, wait: false })
+          : use("coding_steer", { jobId: work.id, message }));
+        if (isDenied(result)) return result;
+        return isHelper
           ? helperHasIt(work.id)
           : codingOutcome((result as { status: string }).status);
-      // A request whose stop may not have reached the job goes on, as far as anybody knows.
-      if (type === "stop" && !isDenied(told) && told.status === "unconfirmed") return told;
-      settleReceipt(
-        ledger.database,
-        entry.id,
-        { to: work, turn },
-        isDenied(told) ? undefined : type,
-      );
-      if (!isDenied(told)) for (const other of others) receive(other, "told", work);
-      return told;
+      });
     }
 
     /** Ends some work of a request, or tells it what is no longer wanted if it is for others too. */
@@ -15471,31 +15479,35 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return isLate ? IS_STOPPING : HAS_STOPPED;
     }
 
-    /** What is on record of the work of a request, as far as this one may hear of it. */
-    function doneFor({ work, goingOn }: RequestEntry): string {
-      const { database } = ledger;
-      const lanes = database.query<{ lane: TaskDispatch["lane"] }, [string, string]>(
-        "SELECT lane FROM task_dispatches WHERE session_id = ? AND task_id = ?",
-      );
-      return work
-        .flatMap((one) => {
-          if (one.kind === "errand" && !goingOn.includes(one)) {
-            const state = ledger.phoneErrands.getErrand(one.id)?.state;
-            return state ? `A phone call ${one.id} was made for it, which ended as ${state}.` : [];
-          }
-          if (one.kind !== "task" || !mayTellIn(sessionId, one.sessionId, fromOwnerLine)) return [];
-          const { sessionId: at, id } = one;
-          const { lane } = lanes.get(at, id) ?? {};
-          const { text } = workOnRecord(database, at, id, {
-            timeZone: options.ownerClock?.timeZone,
-            isElsewhere: !lane || !isOfThread({ sessionId: at, lane }, request),
-            // What names somebody after something from outside would bring that along unmarked.
-            allowOutside: false,
-          });
-          if (text) recordRead(request, [requestPiece(at, id)]);
-          return text || [];
-        })
-        .join(" ");
+    const isTold = (at: string) => mayTellIn(sessionId, at, fromOwnerLine);
+    const tell = (at: string, id: string, text: string) => {
+      if (text) recordRead(request, [requestPiece(at, id)]);
+      return text || [];
+    };
+    /** What is on record of all that was done for a request, as far as this one may hear of it. */
+    function doneFor(entry: RequestEntry): string {
+      const { database, phoneErrands } = ledger;
+      const calls = entry.work.flatMap((one) => {
+        const call = one.kind === "errand" && !isAt(entry, one) && phoneErrands.getErrand(one.id);
+        if (!call || !isTold(call.originatingSessionId)) return [];
+        const text = `A phone call ${one.id} was made for it, which ended as ${call.state}.`;
+        return tell(call.originatingSessionId, call.brief?.originatingTaskId ?? one.id, text);
+      });
+      const helpers = new Set(entry.work.flatMap(({ kind, id }) => (kind === "helper" ? id : [])));
+      const tasks = ledger.requests.tasks(entry.id).flatMap((task) => {
+        const { sessionId: at, id } = task;
+        if (!isTold(at)) return [];
+        const { text } = workOnRecord(database, at, id, {
+          timeZone: options.ownerClock?.timeZone,
+          isElsewhere: !isOfThread(task, request),
+          // What names somebody after something from outside would bring that along unmarked.
+          allowOutside: false,
+          // A message that was passed on is a request of its own beside that.
+          only: entry.work.some((one) => isSameWork(one, task)) ? undefined : helpers,
+        });
+        return tell(at, id, text);
+      });
+      return [...calls, ...tasks].join(" ");
     }
 
     return {
@@ -15529,9 +15541,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           if (!isDenied(result) && ENDED.has(result.status)) ended.push(work);
         }
         // What was only told so has its own receipt, and what still goes on says so itself.
-        if (ended.length === results.length) for (const work of ended) receive(entry, "stop", work);
+        if (ended.length === results.length)
+          for (const to of ended) noteReceipt(ledger.database, id, "stop", { to, turn });
         const now = ledger.requests.get(id) ?? entry;
-        return stopOutcome(results, now.made, ended.length > 0 ? doneFor(now) : undefined);
+        return stopOutcome(results, now.made, results.every(isDenied) ? "" : doneFor(now));
       },
     };
   }

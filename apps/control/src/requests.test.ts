@@ -572,7 +572,7 @@ test("work that comes late brings back nothing that was called off, and a change
   const task = ask();
   const { id } = requests.of(task)[0]!;
   const say = (type: "stop" | "change") =>
-    noteReceipt(database, id, { type, to: task, turn: "voice:nine" });
+    noteReceipt(database, id, type, { to: task, turn: "voice:nine" });
   clock(1);
   say("stop");
   clock(2);
@@ -835,11 +835,7 @@ describe("made", () => {
     const made = () => [ferns, ferry].map((task) => requests.of(task)[0]!.made.map(({ id }) => id));
     save("before");
     const callOff = (task: Work) =>
-      noteReceipt(database, requests.of(task)[0]!.id, {
-        type: "stop",
-        to: helper,
-        turn: "voice:9",
-      });
+      noteReceipt(database, requests.of(task)[0]!.id, "stop", { to: helper, turn: "voice:9" });
     callOff(ferry);
     save("after");
     expect(made()).toEqual([["before", "after"], ["before"]]);
@@ -864,7 +860,7 @@ describe("made", () => {
     const due = Date.parse("2099-01-03T18:00:00.000Z");
     ledger.reminders.fireDue(due, due - 1);
 
-    const { note } = stopOutcome([HAS_STOPPED], requests.of(task)[0]!.made) as { note: string };
+    const { note } = stopOutcome([HAS_STOPPED], requests.of(task)[0]!.made, "") as { note: string };
     const lines = [...note.matchAll(/\{[^}]*\}/gu)].map(([line]) => JSON.parse(line) as object);
     expect(lines).toEqual([
       { made: "draft", id: "saved", in: "mail", state: "saved, not sent" },

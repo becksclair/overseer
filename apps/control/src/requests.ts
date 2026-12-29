@@ -7,6 +7,7 @@ import type { Database } from "bun:sqlite";
 import type { OutgoingMessage } from "@overseer/protocol";
 import { inOneTransaction } from "./leg-reads.ts";
 import { ASKED_BY_CALLER, tableExists } from "./main-conversation.ts";
+import type { ThreadOf } from "./operator-lanes.ts";
 import {
   allWork,
   comesFrom,
@@ -381,59 +382,76 @@ export function noteGone(database: Database, made: Made): void {
   });
 }
 
-/**
- * The receipt of a change to a request, or of its end, that the owner asked for in a turn. "told":
- * the words were for another request, which the same worker is at. "passing": they are on their way
- * to a worker. It stays so if the daemon ends before that is settled, or nobody can tell.
- */
-export type RequestReceipt = {
-  type: "change" | "stop" | "told" | "passing";
+/** The owner's words of a turn, and what they went to: a change to a request, or its end. */
+type PassedOn = {
   /** What was told or ended. Words that were passed on to a task have a delivery record to go by. */
   to: Work | { kind: "steer"; id: string };
   turn: string;
 };
+const RECEIPT = `
+  INSERT INTO request_events (request_id, type, ref_kind, ref_id, ref_session, turn, created_at)
+  SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7`;
+const receiptRow = (id: string, type: string, { to, turn }: PassedOn) => [
+  id,
+  type,
+  to.kind,
+  to.id,
+  "sessionId" in to ? to.sessionId : null,
+  turn,
+  new Date().toISOString(),
+];
+
+/** Writes the receipt of a stop, or of a change whose delivery has a record of its own. */
 export function noteReceipt(
   database: Database,
   id: string,
-  { type, to, turn }: RequestReceipt,
+  type: "change" | "stop",
+  about: PassedOn,
 ): void {
   add(database, `the ${type} of a request`, () => {
-    database
-      .query(`
-        INSERT INTO request_events (request_id, type, ref_kind, ref_id, ref_session, turn, created_at)
-        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE NOT EXISTS (
-          SELECT 1 FROM request_events WHERE request_id = ?1 AND type = ?2 AND ref_kind = ?3
-            AND ref_id = ?4 AND ref_session IS ?5 AND turn = ?6)
-      `)
-      .run(
-        id,
-        type,
-        to.kind,
-        to.id,
-        "sessionId" in to ? to.sessionId : null,
-        turn,
-        new Date().toISOString(),
-      );
+    database.run(
+      `${RECEIPT} WHERE NOT EXISTS (
+        SELECT 1 FROM request_events WHERE request_id = ?1 AND type = ?2 AND ref_kind = ?3
+          AND ref_id = ?4 AND ref_session IS ?5 AND turn = ?6)`,
+      receiptRow(id, type, about),
+    );
   });
 }
 
-/** Settles the words that were on their way for a request: as what the worker has them, or not at all. */
-export function settleReceipt(
+/**
+ * Notes that words are about to go to some work, for all the requests that it is for: each of them
+ * has to find the turn that comes of the words. They stay "passing" if nobody ever hears what became
+ * of them. Returns what `settlePassing` needs.
+ */
+export function notePassing(database: Database, ids: string[], about: PassedOn): number[] {
+  let passing: number[] = [];
+  add(database, "words on their way for a request", () => {
+    passing = ids.map((id) =>
+      Number(database.run(RECEIPT, receiptRow(id, "passing", about)).lastInsertRowid),
+    );
+  });
+  return passing;
+}
+
+/**
+ * Settles all receipts of words that were sent. They were a change or a stop for one request, and the
+ * others were "told" with it. Without `became` the work did not take them, and nobody was told.
+ */
+export function settlePassing(
   database: Database,
-  id: string,
-  { to, turn }: Pick<RequestReceipt, "to" | "turn">,
-  became: "change" | "stop" | undefined,
+  passing: readonly number[],
+  became?: { id: string; type: "change" | "stop" },
 ): void {
   add(database, "what became of words for a request", () => {
-    const passing = `FROM request_events WHERE request_id = ? AND type = 'passing' AND ref_kind = ?
-      AND ref_id = ? AND turn = ?`;
-    const which = [id, to.kind, to.id, turn];
+    const sent = "WHERE seq IN (SELECT value FROM json_each(?))";
+    const which = JSON.stringify(passing);
     if (became)
-      database.run(`UPDATE request_events SET type = ? WHERE seq IN (SELECT seq ${passing})`, [
-        became,
-        ...which,
+      database.run(`UPDATE request_events SET type = iif(request_id = ?, ?, 'told') ${sent}`, [
+        became.id,
+        became.type,
+        which,
       ]);
-    else database.run(`DELETE ${passing}`, which);
+    else database.run(`DELETE FROM request_events ${sent}`, [which]);
   });
 }
 
@@ -690,6 +708,20 @@ export class RequestStore {
       .all()
       .map((row) => this.#entry(row, live))
       .filter(({ state }) => isOpenRequest(state));
+  }
+
+  /** The tasks that something was done for it in, also those of messages that its workers were given. */
+  tasks(id: string): (Extract<Work, { kind: "task" }> & ThreadOf)[] {
+    if (!hasList(this.database)) return [];
+    return this.database
+      .query<{ id: string } & ThreadOf, [string]>(`
+        SELECT task_id AS id, session_id AS sessionId, lane FROM task_dispatches
+        WHERE rowid IN (SELECT max(rowid) FROM task_dispatches
+          WHERE task_id IN (${TASKS_OF("?1")}) GROUP BY task_id, session_id)
+        ORDER BY rowid
+      `)
+      .all(id)
+      .map((task) => Object.assign(task, { kind: "task" as const }));
   }
 
   /** What came of it, oldest first. A later answer replaces none. */

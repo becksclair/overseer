@@ -24,6 +24,8 @@ import {
   TYPED_TOO,
 } from "./source-facts.ts";
 import { type DurableDelegationSteer, type Ledger, typedAdditionId } from "./ledger.ts";
+import { BRIEF } from "./requests-fixture.ts";
+import { noteEnd } from "./requests.ts";
 import { recordSources } from "./source-labels.ts";
 import { CodingThreadChanged, type CodingWorkerHost, T3McpError } from "@overseer/t3-operator";
 import { savesOutdated } from "./standing-instructions.ts";
@@ -431,16 +433,24 @@ describe("a typed message about the work of the call", () => {
     await until(() => all.helpers().length === 2);
     expect(all.work.notes).toHaveLength(1);
 
-    const requests = await all.typeAndWait("stop", "Stop that", [STOP, { says: "Stopped." }]);
-    const { status, done_before } = JSON.parse(
-      resultOf(requests.at(-1)!).replaceAll(/<\/?untrusted[^>]*>/gu, ""),
-    ) as { status: string; done_before: string };
-    expect(status).toBe("stopped");
-    expect(done_before).toContain('the message to "Nora" through "messenger" and approved it');
+    const requests = await all.typeAndWait("stop", "Stop that", [STOP, STOP, { says: "Stopped." }]);
+    const [stopped, over] = requests.slice(1).map(resultOf);
+    expect(stopped).toContain('"status":"stopped"');
+    expect(doneBefore(stopped!)).toContain(TO_NORA);
+    expect(over).toContain("That request is over: stopped.");
+    expect(withoutEscapes(over!)).toContain(TO_NORA);
     release();
     await until(() => all.heard().includes("cancelled"));
   });
 });
+
+/** How the record names a message to her that they approved. */
+const TO_NORA = 'the message to "Nora" through "messenger" and approved it';
+const withoutEscapes = (text: string) => text.replaceAll('\\"', '"');
+/** What a stop says that was done until then. */
+const doneBefore = (result: string) =>
+  (JSON.parse(result.replaceAll(/<\/?untrusted[^>]*>/gu, "")) as { done_before?: string })
+    .done_before;
 
 const nora = "+12025550101";
 const address = "Elm Street 4, second floor.";
@@ -1048,6 +1058,30 @@ async function withCoding(host: Partial<CodingWorkerHost> = {}) {
   return { ...all, thread };
 }
 
+/** Something else that they ask of that coding job, which then works on both. */
+async function alsoChime(all: Awaited<ReturnType<typeof withCoding>>, steps: Step[] = []) {
+  const { id: clock, work } = entryOf(all, "task-clock");
+  const job = work.find((one) => one.kind === "coding")! as { kind: "coding"; id: string };
+  await all.typeAndWait("chime", "Fix the chime too", [
+    ...steps,
+    ["coding_steer", { jobId: job.id, message: "Fix the chime too." }],
+    { says: "It does both." },
+  ]);
+  const { id: chime } = entryOf(all, "task-chime");
+  const states = (ledger = all.ledger) =>
+    [clock, chime].map((id) => ledger.requests.get(id)!.state);
+  expect(states()).toEqual(["working", "working"]);
+  return {
+    job,
+    chime,
+    states,
+    receipts: () => [clock, chime].map((id) => receiptsOf(all.ledger, id)),
+    /** Types something that the chat then does with the chime. */
+    tell: (id: string, words: string, name: string) =>
+      all.typeAndWait(id, words, [[name, { request_id: chime }], { says: "Passed on." }]),
+  };
+}
+
 /** A helper of the call has saved a draft, and the work goes on. */
 async function withDraft() {
   const all = await onCall();
@@ -1229,8 +1263,7 @@ describe("one of several open requests", () => {
     )
       .slice(1)
       .map(resultOf);
-    expect(changed).toContain('"status":"unconfirmed"');
-    expect(again).toContain('"status":"on_its_way"');
+    for (const result of [changed, again]) expect(result).toContain('"status":"unconfirmed"');
 
     const requests = await all.typeAndWait("stop", "Stop that", [STOP, { says: "I cannot." }]);
     expect(resultOf(requests.at(-1)!)).toContain(
@@ -1239,23 +1272,12 @@ describe("one of several open requests", () => {
     // Nobody stopped it. That it can no longer be followed is what the list says of it.
     const { id, state } = entryOf(all, "task-clock");
     expect(state).toBe("failed");
-    expect(receiptsOf(all.ledger, id)).toEqual(["change"]);
+    expect(receiptsOf(all.ledger, id)).toEqual(["passing"]);
   });
 
   test("is changed and dropped by name if its coding job is also at another one", async () => {
     const all = await withCoding();
-    const { id: clock, work } = entryOf(all, "task-clock");
-    const job = work.find(({ kind }) => kind === "coding")!;
-    await all.typeAndWait("chime", "Fix the chime too", [
-      ["coding_steer", { jobId: job.id, message: "Fix the chime too." }],
-      { says: "It does both." },
-    ]);
-    const { id: chime } = entryOf(all, "task-chime");
-    const states = () => [clock, chime].map((id) => all.ledger.requests.get(id)!.state);
-    const receipts = () => [clock, chime].map((id) => receiptsOf(all.ledger, id));
-    expect(states()).toEqual(["working", "working"]);
-    const tell = (id: string, words: string, name: string) =>
-      all.typeAndWait(id, words, [[name, { request_id: chime }], { says: "Passed on." }]);
+    const { states, receipts, tell } = await alsoChime(all);
 
     await tell("softer", "Make it softer", changeRequestTool.name);
     expect(all.thread.sent.at(-1)).toContain(ABOUT_REQUEST("Fix the chime too"));
@@ -1266,7 +1288,10 @@ describe("one of several open requests", () => {
     const requests = await tell("drop", "Forget the chime", stopRequestTool.name);
     expect(resultOf(requests.at(-1)!)).toContain('"status":"unconfirmed"');
     expect(states()).toEqual(["working", "working"]);
-    expect(receipts()).toEqual([["told"], ["change", "passing"]]);
+    expect(receipts()).toEqual([
+      ["told", "passing"],
+      ["change", "passing"],
+    ]);
 
     all.thread.isLost = false;
     const again = await tell("again", "Forget the chime, I said", stopRequestTool.name);
@@ -1275,27 +1300,61 @@ describe("one of several open requests", () => {
     expect(states()).toEqual(["working", "stopped"]);
   });
 
-  test("leaves the card of a helper alone that is for another one as well", async () => {
-    const all = await onCall();
-    await all.typeAndWait("eight", "Tell Nora about eight", [
-      ["spawn_agent", { ...write("See you at eight")[1], timeout_ms: 1_000 }],
-      { says: "It waits for you." },
-    ]);
-    const [helper] = all.helpers();
-    const card = await all.owner.card();
-    const ferry = await alsoAsk(all, "Order the ferry tickets", helper!.id);
-    const named = (name: string): Step => [name, { request_id: ferry }];
-    const requests = await all.typeAndWait("drop", "Forget the ferry", [
-      named(stopRequestTool.name),
-      named(changeRequestTool.name),
-      { says: "Once you have answered the card." },
-    ]);
-    for (const text of requests.slice(1)) expect(resultOf(text)).toContain("Nothing was done.");
-    expect(all.ledger.requests.get(ferry)!.state).toBe("waiting");
-    all.owner.approve(card);
-    await until(() => all.work.notes.length > 0);
-    await until(() => all.helpers()[0]!.status === "completed");
-  });
+  test.each(["the daemon ended", "no answer came"])(
+    "keeps the coding job that another one was to be taken from when %s",
+    async (what) => {
+      const isSending = Promise.withResolvers<void>();
+      const all = await withCoding({
+        async send(_thread, text, _id, commit) {
+          commit?.();
+          if (!text.includes("Forget the chime")) return;
+          isSending.resolve();
+          if (what === "no answer came") throw new T3McpError("No answer came", "ambiguous");
+          await new Promise(() => {});
+        },
+      });
+      const { job, chime, states, tell } = await alsoChime(all);
+      await tell("softer", "Make it softer", changeRequestTool.name);
+      // Part of the work has ended, and the job goes on for both.
+      noteEnd(all.ledger.database, job, { state: "done", text: "The clock runs." });
+      expect(states()).toEqual(["working", "working"]);
+
+      if (what === "no answer came") await tell("drop", "Forget the chime", stopRequestTool.name);
+      else {
+        all.work.followInChat([[stopRequestTool.name, { request_id: chime }]]);
+        all.type("drop", "Forget the chime");
+        await isSending.promise;
+        await all.work.kill();
+      }
+      expect(states(all.work.ledger)).toEqual(["working", "working"]);
+    },
+  );
+
+  test.each(["shown", "behind another one"])(
+    "leaves the card of a helper alone that is for another one as well, %s",
+    async (where) => {
+      const all = await onCall();
+      const before = where === "shown" ? undefined : await spokenCard(all);
+      await all.typeAndWait("eight", "Tell Nora about eight", [
+        ["spawn_agent", { ...write("See you at eight")[1], timeout_ms: 1_000 }],
+        { says: "It waits for you." },
+      ]);
+      const helper = all.helpers().at(-1)!;
+      await until(() => all.work.coordinator?.hasOpenCard(helper.id));
+      const ferry = await alsoAsk(all, "Order the ferry tickets", helper.id);
+      const named = (name: string): Step => [name, { request_id: ferry }];
+      const requests = await all.typeAndWait("drop", "Forget the ferry", [
+        named(stopRequestTool.name),
+        named(changeRequestTool.name),
+        { says: "Once you have answered the card." },
+      ]);
+      for (const text of requests.slice(1)) expect(resultOf(text)).toContain("Nothing was done.");
+      if (before) all.owner.approve(before);
+      all.owner.approve(await all.owner.card(before));
+      await until(() => all.work.notes.includes("send_message See you at eight"));
+      await until(() => all.helpers().at(-1)!.status === "completed");
+    },
+  );
 
   test("still has its coding job if the daemon ended while the job was told", async () => {
     const isSending = Promise.withResolvers<void>();
@@ -1316,6 +1375,78 @@ describe("one of several open requests", () => {
       .open()
       .filter(({ work }) => work.some(({ kind }) => kind === "coding"));
     expect(owners).toEqual([expect.objectContaining({ id, state: "working" })]);
+  });
+
+  test("names what went out also if its coding job goes on for another one", async () => {
+    const all = await withCoding();
+    const isSent = Promise.withResolvers<void>();
+    void all.owner.card().then((card) => {
+      all.owner.approve(card);
+      isSent.resolve();
+    });
+    const { tell } = await alsoChime(all, [write("The chime is next"), waitsAgain]);
+    await isSent.promise;
+    expect(all.work.notes).toHaveLength(1);
+    const requests = await tell("drop", "Forget the chime", stopRequestTool.name);
+    expect(resultOf(requests.at(-1)!)).toContain('"status":"dropped"');
+    expect(doneBefore(resultOf(requests.at(-1)!))).toContain(TO_NORA);
+  });
+
+  test("names what its helper sent after it was changed, and nothing else of that message", async () => {
+    const all = await onCall();
+    const isOver = Promise.withResolvers<void>();
+    all.work.helpWith(async (tools, given) => {
+      if (given.includes("Tell Nora too"))
+        await tools.invoke(
+          "codemode",
+          { code: 'return await tools.messenger.send_message({ text: "At six", proof: "v1" });' },
+          { toolCallId: "send" },
+        );
+      await isOver.promise;
+      return "Noted.";
+    });
+    await all.typeAndWait("ferns", "Note the ferns", [note("ferns"), { says: "On it." }]);
+    // The message also asks for something of its own.
+    await all.typeAndWait("change", "Tell Nora too, and look what else is on", [
+      CHANGE,
+      ["list_agents"],
+      { says: "Passed on." },
+    ]);
+    all.owner.approve(await all.owner.card());
+    await until(() => all.work.notes.length > 0);
+
+    // On another device, the calls of the request itself are named too.
+    const { id } = entryOf(all, "task-ferns");
+    const requests = await all.typeOn(KITCHEN, "stop", "Stop the ferns", [
+      [stopRequestTool.name, { request_id: id }],
+      { says: "Stopped." },
+    ]);
+    const done = doneBefore(resultOf(requests.at(-1)!));
+    for (const text of [TO_NORA, "spawn_agent"]) expect(done).toContain(text);
+    expect(done).not.toContain("list_agents");
+    isOver.resolve();
+  });
+
+  test.each([false, true])("names its phone call that is over, unless withheld: %p", async (is) => {
+    const all = await withCoding();
+    all.ledger.phoneErrands.createErrand({
+      errandId: "vet",
+      originatingSessionId: MAC,
+      venueName: "Vet",
+      normalizedPhone: "+34900111222",
+      goal: "Book a visit",
+      state: "confirmed",
+      brief: { ...BRIEF, originatingTaskId: "task-clock" },
+    });
+    expect(entryOf(all, "task-clock").work).toContainEqual({ kind: "errand", id: "vet" });
+    if (is) all.ledger.conversation.withhold(MAC);
+    const requests = await all.typeOn(KITCHEN, "stop", "Stop what runs there", [
+      STOP,
+      { says: "Stopping." },
+    ]);
+    const result = resultOf(requests.at(-1)!);
+    expect(result).toContain('"status":"stop_requested"');
+    expect(result.includes("A phone call vet was made for it")).toBe(!is);
   });
 
   test("is stopped with its coding job on a device that is withheld", async () => {
@@ -1383,6 +1514,13 @@ async function alsoAsk(all: Awaited<ReturnType<typeof onCall>>, words: string, h
   const { id } = entryOf(all, "task-also");
   addWork(all.ledger, id, { kind: "helper", id: helper });
   return id;
+}
+
+/** A card of the call, which the owner has not answered yet. */
+async function spokenCard(all: Awaited<ReturnType<typeof onCall>>) {
+  all.work.follow([write("The gate is open"), waitsAgain]);
+  await all.ask("Tell Nora about the gate");
+  return all.owner.card();
 }
 
 describe("the same message asked for in both ways", () => {

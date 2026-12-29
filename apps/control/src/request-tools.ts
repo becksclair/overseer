@@ -2,7 +2,7 @@ import type { LateBackground, OperatorToolBinding } from "@overseer/operator-con
 import { joinSources } from "@overseer/protocol";
 import type { AskedOn, OpenWork } from "@overseer/provider-openai";
 import { z } from "zod";
-import type { Work } from "./request-work.ts";
+import type { RequestState, Work } from "./request-work.ts";
 import type { MadeNow } from "./requests.ts";
 import { drawsOnOutside } from "./said-elsewhere.ts";
 
@@ -137,25 +137,31 @@ const ENDS = ["unconfirmed", "stop_requested", "dropped", "stopped"] as const;
 export function stopOutcome(
   results: readonly RequestToolResult[],
   made: readonly MadeNow[],
-  doneBefore = "",
+  doneBefore: string,
 ): RequestToolResult {
   const denied = results.flatMap((result) => (isDenied(result) ? result : []));
   const done = results.flatMap((result) => (isDenied(result) ? [] : result));
   if (done.length === 0) return denied[0] ?? nothingDone(IS_OVER);
   const worst = ENDS.find((end) => done.some(({ status }) => status === end)) ?? done[0]!.status;
-  const left = whatStands(made);
-  const gone = listOf(made.filter(({ stands }) => !stands));
   return {
     status: denied.length > 0 ? "partly_stopped" : worst,
-    note: [
-      ...new Set(done.map(({ note }) => note)),
-      ...(left ? [`This still stands from it: ${left}.`] : []),
-      ...(gone ? [`This was made for it too, and is no longer there: ${gone}.`] : []),
-    ].join(" "),
+    note: [...new Set(done.map(({ note }) => note)), ...becameOf(made)].join(" "),
     ...(denied.length > 0 && { still_going: denied.map(({ reason }) => reason) }),
     ...(doneBefore && { done_before: doneBefore }),
   };
 }
+
+/** The same for a request that had ended before. */
+export const requestOver = (
+  state: RequestState,
+  made: readonly MadeNow[],
+  doneBefore: string,
+): string =>
+  [
+    `That request is over: ${state}.`,
+    ...becameOf(made),
+    ...(doneBefore ? [`On record of its work: ${doneBefore}`] : []),
+  ].join(" ");
 
 export function bindRequestTools(
   { change, stop }: RequestChanges,
@@ -176,6 +182,16 @@ export function bindRequestTools(
       );
     },
   };
+}
+
+/** What became of all that a request has made. */
+function becameOf(made: readonly MadeNow[]): string[] {
+  const left = whatStands(made);
+  const gone = listOf(made.filter(({ stands }) => !stands));
+  return [
+    ...(left ? [`This still stands from it: ${left}.`] : []),
+    ...(gone ? [`This was made for it too, and is no longer there: ${gone}.`] : []),
+  ];
 }
 
 /** What a request has made and that is still there, by what its tools know it by. */
