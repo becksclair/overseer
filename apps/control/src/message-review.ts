@@ -219,13 +219,14 @@ function previewOf({ mimeType, sha256, size, data }: z.infer<typeof attachments>
 
 /**
  * What the app has for a draft now, whichever version a call names: whether it went out, and else
- * its digest and what it says, if that can be shown.
+ * its digest and what it says, if that can be shown. "uncertain": nobody knows what came of an
+ * earlier try, and it cannot be shown either.
  */
 export function draftInApp(
   meta: Record<string, unknown> | undefined,
 ):
   | { is: "sent" }
-  | { is: "pending" }
+  | { is: "pending" | "uncertain" }
   | { is: "saved"; digest: string; message?: OutgoingMessage }
   | undefined {
   const { data } = reviewResult.safeParse(meta?.[META_KEY]);
@@ -236,7 +237,7 @@ export function draftInApp(
   try {
     return { ...saved, message: outgoingMessage(meta, data.digest).message };
   } catch {
-    return saved;
+    return status === "uncertain" ? { is: status } : saved;
   }
 }
 

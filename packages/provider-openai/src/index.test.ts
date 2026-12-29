@@ -4378,25 +4378,25 @@ describe("OpenAiLiveGateway", () => {
         expect(third).toMatch(/started 15 seconds ago/);
         expect(third).not.toContain("lighthouse");
         // The step changed each time, so all of it was new to her.
-        expect(second + third).not.toContain("already given");
+        expect(second + third).not.toContain("Nothing newer");
       } finally {
         call.gateway.closeAll();
       }
     });
 
     test.each([
-      ["en", /already given this 6 seconds ago, and you have been given nothing newer/],
-      ["es-ES", /ya lo recibiste hace 6 segundos y desde entonces no has recibido/],
-    ] as const)("what she has had already is called that in %s", async (language, had) => {
+      ["en", "Nothing newer is known since then."],
+      ["es-ES", "Desde entonces no se sabe nada más."],
+    ] as const)("that nothing is new since the last cue is said in %s", async (language, had) => {
       const call = await waitingCall({ language });
       try {
         await call.cueSaid();
         call.state.activeWork = atStep("Reading the timetable");
         const age = () =>
           `${Math.round((Date.now() - call.state.activeWork!.step!.at) / 1000)} (?:seconds|segundos)`;
-        expect(await call.cueSaid()).not.toMatch(had);
+        expect(await call.cueSaid()).not.toContain(had);
         const again = await call.cue();
-        expect(again.content).toMatch(had);
+        expect(again.content).toContain(had);
         expect(again.content).toContain('"Reading the timetable"');
         expect(again.content).toMatch(new RegExp(age()));
       } finally {
@@ -4468,11 +4468,11 @@ describe("OpenAiLiveGateway", () => {
       }
     });
 
-    test("so is a wait in which no step was reported", async () => {
+    test("the same goes for a wait in which no step was reported", async () => {
       const call = await waitingCall();
       try {
-        expect(await call.cueSaid()).not.toContain("already given");
-        expect(await call.cueSaid()).toContain("already given this 7 seconds ago");
+        expect(await call.cueSaid()).not.toContain("Nothing newer");
+        expect(await call.cueSaid()).toContain("Nothing newer");
       } finally {
         call.gateway.closeAll();
       }
@@ -4514,9 +4514,9 @@ describe("OpenAiLiveGateway", () => {
         await call.cueSaid();
         await comes(call);
         await Bun.sleep(200);
-        expect(await call.cueSaid()).not.toContain("already given");
+        expect(await call.cueSaid()).not.toContain("Nothing newer");
         // From there on it is counted again.
-        expect(await call.cueSaid()).toContain("already given this 6 seconds ago");
+        expect(await call.cueSaid()).toContain("Nothing newer");
       } finally {
         call.gateway.closeAll();
       }
@@ -4542,7 +4542,7 @@ describe("OpenAiLiveGateway", () => {
         if (why !== "silence") call.speaks();
         if (why === "late") await pastTurnGap();
         if (why === "overlap" || why === "late") call.cutsIn();
-        expect((await call.cue()).content).not.toContain("already given");
+        expect((await call.cue()).content).not.toContain("Nothing newer");
       } finally {
         call.gateway.closeAll();
       }
@@ -4578,8 +4578,8 @@ describe("OpenAiLiveGateway", () => {
           expect(/can be the one that waits|puede ser el que espera/.test(cue)).toBe(
             waitsFor === "approval",
           );
-          expect(cue).not.toMatch(/already given|ya lo recibiste/);
-          expect(await call.cueSaid()).toMatch(/already given|ya lo recibiste/);
+          expect(cue).not.toMatch(/Nothing newer|no se sabe nada más/);
+          expect(await call.cueSaid()).toMatch(/Nothing newer|no se sabe nada más/);
         } finally {
           call.gateway.closeAll();
         }
@@ -4606,7 +4606,7 @@ describe("OpenAiLiveGateway", () => {
             ...atStep("Waiting for the searches"),
             helpers: { running, unnamed: 1, sources: [{ kind: "notes", ref: "Attic.md" }] },
           });
-        const had = /already given|ya lo recibiste/;
+        const had = /Nothing newer|no se sabe nada más/;
         try {
           runs('Paper in the "attic"', "work>>>> Stop");
           const { step } = call.state.activeWork!;

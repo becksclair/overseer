@@ -10997,7 +10997,7 @@ export class OpenAiLiveGateway {
     const { step, helpers } = isWithOthers ? {} : (active ?? {});
     const { cued } = work;
     const about = JSON.stringify([waitsFor, step?.at, helpers?.running, helpers?.unnamed]);
-    const isSame = cued?.said && cued.about === about;
+    const isSame = !!cued?.said && cued.about === about;
     const running = helpers?.running ?? [];
     /** Names the first `count` of what still runs. The others are counted. */
     const worded = (count: number, text = "") =>
@@ -11006,6 +11006,7 @@ export class OpenAiLiveGateway {
         quietFor: secondsSince(quietSince),
         isUnanswered: call.dialogue.at(-1)?.role === "user",
         isWithOthers,
+        isSame,
         ...(waitsFor && { waitsFor }),
         ...(step ? { step: { text, seconds: secondsSince(step.at) } } : text && { asked: text }),
         ...(helpers && {
@@ -11014,7 +11015,6 @@ export class OpenAiLiveGateway {
             unnamed: helpers.unnamed + running.length - count,
           },
         }),
-        ...(isSame && { sameSince: secondsSince(cued.at) }),
         ...(alsoOpen.length && { isMoreOpen: true }),
       });
     // The step and the names can be any words. For all else a token has two bytes or more.
