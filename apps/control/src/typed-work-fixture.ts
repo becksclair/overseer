@@ -235,6 +235,7 @@ export async function startTypedWork(
       onChanged: (id) => runtime?.workerResultsChanged(id),
       allowResults: (id) => runtime!.canHoldWorkerResults(id),
       readUpload: (id, upload) => runtime!.readUpload(id, upload),
+      ...(extra.phoneFiles && { readPhoneFile: extra.phoneFiles.handOver }),
     });
     const other = { provider: FIREWORKS_PROVIDER, model: FIREWORKS_GLM_MODEL };
     const operators = new OperatorDrivers(

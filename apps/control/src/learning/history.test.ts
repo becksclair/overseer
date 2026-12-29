@@ -14,7 +14,6 @@ import {
   openHistory,
   writeLearnedSkill,
 } from "./history.ts";
-import { Ledger } from "../ledger.ts";
 import { readSkill, sha256, writeSkill } from "./skill.ts";
 import { cleanup, databases, fixture, learnedSkill, project, recordStep } from "./test-fixture.ts";
 
@@ -768,36 +767,42 @@ test("a skill write never replaces an earlier run's unsettled write for the same
   expect(db.query("SELECT COUNT(*) AS n FROM reviewed").get()).toEqual({ n: 1 });
 });
 
-test("the production ledger keeps the review's snapshot from letting another process reset", () => {
-  // Skill publication relies on this: in rollback-journal mode a read transaction holds off a
-  // writer in another process, which waits instead of committing.
-  const directory = project();
-  const file = join(directory, "ledger.sqlite");
-  const ledger = new Ledger(file);
-  try {
-    expect(ledger.database.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "delete" });
-    const review = openHistory(file, join(directory, "reviewed.sqlite"));
-    databases.push(review);
-    const reset = () =>
-      Bun.spawnSync([
-        process.execPath,
-        "-e",
-        `const { Database } = require("bun:sqlite");
-        const writer = new Database(${JSON.stringify(file)});
-        writer.exec("PRAGMA busy_timeout = 0");
-        try { writer.exec("UPDATE operator_thread_bindings SET status = 'superseded'"); console.log("committed"); }
-        catch (error) { console.log(error.code); }`,
-      ])
-        .stdout.toString()
-        .trim();
-    review.exec("BEGIN");
-    review.query("SELECT COUNT(*) FROM tasks").get();
-    expect(reset()).toBe("SQLITE_BUSY");
-    review.exec("COMMIT");
-    expect(reset()).toBe("committed");
-  } finally {
-    ledger.close();
-  }
+test("no other process can reset or delete in the ledger while a skill is put in place", async () => {
+  const { db, ledger, add, file } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  const reset = () =>
+    Bun.spawnSync([
+      process.execPath,
+      "-e",
+      `const { Database } = require("bun:sqlite");
+      const writer = new Database(${JSON.stringify(file)});
+      writer.exec("PRAGMA busy_timeout = 0");
+      try { writer.exec("UPDATE operator_thread_bindings SET status = 'superseded'"); console.log("committed"); }
+      catch (error) { console.log(error.code); }`,
+    ])
+      .stdout.toString()
+      .trim();
+  // A reader would not keep it from committing.
+  db.exec("BEGIN");
+  db.query("SELECT COUNT(*) FROM tasks").get();
+  expect(reset()).toBe("committed");
+  db.exec("ROLLBACK");
+  ledger.exec("UPDATE operator_thread_bindings SET status = 'active'");
+
+  let meanwhile = "";
+  await writeLearnedSkill(
+    db,
+    workspace,
+    ref,
+    "retry-playback",
+    learnedSkill("Retry."),
+    "absent",
+    undefined,
+    () => (meanwhile = reset()),
+  );
+  expect(meanwhile).toBe("SQLITE_BUSY");
+  expect(reset()).toBe("committed");
 });
 
 const skillFile = (workspace: string) => join(workspace, ".agents/skills/retry-playback/SKILL.md");
@@ -1018,7 +1023,7 @@ test("a skill write refuses malformed Unicode and an already ineligible record",
 });
 
 test("recovery keeps an intent it cannot settle and stops the review until it can", async () => {
-  const { db, add, ledger } = fixture();
+  const { db, add, ledger } = fixture("DELETE");
   const workspace = project();
   const ref = add(9);
   const written = await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent");
@@ -1054,7 +1059,7 @@ test("recovery withdraws an intent whose workspace no longer exists", async () =
 });
 
 test("a write whose acknowledgement cannot reach the ledger still reports its published skill", async () => {
-  const { db, add, ledger } = fixture();
+  const { db, add, ledger } = fixture("DELETE");
   const workspace = project();
   const ref = add(9);
   const content = learnedSkill("Retry.");

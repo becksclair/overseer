@@ -26,7 +26,7 @@ test("a scheduler hint never publishes an uncommitted view or misses a same-conn
   expect(next()).toBe(2);
 });
 
-test("idle phone, routine and connector ticks issue no SQL, then honor a peer's deadline", async () => {
+test("idle phone, routine and connector ticks read nothing, then honor a peer's deadline", async () => {
   const root = mkdtempSync(join(tmpdir(), "overseer-idle-"));
   const path = join(root, "ledger.sqlite");
   const ledger = new Ledger(path);
@@ -67,7 +67,10 @@ test("idle phone, routine and connector ticks issue no SQL, then honor a peer's 
     const writes = spyOn(ledger.database, "run");
     await minute();
     expect(writes).not.toHaveBeenCalled();
-    expect(queries).not.toHaveBeenCalled();
+    // Only whether another process has committed something.
+    expect(new Set(queries.mock.calls.map(([sql]) => sql))).toEqual(
+      new Set(["PRAGMA data_version"]),
+    );
     queries.mockRestore();
     writes.mockRestore();
 

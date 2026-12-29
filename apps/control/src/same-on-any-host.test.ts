@@ -348,6 +348,8 @@ const ARGUMENTS: Record<string, Arguments> = {
     phoneNumber: "+34912345678",
   },
   show_in_conversation: { files: ["overseer-file:none"] },
+  open_phone_file: { file: "phone-file:00000000-0000-4000-8000-000000000000/1/AAAAAAAAAAAA" },
+  save_to_phone: { files: ["overseer-file:none"] },
   change_request: { request_id: "none" },
   stop_request: { request_id: "none" },
   memory_recall: { query: "Book" },

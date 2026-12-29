@@ -459,6 +459,39 @@ test("a call that may follow an earlier booking is asked what stands, not only w
   expect(asked[1]).not.toContain("the earlier one");
 });
 
+test("on a call back that she only took down, a confirmed request counts as a commitment", async () => {
+  const asked: { rules: string; commitment: string }[] = [];
+  const judge = createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_, opts) => {
+      const { input, questions } = JSON.parse(String(opts?.body));
+      asked.push({
+        rules: input[0].content,
+        commitment: JSON.stringify(
+          questions.find(({ name }: { name: string }) => name === "commitment"),
+        ),
+      });
+      return Response.json({
+        answers: ["agreed", "turn_0", "no", "made"].map((choice) => ({ choice, confidence: 1 })),
+      });
+    }) as typeof fetch,
+  });
+  const call = {
+    goal: "Prenota un tavolo per due stasera alle otto",
+    turns: [
+      { speaker: "venue" as const, text: "Il tavolo per due alle otto è confermato." },
+      { speaker: "assistant" as const, text: "Grazie, riferisco." },
+    ],
+  };
+  await judge({ ...call, onlyTookMessage: true });
+  await judge(call);
+  expect(asked[0]!.rules).toContain("only took a message");
+  expect(asked[1]!.rules).not.toContain("only took a message");
+  const olderIsNone = "confirming what was arranged before this call";
+  expect(asked[0]!.commitment).not.toContain(olderIsNone);
+  expect(asked[1]!.commitment).toContain(olderIsNone);
+});
+
 test("tells the codes the venue settled on from the ones it corrected or left in doubt", async () => {
   const answers: Record<string, { choice: string; confidence: number }> = {
     outcome: { choice: "open", confidence: 0.2 },

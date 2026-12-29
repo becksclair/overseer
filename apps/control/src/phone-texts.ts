@@ -1,5 +1,9 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
-import { phoneAccessSchema, type PhoneAccess } from "@overseer/protocol";
+import {
+  phoneAccessSchema,
+  type EnrolledAndroidDevice,
+  type PhoneAccess,
+} from "@overseer/protocol";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { untilAborted } from "./live-context-briefing.ts";
@@ -175,18 +179,20 @@ export function forgetPhoneTexts(database: Database, deviceId: string) {
   database.query("DELETE FROM phone_text_access WHERE device_id = ?").run(deviceId);
 }
 
+type Shared = Pick<EnrolledAndroidDevice, "texts" | "contacts" | "photos" | "files">;
 /** What each phone lets the assistant read. A phone that never said so has an app from before. */
 export const phoneAccess = (database: Database) =>
   new Map(
     database
-      .query<{ id: string; texts: PhoneAccess | null; contacts: PhoneAccess | null }, []>(`
-        SELECT d.device_id AS id, t.state AS texts, c.state AS contacts FROM android_devices d
-        LEFT JOIN phone_text_access t USING(device_id) LEFT JOIN phone_contacts c USING(device_id)
+      .query<{ id: string } & Record<keyof Shared, string | null>, []>(`
+        SELECT d.device_id AS id, t.state AS texts, c.state AS contacts, f.photos, f.files
+        FROM android_devices d LEFT JOIN phone_text_access t USING(device_id)
+        LEFT JOIN phone_contacts c USING(device_id) LEFT JOIN phone_file_access f USING(device_id)
       `)
       .all()
-      .map(({ id, texts, contacts }) => [
+      .map(({ id, ...access }) => [
         id,
-        { ...(texts && { texts }), ...(contacts && { contacts }) },
+        Object.fromEntries(Object.entries(access).filter(([, state]) => state)) as Shared,
       ]),
   );
 

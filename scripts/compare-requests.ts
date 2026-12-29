@@ -12,13 +12,14 @@
  * with the words that it came from.
  */
 import type { Database } from "bun:sqlite";
-import { cpSync, existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Glob } from "bun";
 import { awaitsCodingEnd } from "../apps/control/src/coding-ends.ts";
 import { openTaskRequest } from "../apps/control/src/ledger-projections.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
+import { openToRead } from "../apps/control/src/ledger-log.ts";
 import { tableExists } from "../apps/control/src/main-conversation.ts";
 import { openWork } from "../apps/control/src/open-work.ts";
 import {
@@ -840,7 +841,11 @@ if (import.meta.main) {
   for (const path of paths.toSorted()) {
     const directory = mkdtempSync(join(tmpdir(), "overseer-compare-"));
     const copy = join(directory, "ledger.sqlite");
-    for (const end of ["", "-wal"]) if (existsSync(path + end)) cpSync(path + end, copy + end);
+    {
+      // SQLite also copies what is still in the log of a ledger in use.
+      using source = openToRead(path);
+      source.run("VACUUM INTO ?", [copy]);
+    }
     const ledger = new Ledger(copy);
     try {
       const { counts, differences, toRead } = compareRecorded(ledger);
