@@ -1,5 +1,6 @@
 import { constants, Database } from "bun:sqlite";
-import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { accessSync, constants as files, existsSync, statSync } from "node:fs";
+import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 
 /**
@@ -16,6 +17,7 @@ const EMPTIED_EVERY_MS = 5_000;
  * empties the log for the last connection only if no statement is left on it, and Bun leaves some.
  */
 export function useLog(database: Database, path: string): () => void {
+  if (path === ":memory:") return () => {};
   try {
     database.run("PRAGMA journal_mode = WAL");
   } catch (error) {
@@ -39,7 +41,10 @@ export function useLog(database: Database, path: string): () => void {
   empty();
   const timer = setInterval(empty, EMPTIED_EVERY_MS);
   timer.unref();
+  let hasEnded = false;
   return () => {
+    if (hasEnded) return;
+    hasEnded = true;
     clearInterval(timer);
     empty();
   };
@@ -63,27 +68,41 @@ function emptyLog(database: Database): void {
 }
 
 /**
- * Opens the ledger of another process and leaves its folder as it is. Even a read-only connection
- * creates the files of a log. While the log is missing or empty the ledger holds everything, and
- * SQLite is told to read it alone. Not for a ledger that this process has open: closing the file
- * would drop its locks.
+ * Opens the ledger of a daemon that may be running, with SQLite's locks. Beside a closed ledger this
+ * leaves the files of an empty log. In a folder that cannot be written they cannot be made. Nobody
+ * writes a ledger there that has none, so only then is it read without locks.
  */
 export function openToRead(path: string): Database {
-  const url = pathToFileURL(path);
-  const header = Buffer.alloc(20);
-  const file = openSync(path, "r");
   try {
-    readSync(file, header);
-  } finally {
-    closeSync(file);
+    return readable(path);
+  } catch (error) {
+    const isInUseOrUnfinished = ["-wal", "-shm", "-journal"].some((end) => existsSync(path + end));
+    if (isInUseOrUnfinished || canWrite(dirname(path))) throw error;
+    return readable(path, "?immutable=1");
   }
-  const usesLog = header[18] === 2;
-  if (usesLog && !statSync(`${path}-wal`, { throwIfNoEntry: false })?.size)
-    url.searchParams.set("immutable", "1");
+}
+
+function readable(path: string, options = ""): Database {
   const database = new Database(
-    url.href,
+    pathToFileURL(path).href + options,
     constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI,
   );
-  database.run("PRAGMA busy_timeout = 5000");
-  return database;
+  try {
+    database.run("PRAGMA busy_timeout = 5000");
+    // SQLite looks at the ledger and its log only now.
+    database.run("PRAGMA schema_version");
+    return database;
+  } catch (error) {
+    database.close();
+    throw error;
+  }
+}
+
+function canWrite(folder: string): boolean {
+  try {
+    accessSync(folder, files.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }

@@ -10,7 +10,8 @@
  * where held back requests were to go, and those can name an address or a file.
  *
  * Nothing is written to the installation. Its ledger is only read, for the enabled plugins and the
- * last calendar and location of the phone, and for which phones share texts and contacts. Its memory gets nothing to save. `reads-only-preload.ts`
+ * last calendar and location of the phone, and for which phones share texts and contacts. Where no
+ * daemon runs, that leaves the files of an empty log beside it. Its memory gets nothing to save. `reads-only-preload.ts`
  * lets only known reads out. A sign-in is copied without what renews it, because a renewal here
  * could end the one of the running daemon. If one has run out, use the app there once and try again.
  * A local app server runs as it does there, and what it does by itself is not watched.

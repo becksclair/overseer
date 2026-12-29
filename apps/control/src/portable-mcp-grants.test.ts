@@ -59,7 +59,7 @@ function fixture() {
   return {
     path,
     list,
-    /** With a daemon in the ledger, a reader notes in the shared memory what it is reading. */
+    /** For a ledger with a log. A reader changes the shared memory beside it, or makes both files. */
     listInUse: () => run(false),
     [Symbol.dispose]() {
       rmSync(home, { recursive: true, force: true });
@@ -126,7 +126,7 @@ const listed = (plugin: string) => ({
   stderr: "",
 });
 
-test("grants reads the ledger beside a running daemon, and after it left a log or none", () => {
+test("grants reads the ledger beside a running daemon, and after it ended or was killed", () => {
   using files = fixture();
   const daemon = new Ledger(files.path);
   try {
@@ -134,6 +134,12 @@ test("grants reads the ledger beside a running daemon, and after it left a log o
     grants.enable({ plugin: "early", server: "only" }, "private");
     // This one is only in the log.
     expect(files.listInUse()).toMatchObject(listed("early"));
+    // The daemon has just emptied it.
+    daemon.database.run("PRAGMA wal_checkpoint(TRUNCATE)");
+    expect(statSync(`${files.path}-wal`).size).toBe(0);
+    expect(files.listInUse()).toMatchObject(listed("early"));
+    grants.enable({ plugin: "next", server: "only" }, "private");
+    expect(files.listInUse()).toMatchObject(listed("next"));
     // The daemon was killed here.
     const left = files.path + ".left";
     for (const suffix of ["", "-wal"]) copyFileSync(files.path + suffix, left + suffix);
@@ -141,10 +147,9 @@ test("grants reads the ledger beside a running daemon, and after it left a log o
     grants.enable({ plugin: "late", server: "only" }, "private");
     daemon.close();
 
-    // Everything is in the ledger itself, so no file is made or changed beside it.
-    expect(files.list()).toMatchObject(listed("late"));
+    expect(files.listInUse()).toMatchObject(listed("late"));
     for (const suffix of ["-wal", "-shm"]) rmSync(files.path + suffix, { force: true });
-    expect(files.list()).toMatchObject(listed("late"));
+    expect(files.listInUse()).toMatchObject(listed("late"));
 
     for (const suffix of ["", "-wal"]) copyFileSync(left + suffix, files.path + suffix);
     expect(files.listInUse()).toMatchObject(listed("early"));

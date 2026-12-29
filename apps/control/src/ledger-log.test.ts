@@ -1,9 +1,19 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, jest, spyOn, test } from "bun:test";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { GIVE_UP_MS } from "@overseer/test-support";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { useLog } from "./ledger-log.ts";
+import { dirname, join } from "node:path";
+import { openToRead, useLog } from "./ledger-log.ts";
 import { Ledger } from "./ledger.ts";
 import {
   beginDeletion,
@@ -232,9 +242,118 @@ test("an open ledger does not keep its process alive", () => {
       `const { Ledger } = await import("./ledger.ts");
        new Ledger(${JSON.stringify(place())});`,
     ],
-    { cwd: import.meta.dir, stderr: "pipe", timeout: 60_000 },
+    { cwd: import.meta.dir, stderr: "pipe", timeout: GIVE_UP_MS },
   );
   expect(exitCode, stderr.toString()).toBe(0);
+});
+
+test("closing twice does nothing the second time, also after a reader kept the log", () => {
+  const { path, ledger } = open();
+  startSession(ledger, "one");
+  using reader = new Database(path, { readonly: true });
+  reader.run("BEGIN");
+  reader.query("SELECT count(*) FROM sessions").get();
+  startSession(ledger, "other");
+  const told = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    ledger.close();
+    expect(logSize(path)).toBeGreaterThan(0);
+    ledger.close();
+    expect(told).not.toHaveBeenCalled();
+  } finally {
+    told.mockRestore();
+  }
+});
+
+test("a reader beside an emptied log still sees what is written next", () => {
+  jest.useFakeTimers();
+  const { path, ledger } = open();
+  startSession(ledger, "one");
+  jest.advanceTimersByTime(SOON_MS);
+  expect(logSize(path)).toBe(0);
+
+  using reader = openToRead(path);
+  const sessions = () => reader.query("SELECT session_id FROM sessions ORDER BY 1").all();
+  expect(sessions()).toEqual([{ session_id: "one" }]);
+  startSession(ledger, "other");
+  expect(sessions()).toEqual([{ session_id: "one" }, { session_id: "other" }]);
+  jest.advanceTimersByTime(SOON_MS);
+  expect(logSize(path)).toBe(0);
+  expect(sessions()).toEqual([{ session_id: "one" }, { session_id: "other" }]);
+});
+
+test("a copy is whole while the daemon writes and empties its log", async () => {
+  const path = place();
+  using database = new Database(path);
+  const endLog = useLog(database, path);
+  database.run("CREATE TABLE notes (id INTEGER PRIMARY KEY, revision INTEGER, words TEXT)");
+  let revision = 0;
+  const write = () => {
+    revision++;
+    database.run(
+      `WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM ids WHERE id < 500)
+       INSERT OR REPLACE INTO notes SELECT id, ?1, hex(zeroblob(abs(random()) % 900)) FROM ids`,
+      [revision],
+    );
+    // As every few seconds in a daemon, here after every write. Not while a copy is made.
+    database.run("PRAGMA busy_timeout = 0");
+    database.query("PRAGMA wal_checkpoint(TRUNCATE)").get();
+  };
+  write();
+  expect(logSize(path)).toBe(0);
+
+  const copier = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      `const { Database } = await import("bun:sqlite");
+       const { openToRead } = await import("./ledger-log.ts");
+       for (let index = 0; index < 20; index++) {
+         const copy = ${JSON.stringify(path)} + ".copy" + index;
+         {
+           using source = openToRead(${JSON.stringify(path)});
+           source.run("VACUUM INTO ?", [copy]);
+         }
+         using copied = new Database(copy);
+         const { integrity_check } = copied.query("PRAGMA integrity_check").get();
+         const { revisions } = copied.query("SELECT count(DISTINCT revision) AS revisions FROM notes").get();
+         console.log(integrity_check, revisions);
+       }`,
+    ],
+    { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe", timeout: GIVE_UP_MS },
+  );
+  while (copier.exitCode === null && copier.signalCode === null) {
+    write();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  expect(copier.exitCode, await new Response(copier.stderr).text()).toBe(0);
+  const checks = (await new Response(copier.stdout).text()).trim().split("\n");
+  expect(checks).toEqual(Array.from({ length: 20 }, () => "ok 1"));
+  endLog();
+});
+
+test("a closed ledger can be read where nothing can be written, one with a log that is left cannot", () => {
+  const { path, ledger } = open();
+  startSession(ledger, "one");
+  ledger.close();
+  for (const suffix of ["-wal", "-shm"]) rmSync(path + suffix, { force: true });
+  const sessions = () => {
+    using database = openToRead(path);
+    return database.query("SELECT session_id FROM sessions").all();
+  };
+  const folder = dirname(path);
+  try {
+    chmodSync(folder, 0o500);
+    expect(sessions()).toEqual([{ session_id: "one" }]);
+
+    chmodSync(folder, 0o700);
+    writeFileSync(`${path}-wal`, "");
+    chmodSync(folder, 0o500);
+    expect(sessions).toThrow();
+  } finally {
+    chmodSync(folder, 0o700);
+  }
+  expect(sessions()).toEqual([{ session_id: "one" }]);
 });
 
 /** Runs a daemon's part in a process that ends itself with SIGKILL. */
