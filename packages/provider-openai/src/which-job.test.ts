@@ -76,6 +76,8 @@ type Verdicts = {
   needs_screen?: Verdict;
   lasting_wish?: Verdict;
   about_talk?: Verdict;
+  /** It is not there before this. */
+  after?: Promise<unknown>;
   /** What the judge of the jobs makes of it once told what is saved, if not the same. */
   told?: Pick<Verdicts, "stops" | "chance" | "asks_more">;
 };
@@ -150,6 +152,7 @@ async function call(
             [],
         });
         if (questions.some(({ name }) => name === "stops")) whileJudged?.();
+        await verdicts.after;
         if (questions.some(({ name }) => name === isDownFor))
           return new Response(null, { status: 503 });
         if (
@@ -451,6 +454,89 @@ describe("several requests in one job", () => {
       expect(c.calls.at(-1)?.providerCallId).toBe("once-more");
     },
   );
+
+  describe("a handoff after a stop, and the verdict on it is slow:", () => {
+    const wanted = { intent: ["none"], reply: ["retry"] } satisfies Verdicts;
+    const withdrawn = { intent: ["none"], reply: ["other"] } satisfies Verdicts;
+
+    /** She hands it over again as "again". The verdict on that comes with `isRead`. */
+    const handedOver = async (options: Partial<LiveGatewayOptions> = {}) => {
+      const open: OpenWork[] = [];
+      const c = await call(open, options);
+      await c.hears(request, { intent: ["delegate"] }, "first");
+      open.push(combined);
+      await c.hears("Wait, the cat.", { intent: ["cancel"], stops: ["job_1"] });
+      open.pop();
+      await c.gateway.sendFunctionOutput({
+        voiceSessionId: "session",
+        providerSessionId: "provider",
+        providerCallId: "first",
+        request,
+        output: { status: "cancelled" },
+        sources: [],
+      });
+      const { promise: after, resolve: isRead } = Promise.withResolvers<void>();
+      c.say("She's off the table.", { ...wanted, after });
+      c.sheSays("Good. Ferry times, then.");
+      await c.handsOver("again");
+      const before = c.calls.length;
+      return { ...c, open, isRead, started: () => c.calls.slice(before) };
+    };
+    const lastRead = ({ asked }: Awaited<ReturnType<typeof handedOver>>) =>
+      asked.findLast(({ names }) => names.includes("reply"))!.input;
+
+    test("nothing starts if they called it off meanwhile", async () => {
+      const c = await handedOver();
+      const words = "Actually don't bother, I've found it.";
+      await c.hears(words, withdrawn);
+      c.isRead();
+      await Bun.sleep(4_000);
+      expect(c.started()).toEqual([]);
+      expect(lastRead(c)).toContain(words);
+      expect(c.given("again")).toHaveLength(1);
+    });
+
+    test("it starts once if they went on about something else", async () => {
+      const c = await handedOver();
+      await c.hears("Look at her, all proud.", wanted);
+      c.isRead();
+      await Bun.sleep(4_000);
+      expect(c.started()).toMatchObject([
+        { name: "delegate_to_operator", providerCallId: "again" },
+      ]);
+      expect(c.started()[0]!.instruction).toContain(request);
+    });
+
+    test.each([
+      ["runs", true],
+      ["is over already", false],
+    ])("a second handoff that was read faster is the only one, if its work %s", async (_, isOn) => {
+      const c = await handedOver({
+        onFunctionCall: async ({ providerCallId }) => {
+          if (isOn && providerCallId === "second") c.open.push(combined);
+        },
+      });
+      c.say("So, where were we?", wanted);
+      await c.handsOver("second");
+      expect(c.started()).toMatchObject([
+        { name: "delegate_to_operator", providerCallId: "second" },
+      ]);
+      c.isRead();
+      await Bun.sleep(4_000);
+      expect(c.started()).toHaveLength(1);
+      await c.gateway.sendFunctionOutput({
+        voiceSessionId: "session",
+        providerSessionId: "provider",
+        providerCallId: "second",
+        request,
+        output: { status: "completed", summary: "The ferry leaves at nine." },
+        sources: [],
+      });
+      // Nothing of hers stays open.
+      expect(c.given("again")).toHaveLength(1);
+      expect(c.given("second").join()).toContain("The ferry leaves at nine.");
+    });
+  });
 });
 
 describe("with two at work, a stop", () => {
