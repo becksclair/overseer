@@ -334,11 +334,10 @@ export class PhoneTexts {
     signal?: AbortSignal,
   ) {
     const phones = this.#phones().filter(({ state }) => state === "on");
-    const since = [seen.at, ...(after ? [new Date(after).toISOString()] : [])].toSorted().at(-1)!;
     const isHere = ({ id: device }: Phone) =>
       this.#received(device, {
-        after: since,
         ...(from && { from }),
+        ...(after && { after }),
         ...(before && { before }),
       }).texts.some(({ at, id }) => newestFirst({ at, device, id }, seen) < 0);
     if (!phones.length || phones.some(isHere)) return;
