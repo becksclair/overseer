@@ -52,6 +52,7 @@ import {
 } from "./source-labels.ts";
 import {
   answerId,
+  begunActions,
   messageOutcome,
   REPORT_RESULT_TOOL_NAME,
   workerReportSchema,
@@ -3387,6 +3388,31 @@ describe("a live call's slot", () => {
     expect(text).toContain("came to nothing before it reached the plugin");
     expect(text).not.toContain("Nora");
     expect(text).not.toContain(result.decision!);
+  });
+
+  test("says to everybody what its worker had begun when it was cut off", () => {
+    const failed = { ...result, outcome: "failed" as const, decision: undefined };
+    const begun = {
+      ...failed,
+      cutOff: [{ plugin: "social", tool: "post" }],
+      doneBefore: [{ plugin: "shop", tool: "open" }],
+    };
+    for (const one of [begun, withoutWords(begun)]) {
+      const text = workerResultText(one);
+      expect(text).toContain(
+        'Stopped after it had begun the "social" action "post", so that may have gone through.',
+      );
+      expect(text).toContain('Answered without an error before that: the "shop" action "open".');
+    }
+    expect(begunActions(begun)).toEqual([
+      'Done before that: the "shop" action "open".',
+      'Nobody knows whether the "social" action "post" was done.',
+    ]);
+    expect(begunActions(begun, "es-ES")).toEqual([
+      'Hecho antes de eso: la acción "open" de "shop".',
+      'No se sabe si la acción "post" de "social" se ha hecho.',
+    ]);
+    expect(begunActions(failed)).toEqual([]);
   });
 
   test("speaks Spanish to Marta", () => {

@@ -19,6 +19,7 @@ import {
   type BrainSubagentStatus,
   isUnanswered,
   type UnansweredCard,
+  type WorkerAction,
   type WorkerCard,
 } from "./brain-subagent-store.ts";
 import { scrubOwnerPointerText } from "./context-pointers.ts";
@@ -127,7 +128,6 @@ export const WORKER_REPORT_RULE = `Your sources stay with you. The main Brain se
 /** What a finished run says. Only code sets `failed` and `cancelled`. */
 export type WorkerOutcome = WorkerReport["outcome"] | "unfiled" | "failed" | "cancelled";
 export type PendingDraft = { number: number; state: "saved" | "open" };
-type WorkerAction = { plugin: string; tool: string };
 
 export type WorkerResult = {
   /** Live facts from the coordinator, kept out of a worker's own report. */
@@ -162,8 +162,13 @@ export type WorkerResult = {
   supersededBy?: string;
   /** What the owner was asked about its calls and answered, as Overseer itself saw it. */
   cards?: readonly WorkerCard[];
-  /** Actions that its latest run had begun without a card when it was stopped, whatever it filed. */
+  /**
+   * Actions that its latest run had begun without a card when it was stopped or the daemon ended,
+   * whatever it filed.
+   */
   cutOff?: readonly WorkerAction[];
+  /** Those that had been answered by the time the daemon ended. */
+  doneBefore?: readonly WorkerAction[];
   /** How the latest run ended that filed nothing new, and how many there were since the result. */
   followUp?: { state: "unfiled" | "failed" | "cancelled"; number: number };
   /** What the job was to find, in the words of the request that started it. */
@@ -1258,20 +1263,37 @@ export class WorkerResultStore {
     );
   }
 
-  /** What a worker had begun since its last instruction, if it was stopped before the answer. */
-  #cutOff(agentId: string, isCancelled: boolean, turn?: Span): WorkerAction[] {
-    return this.#db()
-      .query<WorkerAction, [string, boolean, string | null, string | null]>(
+  /**
+   * What a worker had begun without a card since its last instruction, if it was cut off: what has
+   * no answer, and if the daemon ended, also what was answered by then, as nobody else tells that.
+   */
+  #actions(agentId: string, isCancelled: boolean, turn?: Span) {
+    const actions = this.#db()
+      .query<
+        WorkerAction & { isUnsettled: number },
+        [string, boolean, string | null, string | null]
+      >(
         `WITH turn AS (SELECT event_type, detail_json FROM brain_subagent_events
            WHERE agent_id = ?1 AND CASE WHEN ?4 IS NULL
              THEN seq > coalesce((SELECT max(seq) FROM brain_subagent_events
                WHERE agent_id = ?1 AND event_type = 'input'), 0)
              ELSE created_at >= ?3 AND created_at < ?4 END)
-         SELECT DISTINCT detail_json ->> 'plugin' AS plugin, detail_json ->> 'tool' AS tool
-         FROM turn WHERE event_type = 'mcp_call' AND detail_json ->> 'isUnsettled'
-           AND (?2 OR EXISTS (SELECT 1 FROM turn WHERE event_type = 'cancelled'))`,
+         SELECT DISTINCT detail_json ->> 'plugin' AS plugin, detail_json ->> 'tool' AS tool,
+           detail_json ->> 'isUnsettled' IS NOT NULL AS isUnsettled
+         FROM turn WHERE event_type = 'mcp_call' AND CASE
+           WHEN detail_json ->> 'isUnsettled' THEN
+             ?2 OR EXISTS (SELECT 1 FROM turn WHERE event_type IN ('cancelled', 'interrupted'))
+           ELSE NOT detail_json ->> 'isError'
+             AND EXISTS (SELECT 1 FROM turn WHERE event_type = 'interrupted')
+             AND detail_json ->> 'id' IN (
+               SELECT detail_json ->> 'id' FROM turn WHERE event_type = 'mcp_begun') END`,
       )
       .all(agentId, isCancelled, turn?.from ?? null, turn?.until ?? null);
+    const those = (isOpen: boolean) =>
+      actions.flatMap(({ plugin, tool, isUnsettled }) =>
+        Boolean(isUnsettled) === isOpen ? { plugin, tool } : [],
+      );
+    return { cutOff: those(true), doneBefore: those(false) };
   }
 
   /**
@@ -1321,7 +1343,7 @@ export class WorkerResultStore {
       const drafts = turn?.until ? undefined : this.pendingDrafts?.(run.agent_id);
       const used = filed(outcome) && usesOf(run, all);
       // The state of a run that had filed its result does not say that it was stopped afterwards.
-      const cutOff = this.#cutOff(run.agent_id, last === "cancelled", turn);
+      const { cutOff, doneBefore } = this.#actions(run.agent_id, last === "cancelled", turn);
       const result: WorkerResult = {
         ...answerOf(run, all, outcome),
         taskName: scrubOwnerPointerText(run.task_name),
@@ -1334,6 +1356,7 @@ export class WorkerResultStore {
         ...(asked.length > 0 && { cards: asked }),
         ...(drafts?.length && { drafts }),
         ...(cutOff.length && { cutOff }),
+        ...(doneBefore.length && { doneBefore }),
         ...(run.reference && { reference: run.reference }),
         ...(run.profile && { profile: run.profile }),
         ...(run.about && { about: run.about }),
@@ -1426,7 +1449,9 @@ const words = {
     failed: "The worker failed, so this says nothing about the answer. ",
     cancelled: "Stopped before it had an answer.",
     cutOff: (actions: readonly WorkerAction[]) =>
-      `Stopped after it had begun ${actions.map(({ plugin, tool }) => `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`).join(" and ")}, so that may have gone through.`,
+      `Stopped after it had begun ${actions.map(forOwner.en.action).join(" and ")}, so that may have gone through.`,
+    doneBefore: (actions: readonly WorkerAction[]) =>
+      `Answered without an error before that: ${actions.map(forOwner.en.action).join(" and ")}.`,
     reference: "Decided by: ",
     uncertain: "Still open: ",
     certain: "No open points reported.",
@@ -1511,7 +1536,9 @@ const words = {
     failed: "El trabajo ha fallado, así que no dice nada sobre la respuesta. ",
     cancelled: "Se ha parado antes de tener una respuesta.",
     cutOff: (actions: readonly WorkerAction[]) =>
-      `Se ha parado cuando ya había empezado ${actions.map(({ plugin, tool }) => `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`).join(" y ")}, así que puede haberse hecho.`,
+      `Se ha parado cuando ya había empezado ${actions.map(forOwner["es-ES"].action).join(" y ")}, así que puede haberse hecho.`,
+    doneBefore: (actions: readonly WorkerAction[]) =>
+      `Con respuesta y sin errores antes de eso: ${actions.map(forOwner["es-ES"].action).join(" y ")}.`,
     reference: "Lo decide: ",
     uncertain: "Queda abierto: ",
     certain: "No indica dudas.",
@@ -1613,6 +1640,7 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
   if (result.profile) body.push(w.profile + sentence(result.profile));
   if (result.followUp) body.push(w.followUp[result.followUp.state](result.followUp.number));
   if (result.cutOff && outcome !== "cancelled") body.push(w.cutOff(result.cutOff));
+  if (result.doneBefore) body.push(w.doneBefore(result.doneBefore));
   return `[${result.handle}] ${result.taskName}. ${body.join(" ").trim()}`;
 }
 
@@ -1625,6 +1653,10 @@ const forOwner = {
     unknown: "Not certain: ",
     failed: "This could not be finished",
     uncertain: "Still open: ",
+    action: ({ plugin, tool }: WorkerAction) =>
+      `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`,
+    maybeDone: (action: string) => `Nobody knows whether ${action} was done.`,
+    doneBefore: (action: string) => `Done before that: ${action}.`,
     superseded: (revision: string) =>
       `The project has moved on to ${revision} since, so this may no longer be right.`,
     message: (to = "", isAsked = false) => {
@@ -1647,6 +1679,10 @@ const forOwner = {
     unknown: "No es seguro: ",
     failed: "Esto no se ha podido terminar",
     uncertain: "Queda abierto: ",
+    action: ({ plugin, tool }: WorkerAction) =>
+      `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`,
+    maybeDone: (action: string) => `No se sabe si ${action} se ha hecho.`,
+    doneBefore: (action: string) => `Hecho antes de eso: ${action}.`,
     superseded: (revision: string) =>
       `El proyecto va ya por ${revision}, así que puede que esto haya cambiado.`,
     message: (to = "", isAsked = false) => {
@@ -1685,6 +1721,18 @@ export function messageOutcome(card: WorkerCard, locale: VoiceLocale = "en"): st
   }
 }
 
+/** What a worker had begun without a card when it was cut off, for the owner. */
+export function begunActions(
+  { cutOff = [], doneBefore = [] }: WorkerResult,
+  locale: VoiceLocale = "en",
+): string[] {
+  const w = forOwner[locale];
+  return [
+    ...doneBefore.map((action) => w.doneBefore(w.action(action))),
+    ...cutOff.map((action) => w.maybeDone(w.action(action))),
+  ];
+}
+
 /** What the job was to do and did not, for the owner. */
 export const stillToDo = ({ undone }: WorkerResult, locale: VoiceLocale = "en") =>
   undone && forOwner[locale].undone + sentence(undone);
@@ -1712,7 +1760,7 @@ export function workerAnswer(result: WorkerResult, locale: VoiceLocale = "en"): 
 
 /**
  * A result for a model that may not repeat what a camera or a screen showed. Whether something was
- * sent stays known, but not to whom, because the worker chose those words.
+ * sent or begun stays known, but not to whom, because the worker chose those words.
  */
 export const withoutWords = ({
   handle,
@@ -1723,6 +1771,8 @@ export const withoutWords = ({
   outcome,
   undone,
   cards,
+  cutOff,
+  doneBefore,
 }: WorkerResult): WorkerResult => ({
   handle,
   taskName,
@@ -1732,6 +1782,8 @@ export const withoutWords = ({
   outcome,
   ...(undone && { undone: "" }),
   ...(cards && { cards: cards.map((card) => ({ ...card, to: undefined })) }),
+  ...(cutOff && { cutOff }),
+  ...(doneBefore && { doneBefore }),
   sources: [],
   isHidden: true,
 });

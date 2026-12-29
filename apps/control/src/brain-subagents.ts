@@ -89,6 +89,7 @@ import { isTaskStopped } from "./stopped-tasks.ts";
 import { askedRule, ownerAskedSchema, type OwnerAsked } from "./owner-asked.ts";
 import {
   answerId,
+  begunActions,
   draftText,
   forLaterReader,
   messageOutcome,
@@ -1548,6 +1549,7 @@ export class BrainSubagentCoordinator {
               ? result.error
               : result.outcome === "failed" && `A part of it failed. ${result.error ?? ""}`.trim(),
             ...recorded.map((card) => messageOutcome(card, locale)),
+            ...(result.isHidden ? [] : begunActions(result, locale)),
           ];
           const report = workerResultItem(result);
           // When it filed nothing, the worker's own last words are all we have besides its status.
@@ -1562,6 +1564,7 @@ export class BrainSubagentCoordinator {
             failed:
               result.outcome === "failed" ||
               result.undone !== undefined ||
+              result.cutOff !== undefined ||
               recorded.some(({ state }) => state !== "done"),
             isUndone: result.undone !== undefined,
             wentOn: !settlesJob(result) && this.results.wentOnAfter(agentId, task, tasks),

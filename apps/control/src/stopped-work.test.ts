@@ -285,6 +285,70 @@ describe("an action without a card that a stop cut off", () => {
   });
 });
 
+/** Its worker has posted. It has clicked as well, and the plugin has not answered that. */
+async function acting(more?: object) {
+  const all = await owner(() => ({
+    jobAlertTiming: { startDelayMs: 0, seenWaitMs: 0 },
+  }));
+  const release = all.holdAnswers();
+  all.followInWorkers([script(["messenger.post", "Open"], ["browser.click", "Publish"])]);
+  await all.delegate("Post that we are open", spawn("Post", more));
+  await until(() => all.notes.includes("click Publish"));
+  /** Returns what the model is asked from then on. */
+  async function ends(how: "kill" | "restart") {
+    const before = all.requests.length;
+    const ended = all[how]();
+    // A kill leaves the ledger as it is now. A stop does not wait for this answer.
+    if (how === "kill") release();
+    await ended;
+    release();
+    return () => all.requests.slice(before).map(({ text }) => text.replaceAll('\\"', '"'));
+  }
+  // Not a copy, since the new daemon has another ledger.
+  return Object.assign(all, { ends });
+}
+
+const isDoneOnce = (all: Awaited<ReturnType<typeof acting>>) =>
+  expect(all.notes).toEqual(["post Open", "click Publish"]);
+
+describe("an action without a card when the daemon ends", () => {
+  const POST = 'the "messenger" action "post"';
+  const CLICK = 'the "browser" action "click"';
+  const DONE = `Answered without an error before that: ${POST}.`;
+  const BEGUN = `Stopped after it had begun ${CLICK}, so that may have gone through.`;
+
+  test("is told to the request that goes on after a kill", async () => {
+    const all = await acting();
+    const asked = await all.ends("kill");
+    await until(() => all.jobs()[0]!.state === "completed");
+    for (const fact of [DONE, BEGUN]) expect(asked().join()).toContain(fact);
+    isDoneOnce(all);
+  });
+
+  test("is told with the next request after a stop", async () => {
+    const all = await acting();
+    const asked = await all.ends("restart");
+    await until(() => all.jobs()[0]!.state === "cancelled");
+    const desk = await all.owner("mac");
+    await desk.say("next", "Did anything happen?", [], []);
+    // The record of a request that has ended names what was answered.
+    for (const fact of [`${POST} (answered)`, BEGUN]) expect(asked().join()).toContain(fact);
+    isDoneOnce(all);
+  });
+
+  test("is told to the owner if the request was over", async () => {
+    const all = await acting({ wait: false });
+    await until(() => all.jobs()[0]!.state === "completed");
+    await all.ends("kill");
+    const inbox = () => all.ledger.phoneErrands.listInboxItems({ kind: "job_result" });
+    const told = () => inbox().find(({ summary }) => summary.includes(CLICK))?.summary;
+    await until(() => told() !== undefined);
+    expect(told()).toContain(`Done before that: ${POST}.`);
+    expect(told()).toContain(`Nobody knows whether ${CLICK} was done.`);
+    isDoneOnce(all);
+  });
+});
+
 test("a job that is asked for after a stop is another one, and it begins", async () => {
   const all = await owner();
   const release = all.holdAnswers();

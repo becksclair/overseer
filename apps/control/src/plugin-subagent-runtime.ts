@@ -941,6 +941,7 @@ export async function createPluginSubagentRuntime(
             let cameTo: Promise<void> | undefined;
             /** What came of a call that needed no card, as nothing else records that. */
             let cardFree: Promise<AllowedCallOutcome> | undefined;
+            const callId = crypto.randomUUID();
             /** What this run read is recorded only once it is over. */
             const drawnOn = () =>
               joinSources([
@@ -1028,7 +1029,15 @@ export async function createPluginSubagentRuntime(
                       });
                   }
                   if (requested) options.draftsChanged?.();
-                  if (approved && !asks) cardFree = invocation.outcome;
+                  if (approved && !asks) {
+                    cardFree = invocation.outcome;
+                    if (mayChange)
+                      store.noteBegun(agentId, voiceSessionId, {
+                        id: callId,
+                        plugin: pkg.name,
+                        tool: matched.name,
+                      });
+                  }
                   if (approved && invocation.message) sending.add(execution);
                   if (asks) {
                     const approvalDetail = sanitizeEventPayload({
@@ -1117,6 +1126,7 @@ export async function createPluginSubagentRuntime(
               const message = error instanceof Error ? error.message : String(error);
               const isUnsettled = mayChange && (await cardFree) === "unknown";
               const detail = sanitizeEventPayload({
+                id: callId,
                 plugin: pkg.name,
                 server: bindingForNs.serverName,
                 tool: matched.name,
@@ -1140,6 +1150,7 @@ export async function createPluginSubagentRuntime(
               asked?.saw(pkg.name, matched.name, args, outcome.data);
 
             const detail = sanitizeEventPayload({
+              id: callId,
               plugin: pkg.name,
               server: bindingForNs.serverName,
               tool: matched.name,

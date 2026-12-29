@@ -96,6 +96,14 @@ had asked for exactly it, and when an approved call came to nothing. If the daem
 approved call, nobody knows whether it went through, and the record says so. The worker itself reads
 the same answers under `ownerApprovals` in the result of its run.
 
+A call that can do more than read and needs no card is noted before it goes out (`mcp_begun`), and its
+end by the `mcp_call` with the same ID. If the daemon is killed in between, the next start finds a
+beginning without an end. The line then says `Stopped after it had begun the "browser" action "click",
+so that may have gone through.`, as it does after a stop, and names what had been answered by then. The
+request that goes on reads it before it repeats anything. If the job was over for the owner, their inbox
+says that nobody knows whether it was done. Nothing is blocked and nobody is asked again: a model can
+look whether the thing is there.
+
 Plugins that send messages rarely say what their answer leaves open. The WhatsApp plugin's "sent"
 means that WhatsApp accepted the message, and it reports no delivery or read receipts. So the record
 and `ownerApprovals` say what is known, and neither tells anyone how to word it.
