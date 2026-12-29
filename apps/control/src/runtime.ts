@@ -15883,6 +15883,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           request.providerSessionId === providerSessionId,
       )?.providerCallId;
 
+  /** Whether they hung up while their words were matched. These are then their last on that call. */
+  const hasHungUp = ({ afterHangUp, providerSessionId }: FunctionCall) =>
+    !afterHangUp && hungUpCalls.get(providerSessionId)?.goesOn === false;
+  /** The same words with what they were found to answer beside, so that nothing is matched again. */
+  const matchedLast = (call: FunctionCall, found: Answers | undefined): FunctionCall => {
+    const questionIds = found?.asked.map(({ question }) => question!.requestId) ?? [];
+    const answers = { questionIds, asksMore: true };
+    return { ...call, afterHangUp: true, askedThen: questionIds, answers };
+  };
+
   /** For words that ask for nothing else. They can have come again while they were matched. */
   const answerOnCall = async (call: FunctionCall, answers: Answers) => {
     if (isActedOn(call)) return;
@@ -18660,6 +18670,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ? await answersOf(connection, call, asking, () => sanitizedInstruction)
         : undefined;
       if (found && !found.asksMore) return answerOnCall(call, found);
+      if (asking.length > 0 && hasHungUp(call)) return handleLastWords(matchedLast(call, found));
       if (found) {
         // What else they ask for is for neither that work nor the one that runs now.
         const askedThen = found.asked.map(({ question }) => question!.requestId);
@@ -18962,6 +18973,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ? await answersOf(connection, call, asking, () => sanitized(words))
       : undefined;
     if (answers && !answers.asksMore) return answerOnCall(call, answers);
+    if (asking.length > 0 && hasHungUp(call))
+      return handleLastWords(matchedLast(call, answers), comesAfter);
     // There is one operator for everybody. A caller does not wait for other work, which may need the
     // owner first, and hears nothing of it: their request goes to the owner as a message.
     const isCaller = externalPhoneSession && connection.callerNumber !== undefined;
