@@ -293,8 +293,8 @@ async function startDaemon() {
     throw new Error(log, { cause: error });
   }
 
-  const call = (direction: "inbound" | "outbound", name?: string) =>
-    scriptedCall({ origin, controlToken: CONTROL_TOKEN, line, model, direction, name });
+  const call = (direction: "inbound" | "outbound", name?: string, isNext?: boolean) =>
+    scriptedCall({ origin, controlToken: CONTROL_TOKEN, line, model, direction, name, isNext });
   return {
     call,
     stop,
@@ -529,6 +529,24 @@ test.each(["outbound", "inbound"] as const)(
         () =>
           app.chat.some((text) => text.includes("Work for a call") && text.includes("Free days")),
         "what the worker did",
+      );
+
+      // The same after the next call on the session has begun a thread of its own.
+      release = daemon.holdCalendar();
+      const { reads } = daemon.calendar;
+      const ended = next.ended();
+      const late = { ...daemon.jobTo(appointments.tool, "Other days"), wait: false };
+      await next("spawn_agent", late);
+      await until(() => daemon.calendar.reads > reads, "the second worker to look");
+      await until(() => next.ended() > ended, "her answer without it");
+      await next.hangUp();
+      const after = await daemon.call(direction, "-next", true);
+      expect((await after("list_reminders")).tools).toContain("spawn_agent");
+      release();
+      await until(
+        () =>
+          app.chat.some((text) => text.includes("Work for a call") && text.includes("Other days")),
+        "what the second worker did",
       );
     } catch (error) {
       throw new Error(daemon.log().slice(-4_000), { cause: error });

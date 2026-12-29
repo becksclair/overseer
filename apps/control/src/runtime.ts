@@ -6081,14 +6081,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /**
    * What is still to come of the subagents of requests on calls with somebody else that have ended.
-   * No answer on the call can hold it any more, so the owner gets it.
+   * No answer on the call can hold it any more, so the owner gets it. By then the next call on the
+   * session can have a thread of its own, so the `generations` that they began in are kept.
    */
-  const lateCallWork = new Map<string, ActiveTask>();
+  const lateCallWork = new Map<string, { task: ActiveTask; generations: number[] }>();
   const tellOfLateCallWork = (sessionId: string) => {
     const workers = options.brainSubagents;
-    for (const [agentId, task] of lateCallWork) {
+    for (const [agentId, late] of lateCallWork) {
+      const { task } = late;
       if (!workers || hasClosed || task.sessionId !== sessionId) continue;
-      const generations = ledger.currentGenerations(sessionId);
+      const generations = [...late.generations, ...ledger.currentGenerations(sessionId)];
       const job = workers.results
         .forJob(sessionId, generations, task.taskId)
         .find((each) => each.agentId === agentId);
@@ -6121,13 +6123,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const followCallWork = (task: ActiveTask, event: EventEnvelope) => {
     const { sessionId, commandId } = task;
     if (!callsWithOthers.has(sessionId) || event.type === "TaskCancelled") return;
-    const jobs =
-      options.brainSubagents?.results.forJob(
-        sessionId,
-        ledger.currentGenerations(sessionId),
-        task.taskId,
-      ) ?? [];
-    for (const { agentId, running } of jobs) if (running) lateCallWork.set(agentId, task);
+    const generations = ledger.currentGenerations(sessionId);
+    const jobs = options.brainSubagents?.results.forJob(sessionId, generations, task.taskId) ?? [];
+    for (const { agentId, running } of jobs)
+      if (running) lateCallWork.set(agentId, { task, generations });
     // A caller's request that nobody hears the end of is passed on anyway.
     if (!jobs.length || isCallUp(sessionId) || !isCallToOthers(ledger.database, commandId)) return;
     const text =
