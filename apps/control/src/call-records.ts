@@ -8,7 +8,7 @@ import { isEligibleEpisodeText, migrateCallEpisodeStore } from "./call-episodes.
 import type { UnsettledCall } from "./conversation-snapshot.ts";
 import { tableExists } from "./main-conversation.ts";
 import { questionOf } from "./request-work.ts";
-import { type Live, type MadeNow, RequestStore } from "./requests.ts";
+import { type AppNames, type Live, type MadeNow, RequestStore, shownApp } from "./requests.ts";
 import { canBeRolledBack } from "./settled-reads.ts";
 
 type RecordRow = {
@@ -241,14 +241,14 @@ function partsOf(messages: readonly AnswerRow[], result: string): AnswerRow[] {
 }
 
 /** Something that a request has left, as the apps show it. The app that has a draft knows its ID. */
-function shownMade(made: MadeNow): SessionRequest["made"][number] {
+function shownMade(made: MadeNow, appName: AppNames | undefined): SessionRequest["made"][number] {
   const { stands } = made;
   switch (made.kind) {
     case "draft":
       return {
         kind: "draft",
         stands,
-        plugin: made.plugin,
+        plugin: shownApp(made.plugin, appName),
         ...(made.message && { message: made.message }),
       };
     case "reminder":
@@ -272,7 +272,10 @@ export class CallRecords {
   readonly #database: Database;
   readonly #requests: RequestStore;
 
-  constructor(database: Database) {
+  constructor(
+    database: Database,
+    private readonly appName?: AppNames,
+  ) {
     this.#database = database;
     this.#requests = new RequestStore(database);
     migrateCallEpisodeStore(database);
@@ -634,7 +637,7 @@ export class CallRecords {
         ];
       });
     const lookedAt = this.#requests.lookedAt(id).map(({ place, state: how }) => ({
-      place: typeof place === "string" ? place : place.plugin,
+      place: typeof place === "string" ? place : shownApp(place.plugin, this.appName),
       state: how,
     }));
     const questions =
@@ -649,7 +652,7 @@ export class CallRecords {
       ...(questions.length > 0 && { asks: questions.join("\n\n") }),
       ...(results.length > 0 && (isTold || wasRead) && { isTold }),
       results,
-      made: made.map(shownMade),
+      made: made.map((one) => shownMade(one, this.appName)),
       lookedAt,
     };
   }

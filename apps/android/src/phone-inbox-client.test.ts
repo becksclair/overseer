@@ -68,6 +68,9 @@ const replyRequest: PhoneDecisionReplyRequest = {
   selectedOptionId: "yes",
 };
 
+/** What a review sends of a row that holds many items, which is longer than the ID of any one. */
+const ROW = `inbox_1?also=${Array.from({ length: 20 }, (_, item) => 10_000_000 + item).join(",")}`;
+
 describe("createAndroidPhoneInboxClient", () => {
   it("offers unlock only after an authorized snapshot and revokes stale approvals", async () => {
     let approve: (() => Promise<void>) | undefined;
@@ -199,8 +202,8 @@ describe("createAndroidPhoneInboxClient", () => {
       errandId: "errand_1",
       resumed: true,
     });
-    await client.review("inbox_1");
-    await client.remove("inbox_1");
+    await client.review(ROW);
+    await client.remove(ROW);
 
     expect(sent).toEqual([
       { type: "phone_inbox.request", requestId: "req-1", action: "get" },
@@ -210,8 +213,8 @@ describe("createAndroidPhoneInboxClient", () => {
         action: "reply",
         reply: replyRequest,
       },
-      { type: "phone_inbox.request", requestId: "req-3", action: "review", itemId: "inbox_1" },
-      { type: "phone_inbox.request", requestId: "req-4", action: "remove", itemId: "inbox_1" },
+      { type: "phone_inbox.request", requestId: "req-3", action: "review", itemId: ROW },
+      { type: "phone_inbox.request", requestId: "req-4", action: "remove", itemId: ROW },
     ]);
     for (const message of sent) {
       expect(phoneInboxWsRequestSchema.safeParse(message).success).toBe(true);

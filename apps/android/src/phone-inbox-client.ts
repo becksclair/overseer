@@ -1,5 +1,6 @@
 import {
   inboxForDisplay,
+  inboxRefSchema,
   PhoneDecisionReplyRequestSchema,
   phoneInboxSnapshotSchema,
   phoneInboxWsRequestSchema,
@@ -185,7 +186,7 @@ export function createAndroidPhoneInboxClient(
     },
 
     async review(itemId: string): Promise<void> {
-      const parsedId = phoneInboxItemIdSchema.safeParse(itemId);
+      const parsedId = inboxRefSchema.safeParse(itemId);
       if (!parsedId.success) throw new Error("Invalid phone inbox item id.");
       const response = await request("review", (requestId) => ({
         type: "phone_inbox.request",
@@ -198,7 +199,7 @@ export function createAndroidPhoneInboxClient(
     },
 
     async remove(itemId: string): Promise<void> {
-      const parsedId = phoneInboxItemIdSchema.safeParse(itemId);
+      const parsedId = inboxRefSchema.safeParse(itemId);
       if (!parsedId.success) throw new Error("Invalid phone inbox item id.");
       const response = await request("remove", (requestId) => ({
         type: "phone_inbox.request",

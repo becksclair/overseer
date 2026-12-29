@@ -54,6 +54,9 @@ function bridge(overrides: Partial<DesktopPhoneInboxBridge> = {}): DesktopPhoneI
   };
 }
 
+/** What a review sends of a row that holds many items, which is longer than the ID of any one. */
+const ROW = `inbox_1?also=${Array.from({ length: 20 }, (_, item) => 10_000_000 + item).join(",")}`;
+
 describe("createDesktopPhoneInboxApi", () => {
   it("loads and validates snapshots, and surfaces unavailable or invalid responses", async () => {
     const api = createDesktopPhoneInboxApi(bridge());
@@ -144,11 +147,11 @@ describe("createDesktopPhoneInboxApi", () => {
         },
       }),
     );
-    await api.review("inbox_1");
-    await api.remove("inbox_1");
+    await api.review(ROW);
+    await api.remove(ROW);
     expect(requests).toEqual([
-      { method: "review", itemId: "inbox_1" },
-      { method: "remove", itemId: "inbox_1" },
+      { method: "review", itemId: ROW },
+      { method: "remove", itemId: ROW },
     ]);
 
     await expect(api.review("")).rejects.toThrow("Invalid phone inbox item id.");
@@ -188,7 +191,7 @@ describe("Desktop phone inbox UI wiring", () => {
     expect(main).toContain('"/v1/phone-inbox/remove"');
     expect(main).toContain("PhoneDecisionReplyRequestSchema.safeParse(body)");
     expect(main).toContain("!parsed.data.singleUseNonce");
-    expect(main).toContain("PhoneInboxSnapshotSchema.shape.items.element.shape.itemId");
+    expect(main).toContain("inboxRefSchema.safeParse");
     expect(api).toMatch(
       /phoneInbox:\s*\{[\s\S]*getSnapshot\(\)[\s\S]*reply\([\s\S]*review\(itemId: string\)[\s\S]*remove\(itemId: string\)/,
     );

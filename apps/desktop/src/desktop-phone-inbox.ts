@@ -1,5 +1,6 @@
 import {
   inboxForDisplay,
+  inboxRefSchema,
   PhoneDecisionReplyRequestSchema,
   PhoneDecisionReplyResponseSchema,
   PhoneInboxSnapshotSchema,
@@ -68,7 +69,7 @@ export function createDesktopPhoneInboxApi(bridge: DesktopPhoneInboxBridge): Des
     },
 
     async review(itemId): Promise<void> {
-      const parsedId = phoneInboxItemIdSchema.safeParse(itemId);
+      const parsedId = inboxRefSchema.safeParse(itemId);
       if (!parsedId.success) throw new Error("Invalid phone inbox item id.");
       const response = await bridge.review(parsedId.data);
       if (!response.available) {
@@ -80,7 +81,7 @@ export function createDesktopPhoneInboxApi(bridge: DesktopPhoneInboxBridge): Des
     },
 
     async remove(itemId): Promise<void> {
-      const parsedId = phoneInboxItemIdSchema.safeParse(itemId);
+      const parsedId = inboxRefSchema.safeParse(itemId);
       if (!parsedId.success) throw new Error("Invalid phone inbox item id.");
       const response = await bridge.remove(parsedId.data);
       if (!response.available) {

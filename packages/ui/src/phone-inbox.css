@@ -221,6 +221,16 @@
   white-space: pre-wrap;
 }
 
+.phone-inbox__below {
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--t3-border-subtle);
+  scroll-margin-top: 0.75rem;
+}
+
+.phone-inbox__below:focus {
+  outline: none;
+}
+
 .phone-inbox__detail-section {
   display: grid;
   gap: 0.25rem;

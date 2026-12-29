@@ -471,6 +471,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   leftForCall: (note) => `Esto era para tu llamada y puede que no lo hayas oído:\n\n${note}`,
   toldWrong: (text) => `Esto te lo dije mal en la llamada. Es así:\n\n${text}`,
   earlierInWork: (text) => `Antes, en este mismo trabajo: ${text}`,
+  afterMessage: (words) => `Después de tu mensaje «${words}»:`,
   nothingMoreComes:
     "(Este trabajo ya ha terminado, así que la respuesta a eso no llegará por sí sola.)",
   endedSince:
@@ -486,6 +487,18 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     if ("pausedAt" in saved.reminder)
       return `Tu recordatorio «${title}» está en pausa.${when ? ` Cuando lo reanudes, quedará puesto para ${when}.` : ""}`;
     return `Tu recordatorio «${title}» ${cron ? `se repite${when ? `, la próxima vez ${when}` : ""}` : `está puesto para ${when}`}.`;
+  },
+  asItIsNow: "Así está ahora",
+  leftBehind: (left) => {
+    if (left.kind === "rule")
+      return "Una instrucción permanente que salió de esto ya no está vigente.";
+    if (left.kind === "draft")
+      return `El borrador${left.to && ` para ${left.to}`} en ${left.app} ya no está.`;
+    const { title, wentOff } = left;
+    const reminder = title ? `Tu recordatorio «${title}»` : "Un recordatorio que salió de esto";
+    return wentOff
+      ? `${reminder} sonó el ${spokenTime(Date.parse(wentOff.at), wentOff.timezone, "es-ES")}.`
+      : `${reminder} ya no está puesto.`;
   },
   additionUnconfirmed:
     "Puede que algo de lo que has añadido no se haya tenido en cuenta. Puedes volver a pedir lo que falte.",

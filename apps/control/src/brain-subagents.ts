@@ -242,7 +242,7 @@ const noLook = (reason: string) => ({
   reason: `No look was started. ${reason}`,
 });
 
-const spawnAgentArgsSchema = z.strictObject({
+export const spawnAgentArgsSchema = z.strictObject({
   task_name: z.string().trim().min(1).max(120),
   message: z
     .string()
@@ -818,6 +818,7 @@ export class BrainSubagentCoordinator {
   readonly #rehydrating = new Map<string, Promise<LiveSubagent | ResumeDenied>>();
   /** Discovered phone-call-only plugin names, for hiding persisted phone-call subagents. */
   readonly #phoneCallOnlyPlugins = new Set<string>();
+  readonly #appNames = new Map<string, string>();
   /**
    * Unique to this coordinator. A resumed thread restores the command IDs it already admitted and
    * answers those without running them, so new command IDs must never repeat an earlier daemon's.
@@ -835,8 +836,10 @@ export class BrainSubagentCoordinator {
   /** What each thread is told of the workers that the session's other one started. */
   readonly #otherFeed: WorkerResultFeed;
 
-  #rememberPhoneCallOnlyPlugins(plugins: readonly DiscoveredPortablePluginPackage[]) {
+  #rememberPlugins(plugins: readonly DiscoveredPortablePluginPackage[]) {
     for (const pkg of plugins) {
+      const { displayName } = pkg.interface ?? {};
+      if (displayName) this.#appNames.set(pkg.name, displayName);
       if (pkg.sessionScope === "phone-call-only") this.#phoneCallOnlyPlugins.add(pkg.name);
     }
   }
@@ -845,7 +848,7 @@ export class BrainSubagentCoordinator {
     const discovered = await discoverPortablePluginPackages(this.#options.pluginsRoots, {
       includePhoneCallOnly: true,
     });
-    this.#rememberPhoneCallOnlyPlugins(discovered.plugins);
+    this.#rememberPlugins(discovered.plugins);
     return new Set(
       discovered.plugins
         .filter((pkg) => pkg.sessionScope === "phone-call-only")
@@ -1579,6 +1582,7 @@ export class BrainSubagentCoordinator {
             report.turn = turn.seq;
           return {
             id: answerId(result),
+            message: task === taskId ? undefined : task,
             // Closing a worker changes its record, but not what it had found.
             at: [filedAt, ...later].toSorted().at(-1)!,
             failed:
@@ -1827,6 +1831,11 @@ export class BrainSubagentCoordinator {
     return this.lookAtPlugins();
   }
 
+  /** What a plugin that was seen since the start calls its app, also if it is not installed any more. */
+  appName(plugin: string): string | undefined {
+    return this.#appNames.get(plugin);
+  }
+
   /** Looks at the plugins in the background, so that the next turn finds them known. Never fails. */
   async lookAtPlugins(): Promise<void> {
     if (this.#closed) return;
@@ -1907,7 +1916,7 @@ export class BrainSubagentCoordinator {
         const discovered = await discoverPortablePluginPackages(this.#options.pluginsRoots, {
           includePhoneCallOnly: true,
         });
-        this.#rememberPhoneCallOnlyPlugins(discovered.plugins);
+        this.#rememberPlugins(discovered.plugins);
         const loadedAtMs = this.#options.now?.() ?? Date.now();
 
         const entries = await Promise.all(

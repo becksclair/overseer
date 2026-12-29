@@ -97,6 +97,7 @@ import { openMatters } from "./open-matters.ts";
 import { places } from "./objective-lookups.ts";
 import type { PlaceSearch } from "./phone-places.ts";
 import { recalledSources } from "./hindsight-recall.ts";
+import { InboxRows } from "./inbox-rows.ts";
 import { fastmailReadToolName, type FastmailReadBinding } from "./fastmail-read.ts";
 import {
   googleCalendarReadToolName,
@@ -365,6 +366,9 @@ import {
   phoneDecisionReplyRequestSchema,
   deviceHealthReportSchema,
   alertedCard,
+  inboxEntries,
+  inboxRefSchema,
+  isUnreadEntry,
   phoneInboxWsRequestSchema,
   type PhoneInboxItem,
   type PhoneInboxSnapshot,
@@ -447,7 +451,7 @@ import {
 import { createVoicePreviewer, type GenerateVoicePreview } from "./voice-preview.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
 import { handleObjectiveRoute, matchObjectiveRoute } from "./objective-routes.ts";
-import { CardAlerts, type CardAlertTiming } from "./card-alerts.ts";
+import { CardAlerts, type CardAlertTiming, isDesktop } from "./card-alerts.ts";
 import {
   cardAnswer,
   type CardAnswer,
@@ -1253,16 +1257,6 @@ function splitInboxSnapshot(
     })),
     { snapshot: { ...snapshot, items: last } },
   ];
-}
-
-/** An open phone app posts what is unread here as notifications. */
-function withoutItems(
-  snapshot: PhoneInboxSnapshot,
-  leaveOut: (item: PhoneInboxItem) => boolean,
-): PhoneInboxSnapshot {
-  const items = snapshot.items.filter((item) => !leaveOut(item));
-  const unreadCount = items.filter(({ state }) => state === "unread").length;
-  return { ...snapshot, items, unreadCount };
 }
 
 const privateJson = (value: unknown) =>
@@ -2141,6 +2135,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const isLine = phoneLineControl.deviceRole(deviceId) === "full_line";
       return token && !isLine ? { deviceId, token, onlyCards: true } : [];
     });
+  const inboxRows = new InboxRows({
+    ledger,
+    timeZone: () => ownerClock.timeZone,
+    appName: (plugin) => options.brainSubagents?.appName(plugin),
+  });
   const inboxDelivery = new PhoneInboxDelivery({
     database: ledger.database,
     store: ledger.phoneErrands,
@@ -2148,6 +2147,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
     recipients: alertedPhones,
     push: options.phoneInboxPush,
     isFor: (item, deviceId) => cardAlerts.isFor(item, deviceId),
+    rowsFor(recipient) {
+      const reader = isDesktop(recipient) ? {} : { deviceId: recipient };
+      return rowsOf(reader, ledger.phoneErrands.getInboxSnapshot().items).map(({ row }) => row);
+    },
     takeDownDelayMs: options.phoneInboxTakeDownDelayMs,
     onError: options.onError,
   });
@@ -2769,6 +2772,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
     conversationFeed?.cards(sessionId);
     cardAlerts.changed(sessionId);
     options.onCardsChanged?.(sessionId);
+  }
+  /** These items as a device of the owner's sees them, with all that belongs to one request together. */
+  const rowsOf = (reader: Reader, items: readonly PhoneInboxItem[]) =>
+    inboxRows.of(
+      items.filter((item) => cardAlerts.mayShow(item, reader.deviceId)),
+      (sessionId, request) =>
+        options.conversation?.showsRequest(reader, sessionId, request) ?? true,
+    );
+  function inboxFor(auth: AuthPrincipal) {
+    const reader = readerOf(auth);
+    const { deviceId } = reader;
+    const snapshot = ledger.phoneErrands.getInboxSnapshot();
+    // An open phone app posts what is unread here as notifications.
+    const isShown = (item: PhoneInboxItem) =>
+      deviceId === undefined ||
+      item.state !== "unread" ||
+      alertedCard(item) === undefined ||
+      cardAlerts.isFor(item, deviceId);
+    const rows = rowsOf(reader, snapshot.items.filter(isShown));
+    const items = rows.map(({ row }) => row);
+    const unreadCount = inboxEntries(items).filter(isUnreadEntry).length;
+    return { rows, snapshot: { ...snapshot, items, unreadCount } };
   }
   const showsTask = (sessionId: string, taskId: string) =>
     options.conversation?.showsTask(NO_DEVICE, sessionId, taskId) ??
@@ -5689,9 +5714,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("forbidden", "Owner access required", 403);
         const store = ledger.phoneErrands;
         if (url.pathname === "/v1/phone-inbox" && request.method === "GET") {
-          return privateJson(
-            withoutItems(store.getInboxSnapshot(), (item) => !cardAlerts.mayShow(item)),
-          );
+          return privateJson(inboxFor(authenticated).snapshot);
         }
         if (request.method !== "POST")
           return errorResponse("method_not_allowed", "Unexpected method", 405);
@@ -5730,9 +5753,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           url.pathname === "/v1/phone-inbox/remove" ||
           url.pathname === "/v1/phone-inbox/audio"
         ) {
-          const parsed = z
-            .strictObject({ itemId: z.string().trim().min(1).max(128) })
-            .safeParse(body);
+          const parsed = z.strictObject({ itemId: inboxRefSchema }).safeParse(body);
           if (!parsed.success) return errorResponse("invalid_request", "Invalid inbox item");
           if (url.pathname.endsWith("/audio")) {
             if (!options.readWhatsAppAudio)
@@ -5744,8 +5765,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return errorResponse("unavailable", safeMessage(error), 503);
             }
           }
-          if (url.pathname.endsWith("/remove")) store.removeInboxItem(parsed.data.itemId);
-          else if (!store.markInboxItemReviewed(parsed.data.itemId, "read"))
+          const { itemId } = parsed.data;
+          const { rows } = inboxFor(authenticated);
+          if (url.pathname.endsWith("/remove")) inboxRows.remove(itemId, rows);
+          else if (!inboxRows.read(itemId, rows))
             return errorResponse("not_found", "Inbox item is no longer available", 404);
           return privateJson({ ok: true });
         }
@@ -7631,14 +7654,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     data.phoneUnlock === challenge,
                 );
                 if (challenge) data.phoneUnlock = challenge;
-                const leaveOut = (item: PhoneInboxItem) =>
-                  !cardAlerts.mayShow(item, deviceId) ||
-                  (item.state === "unread" &&
-                    alertedCard(item) !== undefined &&
-                    !cardAlerts.isFor(item, deviceId));
-                for (const part of splitInboxSnapshot(
-                  withoutItems(store.getInboxSnapshot(), leaveOut),
-                ))
+                for (const part of splitInboxSnapshot(inboxFor(data.principal).snapshot))
                   send({
                     ...envelope,
                     ok: true,
@@ -7680,8 +7696,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 if (!isCurrent()) return deny();
                 send({ ...envelope, ok: true, action, audio });
               } else {
-                if (action === "remove") store.removeInboxItem(command.itemId);
-                else if (!store.markInboxItemReviewed(command.itemId, "read")) return deny();
+                const { itemId } = command;
+                const rows = access === "whatsapp" ? [] : inboxFor(data.principal).rows;
+                if (action === "remove") inboxRows.remove(itemId, rows);
+                else if (!inboxRows.read(itemId, rows)) return deny();
                 send({ ...envelope, ok: true, action });
               }
             } catch {
@@ -10211,6 +10229,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
     daemonToolScopeForDispatch,
     keptRequestEpoch,
     cardsMoved,
+    /** A row of the inbox says what its request has left, as that is now. */
+    requestsMoved(requests: readonly string[]) {
+      if (inboxRows.has(requests)) ledger.phoneErrands.inboxMoved();
+    },
     scripts,
     /** This session became a phone call, so what waits on its cards ends. */
     leftConversation(sessionId: string) {

@@ -4074,6 +4074,17 @@ async function delegated(
   };
 }
 
+/** What each answer that goes to the call does once the owner has heard it. */
+function tellings({ realtime }: Awaited<ReturnType<typeof delegated>>) {
+  const onTold: (() => void)[] = [];
+  const send = realtime.sendFunctionOutput.bind(realtime);
+  realtime.sendFunctionOutput = async (input) => {
+    if (input.onTold) onTold.push(input.onTold);
+    return send(input);
+  };
+  return onTold;
+}
+
 const BYE = "That's all, bye!";
 
 /** The same on a real gateway. Live puts whatever is sent where the call is at just then. */
@@ -4690,13 +4701,8 @@ describe("a result that the call is about to be given to say", () => {
       ["it", false],
       ["what was found for a change to it", true],
     ])("counts as heard in part by an answer, which need not hold %s", async (_, isChanged) => {
-      const onTold: (() => void)[] = [];
       const at = await delegated();
-      const send = at.realtime.sendFunctionOutput.bind(at.realtime);
-      at.realtime.sendFunctionOutput = async (input) => {
-        if (input.onTold) onTold.push(input.onTold);
-        return send(input);
-      };
+      const onTold = tellings(at);
       const { agentId } = (await at.use("spawn_agent", { ...spawn, about: KILN, wait: false }))
         .data;
       await until(() => at.files.length === 1);
@@ -4728,6 +4734,43 @@ describe("a result that the call is about to be given to say", () => {
       onTold.at(-1)!();
       expect(said()).toBe("partly");
       expect(at.followed).toEqual([]);
+    });
+
+    test("is not heard with the answer of a request that only passed a change on", async () => {
+      const at = await delegated();
+      const onTold = tellings(at);
+      const { ledger, coordinator } = at;
+      const { command_id: passing } = ledger.database
+        .query<{ command_id: string }, []>("SELECT command_id FROM task_dispatches")
+        .get()!;
+      // The helper is at a request from the chat, which the owner changes on the call.
+      const { id: taskId } = on(ledger).ask({ id: "chat", sessionId: SESSION });
+      const reply = (await coordinator
+        .bind({ sessionId: SESSION, threadGeneration: 1, taskId, isCurrent: () => true })
+        .invoke(
+          "spawn_agent",
+          { task_name: "Search the chats", message: "Do it.", about: KILN, wait: false },
+          { toolCallId: "spawn" },
+        )) as Reply;
+      const { agentId } = reply.data;
+      await until(() => at.files.length === 1);
+      at.files[0]!("The kiln is being painted");
+      await at.filed(1);
+      const to = { kind: "helper", id: agentId } as const;
+      const [request] = ledger.requests.of(to);
+      const under = notePassing(ledger.database, [request!.id], {
+        to,
+        turn: `accepted:${passing}`,
+      });
+      settlePassing(ledger.database, under, { id: request!.id, type: "change" });
+      await at.use("send_input", { target: agentId, message: "Only on weekdays", wait: false });
+      await until(() => at.files.length === 2);
+      at.files[1]!(FREE);
+      await at.use("wait_agent", { targets: [agentId] });
+      at.answer("Passed on.");
+      await until(() => at.line() >= 0);
+      onTold.at(-1)!();
+      expect(coordinator.results.saidOnCall(SESSION, agentId)).toBe("no");
     });
 
     test.each([
@@ -5304,7 +5347,7 @@ describe("a draft that a worker has saved", () => {
       "te espera",
     ],
   ] as const)("is shown to the owner in the language of the call (%s)", (locale, saved, open) => {
-    expect(draftLeft({ number: 1, state: "saved", message: chat }, locale)).toBe(saved);
-    expect(draftLeft({ number: 1, state: "open", message: chat }, locale)).toContain(open);
+    expect(draftLeft({ state: "saved", message: chat }, locale)).toBe(saved);
+    expect(draftLeft({ state: "open", message: chat }, locale)).toContain(open);
   });
 });

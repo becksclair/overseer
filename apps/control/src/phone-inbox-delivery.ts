@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import {
   alertedCard,
   assistantMessageSequence,
+  inboxRowOf,
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   type PhoneInboxItem,
   type ReminderItem,
@@ -65,6 +66,8 @@ export class PhoneInboxDelivery {
       recipients: () => readonly Recipient[];
       /** Whether an entry alerts this device, and not only another one of the owner's. */
       isFor?: (item: PhoneInboxItem, deviceId: string) => boolean;
+      /** The inbox as this device shows it, so that it alerts once for each row. */
+      rowsFor?: (deviceId: string) => readonly PhoneInboxItem[];
       push?: PhoneInboxPush;
       takeDownDelayMs?: number;
       onError?: (error: unknown) => void;
@@ -81,11 +84,9 @@ export class PhoneInboxDelivery {
     const reminders = onlyCards ? [] : (this.options.dueReminders?.() ?? []);
     const snapshot = this.options.store.getInboxSnapshot();
     const pendingDecisions = onlyCards ? [] : snapshot.pendingDecisions;
-    const items = onlyCards
-      ? snapshot.items.filter((item) => alertedCard(item) !== undefined)
-      : snapshot.items;
-    const results = items.filter(
+    const results = this.#rowsFor(deviceId).filter(
       (item) =>
+        (!onlyCards || alertedCard(item) !== undefined) &&
         (item.errandId ||
           item.callSessionId ||
           item.kind === "job_result" ||
@@ -137,10 +138,24 @@ export class PhoneInboxDelivery {
     };
   }
 
-  /** Answers the device's own request. It takes down what is no longer current, so that is forgotten. */
+  /**
+   * Answers the device's own request. It takes down what is no longer current, so that is forgotten.
+   * An unread result that only stands behind a later one of its request is not: once they have read
+   * the later one, it would alert a second time.
+   */
   fetch(deviceId: string) {
     const pending = this.pending(deviceId);
-    for (const key of this.#settled(deviceId, pending.current)) {
+    const settled = this.#settled(deviceId, pending.current);
+    if (settled.length === 0) return pending;
+    const rows = this.#rowsFor(deviceId);
+    const unread = this.options.store
+      .getInboxSnapshot()
+      .items.filter(({ state }) => state === "unread");
+    const isBehind = ({ itemId }: PhoneInboxItem) =>
+      (inboxRowOf(rows, itemId)?.itemId ?? itemId) !== itemId;
+    const behind = new Set(unread.filter(isBehind).map(itemKey));
+    for (const key of settled) {
+      if (behind.has(key)) continue;
       this.#wakes.get(deviceId)?.woken.delete(settledKey(key));
       this.options.database
         .query("DELETE FROM phone_inbox_notifications WHERE device_id = ? AND entry_key = ?")
@@ -206,6 +221,10 @@ export class PhoneInboxDelivery {
   close(): void {
     this.#closed = true;
     for (const deviceId of this.#wakes.keys()) this.#forget(deviceId);
+  }
+
+  #rowsFor(deviceId: string): readonly PhoneInboxItem[] {
+    return this.options.rowsFor?.(deviceId) ?? this.options.store.getInboxSnapshot().items;
   }
 
   #forget(deviceId: string) {
