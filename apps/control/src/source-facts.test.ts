@@ -62,6 +62,7 @@ import { OverseerMcpOAuthProvider } from "./portable-mcp-oauth.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { REPLY_IS_FOR_VOICE } from "./voice-note.ts";
 import { z } from "zod";
 
 useBrainDaemon();
@@ -228,9 +229,10 @@ const NO_TOOLS =
   "This turn has no tools, so it cannot look anything up, start or ask a worker, or act.";
 const OUT_OF_REACH =
   "It cannot reach the owner's calendar, mail, or notes. What this conversation does not already hold of them is unknown here, not empty.";
-// These clients offer no map actions. Typed requests get visit guidance after the device.
+// These clients offer no map actions. Typed requests get visit guidance after the device, and
+// requests from a call get who the reply is for.
 const factsOf = (deviceContext: string) => {
-  const [, ...parts] = deviceContext.split("\n\n");
+  const [, ...parts] = deviceContext.split("\n\n").filter((part) => part !== REPLY_IS_FOR_VOICE);
   if (parts[0] === controlPrompts("en").visitHours(false)) parts.shift();
   return parts.join("\n\n");
 };
