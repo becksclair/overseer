@@ -1,3 +1,4 @@
+import type { VoiceLocale } from "@overseer/protocol";
 import type { CodingQuestion } from "@overseer/t3-operator";
 import type { Database } from "bun:sqlite";
 import {
@@ -7,6 +8,7 @@ import {
   codingJobOf,
   questionText,
 } from "./coding-ends.ts";
+import { cardLanguage } from "./card-language.ts";
 import { itemAlert } from "./job-alerts.ts";
 import { saveJobItem } from "./job-items.ts";
 import { inOneTransaction } from "./leg-reads.ts";
@@ -245,7 +247,7 @@ export function saveCodingQuestion(ledger: Ledger, job: StartedJob, question: Co
     saveJobItem(ledger, {
       sessionId: job.session_id,
       dedupeKey: key,
-      title: "A coding job has a question",
+      title: CODING[cardLanguage(ledger, job.session_id)].question,
       text: questionText(question) || content,
       status: "needs_decision",
       priority: "normal",
@@ -328,22 +330,22 @@ export function saveCodingEnd(
     )
     .get(sessionId, threadId);
   const dedupeKey = endedKey(job.job_id, runId ?? status);
-  const said = [CODING_END[status] ?? `It ended as ${status}.`, latest]
-    .filter(Boolean)
-    .join("\n\n");
+  const locale = cardLanguage(ledger, sessionId);
+  const said = ({ end, other }: (typeof CODING)[VoiceLocale]) =>
+    [end[status] ?? other(status), latest].filter(Boolean).join("\n\n");
   inOneTransaction(database, () => {
     forgetCodingEnd(database, job.job_id);
-    // The inbox keeps its beginning, and only for some days.
+    // The inbox keeps its beginning, and only for some days. This one is for the model.
     noteEnd(
       database,
       { kind: "coding", id: job.job_id },
-      { state: ENDED_AS[status] ?? "failed", text: said },
+      { state: ENDED_AS[status] ?? "failed", text: said(CODING.en) },
     );
     saveJobItem(ledger, {
       sessionId,
       dedupeKey,
-      title: request?.instruction.trim() || "A coding job",
-      text: said,
+      title: request?.instruction.trim() || CODING[locale].job,
+      text: said(CODING[locale]),
       ...(status !== STOPPED_WITH_REQUEST &&
         status !== STOPPED_WITH_GOAL && {
           status:
@@ -361,18 +363,47 @@ export function saveCodingEnd(
 const MANUAL = "manual";
 export const STOPPED_WITH_GOAL = "stopped_with_goal";
 export const STOPPED_WITH_REQUEST = "stopped_with_request";
-const CODING_END: Record<string, string> = {
-  completed: "The coding job is done.",
-  failed: "The coding job failed.",
-  interrupted: "The coding job was interrupted.",
-  cancelled: "The coding job was cancelled in T3 Code.",
-  rolled_back: "The coding job was rolled back.",
-  [STOPPED_WITH_GOAL]:
-    "The coding job stopped with its goal. The thread and its work are still available.",
-  [STOPPED_WITH_REQUEST]:
-    "The coding job was stopped along with the request that had started it. Its thread in T3 Code and what it had done so far are still there, so it can be taken up again.",
-  [MANUAL]:
-    "The coding job can no longer be followed from here, so how it ended is not known. It is in T3 Code.",
+/** How a job ended, and what stands for a job without words of its own. */
+const CODING: Record<
+  VoiceLocale,
+  { job: string; question: string; other: (status: string) => string; end: Record<string, string> }
+> = {
+  en: {
+    job: "A coding job",
+    question: "A coding job has a question",
+    other: (status) => `It ended as ${status}.`,
+    end: {
+      completed: "The coding job is done.",
+      failed: "The coding job failed.",
+      interrupted: "The coding job was interrupted.",
+      cancelled: "The coding job was cancelled in T3 Code.",
+      rolled_back: "The coding job was rolled back.",
+      [STOPPED_WITH_GOAL]:
+        "The coding job stopped with its goal. The thread and its work are still available.",
+      [STOPPED_WITH_REQUEST]:
+        "The coding job was stopped along with the request that had started it. Its thread in T3 Code and what it had done so far are still there, so it can be taken up again.",
+      [MANUAL]:
+        "The coding job can no longer be followed from here, so how it ended is not known. It is in T3 Code.",
+    },
+  },
+  "es-ES": {
+    job: "Un trabajo de programación",
+    question: "Un trabajo de programación tiene una pregunta",
+    other: (status) => `Ha terminado con el estado «${status}».`,
+    end: {
+      completed: "El trabajo de programación ha terminado.",
+      failed: "El trabajo de programación ha fallado.",
+      interrupted: "El trabajo de programación se ha interrumpido.",
+      cancelled: "El trabajo de programación se ha cancelado en T3 Code.",
+      rolled_back: "Se han deshecho los cambios del trabajo de programación.",
+      [STOPPED_WITH_GOAL]:
+        "El trabajo de programación se ha detenido junto con su objetivo. El hilo y lo que se había hecho siguen disponibles.",
+      [STOPPED_WITH_REQUEST]:
+        "El trabajo de programación se ha detenido junto con la solicitud que lo había iniciado. Su hilo en T3 Code y lo que llevaba hecho siguen ahí, así que se puede retomar.",
+      [MANUAL]:
+        "Ya no se puede seguir el trabajo de programación desde aquí, así que no se sabe cómo ha terminado. Está en T3 Code.",
+    },
+  },
 };
 
 /** Any other end is a failure for the request that the job was for. */

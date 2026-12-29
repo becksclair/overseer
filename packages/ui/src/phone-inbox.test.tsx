@@ -7,6 +7,7 @@ import type {
 } from "@overseer/protocol";
 import { describe, expect, mock, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
+import { prerender } from "react-dom/static";
 import {
   PhoneInbox,
   PhoneInboxItemCard,
@@ -479,11 +480,13 @@ describe("PhoneInboxItemCard interactions", () => {
     expect(opened).toHaveBeenCalledWith(job("finished"), "session-fixture-1");
   });
 
-  test("shows the end of a job that says nothing of how it stands as any other", () => {
+  test("shows the end of a job that says nothing of how it stands as any other", async () => {
     const { job: _, ...stopped } = { ...job("finished"), summary: "**Stopped** by you." };
-    const html = renderToStaticMarkup(
+    // Formatted text is loaded when it is first shown, and this waits for it.
+    const { prelude } = await prerender(
       <PhoneInboxItemCard item={stopped} onOpenConversation={() => {}} />,
     );
+    const html = await new Response(prelude).text();
     expect(html).toContain("<strong>Stopped</strong>");
     expect(html).not.toContain("**");
     expect(html).toContain("Show in conversation");

@@ -251,3 +251,12 @@ export function sendRequest(
   if (arrived === "by a recovery")
     recordInThread(ledger, sessionId, "interrupted", { messages: [prompt] });
 }
+
+/** Ways to have no voice for new conversations, and so no language: a statement for each. */
+export const WITHOUT_VOICE = [
+  [
+    "a voice that is gone",
+    "UPDATE voice_settings_defaults SET settings_json = json_set(settings_json, '$.persona_id', 'gone')",
+  ],
+  ["no settings", "DELETE FROM voice_settings_defaults"],
+] as const;
