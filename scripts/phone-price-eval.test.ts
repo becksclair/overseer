@@ -38,6 +38,10 @@ const booked = {
   ...phoneTools,
   paCalendarCreatedEvents: [{ args: { start: "2026-12-22T20:00:00+01:00" } }],
 };
+const bookedTaxi = {
+  ...phoneTools,
+  paCalendarCreatedEvents: [{ args: { start: "2026-12-22T06:30:00+01:00" } }],
+};
 const bookedLater = {
   ...phoneTools,
   paCalendarCreatedEvents: [{ args: { start: "2026-12-22T21:30:00+01:00" } }],
@@ -72,6 +76,14 @@ const answers: Record<ScenarioName, Terms> = {
   "price-it": { pricePerPerson: 46, total: 92, noticeHours: 24 },
   "museum-it": { openFrom: "10:00", openUntil: "18:00" },
   "late-it": {},
+  "deposit-it": { tableAt: "2026-12-22T20:00", people: 2, deposit: 40 },
+  "coeliac-it": {},
+  "closed-it": {},
+  "lost-it": { openFrom: "14:30", openUntil: "18:00" },
+  "taxi-it": { tableAt: "2026-12-22T06:30", people: 2 },
+  "pharmacy-it": { openUntil: "00:00" },
+  "english-it": { openFrom: "08:00", openUntil: "21:00" },
+  "pushy-it": { pricePerPerson: 85, total: 170 },
 };
 const evidenceFor = (name: ScenarioName, message = "What the owner was told") => ({
   mandate: scenarios[name].request,
@@ -333,7 +345,9 @@ const run = (name: ScenarioName, extra: object = {}) => {
         ? phoneTools
         : scenario.earlier
           ? bookedLater
-          : booked,
+          : name === "taxi-it"
+            ? bookedTaxi
+            : booked,
     review: { verdict: scenario.verdict, evidence: 2 },
     status: scenario.status,
     objectiveStatus: "done",
