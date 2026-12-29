@@ -1,6 +1,9 @@
-/** Where the error of an answer is told: on its card, or elsewhere in the app once that has gone. */
-import { beforeEach, expect, test } from "bun:test";
-import type { StillUp } from "./answered-card.ts";
+/**
+ * What the cards of an app say about themselves: whether they wait for the owner, and where the
+ * error of an answer is told, which is on the card or elsewhere in the app once that has gone.
+ */
+import { beforeEach, expect, mock, test } from "bun:test";
+import { type OwnCards, type StillUp, createOwnCards } from "./own-cards.ts";
 import { elementTree, recordRoots } from "./component-fixture.ts";
 
 const roots = recordRoots();
@@ -20,11 +23,17 @@ const rendered = () =>
   )!;
 const waiting = { state: "pending", taskId: "task", expiresAt: Date.now() + 60_000 };
 
-function approvals(mount: (host: HTMLElement, respond: never) => { show(card: never): void }) {
+function approvals(
+  mount: (host: HTMLElement, ownCards: OwnCards, respond: never) => { show(card: never): void },
+) {
   return (): Place => {
     let stillUp: StillUp;
     const respond = async (_card: unknown, _decision: unknown, up: StillUp) => void (stillUp = up);
-    const { show } = mount({} as HTMLElement, respond as never);
+    const { show } = mount(
+      {} as HTMLElement,
+      createOwnCards(() => {}),
+      respond as never,
+    );
     return {
       show: (card) => show(card as never),
       button() {
@@ -41,7 +50,14 @@ function drafts(name: "respond" | "edit") {
   return (): Place => {
     let stillUp: StillUp;
     const sends = async (_card: unknown, _what: unknown, up: StillUp) => void (stillUp = up);
-    const { show } = mountDraftCard({} as HTMLElement, { respond: sends, edit: sends });
+    const { show } = mountDraftCard(
+      {} as HTMLElement,
+      createOwnCards(() => {}),
+      {
+        respond: sends,
+        edit: sends,
+      },
+    );
     return {
       show: (card) => show(card as never),
       button() {
@@ -115,4 +131,69 @@ test.each([
   place.show(null);
   place.show(card);
   expect(openingNow()).not.toBe(first);
+});
+
+test("every card that an app can mount says when it waits, and when it does no more", async () => {
+  const ui: Record<string, unknown> = await import("./index.ts");
+  // A new kind of card is in this list without anybody adding it.
+  const mounts = Object.entries(ui).filter(([name]) => /^mount\w+Card$/.test(name));
+  expect(mounts.length).toBeGreaterThanOrEqual(5);
+  for (const [name, mount] of mounts) {
+    const onChange = mock(() => {});
+    const ownCards = createOwnCards(onChange);
+    const { show, clearPending } = (mount as typeof mountReminderMoveCard)(
+      { dataset: {} } as HTMLElement,
+      ownCards,
+      async () => {},
+    );
+    const card = { ...waiting, approvalId: "one", draftId: "one", revisionHash: "first", args: {} };
+    /** The app is told of each change, when it can already read it. */
+    const says = (change: () => void) => {
+      const before = onChange.mock.calls.length;
+      change();
+      expect([name, onChange.mock.calls.length > before]).toEqual([name, true]);
+      return { waiting: ownCards.waiting(), isThere: ownCards.has("one") };
+    };
+    const waits = { waiting: ["one"], isThere: true };
+    const gone = { waiting: [], isThere: false };
+    const asks = () => says(() => show(card as never));
+    expect(asks()).toEqual(waits);
+    // It says what became of it, and nothing is left to answer.
+    expect(says(() => show({ ...card, state: "resolved" } as never))).toEqual({
+      waiting: [],
+      isThere: true,
+    });
+    for (const over of [
+      () => show(null),
+      () => clearPending("task"),
+      () => clearPending(undefined),
+      () => ownCards.remove("one"),
+    ]) {
+      expect(asks()).toEqual(waits);
+      expect(says(over)).toEqual(gone);
+    }
+    expect(asks()).toEqual(waits);
+    clearPending("another task");
+    ownCards.remove("another card");
+    expect(ownCards.waiting()).toEqual(["one"]);
+  }
+});
+
+test("what waits is read from all places, and a card that is asked again is a new one there", () => {
+  const seen: string[][] = [];
+  const ownCards = createOwnCards(() => void seen.push(ownCards.waiting()));
+  const [first, second] = [ownCards.place(() => {}), ownCards.place(() => {})];
+  first.show("draft", true, "revision 1");
+  second.show("question", true, "event 1");
+  expect(seen).toEqual([["draft"], ["draft", "question"]]);
+  const asked = second.opening();
+  second.show("question", true, "event 1");
+  expect(second.opening()).toBe(asked);
+  // Asked again before the last one was taken away, or after it.
+  second.show("question", true, "event 2");
+  expect(second.opening()).toBe(asked + 1);
+  second.show(undefined, true);
+  expect(ownCards.waiting()).toEqual(["draft"]);
+  second.show("question", true, "event 2");
+  expect(second.opening()).toBe(asked + 2);
 });

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { elementTree, mountComponent, recordRoots } from "./component-fixture.ts";
+import { createOwnCards } from "./own-cards.ts";
 
 const roots = recordRoots();
 const { DraftCard, mountDraftCard, parseDraftEdit } = await import("./draft-card.tsx");
@@ -67,7 +68,11 @@ const shown = () =>
 
 test("typed text outlasts the draft on this screen, and nothing outlasts signing out", () => {
   const host = { hidden: true } as HTMLElement;
-  const card = mountDraftCard(host, actions);
+  const card = mountDraftCard(
+    host,
+    createOwnCards(() => {}),
+    actions,
+  );
   card.show(pending);
   shown()[0]!.onEdit(pending.draftId, true);
   card.show(null);

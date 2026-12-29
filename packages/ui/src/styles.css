@@ -120,7 +120,8 @@
   gap: 0.5rem;
 }
 
-.action-approval-card [role="alert"] {
+.action-approval-card [role="alert"],
+.question-card [role="alert"] {
   color: var(--t3-danger-foreground);
 }
 
@@ -132,8 +133,11 @@
   overflow: auto;
 }
 
-/* A tall card reaches the plan and inbox buttons above it, which must not cover what is approved. */
-.chat-drawer:has(.action-approval-card) .chat-drawer__content > :is(.composer, .task-form) {
+/* A tall card reaches the plan and inbox buttons above it, which must not cover what is approved. It
+   must not cover the open inbox either, which says itself that something waits behind it. */
+.chat-drawer:has(.action-approval-card):not(:has(.phone-inbox-drawer))
+  .chat-drawer__content
+  > :is(.composer, .task-form) {
   z-index: 27;
 }
 
@@ -1255,6 +1259,16 @@
 
 .owner-card__close {
   justify-self: end;
+}
+
+.question-card :is(h4, p) {
+  margin: 0;
+}
+
+.question-card h4 {
+  margin-bottom: 0.6rem;
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
 }
 
 .question-card form {

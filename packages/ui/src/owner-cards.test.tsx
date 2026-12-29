@@ -430,6 +430,43 @@ test("a question that is asked again can be answered again", async () => {
   expect(keyOf()).not.toBe(first);
 });
 
+test("a question can be answered in the inbox, by what the card itself does", async () => {
+  const it = app();
+  it.snapshot([question, others[1]!]);
+  expect(it.cards.question("may-i")).toBeUndefined();
+  expect(it.cards.question("elsewhere")).toBeUndefined();
+  const asked = it.cards.question("which-lamp")!;
+  expect(asked).toMatchObject({ question: question.card, notice: undefined });
+
+  expect(it.cards.decisionOf("which-lamp")).toBeUndefined();
+
+  const answered = asked.answer([["Steel"]]);
+  // The card in the chat has the same question.
+  const again = it.cards.question("which-lamp")!.answer([["Brass"]]);
+  expect(again).rejects.toThrow("on its way");
+  expect(it.sent).toHaveLength(1);
+  const { command } = it.sent[0]!;
+  expect(command).toMatchObject({
+    type: "QuestionRespond",
+    sessionId: "mac",
+    connectionEpoch: 7,
+    taskId: "task",
+    payload: { questionId: "which-lamp", answers: [["Steel"]] },
+  });
+  it.cards.handleMessage({ type: "command", commandId: command.commandId });
+  await answered;
+  it.snapshot([], [decision(question, "answered", mac)]);
+  expect(it.cards.question("which-lamp")).toBeUndefined();
+  expect(it.html()).toContain("Answered.");
+  expect(it.cards.decisionOf("which-lamp")).toBe("Answered.");
+
+  // It was not taken after all, so there is a new form for it.
+  it.snapshot([question]);
+  expect(it.cards.question("which-lamp")!.key).not.toBe(asked.key);
+  it.cards.disconnected();
+  expect(it.cards.question("which-lamp")!.notice).toContain("Not connected");
+});
+
 test("text typed for a draft stays when another device changes or answers it", async () => {
   const { snapshot, press, type, html, sent, button, host, cards } = app();
   snapshot([draft]);

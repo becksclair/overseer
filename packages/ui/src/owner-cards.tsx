@@ -16,11 +16,18 @@ import { placeOf } from "./chat/conversation.ts";
 import { DraftCard } from "./draft-card.tsx";
 import type { ObjectiveLinksSource } from "./objectives-api.ts";
 import { ObjectiveLinks } from "./objectives.tsx";
-import { PromptApprovalCard, QuestionCard } from "./prompt-cards.tsx";
+import {
+  ON_ITS_WAY,
+  PromptApprovalCard,
+  QuestionCard,
+  type WaitingQuestion,
+} from "./prompt-cards.tsx";
 import { ReminderCreateCard } from "./reminder-create-card.tsx";
 
 type AnswerType = "ApprovalRespond" | "DraftRespond" | "DraftEdit" | "QuestionRespond";
 type AnswerCard = (card: ConversationCard, type: AnswerType, payload: object) => Promise<void>;
+const answerQuestion = (answer: AnswerCard, card: ConversationCard, answers: string[][]) =>
+  answer(card, "QuestionRespond", { questionId: card.cardId, answers });
 type Snapshot = Extract<ConversationCardsMessage, { type: "conversation.cards" }>;
 /** A card of this device's own leg, which the app shows itself while it waits. */
 export type OwnCard = { cardId: string } & (ConversationCard extends infer C
@@ -125,9 +132,7 @@ function CardBody({
         <QuestionCard
           question={card.card}
           decided={decided}
-          answer={(answers) =>
-            answer(card, "QuestionRespond", { questionId: card.cardId, answers })
-          }
+          answer={(answers) => answerQuestion(answer, card, answers)}
         />
       );
   }
@@ -223,6 +228,11 @@ export function mountOwnerCards(
   const answer: AnswerCard = async (card, type, payload) => {
     // The card says so above, until there is a connection.
     if (isAway) throw new Error("");
+    // The question can be on the screen in the inbox as well.
+    const isAnswering = ({ message }: { message: ConversationAnswer }) =>
+      message.command.type === "QuestionRespond" &&
+      message.command.payload.questionId === card.cardId;
+    if ([...awaited.values()].some(isAnswering)) throw new Error(ON_ITS_WAY);
     const commandId = crypto.randomUUID();
     const command = parseCommandEnvelope({
       protocolVersion: 1,
@@ -406,6 +416,26 @@ export function mountOwnerCards(
   }
 
   return {
+    /** A question that waits, to be answered in the inbox as well. */
+    question(cardId: string): WaitingQuestion | undefined {
+      const card = open.find((one) => one.cardId === cardId);
+      if (card?.kind !== "question") return;
+      const opening = openingOf(cardId);
+      return {
+        key: `${cardId} ${opening}`,
+        question: card.card,
+        notice: isAway ? AWAY : undefined,
+        // The inbox says itself what went wrong.
+        answer: (answers) => answerQuestion(answer, card, answers),
+      };
+    },
+    /** Why nothing can be answered right now. */
+    notice: () => (isAway ? AWAY : undefined),
+    /** What was decided about a card that was on the screen, and where. */
+    decisionOf(cardId: string): string | undefined {
+      const decision = closed.get(cardId)?.decision;
+      return decision && decisionText(decision, isHere(decision));
+    },
     /** Puts a card first, also once it comes. Returns whether it is on the screen. */
     focus(cardId: string): boolean {
       focused = cardId;

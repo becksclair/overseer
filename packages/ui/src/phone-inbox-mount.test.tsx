@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, mock, test } from "bun:test";
+import { afterAll, describe, expect, jest, mock, test } from "bun:test";
 import {
   cardItemKey,
   inboxQuestionLink,
@@ -10,14 +10,24 @@ import {
   type PhoneInboxSnapshot,
 } from "@overseer/protocol";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { PhoneInboxDrawerProps } from "./phone-inbox.tsx";
-import { settle, recordRoots } from "./component-fixture.ts";
+import type { PhoneInboxDrawerProps, PhoneInboxItemCardProps } from "./phone-inbox.tsx";
+import type { WaitingQuestion } from "./prompt-cards.tsx";
+import {
+  elementTree,
+  mountComponent,
+  recordRoots,
+  settle,
+  type RenderedElement,
+} from "./component-fixture.ts";
 
 const roots = recordRoots();
 const lastDrawerProps = () => roots.lastElement().props as PhoneInboxDrawerProps;
+const mountScreen = () =>
+  mountComponent(PhoneInboxDrawer, lastDrawerProps(), { nested: true, whole: [ChatMarkdown] });
 
 // Imported after the mock is registered so mountPhoneInbox picks up the fake root.
-const { PhoneInboxDrawer, mountPhoneInbox } = await import("./phone-inbox.tsx");
+const { PhoneInboxDrawer, PhoneInboxItemCard, mountPhoneInbox } = await import("./phone-inbox.tsx");
+const { ChatMarkdown } = await import("./chat/timeline.tsx");
 
 afterAll(() => {
   mock.restore();
@@ -252,6 +262,105 @@ describe("PhoneInboxDrawer rendering", () => {
     expect(html).toContain('aria-label="Phone inbox, 120 unread, 1 pending decision"');
   });
 });
+
+/** An inbox with one question, as an app has it. */
+async function questionInbox() {
+  roots.reset();
+  const item = makeItem({
+    kind: "job_result",
+    sessionId: "s1",
+    title: "Order the desk lamp",
+    summary: "Which finish?\n• Brass\n• Steel",
+    job: { status: "needs_decision" },
+    dedupeKey: cardItemKey({ taskId: "task", cardId: "finish" }),
+  });
+  const harness = createMountHarness(makeSnapshot({ items: [item], pendingDecisions: [] }));
+  const sends: { answers: string[][]; reply: ReturnType<typeof Promise.withResolvers<void>> }[] =
+    [];
+  const ask: WaitingQuestion = {
+    key: "finish 0",
+    question: {
+      questionId: "finish",
+      prompt: "Which finish?",
+      questions: [
+        {
+          header: "Finish",
+          question: "Which finish?",
+          options: [
+            { label: "Brass", description: "Warm" },
+            { label: "Steel", description: "" },
+          ],
+        },
+      ],
+    },
+    answer(answers) {
+      const reply = Promise.withResolvers<void>();
+      sends.push({ answers, reply });
+      return reply.promise;
+    },
+  };
+  /** What the app knows of it. */
+  const app = {
+    waiting: ask as WaitingQuestion | undefined,
+    decision: undefined as string | undefined,
+    cards: ["finish"],
+    onUntold: mock<(error: unknown) => void>(() => {}),
+    showCard: mock<(cardId: string) => void>(() => {}),
+  };
+  const controller = mountPhoneInbox({} as HTMLElement, harness.api, {
+    isOpen: () => true,
+    open() {},
+    input: {} as HTMLTextAreaElement,
+    hasAttachments: () => false,
+    openConversation() {},
+    waitingQuestion: (cardId) => (cardId === "finish" ? app.waiting : undefined),
+    decisionOf: () => app.decision,
+    waitingCards: () => app.cards,
+    showCard: app.showCard,
+    onUntold: app.onUntold,
+  });
+  await settle();
+  controller.open({ itemId: "item-1" });
+  await settle();
+  let screen = mountScreen();
+  const look = () => {
+    screen.setProps(lastDrawerProps());
+    return screen.markup();
+  };
+  const find = (matches: (element: RenderedElement) => boolean) => {
+    look();
+    return [...elementTree(screen.tree())].find(matches)!;
+  };
+  return {
+    item,
+    harness,
+    ask,
+    app,
+    controller,
+    sends,
+    look,
+    find,
+    type: (value: string) =>
+      screen.fire(
+        find(({ props }) => props["aria-label"] === "Other answer"),
+        "onChange",
+        { target: { value } },
+      ),
+    send: () =>
+      screen.fire(
+        find(({ type }) => type === "form"),
+        "onSubmit",
+        { preventDefault() {} },
+      ),
+    /** The entry goes away with the inbox, and all that React kept of it. */
+    async reopens() {
+      controller.close();
+      screen = mountScreen();
+      controller.open({ itemId: "item-1" });
+      await settle();
+    },
+  };
+}
 
 describe("mountPhoneInbox controller", () => {
   test("arrivals survive closing chat and Reply only prefills an empty, local composer", async () => {
@@ -543,6 +652,231 @@ describe("mountPhoneInbox controller", () => {
     // It does the same without a question.
     await lastDrawerProps().onReview(result);
     expect(harness.review.mock.calls.at(-1)).toEqual(shown[0]!);
+    controller.dispose();
+  });
+
+  test("an open question is answered in its entry", async () => {
+    const { item, harness, ask, app, controller, sends, ...it } = await questionInbox();
+    // It is asked once, with what the options mean, and the way to the conversation stays.
+    expect(it.look().match(/Which finish\?/g)).toHaveLength(2);
+    expect(it.look()).toContain("Warm");
+    expect(it.look()).toContain("Show in conversation");
+
+    it.type("Black, matt");
+    // Something else came meanwhile. What they typed stays.
+    controller.questionsChanged();
+    expect(it.look()).toContain('value="Black, matt"');
+    it.send();
+    it.send();
+    expect(sends.map(({ answers }) => answers)).toEqual([[["Black, matt"]]]);
+    sends[0]!.reply.reject(new Error("Your answer did not arrive."));
+    await settle();
+    expect(it.look()).toContain("Your answer did not arrive.");
+    // The entry has said so.
+    expect(app.onUntold).not.toHaveBeenCalled();
+    it.send();
+    expect(sends).toHaveLength(2);
+
+    const reads = harness.getSnapshot.mock.calls.length;
+    Object.assign(app, { waiting: undefined, decision: "Answered.", cards: [] });
+    harness.setSnapshot(
+      makeSnapshot({ items: [{ ...item, state: "acted" }], pendingDecisions: [] }),
+    );
+    sends[1]!.reply.resolve();
+    await settle();
+    expect(harness.getSnapshot).toHaveBeenCalledTimes(reads + 1);
+    expect(it.look()).toContain("Answered.");
+    expect(it.look()).not.toContain("Send answer");
+    await it.reopens();
+    expect(it.look()).toContain("This does not wait for you any more.");
+    expect(it.look()).not.toContain("<form");
+
+    // This device cannot answer it, so the entry says what is asked.
+    harness.setSnapshot(makeSnapshot({ items: [item], pendingDecisions: [] }));
+    await controller.refresh();
+    expect(it.look()).not.toContain("<form");
+    expect(it.find(({ type }) => type === ChatMarkdown).props.row.text).toBe(item.summary);
+
+    app.waiting = { ...ask, notice: "Not connected right now." };
+    const shown = roots.last().nodes.length;
+    controller.questionsChanged();
+    expect(roots.last().nodes).toHaveLength(shown + 1);
+    expect(it.look()).toContain("Not connected right now.");
+    expect(it.look()).toContain("<form");
+
+    // The entry can end before the question does.
+    harness.setSnapshot(
+      makeSnapshot({ items: [{ ...item, state: "dismissed" }], pendingDecisions: [] }),
+    );
+    await controller.refresh();
+    expect(it.look()).toContain("The question still waits in your conversation.");
+    expect(it.look()).not.toContain("Send answer");
+    controller.dispose();
+  });
+
+  test.each(["closes the inbox", "closes the history"])(
+    "an answer that is refused after the owner %s is not lost without a word",
+    async (how) => {
+      const { app, controller, sends, ...it } = await questionInbox();
+      it.type("Black, matt");
+      it.send();
+      if (how === "closes the inbox") controller.close();
+      else lastDrawerProps().onToggleHistory();
+      const refusal = new Error("The answer was refused.");
+      sends[0]!.reply.reject(refusal);
+      await settle();
+      expect(app.onUntold.mock.calls).toEqual([[refusal]]);
+
+      await it.reopens();
+      expect(it.look()).toContain("The answer was refused.");
+      expect(it.look()).toContain('value="Black, matt"');
+      it.send();
+      expect(sends).toHaveLength(2);
+      controller.dispose();
+    },
+  );
+
+  test("an answer that is still on its way is not sent twice from an inbox that was closed", async () => {
+    const { controller, sends, ...it } = await questionInbox();
+    it.type("Black, matt");
+    it.send();
+    await it.reopens();
+    it.send();
+    expect(sends).toHaveLength(1);
+    expect(it.find(({ props }) => props.type === "submit").props.disabled).toBe(true);
+    controller.dispose();
+  });
+
+  test.each([
+    ["was answered on another device", "Answered on your phone."],
+    ["ended", undefined],
+  ])("what they have typed stays if the question %s meanwhile", async (_, decision) => {
+    const { app, controller, item, harness, ...it } = await questionInbox();
+    it.type("Black, matt");
+    Object.assign(app, { waiting: undefined, decision, cards: [] });
+    controller.questionsChanged();
+    const says = decision ?? "This does not wait for your answer any more.";
+    const expectKept = () => {
+      expect(it.look()).toContain('value="Black, matt"');
+      expect(it.look()).toContain(says);
+      expect(it.look()).not.toContain("Send answer");
+      expect(it.look()).not.toContain("Job needs you");
+    };
+    expectKept();
+    // The inbox reads that it is over.
+    harness.setSnapshot(
+      makeSnapshot({ items: [{ ...item, state: "acted" }], pendingDecisions: [] }),
+    );
+    await controller.refresh();
+    expectKept();
+    controller.dispose();
+  });
+
+  test("a question that is asked again can be answered again, with what they have typed", async () => {
+    const { ask, app, controller, sends, ...it } = await questionInbox();
+    expect(controller.hasBegun("finish")).toBe(false);
+    it.type("Black, matt");
+    expect(controller.hasBegun("finish")).toBe(true);
+    it.send();
+    app.waiting = { ...ask, key: "finish 1" };
+    controller.questionsChanged();
+    expect(it.look()).toContain('value="Black, matt"');
+    it.send();
+    expect(sends).toHaveLength(2);
+    controller.dispose();
+  });
+
+  test("the open inbox says that something else waits behind it, and leads there", async () => {
+    const { app, controller, ...it } = await questionInbox();
+    const waits = "Something waits for your answer in the conversation.";
+    // It is this question, and it can be answered here.
+    expect(it.look()).not.toContain(waits);
+    app.cards = ["finish", "may-i"];
+    controller.questionsChanged();
+    expect(it.look()).toContain(waits);
+    lastDrawerProps().onShowWaiting!();
+    expect(app.showCard.mock.calls).toEqual([["may-i"]]);
+    expect(lastDrawerProps().open).toBe(false);
+
+    // With the history closed, nobody sees the question itself.
+    app.cards = ["finish"];
+    controller.open();
+    if (lastDrawerProps().historyOpen) lastDrawerProps().onToggleHistory();
+    expect(it.look()).toContain(waits);
+    lastDrawerProps().onToggleHistory();
+    expect(it.look()).not.toContain(waits);
+    controller.dispose();
+  });
+
+  test.each([
+    ["was dismissed", { state: "dismissed" }],
+    ["ran out", { state: "expired" }],
+    ["is past its time", { expiresAt: "2020-01-01T00:00:00Z" }],
+  ] as const)("a question still waits behind the inbox if its entry %s", async (_, over) => {
+    const { app, controller, item, harness, sends, ...it } = await questionInbox();
+    it.type("Black, matt");
+    it.send();
+    harness.setSnapshot(makeSnapshot({ items: [{ ...item, ...over }], pendingDecisions: [] }));
+    await controller.refresh();
+    expect(it.look()).toContain("The question still waits in your conversation.");
+    expect(it.look()).toContain("Something waits for your answer in the conversation.");
+    lastDrawerProps().onShowWaiting!();
+    expect(app.showCard.mock.calls).toEqual([["finish"]]);
+
+    // An entry that is over has no place for the refusal either.
+    await it.reopens();
+    const refusal = new Error("The answer was refused.");
+    sends[0]!.reply.reject(refusal);
+    await settle();
+    expect(it.look()).not.toContain("The answer was refused.");
+    expect(app.onUntold.mock.calls).toEqual([[refusal]]);
+    controller.dispose();
+  });
+
+  test("the open inbox hears that an entry ran out", async () => {
+    const { controller, item, harness, ...it } = await questionInbox();
+    const waits = "Something waits for your answer in the conversation.";
+    const hour = 60 * 60_000;
+    const expiresAt = new Date(Date.now() + hour).toISOString();
+    harness.setSnapshot(makeSnapshot({ items: [{ ...item, expiresAt }], pendingDecisions: [] }));
+    await controller.refresh();
+    expect(it.look()).not.toContain(waits);
+    const drawer = mountComponent(PhoneInboxDrawer, lastDrawerProps()).tree();
+    const { props } = [...elementTree(drawer)].find(({ type }) => type === PhoneInboxItemCard)!;
+    jest.useFakeTimers({ now: Date.now() });
+    try {
+      mountComponent(PhoneInboxItemCard, props as PhoneInboxItemCardProps, {
+        effects: true,
+      });
+      jest.advanceTimersByTime(hour);
+      expect(it.look()).toContain(waits);
+    } finally {
+      jest.useRealTimers();
+      controller.dispose();
+    }
+  });
+
+  test("a late refusal belongs to the question as it was asked then", async () => {
+    const { ask, app, controller, sends, ...it } = await questionInbox();
+    it.type("Black, matt");
+    it.send();
+    app.waiting = { ...ask, key: "finish 1" };
+    controller.questionsChanged();
+    it.send();
+    expect(sends).toHaveLength(2);
+    const refusal = new Error("That question was over.");
+    sends[0]!.reply.reject(refusal);
+    await settle();
+    // The answer to the new one is still on its way.
+    expect(it.find(({ props }) => props.type === "submit").props.disabled).toBe(true);
+    expect(it.look()).not.toContain("That question was over.");
+    expect(app.onUntold.mock.calls).toEqual([[refusal]]);
+    it.send();
+    expect(sends).toHaveLength(2);
+    sends[1]!.reply.reject(new Error("This one was refused."));
+    await settle();
+    expect(it.look()).toContain("This one was refused.");
+    expect(app.onUntold).toHaveBeenCalledTimes(1);
     controller.dispose();
   });
 

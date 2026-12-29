@@ -1,7 +1,7 @@
 import { draftMessageSchema, type DraftCard as DraftCardState } from "@overseer/protocol";
 import { useEffect, useId, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { type StillUp, createAnsweredCard } from "./answered-card";
+import type { OwnCards, StillUp } from "./own-cards";
 import { Button } from "./button";
 
 type PendingDraft = Extract<DraftCardState, { state: "pending" }>;
@@ -273,6 +273,7 @@ export function DraftCard({
 
 export function mountDraftCard(
   host: HTMLElement,
+  ownCards: OwnCards,
   actions: {
     [Name in keyof DraftCardActions]: (
       ...of: [...Parameters<DraftCardActions[Name]>, stillUp: StillUp]
@@ -280,13 +281,15 @@ export function mountDraftCard(
   },
 ) {
   const root = createRoot(host);
-  const answered = createAnsweredCard();
+  const place = ownCards.place(() => show(null));
   let draft: DraftCardState | null = null;
   /** What the owner typed for this one is nowhere else yet, so it outlasts the draft. */
   let unsaved: DraftCardState | null = null;
   function render() {
-    const { opening, stillUp } = answered.show(
-      draft?.state === "pending" ? `${draft.draftId} ${draft.revisionHash}` : undefined,
+    const { opening, stillUp } = place.show(
+      draft?.draftId,
+      draft?.state === "pending",
+      draft?.state === "pending" ? draft.revisionHash : undefined,
     );
     const kept = unsaved && unsaved.draftId !== draft?.draftId ? unsaved : null;
     host.hidden = !draft && !kept;

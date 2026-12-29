@@ -553,6 +553,10 @@
   scroll-margin-top: 4rem;
 }
 
+.phone-inbox-drawer:has(.phone-inbox-drawer__waiting) :is([data-card-id], [data-item-id]) {
+  scroll-margin-top: 8rem;
+}
+
 .phone-inbox-drawer__heading-group {
   display: flex;
   align-items: center;
@@ -594,12 +598,20 @@
   font-size: 0.78rem;
 }
 
-.phone-inbox-drawer__error {
+.phone-inbox-drawer__error,
+.phone-inbox-drawer__waiting {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
   flex-wrap: wrap;
+}
+
+.phone-inbox-drawer__waiting {
+  flex: 1 0 100%;
+}
+
+.phone-inbox-drawer__error {
   padding: 0.5rem 0.65rem;
   border: 1px solid var(--t3-danger-border);
   border-radius: 0.7rem;
@@ -607,7 +619,7 @@
   color: var(--t3-danger-foreground);
 }
 
-.phone-inbox-drawer__error p {
+:is(.phone-inbox-drawer__error, .phone-inbox-drawer__waiting) p {
   margin: 0;
   flex: 1 1 12rem;
   overflow-wrap: anywhere;

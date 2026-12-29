@@ -9,7 +9,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { ApprovalFiles } from "./approval-files.ts";
-import { type StillUp, createAnsweredCard } from "./answered-card";
+import type { OwnCards, StillUp } from "./own-cards";
 import { Button } from "./button";
 import type { AudioClip } from "./voice-clips.ts";
 import { AudioPlayer, createClip } from "./whatsapp-audio.tsx";
@@ -536,6 +536,7 @@ export function ActionApprovalCard({
 
 export function mountActionApprovalCard(
   host: HTMLElement,
+  ownCards: OwnCards,
   respond: (
     approval: PendingApproval,
     decision: ApprovalDecision,
@@ -544,13 +545,11 @@ export function mountActionApprovalCard(
   files?: Pick<ApprovalFiles, "load">,
 ) {
   const root = createRoot(host);
-  const answered = createAnsweredCard();
+  const place = ownCards.place(() => show(null));
   let approval: ActionApproval | null = null;
   function show(next: ActionApproval | null) {
     approval = next;
-    const { opening, stillUp } = answered.show(
-      next?.state === "pending" ? next.approvalId : undefined,
-    );
+    const { opening, stillUp } = place.show(next?.approvalId, next?.state === "pending");
     host.hidden = next === null;
     root.render(
       next ? (

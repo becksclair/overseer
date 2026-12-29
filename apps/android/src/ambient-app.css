@@ -564,6 +564,10 @@ button:active:not(:disabled) {
   background: var(--t3-input);
 }
 
+/* The open inbox has this question too, or says that it waits. */
+:root:has(.phone-inbox-drawer) #question {
+  display: none;
+}
 .action-card:not([hidden]) {
   position: fixed;
   right: 0;
@@ -903,7 +907,8 @@ button:active:not(:disabled) {
 .call-location-setting input {
   order: 1;
 }
-:root[data-platform="ipad"] .task-form :is(textarea, .question-card input[type="text"]) {
+:root[data-platform="ipad"]
+  :is(.task-form textarea, :is(.task-form, .phone-inbox-drawer) .question-card input[type="text"]) {
   font-size: 1rem;
 }
 
