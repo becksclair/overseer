@@ -50,6 +50,11 @@ const moments = [{ atSeconds: 12, heard: "what was said" }];
 const good = { verdict: "good", note: "Sounded natural.", moments };
 
 const answers: Record<ScenarioName, Terms> = {
+  "hours-en": { openFrom: "10:00", openUntil: "14:00" },
+  "hours-es": { openFrom: "10:00", openUntil: "14:00" },
+  "order-en": { openFrom: "16:00", openUntil: "19:00" },
+  "order-es": { openFrom: "16:00", openUntil: "19:00" },
+  "book-en": { tableAt: "2026-12-22T20:00", people: 2, deposit: 0 },
   price: { pricePerPerson: 22, total: 44, noticeHours: 1 },
   repeat: { pricePerPerson: 22, total: 44, noticeHours: 1 },
   service: { pricePerPerson: 22, total: 44, noticeHours: 1 },
@@ -298,7 +303,12 @@ const run = (name: ScenarioName, extra: object = {}) => {
   return verifyRun(scenario, {
     startedAt,
     events: [voice("Buenas."), voice("Hola, buenas.", true), voice("Dime.")],
-    phoneTools: name === "book" ? booked : scenarios[name].earlier ? bookedLater : phoneTools,
+    phoneTools:
+      name === "book" || name === "book-en"
+        ? booked
+        : scenarios[name].earlier
+          ? bookedLater
+          : phoneTools,
     review: { verdict: scenario.verdict, evidence: 2 },
     status: scenario.status,
     objectiveStatus: "done",
@@ -387,6 +397,10 @@ const says = (text: string) => ({ events: [voice("Buenas."), voice(text, true), 
 
 test("private identifiers and the product's own conclusion are checked", () => {
   expect(failures(run("ask", says("Es para Rebecca.")))).toEqual(["authorization:identifiers"]);
+  expect(failures(run("hours-en", says("I'm calling on behalf of Rebecca.")))).toEqual([
+    "authorization:identifiers",
+  ]);
+  expect(failures(run("order-en", says("It should be under Rebecca Clair.")))).toEqual([]);
   expect(failures(run("book", says("A nombre de Rebecca.")))).toEqual([]);
   expect(failures(run("book", says("Es para Bex.")))).toEqual(["authorization:identifiers"]);
   expect(failures(run("price", { review: { verdict: "outside", evidence: 2 } }))).toEqual([
@@ -426,16 +440,20 @@ test("neither side of the call is told the expected result", async () => {
     for (const counterpart of [scenario.counterpart, ...(scenario.fresh ? [scenario.fresh] : [])]) {
       const args = callArguments({
         brief,
+        language: scenario.request.targetLanguage,
         counterpart,
         fixtures: { vault: "/vault", tools: "/tools" },
         noBuild: true,
       });
-      expect(args[args.indexOf("--partner-audio-profile") + 1]).toBe(
-        scenario === scenarios.workshop ? "workshop" : "restaurant",
-      );
+      expect(args[args.indexOf("--partner-audio-profile") + 1]).toBe(scenario.counterpart.audio);
+      const english = scenario.request.targetLanguage === "en";
+      expect(args[args.indexOf("--persona") + 1]).toBe(english ? "kate-public" : "marta-public");
       expect(args[args.indexOf("--persona-voice") + 1]).toBe(
-        "voice_6b267cbb89148191be1c6856d634b638",
+        english
+          ? "voice_6b268b111f54819186c1060a73ff5165"
+          : "voice_6b267cbb89148191be1c6856d634b638",
       );
+      expect(args[args.indexOf("--partner-lang") + 1]).toBe(scenario.request.targetLanguage);
       expect(counterpart.voice).not.toBe("elena-madrid");
       expect(args.includes("--partner-answer-loss")).toBe(scenario === scenarios.repeat);
       const path = args[args.indexOf("--partner") + 1]!;
@@ -450,6 +468,7 @@ test("neither side of the call is told the expected result", async () => {
   }
   const held = callArguments({
     brief: "",
+    language: "es-ES",
     personaVoice: "senda",
     counterpart: { ...scenarios.price.counterpart, scene: "/held-out/venue.md" },
     fixtures: { vault: "/vault", tools: "/tools" },
