@@ -108,11 +108,16 @@ the same answers under `ownerApprovals` in the result of its run.
 
 A call that can do more than read and needs no card is noted before it goes out (`mcp_begun`), and its
 end by the `mcp_call` with the same ID. If the daemon is killed in between, the next start finds a
-beginning without an end. The line then says `Stopped after it had begun the "browser" action "click",
-so that may have gone through.`, as it does after a stop, and names what had been answered by then. The
-request that goes on reads it before it repeats anything. If the job was over for the owner, their inbox
-says that nobody knows whether it was done. Nothing is blocked and nobody is asked again: a model can
-look whether the thing is there.
+beginning without an end. An ordinary restart cuts the call off itself. The line then says `Stopped
+after it had begun the "browser" action "click", so that may have gone through.`, as it does after a
+stop, and names what had been answered by then. The request that goes on reads it before it repeats
+anything. If the job was over for the owner, their inbox says that nobody knows whether it was done,
+also if they had heard a result that the worker filed before. Nothing is blocked and nobody is asked
+again: a model can look whether the thing is there.
+
+Whether a call can do more than read is taken from the tool as the plugin lists it at that moment. One
+that is made again under a new sign-in counts once. A beginning that a release without these entries
+left open counts to the request that it was begun for.
 
 Plugins that send messages rarely say what their answer leaves open. The WhatsApp plugin's "sent"
 means that WhatsApp accepted the message, and it reports no delivery or read receipts. So the record

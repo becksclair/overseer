@@ -1543,8 +1543,11 @@ export class BrainSubagentCoordinator {
           );
           const said = this.results.saidOnCall(voiceSessionId, agentId, task);
           const toldAt = turn ? (turn.receivedAt ?? undefined) : this.results.toldAt(result);
-          // What came of a card since is not in what the job was told of that turn.
-          const hasNews = turn && messages.some(({ settledAt }) => settledAt > (toldAt ?? ""));
+          // What came of a card since is not in what the job was told of that turn, nor is what was
+          // cut off after it had filed that.
+          const later = messages.map(({ settledAt }) => settledAt);
+          if (result.cutOffAt && !result.isHidden) later.push(result.cutOffAt);
+          const hasNews = turn && later.some((at) => at > (toldAt ?? ""));
           const text = [
             ...(result.drafts ?? []).map((draft) => draftLeft(draft, locale)),
             result.decision ?? (result.outcome === "unfiled" ? summary : undefined),
@@ -1565,7 +1568,7 @@ export class BrainSubagentCoordinator {
           return {
             id: answerId(result),
             // Closing a worker changes its record, but not what it had found.
-            at: [filedAt, ...messages.map(({ settledAt }) => settledAt)].toSorted().at(-1)!,
+            at: [filedAt, ...later].toSorted().at(-1)!,
             failed:
               result.outcome === "failed" ||
               result.undone !== undefined ||
@@ -1575,7 +1578,7 @@ export class BrainSubagentCoordinator {
             wentOn: !settlesJob(result) && this.results.wentOnAfter(agentId, task, tasks),
             isOwed: purchases !== undefined,
             toldAt: hasNews ? undefined : toldAt,
-            said: messages.length && said === "yes" ? "partly" : said,
+            said: later.length && said === "yes" ? "partly" : said,
             text: text.filter(Boolean).join("\n"),
             report,
             // A filed report keeps its original sources. Its helper may have been withheld since.

@@ -364,6 +364,10 @@ export type PluginSubagentRuntime = {
   close(): Promise<void>;
 };
 
+/** Marks a call on record that can do more than read. */
+const changeMark = ({ annotations }: { annotations?: { readOnlyHint?: boolean } }) =>
+  annotations?.readOnlyHint !== true && { mayChange: true };
+
 /**
  * Creates a scoped plugin subagent runtime with Pi code-mode (`codemode`), lazy MCP namespace
  * discovery/execution via `PortableMcpPool`, automatic `SKILL.md` loading, contained reference
@@ -963,13 +967,16 @@ export async function createPluginSubagentRuntime(
             }
             const noteUse = options.noteUse?.();
             const isStopped = options.noteStop?.();
-            const mayChange = matched.annotations?.readOnlyHint !== true && { mayChange: true };
+            let mayChange = changeMark(matched);
             const callStarted = performance.now();
             let resumeClock: (() => void) | undefined;
             let cameTo: Promise<void> | undefined;
             /** What came of a call that needed no card, as nothing else records that. */
             let cardFree: Promise<AllowedCallOutcome> | undefined;
             const callId = crypto.randomUUID();
+            const action = { id: callId, plugin: pkg.name, tool: matched.name };
+            /** Whether it stands on record as begun without a card. */
+            let isBegun: true | undefined;
             /** What this run read is recorded only once it is over. */
             const drawnOn = () =>
               joinSources([
@@ -978,6 +985,11 @@ export async function createPluginSubagentRuntime(
               ]);
             const authorize: PortableMcpCallAuthorization | undefined = options.authorize
               ? async (invocation) => {
+                  // The app can say something else of the tool by now than when it was listed.
+                  mayChange = changeMark(invocation.tool);
+                  // It is asked again if the sign-in changed, and then the first try was not made.
+                  if (isBegun) store.noteBegun(agentId, voiceSessionId, { ...action, isOff: true });
+                  isBegun = undefined;
                   const asks = invocation.decision === "require_approval";
                   if (asks) resumeClock ??= clock.hold();
                   let refusal: string | undefined;
@@ -1059,12 +1071,10 @@ export async function createPluginSubagentRuntime(
                   if (requested) options.draftsChanged?.();
                   if (approved && !asks) {
                     cardFree = invocation.outcome;
-                    if (mayChange)
-                      store.noteBegun(agentId, voiceSessionId, {
-                        id: callId,
-                        plugin: pkg.name,
-                        tool: matched.name,
-                      });
+                    if (mayChange) {
+                      store.noteBegun(agentId, voiceSessionId, action);
+                      isBegun = true;
+                    }
                   }
                   if (approved && invocation.message) sending.add(execution);
                   if (asks) {
@@ -1181,6 +1191,7 @@ export async function createPluginSubagentRuntime(
               server: bindingForNs.serverName,
               tool: matched.name,
               ...mayChange,
+              ...(isBegun && { isBegun }),
               argKeys:
                 args && typeof args === "object" && !Array.isArray(args)
                   ? Object.keys(args as Record<string, unknown>)

@@ -302,7 +302,7 @@ async function acting(more?: object) {
     if (how === "kill") release();
     await ended;
     release();
-    return () => all.requests.slice(before).map(({ text }) => text.replaceAll('\\"', '"'));
+    return () => all.requests.slice(before).map(({ text }) => text.replaceAll(/\\+"/gu, '"'));
   }
   // Not a copy, since the new daemon has another ledger.
   return Object.assign(all, { ends });
@@ -336,17 +336,20 @@ describe("an action without a card when the daemon ends", () => {
     isDoneOnce(all);
   });
 
-  test("is told to the owner if the request was over", async () => {
-    const all = await acting({ wait: false });
-    await until(() => all.jobs()[0]!.state === "completed");
-    await all.ends("kill");
-    const inbox = () => all.ledger.phoneErrands.listInboxItems({ kind: "job_result" });
-    const told = () => inbox().find(({ summary }) => summary.includes(CLICK))?.summary;
-    await until(() => told() !== undefined);
-    expect(told()).toContain(`Done before that: ${POST}.`);
-    expect(told()).toContain(`Nobody knows whether ${CLICK} was done.`);
-    isDoneOnce(all);
-  });
+  test.each(["kill", "restart"] as const)(
+    "is told to the owner if the request was over: %s",
+    async (how) => {
+      const all = await acting({ wait: false });
+      await until(() => all.jobs()[0]!.state === "completed");
+      await all.ends(how);
+      const inbox = () => all.ledger.phoneErrands.listInboxItems({ kind: "job_result" });
+      const told = () => inbox().find(({ summary }) => summary.includes(CLICK))?.summary;
+      await until(() => told() !== undefined);
+      expect(told()).toContain(`Done before that: ${POST}.`);
+      expect(told()).toContain(`Nobody knows whether ${CLICK} was done.`);
+      isDoneOnce(all);
+    },
+  );
 });
 
 test("a job that is asked for after a stop is another one, and it begins", async () => {

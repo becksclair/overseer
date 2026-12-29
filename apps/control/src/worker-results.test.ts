@@ -67,6 +67,7 @@ import {
   type WorkerReport,
   type WorkerResult,
 } from "./worker-results.ts";
+import { workOnRecord } from "./work-on-record.ts";
 
 const SESSION = "voice-1";
 type Tools = OperatorDispatchContext["tools"];
@@ -1105,6 +1106,78 @@ describe("the workers of one job", () => {
     const given = { target: data.agentId, message: "And the balcony?" };
     await second.call("send_input", given, 1, "balcony");
     expect(suitcase()).toMatchObject([{ failed: true, text: before!.text }]);
+  });
+
+  const POST = { id: "post-1", plugin: "messenger", tool: "post" };
+  const MAYBE_POSTED = 'Nobody knows whether the "messenger" action "post" was done.';
+
+  test("bring what was cut off after they had filed, also if the owner had heard that", async () => {
+    cleanups.push(() => setSystemTime());
+    const path = ledgerPath();
+    const first = session(
+      async (_id, _prompt, _turn, tools) => {
+        await report(tools, { ...answered, decision: "The page is ready" });
+        return Promise.withResolvers<string>().promise;
+      },
+      { path },
+    );
+    const { data } = await hand(first, "page", "Write the page and post it");
+    const { results } = first.coordinator;
+    await until(() => results.list(SESSION, 1).length === 1);
+    first.coordinator.nextResults(SESSION, 1)!.accepted();
+    results.noteSaid(SESSION, data.agentId, answerId(results.list(SESSION, 1)[0]!), "yes");
+    const page = ({ coordinator }: Pick<typeof first, "coordinator">) =>
+      coordinator.jobWorkers(SESSION, 1, "page").finished;
+    const [before] = page(first);
+    expect(before).toMatchObject({ failed: false, said: "yes", toldAt: expect.any(String) });
+    pass();
+    first.ledger.subagents.noteBegun(data.agentId, SESSION, POST);
+
+    const second = workers(() => "", { path });
+    second.ledger.subagents.abandonUnsettled();
+    const [after] = page(second);
+    expect(after).toMatchObject({ failed: true, said: "partly", toldAt: undefined });
+    expect(after!.at > before!.toldAt!).toBeTrue();
+    for (const fact of ["The page is ready", MAYBE_POSTED]) expect(after!.text).toContain(fact);
+    // So it stays when the worker is given something else.
+    pass();
+    const given = { target: data.agentId, message: "And the balcony?" };
+    await second.call("send_input", given, 1, "balcony");
+    expect(page(second)).toMatchObject([{ failed: true, said: "partly", toldAt: undefined }]);
+  });
+
+  test("bring what an older release left open under the request that it was begun for", async () => {
+    cleanups.push(() => setSystemTime());
+    const path = ledgerPath();
+    const first = session(() => Promise.withResolvers<string>().promise, { path });
+    const { data } = await hand(first, "suitcase", "Post the list");
+    await until(() => first.brain.created.length === 1);
+    first.ledger.subagents.noteBegun(data.agentId, SESSION, POST);
+
+    // That release stops the worker and gives it something else, and does not know the entry.
+    const second = workers(() => Promise.withResolvers<string>().promise, { path });
+    const { database, subagents } = second.ledger;
+    const rename = (from: string, to: string) =>
+      database.run("UPDATE brain_subagent_events SET event_type = ? WHERE event_type = ?", [
+        to,
+        from,
+      ]);
+    rename("mcp_begun", "unknown");
+    subagents.abandonUnsettled();
+    pass();
+    const given = { target: data.agentId, message: "And the balcony?", wait: false };
+    await second.call("send_input", given, 1, "balcony");
+    await until(() => subagents.get(data.agentId)?.status === "running");
+    // The next one knows it. This worker is cut off too, and had begun nothing.
+    rename("unknown", "mcp_begun");
+    for (let start = 0; start < 2; start += 1) subagents.abandonUnsettled();
+    const told = (taskId: string) =>
+      second.coordinator.jobWorkers(SESSION, 1, taskId).finished.map(({ text }) => text);
+    expect(told("suitcase")).toEqual([expect.stringContaining(MAYBE_POSTED)]);
+    expect(told("balcony")).toEqual([expect.not.stringContaining("post")]);
+    const onRecord = (taskId: string) => workOnRecord(database, SESSION, taskId).text;
+    expect(onRecord("suitcase").match(/"post"/gu)).toHaveLength(1);
+    expect(onRecord("balcony")).not.toContain("post");
   });
 
   test("bring what a read that they put off for a change finds under the request that was changed", async () => {

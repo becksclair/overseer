@@ -53,7 +53,8 @@ export type BrainSubagentEventType =
 
 /** An action of a worker, by the plugin and the tool it called. */
 export type WorkerAction = { plugin: string; tool: string };
-type BegunAction = WorkerAction & { id: string };
+/** `isOff`: it was not made after all, so what is noted under its ID from then on is another try. */
+type BegunAction = WorkerAction & { id: string; isOff?: true };
 
 export type BrainSubagentRecord = {
   agentId: string;
@@ -601,19 +602,37 @@ export class BrainSubagentStore {
         this.noteOwnerCard(agent_id, voice_session_id, { ...card, state: cutOff[card.state] });
       }
       const begun = database
-        .query<{ agent_id: string; voice_session_id: string; detail_json: string }, []>(
-          `SELECT agent_id, voice_session_id, detail_json FROM brain_subagent_events e
-           WHERE event_type = 'mcp_begun'
-             AND NOT EXISTS (SELECT 1 FROM brain_subagent_events ended
-               WHERE ended.agent_id = e.agent_id AND ended.seq > e.seq
-                 AND ended.event_type = 'mcp_call'
-                 AND ended.detail_json ->> 'id' = e.detail_json ->> 'id')`,
+        .query<
+          {
+            agent_id: string;
+            voice_session_id: string;
+            detail_json: string;
+            /** Set if its worker was stopped then and has been given something else since. */
+            earlier: string | null;
+          },
+          []
+        >(
+          `SELECT agent_id, voice_session_id, detail_json, CASE WHEN EXISTS (
+               SELECT 1 FROM brain_subagent_events stop
+                 JOIN brain_subagent_events next USING (agent_id)
+               WHERE stop.agent_id = e.agent_id AND stop.seq > e.seq AND next.seq > stop.seq
+                 AND stop.event_type = 'interrupted' AND next.event_type = 'input')
+             THEN created_at END AS earlier
+           FROM brain_subagent_events e
+           WHERE event_type = 'mcp_begun' AND detail_json ->> 'isOff' IS NULL
+             AND NOT EXISTS (SELECT 1 FROM brain_subagent_events later
+               WHERE later.agent_id = e.agent_id AND later.seq > e.seq
+                 AND later.event_type IN ('mcp_begun', 'mcp_call')
+                 AND later.detail_json ->> 'id' = e.detail_json ->> 'id')`,
         )
         .all();
-      for (const { agent_id, voice_session_id, detail_json } of begun) {
+      for (const { agent_id, voice_session_id, detail_json, earlier } of begun) {
         const action = JSON.parse(detail_json) as BegunAction;
-        const detail = { ...action, mayChange: true, isUnsettled: true, isError: true };
-        this.appendEvent(agent_id, voice_session_id, "mcp_call", detail, now);
+        const ended = { mayChange: true, isUnsettled: true, isError: true };
+        // A release that does not know these entries can have run in between. It belongs to the turn
+        // that it began in, and not to what the worker did last.
+        const detail = { ...action, ...ended, ...(earlier && { isOfEarlierTurn: true }) };
+        this.appendEvent(agent_id, voice_session_id, "mcp_call", detail, earlier ?? now);
       }
       const swept = database
         .query<{ agent_id: string; voice_session_id: string }, []>(
@@ -711,7 +730,8 @@ export class BrainSubagentStore {
 
   /**
    * Notes a call without a card that can do more than read, before it goes out. The `mcp_call` with
-   * the same ID says how it ended, so a daemon that is killed leaves behind that nobody knows.
+   * the same ID says how it ended, so a daemon that is killed leaves behind that nobody knows. The
+   * last entry for an ID counts.
    */
   noteBegun(agentId: string, voiceSessionId: string, action: BegunAction): void {
     this.appendEvent(agentId, voiceSessionId, "mcp_begun", action);

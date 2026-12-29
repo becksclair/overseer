@@ -176,6 +176,8 @@ export type WorkerResult = {
    * whatever it filed.
    */
   cutOff?: readonly WorkerAction[];
+  /** Since when that is known. */
+  cutOffAt?: string;
   /** Those that had been answered by the time the daemon ended. */
   doneBefore?: readonly WorkerAction[];
   /** How the latest run ended that filed nothing new, and how many there were since the result. */
@@ -396,11 +398,11 @@ type TurnFor = Span & {
 /** A run whose worker stopped without settling it, as after a restart. */
 function settledState(
   { state, status, lookup }: RunRow,
-  hasMessage = () => false,
+  hasActed = () => false,
 ): WorkerOutcome | undefined {
   if (lookup) return;
-  // The daemon ended and nobody called it off, so the owner still counts on that message.
-  if (state === "cancelled" && status === "interrupted" && hasMessage()) return "failed";
+  // The daemon ended and nobody called it off, so the owner still counts on that message or action.
+  if (state === "cancelled" && status === "interrupted" && hasActed()) return "failed";
   if (state !== "running") return state;
   if (status === "interrupted" || status === "failed") return "failed";
   if (status === "cancelled" || status === "closed") return "cancelled";
@@ -1028,7 +1030,7 @@ export class WorkerResultStore {
     );
     return turns.find((run, index) => {
       const span = { from: run.started_at, until: turns[index + 1]?.started_at ?? null };
-      const outcome = settledState(run, () => this.messagesOfTurn(agentId, span).length > 0);
+      const outcome = settledState(run, () => this.#hasActed(agentId, span));
       return outcome && answerId(answerOf(run, turns, outcome)) === answer;
     })?.seq;
   }
@@ -1279,30 +1281,38 @@ export class WorkerResultStore {
   #actions(agentId: string, isCancelled: boolean, turn?: Span) {
     const actions = this.#db()
       .query<
-        WorkerAction & { isUnsettled: number },
+        WorkerAction & { isUnsettled: number; at: string },
         [string, boolean, string | null, string | null]
       >(
-        `WITH turn AS (SELECT event_type, detail_json FROM brain_subagent_events
+        `WITH turn AS (SELECT event_type, detail_json, created_at FROM brain_subagent_events
            WHERE agent_id = ?1 AND CASE WHEN ?4 IS NULL
-             THEN seq > coalesce((SELECT max(seq) FROM brain_subagent_events
-               WHERE agent_id = ?1 AND event_type = 'input'), 0)
+             THEN detail_json ->> 'isOfEarlierTurn' IS NULL
+               AND seq > coalesce((SELECT max(seq) FROM brain_subagent_events
+                 WHERE agent_id = ?1 AND event_type = 'input'), 0)
              ELSE created_at >= ?3 AND created_at < ?4 END)
          SELECT DISTINCT detail_json ->> 'plugin' AS plugin, detail_json ->> 'tool' AS tool,
-           detail_json ->> 'isUnsettled' IS NOT NULL AS isUnsettled
+           detail_json ->> 'isUnsettled' IS NOT NULL AS isUnsettled,
+           (SELECT max(created_at) FROM turn WHERE detail_json ->> 'isUnsettled'
+             OR event_type IN ('cancelled', 'interrupted')) AS at
          FROM turn WHERE event_type = 'mcp_call' AND CASE
            WHEN detail_json ->> 'isUnsettled' THEN
              ?2 OR EXISTS (SELECT 1 FROM turn WHERE event_type IN ('cancelled', 'interrupted'))
            ELSE NOT detail_json ->> 'isError'
-             AND EXISTS (SELECT 1 FROM turn WHERE event_type = 'interrupted')
-             AND detail_json ->> 'id' IN (
-               SELECT detail_json ->> 'id' FROM turn WHERE event_type = 'mcp_begun') END`,
+             AND detail_json ->> 'isBegun'
+             AND EXISTS (SELECT 1 FROM turn WHERE event_type = 'interrupted') END`,
       )
       .all(agentId, isCancelled, turn?.from ?? null, turn?.until ?? null);
     const those = (isOpen: boolean) =>
       actions.flatMap(({ plugin, tool, isUnsettled }) =>
         Boolean(isUnsettled) === isOpen ? { plugin, tool } : [],
       );
-    return { cutOff: those(true), doneBefore: those(false) };
+    return { cutOff: those(true), doneBefore: those(false), at: actions[0]?.at };
+  }
+
+  /** Whether it sent a message or did something without a card before the daemon stopped it. */
+  #hasActed(agentId: string, turn?: Span): boolean {
+    const { cutOff, doneBefore } = this.#actions(agentId, false, turn);
+    return cutOff.length + doneBefore.length > 0 || this.messagesOfTurn(agentId, turn).length > 0;
   }
 
   /**
@@ -1340,9 +1350,9 @@ export class WorkerResultStore {
       const asked = [...(cards.get(run.agent_id)?.values() ?? [])].flatMap(({ card, shownAt }) =>
         !turn || runs.some(({ seq }) => seq === runAt(all, shownAt)?.seq) ? [card] : [],
       );
-      const hasMessage = () => this.messagesOfTurn(run.agent_id, turn).length > 0;
-      const outcome = settledState(run, hasMessage)!;
-      const last = settledState(settled.at(-1)!, hasMessage)!;
+      const hasActed = () => this.#hasActed(run.agent_id, turn);
+      const outcome = settledState(run, hasActed)!;
+      const last = settledState(settled.at(-1)!, hasActed)!;
       const later = settled.filter(({ seq }) => seq > run.seq).length;
       const now = run.project ? latest.get(run.project) : undefined;
       // A correction that names no revision still rests on the one this worker read.
@@ -1352,7 +1362,7 @@ export class WorkerResultStore {
       const drafts = turn?.until ? undefined : this.pendingDrafts?.(run.agent_id);
       const used = filed(outcome) && usesOf(run, all);
       // The state of a run that had filed its result does not say that it was stopped afterwards.
-      const { cutOff, doneBefore } = this.#actions(run.agent_id, last === "cancelled", turn);
+      const { cutOff, doneBefore, at } = this.#actions(run.agent_id, last === "cancelled", turn);
       const result: WorkerResult = {
         ...answerOf(run, all, outcome),
         taskName: scrubOwnerPointerText(run.task_name),
@@ -1364,7 +1374,7 @@ export class WorkerResultStore {
         ...(used && { used }),
         ...(asked.length > 0 && { cards: asked }),
         ...(drafts?.length && { drafts }),
-        ...(cutOff.length && { cutOff }),
+        ...(cutOff.length && { cutOff, cutOffAt: at }),
         ...(doneBefore.length && { doneBefore }),
         ...(run.reference && { reference: run.reference }),
         ...(run.profile && { profile: run.profile }),

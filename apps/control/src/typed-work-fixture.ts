@@ -555,6 +555,7 @@ export async function startTypedWork(
     state: (id: string) => ledger.taskDispatchForCommand(id)?.state,
     async restart(whileDown?: () => void) {
       await runtime!.close();
+      ledger.subagents.abandonUnsettled();
       whileDown?.();
       await startDaemon();
     },
