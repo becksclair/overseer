@@ -187,8 +187,11 @@ const EN = {
       time: "the day or time may be one that you had ruled out",
       cost: "a price, a deposit, a charge or a card guarantee may go beyond what you agreed to",
       extra: "something else that you did not ask for may have been booked or ordered too",
+      subject:
+        "it may be for somebody else, for another number of people, or not the thing that you asked for",
+      permission: "it may be something that you had not allowed or wanted to be asked about first",
+      standing: "it is not clear that they have really booked or ordered it",
     } satisfies Record<ErrandBeyond, string> as Record<ErrandBeyond, string>,
-    someDoubt: "this may not be quite what you asked for",
     outside:
       "The venue believes a commitment was made outside your instructions. Check before taking further action.",
     beyond:
@@ -386,8 +389,12 @@ const ES: ErrandTexts = {
       time: "puede que el día o la hora sean de los que habías descartado",
       cost: "puede que un precio, una señal, un cargo o una garantía con tarjeta vaya más allá de lo que aceptaste",
       extra: "puede que también se haya reservado o pedido algo que no habías encargado",
+      subject:
+        "puede que sea para otra persona, para otro número de personas o que no sea lo que pediste",
+      permission:
+        "puede que sea algo que no habías permitido o que querías que se te preguntara antes",
+      standing: "no está claro que de verdad lo hayan reservado o pedido",
     },
-    someDoubt: "puede que no sea exactamente lo que pediste",
     outside:
       "El local cree que se acordó algo fuera de tus instrucciones. Compruébalo antes de hacer nada más.",
     beyond:

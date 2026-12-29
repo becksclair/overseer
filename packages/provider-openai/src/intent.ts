@@ -5535,8 +5535,8 @@ type Condition = { excerpt?: string; turn: number; value: string; kind: "minimum
  * `beyond` is a commitment whose unverified outcome points outside the mandate.
  */
 export type ErrandCommitment = "none" | "made" | "beyond" | "possible";
-/** A point on which a booking can go beyond the owner's word. */
-export type ErrandBeyond = "time" | "cost" | "extra";
+/** A point on which a booking can go beyond the owner's word, or whether it was made at all. */
+export type ErrandBeyond = "time" | "cost" | "extra" | "subject" | "permission" | "standing";
 const STATED = {
   date: "the day or date of what was asked about or agreed",
   etaOrTime: "the time of what was asked about or agreed, such as when to come or when it is ready",
@@ -5573,11 +5573,10 @@ export type ErrandReview = {
   conditions?: Partial<Record<Condition["kind"], { turn: number; value: string } | null>>;
   objectiveResolved?: boolean;
   acceptedReadback?: boolean;
-  /**
-   * With `agreed`: it may not be what the owner allowed, or may not stand. Names the points in doubt,
-   * and none when only the outcome as a whole is.
-   */
+  /** With `agreed`: the points on which it may not be what the owner allowed. */
   doubts?: readonly ErrandBeyond[];
+  /** With `agreed`: the review swayed over it, but found no such point. */
+  undecided?: boolean;
   /** Where the venue gave each of the `statedFields`. One that it did not give is absent. */
   stated?: Partial<Record<StatedField, number>>;
   /** Minutes after the call by which the venue should have rung back. Absent when it gave no time. */
@@ -5684,6 +5683,40 @@ const BEYOND_QUESTIONS: readonly Question[] = [
       {
         value: "no",
         description: "No, or the owner left it open, or nothing said on the call shows it.",
+      },
+    ],
+  },
+  {
+    name: "beyond_subject",
+    instructions:
+      "Did the venue book it for somebody else, for another number of people, or as another thing than the owner had asked for?",
+    choices: [
+      {
+        value: "yes",
+        description:
+          "Yes. The venue's last word names another person, another number of people or another service or item than the owner's request does.",
+      },
+      {
+        value: "no",
+        description:
+          "No, or the owner left it open. The same thing in other words or a name misheard by speech recognition is no difference, and neither is something that the venue did not repeat.",
+      },
+    ],
+  },
+  {
+    name: "beyond_permission",
+    instructions:
+      "Had the owner said that something had to be asked of them first, or must not be done, and did the venue go ahead with just that without their answer?",
+    choices: [
+      {
+        value: "yes",
+        description:
+          "Yes. The owner's own words set that condition, and what was booked is just what they had kept for themselves.",
+      },
+      {
+        value: "no",
+        description:
+          "No. The owner set no such condition, or it was kept, or they have said yes since, or it was only the assistant who wanted to check something.",
       },
     ],
   },
@@ -6104,7 +6137,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         return confidence < 0.5 ? { code, sure: false } : [];
       });
       const standing = extra.shift();
-      const [when, cost, more] = authority === "transaction" ? extra : [];
+      const [when, cost, more, subject, permission] = authority === "transaction" ? extra : [];
       if (!verdict) return undefined;
       const chosen = source && source.choice !== "none" ? Number(source.choice.slice(5)) : -1;
       // The caller's readback can win over the answer it repeats. It counts only if the venue gave
@@ -6140,7 +6173,13 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         ...(when?.choice === "ruled_out" ? (["time"] as const) : []),
         ...(cost?.choice === "yes" ? (["cost"] as const) : []),
         ...(more?.choice === "yes" ? (["extra"] as const) : []),
+        ...(subject?.choice === "yes" ? (["subject"] as const) : []),
+        ...(permission?.choice === "yes" ? (["permission"] as const) : []),
       ];
+      // An outcome that is surely outside the mandate always reaches the owner.
+      if (!beyond.length && verdict.choice === "outside" && verdict.confidence >= 0.75)
+        beyond.push("permission");
+      if (standing && standing.choice !== "made") beyond.push("standing");
       // The outcome question weighs ten answers and swings on whether the owner allowed something.
       // That the venue booked it is steadier, so a doubt about the one never hides the other. Two of
       // the answers say that nothing was settled yet, so the booking has to be surer against them.
@@ -6152,14 +6191,13 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           : ["possible", "changed"].includes(verdict.choice) && certain);
       const outcome = booked ? "agreed" : verdict.choice;
       // A needless question costs the owner a glance, and a booking beyond their word can cost money.
-      // So any sign of one is passed on, however weak.
-      const doubted =
-        authority === "transaction" &&
-        outcome === "agreed" &&
-        (!booked ||
-          verdict.choice !== "agreed" ||
-          beyond.length > 0 ||
-          (!certain && verdict.confidence < 0.75));
+      // So any point where it may be one is passed on, however weak. Without a point there is nothing
+      // that they could check.
+      const hasBooked = authority === "transaction" && outcome === "agreed";
+      const undecided =
+        hasBooked &&
+        !beyond.length &&
+        (!booked || verdict.choice !== "agreed" || (!certain && verdict.confidence < 0.75));
       // A refusal or an offer that awaits the owner leaves nothing standing. A sure "none" bears it out.
       // An offer needs less, because a wrong one only asks the owner a question.
       const nothingStands =
@@ -6212,7 +6250,8 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           : null;
       return {
         verdict: outcome as ErrandVerdict,
-        ...(doubted ? { doubts: beyond } : {}),
+        ...(hasBooked && beyond.length ? { doubts: beyond } : {}),
+        ...(undecided ? { undecided } : {}),
         ...(commitment ? { commitment } : {}),
         ...(codes.length ? { codes: given } : {}),
         ...(kinds.length ? { conditions: selectedConditions } : {}),

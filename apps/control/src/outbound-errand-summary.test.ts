@@ -9,6 +9,7 @@ import {
 } from "@overseer/protocol";
 import { createContextPointerToolBinding, PEEK_CONTEXT_TOOL_NAME } from "./context-pointer-peek.ts";
 import { renderPointerIndex } from "./context-pointers.ts";
+import { errandTexts } from "./errand-texts.ts";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
@@ -430,14 +431,11 @@ test("signs of a commitment stay a specific warning, given once with the words b
 });
 
 test("a booking that may not be what the owner allowed is reported as made, with what to check", async () => {
-  const [time, cost] = [
-    "the day or time may be one that you had ruled out",
-    "a price, a deposit, a charge or a card guarantee may go beyond what you agreed to",
-  ];
+  const { time, cost, subject } = errandTexts("en").outcome.doubts;
   for (const [doubts, check] of [
     [["time"], `Please check: ${time}.`],
     [["time", "cost"], `Please check: ${time}; ${cost}.`],
-    [[], "Please check: this may not be quite what you asked for."],
+    [["subject"], `Please check: ${subject}.`],
   ] as const) {
     const { message, inbox, errand, peeked } = await finish({
       goal: booking,
@@ -462,6 +460,22 @@ test("a booking that may not be what the owner allowed is reported as made, with
     review: { verdict: "agreed", evidence: 2, commitment: "made", doubts: ["cost"] },
   });
   expect(asked.message).toContain(`Please check: ${cost}. Still missing: price.`);
+  expect(asked.message).toContain("still open: They want twenty euros in advance.");
+});
+
+test("a review that swayed without a point to check leaves the report without a doubt", async () => {
+  const call = {
+    goal: booking,
+    mandate: transaction,
+    turns: booked,
+    review: { verdict: "agreed", evidence: 2, commitment: "made", undecided: true },
+  } as const;
+  const { message, errand } = await finish(call);
+  expect(message).toContain("(Confirmed)");
+  expect(message).not.toMatch(/check|- Open:/iu);
+  expect(errand).toMatchObject({ state: "confirmed" });
+  // Only a question that the owner has not answered is still theirs to look at.
+  const asked = await finish({ ...call, asked: "They want twenty euros in advance. All right?" });
   expect(asked.message).toContain("still open: They want twenty euros in advance.");
 });
 

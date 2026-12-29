@@ -1594,6 +1594,12 @@ function buildOutcomeFromExtraction(
   };
 }
 
+/** There is nothing in it that the owner could check, so only the diagnostics have it. */
+const noteUndecided = (
+  review: import("@overseer/provider-openai").ErrandReview | null | undefined,
+  session: string,
+) => review?.undecided && note("judge.undecided", { session, verdict: review.verdict });
+
 const bookingMayStand = (
   review: import("@overseer/provider-openai").ErrandReview | null | undefined,
 ) =>
@@ -5812,6 +5818,7 @@ export class OutboundErrandOrchestrator {
               : [],
             previousTerms: this.#store.getErrand(active.errandId)?.acceptedTerms?.summary,
           }).catch(() => undefined)) ?? null;
+        noteUndecided(review, active.phoneSessionId);
       }
       const called = this.#store.getErrand(active.errandId);
       const reading =
@@ -6585,6 +6592,7 @@ export class OutboundErrandOrchestrator {
               ? conditionCandidates(turns, true, true, language)
               : [],
           }).catch(() => undefined);
+        noteUndecided(review, input.phoneSessionId);
         summary = await summarizing;
         if (hasEnded()) return undefined;
       }

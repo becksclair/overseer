@@ -1410,7 +1410,7 @@ export function extractSpeakerAttributedOutcome(
   if (verdict === "agreed" && missing.length) openQuestion = text.agreedMissing(allMissing);
   if (doubts)
     openQuestion = [
-      text.pleaseCheck(doubts.map((point) => text.doubts[point]).join("; ") || text.someDoubt),
+      text.pleaseCheck(doubts.map((point) => text.doubts[point]).join("; ")),
       missing.length && `${text.stillMissing(allMissing)}.`,
     ]
       .filter(Boolean)
@@ -1423,8 +1423,12 @@ export function extractSpeakerAttributedOutcome(
           ? (context.lastEscalationQuestion ?? text.changed)
           : text[concern === "made" ? "made" : "possible"];
 
-  if ((concern || doubts) && context.escalated && context.lastEscalationQuestion)
-    openQuestion += ` ${text.questionOpen(context.lastEscalationQuestion)}`;
+  // Where the review swayed, a question that nobody has answered is the one thing to check.
+  const isOpen = concern || doubts || (verdict === "agreed" && review?.undecided);
+  if (isOpen && context.escalated && context.lastEscalationQuestion)
+    openQuestion = [openQuestion, text.questionOpen(context.lastEscalationQuestion)]
+      .filter(Boolean)
+      .join(" ");
 
   // Follow-up routing for `00 System/Now.md`.
   let followupNeeded = false;

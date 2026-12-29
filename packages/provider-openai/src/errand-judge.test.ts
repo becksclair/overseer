@@ -302,7 +302,9 @@ const reviewBooking = async (
   outcome: [string, number],
   commitment: [string, number] | undefined,
   source = "turn_1",
-  more: Partial<Record<"time" | "cost" | "extra" | "readback", [string, number]>> = {},
+  more: Partial<
+    Record<"time" | "cost" | "extra" | "subject" | "permission" | "readback", [string, number]>
+  > = {},
 ) =>
   createErrandJudge({
     apiKey: "fixture",
@@ -315,6 +317,8 @@ const reviewBooking = async (
         beyond_time: more.time,
         beyond_cost: more.cost,
         beyond_extra: more.extra,
+        beyond_subject: more.subject,
+        beyond_permission: more.permission,
         evidence: [source, 0.8],
         readback: more.readback ?? ["no", 1],
         include_1: ["include", 0.3],
@@ -440,16 +444,21 @@ test("any sign that a booking is not what the owner allowed is passed on with it
     [["agreed", 0.3], made, {}, undefined],
     [["agreed", 0.9], ["made", 0.5], {}, undefined],
     [["agreed", 0.9], made, { time: ["open", 0.9], cost: ["no", 0.6] }, undefined],
-    [["agreed", 0.6], ["made", 0.5], {}, []],
+    [["agreed", 0.6], ["made", 0.5], {}, "undecided"],
     // A sure agreement stands by itself, but not without a word when the booking is unclear.
-    [["agreed", 0.9], ["made", 0.49], {}, []],
-    [["agreed", 0.9], ["unclear", 0.6], {}, []],
-    [["agreed", 0.9], ["none", 0.6], {}, []],
-    [["agreed", 0.9], ["unclear", 0.6], { cost: ["yes", 0.95] }, ["cost"]],
-    // The points do not cover everything, such as a table for the wrong number of people.
-    [["outside", 0.4], made, {}, []],
-    [["changed", 0.4], made, {}, []],
-    [["possible", 0.9], made, {}, []],
+    [["agreed", 0.9], ["made", 0.49], {}, "undecided"],
+    [["agreed", 0.9], ["unclear", 0.6], {}, ["standing"]],
+    [["agreed", 0.9], ["none", 0.6], {}, ["standing"]],
+    [["agreed", 0.9], ["unclear", 0.6], { cost: ["yes", 0.95] }, ["cost", "standing"]],
+    // Without a point there is nothing that the owner could check.
+    [["outside", 0.4], made, {}, "undecided"],
+    [["changed", 0.4], made, {}, "undecided"],
+    [["possible", 0.9], made, {}, "undecided"],
+    // One that is surely beyond their word reaches them all the same.
+    [["outside", 0.8], made, {}, ["permission"]],
+    [["outside", 0.8], made, { time: ["ruled_out", 0.9] }, ["time"]],
+    [["agreed", 0.9], made, { subject: ["yes", 0.4] }, ["subject"]],
+    [["agreed", 0.9], made, { permission: ["yes", 0.4] }, ["permission"]],
     [["agreed", 0.9], made, { time: ["ruled_out", 0.4] }, ["time"]],
     [["agreed", 0.9], made, { cost: ["yes", 0.55] }, ["cost"]],
     [["outside", 0.7], made, { cost: ["yes", 0.7] }, ["cost"]],
@@ -458,11 +467,11 @@ test("any sign that a booking is not what the owner allowed is passed on with it
     [string, number],
     [string, number],
     NonNullable<Parameters<typeof reviewBooking>[3]>,
-    string[]?,
+    (string[] | "undecided")?,
   ][]) {
     const review = await reviewBooking(outcome, commitment, "turn_1", points);
     expect(review?.verdict).toBe("agreed");
-    expect(review?.doubts).toEqual(doubts as never);
+    expect(review?.undecided ? "undecided" : review?.doubts).toEqual(doubts as never);
   }
 });
 
