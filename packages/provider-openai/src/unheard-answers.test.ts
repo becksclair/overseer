@@ -6702,22 +6702,27 @@ describe("a result that comes while they have asked for a moment", () => {
   test.each(["before", "after"])(
     "nor do hums take the place of that if it is read %s the first of them",
     async (when) => {
+      const back = jest.fn();
       const moment = Promise.withResolvers<boolean>();
-      const c = await held({
+      const c = await call(() => "awaited", {
         judgeQuiet: async (dialogue) =>
-          dialogue.length === 1 && dialogue[0]!.text === MOMENT
-            ? moment.promise
-            : dialogue.some(({ text }) => text === MOMENT),
+          dialogue.length === 1 ? moment.promise : dialogue.some(({ text }) => text === MOMENT),
+        onOwnerBack: back,
       });
-      for (let i = 1; i <= 15; i++) {
+      c.owner(0, 500, MOMENT);
+      await turnEnds();
+      c.owner(3_000, 3_500, "[hum]");
+      if (when === "before") moment.resolve(true);
+      const given = give(c);
+      await verdict();
+      moment.resolve(true);
+      expect(await given).toBe("held_back");
+      for (let i = 2; i <= 15; i++) {
         c.owner(i * 3_000, i * 3_000 + 500, "[hum]");
-        if (i === 1 && when === "before") moment.resolve(true);
-        const given = give(c);
         await turnEnds();
-        moment.resolve(true);
-        expect(await given).toBe("held_back");
       }
-      expect(c.back).not.toHaveBeenCalled();
+      expect(back).not.toHaveBeenCalled();
+      expect(await give(c)).toBe("held_back");
     },
   );
 
@@ -6758,39 +6763,59 @@ describe("a result that comes while they have asked for a moment", () => {
     const judgeQuiet = jest.fn(async () => true);
     const silent = await call(() => "awaited", { judgeQuiet });
     expect(await give(silent)).toBeUndefined();
+    expect(judgeQuiet).not.toHaveBeenCalled();
     const ending = await call(() => "awaited", { judgeQuiet });
     ending.owner(0, 500, MOMENT);
     await turnEnds();
     ending.gateway.requestCallEnd({ voiceSessionId: "session" }, { waitForResult: true });
     expect(await give(ending)).toBeUndefined();
-    expect(judgeQuiet).not.toHaveBeenCalled();
   });
 
-  test("waits by a verdict that came late, if it comes after that", async () => {
-    const quiet = Promise.withResolvers<boolean>();
-    const c = await call(() => "awaited", { judgeQuiet: () => quiet.promise });
-    c.owner(0, 500, MOMENT);
-    await turnEnds();
-    expect(await give(c)).toBeUndefined();
-    quiet.resolve(true);
-    await turnEnds();
-    expect(await give(c)).toBe("held_back");
-  });
+  describe("in the words that ask for the work", () => {
+    const BOTH = "Look in the stairwell chat, and then stay quiet until I say so.";
+    /**
+     * They ask for work, and `resultMs` after their words its result is there. Nothing runs yet as
+     * they finish. What they said before was no request for quiet. The verdict on this takes
+     * `judgeMs`.
+     */
+    const afterBoth = async (judgeMs: number, resultMs: number, isQuiet = true) => {
+      const c = await call(() => "awaited", {
+        judgeQuiet: async (dialogue) => {
+          if (dialogue.at(-1)?.text !== BOTH) return false;
+          await Bun.sleep(judgeMs);
+          return isQuiet;
+        },
+      });
+      c.owner(0, 500, "It is in the cellar, then.");
+      await longSilence();
+      expect(await give(c)).toBeUndefined();
+      c.owner(20_000, 28_000, BOTH);
+      const ended = Date.now();
+      await Bun.sleep(resultMs);
+      const outcome = await give(c);
+      return { outcome, waitedMs: Date.now() - ended - resultMs };
+    };
 
-  test("goes on to wait while it is slow to read what they said next, and until they are back", async () => {
-    const slow = Promise.withResolvers<boolean>();
-    const c = await held({
-      judgeQuiet: (dialogue) =>
-        dialogue.at(-1)!.text === "Mm, okay." ? slow.promise : isMoment(dialogue),
+    test.each([300, 2_000, 5_000])("it is read before the result is there (%i ms)", async (ms) => {
+      expect(await afterBoth(ms, 12_000)).toEqual({ outcome: "held_back", waitedMs: 0 });
     });
-    c.owner(9_000, 9_500, "Mm, okay.");
-    await turnEnds();
-    expect(await give(c)).toBe("held_back");
-    expect(c.back).not.toHaveBeenCalled();
-    slow.resolve(false);
-    await turnEnds();
-    expect(c.back).toHaveBeenCalledTimes(1);
-    expect(await give(c)).toBeUndefined();
+
+    test.each([300, 2_000, 5_000])("a result that is faster waits for it (%i ms)", async (ms) => {
+      const { outcome, waitedMs } = await afterBoth(ms, 100);
+      expect(outcome).toBe("held_back");
+      expect(waitedMs).toBeLessThanOrEqual(ms);
+    });
+
+    test("one that is never read holds up no result, or only one that is there at once", async () => {
+      expect(await afterBoth(2 ** 30, 12_000)).toEqual({ outcome: undefined, waitedMs: 0 });
+      const { outcome, waitedMs } = await afterBoth(2 ** 30, 100);
+      expect(outcome).toBeUndefined();
+      expect(waitedMs).toBeLessThan(7_000);
+    });
+
+    test.each([300, 2_000, 5_000])("a request without that is not slower (%i ms)", async (ms) => {
+      expect(await afterBoth(ms, 12_000, false)).toEqual({ outcome: undefined, waitedMs: 0 });
+    });
   });
 
   test("a question that work cannot go on without does not wait", async () => {

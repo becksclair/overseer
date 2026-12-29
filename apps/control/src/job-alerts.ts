@@ -148,7 +148,7 @@ type JobAlertsOptions = {
   workers: (sessionId: string, taskId: string) => JobWorkers;
   /** Since when it was known what came of what the owner approved for this task, if anything. */
   outcomeKnownAt: (sessionId: string, taskId: string) => number | undefined;
-  /** What work that ended without a result had finished before, from the event of its end. */
+  /** What a call was not given of work that ended without a result, from the event of its end. */
   partsBefore?: (end: EventEnvelope) => string;
   /** Shows the owner what was left for the voice, which may not have come to it. */
   leftForCall: (sessionId: string, note: string) => string;
@@ -465,9 +465,9 @@ export class JobAlerts {
       : stopped ||
         (terminal.type === "TaskFailed" ? terminal.payload.message : undefined) ||
         (terminal.type === "TaskCompleted" ? terminal.payload.summary : undefined);
-    // The call it is from was given them together with the reason, or neither.
+    // The owner reads what was typed in the chat.
     const finished =
-      hasFailed && ledger.delegationForTask(sessionId, key)?.callbackState === "eligible"
+      hasFailed && ledger.delegationForTask(sessionId, key)
         ? this.options.partsBefore?.(terminal)
         : undefined;
     const forVoice =

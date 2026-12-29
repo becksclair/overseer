@@ -655,8 +655,12 @@ export const DEFAULT_TIMING = {
   workingNudgeMs: [6_000, 20_000, 30_000] as readonly number[],
   /** How long a result may wait for the verdict on whether she has already told it herself. */
   answeredHerselfMs: 1_500,
-  /** How long a result waits to learn whether they want quiet. */
-  quietJudgeMs: 1_500,
+  /**
+   * How long it may take to read whether they want quiet, from the end of their words. The result
+   * comes later in most cases and waits for the rest of this, since one that is told into a quiet
+   * they asked for cannot be taken back.
+   */
+  quietJudgeMs: 6_500,
   /**
    * Silence before an answer that the owner has not heard is brought up. She begins to say one up to
    * five seconds after it is there, and Live goes to standby after about twelve seconds of silence.
@@ -5409,26 +5413,17 @@ export class OpenAiLiveGateway {
       if (request && !theirs.some((text) => text.includes(request)))
         dialogue.unshift({ role: "user", text: request });
       const last = theirs.at(-1)!;
-      const verdict = this.askForQuiet(call, judgeQuiet, dialogue).then((isAsked) => {
+      const reading = this.askForQuiet(call, judgeQuiet, dialogue).then((isAsked) => {
         // The first reading that finds it has the words. A later one can end with a hum.
         const { request: known } = quiet;
         if (isAsked && (!known || last.includes(known.words) || readAs < known.readAs))
           quiet.request = { words: last, readAs };
         // They have said more since, and that is being read.
-        if (quiet.words !== said) return;
+        if (quiet.reading !== reading) return;
+        quiet.reading = undefined;
         quiet.isAsked = isAsked;
         quiet.holdsResults ||= isAsked;
         if (!isAsked) quiet.request = undefined;
-      });
-      // A result does not wait for a slow verdict. Until it comes, what was known before holds.
-      let timer: Timer | undefined;
-      const isLate = new Promise<true>((resolve) => {
-        timer = setTimeout(() => resolve(true), this.timing.quietJudgeMs);
-      });
-      const reading = Promise.race([verdict, isLate]).then((late) => {
-        clearTimeout(timer);
-        if (quiet.reading === reading) quiet.reading = undefined;
-        if (late) void verdict.then(() => this.followQuiet(call));
       });
       quiet.reading = reading;
     }
@@ -5451,23 +5446,33 @@ export class OpenAiLiveGateway {
   ): Promise<boolean> {
     const { voiceSessionId, providerSessionId } = call;
     const started = Date.now();
+    let timer: Timer | undefined;
+    const late = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), this.timing.quietJudgeMs);
+    });
     try {
-      const isQuiet = await judge(dialogue, { voiceSessionId, providerSessionId });
-      this.diagnose(call, "quiet.judged", { isQuiet, latencyMs: Date.now() - started });
-      return isQuiet;
+      const isQuiet = await Promise.race([
+        judge(dialogue, { voiceSessionId, providerSessionId }),
+        late,
+      ]);
+      const latencyMs = Date.now() - started;
+      this.diagnose(call, "quiet.judged", { isQuiet, isLate: isQuiet === undefined, latencyMs });
+      return isQuiet === true;
     } catch (error) {
       this.opts.onError?.(error);
       return false;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
   /**
-   * They have finished a turn. While something runs, it is read ahead whether they want quiet, so
-   * that its result comes without a delay. What waits already is given now if they are back.
+   * They have finished a turn. It is read ahead whether they want quiet, so that a result comes
+   * without a delay. The same words can ask for the work and for quiet, so it is read before any
+   * work runs too. What waits already is given now if they are back.
    */
   private async followQuiet(call: ActiveCall): Promise<void> {
     const { quiet, voiceSessionId, providerSessionId } = call;
-    if (!call.work && !quiet.holdsResults) return;
     if ((await this.knowsQuiet(call)) || !quiet.holdsResults) return;
     // If they have gone on, the end of that turn is read as well.
     if (!this.mayJudgeHeard(call) || call.open.user) return;

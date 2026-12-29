@@ -718,6 +718,22 @@ describe("while they have asked for a moment", () => {
     };
     return { judge, resolve, isAsked: asked.promise };
   };
+  /** A part of the result comes in, and the call takes it only later. */
+  const partHeld = async (c: Call) => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const give = c.gateway.sendFunctionOutput.bind(c.gateway);
+    c.gateway.sendFunctionOutput = async (input) => {
+      const outcome = await give(input);
+      if (outcome === "held_back") resolve();
+      return outcome;
+    };
+    operatorReply(c.operator, "held", COURIERS);
+    await promise;
+  };
+  const lateOnes = (c: Call) =>
+    c.ledger.database
+      .query<{ information: string }, []>("SELECT information FROM late_outcome_candidates")
+      .all();
   /** After the call the owner finds it once in the inbox, and no Reset is held up by it. */
   const isKeptForLater = async (c: Call) => {
     await until(() => c.inbox().length > 0);
@@ -778,15 +794,7 @@ describe("while they have asked for a moment", () => {
     "what had come in before the work %s waits with word of that, also over a %s",
     async (how, end) => {
       await using c = await quietCall({ partialReplyDelayMs: 0 });
-      const held = Promise.withResolvers<void>();
-      const give = c.gateway.sendFunctionOutput.bind(c.gateway);
-      c.gateway.sendFunctionOutput = async (input) => {
-        const outcome = await give(input);
-        if (outcome === "held_back") held.resolve();
-        return outcome;
-      };
-      operatorReply(c.operator, "first", COURIERS);
-      await held.promise;
+      await partHeld(c);
       const hasFailed = how === "fails";
       if (hasFailed) {
         operatorFail(c.operator, "failed", "The site is down.");
@@ -821,24 +829,39 @@ describe("while they have asked for a moment", () => {
       expect(c.inbox()).toHaveLength(1);
       expect(c.inbox()[0]!.summary).toStartWith(`${COURIERS}\n\n`);
       expect(c.inbox()[0]!.summary).toContain(why);
-      const late = c.ledger.database
-        .query<{ information: string }, []>("SELECT information FROM late_outcome_candidates")
-        .all();
-      expect(late).toEqual([{ information: expect.stringContaining(COURIERS) }]);
+      expect(lateOnes(c)).toEqual([{ information: expect.stringContaining(COURIERS) }]);
+    },
+  );
+
+  test.each(["before", "after"])(
+    "what they were told of it is not told again if the work fails %s they hang up",
+    async (when) => {
+      await using c = await quietCall({ partialReplyDelayMs: 0 });
+      c.says(BACK, 90_000);
+      await c.hasEnded(BACK);
+      operatorReply(c.operator, "told", RESULT);
+      await until(() => c.told() === 1);
+      c.says(MOMENT, 120_000);
+      await partHeld(c);
+      const fails = async () => {
+        operatorFail(c.operator, "failed", "The site is down.");
+        await until(() => c.operator.actions.length === 2);
+        operatorFail(c.operator, "failed again", "The site is down.");
+        await until(() => c.callback() === "eligible");
+      };
+      if (when === "before") await fails();
+      expect((await c.desktop.endCall()).ok).toBeTrue();
+      if (when === "after") await fails();
+      await until(() => c.inbox().length > 0);
+      expect(c.inbox().map(({ summary }) => summary)).toEqual([`${COURIERS}\n\nThe site is down.`]);
+      expect(lateOnes(c)).toEqual([{ information: expect.stringContaining(COURIERS) }]);
+      expect(lateOnes(c)[0]!.information).not.toContain(RESULT);
     },
   );
 
   test("a part of what still runs waits as well, and is told before the rest", async () => {
     await using c = await quietCall({ partialReplyDelayMs: 0 });
-    const held = Promise.withResolvers<void>();
-    const give = c.gateway.sendFunctionOutput.bind(c.gateway);
-    c.gateway.sendFunctionOutput = async (input) => {
-      const outcome = await give(input);
-      if (outcome === "held_back") held.resolve();
-      return outcome;
-    };
-    operatorReply(c.operator, "first", COURIERS);
-    await held.promise;
+    await partHeld(c);
     expect(c.spoken()).toEqual([]);
     c.says(BACK, 90_000);
     await until(() => c.spoken().length === 1);

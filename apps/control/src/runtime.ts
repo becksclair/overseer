@@ -117,10 +117,16 @@ import {
 import { recordedVoice } from "./call-voice.ts";
 import type { Opened } from "./leg-reads.ts";
 import type { OpenCall } from "./hindsight-live.ts";
-import { callLegs, CallRecords, clearUnheard, type Told, type Unheard } from "./call-records.ts";
+import {
+  callLegs,
+  CallRecords,
+  clearUnheard,
+  type Told,
+  type UnheardChange,
+} from "./call-records.ts";
 import {
   partsTold,
-  repliesBefore,
+  repliesNotGiven,
   stillUnheard,
   withoutParts,
   writtenAt,
@@ -804,6 +810,13 @@ function unspoken({ failedReplies = [], replies = [] }: ActiveTask) {
     return isUntold(reply) && !(earlier && isSpoken(earlier));
   });
   return { failed: failed.filter(isUntold), result };
+}
+
+/** Those that say again what another one of these did, which stands for them. */
+function repeatsIn(task: ActiveTask): Reply[] {
+  const { failed, result } = unspoken(task);
+  const own = new Set([...failed, ...result]);
+  return repliesOf(task).filter((reply) => isUntold(reply) && !own.has(reply));
 }
 
 /** The notes that replies already told to the call carried. */
@@ -4929,10 +4942,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const callIdOfLeg = (sessionId: string, leg: string) =>
     ledger.usage.logicalCallForLeg(sessionId, leg) ?? leg;
   /** What cannot be kept leaves an answer open, so that the owner is told once too often. */
-  const keepUnheard = (sessionId: string, leg: string, change: Partial<Unheard>) => {
+  const keepUnheard = (sessionId: string, leg: string, change: UnheardChange) => {
     if (hasClosed) return;
     try {
       callRecords.saveUnheard(sessionId, callIdOfLeg(sessionId, leg), change);
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
+  /** Nobody has to be given these replies any more. If that is lost, one is told once too often. */
+  const keepGiven = (sessionId: string, leg: string, ids: readonly string[]) => {
+    if (hasClosed) return;
+    try {
+      callRecords.saveGiven(sessionId, callIdOfLeg(sessionId, leg), ids);
     } catch (error) {
       options.onError?.(error);
     }
@@ -4941,12 +4963,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     { sessionId, providerSessionId }: Pick<DurableDelegation, "sessionId" | "providerSessionId">,
     kind: "answers" | "parts",
     ids: readonly string[],
-    states: readonly HeardState[],
+    states: readonly HeardState[] | null,
   ) => {
-    if (ids.length)
-      keepUnheard(sessionId, providerSessionId, {
-        [kind]: Object.fromEntries(ids.map((id) => [id, states])),
-      });
+    if (!ids.length) return;
+    keepUnheard(sessionId, providerSessionId, {
+      [kind]: Object.fromEntries(ids.map((id) => [id, states])),
+    });
+    // Without a state it is only about to be given.
+    if (kind === "parts" && states?.length) keepGiven(sessionId, providerSessionId, ids);
   };
 
   /** The parts of a task that a call was told, as long as that call goes on. */
@@ -4954,10 +4978,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const unheard = callRecords.unheard(sessionId, callIdOfLeg(sessionId, leg));
     return unheard ? partsTold(ledger.database, sessionId, task, unheard) : [];
   };
-  /** The same by the call that the task is from. */
-  const partsToldTo = (sessionId: string, task: string) => {
-    const leg = ledger.delegationForTask(sessionId, task)?.providerSessionId;
-    return leg ? partsToldOf(sessionId, task, leg).map(({ id }) => id) : [];
+  /** The same for replies of a task. */
+  const closeReplies = (task: ActiveTask, replies: readonly Reply[]) => {
+    const ids = eventsOf(replies);
+    if (hasClosed || !ids.length) return;
+    const leg = ledger.delegationForTask(task.sessionId, task.taskId)?.providerSessionId;
+    if (leg) keepGiven(task.sessionId, leg, ids);
   };
   /** What a task had said rests on a source that was taken back. No connection is told it again. */
   const withdrawTold = (task: ActiveTask) => {
@@ -4967,6 +4993,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const told = partsToldOf(task.sessionId, task.taskId, delegation.providerSessionId);
       const ids = told.map(({ id }) => id);
       keepStates(delegation, "parts", ids, ["settled"]);
+      closeReplies(task, repliesOf(task));
     } catch (error) {
       options.onError?.(error);
     }
@@ -5319,24 +5346,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     else passOn(task, "unheard", "call over", answer);
   };
 
-  /**
-   * What work that ended without a result had finished, as far as nothing shows that a call was given
-   * it. Its end says nothing of that. Not of work that lost what it rested on.
-   */
-  const partsBefore = (event: EventEnvelope): string => {
-    const isOver =
-      event.type === "TaskFailed" ||
-      (event.type === "TaskCancelled" && event.payload.reason?.includes(STOPPED_BY_ITSELF));
-    if (!event.taskId || !isOver) return "";
-    const ended = endedTasks.get(event.taskId);
-    const texts = ended
-      ? finishedParts(ended).map(({ text, forVoice }) => wholeReply(text, forVoice))
-      : // What a stopped part had said is in the reason.
-        repliesBefore(ledger.database, event, partsToldTo(event.sessionId, event.taskId)).filter(
-          (text) => event.type !== "TaskCancelled" || !event.payload.reason?.includes(text),
-        );
-    return [...new Set(texts)].join("\n\n");
-  };
+  /** What work that ended without a result had finished and nobody was given. Its end says nothing of it. */
+  const partsBefore = (event: EventEnvelope): string =>
+    event.type === "TaskFailed" || (event.type === "TaskCancelled" && event.payload.reason)
+      ? repliesNotGiven(ledger.database, event).join("\n\n")
+      : "";
 
   const materializeExpiredTerminal = (event: EventEnvelope, originEventSequence?: number) => {
     if (!event.taskId) return;
@@ -5650,6 +5664,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const { delegationId, sessionId, providerSessionId, providerCallId } = claimed;
       const callback = [delegationId, sessionId, providerSessionId, providerCallId] as const;
       if (kept === "held_back") {
+        keepStates(claimed, "parts", finished, null);
         ledger.releaseDelegationCallback(...callback);
         // Nothing asks for it on a call that ended while it was judged.
         if (callExpired()) materializeExpiredTerminal(event);
@@ -13275,6 +13290,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   function failTask(task: ActiveTask, base: OperatorEventBase, reason: string) {
+    closeReplies(task, repeatsIn(task));
     if (listeningCall(task)) endedTasks.set(task.taskId, task);
     append(
       task,
@@ -13306,7 +13322,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   function acceptReply(task: ActiveTask, reply: Reply, keepAll: boolean, isCurrent = true) {
     if (isCurrent) task.hasAnswered = true;
-    else withdrawnReplies.add(reply);
+    else {
+      withdrawnReplies.add(reply);
+      closeReplies(task, [reply]);
+    }
     task.hasLastWord = true;
     const { text } = reply;
     // A reply that was all for the voice takes nothing from what the owner reads.
@@ -13532,6 +13551,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         onHeard: (states) => keepStates(delegation, "parts", eventsOf(replies), states),
         restsOn: hasWords ? { tasks: [task.taskId] } : NOTHING,
       });
+      if (kept !== "held_back") closeReplies(task, replies);
       return kept ?? "told";
     } catch (error) {
       options.onError?.(error);
@@ -13851,6 +13871,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           if (isActive(task)) acceptReply(task, reply, true, isCurrent);
           return;
         }
+        closeReplies(task, [reply]);
         if (isCurrent) (task.narration ??= []).push(text);
         // Its note still goes to the voice, with whatever it is told next.
         if (forVoice && isCurrent) {
@@ -14144,6 +14165,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           withdrawTold(task);
           withdrawReplies(task);
         } else if (listeningCall(task)) endedTasks.set(task.taskId, task);
+        closeReplies(task, repeatsIn(task));
         stopHelpers(task);
         append(
           task,

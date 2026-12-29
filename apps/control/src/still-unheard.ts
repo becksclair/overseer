@@ -165,14 +165,13 @@ export function withoutParts(
   } as EventEnvelope;
 }
 
-/** What a task had said by the time it ended, but for the replies with these IDs. */
-export const repliesBefore = (
+/** What work without a result had said by its end and no call was given, whatever became of the call. */
+export const repliesNotGiven = (
   database: Database,
   { sessionId, taskId = "", sequence }: EventEnvelope,
-  told: readonly string[],
 ): string[] =>
   database
-    .query<{ reply: string }, [string, string, number, string]>(`
+    .query<{ reply: string }, [string, string, number]>(`
       SELECT e.envelope_json -> '$.payload' AS reply FROM session_events e
       WHERE e.session_id = ?1 AND e.event_type = 'AssistantTurnFinal'
         AND e.envelope_json ->> '$.taskId' = ?2
@@ -180,10 +179,12 @@ export const repliesBefore = (
           SELECT max(sequence) FROM session_events WHERE session_id = ?1
             AND event_type = 'TaskAccepted' AND envelope_json ->> '$.taskId' = ?2 AND sequence < ?3
         ) AND ?3
-        AND e.event_id NOT IN (SELECT value FROM json_each(?4))
+        AND e.event_id NOT IN (
+          SELECT key FROM call_records, json_each(given) WHERE voice_session_id = ?1
+        )
       ORDER BY e.sequence
     `)
-    .all(sessionId, taskId, sequence, JSON.stringify(told))
+    .all(sessionId, taskId, sequence)
     .flatMap(({ reply }) => {
       const { text, forVoice } = JSON.parse(reply) as Reply;
       return text ? [wholeReply(text, forVoice)] : [];

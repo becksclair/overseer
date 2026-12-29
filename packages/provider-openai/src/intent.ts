@@ -3145,12 +3145,15 @@ const QUIET_CHOICES = [
 /** `scripts/wants-quiet-eval.ts` measures it. In doubt a result is given as soon as it is there. */
 const QUIET_THRESHOLD = 0.65;
 
+/** It is read as soon as they have finished, so it has more time than a verdict that is waited for. */
+const QUIET_TIMEOUT_MS = 6_000;
+
 /** A quiet judge backed by the Decisions API. Any failure means that nothing has to wait. */
 export function createQuietJudge(options: DecisionsOptions): QuietJudge {
   return async (dialogue, owner) => {
     try {
       const [answer] = await decideWithConfidence(
-        { ...options, owner },
+        { ...options, owner, timeoutMs: options.timeoutMs ?? QUIET_TIMEOUT_MS },
         [
           {
             role: "developer",
