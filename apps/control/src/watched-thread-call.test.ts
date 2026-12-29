@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { JobJudge } from "@overseer/provider-openai";
+import type { HeardJudge, JobJudge } from "@overseer/provider-openai";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { T3McpError } from "@overseer/t3-operator";
 import { conversation } from "./spoken-conversation-fixture.ts";
@@ -39,12 +39,31 @@ type Conversation = Awaited<ReturnType<typeof conversation>>;
  * A call of an owner who has one coding thread watched, or the daemon that starts again after an
  * earlier one, without a call and with what T3 Code shows by then.
  */
-async function watchedCall(before?: Pick<Conversation, "ledger" | "created">, shown: Look = {}) {
+async function watchedCall(
+  before?: Pick<Conversation, "ledger" | "created">,
+  shown: Look = {},
+  { isFollowed = false } = {},
+) {
   const timers = stoppedClock();
   let look = shown;
   /** What the judge was given to read, and what it finds. */
   const judged: Parameters<JobJudge>[0][] = [];
   let verdict = heardAll;
+  /** What the judge of the call takes for told. */
+  const telling = new Set<string>();
+  const judgeHeard: HeardJudge = async ({ dialogue, results, unread, isReplyDue }) => {
+    const settledIn = results.map((_, index) =>
+      unread?.[index]?.findLast((turn) => telling.has(dialogue[turn]!.text)),
+    );
+    return {
+      verdicts: settledIn.map((turn) => (turn === undefined ? "awaited" : "told")),
+      settledIn,
+      doubtful: results.map(() => []),
+      isMissed: results.map(() => true),
+      mayBegin: true,
+      ...(isReplyDue && { mayAdd: false, isLeaving: false }),
+    };
+  };
   let answer: Promise<void> | undefined;
   const talk = await timers.through(
     conversation({
@@ -56,6 +75,7 @@ async function watchedCall(before?: Pick<Conversation, "ledger" | "created">, sh
         return verdict();
       },
       ...(before && { goesOn: before }),
+      ...(isFollowed && { judgeHeard }),
       t3Inspector: {
         listThreads: async () => ({ threads: [] }),
         readThreadActivity: async (threadId) => {
@@ -113,18 +133,25 @@ async function watchedCall(before?: Pick<Conversation, "ledger" | "created">, sh
   }
   await timers.pass(LOOK_MS);
   const start = talk.sent.length;
-  let spoken = 0;
+  const startedAt = Date.now();
+  /** Where on the clock of the call they speak now. */
+  const now = () => 1 + Date.now() - startedAt;
   let isStopped = false;
   return {
     ...talk,
     timers,
     judged,
+    telling,
     finds: (next: typeof verdict) => void (verdict = next),
     /** She says this. The owner hears it, unless they speak at the same time. */
     async she(words: string, { over }: { over?: string } = {}) {
-      talk.say("output", words, 1_000 * ++spoken, 900);
-      if (over) talk.say("input", over, 1_000 * spoken, 900);
+      talk.say("output", words, now(), 900);
+      if (over) talk.say("input", over, now(), 900);
       await timers.pass(1_000);
+    },
+    async owner(words: string) {
+      talk.say("input", words, now(), 900);
+      await timers.pass(5_000);
     },
     /** What she was given to say of the thread, whole. */
     async given() {
@@ -135,7 +162,7 @@ async function watchedCall(before?: Pick<Conversation, "ledger" | "created">, sh
     async shows(next: Look, { talking = false } = {}) {
       look = next;
       for (let passed = 0; passed < LOOK_MS; passed += 1_000) {
-        if (talking) talk.say("input", "la ", 1_000 * ++spoken);
+        if (talking) talk.say("input", "la ", now());
         await timers.pass(1_000);
       }
     },
@@ -272,6 +299,101 @@ test("what the owner heard on a call is not in the inbox afterwards", async () =
 
 const DRAWN = "The harbour map is drawn. The lighthouse is on the north quay now.";
 const CAME = `finished its run in T3 Code.\n\n${DRAWN}`;
+
+/** She was given it, and spoke of something else. */
+async function passedOver(look: Look) {
+  const call = await watchedCall(undefined, {}, { isFollowed: true });
+  await call.shows(look);
+  expect(await call.given()).toHaveLength(1);
+  let start = 0;
+  const turnsTo = async (hers: string, theirs: string) => {
+    start = call.sent.length;
+    await call.she(hers);
+    await call.owner(theirs);
+  };
+  await turnsTo("I'll write to Teo.", "Thanks. It is raining here.");
+  return {
+    call,
+    turnsTo,
+    [Symbol.asyncDispose]: () => call[Symbol.asyncDispose](),
+    /** How often she was given these words since they last spoke, silently or to say. */
+    given: (kind: "thinking" | "commentary", words: string) =>
+      call.sent
+        .slice(start)
+        .filter((message) => message.includes(`session.${kind}.`) && message.includes(words))
+        .length,
+  };
+}
+
+describe("until they have heard what she was given to say", () => {
+  const NORTH = "The lighthouse is on the north quay now.";
+  const SOUTH = "The lighthouse went back to the south quay.";
+  const drawn = { status: "completed", wrote: DRAWN };
+
+  test("she knows that it is open", async () => {
+    await using c = await passedOver(drawn);
+    expect(c.given("thinking", NORTH)).toBe(1);
+  });
+
+  test("it is brought up in one silence", async () => {
+    await using call = await watchedCall(undefined, {}, { isFollowed: true });
+    await call.shows(drawn);
+    const cues = () =>
+      call.sent.filter(
+        (message) => message.includes("session.commentary.") && message.includes(NORTH),
+      ).length;
+    await call.timers.pass(4 * LOOK_MS);
+    expect(cues()).toBe(2);
+    await call.timers.pass(60_000);
+    expect(cues()).toBe(2);
+  });
+
+  test("she reads no more of it once she has told it", async () => {
+    await using c = await passedOver(drawn);
+    const told = "Your map is ready, with the lighthouse on the north quay.";
+    c.call.telling.add(told);
+    await c.call.she(told);
+    await c.turnsTo("And the rain?", "It has stopped.");
+    await c.call.timers.pass(60_000);
+    expect([c.given("thinking", NORTH), c.given("commentary", NORTH)]).toEqual([0, 0]);
+  });
+
+  test("a newer update of the thread takes its place", async () => {
+    await using c = await passedOver(drawn);
+    await c.call.shows({ run: "next", status: "completed", wrote: SOUTH });
+    await c.call.timers.pass(4 * LOOK_MS);
+    await c.turnsTo("I'll write to Teo.", "Thanks. It is raining here.");
+    await c.call.timers.pass(60_000);
+    expect([c.given("thinking", NORTH), c.given("commentary", NORTH)]).toEqual([0, 0]);
+    expect(c.given("thinking", SOUTH)).toBe(1);
+  });
+
+  test("so does a newer update of something else that is watched", async () => {
+    await using c = await passedOver(drawn);
+    const { reportBuild, timers } = c.call;
+    const report = async (kind: string, summary: string) => {
+      await timers.through(reportBuild(kind, summary));
+      await timers.pass(10 * 60_000);
+      await c.turnsTo("I'll write to Teo.", "Thanks. It is raining here.");
+    };
+    await report("failed", "The build is broken.");
+    expect(c.given("thinking", "The build is broken.")).toBe(1);
+    await report("passed", "The build works again.");
+    expect(c.given("thinking", "The build is broken.")).toBe(0);
+    expect(c.given("thinking", "The build works again.")).toBe(1);
+  });
+
+  test("a question is open only until it has its answer in T3 Code", async () => {
+    await using c = await passedOver({ questions: ["branch"] });
+    expect(c.given("thinking", "Which branch?")).toBe(1);
+    await c.call.shows({});
+    await c.turnsTo("I'll write to Teo.", "Thanks. It is raining here.");
+    await c.call.timers.pass(60_000);
+    expect([c.given("thinking", "Which branch?"), c.given("commentary", "Which branch?")]).toEqual([
+      0, 0,
+    ]);
+  });
+});
 
 describe("what came of it", () => {
   test("is what she is given to say, however long it is", async () => {

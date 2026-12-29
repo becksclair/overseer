@@ -2715,8 +2715,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     heardOthers?: boolean;
     /** What her turns until now drew on. */
     spoken: ContextSources;
-    /** The watch events that this call was given to tell. A new connection of it takes them along. */
-    watchNews: Set<string>;
+    /**
+     * The watch events that this call was given to tell, each with what it is about. A new
+     * connection of it takes them along.
+     */
+    watchNews: Map<string, string>;
     /**
      * By its ID, the outcome of work elsewhere that she is to tell there, whether she knows it, and
      * whether newer updates took the place of the prompt to say it.
@@ -9769,22 +9772,45 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             (!isRequest || t3Watcher?.isOpen(event.eventId) === true) &&
             // The end of the owner's own job is told with what came of it.
             !codingEnd(ledger.database, event));
+        const sources = watchSources(event);
+        const id = `watch:${Bun.hash(event.eventId)}`;
         for (const [voiceSessionId, conn] of openAiConnections) {
           if (conn.state !== "ready" || !mayHearOfWatches(voiceSessionId)) continue;
+          // The inbox can have it by now, or a public persona can have taken over.
+          const isTheirs = () => mayHearOfWatches(voiceSessionId) && isNews();
+          const { watchNews, ownerEventId } = conn;
           const isQueued = nudgeOwner(voiceSessionId, conn, {
-            // The inbox can have it by now, or a public persona can have taken over.
-            content: () => (mayHearOfWatches(voiceSessionId) && isNews() ? content : ""),
+            content: () => (isTheirs() ? content : ""),
             key,
-            sources: watchSources(event),
+            sources,
             onSent() {
               // That she has it to say does not tell the owner.
               if (event.source === "t3") t3WatchNews.given(event.eventId, voiceSessionId);
               else updatesGiven.push({ event, sessionId: voiceSessionId, heard });
+              const { providerSessionId } = openAiConnections.get(voiceSessionId) ?? conn;
+              // Something else can come up before she tells it. She then learns that it is open.
+              options.openAiRealtime?.followResult?.(
+                { voiceSessionId, providerSessionId },
+                {
+                  id,
+                  about: content,
+                  sources,
+                  states: [],
+                  isPending: () =>
+                    isTheirs() &&
+                    ownsSessionSince(ledger.database, voiceSessionId, ownerEventId) &&
+                    // A newer update of the same thing takes its place.
+                    [...watchNews].findLast(([, about]) => about === key)?.[0] === event.eventId,
+                  onHeard: () => {},
+                  // They approved nothing of it.
+                  outcomeKnownAt: undefined,
+                },
+              );
             },
             // It is still unread, and this call no longer keeps it from the inbox.
-            onDropped: () => conn.watchNews.delete(event.eventId),
+            onDropped: () => watchNews.delete(event.eventId),
           });
-          if (isQueued) conn.watchNews.add(event.eventId);
+          if (isQueued) watchNews.set(event.eventId, key);
         }
         // The call can end before there is a pause in which to say it.
         return false;
@@ -12163,7 +12189,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       ambient,
                       privateStartup,
                       spoken: recoveringMediaConnection?.spoken ?? new ContextSources(),
-                      watchNews: recoveringMediaConnection?.watchNews ?? new Set(),
+                      watchNews: recoveringMediaConnection?.watchNews ?? new Map(),
                       endedWork: recoveringMediaConnection?.endedWork ?? new Map(),
                       cardsNoted: recoveringMediaConnection?.cardsNoted ?? new Map(),
                       ...(recoveringMediaConnection?.lastKnownRegister
