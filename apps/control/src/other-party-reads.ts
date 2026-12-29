@@ -29,6 +29,13 @@ const whyClosed = (name: unknown) => {
   if (name === "sky-cua") return SCREEN;
   return typeof name === "string" && pluginSources(name) === "kept-out" ? SECRETS : undefined;
 };
+/** Names the apps that such a call can read, so that its first step need not be to ask for them. */
+export const appsOnCall = (plugins: readonly string[]): string | undefined => {
+  const open = plugins.filter((name) => !whyClosed(name));
+  return open.length
+    ? `The connected apps are ${open.join(", ")}. ${LIST_CONNECTED_READS} with one of these names shows what can be read there.`
+    : undefined;
+};
 /** The connected apps without those that are closed on such a call, so that she does not ask them. */
 const openApps = (data: unknown) => {
   const { servers, plugins } = fieldsOf(data);

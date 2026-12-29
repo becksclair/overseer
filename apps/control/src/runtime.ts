@@ -396,6 +396,8 @@ import {
 import { ComputerTurns, type OwnComputer } from "./use-computer.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { obsidianFindNotesToolName } from "./obsidian-read.ts";
+import { LIST_CONNECTED_READS } from "./connected-reads.ts";
+import { appsOnCall } from "./other-party-reads.ts";
 import {
   AFTER_HIDDEN_QUESTION,
   HEARD,
@@ -5191,7 +5193,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const lastTools = new Map<string, { generation: number; hadNone: boolean }>();
   /**
    * What a turn can look at with the tools it can use. A public persona and an outside caller hear
-   * only whether it has tools, and nothing of the owner's sources.
+   * only whether it has tools and which connected apps those can read, and nothing else of the
+   * owner's sources.
    */
   const turnSourceFacts = (
     task: TaskDispatch,
@@ -5216,7 +5219,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const isUnknown = !last && ledger.brainTranscripts.hasTurns(scope);
     const hasTools = { tools, isSuspended, hadNoToolsBefore: last?.hadNone ?? isUnknown };
     const accepted = () => void lastTools.set(thread, { generation, hadNone: !tools.size });
-    if (!isPrivateTask(task)) return { text: toolFacts(hasTools), accepted };
+    if (!isPrivateTask(task)) {
+      const apps =
+        tools.has(LIST_CONNECTED_READS) &&
+        appsOnCall(options.brainSubagents?.usablePlugins() ?? []);
+      return { text: [toolFacts(hasTools), apps].filter(Boolean).join(" "), accepted };
+    }
     const text = sourceFacts({
       ...hasTools,
       connected: {

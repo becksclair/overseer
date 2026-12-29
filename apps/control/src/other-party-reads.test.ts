@@ -3,7 +3,7 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import { connectedReads } from "./connected-reads.ts";
 import { combineOperatorToolBindings } from "./external-phone-policy.ts";
-import { followAddresses, toolsOnCall } from "./other-party-reads.ts";
+import { appsOnCall, followAddresses, toolsOnCall } from "./other-party-reads.ts";
 import { WebAddresses } from "./public-web-verify.ts";
 import { pluginSources } from "./source-labels.ts";
 
@@ -140,6 +140,10 @@ test.each([
       data: isOpen ? listed : { servers: [], plugins: [] },
     });
   }
+  // Nor does a request of such a call name it.
+  expect(appsOnCall(["whatsapp-mcp", "onepassword", plugin])).toStartWith(
+    `The connected apps are whatsapp-mcp${isOpen ? `, ${plugin}` : ""}. `,
+  );
 });
 
 test("she still remembers what the owner once showed her", async () => {
