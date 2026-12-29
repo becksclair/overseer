@@ -116,8 +116,6 @@ import {
   type ReconnectUpdate,
 } from "./prompts/index.ts";
 import { splitText } from "./prompts/en.ts";
-import type { DesktopPhrase } from "./desktop-phrases.ts";
-export type { DesktopPhrase } from "./desktop-phrases.ts";
 import { OpenAiLiveForkClient, LiveForkError } from "./live-fork.ts";
 import {
   LiveCreditsExhausted,
@@ -563,7 +561,6 @@ type DesktopMode = "read" | "on";
 export type DesktopRouteReason =
   | "read"
   | "action"
-  | "instant"
   | "conversation"
   | "status"
   | "stop"
@@ -601,8 +598,6 @@ export type VisualQuestion = {
   desktopReferences?: readonly string[];
   /** Previous host receipt for an explicit correction. No file identity or authority. */
   desktopPriorChange?: { moves: number; renames: number };
-  /** The whole request, when the host agreed to run it without the Brain. */
-  phrase?: DesktopPhrase;
   /** Desktop actions only. Called synchronously before each step starts, even if it then fails. */
   onDesktopStep?: (step: DesktopStep) => void;
   /** Desktop actions only. Called when a step has shown where it is working. Never proof of a result. */
@@ -751,8 +746,6 @@ export type LiveGatewayOptions = {
    * question. They can quote the caller, so keep them only as evidence of a synthetic call.
    */
   onDesktopStatus?: (status: { kind: "context" | "reply"; content: string }) => void;
-  /** Whether the host can run this phrase itself now. Left out, every request is judged. */
-  allowDesktopPhrase?: (request: SessionIds & { phrase: DesktopPhrase }) => boolean;
   /** Per-session check for whether voice-triggered screen capture is available on this call. */
   canInspectScreen?: (voiceSessionId: string) => boolean;
   /** Whether the user's camera is on, so a visual question is about what it shows. */
@@ -1009,7 +1002,6 @@ type DialogueTurn = {
   lookupMode?: VisualQuestion["lookupMode"];
   /** Today's plans, which the call holds, settle it. */
   knownPlans?: boolean;
-  desktopPhrase?: DesktopPhrase;
   sceneRouted?: true;
   /** What the assistant had just asked when the caller said this. */
   assistantAsked?: string;
@@ -6971,7 +6963,6 @@ export class OpenAiLiveGateway {
     // Held once, and handed over all the same: her word outweighs that verdict, so it is not asked
     // for again.
     if (turn.handedOverAgain) return "none";
-    let phrase: DesktopPhrase | undefined;
     let answer: TurnAnswer | undefined;
     turn.knownPlans = false;
     turn.offeredScreen = undefined;
@@ -7031,10 +7022,6 @@ export class OpenAiLiveGateway {
         },
       }),
       ...(this.analysisAvailable(call) && { analysis: "available" as const }),
-      ...(this.phrasesAvailable(call, turn) && {
-        desktopPhrases: true,
-        onDesktopPhrase: (named: DesktopPhrase) => (phrase = named),
-      }),
     };
     const judged = await this.track(call, turn, async (earlier) => {
       let verdict: TurnIntent | undefined;
@@ -7090,11 +7077,6 @@ export class OpenAiLiveGateway {
     if (intent === "desktop_comment" && answer?.choice === "ambient") turn.ambient = true;
     if (intent === "desktop_comment" && answer?.choice === "acknowledge")
       turn.acknowledgement = true;
-    // Claiming the turn as a simple command retires every other handoff for these words.
-    if (intent === "desktop" && phrase) {
-      const accepted = this.acceptPhrase(call, turn, phrase);
-      if (accepted) turn.desktopPhrase = accepted;
-    }
     return intent;
   }
 
@@ -8455,7 +8437,6 @@ export class OpenAiLiveGateway {
         acted: call.claimed.has(turn),
         heldBack: typeof held === "object" ? held.text : held,
         screen: !!turn.visual,
-        phrase: turn.desktopPhrase?.kind,
         handedOff: delegationId !== undefined,
       });
       const speech = request.turn.desktopSpeech;
@@ -8467,36 +8448,6 @@ export class OpenAiLiveGateway {
       // Whoever waits for this routing learns whether the turn stays.
       await settling;
     }
-  }
-
-  /** Whether the host could run a simple command for this turn itself. Open work keeps its path. */
-  private phrasesAvailable(call: ActiveCall, turn: DialogueTurn): boolean {
-    const { allowDesktopPhrase, onDesktopRequest, activeTask, waitingTask } = this.opts;
-    const speech = turn.desktopSpeech;
-    return !(
-      !allowDesktopPhrase ||
-      !onDesktopRequest ||
-      speech?.mode !== "on" ||
-      speech !== call.desktopSpeech ||
-      !this.currentDesktopOwner(call, speech) ||
-      call.desktopWork ||
-      activeTask?.(call.voiceSessionId) !== undefined ||
-      waitingTask?.(call.voiceSessionId)
-    );
-  }
-
-  /** The command the judge named, if the host can still run it for this turn. */
-  private acceptPhrase(
-    call: ActiveCall,
-    turn: DialogueTurn,
-    phrase: DesktopPhrase,
-  ): DesktopPhrase | undefined {
-    const { allowDesktopPhrase } = this.opts;
-    if (!allowDesktopPhrase || !this.phrasesAvailable(call, turn)) return;
-    const previous = call.dialogue.findLast((entry) => entry.role === "user" && entry !== turn);
-    if (phrase.kind === "again" && !previous?.desktopPhrase) return;
-    const { voiceSessionId, providerSessionId } = call;
-    if (allowDesktopPhrase({ voiceSessionId, providerSessionId, phrase })) return phrase;
   }
 
   /** Emit `end_voice_call` for standard sessions so the daemon schedules a graceful hangup. */
@@ -9207,7 +9158,6 @@ export class OpenAiLiveGateway {
           ...(desktopMode === "on" && turn.assistantAsked && { desktopOffer: turn.assistantAsked }),
           ...(recentAction && { desktopRecentAction: recentAction }),
           ...(turn.lookupMode && { lookupMode: turn.lookupMode }),
-          ...(turn.desktopPhrase && { phrase: turn.desktopPhrase }),
           ...(state.references ? { desktopReferences: state.references } : {}),
           ...(state.references &&
             call.desktopRequest?.priorChange && {
@@ -9255,8 +9205,7 @@ export class OpenAiLiveGateway {
           this.currentDesktopOwner(call, state)
         )
           this.append(call, "thinking", undefined, openAiPrompts(call.locale).desktopPending, []);
-        const action = turn.desktopPhrase ? "instant" : "action";
-        if (desktopMode) this.desktopRoute(route === "desktop" ? action : "read", call, turn);
+        if (desktopMode) this.desktopRoute(route === "desktop" ? "action" : "read", call, turn);
         return result;
       })
       .catch((error) => {
