@@ -1409,8 +1409,8 @@ export type OperatorRuntimeOptions = Omit<
     }): boolean;
     /**
      * The latest silent update about one watched thing; a newer one replaces it. `standing` marks a
-     * rule Overseer enforces, not outside data. `toSay` is asked for once they
-     * are not speaking, for her to say. One that waits is dropped if it is not `isCurrent` by then.
+     * rule Overseer enforces, not outside data. `toSay` is asked for once they are not speaking and
+     * want no quiet, for her to say. One that waits is dropped if it is not `isCurrent` by then.
      */
     noteWatch?(
       input: {
@@ -1429,6 +1429,8 @@ export type OperatorRuntimeOptions = Omit<
         /** The work that the call waits for ends with this. */
         endsWork?: { callId: string; as: "completed" | "failed" | "cancelled" };
         isCurrent?: () => boolean;
+        /** Live took it. It can have waited for that until the owner is back. */
+        onGiven?: () => void;
         onDropped?: () => void;
       } & (
         | { toSay?: undefined; outcomeKnownAt?: undefined }
@@ -5695,7 +5697,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       request: ledger.taskDispatchForCommand(commandId)?.instruction ?? "",
       outcome: rest ?? candidate.information,
     };
-    const isTold = options.openAiRealtime?.noteWatch?.({
+    options.openAiRealtime?.noteWatch?.({
       voiceSessionId,
       providerSessionId: connection.providerSessionId,
       key: `earlier-work:${ended}`,
@@ -5705,8 +5707,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       bare: true,
       toSay: () => earlierWorkEnded(work, true),
       outcomeKnownAt: outcomeKnownAt(voiceSessionId, ended),
+      onGiven: () => ledger.presentedLateOutcome(candidateId),
     });
-    if (isTold) ledger.presentedLateOutcome(candidateId);
   };
 
   const drainHiddenLateOutcomesForActiveCall = (sessionId: string, connectionEpoch: number) => {

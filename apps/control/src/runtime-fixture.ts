@@ -450,7 +450,8 @@ export class FakeOpenAiRealtime {
     thisConnectionOnly,
     isPassing,
     outcomeKnownAt,
-  }: (typeof this.watched)[number]) {
+    onGiven,
+  }: (typeof this.watched)[number] & { onGiven?: () => void }) {
     this.watched.push({
       key,
       brief,
@@ -460,6 +461,7 @@ export class FakeOpenAiRealtime {
       ...(isPassing && { isPassing }),
       ...(outcomeKnownAt !== undefined && { outcomeKnownAt }),
     });
+    onGiven?.();
     return true;
   }
   enqueueIdleNudge({
