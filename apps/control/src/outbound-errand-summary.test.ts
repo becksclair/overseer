@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import type { ErrandReview } from "@overseer/provider-openai";
 import type { EventEnvelope, PhoneErrandMandate } from "@overseer/protocol";
+import { renderPointerIndex } from "./context-pointers.ts";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
@@ -150,6 +151,17 @@ async function finish(call: {
     });
     expect(settled?.errandId).toBe(placed.errandId);
   }
+  // As the daemon has always stored a call without a clean result.
+  ledger.contextPointers.upsertPointer({
+    parentSessionId: "owner",
+    kind: "phone_call",
+    refId: placed.errandId,
+    title: `Phone errand: ${venueName}`,
+    summary: messages[0] ?? "Nothing was written.",
+    state: "failed",
+    createdAt: now,
+    now,
+  });
   const items = ledger.phoneErrands.listInboxItems({ nowIso: now });
   const inbox = items.find((item) => !call.callback || item.kind === "callback_update")!;
   return {
@@ -161,6 +173,14 @@ async function finish(call: {
     agreements: inbox.agreements,
     saves,
     errand: errands.getErrand(placed.errandId)!,
+    /** What a later chat reads of the call, at once and the next day. */
+    remembered: [0, 24].map(
+      (hours) =>
+        renderPointerIndex(ledger.contextPointers.listPointers("owner"), {
+          surface: "brain",
+          nowMs: Date.parse(now) + hours * 3_600_000,
+        }).text,
+    ),
   };
 }
 
@@ -364,6 +384,49 @@ test("signs of a commitment stay a specific warning, given once with the words b
   });
   expect(beyond.message).toContain("possibly on terms you did not ask for");
   expect(beyond.message).toContain("Os he cargado veinte euros de señal.");
+});
+
+test("a booking that goes beyond the owner's word is reported as made, with the point", async () => {
+  for (const [beyond, point] of [
+    ["time", "at a day or time that you had ruled out"],
+    ["cost", "with a deposit, a charge or a card guarantee that you had not agreed to"],
+    ["extra", "with something else that you had not asked for"],
+  ] as const) {
+    const { message, inbox, errand, saves } = await finish({
+      goal: booking,
+      mandate: transaction,
+      turns: booked,
+      review: { verdict: "outside", evidence: 2, commitment: "made", beyond },
+    });
+    expect(message).toContain("(Went ahead, beyond what you allowed)");
+    expect(message).toContain(`This went ahead, but ${point}.`);
+    expect(message).toContain("Anotada queda");
+    expect(inbox).toContain(point);
+    expect(errand).toMatchObject({ state: "uncertain", commitmentLocked: true });
+    expect(saves).toBe(0);
+  }
+});
+
+test("a later chat never reads that a booking failed when it may stand", async () => {
+  const call = { goal: booking, mandate: transaction, turns: booked };
+  const reads = async (review: ErrandReview | undefined) =>
+    (await finish({ ...call, review })).remembered;
+  for (const review of [
+    { verdict: "unverified", commitment: "made" },
+    { verdict: "outside", evidence: 2, commitment: "made", beyond: "cost" },
+  ] satisfies ErrandReview[])
+    for (const text of await reads(review)) {
+      expect(text).toContain("phone_call · went ahead, booked or ordered");
+      expect(text).not.toContain("· failed");
+    }
+  for (const review of [{ verdict: "unverified", commitment: "possible" } as const, undefined])
+    for (const text of await reads(review)) {
+      expect(text).toContain("phone_call · unclear, may already be booked or ordered");
+      expect(text).not.toContain("· failed");
+    }
+  // A refusal leaves nothing standing, so asking again there or elsewhere is right.
+  for (const text of await reads({ verdict: "declined", evidence: 2, commitment: "none" }))
+    expect(text).toContain("phone_call · failed");
 });
 
 test("a review that never answered is unknown, not a suspected commitment", async () => {

@@ -331,6 +331,8 @@ export const contextPointerSchema = z
     completedAt: z.string().trim().min(1).max(64).nullable(),
     /** The outside sources behind it. None at all on one from before labels. */
     sources: sourcesSchema.optional(),
+    /** On a call stored as failed: what it or an earlier one for the same errand left standing. */
+    standing: z.enum(["made", "possible"]).optional(),
   })
   .strict();
 
@@ -1122,7 +1124,36 @@ export function purgeContextPointers(database: Database, sessionId: string): num
     .run(sessionId, sessionId).changes;
 }
 
-function rowToContextPointer(row: ContextPointerRow): ContextPointer | undefined {
+/** Read each time, because a later call can settle it and the stored state only knows an ending. */
+function errandStanding(database: Database, row: ContextPointerRow) {
+  if (row.kind !== "phone_call" || row.state !== "failed") return undefined;
+  if (!tableExists(database, "phone_errands")) return undefined;
+  const errand = database
+    .query<{ standing: string | null }, [string]>(
+      `SELECT COALESCE(json_extract(brief_json, '$.earlierCommitment'),
+         CASE WHEN commitment_locked THEN 'possible' END) AS standing
+       FROM phone_errands WHERE errand_id = ?`,
+    )
+    .get(row.ref_id);
+  return errand?.standing === "made" || errand?.standing === "possible"
+    ? errand.standing
+    : undefined;
+}
+
+const STANDING: Record<NonNullable<ContextPointer["standing"]>, string> = {
+  made: "went ahead, booked or ordered",
+  possible: "unclear, may already be booked or ordered",
+};
+
+/** The state in the words that she reads. A call that may have booked something did not fail. */
+export const pointerState = ({ state, standing }: ContextPointer): string =>
+  standing ? STANDING[standing] : state;
+
+function rowToContextPointer(
+  row: ContextPointerRow,
+  database: Database,
+): ContextPointer | undefined {
+  const standing = errandStanding(database, row);
   const parsed = contextPointerSchema.safeParse({
     pointerId: row.pointer_id,
     parentSessionId: row.parent_session_id,
@@ -1150,6 +1181,7 @@ function rowToContextPointer(row: ContextPointerRow): ContextPointer | undefined
     lastTouchedAt: row.last_touched_at,
     completedAt: row.completed_at,
     ...(row.sources != null && { sources: parseSources(row.sources) }),
+    ...(standing && { standing }),
   });
   return parsed.success ? parsed.data : undefined;
 }
@@ -1458,7 +1490,7 @@ function formatHotPointerLine(
   const loopSuffix = loops.length > 0 ? ` ${loopLabel}: ${loops.join("; ")}.` : "";
   const forkBadge =
     pointer.forkable && pointer.providerSessionId && !untrusted ? " (forkable)" : "";
-  return `- [${pointer.pointerId} · ${pointer.kind} · ${pointer.state}] ${tag}${title} — ${summary}${loopSuffix}${note}${forkBadge}`;
+  return `- [${pointer.pointerId} · ${pointer.kind} · ${pointerState(pointer)}] ${tag}${title} — ${summary}${loopSuffix}${note}${forkBadge}`;
 }
 
 function formatWarmPointerLine(
@@ -1484,7 +1516,7 @@ function formatWarmPointerLine(
       : cleanOwnerLine(pointer.openLoops[0], 72, options.extraSecrets)
     : undefined;
   const tail = firstLoop ? ` — ${firstLoop}` : "";
-  return `- [${pointer.pointerId} · ${pointer.kind} · ${pointer.state} · ${age}] ${tag}${title}${tail}${recapOrigin(pointer, options.locale)}`;
+  return `- [${pointer.pointerId} · ${pointer.kind} · ${pointerState(pointer)} · ${age}] ${tag}${title}${tail}${recapOrigin(pointer, options.locale)}`;
 }
 
 function contentHashOf(pointer: ContextPointer, tier: PointerSalienceTier, line: string): string {
@@ -2230,7 +2262,7 @@ export class ContextPointerStore {
     const row = this.#database
       .query<ContextPointerRow, [string]>("SELECT * FROM context_pointers WHERE pointer_id = ?")
       .get(trimmed);
-    return row ? rowToContextPointer(row) : undefined;
+    return row ? rowToContextPointer(row, this.#database) : undefined;
   }
 
   getByRef(
@@ -2244,7 +2276,7 @@ export class ContextPointerStore {
          WHERE parent_session_id = ? AND kind = ? AND ref_id = ?`,
       )
       .get(parentSessionId, kind, refId);
-    return row ? rowToContextPointer(row) : undefined;
+    return row ? rowToContextPointer(row, this.#database) : undefined;
   }
 
   getByProviderSessionId(providerSessionId: string): ContextPointer | undefined {
@@ -2258,7 +2290,7 @@ export class ContextPointerStore {
          LIMIT 1`,
       )
       .get(trimmed);
-    return row ? rowToContextPointer(row) : undefined;
+    return row ? rowToContextPointer(row, this.#database) : undefined;
   }
 
   getLatestCompletedEpisode(parentSessionId: string): ContextPointer | undefined {
@@ -2285,7 +2317,7 @@ export class ContextPointerStore {
          LIMIT 1`,
       )
       .get(parentSessionId);
-    return row ? rowToContextPointer(row) : undefined;
+    return row ? rowToContextPointer(row, this.#database) : undefined;
   }
 
   /** The session's own pointers up to the limit, and as many that the other legs share. */
@@ -2357,7 +2389,7 @@ export class ContextPointerStore {
   #parseRows(rows: readonly ContextPointerRow[]): ContextPointer[] {
     const results: ContextPointer[] = [];
     for (const row of rows) {
-      const parsed = rowToContextPointer(row);
+      const parsed = rowToContextPointer(row, this.#database);
       if (parsed) results.push(parsed);
     }
     return results;

@@ -302,7 +302,7 @@ const reviewBooking = async (
   outcome: [string, number],
   commitment: [string, number] | undefined,
   source = "turn_1",
-  terms?: [string, number],
+  beyond: Partial<Record<"time" | "cost" | "extra", [string, number]>> = {},
 ) =>
   createErrandJudge({
     apiKey: "fixture",
@@ -312,7 +312,9 @@ const reviewBooking = async (
       const answers: Record<string, [string, number] | undefined> = {
         outcome,
         commitment,
-        terms,
+        beyond_time: beyond.time,
+        beyond_cost: beyond.cost,
+        beyond_extra: beyond.extra,
         evidence: [source, 0.8],
         readback: ["no", 1],
         include_1: ["include", 0.3],
@@ -354,8 +356,11 @@ test("a commitment is judged apart from an outcome that could not be verified", 
     ).toBeUndefined();
   expect((await reviewBooking(["open", 0.4], ["unclear", 0.3]))?.commitment).toBe("possible");
   expect((await reviewBooking(["open", 0.4], ["made", 0.6]))?.commitment).toBe("possible");
-  expect((await reviewBooking(["agreed", 0.48], ["made", 0.97]))?.commitment).toBe("made");
-  expect((await reviewBooking(["outside", 0.73], ["made", 0.77]))?.commitment).toBe("beyond");
+  expect((await reviewBooking(["open", 0.4], ["made", 0.97]))?.commitment).toBe("made");
+  // Without the venue's words nothing is verified, and a sure point is still a warning.
+  expect(
+    await reviewBooking(["outside", 0.73], ["made", 0.77], "none", { cost: ["yes", 0.9] }),
+  ).toMatchObject({ verdict: "unverified", commitment: "beyond" });
   // The answers contradict each other.
   expect((await reviewBooking(["outside", 0.6], ["none", 0.99]))?.commitment).toBe("possible");
   expect(await reviewBooking(["agreed", 0.9], ["made", 0.97])).toMatchObject({
@@ -375,30 +380,88 @@ test("a commitment is judged apart from an outcome that could not be verified", 
   expect((await reviewBooking(["declined", 0.99], ["unclear", 0.8]))?.commitment).toBe("possible");
 });
 
-test("a likely agreement counts once the commitment and its terms bear it out", async () => {
-  const likely = ["agreed", 0.64] as [string, number];
+test("a sure booking counts as agreed, whatever the doubt about what the owner allowed", async () => {
   const made = ["made", 0.99] as [string, number];
-  // 0.37 is what three answers give at 58%, seen on a real clear booking.
-  for (const match of [0.89, 0.37])
-    expect(await reviewBooking(likely, made, "turn_1", ["match", match])).toMatchObject({
+  for (const [outcome, commitment] of [
+    [["agreed", 0.3], made],
+    // As seen on real clear bookings.
+    [
+      ["agreed", 0.49],
+      ["made", 0.86],
+    ],
+    [
+      ["outside", 0.44],
+      ["made", 0.66],
+    ],
+    [["outside", 0.74], made],
+    [
+      ["changed", 0.38],
+      ["made", 0.79],
+    ],
+    [["possible", 0.5], made],
+  ] as [[string, number], [string, number]][])
+    expect(await reviewBooking(outcome, commitment)).toMatchObject({
       verdict: "agreed",
       commitment: "made",
       evidence: 1,
     });
-  for (const [outcome, commitment, source, terms] of [
-    [likely, made, "turn_1", ["differ", 0.9]],
-    [likely, made, "turn_1", ["unclear", 0.9]],
-    [likely, made, "turn_1", ["match", 0.2]],
-    [likely, made, "turn_1", undefined],
-    [likely, ["made", 0.6], "turn_1", ["match", 0.9]],
-    [likely, ["unclear", 0.9], "turn_1", ["match", 0.9]],
+  for (const [outcome, commitment, source] of [
+    [
+      ["agreed", 0.64],
+      ["made", 0.49],
+    ],
+    [
+      ["agreed", 0.64],
+      ["unclear", 0.9],
+    ],
+    // These say that nothing was settled yet, so they take a surer booking.
+    [
+      ["changed", 0.6],
+      ["made", 0.7],
+    ],
+    [
+      ["possible", 0.6],
+      ["made", 0.7],
+    ],
+    // A sure answer that contradicts the booking settles nothing.
+    [["open", 0.6], made],
     // Only the venue can confirm.
-    [likely, made, "turn_0", ["match", 0.9]],
-    [["agreed", 0.4], made, "turn_1", ["match", 0.9]],
-    [["outside", 0.7], made, "turn_1", ["match", 0.9]],
-    [["changed", 0.7], made, "turn_1", ["match", 0.9]],
-  ] as [[string, number], [string, number], string, [string, number] | undefined][])
-    expect((await reviewBooking(outcome, commitment, source, terms))?.verdict).toBe("unverified");
+    [["agreed", 0.64], made, "turn_0"],
+  ] as [[string, number], [string, number], string?][])
+    expect((await reviewBooking(outcome, commitment, source))?.verdict).toBe("unverified");
+});
+
+test("only a sure point makes a booking go beyond the owner's word", async () => {
+  const made = ["made", 0.66] as [string, number];
+  for (const [beyond, point] of [
+    [{ time: ["ruled_out", 0.53] }, "time"],
+    [{ cost: ["yes", 0.94] }, "cost"],
+    [{ extra: ["yes", 0.92] }, "extra"],
+  ] as const)
+    for (const outcome of [
+      ["outside", 0.5],
+      ["agreed", 0.9],
+      ["outside", 0.9],
+    ] as const)
+      expect(await reviewBooking([...outcome], made, "turn_1", beyond as never)).toMatchObject({
+        verdict: "outside",
+        commitment: "made",
+        beyond: point,
+      });
+  for (const beyond of [
+    { time: ["ruled_out", 0.4] },
+    { time: ["open", 0.9] },
+    { cost: ["yes", 0.12] },
+    { extra: ["yes", 0.6] },
+    { cost: ["no", 1] },
+  ])
+    expect(
+      await reviewBooking(["outside", 0.5], made, "turn_1", beyond as never),
+    ).not.toHaveProperty("beyond");
+  // Sure of the outcome but of no point: the owner is warned without one.
+  const outside = await reviewBooking(["outside", 0.9], ["made", 0.9]);
+  expect(outside).toMatchObject({ verdict: "outside", commitment: "made" });
+  expect(outside).not.toHaveProperty("beyond");
 });
 
 test("a likely refusal or offer counts once the venue surely committed to nothing", async () => {
@@ -425,7 +488,7 @@ test("a likely refusal or offer counts once the venue surely committed to nothin
     ],
     [
       ["changed", 0.7],
-      ["made", 0.9],
+      ["made", 0.7],
     ],
     // Only the venue can refuse or offer.
     [["declined", 0.7], none, "turn_0"],
@@ -460,7 +523,7 @@ test("an offer the owner accepted is judged as part of the goal", async () => {
   const [accepted, plain, limited] = requests.map(({ input, questions }) => ({
     goal: JSON.parse(input[1]!.content[0]!.text).goal,
     rules: JSON.stringify(input[0]),
-    asksForTerms: questions.some(({ name }) => name === "terms"),
+    asksForTerms: questions.some(({ name }) => name === "beyond_cost"),
   }));
   expect(accepted).toMatchObject({
     goal: { asked: call.goal, acceptedOffer },

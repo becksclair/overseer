@@ -10,7 +10,7 @@ import type {
   SpeakerAttributedFact,
   SpeakerAttributedFactField,
 } from "@overseer/protocol";
-import { writtenCodes, type StatedField } from "@overseer/provider-openai";
+import { writtenCodes, type ErrandReview, type StatedField } from "@overseer/provider-openai";
 import { parseLocalizedEurAmount } from "./phone-errand-policy.ts";
 import type { NowFollowupSection } from "./now-followup-tool.ts";
 
@@ -29,7 +29,7 @@ export type PhoneOutcomeExtractionContext = Readonly<{
   mandate?: PhoneErrandMandate;
   language?: CallLanguage;
   /** null means the post-call review failed. Never infer success in that case. */
-  review?: import("@overseer/provider-openai").ErrandReview | null;
+  review?: ErrandReview | null;
   /** Previously accepted answers from this same errand, never from model tool arguments. */
   previousTerms?: PhoneErrandAcceptedTerms | null;
   isCallback?: boolean;
@@ -50,7 +50,7 @@ export type PhoneOutcomeExtraction = Readonly<{
   /** What this call may have left standing at the venue. Absent when nobody answered. */
   standing?: PhoneErrandBriefSnapshot["earlierCommitment"];
   /** Set when the review is confident either way, even if it could not verify the outcome. */
-  agreement?: "none" | "unchecked";
+  agreement?: "none" | "unchecked" | "beyond";
   errandState: PhoneErrandState;
   facts: readonly SpeakerAttributedFact[];
   missingAnswers: readonly string[];
@@ -83,6 +83,12 @@ export type PhoneOutcomeExtraction = Readonly<{
 }>;
 
 // Only fixed field labels can cross the public callback boundary.
+/** How a report says on which point a booking went beyond the owner's word. */
+const BEYOND: Record<NonNullable<ErrandReview["beyond"]>, string> = {
+  time: "at a day or time that you had ruled out",
+  cost: "with a deposit, a charge or a card guarantee that you had not agreed to",
+  extra: "with something else that you had not asked for",
+};
 const answerLabels = {
   price: "price",
   etaOrTime: "pickup time",
@@ -1317,9 +1323,11 @@ export function extractSpeakerAttributedOutcome(
 
   if (verdict === "agreed" && missing.length)
     openQuestion = "Action agreed, still missing " + missing.join(" and ");
+  const beyond = concern === "outside" && review?.beyond ? BEYOND[review.beyond] : undefined;
   if (concern || verdict === "changed")
-    openQuestion =
-      concern === "outside"
+    openQuestion = beyond
+      ? `${commitment === "made" ? "This" : "The venue believes that this"} went ahead, but ${beyond}. Decide whether it should stay.`
+      : concern === "outside"
         ? "The venue believes a commitment was made outside your instructions. Check before taking further action."
         : concern === "beyond"
           ? "The venue says this went ahead, possibly on terms you did not ask for. Check the details below before taking further action."
@@ -1585,7 +1593,9 @@ export function extractSpeakerAttributedOutcome(
       ? { agreement: "none" as const }
       : concern === "made"
         ? { agreement: "unchecked" as const }
-        : {}),
+        : beyond && commitment === "made"
+          ? { agreement: "beyond" as const }
+          : {}),
     errandState,
     missingAnswers: missing,
     facts,

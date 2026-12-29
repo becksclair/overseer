@@ -1619,7 +1619,10 @@ function formatCalendarLine({
   const until = end && (end.day === start?.day ? end.time : `${end.day}, ${end.time}`);
   const slot = start ? ` for ${start.day}, ${start.time}${until ? `–${until}` : ""}` : "";
   const agreed =
-    classification === "confirmed" || classification === "partial" || agreement === "unchecked";
+    classification === "confirmed" ||
+    classification === "partial" ||
+    agreement === "unchecked" ||
+    agreement === "beyond";
   const earlier = calendar.status === "earlier";
   return [
     earlier
@@ -1709,7 +1712,9 @@ function outcomeLabel(outcome: OutboundCallOutcome): string {
       ? "Still open"
       : outcome.agreement === "unchecked"
         ? "Agreed, details unchecked"
-        : "Needs verification"
+        : outcome.agreement === "beyond"
+          ? "Went ahead, beyond what you allowed"
+          : "Needs verification"
     : outcome.classification === "declined"
       ? "Declined"
       : statusLabel[outcome.status];
@@ -5947,7 +5952,10 @@ export class OutboundErrandOrchestrator {
         priority,
         isHers: chat.isHers,
         callSessionId: active.phoneSessionId,
-        title: truncateChars(`${outcome.venueName} — ${outcome.classification}`, 160),
+        title: truncateChars(
+          `${outcome.venueName} — ${outcome.agreement === "beyond" ? "went ahead" : outcome.classification}`,
+          160,
+        ),
         summary: fitsInbox
           ? inboxSummary
           : `${truncateChars(inboxSummary, PHONE_INBOX_SUMMARY_MAX - REST_IN_CHAT.length)}${REST_IN_CHAT}`,

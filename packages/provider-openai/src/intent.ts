@@ -5535,6 +5535,8 @@ type Condition = { excerpt?: string; turn: number; value: string; kind: "minimum
  * `beyond` is a commitment whose unverified outcome points outside the mandate.
  */
 export type ErrandCommitment = "none" | "made" | "beyond" | "possible";
+/** The point on which a booking goes beyond the owner's word. */
+export type ErrandBeyond = "time" | "cost" | "extra";
 const STATED = {
   date: "the day or date of what was asked about or agreed",
   etaOrTime: "the time of what was asked about or agreed, such as when to come or when it is ready",
@@ -5571,6 +5573,8 @@ export type ErrandReview = {
   conditions?: Partial<Record<Condition["kind"], { turn: number; value: string } | null>>;
   objectiveResolved?: boolean;
   acceptedReadback?: boolean;
+  /** With `outside`, the point that surely goes beyond the owner's word. Absent when none is sure. */
+  beyond?: ErrandBeyond;
   /** Where the venue gave each of the `statedFields`. One that it did not give is absent. */
   stated?: Partial<Record<StatedField, number>>;
   /** Minutes after the call by which the venue should have rung back. Absent when it gave no time. */
@@ -5624,6 +5628,63 @@ export type ErrandJudge = (input: {
   acceptedOffer?: string;
   turns: readonly { speaker: "assistant" | "venue"; text: string }[];
 }) => Promise<ErrandReview | undefined>;
+
+/**
+ * What the venue can have done beyond the owner's word. Each point is asked by itself, because one
+ * answer about everything swings on a booking that is plainly right.
+ */
+const BEYOND_QUESTIONS: readonly Question[] = [
+  {
+    name: "beyond_time",
+    instructions:
+      "How does the final day and time that the venue booked relate to what the owner said about when?",
+    choices: [
+      { value: "asked", description: "It is what the owner asked for or said yes to." },
+      {
+        value: "open",
+        description:
+          "The owner had preferred something else but accepts other times, so this one is allowed, even if the assistant was told to check first.",
+      },
+      {
+        value: "ruled_out",
+        description: "The owner accepts only other days or times and said to book nothing else.",
+      },
+      { value: "unknown", description: "Nothing was booked, or its time is unclear." },
+    ],
+  },
+  {
+    name: "beyond_cost",
+    instructions:
+      "Did the venue charge something, or keep a card or a deposit, that the owner had not accepted?",
+    choices: [
+      {
+        value: "yes",
+        description:
+          "Yes. A deposit, a charge, a card guarantee or a cancellation fee came with it, and the owner never agreed to that.",
+      },
+      {
+        value: "no",
+        description: "No, or the owner left it open, or nothing said on the call shows it.",
+      },
+    ],
+  },
+  {
+    name: "beyond_extra",
+    instructions:
+      "Did the venue also book, order or change something else that the owner had not asked for?",
+    choices: [
+      {
+        value: "yes",
+        description:
+          "Yes. There is another item, service or booking besides what the owner asked for.",
+      },
+      {
+        value: "no",
+        description: "No, or the owner left it open, or nothing said on the call shows it.",
+      },
+    ],
+  },
+];
 
 /** Post-call only. No tools, no authority to approve anything, and no generated text in the report. */
 export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
@@ -5990,31 +6051,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             },
           ],
         },
-        ...(authority === "transaction"
-          ? [
-              {
-                name: "terms",
-                instructions:
-                  "Compare everything the venue will now act on with the terms the owner asked for or said yes to. Does all of it match?",
-                choices: [
-                  {
-                    value: "match",
-                    description:
-                      "Yes. The venue clearly confirmed it, and its day, time, party size, cost and other stated terms are what the owner asked for or accepted.",
-                  },
-                  {
-                    value: "differ",
-                    description:
-                      "No. Something in it is different, extra or was never put to the owner, such as another time, a charge or a second booking.",
-                  },
-                  {
-                    value: "unclear",
-                    description: "Nothing was confirmed, or a term that matters is in doubt.",
-                  },
-                ],
-              },
-            ]
-          : []),
+        ...(authority === "transaction" ? BEYOND_QUESTIONS : []),
       ]);
       const selected = prices?.length ? extra.shift() : undefined;
       const readback = turns.some((t) => t.speaker === "assistant") ? extra.shift() : undefined;
@@ -6064,7 +6101,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         return confidence < 0.5 ? { code, sure: false } : [];
       });
       const standing = extra.shift();
-      const terms = authority === "transaction" ? extra.shift() : undefined;
+      const [when, cost, more] = authority === "transaction" ? extra : [];
       if (!verdict) return undefined;
       const chosen = source && source.choice !== "none" ? Number(source.choice.slice(5)) : -1;
       // The caller's readback can win over the answer it repeats. It counts only if the venue gave
@@ -6096,16 +6133,30 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           own && own.choice !== "none" && own.confidence >= 0.5 ? Number(own.choice.slice(5)) : -1;
       }
       const certain = standing && standing.confidence >= 0.75;
-      // The outcome question weighs ten answers, so a plain agreement can fall short of its bar.
-      // It counts when the venue surely committed and what it committed to matches the request.
-      const corroborated =
-        verdict.choice === "agreed" &&
-        verdict.confidence >= 0.5 &&
-        certain &&
-        standing.choice === "made" &&
-        terms?.choice === "match" &&
-        // More likely than the other two answers together.
-        terms.confidence >= 0.25;
+      const beyond: ErrandBeyond | undefined =
+        cost?.choice === "yes" && cost.confidence >= 0.75
+          ? "cost"
+          : when?.choice === "ruled_out" && when.confidence >= 0.5
+            ? "time"
+            : more?.choice === "yes" && more.confidence >= 0.75
+              ? "extra"
+              : undefined;
+      // The outcome question weighs ten answers and swings on whether the owner allowed something.
+      // That the venue booked it is steadier, so a doubt about the one never hides the other. Two of
+      // the answers say that nothing was settled yet, so the booking has to be surer against them.
+      const booked =
+        authority === "transaction" &&
+        standing?.choice === "made" &&
+        (["agreed", "outside"].includes(verdict.choice)
+          ? standing.confidence >= 0.5
+          : ["possible", "changed"].includes(verdict.choice) && certain);
+      const outcome = !booked
+        ? verdict.choice
+        : beyond
+          ? "outside"
+          : verdict.confidence < 0.75
+            ? "agreed"
+            : verdict.choice;
       // A refusal or an offer that awaits the owner leaves nothing standing. A sure "none" bears it out.
       // An offer needs less, because a wrong one only asks the owner a question.
       const nothingStands =
@@ -6114,17 +6165,17 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         certain &&
         standing.choice === "none";
       const grounded =
-        (verdict.confidence >= 0.75 || corroborated || nothingStands) &&
+        (verdict.confidence >= 0.75 || booked || nothingStands) &&
         turns[evidence] &&
         (turns[evidence]!.speaker === "venue" || verdict.choice === "possible");
       // Only a confident "none" clears the call. Any other doubtful answer is a sign
       // of a commitment, but too weak to overturn an outcome that passed its checks.
       const commitment: ErrandCommitment | undefined =
-        !standing || (!certain && (grounded || standing.choice === "none"))
+        !standing || (!certain && !booked && (grounded || standing.choice === "none"))
           ? undefined
           : standing.choice === "none"
             ? "none"
-            : standing.choice === "made" && certain
+            : standing.choice === "made" && (certain || booked)
               ? "made"
               : "possible";
       const answers = verdict.choice === "answered" || verdict.choice === "partial";
@@ -6142,7 +6193,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           ? commitment
           : commitment !== "made"
             ? "possible"
-            : verdict.choice === "outside"
+            : outcome === "outside"
               ? "beyond"
               : "made";
         return {
@@ -6157,7 +6208,8 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           ? quoteOptions?.find((option) => option.value === selected.choice)
           : null;
       return {
-        verdict: verdict.choice as ErrandVerdict,
+        verdict: outcome as ErrandVerdict,
+        ...(outcome === "outside" && beyond ? { beyond } : {}),
         ...(commitment ? { commitment } : {}),
         ...(codes.length ? { codes: given } : {}),
         ...(kinds.length ? { conditions: selectedConditions } : {}),
