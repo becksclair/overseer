@@ -34,3 +34,42 @@ Before shipping a provider, check these on every client:
 - Interrupting, muting and hanging up work, and the microphone is released.
 - Transcripts, usage and cost are recorded.
 - Phone-call restrictions still apply, or the provider is not offered for phone calls.
+
+## Reading a message aloud
+
+The desktop and Android apps can read a message aloud outside a call, in the voice and at the gain of
+the persona of its session. `POST /v1/read-aloud` returns the clip in parts as it is spoken: each
+request names its reading and the position it has, and waits for what follows. Only the first request of
+a reading, which says `start` instead of a position, can begin a voice. One that failed or was stopped stays so, and trying
+again is another reading. Nothing is added to the conversation, the memory or the tasks.
+
+What is read is what the chat shows, by the same Markdown. Tables, code, formulas, files, scenes and
+ticks are only for the eye, and the app says that some of the message is only shown.
+
+[`read-aloud.ts`](../../packages/provider-openai/src/read-aloud.ts) opens a GPT-Live session for each
+piece of about a minute, because only the call model has the voices of the personas. GPT-Live speaks in
+real time, so the first sound takes two to three seconds and a reading costs as much as the same time on
+a call. A session has to speak: one that sends anything else for eight seconds is closed, and one that
+falls silent is continued by another.
+
+[`reading-match.ts`](../../packages/provider-openai/src/reading-match.ts) roughly compares the
+transcript with the text while she speaks, by the words that both have in the same order. It looks for
+what a conversational voice does wrong: it answers the message, talks on its own, or leaves out a large
+part. In a run of seven words, at least two have to be in the other one, and in the whole reading a
+third. It judges no single word and knows no language, because a transcript can write a price, a time or
+a title in other words, and a false alarm costs the whole reading. A misread word is therefore not
+noticed. The message is on the screen beside it.
+
+A piece that is something else is read again, once, from its beginning. The wrong words may have been
+heard by then. If that fails too, the reading ends and the app says that the voice misread the message.
+What she adds after the end of the text is only cut short.
+
+If she stops while words of the text are left, another session goes on after the last word that both
+have. An end such as "8 p.m." can then be heard twice when the transcript writes it in other words, but
+no sentence is left out. The diagnostics log has the counts of each session in `read_aloud.compared`,
+without any words.
+
+[`apps/control/src/read-aloud.ts`](../../apps/control/src/read-aloud.ts) keeps finished clips in
+memory only, for a day after they were made, and drops them when history is deleted. A reading that
+nobody asks for any more stops after 30 seconds. An app that is paused does not ask. When the daemon
+stops, it waits until the last sessions are billed.

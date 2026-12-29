@@ -59,6 +59,13 @@ async function call() {
       ackWindowMs: 0,
     },
     desktopMode: () => state.mode,
+    engageDesktop() {
+      if (state.mode) state.mode = "on";
+      return state.mode === "on";
+    },
+    releaseDesktop() {
+      state.mode = "read";
+    },
     snapshotConnectionEpoch: () => 1,
     activeTask: () => state.activeTask,
     canInspectScreen: () => false,
@@ -98,6 +105,7 @@ async function call() {
     hear,
     delegate,
     finish,
+    isInUse: () => state.mode === "on",
   };
 }
 
@@ -147,17 +155,28 @@ test("the assistant's own words are never a request", async () => {
   expect(c.actions).toEqual([]);
 });
 
-test.each(["read", undefined] as const)(
-  "with Computer Use in mode %p no action reaches the host",
-  async (mode) => {
-    const c = await call();
-    c.state.mode = mode;
-    c.hear("Scroll down.");
-    await settle();
-    expect(c.actions).toEqual([]);
-    if (mode) expect(c.routes).toEqual(["disabled"]);
-  },
-);
+test("asking is all it takes to have the computer, until the caller talks about something else", async () => {
+  const c = await call();
+  c.state.mode = "read";
+  c.hear("Scroll down.");
+  await settle();
+  expect(c.actions).toMatchObject([{ question: "Scroll down.", desktopMode: "on" }]);
+  expect(c.finish()).toBe(true);
+
+  c.state.intent = "none";
+  c.hear("That was a long day.");
+  await settle();
+  expect(c.isInUse()).toBe(false);
+  expect(c.actions).toHaveLength(1);
+});
+
+test("without a computer beside the call no action reaches the host", async () => {
+  const c = await call();
+  c.state.mode = undefined;
+  c.hear("Scroll down.");
+  await settle();
+  expect(c.actions).toEqual([]);
+});
 
 // Live can raise its handoff at any point around the words. One request gets one action.
 test.each([
@@ -206,7 +225,7 @@ test("a handoff that arrives as the turn ends joins the same action", async () =
   }
 });
 
-test("turning Computer Use off cannot turn a late handoff into ordinary work", async () => {
+test("releasing the computer cannot turn a late handoff into ordinary work", async () => {
   const c = await call();
   c.hear("Scroll down.");
   await settle();

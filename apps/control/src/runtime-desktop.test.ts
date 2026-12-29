@@ -26,7 +26,7 @@ import {
   type OperatorContract,
 } from "@overseer/operator-contract";
 import { OpenAiLiveGateway, type TurnIntent } from "@overseer/provider-openai";
-import type { DesktopPreviewWindow } from "./desktop-preview.ts";
+import { fakeMac } from "./desktop-fixture.ts";
 import { desktopStatusEvidence, desktopTelemetry } from "./desktop-telemetry.ts";
 import type { FinderScope } from "./finder-files.ts";
 import { Ledger } from "./ledger.ts";
@@ -38,7 +38,6 @@ import {
 } from "./operator-drivers.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
 import { skyDesktop } from "./sky-desktop.ts";
-import type { MacOperation, SkyNative, SkyWindow } from "./sky-desktop-native.ts";
 
 let timers: ReturnType<typeof stoppedClock>;
 beforeEach(() => {
@@ -54,81 +53,6 @@ afterEach(async () => {
   if (previousTrace === undefined) delete process.env.OVERSEER_DESKTOP_EVAL_TRACE;
   else process.env.OVERSEER_DESKTOP_EVAL_TRACE = previousTrace;
 });
-
-/** A real image, because the Brain re-encodes what it is sent. */
-const png = Buffer.from(
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
-  "base64",
-);
-
-/** One front window with a synthetic picture and accessibility tree. */
-function fakeMac() {
-  const mac = {
-    window: {
-      pid: 10,
-      windowId: 20,
-      appId: "com.apple.Safari",
-      app: "private-app",
-      title: "private-title",
-      focused: true,
-      hidden: false,
-    } as SkyWindow,
-    inputs: [] as MacOperation[],
-    captures: 0,
-    /** Every picture handed out, to check that it was erased. */
-    pictures: [] as Uint8Array[],
-    onCapture: undefined as (() => void | Promise<void>) | undefined,
-    preview: (): DesktopPreviewWindow => ({
-      pid: mac.window.pid,
-      windowId: mac.window.windowId,
-      appId: mac.window.appId,
-      observedAtMs: Date.now(),
-    }),
-  };
-  const native: SkyNative = {
-    async listWindows() {
-      return [{ ...mac.window }];
-    },
-    screen: () => Promise.reject(new Error("No whole display in this fixture")),
-    menu: () => Promise.reject(new Error("Unexpected menu read")),
-    async capture() {
-      mac.captures++;
-      await mac.onCapture?.();
-      const picture = new Uint8Array(png);
-      mac.pictures.push(picture);
-      return {
-        png: picture,
-        digest: "window",
-        width: 800,
-        height: 600,
-        title: mac.window.title,
-        bounds: "0,0,800,600",
-        elements: [
-          {
-            element_index: 0,
-            role: "window",
-            name: "private-window",
-            state_flags: [],
-            semantic_actions: [],
-          },
-        ],
-        accessibility: "complete",
-        appshotId: "appshot",
-        snapshotId: "snapshot",
-        capabilities: new Set<string>(),
-      };
-    },
-    async input(_window, _shot, operation) {
-      mac.inputs.push(operation);
-      return { kind: "not_sent" };
-    },
-    accessibility: () => Promise.reject(new Error("Unexpected control input")),
-    sequence: () => Promise.reject(new Error("Unexpected sequence")),
-    activate: () => Promise.reject(new Error("Unexpected activation")),
-    launch: () => Promise.reject(new Error("Unexpected launch")),
-  };
-  return { mac, native };
-}
 
 const authenticate: OperatorRuntimeOptions["authenticate"] = () => ({
   kind: "admin",
@@ -195,7 +119,7 @@ function brainOn(
   return { ledger, manager, operators };
 }
 
-/** `onDispatch` stands between the runtime and the operator. */
+/** `on` has the computer in use already. `onDispatch` stands between the runtime and the operator. */
 async function call({
   on = true,
   other,
@@ -267,6 +191,8 @@ async function call({
     onFunctionCall: () => Promise.reject(new Error("Unexpected ordinary work")),
     activeTask: (id) => runtime.activeTaskInstruction(id),
     desktopMode: (id, live) => runtime.desktopMode(id, live),
+    engageDesktop: (e) => runtime.engageDesktop(e),
+    releaseDesktop: (e) => runtime.releaseDesktop(e),
     waitingTask: (id) => runtime.waitingTask(id),
     onDesktopSpeech: (edge) => runtime.desktopSpeech(edge),
     onDesktopJudging: (turn) => runtime.desktopJudging(turn),
@@ -327,12 +253,6 @@ async function call({
   const post = (message: object) => socket.send(JSON.stringify(message));
   post({ sessionId, provider: "openai", type: "start", owner: "desktop" });
   const identity = { sessionId, connectionEpoch: await epoch.promise };
-  const computerUse = (enabled: boolean) =>
-    post({ ...identity, type: "client.computer-use", enabled });
-  if (on) {
-    computerUse(true);
-    await until(() => watching, "Computer Use");
-  }
   const offer = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -342,6 +262,8 @@ async function call({
   await until(() => !!push, "the voice call");
 
   const ids = { voiceSessionId: sessionId, providerSessionId: "live" };
+  if (on) expect(runtime.engageDesktop(ids)).toBe(true);
+  expect(watching).toBe(on);
   let said = 0;
   const hear = (delta: string) => {
     said += 1_000;
@@ -387,7 +309,8 @@ async function call({
     ask,
     events,
     outcomes,
-    computerUse,
+    isWatching: () => watching,
+    leave: () => socket.close(),
     speech: (phase: "start" | "end") =>
       phase === "start" ? gateway.desktopSpeechStarted(ids) : gateway.desktopSpeechEnded(ids),
     reports: () => sent.filter(({ content }) => content?.includes("<<<desktop")),
@@ -540,7 +463,7 @@ test.each<[string, (c: Call, decide: (intent: TurnIntent) => void) => void | Pro
   ["the judge is unsure", (_, decide) => decide("unsure")],
   ["she said to stop", (_, decide) => decide("cancel")],
   ["she speaks again", (c) => void c.speech("start")],
-  ["Computer Use is turned off", (c) => c.computerUse(false)],
+  ["the app goes away", (c) => c.leave()],
 ])("a look made while judging is erased unread when %s", async (_, end) => {
   const c = await call();
   const verdict = Promise.withResolvers<TurnIntent>();
@@ -673,18 +596,16 @@ test("the folder found while judging is the request's folder, and is looked up o
       dispose: () => void disposed++,
     };
   };
-  c.state.intent = "none";
-  c.hear("What a private day this was.");
-  await until(() => ahead(c).length === 2, "the first verdict");
-  expect(c.files.lookups).toBe(1);
-
-  c.state.intent = "desktop";
   await c.ask("Tidy up the private drawing.");
-  // Once for the small talk, once for the request. Neither shares the other's grant.
+  expect(c.files.lookups).toBe(1);
+  expect(scopes).toHaveLength(2);
+
+  await c.ask("Tidy up the private notes.");
+  // Neither request shares the other's grant.
   expect(c.files.lookups).toBe(2);
-  expect(scopes).toHaveLength(3);
-  expect(new Set(scopes).size).toBe(3);
-  await until(() => disposed >= 3, "every folder to be closed");
+  expect(scopes).toHaveLength(4);
+  expect(new Set(scopes).size).toBe(4);
+  await until(() => disposed >= 4, "every folder to be closed");
 });
 
 test.each(["com.heliasar.overseer", "com.1password.1password"])(
@@ -699,7 +620,7 @@ test.each(["com.heliasar.overseer", "com.1password.1password"])(
   },
 );
 
-test("nothing is read early with Computer Use off", async () => {
+test("nothing is read early while the computer is not in use", async () => {
   const c = await call({ on: false });
   c.state.intent = "none";
   c.hear("What a private day this was.");
@@ -708,7 +629,17 @@ test("nothing is read early with Computer Use off", async () => {
   expect(c.mac.captures).toBe(0);
 });
 
-test("speech from the control socket reaches only diagnostics with Computer Use off", async () => {
+test("one request has the computer, and it is free again once she talks about something else", async () => {
+  const c = await call({ on: false });
+  expect(await c.ask("Open the report.")).toBe("The Brain answered.");
+  expect(c.isWatching()).toBe(true);
+
+  c.state.intent = "none";
+  c.hear("That was a long day.");
+  await until(() => !c.isWatching(), "the computer to be free");
+});
+
+test("speech from the control socket reaches only diagnostics while the computer is not in use", async () => {
   const c = await call({ on: false });
   const before = c.sent.length;
   const events = c.events().length;

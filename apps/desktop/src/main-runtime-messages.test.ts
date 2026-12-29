@@ -1,133 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { computerUseControlSchema, desktopSpeechSchema } from "@overseer/protocol";
+import { desktopSpeechSchema } from "@overseer/protocol";
 import {
   CLIENT_ANALYSIS_SWAP_CANCELLED_TYPE,
-  CLIENT_COMPUTER_USE_TYPE,
   CLIENT_DESKTOP_SPEECH_TYPE,
   CLIENT_LIVE_VIDEO_STATS_TYPE,
-  resolveBubbleCompactFromControlMessage,
+  bubbleCompactFrom,
   validateClientAnalysisSwapCancelledMessage,
-  validateClientComputerUseMessage,
   validateClientDesktopSpeechMessage,
   validateClientLiveVideoStatsMessage,
-} from "./main-runtime-computer-use.ts";
+} from "./main-runtime-messages.ts";
 
 describe("main-runtime control bridge validation", () => {
   const identity = { sessionId: "session-1", connectionEpoch: 3 };
-
-  describe("client.computer-use", () => {
-    test("accepts valid enable/disable messages for owned local Mac desktop and strips extra fields", () => {
-      for (const enabled of [true, false]) {
-        const result = validateClientComputerUseMessage(
-          {
-            type: CLIENT_COMPUTER_USE_TYPE,
-            enabled,
-            sessionId: identity.sessionId,
-            connectionEpoch: identity.connectionEpoch,
-            extraField: "must-not-forward",
-          },
-          { ownedDesktop: true, isMainDesktopWindow: true, identity },
-        );
-        expect(result).toEqual({
-          ok: true,
-          payload: {
-            type: "client.computer-use",
-            enabled,
-            sessionId: "session-1",
-            connectionEpoch: 3,
-          },
-        });
-        expect(result.ok && computerUseControlSchema.parse(result.payload)).toEqual({
-          type: "client.computer-use",
-          enabled,
-          sessionId: "session-1",
-          connectionEpoch: 3,
-        });
-      }
-    });
-
-    test("rejects when not local app-owned desktop or not main desktop window", () => {
-      const validBody = {
-        type: CLIENT_COMPUTER_USE_TYPE,
-        enabled: true,
-        sessionId: identity.sessionId,
-        connectionEpoch: identity.connectionEpoch,
-      };
-      expect(
-        validateClientComputerUseMessage(validBody, {
-          ownedDesktop: false,
-          isMainDesktopWindow: true,
-          identity,
-        }),
-      ).toEqual({ ok: false, reason: "Computer Use requires the local desktop app." });
-      expect(
-        validateClientComputerUseMessage(validBody, {
-          ownedDesktop: true,
-          isMainDesktopWindow: false,
-          identity,
-        }),
-      ).toEqual({ ok: false, reason: "Computer Use requires the local desktop app." });
-    });
-
-    test("rejects missing identity, mismatched session/epoch, or invalid types", () => {
-      const cases = [
-        {
-          message: {
-            type: CLIENT_COMPUTER_USE_TYPE,
-            enabled: true,
-            sessionId: "session-1",
-            connectionEpoch: 3,
-          },
-          current: undefined,
-        },
-        {
-          message: {
-            type: CLIENT_COMPUTER_USE_TYPE,
-            enabled: true,
-            sessionId: "session-other",
-            connectionEpoch: 3,
-          },
-          current: identity,
-        },
-        {
-          message: {
-            type: CLIENT_COMPUTER_USE_TYPE,
-            enabled: true,
-            sessionId: "session-1",
-            connectionEpoch: 2,
-          },
-          current: identity,
-        },
-        {
-          message: {
-            type: CLIENT_COMPUTER_USE_TYPE,
-            enabled: "true",
-            sessionId: "session-1",
-            connectionEpoch: 3,
-          },
-          current: identity,
-        },
-        {
-          message: {
-            type: CLIENT_COMPUTER_USE_TYPE,
-            enabled: true,
-            sessionId: "session-1",
-            connectionEpoch: 0,
-          },
-          current: { sessionId: "session-1", connectionEpoch: 0 },
-        },
-      ];
-      for (const { message, current } of cases) {
-        expect(
-          validateClientComputerUseMessage(message, {
-            ownedDesktop: true,
-            isMainDesktopWindow: true,
-            identity: current,
-          }),
-        ).toEqual({ ok: false, reason: "Computer Use toggle is stale" });
-      }
-    });
-  });
 
   describe("client.desktop-speech", () => {
     test("accepts start and end speech edges matching identity and strips extras", () => {
@@ -217,72 +101,19 @@ describe("main-runtime control bridge validation", () => {
     });
   });
 
-  describe("computer-use.state compact bubble derivation", () => {
-    const confirmedOn = {
-      type: "computer-use.state",
-      enabled: true,
-      available: true,
-      sessionId: identity.sessionId,
-      connectionEpoch: identity.connectionEpoch,
-    };
+  test("the voice bubble is compact while the computer is in use for this connection", () => {
+    const inUse = { type: "computer.in-use", ...identity, inUse: true };
+    expect(bubbleCompactFrom(inUse, identity)).toBe(true);
+    expect(bubbleCompactFrom({ ...inUse, inUse: false }, identity)).toBe(false);
 
-    test("enables compact bubble only for confirmed-on owned macOS/Linux desktop matching current identity", () => {
-      for (const platform of ["darwin", "linux"] as const) {
-        expect(
-          resolveBubbleCompactFromControlMessage(confirmedOn, {
-            platform,
-            ownedDesktop: true,
-            identity,
-          }),
-        ).toBe(true);
-
-        expect(
-          resolveBubbleCompactFromControlMessage(
-            { ...confirmedOn, enabled: false },
-            { platform, ownedDesktop: true, identity },
-          ),
-        ).toBe(false);
-
-        expect(
-          resolveBubbleCompactFromControlMessage(
-            { ...confirmedOn, available: false, reason: "Unavailable" },
-            { platform, ownedDesktop: true, identity },
-          ),
-        ).toBe(false);
-      }
-    });
-
-    test("ignores unsupported platforms, non-owned desktop, stale session/epoch, and malformed state frames", () => {
-      const ignored = [
-        {
-          message: confirmedOn,
-          context: { platform: "win32" as const, ownedDesktop: true, identity },
-        },
-        {
-          message: confirmedOn,
-          context: { platform: "darwin" as const, ownedDesktop: false, identity },
-        },
-        {
-          message: confirmedOn,
-          context: { platform: "darwin" as const, ownedDesktop: true, identity: undefined },
-        },
-        {
-          message: { ...confirmedOn, sessionId: "session-other" },
-          context: { platform: "darwin" as const, ownedDesktop: true, identity },
-        },
-        {
-          message: { ...confirmedOn, connectionEpoch: 2 },
-          context: { platform: "darwin" as const, ownedDesktop: true, identity },
-        },
-        {
-          message: { ...confirmedOn, extra: "unexpected" },
-          context: { platform: "darwin" as const, ownedDesktop: true, identity },
-        },
-      ];
-      for (const { message, context } of ignored) {
-        expect(resolveBubbleCompactFromControlMessage(message, context)).toBeUndefined();
-      }
-    });
+    for (const other of [
+      { ...inUse, sessionId: "session-other" },
+      { ...inUse, connectionEpoch: 2 },
+      { ...inUse, inUse: "yes" },
+      { ...inUse, extra: "unexpected" },
+    ])
+      expect(bubbleCompactFrom(other, identity)).toBeUndefined();
+    expect(bubbleCompactFrom(inUse, undefined)).toBeUndefined();
   });
 
   describe("client.live_video.stats", () => {

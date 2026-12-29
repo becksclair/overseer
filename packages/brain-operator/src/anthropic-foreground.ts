@@ -26,6 +26,7 @@ import {
   anthropicStoredKeyOnly,
 } from "./anthropic.ts";
 import { PrivateApiKeyFile } from "./chat-completions.ts";
+import { claudeCacheMarks } from "./claude-cache.ts";
 import { isContextOverflowError } from "./compaction.ts";
 import { providerModelEfforts } from "./model-efforts.ts";
 import { claudeToolsAgain } from "./tools-again.ts";
@@ -343,7 +344,7 @@ function pinnedApi(id: string): ProviderStreams {
       onPayload: async (...args: Parameters<NonNullable<StreamOptions["onPayload"]>>) => {
         // The SDK reads its log level when Pi builds its client, which could log this request.
         assertNoAmbientSettings();
-        return claudeToolsAgain((await options?.onPayload?.(...args)) ?? args[0]);
+        return claudeCacheMarks(claudeToolsAgain((await options?.onPayload?.(...args)) ?? args[0]));
       },
       onResponse: (...args: Parameters<NonNullable<StreamOptions["onResponse"]>>) => {
         answering = args[0].status < 400;

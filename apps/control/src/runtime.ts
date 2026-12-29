@@ -384,6 +384,7 @@ import {
   type VoiceCallEndOutcome,
   type VoiceCallEndRequest,
 } from "./voice-call-tools.ts";
+import { ComputerTurns, type OwnComputer } from "./use-computer.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { obsidianFindNotesToolName } from "./obsidian-read.ts";
 import {
@@ -1093,11 +1094,13 @@ export type OperatorRuntimeOptions = Omit<
     installed: () => boolean;
     open: () => SkyDesktop | undefined;
     files?: (
-      run: Pick<DesktopRun, "mode" | "signal" | "dispatchable" | "ready" | "fileScope">,
+      run: Pick<DesktopRun, "signal" | "dispatchable" | "ready" | "fileScope">,
     ) => Promise<DesktopFiles | undefined>;
     /** Starts noting which files are written, for as long as one request runs. */
     written?: () => WrittenFiles;
     preview: DesktopAccess["options"]["preview"];
+    /** Has the model use it for a request that comes from anywhere. */
+    brain?: OwnComputer["brain"];
   };
   ledger?: Ledger;
   nativeLearning?: { paths: NativeReviewPaths; signal: AbortSignal };
@@ -1387,7 +1390,6 @@ export type OperatorRuntimeOptions = Omit<
     ownerSpeech?(report: OwnerSpeech, providerSessionId: string): void;
     desktopSpeechStarted?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     desktopSpeechEnded?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
-    noteDesktopMode?(voiceSessionId: string): boolean;
     noteVideoTransmitting?(
       voiceSessionId: string,
       state: { active: boolean; source: "camera" | "screen" | "none" },
@@ -3009,7 +3011,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ledger.operatorGeneration(sessionId)?.driver === "brain" &&
       sessionTrustTier(sessionId) === "owner" &&
       isPrivateConversation(sessionId) &&
-      !desktopAccess?.isOn(sessionId) &&
+      !desktopAccess?.isEngaged(sessionId) &&
       !ledger.isCallersThread(sessionId)
       ? "chat"
       : "work";
@@ -6091,7 +6093,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             wholeReply(committed.payload.summary, committed.payload.forVoice);
           if (result) pending = !deliver(result, hostLabel);
           else if (committed.type !== "TaskCancelled")
-            pending = !deliver(desktopFailure ?? "I couldn't confirm the result on your Mac.");
+            pending = !deliver(desktopFailure ?? "I couldn't confirm the result on your computer.");
         } finally {
           const verified = committed.type === "TaskCompleted" && hostLabel === "verified";
           run.finish({ verified, pending });
@@ -9561,12 +9563,30 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const unboundBrainModel = (sessionId: string) =>
     options.businessCalls?.model(sessionId) ??
     options.operators.brainSelection?.(askedModel(sessionId));
+  const brainModel = (sessionId: string, lane?: OperatorLane) => {
+    const binding = ledger.operatorBinding(sessionId, lane);
+    return binding ? targetFromBinding(binding).model : unboundBrainModel(sessionId);
+  };
   /** The desktop for this chat, in pictures that its model sees whole. */
-  const openDesktop = (sessionId: string) => {
+  const openDesktop = (sessionId: string, model = brainModel(sessionId)) => {
     const native = options.desktop?.open();
-    const binding = ledger.operatorBinding(sessionId);
-    const model = binding ? targetFromBinding(binding).model : unboundBrainModel(sessionId);
     return native && fittedDesktop(native, model);
+  };
+  const computerTurns = new ComputerTurns();
+  /** The computer of the daemon for a tool of her own, whatever device the owner asks from. */
+  const ownComputer = (sessionId: string, lane: OperatorLane): OwnComputer | undefined => {
+    const { desktop } = options;
+    const model = brainModel(sessionId, lane);
+    if (closing || !desktop?.brain || !desktop.installed() || !model) return;
+    return {
+      brain: desktop.brain,
+      model,
+      locale: sessionLocale(sessionId),
+      turns: computerTurns,
+      open: () => openDesktop(sessionId, model),
+      files: desktop.files,
+      written: desktop.written,
+    };
   };
   const desktopAccess = options.desktop
     ? new DesktopAccess({
@@ -9581,9 +9601,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             voiceSessionId: sessionId,
             preserveArm: true,
           });
-        },
-        onState(sessionId) {
-          options.openAiRealtime?.noteDesktopMode?.(sessionId);
         },
         interrupt(sessionId, id) {
           const { task } = workSlot;
@@ -9658,6 +9675,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return desktopAccess?.mode(desktopOwner(sessionId, providerSessionId));
   }
 
+  /** She asked for something to be done on this computer, which engages it. */
+  function engageDesktop(e: { voiceSessionId: string; providerSessionId: string }): boolean {
+    const owner = desktopOwner(e.voiceSessionId, e.providerSessionId);
+    return !!owner && desktopAccess?.engage(owner) === true;
+  }
+
+  /** She talks about something else, and nothing is being done there. */
+  function releaseDesktop(e: { voiceSessionId: string; providerSessionId: string }) {
+    const owner = desktopOwner(e.voiceSessionId, e.providerSessionId);
+    if (owner) desktopAccess?.release(owner);
+  }
+
   function desktopSpeech(e: {
     voiceSessionId: string;
     providerSessionId: string;
@@ -9709,20 +9738,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
     const scope: FinderScope = {};
     const ready = async () => current();
-    const folder = desktop
-      .files?.({ mode: "on", signal, dispatchable: current, ready, fileScope: scope })
-      .then(
-        (files) => {
-          files?.dispose();
-          return scope.reopen ?? undefined;
-        },
-        () => undefined,
-      );
+    const folder = desktop.files?.({ signal, dispatchable: current, ready, fileScope: scope }).then(
+      (files) => {
+        files?.dispose();
+        return scope.reopen ?? undefined;
+      },
+      () => undefined,
+    );
     preparedDesktop = { turnId: turn.turnId, ahead, native, early, folder };
   }
 
   async function spokenDesktopRequest(q: VisualQuestion, readOnly: boolean) {
-    const { voiceSessionId: sessionId, providerSessionId, turnId, desktopMode: mode } = q;
+    const { voiceSessionId: sessionId, providerSessionId, turnId } = q;
     const owner = desktopOwner(sessionId, providerSessionId);
     const id = crypto.randomUUID();
     // Dispatch-local receipts survive later reads and a failed final step.
@@ -9766,22 +9793,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return sent === true;
     };
     if (
-      !mode ||
+      q.desktopMode !== "on" ||
       !owner ||
       !desktopAccess ||
       !options.desktop ||
-      (!readOnly && mode !== "on") ||
-      desktopAccess.mode(owner) !== mode ||
+      desktopAccess.mode(owner) !== "on" ||
       q.androidScreen ||
       !q.question.trim()
     ) {
-      deliver("I couldn't start a desktop request with the current Mac permissions.");
+      deliver("I can't reach that computer from this call just now, so I haven't started.");
       return;
     }
     const run = desktopAccess.begin(
       owner,
       id,
-      mode,
       !readOnly && q.desktopReferences?.length ? turnId : undefined,
       q.desktopPriorChange,
     );
@@ -9814,6 +9839,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       callCurrent() && deliver(summary, partial, silent);
     try {
       if (waitForDesktopStop) await waitForDesktopStop;
+      // Work for another request can have the mouse now.
+      const turn = readOnly ? undefined : await computerTurns.take(run.signal);
+      if (turn?.afterUnknown)
+        answer(
+          "I can't tell what came of the last step of an earlier request on this computer. I'm checking the screen first.",
+          true,
+        );
       if (!callCurrent() || !(await run.ready())) {
         run.finish();
         return;
@@ -9910,6 +9942,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 current,
                 authorize,
                 progress: (text, silent) => answer(text, true, silent),
+                track: turn?.step,
                 onStep: q.onDesktopStep,
                 workingIn: q.onDesktopPlace,
                 blockedInput(input) {
@@ -9938,9 +9971,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           },
         },
       });
+      if (hasClosed) return;
+      // Unless it runs or has ended, nothing would ever end it, and it would keep the computer.
+      if (spokenDesktop?.run === run && ledger.taskDispatchForCommand(id)?.state !== "active")
+        throw new Error("Nobody knows whether the desktop request was taken up");
     } catch {
       desktopTelemetry({ kind: "failure", id, status: "failed" });
-      answer("I couldn't verify the result on the Mac.");
+      answer("I couldn't confirm the result on your computer.");
       run.cancel();
     }
   }
@@ -10891,6 +10928,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       sessionPlans: sharedSessionPlans,
       desktopAccess,
+      ownComputer,
       ...(outboundErrandToolEnabled
         ? {
             outboundErrandTool: (input) =>
@@ -19443,6 +19481,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       commitVoiceTurn(turn);
     },
     desktopMode,
+    engageDesktop,
+    releaseDesktop,
     /** What the running Mac request is waiting for the caller to decide. */
     desktopWaiting(sessionId: string) {
       const { task } = workSlot;

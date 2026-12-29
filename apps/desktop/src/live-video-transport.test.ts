@@ -950,7 +950,7 @@ describe("outbound-rtp WebRTC video stats", () => {
 });
 
 describe("desktop live video and screen share page wiring", () => {
-  test("renderer.html adds a theme-aware view-only Share screen control distinct from Computer Use", async () => {
+  test("renderer.html adds a theme-aware view-only Share screen control", async () => {
     const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
     const css = await Bun.file(new URL("./ambient-app.css", import.meta.url)).text();
     const app = await Bun.file(new URL("./desktop-app.ts", import.meta.url)).text();

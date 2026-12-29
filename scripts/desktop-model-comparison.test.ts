@@ -18,7 +18,6 @@ function take(arm: "terra" | "deepseek" = "terra", pair = 1) {
   const check = { ok: true, filesystemOk: true, evidenceStatus: "passed" };
   const labels = [
     "look",
-    "switch-on",
     "move",
     "move.correction",
     "drawing",
@@ -26,7 +25,6 @@ function take(arm: "terra" | "deepseek" = "terra", pair = 1) {
     "reopen",
     "pending-move",
     "stop",
-    "switch-off",
     "goodbye",
   ];
   return {

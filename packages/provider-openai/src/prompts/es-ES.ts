@@ -246,12 +246,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     cameraOn:
       "La cámara está ENCENDIDA (ves el vídeo en directo; la revisión bajo demanda cubre momentos anteriores y texto fino).",
     cameraOff: "La cámara está APAGADA (no puedes ver vídeo en directo a través de su cámara).",
-    computerUseOn:
-      "El control del ordenador está ENCENDIDO (el operador del Mac puede ver y controlar su escritorio cuando se lo pidas).",
-    computerUseRead:
-      "El control del ordenador está APAGADO (solo puedes inspeccionar una ventana cuando te lo pidan, no controlar su Mac).",
-    computerUseOff:
-      "El control del ordenador está APAGADO (ahora mismo no puedes ver ni controlar su Mac).",
+    computer: "El ordenador desde el que llama: puedes verlo y usarlo siempre que te lo pida.",
     neverGuess: "Nunca adivines ni contradigas estos estados con lo dicho en turnos anteriores.",
   },
   greetingStyles: [
@@ -668,8 +663,6 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   desktopHeldChange:
     "La tarea del Mac está en pausa. Pregunta qué cambio quiere conservar quien llama.",
   desktopIdlePrompt: "¿Qué quieres que haga?",
-  desktopDisabled:
-    "El control del ordenador está apagado. Pídele que lo encienda para manejar su Mac.",
   androidScreenNotNeeded:
     "Estas palabras no parecían referirse a la pantalla del móvil que ha ofrecido, así que nadie la ha mirado para ellas. Sigue disponible. Si al final sí se refieren a ella, pasa la petición para que se pueda mirar y no le digas que no puedes verla. Si no, atiende la petición con normalidad.",
   androidScreenUnclear:

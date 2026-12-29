@@ -581,7 +581,6 @@ export type DesktopRouteReason =
   | "stop"
   | "uncertain"
   | "missing_handoff"
-  | "disabled"
   | "stale"
   | "no_transcript"
   | "ordinary"
@@ -648,7 +647,7 @@ export const DEFAULT_TIMING = {
   /** The same, once the voice model has already raised a delegation for the turn. */
   delegatedTurnGapMs: 900,
   /**
-   * With Computer Use on, a request that was handed off ends after `delegatedTurnGapMs` without a
+   * With the computer in use, a request that was handed off ends after `delegatedTurnGapMs` without a
    * microphone edge, this long without new words and `handoffSettleMs` after the handoff. The
    * provider sends words about once a second, so the last ones can be that far behind.
    */
@@ -745,8 +744,15 @@ export type LiveGatewayOptions = {
   }) => void | Promise<void>;
   /** Exclusive tool-free visual inspection route for armed or deictic screen turns. */
   onVisualQuestion?: (question: VisualQuestion) => void | Promise<void>;
-  /** Only the foreground Brain on a local Mac call can opt in. */
+  /**
+   * Whether the call is on the computer of the daemon, on the Brain. `on` while it is in use for the
+   * caller, and `read` before and after.
+   */
   desktopMode?: (voiceSessionId: string, providerSessionId: string) => DesktopMode | undefined;
+  /** The caller asked for something there. False if the call has no such computer now. */
+  engageDesktop?: (call: SessionIds) => boolean;
+  /** The caller talks about something else, and nothing is being done there. */
+  releaseDesktop?: (call: SessionIds) => void;
   /**
    * The caller starts to speak. Live does not always announce her voice, so the first words of each
    * turn count too.
@@ -755,7 +761,7 @@ export type LiveGatewayOptions = {
   /** A local command claims its turn synchronously, then waits for a native receipt. */
   onPhoneSceneCommand?: (event: SessionIds & { text: string }) => Promise<string> | undefined;
   onDesktopSpeech?: (event: SessionIds & { phase: DesktopPhase; turnId?: string }) => void;
-  /** A finished turn with Computer Use on is about to be judged, and no Mac request is open. */
+  /** A finished turn with the computer in use is about to be judged, and no Mac request is open. */
   onDesktopJudging?: (event: SessionIds & { turnId: string }) => void;
   /** Private diagnostic classification only. No session identifiers or content. */
   onDesktopRoute?: (reason: DesktopRouteReason) => void;
@@ -1307,7 +1313,7 @@ type VisualTurnState = {
   question?: string;
   /** Where those words ended on the session clock. */
   askedUntilMs?: number;
-  /** What led to a look at the computer screen without Computer Use. */
+  /** What led to a look at a screen that was shared. */
   asked?: DialogueTurn;
   /** The judge reads whether she has answered that herself, before it is told what was seen. */
   settling?: "judged" | "open" | "answered";
@@ -1892,7 +1898,7 @@ type ActiveCall = {
   pendingCameraSync?: "on" | "off";
   /** Deferred screen-only live video on/off sync to deliver silently on `session.resumed`. */
   pendingScreenVideoSync?: "on" | "off";
-  /** Authoritative live Camera / Computer Use state grounding. */
+  /** Authoritative live grounding of the camera and the computer. */
   capabilitiesTracked?: boolean;
   lastCapabilitiesNote?: string;
   pendingCapabilities?: { force: boolean };
@@ -4438,7 +4444,7 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * The camera takes spoken questions about what is visible, so Computer Use waits until it is
+   * The camera takes spoken questions about what is visible, so the computer waits until it is
    * off. A Mac request that was already open keeps its route until its result is out.
    */
   private desktopMode(call: ActiveCall): DesktopMode | undefined {
@@ -4555,7 +4561,7 @@ export class OpenAiLiveGateway {
     call.pendingScreenVideoSync = undefined;
   }
 
-  /** Words begun under Computer Use go to a camera that came on before they were acted on. */
+  /** Words begun for the computer go to a camera that came on before they were acted on. */
   private giveToCamera(call: ActiveCall, turn: DialogueTurn | OpenTurn): boolean {
     const speech = turn.desktopSpeech;
     if (!speech || !this.cameraOn(call) || call.desktopWork) return false;
@@ -5927,7 +5933,7 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * With Computer Use on, words can be dictated. A request for what Analysis Mode kept is judged
+   * With the computer in use, words can be dictated. A request for what Analysis Mode kept is judged
    * before anybody else reads it.
    */
   private isToHer({ recallEligible, recall, desktopSpeech }: OpenTurn): boolean {
@@ -7197,7 +7203,7 @@ export class OpenAiLiveGateway {
     const hidden = hiddenReply(turn);
     const { startMs: hiddenMs = -1 } = hidden ?? {};
     const next = heard.findIndex(({ startMs }) => startMs !== undefined && startMs > hiddenMs);
-    // With full Computer Use the judge is given the question itself.
+    // With the computer in use the judge is given the question itself.
     if (hidden && desktop?.mode !== "on")
       dialogue.splice(next < 0 ? -1 : next, 0, { role: "assistant", text: HIDDEN_QUESTION });
     const prior = desktop?.mode === "on" && this.desktopReferences(call);
@@ -7322,8 +7328,8 @@ export class OpenAiLiveGateway {
       } finally {
         await earlier;
         const choice = answer?.choice;
-        // The classifier reports its own failure as unsure, without an answer. With Computer Use
-        // only able to look, it reports its own "unsure" as a possible screen request.
+        // The classifier reports its own failure as unsure, without an answer. With the
+        // computer not in use, it reports its own "unsure" as a possible screen request.
         if (isPlaced(turn)) verdict &&= this.placedIntent(call, turn, heard, verdict);
         else if (!verdict || (verdict === "unsure" && choice === undefined))
           turn.unsettled = "failed";
@@ -7957,7 +7963,7 @@ export class OpenAiLiveGateway {
     );
   }
 
-  /** Without Computer Use, work on the Mac is ordinary work. */
+  /** With the camera on, work on the computer is ordinary work. */
   private judgedForCamera(
     call: ActiveCall,
     turn: DialogueTurn,
@@ -8182,7 +8188,8 @@ export class OpenAiLiveGateway {
         ...(stale && { stale }),
       });
       const [wait, ...later] = retryMs;
-      // Speech with Computer Use on is recorded only once settled, so a late answer would be out of order.
+      // Speech with the computer in use is recorded only once settled, so a late answer would be
+      // out of order.
       if (verdict !== "failed" || stale || wait === undefined || turn.desktopSpeech) return;
       const again = async () => {
         clearTimeout(timer);
@@ -9245,10 +9252,6 @@ export class OpenAiLiveGateway {
         return reply("stop", announce ? note : undefined);
       }
       const effect = action || intent === "resume";
-      if (effect && speech.mode !== "on") {
-        this.endDesktopSpeech(call, "cancel");
-        return reply("disabled", openAiPrompts(call.locale).desktopDisabled);
-      }
       // Recheck the grant and receipt at dispatch. Finished work cannot resume.
       const priorChange =
         intent === "desktop_correction" && desktopContext
@@ -9339,6 +9342,8 @@ export class OpenAiLiveGateway {
         if (!call.standby && !call.desktopSpeech)
           this.append(call, "thinking", undefined, note, []);
       } else this.endDesktopSpeech(call, "resume");
+      if (speech.mode === "on" && !call.desktopWork && !call.desktopSpeech)
+        this.opts.releaseDesktop?.(call);
       this.desktopRoute("ordinary", call, turn);
     }
     if (intent === "visual") {
@@ -9410,10 +9415,13 @@ export class OpenAiLiveGateway {
     call.claimed.add(turn);
     this.recordAnswers(call, turn);
     const turnId = turn.desktopSpeech?.turnId ?? crypto.randomUUID();
-    const desktopMode = turn.desktopSpeech?.mode;
+    const speech = turn.desktopSpeech;
+    // A question or a request about the computer is all it takes to use it.
+    if (speech?.mode === "read" && this.opts.engageDesktop?.(call)) speech.mode = "on";
+    const desktopMode = speech?.mode;
     const recentAction =
-      route === "desktop" && desktopMode === "on" && turn.assistantAsked && turn.desktopSpeech
-        ? this.recentDesktopAction(call, turn.desktopSpeech)
+      route === "desktop" && desktopMode === "on" && turn.assistantAsked && speech
+        ? this.recentDesktopAction(call, speech)
         : undefined;
     const delegationIds = new Set<string>();
     if (delegationId) delegationIds.add(delegationId);
@@ -11298,14 +11306,6 @@ export class OpenAiLiveGateway {
     return true;
   }
 
-  /** Re-assert live Camera / Computer Use capabilities after a Computer Use toggle. */
-  noteDesktopMode(voiceSessionId: string): boolean {
-    const call = this.calls.get(voiceSessionId);
-    if (!call || call.closed) return false;
-    call.capabilitiesTracked = true;
-    return this.syncCapabilities(call);
-  }
-
   private capabilitiesNote(call: ActiveCall): string {
     const prompts = openAiPrompts(call.locale);
     const capabilityParts = prompts.capabilitiesParts;
@@ -11317,7 +11317,6 @@ export class OpenAiLiveGateway {
       (this.opts.videoTransmitting
         ? this.videoTransmitting(call)
         : call.screenVideo === "on" || call.pendingScreenVideoSync === "on");
-    const desktopMode = this.grantedMode(call);
     const parts = [
       cameraOn
         ? capabilityParts.cameraOn
@@ -11327,13 +11326,7 @@ export class OpenAiLiveGateway {
             : "Live screen sharing is ON (you see her shared screen video directly in real time; camera is OFF)."
           : capabilityParts.cameraOff,
     ];
-    if (desktopMode === "on") {
-      parts.push(capabilityParts.computerUseOn);
-    } else if (desktopMode === "read") {
-      parts.push(capabilityParts.computerUseRead);
-    } else if (!call.mobile) {
-      parts.push(capabilityParts.computerUseOff);
-    }
+    if (this.grantedMode(call)) parts.push(capabilityParts.computer);
     return `${prompts.capabilitiesPrefix} ${parts.join(" ")} ${capabilityParts.neverGuess}`;
   }
 

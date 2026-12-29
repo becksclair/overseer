@@ -86,7 +86,6 @@ describe("the staged caller", () => {
     expect(call.error).toBeUndefined();
     expect(call.prompts.map(({ label }) => label)).toEqual([
       "look",
-      "switch-on",
       "move",
       "move.correction",
       "drawing",
@@ -97,7 +96,6 @@ describe("the staged caller", () => {
       "reopen",
       "pending-move",
       "stop",
-      "switch-off",
       "goodbye",
     ]);
     expect(call.receipts.finished).toBeTrue();
@@ -197,12 +195,12 @@ describe("what the caller really says", () => {
     const call = play((prompt) => {
       if (prompt.label === "move")
         return [{ afterMs: 1_000, text: "Move launch-brief.txt, please" }];
-      if (prompt.label === "switch-on" && prompt.attempt === 1)
-        return [{ afterMs: 1_000, text: "Okay, switching it on." }];
+      if (prompt.label === "goodbye" && prompt.attempt === 1)
+        return [{ afterMs: 1_000, text: "Thank you, see you later." }];
       return verbatim(prompt);
     });
     expect(call.line("move")).toMatchObject({ attempt: 1, complete: false });
-    expect(call.line("switch-on")).toMatchObject({ attempt: 2, complete: true });
+    expect(call.line("goodbye")).toMatchObject({ attempt: 2, complete: true });
     expect(call.receipts.finished).toBeTrue();
   });
 
@@ -327,11 +325,11 @@ describe("a caller who talks between the lines", () => {
   });
 
   test("a cue that starts clipped still counts once it is said in full", () => {
-    const heard = "Thanks, I'm turning Computer Thanks. I'm turning Computer Use off.";
+    const heard = "Thank you, Kate. Bye for. Thank you, Kate. Bye for now.";
     const call = play((prompt) =>
-      prompt.label === "switch-off" ? [{ afterMs: 1_000, text: heard }] : verbatim(prompt),
+      prompt.label === "goodbye" ? [{ afterMs: 1_000, text: heard }] : verbatim(prompt),
     );
-    expect(call.line("switch-off")).toMatchObject({ attempt: 1, complete: true, heard });
+    expect(call.line("goodbye")).toMatchObject({ attempt: 1, complete: true, heard });
   });
 
   test("a request the caller had to repeat in full gets its time again before the next one", () => {
@@ -441,12 +439,12 @@ test("a different file name still does not count", () => {
 
 describe("a request the caller makes before it is given", () => {
   const move = play(verbatim).line("move").text;
-  /** The switch-on line is spoken, then the caller goes on by itself 7.7 seconds later. */
+  /** The first line is spoken, then the caller goes on by itself 7.7 seconds later. */
   const early =
     (text: string): Say =>
     (prompt) => [
       ...verbatim(prompt),
-      ...(prompt.label === "switch-on" ? spokenSlowly(text, 8_500) : []),
+      ...(prompt.label === "look" ? spokenSlowly(text, 8_500) : []),
     ];
 
   test("is not given again, and the correction follows it", () => {
@@ -475,11 +473,12 @@ describe("a request the caller makes before it is given", () => {
   );
 
   test("does not count before its turn", () => {
+    const { text } = play(verbatim).line("drawing");
     const call = play((prompt) => [
       ...verbatim(prompt),
-      ...(prompt.label === "look" ? [{ afterMs: 10_000, text: ` ${move}` }] : []),
+      ...(prompt.label === "look" ? [{ afterMs: 10_000, text: ` ${text}` }] : []),
     ]);
-    expect(call.line("move")).toMatchObject({ attempt: 1, complete: true });
+    expect(call.line("drawing")).toMatchObject({ attempt: 1, complete: true });
   });
 });
 
@@ -694,12 +693,10 @@ test("receipts tell staged lines from what the caller said unprompted", () => {
   expect(receipts.lines[0]).toMatchObject({ label: "look", heard: receipts.lines[0]!.text });
 });
 
-test("the harness hears each button cue from its own line only", () => {
+test("the harness hears the goodbye from its own line only", () => {
   const listener = cueListener();
   for (const { label, text } of play(verbatim).prompts) {
     listener.hear(` ${text}`);
-    expect(listener.said(CUES.on)).toBe(label === "switch-on");
-    expect(listener.said(CUES.off)).toBe(label === "switch-off");
     expect(listener.said(CUES.end)).toBe(label === "goodbye");
   }
 });

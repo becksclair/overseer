@@ -1,30 +1,42 @@
-import { validateOwnerEmbedding } from "@overseer/camera-vision";
-import { createHash } from "node:crypto";
+import {
+  DEFAULT_SFACE_MODEL_NAME,
+  validateOwnerEmbedding,
+  type OwnerEmbedding,
+} from "@overseer/camera-vision";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { open, lstat } from "node:fs/promises";
+import { lstat, mkdir, open, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 export interface PairedOwnerFiles {
-  desktopDirectory: string;
+  /** The private folder of the daemon. */
+  directory: string;
   modelPaths: string[];
 }
 
-// The owned daemon reads the desktop's single atomic enrollment. A local-only
-// enrollment (including every pre-upgrade profile) has no sharing revision.
-async function sharedEnrollment(directory: string) {
+export const SHARED_FACE_FILE = "shared-owner-face.json";
+
+/** What a phone can compare faces with, or nothing. */
+export function usableFace(value: unknown): OwnerEmbedding | null {
+  const profile = validateOwnerEmbedding(value);
+  return profile?.model === DEFAULT_SFACE_MODEL_NAME && profile.dims === 128 ? profile : null;
+}
+
+/** The face profile that the owner shares with their phones, if nobody else can read or swap it. */
+export async function sharedFace(directory: string) {
   try {
-    const path = join(directory, "camera-owner-embedding.json");
+    const path = join(directory, SHARED_FACE_FILE);
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const info = await file.stat();
       if (!info.isFile() || (info.mode & 0o077) !== 0 || info.uid !== process.getuid?.())
         return null;
       const raw = JSON.parse(await file.readFile("utf8"));
-      if (typeof raw?.pairedRevision !== "string" || !raw.pairedRevision) return null;
+      if (typeof raw?.revision !== "string" || !/^[A-Za-z0-9-]+$/u.test(raw.revision)) return null;
       const current = await lstat(path);
       if (current.ino !== info.ino || current.dev !== info.dev) return null;
-      const profile = validateOwnerEmbedding(raw);
-      return profile ? { profile, revision: raw.pairedRevision as string } : null;
+      const profile = usableFace(raw);
+      return profile ? { profile, revision: raw.revision as string } : null;
     } finally {
       await file.close();
     }
@@ -32,6 +44,24 @@ async function sharedEnrollment(directory: string) {
     return null;
   }
 }
+
+/** Keeps a copy for the phones on this computer, readable by its account alone. */
+export async function shareFace(directory: string, profile: OwnerEmbedding): Promise<void> {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const path = join(directory, SHARED_FACE_FILE);
+  const staging = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    const text = JSON.stringify({ ...profile, revision: randomUUID() });
+    await writeFile(staging, text, { mode: 0o600, flag: "wx" });
+    await rename(staging, path);
+  } catch (error) {
+    await rm(staging, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+export const unshareFace = (directory: string) =>
+  rm(join(directory, SHARED_FACE_FILE), { force: true });
 
 async function readModel(path: string) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -52,7 +82,7 @@ export async function pairedOwnerResponse(
   const headers = new Headers({ "Cache-Control": "no-store" });
   const denied = () => new Response(null, { status: 403, headers });
   if (!authorized()) return denied();
-  const shared = await sharedEnrollment(files.desktopDirectory);
+  const shared = await sharedFace(files.directory);
   if (!authorized()) return denied();
   if (!model)
     return Response.json(
@@ -64,10 +94,7 @@ export async function pairedOwnerResponse(
   for (const path of files.modelPaths) {
     const bytes = await readModel(path).catch(() => null);
     if (!bytes) continue;
-    if (
-      (await sharedEnrollment(files.desktopDirectory))?.revision !== shared.revision ||
-      !authorized()
-    )
+    if ((await sharedFace(files.directory))?.revision !== shared.revision || !authorized())
       return denied();
     const etag = `"${createHash("sha256").update(bytes).digest("hex")}"`;
     headers.set("ETag", etag);

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import bubbleCss from "./bubble-app.css" with { type: "text" };
 
-describe("compact macOS Computer Use voice bubble presentation", () => {
+describe("compact voice bubble presentation", () => {
   test("preserves existing accessible controls, compact layout styles, and theme tokens", async () => {
     const html = await Bun.file(new URL("../bubble.html", import.meta.url)).text();
     const appSource = await Bun.file(new URL("./bubble-app.ts", import.meta.url)).text();
@@ -42,16 +42,16 @@ describe("compact macOS Computer Use voice bubble presentation", () => {
     // Toggles resizable around native size changes so macOS NSWindow actually resizes.
     expect(bubbleMain).toContain("bubbleWindow.setResizable(true)");
     expect(bubbleMain).toContain("bubbleWindow.setResizable(false)");
-    // Enables compact Computer Use bubble on both macOS and Linux.
+    // The compact bubble is for both macOS and Linux.
     expect(bubbleMain).toContain(
       '(process.platform === "darwin" || process.platform === "linux") && compact',
     );
     expect(bubbleMain).toContain("compact: compactMode");
 
-    // Main process drives compact state from authoritative computer-use.state and resets on lifecycle changes.
-    expect(mainRuntime).toContain("resolveBubbleCompactFromControlMessage");
+    // Main process drives compact state from computer.in-use and resets on lifecycle changes.
+    expect(mainRuntime).toContain("bubbleCompactFrom");
     expect(mainRuntime).toContain("bubbleByWindow.get(webContentsId)?.setCompact(false)");
     expect(mainRuntime).toContain("bubbleByWindow.get(event.sender.id)?.setCompact(false)");
-    expect(mainRuntime).toContain("bubbleByWindow.get(event.sender.id)?.setCompact(compact)");
+    expect(mainRuntime).toContain("bubbleByWindow.get(event.sender.id)?.setCompact(isCompact)");
   });
 });

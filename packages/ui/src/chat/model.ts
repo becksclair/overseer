@@ -1,6 +1,7 @@
 import type { ObjectiveLinksSource } from "../objectives-api.ts";
 import type { ObjectiveRef, OperatorSubagent, SessionCall } from "@overseer/protocol";
 import type { TableEdits } from "../table-edits.ts";
+import type { RequestReading } from "./read-aloud.ts";
 
 export function activeSubagent(agent: OperatorSubagent) {
   return agent.status === "pending" || agent.status === "running" || agent.status === "waiting";
@@ -87,6 +88,14 @@ export interface GithubPreview {
 }
 
 export interface ChatTimelineOptions {
+  /** Offers to read a message aloud, in the voice of its conversation. */
+  readAloud?: {
+    request: RequestReading;
+    /** Why nothing can be read aloud now, like that a call is going on. */
+    blocked?: () => string | undefined;
+  };
+  /** The menu of a message opened or closed. `overseer-back` on the window closes it. */
+  onMenuOpen?: (open: boolean) => void;
   objectives?: ObjectiveLinksSource;
   apparition?: (
     input: import("@overseer/protocol").ApparitionRequest,

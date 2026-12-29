@@ -72,7 +72,7 @@ async function judgeTurns<Turn extends Pick<KeptTurn, "group" | "kept" | "before
   read: (turn: Turn, judged: Judged) => Verdict,
   unsavedOf?: (turn: Turn) => readonly string[],
 ) {
-  for (const kind of ["plain", "briefed", "Mac", "Computer Use, briefed"])
+  for (const kind of ["plain", "briefed", "Mac", "Mac in use, briefed"])
     for (const activeTask of [undefined, "Look up the opening hours of the library"]) {
       const verdicts = await Promise.all(
         turns.filter(inGroup).map(async (turn) => {

@@ -206,7 +206,7 @@ about the payment. Each look is told once. If the owner could not be told of one
 ended, for example during a call, they are told of both. Only if that next one filed an answer and was
 to check every purchase that the older one was to check, it takes the place of the older one. An
 instruction that names no approval can be about any purchase, so a look that got one is always told. A
-look that runs takes one of the places for workers in its conversation. Computer Use on the desktop has
+look that runs takes one of the places for workers in its conversation. Work on the desktop has
 no later look.
 
 What this does not cover:
@@ -265,8 +265,8 @@ What it does not catch, and leaves to the model:
 - A second click of the same job before its turn ends, or of another job meanwhile.
 - A result that is filed as settled although it is not. Once a turn with a possible click has ended with
   one, later turns of that job do not open the question again.
-- An approval that she kept to herself while a worker clicked, and a click of her own, on the screen with
-  Computer Use or from a script. She has no plugin tools, so only a worker clicks with a plugin.
+- An approval that she kept to herself while a worker clicked, and a click of her own, on the desktop
+  or from a script. She has no plugin tools, so only a worker clicks with a plugin.
 - A second click with another plugin, or in a later request.
 - Another purchase by a job that the owner let go on with that plugin.
 - A payment by opening an address, or with a tool that wrongly says that it is harmless.
@@ -459,7 +459,7 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     finishing, in the pause that ends the turn. If these settle it, it is closed as they end, unless
     more words came after that. If something keeps them from listening, or the judge is unsure or
     late, the third note is silent as well. So it is if the words may be for the camera or, with
-    Computer Use on, for the computer. There is one such cue, and no silence is broken for it after
+    the computer in use, for the computer. There is one such cue, and no silence is broken for it after
     that. One text that fits into an append is the cue itself. Otherwise what is open is with her in
     silent notes, in its order and not shortened, after a line that says that they are there to
     choose from, not to read out. The cue after them holds the news itself, of every result and in
@@ -481,7 +481,7 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     to say at a goodbye once. Whether they leave is asked in the pause that ends each of their turns,
     also if nothing is open, since news can come at any time after it. It changes nothing if they
     stay: what was held back is hers to add to her next reply. Her replies never wait for the answer.
-    Words that may be dictated while Computer Use is on are not read for it: the router judges there
+    Words that may be dictated while the computer is in use are not read for it: the router judges there
     whether they want to hang up. Somebody who asks for
     something and wants to go once they have heard it is not leaving yet. Thanks and a goodbye sound as if they needed nothing more. So these words
     either surely settle a result or count for nothing. The cue goes out with the verdict, since her

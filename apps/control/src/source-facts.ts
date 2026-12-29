@@ -128,6 +128,7 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "unsubscribe_connector_event",
   "update_connector_event_subscription",
   "update_standing_instruction",
+  "use_computer",
   "walk_to_place",
   "watch_t3_thread",
 ]);
