@@ -2116,25 +2116,20 @@ function callerTurns(events: readonly EventEnvelope[]): string[] {
 }
 
 /**
- * Whether what this caller says may settle this errand. Whoever rings from or for an Italian number
- * speaks Italian to Renata, and no pattern here can tell whose call back that is. She takes a
- * message instead, and the errand stays open until she has asked the venue again.
+ * Whether a call back may settle this errand, once it is the only one that matches. Whoever rings
+ * from or for an Italian number speaks Italian to Renata, which no pattern here can read. She takes
+ * a message instead, and the errand stays open until she has asked the venue again.
  */
 const maySettle = (errand: PhoneErrandRecord, callerNumber?: string | null) =>
-  errand.state === "awaiting_venue_callback" &&
   errand.brief?.targetLanguage !== "it-IT" &&
   [callerNumber, errand.normalizedPhone].every(
     (number) => inferLanguageFromPhoneNumber(number) !== "it-IT",
   );
 
-function callerMatches(
-  pool: readonly PhoneErrandRecord[],
-  transcriptText: string,
-  callerNumber?: string | null,
-) {
+function callerMatches(pool: readonly PhoneErrandRecord[], transcriptText: string) {
   return corroboratedCallbacks(
     pool
-      .filter((errand) => maySettle(errand, callerNumber))
+      .filter((errand) => errand.state === "awaiting_venue_callback")
       .map((errand) => ({
         errand,
         evaluation: evaluateCallbackCorroboration(errand, { transcriptText }),
@@ -2897,11 +2892,7 @@ export class OutboundErrandOrchestrator {
             inbound.callerNumberNormalized,
             now.toISOString(),
           );
-          const matches = callerMatches(
-            candidates.allOpenCallbackErrands,
-            turns.join(" "),
-            inbound.callerNumberNormalized,
-          );
+          const matches = callerMatches(candidates.allOpenCallbackErrands, turns.join(" "));
           // Never let a failed callback check fall through to an untracked create. An Italian caller
           // is never matched, so what they propose waits for the owner too.
           const unmatchable =
@@ -2918,6 +2909,7 @@ export class OutboundErrandOrchestrator {
             const verified = matches.length === 1 ? matches[0]?.errand : undefined;
             if (
               !verified ||
+              !maySettle(verified, inbound.callerNumberNormalized) ||
               verified.errandId !== inbound.suggestedErrandId ||
               callbackMandate(verified.brief)?.action !== "transaction" ||
               !inbound.confirmedAppointmentStatement ||
@@ -3242,10 +3234,9 @@ export class OutboundErrandOrchestrator {
           nowIso,
         );
         // Strictly match ONLY `awaiting_venue_callback` errands (never `awaiting_owner_input`).
-        const waiting = candidates.allOpenCallbackErrands.filter(
+        const pool = candidates.allOpenCallbackErrands.filter(
           (errand) => errand.state === "awaiting_venue_callback",
         );
-        const pool = waiting.filter((errand) => maySettle(errand, state.callerNumberNormalized));
         if (pool.length === 0) {
           return {
             kind: "untrusted",
@@ -3253,12 +3244,21 @@ export class OutboundErrandOrchestrator {
             data: {
               matched: false,
               matchStatus: "insufficient_corroboration",
-              note: waiting.length
-                ? "This call back cannot be matched here. Without revealing any private context, find out who is calling and their full answer, and leave both as a follow-up for the owner. Agree to nothing."
-                : "No open pending callbacks exist right now. Handle as an ordinary inbound call.",
+              note: "No open pending callbacks exist right now. Handle as an ordinary inbound call.",
             },
           } as const;
         }
+        const leftToOwner = {
+          kind: "untrusted",
+          source: "callback_match",
+          data: {
+            matched: false,
+            matchStatus: "insufficient_corroboration",
+            note: "This call back cannot be matched here. Without revealing any private context, find out who is calling and their full answer, and leave both as a follow-up for the owner. Agree to nothing.",
+          },
+        } as const;
+        if (!pool.some((errand) => maySettle(errand, state.callerNumberNormalized)))
+          return leftToOwner;
 
         const events = this.#options.readSessionEvents?.(input.sessionId) ?? [];
         const transcriptText = callerTurns(events).join(" ");
@@ -3301,6 +3301,7 @@ export class OutboundErrandOrchestrator {
         }
 
         const matched = corroborated[0]!.errand;
+        if (!maySettle(matched, state.callerNumberNormalized)) return leftToOwner;
         state.suggestedErrandId = matched.errandId;
         state.confirmedAppointmentStatement = parsed.data.confirmedAppointmentStatement;
 
@@ -5809,12 +5810,8 @@ export class OutboundErrandOrchestrator {
       // authorize changing an errand, including when the tool suggested a unique match.
       if (!matchedErrand && venueTranscript.length > 0) {
         const candidates = this.#store.findPendingCallbackCandidates(effectiveCaller, nowIso);
-        const matches = callerMatches(
-          candidates.allOpenCallbackErrands,
-          venueTranscript,
-          effectiveCaller,
-        );
-        if (matches.length === 1) {
+        const matches = callerMatches(candidates.allOpenCallbackErrands, venueTranscript);
+        if (matches.length === 1 && maySettle(matches[0]!.errand, effectiveCaller)) {
           matchedErrand = matches[0]!.errand;
           if (inboundState?.suggestedErrandId) {
             if (inboundState.suggestedErrandId !== matchedErrand.errandId) return undefined;
@@ -6339,10 +6336,28 @@ export class OutboundErrandOrchestrator {
 
       // Retries exhausted, phone control unconfigured, or dial rejected -> escalate cleanly ONCE.
       const dialReported = this.#store.getErrand(errand.errandId)?.state === "failed";
+      // A venue whose call back is only taken as a message may well have rung.
+      const late = maySettle(errand)
+        ? {
+            title: "Missed callback",
+            followup: "Missed callback deadline",
+            what: "did not call back",
+            note: "Venue did not call back within the expected window.",
+            lockScreen: "Venue missed callback deadline",
+            open: "Missed venue callback deadline — review or retry",
+          }
+        : {
+            title: "No confirmed answer",
+            followup: "No confirmed answer by the deadline",
+            what: "has not given an answer I could confirm",
+            note: "No answer could be confirmed within the expected window. If the venue rang back, what it said is in that call.",
+            lockScreen: "No confirmed answer from the venue",
+            open: "No confirmed answer from the venue — check its call back or ask again",
+          };
       const escalated = this.#store.updateErrand(errand.errandId, {
         state: "uncertain",
         outcomeClassification: "uncertain",
-        pendingQuestion: `${errand.venueName} did not call back before the expected deadline (${errand.callbackWindowText ?? "missed deadline"}).`,
+        pendingQuestion: `${errand.venueName} ${late.what} before the expected deadline (${errand.callbackWindowText ?? "missed deadline"}).`,
         callbackExpectedUntil: null,
         updatedAt: nowIso,
       })!;
@@ -6350,14 +6365,14 @@ export class OutboundErrandOrchestrator {
         escalated,
         `missed-callback:${errand.errandId}`,
         "Needs review",
-        `${errand.venueName}: Missed callback deadline — goal: ${errand.goal}`,
+        `${errand.venueName}: ${late.followup} — goal: ${errand.goal}`,
       );
       const { isHers } = await this.#tellInChat(escalated, `missed-callback:${errand.errandId}`, {
         text: [
-          `Missed callback — ${errand.venueName} (Needs review)`,
+          `${late.title} — ${errand.venueName} (Needs review)`,
           `- Goal: ${errand.goal}`,
           `- Number: ${errand.normalizedPhone}`,
-          "- Notes: Venue did not call back within the expected window.",
+          `- Notes: ${late.note}`,
         ].join("\n"),
         turnId: `errand-missed-callback:${errand.errandId}`,
         urgency: "high",
@@ -6367,11 +6382,11 @@ export class OutboundErrandOrchestrator {
         kind: "errand_update",
         priority: dialReported ? "normal" : "high",
         isHers,
-        title: `${errand.venueName} — Missed callback`,
-        summary: `${errand.venueName} did not call back within the expected window for "${errand.goal}". Needs review.`,
-        lockScreenSummary: "Venue missed callback deadline",
+        title: `${errand.venueName} — ${late.title}`,
+        summary: `${errand.venueName} ${late.what} within the expected window for "${errand.goal}". Needs review.`,
+        lockScreenSummary: late.lockScreen,
         agreements: [],
-        openItems: ["Missed venue callback deadline — review or retry"],
+        openItems: [late.open],
       });
       escalatedErrandIds.push(errand.errandId);
     }

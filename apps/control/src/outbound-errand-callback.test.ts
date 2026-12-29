@@ -2209,7 +2209,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
   test("an Italian call back settles no errand and is left for the owner", async () => {
     const italianPhone = "+390550000001";
     const said =
-      "Sono dell'Osteria della Civetta, per la cena, ticket 35: 35 euro a testa, a parte 3 euro.";
+      "Sono dell'Osteria della Civetta, per la cena, ticket 35. Avremmo un tavolo domani dalle otto alle dieci, va bene?";
     for (const [normalizedPhone, callerNumber] of [
       [italianPhone, italianPhone],
       [italianPhone, undefined],
@@ -2240,18 +2240,16 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       if (callerNumber === italianPhone)
         expect(context?.promptHint).toContain("append_now_followup");
 
-      if (callerNumber === italianPhone) {
-        const calendar = orch.wrapPhoneCalendarBinding(call.phoneSessionId, {
-          tools: [],
-          invoke: async () => {
-            throw new Error("Nothing an Italian caller proposes goes in the calendar.");
-          },
-        });
-        const slot = { title: "Cena", start: "2027-01-02T19:00:00Z", end: "2027-01-02T20:00:00Z" };
-        expect(
-          await calendar.invoke(paCalendarCreateEventToolName, slot, { toolCallId: "slot" }),
-        ).toMatchObject({ kind: "denied" });
-      }
+      const calendar = orch.wrapPhoneCalendarBinding(call.phoneSessionId, {
+        tools: [],
+        invoke: async () => {
+          throw new Error("What an Italian venue proposes stays out of the calendar.");
+        },
+      });
+      const slot = { title: "Cena", start: "2027-01-02T19:00:00Z", end: "2027-01-02T21:00:00Z" };
+      expect(
+        await calendar.invoke(paCalendarCreateEventToolName, slot, { toolCallId: "slot" }),
+      ).toMatchObject({ kind: "denied" });
 
       const matcher = orch.bindPendingCallbackTool({
         sessionId: call.phoneSessionId,
@@ -2269,6 +2267,84 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       expect(await orch.handleInboundCallEnded(call)).toBeUndefined();
       expect(orch.getErrand("civetta")).toEqual(waiting);
     }
+  });
+
+  test("an Italian errand still makes a call back ambiguous", async () => {
+    const transcript = [
+      makeTurnEvent(
+        "UserTurnFinal",
+        "Hi, this is Osteria della Civetta calling back about the table for dinner. We have one at eight.",
+      ),
+    ];
+    const orch = new OutboundErrandOrchestrator({
+      judgeCallback: reviewUpdate,
+      readSessionEvents: () => transcript,
+      getPhoneLineSettings: () => makeSettings(),
+      schedulerIntervalMs: 0,
+    });
+    cleanups.push(() => orch.close());
+    for (const [errandId, venueName, normalizedPhone] of [
+      ["civetta", "Osteria della Civetta", "+390550000001"],
+      ["bistro", "Moonbeam Bistro", ALT_VENUE_NUMBER],
+    ] as const)
+      orch.store.createErrand({
+        errandId,
+        originatingSessionId: "owner",
+        venueName,
+        normalizedPhone,
+        goal: "Ask if they have a table for two for dinner.",
+        state: "awaiting_venue_callback",
+        createdAt: new Date().toISOString(),
+      });
+    const call = { phoneSessionId: "withheld", callerNumber: undefined };
+    orch.matchInboundCallbackContext(call);
+    const matcher = orch.bindPendingCallbackTool({
+      sessionId: call.phoneSessionId,
+      isCurrent: () => true,
+    })!;
+    expect(
+      await matcher.invoke(
+        matchPendingCallbackToolName,
+        { topic: "dinner" },
+        { toolCallId: "match" },
+      ),
+    ).toMatchObject({ data: { matched: false, matchStatus: "ambiguous" } });
+    expect(await orch.handleInboundCallEnded(call)).toBeUndefined();
+    for (const errandId of ["civetta", "bistro"])
+      expect(orch.getErrand(errandId)?.state).toBe("awaiting_venue_callback");
+  });
+
+  test("the owner is not told that an Italian venue never rang", async () => {
+    const chats: OwnerChatDeliveryInput[] = [];
+    const now = new Date("2026-12-19T14:00:00.000Z");
+    const orch = new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      deliverOwnerChat: async (input) => {
+        chats.push(input);
+        return deliveredChat();
+      },
+      schedulerIntervalMs: 0,
+      now: () => now,
+    });
+    cleanups.push(() => orch.close());
+    orch.store.createErrand({
+      errandId: "civetta",
+      originatingSessionId: "owner",
+      venueName: "Osteria della Civetta",
+      normalizedPhone: "+390550000001",
+      goal: "Ask what dinner costs per person.",
+      state: "awaiting_venue_callback",
+      callbackExpectedUntil: "2026-12-19T12:00:00.000Z",
+      retryCount: 1,
+      policy: { maxRetryAttempts: 1 },
+      createdAt: "2026-12-19T10:00:00.000Z",
+    });
+    expect((await orch.processScheduledWork(now)).escalatedErrandIds).toEqual(["civetta"]);
+    const inbox = orch.store.listInboxItems({ nowIso: now.toISOString() });
+    expect(inbox).toHaveLength(1);
+    const told = JSON.stringify([chats, inbox, orch.getErrand("civetta")?.pendingQuestion]);
+    expect(told).toContain("No answer could be confirmed");
+    expect(told).not.toMatch(/did not call back|missed (?:venue )?callback/iu);
   });
 
   test("a delayed outbound delivery cannot reopen a resolved callback", async () => {
