@@ -14,6 +14,7 @@ import { join } from "node:path";
 import type { CallLanguage } from "../packages/protocol/src/index.ts";
 import { wav } from "../packages/provider-openai/src/code-ear.ts";
 import { projectEnv } from "./project-env.ts";
+import type { Purse } from "./voice-spend.ts";
 
 type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 
@@ -27,22 +28,45 @@ const ACCENT: Record<CallLanguage, string> = {
 const OPENAI_MODEL = "gpt-realtime-2.1-mini";
 /** What a token of each kind costs with that model. */
 const USD = { textIn: 0.6e-6, textOut: 2.4e-6, audioOut: 20e-6 };
-/** How often it is asked for a line that it answers instead of reading. */
-const ATTEMPTS = 3;
 const TIMEOUT_MS = 30_000;
+/** Quieter than this on average, about -50 dBFS, is no speech. */
+const SILENCE_RMS = 100;
 
-const wordsOf = (text: string) =>
+/**
+ * The line without what nobody hears: ordinary capitals, quotation marks, and the marks that end a
+ * phrase. All else can change what is said, such as the signs in "-5" and "20 €", the colon in
+ * "10:30" and the capitals of "US". So it has to be the same.
+ */
+const spoken = (text: string) =>
   text
-    .toLowerCase()
-    .match(/[\p{L}\p{N}]+/gu)
-    ?.join(" ") ?? "";
+    .normalize("NFC")
+    .replace(/\p{L}+/gu, (word) =>
+      word.length > 1 && word === word.toUpperCase() ? word : word.toLowerCase(),
+    )
+    .replace(/[‘’]/gu, "'")
+    .replace(/[−–—]/gu, "-")
+    .replace(/[¿¡…()[\]]/gu, " ")
+    // After a number it can stand for inches.
+    .replace(/(?<!\p{N})["“”„«»]/gu, " ")
+    .replace(/[.,;:!?]+(?=\s|$)/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
 
-/** Has the model read the line once. */
+function isSilent(pcm: Buffer) {
+  let energy = 0;
+  for (let at = 0; at + 1 < pcm.length; at += 2) energy += pcm.readInt16LE(at) ** 2;
+  return pcm.length < 2 || Math.sqrt(energy / (pcm.length / 2)) < SILENCE_RMS;
+}
+
+/** Has the model read the line. About what that costs is booked before it is asked. */
 async function speak(
   url: string,
   apiKey: string,
   { model, ...response }: { model: string; [setting: string]: unknown },
-): Promise<{ pcm: Uint8Array; said: string; usd: number }> {
+  { usd: estimate, purse }: { usd: number; purse: Purse },
+): Promise<{ pcm: Buffer; said: string }> {
+  const release = await purse.hold?.(estimate);
+  let mayBeBilled = false;
   const { promise, resolve, reject } = Promise.withResolvers<Awaited<ReturnType<typeof speak>>>();
   const failed = (why: string) => reject(new Error(`Reading a line aloud (${model}): ${why}`));
   const timer = setTimeout(failed, TIMEOUT_MS, "no answer in time");
@@ -52,25 +76,32 @@ async function speak(
   } as never);
   const audio: Buffer[] = [];
   let said = "";
-  socket.addEventListener("open", () =>
-    socket.send(JSON.stringify({ type: "response.create", response })),
-  );
+  socket.addEventListener("open", () => {
+    mayBeBilled = true;
+    socket.send(JSON.stringify({ type: "response.create", response }));
+  });
   socket.addEventListener("message", ({ data }) => {
     const event = JSON.parse(String(data));
-    if (event.type === "error") failed(event.error?.code ?? "refused");
+    if (event.type === "error") {
+      mayBeBilled = audio.length > 0;
+      failed(event.error?.code ?? "refused");
+    }
     if (event.type === "response.output_audio.delta")
       audio.push(Buffer.from(event.delta, "base64"));
     if (event.type === "response.output_audio_transcript.done") said += event.transcript;
     if (event.type !== "response.done") return;
     const { status, usage } = event.response;
+    if (usage) {
+      const { audio_tokens = 0, text_tokens = 0 } = usage.output_token_details ?? {};
+      purse.usd +=
+        (usage.input_tokens ?? 0) * USD.textIn +
+        text_tokens * USD.textOut +
+        audio_tokens * USD.audioOut;
+      mayBeBilled = false;
+    }
     // One that was cut off has only the beginning of the line.
     if (status !== "completed") return failed(status);
-    const { audio_tokens = 0, text_tokens = 0 } = usage?.output_token_details ?? {};
-    const usd =
-      (usage?.input_tokens ?? 0) * USD.textIn +
-      text_tokens * USD.textOut +
-      audio_tokens * USD.audioOut;
-    resolve({ pcm: Buffer.concat(audio), said, usd });
+    resolve({ pcm: Buffer.concat(audio), said });
   });
   socket.addEventListener("error", () => failed("no connection"));
   socket.addEventListener("close", () => failed("the connection closed early"));
@@ -79,6 +110,8 @@ async function speak(
   } finally {
     clearTimeout(timer);
     socket.close();
+    if (mayBeBilled && !release) purse.usd += estimate;
+    release?.(mayBeBilled);
   }
 }
 
@@ -92,7 +125,7 @@ export async function readAloud(
     cache = join(homedir(), ".cache", "overseer", "voice-clips"),
     fetch: request = fetch as Fetch,
     realtimeUrl = "wss://api.openai.com/v1/realtime",
-    onPaid,
+    purse,
   }: {
     locale: CallLanguage;
     apiKey: string;
@@ -100,8 +133,8 @@ export async function readAloud(
     cache?: string;
     fetch?: Fetch;
     realtimeUrl?: string;
-    /** About what a new clip cost. */
-    onPaid?: (usd: number) => void;
+    /** What a new clip costs is added here. */
+    purse: Purse;
   },
 ): Promise<Uint8Array> {
   const pocket = locale === "en" && env.POCKET_TTS_API_KEY && env.TTS_VOICE_FEMALE;
@@ -137,14 +170,17 @@ export async function readAloud(
     return new Uint8Array(await response.arrayBuffer());
   };
   const fromOpenAi = async () => {
-    let heard = "";
-    for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
-      const { pcm, said, usd } = await speak(realtimeUrl, apiKey, asked);
-      onPaid?.(usd);
-      if (pcm.length > 0 && wordsOf(said) === wordsOf(input)) return wav(pcm).bytes();
-      heard = said;
-    }
-    throw new Error(`Reading a line aloud (${asked.model}): said "${heard}" for "${input}"`);
+    // Room for a slow voice: a second of sound is 20 tokens.
+    const usd = body.length * USD.textIn + (100 + 3 * input.length) * USD.audioOut;
+    const { pcm, said } = await speak(realtimeUrl, apiKey, asked, { usd, purse });
+    const refused = (why: string) => new Error(`Reading a line aloud (${asked.model}): ${why}`);
+    // It can be right and only written differently. Whoever wrote the line knows which it is.
+    if (spoken(said) !== spoken(input))
+      throw refused(
+        `said "${said}" for "${input}". If that is how it should sound, write the line that way. If not, run it again.`,
+      );
+    if (isSilent(pcm)) throw refused(`"${input}" came out silent. Run it again.`);
+    return wav(pcm).bytes();
   };
   const clip = await (pocket ? fromPocket() : fromOpenAi());
 
