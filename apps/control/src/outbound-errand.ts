@@ -4297,6 +4297,15 @@ export class OutboundErrandOrchestrator {
             (c.resolution === "escalate_to_owner" || c.resolution === "verify_stale_canonical"),
         );
       const trustedPhone = facts.phoneNumber;
+      // A venue of the same name somewhere else. The owner's own note may hold a number abroad.
+      const elsewhere =
+        !explicitPhoneNumber &&
+        trustedPhone &&
+        (facts.listedUnderAnotherNumber ||
+          (rawInput.targetLanguage === "it-IT" &&
+            trustedPhone.provenance.sourceKind !== "obsidian_verified_note" &&
+            inferLanguageFromPhoneNumber(trustedPhone.value) !== "it-IT"));
+      const phoneDisputed = elsewhere || disputed("phone_number");
       if (!explicitPhoneNumber) {
         if (
           trustedPhone &&
@@ -4305,7 +4314,7 @@ export class OutboundErrandOrchestrator {
           !isPremiumRatePhoneNumber(trustedPhone.value) &&
           trustedPhone.provenance.freshness === "fresh" &&
           !facts.partialBusinessMatch &&
-          !disputed("phone_number")
+          !phoneDisputed
         ) {
           resolvedPhoneNumber = trustedPhone.value;
           trustedPhoneNumbers.add(trustedPhone.value);
@@ -4318,7 +4327,7 @@ export class OutboundErrandOrchestrator {
             untrustedPhoneNumbers.add(candidate.value);
         }
       }
-      if (!facts.partialBusinessMatch && !disputed("phone_number")) {
+      if (!facts.partialBusinessMatch && !phoneDisputed) {
         if (
           facts.venueName?.provenance.provenanceClass === "independent_verification" ||
           facts.venueName?.provenance.provenanceClass === "owner_instruction"
@@ -8564,19 +8573,25 @@ export function createDaemonPreCallSources(
         const label = number
           ? normalizeVenueIdentity(snippet.slice(0, number.index).split(" — ").at(-1) ?? "")
           : "";
-        const phoneNumber =
+        const listed =
           number &&
           venue &&
           ["", " phone", " telephone", " tel", " telefono", " call"].some(
             (suffix) => label === venue + suffix,
           )
-            ? extractVenuePhoneNumber(number[0], ownerPhoneNumbers())
+            ? number[0]
+            : undefined;
+        const phoneNumber = listed && extractVenuePhoneNumber(listed, ownerPhoneNumbers());
+        const listedNumber =
+          inferLanguageFromPhoneNumber(listed) === "it-IT"
+            ? normalizeE164PhoneNumber(listed)
             : undefined;
         return [
           {
             ...(hit.title ? { title: hit.title } : {}),
             ...(hit.url ? { url: hit.url } : {}),
             ...(phoneNumber ? { phoneNumber } : {}),
+            ...(listedNumber ? { listedNumber } : {}),
             snippet,
           },
         ];

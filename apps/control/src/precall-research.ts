@@ -294,6 +294,11 @@ export type PreCallRawHit = {
   snippet: string;
   venueName?: string;
   phoneNumber?: string;
+  /**
+   * A number that a listing prints without a clear end, so it may carry a few digits too many. It is
+   * never dialled or shown, and only tells whether the listing is about the number found elsewhere.
+   */
+  listedNumber?: string;
   orderDetails?: string;
   openingHours?: string;
   address?: string;
@@ -407,6 +412,8 @@ export type PreCallResearchResult = Readonly<{
   venueName?: ProvenancedFact<string>;
   /** Verified/trusted dialable phone number ONLY (`owner_instruction` or `independent_verification`). */
   phoneNumber?: ProvenancedFact<string>;
+  /** Two independent sites list the venue under a number other than `phoneNumber`. */
+  listedUnderAnotherNumber?: boolean;
   /** Unverified phone candidates (`external_claim` / `inference`) requiring owner confirmation. */
   unverifiedPhoneCandidates: readonly ProvenancedFact<string>[];
   /** Authoritative usual order (`owner_instruction` ONLY). */
@@ -492,6 +499,7 @@ function linkParentSignal(parent: AbortSignal | undefined, child: AbortControlle
 type FieldBuckets = {
   venueNames: ProvenancedFact<string>[];
   phones: ProvenancedFact<string>[];
+  listedNumbers: { domain: string; number: string }[];
   usualOrders: ProvenancedFact<string>[];
   openingHours: ProvenancedFact<string>[];
   addresses: ProvenancedFact<string>[];
@@ -520,6 +528,7 @@ async function scrubOptionalMetadata(
 function mergeBuckets(target: FieldBuckets, source: FieldBuckets): void {
   target.venueNames.push(...source.venueNames);
   target.phones.push(...source.phones);
+  target.listedNumbers.push(...source.listedNumbers);
   target.usualOrders.push(...source.usualOrders);
   target.openingHours.push(...source.openingHours);
   target.addresses.push(...source.addresses);
@@ -596,6 +605,7 @@ function createEmptyBuckets(): FieldBuckets {
   return {
     venueNames: [],
     phones: [],
+    listedNumbers: [],
     usualOrders: [],
     openingHours: [],
     addresses: [],
@@ -952,6 +962,8 @@ async function ingestPublicWebHits(
       });
     }
 
+    if (raw.listedNumber && domain)
+      buckets.listedNumbers.push({ domain, number: raw.listedNumber });
     const safePhone = isDialableVenuePhone(raw.phoneNumber, ownerPhoneNumbers);
     if (safePhone && domain) {
       recordDomainFact(phoneDomains, safePhone, {
@@ -1284,6 +1296,13 @@ export async function runFastPreCallResearch(
       normalizeValue: (v) => normalizeE164PhoneNumber(v) ?? v,
     });
 
+    const found = phoneRes.winner?.value;
+    const disagreeing = new Set(
+      buckets.listedNumbers.flatMap(({ domain, number }) =>
+        found && !number.startsWith(found) ? [domain] : [],
+      ),
+    );
+
     const usualRes = resolveFieldWithConflicts("usual_order", buckets.usualOrders, {
       requireVerifier: (f) => canAuthorizeStandingPreference(f.provenance),
       normalizeValue: normalizeComparisonText,
@@ -1380,6 +1399,7 @@ export async function runFastPreCallResearch(
       referencesTheUsual,
       ...(venueSorted[0] ? { venueName: venueSorted[0] } : {}),
       ...(phoneRes.winner ? { phoneNumber: phoneRes.winner } : {}),
+      ...(disagreeing.size >= 2 ? { listedUnderAnotherNumber: true } : {}),
       unverifiedPhoneCandidates: dedupeFactsDeterministically(
         phoneRes.unverified,
         (v) => normalizeE164PhoneNumber(v) ?? v,
