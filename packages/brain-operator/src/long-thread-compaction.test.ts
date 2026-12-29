@@ -323,6 +323,8 @@ const LATER = filler(70_000);
 
 /** A thread whose summary in the background waits before its end, as do `count` answers from it. */
 async function writing({ count = 1, limitMs = 299_999, first = "The first summary." } = {}) {
+  const limits = spyOn(AbortSignal, "timeout");
+  cleanup.push(() => limits.mockRestore());
   const opened = await thread({
     compactAtTokens: 30_000,
     backgroundTriggerTokens: 10_000,
@@ -340,18 +342,19 @@ async function writing({ count = 1, limitMs = 299_999, first = "The first summar
   await turn(`The ferry leaves at 06:40. ${filler(60_000)}`);
   await fixture.paused();
   expect(asked()).toHaveLength(1);
-  return opened;
+  return {
+    ...opened,
+    /** Resolves once a turn waits for that summary, with a time limit of its own. */
+    waited: () =>
+      until(() => limits.mock.calls.filter(([ms]) => ms === limitMs).length === 2 || undefined),
+  };
 }
 
 describe("a limit that is reached while a summary is being written in the background", () => {
   test("waits for that one", async () => {
-    const limitMs = 299_999;
-    const limits = spyOn(AbortSignal, "timeout");
-    cleanup.push(() => limits.mockRestore());
-    const { fixture, say, summaries } = await writing({ limitMs });
+    const { fixture, say, summaries, waited } = await writing();
     const { ended } = await say(LATER);
-    // The turn has a time limit of its own from when it needs the summary.
-    await until(() => limits.mock.calls.filter(([ms]) => ms === limitMs).length === 2);
+    await waited();
     fixture.resume();
     expect(await ended).toBe("completed");
     expect(summaries()).toEqual(["The first summary."]);
@@ -375,16 +378,18 @@ describe("a limit that is reached while a summary is being written in the backgr
   });
 
   test("asks for another if that one fails", async () => {
-    const { fixture, say, summaries } = await writing({ first: "" });
+    const { fixture, say, summaries, waited } = await writing({ first: "" });
     const { ended } = await say(LATER);
+    await waited();
     fixture.resume();
     expect(await ended).toBe("completed");
     expect(summaries()).toEqual(["Another summary."]);
   });
 
   test("ends when the owner stops the turn, and the messages stay", async () => {
-    const { fixture, turn, say, stop, asked, summaries } = await writing({ first: "" });
+    const { fixture, turn, say, stop, asked, summaries, waited } = await writing({ first: "" });
     const { ended } = await say(LATER);
+    await waited();
     await stop();
     expect(await ended).toBe("cancelled");
     expect(summaries()).toEqual([]);

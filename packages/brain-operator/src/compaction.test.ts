@@ -150,6 +150,20 @@ describe("token estimation", () => {
     expect(estimateMessagesTokens([last])).toBe(20_200 - 9_800);
   });
 
+  test("never counts less than what is left when what was replaced took few tokens", () => {
+    // 80,000 characters that the provider counted as 8,000 tokens.
+    const long = result(80_000);
+    const messages = [{ role: "user", content: "x".repeat(40_000) }, long, reporting(18_000)];
+    noteReplaced(messages, new Map([[long, result(400)]]));
+    const left = [messages[0], result(400), messages[2]];
+    expect(estimateMessagesTokens(left)).toBe(10_000 + 100 + 1);
+
+    // Nor more than was reported.
+    const few = [{ role: "user", content: "x".repeat(40_000) }, long, reporting(9_000)];
+    noteReplaced(few, new Map([[long, result(400)]]));
+    expect(estimateMessagesTokens(few)).toBe(9_000);
+  });
+
   test("falls back to input+cacheRead+cacheWrite+output when totalTokens is zero", () => {
     const messages = [
       { role: "user", content: "hi", timestamp: 1 },

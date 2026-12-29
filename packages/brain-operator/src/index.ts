@@ -3460,7 +3460,6 @@ class BrainOperator implements OperatorContract {
       return extract(messages, previousSummary);
     }
 
-    const { contextWindow, maxTokens } = this.#deps.model;
     const system = fencedPrompt(COMPACTION_SYSTEM_PROMPT, this.#nonce, this.#trustTier);
     const limit = signal ? AbortSignal.any([signal, deadline]) : deadline;
     const lines = transcriptLines(messages, handleOf);
@@ -3471,6 +3470,8 @@ class BrainOperator implements OperatorContract {
     const canRetry = extractTokens !== undefined;
     let isRetry = false;
     while (place.index < lines.length) {
+      // The model in Claude's place writes it once that has the run, and can take much less.
+      const { contextWindow, maxTokens } = this.#standingIn?.model ?? this.#deps.model;
       const room =
         contextWindow -
         Math.min(maxTokens, contextWindow / 2) -
@@ -4221,7 +4222,7 @@ class BrainOperator implements OperatorContract {
           force: true,
           signal: streamOptions?.signal,
           reason: "overflow",
-          model,
+          model: this.#standingIn?.model ?? model,
         });
         streamOptions?.signal?.throwIfAborted();
         if (!compacted) {
@@ -6085,7 +6086,11 @@ function restore(
     drawnOn.carry();
     outsideText.begin(reading.request);
     const taken = inFull.begin(reading);
-    if (taken.size) noteReplaced(allMessages, taken);
+    if (taken.size) {
+      // Answers since the last summary never counted what that covers.
+      const from = latestCompaction ? firstKept(latestCompaction, allMessages) : 0;
+      noteReplaced(allMessages.slice(from), taken);
+    }
     for (const [message, stub] of taken) stubs.set(message, stub);
     for (const id of commandIds) consumed.add(id);
   };

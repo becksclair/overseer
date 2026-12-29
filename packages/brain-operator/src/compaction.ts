@@ -217,13 +217,7 @@ export function noteReplaced(
   }
 }
 
-/** What the request and its answer take now, by what the answer reported. */
 function assistantUsageTokens(message: MessageLike): number {
-  const reported = reportedTokens(message);
-  return reported && Math.max(1, reported - (replacedSince.get(message) ?? 0));
-}
-
-function reportedTokens(message: MessageLike): number {
   if (message.role !== "assistant" || !message.usage) return 0;
   if (message.stopReason === "aborted" || message.stopReason === "error") return 0;
   const total = finiteNonNegative(message.usage.totalTokens);
@@ -292,6 +286,8 @@ function keptTokensFrom(messages: readonly unknown[], index: number): number {
     .reduce<number>((total, message) => total + estimateMessageTokens(message), 0);
 }
 
+const sum = (tokens: readonly number[]) => tokens.reduce((total, more) => total + more, 0);
+
 /**
  * Estimates total context tokens for `messages`, preferring provider-reported usage on the latest
  * applicable assistant turn plus heuristic estimates for all messages after it.
@@ -299,7 +295,7 @@ function keptTokensFrom(messages: readonly unknown[], index: number): number {
 export function estimateMessagesTokens(messages: readonly unknown[]): number {
   let latestPrefixTimestamp = Number.NEGATIVE_INFINITY;
   let lastUsageIndex = -1;
-  let lastUsageTokens = 0;
+  let lastUsage: MessageLike | undefined;
 
   for (let i = 0; i < messages.length; i++) {
     const msg = asMessage(messages[i]);
@@ -314,10 +310,9 @@ export function estimateMessagesTokens(messages: readonly unknown[]): number {
         ts === undefined ||
         latestPrefixTimestamp === Number.NEGATIVE_INFINITY ||
         ts >= latestPrefixTimestamp;
-      const usage = usageApplies ? assistantUsageTokens(msg) : 0;
-      if (usage > 0) {
+      if (usageApplies && assistantUsageTokens(msg) > 0) {
         lastUsageIndex = i;
-        lastUsageTokens = usage;
+        lastUsage = msg;
       }
     }
     if (ts !== undefined && ts > latestPrefixTimestamp) {
@@ -325,12 +320,16 @@ export function estimateMessagesTokens(messages: readonly unknown[]): number {
     }
   }
 
+  const estimates = asSent(messages).map(estimateMessageTokens);
   // Without any usage, the last index is -1 and all of them are estimated.
-  let total = lastUsageTokens;
-  for (const message of asSent(messages).slice(lastUsageIndex + 1)) {
-    total += estimateMessageTokens(message);
-  }
-  return total;
+  const after = sum(estimates.slice(lastUsageIndex + 1));
+  if (!lastUsage) return after;
+  const reported = assistantUsageTokens(lastUsage);
+  const replaced = replacedSince.get(lastUsage) ?? 0;
+  if (replaced <= 0) return reported - replaced + after;
+  // What was replaced can have taken fewer tokens than estimated. What is left is still there.
+  const left = sum(estimates.slice(0, lastUsageIndex + 1));
+  return Math.min(reported, Math.max(reported - replaced, left)) + after;
 }
 
 function toolCallIdsOf(message: unknown): string[] {

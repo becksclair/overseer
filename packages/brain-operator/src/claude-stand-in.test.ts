@@ -430,13 +430,13 @@ type Asked = { lastUserText: string; dialogue: string[] };
 const givenLast = (requests: Asked[]) =>
   requests.findLast((request) => !isSummary(request.lastUserText))!.dialogue.join("\n");
 
-/** Claude reports a context of 40,000 tokens from now on. */
-const reportLong = (claude: ReturnType<typeof startAnthropicFixture>) =>
+/** Claude reports a context of this many tokens from now on. */
+const reportLong = (claude: ReturnType<typeof startAnthropicFixture>, input_tokens = 40_000) =>
   claude.editStream((events) =>
     events.map(([type, data]): SseEvent => {
       if (type !== "message_start") return [type, data];
       const message = data.message as object;
-      return [type, { message: { ...message, usage: { input_tokens: 40_000, output_tokens: 1 } } }];
+      return [type, { message: { ...message, usage: { input_tokens, output_tokens: 1 } } }];
     }),
   );
 
@@ -551,3 +551,19 @@ test.each([
     expect(dialogue.includes("user: The garden was quiet.")).toBe(!isCondensed);
   },
 );
+
+test("a chat longer than the window of the model in Claude's place is condensed by it in parts", async () => {
+  const { claude, codex, operator } = await setup(undefined, { compactAtTokens: 800_000 });
+  codex.answer((text) => (isSummary(text) ? "The garden, condensed." : undefined));
+  // Claude takes a million tokens, and the other model half of that.
+  reportLong(claude, 600_000);
+  await send(operator, "The garden was quiet. ".repeat(110_000));
+  claude.fail(...BAD_KEY);
+  expect(ended((await send(operator, "second")).seen)).toBe("completed");
+
+  const parts = codex.requests.filter(({ lastUserText }) => isSummary(lastUserText));
+  expect(parts.length).toBeGreaterThan(1);
+  for (const { lastUserText } of parts) expect(lastUserText.length / 4).toBeLessThan(500_000);
+  expect(codex.requests).toHaveLength(parts.length + 1);
+  expect(givenLast(codex.requests)).toContain("The garden, condensed.");
+});

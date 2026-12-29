@@ -333,6 +333,41 @@ describe("a result from outside", () => {
     expect(fixture.requests.at(-1)!.dialogue).toContain("assistant: It starts at half past seven.");
   });
 
+  test.each([
+    ["the daemon goes on", false],
+    ["it restarts", true],
+  ])("that a summary covers is not taken off what came after it (%s)", async (_, restarts) => {
+    const options = {
+      compaction: {
+        compactAtTokens: 32_000,
+        keepRecentTokens: 10,
+        summarize: async () => "The dinner, condensed.",
+      },
+    };
+    await restart(options);
+    fixture.countTokens(2);
+    fixture.answer(() => "Noted.");
+    more = " The garden was quiet again today.".repeat(2_100);
+    const callId = "call-1";
+    await read({ callId });
+    // The result was still there in full, and the summary for this one covers it.
+    const later = `And where? ${"I looked in the garden. ".repeat(2_100)}`;
+    const { dialogue } = await ask(later, undefined, { callId });
+    expect(dialogue.join("\n")).toContain("The dinner, condensed.");
+
+    // This one takes the results out, and has no answer that counts what is left.
+    fixture.refuseNext({ status: 400, error: { code: "invalid_prompt" } });
+    const controller = new AbortController();
+    const events = await operator.events(controller.signal);
+    await send("Who else comes?");
+    for await (const { kind } of events) if (kind === "failed") controller.abort();
+    if (restarts) await restart(options);
+
+    // With the last request there is no room for this one.
+    const next = await ask(`And then? ${"I looked again. ".repeat(2_000)}`);
+    expect(next.dialogue.join("\n")).not.toContain("And where?");
+  });
+
   test("does not change what the thread says it answered", async () => {
     await read();
     const asked = `prompt-${prompts}`;

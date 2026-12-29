@@ -69,7 +69,7 @@ export function startCodexSseFixture() {
   let held: string | undefined;
   let signed = false;
   let reported: Item | undefined;
-  let countsTokens = false;
+  let charsPerToken: number | undefined;
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
   let toolAnswer: string | undefined;
   let nextStep: (() => string | { name: string; args: string }[]) | undefined;
@@ -191,7 +191,7 @@ export function startCodexSseFixture() {
                     (lastUserText === "(no reply)" ? "" : `Echo: ${lastUserText}`),
                   signed,
                 );
-      const tokens = Math.ceil(JSON.stringify(input).length / 4);
+      const tokens = Math.ceil(JSON.stringify(input).length / (charsPerToken ?? 1));
       const pausing = pause.next();
       const end = events.findLastIndex((event) => event.type === "response.output_item.done");
       const hold = held === lastUserText;
@@ -204,7 +204,7 @@ export function startCodexSseFixture() {
               if (sent === end) await pausing?.();
               if (reported && event.type === "response.completed")
                 Object.assign(event.response as Item, reported);
-              if (countsTokens && event.type === "response.completed")
+              if (charsPerToken && event.type === "response.completed")
                 Object.assign(event.response as Item, {
                   usage: { input_tokens: tokens, output_tokens: 5, total_tokens: tokens + 5 },
                 });
@@ -315,8 +315,8 @@ export function startCodexSseFixture() {
       };
     },
     /** Reports as many tokens as a request is long, instead of hardly any. */
-    countTokens() {
-      countsTokens = true;
+    countTokens(perToken = 4) {
+      charsPerToken = perToken;
     },
     ...pause.controls,
     /** Resolves when a request arrives; each request resolves one waiter, in order. */
