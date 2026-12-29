@@ -3317,6 +3317,7 @@ export type HeardResult = {
 };
 
 type Judgement = Awaited<ReturnType<HeardJudge>>;
+type DayOfCall = (atMs: number | undefined, owner: UsageOwner | undefined) => string;
 export type HeardJudge = (
   input: {
     dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>;
@@ -3343,6 +3344,8 @@ export type HeardJudge = (
     isReplyDue?: boolean;
     /** By result, the turns of hers of which is asked whether it proves them wrong. */
     compare?: readonly (readonly number[])[];
+    /** When she last spoke in it, by the clock. Midnight can have passed since. */
+    saidAt?: number | undefined;
   },
   owner?: UsageOwner,
 ) => Promise<{
@@ -3733,31 +3736,34 @@ const shareOf = (those: readonly { share: number }[]) =>
   those.reduce((sum, { share }) => sum + share, 0);
 
 /**
- * How long the verdicts on results wait for those on a card or a rule. That on a card came 26 ms
- * after them in the middle and more than this in one of 28. Without one it stays open.
+ * How long the verdicts on results wait for those that are asked about besides. That on a card came
+ * 26 ms after them in the middle and more than this in one of 28. Without one it stays open.
  */
 const CARD_GRACE_MS = 300;
 
 /**
  * A judge backed by the Decisions API. After any failure nothing is known of any result. `today`
- * names the day where the user is: she says "tomorrow" where a question or a reminder has the date.
+ * names the day where the user is, at the time that she spoke or now: she says "tomorrow" where a
+ * question or a reminder has the date.
  *
  * What waits for the user on a card is asked about in a request of its own, at the same time. Next to
  * results it moved the verdicts on these, and one that is wrongly told is lost. So is word of a rule.
+ * What has a date is as well: told the day, the judge missed mistakes of hers about other results.
  */
 export function createHeardJudge({
   graceMs = CARD_GRACE_MS,
   ...options
-}: DecisionsOptions & { today: () => string; graceMs?: number }): HeardJudge {
+}: DecisionsOptions & { today: DayOfCall; graceMs?: number }): HeardJudge {
   const judge = heardJudgeOf(options);
   return async (input, owner) => {
     const places = [...input.results.keys()];
     const kindOf = (place: number) => {
-      const { waitsForUser, changesRule } = input.results[place]!;
+      const { waitsForUser, changesRule, hasDate } = input.results[place]!;
       if (waitsForUser) return "card";
-      return changesRule ? "rule" : "result";
+      if (changesRule) return "rule";
+      return hasDate ? "dated" : "result";
     };
-    const groups = (["result", "rule", "card"] as const)
+    const groups = (["result", "dated", "rule", "card"] as const)
       .map((kind) => places.filter((place) => kindOf(place) === kind))
       .filter((those) => those.length);
     if (groups.length < 2) return judge(input, owner);
@@ -3806,10 +3812,7 @@ export function createHeardJudge({
   };
 }
 
-function heardJudgeOf({
-  today,
-  ...options
-}: DecisionsOptions & { today: () => string }): HeardJudge {
+function heardJudgeOf({ today, ...options }: DecisionsOptions & { today: DayOfCall }): HeardJudge {
   return async (input, owner) => {
     const { dialogue, results, isSilent, isReplyDue } = input;
     const ofReply = isReplyDue ? [REPLY_QUESTION, ANSWER_FIRST_QUESTION] : [];
@@ -3941,7 +3944,12 @@ function heardJudgeOf({
             text: "A voice call between a user and their assistant, as it was transcribed. Words can be misheard and turns can be cut off.",
           },
           ...(results.some(({ askedByUser, hasDate }) => askedByUser || hasDate)
-            ? [{ role: "developer" as const, text: `The call is on ${today()}.` }]
+            ? [
+                {
+                  role: "developer" as const,
+                  text: `The call is on ${today(input.saidAt, owner)}.`,
+                },
+              ]
             : []),
           ...(results.length ? [{ role: "developer" as const, text: SETTLED }] : []),
           ...(results.some(({ changedSince }) => changedSince)

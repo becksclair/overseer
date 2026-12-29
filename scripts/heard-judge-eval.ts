@@ -87,7 +87,8 @@
  * of them as told. At recorded moments it had taken her for wrong 10 times in which she was right, and
  * does so 2 times with the day. Writing the hour in words instead, with or without the time zone, only
  * made it doubt other moments. Told the day for every result, the judge missed 7 of 30 other mistakes
- * of hers that it finds without it (6 moments of `added`, on five dates). So it is only told of these.
+ * of hers that it finds without it (6 moments of `added`, on five dates). So these are asked
+ * about in a request of their own, and only that has the day.
  *
  * In the `unseen` ones she told it before the moment begins. On a call the judge has read that turn
  * by then, and goes on asking only about what is still open.

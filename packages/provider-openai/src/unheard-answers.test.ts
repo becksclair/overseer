@@ -342,6 +342,7 @@ test("an answer passed over is with her before she replies to the next words, un
       unread: [[0, 1]],
       isSilent: false,
       compare: [[1]],
+      saidAt: expect.any(Number),
     },
   ]);
   c.owner(5_700, 6_000, "to me.");
@@ -6117,6 +6118,18 @@ test("what came in before the owner was known to be on the line stays out of it"
   expect(c.asked.map(read)).toEqual([[ROSES]]);
 });
 
+test("the judge learns when she spoke, however long after that it is asked", async () => {
+  const c = await call(() => "awaited");
+  await c.result(TULIPS, 1_000);
+  const before = Date.now();
+  c.she(2_000, 3_000, "They are red.");
+  const after = Date.now();
+  await longSilence();
+  expect(c.asked.map(read)).toEqual([[TULIPS]]);
+  expect(Date.now()).toBeGreaterThan(after);
+  expect(c.asked[0]!.saidAt).toBeWithin(before, after + 1);
+});
+
 test("a call without results asks no judge", async () => {
   const c = await call(() => "awaited");
   c.owner(0, 900, "Good morning.");
@@ -6203,6 +6216,10 @@ const KEPT_RULE = {
   text: "Done: saved as a standing rule: whole grain bread only.",
   changesRule: true,
 } as const;
+const SAVED_REMINDER = {
+  text: "Done: the reminder “Roses” was saved, and now it is due Monday, 8 June 2026 at 18:00.",
+  hasDate: true,
+} as const;
 
 test("a card that waits is known as one to the judge, also if its words are kept out", async () => {
   const c = await call(() => "awaited");
@@ -6223,7 +6240,7 @@ test("a card that waits is known as one to the judge, also if its words are kept
   ]);
 });
 
-test.each([OPEN_CARD, KEPT_RULE])(
+test.each([OPEN_CARD, KEPT_RULE, SAVED_REMINDER])(
   "what is asked about by itself is judged besides as many results as without it: %j",
   async (alone) => {
     const c = await call(() => "awaited");
@@ -6283,9 +6300,11 @@ async function askAsTheyLeave(
 }
 
 describe.each([
-  ["a card that waits", OPEN_CARD, "still waits for the user"],
-  ["word of a standing rule", KEPT_RULE, "holds for the future"],
-] as const)("%s, next to results", (_kind, single, question) => {
+  ["a card that waits", OPEN_CARD, "still waits for the user", "told"],
+  ["word of a standing rule", KEPT_RULE, "holds for the future", "told"],
+  // Only that request says what day it is.
+  ["a reminder with its date", SAVED_REMINDER, "The call is on Monday", "likely_told"],
+] as const)("%s, next to results", (_kind, single, words, settled) => {
   const pair = [{ text: TULIPS }, { text: ROSES }] as const;
 
   test("is asked about by itself, and leaves the request on them as it was", async () => {
@@ -6294,7 +6313,8 @@ describe.each([
     expect(without.judged.verdicts).toEqual(["likely_told", "likely_told"]);
     const alone = await askAsTheyLeave([single]);
     expect(alone.bodies).toHaveLength(1);
-    expect(alone.bodies[0]).toContain(question);
+    expect(alone.bodies[0]).toContain(words);
+    expect(without.bodies[0]).not.toContain(words);
     for (const at of [0, 1, 2]) {
       const { bodies, judged } = await askAsTheyLeave([
         ...pair.slice(0, at),
@@ -6302,9 +6322,9 @@ describe.each([
         ...pair.slice(at),
       ]);
       expect(bodies).toEqual([...without.bodies, ...alone.bodies]);
-      // This question is settled by a smaller share.
+      // The question about a card or a rule is settled by a smaller share.
       const verdicts = [...without.judged.verdicts];
-      verdicts.splice(at, 0, "told");
+      verdicts.splice(at, 0, settled);
       expect(judged.verdicts).toEqual(verdicts);
       expect([judged.mayAdd, judged.isLeaving]).toEqual([true, true]);
     }
@@ -6673,21 +6693,38 @@ describe("which turn settles a result", () => {
   };
 
   test("is read with the day of the call where a reminder says by its date when it is due", async () => {
-    const about =
-      'Done: the reminder "Roses" was saved, and now it is due Monday, 8 June 2026 at 18:00.';
-    const saved = forJudge({ about, sources: [], request: undefined, hasDate: true })!;
-    const { messages } = await settled({}, { results: [{ text: TULIPS }, saved] });
+    const { text: about, hasDate } = SAVED_REMINDER;
+    const saved = forJudge({ about, sources: [], request: undefined, hasDate })!;
+    const { messages } = await settled({}, { results: [saved], unread: [[2, 3]] });
     // She says "today at six".
     expect(messages).toContain("The call is on Monday, June 8, 2026.");
     expect(messages).toContain("8 June 2026 at 18:00");
     expect(messages).not.toContain("hasDate");
     // Of a private one it reads no date.
     const request = "Remind me of the roses";
-    expect(forJudge({ about, sources: "kept-out", request, hasDate: true })).toEqual({
+    expect(forJudge({ about, sources: "kept-out", request, hasDate })).toEqual({
       request,
       text: "(private)",
     });
     expect((await settled({})).messages).not.toContain("The call is on");
+  });
+
+  test("the day is that on which she spoke, where the owner on that call is", async () => {
+    const days: unknown[][] = [];
+    let sent = "";
+    await createHeardJudge({
+      apiKey: "fixture",
+      today: (...of) => (days.push(of), "Sunday, June 7, 2026"),
+      fetch: (async (_url, init) => {
+        sent = String(init?.body);
+        return Response.json({ answers: [] });
+      }) as typeof fetch,
+    })(
+      { ...asked(""), results: [SAVED_REMINDER], saidAt: 1_000 },
+      { voiceSessionId: "session", providerSessionId: "provider" },
+    );
+    expect(days).toEqual([[1_000, { voiceSessionId: "session", providerSessionId: "provider" }]]);
+    expect(sent).toContain("The call is on Sunday, June 7, 2026.");
   });
 
   test("is chosen among those that are new to it, and all of them are there to read", async () => {

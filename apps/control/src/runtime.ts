@@ -11235,7 +11235,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         id: `${commandId}:${doneKey(done)}:${done.nth}`,
         about: controlPrompts(sessionLocale(sessionId)).doneFact(what),
         ...(what.kind === "rule" && { changesRule: true }),
-        ...(what.kind === "reminder" && what.did !== "deleted" && { hasDate: true }),
+        ...(what.kind === "reminder" &&
+          what.did !== "deleted" &&
+          what.reminder.dueAt && { hasDate: true }),
         // As private as the result itself, which can say the same.
         sources: doneSources(done, sessionId),
         request: requestOf(commandId),
@@ -20087,6 +20089,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     openWork: workFor,
     doneWork: (sessionId: string, leg: string): string[] =>
       isOwnersSession(sessionId) ? doneWork({ ledger, service }, sessionId, leg) : [],
+    /** Where the owner on the call in this session is. */
+    callZone: (sessionId: string) =>
+      zoneOf(sessionId, openAiConnections.get(sessionId)?.callDevice),
     savedForCall,
     // The correction judge already knew rules and reminders on any owner session.
     keptForCall: (sessionId: string) =>

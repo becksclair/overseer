@@ -60,6 +60,11 @@ test("the owner's clock follows the device they last used", () => {
   expect(clock.today()).toBe("Thursday, December 24, 2026");
   clock.seenIn("America/New_York");
   expect(clock.today()).toBe("Wednesday, December 23, 2026");
+  // On a call that is somewhere else, and at a time that has passed.
+  expect(clock.today(undefined, "Europe/Madrid")).toBe("Thursday, December 24, 2026");
+  expect(clock.today(Date.now() - 60 * 60_000, "Europe/Madrid")).toBe(
+    "Wednesday, December 23, 2026",
+  );
 
   clock.seenIn("Asia/Tokyo");
   clock.seenIn(undefined);
