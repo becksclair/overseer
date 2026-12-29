@@ -8063,6 +8063,7 @@ export class OpenAiLiveGateway {
               fromBeforeToday,
               saved,
               result,
+              hasMoved,
             }) => ({
               fromBeforeToday,
               by,
@@ -8070,6 +8071,7 @@ export class OpenAiLiveGateway {
               state,
               questionIs,
               saved,
+              hasMoved,
               what: what && clip(what, limit, cutShort),
               question: question && clip(question, limit, cutShort),
               seconds: at === undefined ? undefined : secondsSince(at),

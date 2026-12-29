@@ -12,8 +12,11 @@ import { ASKED_BY_CALLER, tableExists } from "./main-conversation.ts";
 import type { ThreadOf } from "./operator-lanes.ts";
 import {
   allWork,
+  cardEnd,
+  cardsOfHelper,
   comesFrom,
   GOING_ON,
+  type HelperCard,
   isListed,
   isOpenRequest,
   keyOf,
@@ -660,7 +663,14 @@ const tasksOf = (database: Database, id: string): string[] =>
     .all(id)
     .map((task) => task.id);
 
-type Piece = WorkRecord & { work: Work };
+/** Something that was started for a request, or a card that one of its helpers put up. */
+type Piece = WorkRecord & { work: Work; card?: HelperCard };
+
+/** Whether a card asks for the same as another one: a message to them, or that action of an app. */
+const asksForSame = (one: HelperCard, other: HelperCard) =>
+  one.plugin === other.plugin &&
+  one.sendsMessage === other.sendsMessage &&
+  (one.sendsMessage ? one.to !== undefined && one.to === other.to : one.tool === other.tool);
 
 /**
  * Whether the request went on after this piece of its work had failed or was stopped, so that it does
@@ -669,13 +679,15 @@ type Piece = WorkRecord & { work: Work };
  * of it. If nobody wrote down when the piece was over, nothing is known to have come after it. Of one
  * that says what it did not do, the task can have told the owner just that. And a task only starts a
  * coding job. Nobody tells it how that ended, so its answer can still say that the job is under way.
+ * After a card, another one for the same also does. That is no sign for anything but a card.
  */
 function wasReplaced(database: Database, piece: Piece, pieces: readonly Piece[]): boolean {
-  const { work, endedAt, isUndone } = piece;
+  const { work, endedAt, isUndone, card } = piece;
   if (!endedAt) return false;
   return pieces.some(
     (other) =>
       other !== piece &&
+      (!other.card || (card && asksForSame(card, other.card))) &&
       (other.at >= endedAt ||
         (!isUndone &&
           !(work.kind === "coding" && other.work.kind === "task") &&
@@ -684,22 +696,42 @@ function wasReplaced(database: Database, piece: Piece, pieces: readonly Piece[])
   );
 }
 
+/** All that was started for a request, as far as there is a record of it, and how each of it stands. */
+function piecesOf(
+  database: Database,
+  id: string,
+  all: readonly Work[],
+  { isWaiting }: Live = {},
+): Piece[] {
+  const tasks = tasksOf(database, id);
+  const pieces: Piece[] = [];
+  for (const work of all) {
+    const record = readWork(database, work, { tasks, entry: id });
+    if (!record) continue;
+    const isAsking =
+      record.state === "working" && work.kind === "task" && isWaiting?.(work.sessionId, work.id);
+    pieces.push({ work, ...record, ...(isAsking && { state: "waiting" }) });
+    if (work.kind !== "helper") continue;
+    for (const card of cardsOfHelper(database, work.id, tasks))
+      pieces.push({
+        work,
+        card,
+        at: card.shownAt,
+        endedAt: card.settledAt,
+        state: cardEnd(card),
+      });
+  }
+  return pieces;
+}
+
 /** How a request stands now, by all that was started for it. */
 function standingOf(
   database: Database,
   id: string,
-  { isWaiting }: Live = {},
+  live?: Live,
 ): Pick<RequestEntry, "state" | "work" | "goingOn"> {
   const work = workOf(database, id);
-  const tasks = tasksOf(database, id);
-  const pieces = work.flatMap((one): Piece | [] => {
-    const record = readWork(database, one, { tasks, entry: id });
-    if (!record) return [];
-    const isAsking =
-      record.state === "working" && one.kind === "task" && isWaiting?.(one.sessionId, one.id);
-    return { work: one, ...record, ...(isAsking && { state: "waiting" }) };
-  });
-
+  const pieces = piecesOf(database, id, work, live);
   const goingOn = pieces.filter((piece) => piece.state && isOpenRequest(piece.state));
   const state = (): RequestState => {
     // What does it can go on for another request. Nothing that stops the rest ends a goal or a phone
@@ -900,6 +932,15 @@ export class RequestStore {
     if (!hasList(this.database)) return [];
     const work = workOf(this.database, id);
     return readResults(this.database, { entry: id, work, tasks: tasksOf(this.database, id) });
+  }
+
+  /** When each piece of it was over, as far as that is known, also each card of its helpers. */
+  ends(id: string): { by: Work; at: string; card: HelperCard | undefined }[] {
+    if (!hasList(this.database)) return [];
+    return piecesOf(this.database, id, workOf(this.database, id)).flatMap(
+      ({ work: by, state, endedAt: at, card }) =>
+        at && state && !isOpenRequest(state) ? { by, at, card } : [],
+    );
   }
 
   /** The request that the owner changed with words that were passed on to its task. */

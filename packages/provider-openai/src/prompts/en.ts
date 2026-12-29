@@ -819,6 +819,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       held: `${since}, held for later, not started`,
       ended: `ended${when}, its result has not reached you yet`,
       done: `done${when}`,
+      over: `over${when}, and how it went is not known here`,
       failed: `failed${when}`,
       cancelled: `cancelled${when}, so no result of it will come`,
       arriving: "word on this is reaching you now, and she has not heard it",
@@ -840,6 +841,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     step: (when, text) => `Latest step, begun ${when}: ${text}.`,
     saved: (text) => `As it is now: ${text}.`,
     result: (text) => `What came of it: ${text}.`,
+    resultBefore: (text) => `Before that, you were told: ${text}.`,
     unconfirmedJobs: (jobs) =>
       `Handed to a coding agent, and not known whether it is still being worked on: ${jobs}.`,
     fromBeforeToday: (count) => `${count} from before today`,
@@ -855,6 +857,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       held: "held for later",
       ended: "ended, with no word to you yet",
       done: "done",
+      over: "over",
       failed: "failed",
       cancelled: "cancelled",
       arriving: "with word reaching you now",

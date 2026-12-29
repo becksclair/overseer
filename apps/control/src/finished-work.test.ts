@@ -4,6 +4,7 @@ import type { Sources } from "@overseer/protocol";
 import type { OpenWork } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { reset } from "./main-conversation-fixture.ts";
+import { BRIEF } from "./requests-fixture.ts";
 import { workOfTask } from "./request-work.ts";
 import { noteWork } from "./requests.ts";
 import {
@@ -31,6 +32,9 @@ const DONE: OpenWork = {
   result: "Three files",
   sources: [],
 };
+
+/** What ended after the last that the call was told, which so does not say how it went. */
+const MOVED = { state: "over", hasMoved: true } as const;
 
 /** A call that asked for something, before that has ended. */
 async function called(sources: Sources = []) {
@@ -157,13 +161,12 @@ test("one that a helper is still at work for is not over, and its later answer i
     const run = results.begin(subagents.get("rest")!, { taskId: c.taskId });
     results.file(run, { outcome: "answered", decision: "Nine more" }, []);
     subagents.updateStatus("rest", "completed");
-    const { result: _, ...done } = DONE;
-    expect(c.finished()).toEqual([done]);
+    expect(c.finished()).toEqual([{ ...DONE, ...MOVED }]);
   }));
 
 test.each([
   ["from their mail, with that said", [MAIL], "Three files", [{ ...MAIL, isCarried: true }]],
-  ["that may not be named, without the words", "kept-out", undefined, []],
+  ["that may not be named, without the words or a word on how it went", "kept-out", undefined, []],
 ] satisfies [string, Sources, string | undefined, Sources][])(
   "the call is reminded of what came %s",
   async (_, sources, result, named) => {
@@ -171,14 +174,15 @@ test.each([
     try {
       await c.answers();
       const { result: __, ...done } = DONE;
-      expect(c.finished()).toEqual([{ ...done, ...(result && { result }), sources: named }]);
+      const { state } = result ? DONE : MOVED;
+      expect(c.finished()).toEqual([{ ...done, state, ...(result && { result }), sources: named }]);
       // The request can be of the screen, and then has no words of the owner's.
       c.ledger.database.run(
         `UPDATE command_receipts SET envelope_json =
            json_set(envelope_json, '$.requiresDesktopDispatch', json('true'))
          WHERE command_id = (SELECT command_id FROM delegations)`,
       );
-      expect(c.finished()).toEqual([{ state: "done", at: expect.any(Number), sources: [] }]);
+      expect(c.finished()).toEqual([{ state: "over", at: expect.any(Number), sources: [] }]);
     } finally {
       await c.close();
     }
@@ -208,9 +212,33 @@ test("a request that another task went on with is one line, with the last that t
     expect(c.finished()).toEqual([{ ...DONE, at, result: "Three files, nine folders" }]);
 
     database.run("DELETE FROM call_told WHERE pointer_id NOT LIKE ?", [`%${c.taskId}`]);
-    const { result: _, ...done } = DONE;
-    expect(c.finished()).toEqual([done]);
+    expect(c.finished()).toEqual([{ ...DONE, ...MOVED, at }]);
   }));
+
+test.each([
+  ["confirmed", "over"],
+  ["declined", "over"],
+  ["unanswered", "failed"],
+  ["cancelled", "cancelled"],
+] as const)(
+  "a phone call that ended as %s after the answer is not done by that answer",
+  (ended, state) =>
+    running(async (c) => {
+      c.ledger.phoneErrands.createErrand({
+        errandId: "vet",
+        originatingSessionId: SESSION,
+        venueName: "Vet",
+        normalizedPhone: "+34900111222",
+        goal: "Book a visit",
+        state: "active",
+        brief: { ...BRIEF, originatingTaskId: c.taskId },
+      });
+      await c.answers();
+      expect(c.finished()).toEqual([]);
+      c.ledger.phoneErrands.updateErrand("vet", { state: ended });
+      expect(c.finished()).toEqual([{ ...DONE, state, hasMoved: true }]);
+    }),
+);
 
 test("what somebody else asked for on the call is not on it", () =>
   running(async (c) => {

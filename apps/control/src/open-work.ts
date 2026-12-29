@@ -21,7 +21,7 @@ import type { ConversationReader } from "./conversation-reader.ts";
 import type { Ledger, TaskDispatch } from "./ledger.ts";
 import { asItIsNow } from "./made-now.ts";
 import { readableConversation } from "./main-conversation.ts";
-import { isOpenRequest, keyOf, type Work, workOfTask } from "./request-work.ts";
+import { isOpenRequest, isSameWork, keyOf, type Work, workOfTask } from "./request-work.ts";
 import type { AppNames } from "./requests.ts";
 import { requestState } from "./said-elsewhere.ts";
 import type { ControlService } from "./service.ts";
@@ -33,6 +33,7 @@ import {
   recordedSources,
 } from "./source-labels.ts";
 import { openCodingJobs, sessionsWithCodingJobs } from "./worker-jobs.ts";
+import { messageOutcome } from "./worker-results.ts";
 
 /** The ledger only knows that a coding job was handed over, and not whether its agent works on it. */
 const codingStates = {
@@ -181,7 +182,9 @@ export function doneWork(
 /**
  * What ended since the call with this connection began, of what the call was given word of, oldest
  * first. It can have been asked for on another one, as when its question was answered here. What it
- * has left, such as a reminder, is told as it is now. Of what a Reset cleared, no model gets to know.
+ * has left, such as a reminder, is told as it is now, and so is what came of a message that it put on
+ * a card, since the owner may have answered that long after. Of what a Reset cleared, no model gets
+ * to know.
  */
 export function finishedWork(
   sessionId: string,
@@ -192,6 +195,8 @@ export function finishedWork(
     appName: AppNames;
     /** When a call of this session began. */
     beganAt: (callId: string) => string | undefined;
+    /** Whether this call was given how a task ended, of its own session or of another one. */
+    knowsEnd: (task: { sessionId: string; taskId: string }) => boolean;
   },
 ): OpenWork[] {
   const { ledger, service } = options;
@@ -206,7 +211,7 @@ export function finishedWork(
   const told = tasksTold(database, { sessionId, callId }).filter(
     (task) => task.sessionId !== sessionId || !untold.has(task.taskId),
   );
-  const isTold = new Set(told.map((task) => keyOf(workOfTask(task))));
+  const isTold = new Set(told.filter(options.knowsEnd).map((task) => keyOf(workOfTask(task))));
 
   const ended = told
     .flatMap((task) => requestOf(ledger, task.sessionId, task.taskId) ?? [])
@@ -235,27 +240,46 @@ export function finishedWork(
     const isElsewhere = task.sessionId !== sessionId;
     const isNamed = mayName(options, task.sessionId, task, isElsewhere);
     const states = new Set(entries.map(({ state }) => state));
+    const { isKnown, movedAt, ...words } = cameOf(
+      entries.map(({ id }) => id),
+      isNamed,
+    );
     found.set(key, {
-      state: states.has("failed") ? "failed" : states.has("stopped") ? "cancelled" : "done",
-      at,
+      state: states.has("failed")
+        ? "failed"
+        : states.has("stopped")
+          ? "cancelled"
+          : isKnown
+            ? "done"
+            : "over",
+      at: Math.max(at, movedAt),
       sources: [],
-      ...(isNamed && { what: task.instruction, ...wordsOn(task.sessionId, entries) }),
+      ...(isNamed && { what: task.instruction, ...words }),
     });
   }
   return [...found.values()].toSorted((one, other) => one.at - other.at);
 
-  function lent(from: string, sources: Sources) {
+  function lentFrom(from: string, sources: Sources): Sources {
     return from === sessionId ? sources : lentSources(sources);
   }
 
-  /** What came of these, as far as all that is behind it is known and the call was told of it. */
-  function wordsOn(of: string, entries: readonly { id: string }[]) {
-    const ids = entries.map(({ id }) => id);
-    const sourcesOf = (work: Work): Sources => {
-      if (work.kind === "helper") return lent(of, helperWorkSources(database, of, work.id));
-      if (work.kind !== "task") return [];
-      return lent(work.sessionId, recordedSources(database, work.sessionId, work.id));
-    };
+  function sourcesOf(work: Work): Sources {
+    if (work.kind === "helper") {
+      const { voiceSessionId: from } = ledger.subagents.get(work.id) ?? {};
+      return from === undefined
+        ? "unknown"
+        : lentFrom(from, helperWorkSources(database, from, work.id));
+    }
+    if (work.kind !== "task") return [];
+    return lentFrom(work.sessionId, recordedSources(database, work.sessionId, work.id));
+  }
+
+  /**
+   * What came of these, as far as all that is behind it is known and the call was told of it. The
+   * record of a card says what came of that, whoever was told. `movedAt`: when something came of it
+   * after the last that the call was told. `isKnown`: whether this says how it ended.
+   */
+  function cameOf(ids: readonly string[], isNamed: boolean) {
     // Another request can have changed it since, and then what this call was told of it holds no more.
     const writers = [...requests.drawnOn(ids).values()].flat();
     const savedSources = joinSources(writers.map(sourcesOf));
@@ -264,25 +288,50 @@ export function finishedWork(
         work.kind !== "task" ||
         showsTask(options, work.sessionId, work.id, work.sessionId !== sessionId),
     );
-    const saved =
+    const made =
       isShown && areNamed(savedSources)
-        ? ids
-            .flatMap((id) => requests.made(id))
-            .map((made) => asItIsNow(made, options, false))
-            .join("\n")
-        : "";
+        ? ids.flatMap((id) => requests.made(id)).map((one) => asItIsNow(one, options, false))
+        : [];
+    // Nothing says whether the call was given what a worker found after its task had ended.
     const last = ids
       .flatMap((id) => requests.results(id))
       .toSorted((one, other) => one.at.localeCompare(other.at))
-      .at(-1);
-    // Nothing says whether the call was given what a worker found after its task had ended.
-    const isKnown = last?.by.kind === "task" && isTold.has(keyOf(last.by));
-    const resultSources = isKnown ? sourcesOf(last.by) : [];
-    const result = isKnown && areNamed(resultSources) ? last.text : "";
+      .findLast(({ by }) => by.kind === "task" && isTold.has(keyOf(by)));
+    const resultSources = last ? sourcesOf(last.by) : [];
+    const result = last && areNamed(resultSources) ? last.text : "";
+
+    const ends = ids.flatMap((id) => requests.ends(id));
+    const later = last ? ends.filter(({ by, at }) => at > last.at && !isSameWork(by, last.by)) : [];
+    const sent = ends
+      .toSorted((one, other) => one.at.localeCompare(other.at))
+      .flatMap((end) => {
+        const { by, card } = end;
+        // What the call was told already has one that went out before.
+        if (!card?.sendsMessage || (last && card.state === "done" && !later.includes(end)))
+          return [];
+        // The helper chose the words that name them.
+        const sources = card.to === undefined ? [] : sourcesOf(by);
+        const { to: _, ...unnamed } = card;
+        return areNamed(sources)
+          ? { text: messageOutcome(card, options.locale), sources }
+          : { text: messageOutcome(unnamed, options.locale), sources: [] };
+      });
+    const saved = [...new Set([...made, ...sent.map(({ text }) => text)])].join("\n");
+    const isKnown = later.length
+      ? later.some(({ card }) => card?.state === "done")
+      : isNamed && !!last && !!(result || saved);
     return {
       ...(saved && { saved }),
-      ...(result && { result }),
-      sources: asCarried(joinSources([saved ? savedSources : [], result ? resultSources : []])),
+      ...(result && { result, ...(later.length && { hasMoved: true }) }),
+      sources: asCarried(
+        joinSources([
+          made.length ? savedSources : [],
+          ...sent.map(({ sources }) => sources),
+          result ? resultSources : [],
+        ]),
+      ),
+      isKnown,
+      movedAt: Math.max(0, ...later.map(({ at }) => Date.parse(at))),
     };
   }
 }

@@ -528,7 +528,14 @@ import {
   type UseTool,
   whatStands,
 } from "./request-tools.ts";
-import { isOpenRequest, isSameWork, taskRow, type Work, workOfTask } from "./request-work.ts";
+import {
+  isOpenRequest,
+  isSameWork,
+  keyOf,
+  taskRow,
+  type Work,
+  workOfTask,
+} from "./request-work.ts";
 import { notePassing, noteReceipt, type RequestEntry, settlePassing } from "./requests.ts";
 import { OperatorSlot } from "./operator-slot.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
@@ -2907,6 +2914,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       string,
       { outcome: string; isKnown: boolean; isDropped?: boolean; isFoundHeard?: boolean }
     >;
+    /** The tasks of other sessions of which this call was given how they ended. */
+    endsGiven: Set<string>;
     lastKnownRegister?: "friendly" | "flirting" | "task" | "upset";
     endingReason?: string;
     sessionChannel?: SessionChannel;
@@ -5979,6 +5988,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       isMinor: true,
       // It can wait, and the chat can be withheld meanwhile. Without its words it may always go.
       isCurrent: () => isPrivate || !isPrivateNow(),
+      ...(isOver && {
+        onGiven: () => void connection.endsGiven.add(keyOf(workOfTask(task))),
+      }),
     });
   };
 
@@ -7615,6 +7627,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         outcome,
         isKnown: knownOn(id)?.isKnown ?? false,
       };
+      const nowKnown = () => {
+        known.isKnown = true;
+        if (request) connection.endsGiven.add(keyOf(workOfTask(request)));
+      };
       // Also once it was given again, after others had taken its place in the queue.
       const isPending = () => {
         const now = knownOn(id);
@@ -7656,7 +7672,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         follows,
         content: () => (isPending() ? forCall : ""),
         onSent() {
-          known.isKnown = true;
+          nowKnown();
           onGiven();
           follow();
         },
@@ -7688,7 +7704,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           isCurrent: isPending,
         });
         if (isNoted) {
-          known.isKnown = true;
+          nowKnown();
           follow();
         }
         return known.isKnown;
@@ -12976,6 +12992,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       watchNews: recoveringMediaConnection?.watchNews ?? new Set(),
                       newestNews: recoveringMediaConnection?.newestNews ?? new Map(),
                       endedWork: recoveringMediaConnection?.endedWork ?? new Map(),
+                      endsGiven: recoveringMediaConnection?.endsGiven ?? new Set(),
                       cardsNoted: recoveringMediaConnection?.cardsNoted ?? new Map(),
                       ...(recoveringMediaConnection?.lastKnownRegister
                         ? { lastKnownRegister: recoveringMediaConnection.lastKnownRegister }
@@ -15956,6 +15973,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           zone: options.ownerClock?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
           appName,
           beganAt: (callId) => callRecords.beganAt(sessionId, callId),
+          knowsEnd: (task) =>
+            task.sessionId === sessionId ||
+            openAiConnections.get(sessionId)?.endsGiven.has(keyOf(workOfTask(task))) === true,
         })
       : [];
 

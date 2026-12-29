@@ -102,9 +102,14 @@ async function asked({
   const { ledger, phone, work } = at;
   /** What the calls are given to say by themselves. */
   const told: { on: string; words: string | undefined }[] = [];
+  /** What the calls take only once this is over, as while the owner wants quiet. */
+  let untilTaken: Promise<void> | undefined;
+  type Note = { voiceSessionId: string; toSay?: () => string; onGiven?: () => void };
   Object.assign(at.calls, {
-    noteWatch({ voiceSessionId: on, toSay }: { voiceSessionId: string; toSay?: () => string }) {
+    noteWatch({ voiceSessionId: on, toSay, onGiven }: Note) {
       if (toSay) told.push({ on, words: toSay() });
+      if (untilTaken) void untilTaken.then(onGiven);
+      else onGiven?.();
       return true;
     },
   });
@@ -255,6 +260,12 @@ async function asked({
     matched,
     matches: (next: AnswerMatcher) => void (matchAnswer = next),
     told,
+    /** The calls take nothing of what they are to know until the function that this returns runs. */
+    holdNotes() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      untilTaken = promise;
+      return resolve;
+    },
     waiting,
     questionIds: () =>
       ledger.waitingForAnswer(lineSession).map(({ asked: { questionId } }) => questionId),
@@ -1245,6 +1256,20 @@ test("the call that gave the answer knows what ended with it, and the reminder a
   at.ledger.database.run("UPDATE routines SET title = 'Fetch the paint'");
   expect(next.finished()[0]!.saved).toContain("«Fetch the paint»");
   expect(next.open()).toEqual([]);
+});
+
+test("until the call that gave the answer was given the end, the list does not have what came of it", async () => {
+  const at = await asked();
+  const next = await at.ring();
+  const gives = at.holdNotes();
+  await next.asks("The dark green", [["save_reminder", PICK_UP], { says: "Green is ordered." }]);
+  await at.ended();
+  const saved = expect.stringContaining("Pick up the paint");
+  const over = { what: PAINT, state: "over" as const, at: expect.any(Number), saved, sources: [] };
+  expect(next.finished()).toEqual([over]);
+  gives();
+  await until(() => next.finished()[0]!.state === "done");
+  expect(next.finished()).toEqual([{ ...over, state: "done", result: "Green is ordered." }]);
 });
 
 test("a call that did not give the answer is not told of the end", async () => {

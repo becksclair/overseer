@@ -377,6 +377,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
       held: `${since}, guardado para más tarde, sin iniciar`,
       ended: `terminado${when}, el resultado todavía no te ha llegado`,
       done: `hecho${when}`,
+      over: `terminado${when}, y aquí no se sabe cómo fue`,
       failed: `falló${when}`,
       cancelled: `cancelado${when}, así que no llegará ningún resultado`,
       arriving: "te están llegando noticias de esto ahora, y ella no las ha oído",
@@ -402,6 +403,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     step: (when, text) => `Último paso, iniciado ${when}: ${text}.`,
     saved: (text) => `Cómo está ahora: ${text}.`,
     result: (text) => `Lo que salió de ello: ${text}.`,
+    resultBefore: (text) => `Antes de eso se te dijo: ${text}.`,
     unconfirmedJobs: (jobs) =>
       `Entregado a un agente de programación, sin que se sepa si sigue trabajando en ello: ${jobs}.`,
     fromBeforeToday: (count) => `${count} de antes de hoy`,
@@ -417,6 +419,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
       held: "guardados para más tarde",
       ended: "terminados, sin noticias para ti todavía",
       done: "hechos",
+      over: "terminados sin saber cómo",
       failed: "fallidos",
       cancelled: "cancelados",
       arriving: "con noticias que te están llegando",
