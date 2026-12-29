@@ -2187,7 +2187,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       () => {
         for (const { commandId, queued } of effortChoices.unsentReservations())
           if (queued) ledger.requeueTaskDispatch(commandId);
-          else ledger.appendTaskEvent(commandId, endedBeforeSend({ commandId }), "failed");
+          else ledger.appendTaskEvent(commandId, endedBeforeSend(commandId), "failed");
         // The choice is never asked about again.
         effortChoices.abandonUnsettled();
         return ledger.recoverTaskDispatches();
@@ -14269,7 +14269,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const prompt = await receipt(task.commandId);
       // More is sent only to a task whose prompt was accepted.
       if (prompt === "missing" && !followups.length && !reports.length && isActive(task)) {
-        append(task, endedBeforeSend(task), "failed");
+        append(task, endedBeforeSend(task.commandId), "failed");
         return slot.endTask(task);
       }
       if (prompt !== "accepted") return;
