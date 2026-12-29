@@ -106,8 +106,8 @@ test.each(["before her thread is made", "while her thread is made", "while she w
     release!();
     await ended();
 
-    expect(created.mock.calls.map((args) => args.at(-1))).toEqual([
-      { trustTier: "external_phone" },
+    expect(created.mock.calls.map((args) => args.at(-1))).toMatchObject([
+      { trustTier: "external_phone", personaId: "marta-public" },
     ]);
     // The line is over before she begins, so there is nothing for her to look up on it.
     const reads = moment === "while she works on it" ? READS : [];

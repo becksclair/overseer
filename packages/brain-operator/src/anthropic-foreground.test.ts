@@ -8,11 +8,11 @@ import {
 import { claudeBrainRoute, ownError } from "./anthropic-foreground.ts";
 import {
   BRAIN_FAILURES,
-  BrainOperatorManager,
   type BrainOperatorOptions,
   type BrainTranscriptRecord,
   cutRecords,
 } from "./index.ts";
+import { OwnersManager } from "./testing/owners-manager.ts";
 import { requestedModel } from "./requested-model.ts";
 import {
   FIXTURE_ANTHROPIC_KEY,
@@ -57,7 +57,7 @@ afterEach(async () => {
 async function setup(options: Partial<BrainOperatorOptions> = {}) {
   const fixture = startAnthropicFixture();
   const diagnostics: Record<string, unknown>[] = [];
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     systemPrompt: "Synthetic Claude Brain",
     anthropicKeyFile: await fixtureAnthropicCredentials(),
     anthropicTestBaseUrl: fixture.baseUrl,

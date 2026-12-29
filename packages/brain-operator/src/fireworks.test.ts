@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { BrainOperatorManager, type BrainUsageEvent } from "./index.ts";
+import { type BrainUsageEvent } from "./index.ts";
+import { OwnersManager } from "./testing/owners-manager.ts";
 import {
   FIREWORKS_CONTEXT_WINDOW,
   fireworksRoute,
@@ -21,7 +22,7 @@ test("a late checkpoint mismatch prevents delivery of earlier text and never ret
   const key = join(await freshTestDirectory("fireworks-checkpoint-"), "key");
   await writeFile(key, "fw_synthetic\n", { mode: 0o600 });
   const fixture = startCompletionsFixture();
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     systemPrompt: "Synthetic checkpoint test",
     fireworksKeyFile: key,
     fireworksTestBaseUrl: fixture.baseUrl,
@@ -127,7 +128,7 @@ test("a plain Brain question survives an overloaded router, and only that refusa
     if (status) return new Response("private refusal", { status });
   });
   const ask = async () => {
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       systemPrompt: "Synthetic overload test",
       fireworksKeyFile: key,
       fireworksTestBaseUrl: fixture.baseUrl,
@@ -205,7 +206,7 @@ test.each([
         saved = speed;
         receivedBodies.length = 0;
         const usage: BrainUsageEvent[] = [];
-        const manager = new BrainOperatorManager({
+        const manager = new OwnersManager({
           systemPrompt: "Synthetic usage test",
           fireworksKeyFile: key,
           fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
@@ -247,7 +248,7 @@ test("Fireworks sends each catalog-supported effort on the wire and rejects unsu
   const key = join(await freshTestDirectory("fireworks-efforts-"), "key");
   await writeFile(key, "fw_synthetic\n", { mode: 0o600 });
   const fixture = startCompletionsFixture();
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     systemPrompt: "Synthetic effort test",
     fireworksKeyFile: key,
     fireworksTestBaseUrl: fixture.baseUrl,
@@ -325,7 +326,7 @@ test("uploads named by reference open on demand, beside all of her tools", async
   const key = join(await freshTestDirectory("fireworks-uploads-"), "key");
   await writeFile(key, "fw_synthetic\n", { mode: 0o600 });
   const fixture = startCompletionsFixture();
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     systemPrompt: "Synthetic upload test",
     compaction: { enabled: false, compactAtTokens: limit },
     fireworksKeyFile: key,
@@ -389,6 +390,7 @@ test("uploads named by reference open on demand, beside all of her tools", async
     ])
       expect((await operator.dispatch(action, { uploads })).kind).toBe("rejected");
     const phone = await manager.create("phone", 1, operator.target.model, undefined, {
+      personaId: undefined,
       trustTier: "external_phone",
     });
     expect((await phone.dispatch(uploadPrompt("phone"), { uploads })).kind).toBe("rejected");
@@ -435,7 +437,7 @@ test("owner attachments reach only their own DeepSeek request, and only answers 
   await writeFile(key, "fw_synthetic\n", { mode: 0o600 });
   const fixture = startCompletionsFixture();
   const records: import("./index.ts").BrainTranscriptRecord[] = [];
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     systemPrompt: "Synthetic attachment test",
     compaction: { enabled: false, compactAtTokens: 8000 },
     fireworksKeyFile: key,
@@ -485,6 +487,7 @@ test("owner attachments reach only their own DeepSeek request, and only answers 
         "rejected",
       );
     const external = await manager.create("phone", 1, operator.target.model, undefined, {
+      personaId: undefined,
       trustTier: "external_phone",
     });
     expect((await external.dispatch(prompt)).kind).toBe("rejected");

@@ -260,6 +260,7 @@ import type {
   LiveAnalysisReadoutReady,
   LiveAnalysisSwapCancelled,
   LiveAnalysisTelemetryEvent,
+  Arrival,
   LiveCallStateSnapshot,
   LiveStandbyChange,
   TurnPlace,
@@ -319,7 +320,9 @@ import {
   isParkedQuestionId,
   newParkedQuestionId,
 } from "@overseer/protocol";
+import type { BrainOperatorManager } from "@overseer/brain-operator";
 import type {
+  AskedBy,
   LateBackground,
   OperatorAction,
   OperatorAttachment,
@@ -337,6 +340,7 @@ import type {
   OperatorUploads,
 } from "@overseer/operator-contract";
 import {
+  ASKED_IN_APP,
   operatorTargetSchema,
   idleAbortEventId,
   modelChoice,
@@ -665,6 +669,8 @@ type ActiveTask = TaskDispatch & {
   foregroundToolsClosed?: boolean;
   /** The original live call's binding, including its approval state and phone access ceiling. */
   voiceTools?: OperatorToolBinding;
+  /** What the call with somebody else that asked for it went by then. Its thread begins with that. */
+  externalPhone?: AskedBy["externalPhone"];
   /**
    * What the request itself was given, for the follow-up that finishes it. A restart of the daemon
    * leaves none.
@@ -1162,7 +1168,7 @@ export type OperatorRuntimeOptions = Omit<
     /** The effort that Settings has now for a model in the chat. */
     chatEffort?(model: string): string | undefined;
     /** What a Brain thread begins with to go on from another one. Without it, no model can change. */
-    continuedRecords?: ContinueRecords;
+    continuedRecords?: BrainOperatorManager["continuedRecords"];
   };
   t3Inspector?: T3ThreadWatcherOptions["inspector"];
   /** Optional plugin root override for loading bundled `skyphone` phone-call-only skills. */
@@ -1303,7 +1309,7 @@ export type OperatorRuntimeOptions = Omit<
         beforeTold?: () => void;
         onHeard?: (states: readonly HeardState[]) => void;
         onTold?: () => void;
-        onGiven?: (atMs?: number) => void;
+        onGiven?: (arrival: Arrival) => void;
       } & ({ sources?: undefined; outcomeKnownAt?: undefined } | ({ sources?: Sources } & Known)),
     ): Promise<"held_back" | "dropped" | void>;
     /** Whether results have to wait for the owner, also between two connections of a call. */
@@ -1365,7 +1371,7 @@ export type OperatorRuntimeOptions = Omit<
       isCurrent?: () => boolean;
       onPartial?: () => void;
       onSent?: () => void;
-      onPlaced?: (atMs: number) => void;
+      onGiven?: (arrival: Arrival) => void;
       voiceSessionId: string;
       providerSessionId: string;
       brief: string;
@@ -1956,6 +1962,8 @@ type DispatchStart = {
   stoppedMac?: true;
   /** It was to have the tools of a call that no longer has any right to them. */
   lacksCallTools?: boolean;
+  /** What the call with somebody else that asked for it went by then. */
+  externalPhone?: AskedBy["externalPhone"];
   /** What the call shared of the calendar when the request began, for one that goes on later. */
   callCalendar?: CallCalendarRead | undefined;
   foregroundTools?: {
@@ -2211,8 +2219,6 @@ type CallAmbient = BriefingCall & {
   slots: AmbientSlots;
   /** The results of background workers as she last got them. */
   results?: readonly ResultItem[];
-  /** The `answerId` of each of them, by its worker. */
-  resultIds?: Map<string, string>;
   /** Those that no answer held, by `answerId`. That stays so once a later request has them. */
   leftOut?: Set<string>;
   /** Those that the owner still has to hear of by themselves. */
@@ -2425,7 +2431,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ? sharedReceipt(commandId, commandId, "action")
           : sharedReceipt(commandId, taskCommandId, "task");
         if (shared) return undefined;
-        const operator = await options.operators.bind(target);
+        const stopped = ledger.taskDispatchForCommand(taskCommandId);
+        const operator = await options.operators.bind(
+          target,
+          stopped ? whoAsked(stopped) : ASKED_IN_APP,
+        );
         return operator.reconcile(commandId, {
           kind: "abort",
           commandId,
@@ -2520,11 +2530,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const { lane, recovered: task, resume } = line;
     const binding = ledger.operatorBinding(sessionId, lane);
     if (!binding) throw new Error(`Recovered session ${sessionId} has no operator binding`);
-    const operator = await options.operators.bind(targetFromBinding(binding));
+    const isRecovered = task?.sessionId === sessionId;
+    const operator = await options.operators.bind(
+      targetFromBinding(binding),
+      isRecovered ? whoAsked(task) : ASKED_IN_APP,
+    );
     const abort = new AbortController();
     // Work may have finished (or be mid-reply) while the daemon was down: replay its latest run.
     // An operator with durable receipts tells `recoverTask` the whole story instead.
-    const isTold = operator.durableReceipts && task?.sessionId === sessionId;
+    const isTold = operator.durableReceipts && isRecovered;
     const events = await operator.events(abort.signal, { resume: resume && !isTold });
     return { operator, events, abort };
   };
@@ -5018,18 +5032,61 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     read();
     return callCalendarRead(read, (version) => ambient?.slots.replaced(version) === true);
   };
-  const effectivePhonePersona = (
-    sessionId: string,
-    base: ReturnType<Ledger["personaSnapshot"]>,
-  ) => {
-    const trust = phoneTrustSessions.get(sessionId);
-    const unlockedPersonaId =
-      trust?.gate.authState === "owner_unlocked" ? trust.unlockedPersonaId : undefined;
-    return resolvePersonaOverride(
-      unlockedPersonaId ?? phoneCallMeta.get(sessionId)?.personaIdOverride,
-      base,
+  /** The persona on the phone line of a session, where that is not the session's own. */
+  const linePersonaId = (sessionId: string) => {
+    const line = phoneTrustSessions.get(sessionId);
+    return (
+      (line?.gate.authState === "owner_unlocked" ? line.unlockedPersonaId : undefined) ??
+      phoneCallMeta.get(sessionId)?.personaIdOverride
     );
   };
+  const effectivePhonePersona = (sessionId: string, base: ReturnType<Ledger["personaSnapshot"]>) =>
+    resolvePersonaOverride(linePersonaId(sessionId), base);
+  /**
+   * Supplies the surname-adjusted operator projection and SkyPhone call playbooks/context for
+   * `brainForegroundPrompt` on `external_phone` threads (which omit private owner rules).
+   */
+  function externalPhoneOperatorContext(sessionId: string) {
+    if (!isPhoneCallSessionId(sessionId) || sessionAuthState(sessionId) !== "external_public") {
+      return undefined;
+    }
+    const meta = phoneCallMeta.get(sessionId);
+    if (meta?.rehearsal === "venue")
+      return { operatorPromptOverride: restaurantInstructions, extraGuidance: "" };
+    const snapshot = resolvePersonaOverride(
+      meta?.personaIdOverride,
+      ledger.personaSnapshot(sessionId),
+    );
+    const phoneLine = ledger.phoneLineSettings();
+    const resolved = applyPhonePersonaSurname(snapshot, phoneLine);
+    const entry = phoneTrustSessions.get(sessionId);
+    const callDirection: PhoneCallDirection = meta?.callDirection ?? "inbound";
+    const allowOwnerEscalation = Boolean(
+      meta?.allowOwnerEscalation !== undefined
+        ? meta.allowOwnerEscalation
+        : entry?.allowOwnerEscalation || callDirection === "outbound",
+    );
+    const locale = personaCallLanguage(snapshot);
+    const contextBlock = buildPhoneCallContextBlock({
+      callDirection,
+      courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
+      canSaveToCalendar: canSaveToCalendar(sessionId),
+      outboundBrief: currentPhoneBrief(meta),
+      goalCall: isGoalCall(meta?.errandId ?? ""),
+      isWithheld: canHoldPassphrase(sessionId),
+      ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
+      locale,
+      allowOwnerEscalation,
+      timeZone: options.phoneTimeZone,
+    });
+    const skillsBlock = formatSkyphoneSkillsPrompt(meta?.skyphoneSkills ?? []);
+    return {
+      operatorPromptOverride: resolved.operatorPrompt,
+      extraGuidance: [contextBlock, skillsBlock, phoneOperatorLessons(callDirection, locale)]
+        .filter(Boolean)
+        .join("\n\n"),
+    };
+  }
   const sessionLocale = (sessionId: string): VoiceLocale | undefined => {
     try {
       const base = ledger.personaSnapshot(sessionId);
@@ -5952,8 +6009,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         outcomeKnownAt: outcomeKnownAt(claimed.sessionId, claimed.taskId, event.createdAt),
         onHeard,
         onTold: () => noteAnswerSaid(claimed.sessionId, claimed.taskId),
-        onGiven: (startMs) =>
-          jobAlerts.cameIn(event.eventId, { leg: claimed.providerSessionId, startMs }),
+        onGiven: (arrival) => jobAlerts.cameIn(event.eventId, arrival),
         ...(current && !current()
           ? { output: { status: "cancelled" } }
           : {
@@ -6612,11 +6668,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /**
    * Goes on with the models that the owner has picked in Settings, before what they ask for next
-   * begins. A thread keeps its model while something needs it. `isFromCall` if that comes from a call
-   * and uses the chat's thread.
+   * begins. `askedBy` is who asks for that. A thread keeps its model while something needs it.
+   * `isFromCall` if that comes from a call and uses the chat's thread.
    */
   const followSettings = (
     sessionId: string,
+    askedBy: AskedBy,
     lanes: readonly OperatorLane[],
     isFromCall = false,
   ): void => {
@@ -6636,8 +6693,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             : (pickedChat() ?? (isLent ? usualModel(sessionId, "chat") : undefined));
         if (!picked || (providerId === picked.instanceId && modelId === picked.model)) continue;
         if (isThreadHeld({ sessionId, lane }, threadGeneration)) continue;
-        if ("options" in picked) continueWith({ sessionId, lane }, threadGeneration, picked);
-        else changeBrainModel(sessionId, threadGeneration, picked);
+        if ("options" in picked)
+          continueWith({ sessionId, lane }, threadGeneration, picked, askedBy);
+        else changeBrainModel(sessionId, threadGeneration, picked, askedBy);
       } catch (error) {
         // The request goes on with the model from before.
         options.onError?.(error);
@@ -6711,6 +6769,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     sessionId: string,
     threadGeneration: number,
     choice: OperatorModelChoice,
+    askedBy: AskedBy,
   ): SessionModel => {
     const { brainChoices } = options.operators;
     const offered = brainChoices
@@ -6732,8 +6791,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ...modelChoice(model),
       effort: choice.effort,
       modelLabel: offered.model_label,
-      threadGeneration: continueWith({ sessionId, lane: "work" }, threadGeneration, model),
+      threadGeneration: continueWith({ sessionId, lane: "work" }, threadGeneration, model, askedBy),
     };
+  };
+
+  /** How a thread goes on from the records of another one, for who asks for what it does next. */
+  const continuedFor = (askedBy: AskedBy): ContinueRecords | undefined => {
+    const { continuedRecords } = options.operators;
+    return (
+      continuedRecords && ((records, threadId) => continuedRecords(records, threadId, askedBy))
+    );
   };
 
   /** Begins the thread of a lane that goes on with this model. Returns its generation. */
@@ -6741,12 +6808,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     { sessionId, lane }: ThreadOf,
     threadGeneration: number,
     model: OperatorModelSelection,
+    askedBy: AskedBy,
   ): number => {
-    const { continuedRecords } = options.operators;
-    if (!continuedRecords) throw new Error("This model is not available");
+    const continueRecords = continuedFor(askedBy);
+    if (!continueRecords) throw new Error("This model is not available");
     const begun = ledger.changeBrainModel(
       { sessionId, threadGeneration, lane },
-      continuedRecords,
+      continueRecords,
       (generation) => ({
         ...generation,
         opencodeSessionId: brainThreadId(sessionId, generation.threadGeneration),
@@ -6772,7 +6840,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const createThread = async (
     { sessionId, lane }: ThreadOf,
-    trustTier = sessionTrustTier(sessionId),
+    askedBy: AskedBy,
     /** A request from a call begins the chat's thread. */
     isLent = false,
   ): Promise<OperatorContract> => {
@@ -6786,20 +6854,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const callModel =
         options.businessCalls?.model(sessionId) ??
         (isLent ? usualModel(sessionId, "work") : undefined);
-      if (lane === "chat" && options.operators.continuedRecords)
-        ledger.shareHistoryWithChat(sessionId, options.operators.continuedRecords);
+      const continueRecords = continuedFor(askedBy);
+      if (lane === "chat" && continueRecords)
+        ledger.shareHistoryWithChat(sessionId, continueRecords);
       const operator = await options.operators.create(
         sessionId,
         generation.threadGeneration,
         callModel ?? askedModel(sessionId),
         settings.operator.runtime_mode,
-        trustTier !== "owner" || callModel || lane === "chat"
-          ? {
-              ...(trustTier !== "owner" && { trustTier }),
-              ...(callModel && { exact: true }),
-              ...(lane === "chat" && { lane }),
-            }
-          : undefined,
+        { ...askedBy, ...(callModel && { exact: true }), ...(lane === "chat" && { lane }) },
       );
       const discard = () =>
         options.operators.discard(operator).catch((error) => options.onError?.(error));
@@ -6829,7 +6892,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return creation;
   };
 
-  type ThreadTask = Pick<TaskDispatch, "sessionId" | "commandId" | "lane"> & { taskId?: string };
+  type ThreadTask = Pick<ActiveTask, "sessionId" | "commandId" | "lane" | "externalPhone"> & {
+    taskId?: string;
+  };
 
   /** Whether a call asked for this while its own lane was busy, so that the chat's thread answers. */
   const isLentTo = (task: ThreadTask): boolean =>
@@ -6837,19 +6902,35 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     task.taskId !== undefined &&
     ledger.delegationForTask(task.sessionId, task.taskId) !== null;
 
+  /**
+   * What the thread of a task begins with, as it was when they asked. The session no longer tells: a
+   * call is forgotten once it is over, and another one can be on the line by now.
+   */
+  function whoAsked({
+    sessionId,
+    commandId,
+    externalPhone,
+  }: Pick<ActiveTask, "sessionId" | "commandId" | "externalPhone">): AskedBy {
+    const isCallers = ledger.isAskedByCaller(commandId);
+    // Where the owner has a chat, the work is theirs too, and its thread refuses what callers say.
+    if (isCallers && ledger.operatorGeneration(sessionId, "chat")) return ASKED_IN_APP;
+    return {
+      trustTier: isCallers ? "external_phone" : "owner",
+      personaId: ledger.heardOnCall(commandId)?.personaId,
+      ...(externalPhone && { externalPhone }),
+    };
+  }
+
   /** The thread of the task's session and lane, created on its first use. */
   const sessionThread = async (task: ThreadTask): Promise<OperatorContract> => {
     const { sessionId } = task;
     const trustTier = taskTrustTier(task);
     ledger.assertSessionNotQuarantined(sessionId);
     const binding = ledger.operatorBinding(sessionId, task.lane);
-    // Where the owner has a chat, the work is theirs too, and its thread refuses what callers say.
-    if (!binding)
-      return createThread(
-        task,
-        ledger.operatorGeneration(sessionId, "chat") ? "owner" : trustTier,
-        isLentTo(task),
-      );
+    if (!binding) {
+      if (!mayTellThread(task)) throw new Error("Somebody else's phone call has this session");
+      return createThread(task, whoAsked(task), isLentTo(task));
+    }
     if (trustTier === "external_phone" && binding.agent !== "brain") {
       throw new Error("external_phone sessions require a Brain operator thread");
     }
@@ -6859,7 +6940,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (trustTier === "external_phone" && driverOf(target) !== "brain") {
       throw new Error("external_phone sessions require a Brain operator thread");
     }
-    const operator = await options.operators.bind(target);
+    const operator = await options.operators.bind(target, whoAsked(task));
     threadOperators.set(threadKey(task), operator);
     return operator;
   };
@@ -6987,6 +7068,23 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /**
+   * The chat's thread can change its model while a request that a call has put there waits. The
+   * request then has its rights in the present one, unless the conversation has started over.
+   */
+  const inItsThread = (
+    { sessionId, lane }: ThreadOf,
+    start: DispatchStart | undefined,
+  ): DispatchStart | undefined => {
+    const tools = start?.foregroundTools;
+    const now = ledger.operatorGeneration(sessionId, lane);
+    if (!tools || !now || !goesOnStill(ledger.database, sessionId, tools.scope.threadGeneration))
+      return start;
+    const { threadGeneration, contextEpoch } = now;
+    const scope = { ...tools.scope, threadGeneration, contextEpoch };
+    return { ...start, foregroundTools: { ...tools, scope } };
+  };
+
+  /**
    * What a held request's turn starts with, or undefined while its owner is not there for it. One
    * typed on a phone or tablet runs while they are away. One typed on the desktop waits for it,
    * because its tools are chosen at the start. A phone call in the same conversation is not its
@@ -6995,7 +7093,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const heldRequest = (task: TaskDispatch): DispatchStart | undefined => {
     if (!task.needsOwner) {
       if (!mayTellThread(task)) return;
-      return startsLater.get(task.commandId)?.() ?? startFromRecord(task);
+      return inItsThread(task, startsLater.get(task.commandId)?.()) ?? startFromRecord(task);
     }
     if (
       !ledger.actionSession(task.sessionId)?.deviceId &&
@@ -7178,7 +7276,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * Whether `task` may be spoken of in its session's thread. While somebody else's phone call has the
    * session, only what the caller asked for may be.
    */
-  const mayTellThread = ({ sessionId, commandId }: TaskDispatch) =>
+  const mayTellThread = ({ sessionId, commandId }: Pick<TaskDispatch, "sessionId" | "commandId">) =>
     isOwnersSession(sessionId) || ledger.isAskedByCaller(commandId);
 
   /**
@@ -8233,6 +8331,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       stoppedMac,
       foregroundTools,
       lacksCallTools,
+      externalPhone,
       callCalendar = calendarForRequest(pending.sessionId),
     }: DispatchStart = {},
   ) => {
@@ -8249,6 +8348,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ? queueLedgerAccess(claim, lineOf[pending.lane].queueHead?.id)
         : claim();
     if (!claimed) return;
+    claimed.externalPhone = externalPhone;
     // A Cancel that could not be saved as its end still means that it is never sent.
     claimed.cancelledBy = ledger.cancelRequestOf(claimed.sessionId, claimed.taskId);
     claimed.start = { foregroundTools, callCalendar };
@@ -11715,7 +11815,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               throw new Error("Change the effort in Settings");
             if (sessionTrustTier(sessionId) !== "owner" || isPhoneCallSessionId(sessionId))
               throw new Error("Only the session owner can change the model");
-            return changeBrainModel(sessionId, generation.threadGeneration, choice);
+            return changeBrainModel(sessionId, generation.threadGeneration, choice, ASKED_IN_APP);
           }
           const capability = brainCapabilitiesFor(current.instanceId, current.model);
           const efforts = capability.effort?.values.map(String) ?? [];
@@ -11740,7 +11840,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
         const target = binding
           ? targetFromBinding(binding)
-          : (await createThread({ sessionId, lane: "work" })).target;
+          : (
+              await createThread(
+                { sessionId, lane: "work" },
+                { trustTier: sessionTrustTier(sessionId), personaId: undefined },
+              )
+            ).target;
         if (driverOf(target) === "brain") return modelChoice(target.model);
         if (!options.operators.threadModel) throw new Error("No configurable operator thread");
         return options.operators.threadModel(target.threadId, choice);
@@ -15432,7 +15537,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   function movesWithSettings({ task, threadGeneration }: QueueHead): boolean {
     const { sessionId } = task;
-    service.followSettings(sessionId, ["chat"], isLentTo(task));
+    service.followSettings(sessionId, whoAsked(task), ["chat"], isLentTo(task));
     return ledger.operatorGeneration(sessionId, "chat")?.threadGeneration !== threadGeneration;
   }
 
@@ -15865,6 +15970,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           request?.callbackState === "waiting_terminal" &&
           request.providerSessionId === providerSessionId,
       )?.providerCallId;
+
+  /** Whether they hung up while their words were matched. These are then their last on that call. */
+  const hasHungUp = ({ afterHangUp, providerSessionId }: FunctionCall) =>
+    !afterHangUp && hungUpCalls.get(providerSessionId)?.goesOn === false;
+  /** The same words with what they were found to answer beside, so that nothing is matched again. */
+  const matchedLast = (call: FunctionCall, found: Answers | undefined): FunctionCall => {
+    const questionIds = found?.asked.map(({ question }) => question!.requestId) ?? [];
+    const answers = { questionIds, asksMore: true };
+    return { ...call, afterHangUp: true, askedThen: questionIds, answers };
+  };
 
   /** For words that ask for nothing else. They can have come again while they were matched. */
   const answerOnCall = async (call: FunctionCall, answers: Answers) => {
@@ -17052,8 +17167,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         // A recap that says it is unknown is told as at the start of a call.
         const isUnrecorded = !withdraws && source === "episodes" && found === "unknown";
         const results = source === "results" && !withdraws ? items : [];
-        const cameIn = (startMs?: number) =>
-          noteResultsCameIn(ambient, results, { leg: providerSessionId, startMs });
         const sources = isUnrecorded ? [] : found;
         options.openAiRealtime?.addBackground?.({
           voiceSessionId: sessionId,
@@ -17096,11 +17209,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             return false;
           },
           onPartial: message.onPartial,
-          onSent() {
-            message.onSent();
-            cameIn();
-          },
-          onPlaced: cameIn,
+          onSent: message.onSent,
+          onGiven: (arrival) => noteResultsCameIn(results, arrival),
         });
       },
       onDelivered() {
@@ -17271,7 +17381,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       pruneAmbient(ambient);
       noteWorkerResults(ambient);
       const { providerSessionId: leg } = connection;
-      noteResultsCameIn(ambient, included.get("results") ?? [], { leg, startMs: 0 });
+      noteResultsCameIn(included.get("results") ?? [], { leg, startMs: 0 });
     }
     // The startup context has the time, but not how long is left until each plan.
     if (ambient && androidCallIntents.get(ambient.sessionId)?.calendar) ambient.clockAtMs = 0;
@@ -17390,9 +17500,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ...(results && { isCurrent: () => canPeekContext(sessionId) }),
     });
     ambient.results = state.items;
-    const ids = (ambient.resultIds ??= new Map());
-    for (const result of results ?? [])
-      if (!keptAsTold.has(result.handle)) ids.set(result.handle, answerId(result));
     ambient.openResults = new Set(open.map(({ id }) => id));
     slots.update(state);
     if (call)
@@ -17405,14 +17512,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /** The call was given these results of workers. */
   function noteResultsCameIn(
-    { resultIds }: CallAmbient,
-    results: readonly Pick<ResultItem, "key">[],
-    arrival: Parameters<typeof jobAlerts.cameIn>[1],
+    results: readonly Pick<ResultItem, "key" | "answerId">[],
+    arrival: Arrival,
   ) {
-    for (const { key } of results) {
-      const id = resultIds?.get(key);
-      if (id) jobAlerts.cameIn(id, arrival);
-    }
+    for (const { answerId: id } of results) if (id) jobAlerts.cameIn(id, arrival);
   }
 
   /** What no answer on this call holds is followed by itself until the owner has heard it. */
@@ -18673,6 +18776,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ? await answersOf(connection, call, asking, () => sanitizedInstruction)
         : undefined;
       if (found && !found.asksMore) return answerOnCall(call, found);
+      if (asking.length > 0 && hasHungUp(call)) return handleLastWords(matchedLast(call, found));
       if (found) {
         // What else they ask for is for neither that work nor the one that runs now.
         const askedThen = found.asked.map(({ question }) => question!.requestId);
@@ -18962,12 +19066,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             )
           : instruction;
     const { voiceSessionId, providerSessionId, instruction: words } = call;
+    // Settled before anything is awaited: from here on the call can end, and another one can begin.
+    const personaId = call.afterHangUp
+      ? hungUpCalls.get(providerSessionId)?.line?.unlockedPersonaId
+      : linePersonaId(voiceSessionId);
+    const externalPhone = externalPhoneSession
+      ? externalPhoneOperatorContext(voiceSessionId)
+      : undefined;
     const asking = externalPhoneSession ? [] : mayAnswer(call);
     if (!asking) return;
     const answers = asking.length
       ? await answersOf(connection, call, asking, () => sanitized(words))
       : undefined;
     if (answers && !answers.asksMore) return answerOnCall(call, answers);
+    if (asking.length > 0 && hasHungUp(call))
+      return handleLastWords(matchedLast(call, answers), comesAfter);
     // There is one operator for everybody. A caller does not wait for other work, which may need the
     // owner first, and hears nothing of it: their request goes to the owner as a message.
     const isCaller = externalPhoneSession && connection.callerNumber !== undefined;
@@ -19049,7 +19162,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
     };
     const lane = ownerLine && canUseChatBesideWork(voiceSessionId) ? "chat" : "work";
-    if (lane === "chat") service.followSettings(voiceSessionId, [lane], true);
+    if (lane === "chat")
+      service.followSettings(voiceSessionId, { trustTier: "owner", personaId }, [lane], true);
     const line = lineOf[lane];
     // What they stopped can still be ending, for example while an approved message goes out.
     const isEndingStopped =
@@ -19100,7 +19214,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           lane,
           queued: isPassedOn || isHeld,
           afterHiddenQuestion: call.afterHiddenQuestion,
-          heard: heardOn(call),
+          heard: { ...heardOn(call), ...(personaId && { personaId }) },
         },
       );
     const settled = answers && settleAnswers(answers, commit);
@@ -19141,6 +19255,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const start = (): DispatchStart => ({
       promised: call.promised,
       stoppedMac: call.stoppedMac,
+      externalPhone,
       lacksCallTools:
         isHeld &&
         !!toolContext &&
@@ -20074,51 +20189,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         },
       };
     },
-    /**
-     * Supplies the surname-adjusted operator projection and SkyPhone call playbooks/context for
-     * `brainForegroundPrompt` on `external_phone` threads (which omit private owner rules).
-     */
-    externalPhoneOperatorContext(sessionId: string) {
-      if (!isPhoneCallSessionId(sessionId) || sessionAuthState(sessionId) !== "external_public") {
-        return undefined;
-      }
-      const meta = phoneCallMeta.get(sessionId);
-      if (meta?.rehearsal === "venue")
-        return { operatorPromptOverride: restaurantInstructions, extraGuidance: "" };
-      const snapshot = resolvePersonaOverride(
-        meta?.personaIdOverride,
-        ledger.personaSnapshot(sessionId),
-      );
-      const phoneLine = ledger.phoneLineSettings();
-      const resolved = applyPhonePersonaSurname(snapshot, phoneLine);
-      const entry = phoneTrustSessions.get(sessionId);
-      const callDirection: PhoneCallDirection = meta?.callDirection ?? "inbound";
-      const allowOwnerEscalation = Boolean(
-        meta?.allowOwnerEscalation !== undefined
-          ? meta.allowOwnerEscalation
-          : entry?.allowOwnerEscalation || callDirection === "outbound",
-      );
-      const locale = personaCallLanguage(snapshot);
-      const contextBlock = buildPhoneCallContextBlock({
-        callDirection,
-        courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
-        canSaveToCalendar: canSaveToCalendar(sessionId),
-        outboundBrief: currentPhoneBrief(meta),
-        goalCall: isGoalCall(meta?.errandId ?? ""),
-        isWithheld: canHoldPassphrase(sessionId),
-        ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
-        locale,
-        allowOwnerEscalation,
-        timeZone: options.phoneTimeZone,
-      });
-      const skillsBlock = formatSkyphoneSkillsPrompt(meta?.skyphoneSkills ?? []);
-      return {
-        operatorPromptOverride: resolved.operatorPrompt,
-        extraGuidance: [contextBlock, skillsBlock, phoneOperatorLessons(callDirection, locale)]
-          .filter(Boolean)
-          .join("\n\n"),
-      };
-    },
+    externalPhoneOperatorContext,
     /** Async phone-turn transcript recording that scrubs any passphrase material before persistence/publish. */
     async recordPhoneTurn(turn: {
       voiceSessionId: string;

@@ -1089,3 +1089,25 @@ test.each(["delegate_to_operator", "steer_operator"] as const)(
     expect(calls.outputs.map(({ output }) => output)).toContainEqual({ status: "answered" });
   },
 );
+
+test("what they ask for as they hang up still has its tools if it was being matched", async () => {
+  const matching = Promise.withResolvers<void>();
+  const isMatched = Promise.withResolvers<void>();
+  const call = await onCall({
+    async matchAnswer() {
+      matching.resolve();
+      await isMatched.promise;
+      return { answered: [] };
+    },
+  });
+  const paint = await call.asked("Order the paint for the shed", COLOUR);
+  const last = call.say("What is left for today?", [["list_reminders"], { says: "Nothing." }]);
+  await matching.promise;
+  await call.hangUp();
+  isMatched.resolve();
+  const { taskId } = await last;
+  await until(() => call.endOf(taskId), "the result");
+  expect(call.endOf(taskId)).toMatchObject({ payload: { summary: "Nothing." } });
+  expect(call.requests.at(-1)!.text).toContain('source=\\\"reminders\\\"');
+  expect(call.endOf(paint.taskId)).toBeUndefined();
+});

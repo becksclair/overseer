@@ -18,7 +18,6 @@ import {
   selectCut,
 } from "./compaction.ts";
 import {
-  BrainOperatorManager,
   COMPACTION_SYSTEM_PROMPT,
   FIREWORKS_BRAIN_MODEL,
   FIREWORKS_PROVIDER,
@@ -26,6 +25,7 @@ import {
   type BrainTranscriptRecord,
   type BrainTranscripts,
 } from "./index.ts";
+import { OwnersManager } from "./testing/owners-manager.ts";
 import { operatorModelSelectionSchema } from "@overseer/operator-contract";
 
 describe("effectiveCompactionThresholds", () => {
@@ -516,7 +516,7 @@ describe("COMPACTION_SYSTEM_PROMPT and onCompacted hook", () => {
     const compactedEvents: BrainCompactionEvent[] = [];
     const summaryText = "Active pointer ptr_abc123456789 (waiting): finish Wave 3 tests.";
 
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       systemPrompt: "Compaction hook test",
       fireworksKeyFile: keyFile,
       fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
@@ -622,7 +622,7 @@ describe("COMPACTION_SYSTEM_PROMPT and onCompacted hook", () => {
     cleanups.push(() => server.stop(true));
 
     const transcripts = createMemoryTranscripts();
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       systemPrompt: "Pointer trust hygiene test",
       fireworksKeyFile: keyFile,
       fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
@@ -743,7 +743,7 @@ describe("COMPACTION_SYSTEM_PROMPT and onCompacted hook", () => {
 
     const transcripts = createMemoryTranscripts();
     let observerCalls = 0;
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       systemPrompt: "Async compaction hook test",
       fireworksKeyFile: keyFile,
       fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
@@ -855,7 +855,7 @@ describe("COMPACTION_SYSTEM_PROMPT and onCompacted hook", () => {
     cleanups.push(() => server.stop(true));
 
     const transcripts = createMemoryTranscripts();
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       systemPrompt: "Capture exclusion consistency test",
       fireworksKeyFile: keyFile,
       fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,

@@ -1,4 +1,5 @@
 import type {
+  AskedBy,
   OperatorAction,
   OperatorContract,
   OperatorDispatchContext,
@@ -12,7 +13,6 @@ import type {
   OperatorThreadMode,
   OperatorToolBinding,
 } from "@overseer/operator-contract";
-import type { TrustTier } from "@overseer/protocol";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import { z } from "zod";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
@@ -52,7 +52,7 @@ export class RecordingOperatorManager implements OperatorManagerContract {
     threadGeneration: number;
     model: OperatorModelSelection;
     runtimeMode: OperatorThreadMode;
-    options?: { trustTier?: TrustTier };
+    options?: Partial<AskedBy>;
   }> = [];
   readonly operators: RecordingOperator[] = [];
 
@@ -61,7 +61,7 @@ export class RecordingOperatorManager implements OperatorManagerContract {
     threadGeneration: number,
     model: OperatorModelSelection,
     runtimeMode: OperatorThreadMode,
-    options?: { trustTier?: TrustTier },
+    options?: Partial<AskedBy>,
   ): Promise<OperatorContract> {
     this.created.push({
       voiceSessionId,

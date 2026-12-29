@@ -1,6 +1,7 @@
 /** What the Brain read from outside stays in full only while the request or the call lasts. */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
+import { OwnersManager } from "@overseer/brain-operator/testing/owners-manager";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import type { OperatorContract, OperatorToolBinding } from "@overseer/operator-contract";
 import type { SourceLabel } from "@overseer/protocol";
@@ -20,7 +21,7 @@ const MODEL = { instanceId: BRAIN_PROVIDER, model: "gpt-6.1-terra", options: [] 
 let ledger: Ledger;
 let fixture: ReturnType<typeof startCodexSseFixture>;
 let credentialsFile: string;
-let brain: BrainOperatorManager;
+let brain: OwnersManager;
 let operator: OperatorContract;
 let prompts: number;
 /** What the chat says after `TEXT`. */
@@ -30,7 +31,7 @@ let untrusted: (readonly string[] | undefined)[];
 
 type Options = Partial<ConstructorParameters<typeof BrainOperatorManager>[0]>;
 const open = async (options: Options = {}) => {
-  brain = new BrainOperatorManager({
+  brain = new OwnersManager({
     credentialsFile,
     systemPrompt: "Be brief.",
     baseUrl: fixture.baseUrl,

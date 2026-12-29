@@ -10,7 +10,8 @@ import {
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { CLAUDE_FAILURES, waitForClaude } from "./anthropic-foreground.ts";
-import { BrainOperatorManager, type CompactionConfig } from "./index.ts";
+import { type CompactionConfig } from "./index.ts";
+import { OwnersManager } from "./testing/owners-manager.ts";
 import {
   fixtureAnthropicCredentials,
   startAnthropicFixture,
@@ -50,7 +51,7 @@ async function setup(usual: OperatorModelSelection = USUAL, compaction?: Compact
   const claude = startAnthropicFixture();
   const codex = startCodexSseFixture();
   const keyFile = await fixtureAnthropicCredentials();
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     systemPrompt: "Synthetic chat",
     credentialsFile: await fixtureCredentials(),
     baseUrl: codex.baseUrl,

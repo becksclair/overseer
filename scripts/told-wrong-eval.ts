@@ -71,7 +71,7 @@ if (import.meta.main) {
             text,
             ...(who === "over" && { isTalkedOver: true }),
             ...(who === "bye" && { isGoodbye: true }),
-            ...(place > goodbye && { isAfterGoodbye: true }),
+            ...(goodbye >= 0 && place > goodbye && { isAfterGoodbye: true }),
           };
         });
         const turns = call.filter((step) => "text" in step);

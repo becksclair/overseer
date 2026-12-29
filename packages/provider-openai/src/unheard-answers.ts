@@ -14,6 +14,9 @@ export function precedingOwner<
 /** What one side was heard to say, as Live timed it. */
 export type Utterance = { role: "user" | "assistant"; startMs: number; endMs: number };
 
+/** Where something reached a call: on which of its connections, and when on the clock of that. */
+export type Arrival = { leg: string; startMs?: number };
+
 /** One of the last results she was given, as a compaction restates it. */
 export type KeptResult = {
   text: string;
@@ -179,11 +182,8 @@ export type UnheardAnswer = {
   /** It asks them something, or is about a question that still waits for its answer. */
   isQuestion?: boolean;
   result?: KeptResult;
-  /**
-   * Called each time that it goes out to her, and again once Live says where it put that on the clock
-   * of the call.
-   */
-  onGiven?: ((atMs?: number) => void) | undefined;
+  /** Called each time that it goes out to her, and again once Live says where it put that. */
+  onGiven?: ((arrival: Arrival) => void) | undefined;
   /** When it was sent to her, on whichever connection of the call. */
   sentAt?: number;
   /** Where Live put it on the session clock. Without that it has not reached her yet. */
