@@ -518,6 +518,7 @@ import {
   createFastmailCourierEmailSource,
   VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
 } from "./courier-delivery-matcher.ts";
+import { normalizeSpokenTokens } from "./phone-line-passphrase.ts";
 import {
   createPhoneTrustGate,
   redactLockedPhoneTranscriptSync,
@@ -17503,6 +17504,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     hiddenBefore?: TurnPlace;
     heardFrom?: number;
     sources?: Sources;
+    whileLocked?: true;
   }): Promise<void> => {
     if (turn.analysis) return Promise.resolve();
     // Snapshot the gate and locked state synchronously at enqueue time so unregister or unlock
@@ -17510,7 +17512,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const capturedEntry =
       phoneTrustSessions.get(turn.voiceSessionId) ??
       lastLine(turn.voiceSessionId, turn.providerSessionId);
-    const lockedAtEnqueue = sessionAuthState(turn.voiceSessionId) === "owner_locked";
+    const isLineLocked = sessionAuthState(turn.voiceSessionId) === "owner_locked";
+    // A turn can begin on the locked line and end once it is open.
+    const lockedAtEnqueue = isLineLocked || turn.whileLocked === true;
     const externalAtEnqueue = sessionTrustTier(turn.voiceSessionId) !== "owner";
     const prior =
       phoneTurnQueues.get(turn.voiceSessionId) ?? capturedEntry?.saving ?? Promise.resolve();
@@ -17593,6 +17597,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return;
       } else if (lockedAtEnqueue || !capturedEntry) {
         sanitizedText = REDACTED_PASSPHRASE_MARKER;
+        // They can have asked for something as the line opened, and nobody acts on it.
+        if (capturedEntry && !isLineLocked && turn.role === "user") {
+          const rest = await capturedEntry.gate.sanitizeTranscript(turn.text);
+          if (normalizeSpokenTokens(rest.replaceAll(REDACTED_PASSPHRASE_MARKER, " ")).length)
+            jobAlerts.spokeWhileUnlocking(turn.voiceSessionId, turnId);
+        }
       } else {
         sanitizedText = await capturedEntry.gate.sanitizeTranscript(turn.text);
       }
@@ -18271,6 +18281,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       hiddenBefore?: TurnPlace;
       heardFrom?: number;
       sources?: Sources;
+      whileLocked?: true;
     }) {
       const connection = openAiConnections.get(turn.voiceSessionId);
       if (connection) connection.lastTurnAtMs = Date.now();

@@ -248,7 +248,7 @@ describe("phone call recording policy", () => {
 });
 
 describe("phone_call owner_locked privacy", () => {
-  test("redacts locked user diagnostics/dialogue, suppresses judges, and scrubs assistant echoes", async () => {
+  test("redacts locked user diagnostics/dialogue, suppresses judges, and keeps no assistant echo", async () => {
     const rawUser = "My passphrase is amber falcon.";
     const rawAssistantEcho = "I heard amber falcon.";
     let classifyCalls = 0;
@@ -318,7 +318,7 @@ describe("phone_call owner_locked privacy", () => {
 
       expect(
         ctx.gateway.recentDialogue("sess-phone").find((turn) => turn.role === "assistant")?.text,
-      ).toBe(rawAssistantEcho);
+      ).toBe("[REDACTED_PASSPHRASE]");
       expect(
         ctx.gateway.scrubDialogueTurn("sess-phone", 1_000, "[REDACTED_PASSPHRASE]", "assistant"),
       ).toBe(true);

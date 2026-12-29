@@ -39,6 +39,7 @@ import {
   formatOpenAiLiveVoice,
   holdsOutsideText,
   joinSources,
+  REDACTED_PASSPHRASE_MARKER,
   resolveVoiceLocale,
   type OPENAI_WEBRTC_DATA_CHANNEL_ID,
   type ContextSnapshot,
@@ -432,6 +433,11 @@ export type LiveTurn = {
   heardFrom?: number;
   /** The outside sources it may draw on. */
   sources: Sources;
+  /**
+   * The caller began to say it on the owner's locked line, also if that is open by now. `text` is
+   * still what they said, to check the passphrase, and is for nothing else.
+   */
+  whileLocked?: true;
 };
 
 export type LiveStandbyChange = {
@@ -1300,6 +1306,8 @@ type CausalReply = {
   status?: "interrupted" | "superseded";
 };
 type OpenTurn = {
+  /** It began on the owner's locked line, so nobody else reads these words, also after an unlock. */
+  whileLocked?: true;
   /** An unlock later in this call cannot turn these words into an owner request. */
   fromCaller?: true;
   /** Assistant overlap held until we know whether this caller turn requests private recall. */
@@ -1366,6 +1374,9 @@ type OpenTurn = {
   /** True once a silent Analysis Mode restraint note was sent for this open user turn. */
   analysisSilentThinkingSent?: true;
 };
+/** What anybody may read of a turn that is not finished. */
+const wordsSoFar = (turn: OpenTurn | undefined): string =>
+  turn?.whileLocked ? "" : (turn?.text.trim() ?? "");
 /** A finished user turn with the conversation that led up to it. */
 type Request = { turn: DialogueTurn; context: Dialogue; activeHandoff?: string[] };
 /** Words that nothing was started for, and what she has answered to them. It outlives a connection. */
@@ -1811,7 +1822,7 @@ export function formatLiveDialogueHistory(
     const { role, text, laterWordsNotShown, hiddenReplyBefore, typed, ...rest } = entry;
     const { rulesRemoved, rulesChanged, ...turn } = rest;
     isLineDue ||= hiddenReplyBefore === true;
-    if (turn.analysis || text === "[REDACTED_PASSPHRASE]") continue;
+    if (turn.analysis || text === REDACTED_PASSPHRASE_MARKER) continue;
     const isShown = isKept(turn);
     const note =
       [
@@ -4780,6 +4791,14 @@ export class OpenAiLiveGateway {
     return true;
   }
 
+  /** The owner's line, before they have said the passphrase. */
+  private isLineLocked(call: ActiveCall): boolean {
+    return (
+      call.sessionChannel === "phone_call" &&
+      this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true
+    );
+  }
+
   private appendTranscript(
     call: ActiveCall,
     role: "user" | "assistant",
@@ -4788,6 +4807,11 @@ export class OpenAiLiveGateway {
     held?: OpenTurn,
     receivedAt = Date.now(),
   ) {
+    const isLocked = this.isLineLocked(call);
+    // What she says once the line is open is no longer part of what she said while it was locked.
+    // Their sentence is not cut in two: half a request could be taken for another one.
+    if (role === "assistant" && call.open.assistant?.whileLocked && !isLocked)
+      this.finishTurn(call, "assistant");
     let turn = call.open[role];
     const answering =
       role === "assistant"
@@ -4795,6 +4819,7 @@ export class OpenAiLiveGateway {
         : undefined;
     if (!turn) {
       turn = { text: "", startMs: Number(event.start_ms) || 0, endMs: 0, startedAt: receivedAt };
+      if (isLocked) turn.whileLocked = true;
       if (role === "user" && this.isExternalPhone(call)) turn.fromCaller = true;
       if (role === "user" && call.visualArm && Date.now() <= call.visualArm.armedUntil) {
         turn.armedCapture = call.visualArm;
@@ -4830,9 +4855,6 @@ export class OpenAiLiveGateway {
       if (call.analysis) turn.analysis = true;
       call.open[role] = turn;
       const other = call.open[role === "user" ? "assistant" : "user"];
-      const phoneLocked =
-        call.sessionChannel === "phone_call" &&
-        this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true;
       if (!held)
         this.diagnose(call, "turn.start", {
           role,
@@ -4842,7 +4864,9 @@ export class OpenAiLiveGateway {
           ...(other &&
             !other.analysis &&
             !call.analysis &&
-            (phoneLocked ? { interruptsLength: other.text.length } : { interrupts: other.text })),
+            (isLocked || other.whileLocked
+              ? { interruptsLength: other.text.length }
+              : { interrupts: other.text })),
         });
     }
     if (call.analysis) turn.analysis = true;
@@ -4952,7 +4976,7 @@ export class OpenAiLiveGateway {
       else before.push(entry);
     }
     const asked = turn.answering;
-    const text = asked?.text.trim();
+    const text = wordsSoFar(asked);
     if (
       text &&
       asked === call.open.assistant &&
@@ -5679,7 +5703,7 @@ export class OpenAiLiveGateway {
     closing?: OpenTurn,
   ): Promise<Judged> {
     const { voiceSessionId, providerSessionId } = call;
-    const words = closing?.text.trim();
+    const words = wordsSoFar(closing);
     const recent = judgedTurns(call);
     // She may have said it in a turn that no judge may read, also in one that had begun before it
     // came. One without a time is from an earlier connection. At last only a clear "told" counts.
@@ -6048,9 +6072,8 @@ export class OpenAiLiveGateway {
         turn.desktopSpeech ??= call.desktopSpeech;
       this.giveToCamera(call, turn);
     }
-    const phoneLocked =
-      call.sessionChannel === "phone_call" &&
-      this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true;
+    const phoneLocked = turn.whileLocked === true || this.isLineLocked(call);
+    const readable = phoneLocked ? REDACTED_PASSPHRASE_MARKER : text;
     const desktopSpeech = !phoneLocked && !armedCapture ? turn.desktopSpeech : undefined;
     if (role === "assistant" && call.activeSpokenAnalysisReadout) {
       call.activeSpokenAnalysisReadout = undefined;
@@ -6089,7 +6112,7 @@ export class OpenAiLiveGateway {
     const finished: DialogueTurn = {
       role,
       ...(turn.fromCaller && { fromCaller: true }),
-      text: phoneLocked && role === "user" ? "[REDACTED_PASSPHRASE]" : text,
+      text: readable,
       startMs: turn.startMs,
       endMs: turn.endMs,
       ...(role === "user" && {
@@ -6103,7 +6126,7 @@ export class OpenAiLiveGateway {
       ...(desktopSpeech
         ? {
             desktopSpeech,
-            assistantAsked: lastQuestion(call.open.assistant?.text) ?? call.asked?.question,
+            assistantAsked: lastQuestion(wordsSoFar(call.open.assistant)) ?? call.asked?.question,
           }
         : {}),
       ...(screenConnectionEpoch !== undefined ? { screenConnectionEpoch } : {}),
@@ -6133,7 +6156,7 @@ export class OpenAiLiveGateway {
     if (role === "user") this.noteHiddenReplies(call, turn, finished);
     // Screen answers never enter the dialogue, but their questions can be answered too.
     else if (!turn.analysis && !turn.analysisForgotten) {
-      const question = lastQuestion(text);
+      const question = lastQuestion(readable);
       call.asked = question ? { question } : undefined;
     }
     if (role === "assistant") {
@@ -6212,7 +6235,9 @@ export class OpenAiLiveGateway {
         voiceSessionId: call.voiceSessionId,
         providerSessionId: call.providerSessionId,
         role,
-        text,
+        // Only the daemon can check the passphrase, for which it needs what they said.
+        text: role === "user" ? text : finished.text,
+        ...(phoneLocked && role === "user" && { whileLocked: true as const }),
         startMs: turn.startMs,
         endMs: turn.endMs,
         ...(finished.visual ? { visual: true } : {}),
@@ -6242,7 +6267,9 @@ export class OpenAiLiveGateway {
     if (phoneLocked && role === "user") {
       // Never route, judge, or send locked utterances to external Decisions APIs; `onTurn`
       // hands the raw utterance directly to PhoneTrustGate for passphrase verification.
-      const lockedNote = openAiPrompts(call.locale).notWork;
+      const { noRequestCameThrough, notWork } = openAiPrompts(call.locale);
+      // Once the line is open, they can ask again for what they began to say before that.
+      const lockedNote = this.isLineLocked(call) ? notWork : noRequestCameThrough;
       call.heldBack.set(finished, lockedNote);
       call.sources.add("kept-out");
       if (turn.delegationId && this.opts.isPhoneAuthLockedOut?.(call.voiceSessionId) === true) {
@@ -6512,9 +6539,7 @@ export class OpenAiLiveGateway {
     if (call.orphan) this.clearOrphan(call);
     const delegatedAt = Date.now();
     const recencyWindowMs = this.timing.missedDelegationMs + this.timing.orphanDelegationMs;
-    const phoneLocked =
-      call.sessionChannel === "phone_call" &&
-      this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true;
+    const phoneLocked = this.isLineLocked(call);
     // Handed over again for words she was told are held. Raised before she had the note, or after
     // she fell quiet about it, it is no answer to it.
     const { heldAgain } = call;
@@ -6555,11 +6580,7 @@ export class OpenAiLiveGateway {
           void this.dispatchLockedOutPhoneHangup(call, delegationId);
           return;
         }
-        if (
-          orphan.phoneLocked ||
-          (call.sessionChannel === "phone_call" &&
-            this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true)
-        ) {
+        if (orphan.phoneLocked || this.isLineLocked(call)) {
           return this.tell(call, delegationId, openAiPrompts(call.locale).notWork);
         }
         const turn = call.dialogue.findLast((entry) => entry.role === "user");
@@ -7823,7 +7844,14 @@ export class OpenAiLiveGateway {
   private splitAnswer(call: ActiveCall, turn: OpenTurn, finished: DialogueTurn): DialogueTurn[] {
     const { ranOn, exchanges = [] } = turn;
     const [first, ...later] = exchanges;
-    if (!first || !ranOn || later.every((exchange) => this.isExchangeKept(call, exchange)))
+    // Nobody reads what she said on a locked line, so nothing has to be told apart in it.
+    const isLocked = finished.text === REDACTED_PASSPHRASE_MARKER;
+    if (
+      !first ||
+      !ranOn ||
+      isLocked ||
+      later.every((exchange) => this.isExchangeKept(call, exchange))
+    )
       return [finished];
     const before = turn.text.slice(0, ranOn.length).trim();
     const after = turn.text.slice(ranOn.length).trim();
@@ -9992,7 +10020,7 @@ export class OpenAiLiveGateway {
     ) {
       spoken.push(`Caller: ${trimmedLatest}`);
     }
-    const openAssistant = call.open.assistant?.text?.trim();
+    const openAssistant = wordsSoFar(call.open.assistant);
     if (openAssistant && spoken.at(-1) !== `Assistant: ${openAssistant}`) {
       spoken.push(`Assistant: ${openAssistant}`);
     }
@@ -12790,17 +12818,21 @@ export class OpenAiLiveGateway {
       if (call.closed || !this.opts.judgeHangup) return;
       const judgedAt = call.lastPhoneWords;
       // Words still being transcribed are often the ones that matter: "one second", "sure".
-      const { user, assistant } = call.open;
-      const unfinished = [
-        ...(user ? [{ ...user, role: "user" as const }] : []),
-        ...(assistant ? [{ ...assistant, role: "assistant" as const }] : []),
-      ].toSorted((a, b) => a.startMs - b.startMs);
+      const unfinished = (["user", "assistant"] as const)
+        .flatMap((role) => {
+          const turn = call.open[role];
+          return turn ? [{ role, text: wordsSoFar(turn), startMs: turn.startMs }] : [];
+        })
+        .toSorted((a, b) => a.startMs - b.startMs);
+      // What was said on a locked line is for no judge, so such a line can always be hung up.
       const last = [...call.dialogue, ...unfinished]
-        .filter(({ text }) => text.trim())
+        .filter(({ text }) => text.trim() && text !== REDACTED_PASSPHRASE_MARKER)
         .slice(-8)
         .map(({ role, text }) => ({ role, text: text.trim() }));
       const { voiceSessionId, providerSessionId } = call;
-      const waiting = await this.opts.judgeHangup(last, { voiceSessionId, providerSessionId });
+      const waiting =
+        last.length > 0 &&
+        (await this.opts.judgeHangup(last, { voiceSessionId, providerSessionId }));
       // Somebody spoke while it was being judged, so there is more to hear.
       const isSpeaking = !call.closed && call.userSpeechStopped === false;
       const spoke = call.lastPhoneWords !== judgedAt || isSpeaking;
@@ -12833,7 +12865,7 @@ export class OpenAiLiveGateway {
       let part = dialogue;
       for (let next; (next = this.dialogueAfterReset.get(part)); part = next)
         lines.push(...phoneLinesOf(part));
-      return phoneHandoff([...lines, ...this.phoneLines(call, call.open.user?.text)]);
+      return phoneHandoff([...lines, ...this.phoneLines(call, wordsSoFar(call.open.user))]);
     };
   }
 
