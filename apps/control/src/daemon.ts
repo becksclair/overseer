@@ -1826,19 +1826,22 @@ async function startDaemon(
       };
     },
     ownerWeb,
+    placeSearch: unattended.search,
     // Security invariant (PR #264): NEVER pass PhoneLinePassphraseStore into public-web-verify!
-    // Cached per active phone call (`callId`) so the 8-lookup-per-call cap holds across turns.
-    publicWebVerify: (sessionId) => {
+    // Cached per active phone call (`callId`) so that a page can be read on in a later turn.
+    publicWebVerify: (sessionId, addresses) => {
       const callKey = voice?.phoneTrustGate(sessionId)?.callId ?? sessionId;
       const cached = publicWebBySession.get(sessionId);
       if (cached && cached.callKey === callKey) return cached.binding;
-      const ownerPhoneNumbers = ledger.phoneLineSettings().ownerPhoneNumbers;
       const raw = phoneToolsFixture
-        ? createFixturePublicWebVerifyBinding(phoneToolsFixture, ownerPhoneNumbers)
-        : createPublicWebVerifyBinding({
-            braveSearchApiKey: process.env.BRAVE_SEARCH_API_KEY,
-            ownerPhoneNumbers,
-          });
+        ? createFixturePublicWebVerifyBinding(
+            phoneToolsFixture,
+            ledger.phoneLineSettings().ownerPhoneNumbers,
+            false,
+            addresses,
+            Number.POSITIVE_INFINITY,
+          )
+        : ownerWeb(undefined, addresses, Number.POSITIVE_INFINITY);
       const binding = process.env.OVERSEER_SELFTEST_PHONE_TOOLS_LOG
         ? observePhoneToolBinding(raw, sessionId, phoneToolsTelemetry)
         : raw;

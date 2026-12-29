@@ -1480,12 +1480,9 @@ describe("external phone runtime integration", () => {
         },
         portableRead: {
           bind: () =>
-            portableBinding(
-              ["onepassword_get_secret", "sky_cua_click", "whatsapp_send_message"],
-              () => {
-                portableInvocations += 1;
-              },
-            ),
+            portableBinding(["portable_owner_read"], () => {
+              portableInvocations += 1;
+            }),
         },
         nodeRepl: inBothLanes({
           available: true,
@@ -1601,6 +1598,10 @@ describe("external phone runtime integration", () => {
           "send_dtmf",
           "public_web_search",
           "public_web_fetch",
+          "read_open_matters",
+          "list_reminders",
+          "list_standing_instructions",
+          "portable_owner_read",
         ]);
         for (const blocked of [
           "onepassword_get_secret",
@@ -2000,7 +2001,7 @@ describe("external phone runtime integration", () => {
           publicWebVerify: publicWeb.binding,
           portableRead: {
             bind: () =>
-              portableBinding(["onepassword_get_secret"], () => {
+              portableBinding(["portable_owner_read"], () => {
                 portableInvocations += 1;
               }),
           },
@@ -2024,7 +2025,13 @@ describe("external phone runtime integration", () => {
           () => true,
         );
         expect(operatorTools).toBeDefined();
-        expect(toolNames(operatorTools!)).toEqual(["public_web_search"]);
+        expect(toolNames(operatorTools!)).toEqual([
+          "public_web_search",
+          "read_open_matters",
+          "list_reminders",
+          "list_standing_instructions",
+          "portable_owner_read",
+        ]);
         expect(
           await operatorTools!.invoke("onepassword_get_secret", {}, { toolCallId: "deny-1p" }),
         ).toMatchObject({ kind: "denied" });

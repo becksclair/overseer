@@ -27,7 +27,7 @@ const place = z.strictObject({
   includeHours: z.boolean().optional(),
 });
 
-function places(search: PlaceSearch): OperatorToolBinding {
+export function places(search: PlaceSearch): OperatorToolBinding {
   return {
     tools: [
       {

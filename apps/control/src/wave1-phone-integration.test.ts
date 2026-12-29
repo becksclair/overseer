@@ -769,6 +769,11 @@ describe("Wave 1 phone end-to-end integration", () => {
           lookupPersonalContextToolName,
           "public_web_search",
           "public_web_fetch",
+          "read_open_matters",
+          "read_errand_lists",
+          "list_reminders",
+          "list_standing_instructions",
+          "portable_owner_read",
         ]);
         expect(toolNames(tools)).not.toContain("escalate_to_owner");
 
@@ -790,7 +795,6 @@ describe("Wave 1 phone end-to-end integration", () => {
           "list_plugins",
           "spawn_agent",
           "escalate_to_owner",
-          "portable_owner_read",
           "list_watch_rules",
         ]) {
           expect(toolNames(tools)).not.toContain(blocked);
@@ -1039,9 +1043,14 @@ describe("Wave 1 phone end-to-end integration", () => {
           paCalendarCreateEventToolName,
           appendNowFollowupToolName,
           lookupPersonalContextToolName,
+          "escalate_to_owner",
           "public_web_search",
           "public_web_fetch",
-          "escalate_to_owner",
+          "read_open_matters",
+          "read_errand_lists",
+          "list_reminders",
+          "list_standing_instructions",
+          "portable_owner_read",
         ]);
 
         const escalationResult = await tools.invoke(

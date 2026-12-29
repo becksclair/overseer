@@ -426,6 +426,7 @@ import { brainObjectiveRunner, type ObjectiveBrain } from "./objective-runner.ts
 import { MessageWakes } from "./message-wakes.ts";
 import { considerMessages } from "./message-runner.ts";
 import { ownerReads } from "./owner-reads.ts";
+import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { ObjectiveMessages } from "./objective-messages.ts";
 import { chooseObjectiveTools } from "./objective-authority.ts";
 import { objectiveLookups } from "./objective-lookups.ts";
@@ -4093,6 +4094,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ?.phoneBindings?.some((binding) =>
         binding?.tools.some((tool) => tool.name === VERIFY_EXPECTED_DELIVERY_TOOL_NAME),
       ) === true;
+  const canSaveToCalendar = (sessionId: string) =>
+    options
+      .phoneCalendar?.(sessionId, ledger.phoneLineSettings(), () => true)
+      ?.tools.some((tool) => tool.name === paCalendarCreateEventToolName) === true;
   const phoneCallMeta = new Map<string, PhoneCallBootstrapMeta>();
   const phoneTurnQueues = new Map<string, Promise<unknown>>();
   const hasExplicitCallerMeta = (meta?: PhoneCallBootstrapMeta): boolean =>
@@ -4508,6 +4513,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         trustTier: ctx.trustTier,
         authState: ctx.authState,
         ...(entry.allowOwnerEscalation === true ? { allowOwnerEscalation: true } : {}),
+        // Only a call that the daemon knows that she placed counts as one.
+        callDirection: phoneCallMeta.get(sessionId)?.callDirection ?? "inbound",
         currentContext: readLiveExternalPhoneContext(sessionId),
         ...(entry.phoneBindings ? { phoneBindings: entry.phoneBindings } : {}),
       };
@@ -11906,6 +11913,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       callDirection: effectiveCallDirection,
                       validatedLessons: phoneLessons(effectiveCallDirection),
                       courierCheckAvailable: hasCourierCheck(sessionId, effectiveCallDirection),
+                      canSaveToCalendar: canSaveToCalendar(sessionId),
                       outboundBrief: effectiveOutboundBrief,
                       goalCall: isGoalCall(currentPhoneMeta?.errandId ?? ""),
                       ...(currentPhoneMeta?.inboundCallbackHint
@@ -18493,6 +18501,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const contextBlock = buildPhoneCallContextBlock({
         callDirection,
         courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
+        canSaveToCalendar: canSaveToCalendar(sessionId),
         outboundBrief: currentPhoneBrief(meta),
         goalCall: isGoalCall(meta?.errandId ?? ""),
         ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
@@ -18554,6 +18563,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const contextBlock = buildPhoneCallContextBlock({
         callDirection,
         courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
+        canSaveToCalendar: canSaveToCalendar(sessionId),
         outboundBrief: currentPhoneBrief(meta),
         goalCall: isGoalCall(meta?.errandId ?? ""),
         ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),

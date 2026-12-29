@@ -85,6 +85,10 @@ import {
 import type { OperatorDriver } from "./operator-drivers.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
 import { ownerReads } from "./owner-reads.ts";
+import { readsOnCall } from "./other-party-reads.ts";
+import { openMatters } from "./open-matters.ts";
+import { places } from "./objective-lookups.ts";
+import type { PlaceSearch } from "./phone-places.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import { fastmailReadToolName, type FastmailReadBinding } from "./fastmail-read.ts";
 import {
@@ -873,8 +877,12 @@ export type ControlServiceOptions = {
    * that the public web gave for the requests after it.
    */
   ownerWeb?: (voiceSessionId: string | undefined, addresses: WebAddresses) => OperatorToolBinding;
-  /** Optional unprivileged public-web verification tools for `external_phone` calls. */
-  publicWebVerify?: OperatorToolBinding | ((sessionId: string) => OperatorToolBinding | undefined);
+  /** Finds places and businesses on a call with somebody else, near a point that she names. */
+  placeSearch?: PlaceSearch;
+  /** The public web on a call with somebody else. It keeps the addresses that it gave. */
+  publicWebVerify?:
+    | OperatorToolBinding
+    | ((sessionId: string, addresses: WebAddresses) => OperatorToolBinding | undefined);
   /** Safe scrubbed Personal Reference reader (Track 1D) for `external_public` phone calls. */
   personalReference?: (sessionId?: string) => PersonalReferenceReadBinding | undefined;
   /** Safe append-only `00 System/Now.md` writer (Track 1D) for `external_public` phone calls. */
@@ -7878,7 +7886,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         isSandboxedPhoneContext(initialPhoneContext)
       ) {
         // Hard external-phone tool sandbox: never construct or advertise desktop, daemon,
-        // 1Password, coding, memory, node-repl, subagent, or portable MCP tools.
+        // 1Password, coding, node-repl or subagent tools. What she reads in the typed chat she reads
+        // here too, and only reads it.
         const denied = { kind: "denied", reason: "Tool binding is no longer active" } as const;
         const explicitBindings = effectivePhoneTrust.phoneBindings ?? [];
         const hasExplicitTool = (...names: string[]) =>
@@ -7926,10 +7935,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
           isExternalPublic && !hasExplicitTool("lookup_personal_context")
             ? options.personalLookup?.(sessionId)?.bind(isCurrent)
             : undefined;
+        const webAddresses = webAddressesOf(sessionId, expected.threadGeneration);
         const configuredPublicWeb =
           isExternalPublic && !hasExplicitTool("public_web_search", "public_web_fetch")
             ? typeof options.publicWebVerify === "function"
-              ? options.publicWebVerify(sessionId)
+              ? options.publicWebVerify(sessionId, webAddresses)
               : options.publicWebVerify
             : undefined;
         const configuredOwnerEscalation =
@@ -7944,16 +7954,30 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 asyncScrubber: options.phoneDataScrubber,
               })
             : undefined;
-        const combined = combineOperatorToolBindings([
+        const phoneTools = combineOperatorToolBindings([
           ...explicitBindings,
           ...(configuredPhoneCall ? [configuredPhoneCall] : []),
           ...(configuredPersonalReference ? [configuredPersonalReference] : []),
           ...(configuredPhoneCalendar ? [configuredPhoneCalendar] : []),
           ...(configuredNowFollowup ? [configuredNowFollowup] : []),
           ...(configuredPersonalLookup ? [configuredPersonalLookup] : []),
-          ...(configuredPublicWeb ? [configuredPublicWeb] : []),
           ...(configuredOwnerEscalation ? [configuredOwnerEscalation] : []),
         ]);
+        const callReads = isExternalPublic
+          ? readsOnCall({
+              own: combineOperatorToolBindings([
+                openMatters(ledger, { sessionId, lane: ledger.laneOf(dispatchId) }),
+                options.placeSearch && places(options.placeSearch),
+                ownerReads(options, ledger, { sessionId, isCurrent }),
+              ]),
+              web: configuredPublicWeb,
+              callDirection: effectivePhoneTrust.callDirection ?? "inbound",
+              addresses: webAddresses,
+              scrub: options.phoneDataScrubber,
+              taken: new Set(phoneTools.tools.map((tool) => tool.name)),
+            })
+          : undefined;
+        const combined = combineOperatorToolBindings([phoneTools, callReads]);
         const gated: OperatorToolBinding = {
           get tools() {
             return combined.tools;
@@ -7987,6 +8011,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         // Latch restricted ceiling so an in-flight pre-auth turn cannot widen mid-run on unlock.
         const policyWrapped = externalPhoneToolPolicy.wrapBinding(gated, readPhoneContext, {
           latchRestricted: true,
+          ownerReads: callReads && new Set(callReads.tools.map((tool) => tool.name)),
         });
         const configuredCallbackMatch =
           isExternalPublic &&

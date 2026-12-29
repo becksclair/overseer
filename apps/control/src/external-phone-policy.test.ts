@@ -573,3 +573,26 @@ test("verify_expected_delivery is allowlisted in external_public and strictly de
   });
   expect(invoked).toEqual(["verify_expected_delivery"]);
 });
+
+test("the daemon's own reads are open on a call with somebody else and never on a locked line", async () => {
+  const names = ["notes_read", "write_note", "end_phone_call"];
+  const binding: OperatorToolBinding = {
+    tools: names.map((name) => ({ name, description: name, inputSchema: z.strictObject({}) })),
+    invoke: async (name) => ({ kind: "untrusted", source: "daemon", data: name }),
+  };
+  let context: ExternalPhonePolicyContext = {
+    trustTier: "external_phone",
+    authState: "external_public",
+  };
+  const wrapped = externalPhoneToolPolicy.wrapBinding(binding, () => context, {
+    latchRestricted: true,
+    ownerReads: new Set(["notes_read"]),
+  });
+  expect(wrapped.tools.map(({ name }) => name)).toEqual(["notes_read", "end_phone_call"]);
+  expect(await wrapped.invoke("notes_read", {}, call)).toMatchObject({ data: "notes_read" });
+  expect(await wrapped.invoke("write_note", {}, call)).toMatchObject({ kind: "denied" });
+
+  context = { trustTier: "external_phone", authState: "owner_locked" };
+  expect(wrapped.tools.map(({ name }) => name)).toEqual(["end_phone_call"]);
+  expect(await wrapped.invoke("notes_read", {}, call)).toMatchObject({ kind: "denied" });
+});
