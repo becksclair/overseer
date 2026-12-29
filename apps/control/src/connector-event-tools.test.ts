@@ -753,7 +753,7 @@ test("bindOperatorTools trust-tier, trigger, lookup, and replay boundary matrix"
       expect(contactLookupTools.tools.map((t) => t.name)).not.toContain(name);
     }
 
-    // 6. external_phone -> NOT bound.
+    // 6. external_phone -> only the list of subscriptions, which she reads there as in chat.
     const externalPhoneTools = h.service.bindOperatorTools(
       h.scope,
       "user",
@@ -765,9 +765,11 @@ test("bindOperatorTools trust-tier, trigger, lookup, and replay boundary matrix"
       true,
       { trustTier: "external_phone", authState: "external_public" },
     )!;
-    for (const name of connectorEventToolNames) {
-      expect(externalPhoneTools.tools.map((t) => t.name)).not.toContain(name);
-    }
+    expect(
+      externalPhoneTools.tools
+        .map((t) => t.name as (typeof connectorEventToolNames)[number])
+        .filter((name) => connectorEventToolNames.includes(name)),
+    ).toEqual(["list_connector_event_subscriptions"]);
 
     // 7. owner_locked -> NOT bound.
     const ownerLockedTools = h.service.bindOperatorTools(

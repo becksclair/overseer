@@ -166,7 +166,7 @@ test("a watch is stopped once", async () => {
 });
 
 test.each(["desktop", "android"] as const)(
-  "on %s the owner has them, typed or on their call, and nobody else does",
+  "on %s the owner has them, typed or on their call, and with somebody else on the line she only reads",
   async (owner) => {
     const { inspector, reads } = fakeT3(planner);
     const watcher = new T3ThreadWatcher({ inspector });
@@ -198,12 +198,8 @@ test.each(["desktop", "android"] as const)(
 
     const refused = {
       "a read-only trigger": bind("read-only"),
-      "an outside caller": bind("read-only", { voice: true, outside: true }),
       "a replay": bind("user", { replay: true }),
     } as Record<string, ReturnType<typeof bind>>;
-    phoneCalls.add("owner");
-    refused["the phone line"] = bind("read-only", { voice: true });
-    phoneCalls.clear();
     persona("kate-public");
     refused["a call with a public persona"] = bind("read-only", { voice: true });
     refused["a chat with a public persona"] = bind("user");
@@ -217,6 +213,24 @@ test.each(["desktop", "android"] as const)(
       expect(await watch(binding)).toMatchObject({ kind: "denied" });
     }
     expect(reads).toEqual([]);
+
+    // On a call with somebody else she reads what she reads in chat. It stays outside text, and
+    // what the person on the line wants watched is not the owner's wish.
+    const withOthers = [bind("read-only", { voice: true, outside: true })];
+    phoneCalls.add("owner");
+    withOthers.push(bind("read-only", { voice: true }));
+    for (const binding of withOthers) {
+      const offered = binding.tools.map(({ name }) => name as (typeof names)[number]);
+      expect(offered.filter((name) => names.includes(name))).toEqual(["list_t3_threads"]);
+      expect(await watch(binding)).toMatchObject({ kind: "denied" });
+      expect(await binding.invoke("list_t3_threads", {}, { toolCallId: "list" })).toMatchObject({
+        kind: "untrusted",
+        data: {
+          threads: expect.arrayContaining([expect.objectContaining({ title: "Harbour map" })]),
+        },
+      });
+    }
+    phoneCalls.clear();
 
     for (const binding of [bind("user"), bind("read-only", { voice: true })]) {
       expect(binding.tools.map(({ name }) => name)).toEqual(expect.arrayContaining(names));
