@@ -1518,8 +1518,8 @@ type ActiveCall = {
   callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
   initialTasks?: ContextSnapshot["tasks"];
   ownerBriefingCovers?: readonly OwnerBriefingArea[];
-  /** What she had of it until she was last given more. */
-  coveredBefore?: { areas: readonly OwnerBriefingArea[]; untilMs: number };
+  /** What she had of it until she was given more, each time. */
+  coveredBefore: { areas: readonly OwnerBriefingArea[]; untilMs: number }[];
   unsaved: UnsavedWishes;
   priorDialogueAgeMs?: number;
   supportsAnalysisSwap?: boolean;
@@ -3375,6 +3375,7 @@ export class OpenAiLiveGateway {
         untold: [],
         pendingInstructions: [],
         instructionParts: 0,
+        coveredBefore: [],
         dayParts: 0,
         neededUpTo: 0,
         unansweredAppends: new Map(),
@@ -8631,13 +8632,12 @@ export class OpenAiLiveGateway {
 
   /** What of the owner's briefing she had as she answered by herself, if she was given more since. */
   private answeredWith(call: ActiveCall, { startedAt = Infinity }: DialogueTurn) {
-    const { coveredBefore } = call;
-    if (!coveredBefore) return;
     const hers = call.dialogue.filter(({ role }) => role === "assistant");
     const answeredAt = [...hers, call.open.assistant]
       .map((said) => said?.startedAt ?? 0)
       .find((at) => at > startedAt);
-    if (answeredAt && answeredAt < coveredBefore.untilMs) return coveredBefore.areas;
+    if (!answeredAt) return;
+    return call.coveredBefore.find(({ untilMs }) => answeredAt < untilMs)?.areas;
   }
 
   /** Start work (or tool-free visual inspection) for a turn the voice model did not delegate. */
@@ -9876,7 +9876,7 @@ export class OpenAiLiveGateway {
     if (!call || call.closed || call.providerSessionId !== identity.providerSessionId) return;
     const before = call.ownerBriefingCovers ?? [];
     if (areas.some((area) => !before.includes(area)))
-      call.coveredBefore = { areas: before, untilMs: Date.now() };
+      call.coveredBefore.push({ areas: before, untilMs: Date.now() });
     if (areas.length) call.ownerBriefingCovers = [...areas];
     else delete call.ownerBriefingCovers;
   }

@@ -878,6 +878,11 @@ test.each([
   c.replies("Nothing at all today.");
   await Bun.sleep(100);
   if (!knew) tellDay(c);
+  await until(() => got(c, DAY), "their day");
+  // Their reminders come by themselves, right after it.
+  const on = { voiceSessionId: "session", providerSessionId: "provider" };
+  await Bun.sleep(READ_MS);
+  c.gateway.setOwnerBriefingCoverage(on, ["calendar", "reminders"]);
   await Bun.sleep(ANSWER_MS);
   expect(got(c, DAY)).toBe(1);
   expect(looks).toEqual([knew ? ["calendar"] : []]);
