@@ -53,11 +53,13 @@ Once the send or cancellation proceeds, the saved status goes away, even with fu
 if the outcome is unknown.
 
 A worker that gets further words for its job also gets what it has left in its apps. If its run was
-stopped right after a save, it never read the plugin's answer, and it would leave a second draft beside
-the first. For each draft that it saved and that still stands, it gets the ID and the call that takes
-it back. The plugin pool keeps track of that for all workers, so a draft that another one has sent is
-left out, and one whose sending or cancellation had no clear answer is marked. A call that was cut off
-before the plugin answered is named as well, since it may have saved a draft.
+stopped right after a save, it never read the plugin's answer, and it would leave a second draft
+beside the first. For each draft that it saved and that still stands, it gets the ID and the call
+that takes it back. The plugin pool keeps track of that for all workers, so a draft that another one
+has sent is left out, and one whose sending or cancellation had no clear answer is marked. An answer
+counts from when its call went out, so a save that is answered late does not bring back a draft that
+was sent since. A call that was cut off before the plugin answered is named as well, since it may
+have saved a draft.
 
 On a call, each private request comes with the note that a reply saves nothing and that a draft of a
 message belongs in the app that would send it. Without that note, the Brain wrote the draft into its

@@ -33,6 +33,7 @@ import type {
   PortableMcpCallAuthorization,
   PortableMcpPool,
   SavedDraft,
+  StandingDraft,
 } from "./portable-mcp-pool.ts";
 import {
   portablePluginAvailableInSession,
@@ -913,13 +914,17 @@ export async function createPluginSubagentRuntime(
               id,
               ...(withdrawal && { withdrawal }),
             });
-            function onDraft(draft: SavedDraft, state: "saved" | "requested" | "gone") {
+            function onDraft(
+              draft: StandingDraft,
+              state: "saved" | "requested" | "gone" | "ended",
+            ) {
               const { key } = draft;
-              if (state !== "requested") noteDraft?.(noted(draft), state);
-              if (state === "gone") return;
+              if (state === "saved" || state === "ended") noteDraft?.(noted(draft), "saved");
+              if (state === "gone" || state === "ended") return noteDraft?.(noted(draft), "gone");
               const known = drafts.get(key);
               if (state === "saved") {
-                if (!known) drafts.set(key, { number: ++draftNumber, state });
+                // One that may have been sent is not reported as only saved.
+                if (!known && !draft.mayBeGone) drafts.set(key, { number: ++draftNumber, state });
                 saved.set(key, bindingForNs!.namespace);
                 savedHere.add(key);
               } else if (known) {

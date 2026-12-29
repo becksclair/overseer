@@ -366,6 +366,89 @@ test.each(["sent", "lost"] as const)(
   },
 );
 
+test.each(["sent", "cancelled", "unanswered"] as const)(
+  "a save that is answered only after the end of its draft takes nothing back (%s)",
+  async (fate) => {
+    const work = await startTypedWork();
+    const owner = await work.owner("desk", undefined, cards);
+    work.ledger.plugins.upsertInstallation({
+      plugin: "messenger",
+      enabled: true,
+      permissionTier: "full_access",
+    });
+    const given: string[] = [];
+    const { arguments: cancel } = cancelling(saved);
+    const ends =
+      fate === "cancelled"
+        ? `await tools.messenger.confirm_draft(${JSON.stringify(cancel)});`
+        : sendFirst;
+    const codes = [saveFirst, ends];
+    let finished = 0;
+    work.helpWith(async (tools, job, signal) => {
+      given.push(job);
+      const code = codes[given.length - 1] ?? "return 1;";
+      const cutOff = new AbortController();
+      if (code === ends && fate === "unanswered")
+        void until(() => work.notes.length === 2).then(() => cutOff.abort());
+      await tools
+        .invoke(
+          "codemode",
+          { code },
+          {
+            toolCallId: `turn-${given.length}`,
+            signal: AbortSignal.any([cutOff.signal, ...(signal ? [signal] : [])]),
+          },
+        )
+        .catch(() => undefined);
+      finished += 1;
+      return "Done.";
+    });
+    const [name, args] = write(saved);
+    const answerSave = work.holdAnswers();
+    await owner.say(
+      "first",
+      "Write to Nora.",
+      [],
+      [
+        [name, { ...args, wait: false }],
+        () => {
+          void until(() => work.notes.length > 0).then(work.keepBusy());
+          return ["list_plugins"];
+        },
+        "answers",
+      ],
+    );
+    // The save goes on waiting. What comes next gets its answer, or waits as well.
+    const answerNext = work.holdAnswers();
+    if (fate !== "unanswered") answerNext();
+
+    const target = work.ledger.subagents.listForSession("desk")[0]!.agentId;
+    const goOn = (message: string): Step[] => [
+      ["send_input", { target, message, interrupt: true }],
+      "answers",
+    ];
+    await owner.say("second", "Go on with it.", [], goOn("Go on."));
+    await until(() => finished === 2);
+    expect(work.notes[1]).toBe(`${fate === "cancelled" ? "cancel" : "send_message"} ${saved}`);
+    answerSave();
+    await until(() => drafts(work.ledger).length > 0);
+    // The list and the worker hear the same, and nobody gets a call that takes back what is gone.
+    await owner.say("third", "Make it kinder.", [], goOn("Kinder."));
+    const unclear = { ...listed(saved), mayBeGone: true };
+    if (fate === "unanswered") {
+      expect(given[2]).toContain(JSON.stringify([unclear]));
+      expect(withdrawalOf(work.ledger, saved)).toEqual(cancelling(saved));
+    } else {
+      expect(given[2]).toContain("Kinder.");
+      expect(given[2]).not.toContain(saved);
+      expect(withdrawalOf(work.ledger, saved)).toBeUndefined();
+    }
+    expect(drafts(work.ledger)).toMatchObject([{ id: saved, stands: fate === "unanswered" }]);
+    expect(JSON.stringify(work.exchange())).not.toContain(noCard);
+    answerNext();
+  },
+);
+
 test("a message that went out counts as sent, also if the ledger cannot note that", async () => {
   const { work, voice, say, ask } = await onCall();
   work.ledger.plugins.upsertInstallation({

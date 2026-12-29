@@ -590,6 +590,17 @@ export type DraftWithdrawal = { server: string; tool: string; arguments: Record<
 export type SavedDraft = PluginDraft & { withdrawal?: DraftWithdrawal };
 /** One that no call from here has ended. `mayBeGone`: a call to send or cancel it had no clear answer. */
 export type StandingDraft = SavedDraft & { mayBeGone?: true };
+/**
+ * What calls from here did to one draft. The numbers say in which order things happened. An answer
+ * can come long after its call went out, so a save says nothing of what was done to the draft since.
+ */
+type DraftRecord = {
+  /** The newest save, with the fields that the connector returned and when its call went out. */
+  saved?: { draft: SavedDraft; fields: Record<string, unknown>; began: number };
+  /** When it was last sent or cancelled for certain, and when that was last unclear. */
+  goneAt: number;
+  doubtedAt: number;
+};
 
 function draftOf({ plugin, server }: PortableMcpServerId, subject: string[]): PluginDraft {
   const [, ...fields] = subject;
@@ -710,8 +721,8 @@ export class PortableMcpPool {
   readonly #unended = new Set<PooledConnection>();
   readonly #activeWork = new Map<string, Set<Work>>();
   readonly #replacements = new Map<string, Promise<void>>();
-  /** What any call from here saved and none has ended, as it was saved last. */
-  readonly #drafts = new Map<string, StandingDraft>();
+  readonly #drafts = new Map<string, DraftRecord>();
+  #draftSteps = 0;
   #closed = false;
 
   constructor(options: PortableMcpPoolOptions) {
@@ -734,7 +745,13 @@ export class PortableMcpPool {
 
   /** A draft that a call from here saved, whichever job made it, unless one has ended it since. */
   standingDraft(key: string): Readonly<StandingDraft> | undefined {
-    return this.#drafts.get(key);
+    const { saved, goneAt, doubtedAt } = this.#draftRecord(key);
+    if (!saved || goneAt > saved.began) return;
+    return { ...saved.draft, ...(doubtedAt > saved.began && { mayBeGone: true }) };
+  }
+
+  #draftRecord(key: string): DraftRecord {
+    return this.#drafts.get(key) ?? { goneAt: 0, doubtedAt: 0 };
   }
 
   /**
@@ -1325,8 +1342,11 @@ export class PortableMcpPool {
       /** Return an embedded file. Off by default so its bytes never reach a model. */
       includeFile?: boolean;
       includeResources?: boolean;
-      /** A connector identified a pending draft, or its send/cancel tool took it up or ended it. */
-      onDraft?: (draft: SavedDraft, state: "saved" | "requested" | "gone") => void;
+      /**
+       * A connector identified a pending draft, or its send/cancel tool took it up or ended it.
+       * "ended": this call saved it, and another one had ended it before the answer came.
+       */
+      onDraft?: (draft: StandingDraft, state: "saved" | "requested" | "gone" | "ended") => void;
       /** What it says, as a card would show it. Follows "saved" if it could be read. */
       onDraftRead?: (draft: SavedDraft, message: OutgoingMessage) => void;
       /**
@@ -1491,20 +1511,22 @@ export class PortableMcpPool {
       );
     }
 
+    /** The draft that this call sends or cancels. */
+    const ownSubject = draftSubject(rawTool["_meta"], args.sent);
+    const ownDraft = ownSubject && draftOf(id, ownSubject);
     // A send card takes over from the saved label once review succeeds. A cancellation
     // can need approval too, but the draft stays saved until the cancellation goes out.
     const noteDraft = (state: "requested" | "gone") => {
-      const subject = draftSubject(rawTool["_meta"], args.sent);
-      if (!subject) return;
-      const draft = draftOf(id, subject);
-      if (state === "gone") this.#drafts.delete(draft.key);
-      options.onDraft?.(draft, state);
+      if (!ownDraft) return;
+      if (state === "gone")
+        this.#drafts.set(ownDraft.key, { goneAt: ++this.#draftSteps, doubtedAt: 0 });
+      options.onDraft?.(ownDraft, state);
     };
     /** Until it is clear what came of a call that sends or cancels a draft, nobody knows if it stands. */
     const doubtDraft = () => {
-      const subject = draftSubject(rawTool["_meta"], args.sent);
-      const draft = subject && this.#drafts.get(draftOf(id, subject).key);
-      if (draft) draft.mayBeGone = true;
+      if (!ownDraft) return;
+      const doubtedAt = ++this.#draftSteps;
+      this.#drafts.set(ownDraft.key, { ...this.#draftRecord(ownDraft.key), doubtedAt });
     };
     const otherHints = hintsWithoutSending(rawTool["_meta"], args.sent);
     const tool = otherHints
@@ -1757,35 +1779,45 @@ export class PortableMcpPool {
     const started = performance.now();
     if (!asksToSend) noteDraft("requested");
     doubtDraft();
+    const began = ++this.#draftSteps;
     /** What an answer says of a draft: that it was saved, or that it is no longer there. */
     const noteAnswer = async ({
       isError,
       structuredContent,
     }: Awaited<ReturnType<Client["callTool"]>>) => {
-      if (isError) return;
-      noteDraft("gone");
+      if (isError) return doubtDraft();
       // A write alone (archive, label, etc.) says nothing about a draft. The connector must
       // return a pending status and the same fields its message review takes.
-      const saved = pendingDraft.safeParse(structuredContent).data;
-      if (!options.onDraft || !mayChangeDrafts || !saved) return;
+      const fields = mayChangeDrafts ? pendingDraft.safeParse(structuredContent).data : undefined;
       const senders = [...conn.rawTools.values()];
-      for (const send of senders) {
-        const subject = draftSubject(send["_meta"], saved);
-        if (!subject) continue;
-        const [withdrawal] = senders.flatMap((sender): DraftWithdrawal[] => {
-          const cancel = cancelSavedDraft(sender, saved);
-          return cancel ? [{ server: id.server, tool: sender.name, arguments: cancel }] : [];
-        });
-        const draft = { ...draftOf(id, subject), ...(withdrawal && { withdrawal }) };
-        this.#drafts.set(draft.key, { ...draft });
-        options.onDraft(draft, "saved");
-        // It is saved all the same if it cannot be read, and stays there if the job is stopped.
-        const read =
-          options.onDraftRead &&
-          (await this.#savedMessage(id, conn, send, saved, {}).catch(() => undefined));
-        if (read) options.onDraftRead?.(draft, read);
-        return;
-      }
+      const send = senders.find((sender) => draftSubject(sender["_meta"], fields));
+      const subject = draftSubject(send?.["_meta"], fields);
+      const saved = subject && draftOf(id, subject);
+      if (saved?.key !== ownDraft?.key) noteDraft("gone");
+      if (!options.onDraft || !fields || !send || !saved) return;
+
+      const [withdrawal] = senders.flatMap((sender): DraftWithdrawal[] => {
+        const cancel = cancelSavedDraft(sender, fields);
+        return cancel ? [{ server: id.server, tool: sender.name, arguments: cancel }] : [];
+      });
+      const { key } = saved;
+      const known = this.#draftRecord(key);
+      const own = { draft: { ...saved, ...(withdrawal && { withdrawal }) }, fields, began };
+      const newest = known.saved && known.saved.began > began ? known.saved : own;
+      if (known.goneAt > newest.began) return options.onDraft(saved, "ended");
+      this.#drafts.set(key, { ...known, saved: newest });
+      options.onDraft(this.standingDraft(key)!, "saved");
+      if (!options.onDraftRead) return;
+
+      // It is saved all the same if it cannot be read, and stays there if the job is stopped.
+      const read = await this.#savedMessage(id, conn, send, newest.fields, {}).catch(
+        () => undefined,
+      );
+      const now = this.#draftRecord(key).saved;
+      // A newer save is read by its own call.
+      if (!read || (now && now !== newest)) return;
+      options.onDraftRead(newest.draft, read);
+      if (!now) options.onDraft(saved, "gone");
     };
     cameTo = "unknown";
     const owner = isAsked ? "The owner asked for this message" : "The owner approved this message";
@@ -1858,6 +1890,8 @@ export class PortableMcpPool {
         durationMs,
       };
     } catch (error) {
+      // A save that went out meanwhile does not tell what came of this call.
+      doubtDraft();
       // The server refuses these before it does anything, or was never asked.
       const unauthorized = signInNeeded(id, error);
       if (unauthorized) {
