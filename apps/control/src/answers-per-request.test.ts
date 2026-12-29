@@ -115,6 +115,48 @@ test("what a helper found after her answer stays with that request once it does 
   });
 });
 
+/** Passes what is typed on to the one request that is open. */
+const passesOn: Step = (prompt) => {
+  const [open] = openRequestsIn(prompt.replaceAll('\\\\"', '"').replaceAll('\\"', '"'));
+  return [changeRequestTool.name, { request_id: open!.request_id }];
+};
+
+test.each([
+  ["breaks off", "The calendar is down", "A part of it failed. The calendar is down"],
+  ["files nothing", "Next week is not in it", "Next week is not in it"],
+])("a change that %s is told under its request, whose answer was known", async (how, end, told) => {
+  const all = await onCall();
+  await all.hangUp();
+  // It goes on after it filed that, so the request is still open when its answer has been written.
+  const filed = Promise.withResolvers<void>();
+  all.work.helpWith(async (tools) => {
+    await tools.invoke(
+      "report_result",
+      { outcome: "answered", decision: "Wednesday is free", reference: "The notes" },
+      { toolCallId: crypto.randomUUID() },
+    );
+    filed.resolve();
+    return Promise.withResolvers<string>().promise;
+  });
+  await all.type("Which day is free?", [
+    starts("Look for a day", 1_000),
+    { says: "Wednesday is free, and I am still at the rest." },
+  ]);
+  await filed.promise;
+  all.work.helpWith(async () => {
+    if (how === "breaks off") throw new Error(end);
+    return end;
+  });
+  await all.type("Only look at next week", [passesOn, { says: "Passed on." }]);
+  const items = await until(() => {
+    const found = all.ledger.phoneErrands.listInboxItems();
+    return found.some(({ summary }) => summary.includes(end)) && found;
+  });
+  const about = items.filter(({ summary }) => summary.includes(end));
+  expect(about.map(({ title }) => title)).toEqual(["Which day is free?"]);
+  expect(about[0]!.summary).toStartWith(told);
+});
+
 test("what it found for a change stands under the request that was changed", async () => {
   const all = await onCall();
   await all.hangUp();
@@ -123,13 +165,7 @@ test("what it found for a change stands under the request that was changed", asy
     starts("Wednesday is free", 1_000),
     { says: "I am still looking." },
   ]);
-  await all.type("Only look at next week", [
-    (prompt) => {
-      const [open] = openRequestsIn(prompt.replaceAll('\\\\"', '"').replaceAll('\\"', '"'));
-      return [changeRequestTool.name, { request_id: open!.request_id }];
-    },
-    { says: "Passed on." },
-  ]);
+  await all.type("Only look at next week", [passesOn, { says: "Passed on." }]);
   release();
   await until(() => all.helpers()[0]!.status === "completed");
   await all.type("Write to the vet.", [all.again("The draft is saved"), { says: "It is saved." }]);

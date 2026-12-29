@@ -291,14 +291,21 @@ const answered = {
 } as const satisfies WorkerReport;
 const oak = { source: { project: "oak", revision: "export-7" } };
 
-/** A worker whose turn ends when the test says so. */
+/**
+ * A worker whose turn ends when the test says so, with what it files, or without any of that in its
+ * last words or as it breaks off.
+ */
 function background() {
-  const turns: ((value: Partial<WorkerReport>) => Promise<void>)[] = [];
+  const turns: ((end: Partial<WorkerReport> | string | Error) => Promise<void>)[] = [];
   const made = session(async (_id, _prompt, _turn, tools) => {
-    const done = Promise.withResolvers<void>();
-    turns.push(async (value) => {
-      await report(tools, value);
-      done.resolve();
+    const done = Promise.withResolvers<string>();
+    turns.push(async (end) => {
+      if (end instanceof Error) done.reject(end);
+      else if (typeof end === "string") done.resolve(end);
+      else {
+        await report(tools, end);
+        done.resolve("filed");
+      }
       const { subagents } = made.ledger;
       await until(() =>
         subagents
@@ -306,8 +313,7 @@ function background() {
           .every((a) => a.status !== "running"),
       );
     });
-    await done.promise;
-    return "filed";
+    return done.promise;
   });
   const next = () => made.coordinator.nextResults(SESSION, 1);
   return { ...made, turns, next };
@@ -774,16 +780,21 @@ function reused() {
   const made = background();
   let worker = "";
   const store = made.coordinator.results!;
+  async function ends(taskId: string, how: Partial<WorkerReport> | string | Error) {
+    const turn = made.turns.length;
+    const given = { message: `Do the ${taskId}`, wait: false };
+    if (worker) await made.call("send_input", { ...given, target: worker }, 1, taskId);
+    else worker = (await hand(made, taskId, given.message)).data.agentId;
+    await until(() => made.turns.length > turn);
+    await made.turns[turn]!(how);
+  }
   return {
     ...made,
-    async does(taskId: string, decision: string, found: Partial<WorkerReport> = answered) {
-      const turn = made.turns.length;
-      const given = { message: decision, wait: false };
-      if (worker) await made.call("send_input", { ...given, target: worker }, 1, taskId);
-      else worker = (await hand(made, taskId, decision)).data.agentId;
-      await until(() => made.turns.length > turn);
-      await made.turns[turn]!({ ...found, decision });
-    },
+    store,
+    worker: () => worker,
+    ends,
+    does: (taskId: string, decision: string, found: Partial<WorkerReport> = answered) =>
+      ends(taskId, { ...found, decision }),
     receives: (taskId: string) => made.call("wait_agent", { targets: [worker] }, 1, taskId),
     job: (taskId: string, tasks = [taskId]) =>
       made.coordinator.jobWorkers(SESSION, 1, taskId, undefined, { tasks, lent: [] }).finished,
@@ -793,6 +804,17 @@ function reused() {
       store.noteSaid(SESSION, worker, answer, how),
   };
 }
+
+/** What an approved message leaves behind that never reached its plugin. */
+const noteCard = ({ ledger }: Pick<ReturnType<typeof reused>, "ledger">, agentId: string) =>
+  ledger.subagents.noteOwnerCard(agentId, SESSION, {
+    id: "card-1",
+    plugin: "messenger",
+    tool: "send_message",
+    sendsMessage: true,
+    at: new Date().toISOString(),
+    state: "not_run",
+  });
 
 describe("the workers of one job", () => {
   test("are kept apart from those of another job on the same call", async () => {
@@ -875,13 +897,15 @@ describe("the workers of one job", () => {
     expect(before!.toldAt).toBeDefined();
 
     await does("balcony", "The fern needs shade");
-    expect(job("suitcase")).toEqual([before!]);
+    // The report no longer has all that the worker has to say.
+    const after = { ...before!, report: { ...before!.report!, turn: expect.any(Number) } };
+    expect(job("suitcase")).toEqual([after]);
     expect(job("balcony")).toMatchObject([{ text: "The fern needs shade", said: "no" }]);
     expect(job("balcony")[0]!.toldAt).toBeUndefined();
 
     await receives("balcony");
     heard(answer(), "partly");
-    expect(job("suitcase")).toEqual([before!]);
+    expect(job("suitcase")).toEqual([after]);
     expect(job("balcony")).toMatchObject([{ said: "partly", toldAt: expect.any(String) }]);
   });
 
@@ -905,15 +929,144 @@ describe("the workers of one job", () => {
     expect(job("balcony")).toMatchObject([{ said: "no" }]);
   });
 
-  test("bring what they found for a change to it in place of what they had", async () => {
+  test("bring what they found for a change to it beside what they had, which that need not repeat", async () => {
     const { does, job } = reused();
     await does("suitcase", "The charger is missing");
-    await does("change", "The charger and the raincoat are missing");
+    await does("change", "The raincoat is wet");
     await does("balcony", "The fern needs shade");
     expect(job("suitcase", ["suitcase", "change"])).toMatchObject([
-      { text: "The charger and the raincoat are missing" },
+      { text: "The charger is missing", toldAt: expect.any(String) },
+      { text: "The raincoat is wet" },
     ]);
-    expect(job("balcony", ["balcony"])).toMatchObject([{ text: "The fern needs shade" }]);
+    expect(job("balcony")).toMatchObject([{ text: "The fern needs shade" }]);
+  });
+
+  const cameToNothing = [
+    ["broke off", new Error("The calendar is down"), "A part of it failed. The calendar is down"],
+    ["filed nothing", "Thursday is taken", "Thursday is taken"],
+  ] as const;
+  test.each(
+    cameToNothing.flatMap((how) => [
+      [...how, "is new"] as const,
+      [...how, "is used again"] as const,
+    ]),
+  )(
+    "bring what a change came to that %s, though they had filed an answer (%#)",
+    async (_, end, text, worker) => {
+      const { does, ends, receives, job } = reused();
+      if (worker === "is used again") await does("balcony", "The fern needs shade");
+      await does("kiln", "Wednesday is free");
+      await receives("kiln");
+      await ends("change", end);
+      const kiln = () => job("kiln", ["kiln", "change"]);
+      const both = [
+        { text: "Wednesday is free", failed: false, toldAt: expect.any(String) },
+        { text, failed: end instanceof Error, toldAt: undefined, said: "no" },
+      ];
+      expect(kiln()).toMatchObject(both);
+      expect(kiln()[0]!.at < kiln()[1]!.at).toBeTrue();
+      // The rest of it is for another request.
+      await does("trains", "The 9:40");
+      expect(kiln()).toMatchObject([both[0]!, { ...both[1]!, toldAt: expect.any(String) }]);
+      expect(kiln()[1]!.toldAt! > kiln()[1]!.at).toBeTrue();
+    },
+  );
+
+  test.each(cameToNothing)(
+    "are not taken for heard because they %s in the same way before",
+    async (_, end) => {
+      const { ends, job, answer, heard } = reused();
+      await ends("suitcase", end);
+      expect(heard(answer())).toBeTrue();
+      await ends("balcony", end);
+      expect([job("suitcase")[0]!.said, job("balcony")[0]!.said]).toEqual(["yes", "no"]);
+      expect(heard(answer(), "partly")).toBeTrue();
+      expect([job("suitcase")[0]!.said, job("balcony")[0]!.said]).toEqual(["yes", "partly"]);
+    },
+  );
+
+  test.each(cameToNothing)(
+    "are known to have been heard when they %s, whatever they filed before and after",
+    async (_, end) => {
+      const { does, ends, job, heard } = reused();
+      await does("suitcase", "The list is closed", { ...answered, undone: "Read the list" });
+      await ends("balcony", end);
+      await does("trains", "The 9:40");
+      for (const taskId of ["balcony", "suitcase"]) {
+        expect(heard(job(taskId)[0]!.id)).toBeTrue();
+        expect(job(taskId)[0]!.said).toBe("yes");
+      }
+      expect(job("trains")[0]!.said).toBe("no");
+    },
+  );
+
+  test("tell the thread nothing about the rest of what they did when it is given only one of them", async () => {
+    const { does, ends, job, store, next, worker } = reused();
+    await does("suitcase", "The charger is missing");
+    await ends("balcony", new Error("The calendar is down"));
+    const thread = `${SESSION}/1`;
+    const [suitcase, balcony] = [job("suitcase")[0]!, job("balcony")[0]!];
+
+    const [known] = store.told(thread);
+    store.tell(balcony.report!);
+    expect(store.told(thread)).toEqual([known!]);
+    expect(job("balcony")[0]!.toldAt).toBeDefined();
+    expect(store.givenToChatSince(balcony.report!, 1, balcony.at)).toBeTrue();
+    expect(store.givenToChatSince(balcony.report!, 2, balcony.at)).toBeFalse();
+    // The thread still has to hear that there was more, and then has nothing left to hear.
+    next()!.accepted();
+    store.tell(suitcase.report!);
+    expect(next()).toBeUndefined();
+
+    const whole = store.told(thread)[0]!;
+    const other = store.forOtherThread;
+    other.tell(whole);
+    other.tell(suitcase.report!);
+    expect(other.told(thread)).toMatchObject([{ key: worker(), version: whole.version }]);
+  });
+
+  test("do not make the other thread forget a newer answer once it is told an older one", async () => {
+    const { does, store, results } = reused();
+    const thread = `${SESSION}/1`;
+    await does("suitcase", "The charger is missing");
+    const older = workerResultState(results()).items;
+    await does("suitcase", "The charger is packed now");
+    const newer = workerResultState(results()).items;
+    const other = store.forOtherThread;
+    other.setTold(thread, [], newer);
+    other.setTold(thread, [], older);
+    expect(other.told(thread)).toMatchObject([{ number: 2 }]);
+  });
+
+  test("bring the card that came up as they were given something else with that alone", async () => {
+    using clock = stoppedClock();
+    const made = reused();
+    await made.does("suitcase", "The charger is missing");
+    const before = made.job("suitcase")[0]!.text;
+    // The second turn begins in the millisecond in which the card comes up.
+    await clock.pass(1);
+    await made.does("balcony", "The fern needs shade");
+    noteCard(made, made.worker());
+    expect(made.job("suitcase")[0]!.text).toBe(before);
+    expect(made.job("balcony")[0]!.text).not.toBe("The fern needs shade");
+  });
+
+  test("still owe what came of their message when the daemon stopped them and they go on with another", async () => {
+    const path = ledgerPath();
+    const first = session(() => Promise.withResolvers<string>().promise, { path });
+    const { data } = await hand(first, "suitcase", "Write to Nora");
+    await until(() => first.brain.created.length === 1);
+    noteCard(first, data.agentId);
+    await first.coordinator.close();
+    const second = workers(() => "The fern needs shade", { path });
+    second.ledger.subagents.abandonUnsettled();
+    const suitcase = () => second.coordinator.jobWorkers(SESSION, 1, "suitcase").finished;
+    const [before] = suitcase();
+    expect(before).toMatchObject({ failed: true });
+    tick();
+    const given = { target: data.agentId, message: "And the balcony?" };
+    await second.call("send_input", given, 1, "balcony");
+    expect(suitcase()).toMatchObject([{ failed: true, text: before!.text }]);
   });
 
   test("bring what a read that they put off for a change finds under the request that was changed", async () => {
@@ -935,6 +1088,7 @@ describe("the workers of one job", () => {
     await advance(clock, 1000);
     await until(() => !kiln().running);
     expect(kiln().finished.map(({ text }) => text)).toEqual([
+      free.decision,
       expect.stringContaining(unfinished.decision),
       free.decision,
     ]);

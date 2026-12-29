@@ -17438,12 +17438,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (end?.type !== "TaskCompleted") return;
     // One of them can have been given a change to it in a message of its own.
     const { tasks } = ledger.requests.jobOf(sessionId, task);
-    for (const result of results.list(sessionId, ledger.currentGenerations(sessionId), tasks)) {
-      const turn = results.turnFor(result.handle, tasks);
-      const toldAt = turn ? turn.receivedAt : results.toldAt(result);
-      if (toldAt && toldAt <= end.createdAt)
-        noteSaid(sessionId, result.handle, answerId(result), "partly");
-    }
+    for (const each of tasks)
+      for (const result of results.list(sessionId, ledger.currentGenerations(sessionId), each)) {
+        const turn = results.turnFor(result.handle, each);
+        const toldAt = turn ? turn.receivedAt : results.toldAt(result);
+        if (toldAt && toldAt <= end.createdAt)
+          noteSaid(sessionId, result.handle, answerId(result), "partly");
+      }
   }
 
   function noteAnswerHeard(sessionId: string, task: string, states: readonly HeardState[]) {

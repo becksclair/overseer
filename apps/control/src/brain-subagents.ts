@@ -1261,12 +1261,12 @@ export class BrainSubagentCoordinator {
     voiceSessionId: string,
     generations: Generations,
     later?: LaterCall,
-    tasks?: readonly string[],
+    task?: string,
   ): WorkerResult[] | undefined {
     if (!this.#filesResults(voiceSessionId)) return;
     const { database } = this.#options.store;
     return this.results
-      .list(voiceSessionId, generations, tasks)
+      .list(voiceSessionId, generations, task)
       .map((result): WorkerResult => {
         if (
           result.outcome !== "failed" ||
@@ -1274,11 +1274,12 @@ export class BrainSubagentCoordinator {
         )
           return result;
         // Only the fact of failure can cross a withdrawal, not even the name of the lookup.
-        const { handle, outcome, number, error } = result;
+        const { handle, outcome, number, attempt, error } = result;
         return {
           handle,
           outcome,
           number,
+          attempt,
           error,
           plugins: [],
           taskName: "Delayed lookup",
@@ -1456,7 +1457,9 @@ export class BrainSubagentCoordinator {
 
   /**
    * What the workers of one job have done, for the owner to read. What one of them did for another
-   * request is told with that one. For `job` see `RequestStore.jobOf`.
+   * request is told with that one, and what each change of this request came to is told by itself:
+   * it can have come to nothing, and need not say again what was there before. For `job` see
+   * `RequestStore.jobOf`.
    */
   jobWorkers(
     voiceSessionId: string,
@@ -1468,7 +1471,10 @@ export class BrainSubagentCoordinator {
     const tasks = job?.tasks ?? [taskId];
     const workers = this.results.forJob(voiceSessionId, generations, taskId, job);
     const all = this.workerResults(voiceSessionId, generations) ?? [];
-    const results = this.workerResults(voiceSessionId, generations, undefined, tasks) ?? [];
+    const found = tasks.map((task) => ({
+      task,
+      results: this.workerResults(voiceSessionId, generations, undefined, task) ?? [],
+    }));
     const running = workers.filter((worker) => worker.running);
     const others = running.filter(
       ({ agentId, delayed }) => !delayed && !this.#live.get(agentId)?.look,
@@ -1482,13 +1488,17 @@ export class BrainSubagentCoordinator {
       onCard: others.length > 0 && isOnCard,
       onlyLooks: running.length > 0 && others.length === 0,
       finished: workers
-        .flatMap(({ agentId }) => {
+        .flatMap(({ agentId }) => found.map((each) => Object.assign({ agentId }, each)))
+        .flatMap(({ agentId, task, results }) => {
           const result = results.find(({ handle }) => handle === agentId);
           const record = this.#options.store.get(agentId);
           if (!result || !record) return [];
           const purchases = this.#purchasesOf(agentId);
+          // The record of a worker that had other jobs too is about the last of them.
+          const turn = this.results.turnFor(agentId, task, tasks);
           // The payment was made all the same, so what became of it is still open for the owner.
-          if (result.outcome === "cancelled" && !purchases) return [];
+          // One that was only cut short to be given a change tells that with the change.
+          if (result.outcome === "cancelled" && (!purchases || turn?.goesOn)) return [];
           // What a newer look at all of them found takes the place of this one.
           const index = all.findIndex(({ handle }) => handle === agentId);
           const isReplaced = all.slice(index + 1).some((later) => {
@@ -1496,8 +1506,6 @@ export class BrainSubagentCoordinator {
             return covered && purchases?.every((one) => one !== null && covered.includes(one));
           });
           if (isReplaced) return [];
-          // The record of a worker that had other requests too is about the last of them.
-          const turn = this.results.turnFor(agentId, tasks);
           const summary = turn ? turn.words : record.summary;
           const filedAt = turn
             ? (turn.filedAt ?? turn.until ?? record.updatedAt)
@@ -1512,7 +1520,7 @@ export class BrainSubagentCoordinator {
           const recorded = cards.filter(
             (card) => messages.includes(card) || cameToNothing(card.state),
           );
-          const said = this.results.saidOnCall(voiceSessionId, agentId, tasks);
+          const said = this.results.saidOnCall(voiceSessionId, agentId, task);
           const toldAt = turn ? (turn.receivedAt ?? undefined) : this.results.toldAt(result);
           // What came of a card since is not in what the job was told of that turn.
           const hasNews = turn && messages.some(({ settledAt }) => settledAt > (toldAt ?? ""));
@@ -1529,6 +1537,9 @@ export class BrainSubagentCoordinator {
           const report = workerResultItem(result);
           // When it filed nothing, the worker's own last words are all we have besides its status.
           if (result.outcome === "unfiled" && summary) report.text += "\n" + summary;
+          const whole = all[index];
+          if (turn && whole && workerResultItem(whole).version !== report.version)
+            report.turn = turn.seq;
           return {
             id: answerId(result),
             // Closing a worker changes its record, but not what it had found.
@@ -1538,7 +1549,7 @@ export class BrainSubagentCoordinator {
               result.undone !== undefined ||
               recorded.some(({ state }) => state !== "done"),
             isUndone: result.undone !== undefined,
-            wentOn: !settlesJob(result) && this.results.wentOnAfter(result.handle, tasks),
+            wentOn: !settlesJob(result) && this.results.wentOnAfter(agentId, task, tasks),
             isOwed: purchases !== undefined,
             toldAt: hasNews ? undefined : toldAt,
             said: messages.length && said === "yes" ? "partly" : said,

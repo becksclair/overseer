@@ -737,8 +737,8 @@ export class RequestStore {
    * this task passed a message on to.
    */
   jobOf(sessionId: string, taskId: string): { tasks: string[]; lent: string[] } {
-    const task: Work = { kind: "task", id: taskId, sessionId };
-    const ids = hasList(this.database) ? entriesOf(this.database, task) : [];
+    if (!hasList(this.database)) return { tasks: [taskId], lent: [] };
+    const ids = entriesOf(this.database, { kind: "task", id: taskId, sessionId });
     const messages = this.database.query<{ id: string }, [string]>(MESSAGES_OF("?1"));
     const lent = this.database.query<{ id: string }, [string]>(`
       SELECT DISTINCT ref_id AS id FROM request_events event

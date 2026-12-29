@@ -2,7 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { readFileSync, rmSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
 import {
   callOutcomeTurnId,
   ownerMessageEventId,
@@ -27,6 +27,7 @@ import {
   noteMade,
   noteReceipt,
   noteWork,
+  RequestStore,
 } from "./requests.ts";
 import {
   BRIEF,
@@ -1282,6 +1283,13 @@ describe("the list lasts", () => {
       ]);
     },
   );
+
+  test("a ledger that has no list yet still says which task a helper worked for", () => {
+    const database = new Database(":memory:");
+    const requests = new RequestStore(database);
+    expect(requests.jobOf(SESSION, "task-1")).toEqual({ tasks: ["task-1"], lent: [] });
+    database.close();
+  });
 
   test("an update writes the entries that would have been written along the way", () => {
     const path = join(directory(), "ledger.sqlite");
