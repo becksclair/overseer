@@ -538,6 +538,19 @@ test("only a settled read with explicitly no active run counts as stopped", asyn
   }
 });
 
+test("a question that T3 still counts is read, whatever the status of its thread", async () => {
+  const running = { ...thread, status: "running", activeRunId: "run", latestRunId: "run" };
+  const asking = { thread: { ...running, pendingRequestCount: 1 } };
+  const question = { requestId: "pending", prompt: "Which color?" };
+  const { host } = fakeT3([asking, { requestIds: ["pending"] }, question]);
+  expect((await host.read(threadId)).questions).toEqual([question]);
+  const { host: answered } = fakeT3([{ thread: { ...running, pendingRequestCount: 0 } }]);
+  expect(await answered.read(threadId)).not.toHaveProperty("questions");
+  // Without a list nothing shows that the question is gone.
+  const { host: unclear } = fakeT3([asking, {}]);
+  await expect(unclear.read(threadId)).rejects.toMatchObject({ kind: "ambiguous" });
+});
+
 test("waiting reads structured questions and answers only a still pending question", async () => {
   const waiting = {
     thread: { ...thread, status: "waiting", activeRunId: "run", latestRunId: "run" },

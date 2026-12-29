@@ -28,8 +28,15 @@ export async function pendingQuestionIds(client: Pick<T3McpClient, "call">, thre
     requestIds?: string[];
     requests?: Array<{ requestId?: string }>;
   }>("t3_pending_request", { action: "list", threadId });
-  return (res.requestIds ?? res.requests?.map((r) => r.requestId) ?? []).filter(isId);
+  const ids = res.requestIds ?? res.requests?.map((r) => r.requestId);
+  // A question that is missing from the list counts as answered, so a reply without one proves nothing.
+  if (!ids) throw new T3McpError("t3_pending_request: unrecognized list", "ambiguous");
+  return ids.filter(isId);
 }
+
+/** A question can still be pending when the thread is not "waiting", such as with a message queued. */
+const mayAsk = ({ status, pendingRequestCount }: Record<string, unknown>) =>
+  status === "waiting" || (typeof pendingRequestCount === "number" && pendingRequestCount > 0);
 
 /** Running until T3 reports a settled thread with no active run. */
 export type CodingWorkerState = {
@@ -351,7 +358,7 @@ export function codingWorkerHost(
       const status = typeof thread.status === "string" ? thread.status : "unknown";
       return {
         status,
-        ...(status === "waiting" && {
+        ...(mayAsk(thread) && {
           questions: await Promise.all(
             (await pendingQuestionIds(client, threadId)).map((id) => question(threadId, id)),
           ),
@@ -369,10 +376,7 @@ export function codingWorkerHost(
     },
     async answer(threadId, requestId, answers, authorized) {
       const { thread } = await readThread(threadId);
-      if (
-        thread.status !== "waiting" ||
-        !(await pendingQuestionIds(client, threadId)).includes(requestId)
-      )
+      if (!mayAsk(thread) || !(await pendingQuestionIds(client, threadId)).includes(requestId))
         return false;
       const { questions } = await question(threadId, requestId);
       if (
