@@ -79,6 +79,21 @@ test.each([
   });
 });
 
+/** What stands only in their own request shows nothing of what came of it. */
+test.each([
+  ["words of the request beside hers", "I checked the flight … delayed"],
+  ["words of the request alone", "Is my flight delayed"],
+])("%s do not show that they heard it", async (_, evidence) => {
+  const { judge } = reading({ evidence, heard: "yes" });
+  const { told } = await judge({
+    ...job,
+    request: "Is my flight delayed?",
+    parts: ["The flight is delayed by two hours."],
+    said: ["I checked the flight."],
+  });
+  expect(told).toBeFalse();
+});
+
 /** The hour of a reminder is missing if they talked over just that. */
 test.each([
   ["", false],
