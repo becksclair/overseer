@@ -71,6 +71,46 @@ export function saveJobItem(
   });
 }
 
+/**
+ * The same for a text that they can read nowhere else. If it is too long for one item, it goes on in
+ * the next, and only the first alerts them, which comes first here as well.
+ */
+export function saveJobPages(
+  store: PhoneErrandStore,
+  item: Omit<Parameters<typeof saveJobItem>[1], "eventSequence" | "message">,
+): PhoneInboxItem[] {
+  const pages = pagesOf(item.text, PHONE_INBOX_SUMMARY_MAX);
+  if (pages.length === 1) return [saveJobItem(store, item)];
+  // The first one is saved last, so that it stands on top.
+  return [...pages.entries()]
+    .toReversed()
+    .map(([index, text]) =>
+      saveJobItem(store, {
+        ...item,
+        dedupeKey: index ? `${item.dedupeKey}:${index + 1}` : item.dedupeKey,
+        title: `(${index + 1}/${pages.length}) ${item.title}`,
+        text,
+        ...(index > 0 && { priority: "normal" as const }),
+      }),
+    )
+    .toReversed();
+}
+
+/** The text in pieces of at most this length, cut between lines or words where it can be. */
+function pagesOf(text: string, max: number): string[] {
+  const pages: string[] = [];
+  let rest = text;
+  while (rest.length > max) {
+    const room = rest.slice(0, max).replace(/\p{Surrogate}$/u, "");
+    const at = Math.max(room.lastIndexOf("\n"), room.lastIndexOf(" ")) + 1 || room.length;
+    pages.push(rest.slice(0, at));
+    rest = rest.slice(at);
+  }
+  // An item cannot be empty, and space alone tells nothing.
+  const written = [...pages, rest].filter((page) => page.trim());
+  return written.length ? written : [text];
+}
+
 /** Cuts at a whole character and says that it did. */
 function shorten(text: string, max: number, note: string): string {
   if (text.length <= max) return text;

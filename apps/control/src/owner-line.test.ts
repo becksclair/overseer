@@ -647,7 +647,8 @@ test("watch news is spoken only while the owner has the line unlocked", async ()
   expect(waiting()).toBeFalsy();
   await clock.through(hang());
   await clock.pass(10_000);
-  expect(inbox()).toEqual(["Locked", "Tide table"]);
+  // She was given the map as well, and hung up on before she said a word of it.
+  expect(inbox()).toEqual(["Harbour map", "Locked", "Tide table"]);
 });
 
 for (const [which, change, brain, chat] of [

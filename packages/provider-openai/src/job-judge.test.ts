@@ -49,6 +49,121 @@ test("gets the parts, what each of them said, and nothing as an instruction", as
   expect(JSON.stringify(asked[0]!.text.format)).not.toContain("calling");
 });
 
+/** What they talked over is told only if she said it and what they said next shows that they had it. */
+test.each([
+  ["her words", "It's set for nine… Lovely, thanks", true],
+  ["only their own", "Remind me at nine … Lovely, thanks", false],
+  ["words that nobody said", "It's set for ten", false],
+  ["her words alone", "It's set for nine", false],
+  ["her words and what they said before", "Remind me at nine … It's set for nine", false],
+])("a reminder that they talked over counts as told by %s", async (_, evidence, isTold) => {
+  const { judge, asked } = reading({ evidence, heard: "yes" });
+  const { told } = await judge({
+    ...job,
+    parts: ["The reminder is set for 09:00."],
+    said: [],
+    call: [
+      { role: "user", text: "Remind me at nine", isTalkedOver: false },
+      { role: "assistant", text: "It's set for nine.", isTalkedOver: true },
+      { role: "user", text: "Lovely, thanks", isTalkedOver: false },
+    ],
+  });
+  expect(told).toBe(isTold);
+  expect(JSON.parse(asked[0]!.input[0]!.content[0]!.text)).toMatchObject({
+    she_said: [],
+    call: [
+      { user: "Remind me at nine" },
+      { she: "It's set for nine.", talked_over: true },
+      { user: "Lovely, thanks" },
+    ],
+  });
+});
+
+/** The hour of a reminder is missing if they talked over just that. */
+test.each([
+  ["", false],
+  [" … Oh, nine is good", true],
+  [" … Remind me", false],
+])("a reminder of which they talked over the hour, quoted with “%s”", async (more, isTold) => {
+  const { judge } = reading({ evidence: `It's on the list … for nine sharp${more}`, heard: "yes" });
+  const call = [
+    { role: "user" as const, text: "Remind me of the bread." },
+    { role: "assistant" as const, text: "It's on the list." },
+    { role: "assistant" as const, text: "It comes up for nine sharp.", isTalkedOver: true },
+    { role: "user" as const, text: more.includes("good") ? "Oh, nine is good." : "Which hotel?" },
+  ];
+  const parts = ["The reminder is set for 09:00."];
+  const { told } = await judge({ ...job, parts, said: ["It's on the list."], asked: [], call });
+  expect(told).toBe(isTold);
+});
+
+/** Their own words can settle what a job came to. What they talked over still needs both. */
+test.each([
+  ["their own words", "Leave the hotel, we sleep at Ilse's", { isTold: true, ofOutcome: false }],
+  ["what she said and nobody talked over", "Ilse wrote", { isTold: true, ofOutcome: true }],
+  ["what they talked over", "The Alba wins", { isTold: false, ofOutcome: false }],
+  [
+    "that and what they said to it",
+    "The Alba wins … Ninety-two, fine",
+    { isTold: true, ofOutcome: true },
+  ],
+  [
+    "that and what they said before",
+    "The Alba wins … Leave the hotel",
+    { isTold: false, ofOutcome: false },
+  ],
+  [
+    "that and what nobody talked over",
+    "The Alba wins … Ilse wrote",
+    { isTold: false, ofOutcome: false },
+  ],
+  ["both in one quote", "The Alba wins. And Ilse wrote", { isTold: false, ofOutcome: false }],
+  [
+    "both, and what they said to it",
+    "The Alba wins … Ninety-two, fine … Ilse wrote",
+    { isTold: true, ofOutcome: true },
+  ],
+])("a result that they talked over in part counts as told by %s", async (_, evidence, expected) => {
+  const call = [
+    { role: "user" as const, text: "Leave the hotel, we sleep at Ilse's" },
+    { role: "assistant" as const, text: "The Alba wins.", isTalkedOver: true },
+    { role: "user" as const, text: "Ninety-two, fine." },
+    { role: "assistant" as const, text: "And Ilse wrote." },
+  ];
+  const told = async (isOutcome: boolean) => {
+    const { judge } = reading({ evidence, heard: "yes" });
+    const asked = call.flatMap(({ role, text }) => (role === "user" ? [text] : []));
+    const said = ["And Ilse wrote."];
+    return (await judge({ ...job, parts: [HOTEL], said, asked, call, isOutcome })).told;
+  };
+  expect({ isTold: await told(false), ofOutcome: await told(true) }).toEqual(expected);
+});
+
+test("gets the time when they asked, so that it can tell which day an hour is on", async () => {
+  const { judge, asked } = reading(TOLD, {});
+  await judge({ ...job, askedAt: "Tue 29 Dec 2026, 17:00 (Europe/Madrid)" });
+  expect(JSON.parse(asked[0]!.input[0]!.content[0]!.text)).toMatchObject({
+    asked_at: "Tue 29 Dec 2026, 17:00 (Europe/Madrid)",
+  });
+});
+
+/** A laugh can be taken for a job. What answers it is no news, unless it asks them something. */
+test.each([
+  ["only answers a remark", { heard: "talk" }, []],
+  ["asks them something as well", { heard: "talk", asks: "open" }, [0]],
+  ["perhaps asks them something", { heard: "talk", asks: "unsure" }, [0]],
+] as const)("a part that %s", async (_, read, open) => {
+  const { judge, asked } = reading(read, TOLD);
+  expect((await judge({ ...job, isSpoken: true })).open).toEqual([...open]);
+  expect(JSON.stringify(asked[0]!.text.format)).toContain("talk");
+});
+
+test("what they typed is never taken for only talk", async () => {
+  const { judge, asked } = reading(TOLD, TOLD);
+  await judge(job);
+  expect(JSON.stringify(asked[0]!.text.format)).not.toContain("talk");
+});
+
 /** A part is settled only if something shows it, so whatever is unknown reaches the owner. */
 test.each([
   ["one was heard and the other not", [TOLD, {}], [1]],

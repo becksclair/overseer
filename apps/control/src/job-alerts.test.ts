@@ -8,10 +8,13 @@ import {
   DEFAULT_VOICE_SETTINGS,
   PHONE_INBOX_SUMMARY_MAX,
   type PhoneInboxItem,
+  voiceTurnId,
 } from "@overseer/protocol";
-import type { JobJudge } from "@overseer/provider-openai";
+import type { EntryJudges, JobJudge } from "@overseer/provider-openai";
 import { JobAlerts, type JobWorkers } from "./job-alerts.ts";
+import type { SavedThing } from "./done-so-far.ts";
 import { Ledger } from "./ledger.ts";
+import { clockIn } from "./owner-clock.ts";
 import { recordSources } from "./source-labels.ts";
 import type {
   OperatorAction,
@@ -19,8 +22,12 @@ import type {
   OperatorDispatchContext,
 } from "@overseer/operator-contract";
 import { type EndedWork, OwnPosts } from "./own-posts.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
 import type { ResultItem, SaidOnCall } from "./worker-results.ts";
 import { reset } from "./main-conversation-fixture.ts";
+import { NO_GOODBYE } from "./spoken-conversation-fixture.ts";
+import { T3WatchNews } from "./t3-watch-news.ts";
+import type { WatchEventRecord } from "./watch-rules.ts";
 import {
   cancelTask,
   createT3OperatorRuntime,
@@ -53,7 +60,10 @@ const open = (ledger: Ledger) =>
   ledger.database.query<{ n: number }, []>("SELECT count(*) AS n FROM job_alerts").get()!.n;
 
 /** A job delegated on a live call. */
-async function delegated(verdict: (input: Judged) => Partial<Verdict> = () => ({})) {
+async function delegated(
+  verdict: (input: Judged) => Partial<Verdict> = () => ({}),
+  options: Partial<OperatorRuntimeOptions> = {},
+) {
   const operator = new FakeOperator();
   const operators = managerFor(operator);
   const judged: Judged[] = [];
@@ -63,7 +73,9 @@ async function delegated(verdict: (input: Judged) => Partial<Verdict> = () => ({
       judged.push(input);
       return { told: false, stands: "done", ...verdict(input) };
     },
+    judgeEntry: NO_GOODBYE,
     jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0 },
+    ...options,
   });
   cleanups.push(job.close);
   const { runtime, session, inbox } = job;
@@ -81,7 +93,11 @@ async function delegated(verdict: (input: Judged) => Partial<Verdict> = () => ({
       text: string,
       startMs = 1_000,
       role: "assistant" | "user" = "assistant",
-      more: { sources?: "kept-out"; visual?: boolean } = {},
+      more: {
+        sources?: "kept-out";
+        visual?: boolean;
+        spokenOver?: true;
+      } = {},
     ) =>
       runtime.recordVoiceTurn({
         voiceSessionId: "voice-1",
@@ -610,6 +626,12 @@ function withWorkers(
   { runtime, taskId }: Awaited<ReturnType<typeof delegated>>,
   mayBeSeen: () => boolean,
   tell?: (work: EndedWork) => void,
+  judges?: {
+    judge: JobJudge;
+    entry: EntryJudges;
+    remindersNow: () => { id: string; text: string }[];
+    onError?: (error: unknown) => void;
+  },
 ) {
   const { ledger } = runtime;
   for (const { itemId } of jobs(ledger)) ledger.phoneErrands.removeInboxItem(itemId);
@@ -634,16 +656,25 @@ function withWorkers(
     } = { told: false, stands: "done" };
   const alerts = new JobAlerts({
     ledger,
+    localTime: clockIn("Europe/Madrid").full,
     judge: async (input) => {
       said.push([input.result]);
-      const { knownAt: _knownAt, whileRead, ...verdict } = about;
-      whileRead?.(input.result);
-      return verdict;
+      about.whileRead?.(input.result);
+      const { knownAt: _knownAt, whileRead: _whileRead, ...verdict } = about;
+      return judges ? judges.judge(input) : verdict;
     },
+    ...(judges && {
+      entry: {
+        lines: (input) => judges.entry.lines(input),
+        farewell: (turns) => judges.entry.farewell(turns),
+      },
+      remindersNow: judges.remindersNow,
+    }),
     callActive: () => false,
     mayBeSeen,
     workers: () => ({ ...workers }),
     leftForCall: (_sessionId, note) => note,
+    nothingMoreComes: () => "(Nothing more comes.)",
     savedNews: (_sessionId, saved) => {
       const text = saved.kind === "rule" ? saved.text : saved.reminder.title;
       return gone.has(text) ? undefined : { text: `Kept: ${text}`, shown: `You have: ${text}` };
@@ -655,9 +686,11 @@ function withWorkers(
       known.set(report.key, report);
       received.push(report.key);
     },
-    onError: (error) => {
-      throw error;
-    },
+    onError:
+      judges?.onError ??
+      ((error) => {
+        throw error;
+      }),
   });
   cleanups.push(() => alerts.close());
   alerts.track("voice-1", taskId);
@@ -711,6 +744,7 @@ function leavesAll() {
     post: () => () => {},
     recheck() {},
     tellCall: () => false,
+    readHeard: () => undefined,
     whenFree: () => (writing ? posts.heldUp() : posts.next()),
     onAbort() {},
     stopWaitMs: 0,
@@ -1204,20 +1238,19 @@ describe("a job that left work to background workers", () => {
     },
   );
 
-  test("what they have probably heard is hers to tell if an item cannot hold it", async () => {
-    const offered: EndedWork[] = [];
-    const { ledger, workers, alerts, about } = await handedOn(
-      () => false,
-      (work) => offered.push(work),
-    );
+  test("what they have probably heard is there whole and alerts nobody, however long it is", async () => {
+    const { ledger, workers, alerts, about, said } = await handedOn();
     Object.assign(about, { open: [0], doubtful: [0] });
     workers.running = false;
     const text = `${"Luna is full. ".repeat(3_000)}Sol has a room.`;
     workers.finished = [{ ...FULL, text }];
     alerts.changed("voice-1");
-    await until(() => offered.length === 1);
-    expect(offered[0]!.outcome).toContain("Sol has a room.");
-    expect(jobs(ledger)).toEqual([]);
+    await until(() => open(ledger) === 0);
+    const items = jobs(ledger).toSorted((a, b) => a.title.localeCompare(b.title));
+    expect(items).toHaveLength(2);
+    expect(items.every(({ priority }) => priority === "normal")).toBeTrue();
+    expect(items.map(({ summary }) => summary).join(" ")).toBe(text);
+    expect(said).toHaveLength(1);
   });
 
   test("a rule alerts, though an answer that they have probably heard names it", async () => {
@@ -1378,15 +1411,21 @@ describe("a job that left work to background workers", () => {
     expect(said).toEqual([["The message to Nora is sent."]]);
   });
 
-  test("says so when a long result had to be cut", async () => {
+  test("a result that is too long for one item goes on in the next, and only the first alerts", async () => {
     const { ledger, workers, alerts } = await handedOn();
     workers.running = false;
     workers.finished = [{ at: later(1), text: "🏨".repeat(30_000), said: "no", sources: [] }];
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
-    const [item] = jobs(ledger);
-    expect(item!.summary.length).toBeLessThanOrEqual(PHONE_INBOX_SUMMARY_MAX);
-    expect(item!.summary).toEndWith("The rest is in the conversation.");
+    const items = jobs(ledger).toSorted((a, b) => a.title.localeCompare(b.title));
+    expect(items).toMatchObject([
+      { title: expect.stringMatching(/^\(1\/2\) /), priority: "high" },
+      { title: expect.stringMatching(/^\(2\/2\) /), priority: "normal" },
+    ]);
+    // The conversation has none of it.
+    expect(items.map(({ summary }) => summary).join("")).toBe(
+      `${"🏨".repeat(30_000)}\n\n${RESULT}`,
+    );
   });
 
   test("open work keeps the full reports, recording only new details and corrections", async () => {
@@ -1424,19 +1463,23 @@ describe("a job that left work to background workers", () => {
 
   test("leaves out what the owner has heard on a call, and says what they may have heard", async () => {
     const offered: EndedWork[] = [];
-    const { ledger, workers, alerts, said, received } = await handedOn(undefined, (work) =>
+    const { ledger, workers, alerts, about, received } = await handedOn(undefined, (work) =>
       offered.push(work),
     );
     workers.running = false;
     const replies = ["Hotel Luna has no rooms.", "Hotel Sol has two.", "Hotel Mar is closed."];
-    const hear = (...heard: SaidOnCall[]) =>
-      (workers.finished = heard.map((of, index) => ({
+    const hear = (...heard: SaidOnCall[]) => {
+      // The reading after the call finds the same as the call.
+      about.whileRead = (result) =>
+        (about.told = replies.some((text, at) => heard[at] === "yes" && result.includes(text)));
+      workers.finished = heard.map((of, index) => ({
         at: later(index),
         text: replies[index]!,
         said: of,
         report: { key: String(index), text: replies[index]!, number: 1 },
         sources: [],
-      })));
+      }));
+    };
     hear("yes", "partly", "no");
     const offer = async (count: number) => {
       alerts.changed("voice-1");
@@ -1448,7 +1491,6 @@ describe("a job that left work to background workers", () => {
     expect(received).toEqual(["1", "2"]);
     expect(first.outcome).toBe(`Hotel Sol has two.\n\nHotel Mar is closed.\n\n${RESULT}`);
     expect(first.heardBefore).toContain("may know some of this already");
-    expect(said.flat().join()).not.toContain("Luna");
 
     // A verdict on her last words comes in after the call.
     hear("yes", "yes", "no");
@@ -1495,4 +1537,670 @@ describe("a job that left work to background workers", () => {
       expect(offered).toHaveLength(what === "a Reset" ? 1 : 2);
     },
   );
+});
+
+const FRAMER = {
+  kind: "reminder",
+  did: "changed",
+  reminder: { title: "Ring the framer at 17:30" },
+} as unknown as SavedThing;
+const NORA = "Nora wrote: “The hang is on Friday, at six. Could you bring your long ladder?”";
+
+const placed = (lines: readonly string[], these: string[]) =>
+  [...lines.keys()].filter((index) => these.includes(lines[index]!));
+/** The words are the judge's to read. Here it is given what it finds of them. */
+async function afterCall({
+  replies,
+  turns,
+  legs = ["rtc_voice_1"],
+  isLeaveFiledLate = false,
+  asks,
+  saved,
+  gone = [],
+  unfinished = [],
+  polite = [],
+  reminders = [],
+  leave,
+  heard = () => false,
+  isSavedHeard = false,
+  during,
+  onError,
+  watched,
+  isWatchedLate = false,
+  isRunning = false,
+  found = [],
+  knownAfter,
+  over,
+}: {
+  replies: string[];
+  /** Said in this order, on the first call unless they name another connection. */
+  turns: ["assistant" | "user", string, string?][];
+  /** What she said while they spoke as well. */
+  over?: string;
+  /** The connections of the first call, if it has more than one. */
+  legs?: string[];
+  /** The goodbye is only written down after what she said to it. */
+  isLeaveFiledLate?: boolean;
+  /** What asks them something. */
+  asks?: string;
+  saved?: SavedThing;
+  gone?: string[];
+  unfinished?: string[];
+  polite?: string[];
+  /** How the reminders stand once the call is over. */
+  reminders?: { id: string; text: string }[];
+  /** What the user took their leave with, or that nobody could read that. */
+  leave?: string | "unknown";
+  /** Whether what she said tells this part. */
+  heard?: (part: string, said: string) => boolean;
+  /** Whether the call found that they heard of what was saved. */
+  isSavedHeard?: boolean;
+  /** What happens while a model reads. It can throw. */
+  during?: (what: "judge" | "lines" | "farewell", ledger: Ledger) => void;
+  onError?: (error: unknown) => void;
+  /** What a thread that they watched came to, which she was given on the call. */
+  watched?: string;
+  /** It came to that only once they had said the last of theirs. */
+  isWatchedLate?: boolean;
+  isRunning?: boolean;
+  /**
+   * What a worker brought after the answer, and whether the call found that they heard it. It came
+   * in before anything was said, or after so many turns.
+   */
+  found?: { text: string; said: SaidOnCall; cameAfter?: number }[];
+  /** After how many turns it was known what came of something that they had approved. */
+  knownAfter?: number;
+}) {
+  // None of the replies is only narration, so the result holds all of them.
+  const job = await delegated(undefined, { judgeNarration: async () => false });
+  for (const [index, reply] of replies.entries())
+    operatorReply(job.operator, `reply-${index}`, reply);
+  operatorFinish(job.operator, "done");
+  await until(() => job.types().includes("TaskCompleted"));
+  for (const [index, leg] of legs.entries())
+    job.runtime.ledger.database.run(
+      `INSERT INTO voice_call_usage (voice_session_id, provider_session_id, logical_call_id,
+         pricing_version, first_seen_at, updated_at) VALUES ('voice-1', ?1, 'call', '', ?2, ?2)
+       ON CONFLICT DO UPDATE SET logical_call_id = 'call', first_seen_at = ?2`,
+      [leg, `2026-01-01T00:00:0${index}.000Z`],
+    );
+  const spoken = turns.map(([role, text, leg], index) => ({
+    role,
+    text,
+    leg,
+    at: 1_000 * (index + 1),
+  }));
+  if (isLeaveFiledLate)
+    spoken.push(
+      ...spoken.splice(
+        spoken.findIndex(({ text }) => text === leave),
+        1,
+      ),
+    );
+  const start = Date.now();
+  for (const { role, text, at } of spoken)
+    job.says(text, at, role, { ...(text === over && { spokenOver: true }) });
+  await job.hangUp();
+  await job.settled();
+  // The runtime takes words only of the connection that is up.
+  for (const { role, leg, at } of spoken)
+    if (leg)
+      job.runtime.ledger.database.run("UPDATE session_events SET event_id = ? WHERE event_id = ?", [
+        voiceTurnId(leg, role, at),
+        voiceTurnId("rtc_voice_1", role, at),
+      ]);
+  const read: Parameters<EntryJudges["lines"]>[0][] = [];
+  /** Which models read something, in that order. */
+  const asked: string[] = [];
+  // Of a watched thread it is only read once the job is settled, and that is what this is about then.
+  const happens = (what: Parameters<NonNullable<typeof during>>[0]) => {
+    if (!watched || open(job.runtime.ledger) === 0) during?.(what, job.runtime.ledger);
+  };
+  const { ledger, workers, alerts, taskId, about } = withWorkers(job, () => false, undefined, {
+    remindersNow: () => reminders,
+    ...(onError && { onError }),
+    judge: async ({ result, parts = [result], said }) => {
+      asked.push("judge");
+      happens("judge");
+      const untold = [...parts.keys()].filter((index) => !heard(parts[index]!, said.join(" ")));
+      return {
+        told: !untold.length,
+        open: untold,
+        stands: asks && result.includes(asks) ? "needs_decision" : "done",
+      };
+    },
+    entry: {
+      lines: async (input) => {
+        read.push(input);
+        asked.push("lines");
+        happens("lines");
+        return {
+          gone: placed(input.lines, gone),
+          unfinished: placed(input.lines, unfinished),
+          polite: placed(input.lines, polite),
+        };
+      },
+      farewell: async (said) => {
+        asked.push("farewell");
+        happens("farewell");
+        if (leave === "unknown") return leave;
+        // Only the end of what it is given can be a goodbye.
+        const at = said.findLastIndex(({ role }) => role === "user");
+        return at >= 0 && said[at]!.text === leave ? at : "none";
+      },
+    },
+  });
+  // Everything was said after the job was handed over.
+  ledger.database.run("UPDATE job_alerts SET created_at = '2026'");
+  if (saved) alerts.saved(taskId, saved);
+  if (saved && isSavedHeard) alerts.savedHeard(taskId, saved);
+  for (const { role, leg = "rtc_voice_1", at } of spoken)
+    alerts.spoke("voice-1", voiceTurnId(leg, role, at), {
+      beganAt: start + at,
+      heardFrom: start + at,
+    });
+  if (knownAfter !== undefined) about.knownAt = start + knownAfter * 1_000 + 400;
+  const finished = found.map(({ cameAfter = 0, ...one }) => ({
+    ...one,
+    at: new Date(start + cameAfter * 1_000 + 500).toISOString(),
+    sources: [],
+  }));
+  Object.assign(workers, { running: isRunning, onCard: isRunning, finished });
+  alerts.changed("voice-1");
+  await until(() => (isRunning ? jobs(ledger).length > 0 : open(ledger) === 0));
+  if (isWatchedLate)
+    ledger.database.run(
+      "UPDATE session_events SET created_at = '2025' WHERE event_type = 'UserTurnFinal'",
+    );
+  if (watched) await watchEnds(ledger, alerts, watched);
+  return { items: jobs(ledger), read, asked };
+}
+
+/** The news of a watched thread that she was given on the call which is over. */
+async function watchEnds(ledger: Ledger, alerts: JobAlerts, outcome: string) {
+  let unread: WatchEventRecord[] = [
+    {
+      eventId: "thread:run:completed:1",
+      source: "t3",
+      kind: "completed",
+      title: "Harbour map",
+      summary: "Harbour map finished.",
+      outcome,
+      observedAt: "2026",
+      delivery: "nudge",
+    },
+  ];
+  const news = new T3WatchNews({
+    ledger,
+    rules: { unheardOfThreads: () => unread, acknowledgeUnread: () => void (unread = []) },
+    openRequests: () => [],
+    isOnCall: () => false,
+    readHeard: (event, sessionId) =>
+      alerts.heardSince(sessionId, event.observedAt, { request: "Watch it", result: outcome }),
+    onSaved() {},
+  });
+  news.given(unread[0]!.eventId, "voice-1");
+  news.update();
+  await until(() => !unread.length);
+}
+
+const isNoraHeard = (part: string, said: string) => part === NORA && said.includes("Nora says");
+
+/** As five recorded calls ended, on which the inbox contradicted itself or lacked something. */
+describe("what the inbox keeps of a job after the call", () => {
+  test("not that she still looked for what a later reply brought", async () => {
+    const set = "I’ve set a reminder to order the basil for six this evening.";
+    const looking = "I’m still looking for Nora’s message.";
+    const { items, read } = await afterCall({
+      replies: [`${set} ${looking}`, NORA],
+      turns: [["user", "Sorry, I’ve got to go. See you later"]],
+      gone: [looking],
+    });
+    expect(items).toMatchObject([{ summary: `${set}\n\n${NORA}` }]);
+    expect(read).toMatchObject([
+      { lines: [set, looking, expect.any(String), expect.any(String)], records: [] },
+    ]);
+  });
+
+  test("not that there was no reminder yet, once there is one", async () => {
+    const day = "Hoy te queda la comida con Lucía a las dos.";
+    const none = "No tienes recordatorios guardados.";
+    const set = "Y ya tienes el recordatorio para regar la albahaca a las seis de la tarde.";
+    const { items } = await afterCall({
+      replies: [`${day} ${none}`, set],
+      turns: [["user", "¿Me recuerdas a las seis regar la albahaca?"]],
+      gone: [none],
+    });
+    expect(items).toMatchObject([{ summary: `${day}\n\n${set}` }]);
+  });
+
+  test("not what they took back, and what the records say only once", async () => {
+    const set = "The framer reminder is now set for 5:30 this afternoon.";
+    const looking = "I found the chat, but I’m still checking when the water is off.";
+    const { items, read } = await afterCall({
+      replies: [`${set} ${looking}`],
+      turns: [["user", "Leave the water question, the note is on the front door"]],
+      saved: FRAMER,
+      gone: [set, looking],
+    });
+    expect(items).toMatchObject([{ summary: "You have: Ring the framer at 17:30" }]);
+    expect(read).toMatchObject([
+      {
+        records: ["Kept: Ring the framer at 17:30"],
+        call: [{ role: "user", text: "Leave the water question, the note is on the front door" }],
+      },
+    ]);
+  });
+
+  /** The answer goes because the record says the same, so nothing but the record can tell them. */
+  test("a record whose only confirmation is left out", async () => {
+    const set = "The framer reminder is now set for 5:30 this afternoon.";
+    const after = (gone: string[]) =>
+      afterCall({
+        replies: [set],
+        turns: [["user", "Bye"]],
+        saved: FRAMER,
+        gone,
+        heard: (part, said) => part.startsWith("Kept:") && said.includes(set),
+      });
+    expect((await after([set])).items).toMatchObject([
+      { summary: "You have: Ring the framer at 17:30", state: "unread", priority: "high" },
+    ]);
+    expect((await after([])).items).toMatchObject([{ summary: set }]);
+  });
+
+  test("everything, and no other model reads it, if they reset the conversation meanwhile", async () => {
+    const looking = "I’m still looking for Nora’s message.";
+    const { items, asked } = await afterCall({
+      replies: [`${looking} ${NORA}`],
+      turns: [["user", "Bye"]],
+      saved: FRAMER,
+      leave: "Bye",
+      gone: [looking],
+      during: (_, ledger) => reset(ledger, "voice-1"),
+    });
+    expect(asked).toEqual(["judge"]);
+    expect(items).toMatchObject([
+      { summary: `You have: Ring the framer at 17:30\n\n${looking} ${NORA}` },
+    ]);
+  });
+
+  test("not where a reminder stood before work that came later moved it", async () => {
+    const set = "I’ll remind you at five to ring the framer.";
+    const { items, read } = await afterCall({
+      replies: [`${set} ${NORA}`],
+      turns: [["user", "Half past five, sorry"]],
+      reminders: [{ id: "framer", text: "The framer is due at 17:30" }],
+      gone: [set],
+    });
+    expect(items).toMatchObject([{ summary: NORA }]);
+    expect(read).toMatchObject([{ records: ["The framer is due at 17:30"] }]);
+  });
+
+  test("not a courtesy by itself, and one that stands beside something else", async () => {
+    const lead = "Of course, Bex.";
+    const set = "The framer is at five.";
+    const after = (replies: string[], gone: string[]) =>
+      afterCall({ replies, turns: [["user", "Thanks"]], polite: [lead], gone });
+    expect((await after([`${lead} ${set}`], [set])).items).toEqual([]);
+    expect((await after([`${lead} ${set}`], [])).items).toMatchObject([
+      { summary: `${lead} ${set}` },
+    ]);
+  });
+
+  describe("what a worker brought and they no longer want", () => {
+    const notice = "The water is off from nine to one.";
+    const loading = "The chat is still loading.";
+    const after = (gone: string[]) =>
+      afterCall({
+        replies: ["On it."],
+        turns: [["user", "Leave the water question"]],
+        heard: (part) => part === "On it.",
+        gone,
+        found: [{ text: `${loading} ${notice}`, said: "no" }],
+      });
+
+    // The chat has none of it, so the inbox is where they can still look it up.
+    test("is there as read, and alerts nobody", async () => {
+      const { items } = await after([loading, notice]);
+      expect(items).toMatchObject([
+        { summary: `${loading} ${notice}`, state: "read", priority: "normal" },
+      ]);
+    });
+
+    test("is left whole if they still want some of it", async () => {
+      const { items } = await after([loading]);
+      expect(items).toMatchObject([{ summary: `${loading} ${notice}`, state: "unread" }]);
+    });
+  });
+
+  test.each([
+    ["that nothing more comes of what she was still at", false, " (Nothing more comes.)"],
+    ["only what she was still at while a worker goes on with it", true, ""],
+  ])("%s", async (_, isRunning, note) => {
+    const day = "Hoy te queda la comida con Lucía a las dos.";
+    const looking = "Estoy revisando qué respuestas esperas.";
+    const { items } = await afterCall({
+      replies: [day, looking],
+      turns: [["user", "Vale"]],
+      unfinished: [looking],
+      isRunning,
+    });
+    expect(items).toMatchObject([{ summary: `${day}\n\n${looking}${note}` }]);
+  });
+
+  describe("a result that she told", () => {
+    const told: ["assistant", string] = ["assistant", "Nora says Friday at six, with your ladder."];
+    const leave: ["user", string] = ["user", "There’s the bell. I’ve got to go. Bye"];
+
+    test("only after their goodbye stays there, and alerts nobody", async () => {
+      const { items } = await afterCall({
+        replies: [NORA],
+        turns: [leave, told],
+        leave: leave[1],
+        heard: isNoraHeard,
+      });
+      expect(items).toMatchObject([{ summary: NORA, state: "unread", priority: "normal" }]);
+    });
+
+    // The chat shows her replies, and nothing of what a worker brings after them.
+    test.each([
+      ["only after their goodbye stays there as well", [leave, told], [NORA]],
+      ["before it does not", [told, leave], []],
+    ] as const)("and that a worker brought %s", async (_, turns, summaries) => {
+      const { items } = await afterCall({
+        replies: ["On it."],
+        turns: turns.map(([role, text]) => [role, text]),
+        leave: leave[1],
+        heard: (part, said) => part === "On it." || isNoraHeard(part, said),
+        found: [{ text: NORA, said: "yes" }],
+      });
+      expect(items.map(({ summary }) => summary)).toEqual([...summaries]);
+      for (const item of items) expect(item).toMatchObject({ priority: "normal" });
+    });
+
+    test.each([
+      ["she was cut off in it", ["assistant", "Nora says Fri—"], leave[1]],
+      ["nobody can say whether they had gone", ["assistant", "Nora says Fri—"], "unknown"],
+    ] as const)(
+      "and that a worker brought stays there, and alerts nobody, if %s",
+      async (_, [role, text], farewell) => {
+        const { items } = await afterCall({
+          replies: ["On it."],
+          turns: [leave, [role, text]],
+          leave: farewell,
+          heard: (part) => part === "On it.",
+          found: [{ text: NORA, said: "yes" }],
+        });
+        expect(items).toMatchObject([{ state: "unread", priority: "normal" }]);
+        expect(items[0]!.summary).toStartWith(NORA);
+      },
+    );
+
+    const confirmed: ["assistant", string] = ["assistant", "The framer is set for half past five."];
+    test.each([
+      ["only after their goodbye stays there, and alerts nobody", [leave, confirmed], 1],
+      ["before it is not there", [confirmed, leave], 0],
+    ] as const)("of a reminder %s, whatever the call found", async (_, turns, times) => {
+      for (const isSavedHeard of [true, false]) {
+        const { items } = await afterCall({
+          replies: ["On it."],
+          turns: turns.map(([role, text]) => [role, text]),
+          leave: leave[1],
+          saved: FRAMER,
+          isSavedHeard,
+          heard: (part, said) => part === "On it." || said.includes("The framer is set"),
+        });
+        expect(items).toHaveLength(times);
+        for (const item of items)
+          expect(item).toMatchObject({
+            summary: "You have: Ring the framer at 17:30",
+            state: "unread",
+            priority: "normal",
+          });
+      }
+    });
+
+    test.each([
+      ["before it is not there", [told, leave], leave[1]],
+      ["on a call without one is not there", [["user", "Go on"], told], undefined],
+    ] as const)("%s", async (_, turns, said) => {
+      const { items } = await afterCall({
+        replies: [NORA],
+        turns: turns.map(([role, text]) => [role, text]),
+        ...(said && { leave: said }),
+        heard: isNoraHeard,
+      });
+      expect(items).toEqual([]);
+    });
+  });
+});
+
+const fails = (which: string) => (what: string) => {
+  if (what === which) throw new Error("No whole answer (max_output_tokens)");
+};
+const resetsAt = (which: string) => {
+  let isDone = false;
+  return (what: string, ledger: Ledger) => {
+    if (what !== which || isDone) return;
+    isDone = true;
+    reset(ledger, "voice-1");
+  };
+};
+/**
+ * She says all of it in every case, so the judge finds it told whenever it is asked. Only a whole
+ * reading of what she said before their goodbye may let it go.
+ */
+describe("news from any source", () => {
+  const TOLD = "Here it comes: Friday at six, with the ladder.";
+  const ANNOUNCED = "Right, the ladder. One sec.";
+  const BYE = "I’ve got to go. Bye";
+  const NEWS = "Friday at six, with the long ladder.";
+  const VOICE = voiceNoteTag("voice-1");
+  const RULE_NEWS = { kind: "rule", did: "saved", id: "ladder", text: NEWS } as const;
+  const REMINDER_NEWS = {
+    kind: "reminder",
+    did: "saved",
+    reminder: { title: NEWS },
+  } as unknown as SavedThing;
+  type Call = Parameters<typeof afterCall>[0];
+  const sources: [string, Partial<Call>][] = [
+    ["an answer", { replies: ["On it.", NEWS] }],
+    ["what was left for the voice", { replies: [`On it.<${VOICE}>${NEWS}</${VOICE}>`] }],
+    ["what a worker found", { found: [{ text: NEWS, said: "no" }] }],
+    ["what a worker found, perhaps told", { found: [{ text: NEWS, said: "partly" }] }],
+    ["what a worker found, told by the call", { found: [{ text: NEWS, said: "yes" }] }],
+    ["a rule", { saved: RULE_NEWS }],
+    ["a rule, told by the call", { saved: RULE_NEWS, isSavedHeard: true }],
+    ["a reminder", { saved: REMINDER_NEWS }],
+    ["a reminder, told by the call", { saved: REMINDER_NEWS, isSavedHeard: true }],
+    ["a watched thread", { watched: NEWS }],
+  ];
+
+  const toldLate: Call["turns"] = [
+    ["user", BYE],
+    ["assistant", TOLD],
+  ];
+  const toldInTime = toldLate.toReversed();
+  /** Another call without a goodbye, on which she says nothing of it. */
+  const another: Call["turns"] = [
+    ["user", "What day is it?", "rtc_later"],
+    ["assistant", "It is Tuesday.", "rtc_later"],
+  ];
+  /** Which call has a goodbye, what is said of it, and what happens to the models. */
+  const endings: [string, () => Partial<Call>][] = [
+    ["she told it only after their goodbye", () => ({ turns: toldLate, leave: BYE })],
+    // The call can take this for told, and it can end right there.
+    ["she only announced it", () => ({ turns: [["assistant", ANNOUNCED]] })],
+    [
+      "she only announced it, and they said goodbye",
+      () => ({
+        turns: [
+          ["assistant", ANNOUNCED],
+          ["user", BYE],
+        ],
+        leave: BYE,
+      }),
+    ],
+    [
+      "she told it after the goodbye of one call and there was another one since",
+      () => ({ turns: [...toldLate, ...another], leave: BYE }),
+    ],
+    [
+      "she told it after their goodbye on a new connection of the same call",
+      () => ({
+        turns: [
+          ["user", BYE],
+          ["assistant", TOLD, "rtc_again"],
+        ],
+        legs: ["rtc_voice_1", "rtc_again"],
+        leave: BYE,
+      }),
+    ],
+    [
+      "their goodbye is written down only after what she said to it",
+      () => ({ turns: toldLate, isLeaveFiledLate: true, leave: BYE }),
+    ],
+    ["they spoke over her as she told it", () => ({ turns: toldInTime, leave: BYE, over: TOLD })],
+    ["nobody can say when they left", () => ({ turns: toldLate, leave: "unknown" })],
+    ["the goodbye cannot be read", () => ({ turns: toldInTime, during: fails("farewell") })],
+    ["the judge breaks off", () => ({ turns: toldLate, leave: BYE, during: fails("judge") })],
+    ["the judge has no answer", () => ({ turns: toldLate, leave: BYE, heard: () => false })],
+    [
+      "she was cut off in it",
+      () => ({
+        turns: [
+          ["user", BYE],
+          ["assistant", "Here it comes: Fri—"],
+        ],
+        leave: BYE,
+      }),
+    ],
+    [
+      "a Reset comes while the judge reads",
+      () => ({ turns: toldLate, leave: BYE, during: resetsAt("judge") }),
+    ],
+    [
+      "a Reset comes while the goodbye is read",
+      () => ({ turns: toldInTime, during: resetsAt("farewell") }),
+    ],
+    [
+      "a Reset comes while the sentences are read",
+      () => ({ turns: toldLate, leave: BYE, gone: [NEWS], during: resetsAt("lines") }),
+    ],
+    [
+      "the sentences cannot be read",
+      () => ({ turns: toldLate, leave: BYE, gone: [NEWS], during: fails("lines") }),
+    ],
+  ];
+  /** Of a job, more can still be read once this was found told. Of a watched thread nothing is. */
+  const ofJobs: typeof endings = [
+    ...endings,
+    [
+      "a Reset comes once it was found told",
+      () => ({
+        turns: toldInTime,
+        leave: BYE,
+        // Something else is still open, so the sentences are read.
+        heard: (part, said) => part !== "On it." && said.includes(TOLD),
+        during: resetsAt("lines"),
+      }),
+    ],
+  ];
+  const left = async (source: Partial<Call>, ending: Partial<Call>) => {
+    const { items } = await afterCall({
+      replies: ["On it."],
+      turns: [],
+      heard: (part, said) => part === "On it." || said.includes(TOLD),
+      onError() {},
+      ...source,
+      ...ending,
+    });
+    return items.filter(({ state, summary }) => state === "unread" && summary.includes(NEWS));
+  };
+
+  test.each([
+    ["what a worker found", { found: [{ text: NEWS, said: "no" }] }],
+    ["what a worker found, told by the call", { found: [{ text: NEWS, said: "yes" }] }],
+    ["a watched thread", { watched: NEWS }],
+  ] as [string, Partial<Call>][])("%s alerts them if it asks something", async (_, source) => {
+    const ending = { turns: toldLate, leave: BYE, asks: NEWS };
+    expect(await left(source, ending)).toMatchObject([
+      { priority: "high", job: { status: "needs_decision" } },
+    ]);
+  });
+
+  test("a watched thread that ends after their goodbye stays, though she told it", async () => {
+    const source = { watched: NEWS, isWatchedLate: true };
+    expect(await left(source, { turns: toldLate, leave: BYE })).toHaveLength(1);
+  });
+
+  test("a text of two whole items with a line between them leaves no item empty", async () => {
+    const whole = "x".repeat(PHONE_INBOX_SUMMARY_MAX);
+    const text = `${whole}\n${whole}`;
+    const { items } = await afterCall({
+      replies: ["On it."],
+      turns: [],
+      heard: (part) => part === "On it.",
+      found: [{ text, said: "no" }],
+      watched: text,
+    });
+    // Two pages of the worker, and those of the thread, which starts with how it ended.
+    const pages = items.map(({ title }) => title.slice(0, 5)).toSorted();
+    expect(pages).toEqual(["(1/2)", "(1/3)", "(2/2)", "(2/3)", "(3/3)"]);
+  });
+
+  // What she said of one worker's result can be word for word what the next one brings.
+  describe.each([
+    ["without an approval", undefined],
+    ["with an approval that was settled first", 0],
+    ["with an approval that was settled last", 3],
+  ])("of a worker, %s,", (_, knownAfter) => {
+    const turns: Call["turns"] = [
+      ["user", "Any luck?"],
+      ["assistant", TOLD],
+    ];
+    // That they perhaps heard it is never enough for what came of an approval.
+    const found =
+      knownAfter === undefined ? (["no", "partly", "yes"] as const) : (["no", "yes"] as const);
+    test.each(found)(
+      "is told only by words from after it came in (the call found: %s)",
+      async (said) => {
+        const after = (...times: number[]) =>
+          left(
+            { found: times.map((cameAfter) => ({ text: NEWS, said, cameAfter })) },
+            { turns, knownAfter },
+          );
+        expect(await after(0)).toEqual([]);
+        expect(await after(1)).toEqual([]);
+        expect(await after(2)).toMatchObject([{ summary: NEWS }]);
+        // One of the two was told, so it is there once.
+        expect(await after(0, 2)).toMatchObject([{ summary: NEWS }]);
+      },
+    );
+
+    test.each(found)(
+      "is not told by words that they spoke over (the call found: %s)",
+      async (said) => {
+        const source = { found: [{ text: NEWS, said }] };
+        expect(await left(source, { turns, knownAfter, over: TOLD })).toMatchObject([
+          // What came of an approval alerts them if they have only perhaps heard it.
+          { summary: NEWS, priority: knownAfter === undefined ? "normal" : "high" },
+        ]);
+      },
+    );
+  });
+
+  for (const [what, source] of sources) {
+    test.each(source.watched ? endings : ofJobs)(`${what} stays if %s`, async (_, ending) => {
+      expect(await left(source, ending())).toHaveLength(1);
+    });
+
+    test.each([
+      ["before their goodbye", toldInTime],
+      ["on a call after one with a goodbye", [...toldLate, ["assistant", TOLD, "rtc_later"]]],
+    ] as [string, Call["turns"]][])(`${what} is let go if she told it %s`, async (_, turns) => {
+      expect(await left(source, { turns, leave: BYE })).toEqual([]);
+    });
+  }
 });

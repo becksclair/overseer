@@ -28,14 +28,23 @@ export async function pendingQuestionIds(client: Pick<T3McpClient, "call">, thre
     requestIds?: string[];
     requests?: Array<{ requestId?: string }>;
   }>("t3_pending_request", { action: "list", threadId });
-  return (res.requestIds ?? res.requests?.map((r) => r.requestId) ?? []).filter(isId);
+  const ids: unknown = res.requestIds ?? res.requests?.map((r) => r?.requestId);
+  // A question that is missing from the list counts as answered, so the list has to be whole.
+  if (!Array.isArray(ids) || !ids.every(isId))
+    throw new T3McpError("t3_pending_request: unrecognized list", "ambiguous");
+  return ids;
 }
+
+/** A question can still be pending when the thread is not "waiting", such as with a message queued. */
+const mayAsk = ({ status, pendingRequestCount }: Record<string, unknown>) =>
+  status === "waiting" || (typeof pendingRequestCount === "number" && pendingRequestCount > 0);
 
 /** Running until T3 reports a settled thread with no active run. */
 export type CodingWorkerState = {
   status: string;
   running: boolean;
   latest?: string;
+  /** All that are pending, also after the run. Left out if T3 does not say which are. */
   questions?: CodingQuestion[];
   /** The last run of the thread, if it had one. */
   runId?: string;
@@ -247,6 +256,17 @@ export function codingWorkerHost(
     return { ...reply, requestId };
   }
 
+  /** Nothing if T3 does not say which are pending. How the run stands can be told all the same. */
+  async function pendingQuestions(thread: Record<string, unknown>, threadId: string) {
+    if (!mayAsk(thread)) return thread.pendingRequestCount === 0 ? [] : undefined;
+    try {
+      const ids = await pendingQuestionIds(client, threadId);
+      return await Promise.all(ids.map((id) => question(threadId, id)));
+    } catch (error) {
+      if (!isAmbiguousWorkerFailure(error)) throw error;
+    }
+  }
+
   /** Whether the owner has written to a thread themselves. What Overseer sends is from an agent. */
   async function readMessages(threadId: string, isNewestOnly = false) {
     let beforePosition: number | undefined;
@@ -349,13 +369,10 @@ export function codingWorkerHost(
           typeof item.text === "string",
       )?.text;
       const status = typeof thread.status === "string" ? thread.status : "unknown";
+      const questions = await pendingQuestions(thread, threadId);
       return {
         status,
-        ...(status === "waiting" && {
-          questions: await Promise.all(
-            (await pendingQuestionIds(client, threadId)).map((id) => question(threadId, id)),
-          ),
-        }),
+        ...(questions && { questions }),
         running:
           (status !== "idle" && !TERMINAL_STATUSES.has(status)) || thread.activeRunId !== null,
         ...(latest && {
@@ -369,10 +386,7 @@ export function codingWorkerHost(
     },
     async answer(threadId, requestId, answers, authorized) {
       const { thread } = await readThread(threadId);
-      if (
-        thread.status !== "waiting" ||
-        !(await pendingQuestionIds(client, threadId)).includes(requestId)
-      )
+      if (!mayAsk(thread) || !(await pendingQuestionIds(client, threadId)).includes(requestId))
         return false;
       const { questions } = await question(threadId, requestId);
       if (
