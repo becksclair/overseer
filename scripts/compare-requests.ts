@@ -87,7 +87,7 @@ function recordsOf({ database }: Ledger, { sessionId, work }: Shown): Work[] {
           SELECT max(created_at) FROM brain_subagent_events event
           WHERE event.agent_id = helper.agent_id AND event_type IN ('spawn', 'input'))) AS times
         FROM brain_subagents helper WHERE voice_session_id = ?
-        ORDER BY status = 'running' DESC
+        ORDER BY status IN ('running', 'idle') DESC
       `).map((id) => ({ kind: "helper", id }));
     case "coding_agent":
       return rows(
@@ -305,8 +305,10 @@ function endOf(ledger: Ledger, work: Work, tasks: readonly string[]): End | unde
     case "helper": {
       const run = tableExists(database, "brain_worker_runs")
         ? database
-            .query<Row, [string, string]>(`
-              SELECT state, coalesce(finished_at, started_at) AS at FROM brain_worker_runs
+            .query<Row & { isLast: number }, [string, string]>(`
+              SELECT state, coalesce(finished_at, started_at) AS at,
+                seq = (SELECT max(seq) FROM brain_worker_runs WHERE agent_id = run.agent_id) AS isLast
+              FROM brain_worker_runs run
               WHERE agent_id = ? AND task_id IN (SELECT value FROM json_each(?))
               ORDER BY seq DESC LIMIT 1
             `)
@@ -323,7 +325,8 @@ function endOf(ledger: Ledger, work: Work, tasks: readonly string[]): End | unde
         .get(work.id);
       if (!helper) return;
       // The end of the daemon files a turn as cancelled, and is told as a failure.
-      const isCutOff = run?.state === "cancelled" && helper.state === "interrupted";
+      const isCutOff =
+        run?.isLast === 1 && run.state === "cancelled" && helper.state === "interrupted";
       if (run && run.state !== "running" && !isCutOff)
         return { state: ENDS[run.state] ?? "done", at: run.at };
       if (helper.state === "running") return;

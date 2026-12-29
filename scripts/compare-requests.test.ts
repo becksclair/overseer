@@ -326,6 +326,26 @@ function full() {
   return { ...here, ids: [idOf(one), idOf(two)] as const, one, two };
 }
 
+test("a helper that was stopped for one request, and cut off at the next", () => {
+  const { ask, finish, help, turnOf, ledger, database, stateOf } = world();
+  clock(0);
+  const [one, two] = [ask(), ask()];
+  const helper = help("reads", one);
+  for (const [index, task] of [one, two].entries()) {
+    const run = turnOf(helper, task);
+    clock(index * 10 + 1);
+    finish(task, "I am on it");
+    // Both are filed like that, and only the state of the helper tells them apart.
+    database.run(
+      "UPDATE brain_worker_runs SET state = 'cancelled', finished_at = ? WHERE seq = ?",
+      [clock(index * 10 + 5), run],
+    );
+  }
+  ledger.subagents.updateStatus("reads", "interrupted");
+  expect([one, two].map(stateOf)).toEqual([["stopped"], ["failed"]]);
+  expect(compareRecorded(ledger).differences).toEqual([]);
+});
+
 test("a coding job that has no thread yet is shown on its own, and is on the list with its request", () => {
   const { ask, code, ledger, database } = world();
   code("codes", ask(), "launching");
