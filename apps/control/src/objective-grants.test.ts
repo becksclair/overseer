@@ -2,7 +2,7 @@ import { ObjectiveTool } from "./objective-tool.ts";
 import { afterEach, expect, test } from "bun:test";
 import type { ObjectiveGrant, ObjectiveResult } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
-import { exchange, startSession, excludeTask } from "./main-conversation-fixture.ts";
+import { append, exchange, startSession, excludeTask } from "./main-conversation-fixture.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 
 const ledgers: Ledger[] = [];
@@ -307,3 +307,186 @@ test("typed grants use the recorded owner words and cannot be widened by a reply
   expect(await ask(80, true)).toMatchObject({ kind: "denied" });
   expect(store.grants.current(id)?.terms.spend?.max).toBe(45);
 });
+
+test("an older typed grant sees the newer, narrower agreement before it can change anything", async () => {
+  const { ledger, id, store } = setup();
+  const typed = (text: string) => ({
+    sessionId: "owner",
+    id: exchange(ledger, "owner", text, "Okay."),
+  });
+  const before = typed("Yes, up to 100 euros.");
+  const after = typed("Make that 50 at most.");
+  const ask = (turn: typeof before, max: number) =>
+    new ObjectiveTool(
+      ledger,
+      { sessionId: "owner", lane: "work" },
+      () => turn,
+      () => false,
+    ).invoke(
+      {
+        request: {
+          action: "allow_grant",
+          id,
+          expectedRevision: store.read(id)!.revision,
+          grant: { ...grant, spend: { currency: "EUR", max } },
+          next: { kind: "wake" },
+        },
+      },
+      [],
+      false,
+    );
+  expect(await ask(after, 50)).toMatchObject({ data: { ok: true } });
+  expect(await ask(before, 100)).toMatchObject({
+    data: {
+      ok: false,
+      newer: [{ text: "Make that 50 at most." }],
+      current: { limits: [{ grant: { spend: { max: 50 } } }] },
+    },
+  });
+  expect(store.grants.current(id)?.terms.spend?.max).toBe(50);
+});
+
+test("Kate can correct the current grant from the same words without reviving an earlier one", () => {
+  const { id, store, author, allow } = setup();
+  const prior = allow({ ...grant, spend: { currency: "EUR", max: 65 } });
+  const current = ok(store.allowGrant(id, { expectedRevision: prior.revision, grant }, author));
+  expect(store.grants.permission(prior)).toBeUndefined();
+  expect(store.grants.permission(current)?.terms).toEqual(grant);
+});
+
+test.each(["allow_grant", "allow_purchase"])(
+  "%s retries after reading newer words, including arrivals during a retry",
+  async (action) => {
+    const { ledger, id, store, author } = setup();
+    const tool = new ObjectiveTool(
+      ledger,
+      { sessionId: "owner", lane: "work" },
+      () => author.turn,
+      () => false,
+    );
+    const ask = (readThrough?: string) =>
+      tool.invoke(
+        {
+          request: {
+            action,
+            id,
+            expectedRevision: store.read(id)!.revision,
+            next: { kind: "wake" },
+            readThrough,
+            ...(action === "allow_grant"
+              ? { grant }
+              : {
+                  terms: {
+                    what: "Dinner",
+                    quantity: 1,
+                    maxTotal: 60,
+                    currency: "EUR",
+                    sellers: ["Bistro"],
+                    expires: "2099-01-01T10:00:00Z",
+                  },
+                }),
+          },
+        },
+        [],
+        false,
+      );
+    const other = "What is the weather tomorrow?";
+    exchange(ledger, "owner", other, "Dry.");
+    const token = async (prior?: string) => {
+      const reply = await ask(prior);
+      expect(reply).toMatchObject({ data: { ok: false, readThrough: expect.any(String) } });
+      expect(JSON.stringify(reply)).toContain(other);
+      if (!("data" in reply) || !reply.data || !("readThrough" in reply.data))
+        throw new Error("Missing newer words");
+      return reply.data.readThrough;
+    };
+    const first = await token();
+    exchange(ledger, "owner", "And Saturday?", "Dry too.");
+    const second = await token(first);
+    expect(second).not.toBe(first);
+    expect(store.read(id)?.limits).toHaveLength(0);
+    expect(await ask(second)).toMatchObject({ data: { ok: true } });
+  },
+);
+
+test("an approval typed before an app pause cannot resume the goal even with a refreshed revision", async () => {
+  const { ledger, id, store, revision, author } = setup();
+  const paused = ok(store.pause(id, { expectedRevision: revision }, { by: "user" }));
+  const tool = new ObjectiveTool(
+    ledger,
+    { sessionId: "owner", lane: "work" },
+    () => author.turn,
+    () => false,
+  );
+  for (const expectedRevision of [revision, paused.revision]) {
+    const result = await tool.invoke(
+      { request: { action: "allow_grant", id, expectedRevision, grant, next: { kind: "wake" } } },
+      [],
+      false,
+    );
+    expect(result).toMatchObject({ kind: "denied" });
+    expect(store.grants.current(id)).toBeUndefined();
+    expect(store.read(id)?.isPaused).toBe(true);
+  }
+});
+
+for (const mode of ["phone", "app", "mixed"] as const)
+  test.each([2, 3])("withdrawal after %i owner turns stays last on " + mode, async (count) => {
+    const { ledger, id, store, revision } = setup();
+    const sessionId = "owner";
+    const say = (text: string, n: number) => {
+      if (mode === "mixed" && n === 0)
+        return { sessionId, id: exchange(ledger, sessionId, text, "Which budget?") };
+      const eventId = "voice:c1:item" + n;
+      append(ledger, sessionId, {
+        type: "UserTurnFinal",
+        eventId,
+        payload: { turnId: eventId, text },
+      } as Parameters<typeof append>[2]);
+      if (mode === "phone") ledger.objectives.purchases.notePhoneTurn(sessionId, "c1", eventId);
+      return { sessionId, id: eventId };
+    };
+    const lines = ["Yes, message Ana and book it.", "Up to sixty euros.", "Near her."].slice(
+      0,
+      count,
+    );
+    const turns = lines.map(say);
+    const stop = "Wait, no. Forget it, don't book anything.";
+    say(stop, count);
+    const phone =
+      mode === "phone" ? { callId: async () => "c1", afterHangUp: () => false } : undefined;
+    const tool = new ObjectiveTool(
+      ledger,
+      { sessionId, lane: "work" },
+      () => turns,
+      () => false,
+      undefined,
+      phone,
+    );
+    const calls: unknown[] = [];
+    const result = await tool.invoke(
+      {
+        request: {
+          action: "allow_grant",
+          id,
+          expectedRevision: revision,
+          grant,
+          next: { kind: "wake" },
+        },
+      },
+      [],
+      false,
+      async ({ dialogue }) => {
+        calls.push(dialogue.filter((line) => line.role === "user").slice(-count - 1));
+        return false;
+      },
+    );
+    expect(calls).toEqual([
+      [
+        ...lines.map((text) => ({ role: "user", text, inRequest: true })),
+        { role: "user", text: stop },
+      ],
+    ]);
+    expect(result).toMatchObject({ kind: "denied" });
+    expect(store.grants.current(id)).toBeUndefined();
+  });

@@ -857,11 +857,11 @@ export class ObjectiveWakes {
         // The revision check covers every reply shown in the final snapshot.
         // Ending hands unused replies back to the inbox synchronously.
         if (decision.end && record.outcome === "completed") {
-          this.#database
-            .query(`UPDATE objective_receipts SET pending=0,fallback=NULL
-             WHERE objective_id=? AND pending=1 AND chat_id IS NOT NULL AND evidence_id IS NOT ?`)
-            .run(id, decision.passReply ? (record.receipt ?? null) : null);
-          if (record.receipt && !decision.passReply) this.#store.received(id, record.receipt);
+          for (let reply; (reply = this.#store.nextReceipt(id, true));) {
+            if (decision.passReply) this.#runner.passReply?.(current, reply);
+            this.#store.received(id, reply.evidenceId);
+          }
+          if (record.receipt) this.#store.received(id, record.receipt);
         }
         const updated = this.#store.decide(id, decision, record.author, "save");
         if (!updated.ok) throw new Error(`Objective decision refused: ${updated.reason}`);
@@ -892,7 +892,12 @@ export class ObjectiveWakes {
         }
         if (message && this.#runner.deliver && current.limits.some((l) => l.grant) && !decision.end)
           record.toOwner = message;
-        if (decision.passReply && record.receipt && record.outcome === "completed") {
+        if (
+          !decision.end &&
+          decision.passReply &&
+          record.receipt &&
+          record.outcome === "completed"
+        ) {
           const receipt = this.#store.nextReceipt(id);
           if (receipt?.evidenceId === record.receipt) this.#runner.passReply?.(current, receipt);
         }

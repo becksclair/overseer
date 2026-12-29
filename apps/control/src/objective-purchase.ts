@@ -11,7 +11,8 @@ import { withoutCredentials } from "./context-pointers.ts";
 import type { Ledger } from "./ledger.ts";
 import type { ThreadObjectives } from "./objective-access.ts";
 import { browserReady, type Browse } from "./objective-browse.ts";
-import { readConversation } from "./said-elsewhere.ts";
+import { fingerprint } from "./portable-mcp-target.ts";
+import { ownerTurnsAfter, readConversation } from "./said-elsewhere.ts";
 
 export const allowPurchaseSchema = objectiveUpdateSchema
   .pick({ expectedRevision: true, next: true })
@@ -20,6 +21,12 @@ export const allowPurchaseSchema = objectiveUpdateSchema
     action: z.literal("allow_purchase"),
     id: z.string().min(1),
     terms: purchaseTermsSchema,
+    readThrough: z
+      .string()
+      .optional()
+      .describe(
+        "Only on a retry after reading newer owner messages. Use the readThrough value returned with them. Solo al reintentar después de leer mensajes nuevos, con el valor readThrough recibido.",
+      ),
     anotherOrder: z
       .boolean()
       .optional()
@@ -29,7 +36,7 @@ export const allowPurchaseSchema = objectiveUpdateSchema
   });
 
 export const allowGrantSchema = allowPurchaseSchema
-  .pick({ id: true, expectedRevision: true, next: true, anotherOrder: true })
+  .pick({ id: true, expectedRevision: true, next: true, anotherOrder: true, readThrough: true })
   .extend({
     action: z.literal("allow_grant"),
     grant: objectiveGrantSchema,
@@ -136,7 +143,37 @@ export async function allowPurchase(
       if (words.length !== turns.length) return phone ? missingPhoneTurn(phone) : refused;
       // In chat Kate has the conversation. A call delegates only part of it, so the
       // spoken request still needs to be checked against the recorded dialogue.
-      if (!phone && words.every((word) => "isSpoken" in word && !word.isSpoken)) break;
+      if (opened.objective.isPaused && words.at(-1)!.at <= opened.objective.updatedAt)
+        return {
+          kind: "denied" as const,
+          reason: "The owner paused this goal after that request. Leave it paused.",
+        };
+      if (!phone && words.every((word) => "isSpoken" in word && !word.isSpoken)) {
+        const newer = ownerTurnsAfter(ledger.database, last);
+        if (newer.length) {
+          const readThrough = fingerprint([
+            id,
+            opened.objective.revision,
+            last,
+            newer.map((row) => row.eventId),
+          ]);
+          if (request.readThrough !== readThrough)
+            return {
+              kind: "untrusted" as const,
+              source: "objective",
+              sourceLabels: opened.sources,
+              data: {
+                ok: false as const,
+                reason:
+                  "Newer owner messages arrived. Decide what still stands in light of them and the current agreement. If still authorized, retry with readThrough. No new confirmation is needed.",
+                newer: newer.map(({ at, text }) => ({ at, text })),
+                readThrough,
+                current: opened.objective,
+              },
+            };
+        }
+        break;
+      }
       if (!judge) return unavailable;
       if (browse && terms && !probe) {
         probe = new AbortController();
@@ -145,11 +182,16 @@ export async function allowPurchase(
         });
       }
       const conversation = (lines = onLine()) =>
-        lines?.map(({ role, text }) => ({ role, text: withoutCredentials(text) })) ??
-        readConversation(ledger.database, last.sessionId).lines;
+        lines?.map(({ id: eventId, role, text }) => ({
+          role,
+          text: withoutCredentials(text),
+          ...(role === "user" &&
+            turns.some((origin) => origin.id === eventId) && { inRequest: true as const }),
+        })) ?? readConversation(ledger.database, last.sessionId, [], turns).lines;
       const byOwner = (lines: ReturnType<typeof conversation>) =>
         lines.filter((line) => line.role !== "assistant");
       const dialogue = conversation(spoken);
+      if (dialogue.filter((line) => line.inRequest).length !== turns.length) return unavailable;
       const yes = await judge(
         {
           dialogue,
@@ -182,16 +224,6 @@ export async function allowPurchase(
         continue;
       if (yes === true) break;
       if (yes === false) return refused;
-      if (yes) {
-        const correction = {
-          kind: "denied" as const,
-          reason:
-            "The owner entrusted the task, but these terms differ. Correct the proposal using the owner's words and retry without another confirmation. Ask only about a genuine ambiguity.",
-          different: yes.different,
-          ownerWords: words.map((word) => withoutCredentials(word.text)),
-        };
-        return correction;
-      }
       if (!retry) return unavailable;
       retry = false;
     }

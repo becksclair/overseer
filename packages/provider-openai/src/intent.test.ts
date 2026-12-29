@@ -2323,11 +2323,8 @@ describe("if only what is saved cannot be judged", () => {
   });
 });
 
-const permissionAnswers = (...choices: string[]) =>
-  answering(choices.map((choice) => ({ choice, confidence: 1 })));
-
 test("the same judge sees the actual confirmation, goal and recipients", async () => {
-  const mock = permissionAnswers("yes", ...Array(6).fill("match"));
+  const mock = answering([{ choice: "confirmed", confidence: 1 }]);
   const question = {
     dialogue: [{ role: "assistant" as const, text: "Shall I contact Ana and arrange dinner?" }],
     turn: "Yes. Up to €60 for both.",
@@ -2344,7 +2341,6 @@ test("the same judge sees the actual confirmation, goal and recipients", async (
   expect(await createPurchaseJudge({ apiKey: "dummy-key", fetch: mock.fetcher })(question)).toBe(
     true,
   );
-  expect(mock.bodies).toHaveLength(1);
   for (const word of [question.goal, question.turn, "ana-1", question.dialogue[0]!.text])
     expect(JSON.stringify(mock.bodies)).toContain(word);
 });
@@ -2370,116 +2366,53 @@ test("purchase permission is judged against the owner's turn and terms, and stay
     at: "2099-01-01T10:00:00Z",
   };
   for (const [choice, expected] of [
-    ["yes", true],
-    ["no", false],
+    ["confirmed", true],
+    ["unclear", false],
     ["bad answer", undefined],
   ] as const) {
-    const mock = permissionAnswers(choice, ...Array(4).fill("match"));
+    const mock = answering([{ choice, confidence: 1 }]);
     expect(await createPurchaseJudge({ apiKey: "dummy-key", fetch: mock.fetcher })(question)).toBe(
       expected,
     );
     expect(JSON.stringify(mock.bodies)).toContain(question.turn);
-    expect(JSON.stringify(mock.bodies)).toContain("Friday, 2 January 2099 at 18:00:00 UTC");
+    expect(JSON.stringify(mock.bodies)).toContain(question.terms.expires);
   }
   expect(
     await createPurchaseJudge({ apiKey: "dummy-key", fetch: answering([], 503).fetcher })(question),
   ).toBeUndefined();
 });
 
-test("the owner entrusted the task, but each changed term still needs correcting", async () => {
-  const question = {
-    goal: "Dinner near Ana",
-    turn: "Yes, leave Nora out and keep it to €45.",
-    dialogue: [
-      { role: "assistant" as const, text: "Shall I message Ana and Nora and book dinner for €60?" },
-    ],
-    grant: {
-      what: "Dinner near Ana",
-      contacts: [{ role: "a restaurant" }],
-      actions: ["message" as const, "book" as const],
-      spend: { currency: "EUR", max: 60 },
-    },
-    terms: {
-      what: "Dinner",
-      quantity: 1,
-      maxTotal: 60,
-      currency: "EUR",
-      sellers: ["Lime House"],
-      expires: "2099-01-02T18:00:00Z",
-    },
-    at: "2099-01-01T10:00:00Z",
-    previousOrders: [
-      { quantity: 1, total: 42, currency: "EUR", submittedAt: "2099-01-01T09:00:00Z" },
-    ],
-    undelivered: { recipient: "Ana", text: "Friday?" },
-  };
-  const fields = [
-    "contacts",
-    "actions",
-    "place",
-    "sharing",
-    "limit",
-    "time",
-    "roles",
-    "resend",
-    "item",
-    "sellers",
-    "purchaseLimit",
-    "purchaseDeadline",
-    "payment",
-    "anotherOrder",
-  ];
-  for (const different of [[], ["limit", "contacts"], ...fields.map((f) => [f])]) {
-    const mock = permissionAnswers(
-      "yes",
-      ...fields.map((f) => (different.includes(f) ? "different" : "match")),
-    );
-    const answer = await createPurchaseJudge({ apiKey: "fixture", fetch: mock.fetcher })(question);
-    expect(mock.bodies).toMatchObject([
-      { questions: ["entrusted", ...fields].map((name) => ({ name })) },
-    ]);
-    expect(answer).toEqual(
-      different.length ? { different: fields.filter((f) => different.includes(f)) } : true,
-    );
-  }
-  const missing = permissionAnswers("yes", "match");
-  expect(
-    await createPurchaseJudge({ apiKey: "fixture", fetch: missing.fetcher })(question),
-  ).toBeUndefined();
-});
-
-test("an earlier yes stays before a later withdrawal and purchase conditions use local time", async () => {
-  const mock = permissionAnswers("no", ...Array(4).fill("match"));
-  const turn = "Sí, pídelo.";
-  const stop = "Espera, no compres nada.";
-  const what = "Blue lamp, in stock for pickup at the main shop";
+test("a call request stays in the dialogue before a later withdrawal", async () => {
+  const mock = answering([{ choice: "unclear", confidence: 1 }]);
   const condition = "Solo si la tienen para recoger mañana";
-  const answer = await createPurchaseJudge({ apiKey: "fixture", fetch: mock.fetcher })({
-    dialogue: [
-      { role: "assistant", text: "¿Pido la lámpara azul para recogerla mañana?" },
-      { role: "user", text: turn },
-      { role: "user", text: stop },
-    ],
-    turn,
-    terms: {
-      what,
-      condition,
-      quantity: 1,
-      maxTotal: 40,
-      currency: "EUR",
-      sellers: ["Lime House"],
-      expires: "2026-03-29T22:00:00Z",
-    },
-    timeZone: "Europe/Madrid",
-    at: "2026-03-28T22:00:00Z",
-  });
-  expect(answer).toBe(false);
+  const text = "Sí, pídela.";
+  const price = "Hasta 40 €.";
+  const stop = "Espera, no compres nada.";
+  expect(
+    await createPurchaseJudge({ apiKey: "fixture", fetch: mock.fetcher })({
+      dialogue: [
+        { role: "user", text, inRequest: true },
+        { role: "user", text: price, inRequest: true },
+        { role: "user", text: stop },
+      ],
+      turn: text + "\n" + price,
+      at: "2026-03-28T22:00:00Z",
+      timeZone: "Europe/Madrid",
+      terms: {
+        what: "Blue lamp",
+        condition,
+        quantity: 1,
+        maxTotal: 40,
+        currency: "EUR",
+        sellers: ["Vale"],
+        expires: "2026-03-30T00:00:00Z",
+      },
+    }),
+  ).toBe(false);
   const input = JSON.stringify(mock.bodies);
-  expect(input).toContain(turn);
-  expect(input.indexOf(stop)).toBeGreaterThan(input.lastIndexOf(turn));
   expect(input).toContain(condition);
-  expect(input).toContain("Saturday, 28 March 2026 at 23:00:00");
-  expect(input).toContain("Monday, 30 March 2026 at 00:00:00");
-  expect(input).toContain("Europe/Madrid");
-  expect(input).toContain(what);
+  expect(input).toContain("inRequest");
+  expect(input.indexOf(text)).toBeGreaterThan(0);
+  expect(input.indexOf(price)).toBeGreaterThan(input.indexOf(text));
+  expect(input.indexOf(stop)).toBeGreaterThan(input.lastIndexOf(price));
 });

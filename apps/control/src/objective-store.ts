@@ -388,7 +388,7 @@ export class ObjectiveStore {
       .all();
   }
 
-  nextReceipt(id: string) {
+  nextReceipt(id: string, repliesOnly = false) {
     return this.#database
       .query<
         {
@@ -401,7 +401,7 @@ export class ObjectiveStore {
         },
         [string]
       >(
-        "SELECT receipt_id AS receiptId,evidence_id AS evidenceId,chat_id AS chatId,message_id AS messageId,explain,lead FROM objective_receipts WHERE objective_id=? AND pending=1 ORDER BY rowid LIMIT 1",
+        `SELECT receipt_id AS receiptId,evidence_id AS evidenceId,chat_id AS chatId,message_id AS messageId,explain,lead FROM objective_receipts WHERE objective_id=? AND pending=1 ${repliesOnly ? "AND chat_id IS NOT NULL" : ""} ORDER BY rowid LIMIT 1`,
       )
       .get(id);
   }

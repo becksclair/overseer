@@ -1844,17 +1844,59 @@ function recentDialogue(
   return { newest, shown };
 }
 
-/** The same readable window as in chat, ending at the owner's approval even on later wakes. */
-export function dialogueThrough(database: Database, turn: TurnRef) {
-  const conversationId = conversationOf(database, turn.sessionId);
-  if (!conversationId) return;
-  const end = database
+/** Resolve request identities, never the wording of potentially identical messages. */
+function ownerPosition(database: Database, turn: TurnRef) {
+  return database
     .query<{ sequence: number; at: string }, [string, string]>(`
       SELECT e.sequence, e.created_at AS at FROM session_events e
       WHERE e.session_id = ?1 AND ((e.event_type = 'TaskAccepted' AND ${EVENT_TASK("e")} = ?2)
         OR (e.event_type = 'UserTurnFinal' AND e.event_id = ?2))
     `)
     .get(turn.sessionId, turn.id);
+}
+
+/** Requests queued during a typed turn, including those from another device. */
+export function ownerTurnsAfter(database: Database, turn: TurnRef) {
+  const conversationId = conversationOf(database, turn.sessionId);
+  const position = ownerPosition(database, turn);
+  if (!conversationId || !position) return [];
+  const later = database
+    .query<{ sessionId: string; sequence: number }, [string, string, number, string]>(`
+    SELECT e.session_id AS sessionId,e.sequence
+    FROM session_events e JOIN conversation_legs leg ON leg.session_id=e.session_id
+    WHERE leg.conversation_id=?1 AND leg.kind <> 'objective'
+      AND e.event_type IN ('TaskAccepted','UserTurnFinal')
+      AND ((e.session_id=?2 AND e.sequence>?3) OR (e.session_id<>?2 AND e.created_at>?4))
+      AND ${isShared(database)}
+    ORDER BY e.created_at,e.session_id,e.sequence
+  `)
+    .all(conversationId, turn.sessionId, position.sequence, position.at);
+  return [...new Set(later.map((row) => row.sessionId))]
+    .flatMap((sessionId) =>
+      readSharedTurns(database, sessionId, {
+        sequences: later.flatMap((row) => (row.sessionId === sessionId ? [row.sequence] : [])),
+      }).turns.flatMap(({ message, event }) =>
+        message.role === "user"
+          ? [
+              {
+                eventId: event.eventId,
+                sessionId,
+                sequence: event.sequence,
+                at: message.createdAt,
+                text: withoutCredentials(message.text),
+              },
+            ]
+          : [],
+      ),
+    )
+    .toSorted(byTime);
+}
+
+/** The same readable window as in chat, ending at the owner's approval even on later wakes. */
+export function dialogueThrough(database: Database, turn: TurnRef) {
+  const conversationId = conversationOf(database, turn.sessionId);
+  if (!conversationId) return;
+  const end = ownerPosition(database, turn);
   if (!end) return;
   const { newest } = recentDialogue(database, conversationId, {
     sessionId: turn.sessionId,
@@ -1894,8 +1936,9 @@ export function readConversation(
   database: Database,
   readerId: string,
   byHand: readonly ChangeByHand[] = [],
+  request: readonly TurnRef[] = [],
 ): {
-  lines: RuleChangeLine[];
+  lines: (RuleChangeLine & { inRequest?: true })[];
   sources: () => Sources;
   shows: (taskId: string, said?: RequestWords) => boolean;
 } {
@@ -1909,7 +1952,16 @@ export function readConversation(
     ({ sessionId, sequence }) => !shown.has(`${sessionId}:${sequence}`),
   );
   const lines: { at: string; line: RuleChangeLine }[] = [
-    ...newest.map(({ at, role, text }) => ({ at, line: { role, text } })),
+    ...newest.map(({ at, role, text, event, sessionId }) => {
+      const inRequest =
+        role === "user" &&
+        request.some(
+          (turn) =>
+            turn.sessionId === sessionId &&
+            turn.id === (event.type === "TaskAccepted" ? event.taskId : event.eventId),
+        );
+      return { at, line: { role, text, ...(inRequest && { inRequest: true as const }) } };
+    }),
     ...notShown.map(({ at }) => ({ at, line: { role: "not_shown" as const } })),
     ...byHand
       .filter(({ at }) => at >= since)

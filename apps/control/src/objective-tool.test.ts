@@ -48,6 +48,7 @@ async function owner(
   judgePurchase?: PurchaseJudge,
   beforeThread?: (sessionId: string) => Promise<void>,
   beforeTool?: () => Promise<void>,
+  ownerRunner?: ObjectiveRunner,
 ) {
   const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
   const ledger = openLedger("brain");
@@ -64,7 +65,7 @@ async function owner(
       manager.create = async (...args) => {
         await beforeThread?.(args[0]);
         const operator = await create(...args);
-        if (beforeTool && args[0] === "inbound") {
+        if (beforeTool && args[0] === (ownerRunner ? "owner" : "inbound")) {
           const dispatch = operator.dispatch.bind(operator);
           operator.dispatch = (action, context) => {
             if (context?.tools) {
@@ -82,7 +83,7 @@ async function owner(
     },
     {
       ownerWeb,
-      objectiveRunner: enabled ? idle : undefined,
+      objectiveRunner: enabled ? (ownerRunner ?? idle) : undefined,
       judgePurchase,
       openAiRealtime: calls,
     },
@@ -421,6 +422,74 @@ async function tickets({ ask, ledger }: Pick<Awaited<ReturnType<typeof owner>>, 
   });
   return { concert, id, read, permission };
 }
+
+test("a stop already queued in chat reaches Kate before a permission or a wake", async () => {
+  const held = Promise.withResolvers<void>();
+  const reached = Promise.withResolvers<void>();
+  let hold = false;
+  const runs: string[] = [];
+  const { ledger, ask, sessionId, chat, fixture } = await owner(
+    true,
+    undefined,
+    undefined,
+    undefined,
+    async () => {
+      if (hold) {
+        reached.resolve();
+        await held.promise;
+      }
+    },
+    {
+      offers: () => [],
+      run: async ({ objective }) => {
+        runs.push(objective.id);
+        return { outcome: "completed", saw: "Checked", sources: [] };
+      },
+    },
+  );
+  await ask("Dinner with Ana on Friday?", {
+    action: "start",
+    title: "Dinner",
+    goal: "Dinner with Ana",
+    next: { kind: "waiting", for: "owner", text: "Shall I?" },
+  });
+  const { id } = ledger.objectives.list()[0]!;
+  const n = outcomes(ledger, sessionId).length;
+  const yes = "Yes, message Ana and book it.";
+  const stop = "Stop, don't book anything, I changed my mind.";
+  fixture.callToolFor(yes, "objectives", {
+    request: {
+      action: "allow_grant",
+      id,
+      expectedRevision: ledger.objectives.read(id)!.revision,
+      grant: {
+        what: "Dinner with Ana",
+        contacts: [{ name: "Ana", destination: { kind: "whatsapp", chatId: "ana" } }],
+        actions: ["message", "book"],
+      },
+      next: { kind: "wake" },
+    },
+  });
+  hold = true;
+  chat.send(task(sessionId, chat.epoch, "turn-yes", yes));
+  try {
+    await reached.promise;
+    chat.send(task(sessionId, chat.epoch, "turn-stop", stop));
+    await until(() =>
+      readConversation(ledger.database, sessionId).lines.some(
+        (line) => line.role === "user" && line.text === stop,
+      ),
+    );
+  } finally {
+    hold = false;
+    held.resolve();
+  }
+  await until(() => outcomes(ledger, sessionId).length >= n + 2);
+  expect(fixture.requests.flatMap((r) => r.toolOutputs).join(" ")).toContain(stop);
+  expect(ledger.objectives.grants.current(id)).toBeUndefined();
+  expect(ledger.objectives.read(id)?.nextWakeAt).toBeUndefined();
+  expect(runs).toEqual([]);
+});
 
 test("a typed purchase uses the recorded owner turn and in-app calls still check the dialogue", async () => {
   const turns: string[] = [];

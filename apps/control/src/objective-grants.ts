@@ -65,9 +65,19 @@ export class ObjectiveGrants {
     )
       throw new InvalidObjectiveChange("The objective or its permission is no longer active.");
     const id = crypto.randomUUID();
+    const confirmation = fingerprint(turnKey(author.turn));
+    const active = this.current(objective.id);
+    // A correction of the live permission replaces it, so in-flight work sees
+    // withdrawal. An archived permission never frees its turn for reuse.
+    if (active)
+      this.db
+        .query(
+          "UPDATE objective_grants SET confirmation=grant_id WHERE grant_id=? AND confirmation=?",
+        )
+        .run(active.id, confirmation);
     const recorded = this.db
       .query("INSERT OR IGNORE INTO objective_grants VALUES(?,?,?)")
-      .run(objective.id, fingerprint(turnKey(author.turn)), id);
+      .run(objective.id, confirmation, id);
     if (!recorded.changes)
       throw new InvalidObjectiveChange("This owner turn already granted permission.");
     const limit = {

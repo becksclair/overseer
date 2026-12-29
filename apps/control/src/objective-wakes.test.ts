@@ -2234,6 +2234,32 @@ describe("receipts from an errand", () => {
     },
   );
 
+  test("ending while passing unrelated replies sends each one back to the inbox once", async () => {
+    const passed: string[] = [];
+    const w = world({ passReply: (_, receipt) => void passed.push(receipt.receiptId) });
+    const id = await w.create({ next: waiting });
+    for (const receiptId of ["coffee", "coat"])
+      w.store.recordReceipt(id, {
+        receiptId,
+        text: receiptId,
+        reply: { chatId: "ana", messageId: receiptId },
+      });
+    await w.restart(2);
+    const run = w.runs[0]!;
+    await run.finish({
+      ...saw("Done"),
+      decision: {
+        revision: run.objective.revision,
+        passReply: true,
+        end: { state: "done", result: { text: "Finished" } },
+      },
+    });
+    expect(passed).toEqual(["coffee", "coat"]);
+    await w.restart(3);
+    expect(w.store.nextReceipt(id)).toBeNull();
+    expect(passed).toEqual(["coffee", "coat"]);
+  });
+
   test("an unrelated reply returns to ordinary handling exactly once across restart", async () => {
     const passed: string[] = [];
     const w = world({ passReply: (_, receipt) => void passed.push(receipt.receiptId) });
