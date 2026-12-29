@@ -3965,7 +3965,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     scrub: (text) => scrubPersonalData(text, { stripForbiddenSections: true }),
     timeZone: options.phoneTimeZone,
     publish: (event) => service.publish(event),
-    isOnLine: (sessionId) => service.onFullLinePhone(sessionId),
     onError: options.onError,
     isClosing: () => closing,
   });
@@ -12517,7 +12516,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               if (claimedErrandId) {
                 outboundErrands?.releaseClaimedOutboundCall(sessionId, claimedErrandId);
               }
-              if (registeredInboundCallback) {
+              // A call that only lost its media can still be hung up, and its errand takes the answer.
+              if (registeredInboundCallback && !recoveringMediaConnection) {
                 outboundErrands?.releaseInboundCallbackSession(sessionId);
               }
               if (!analysisSwap && resolvedSessionChannel === "phone_call" && !hadActivePhoneConn) {

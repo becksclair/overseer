@@ -6,7 +6,6 @@ import { connect, enrollPhone, onCleanup, useBrainDaemon } from "./brain-driver-
 import { createIncomingCallReader, type IncomingCallReader } from "./call-summary.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { buildPhoneCallContextBlock } from "./phone-call-prompt.ts";
-import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall } from "./runtime-fixture.ts";
@@ -108,6 +107,14 @@ async function phoneLine(
           }
         },
         hangUp: () => end(),
+        /** Its media is lost, and nothing replaces it. */
+        async hangUpAfterReconnectFailed() {
+          await end("media-recovery");
+          const failing = spyOn(voice, "createCall").mockRejectedValueOnce(new Error("No line"));
+          await expect(connects()).rejects.toThrow("OpenAI call failed");
+          failing.mockRestore();
+          await end();
+        },
         /** Its media is lost, and they hang up while it is being replaced. */
         async hangUpWhileReconnecting() {
           await end("media-recovery");
@@ -271,8 +278,11 @@ test("a call from the number of an open errand says so and settles nothing", asy
   await call.say(...SAID);
   await call.hangUp();
   await isReported(line);
-  expect(line.told()[0]).toContain("The number belongs to Bottega dei Limoni");
-  expect(line.told()[0]).toContain("Ask when the lamp is ready.");
+  expect(line.items()[0]!.summary).toContain("The number belongs to Bottega dei Limoni");
+  expect(line.items()[0]!.summary).toContain("Ask when the lamp is ready.");
+  // The conversation is also on the phone that carries the line.
+  expect(line.told()[0]).toContain("You are still waiting for an answer from this number.");
+  expect(line.told()[0]).not.toContain("when the lamp is ready");
   expect(line.ledger.phoneErrands.getErrand("lamp")).toEqual(errand);
   // Whatever the reader made of it, they wait for this one.
   expect(line.items()).toMatchObject([{ priority: "high" }]);
@@ -295,14 +305,14 @@ const repair = (line: Awaited<ReturnType<typeof phoneLine>>) =>
     createdAt: new Date().toISOString(),
   });
 
-test.each(["hangs up", "hangs up while the line reconnects"])(
-  "a call back that settles an errand is told by that errand alone if the caller %s",
-  async (how) => {
+test.each(["hangUp", "hangUpWhileReconnecting", "hangUpAfterReconnectFailed"] as const)(
+  "a call back that settles an errand is told by that errand alone (%s)",
+  async (hangUp) => {
     const line = await phoneLine(readsAs(REPORT));
     repair(line);
     const call = await line.ring({ number: SHOP });
     await call.say(...REPAIR);
-    await (how === "hangs up" ? call.hangUp() : call.hangUpWhileReconnecting());
+    await call[hangUp]();
     await isReported(line);
     expect(line.reported()).toEqual(["errand"]);
     expect(line.items()).toMatchObject([{ kind: "callback_update", errandId: "repair" }]);
@@ -352,14 +362,17 @@ test("two calls in one session are told apart, also while the first is summed up
   ]);
 });
 
-test("a caller who hangs up while the line reconnects is told at once", async () => {
-  const line = await phoneLine(readsAs(REPORT));
-  const call = await line.ring();
-  await call.say(...SAID);
-  await call.hangUpWhileReconnecting();
-  await isReported(line);
-  expect(line.told()).toEqual([expect.stringContaining(REPORT)]);
-});
+test.each(["hangUpWhileReconnecting", "hangUpAfterReconnectFailed"] as const)(
+  "a caller whose line did not come back is told at once (%s)",
+  async (hangUp) => {
+    const line = await phoneLine(readsAs(REPORT));
+    const call = await line.ring();
+    await call.say(...SAID);
+    await call[hangUp]();
+    await isReported(line);
+    expect(line.told()).toEqual([expect.stringContaining(REPORT)]);
+  },
+);
 
 test("a call that the owner had made is not one that came in", async () => {
   const line = await phoneLine(readsAs(REPORT));
@@ -445,22 +458,6 @@ test.each([
     expect(rules(false, "outbound")).not.toContain(promise);
   },
 );
-
-test("what the owner has asked for stays off the phone that carries the line", async () => {
-  const phoneLineControl = new PhoneLineControlBridge();
-  onCleanup(() => phoneLineControl.close());
-  const line = await phoneLine(readsAs(REPORT), { phoneLineControl });
-  repair(line);
-  phoneLineControl.configureDevices({ fullLineDeviceId: "phone" });
-  spyOn(line.ledger, "sessionDeviceId").mockReturnValue("phone");
-  const call = await line.ring({ number: SHOP });
-  await call.say(...SAID);
-  await call.hangUp();
-  await isReported(line);
-  expect(line.told()).toEqual([expect.stringContaining(REPORT)]);
-  expect(line.told()[0]).not.toContain("Q-7731");
-  expect(line.items()[0]!.summary).toContain("Q-7731");
-});
 
 test.each(["before the call", "while it is summed up"])(
   "the inbox has it if the owner's conversation is deleted %s",

@@ -95,6 +95,7 @@ const TEXTS = {
     unread: "The call could not be summed up. This is what was said:",
     caller: "Caller",
     assistant: "Assistant",
+    due: "You are still waiting for an answer from this number. The inbox says which. This call has not settled it.",
     errand: (venue: string, goal: string) =>
       `The number belongs to ${venue}, and an answer from there is still due. This call has not settled it. You wanted: “${goal}”`,
   },
@@ -108,6 +109,7 @@ const TEXTS = {
     unread: "No se ha podido resumir la llamada. Esto es lo que se dijo:",
     caller: "Quien llamó",
     assistant: "Asistente",
+    due: "Sigues esperando una respuesta de este número. En la bandeja pone cuál. Esta llamada no lo ha cerrado.",
     errand: (venue: string, goal: string) =>
       `El número es de ${venue}, y sigue pendiente su respuesta. Esta llamada no lo ha cerrado. Querías: «${goal}»`,
   },
@@ -123,8 +125,6 @@ export class IncomingCallReports {
       scrub: (text: string) => string;
       timeZone?: string | undefined;
       publish: (event: EventEnvelope) => void;
-      /** Whether this conversation is on the phone that carries the line. */
-      isOnLine: (sessionId: string) => boolean;
       onError?: ((error: unknown) => void) | undefined;
       /** The daemon is closing. The next one goes on with what was not told. */
       isClosing: () => boolean;
@@ -192,14 +192,6 @@ export class IncomingCallReports {
       .run(by, callId);
   }
 
-  /** Where the owner reads it, if they have a conversation. One that is off the line comes first. */
-  #chat() {
-    const { isOnLine } = this.options;
-    const offLine = newestOwnerSession(this.#database, (sessionId) => !isOnLine(sessionId));
-    const sessionId = offLine ?? newestOwnerSession(this.#database);
-    return sessionId === undefined ? undefined : { sessionId, isOnLine: offLine === undefined };
-  }
-
   async #report(call: IncomingCall): Promise<void> {
     const { ledger, isClosing } = this.options;
     if (isClosing()) return;
@@ -211,7 +203,7 @@ export class IncomingCallReports {
       : buildScrubbedTranscriptEntries(spoken, this.options.scrub, startedAt);
     const isHeard = transcript.some(({ role }) => role === "caller");
 
-    const reader = this.#chat()?.sessionId;
+    const reader = newestOwnerSession(this.#database);
     const locale = (reader && this.options.localeOf(reader)) || "en";
     const reading = isHeard
       ? await this.options
@@ -247,6 +239,7 @@ export class IncomingCallReports {
       .numberMatched.map(({ venueName, goal }) => text.errand(venueName, goal));
     this.#save({
       call,
+      locale,
       title: text.title(number),
       lead: text.lead(number, at),
       outcome: isLocked
@@ -263,6 +256,7 @@ export class IncomingCallReports {
 
   #save({
     call: { callId, sessionId },
+    locale,
     title,
     lead,
     outcome,
@@ -272,10 +266,14 @@ export class IncomingCallReports {
     legs,
   }: {
     call: IncomingCall;
+    locale: keyof typeof TEXTS;
     title: string;
     lead: string;
     outcome: string;
-    /** What the owner has asked for, which stays off the phone that carries the line. */
+    /**
+     * What the owner has asked for goes to the inbox alone. The conversation is also on the phone
+     * that carries the line.
+     */
     errands: readonly string[];
     transcript: ReturnType<typeof buildScrubbedTranscriptEntries>;
     /** It is theirs to read, but no device alerts them and she does not bring it up. */
@@ -290,32 +288,28 @@ export class IncomingCallReports {
     const at = now.toISOString();
 
     const event = inOneTransaction(this.#database, () => {
-      const chat = this.#chat();
+      const chat = newestOwnerSession(this.#database);
       if (chat)
         recordSources(
           this.#database,
-          chat.sessionId,
+          chat,
           eventId,
           joinSources([[{ kind: "outside" }], legSources(this.#database, sessionId, legs)]),
         );
       // Without a conversation the inbox has it alone.
       const saved =
         chat &&
-        ledger.appendEvent(
-          chat.sessionId,
-          ledger.currentSessionConnection(chat.sessionId)!.connectionEpoch,
-          {
-            eventId,
-            source: "system",
-            ingestionPolicy: "exclude",
-            type: "AssistantTurnFinal",
-            payload: {
-              turnId,
-              text: [lead, outcome, ...(chat.isOnLine ? [] : errands)].join("\n\n"),
-              displayed: true,
-            },
+        ledger.appendEvent(chat, ledger.currentSessionConnection(chat)!.connectionEpoch, {
+          eventId,
+          source: "system",
+          ingestionPolicy: "exclude",
+          type: "AssistantTurnFinal",
+          payload: {
+            turnId,
+            text: [lead, outcome, ...(errands.length ? [TEXTS[locale].due] : [])].join("\n\n"),
+            displayed: true,
           },
-        );
+        });
       // The apps show the conversation from here, in the inbox and as a call in the chat.
       ledger.phoneErrands.upsertInboxItem({
         itemId,
@@ -324,7 +318,7 @@ export class IncomingCallReports {
         priority: isQuiet ? "normal" : "high",
         state: "unread",
         callSessionId: sessionId,
-        ...(chat && { sessionId: chat.sessionId }),
+        ...(chat && { sessionId: chat }),
         title,
         summary: [outcome, ...errands].join("\n\n").slice(0, PHONE_INBOX_SUMMARY_MAX),
         lockScreenSummary: "Open Overseer to review a call.",
