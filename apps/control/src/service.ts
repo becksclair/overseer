@@ -294,7 +294,8 @@ import {
   getCallWeather,
   type DaemonToolTrigger,
 } from "./daemon-tool-policy.ts";
-import { callWeatherData, fetchLocalWeather } from "./local-weather.ts";
+import { currentWeather } from "./current-weather.ts";
+import type { callWeatherData, fetchLocalWeather } from "./local-weather.ts";
 import { bindBrainEvidence } from "./learning/brain-evidence.ts";
 import { bindBrainLearningTools, type PreviousTask } from "./learning/brain-learning-tools.ts";
 import {
@@ -9335,26 +9336,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const data = callWeather.read();
               if (!("status" in data)) return { kind: "untrusted", source: "weather", data };
             }
-            const point = area
-              ? await (options.resolveArea ?? resolveArea)(area, call.signal).catch(() => undefined)
-              : isPrivate
-                ? await options.phoneReadings?.currentLocation()
-                : undefined;
-            if (!ownerBrainCurrent() || call.signal?.aborted) return denied;
-            if (!point)
-              return {
-                kind: "unavailable",
-                reason: "No fresh location. Ask which place they mean.",
-              };
-            const measured = await (options.fetchLocalWeather ?? fetchLocalWeather)(point).catch(
-              () => undefined,
+            return (
+              (await currentWeather(
+                options,
+                { area, mayLocate: isPrivate, signal: call.signal },
+                ownerBrainCurrent,
+              )) ?? denied
             );
-            if (!ownerBrainCurrent() || call.signal?.aborted) return denied;
-            return {
-              kind: "untrusted",
-              source: "weather",
-              data: callWeatherData(measured && { ...measured, fetchedAt: Date.now() }),
-            };
           }
           if (draftTool && name === draftTool.name) {
             const parsed = draftMessageSchema.safeParse(args);

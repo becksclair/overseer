@@ -207,6 +207,32 @@ export class DaemonToolPolicy {
     };
   }
 
+  /** What work that nobody waits for can look up of the daemon itself. */
+  bindStatusReads(): OperatorToolBinding {
+    return {
+      tools: [listWatchRules, getDaemonHealth],
+      invoke: async (name, args) =>
+        name === listWatchRules.name ? this.listedWatchRules(args) : this.health(args),
+    };
+  }
+
+  private listedWatchRules(args: unknown): DaemonToolResult {
+    return listWatchRules.inputSchema.safeParse(args).success
+      ? { kind: "result", rules: this.watchRules.listRules() }
+      : { kind: "denied", reason: "Invalid watch rule lookup arguments" };
+  }
+
+  private health(args: unknown): DaemonToolResult {
+    if (!getDaemonHealth.inputSchema.safeParse(args).success)
+      return { kind: "denied", reason: "Invalid daemon health arguments" };
+    const operator = operatorAvailabilitySchema.safeParse(this.availabilitySnapshot?.());
+    return {
+      kind: "result",
+      ok: true,
+      ...(operator.success && { operator: { status: operator.data.status } }),
+    };
+  }
+
   bind(
     trigger: DaemonToolTrigger,
     currentScope: () => DaemonToolScope | undefined,
@@ -240,24 +266,11 @@ export class DaemonToolPolicy {
         const current = currentScope();
         if (!current || daemonToolScopeKey(current) !== key)
           return { kind: "denied", reason: "Tool binding is no longer active" };
-        if (name === listWatchRules.name) {
-          if (!listWatchRules.inputSchema.safeParse(args).success)
-            return { kind: "denied", reason: "Invalid watch rule lookup arguments" };
-          return { kind: "result", rules: this.watchRules.listRules() };
-        }
+        if (name === listWatchRules.name) return this.listedWatchRules(args);
         if (name === listReminders.name || name === getDaemonHealth.name) {
           if (!offerOwnerReads || !isLive(current))
             return { kind: "denied", reason: "Tool is unavailable for this trigger or owner" };
-          if (name === getDaemonHealth.name) {
-            if (!getDaemonHealth.inputSchema.safeParse(args).success)
-              return { kind: "denied", reason: "Invalid daemon health arguments" };
-            const operator = operatorAvailabilitySchema.safeParse(this.availabilitySnapshot?.());
-            return {
-              kind: "result",
-              ok: true,
-              ...(operator.success && { operator: { status: operator.data.status } }),
-            };
-          }
+          if (name === getDaemonHealth.name) return this.health(args);
           if (!listReminders.inputSchema.safeParse(args).success)
             return { kind: "denied", reason: "Invalid reminder lookup arguments" };
           return {

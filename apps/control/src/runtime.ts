@@ -7356,6 +7356,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       : undefined;
   const goalCalendarBinding = (id: string, current: () => boolean) =>
     options.phoneCalendar?.(id, ledger.phoneLineSettings(), current);
+  const operatorAvailabilitySnapshot = () => options.operators.availabilitySnapshot?.();
+  /** What she can look up in work that nobody waits for. */
+  const unattendedReads = (sessionId: string, signal: AbortSignal) =>
+    ownerReads({ ...options, operatorAvailabilitySnapshot }, ledger, { sessionId, signal });
   const objectiveRunner =
     options.objectiveRunner ??
     (options.objectiveBrain &&
@@ -7378,7 +7382,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           messages: objectiveMessages,
           timeZone: () => options.ownerClock?.timeZone,
           calendar: goalCalendarBinding,
-          reads: (sessionId, signal) => ownerReads(options, ledger, { sessionId, signal }),
+          reads: unattendedReads,
         }),
         rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
         postsInChat: () => ledger.ownWriting().enabled,
@@ -7434,7 +7438,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           runId,
           signal,
           messages,
-          reads: (id, bound) => ownerReads(options, ledger, { sessionId: id, signal: bound }),
+          reads: unattendedReads,
           conversation() {
             const conversation = readConversation(ledger.database, sessionId);
             const checks = service.checkingNow();
@@ -11250,7 +11254,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       retryDeletion,
       launchProblemReport: options.operators.launchProblemReport?.bind(options.operators),
       operatorAvailability: () => options.operators.availability?.(),
-      operatorAvailabilitySnapshot: () => options.operators.availabilitySnapshot?.(),
+      operatorAvailabilitySnapshot,
       reportDefaultModel: options.operators.reportDefaultModel?.bind(options.operators),
       followSettings,
       threadModel: async (sessionId, choice) => {
