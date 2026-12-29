@@ -309,6 +309,7 @@ import {
   type UnconnectedModel,
   OPENAI_OUT_OF_CREDITS,
 } from "@overseer/protocol";
+import type { BrainOperatorManager } from "@overseer/brain-operator";
 import type {
   AskedBy,
   LateBackground,
@@ -328,6 +329,7 @@ import type {
   OperatorUploads,
 } from "@overseer/operator-contract";
 import {
+  ASKED_IN_APP,
   operatorTargetSchema,
   idleAbortEventId,
   modelChoice,
@@ -1099,7 +1101,7 @@ export type OperatorRuntimeOptions = Omit<
     /** The effort that Settings has now for a model in the chat. */
     chatEffort?(model: string): string | undefined;
     /** What a Brain thread begins with to go on from another one. Without it, no model can change. */
-    continuedRecords?: ContinueRecords;
+    continuedRecords?: BrainOperatorManager["continuedRecords"];
   };
   t3Inspector?: T3ThreadWatcherOptions["inspector"];
   /** Optional plugin root override for loading bundled `skyphone` phone-call-only skills. */
@@ -2354,7 +2356,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ? sharedReceipt(commandId, commandId, "action")
           : sharedReceipt(commandId, taskCommandId, "task");
         if (shared) return undefined;
-        const operator = await options.operators.bind(target);
+        const stopped = ledger.taskDispatchForCommand(taskCommandId);
+        const operator = await options.operators.bind(
+          target,
+          stopped ? askerOf(stopped) : ASKED_IN_APP,
+        );
         return operator.reconcile(commandId, {
           kind: "abort",
           commandId,
@@ -2421,11 +2427,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const { lane, recovered: task, resume } = line;
     const binding = ledger.operatorBinding(sessionId, lane);
     if (!binding) throw new Error(`Recovered session ${sessionId} has no operator binding`);
-    const operator = await options.operators.bind(targetFromBinding(binding));
+    const isRecovered = task?.sessionId === sessionId;
+    const operator = await options.operators.bind(
+      targetFromBinding(binding),
+      isRecovered ? askerOf(task) : ASKED_IN_APP,
+    );
     const abort = new AbortController();
     // Work may have finished (or be mid-reply) while the daemon was down: replay its latest run.
     // An operator with durable receipts tells `recoverTask` the whole story instead.
-    const isTold = operator.durableReceipts && task?.sessionId === sessionId;
+    const isTold = operator.durableReceipts && isRecovered;
     const events = await operator.events(abort.signal, { resume: resume && !isTold });
     return { operator, events, abort };
   };
@@ -6437,11 +6447,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /**
    * Goes on with the models that the owner has picked in Settings, before what they ask for next
-   * begins. A thread keeps its model while something needs it. `isFromCall` if that comes from a call
-   * and uses the chat's thread.
+   * begins. `askedBy` is who asks for that. A thread keeps its model while something needs it.
+   * `isFromCall` if that comes from a call and uses the chat's thread.
    */
   const followSettings = (
     sessionId: string,
+    askedBy: AskedBy,
     lanes: readonly OperatorLane[],
     isFromCall = false,
   ): void => {
@@ -6461,8 +6472,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             : (pickedChat() ?? (isLent ? usualModel(sessionId, "chat") : undefined));
         if (!picked || (providerId === picked.instanceId && modelId === picked.model)) continue;
         if (isThreadHeld({ sessionId, lane }, threadGeneration)) continue;
-        if ("options" in picked) continueWith({ sessionId, lane }, threadGeneration, picked);
-        else changeBrainModel(sessionId, threadGeneration, picked);
+        if ("options" in picked)
+          continueWith({ sessionId, lane }, threadGeneration, picked, askedBy);
+        else changeBrainModel(sessionId, threadGeneration, picked, askedBy);
       } catch (error) {
         // The request goes on with the model from before.
         options.onError?.(error);
@@ -6536,6 +6548,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     sessionId: string,
     threadGeneration: number,
     choice: OperatorModelChoice,
+    askedBy: AskedBy,
   ): SessionModel => {
     const { brainChoices } = options.operators;
     const offered = brainChoices
@@ -6557,8 +6570,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ...modelChoice(model),
       effort: choice.effort,
       modelLabel: offered.model_label,
-      threadGeneration: continueWith({ sessionId, lane: "work" }, threadGeneration, model),
+      threadGeneration: continueWith({ sessionId, lane: "work" }, threadGeneration, model, askedBy),
     };
+  };
+
+  /** How a thread goes on from the records of another one, for who asks for what it does next. */
+  const continuedFor = (askedBy: AskedBy): ContinueRecords | undefined => {
+    const { continuedRecords } = options.operators;
+    return (
+      continuedRecords && ((records, threadId) => continuedRecords(records, threadId, askedBy))
+    );
   };
 
   /** Begins the thread of a lane that goes on with this model. Returns its generation. */
@@ -6566,12 +6587,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     { sessionId, lane }: ThreadOf,
     threadGeneration: number,
     model: OperatorModelSelection,
+    askedBy: AskedBy,
   ): number => {
-    const { continuedRecords } = options.operators;
-    if (!continuedRecords) throw new Error("This model is not available");
+    const continueRecords = continuedFor(askedBy);
+    if (!continueRecords) throw new Error("This model is not available");
     const begun = ledger.changeBrainModel(
       { sessionId, threadGeneration, lane },
-      continuedRecords,
+      continueRecords,
       (generation) => ({
         ...generation,
         opencodeSessionId: brainThreadId(sessionId, generation.threadGeneration),
@@ -6597,7 +6619,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const createThread = async (
     { sessionId, lane }: ThreadOf,
-    askedBy: AskedBy = { trustTier: sessionTrustTier(sessionId) },
+    askedBy: AskedBy,
     /** A request from a call begins the chat's thread. */
     isLent = false,
   ): Promise<OperatorContract> => {
@@ -6611,11 +6633,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const callModel =
         options.businessCalls?.model(sessionId) ??
         (isLent ? usualModel(sessionId, "work") : undefined);
-      const { continuedRecords } = options.operators;
-      if (lane === "chat" && continuedRecords)
-        ledger.shareHistoryWithChat(sessionId, (records, threadId) =>
-          continuedRecords(records, threadId, askedBy),
-        );
+      const continueRecords = continuedFor(askedBy);
+      if (lane === "chat" && continueRecords)
+        ledger.shareHistoryWithChat(sessionId, continueRecords);
       const operator = await options.operators.create(
         sessionId,
         generation.threadGeneration,
@@ -6665,17 +6685,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * What the thread of a task begins with, as it was when they asked. The session no longer tells: a
    * call is forgotten once it is over, and another one can be on the line by now.
    */
-  const askerOf = ({ sessionId, commandId, externalPhone }: ThreadTask): AskedBy => {
+  function askerOf({
+    sessionId,
+    commandId,
+    externalPhone,
+  }: Pick<ActiveTask, "sessionId" | "commandId" | "externalPhone">): AskedBy {
     const isCallers = ledger.isAskedByCaller(commandId);
     // Where the owner has a chat, the work is theirs too, and its thread refuses what callers say.
-    if (isCallers && ledger.operatorGeneration(sessionId, "chat")) return { trustTier: "owner" };
-    const personaId = ledger.heardOnCall(commandId)?.personaId;
+    if (isCallers && ledger.operatorGeneration(sessionId, "chat")) return ASKED_IN_APP;
     return {
       trustTier: isCallers ? "external_phone" : "owner",
-      ...(personaId && { personaId }),
+      personaId: ledger.heardOnCall(commandId)?.personaId,
       ...(externalPhone && { externalPhone }),
     };
-  };
+  }
 
   /** The thread of the task's session and lane, created on its first use. */
   const sessionThread = async (task: ThreadTask): Promise<OperatorContract> => {
@@ -6696,7 +6719,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (trustTier === "external_phone" && driverOf(target) !== "brain") {
       throw new Error("external_phone sessions require a Brain operator thread");
     }
-    const operator = await options.operators.bind(target);
+    const operator = await options.operators.bind(target, askerOf(task));
     threadOperators.set(threadKey(task), operator);
     return operator;
   };
@@ -11413,7 +11436,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               throw new Error("Change the effort in Settings");
             if (sessionTrustTier(sessionId) !== "owner" || isPhoneCallSessionId(sessionId))
               throw new Error("Only the session owner can change the model");
-            return changeBrainModel(sessionId, generation.threadGeneration, choice);
+            return changeBrainModel(sessionId, generation.threadGeneration, choice, ASKED_IN_APP);
           }
           const capability = brainCapabilitiesFor(current.instanceId, current.model);
           const efforts = capability.effort?.values.map(String) ?? [];
@@ -11438,7 +11461,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
         const target = binding
           ? targetFromBinding(binding)
-          : (await createThread({ sessionId, lane: "work" })).target;
+          : (
+              await createThread(
+                { sessionId, lane: "work" },
+                { trustTier: sessionTrustTier(sessionId), personaId: undefined },
+              )
+            ).target;
         if (driverOf(target) === "brain") return modelChoice(target.model);
         if (!options.operators.threadModel) throw new Error("No configurable operator thread");
         return options.operators.threadModel(target.threadId, choice);
@@ -14955,7 +14983,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   function movesWithSettings({ task, threadGeneration }: QueueHead): boolean {
     const { sessionId } = task;
-    service.followSettings(sessionId, ["chat"], isLentTo(task));
+    service.followSettings(sessionId, askerOf(task), ["chat"], isLentTo(task));
     return ledger.operatorGeneration(sessionId, "chat")?.threadGeneration !== threadGeneration;
   }
 
@@ -17889,7 +17917,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
     };
     const lane = ownerLine && canUseChatBesideWork(voiceSessionId) ? "chat" : "work";
-    if (lane === "chat") service.followSettings(voiceSessionId, [lane], true);
+    if (lane === "chat")
+      service.followSettings(voiceSessionId, { trustTier: "owner", personaId }, [lane], true);
     const line = lineOf[lane];
     // What they stopped can still be ending, for example while an approved message goes out.
     const isEndingStopped =

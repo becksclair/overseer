@@ -325,6 +325,7 @@ describe("external phone runtime integration", () => {
       try {
         await expect(
           drivers.create("t3-voice", 1, T3_MODEL, "full-access", {
+            personaId: undefined,
             trustTier: "external_phone",
           }),
         ).rejects.toBeInstanceOf(OperatorBackendError);
@@ -353,6 +354,7 @@ describe("external phone runtime integration", () => {
         const createBrain = spyOn(brain.manager, "create");
         createBrain.mockResolvedValue(fakeOperator);
         const forwarded = await drivers.create("brain-voice", 2, T3_MODEL, "full-access", {
+          personaId: undefined,
           trustTier: "external_phone",
         });
         expect(forwarded).toBe(fakeOperator);

@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { linkSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
+import { BRAIN_PROVIDER } from "@overseer/brain-operator";
+import { OwnersManager } from "@overseer/brain-operator/testing/owners-manager";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
 import { reviewProvider } from "../learning-executor-fixture.ts";
 import {
@@ -299,7 +300,7 @@ test("a fresh Brain conversation finds a procedure, reads it and answers, withou
     { calls: [{ name: readProcedureToolName, args: { name: "retry-playback" } }] },
     { text: "Try reselecting the speaker." },
   ]);
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     credentialsFile: await fixtureCredentials(),
     systemPrompt: `You are a test brain. ${PROCEDURE_DISCOVERY_PROMPT}`,
     baseUrl: provider.baseUrl.replace(/\/codex$/, ""),
@@ -396,7 +397,7 @@ test("owner-authored procedure activates turn-scoped model/effort override and r
     { calls: [{ name: readProcedureToolName, args: { name: "learned-escalation" } }] },
     { text: "Learned task done without elevation." },
   ]);
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     credentialsFile: await fixtureCredentials(),
     systemPrompt: `You are a test brain. ${PROCEDURE_DISCOVERY_PROMPT}`,
     baseUrl: provider.baseUrl.replace(/\/codex$/, ""),

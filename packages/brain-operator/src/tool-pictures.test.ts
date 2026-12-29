@@ -8,11 +8,8 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
-import {
-  BrainOperatorManager,
-  type BrainTranscriptRecord,
-  type BrainTranscripts,
-} from "./index.ts";
+import { type BrainTranscriptRecord, type BrainTranscripts } from "./index.ts";
+import { OwnersManager } from "./testing/owners-manager.ts";
 import { fixtureAnthropicCredentials, startAnthropicFixture } from "./testing/anthropic-fixture.ts";
 import { fixtureCredentials, startCodexSseFixture } from "./testing/codex-sse-fixture.ts";
 import { startCompletionsFixture } from "./testing/completions-fixture.ts";
@@ -52,7 +49,7 @@ const session = (images: Emitted[], onCall?: () => void): OperatorToolBinding =>
 const PROVIDERS = {
   async claude(transcripts?: BrainTranscripts) {
     const fixture = startAnthropicFixture();
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       systemPrompt: "Synthetic",
       ...(transcripts && { transcripts }),
       anthropicKeyFile: await fixtureAnthropicCredentials(),
@@ -72,7 +69,7 @@ const PROVIDERS = {
   },
   async "ChatGPT plan"(transcripts?: BrainTranscripts) {
     const fixture = startCodexSseFixture();
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       systemPrompt: "Synthetic",
       ...(transcripts && { transcripts }),
       credentialsFile: await fixtureCredentials(),
@@ -94,7 +91,7 @@ const PROVIDERS = {
     const fixture = startCompletionsFixture();
     const keyFile = join(await freshTestDirectory("tool-pictures-"), "key");
     await writeFile(keyFile, "fw_synthetic\n", { mode: 0o600 });
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       systemPrompt: "Synthetic",
       ...(transcripts && { transcripts }),
       fireworksKeyFile: keyFile,

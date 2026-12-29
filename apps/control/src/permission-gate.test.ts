@@ -11,11 +11,8 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  BRAIN_PROVIDER,
-  BrainOperatorManager,
-  type BrainTranscriptRecord,
-} from "@overseer/brain-operator";
+import { BRAIN_PROVIDER, type BrainTranscriptRecord } from "@overseer/brain-operator";
+import { OwnersManager } from "@overseer/brain-operator/testing/owners-manager";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import type { OperatorContract, OperatorToolBinding } from "@overseer/operator-contract";
 import type { CodingWorkerHost } from "@overseer/t3-operator";
@@ -77,7 +74,7 @@ async function startBrain() {
   const model = startCodexSseFixture();
   cleanups.push(() => model.stop());
   const routines = new Map<string, BrainTranscriptRecord[]>();
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     credentialsFile: await fixtureCredentials(),
     systemPrompt: "You are a test brain.",
     baseUrl: model.baseUrl,

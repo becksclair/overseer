@@ -17,7 +17,7 @@ import {
 import { task } from "./brain-driver-fixture.ts";
 import type { Ledger } from "./ledger.ts";
 import {
-  FakePhoneRealtime,
+  FakePhoneLines,
   openCall,
   putPhoneLineSettings,
   settledTurn,
@@ -57,7 +57,7 @@ async function call({ from = OWNER, app = "sky", line = "kate-public", chat = fa
   enrollPhone(ledger, "pocket");
   const startDaemon = async () => {
     const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
-      openAiRealtime: new FakePhoneRealtime(),
+      openAiRealtime: new FakePhoneLines(),
     });
     return runtime;
   };
@@ -83,21 +83,28 @@ async function call({ from = OWNER, app = "sky", line = "kate-public", chat = fa
     ...bootstrap,
   });
   onCleanup(() => phone.close());
-  await openCall(runtime, LINE, phone.epoch, bootstrap);
-  const providerSessionId = `rtc_${LINE}`;
-  if (from === OWNER) {
+  let calls = 0;
+  const providerSession = () => `line-${calls}`;
+  const dial = async () => {
+    await openCall(runtime, LINE, phone.epoch, bootstrap);
+    calls += 1;
+    const providerSessionId = providerSession();
+    if (from !== OWNER) return;
     const turn = { providerSessionId, role: "user" as const, startMs: 1_000 };
     runtime.recordVoiceTurn({ ...turn, voiceSessionId: LINE, text: PASSPHRASE, sources: [] });
     await settledTurn(ledger, LINE, turn);
     expect(runtime.sessionAuthState(LINE)).toBe("owner_unlocked");
-  }
+  };
+  await dial();
   return {
     fixture,
+    /** Calls the line again, in the same conversation. */
+    dial,
     /** Resolves once the request is with her, waits, or failed. */
     ask: (instruction: string, extra: { afterHangUp?: true; isLasting?: true } = {}) =>
       runtime.handleOpenAiFunctionCall({
         voiceSessionId: LINE,
-        providerSessionId,
+        providerSessionId: providerSession(),
         providerCallId: crypto.randomUUID(),
         name: "delegate_to_operator",
         instruction,
@@ -119,7 +126,7 @@ async function call({ from = OWNER, app = "sky", line = "kate-public", chat = fa
       fixture.pause({ count: 1 });
       await runtime.handleOpenAiFunctionCall({
         voiceSessionId: "studio",
-        providerSessionId: "rtc_studio",
+        providerSessionId: "line-1",
         providerCallId: crypto.randomUUID(),
         name: "delegate_to_operator",
         instruction: "Look after the roses.",
@@ -238,6 +245,49 @@ describe.each([
     fixture.resume();
     expect(prompts("ferns")).toHaveLength(1);
     expect(prompts("ferns")[0]).toStartWith(own);
+  });
+
+  test("so does that thread if the owner has typed in it before", async () => {
+    const { ask, busyElsewhere, dial, ended, fixture, hangUp, prompts, type } = await call({
+      app,
+      line,
+      chat: true,
+    });
+    await hangUp();
+    type("How are the roses?");
+    await ended();
+    await dial();
+    await busyElsewhere();
+    await ask("Water the ferns.");
+    await ended(2);
+    fixture.resume();
+    expect(prompts("How are the roses?")).toHaveLength(1);
+    expect(prompts("How are the roses?")[0]).not.toStartWith(own);
+    expect(prompts("ferns")).toHaveLength(1);
+    expect(prompts("ferns")[0]).toStartWith(own);
+  });
+
+  test("and what they type after that is answered as in the app, until the next call", async () => {
+    const { ask, busyElsewhere, dial, ended, fixture, hangUp, prompts, type } = await call({
+      app,
+      line,
+      chat: true,
+    });
+    await busyElsewhere();
+    await ask("Water the ferns.");
+    await ended();
+    await hangUp();
+    type("How are the roses?");
+    await ended(2);
+    await dial();
+    await ask("Water the tulips.");
+    await ended(3);
+    fixture.resume();
+    expect(prompts("ferns")[0]).toStartWith(own);
+    expect(prompts("How are the roses?")).toHaveLength(1);
+    expect(prompts("How are the roses?")[0]).not.toStartWith(own);
+    expect(prompts("tulips")).toHaveLength(1);
+    expect(prompts("tulips")[0]).toStartWith(own);
   });
 
   test("so does a request that still waited as the daemon stopped", async () => {

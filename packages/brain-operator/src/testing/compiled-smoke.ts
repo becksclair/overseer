@@ -9,7 +9,8 @@
  * non-loopback request, counting it in `outbound`. Production code is unchanged.
  */
 import type { OperatorEvent } from "@overseer/operator-contract";
-import { BRAIN_PROVIDER, BrainOperatorManager } from "../index.ts";
+import { BRAIN_PROVIDER } from "../index.ts";
+import { OwnersManager } from "./owners-manager.ts";
 import { noticeLingering } from "./linger.ts";
 
 const OPENAI_TOKEN_URL = "https://auth.openai.com/oauth/token";
@@ -36,7 +37,7 @@ globalThis.fetch = Object.assign(
   },
 );
 
-const manager = new BrainOperatorManager({
+const manager = new OwnersManager({
   credentialsFile: process.env.BRAIN_CREDENTIALS!,
   systemPrompt: "You are a compiled test brain.",
   baseUrl: process.env.BRAIN_BASE_URL!,

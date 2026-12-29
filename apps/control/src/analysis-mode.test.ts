@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
+import { BRAIN_PROVIDER } from "@overseer/brain-operator";
+import { OwnersManager } from "@overseer/brain-operator/testing/owners-manager";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
@@ -31,7 +32,7 @@ describe("AnalysisModeCoordinator", () => {
     const sessionId = "analysis-test-session";
     ledger.startSessionConnection(sessionId, "openai", "desktop");
 
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       credentialsFile,
       systemPrompt: "You are Kate's foreground Brain.",
       baseUrl: fixture.baseUrl,

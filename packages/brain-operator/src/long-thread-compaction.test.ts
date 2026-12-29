@@ -4,12 +4,8 @@ import { stoppedClock } from "@overseer/test-support/clock";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import { extractiveCompactionSummary, nextPart, transcriptLines } from "./compaction.ts";
-import {
-  BRAIN_PROVIDER,
-  BrainOperatorManager,
-  type BrainTranscriptRecord,
-  type CompactionConfig,
-} from "./index.ts";
+import { BRAIN_PROVIDER, type BrainTranscriptRecord, type CompactionConfig } from "./index.ts";
+import { OwnersManager } from "./testing/owners-manager.ts";
 import { fixtureCredentials, startCodexSseFixture } from "./testing/codex-sse-fixture.ts";
 import { untilTerminal } from "./testing/operator-fixture.ts";
 
@@ -33,7 +29,7 @@ async function thread(
   const records: BrainTranscriptRecord[] = [];
   const credentialsFile = await fixtureCredentials(true);
   const open = () => {
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       credentialsFile,
       systemPrompt: "You are a test brain.",
       baseUrl: fixture.baseUrl,
