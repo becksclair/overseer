@@ -17,6 +17,8 @@ import { SessionPlanStore } from "../../apps/control/src/session-plan-store";
 import type { CommandEnvelope } from "../../packages/protocol/src/index";
 import { type EventDraft, Ledger } from "../../apps/control/src/ledger";
 import { brainChoice } from "../../apps/control/src/operator-drivers";
+import { clockIn } from "../../apps/control/src/owner-clock";
+import { controlPrompts } from "../../apps/control/src/prompts/index";
 import { createControlService } from "../../apps/control/src/service";
 import type { DaemonToolScope } from "../../apps/control/src/daemon-tool-approvals";
 import { createCodingWorkerLane } from "../../apps/control/src/worker-lane";
@@ -332,6 +334,8 @@ const jobAlerts = new JobAlerts({
   workers: () => ({ running: false, onCard: false, onlyLooks: false, finished: [] }),
   leftForCall: (_sessionId, note) => note,
   outcomeKnownAt: () => undefined,
+  localTime: clockIn(undefined).full,
+  nothingMoreComes: () => controlPrompts("en").nothingMoreComes,
   onSaved(sessionId, dedupeKey) {
     report({ saved: dedupeKey });
     service.resultSaved(sessionId, dedupeKey);

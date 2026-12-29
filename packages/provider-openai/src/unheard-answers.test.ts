@@ -4846,7 +4846,7 @@ describe("after they have said goodbye", () => {
       ["Thank you. ", "Goodbye!", 0],
       ["Bye! ", "Actually, what else did you find?", 1],
     ])("“%s” is read last, but “%s” counts", async (first, rest, said) => {
-      const readings = new Map<string, PromiseWithResolvers<void>>();
+      const readings = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
       const c = await quiet({
         judgeHeard: async ({ dialogue }) => {
           const { text } = dialogue.at(-1)!;
