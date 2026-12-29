@@ -676,8 +676,12 @@ export const DEFAULT_TIMING = {
   missedDelegationMs: 2_500,
   /** How long a delegation waits for speech before checking recent speech. */
   orphanDelegationMs: 3_000,
-  /** Quiet on the line before each "still working" sound while work runs; none after the last. */
-  workingNudgeMs: [6_000, 20_000, 30_000] as readonly number[],
+  /**
+   * Quiet on the line before each cue on how the work stands; none after the last. After a cue she
+   * mostly makes one sound or says one thing, and then nothing until the next, so these are also
+   * about how long a silence gets. A lookup often takes 20 to 40 seconds.
+   */
+  workingNudgeMs: [6_000, 8_000, 10_000, 12_000, 15_000, 20_000, 30_000] as readonly number[],
   /** How long a result may wait for the verdict on whether she has already told it herself. */
   answeredHerselfMs: 1_500,
   /**
@@ -1823,6 +1827,8 @@ type ActiveCall = {
     timer?: Timer;
     /** The words behind it, unless more was added. She may have told the answer to them already. */
     asked?: DialogueTurn;
+    /** Those words as text, which is all there is of them on a line with other people. */
+    askedInWords?: string;
     /** The voice model handed it off itself, and waits until that is closed. */
     isHandedOff?: true;
     /**
@@ -1894,6 +1900,8 @@ type ActiveCall = {
   isWatchRestated?: true;
   /** Last time any transcript delta arrived, used to gate idle-beat nudges. */
   lastTranscriptAt: number;
+  /** As before, but what she is given to say does not count. */
+  lastWordsAt?: number;
   /** With their last words they took their leave, or since then the end of the call is due. */
   hasTakenLeave?: boolean;
   /** Their last words are being read for whether they take their leave. */
@@ -2818,6 +2826,7 @@ export class OpenAiLiveGateway {
     call.unsaved.wishes = undefined;
     call.quiet = newQuiet();
     call.asked = undefined;
+    if (call.work) call.work.askedInWords = undefined;
     call.replies = [];
     call.unanswered = [];
     call.lateRequest = undefined;
@@ -4883,7 +4892,7 @@ export class OpenAiLiveGateway {
         providerSessionId: call.providerSessionId,
         basis: "first_words",
       });
-    call.lastTranscriptAt = Date.now();
+    call.lastTranscriptAt = call.lastWordsAt = Date.now();
     // A space of hers is no speech.
     if (call.connected && (role === "user" || event.delta.trim())) {
       // A caller's audio has already happened when its transcript arrives. Anchor the
@@ -10694,6 +10703,8 @@ export class OpenAiLiveGateway {
       delegationId,
       phoneInstruction,
       folded,
+      {},
+      latestCallerText,
     );
   }
 
@@ -10705,6 +10716,7 @@ export class OpenAiLiveGateway {
     instruction?: string,
     folded: string[] = [],
     target: Pick<FunctionCall, "offerId" | "taskId" | "promised"> = {},
+    askedInWords = source?.text,
   ): Promise<void> {
     if (source && this.isForgotten(call, source)) {
       for (const id of [delegationId, ...folded])
@@ -10739,12 +10751,14 @@ export class OpenAiLiveGateway {
         nudges: 0,
         startedAt: Date.now(),
         asked: source,
+        askedInWords,
         ...(delegationId !== undefined && { isHandedOff: true }),
       };
       this.scheduleNudge(call, call.work);
     } else if (name === "steer_operator" && call.work) {
       // The result answers more than that question from here on.
       call.work.asked = undefined;
+      call.work.askedInWords = undefined;
       call.work.took.set(words, "unconfirmed");
     }
     this.diagnose(call, "request", { name, providerCallId, instruction, ...target });
@@ -10874,11 +10888,10 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * While work runs, let her make a sound once the line has been quiet for a while. The quiet is
-   * counted from the last word either of them said, so talk during a lookup postpones the sound
-   * without starting the whole wait again. An answer that they have not heard goes before it: they
-   * wait for both, and a sound followed by quiet would only hide it. So does a part of the work that
-   * is done already, which says more than a sound.
+   * While work runs, tell her how it stands once the line has been quiet for a while. The quiet is
+   * counted from the last word either of them said, so talk during a lookup postpones it without
+   * starting the whole wait again. An answer that they have not heard goes before it, since they
+   * wait for both. So does a part of the work that is done already.
    */
   private scheduleNudge(
     call: ActiveCall,
@@ -10887,7 +10900,7 @@ export class OpenAiLiveGateway {
   ): void {
     // The work or the call can have ended while an answer was read.
     const isOver = () => call.work !== work || work.isDone || call.closed || call.standby;
-    if (this.isExternalPhone(call) || isOver()) return;
+    if (isOver()) return;
     const kind = this.opts.workingNudges ?? "commentary";
     const delay = this.timing.workingNudgeMs[work.nudges];
     if (delay === undefined || kind === "off") return;
@@ -10951,8 +10964,8 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * A sound at first, and then how the work stands. That comes after what is open besides it. Once
-   * they have said goodbye she says nothing of how it stands.
+   * How the work stands, and what is open besides it before that. Once they have said goodbye she
+   * says nothing of how it stands.
    */
   private cueWait(
     call: ActiveCall,
@@ -10960,11 +10973,17 @@ export class OpenAiLiveGateway {
     kind: "thinking" | "commentary",
     alsoOpen: readonly UnheardAnswer[] = [],
   ): void {
-    const { busySound, stillWorking, cutShort } = openAiPrompts(call.locale);
-    const isSound = !work.nudges && !alsoOpen.length;
-    if (!isSound && this.isLeaving(call)) return;
-    const active = isSound ? undefined : this.opts.activeWork?.(call.voiceSessionId, work.callId);
-    const { step, waitsFor, helpers } = active ?? {};
+    const { stillWorking, cutShort } = openAiPrompts(call.locale);
+    const quietSince = Math.max(
+      call.lastWordsAt ?? call.lastTranscriptAt,
+      call.outputPlayoutUntil ?? 0,
+    );
+    if (this.isLeaving(call)) return;
+    const active = this.opts.activeWork?.(call.voiceSessionId, work.callId);
+    const { waitsFor } = active ?? {};
+    // A step and the name of a helper can say what is private, and are not worded for other people.
+    const isWithOthers = this.isExternalPhone(call);
+    const { step, helpers } = isWithOthers ? {} : (active ?? {});
     const { cued } = work;
     const about = JSON.stringify([waitsFor, step?.at, helpers?.running, helpers?.unnamed]);
     const isSame = cued?.said && cued.about === about;
@@ -10973,8 +10992,11 @@ export class OpenAiLiveGateway {
     const worded = (count: number, text = "") =>
       stillWorking({
         seconds: secondsSince(work.startedAt),
+        quietFor: secondsSince(quietSince),
+        isUnanswered: call.dialogue.at(-1)?.role === "user",
+        isWithOthers,
         ...(waitsFor && { waitsFor }),
-        ...(step && { step: { text, seconds: secondsSince(step.at) } }),
+        ...(step ? { step: { text, seconds: secondsSince(step.at) } } : text && { asked: text }),
         ...(helpers && {
           helpers: {
             running: running.slice(0, count),
@@ -10991,7 +11013,7 @@ export class OpenAiLiveGateway {
       return Math.ceil(byteLength(worded(count, text) + asSent.join("")) / 2) - APPEND_TOKENS;
     };
     // First the count, then the step, then as many names as still fit.
-    const whole = waitsFor === "answer" ? "" : (step?.text ?? "");
+    const whole = waitsFor === "answer" ? "" : (step?.text ?? work.askedInWords ?? "");
     let limit = Math.min(byteLength(whole), APPEND_TOKENS);
     const cut = () => {
       const [start = "", more] = splitText(whole, limit);
@@ -11005,11 +11027,11 @@ export class OpenAiLiveGateway {
     }
     let named = running.length;
     while (named && excess(named, text) > 0) named -= 1;
-    const cue = isSound ? busySound : worded(named, text);
+    const cue = worded(named, text);
     this.noteOpen(call, "thinking", alsoOpen, noop);
     const sources = active ? joinSources([active.sources, helpers?.sources ?? []]) : [];
     const isSent = this.append(call, kind, work.callId, cue, sources);
-    if (isSent && !isSound)
+    if (isSent)
       work.cued = {
         append: call.lastAppend!,
         at: Date.now(),

@@ -497,9 +497,9 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     end of the call is due, however it was asked for. A result that comes then closes its hand-off with
     a line that asks for no reply. She is not given its words, and it stays open: if they go on after
     all, she reads it before she answers, and otherwise it waits in the app. No silence is broken for
-    an older one, and she says nothing of how running work stands, though she may still hum. A
-    question that holds up the work, a card that waits for their tap and what she took on herself are
-    still told. So is the result that the end of the call itself waits for.
+    an older one, and nothing tells her how running work stands. A question that holds up the work, a
+    card that waits for their tap and what she took on herself are still told. So is the result that
+    the end of the call itself waits for.
   - News that nobody asked for on the call is held back in the same way. An update that she is to say
     in a pause (`enqueueIdleNudge`) is refused, as in standby, so it is the app's from the start. One
     that waited for a pause already is reported with `onDropped`, not `onSent`, once the call has been
@@ -508,17 +508,24 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     and goes out as they speak again. What Overseer enforces (`standing`) goes out as ever. If nobody
     can read their words, all of this is as if they had said no goodbye. A goodbye outlasts a dropped
     connection.
-  - While other work runs, she gets a cue after a pause: a sound first, and later how the work stands.
-    That names the workers that still run for the request, because she can have read that another one
+  - While other work runs, she gets a cue after a pause: how the work stands, since when, how long
+    the line has been quiet and whether the last words were theirs. What she makes of it, a hum, a
+    word or something else, is up to her. In recorded waits she made one sound for each cue and was
+    quiet until the next, whatever the cue said, so there are more of them and they come closer
+    together (`workingNudgeMs`). Until a step of the work is known, the cue has the words that it is
+    for.
+  - It names the workers that still run for the request, because she can have read that another one
     found nothing. One that filed its result or waits on a card is left out. Names she may not have,
     those given after words of someone else were read, and those that do not fit into the cue are
-    counted. A name can still quote a shared invite or note, so names stand between marks as data, the
-    way they do in the list of open work. The latest step is cut short before the count is left out. While something else runs than
-    what she waits for, the cue says neither.
-    If a part is open then, the judge reads whether they still lack it and would mind hearing it. If
-    they would not, the part takes the place of that cue, once. If she passes it over and it is still
-    surely open, she reads of it again right before each later cue on the work, which says that it
-    need not wait for that. Where they want quiet the cues are as they would be without it.
+    counted. A name can still quote a shared invite or note, so names stand between marks as data,
+    the way they do in the list of open work. The latest step is cut short before the count is left
+    out. While something else runs than what she waits for, the cue says neither. If a part is open
+    then, the judge reads whether they still lack it and would mind hearing it. If they would not,
+    the part takes the place of that cue, once. If she passes it over and it is still surely open,
+    she reads of it again right before each later cue on the work, which says that it need not wait
+    for that. Where they want quiet the cues are as they would be without it.
+  - On a line with somebody else she gets the cue as well. The step and the names are left out
+    there, since they can say what is private to the owner.
   - A long result reaches her in several appends, and only the last one makes her speak. One that
     answers several requests comes silently as a whole, and what makes her speak names the requests.
     So no answer passes for all of it.
