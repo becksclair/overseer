@@ -67,6 +67,7 @@ function setup(given: { phones?: readonly string[]; ledger?: Ledger } = {}) {
     phones: () => phones,
     resultPhones: () => phones.filter((phone) => phone !== state.cardsOnly),
     callsUp: () => state.calls,
+    isAskedElsewhere: () => false,
     onChange: () => state.onChange(),
     shownBy: () => [...shown],
     onError(error) {

@@ -267,8 +267,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   askedNext: ({ request, question }) =>
     withQuotedNames(
       ["", request],
-      (_, quoted) =>
-        `El trabajo de ${quoted} ha seguido con la respuesta que ha dado la usuaria en esta llamada. Ahora necesita saber otra cosa y no está terminado: espera a que ella responda. Lo que pregunta: ${question} Pregúntaselo, en tus propias palabras.`,
+      (_, quoted) => `Es para ${quoted}, que no está terminado y espera la respuesta: ${question}`,
     ),
   workDoneBrief: (done) =>
     withQuotedNames(["", nameOfDone(done)], (_, name) =>

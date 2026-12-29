@@ -104,7 +104,7 @@ export interface ControlPrompts {
     /** Its question was answered on this call, so she is to tell them. */
     isToTell?: boolean;
   }) => string;
-  /** What work that goes on with an answer from this call has to know from them next. */
+  /** What a request that was made elsewhere has to know next, for the call that answered it before. */
   readonly askedNext: (asked: { request: string; question: string }) => string;
   /**
    * What a request has verifiably done or was refused, although it goes on. She is not to speak
@@ -670,7 +670,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     withQuotedNames(
       ["", request],
       (_, quoted) =>
-        `The work on ${quoted} went on with the answer that the owner gave on this call. It now needs to know something else from them, and is not finished: it waits until they answer. What it asks: ${question} Ask them, in your own words.`,
+        `This is for ${quoted}, which is not finished and waits for the answer: ${question}`,
     ),
   workDoneBrief: (done) =>
     withQuotedNames(["", nameOfDone(done)], (_, name) =>

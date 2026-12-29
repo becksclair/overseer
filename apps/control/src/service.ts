@@ -878,6 +878,8 @@ export type ControlServiceOptions = {
   onApprovalScreen?: () => void;
   /** The sessions with a call that is up, starting or reconnecting. */
   callsUp?: () => readonly string[];
+  /** Whether a call that is up in another session can ask what this card does. */
+  isAskedElsewhere?: (card: ConversationCard) => boolean;
   /** The calls that a restart would end. One whose hang-up the provider has yet to confirm is none. */
   liveCalls?: () => readonly LiveCall[];
   cardAlertTiming?: CardAlertTiming;
@@ -2789,6 +2791,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     resultPhones: () =>
       phonesToWake().flatMap(({ deviceId, onlyCards }) => (onlyCards ? [] : deviceId)),
     callsUp: () => options.callsUp?.() ?? [],
+    isAskedElsewhere: (card) => options.isAskedElsewhere?.(card) === true,
     onChange: () => inboxDelivery.wake(),
     shownBy: (item) => inboxDelivery.postedBy(item),
     onError: options.onError,

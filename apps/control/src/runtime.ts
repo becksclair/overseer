@@ -3283,9 +3283,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     moveCards(sessionId);
     if (id !== undefined) return;
     // What was answered on a call here has waited for that call as well.
-    for (const [jobId, answered] of answeredOn)
+    for (const [jobId, answered] of answeredOn) {
+      const isOfCall = answered.callSession === sessionId;
       if (!jobAlerts.isOpen(jobId)) answeredOn.delete(jobId);
-      else if (answered.callSession === sessionId) jobAlerts.changed(answered.sessionId, jobId);
+      else if (isOfCall) jobAlerts.changed(answered.sessionId, jobId);
+      if (!isOfCall) continue;
+      // What the work asked there may have no answer.
+      service.cardsMoved(answered.sessionId);
+      askWaitingQuestion(answered.sessionId);
+    }
   }
   /** The call waits for a recovery. If none comes, its card shows it as ended and alerts go out. */
   const callMediaLost = (sessionId: string, connection: OpenAiConnection) => {
@@ -5865,9 +5871,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const id of new Set([...openAiConnections.keys(), ...creatingOpenAiCalls.keys()]))
       noteForCall(id, task, event);
   };
-  /** How a request of another lane or session stands, of which a call is only told the latest. */
-  const workNoteKey = (commandId: string) =>
-    `${ledger.isTyped(commandId) ? "typed" : "ended"}:${commandId}`;
   /** `event` is the one that accepted or ended the task. */
   const noteForCall = (voiceSessionId: string, task: ActiveTask, event: EventEnvelope): void => {
     const { sessionId, commandId } = task;
@@ -5933,7 +5936,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     options.openAiRealtime?.noteWatch?.({
       voiceSessionId,
       providerSessionId: connection.providerSessionId,
-      key: workNoteKey(commandId),
+      key: `${isTyped ? "typed" : "ended"}:${commandId}`,
       brief:
         ending ??
         prompts.typedBrief({
@@ -6161,8 +6164,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** Asks what could not be asked when it came. Asked once, it does not wait any more. */
   const askWaitingQuestion = (sessionId: string) => {
     if (closing) return;
-    for (const task of [...runningIn(sessionId), ...parkedTasks(sessionId)])
-      openQuestion(task)?.askAgain?.();
+    const parkedFor = parkedTasks().filter(
+      (task) => task.sessionId === sessionId || isOwedHere(sessionId, task.taskId),
+    );
+    for (const task of [...runningIn(sessionId), ...parkedFor]) openQuestion(task)?.askAgain?.();
   };
 
   /** Hands a call every result that still waits for it, oldest first. */
@@ -10892,6 +10897,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       (isOwnersPart(callSession) || !!unlockedLine(callSession));
     return { ...answered, canTell };
   };
+  /** The same call, while it can also be asked what this work needs to know next. */
+  const answeringCall = (task: AskedFor) => {
+    const owing = owingCall(task.taskId);
+    return owing?.canTell &&
+      canAnswerFrom(owing.callSession, task, !!unlockedLine(owing.callSession))
+      ? owing
+      : undefined;
+  };
   /** Whether it is the one that is up in this session. */
   const isOwedHere = (voiceSessionId: string, jobId: string) => {
     const owing = owingCall(jobId);
@@ -11494,6 +11507,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       isVoiceCallActive,
       requestVoiceCallEnd,
       callsUp: () => callSessions().filter(isCallUp),
+      isAskedElsewhere: (card) =>
+        parkedTasks(card.sessionId).some(
+          (task) => task.taskId === card.taskId && !!answeringCall(task),
+        ),
       liveCalls: () =>
         callSessions()
           .filter(hasLiveCall)
@@ -14095,43 +14112,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     options.workGraph?.markDirty(task.sessionId);
     service.cardsMoved(task.sessionId);
     askOnCall(task, question, prompt, true);
-    askOnAnsweringCall({ ...task, question }, prompt);
     drainSoon();
-  }
-
-  /**
-   * Asks it on the call of another session on which they answered what this work had asked before.
-   * That one owes them what comes of it, and they would hang up believing that it is seen to.
-   */
-  function askOnAnsweringCall(task: ActiveTask, question: string) {
-    const { sessionId, taskId: jobId, commandId } = task;
-    const owing = owingCall(jobId);
-    const connection = owing && openAiConnections.get(owing.callSession);
-    if (!owing?.canTell || !takesNews(connection)) return;
-    const { callSession } = owing;
-    const mayAsk = () =>
-      stillAsks(task) &&
-      isOwedHere(callSession, jobId) &&
-      canAnswerFrom(callSession, task, !!unlockedLine(callSession));
-    if (!mayAsk()) return;
-    const brief = controlPrompts(sessionLocale(callSession)).askedNext({
-      request: task.instruction,
-      question,
-    });
-    options.openAiRealtime?.noteWatch?.({
-      voiceSessionId: callSession,
-      providerSessionId: connection.providerSessionId,
-      key: workNoteKey(commandId),
-      brief,
-      toSay: () => (mayAsk() ? brief : undefined),
-      // It is no word of how something that they approved went.
-      outcomeKnownAt: undefined,
-      sources: lentSources(recordedSources(ledger.database, sessionId, jobId)),
-      restsOn: cardWork(task, callSession),
-      bare: true,
-      isMinor: true,
-      isCurrent: mayAsk,
-    });
   }
 
   /** Asks it on the call, also later if she may not speak of it now. */
@@ -14141,27 +14122,42 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     prompt: string,
     isParked = false,
   ) {
+    const waits = { ...task, question };
     const found = isParked ? (task.replies ?? []).filter(isUntold) : [];
     const lead = controlPrompts(sessionLocale(task.sessionId)).leftToVoice;
+    /** The call of another session that has been asked it. Until that is over, no other one is. */
+    let askedOn: string | undefined;
+    const listener = (): Listener | undefined =>
+      isParked ? askingCall(waits) : listeningCall(task, true);
     const ask = async () => {
       delete question.askAgain;
-      const connection = () => openAiConnections.get(task.sessionId)?.providerSessionId;
-      const asked = connection();
+      const listening = listener();
+      const answering = listening?.answering;
+      const askLater = () => void (question.askAgain = () => void ask());
+      if (!listening || (answering && answering.callId === askedOn)) return askLater();
+      const what = answering
+        ? controlPrompts(sessionLocale(answering.callSession)).askedNext({
+            request: task.instruction,
+            question: prompt,
+          })
+        : prompt;
       const outcome = await tellVoice(
         task,
         {
           status: "question",
-          prompt: [found.length && forSpeaking(found, lead), prompt].filter(Boolean).join("\n\n"),
+          prompt: [found.length && forSpeaking(found, lead), what].filter(Boolean).join("\n\n"),
           choices: question.questions.flatMap((one) => one.options.map(({ label }) => label)),
           ...(isParked && { isParked }),
         },
-        () => (isParked ? stillAsks({ ...task, question }) : openQuestion(task) === question),
+        () => (isParked ? stillAsks(waits) : openQuestion(task) === question),
         found,
+        listening,
       );
-      if (outcome === "told" || outcome === "dropped") return;
-      question.askAgain = () => void ask();
-      // The connection it waited on was replaced meanwhile.
-      if (connection() !== asked) question.askAgain();
+      if (outcome === "dropped" || (outcome === "told" && !answering)) return;
+      if (outcome === "told") askedOn = answering?.callId;
+      askLater();
+      // The connection it waited on was replaced meanwhile, or that call is over.
+      if (listener()?.connection !== listening.connection) void ask();
     };
     void ask();
   }
@@ -14486,6 +14482,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
   }
 
+  /** The call that is told of a request. With `answering` it is one of another session. */
+  type Listener = {
+    connection: OpenAiConnection;
+    delegation: DurableDelegation | null;
+    answering?: { callSession: string; callId: string };
+  };
+
   /**
    * The call that handed this task over, while it still waits for the result. A question can also be
    * asked on a later connection, as after Analysis Mode, while the owner has it: `isAnyConnection`.
@@ -14510,6 +14513,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   /**
+   * The call that is asked what a request that waits has to know. The one on which they answered it
+   * before tells them what comes of it, so it is that one while it can. Otherwise it is the call of
+   * the session that the request is from.
+   */
+  function askingCall(task: ActiveTask): Listener | undefined {
+    const answering = answeringCall(task);
+    if (!answering) return listeningCall(task, true);
+    const connection = openAiConnections.get(answering.callSession);
+    if (connection?.state !== "ready") return;
+    const delegation = ledger.delegationForTask(task.sessionId, task.taskId);
+    return { answering, connection, delegation };
+  }
+
+  /**
    * A reply as the record holds it. A note for the voice is set apart also once the call that asked
    * is over: the owner reads it when the work ends. What they typed has no call to leave it to.
    */
@@ -14530,19 +14547,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     output: Record<string, unknown>,
     isPending?: () => boolean,
     replies: readonly Reply[] = [],
+    listening: Listener | undefined = listeningCall(task),
   ): Promise<"told" | "held_back" | "dropped" | "failed"> {
     if (!options.openAiRealtime) return "failed";
     const isQuestion = output.status === "question";
-    const listening = listeningCall(task, isQuestion);
     if (!listening || (output.status === "partial" && listening.connection.standby))
       return "failed";
-    const { delegation, connection } = listening;
-    const recipient = {
-      voiceSessionId: delegation.sessionId,
-      providerSessionId: connection.providerSessionId,
-    };
+    const { delegation, connection, answering } = listening;
+    const voiceSessionId = answering?.callSession ?? task.sessionId;
+    const recipient = { voiceSessionId, providerSessionId: connection.providerSessionId };
     const mayAsk = () =>
-      !connection.standby && !privateVoiceSession(task.sessionId) && mayTellThread(task);
+      !connection.standby &&
+      !privateVoiceSession(voiceSessionId) &&
+      (answering ? answeringCall(task)?.callId === answering.callId : mayTellThread(task));
     const { summary } = output;
     const hasWords = summary !== undefined || output.prompt !== undefined;
     try {
@@ -14577,9 +14594,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const added = open.map(({ instruction }) => inOneLine(instruction)).filter(Boolean);
       const current = goalReplyCurrent(task.sessionId, task.taskId);
       if (current && !current()) return "dropped";
+      const sources = recordedSources(ledger.database, task.sessionId, task.taskId);
       const kept = await options.openAiRealtime.sendFunctionOutput({
         ...recipient,
-        providerCallId: delegation.providerCallId,
+        // Nothing that was handed over there waits for it.
+        providerCallId: answering ? `asks:${task.taskId}` : delegation!.providerCallId,
         ...withNotesToHer(
           task.sessionId,
           {
@@ -14590,7 +14609,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           repliesOf(task),
         ),
         createResponse: false,
-        sources: recordedSources(ledger.database, task.sessionId, task.taskId),
+        sources: answering ? lentSources(sources) : sources,
         request: requestOf(task.commandId, { open }),
         isPending: current ? () => current() && isPending?.() !== false : isPending,
         ...(output.status === "partial" && {
@@ -14600,8 +14619,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ? cardsChangedSince(task.sessionId, oldestOf(replies, Date.now()))
           : undefined,
         outcomeKnownAt: replies.length ? outcomeKnownAt(task.sessionId, task.taskId) : undefined,
-        onHeard: (states) => keepStates(delegation, "parts", eventsOf(replies), states),
-        restsOn: hasWords ? { tasks: [task.taskId] } : NOTHING,
+        onHeard: (states) =>
+          delegation && keepStates(delegation, "parts", eventsOf(replies), states),
+        restsOn: hasWords ? cardWork(task, voiceSessionId) : NOTHING,
       });
       if (kept !== "held_back") closeReplies(task, replies);
       return kept ?? "told";
