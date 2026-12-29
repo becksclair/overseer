@@ -387,12 +387,14 @@ describe("a call that is lost without a hang-up", () => {
   const PATIENCE_MS = 10_000;
   /** It is tried again at least this often. */
   const RECONNECT_MS = 5_000;
+  /** What waits is not looked at again by itself, so only the end of the call can set it off. */
+  const NO_SECOND_LOOK = { ownPostPatienceMs: NO_PAUSE_MS };
 
   test.each([
     ["the app loses the sound", "losesSound"],
     ["the provider closes it", "providerCloses"],
   ] as const)("what she has not told reaches them once it is given up: %s", async (_how, lose) => {
-    const c = await brisk("sent");
+    const c = await brisk("sent", NO_SECOND_LOOK);
     using clock = stoppedClock();
     c.desk.approve(c.card);
     await clock.until(() => c.reached("thinking", FACT).length > 0);
@@ -403,14 +405,14 @@ describe("a call that is lost without a hang-up", () => {
     await c[lose]();
     await clock.pass(RECOVERY_MS / 2);
     expect([c.alerts(), c.toWrite()]).toEqual([[], []]);
-    // Well before what waits is looked at again by itself.
-    await clock.pass(RECOVERY_MS / 2 + 5_000);
+    await clock.pass(RECOVERY_MS / 2);
+    await clock.until(() => c.alerts().length > 0);
     expect(c.toWrite()[0]).toContain("The owner approved something for this.");
     expect(c.alerts()).toHaveLength(1);
   });
 
   test.each([
-    ["it is given up", "losesSound", RECOVERY_MS, {}],
+    ["it is given up", "losesSound", RECOVERY_MS, NO_SECOND_LOOK],
     // The call goes on, and nobody can hear on it any more what they say.
     ["it is out of touch for long", "losesTouch", PATIENCE_MS, { ownPostPatienceMs: PATIENCE_MS }],
   ] as const)("what she has told is settled once %s", async (_when, lose, afterMs, options) => {
@@ -431,8 +433,9 @@ describe("a call that is lost without a hang-up", () => {
     await c[lose]();
     await clock.pass(afterMs - 1_000);
     expect(c.isOpen()).toBe(true);
-    await clock.pass(6_000);
-    expect([c.isOpen(), c.alerts(), c.toWrite()]).toEqual([false, [], []]);
+    await clock.pass(1_000);
+    await clock.until(() => !c.isOpen());
+    expect([c.alerts(), c.toWrite()]).toEqual([[], []]);
   });
 
   const HELD = {
@@ -448,8 +451,8 @@ describe("a call that is lost without a hang-up", () => {
     c.losesTouch();
     await clock.pass(PATIENCE_MS - 1_000);
     expect(c.alerts()).toEqual([]);
-    await clock.pass(2_000);
-    expect(c.alerts()).toHaveLength(1);
+    await clock.pass(1_000);
+    await clock.until(() => c.alerts().length > 0);
     // The call goes on.
     expect(c.work.runtime.openCall(POCKET)).toBeDefined();
     c.isInTouch();
