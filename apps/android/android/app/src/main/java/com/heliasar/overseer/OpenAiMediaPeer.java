@@ -58,6 +58,7 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
         if (outputGain != null) setOutputGain(outputGain);
         JavaAudioDeviceModule.Builder audio = JavaAudioDeviceModule.builder(context);
         audio.setAudioBufferCallback((buffer, format, channels, rate, bytes, timestamp) -> {
+            if (!acceptInputFrame()) return timestamp;
             speech.timestamp(timestamp);
             return metrics.measureInput(buffer, format, channels, rate, bytes, timestamp);
         });
