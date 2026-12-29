@@ -8,6 +8,7 @@ import {
   foldText,
   isMessage,
   rowTime,
+  messagesIn,
   withCallCards,
   type IdentifiedRow,
   type OutsideCall,
@@ -53,13 +54,12 @@ export function findables(
         all.push({ id: turn.id, source: turn, call, inTranscript: true });
       continue;
     }
-    const { call, answers } = entry;
+    const { call, requests } = entry;
     all.push({ id: cardId(call), source: call, call });
     const turns = call.legs.flatMap((leg) => spoken.get(leg) ?? []);
     const inTranscript = new Set(turns);
-    for (const row of [...turns, ...answers.flatMap((answer) => answer.rows)].toSorted(
-      (a, b) => places.get(a)! - places.get(b)!,
-    ))
+    const answers = messagesIn({ requests });
+    for (const row of [...turns, ...answers].toSorted((a, b) => places.get(a)! - places.get(b)!))
       all.push({ id: row.id, source: row, call, inTranscript: inTranscript.has(row) });
   }
   return all;

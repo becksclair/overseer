@@ -3,6 +3,7 @@ export * from "./standing-instructions.ts";
 export * from "./own-writing.ts";
 export * from "./worker-profiles.ts";
 export * from "./call-card.ts";
+export * from "./requests.ts";
 export * from "./media-address.ts";
 export * from "./source-labels.ts";
 export * from "./objective.ts";

@@ -13,6 +13,7 @@ import { createConversationFeed } from "./conversation-feed.ts";
 import {
   askForSecret,
   connectCall,
+  toldOn,
   conversationReader,
   countReads,
   delegate,
@@ -113,8 +114,14 @@ const textOf = ({ payload }: EventEnvelope) => JSON.stringify(payload);
  * A call without a brief has none, whether or not one can still be asked for. That changes with the
  * last words of the call and with a Reset, and a device that asks in vain gets the card again.
  */
-const cardOf = ({ callId, brief, answers }: SessionCall) =>
-  JSON.stringify([callId, brief.state === "missing" ? { state: "none" } : brief, answers]);
+const cardOf = (call: SessionCall) => {
+  const { callId, brief } = call;
+  return JSON.stringify([
+    callId,
+    brief.state === "missing" ? { state: "none" } : brief,
+    toldOn(call),
+  ]);
+};
 
 /** Each leg has its events in their order and none twice, also after what came before. */
 function expectInOrder(events: readonly EventEnvelope[], last = new Map<string, number>()) {

@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import {
   apparitionMarker,
+  areNamed,
   CONVERSATION_PAGE_DEFAULT_LIMIT,
   eventEnvelopeSchema,
   type ConversationCall,
@@ -26,10 +27,13 @@ import {
 } from "./conversation-snapshot.ts";
 import { readEvent } from "./objective-refs.ts";
 import { CHAT_MESSAGE_EVENT_SQL } from "./ledger-projections.ts";
-import { hasLegs, isShownLeg } from "./main-conversation.ts";
-import { HEARD } from "./secret-stretches.ts";
+import { hasLegs, isKeptLeg, isLeg, isShownLeg } from "./main-conversation.ts";
+import type { Work } from "./request-work.ts";
+import { RequestStore } from "./requests.ts";
+import { HEARD, hasSecretRequest } from "./secret-stretches.ts";
 import { canBeRolledBack, readAtOnce } from "./settled-reads.ts";
 import { indexAfter, SharedView, type LegView, type ViewedLeg } from "./shared-view.ts";
+import { codingWorkSources, helperWorkSources } from "./source-labels.ts";
 
 /** A device of the owner, by its enrollment. The desktop has none. */
 export type Reader = { deviceId?: string | undefined };
@@ -157,9 +161,10 @@ function earliest(news: readonly News[]): News | undefined {
 type Options = {
   database: Database;
   conversationId: () => string | undefined;
-  calls: (sessionId: string) => SessionCall[];
+  /** The named calls of a session, as far as they can be read. */
+  calls: (sessionId: string, callIds: readonly string[]) => SessionCall[];
   call: (sessionId: string, callId: string) => SessionCall | undefined;
-  /** The calls that are up, or whose brief is being written. */
+  /** The calls that are up, whose brief is being written, or for which something still goes on. */
   unsettledCalls: () => readonly UnsettledCall[];
   /** The leg that a device goes on with. */
   chooseLeg: (reader: Reader) => Omit<ConversationLeg, "afterSequence">;
@@ -175,7 +180,8 @@ type Connected = { first: number; latest: number; calls: Map<string, number> };
 /** Nobody's leg, so every one counts as held by another device. */
 const NO_DEVICE: Reader = { deviceId: "" };
 
-const isHeldBy = ({ deviceId }: Leg, reader: Reader) => deviceId === (reader.deviceId ?? null);
+const isHeldBy = ({ deviceId }: Pick<Leg, "deviceId">, reader: Reader) =>
+  deviceId === (reader.deviceId ?? null);
 
 /** What is known of legs that were read before. It holds as long as the ledger agrees. */
 type Known = { times: Times; shared: SharedView };
@@ -183,6 +189,14 @@ type Known = { times: Times; shared: SharedView };
 const KINDS = new Map<string | undefined, ConversationDevice["kind"]>(
   (["desktop", "phone", "watch", "ipad"] as const).map((kind) => [kind, kind]),
 );
+
+/** What a reader gets of a session. */
+type Seen = LegView | "all" | "nothing";
+const isShownIn = (seen: Seen, taskId: string): boolean => {
+  if (typeof seen === "string") return seen === "all";
+  const isOfTask = ({ task }: ChatEvent) => task === taskId;
+  return seen.shown.some(isOfTask) && !seen.hidden.some(isOfTask);
+};
 
 /** One synchronous read of the conversation for one reader. */
 class Read {
@@ -193,7 +207,7 @@ class Read {
   readonly #known: Known;
   readonly #views = new Map<Leg, LegView | undefined>();
   readonly #contents = new Map<Leg, LegContent>();
-  readonly #calls = new Map<Leg, SessionCall[]>();
+  readonly #seen = new Map<string, Seen>();
   #connected: Map<string, Connected> | undefined;
 
   /** Reads one leg if it is named, or all of them. */
@@ -202,23 +216,55 @@ class Read {
     this.#database = options.database;
     this.#known = known;
     this.#reader = reader;
-    const conversationId = options.conversationId();
+    this.legs = this.#readLegs(isShownLeg("leg"), sessionId);
+  }
+
+  /** Those of the conversation, or the one that is named. */
+  #readLegs(where: string, sessionId?: string): Leg[] {
+    const conversationId = this.#options.conversationId();
+    if (conversationId === undefined || !hasLegs(this.#database)) return [];
     // SQLite looks a leg up by its name only where the query always has one.
     const byName = sessionId === undefined ? "" : "AND leg.session_id = ?";
-    this.legs =
-      conversationId === undefined || !hasLegs(this.#database)
-        ? []
-        : this.#database
-            .query<Leg, string[]>(`
-              SELECT leg.rowid AS row, leg.session_id AS sessionId,
-                s.last_event_sequence AS last, leg.withheld,
-                leg.cleared_through_sequence AS cleared, s.android_device_id AS deviceId,
-                ${HEARD("s.session_id")}
-              FROM conversation_legs leg JOIN sessions s ON s.session_id = leg.session_id
-              WHERE leg.conversation_id = ? ${byName} AND ${isShownLeg("leg")}
-              ORDER BY leg.rowid
-            `)
-            .all(conversationId, ...(sessionId === undefined ? [] : [sessionId]));
+    return this.#database
+      .query<Leg, string[]>(`
+        SELECT leg.rowid AS row, leg.session_id AS sessionId,
+          s.last_event_sequence AS last, leg.withheld,
+          leg.cleared_through_sequence AS cleared, s.android_device_id AS deviceId,
+          ${HEARD("s.session_id")}
+        FROM conversation_legs leg JOIN sessions s ON s.session_id = leg.session_id
+        WHERE leg.conversation_id = ? ${byName} AND ${where}
+        ORDER BY leg.rowid
+      `)
+      .all(conversationId, ...(sessionId === undefined ? [] : [sessionId]));
+  }
+
+  /**
+   * What the reader gets of a session in which something was done. That can be the leg of a goal,
+   * which no chat shows, or the phone line, which is no leg.
+   */
+  #seenOf(sessionId: string): Seen {
+    let seen = this.#seen.get(sessionId);
+    if (!seen) {
+      seen = this.#readSeen(sessionId);
+      this.#seen.set(sessionId, seen);
+    }
+    return seen;
+  }
+
+  #readSeen(sessionId: string): Seen {
+    const leg =
+      this.legs.find((other) => other.sessionId === sessionId) ??
+      this.#readLegs(isKeptLeg("leg"), sessionId)[0];
+    if (leg) return this.view(leg) ?? "all";
+    const session = this.#database
+      .query<Pick<Leg, "deviceId">, [string]>(
+        "SELECT android_device_id AS deviceId FROM sessions WHERE session_id = ?",
+      )
+      .get(sessionId);
+    if (session && isHeldBy(session, this.#reader)) return "all";
+    return isLeg(this.#database, sessionId) || hasSecretRequest(this.#database, sessionId, 0)
+      ? "nothing"
+      : "all";
   }
 
   /** What the reader gets of a leg, or undefined if that is all of it. */
@@ -272,13 +318,11 @@ class Read {
     });
   }
 
-  calls(leg: Leg): SessionCall[] {
-    let calls = this.#calls.get(leg);
-    if (!calls) {
-      calls = this.#options.calls(leg.sessionId).map((call) => this.shownCall(leg, call));
-      this.#calls.set(leg, calls);
-    }
-    return calls;
+  /** Those of these calls that can be read. */
+  calls(leg: Leg, callIds: ReadonlySet<string>): SessionCall[] {
+    return this.#options
+      .calls(leg.sessionId, [...callIds])
+      .flatMap((call) => (callIds.has(call.callId) ? this.shownCall(leg, call) : []));
   }
 
   /** The named calls of a leg, without reading the others. */
@@ -288,13 +332,70 @@ class Read {
       .toSorted((a, b) => compareText(a.startedAt, b.startedAt));
   }
 
-  /** A brief was written from the whole call, so it goes with anything of it that is kept back. */
-  shownCall(leg: Leg, call: SessionCall): SessionCall {
-    const view = this.view(leg);
-    if (!view?.firstHidden(call.callId)) return call;
-    const { answers, ...card } = call;
-    const left = answers?.filter(({ eventIds }) => eventIds.every((id) => view.isShown(id)));
-    return { ...card, brief: { state: "none" }, ...(left?.length && { answers: left }) };
+  shownCall({ sessionId }: Pick<Leg, "sessionId">, call: SessionCall): SessionCall {
+    const { requests = [], ...card } = call;
+    const drawnOn = new RequestStore(this.#database).drawnOn(requests.map(({ id }) => id));
+    const left = requests.filter(({ id }) => this.#showsRow(drawnOn.get(id)!, sessionId));
+    const seen = this.#seenOf(sessionId);
+    return {
+      ...card,
+      // It was written from the whole call, so it goes with anything of it that is kept back.
+      ...(typeof seen === "object" &&
+        seen.firstHidden(call.callId) && { brief: { state: "none" } }),
+      ...(left.length > 0 && { requests: left }),
+    };
+  }
+
+  /**
+   * Whether all that a row says is known to be free of a secret: what they asked for, what came of it,
+   * what it left and where it was looked for. Any of that can come from another session than the call,
+   * as when a draft was changed there. It is shown as a whole or not at all, because one that is
+   * missing something would say that nothing came of it.
+   */
+  #showsRow(drawnOn: readonly Work[], from: string): boolean {
+    return drawnOn.every((work) => {
+      switch (work.kind) {
+        case "task":
+          return isShownIn(this.#seenOf(work.sessionId), work.id);
+        case "helper":
+        case "coding": {
+          const of = this.#threadOf(work.kind, work.id);
+          return (
+            this.#seenOf(of?.sessionId ?? from) === "all" ||
+            (!!of && this.#isFreeWork(work.kind, of))
+          );
+        }
+        // The rest has a place of its own on each of the devices.
+        default:
+          return true;
+      }
+    });
+  }
+
+  /** Where a helper or a coding job works. Nothing is left of one that was withdrawn. */
+  #threadOf(kind: "helper" | "coding", id: string) {
+    return this.#database
+      .query<{ sessionId: string; thread: string | null }, [string]>(
+        kind === "helper"
+          ? "SELECT voice_session_id AS sessionId, agent_id AS thread FROM brain_subagents WHERE agent_id = ?"
+          : "SELECT session_id AS sessionId, thread_id AS thread FROM coding_worker_jobs WHERE job_id = ?",
+      )
+      .get(id);
+  }
+
+  /** The task that these began for says nothing of what they have read since. */
+  #isFreeWork(
+    kind: "helper" | "coding",
+    { sessionId, thread }: { sessionId: string; thread: string | null },
+  ): boolean {
+    const sourcesOf = kind === "helper" ? helperWorkSources : codingWorkSources;
+    return thread !== null && areNamed(sourcesOf(this.#database, sessionId, thread));
+  }
+
+  /** Whether all of a task is shown, or undefined if the owner's chat has no such leg. */
+  showsTask(sessionId: string, taskId: string): boolean | undefined {
+    const leg = this.legs.find((other) => other.sessionId === sessionId);
+    return leg && isShownIn(this.view(leg) ?? "all", taskId);
   }
 
   snapshot(at: number): Snapshot {
@@ -338,15 +439,19 @@ class Read {
         until.map(({ sequence }) => sequence),
       );
     }
-    // A call that was over by then changes only if the owner asks for its brief, or if it goes on.
+    // A call that was over by then changes only if the owner asks for its brief, if it goes on, or if
+    // a request of its does, or what one has left.
     const changing = new Set(open.map(([sessionId, callId]) => callKey(sessionId, callId)));
-    type Row = [number, string, string, string, string | null, number | null];
+    type Row = [number, string, string, string, string | null, number | null, string | null];
     for (const [row, sessionId, connection, callId, ...card] of this.#database
       .query(`
         SELECT u.rowid, u.voice_session_id, u.provider_session_id,
-          COALESCE(u.logical_call_id, u.provider_session_id), r.ended_at, r.brief IS NOT NULL
+          COALESCE(u.logical_call_id, u.provider_session_id), r.ended_at, r.brief IS NOT NULL,
+          card.requests
         FROM voice_call_usage u LEFT JOIN call_records r ON r.voice_session_id = u.voice_session_id
           AND r.call_id = COALESCE(u.logical_call_id, u.provider_session_id)
+        LEFT JOIN call_cards card ON card.voice_session_id = u.voice_session_id
+          AND card.call_id = COALESCE(u.logical_call_id, u.provider_session_id)
         WHERE u.rowid <= ? ORDER BY u.rowid
       `)
       .values(calls) as Row[])
@@ -360,13 +465,16 @@ class Read {
       // One from before connections were counted has a record only since its brief was written.
       for (const [sessionId, callId, ...card] of this.#database
         .query(`
-          SELECT r.voice_session_id, r.call_id, r.ended_at, r.brief IS NOT NULL FROM call_records r
-          WHERE r.ended_at IS NOT NULL AND NOT EXISTS (
-            SELECT 1 FROM voice_call_usage u WHERE u.voice_session_id = r.voice_session_id
-              AND COALESCE(u.logical_call_id, u.provider_session_id) = r.call_id
-          ) ORDER BY r.voice_session_id, r.call_id
+          SELECT voice_session_id, call_id, r.ended_at, r.brief IS NOT NULL, card.requests
+          FROM call_records r FULL JOIN call_cards card USING (voice_session_id, call_id)
+          WHERE (r.call_id IS NULL OR r.ended_at IS NOT NULL) AND NOT EXISTS (
+            SELECT 1 FROM voice_call_usage u
+            WHERE u.voice_session_id = COALESCE(r.voice_session_id, card.voice_session_id)
+              AND COALESCE(u.logical_call_id, u.provider_session_id)
+                = COALESCE(r.call_id, card.call_id)
+          ) ORDER BY voice_session_id, call_id
         `)
-        .values() as [string, string, string, number][])
+        .values() as [string, string, string | null, number, string | null][])
         if (sessions.has(sessionId) && !changing.has(callKey(sessionId, callId)))
           add(sessionId, callId, ...card);
     }
@@ -456,8 +564,8 @@ class Read {
     for (const [callId, row] of connected?.calls ?? []) if (row <= calls) silent.add(callId);
     for (const callId of silent) if (units.has(`call:${callId}`)) silent.delete(callId);
     if (silent.size)
-      for (const { callId, startedAt } of this.calls(leg))
-        if (silent.has(callId)) place(`call:${callId}`, callId).position.at = Date.parse(startedAt);
+      for (const { callId, startedAt } of this.calls(leg, silent))
+        place(`call:${callId}`, callId).position.at = Date.parse(startedAt);
     return [...units.values()];
   }
 
@@ -528,13 +636,21 @@ class Read {
   }
 
   callsOf(units: readonly Unit[]): ConversationCall[] {
-    const legs = new Map(this.legs.map((leg) => [leg.sessionId, leg]));
+    const calls = new Map<string, ConversationCall>();
+    for (const leg of this.legs) {
+      const { sessionId } = leg;
+      const named = units.flatMap(({ position, callId }) =>
+        position.sessionId === sessionId && callId ? callId : [],
+      );
+      if (named.length)
+        for (const call of this.calls(leg, new Set(named)))
+          calls.set(callKey(sessionId, call.callId), { sessionId, call });
+    }
     return units
-      .flatMap(({ position: { sessionId }, callId }) => {
-        const call =
-          callId && this.calls(legs.get(sessionId)!).find((other) => other.callId === callId);
-        return call ? [{ sessionId, call }] : [];
-      })
+      .flatMap(
+        ({ position: { sessionId }, callId }) =>
+          (callId && calls.get(callKey(sessionId, callId))) || [],
+      )
       .toReversed();
   }
 
@@ -797,13 +913,7 @@ export class ConversationReader {
    * such leg. Where a secret was opened, that is only what is known to be free of it.
    */
   showsTask(reader: Reader, sessionId: string, taskId: string): boolean | undefined {
-    const isOfTask = ({ task }: ChatEvent) => task === taskId;
-    return this.#reading(reader, sessionId, (read) => {
-      const [leg] = read.legs;
-      if (!leg) return;
-      const view = read.view(leg);
-      return !view || (view.shown.some(isOfTask) && !view.hidden.some(isOfTask));
-    });
+    return this.#reading(reader, sessionId, (read) => read.showsTask(sessionId, taskId));
   }
 
   /**
@@ -825,6 +935,16 @@ export class ConversationReader {
       reader,
       sessionId,
       (read) => read.legs.flatMap((leg) => read.callsNamed(leg, [callId]))[0],
+    );
+  }
+
+  /**
+   * These calls of a session as this reader may see them, for the ways by which a card gets to an app
+   * without being read from the chat.
+   */
+  shownCalls(reader: Reader, sessionId: string, calls: readonly SessionCall[]): SessionCall[] {
+    return this.#reading(reader, sessionId, (read) =>
+      calls.map((call) => read.shownCall({ sessionId }, call)),
     );
   }
 
