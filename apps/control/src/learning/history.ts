@@ -95,6 +95,25 @@ export function openHistory(ledgerPath: string, statePath: string) {
   }
 }
 
+/**
+ * Runs `work` while no other process can write the ledger. A reader keeps nobody from committing,
+ * and `db` may only read it, so this takes the write lock on a connection of its own. It is given
+ * up without a change.
+ */
+function whileLedgerStands(db: Database, work: () => void) {
+  const { file } = db
+    .query<{ file: string }, []>("SELECT file FROM pragma_database_list WHERE name = 'ledger'")
+    .get()!;
+  using ledger = new Database(file, { readwrite: true, create: false });
+  ledger.run("PRAGMA busy_timeout = 5000");
+  ledger.run("BEGIN IMMEDIATE");
+  try {
+    work();
+  } finally {
+    ledger.run("ROLLBACK");
+  }
+}
+
 export type Page = {
   thread: { threadId: string; projectId: string; archived: boolean; parentThreadId: string | null };
   items: {
@@ -451,8 +470,8 @@ const unreviewed = (db: Database, sourceRef: string) =>
 /**
  * Save a learned skill for a record and acknowledge it. The intent is recorded first, so a run
  * that dies after the write is acknowledged by the next run if the skill still holds that write.
- * The record is checked again in the read snapshot that publishes the skill, so a reset, deletion
- * or other acknowledgement that commits while the write waits leaves the skill untouched.
+ * The record is checked again while the ledger stands still for the skill to be placed, so a reset,
+ * deletion or other acknowledgement that commits while the write waits leaves the skill untouched.
  */
 export async function writeLearnedSkill(
   db: Database,
@@ -463,7 +482,7 @@ export async function writeLearnedSkill(
   expected: string | "absent",
   /** Runs under the write lock before anything is recorded or published; throwing refuses the write. */
   beforeWrite?: () => void,
-  /** Recheck a scoped review in the ledger snapshot that places the file. */
+  /** Recheck a scoped review while the ledger stands still for the file to be placed. */
   beforePublish?: () => void,
 ) {
   if (!unreviewed(db, sourceRef)) throw ineligible();
@@ -490,16 +509,18 @@ export async function writeLearnedSkill(
           "busy",
         );
     },
-    // The ledger is in rollback-journal mode, so this read snapshot keeps another process's reset
-    // or deletion from committing until the skill is in place.
+    // Nobody can commit a reset or a deletion to the ledger between the check and the skill being
+    // in place.
     publish: (place) => {
       try {
-        db.transaction(() => {
-          if (!unreviewed(db, sourceRef)) throw ineligible();
-          beforePublish?.();
-          place();
-          placed = true;
-        })();
+        whileLedgerStands(db, () =>
+          db.transaction(() => {
+            if (!unreviewed(db, sourceRef)) throw ineligible();
+            beforePublish?.();
+            place();
+            placed = true;
+          })(),
+        );
       } catch (error) {
         // A refusal withdraws this write's own intent while it still holds the lock, so recovery
         // never sees it; an earlier run's published write stays recoverable.

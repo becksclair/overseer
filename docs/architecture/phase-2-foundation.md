@@ -38,7 +38,7 @@ History deletion is a coupled OpenCode/Overseer lifecycle operation, not local c
 - Minimal command receipts survive deletion. They contain a request hash and content-free outcome, so an exact duplicate remains idempotent without retaining dialogue or task text.
 - Tombstone identity is derived from the deletion scope, stable command ID, and target session where applicable. Event IDs remain correlation data and may be reused by distinct commands without colliding in the deletion ledger.
 
-SQLite uses rollback journaling, `synchronous=EXTRA`, foreign keys, secure deletion, a bounded busy timeout, strict tables, and owner-only database permissions. Startup applies forward-only schema migrations through `PRAGMA user_version`.
+SQLite uses a write-ahead log, `synchronous=EXTRA`, foreign keys, secure deletion, a bounded busy timeout, strict tables, and owner-only database permissions. Every commit is synced to the log before it counts. The log is emptied within seconds of a write, so that deleted and replaced words stay in no file. Startup applies forward-only schema migrations through `PRAGMA user_version`.
 
 ## Known boundary
 

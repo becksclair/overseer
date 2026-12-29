@@ -10,7 +10,8 @@
  * where held back requests were to go, and those can name an address or a file.
  *
  * Nothing is written to the installation. Its ledger is only read, for the enabled plugins and the
- * last calendar and location of the phone, and for which phones share texts and contacts. Its memory gets nothing to save. `reads-only-preload.ts`
+ * last calendar and location of the phone, and for which phones share texts and contacts. Where no
+ * daemon runs, that leaves the files of an empty log beside it. Its memory gets nothing to save. `reads-only-preload.ts`
  * lets only known reads out. A sign-in is copied without what renews it, because a renewal here
  * could end the one of the running daemon. If one has run out, use the app there once and try again.
  * A local app server runs as it does there, and what it does by itself is not watched.
@@ -27,6 +28,7 @@ import {
 } from "../packages/brain-operator/src/testing/codex-sse-fixture.ts";
 import { freePort, until } from "../packages/test-support/src/index.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
+import { openToRead } from "../apps/control/src/ledger-log.ts";
 import { linuxLedgerPaths } from "../apps/control/src/project-directory.ts";
 import { scriptedCall, startLine } from "./scripted-call.ts";
 
@@ -159,7 +161,7 @@ async function copyInto(
     });
   }
 
-  using from = new Database(live.ledger, { readonly: true });
+  using from = openToRead(live.ledger);
   const copy = new Ledger(database);
   const to = copy.database;
   type Reading = { device_id: string; kind: string; reading: string | null };
