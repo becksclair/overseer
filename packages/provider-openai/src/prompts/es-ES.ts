@@ -99,6 +99,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
       "Esto se atendió junto con la petición anterior, y ese trabajo se ha detenido. A continuación tienes lo que se sabe de él. No hace falta una respuesta aparte.",
     not_started:
       "Esto se atendió junto con la petición anterior, y ese trabajo no se ha empezado. A continuación tienes el motivo. No hace falta una respuesta aparte.",
+    asked:
+      "Esto se atendió junto con la petición anterior, y ese trabajo necesita una respuesta para seguir. A continuación tienes su pregunta. No hace falta una respuesta aparte.",
   },
   additionOpen:
     "El trabajo al que iba a añadirse esto ha terminado. Aún no se sabe si esto llegó a tiempo, y se te dirá si no llegó. A continuación tienes cómo ha terminado el trabajo. No hace falta una respuesta aparte.",
@@ -306,6 +308,12 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     "Parece que quiere que se pare algo y no está claro a cuál de las cosas de abajo se refiere, ni si se refiere a ellas. No se ha parado nada y todo sigue en marcha. Pregúntale brevemente cuál, o si es todo. Si solo hay una, pregúntale si hay que pararla.",
   stopElsewhere: (canCancelThere) =>
     `Al menos una de las cosas que quiere parar la pidió en otro dispositivo, como muestra la lista de abajo. Esta llamada no puede pararla, así que sigue en marcha. Díselo${canCancelThere ? ", y dile que puede pararla con Cancelar en la aplicación de Overseer de ese dispositivo" : ""}. Nunca digas que se ha parado.`,
+  answeredAndMore: {
+    answered:
+      "Su respuesta se ha pasado y ese trabajo sigue adelante. Lo demás que ha pedido con las mismas palabras es ahora una petición propia, y su resultado llega solo.",
+    answered_already:
+      "Lo que contesta una parte de estas palabras ya estaba resuelto, por otra respuesta o porque el trabajo se paró, así que esa parte no ha llegado a nadie ni ha cambiado nada. Díselo brevemente. Lo demás que ha pedido con ellas es ahora una petición propia, y su resultado llega solo.",
+  },
   acknowledged: {
     steered: "Su añadido se ha pasado al trabajo en curso.",
     steer_refused:
@@ -315,6 +323,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     answer_unconfirmed:
       "No has podido confirmar la entrega de su respuesta. Díselo ahora. No des por hecho que se aceptó ni la repitas.",
     answered: "Su respuesta se ha pasado y el trabajo sigue adelante.",
+    answered_already:
+      "Lo que contestan estas palabras ya estaba resuelto, por otra respuesta o porque el trabajo se paró, así que para eso no han llegado a nadie ni han cambiado nada. Díselo brevemente. Si lo quiere de otra manera, o quiere algo más, pásalo como una petición propia.",
     queued: "Dile brevemente que guardas la petición y que lo intentarás cuando puedas.",
     queued_behind_card: behindCard(false),
     queued_behind_card_elsewhere: behindCard(true),
@@ -535,6 +545,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     spokenReply: (words) =>
       `Diálogo hablado, solo como referencia. El tema puede cambiar. Si elige, usa el orden en que dijiste las opciones del tema al que se refiere, aunque el resultado escrito fuera distinto.\n<<<speech\n${words.replace(/>{3,}/gu, ">")}\nspeech>>>`,
     stopped,
+    standingAnswer: (answer) => `La respuesta que vale ahí es: «${answer}».`,
     keptAfterCard,
     keptAfterWork,
     unavailable:

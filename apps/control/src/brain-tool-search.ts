@@ -15,6 +15,7 @@ import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
 import { useComputerTool } from "./use-computer.ts";
 import { endVoiceCallToolName } from "./voice-call-tools.ts";
 import { reminderChangeTools } from "./reminder-changes.ts";
+import { askOwnerTool } from "./ask-owner.ts";
 import { requestTools } from "./request-tools.ts";
 import { saveReminderTool } from "./voice-reminders.ts";
 import { nodeReplToolNames } from "./node-repl-worker.ts";
@@ -42,6 +43,7 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   // Nothing else says that she can use the computer.
   useComputerTool.name,
   ...requestTools.map((tool) => tool.name),
+  askOwnerTool.name,
   ...PUBLIC_WEB_TOOL_NAMES,
   "spawn_agent",
   "send_input",

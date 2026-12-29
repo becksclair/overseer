@@ -35,7 +35,13 @@ type Run = Awaited<ReturnType<typeof callWithTask>>;
 async function callWithTask({
   partial = false,
   judged,
-}: { partial?: boolean; judged?: { reply: string; leftToVoice?: string }[] } = {}) {
+  noResult,
+}: {
+  partial?: boolean;
+  judged?: { reply: string; leftToVoice?: string }[];
+  /** What the second attempt says, where the first one has no words for the owner. */
+  noResult?: string;
+} = {}) {
   const operator = new FakeOperator();
   const ledger = t3Ledger(":memory:");
   const errors: unknown[] = [];
@@ -89,6 +95,8 @@ async function callWithTask({
     );
   let memory = 0;
   let up = true;
+  /** The call hears of each new attempt. */
+  let retriesTold = 0;
 
   const run = {
     ...voice,
@@ -111,10 +119,22 @@ async function callWithTask({
     },
     /** The reply is told to the call as a part of the result. */
     async told(parts = 1) {
-      await until(() => outputs().length === parts);
+      await until(() => outputs().length === parts + retriesTold);
     },
     async finish(ended = 1) {
+      const sent = operator.actions.length;
       operatorFinish(operator, `done-${ended}`);
+      // A reply without words for the owner is no result, so the work is asked for it once more.
+      if (noResult) {
+        if (up) retriesTold++;
+        await until(() => operator.actions.length > sent);
+        await run.say(noResult, `asked-again-${ended}`);
+        if (up && partial) {
+          retriesTold++;
+          await until(() => outputs().at(-1)!.includes(noResult));
+        }
+        operatorFinish(operator, `done-again-${ended}`);
+      }
       await until(() => count("TaskCompleted") === ended);
     },
     async fail() {
@@ -142,13 +162,14 @@ async function callWithTask({
       voice.runtime.recordVoiceStandby({ ...call, eventId: "standby", standby: true });
     },
     async askAlso() {
+      const sent = operator.actions.length;
       await voice.runtime.handleOpenAiFunctionCall({
         ...voice.voiceCall,
         providerCallId: "second-call",
         name: "delegate_to_operator",
         instruction: "Also the train",
       });
-      await until(() => operator.actions.length === 2);
+      await until(() => operator.actions.length > sent);
     },
     async hangUp(reason?: string) {
       up = false;
@@ -398,8 +419,9 @@ describe.each([
   ["a note alone", ""],
   ["words and a note", "Nora wrote about lunch."],
 ])("%s", (_shape, words) => {
+  const noResult = words ? undefined : "There was nothing from Nora.";
   test.each(scenarios)("$name", async ({ steps, expected, partial }) => {
-    const run = await callWithTask({ partial });
+    const run = await callWithTask({ partial, noResult });
     let record;
     try {
       await steps(run, words);
@@ -412,7 +434,7 @@ describe.each([
     }
 
     // The same work, with a reply that leaves the voice nothing.
-    const without = await callWithTask({ partial });
+    const without = await callWithTask({ partial, noResult });
     try {
       const say = without.say;
       without.say = (text, id) =>
@@ -425,7 +447,7 @@ describe.each([
   });
 
   test("two results wait in standby when the owner hangs up", async () => {
-    const run = await callWithTask();
+    const run = await callWithTask({ noResult });
     try {
       await run.standby();
       await run.say(reply(first, words));

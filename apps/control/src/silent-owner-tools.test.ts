@@ -124,6 +124,7 @@ async function everything(from: From) {
           fromOwnerLine: true,
           afterCall: { ownerHolds: () => true, jobRuns: () => jobActive },
         }),
+        ...(from === "voice call" && { askOwner: () => true }),
         ...(from === "computer" && {
           previousTask: { isCorrectable: noted("correct", true) },
         }),
