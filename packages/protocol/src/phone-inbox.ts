@@ -178,20 +178,19 @@ const ALSO = "?also=";
 /** Tells the items of one inbox apart, and leaves room to name many in one link. */
 const shortId = (itemId: string) => itemId.slice(0, 8);
 /**
- * The link of a row that stands for several items. It names all of them: a device can still have the
- * notification of any, and what the owner reviews or deletes is what the row held as they saw it.
- * Undefined if there is no room for so many.
+ * The link of a row. It names all that the row holds, also if that is one item: a device can still
+ * have the notification of any, and what the owner reviews or deletes is what the row held as they
+ * saw it. Undefined if there is no room for so many.
  */
 export function inboxRowLink([itemId, ...others]: readonly string[]): string | undefined {
-  const also = others.length ? ALSO + others.map(shortId).join(",") : "";
-  const link = `${ITEM_LINK}${itemId}${also}`;
+  const link = `${ITEM_LINK}${itemId}${ALSO}${others.map(shortId).join(",")}`;
   return link.length > LINK_MAX ? undefined : link;
 }
 /** What a review or a removal is about: an item, or a row with all that it held on that device. */
 export const inboxRefSchema = boundedSafeString(LINK_MAX);
 export const inboxRef = ({ itemId, deepLink }: PhoneInboxItem): string =>
   deepLink.startsWith(`${ITEM_LINK}${itemId}${ALSO}`) ? deepLink.slice(ITEM_LINK.length) : itemId;
-/** The item that it is named after, and whether it stands for another one as well and says so. */
+/** The item that it is named after, and whether it says what else it stands for, or that it is alone. */
 export function readInboxRef(ref: string) {
   const [itemId, others] = ref.split(ALSO) as [string, string?];
   const also = new Set(others?.split(","));
