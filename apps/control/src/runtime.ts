@@ -1474,7 +1474,7 @@ export type OperatorRuntimeOptions = Omit<
     maxExcerptBytes?: number;
   };
   /**
-   * The opt-in per-task effort choice (`OVERSEER_SUBAGENTS_CONFIG`). A task the desktop owner types
+   * The opt-in per-task effort choice (`OVERSEER_SUBAGENTS_CONFIG`). A task the owner types
    * on the brain may have its effort picked once, among same-model tandems, before its first send;
    * every later prompt of that task reuses the stored choice.
    */
@@ -3226,7 +3226,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       taskId: `analysis-inspect:${sessionId}`,
       dispatchId: `analysis-inspect:${sessionId}`,
     };
-    const normalTrigger: DaemonToolTrigger = service.ownsDesktopBrain(scope) ? "user" : "read-only";
+    const normalTrigger: DaemonToolTrigger = service.isOwnersRequest(scope) ? "user" : "read-only";
     const normalBinding = service.bindOperatorTools(
       scope,
       normalTrigger,
@@ -4718,7 +4718,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const weatherForDispatch = (scope: DaemonToolScope) => {
     const { sessionId } = scope;
     const connection = openAiConnections.get(sessionId);
-    if (!connection?.surroundings || connection.owner !== "desktop") return;
+    if (!connection?.surroundings) return;
     const { providerSessionId, surroundings, toolContext, ownerEventId } = connection;
     if (
       !ownerEventId ||
@@ -6989,7 +6989,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !claimed.cancelledBy &&
       canStillSend(claimed, operator) &&
       isCurrent() &&
-      service.ownsDesktopBrain(owner);
+      service.isOwnersRequest(owner);
     if (!stillWanted() || !effortChoices.reserve(claimed)) return true;
     const abort = new AbortController();
     effortChoicesInFlight.set(claimed.commandId, abort);
@@ -7903,8 +7903,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (heardOnCall?.isLasting) noteLasting(claimed.taskId);
     slot.claim(claimed);
     options.workGraph?.markDirty(claimed.sessionId);
-    const callWeather =
-      foregroundTools?.trigger === "user" ? weatherForDispatch(foregroundTools.scope) : undefined;
+    const callWeather = foregroundTools && weatherForDispatch(foregroundTools.scope);
     let result: OperatorResult | undefined;
     let attachments: Awaited<ReturnType<typeof service.attachments.resolve>> = [];
     let uploads: OperatorUploads["files"];
@@ -7956,7 +7955,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !claimed.queuedAt &&
       !ledger.isFromCall(claimed) &&
       claimed.ingestionPolicy === "eligible" &&
-      service.ownsDesktopBrain(owner, true)
+      service.isOwnersRequest(owner)
     ) {
       // Only this typed, eligible owner dispatch gets the learning tools. The Brain decides
       // whether her words ask to learn the previous task or correct it.
@@ -8181,7 +8180,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             // The tools stay the same from request to request, or the thread would be read in anew.
             const fromOwnerLine = !!phoneRequest;
             const canReachOtherWork =
-              currentTrustTier === "owner" && (claimed.lane === "chat" || fromOwnerLine);
+              currentTrustTier === "owner" && (effectiveTrigger === "user" || allowVoicePlugins);
             let bound: ReadonlySet<string> = new Set();
             let rights: (() => RequestRights) | undefined;
             const tools =
@@ -8236,10 +8235,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         }),
                       previousTask: previousTaskOf(claimed),
                       ...(canReachOtherWork && { otherWork: otherWorkOf(claimed, fromOwnerLine) }),
-                      ...(currentTrustTier === "owner" &&
-                        (effectiveTrigger === "user" || allowVoicePlugins) && {
-                          callCalendar: calendarForRequest(claimed.sessionId),
-                        }),
+                      ...(canReachOtherWork && {
+                        callCalendar: calendarForRequest(claimed.sessionId),
+                      }),
                     },
                   );
             // A correction of a completed file change has only file tools.
@@ -10555,6 +10553,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // Work that has ended does not wait with a card, whichever of them came first.
       onCardsChanged: () => drainSoon(),
       showFiles,
+      writeInChat(askedIn, text, sources) {
+        const sessionId = ownerSession(askedIn);
+        if (sessionId) postToOwner(sessionId, text, sources, undefined)();
+        return sessionId !== undefined;
+      },
       onStandingInstructionsChanged() {
         for (const [id, connection] of openAiConnections) {
           if (connection.state === "closed" || options.openAiRealtime?.isAnalysisMode?.(id))
@@ -13129,7 +13132,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   let lastRecovery: Promise<void> | undefined;
 
   // The Brain's learning tool reviews only the task immediately before this dispatch, and only
-  // while this dispatch still holds the slot and its owner still owns the desktop Brain.
+  // while this dispatch still holds the slot and its owner still has the Brain.
   async function learnFromPrevious(task: ActiveTask): Promise<BrainReviewResult["status"]> {
     const native = options.nativeLearning;
     const owner = task.learningOwner;
@@ -13139,7 +13142,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !native.signal.aborted &&
       isActive(task) &&
       !task.cancelledBy &&
-      service.ownsDesktopBrain(owner, true);
+      service.isOwnersRequest(owner);
     const { sessionId, threadGeneration, ownerId } = owner;
     await lastRecovery;
     if (!current()) return "invalidated";
@@ -13172,8 +13175,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const owner = task.learningOwner;
     if (!native || !owner) return;
     const { sessionId, threadGeneration, ownerId } = owner;
-    const current = () =>
-      !closing && !native.signal.aborted && service.ownsDesktopBrain(owner, true);
+    const current = () => !closing && !native.signal.aborted && service.isOwnersRequest(owner);
     // Never hold the operator slot or the voice callback on learning I/O.
     const failed = () => options.onError?.(new Error("Automatic procedure review failed"));
     const review = async () => {

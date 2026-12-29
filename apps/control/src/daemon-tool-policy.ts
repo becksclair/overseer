@@ -10,6 +10,7 @@ import { PERSONA_VOICE_PATTERNS, resolvePersonaVoice } from "@overseer/personas"
 import { type TrustTier, type VoiceProvider } from "@overseer/protocol";
 import { daemonToolScopeKey, type DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { Ledger } from "./ledger.ts";
+import { voicePlaces } from "./voice-places.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import { WatchRulesBroker, type WatchRule } from "./watch-rules.ts";
 
@@ -53,9 +54,9 @@ const getSessionVoice = {
 export const getCallWeather = {
   name: "get_call_weather",
   description:
-    "Read this call's current weather measurement, if available. Does not request a location or refresh the weather.",
+    "Get current weather for a public place the owner names (area), or without one where the owner is now, as their call or their paired phone tells.",
   risk: "read-only",
-  inputSchema: z.strictObject({}),
+  inputSchema: voicePlaces.inputSchema.pick({ area: true }),
   validateRawArguments: true,
 } as const;
 const getDaemonHealth = {

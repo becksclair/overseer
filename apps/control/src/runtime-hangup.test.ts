@@ -197,7 +197,7 @@ test("a delegated job keeps the tools it needs after the owner hangs up and leav
   expect(job.reminders()).toEqual([]);
 });
 
-test("what needs a card, a screen or the call itself ends with the call", async () => {
+test("what needs a card or the call itself ends with the call", async () => {
   await using job = await delegatedJob();
   await job.hangUp();
   job.inbox.socket.close();
@@ -210,15 +210,33 @@ test("what needs a card, a screen or the call itself ends with the call", async 
   }
   expect(usable.toSorted()).toEqual([
     "add_standing_instruction",
+    "cancel_after_call_playback",
     "change_reminder",
     "delete_reminder",
     "delete_standing_instruction",
+    "find_android_intents",
+    "find_nearby_place",
+    "get_call_weather",
+    "get_current_model",
+    "get_daemon_health",
+    "get_session_voice",
     "list_reminders",
+    "list_routines",
     "list_standing_instructions",
+    "list_watch_rules",
+    "nearby_places",
+    "open_link",
+    "open_map",
     "peek_context",
+    "remove_watch_rule",
+    "run_android_intent",
     "save_reminder",
     "search_pointers",
+    "send_walking_directions_to_phone",
+    "session_plan_read",
+    "session_plan_update",
     "update_standing_instruction",
+    "walk_to_place",
   ]);
   expect(job.offered()).toContain("end_voice_call");
   // Their cards would be on no other device.

@@ -230,13 +230,12 @@ const NO_TOOLS =
   "This turn has no tools, so it cannot look anything up, start or ask a worker, or act.";
 const OUT_OF_REACH =
   "It cannot reach the owner's calendar, mail, or notes. What this conversation does not already hold of them is unknown here, not empty.";
-// These clients offer no map actions. Typed requests get visit guidance after the device, and
-// requests from a call get who the reply is for.
 /** What it hears of texts is the same for each of these turns, and has a test of its own. */
 const TEXTS = `${WHAT_TEXTS_ARE} ${NO_SMS}`;
+// Typed requests get visit guidance after the device, and requests from a call who the reply is for.
 const factsOf = (deviceContext: string) => {
   const [, ...parts] = deviceContext.split("\n\n").filter((part) => part !== REPLY_IS_FOR_VOICE);
-  if (parts[0] === controlPrompts("en").visitHours(false)) parts.shift();
+  if (parts[0] === controlPrompts("en").visitHours(true)) parts.shift();
   return parts.join("\n\n").replace(` ${TEXTS}`, "");
 };
 
@@ -341,9 +340,7 @@ test("it is known of every tool whether it searches something of the owner's", (
     ...PUBLIC_WEB_TOOL_NAMES,
     ...reminderChangeTools.map(({ name }) => name),
     ...t3WatchTools.map(({ name }) => name),
-    ...(["android", "desktop"] as const).flatMap((owner) =>
-      deviceTools(owner, true).map(({ name }) => name),
-    ),
+    ...deviceTools.map(({ name }) => name),
     saveReminderTool.name,
     "draft_message",
     showInConversation.name,
