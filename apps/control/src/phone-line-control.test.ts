@@ -1664,6 +1664,17 @@ describe("a call the phone never answered", () => {
     expect((await placing).ok).toBe(true);
   });
 
+  test("may have gone out although the phone refuses the second try", async () => {
+    const { bridge, placing } = await unanswered(() => new Promise(() => {}));
+    const rejected = expect(placing).rejects.toMatchObject({ code: "command_timeout", sent: true });
+    const { sse } = await openStream(bridge);
+    expect((await sse.nextEvent())?.event).toBe("connected");
+    expect(await readCommandEvent(sse)).toMatchObject({ commandId: "cmd-again" });
+    const refusal = { ...ackBody("cmd-again"), ok: false, code: "line_busy" };
+    await callRoute(bridge, "/v1/phone-line/commands/ack", { body: refusal });
+    await rejected;
+  });
+
   test("is not tried again over a call that came in, and may have gone out", async () => {
     const back = Promise.withResolvers<Awaited<ReturnType<typeof openStream>>>();
     const { bridge, placing } = await unanswered(async () => {

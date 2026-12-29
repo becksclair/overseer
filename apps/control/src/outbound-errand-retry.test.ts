@@ -1,11 +1,11 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { callState, until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ErrandJudge, ErrandReview } from "@overseer/provider-openai";
-import type { EventEnvelope } from "@overseer/protocol";
+import type { EventEnvelope, PhoneErrandPolicy } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
@@ -730,7 +730,7 @@ describe("a due call that certainly did not go out", () => {
   const dueAt = "2026-12-23T18:00:00.000Z";
 
   /** The other phone keeps the bridge connected, so the call gets as far as waiting for the line. */
-  function dueCall(file?: string) {
+  function dueCall(file?: string, policy?: PhoneErrandPolicy) {
     const line = new PhoneLineControlBridge({
       fullLineDeviceId: "line",
       outboundCompanionDeviceId: "companion",
@@ -755,12 +755,20 @@ describe("a due call that certainly did not go out", () => {
       nextRetryAt: dueAt,
       createdAt: dueAt,
       updatedAt: dueAt,
+      policy,
     });
     const waiting = () => daemon.errands.pendingCalls().length > 0;
     return { ...daemon, line, before, waiting };
   }
 
   const incoming = callState({ state: "ringing", direction: "inbound" });
+
+  async function goesOut({ line, errands }: ReturnType<typeof dueCall>, stream: Response) {
+    const working = errands.processScheduledWork();
+    await callPlaced(stream);
+    line.recordCommandAck({ commandId: "dial", ok: true, timestamp: dueAt }, { kind: "admin" });
+    expect((await working).retriedErrandIds).toEqual(["due"]);
+  }
 
   test.each(["phone rings, daemon knows", "phone rings, only the phone knows", "phone stays away"])(
     "stays as it was and goes out later: %s",
@@ -786,6 +794,81 @@ describe("a due call that certainly did not go out", () => {
       await callPlaced(again);
     },
   );
+
+  const untilEight = {
+    businessHoursWindow: { openMinuteOfDay: 600, closeMinuteOfDay: 1200, timezone: "UTC" },
+  };
+  const tomorrow = "2026-12-24T10:00:00.000Z";
+
+  test("waits for the next day when the venue closes before the phone is there", async () => {
+    const due = dueCall(undefined, untilEight);
+    const { clock, line, errands, waiting } = due;
+    const working = errands.processScheduledWork();
+    await until(waiting, "the call to wait for the phone");
+    clock.now = "2026-12-23T20:00:00.000Z";
+    const stream = line.openCommandStream("line");
+    await working;
+    expect(errands.getErrand("due")).toMatchObject({
+      state: "scheduled_retry",
+      nextRetryAt: tomorrow,
+      retryCount: 0,
+    });
+
+    clock.now = tomorrow;
+    await goesOut(due, stream);
+  });
+
+  test("is told to the owner once, however many days it waits, and still goes out", async () => {
+    const due = dueCall(undefined, untilEight);
+    const { clock, line, errands, ledger } = due;
+    for (const day of [23, 24, 25]) {
+      clock.now = `2026-12-${day}T20:00:00.000Z`;
+      await errands.processScheduledWork();
+    }
+    expect(ledger.phoneErrands.listInboxItems({ nowIso: clock.now })).toMatchObject([
+      {
+        title: "Taberna del Mar — Not called yet",
+        summary: expect.stringContaining("The phone line has been away since"),
+      },
+    ]);
+
+    clock.now = "2026-12-26T10:00:00.000Z";
+    const stream = line.openCommandStream("line");
+    await goesOut(due, stream);
+  });
+
+  test("lets another due call go first after a failed try", async () => {
+    const { line, errands, ledger, waiting } = dueCall();
+    const second = "+34960000001";
+    ledger.phoneErrands.createErrand({
+      ...errands.getErrand("due")!,
+      errandId: "second",
+      normalizedPhone: second,
+    });
+    const tried: string[] = [];
+    spyOn(line, "placeCall").mockImplementation(async (number) => {
+      tried.push(number);
+      throw new PhoneLineControlError("device_offline", "Disconnected", 503);
+    });
+    for (let run = 0; run < 3; run++) await errands.processScheduledWork();
+    expect(tried).toEqual([phoneNumber, second, phoneNumber]);
+    expect(waiting()).toBe(false);
+  });
+
+  test("is still due after Overseer stopped between a failed send and the second try", async () => {
+    const { line, errands, ledger, stop, before } = dueCall(savedLedger());
+    const asked = Promise.withResolvers<void>();
+    spyOn(line, "placeCall").mockImplementation((_, options) => {
+      expect(options?.beforeSend?.()).toBe(true);
+      asked.resolve();
+      return new Promise(() => {});
+    });
+    void errands.processScheduledWork();
+    await asked.promise;
+    errands.close();
+    expect(ledger.phoneErrands.getErrand("due")).toEqual(before);
+    stop();
+  });
 
   test("is still due after Overseer stopped while it waited, and nothing is reported", async () => {
     const file = savedLedger();

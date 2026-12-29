@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import type { EventEnvelope, ObjectiveGrant, ObjectiveResult } from "@overseer/protocol";
 import { callState, until } from "@overseer/test-support";
 import type { ErrandReview } from "@overseer/provider-openai";
@@ -25,7 +25,7 @@ import {
   type OutboundErrandOrchestratorOptions,
 } from "./outbound-errand.ts";
 import { buildPhoneCallContextBlock } from "./phone-call-prompt.ts";
-import { GoalCalls, GOAL_CALL, goalCallPrompt } from "./phone-errand-goal.ts";
+import { GoalCalls, GOAL_CALL, goalCallPrompt, WITHDRAW_GOAL_CALL } from "./phone-errand-goal.ts";
 import { bindOwnerEscalationTool, escalateToOwnerToolName } from "./phone-escalation-tool.ts";
 
 const cleanup: (() => void)[] = [];
@@ -602,6 +602,9 @@ test("a later dial anchors tomorrow to the request date and still checks live au
   await f.dial({ ...closed, goal: "Tomorrow at 20:30", targetLanguage: "en" });
   f.sim.now = new Date("2027-01-09T12:15:00Z");
   await f.calls.processScheduledWork();
+  expect(f.dials).toEqual([]);
+  await checkReceipts(f);
+  await f.calls.processScheduledWork();
   const active = f.connect()!;
   expect(active.brief.renderedPrompt).toContain("8 January 2027");
   const errand = f.calls.getErrand(active.errandId)!;
@@ -941,6 +944,10 @@ async function checkReceipt(f: ReturnType<typeof setup>, openPrivate = false) {
     await brain.manager.close();
     provider.stop();
   }
+}
+
+async function checkReceipts(f: ReturnType<typeof setup>) {
+  while (f.store.nextReceipt(f.read().id)) await checkReceipt(f);
 }
 
 test("a completed goal check leaves the original queued dial and both unanswered retries intact", async () => {
@@ -1299,6 +1306,70 @@ test("a queued call never sent to an offline phone stays due and leaves no possi
   f.line.placeCall = place;
   await f.calls.processScheduledWork();
   expect(f.dials).toEqual([number]);
+});
+
+/** A goal call that stayed in the queue through the day it was planned for. */
+async function missedCall() {
+  const f = setup();
+  const { placeCall, snapshot } = f.line;
+  f.line.lineAwaySince = () => "2027-01-08T11:00:00.000Z";
+  f.line.snapshot = () => ({ ...snapshot(), connected: false });
+  f.line.placeCall = async () => {
+    throw new PhoneLineControlError("device_offline", "Disconnected", 503);
+  };
+  const at = async (time: string) => {
+    f.sim.now = new Date(time);
+    await f.calls.processScheduledWork();
+  };
+  const told = () => f.read().evidence.filter(({ text }) => text.includes("Not placed yet"));
+
+  await f.dial(closed);
+  const id = f.goals.waiting()[0]!;
+  await at("2027-01-08T14:59:00Z");
+  expect(told()).toEqual([]);
+  await at("2027-01-08T15:00:00Z");
+  await at("2027-01-08T15:01:00Z");
+  expect(told()).toMatchObject([{ text: expect.stringContaining("away since Fri, 8 Jan 2027") }]);
+  expect(f.calls.getErrand(id)?.nextRetryAt).toBe("2027-01-09T12:00:00.000Z");
+  const comeBack = () => Object.assign(f.line, { placeCall, snapshot, lineAwaySince: undefined });
+  return { ...f, f, id, at, told, comeBack };
+}
+
+describe("a goal call whose opening passes while the phone is away", () => {
+  test("goes out only once the goal has looked at that, and is told of again a day later", async () => {
+    const { f, id, at, told, comeBack, dials } = await missedCall();
+    await checkReceipts(f);
+    await at("2027-01-09T15:00:00Z");
+    expect(told()).toHaveLength(2);
+
+    comeBack();
+    await at("2027-01-10T12:00:00Z");
+    expect(dials).toEqual([]);
+    await checkReceipts(f);
+    await at("2027-01-10T12:01:00Z");
+    expect(dials).toEqual([number]);
+    expect(f.calls.getErrand(id)).toMatchObject({ state: "dialing", retryCount: 0 });
+    expect(told()).toHaveLength(2);
+  });
+
+  test("can be taken back by the goal, which then books another way", async () => {
+    const { f, id, at, comeBack, dials, bookings } = await missedCall();
+    const elsewhere = "+12025550174";
+    comeBack();
+    await f.dial({ phoneNumber: elsewhere });
+    expect(dials).toEqual([]);
+
+    expect(f.run().tools.map(({ name }) => name)).toContain(WITHDRAW_GOAL_CALL);
+    const withdraw = () => f.run().invoke(WITHDRAW_GOAL_CALL, { attempt: id }, { toolCallId });
+    expect(await withdraw()).toEqual({ withdrawn: id });
+    expect(bookings.get(id)?.state).toBe("absent");
+    // Nobody hears any more that it still waits, also not when the goal stops.
+    expect(f.store.nextReceipt(f.read().id)?.receiptId).not.toContain("waiting");
+    expect(f.run().tools.map(({ name }) => name)).not.toContain(WITHDRAW_GOAL_CALL);
+    await f.dial({ phoneNumber: elsewhere });
+    await at("2027-01-09T12:00:00Z");
+    expect(dials).toEqual([elsewhere]);
+  });
 });
 
 test("the phone bridge identifies and ends the withdrawn call when the dial ack omitted its id", async () => {

@@ -225,6 +225,9 @@ export class PhoneLineControlBridge {
   readonly #pendingCommands = new Map<string, PendingCommand>();
   readonly #listeners = new Set<PhoneLineCallStateListener>();
   readonly #wakeWaiters = new Set<WakeWaiter>();
+  /** When each phone's last stream ended. */
+  readonly #leftAt = new Map<string, string>();
+  readonly #startedAt: string;
 
   #envFullLineDeviceId: string | null;
   #dbFullLineDeviceId: string | null;
@@ -250,6 +253,7 @@ export class PhoneLineControlBridge {
     this.#liveSettingsProvider = options.getLiveSettings ?? null;
     this.#vocalisHealthProvider = options.getVocalisHealth ?? null;
     this.#now = options.now ?? (() => new Date());
+    this.#startedAt = this.#now().toISOString();
     this.#createCommandId = options.createCommandId ?? (() => crypto.randomUUID());
     this.#onError = options.onError;
   }
@@ -627,6 +631,7 @@ export class PhoneLineControlBridge {
       const current = this.#subscribers.get(deviceId);
       if (current?.id === subscriberId) {
         this.#subscribers.delete(deviceId);
+        this.#leftAt.set(deviceId, this.#now().toISOString());
       }
     };
 
@@ -808,6 +813,8 @@ export class PhoneLineControlBridge {
       singleAttempt?: boolean;
       /** Whether this command is still wanted. Asked right before every send, also after a wait. */
       beforeSend?: () => boolean;
+      /** From here on the phone may have it. */
+      onSent?: () => void;
       targetDeviceRole?: PhoneLineOutboundDeviceRole;
       targetDeviceId?: string;
     } = {},
@@ -875,7 +882,7 @@ export class PhoneLineControlBridge {
     if (waited) assertLineFree(subscriber);
     assertWanted();
     try {
-      return await this.#sendAndAwaitAck(subscriber, command, timeoutMs);
+      return await this.#sendAndAwaitAck(subscriber, command, timeoutMs, options.onSent);
     } catch (error) {
       const canRetryStaleSocket =
         reqData.type === "place_call" &&
@@ -908,11 +915,13 @@ export class PhoneLineControlBridge {
       try {
         assertLineFree(refreshed);
         assertWanted();
-        return await this.#sendAndAwaitAck(refreshed, command, timeoutMs);
+        const ack = await this.#sendAndAwaitAck(refreshed, command, timeoutMs, options.onSent);
+        if (ack.ok || !error.sent) return ack;
       } catch (retryError) {
-        // A failed retry cannot undo a first send whose acknowledgment was lost.
-        throw error.sent ? error : retryError;
+        if (!error.sent) throw retryError;
       }
+      // A failed or refused retry cannot undo a first send whose acknowledgment was lost.
+      throw error;
     }
   }
 
@@ -920,6 +929,7 @@ export class PhoneLineControlBridge {
     subscriber: Subscriber,
     command: PhoneLineCallCommand,
     timeoutMs: number,
+    onSent?: () => void,
   ): Promise<PhoneLineCallCommandAck> {
     const commandId = command.commandId;
     return new Promise<PhoneLineCallCommandAck>((resolve, reject) => {
@@ -945,7 +955,8 @@ export class PhoneLineControlBridge {
       });
 
       const sent = subscriber.send(formatSseEvent("command", command, commandId));
-      if (!sent) {
+      if (sent) onSent?.();
+      else {
         clearTimeout(timer);
         this.#pendingCommands.delete(commandId);
         reject(
@@ -969,6 +980,14 @@ export class PhoneLineControlBridge {
     if (find()) return true;
     const phones = targets().filter((id) => id !== "admin");
     return (await this.#wakeAndAwaitSubscriber(phones, find)) !== undefined;
+  }
+
+  /** Since when no phone that would place a call is connected. Undefined while one is. */
+  lineAwaySince(role = this.#defaultOutboundDeviceRole): string | undefined {
+    const phones = this.#resolvePlaceCallTargetIds(role);
+    if (phones.some((id) => this.#subscribers.has(id))) return;
+    const left = phones.flatMap((id) => this.#leftAt.get(id) ?? []);
+    return left.toSorted().at(-1) ?? this.#startedAt;
   }
 
   answerCall(options: { callId?: string; timeoutMs?: number } = {}) {
@@ -1020,6 +1039,8 @@ export class PhoneLineControlBridge {
       singleAttempt?: boolean;
       /** Whether this command is still wanted. Asked right before every send, also after a wait. */
       beforeSend?: () => boolean;
+      /** From here on the phone may have it. */
+      onSent?: () => void;
       targetDeviceRole?: PhoneLineOutboundDeviceRole;
       targetDeviceId?: string;
     } = {},
@@ -1034,6 +1055,7 @@ export class PhoneLineControlBridge {
         timeoutMs: options.timeoutMs,
         singleAttempt: options.singleAttempt,
         beforeSend: options.beforeSend,
+        onSent: options.onSent,
         targetDeviceRole: options.targetDeviceRole,
         targetDeviceId: options.targetDeviceId,
       },

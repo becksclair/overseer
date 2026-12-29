@@ -82,6 +82,7 @@ import {
   isWithinBusinessHours,
   zonedClockParts,
   nextBusinessHoursOpenIso,
+  openingEnds,
 } from "./phone-errand-policy.ts";
 import {
   PhoneErrandStore,
@@ -90,6 +91,7 @@ import {
 } from "./phone-errand-store.ts";
 import type { OwnerPhoneEscalation, OwnerPhoneEscalationResult } from "./phone-escalation-tool.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
+import { clockIn } from "./owner-clock.ts";
 import { PhoneLineControlError, type PhoneLineControlBridge } from "./phone-line-control.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import {
@@ -477,7 +479,7 @@ export type OutboundErrandOrchestratorOptions = {
     PhoneLineControlBridge,
     "placeCall" | "snapshot" | "isCellularCallInProgress" | "onCallStateChange"
   > &
-    Partial<Pick<PhoneLineControlBridge, "endCallCommand" | "wakeLine">>;
+    Partial<Pick<PhoneLineControlBridge, "endCallCommand" | "wakeLine" | "lineAwaySince">>;
   goalCalls?: GoalCalls;
   ownerSession?: (preferred?: string) => string | undefined;
   stopGoalCall?: (session: string) => void;
@@ -548,6 +550,13 @@ const PUBLIC_PERSONA_FOR: CallLanguageCatalog<OutboundPublicPersonaId> = {
   "es-ES": "marta-public",
   "it-IT": "renata-public",
 };
+
+/** Calls that were promised for later, which use up no retry. */
+const NOT_A_RETRY = new Set<PhoneErrandBriefSnapshot["pendingDialReason"]>([
+  "initial_business_hours",
+  "owner_resume",
+  "alternate_venue",
+]);
 
 const CHECKING_BACK: CallLanguageCatalog<string> = {
   en: "Checking back on the callback update the venue promised earlier.",
@@ -2419,7 +2428,7 @@ type DialResult =
   /** It did not go out and nobody wants it any more. */
   | { status: "stopped" }
   /** It did not go out. Everything is as it was before the dial. */
-  | { status: "unsent"; reason: string }
+  | { status: "unsent"; reason: string; isClosed: boolean }
   /** It may have gone out. */
   | { status: "unknown"; error: unknown };
 
@@ -2461,14 +2470,16 @@ export class OutboundErrandOrchestrator {
   readonly #completedAttemptKeys = new Set<string>();
   readonly #replyWaitersBySessionId = new Map<string, Set<PendingOwnerReplyWaiter>>();
   readonly #pendingReplyOps = new Set<Promise<void>>();
-  readonly #queuedOwnerCallbacks: QueuedOwnerCallback[] = [];
+  #queuedOwnerCallbacks: QueuedOwnerCallback[] = [];
+  /** Calls that could not go out, the latest last. The others that are due go before them. */
+  readonly #triedInVain = new Set<string>();
   /** Takes back a dial that waits for the phone. Gone once the dial may have gone out. */
   readonly #unsentDials = new Map<string, () => void>();
   #unsubscribeCallState?: () => void;
   #schedulerTimer?: ReturnType<typeof setInterval>;
   #scheduledWorkChain: Promise<void> = Promise.resolve();
   #scheduledWorkQueued = false;
-  #drainingCallback = false;
+  #scheduledWorkAgain = false;
   #dialInFlight = false;
   #stopPlan?: () => void;
   #stopGoals?: () => void;
@@ -2529,7 +2540,6 @@ export class OutboundErrandOrchestrator {
     const schedulerIntervalMs = options.schedulerIntervalMs ?? DEFAULT_SCHEDULER_INTERVAL_MS;
     if (schedulerIntervalMs > 0) {
       this.#schedulerTimer = setInterval(() => {
-        this.#tryDrainQueuedOwnerCallback();
         this.#triggerScheduledWork();
       }, schedulerIntervalMs);
       if (typeof this.#schedulerTimer === "object" && "unref" in this.#schedulerTimer) {
@@ -2759,7 +2769,7 @@ export class OutboundErrandOrchestrator {
     this.#inFlightOutboundSessions.clear();
     this.#completedAttemptKeys.clear();
     this.#pendingReplyOps.clear();
-    this.#queuedOwnerCallbacks.length = 0;
+    this.#queuedOwnerCallbacks = [];
     this.#closeOwnedStore?.();
   }
 
@@ -2797,11 +2807,9 @@ export class OutboundErrandOrchestrator {
       }
       this.#replyWaitersBySessionId.delete(sessionId);
     }
-    for (let i = this.#queuedOwnerCallbacks.length - 1; i >= 0; i -= 1) {
-      if (this.#queuedOwnerCallbacks[i]?.originatingSessionId === sessionId) {
-        this.#queuedOwnerCallbacks.splice(i, 1);
-      }
-    }
+    this.#queuedOwnerCallbacks = this.#queuedOwnerCallbacks.filter(
+      (callback) => callback.originatingSessionId !== sessionId,
+    );
   }
 
   /** Lists currently pending (dialed, awaiting cellular connect) outbound contexts. */
@@ -3159,6 +3167,9 @@ export class OutboundErrandOrchestrator {
 
   /** Queued owner callbacks waiting for an active cellular call to hang up before dialing Bex. */
   queuedOwnerCallbacks(): readonly QueuedOwnerCallback[] {
+    this.#queuedOwnerCallbacks = this.#queuedOwnerCallbacks.filter(
+      ({ decisionCardId }) => !decisionCardId || this.#isPendingDecision(decisionCardId),
+    );
     return [...this.#queuedOwnerCallbacks];
   }
 
@@ -3811,8 +3822,8 @@ export class OutboundErrandOrchestrator {
 
   /**
    * The only way a call leaves for the phone. The phone can take a while to wake up, so whether
-   * the call is still wanted is asked right before it goes out. A dial that certainly did not go
-   * out is taken back here, whatever kept it.
+   * the call is still wanted and the venue still open is asked right before it goes out. A dial
+   * that certainly did not go out is taken back here, whatever kept it.
    */
   async #sendDial(
     dial: PendingOutboundCallContext,
@@ -3825,18 +3836,24 @@ export class OutboundErrandOrchestrator {
       before,
     }: { isAllowed?: () => boolean; before?: PhoneErrandRecord } = {},
   ): Promise<DialResult> {
-    const { errandId, phoneNumber } = dial;
+    const { errandId, phoneNumber, policy, escalationId } = dial;
     const isWanted = () => this.#isDialWanted(dial) && isAllowed();
+    const turn = escalationId ?? errandId;
+    this.#triedInVain.delete(turn);
+    let isClosed = false;
+    const mayGo = () => {
+      isClosed = !isWithinBusinessHours(this.#now(), policy?.businessHoursWindow);
+      return !isClosed && isWanted();
+    };
     this.#unsentDials.set(errandId, () => this.#takeBackDial(dial, before));
     let reason: string;
     try {
+      // There is no need to wake the phone for a call that may not go out.
+      if (!mayGo()) throw new PhoneLineControlError("withdrawn", "The call is not wanted.", 409);
       const ack = await this.#options.phoneLineControl!.placeCall(phoneNumber, {
         ...options,
-        beforeSend: () => {
-          const wanted = isWanted();
-          if (wanted) this.#unsentDials.delete(errandId);
-          return wanted;
-        },
+        beforeSend: mayGo,
+        onSent: () => this.#unsentDials.delete(errandId),
       });
       if (ack.ok) return { status: "placed", ack };
       if (ack.code !== "line_busy") return { status: "refused", ack };
@@ -3854,7 +3871,10 @@ export class OutboundErrandOrchestrator {
     if (!wanted && this.#store.getErrand(errandId)?.state === "dialing")
       this.#cancelQueued(this.#store.getErrand(errandId)!);
     this.#takeBackDial(dial, before);
-    return wanted ? { status: "unsent", reason } : { status: "stopped" };
+    if (!wanted) return { status: "stopped" };
+    this.#triedInVain.add(turn);
+    if (isClosed) reason = "The venue closed before the call could go out.";
+    return { status: "unsent", reason, isClosed };
   }
 
   /** Undoes everything a dial changed. One without an earlier state ends as not called. */
@@ -4908,12 +4928,7 @@ export class OutboundErrandOrchestrator {
         brief,
       };
     }
-    this.#pruneExpiredPending();
-    if (
-      this.#dialInFlight ||
-      control.isCellularCallInProgress() ||
-      this.#pendingByErrandId.size > 0
-    ) {
+    if (this.#isLineTaken()) {
       return {
         status: "unavailable",
         errandId,
@@ -5466,7 +5481,7 @@ export class OutboundErrandOrchestrator {
         });
         this.#store.markAttemptWrapupCompleted(active.phoneSessionId);
       }
-      this.#tryDrainQueuedOwnerCallback();
+      if (this.queuedOwnerCallbacks().length) this.#triggerScheduledWork();
       return undefined;
     }
 
@@ -5926,7 +5941,7 @@ export class OutboundErrandOrchestrator {
           active.brief,
         ),
       });
-      this.#tryDrainQueuedOwnerCallback();
+      if (this.queuedOwnerCallbacks().length) this.#triggerScheduledWork();
       return wrapUp;
     } finally {
       this.#inFlightOutboundSessions.delete(active.phoneSessionId);
@@ -6401,6 +6416,9 @@ export class OutboundErrandOrchestrator {
 
   /**
    * Serialized bounded scheduler tick handling:
+   * Whatever waits for the line gets its turn here, also a callback to the owner. A call that could
+   * not go out lets the others go first next time.
+   *
    * 1. Overdue `awaiting_venue_callback` errands past `callbackExpectedUntil` (defers cleanly if
    *    the cellular line is busy; dials bounded check-back in hours; escalates to `Needs review`
    *    once when retries are exhausted or phone control is absent).
@@ -6437,6 +6455,9 @@ export class OutboundErrandOrchestrator {
       .catch((error: unknown) => this.#options.onError?.(error))
       .finally(() => {
         this.#scheduledWorkQueued = false;
+        if (!this.#scheduledWorkAgain) return;
+        this.#scheduledWorkAgain = false;
+        this.#triggerScheduledWork();
       });
   }
 
@@ -6456,7 +6477,8 @@ export class OutboundErrandOrchestrator {
     this.#pruneExpiredPending();
     const due = this.#store.scheduledWorkDue(nowIso);
     if (due.purge) this.#store.purgeExpiredInboxItems(nowIso);
-    if (!due.process) return { retriedErrandIds, escalatedErrandIds, rescheduledErrandIds };
+    if (!due.process && !this.queuedOwnerCallbacks().length)
+      return { retriedErrandIds, escalatedErrandIds, rescheduledErrandIds };
 
     // Retry interrupted deliveries even after the phone session has gone away.
     for (const pending of this.#store.pendingWrapups()) {
@@ -6470,37 +6492,16 @@ export class OutboundErrandOrchestrator {
       }
     }
 
-    // 1. Missed callback deadline watchdog.
-    const overdueCallbacks = this.#store.listDueCallbackDeadlines(nowIso);
-    for (const errand of overdueCallbacks) {
-      if (
-        this.#callbackQueues.has(errand.errandId) ||
-        this.#inboundCallbacksBySessionId.size > 0 ||
-        this.#store.getErrand(errand.errandId)?.state !== "awaiting_venue_callback"
-      )
-        continue;
-      const maxRetries = errand.policy?.maxRetryAttempts ?? DEFAULT_MAX_RETRY_ATTEMPTS;
-      if (
-        errand.retryCount < maxRetries &&
-        this.#options.phoneLineControl &&
-        (!isGoalCall(errand.errandId) || this.#options.goalCalls?.retry(errand))
-      ) {
-        if (
-          errand.policy?.businessHoursWindow &&
-          !isWithinBusinessHours(nowDate, errand.policy.businessHoursWindow)
-        ) {
-          const nextRetryAt = nextBusinessHoursOpenIso(nowDate, errand.policy.businessHoursWindow);
-          this.#store.updateErrand(errand.errandId, {
-            state: "scheduled_retry",
-            nextRetryAt,
-            brief: errand.brief
-              ? { ...errand.brief, pendingDialReason: "missed_callback", checkStatusFirst: true }
-              : null,
-            updatedAt: nowIso,
-          });
-          rescheduledErrandIds.push(errand.errandId);
-          continue;
-        }
+    const isDue = ({ errandId, state }: PhoneErrandRecord) =>
+      !this.#closed &&
+      // It may have been cancelled or answered while another call went out.
+      this.#store.getErrand(errandId)?.state === state &&
+      // The venue may be calling back right now.
+      (state !== "awaiting_venue_callback" ||
+        (!this.#callbackQueues.has(errandId) && !this.#inboundCallbacksBySessionId.size));
+
+    const checkOnCallback = async (errand: PhoneErrandRecord) => {
+      if (this.#mayDialAgain(errand)) {
         const dialStatus = await this.#dialFollowupForErrand(errand, {
           effectKey: `retry_dial:${errand.errandId}:missed-callback-${errand.retryCount + 1}`,
           effectType: "retry_dial",
@@ -6511,18 +6512,18 @@ export class OutboundErrandOrchestrator {
         });
         if (dialStatus === "dialed") {
           retriedErrandIds.push(errand.errandId);
-          continue;
+          return;
         }
         if (dialStatus === "closed") {
           rescheduledErrandIds.push(errand.errandId);
-          continue;
+          return;
         }
-        if (dialStatus === "superseded" || dialStatus === "uncertain") continue;
+        if (dialStatus === "superseded" || dialStatus === "uncertain") return;
         if (dialStatus === "busy") {
           // Cellular line is merely busy or temporarily disconnected -> defer cleanly without
           // prematurely escalating to `uncertain`!
           rescheduledErrandIds.push(errand.errandId);
-          continue;
+          return;
         }
       }
 
@@ -6564,46 +6565,28 @@ export class OutboundErrandOrchestrator {
         openItems: ["No confirmed answer from the venue — check its call back or ask again"],
       });
       escalatedErrandIds.push(errand.errandId);
-    }
+    };
 
-    // 2. Due scheduled dials/retries.
-    const dueRetries = this.#store.listDueRetries(nowIso);
-    for (const errand of dueRetries) {
+    const dialDue = async (errand: PhoneErrandRecord) => {
       const maxRetries = errand.policy?.maxRetryAttempts ?? DEFAULT_MAX_RETRY_ATTEMPTS;
       const dialReason = errand.brief?.pendingDialReason ?? "retry";
-      const isNonRetryDial =
-        dialReason === "initial_business_hours" ||
-        dialReason === "owner_resume" ||
-        dialReason === "alternate_venue";
+      const isNonRetryDial = NOT_A_RETRY.has(dialReason);
 
-      if (
-        errand.policy?.businessHoursWindow &&
-        !isWithinBusinessHours(nowDate, errand.policy.businessHoursWindow)
-      ) {
-        const nextRetryAt = nextBusinessHoursOpenIso(nowDate, errand.policy.businessHoursWindow);
-        this.#store.updateErrand(errand.errandId, {
-          nextRetryAt,
-          updatedAt: nowIso,
-        });
-        rescheduledErrandIds.push(errand.errandId);
-        continue;
-      }
-
-      if (!isNonRetryDial && errand.retryCount >= maxRetries) {
+      if (!this.#mayDialAgain(errand)) {
         let alternateReported = false;
         if (errand.policy?.allowAlternateVenues === true && !errand.commitmentLocked) {
           const alt = await this.#trySwitchToAlternateVenue(errand, nowDate);
           alternateReported = !!alt && alt.errand.state !== errand.state;
           if (alt?.dialed) {
             retriedErrandIds.push(errand.errandId);
-            continue;
+            return;
           }
           if (alt?.scheduledRetryAt) {
             rescheduledErrandIds.push(errand.errandId);
-            continue;
+            return;
           }
           // The dial was withheld and already says why, so it is not reported as unanswered.
-          if (this.#store.getErrand(errand.errandId)?.state === "awaiting_owner_input") continue;
+          if (this.#store.getErrand(errand.errandId)?.state === "awaiting_owner_input") return;
         }
         const exhausted = this.#store.updateErrand(errand.errandId, {
           state: "unanswered",
@@ -6632,7 +6615,7 @@ export class OutboundErrandOrchestrator {
           openItems: [truncateChars(errand.goal, 280)],
         });
         escalatedErrandIds.push(errand.errandId);
-        continue;
+        return;
       }
 
       const effectType: "retry_dial" | "alternate_venue_dial" =
@@ -6661,9 +6644,131 @@ export class OutboundErrandOrchestrator {
       } else if (dialStatus === "busy" || dialStatus === "closed") {
         rescheduledErrandIds.push(errand.errandId);
       }
+    };
+
+    // Everything that waits for the line, whoever it calls.
+    const waiting = this.queuedOwnerCallbacks().map((callback) => ({
+      turn: callback.escalation.escalationId,
+      place: () => this.#callOwnerBack(callback),
+    }));
+    for (const record of [
+      ...this.#store.listDueCallbackDeadlines(nowIso),
+      ...this.#store.listDueRetries(nowIso),
+    ]) {
+      if (!isDue(record)) continue;
+      const errand = await this.#untilOpening(record, nowDate);
+      if (!errand) {
+        rescheduledErrandIds.push(record.errandId);
+        continue;
+      }
+      const dial = errand.state === "scheduled_retry" ? dialDue : checkOnCallback;
+      const place = async () => {
+        if (isDue(errand)) await dial(errand);
+      };
+      waiting.push({ turn: errand.errandId, place });
+    }
+    const tried = [...this.#triedInVain];
+    for (const { turn, place } of waiting.toSorted(
+      (a, b) => tried.indexOf(a.turn) - tried.indexOf(b.turn),
+    )) {
+      if (this.#closed) break;
+      await place();
+      // The others need the same phone. They go first next time.
+      if (this.#triedInVain.has(turn) && this.#lineAwaySince()) break;
     }
 
     return { retriedErrandIds, escalatedErrandIds, rescheduledErrandIds };
+  }
+
+  /** Whether the next call of a waiting errand is still one that its retries allow. */
+  #mayDialAgain(errand: PhoneErrandRecord) {
+    const { state, brief, retryCount, policy } = errand;
+    const isLeft = retryCount < (policy?.maxRetryAttempts ?? DEFAULT_MAX_RETRY_ATTEMPTS);
+    if (state === "scheduled_retry")
+      return isLeft || NOT_A_RETRY.has(brief?.pendingDialReason ?? "retry");
+    return (
+      isLeft &&
+      !!this.#options.phoneLineControl &&
+      (!isGoalCall(errand.errandId) || !!this.#options.goalCalls?.retry(errand))
+    );
+  }
+
+  /**
+   * Returns a due errand once its call may go out. While the venue is closed it waits for the next
+   * opening. When the opening it was planned for passed without the call, whoever wants it is told,
+   * and a goal decides first whether the call still makes sense.
+   */
+  async #untilOpening(errand: PhoneErrandRecord, now: Date) {
+    const { errandId, state, policy } = errand;
+    const isCheckingBack = state === "awaiting_venue_callback";
+    const mayDial = this.#mayDialAgain(errand);
+    if (isCheckingBack && !mayDial) return errand;
+
+    const hours = policy?.businessHoursWindow;
+    const plannedAt = (isCheckingBack ? errand.callbackExpectedUntil : errand.nextRetryAt)!;
+    const isMissed = mayDial && now >= openingEnds(new Date(plannedAt), hours, this.#timeZone());
+    const isOpen = isWithinBusinessHours(now, hours);
+    if (isMissed) await this.#reportStillWaiting(errand, plannedAt);
+    if (isMissed || !isOpen)
+      errand = this.#store.updateErrand(errandId, {
+        nextRetryAt: isOpen || !hours ? now.toISOString() : nextBusinessHoursOpenIso(now, hours),
+        updatedAt: now.toISOString(),
+        ...(isCheckingBack && {
+          state: "scheduled_retry",
+          brief: errand.brief
+            ? { ...errand.brief, pendingDialReason: "missed_callback", checkStatusFirst: true }
+            : null,
+        }),
+      })!;
+    if (isOpen && !this.#options.goalCalls?.isReconsidering(errandId)) return errand;
+  }
+
+  async #reportStillWaiting(errand: PhoneErrandRecord, plannedAt: string) {
+    const { errandId } = errand;
+    const { full } = clockIn(this.#timeZone());
+    const awaySince = this.#lineAwaySince();
+    const reason = awaySince
+      ? `The phone line has been away since ${full(awaySince)}.`
+      : "The phone could not place it in time.";
+    const text = `Not placed yet. ${reason} The call was planned for ${full(plannedAt)}.`;
+    if (isGoalCall(errandId)) {
+      this.#options.goalCalls?.stillWaiting(errand, plannedAt, text);
+      return;
+    }
+    // Once for this call, however many days it waits.
+    const calls = this.#store.listAttempts(errandId).length;
+    await this.#reportNotCalled(
+      errand,
+      `waiting:${errandId}:${calls}`,
+      `${text} It still goes out when the phone and the venue can both be reached.`,
+      "Not called yet",
+    );
+  }
+
+  /** Takes back a call that has not gone out. One that may have reached the venue stays. */
+  withdrawWaitingCall(errandId: string) {
+    const errand = this.#store.getErrand(errandId);
+    if (errand?.state !== "scheduled_retry" && !this.#unsentDials.has(errandId)) return false;
+    this.#cancelQueued(errand!);
+    return true;
+  }
+
+  #timeZone() {
+    return this.#options.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  }
+
+  #lineAwaySince() {
+    const { defaultOutboundDeviceRole } = this.#options.getPhoneLineSettings();
+    return this.#options.phoneLineControl?.lineAwaySince?.(defaultOutboundDeviceRole);
+  }
+
+  #isLineTaken() {
+    this.#pruneExpiredPending();
+    return (
+      this.#dialInFlight ||
+      this.#pendingByErrandId.size > 0 ||
+      !!this.#options.phoneLineControl?.isCellularCallInProgress()
+    );
   }
 
   /**
@@ -7215,12 +7320,7 @@ export class OutboundErrandOrchestrator {
       return "busy";
     }
 
-    this.#pruneExpiredPending();
-    if (
-      this.#dialInFlight ||
-      control.isCellularCallInProgress() ||
-      this.#pendingByErrandId.size > 0
-    ) {
+    if (this.#isLineTaken()) {
       return "busy";
     }
 
@@ -7411,17 +7511,6 @@ export class OutboundErrandOrchestrator {
         this.#cancelQueued(errand);
         return "superseded";
       }
-      // Asking the provider can take until after closing time.
-      const dialAt = this.#now();
-      const hours = errand.policy?.businessHoursWindow;
-      if (hours && !isWithinBusinessHours(dialAt, hours)) {
-        this.#store.failEffect(options.effectKey);
-        this.#store.updateErrand(errand.errandId, {
-          ...dueAt(nextBusinessHoursOpenIso(dialAt, hours)),
-          updatedAt: nowIso,
-        });
-        return "closed";
-      }
       this.#store.updateErrand(errand.errandId, {
         state: "dialing",
         outcomeClassification: null,
@@ -7478,7 +7567,11 @@ export class OutboundErrandOrchestrator {
         },
       );
       if (result.status === "stopped") return "superseded";
-      if (result.status === "unsent") return "busy";
+      if (result.status === "unsent") {
+        if (!result.isClosed) return "busy";
+        await this.#untilOpening(this.#store.getErrand(errand.errandId)!, this.#now());
+        return "closed";
+      }
       dispatched = result.status !== "refused";
       if (result.status === "unknown") throw result.error;
       const { ack } = result;
@@ -7729,18 +7822,14 @@ export class OutboundErrandOrchestrator {
   ): Promise<OwnerPhoneEscalationResult | undefined> {
     const ownerNumber = this.#resolveOwnerCallbackNumber();
     const control = this.#options.phoneLineControl;
-    if (this.#closed || !ownerNumber || !control) return undefined;
+    const isAsked = () =>
+      !this.#closed && (!meta.decisionCardId || this.#isPendingDecision(meta.decisionCardId));
+    if (!ownerNumber || !control || !isAsked()) return undefined;
     if (!control.snapshot().connected && !(await control.wakeLine?.())) return undefined;
-    if (this.#closed) return undefined;
-    if (meta.decisionCardId && !this.#isPendingDecision(meta.decisionCardId)) return undefined;
+    if (!isAsked()) return undefined;
 
-    this.#pruneExpiredPending();
-    if (
-      this.#dialInFlight ||
-      control.isCellularCallInProgress() ||
-      this.#pendingByErrandId.size > 0
-    ) {
-      if (this.#queuedOwnerCallbacks.length >= MAX_CALLBACK_QUEUE_SIZE) {
+    if (this.#isLineTaken()) {
+      if (this.queuedOwnerCallbacks().length >= MAX_CALLBACK_QUEUE_SIZE) {
         return {
           delivered: false,
           status: "recorded",
@@ -7857,7 +7946,7 @@ export class OutboundErrandOrchestrator {
           note: "The callback was no longer needed, so it was not placed.",
         };
       if (result.status === "unsent") {
-        this.#queuedOwnerCallbacks.unshift(callback);
+        this.#queuedOwnerCallbacks.push(callback);
         return {
           delivered: false,
           status: "queued",
@@ -7896,6 +7985,23 @@ export class OutboundErrandOrchestrator {
       };
     } finally {
       this.#dialInFlight = false;
+    }
+  }
+
+  /** The turn of a queued callback. One whose question was answered has left the queue. */
+  async #callOwnerBack(callback: QueuedOwnerCallback) {
+    const control = this.#options.phoneLineControl;
+    if (!control || !this.queuedOwnerCallbacks().includes(callback) || this.#isLineTaken()) return;
+    if (!control.snapshot().connected) {
+      // It reports its state as it connects, and that starts the scheduled work again.
+      void control.wakeLine?.();
+      return;
+    }
+    this.#queuedOwnerCallbacks = this.#queuedOwnerCallbacks.filter((other) => other !== callback);
+    try {
+      await this.#placeOwnerCallbackNow(callback);
+    } catch (error) {
+      this.#options.onError?.(error);
     }
   }
 
@@ -7995,63 +8101,10 @@ export class OutboundErrandOrchestrator {
       }
     }
 
-    // Drain at most one queued owner callback once the single Redmi line is genuinely clear,
-    // and trigger a non-blocking scheduled work tick so queued retries / resumes / watchdogs run!
-    this.#tryDrainQueuedOwnerCallback();
+    // The line is clear, so whatever is due gets its turn. Work that is already running may have
+    // found the line taken, so it runs once more.
+    this.#scheduledWorkAgain = this.#scheduledWorkQueued;
     this.#triggerScheduledWork();
-  }
-
-  #tryDrainQueuedOwnerCallback(): void {
-    const control = this.#options.phoneLineControl;
-    if (
-      this.#closed ||
-      this.#drainingCallback ||
-      this.#dialInFlight ||
-      !control ||
-      control.isCellularCallInProgress() ||
-      this.#pendingByErrandId.size > 0 ||
-      this.#queuedOwnerCallbacks.length === 0
-    ) {
-      return;
-    }
-    this.#drainingCallback = true;
-    void this.#drainQueuedOwnerCallbacks().finally(() => {
-      this.#drainingCallback = false;
-    });
-  }
-
-  async #drainQueuedOwnerCallbacks(): Promise<void> {
-    const control = this.#options.phoneLineControl;
-    if (!control) return;
-    let attempts = 0;
-    while (
-      !this.#closed &&
-      attempts < MAX_CALLBACK_QUEUE_SIZE &&
-      !this.#dialInFlight &&
-      !control.isCellularCallInProgress() &&
-      this.#pendingByErrandId.size === 0 &&
-      this.#queuedOwnerCallbacks.length > 0
-    ) {
-      if (!control.snapshot().connected) {
-        // It reports its state as it connects, and that comes back here.
-        void control.wakeLine?.();
-        break;
-      }
-      const next = this.#queuedOwnerCallbacks.shift();
-      if (!next) break;
-      if (next.decisionCardId && !this.#isPendingDecision(next.decisionCardId)) continue;
-      attempts += 1;
-      try {
-        const outcome = await this.#placeOwnerCallbackNow(next);
-        // One that could not go out is back in the queue and waits for the phone.
-        if (outcome.delivered || outcome.status === "queued") {
-          break;
-        }
-      } catch (error) {
-        this.#options.onError?.(error);
-      }
-      await Promise.resolve();
-    }
   }
 
   #pruneExpiredPending(): void {
