@@ -16,7 +16,13 @@ import {
 } from "@overseer/protocol";
 import { callClock } from "./call-clock.ts";
 import type { IncomingCallReader } from "./call-summary.ts";
-import { callerMessageTurnId, legSources, newestOwnerSession, quoted } from "./caller-messages.ts";
+import {
+  CALL_NAMES,
+  callerMessageTurnId,
+  legSources,
+  newestOwnerSession,
+  quoted,
+} from "./caller-messages.ts";
 import type { Ledger } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import { buildScrubbedTranscriptEntries } from "./outbound-errand.ts";
@@ -86,7 +92,6 @@ export function saidOnCall(ledger: Ledger, sessionId: string, voiceCall: string,
 
 const TEXTS = {
   en: {
-    title: (number: string | null) => (number ? `Call from ${number}` : "Call without a number"),
     lead: (number: string | null, at: string) =>
       `Somebody called ${number ? `from ${number}` : "without showing a number"}. It was ${at}. Nobody checked who it was.`,
     nothingSaid: "None of their words were recorded.",
@@ -100,7 +105,6 @@ const TEXTS = {
       `The number belongs to ${venue}, and an answer from there is still due. This call has not settled it. You wanted: “${goal}”`,
   },
   "es-ES": {
-    title: (number: string | null) => (number ? `Llamada de ${number}` : "Llamada sin número"),
     lead: (number: string | null, at: string) =>
       `Ha llamado alguien ${number ? `desde el ${number}` : "sin mostrar el número"}. Fue el ${at}. Nadie ha comprobado quién era.`,
     nothingSaid: "No se ha registrado nada de lo que dijo.",
@@ -240,7 +244,7 @@ export class IncomingCallReports {
     this.#save({
       call,
       locale,
-      title: text.title(number),
+      title: CALL_NAMES[locale].from(number),
       lead: text.lead(number, at),
       outcome: isLocked
         ? text.locked

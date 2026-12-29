@@ -20,6 +20,7 @@ import {
   sentencesOf,
 } from "@overseer/provider-openai";
 import { readCleared, type Cleared } from "./call-limits.ts";
+import type { CallWorkWriter } from "./call-summary.ts";
 import { isCallToOthers } from "./caller-messages.ts";
 import { inSpokenOrder, startOf } from "./spoken-order.ts";
 import { readRepliesSince } from "./said-elsewhere.ts";
@@ -89,6 +90,14 @@ type CallRequest = {
   toldThrough: string | null;
 };
 
+type Writing = {
+  /** What it is written from. Whatever came since needs another one. */
+  of: string;
+  done: Promise<void>;
+  isDone: boolean;
+  written?: WrittenWork;
+};
+
 type JobRow = {
   task_id: string;
   session_id: string;
@@ -151,6 +160,8 @@ export type CallWork = {
   text: string;
   sources: Sources;
 };
+
+type WrittenWork = Awaited<ReturnType<CallWorkWriter>>;
 
 /** A message that she wrote to the owner unasked, which they may not have seen yet. */
 const POST = "post:";
@@ -354,8 +365,13 @@ type JobAlertsOptions = {
     | undefined;
   /** Where the owner's chat gets how this job ended, if the session of the job is no part of it. */
   chatFor?: (sessionId: string, taskId: string) => string | undefined;
-  /** Saves what no call took in any more. The returned function tells the devices, once it is committed. */
-  tellOfCall?: (work: CallWork) => () => void;
+  /** Puts what no call took in any more into words for the owner, if somebody can. */
+  writeOfCall?: (work: CallWork) => Promise<WrittenWork | undefined>;
+  /**
+   * Saves it, unless they have read all of it before. The returned function tells the devices, once
+   * it is committed.
+   */
+  tellOfCall?: (work: CallWork, written: WrittenWork | undefined) => (() => void) | undefined;
   /** Whether a placed call is still to be reported, which then has what came of its requests. */
   isReportDue?: (sessionId: string) => boolean;
   /** Whether the owner is on a call that cannot be told of this. They are not written to then. */
@@ -392,6 +408,8 @@ export class JobAlerts {
   readonly #held = new Map<string, number>();
   /** Reports of calls that wait for an answer, by the session of the call. */
   readonly #reportWaits = new Map<string, () => void>();
+  /** What came of a call, as it is being put into words, by the call. All its requests wait for it. */
+  readonly #writings = new Map<string, Writing>();
   /**
    * When each turn of a call began, by its event, while any job is open. The ledger
    * has only when it was recorded. After a restart nobody knows that any more.
@@ -1220,15 +1238,14 @@ export class JobAlerts {
   }
 
   /**
-   * Settles requests that have ended, in one step with `give`, which gets all in them that no answer
-   * on the call had. What was not done is told also if an answer had it, as that one went to the call.
+   * All in these requests that no answer on the call had. What was not done is told also if an answer
+   * had it, as that one went to the call.
    */
-  #settleCall<T>(
+  #workOf(
     sessionId: string,
     requests: readonly CallRequest[],
     checkedAt: string,
-    give: (work: CallWork | undefined) => T,
-  ): T {
+  ): CallWork | undefined {
     const news = requests.flatMap(({ terminal, workers, toldThrough }) => {
       const isCalledOff = terminal?.type === "TaskCancelled" && !terminal.payload.reason;
       const answeredAt = terminal?.type === "TaskCompleted" ? terminal.createdAt : "";
@@ -1245,6 +1262,24 @@ export class JobAlerts {
       return answer ? { text: answer, failed: false } : [];
     });
     const told = [...ends, ...news];
+    if (!told.length) return undefined;
+    return {
+      sessionId,
+      commandIds: requests.map(({ commandId }) => commandId),
+      at: checkedAt,
+      status: told.some(({ failed }) => failed) ? "failed" : "finished",
+      text: joined(told.map(({ text }) => text)) || "The job finished without a written result.",
+      sources: joinSources([
+        ...news.map(({ sources }) => sources),
+        ...(ends.length
+          ? requests.map(({ taskId }) => recordedSources(this.#database, sessionId, taskId))
+          : []),
+      ]),
+    };
+  }
+
+  /** Settles requests that have ended, in one step with `give`. */
+  #settleCall<T>(requests: readonly CallRequest[], checkedAt: string, give: () => T): T {
     return this.#database.transaction(() => {
       for (const { taskId, workers } of requests)
         if (workers.running)
@@ -1253,26 +1288,27 @@ export class JobAlerts {
             taskId,
           ]);
         else this.#dropJob(taskId);
-      return give(
-        told.length
-          ? {
-              sessionId,
-              commandIds: requests.map(({ commandId }) => commandId),
-              at: checkedAt,
-              status: told.some(({ failed }) => failed) ? "failed" : "finished",
-              text:
-                joined(told.map(({ text }) => text)) ||
-                "The job finished without a written result.",
-              sources: joinSources([
-                ...news.map(({ sources }) => sources),
-                ...(ends.length
-                  ? requests.map(({ taskId }) => recordedSources(this.#database, sessionId, taskId))
-                  : []),
-              ]),
-            }
-          : undefined,
-      );
+      return give();
     })();
+  }
+
+  /** Has this put into words, once for all requests of the call. */
+  #writingOf(call: string, work: CallWork): Writing {
+    const of = JSON.stringify([work.status, work.text]);
+    const known = this.#writings.get(call);
+    if (known?.of === of) return known;
+    const writing: Writing = { of, isDone: false, done: Promise.resolve() };
+    writing.done = (async () => {
+      try {
+        writing.written = await this.options.writeOfCall?.(work);
+      } catch (error) {
+        // They get it as it is.
+        if (!this.#closed) this.options.onError?.(error);
+      }
+      writing.isDone = true;
+    })();
+    this.#writings.set(call, writing);
+    return writing;
   }
 
   /**
@@ -1282,12 +1318,13 @@ export class JobAlerts {
    * and this only tells what came later.
    */
   async #checkCall({ session_id: sessionId, task_id: key }: JobRow): Promise<void> {
-    const { ledger, otherCall, tellOfCall, isReportDue } = this.options;
+    const { ledger, otherCall, tellOfCall, writeOfCall, isReportDue } = this.options;
     const leg = ledger.delegationForTask(sessionId, key)!.providerSessionId;
     const standing = otherCall?.(sessionId, leg);
     if (standing === "unread") return;
 
-    const requests = this.#requestsOf(sessionId, callOf(this.#database, sessionId, leg));
+    const call = callOf(this.#database, sessionId, leg);
+    const requests = this.#requestsOf(sessionId, call);
     const isAtWork = requests.some(
       ({ terminal, workers }) =>
         !terminal || (workers.running && !workers.onCard && !workers.onlyLooks),
@@ -1298,8 +1335,16 @@ export class JobAlerts {
       await Bun.sleep(1);
       return this.#check(key);
     }
+    const work = this.#workOf(sessionId, requests, checkedAt);
+    const writing = work && writeOfCall && this.#writingOf(call, work);
+    if (writing && !writing.isDone) {
+      await writing.done;
+      // More can have come of the call meanwhile, or another request of it has told this.
+      return this.#closed ? undefined : this.#check(key);
+    }
+    this.#writings.delete(call);
     // Without a wait since they were read, or another request of the call could tell the same.
-    this.#settleCall(sessionId, requests, checkedAt, (work) => work && tellOfCall?.(work))?.();
+    this.#settleCall(requests, checkedAt, () => work && tellOfCall?.(work, writing?.written))?.();
   }
 
   /**
@@ -1347,7 +1392,10 @@ export class JobAlerts {
           continue;
         }
         const checkedAt = this.#settleTime(answered);
-        if (checkedAt) return this.#settleCall(sessionId, answered, checkedAt, save);
+        if (checkedAt) {
+          const work = this.#workOf(sessionId, answered, checkedAt);
+          return this.#settleCall(answered, checkedAt, () => save(work));
+        }
         await Bun.sleep(1);
       }
     } finally {

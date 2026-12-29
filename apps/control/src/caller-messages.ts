@@ -9,10 +9,12 @@ import {
   joinSources,
   ownerMessageEventId,
   type Sources,
+  type VoiceLocale,
 } from "@overseer/protocol";
 import { phoneHandoffDialogue } from "@overseer/provider-openai";
 import { callClock } from "./call-clock.ts";
 import { readCleared } from "./call-limits.ts";
+import type { CallFindings } from "./call-summary.ts";
 import type { CallWork } from "./job-alerts.ts";
 import type { EventDraft, Ledger, TaskDispatch } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";
@@ -396,18 +398,37 @@ export function tellOwnerOfCaller(
   return true;
 }
 
+/** How the owner knows a call, in their language. */
+export const CALL_NAMES = {
+  en: {
+    from: (number: string | null) => (number ? `Call from ${number}` : "Call without a number"),
+    to: (venue?: string) => (venue ? `Call to ${venue}` : "A call that you had me make"),
+    /** Stands before what was found, if nobody could put that into words. */
+    addedTo: (call: string) => `${call}, added after its report:`,
+  },
+  "es-ES": {
+    from: (number: string | null) => (number ? `Llamada de ${number}` : "Llamada sin número"),
+    to: (venue?: string) => (venue ? `Llamada a ${venue}` : "Una llamada que me encargaste"),
+    addedTo: (call: string) => `${call}, añadido después de su informe:`,
+  },
+} as const satisfies Record<VoiceLocale, unknown>;
+
+type CallRecords = Pick<Ledger, "database" | "phoneErrands">;
+const errandOf = ({ phoneErrands }: CallRecords, sessionId: string | undefined) => {
+  const call = sessionId === undefined ? null : phoneErrands.getAttemptByPhoneSession(sessionId);
+  return call ? phoneErrands.getErrand(call.attempt.errandId) : null;
+};
+
 /** How the owner knows the call that a request was made on. */
 export function nameOfCall(
-  { database, phoneErrands }: Pick<Ledger, "database" | "phoneErrands">,
+  records: CallRecords,
   sessionId: string | undefined,
   commandId: string,
+  locale: VoiceLocale = "en",
 ): string {
-  const { number, isOutbound } = callerRequest(database, commandId);
-  if (!isOutbound) return number ? `Call from ${number}` : "Call without a number";
-  const call =
-    sessionId === undefined ? undefined : phoneErrands.getAttemptByPhoneSession(sessionId);
-  const venue = call && phoneErrands.getErrand(call.attempt.errandId)?.venueName;
-  return venue ? `Call to ${venue}` : "A call that you had me make";
+  const { number, isOutbound } = callerRequest(records.database, commandId);
+  const names = CALL_NAMES[locale];
+  return isOutbound ? names.to(errandOf(records, sessionId)?.venueName) : names.from(number);
 }
 
 /** What the work for a call drew on, as in the message about a caller, or the owner would not get it. */
@@ -415,24 +436,93 @@ export const toldSources = (sources: Sources): Sources =>
   joinSources([[{ kind: "outside" }], sources === "kept-out" ? CALLER_READS : sources]);
 
 const CALL_WORK = "call-work:";
+const CALL_WORK_IDS = ownerMessageEventId(CALL_WORK);
+
+/** The requests on the call that this one was made on, and the connections that it had. */
+function requestsOfCall(database: Database, { sessionId, commandIds }: CallWork) {
+  const all = database
+    .query<{ commandId: string; leg: string; at: string }, [string]>(`
+      SELECT command_id AS commandId, provider_session_id AS leg, created_at AS at
+      FROM delegations WHERE session_id = ? ORDER BY created_at, rowid
+    `)
+    .all(sessionId);
+  const own = all.find(({ commandId }) => commandId === commandIds[0]);
+  if (!own) return [];
+  const call = callOf(database, sessionId, own.leg);
+  return all.filter(({ leg }) => callOf(database, sessionId, leg) === call);
+}
+
+/** All that the owner has read about this call: its report, and each message about its work. */
+function toldOfCall({ database, phoneErrands }: CallRecords, work: CallWork): string[] {
+  const requests = requestsOfCall(database, work);
+  const since = requests[0]?.at ?? work.at;
+  const reports = phoneErrands
+    .listInboxItems({ includeExpired: true, limit: 200 })
+    .filter(
+      ({ callSessionId, createdAt }) => callSessionId === work.sessionId && createdAt >= since,
+    )
+    .map(({ title, summary, openItems = [] }) => [title, summary, ...openItems].join("\n"));
+  const messages = database
+    .query<{ text: string }, [string, string, string]>(`
+      SELECT e.envelope_json ->> '$.payload.text' AS text
+      FROM json_each(?1) one JOIN session_events e ON e.event_id = ?2 || one.value
+        OR (e.event_id > ?3 || one.value || ':' AND e.event_id < ?3 || one.value || ';')
+      ORDER BY e.created_at, e.sequence
+    `)
+    .all(JSON.stringify(requests.map(({ commandId }) => commandId)), EVENT_IDS, CALL_WORK_IDS);
+  return [...reports, ...messages.map(({ text }) => text)];
+}
+
+/** What it takes to tell the owner of the work for a call. */
+export function findingsOfCall(ledger: Ledger, work: CallWork): CallFindings {
+  const { database } = ledger;
+  const commandId = work.commandIds[0]!;
+  const { number, isOutbound } = callerRequest(database, commandId);
+  const errand = isOutbound ? errandOf(ledger, work.sessionId) : null;
+  // A caller can have tried the passphrase, and has a report of their own that says what they said.
+  const last = isOutbound ? requestsOfCall(database, work).at(-1) : undefined;
+  const words = last && saidWith(database, last.commandId);
+  return {
+    isPlaced: isOutbound,
+    place: isOutbound ? errand?.venueName : (number ?? undefined),
+    goal: errand?.goal,
+    dialogue: words && phoneHandoffDialogue(words),
+    toldAlready: toldOfCall(ledger, work).join("\n\n") || undefined,
+    findings: work.text,
+    hasFailed: work.status === "failed",
+  };
+}
+
 /**
  * Puts what came of the work for a call with somebody else, and none of its answers had, into the
- * owner's chat. The report of a call that they had made has what was finished by then. Belongs in a
- * transaction. Returns the message with a name of the call for the inbox.
+ * owner's chat. The report of a call that they had made has what was finished by then. `report` is
+ * that in words for them. Without it they get the findings as they are. Belongs in a transaction.
+ * Returns the message with a name of the call for the inbox.
  */
 export function tellOwnerOfCallWork(
   ledger: Ledger,
-  { sessionId, commandIds, at, text: found, sources }: CallWork,
+  work: CallWork,
+  { locale, report }: { locale: VoiceLocale; report?: string | undefined },
 ): { chat: string; about: string; text: string; event: EventEnvelope } {
   const { database } = ledger;
+  const { sessionId, commandIds, at } = work;
   const commandId = commandIds[0]!;
-  const about = nameOfCall(ledger, sessionId, commandId);
-  const text = `${about}: this was finished after the call could be told of it.\n\n${quoted(found)}`;
+  const about = nameOfCall(ledger, sessionId, commandId, locale);
+  const lead = () =>
+    toldOfCall(ledger, work).length ? CALL_NAMES[locale].addedTo(about) : `${about}:`;
+  const text = report ?? `${lead()}\n\n${quoted(work.text)}`;
   const turnId = `${CALL_WORK}${commandId}:${at}`;
   const eventId = ownerMessageEventId(turnId);
   const chat = newestOwnerSession(database) ?? sessionId;
   const { connectionEpoch } = ledger.currentSessionConnection(chat)!;
-  recordSources(database, chat, eventId, toldSources(sources));
+  // Whoever wrote the report had what was said on the call as well.
+  const legs = new Set(report ? requestsOfCall(database, work).map(({ leg }) => leg) : []);
+  recordSources(
+    database,
+    chat,
+    eventId,
+    joinSources([toldSources(work.sources), legSources(database, sessionId, legs)]),
+  );
   // She has yet to bring this up, also if she did so with what the caller had wanted.
   database.query("UPDATE caller_requests SET told_by = NULL WHERE command_id = ?").run(commandId);
   const event = ledger.appendEvent(chat, connectionEpoch, {
@@ -543,7 +633,7 @@ export function describeCallerMessages(
         AND (?2 IN (e.session_id, asked.session_id) OR ?2 IN (${legs}))
       ORDER BY e.created_at DESC, e.sequence DESC
     `)
-    .all(EVENT_IDS, sessionId, callId ?? null, ownerMessageEventId(CALL_WORK))
+    .all(EVENT_IDS, sessionId, callId ?? null, CALL_WORK_IDS)
     .filter(({ chat, ...event }) => !readCleared(database, chat).hides(event));
   if (messages.length === 0) return;
   const lines: string[] = [];

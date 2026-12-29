@@ -13,6 +13,7 @@ import {
 } from "../packages/brain-operator/src/testing/codex-sse-fixture.ts";
 import { arrival, freePort, until } from "../packages/test-support/src/index.ts";
 import { BRIEFED_ON_CALL, brainSubagentToolNames } from "../apps/control/src/brain-subagents.ts";
+import { CALL_NAMES } from "../apps/control/src/caller-messages.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
 import type { ConversationCard } from "../packages/protocol/src/index.ts";
 import { exchange, startSession } from "../apps/control/src/main-conversation-fixture.ts";
@@ -532,7 +533,7 @@ test.each(["outbound", "inbound"] as const)(
       release();
       const report =
         direction === "outbound"
-          ? "this was finished after the call could be told of it"
+          ? CALL_NAMES.en.to()
           : "The work on it is finished, but the call was over";
       await until(() => app.chat.some((text) => text.includes(report)), "the message to the owner");
 
@@ -560,7 +561,7 @@ test.each(["outbound", "inbound"] as const)(
         () =>
           app.chat.some(
             (text) =>
-              text.includes("this was finished after") &&
+              text.startsWith(direction === "outbound" ? CALL_NAMES.en.to() : "Call ") &&
               // All that came of the call is in one message.
               text.split("Echo: ").length === 3,
           ),

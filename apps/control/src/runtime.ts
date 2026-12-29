@@ -222,6 +222,8 @@ import {
   recordCallerRequest,
   recordCallersTold,
   tellOwnerOfCaller,
+  findingsOfCall,
+  newestOwnerSession,
   tellOwnerOfCallWork,
   toldSources,
 } from "./caller-messages.ts";
@@ -1573,6 +1575,7 @@ export type OperatorRuntimeOptions = Omit<
   readCallBack?: import("./callback-reader.ts").CallBackReader;
   summarizeCall?: import("./call-summary.ts").CallSummarizer;
   readIncomingCall?: import("./call-summary.ts").IncomingCallReader;
+  writeCallWork?: import("./call-summary.ts").CallWorkWriter;
   /** The zone the phone line's calendar is kept in. */
   phoneTimeZone?: string;
   whatsappRead?: WhatsAppRead;
@@ -5175,6 +5178,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return undefined;
     }
   };
+  /** The language in which the owner reads of a call that had this session. */
+  const localeForOwner = (sessionId: string): VoiceLocale =>
+    sessionLocale(newestOwnerSession(ledger.database) ?? sessionId) ?? "en";
   const deviceContext = (task: ActiveTask, operator: OperatorContract) => {
     const { sessionId } = task;
     const voice = currentVoice(sessionId);
@@ -7756,8 +7762,23 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ledger.requests.jobOf(sessionId, jobId),
       ) ?? { running: false, onCard: false, onlyLooks: false, finished: [] },
     isReportDue: (sessionId) => outboundErrands?.isReportDue(sessionId) === true,
-    tellOfCall: (work) => {
-      const { chat, about, text, event } = tellOwnerOfCallWork(ledger, work);
+    writeOfCall:
+      options.writeCallWork &&
+      ((work) =>
+        options.writeCallWork!(
+          findingsOfCall(ledger, work),
+          localeForOwner(work.sessionId),
+          work.sessionId,
+        )),
+    tellOfCall: (work, written) => {
+      if (written?.report === null) {
+        note("call_work.told_before", { session: work.sessionId, task: work.commandIds[0] });
+        return;
+      }
+      const { chat, about, text, event } = tellOwnerOfCallWork(ledger, work, {
+        locale: localeForOwner(work.sessionId),
+        report: written?.report,
+      });
       const alert = jobAlerts.posted(chat, event, text, [{ about, status: work.status }]);
       return () => {
         service.publish(event);
@@ -13853,6 +13874,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       readBooking: options.readBooking,
       readCallBack: options.readCallBack,
       summarizeCall: options.summarizeCall,
+      writeCallWork: options.writeCallWork,
       ownerLocale: sessionLocale,
       timeZone: options.phoneTimeZone,
       bookingCalendar: (phoneSessionId, isAuthorized) =>
@@ -13863,7 +13885,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             if (!work) return save(undefined);
             const sources = toldSources(work.sources);
             recordSources(ledger.database, sessionId, CALL_REPORT, sources);
-            save({ text: work.text, sources });
+            save({ text: work.text, sources, hasFailed: work.status === "failed", isRaw: true });
           }),
         reported: (sessionId) => jobChanged(sessionId),
       },

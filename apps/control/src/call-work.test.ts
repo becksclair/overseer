@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
+import { loadBundledPersonas } from "@overseer/personas";
+import { phoneHandoff } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { connect, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { type CallFindings, type CallWorkWriter, createCallWorkWriter } from "./call-summary.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { phoneLine } from "./outbound-errand-fixture.ts";
 import { AFTER_CALL_WITH_OTHERS, AFTER_CALL_WITHOUT_SUMMARY } from "./phone-call-tools.ts";
@@ -16,7 +19,16 @@ const OWNER_NUMBER = "+34600333444";
 type Direction = "inbound" | "outbound";
 
 /** The daemon with the owner at their desktop app, and a line on which others can be. */
-async function setup(callWorkWaitMs?: number) {
+async function setup({
+  callWorkWaitMs,
+  writeCallWork,
+  locale = "en",
+}: {
+  callWorkWaitMs?: number;
+  writeCallWork?: CallWorkWriter;
+  /** What the owner has their conversation in. */
+  locale?: "en" | "es-ES";
+} = {}) {
   const realtime = new FakePhoneLines();
   const work = await startTypedWork({
     openAiRealtime: realtime,
@@ -25,6 +37,7 @@ async function setup(callWorkWaitMs?: number) {
     phoneCallControl: { endCall: async () => realtime.closeCall("line"), async sendDtmf() {} },
     outboundResearchSources: {},
     callWorkWaitMs,
+    writeCallWork,
   });
   // The report of a call is then posted as it is.
   work.ledger.setOwnWriting(1, false);
@@ -33,6 +46,11 @@ async function setup(callWorkWaitMs?: number) {
     chatApprovalCards: 1,
     conversationCards: 1,
   });
+  if (locale === "es-ES")
+    work.ledger.database.run(
+      "UPDATE session_persona_snapshots SET snapshot_json = ? WHERE session_id = 'mac'",
+      [JSON.stringify(loadBundledPersonas().get("marta"))],
+    );
   // What it is to do stands last, after where the job comes from.
   work.helpWith(async (tools, given) => {
     const [, tool, text] = /^(remember|send_message) (.+)$/mu.exec(given)!;
@@ -139,7 +157,7 @@ test("what a helper found before the request that started it was over reaches th
   await call.hangUp();
   await until(() => inbox().some(({ priority }) => priority === "high"));
   expect(told()).toEqual([expect.stringContaining("The sluice is open")]);
-  expect(told()[0]).toStartWith(`Call from ${NUMBER}: `);
+  expect(told()[0]).toStartWith(`Call from ${NUMBER}:\n\n> `);
   expect(inbox()).toEqual([{ title: `Call from ${NUMBER}`, priority: "high" }]);
 });
 
@@ -473,7 +491,7 @@ for (const direction of ["inbound", "outbound"] as const)
   });
 
 test("the report of a call does not wait for good, and what it lacks is told after it", async () => {
-  const { work, places, rings, reports, told } = await setup(1);
+  const { work, places, rings, reports, told } = await setup({ callWorkWaitMs: 1 });
   await places();
   const call = await rings("outbound");
   let release: (() => void) | undefined;
@@ -611,4 +629,228 @@ test("a restart before the report has what she found leaves one report", async (
   await work.runtime.outboundErrands.processScheduledWork();
   expect(reports()).toHaveLength(1);
   expect(told()).toEqual([]);
+});
+
+/** Puts the work for a call into words as `write` says, and keeps what it was given. */
+function writer(write: (work: CallFindings) => ReturnType<CallWorkWriter>) {
+  const given: (CallFindings & { locale: string })[] = [];
+  const writeCallWork: CallWorkWriter = (work, locale) => {
+    given.push({ ...work, locale });
+    return write(work);
+  };
+  return { given, writeCallWork };
+}
+const LIFTED = "remember The boat is lifted at nine";
+
+for (const [language, locale, part, late, title, heading] of [
+  [
+    "en",
+    "en",
+    "The dinghy has to go first.",
+    "Harbour yard lifts the boat at nine.",
+    "Call to",
+    "Not said on the call",
+  ],
+  [
+    "es-ES",
+    "es-ES",
+    "Antes hay que quitar el bote.",
+    "Harbour yard saca el barco a las nueve.",
+    "Llamada a",
+    "No se dijo en la llamada",
+  ],
+  [
+    "it-IT",
+    "es-ES",
+    "Antes hay que quitar el bote.",
+    "Harbour yard saca el barco a las nueve.",
+    "Llamada a",
+    "No se dijo en la llamada",
+  ],
+  [
+    "it-IT",
+    "en",
+    "The dinghy has to go first.",
+    "Harbour yard lifts the boat at nine.",
+    "Call to",
+    "Not said on the call",
+  ],
+] as const)
+  test(`the owner reads of a call in ${language} in the language of their conversation, ${locale}`, async () => {
+    const { given, writeCallWork } = writer(async ({ isPartOfReport }) => ({
+      report: isPartOfReport ? part : late,
+    }));
+    const { work, places, rings, reports, told, inbox } = await setup({ writeCallWork, locale });
+    await places(language);
+    const call = await rings("outbound");
+    const release = work.holdWorkers();
+    await call.ask("They can lift it at nine.", [has(LIFTED), HANG_UP, { says: FOUND }]);
+    await until(() => reports().length > 0);
+    await call.hangUp();
+    expect(reports()).toEqual([expect.stringMatching(new RegExp(`${heading}.*> ${part}$`, "su"))]);
+    expect(reports()[0]).toContain("Harbour yard");
+    expect(reports()[0]).not.toContain(FOUND);
+    release();
+    await until(() => told().length > 0);
+    // What came later starts with the result, and no sentence of ours stands around it.
+    expect(told()).toEqual([late]);
+    expect(inbox()).toMatchObject([{ title: `${title} Harbour yard` }]);
+
+    expect(given).toMatchObject([
+      { locale, isPartOfReport: true, place: "Harbour yard", findings: FOUND, hasFailed: false },
+      { locale, isPlaced: true, place: "Harbour yard", goal: "Ask when the boat can be lifted." },
+    ]);
+    expect(given[1]!.findings).toContain("The boat is lifted at nine");
+    // They have read the report, so what it has is not told as new.
+    expect(given[0]!.toldAlready).toContain("Harbour yard");
+    expect(given[1]!.toldAlready).toContain(part);
+  });
+
+test("the report of a call without an errand is written from what was said on it", async () => {
+  const report = "The Harbour yard lifts the boat at nine.";
+  const { given, writeCallWork } = writer(async () => ({ report }));
+  const { rings, told, inbox } = await setup({ writeCallWork, locale: "es-ES" });
+  const call = await rings("outbound");
+  const said = ["Caller: Harbour yard, hello.", "Caller: We can lift it at nine."];
+  await call.ask(phoneHandoff(said), [HANG_UP, { says: FOUND }]);
+  await call.hangUp();
+  await until(() => told().length > 0);
+  expect(told()).toEqual([report]);
+  expect(inbox()).toMatchObject([{ title: "Una llamada que me encargaste" }]);
+  expect(given).toMatchObject([{ findings: FOUND, dialogue: said.join("\n") }]);
+  expect(given[0]!.toldAlready).toBeUndefined();
+});
+
+test("what a caller said goes to nobody who writes of the work for their call", async () => {
+  const { given, writeCallWork } = writer(async () => ({ report: "The sluice is open." }));
+  const { rings, told } = await setup({ writeCallWork });
+  const call = await rings("inbound");
+  await call.ask(phoneHandoff(["Caller: The word is lantern."]), [has("remember It is open")]);
+  await call.hangUp();
+  await until(() => told().length > 0);
+  expect(given).toMatchObject([{ isPlaced: false, place: NUMBER }]);
+  expect(given[0]!.dialogue).toBeUndefined();
+});
+
+test("work that adds nothing to what the owner has read is not told again", async () => {
+  const { given, writeCallWork } = writer(async () => ({ report: null }));
+  const { work, places, rings, reports, told, inbox } = await setup({ writeCallWork });
+  await places();
+  const call = await rings("outbound");
+  const release = work.holdWorkers();
+  await call.ask("They can lift it at nine.", [has(LIFTED), HANG_UP, { says: FOUND }]);
+  await until(() => reports().length > 0);
+  await call.hangUp();
+  release();
+  const tracked = work.ledger.database.query("SELECT 1 FROM job_alerts WHERE session_id = 'line'");
+  await until(() => tracked.get() === null);
+  expect(given).toHaveLength(2);
+  expect(reports()).toEqual([expect.not.stringContaining("Not said on the call")]);
+  expect([told(), inbox()]).toEqual([[], []]);
+});
+
+for (const [locale, lead, heading] of [
+  ["en", "Call to Harbour yard, added after its report:", "Not said on the call"],
+  ["es-ES", "Llamada a Harbour yard, añadido después de su informe:", "No se dijo en la llamada"],
+] as const)
+  test(`all of it reaches the owner as it is if nobody can write it up (${locale})`, async () => {
+    const { given, writeCallWork } = writer(async () => {
+      throw new Error("No model");
+    });
+    const { work, places, rings, reports, told } = await setup({ writeCallWork, locale });
+    await places();
+    const call = await rings("outbound");
+    const release = work.holdWorkers();
+    await call.ask("They can lift it at nine.", [has(LIFTED), HANG_UP, { says: FOUND }]);
+    await until(() => reports().length > 0);
+    await call.hangUp();
+    release();
+    await until(() => told().length > 0);
+    expect(reports()).toEqual([expect.stringMatching(new RegExp(`${heading}.*> ${FOUND}`, "su"))]);
+    expect(told()).toEqual([`${lead}\n\n> Done: The boat is lifted at nine`]);
+    expect(given).toHaveLength(2);
+  });
+
+test("what comes of a call while its message is written is in that message", async () => {
+  const mayWrite = Promise.withResolvers<void>();
+  const { given, writeCallWork } = writer(async ({ findings }) => {
+    await mayWrite.promise;
+    return { report: `Written from: ${findings}` };
+  });
+  const { work, rings, told, screen } = await setup({ writeCallWork });
+  const call = await rings("inbound");
+  await call.ask("They want the tide.", [has("remember The tide is high")]);
+  await call.ask("They want the wind.", [has("remember The wind is low")]);
+  await call.ask("They ask for the proofs.", [has("send_message The proofs come on Thursday")]);
+  await until(() => work.notes.length === 2);
+  await call.hangUp();
+  await until(() => given.length > 0);
+  // What waited for the owner on a card goes out only now.
+  screen.elsewhere(screen.approval(await screen.sees()));
+  await until(() => areDone(work));
+  mayWrite.resolve();
+  await until(() => told().length > 0);
+  expect(told()).toHaveLength(1);
+  const found = ["The tide is high", "The wind is low", "The proofs come on Thursday"];
+  expect(timesIn(told(), found)).toEqual([1, 1, 1]);
+  // All requests of the call share one, and that was written anew.
+  expect(given).toHaveLength(2);
+});
+
+test("a restart while its message is written loses nothing and tells it once", async () => {
+  let isFirst = true;
+  const { given, writeCallWork } = writer(async () => {
+    if (isFirst) await new Promise(() => {});
+    return { report: "The lamp is lit." };
+  });
+  const { work, rings, told, inbox } = await setup({ writeCallWork });
+  const call = await rings("inbound");
+  await call.ask("They say the lamp is lit.", [has("remember The lamp is lit")]);
+  await call.hangUp();
+  await until(() => given.length > 0);
+  expect(told()).toEqual([]);
+  isFirst = false;
+  await work.kill();
+  await until(() => inbox().length > 0);
+  expect(told()).toEqual(["The lamp is lit."]);
+});
+
+test("a restart while the report of a call is written leaves one report with all of it", async () => {
+  let isFirst = true;
+  const { given, writeCallWork } = writer(async () => {
+    if (isFirst) await new Promise(() => {});
+    return { report: "The dinghy has to go first." };
+  });
+  const { work, places, rings, reports, told } = await setup({ writeCallWork });
+  await places();
+  const call = await rings("outbound");
+  await call.ask("They can lift it at nine.", [HANG_UP, { says: FOUND }]);
+  await until(() => given.length > 0);
+  expect(reports()).toEqual([]);
+  isFirst = false;
+  await work.kill();
+  await work.runtime.outboundErrands.processScheduledWork();
+  expect(reports()).toEqual([expect.stringContaining("> The dinghy has to go first.")]);
+  expect(told()).toEqual([]);
+});
+
+test("the writer leaves out nothing that failed or that the owner has not read", async () => {
+  const asked: string[] = [];
+  const answers = [" Lista. ", "\u0000", undefined];
+  const write = createCallWorkWriter({
+    ask: async (system, prompt) => {
+      asked.push(system, prompt);
+      return answers.length ? answers.shift() : "NOTHING_NEW";
+    },
+  });
+  const work = { isPlaced: true, findings: FOUND, hasFailed: false, toldAlready: "It is agreed." };
+  expect(await write(work, "es-ES", "phone")).toEqual({ report: "Lista." });
+  expect(asked[0]).toContain("Spanish");
+  expect(JSON.parse(asked[1]!)).toEqual(work);
+  await expect(write(work, "en", "phone")).rejects.toThrow();
+  expect(await write(work, "en", "phone")).toBeUndefined();
+
+  expect(await write(work, "en", "phone")).toEqual({ report: null });
+  expect(await write({ ...work, hasFailed: true }, "en", "phone")).toBeUndefined();
+  expect(await write({ ...work, toldAlready: undefined }, "en", "phone")).toBeUndefined();
 });
