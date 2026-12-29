@@ -538,6 +538,35 @@ test("only a settled read with explicitly no active run counts as stopped", asyn
   }
 });
 
+test("a question that T3 still counts is read, whatever the status of its thread", async () => {
+  const running = { ...thread, status: "running", activeRunId: "run", latestRunId: "run" };
+  const asking = { thread: { ...running, pendingRequestCount: 1 } };
+  const question = { requestId: "pending", prompt: "Which color?" };
+  const { host } = fakeT3([asking, { requestIds: ["pending"] }, question]);
+  expect((await host.read(threadId)).questions).toEqual([question]);
+  const { host: answered } = fakeT3([{ thread: { ...running, pendingRequestCount: 0 } }]);
+  expect((await answered.read(threadId)).questions).toEqual([]);
+});
+
+test("nothing shows that a question is gone unless T3 gives a count or a whole list", async () => {
+  const running = { ...thread, status: "running", activeRunId: "run", latestRunId: "run" };
+  const { host } = fakeT3([{ thread: running }]);
+  expect(await host.read(threadId)).not.toHaveProperty("questions");
+  for (const list of [
+    {},
+    { requestIds: "pending" },
+    { requestIds: ["pending", " "] },
+    { requestIds: [null] },
+    { requests: [{}] },
+    { requests: [null] },
+  ]) {
+    const { host: unclear } = fakeT3([{ thread: { ...running, pendingRequestCount: 1 } }, list]);
+    const read = await unclear.read(threadId);
+    expect(read).toMatchObject({ status: "running", running: true });
+    expect(read).not.toHaveProperty("questions");
+  }
+});
+
 test("waiting reads structured questions and answers only a still pending question", async () => {
   const waiting = {
     thread: { ...thread, status: "waiting", activeRunId: "run", latestRunId: "run" },

@@ -9,6 +9,7 @@ import type { Ledger } from "./ledger.ts";
 import type { PluginManager } from "./plugin-manager.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import { incoming, passphrase, setup } from "./owner-line-fixture.ts";
+import { NO_GOODBYE } from "./spoken-conversation-fixture.ts";
 import { isHiddenTask, recordedSources } from "./source-labels.ts";
 import { type Step, write } from "./typed-work-fixture.ts";
 import { READ_FILE_TOOL_NAME } from "./worker-files.ts";
@@ -199,6 +200,7 @@ describe.each(WHERE)("after a call %s", (_where, onApp) => {
       const at = await incoming(
         {
           judgeJob: async ({ said }) => ({ told: said.length > 0, stands: "done" }),
+          judgeEntry: NO_GOODBYE,
           jobAlertTiming: SOON,
         },
         onApp,

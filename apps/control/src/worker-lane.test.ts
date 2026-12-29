@@ -15,6 +15,7 @@ import {
 import { z } from "zod";
 import { refreshScopedPointers } from "./context-pointer-sources.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
+import { itemAlert } from "./job-alerts.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 import {
@@ -147,6 +148,7 @@ function fixture() {
         status: state.running ? "running" : state.endedAs,
         running: state.running,
         latest: "Working on it",
+        questions: [],
         ...(state.run > 0 && { runId: `run-${state.run}` }),
       };
     }),
@@ -382,6 +384,7 @@ test("a job runs under its own ids and a stale generation cannot reach it", asyn
       status: "running",
       running: true,
       latest: "Working on it",
+      questions: [],
       job: "open",
     },
   });
@@ -559,10 +562,11 @@ test.each(["elsewhere", "lost reply", "already gone"])(
     let pending = [question, next];
     let replies = 0;
     const lane = await local.lane(local.ledger, {
-      read: async () =>
-        pending.length
-          ? { status: "waiting", running: true, questions: pending }
-          : { status: "running", running: true },
+      read: async () => ({
+        status: pending.length ? "waiting" : "running",
+        running: true,
+        questions: pending,
+      }),
       answer: async () => {
         replies++;
         pending = [next];
@@ -591,6 +595,129 @@ test.each(["elsewhere", "lost reply", "already gone"])(
     pending = [];
     await lane.start();
     expect(items().map((i) => i.state)).toEqual(["read", "read"]);
+  },
+);
+
+describe.each(["completed", "failed", "interrupted"])(
+  "a question of a run that is %s",
+  (status) => {
+    const color = { requestId: "req", prompt: "Which color?" };
+    const size = { requestId: "next", prompt: "Which size?" };
+    /** Without questions T3 does not say which are pending. */
+    type Questions = CodingWorkerState["questions"];
+    async function asked({ before = [], atEnd }: { before?: Questions; atEnd?: Questions }) {
+      const local = fixture();
+      const { database, phoneErrands } = local.ledger;
+      let state: CodingWorkerState;
+      let reads = 0;
+      const open = () =>
+        local.lane(local.ledger, {
+          read: async () => {
+            reads++;
+            return state;
+          },
+        });
+      const lists = (questions: Questions, runId = "run-1") =>
+        (state = { status, running: false, runId, ...(questions && { questions }) });
+      state = { status: "waiting", running: true, runId: "run-1", questions: before };
+      let lane = await open();
+      const tools = lane.bind(local.scope(), () => true)!;
+      const { jobId } = (await tools.invoke(
+        "delegate_coding",
+        { task: "Check colors" },
+        call("start"),
+      )) as Started;
+      await lane.start();
+      lists(atEnd);
+      await lane.start();
+      const items = () => phoneErrands.listInboxItems();
+      const isOwed = database.query("SELECT 1 FROM job_alerts WHERE task_id = ?");
+      return {
+        [Symbol.dispose]: () => local[Symbol.dispose](),
+        lists: async (...of: Parameters<typeof lists>) => {
+          lists(...of);
+          await lane.start();
+        },
+        restart: async () => {
+          lane[Symbol.dispose]();
+          lane = await open();
+        },
+        cancel: () => tools.invoke("coding_cancel", { jobId }, call("cancel")),
+        /** The questions that the owner still sees and is told of. */
+        open: () =>
+          items()
+            .filter(({ summary, state: seen, dedupeKey }) => {
+              const isUnread = seen === "unread";
+              const isQuestion = [color.prompt, size.prompt].includes(summary);
+              if (isQuestion) expect(isOwed.get(itemAlert(dedupeKey)) !== null).toBe(isUnread);
+              return isQuestion && isUnread;
+            })
+            .map(({ summary }) => summary)
+            .toSorted(),
+        ends: () => items().filter(({ job }) => job?.status !== "needs_decision").length,
+        reads: () => reads,
+      };
+    }
+
+    test.each([
+      ["before the end", [color]],
+      ["only with the end", []],
+    ])("stays open until T3 no longer lists it, first seen %s", async (_, before) => {
+      using at = await asked({ before, atEnd: [color] });
+      expect(at.open()).toEqual([color.prompt]);
+      for (const questions of [[color], undefined]) {
+        await at.lists(questions);
+        expect(at.open()).toEqual([color.prompt]);
+      }
+      await at.lists([]);
+      expect(at.open()).toEqual([]);
+      // How the run ended is told by itself, and once.
+      expect(at.ends()).toBe(1);
+    });
+
+    test("is there too if T3 lists it only later, beside another or in its place", async () => {
+      for (const later of [[color, size], [size]]) {
+        using at = await asked({ atEnd: [color] });
+        await at.lists(later);
+        await at.lists(later);
+        expect(at.open()).toEqual(later.map(({ prompt }) => prompt));
+        await at.lists([]);
+        expect([at.open(), at.ends()]).toEqual([[], 1]);
+      }
+    });
+
+    test("is found once T3 says which are pending, also after a restart", async () => {
+      for (const isRestarted of [false, true]) {
+        using at = await asked({});
+        expect([at.open(), at.ends()]).toEqual([[], 1]);
+        await at.lists(undefined);
+        if (isRestarted) await at.restart();
+        await at.lists([color]);
+        expect([at.open(), at.ends()]).toEqual([[color.prompt], 1]);
+      }
+    });
+
+    test("is not looked for any more once T3 said that there is none", async () => {
+      for (const atEnd of [[], undefined]) {
+        using at = await asked({ atEnd });
+        await at.lists([]);
+        const before = at.reads();
+        await at.lists([color]);
+        expect([at.reads(), at.open(), at.ends()]).toEqual([before, [], 1]);
+      }
+    });
+
+    test("is none of the owner's if another run of the thread asks it", async () => {
+      using at = await asked({ atEnd: [color] });
+      await at.lists([color, size], "run-2");
+      expect([at.open(), at.ends()]).toEqual([[color.prompt], 1]);
+    });
+
+    test("goes with the job if that is called off", async () => {
+      using at = await asked({ before: [color], atEnd: [color] });
+      await at.cancel();
+      expect(at.open()).toEqual([]);
+    });
   },
 );
 

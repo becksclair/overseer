@@ -84,14 +84,24 @@ export interface T3ReadOnlyInspector {
       text?: string | null;
       runId?: string | null;
       updatedAt?: string;
+      /** `text` is only its beginning. `readItemText` has all of it. */
+      textTruncated?: boolean;
     }>;
   }>;
+  /** The whole text of an item. One that lacks this has only its beginning. */
+  readItemText?(threadId: string, itemId: string): Promise<string>;
   listPendingQuestions(threadId: string): Promise<{ requestIds: string[] }>;
   readPendingQuestion(
     threadId: string,
     requestId: string,
-  ): Promise<{ prompt?: string; questions?: Array<{ question?: string }> }>;
+  ): Promise<{
+    prompt?: string;
+    questions?: Array<{ question?: string; options?: Array<{ label?: string }> }>;
+  }>;
 }
+
+/** The most of one item that T3 gives at once. */
+const MAX_ITEM_CHARS = 20_000;
 
 function reason(error: unknown): string {
   if (error instanceof Error) return error.message;
@@ -244,6 +254,25 @@ export class T3OperatorManager {
           view: "activity",
           limit: Math.min(50, Math.max(1, limit)),
         }),
+      readItemText: async (threadId, itemId) => {
+        let text = "";
+        for (let textOffset = 0; ;) {
+          const { items } = await this.#client.call<{
+            items?: Array<{ text?: string | null; nextTextOffset?: number }>;
+          }>("t3_thread_read", {
+            threadId,
+            view: "activity",
+            itemId,
+            textOffset,
+            maxCharsPerItem: MAX_ITEM_CHARS,
+          });
+          const [part] = items ?? [];
+          text += part?.text ?? "";
+          const next = part?.nextTextOffset ?? 0;
+          if (next <= textOffset) return text;
+          textOffset = next;
+        }
+      },
       listPendingQuestions: async (threadId) => ({
         requestIds: await pendingQuestionIds(this.#client, threadId),
       }),
