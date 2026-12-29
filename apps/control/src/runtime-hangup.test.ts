@@ -210,6 +210,8 @@ test("what needs a card, a screen or the call itself ends with the call", async 
   }
   expect(usable.toSorted()).toEqual([
     "add_standing_instruction",
+    // The question waits for them in the app.
+    "ask_owner",
     "change_reminder",
     "delete_reminder",
     "delete_standing_instruction",
