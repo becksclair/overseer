@@ -120,6 +120,8 @@ export type TurnIntentRequest = {
   activeTask?: string;
   /** A handoff after a stop. The assistant may still be speaking. */
   interrupted?: { request: string; stop: string; reply: string };
+  /** Only whether that is still wanted, whatever else the last words ask for: "delegate" or "none". */
+  onlyInterrupted?: true;
   /** With no task running, the request that could not start and is offered or waiting to run. */
   waitingTask?: WaitingTask;
   /**
@@ -1425,6 +1427,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       dialogue,
       activeTask,
       interrupted,
+      onlyInterrupted,
       waitingTask,
       stoppable,
       allowVisual,
@@ -1461,6 +1464,14 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     },
     owner,
   ) => {
+    if (onlyInterrupted) {
+      const reply = await judgeReply(
+        { ...options, owner, timeoutMs: options.timeoutMs ?? TURN_TIMEOUT_MS },
+        { dialogue, signal, interrupted, kept },
+      );
+      onAnswer?.(reply && { ...reply, reply });
+      return reply?.choice === "retry" && isGoAhead(reply) ? "delegate" : "none";
+    }
     if (analysis === "active" || analysis === "recall")
       return judgeAnalysisTurn(
         { ...options, owner },

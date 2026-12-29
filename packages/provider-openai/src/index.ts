@@ -1042,8 +1042,7 @@ type DialogueTurn = {
   /** What they stop, given all that the judges heard. */
   stops?: Stops;
   /** What she undertook to finish after an interruption. */
-  retry?: TurnIntentRequest["interrupted"];
-  retryOf?: InterruptedJob;
+  retry?: Retry;
   /** The judge heard that these words do not ask how things stand with what was asked for. */
   asksNoState?: true;
   /** The judge heard a wish for the future in them, or a correction of what is kept for the owner. */
@@ -1097,8 +1096,19 @@ type DialogueTurn = {
   resets?: number;
 };
 type Dialogue = DialogueTurn[];
-/** Another handoff can already have started it again. */
-type InterruptedJob = { stop: DialogueTurn; request: string; isStarted?: true };
+type InterruptedJob = {
+  stop: DialogueTurn;
+  request: string;
+  /** Several handoffs can ask for it again. One at a time tries to start it, until one has. */
+  attempt?: Promise<void>;
+  isStarted?: true;
+};
+/** `isWanted` goes by all that they have said up to `read`, which is what came after the handoff. */
+type Retry = NonNullable<TurnIntentRequest["interrupted"]> & {
+  of: InterruptedJob;
+  isWanted: boolean;
+  read: string;
+};
 /** What the judge is to be asked about a turn. Only `judge` hears the answers. */
 type TurnToJudge = Omit<TurnIntentRequest, "hiddenReply" | "onAsksNoState" | "stoppable"> & {
   hiddenReply?: { before?: string };
@@ -7247,10 +7257,6 @@ export class OpenAiLiveGateway {
     if (turn.attempt !== attempt) return judged;
     Object.assign(turn, heard);
     const intent = this.settleStop(call, turn, input, judged);
-    turn.retry =
-      answer?.reply?.choice === "retry" && isGoAhead(answer.reply) && intent === "delegate"
-        ? input.interrupted
-        : undefined;
     turn.isLasting = isLasting || undefined;
     if (isLasting) call.unsaved.replacedIn ??= turn;
     else if (call.unsaved.replacedIn === turn) call.unsaved.replacedIn = undefined;
@@ -7814,16 +7820,24 @@ export class OpenAiLiveGateway {
       input.interrupted = { request: interrupted.request, stop: interrupted.stop.text, reply };
     }
     let offeredScreen: DialogueTurn["offeredScreen"];
+    const { attempt } = turn;
     const judge = async () => {
+      let answer: TurnAnswer | undefined;
       const intent = await this.judge(call, turn, {
         ...input,
+        onAnswer: (given) => void (answer = given),
         onOfferedScreen: (about) => void (offeredScreen = about),
       });
-      if (!turn.retry || !interrupted) return intent;
-      turn.retryOf = interrupted;
-      if (await this.isStillWanted(call, turn, turn.retry)) return intent;
+      if (turn.attempt !== attempt) return intent;
       turn.retry = undefined;
-      return "none";
+      if (!interrupted || !input.interrupted || this.isForgotten(call, turn)) return intent;
+      const { reply } = answer ?? {};
+      const isWanted = intent === "delegate" && reply?.choice === "retry" && isGoAhead(reply);
+      // If they have said more since, that decides, even if these words were no work.
+      const isNoWork = intent === "none" || intent === "offer";
+      if (!isWanted && !(isNoWork && this.saidSince(call, turn))) return intent;
+      turn.retry = { ...input.interrupted, of: interrupted, isWanted, read: "" };
+      return "delegate";
     };
     const speech = turn.desktopSpeech;
     if (!speech || (call.desktopSpeech !== speech && !speech.judgment))
@@ -7846,40 +7860,42 @@ export class OpenAiLiveGateway {
     }
   }
 
+  /** What they have said after a turn, up to now. */
+  private saidSince(call: ActiveCall, turn: DialogueTurn): string {
+    const dialogue = this.saidSoFar(call);
+    return dialogue
+      .slice(dialogue.indexOf(turn) + 1)
+      .flatMap(({ role, text }) => (role === "user" ? [text] : []))
+      .join("\n");
+  }
+
+  /** Nothing is left to find out that could still change whether this turn starts it. */
+  private isRetrySettled(call: ActiveCall, turn: DialogueTurn): boolean {
+    if (!turn.retry) return true;
+    const { of: job, read } = turn.retry;
+    if (job.attempt) return false;
+    return job.isStarted || this.isForgotten(call, turn) || this.saidSince(call, turn) === read;
+  }
+
   /**
-   * Whether they still want what a stop left unfinished. The verdict on the handoff can take long, and
-   * what they have said since is not in it.
+   * A verdict can take long, and what they have said since is not in it. It is only asked whether they
+   * still want this, since their last words can ask for other work as well.
    */
-  private async isStillWanted(
-    call: ActiveCall,
-    turn: DialogueTurn,
-    { request, stop }: NonNullable<DialogueTurn["retry"]>,
-  ): Promise<boolean> {
-    let read = "";
-    for (;;) {
-      // Another start can be this request.
-      await call.starting;
-      if (this.isForgotten(call, turn)) return false;
-      const dialogue = this.saidSoFar(call);
-      const since = dialogue
-        .slice(dialogue.indexOf(turn) + 1)
-        .flatMap(({ role, text }) => (role === "user" ? [text] : []))
-        .join("\n");
-      if (since === read || turn.retryOf?.isStarted) return true;
-      read = since;
-      const kept = this.keptFor(call);
-      let reply: TurnAnswer["reply"];
-      await this.judgeOnce(call, turn, {
-        dialogue,
-        // What she said is in the dialogue, ahead of their last words.
-        interrupted: { request, stop, reply: "" },
-        askIfAsked: true,
-        signal: this.untilReset(call.voiceSessionId),
-        ...(kept && { kept }),
-        onAnswer: (answer) => void (reply = answer?.reply),
-      });
-      if (reply?.choice !== "retry" || !isGoAhead(reply)) return false;
-    }
+  private async readRetry(call: ActiveCall, turn: DialogueTurn, retry: Retry): Promise<void> {
+    await retry.of.attempt;
+    if (this.isRetrySettled(call, turn)) return;
+    retry.read = this.saidSince(call, turn);
+    const kept = this.keptFor(call);
+    const { request, stop } = retry;
+    const intent = await this.judgeOnce(call, turn, {
+      dialogue: this.saidSoFar(call),
+      // What she said is in the dialogue, ahead of their last words.
+      interrupted: { request, stop, reply: "" },
+      onlyInterrupted: true,
+      signal: this.untilReset(call.voiceSessionId),
+      ...(kept && { kept }),
+    });
+    retry.isWanted = intent === "delegate";
   }
 
   /** Without Computer Use, work on the Mac is ordinary work. */
@@ -8540,8 +8556,7 @@ export class OpenAiLiveGateway {
             return;
           }
           if (!running) {
-            if (intent === "steer")
-              return await this.handOver(call, request.turn, delegationId, folded);
+            if (intent === "steer") return await this.handOver(call, request, delegationId, folded);
             this.recordRoute(request.turn, "no_handoff", "conversation");
             return;
           }
@@ -8605,15 +8620,10 @@ export class OpenAiLiveGateway {
             (call.connected && call.socket) ||
             waiting.waitingTask?.state === "offered")
         ) {
-          const held = this.answerYourself(call, request.turn, request, intent === "offer");
-          this.recordRoute(request.turn, intent === "offer" ? "NOT_ASKED" : "NOT_WORK", "withheld");
-          call.heldBack.set(request.turn, held);
-          for (const id of [delegationId, ...folded]) this.tell(call, id, held);
-          if (!request.turn.backgroundChecked)
-            void this.checkBackground(call, dialogue, { turn: request.turn });
+          this.holdBack(call, request, [delegationId, ...folded], intent === "offer");
           return;
         }
-        return await this.handOver(call, request.turn, delegationId, folded);
+        return await this.handOver(call, request, delegationId, folded);
       }
       // A Reset came while something was awaited above. The next delegation is not for these words.
       if (this.isForgotten(call, request.turn)) return;
@@ -8817,28 +8827,59 @@ export class OpenAiLiveGateway {
     this.emitHangupCall(call, turn, delegationId, reasonOverride);
   }
 
+  /** What she handed over is no work, or they have not asked for it yet. */
+  private holdBack(call: ActiveCall, request: Request, ids: string[], isOffer = false): void {
+    const { turn, context } = request;
+    const held = this.answerYourself(call, turn, request, isOffer);
+    this.recordRoute(turn, isOffer ? "NOT_ASKED" : "NOT_WORK", "withheld");
+    call.heldBack.set(turn, held);
+    for (const id of ids) this.tell(call, id, held);
+    if (turn.backgroundChecked) return;
+    void this.checkBackground(call, [...context, { role: "user", text: turn.text }], { turn });
+  }
+
   /** Adds her words to the work that runs, or starts some. */
   private async handOver(
+    call: ActiveCall,
+    request: Request,
+    delegationId: string | undefined,
+    folded: string[],
+  ): Promise<void> {
+    const { turn } = request;
+    const { retry } = turn;
+    call.claimed.add(turn);
+    // Work another turn started while this one was judged: wait until it is visible, with
+    // nothing awaited between that check and starting work, so one start never races another.
+    let starting;
+    do {
+      if (retry) await this.readRetry(call, turn, retry);
+      await (starting = call.starting);
+    } while (starting !== call.starting || !this.isRetrySettled(call, turn));
+    // What a call has not acted on is judged again as it ends. Her stop was, so the rest goes on.
+    if (call.closed && !turn.isHandled) return;
+    if (retry && !retry.of.isStarted && (!retry.isWanted || this.isForgotten(call, turn))) {
+      turn.retry = undefined;
+      this.holdBack(call, request, delegationId ? [delegationId, ...folded] : folded);
+      return;
+    }
+    this.promoteNonVisualTurn(call, turn);
+    if (retry?.of.isStarted) {
+      this.recordRoute(turn, "no_handoff", "conversation");
+      for (const id of [delegationId, ...folded]) if (id) this.fold(call, id, turn);
+      return;
+    }
+    const start = this.startWork(call, turn, delegationId, folded);
+    if (!retry) return start;
+    return (retry.of.attempt = start.finally(() => (retry.of.attempt = undefined)));
+  }
+
+  private startWork(
     call: ActiveCall,
     turn: DialogueTurn,
     delegationId: string | undefined,
     folded: string[],
   ): Promise<void> {
-    call.claimed.add(turn);
-    // Work another turn started while this one was judged: wait until it is visible, with
-    // nothing awaited between that check and starting work, so one start never races another.
-    let starting;
-    do await (starting = call.starting);
-    while (starting !== call.starting);
-    // What a call has not acted on is judged again as it ends. Her stop was, so the rest goes on.
-    if (call.closed && !turn.isHandled) return;
-    this.promoteNonVisualTurn(call, turn);
     const { retry } = turn;
-    if (retry && turn.retryOf?.isStarted) {
-      this.recordRoute(turn, "no_handoff", "conversation");
-      for (const id of [delegationId, ...folded]) if (id) this.fold(call, id, turn);
-      return;
-    }
     const instruction = retry ? [retry.request, retry.stop, turn.text].join("\n") : turn.text;
     if (this.opts.activeTask?.(call.voiceSessionId) === undefined) {
       const promised = retry?.reply
@@ -8894,8 +8935,7 @@ export class OpenAiLiveGateway {
         if (delegationId) for (const id of [delegationId, ...folded]) this.tell(call, id, note);
         return;
       }
-      if (hasStop(request.turn))
-        return await this.handOver(call, request.turn, delegationId, folded);
+      if (hasStop(request.turn)) return await this.handOver(call, request, delegationId, folded);
       if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
         this.recordRoute(request.turn, "active_task", "withheld");
         this.hold(call, request.turn);
@@ -10565,8 +10605,9 @@ export class OpenAiLiveGateway {
     });
     if (name === "delegate_to_operator") call.starting = sent.then(noop, noop);
     const accepted = () => {
-      if (source?.retry && source.retryOf) source.retryOf.isStarted = true;
-      if (isRequest && call.interrupted === interrupted) call.interrupted = undefined;
+      if (source?.retry) source.retry.of.isStarted = true;
+      if ((isRequest || source?.retry) && call.interrupted === interrupted)
+        call.interrupted = undefined;
     };
     try {
       await sent;

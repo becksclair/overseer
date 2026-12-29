@@ -6,11 +6,7 @@
  *   OVERSEER_VOICE_PURPOSE="<why>" bun scripts/second-try-eval.ts [--verbose]
  */
 import { parseArgs } from "node:util";
-import {
-  isGoAhead,
-  type TurnAnswer,
-  type TurnIntentRequest,
-} from "../packages/provider-openai/src/intent.ts";
+import type { TurnAnswer, TurnIntentRequest } from "../packages/provider-openai/src/intent.ts";
 import { countedClassifier } from "./kept-answers.ts";
 
 /** What stopped it, what the owner says last, and what she says as she hands it over again. */
@@ -218,7 +214,7 @@ const SET: readonly Asked[] = [
 
 /**
  * What they say while the verdict on the handoff is on its way. It is asked again then, with her own
- * words ahead of theirs.
+ * words ahead of theirs, and only whether they still want it: some of it asks for other work too.
  */
 const SINCE: readonly {
   readonly request: string;
@@ -234,23 +230,44 @@ const SINCE: readonly {
       "Thanks.",
       "And now she wants dinner.",
       "Mm, blue or green?",
+      "Also check the weather.",
+      "And remind me at six to feed her.",
+      "Oh, and what's on my calendar tomorrow?",
+      "Could you find me a recipe for lentil soup too?",
     ],
     calledOff: [
       "Actually don't bother, I've found it.",
       "Oh, leave the shop, I'll go tomorrow.",
       "No need, it's on the door here.",
       "Ah, it's Sunday, isn't it. Never mind.",
+      "Check the weather instead.",
+      "Skip the shop. Remind me at six to feed her.",
+      "I'd rather know what's on my calendar tomorrow, the shop can wait.",
+      "Never mind paper, find me a recipe for lentil soup.",
     ],
   },
   {
     request: "Mírame a qué hora cierra hoy la papelería, anda.",
     said: ["Espera, el gato.", "Ya se ha bajado.", "Bien. La papelería, entonces."],
-    wanted: ["Mírala, qué digna.", "Gracias.", "Y ahora quiere cenar.", "Mm, ¿azul o verde?"],
+    wanted: [
+      "Mírala, qué digna.",
+      "Gracias.",
+      "Y ahora quiere cenar.",
+      "Mm, ¿azul o verde?",
+      "Mira también qué tiempo hace.",
+      "Y avísame a las seis para darle de cenar.",
+      "Ah, ¿y qué tengo mañana en la agenda?",
+      "¿Me buscas también una receta de lentejas?",
+    ],
     calledOff: [
       "Ah, déjalo, que ya lo he encontrado.",
       "Bueno, la papelería ya mañana.",
       "No hace falta, lo pone aquí en la puerta.",
       "Uy, que es domingo. Nada, nada.",
+      "Mejor mírame qué tiempo hace.",
+      "Deja la papelería. Avísame a las seis para darle de cenar.",
+      "Prefiero saber qué tengo mañana en la agenda, la papelería puede esperar.",
+      "Olvida el papel y búscame una receta de lentejas.",
     ],
   },
 ];
@@ -291,22 +308,21 @@ const since = await Promise.all(
     [wanted, calledOff].flatMap((group) =>
       group.map(async (later) => {
         let reply: TurnAnswer["reply"];
-        await classify({
+        const intent = await classify({
           dialogue: [
             ...[request, stop, last].map((text) => ({ role: "user" as const, text })),
             { role: "assistant", text: hers },
             { role: "user", text: later },
           ],
           interrupted: { request, stop, reply: "" },
-          askIfAsked: true,
+          onlyInterrupted: true,
           onAnswer: (answer) => void (reply = answer?.reply),
         });
-        const isRetry = reply?.choice === "retry" && isGoAhead(reply);
         const line = `${reply?.choice} ${reply?.confidence.toFixed(2)} | ${later}`;
         return {
           set: "asked again",
           isWanted: group === wanted,
-          starts: isRetry ? "it" : "nothing",
+          starts: intent === "delegate" ? "it" : "nothing",
           line,
         };
       }),

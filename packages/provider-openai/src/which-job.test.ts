@@ -35,6 +35,12 @@ const FERNS: OpenWork = {
   job: { id: "ferns", request: "Look up how to water the ferns", isCalls: true },
   sources: [],
 };
+const CALLS_OWN: OpenWork = {
+  what: "Check the weather",
+  state: "running",
+  job: { id: "weather", request: "Check the weather", isCalls: true },
+  sources: [],
+};
 const CAT: OpenWork = {
   what: "Find a sitter for the cat",
   state: "running",
@@ -460,7 +466,10 @@ describe("several requests in one job", () => {
     const withdrawn = { intent: ["none"], reply: ["other"] } satisfies Verdicts;
 
     /** She hands it over again as "again". The verdict on that comes with `isRead`. */
-    const handedOver = async (options: Partial<LiveGatewayOptions> = {}) => {
+    const handedOver = async (
+      options: Partial<LiveGatewayOptions> = {},
+      verdict: Verdicts = wanted,
+    ) => {
       const open: OpenWork[] = [];
       const c = await call(open, options);
       await c.hears(request, { intent: ["delegate"] }, "first");
@@ -476,11 +485,11 @@ describe("several requests in one job", () => {
         sources: [],
       });
       const { promise: after, resolve: isRead } = Promise.withResolvers<void>();
-      c.say("She's off the table.", { ...wanted, after });
+      c.say("She's off the table.", { ...verdict, after });
       c.sheSays("Good. Ferry times, then.");
       await c.handsOver("again");
       const before = c.calls.length;
-      return { ...c, open, isRead, started: () => c.calls.slice(before) };
+      return { ...c, open, after, isRead, started: () => c.calls.slice(before) };
     };
     const lastRead = ({ asked }: Awaited<ReturnType<typeof handedOver>>) =>
       asked.findLast(({ names }) => names.includes("reply"))!.input;
@@ -535,6 +544,72 @@ describe("several requests in one job", () => {
       // Nothing of hers stays open.
       expect(c.given("again")).toHaveLength(1);
       expect(c.given("second").join()).toContain("The ferry leaves at nine.");
+    });
+
+    test.each([
+      ["still runs", "steer_operator"],
+      ["is over already", "delegate_to_operator"],
+    ] as const)("it starts beside what else they ask for, if that %s", async (state, name) => {
+      const c = await handedOver({
+        onFunctionCall: async ({ providerCallId }) => {
+          if (state === "still runs" && providerCallId === "weather") c.open.push(CALLS_OWN);
+        },
+      });
+      const words = "Also check the weather.";
+      await c.hears(words, { intent: ["delegate"], reply: ["retry"] }, "weather");
+      c.isRead();
+      await Bun.sleep(4_000);
+      expect(c.started()).toMatchObject([
+        { name: "delegate_to_operator", providerCallId: "weather", instruction: words },
+        { name, providerCallId: "again" },
+      ]);
+      expect(c.started()[1]!.instruction).toContain(request);
+    });
+
+    test.each([
+      ["takes it", 1],
+      ["does not get it", 2],
+    ])("two handoffs add it once to other work, if that %s", async (state, times) => {
+      const { promise: answered, resolve: answer } = Promise.withResolvers<void>();
+      const c = await handedOver({
+        onFunctionCall: async ({ name }) => {
+          if (name !== "steer_operator") return;
+          const isFirst = c.started().length === 1;
+          await answered;
+          if (isFirst && state === "does not get it") throw new Error("Worker unavailable");
+        },
+      });
+      c.say("So, where were we?", { ...wanted, after: c.after });
+      await c.handsOver("second");
+      c.open.push(CALLS_OWN);
+      c.isRead();
+      await Bun.sleep(4_000);
+      expect(c.started()).toMatchObject([{ name: "steer_operator" }]);
+      answer();
+      await Bun.sleep(4_000);
+      expect(c.started().map(({ name }) => name)).toEqual(Array(times).fill("steer_operator"));
+      for (const { instruction } of c.started()) expect(instruction).toContain(request);
+      expect(new Set(c.started().map((started) => started.providerCallId)).size).toBe(times);
+    });
+
+    test.each([
+      ["called it off", wanted],
+      ["went on about something else", withdrawn],
+    ])("it starts if they %s and then want it after all", async (_, verdict) => {
+      const c = await handedOver({}, verdict);
+      const { promise: after, resolve: isReadToo } = Promise.withResolvers<void>();
+      await c.hears("Actually don't bother.", { ...withdrawn, after });
+      c.isRead();
+      await Bun.sleep(4_000);
+      expect(c.started()).toEqual([]);
+      const words = "No, do look it up.";
+      await c.hears(words, wanted);
+      isReadToo();
+      await Bun.sleep(4_000);
+      expect(c.started()).toMatchObject([
+        { name: "delegate_to_operator", providerCallId: "again" },
+      ]);
+      expect(lastRead(c)).toContain(words);
     });
   });
 });
