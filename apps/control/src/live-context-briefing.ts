@@ -29,6 +29,7 @@ import {
   isKnownOf,
   isOwners,
   isWhole,
+  openInNow,
   statedBy,
   type AmbientItem,
   type AmbientOutcome,
@@ -56,7 +57,7 @@ import type { SessionPlan } from "@overseer/protocol";
 import type { WorkGraphSnapshot } from "./work-graph.ts";
 
 /** UTF-8 budget for ambient context, independent of the standing owner card. */
-export const MAX_OWNER_BRIEFING_BYTES = 9_800;
+export const MAX_OWNER_BRIEFING_BYTES = 9_920;
 export const DEFAULT_PRECONNECT_BUDGET_MS = 750;
 /** Nothing waits for a slow source, so this only stops a read that will never finish. */
 export const READ_TIMEOUT_MS = 20_000;
@@ -662,7 +663,8 @@ function takeEntriesWithinBytes(
     kept.push({ ...entry, text: trimmed });
     bytes += cost;
   }
-  return kept;
+  // A heading says nothing without what it stands over.
+  return kept.slice(0, kept.findLastIndex(({ source }) => source) + 1);
 }
 
 /**
@@ -1613,13 +1615,7 @@ export class LiveContextBriefingBuilder {
             ...lines("threads", false),
             ...lines("work"),
           ]),
-          // Without its source the list reads as all that Bex is waiting for.
-          ...group(
-            isEs
-              ? "Lo que Bex tiene abierto, solo según su lista Now. Nadie ha buscado en WhatsApp ni en el correo si hay algo más:"
-              : "What Bex has open, from the Now list alone. Nobody has searched WhatsApp or mail for more:",
-            lines("now", false),
-          ),
+          ...group(`${openInNow[locale]}:`, lines("now", false)),
           ...group(
             isEs
               ? "Recordatorios posteriores / recados menores:"
@@ -1627,7 +1623,7 @@ export class LiveContextBriefingBuilder {
             lines("reminders", false),
           ),
         ],
-        2_600,
+        2_720,
       ),
     ].filter((entries) => entries !== undefined);
     const body: BriefingLine[] = sections.length
@@ -2055,9 +2051,6 @@ function wrapOwnerBriefing(
     text: entry.text.replaceAll(/>{3,}/gu, ">").replaceAll(/<{3,}/gu, "<"),
   }));
   const keptEntries = takeEntriesWithinBytes(sanitized, room, { preserveBlankLines: true });
-  while (keptEntries.length > 0 && keptEntries[keptEntries.length - 1]!.text === "") {
-    keptEntries.pop();
-  }
   return {
     instructionsBlock: `${lead}${keptEntries.map((entry) => entry.text).join("\n")}${footer}`,
     keptEntries,

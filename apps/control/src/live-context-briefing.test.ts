@@ -56,6 +56,8 @@ const profile = (refresh: () => Promise<OwnerCardRefresh>, ...facts: string[]) =
   const entries = generated(...facts);
   return { current: () => entries, refresh };
 };
+const reviewsOf = (length: number) =>
+  Array.from({ length: 18 }, (_, at) => `${at} `.padEnd(length, "x"));
 const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
 const after = <T>(ms: number, value: T) =>
   new Promise<T>((resolve) => {
@@ -613,28 +615,67 @@ profile>>>`,
     expect(sent).toEqual([]);
   });
 
-  test.each([
-    ["en", "Waiting on Bex", "from the Now list alone"],
-    ["es-ES", "Esperando por Bex", "solo según su lista Now"],
-  ] as const)(
-    "what Bex waits for is not what waits on Bex, and names its source, in %s",
-    async (locale, onBex, reach) => {
-      const fixture = liveContextFixtureSchema.parse({
-        nowIso: "2026-12-19T08:45:00.000Z",
-        nowMdText:
-          "## Needs review\n- Check the release notes\n## Waiting\n- The framer, to name a pickup day",
-      });
-      const builder = new LiveContextBriefingBuilder({ fixture });
-      const { instructionsBlock } = await builder.prepareOwnerBriefing({
-        sessionId: "waiting",
-        locale,
-      });
-      const lines = instructionsBlock!.split("\n");
+  describe.each([
+    ["en", "Waiting on Bex", "as last read. That list does not cover WhatsApp or mail", 95],
+    [
+      "es-ES",
+      "Esperando por Bex",
+      "la última lectura de su lista Now. Esa lista no cubre WhatsApp ni el correo",
+      91,
+    ],
+  ] as const)("the open items of Now, in %s", (locale, onBex, reach, longest) => {
+    const framer = "- [Waiting] The framer, to name a pickup day";
+    const started = (reviews: string[]) =>
+      startCall(
+        new LiveContextBriefingBuilder({
+          fixture: liveContextFixtureSchema.parse({
+            nowIso: "2026-12-19T08:45:00.000Z",
+            nowMdText: [
+              "## Needs review",
+              ...reviews.map((text) => `- ${text}`),
+              "## Waiting",
+              "- The framer, to name a pickup day",
+            ].join("\n"),
+          }),
+        }),
+        { locale },
+      );
+
+    test("are not what waits on Bex, and say that they are not all there is", async () => {
+      const { briefing } = await started(["Check the release notes"]);
+      const lines = briefing.instructionsBlock!.split("\n");
       const over = (text: string) => lines[lines.indexOf(text) - 1];
       expect(over("- [Needs review] Check the release notes")).toStartWith(onBex);
-      expect(over("- [Waiting] The framer, to name a pickup day")).toContain(reach);
-    },
-  );
+      expect(over(framer)).toContain(reach);
+    });
+
+    test("stay under their heading, however full the notes are", async () => {
+      let [inNotes, later] = [0, 0];
+      for (let length = longest - 10; length < longest + 20; length++) {
+        const { briefing, sent } = await started(reviewsOf(length));
+        const lines = briefing.instructionsBlock!.split("\n");
+        const at = lines.indexOf(framer);
+        // The heading comes with its item or not at all, and what comes later says the same.
+        expect(lines.filter((line) => line.includes(reach))).toHaveLength(at < 0 ? 0 : 1);
+        if (at >= 0) {
+          expect(lines[at - 1]).toContain(reach);
+          inNotes++;
+          continue;
+        }
+        const message = sent.find(({ brief }) => brief.includes("The framer"))!.brief;
+        expect(message).toContain(reach);
+        later++;
+      }
+      expect(inNotes).toBeGreaterThan(0);
+      expect(later).toBeGreaterThan(0);
+    });
+
+    test("cost no item its place by the length of their heading", async () => {
+      // Under the short heading that they had before, these just fitted.
+      const { briefing } = await started(reviewsOf(longest));
+      expect(briefing.instructionsBlock).toContain(framer);
+    });
+  });
 
   test("the greeting names an open loop only if it is known to be the owner's own", async () => {
     const episode = { ...recapOf("lisbon", "Bex asked for a train."), openLoops: ["Pay Morgan"] };
