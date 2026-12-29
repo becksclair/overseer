@@ -4,7 +4,7 @@
  */
 import type { Database } from "bun:sqlite";
 import { isParkedQuestionId, type ObjectiveState, type PhoneErrandState } from "@overseer/protocol";
-import { awaitsCodingEnd, isCodingAsking } from "./coding-ends.ts";
+import { awaitsCodingEnd, codingQuestions, isCodingAsking, questionText } from "./coding-ends.ts";
 import { openTaskRequest } from "./ledger-projections.ts";
 import type { TaskDispatchState } from "./ledger.ts";
 import { ASKED_BY_CALLER, tableExists } from "./main-conversation.ts";
@@ -328,6 +328,31 @@ function readObjective(database: Database, id: string): WorkRecord | undefined {
     endedAt: row.endedAt,
   };
   return { at: row.createdAt, sessionId: row.askedIn ?? undefined, state, endedAt };
+}
+
+/** What this needs to know from the owner now, if it asks that in words and not with a card. */
+export function questionOf(database: Database, work: Work): string | undefined {
+  switch (work.kind) {
+    case "task": {
+      const event = openTaskRequest(database, work.sessionId, work.id)?.event;
+      return event?.type === "TaskQuestion" ? event.payload.prompt : undefined;
+    }
+    case "coding":
+      return codingQuestions(database, work.id).map(questionText).join("\n\n");
+    case "objective": {
+      const goal = database
+        .query<{ text: string | null; mergedInto: string | null }, [string]>(`
+          SELECT body ->> '$.mergedInto' AS mergedInto, CASE WHEN body ->> '$.waitingFor.kind' = 'owner'
+            THEN body ->> '$.waitingFor.text' END AS text
+          FROM objectives WHERE objective_id = ?
+        `)
+        .get(work.id);
+      // The work of one that was merged goes on in the other.
+      return goal?.mergedInto
+        ? questionOf(database, { kind: "objective", id: goal.mergedInto })
+        : (goal?.text ?? undefined);
+    }
+  }
 }
 
 /** Those that take an answer of the owner's wait for one, also after a call that settled only a part. */

@@ -865,6 +865,8 @@ export type ControlServiceOptions = {
   onPluginApproval?: (change: PluginApprovalChange) => void;
   /** Hears what a tool has verifiably saved, changed or removed, while its request goes on. */
   onWorkDone?: (done: WorkDone) => void;
+  /** A reminder was set, changed or called off, or went off. */
+  onRemindersMoved?: () => void;
   /** Such cards wait, and another device may show them or no longer show them by now. */
   onCardsMoved?: (waiting: readonly PluginApprovalChange[]) => void;
   /** How far word of such a card has got on the call that is up. */
@@ -1063,7 +1065,7 @@ export type ControlServiceOptions = {
   /** The owner chose whether she may write to them unasked. */
   onOwnWritingChanged?: () => void;
   /** A card appeared, was answered or is gone. */
-  onCardsChanged?: () => void;
+  onCardsChanged?: (sessionId: string) => void;
   onSettingsChanged?: (affectedSessionIds?: readonly string[]) => void | Promise<void>;
   onAndroidDeviceRevoked?: (
     deviceId: string,
@@ -2163,7 +2165,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         options.onError?.(error);
       }
     },
-    onSettled: () => routines.drain(),
+    onSettled: () => {
+      routines.drain();
+      options.onRemindersMoved?.();
+    },
     onError: options.onError,
   });
   function targetFor(session: ReturnType<Ledger["actionSession"]>, requireActionProvider = true) {
@@ -2725,10 +2730,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
   function cardsMoved(sessionId: string): void {
     conversationFeed?.cards(sessionId);
     cardAlerts.changed(sessionId);
-    options.onCardsChanged?.();
+    options.onCardsChanged?.(sessionId);
   }
   const showsTask = (sessionId: string, taskId: string) =>
     options.conversation?.showsTask(NO_DEVICE, sessionId, taskId);
+  const shownCalls = (auth: AuthPrincipal, sessionId: string, calls: SessionCall[]) =>
+    options.conversation?.shownCalls(readerOf(auth), sessionId, calls) ?? calls;
   const phonesToWake = () =>
     options.phoneInboxPush ? alertedPhones().filter(({ token }) => token) : [];
   const cardAlerts = new CardAlerts({
@@ -7012,7 +7019,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
               connectionEpoch: epoch,
             });
             // Before the replay, so that a client knows which turns a card stands for.
-            for (const call of options.sessionCalls?.(init.sessionId) ?? [])
+            for (const call of shownCalls(
+              data.principal,
+              init.sessionId,
+              options.sessionCalls?.(init.sessionId) ?? [],
+            ))
               socket.send(sessionCallMessage(init.sessionId, call));
             const replay =
               init.mode === "resume" ? ledger.replay(init.sessionId, init.afterSequence) : null;
@@ -10127,7 +10138,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (data.sessionId !== sessionId || data.epoch !== epoch) continue;
         if ((socket as any).readyState !== 1) continue;
         try {
-          (socket as any).send(sessionCallMessage(sessionId, call));
+          for (const shown of shownCalls(data.principal, sessionId, [call]))
+            (socket as any).send(sessionCallMessage(sessionId, shown));
         } catch {
           // A socket closing concurrently must not interrupt remaining broadcasts.
         }

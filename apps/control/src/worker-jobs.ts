@@ -1,10 +1,11 @@
 import type { CodingQuestion } from "@overseer/t3-operator";
 import type { Database } from "bun:sqlite";
-import { awaitCodingEnd, awaited, awaitsCodingEnd } from "./coding-ends.ts";
+import { awaitCodingEnd, awaited, awaitsCodingEnd, questionText } from "./coding-ends.ts";
 import { itemAlert } from "./job-alerts.ts";
 import { saveJobItem } from "./job-items.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import type { Ledger } from "./ledger.ts";
+import { recordChanged } from "./request-changes.ts";
 import type { WorkEnd } from "./request-work.ts";
 import { noteEnd } from "./requests.ts";
 import { settleDelivery, tableExists } from "./main-conversation.ts";
@@ -226,15 +227,7 @@ export function saveCodingQuestion(ledger: Ledger, job: StartedJob, question: Co
       sessionId: job.session_id,
       dedupeKey: key,
       title: "A coding job has a question",
-      text:
-        [
-          question.prompt,
-          ...(question.questions ?? []).map((q) =>
-            [q.question, ...(q.options ?? []).map((o) => o.label)].join("\n"),
-          ),
-        ]
-          .filter(Boolean)
-          .join("\n") || content,
+      text: questionText(question) || content,
       status: "needs_decision",
       priority: "normal",
     });
@@ -242,6 +235,7 @@ export function saveCodingQuestion(ledger: Ledger, job: StartedJob, question: Co
       "INSERT OR IGNORE INTO job_alerts (task_id,session_id,created_at) VALUES (?,?,?)",
       [itemAlert(key), job.session_id, new Date().toISOString()],
     );
+    recordChanged(database, { kind: "coding", id: job.job_id });
     return true;
   })();
 }
@@ -291,6 +285,7 @@ export function closeCodingQuestions(
       const item = phoneErrands.unreadInboxItem(key);
       if (item) phoneErrands.markInboxItemReviewed(item.itemId, "read");
     }
+    recordChanged(database, { kind: "coding", id: jobId });
   });
 }
 

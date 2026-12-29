@@ -138,6 +138,44 @@ test("all that comes of a call is one message, also while the next one is up", a
   for (const found of ["The tide is high", "The wind is low"]) expect(told()[0]).toContain(found);
 });
 
+/** Gives the only helper this to do as well, and does not wait for it. */
+const hasToo = (work: Awaited<ReturnType<typeof startTypedWork>>, message: string) => () => {
+  const { id } = work.ledger.database
+    .query<{ id: string }, []>("SELECT agent_id AS id FROM brain_subagents")
+    .get()!;
+  return ["send_input", { target: id, message, wait: false }] satisfies Call;
+};
+/** How often each of these stands in what the owner was told. */
+const timesIn = (told: readonly string[], found: readonly string[]) =>
+  found.map((one) => told.join("\n").split(one).length - 1);
+
+test("a helper used for two requests of a call has the result of each told once", async () => {
+  const { work, rings, told } = await setup();
+  const call = await rings("inbound");
+  await call.ask("They want the tide.", [has("remember The tide is high")]);
+  await until(() => areDone(work));
+  await call.ask("They want the wind.", [hasToo(work, "remember The wind is low")]);
+  await until(() => work.notes.length === 2 && areDone(work));
+  await call.hangUp();
+  await until(() => told().length > 0);
+  expect(told()).toHaveLength(1);
+  expect(timesIn(told(), ["The tide is high", "The wind is low"])).toEqual([1, 1]);
+});
+
+test("what the call had for its answer is not told again once its helper did something else", async () => {
+  const { work, rings, told } = await setup();
+  const call = await rings("inbound");
+  const tide = { task_name: "Tide", message: "remember The tide is high", plugins: ["messenger"] };
+  await call.ask("They want the tide.", [["spawn_agent", { ...tide, wait: true }]]);
+  await until(() => areDone(work));
+  await call.ask("They want the wind.", [hasToo(work, "remember The wind is low")]);
+  await until(() => work.notes.length === 2 && areDone(work));
+  await call.hangUp();
+  await until(() => told().length > 0);
+  expect(told()).toHaveLength(1);
+  expect(timesIn(told(), ["The tide is high", "The wind is low"])).toEqual([0, 1]);
+});
+
 test("a helper that was to read still only reads for the call once they have hung up", async () => {
   const { work, rings } = await setup();
   const call = await rings("inbound");

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import { RULES_NOTE_BYTES, type Sources } from "@overseer/protocol";
 import { limitCall } from "./call-limits.ts";
 import { CallEpisodeStore } from "./call-episodes.ts";
@@ -24,7 +24,7 @@ import {
 import { clockIn } from "./owner-clock.ts";
 import {
   describeRemovals,
-  describeSaid,
+  describeCovered,
   joinLate,
   listApprovals,
   MESSAGE_BYTES,
@@ -54,6 +54,11 @@ afterEach(() => {
   ledger.close();
   setSystemTime();
 });
+
+/** What stands beside a summary in the thread of the computer that covers all until now. */
+const besideSummary = ({ threadId = `${MAC}/1`, until = new Date(), canPeek = true } = {}) =>
+  describeCovered(ledger.database, threadId, until, clockIn("Europe/Madrid"), () => canPeek);
+const handleIn = (text: string) => /said_\w+/u.exec(text)![0];
 
 const minutes = (count: number) => setSystemTime(Date.now() + count * 60_000);
 /** A typed request with its answer, and what the answer drew on. */
@@ -321,8 +326,7 @@ describe("a rule that the owner removed in Settings", () => {
     minutes(1);
     removeOne();
     mac.ask();
-    const beside = describeSaid(mac.marks, "Europe/Madrid")!;
-    const [handle] = beside.match(/said_\w+/u)!;
+    const handle = handleIn(besideSummary()!);
     const opened = openSaid(
       ledger.database,
       { sessionId: MAC, threadId: `${MAC}/1`, timeZone: "Europe/Madrid" },
@@ -1042,10 +1046,7 @@ describe("words of the owner that are not shown leave a sign", () => {
 
     const { text } = threadOf(MAC).ask()!;
     expect(text.split("\n").slice(3, -1)).toEqual(lines);
-    const handle = describeSaid(
-      [{ said: {}, times: { from: new Date().toISOString(), to: new Date().toISOString() } }],
-      "Europe/Madrid",
-    )!.match(/said_\w+/u)![0];
+    const handle = handleIn(besideSummary()!);
     expect(JSON.stringify(await pointerTools(ledger, MAC).peek(handle))).toContain(
       lines[0]!.slice("15:00 ".length),
     );
@@ -1201,8 +1202,7 @@ test.each([
 
   // A compaction right after that leaves one handle for all of it.
   record(MAC, "compaction", {});
-  const [all] = describeSaid(mac.marks, "Europe/Madrid")!.match(/said_\w+/u)!;
-  expect(await openAll(all)).toContain("Bring gloves.");
+  expect(await openAll(handleIn(besideSummary()!))).toContain("Bring gloves.");
 });
 
 test("hidden words that a prompt left out are told once if they may be told later", () => {
@@ -1779,14 +1779,126 @@ describe("size", () => {
     minutes(60);
     exchange(PHONE, "The lantern is green", "Noted.");
     mac.ask();
-    const text = describeSaid(mac.marks, "Europe/Madrid")!;
-    expect(text).toContain(
-      "from Fri, 20 Nov 2026, 15:00, to Fri, 20 Nov 2026, 16:00 (Europe/Madrid)",
-    );
-    const whole = await openAll(/said_\w+/.exec(text)![0]);
-    for (const thing of ["and ends with a heron", "The lantern is green"])
+    exchange(MAC, "The kettle is mine", "Noted here.");
+    const text = besideSummary()!;
+    expect(text).toContain("before Fri, 20 Nov 2026, 16:00 (Europe/Madrid)");
+    minutes(1);
+    exchange(MAC, "The thread still has this", "It does.");
+    const whole = await openAll(handleIn(text));
+    for (const thing of ["and ends with a heron", "The lantern is green", "The kettle is mine"])
       expect(whole).toContain(thing);
-    expect(describeSaid([], undefined)).toBeUndefined();
+    expect(whole).not.toContain("The thread still has this");
+    // What the thread itself had needs no other thread's reads.
+    expect(reads().filter((id) => id.includes(MAC))).toHaveLength(1);
+  });
+
+  test("nothing stands beside a summary where nothing can be opened", () => {
+    expect(besideSummary()).toBeDefined();
+    expect(besideSummary({ canPeek: false })).toBeUndefined();
+    // A thread of no session, also if its ID is that of one with something after it.
+    for (const threadId of ["nobody/1", `${MAC}x`, "/1"])
+      expect(besideSummary({ threadId })).toBeUndefined();
+    ledger.conversation.withhold(MAC);
+    expect(besideSummary()).toBeUndefined();
+  });
+
+  test("the handle beside a summary reaches the end of an answer that began before it", async () => {
+    const taskId = "kettle";
+    append(ledger, MAC, {
+      type: "TaskAccepted",
+      payload: { title: "Kettle", submission: { text: "Whose kettle is it?", attachments: [] } },
+      taskId,
+    });
+    minutes(1);
+    const until = new Date();
+    minutes(1);
+    append(ledger, MAC, {
+      type: "AssistantTurnFinal",
+      payload: { turnId: "kettle-turn", text: "The kettle is Anselm's." },
+      taskId,
+    });
+    append(ledger, MAC, {
+      type: "TaskCompleted",
+      payload: { summary: "The kettle is Anselm's." },
+      taskId,
+    });
+    minutes(1);
+    exchange(MAC, "The thread still has this", "It does.");
+    const whole = await openAll(handleIn(besideSummary({ until })!));
+    expect(whole).toContain("The kettle is Anselm's.");
+    expect(whole).not.toContain("The thread still has this");
+  });
+
+  test.each([
+    ["no time", "zzzzzzzzzzzz"],
+    ["the year 10000", Date.UTC(10_000, 0).toString(36)],
+  ])("a handle that begins at %s opens nothing", async (_, start) => {
+    exchange(MAC, "The kettle is mine", "Noted here.");
+    const end = (Date.now() + 60_000).toString(36);
+    const { peek } = pointerTools(ledger, MAC);
+    expect(await peek(`said_all_0_${end}`)).toMatchObject({ kind: "ok" });
+    expect(await peek(`said_all_${start}_${end}`)).toMatchObject({ kind: "denied" });
+  });
+
+  test("words are found however far back they were said, and reading goes on from there", async () => {
+    exchange(MAC, "The card says: seventy years and still cheating at dominoes.", "Kept.");
+    minutes(1);
+    exchange(MAC, "The plumber is called Anselm.", "Noted.");
+    for (let index = 0; index < 600; index += 1) {
+      minutes(1);
+      exchange(MAC, `The card game number ${index} was slow.`, "Next one.");
+    }
+    minutes(1);
+    const handle = handleIn(besideSummary()!);
+    const { peek } = pointerTools(ledger, MAC);
+    type Page = { excerpt: string; pointerId: string; earlier?: string; range: { to: number } };
+
+    const newest = (await peek(handle, "game number 590")) as Page;
+    expect(newest.pointerId).toBe(handle);
+    expect(newest.earlier).toStartWith("said_all_");
+
+    const found = (await peek(handle, "card dominoes seventy")) as Page;
+    expect(found.excerpt).toContain("seventy years and still cheating at dominoes");
+    expect(found.pointerId).not.toBe(handle);
+    expect(found.earlier).toBeUndefined();
+    const again = (await peek(found.pointerId, undefined, 0)) as Page;
+    expect(again.excerpt).toContain("seventy years and still cheating at dominoes");
+    expect(again.excerpt).toContain("Anselm");
+  });
+
+  test("what is withdrawn during a search is not shown", async () => {
+    for (let index = 0; index < 300; index += 1) {
+      exchange(MAC, `Something slow, number ${index}.`, "Next one.");
+      minutes(1);
+    }
+    exchange(PHONE, "The lantern code is 4417.", "Kept.");
+    minutes(1);
+    const handle = handleIn(besideSummary()!);
+    // One of the words is nowhere, so the search goes on after the page that has the others.
+    const search = () => pointerTools(ledger, MAC).peek(handle, "lantern code 4417 nowhere");
+    expect(JSON.stringify(await search())).toContain("The lantern code is 4417.");
+    const searching = search();
+    ledger.conversation.withhold(PHONE);
+    expect(JSON.stringify(await searching)).not.toContain("4417");
+  });
+
+  test("opening a handle does not compare every request with every end", async () => {
+    exchange(MAC, "The kettle is mine", "Noted here.");
+    const handle = `said_0_${(Date.now() + 60_000).toString(36)}`;
+    const queries = spyOn(ledger.database, "query");
+    await pointerTools(ledger, MAC).peek(handle);
+    const joins = queries.mock.calls
+      .map(([sql]) => sql)
+      .filter((sql) => sql.includes("session_events ended INDEXED BY session_events_type"));
+    queries.mockRestore();
+    expect(joins).toHaveLength(1);
+    const steps = ledger.database
+      .query<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${joins[0]}`)
+      .all()
+      .map(({ detail }) => detail)
+      .filter((detail) => /^(SCAN|SEARCH) (e|ended)\b/u.test(detail));
+    expect(steps[0]).toStartWith("SEARCH ended ");
+    expect(steps[1]).toMatch(/^SEARCH e .*event_type=\? AND <expr>=\?/u);
   });
 
   test("only the words that a page shows are recorded as read", async () => {

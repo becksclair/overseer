@@ -27,6 +27,7 @@ import {
   type WorkEnd,
   type WorkRecord,
 } from "./request-work.ts";
+import { requestsChanged } from "./request-changes.ts";
 import { readResults, type RequestResult } from "./request-results.ts";
 import type { Standing } from "./heard-on-call.ts";
 import { parseUses, type WorkerPlace } from "./worker-uses.ts";
@@ -75,7 +76,7 @@ export type MadeNow = { id: string; stands: boolean } & (
 export type LookedAt = { place: WorkerPlace; state: "reading" | "read" | "unread" };
 
 /** What the records do not know, as only the running daemon does. */
-type Live = {
+export type Live = {
   /** Whether a card of this task is up. None outlives the daemon that shows it. */
   isWaiting?: (sessionId: string, taskId: string) => boolean;
 };
@@ -143,14 +144,29 @@ export function migrateRequests(database: Database): void {
 /** A ledger whose move to the main conversation failed works on without the list, until one succeeds. */
 const hasList = (database: Database) => tableExists(database, "requests");
 
+/** A request with a note that was changed or deleted. */
+type Touched = { id: string };
+
 /**
  * Writes a note on the list, in the transaction of what it is about if there is one. That happened
  * whether or not the list knows of it, so a failure here must not undo it, and only costs the note.
+ * `write` returns the requests that it did more with than to add a note.
  */
-function add(database: Database, about: string, write: () => void): void {
+function add(database: Database, about: string, write: () => readonly Touched[] | void): void {
   const wasInside = database.inTransaction;
   try {
-    if (hasList(database)) inOneTransaction(database, write);
+    if (!hasList(database)) return;
+    const { last } = database
+      .query<{ last: number }, []>("SELECT coalesce(max(seq), 0) AS last FROM request_events")
+      .get()!;
+    const touched = inOneTransaction(database, write) ?? [];
+    const added = database
+      .query<Touched, [number]>("SELECT request_id AS id FROM request_events WHERE seq > ?")
+      .all(last);
+    requestsChanged(
+      database,
+      [...touched, ...added].map(({ id }) => id),
+    );
   } catch (error) {
     // Some errors end the whole transaction. Whatever goes on after that would be saved in pieces.
     if (wasInside && !database.inTransaction) throw error;
@@ -446,15 +462,15 @@ export function settlePassing(
   became?: { id: string; type: "change" | "stop" },
 ): void {
   add(database, "what became of words for a request", () => {
-    const sent = "WHERE seq IN (SELECT value FROM json_each(?))";
+    const sent = "WHERE seq IN (SELECT value FROM json_each(?)) RETURNING request_id AS id";
     const which = JSON.stringify(passing);
-    if (became)
-      database.run(`UPDATE request_events SET type = iif(request_id = ?, ?, 'told') ${sent}`, [
-        became.id,
-        became.type,
-        which,
-      ]);
-    else database.run(`DELETE FROM request_events ${sent}`, [which]);
+    return became
+      ? database
+          .query<Touched, string[]>(
+            `UPDATE request_events SET type = iif(request_id = ?, ?, 'told') ${sent}`,
+          )
+          .all(became.id, became.type, which)
+      : database.query<Touched, [string]>(`DELETE FROM request_events ${sent}`).all(which);
   });
 }
 
@@ -478,13 +494,18 @@ const IS_ANOTHERS = `EXISTS (
     AND receipt.request_id <> event.request_id
     AND own.request_id = event.request_id)`;
 
-/** Selects the tasks of a request, and those of the messages that a worker of its was given since. */
+/** A receipt of a message that a worker of a request was given, and the task that message began. */
+const GAVE_MESSAGE = "type IN ('change', 'told', 'passing') AND turn GLOB 'accepted:*'";
+const TASK_OF_MESSAGE = "command_id = substr(turn, 10)";
+/** Selects the tasks of those messages. */
+const MESSAGES_OF = (request: string) => `
+  SELECT task_id AS id FROM request_events CROSS JOIN task_dispatches ON ${TASK_OF_MESSAGE}
+    WHERE request_id = ${request} AND ${GAVE_MESSAGE}`;
+/** Selects the tasks of a request, and those of these messages. */
 const TASKS_OF = (request: string) => `
   SELECT ref_id AS id FROM request_events
     WHERE request_id = ${request} AND type = 'work' AND ref_kind = 'task'
-  UNION SELECT task_id FROM request_events CROSS JOIN task_dispatches ON command_id = substr(turn, 10)
-    WHERE request_id = ${request} AND type IN ('change', 'told', 'passing')
-      AND turn GLOB 'accepted:*'`;
+  UNION ALL ${MESSAGES_OF(request)}`;
 
 /** The entries that some work is for. A helper can have several requests one after the other. */
 function entriesOf(database: Database, work: Work): string[] {
@@ -601,10 +622,10 @@ function workOf(database: Database, id: string): Work[] {
       WHERE request_id = ? AND type = 'work' AND NOT ${IS_ANOTHERS} ORDER BY seq
     `)
     .all(id)
-    .map(({ kind, id: ref, sessionId }) =>
-      kind === "task" ? { kind, id: ref, sessionId: sessionId! } : { kind, id: ref },
-    );
+    .map(({ kind, id: ref, sessionId }) => asWork(kind, ref, sessionId));
 }
+const asWork = (kind: Work["kind"], id: string, sessionId: string | null): Work =>
+  kind === "task" ? { kind, id, sessionId: sessionId! } : { kind, id };
 const tasksOf = (database: Database, id: string): string[] =>
   database
     .query<{ id: string }, [string]>(TASKS_OF("?1"))
@@ -714,6 +735,60 @@ export class RequestStore {
       .filter(({ state }) => isOpenRequest(state));
   }
 
+  /** Those that can change without a word on the list: by their work, or by a reminder they set. */
+  moving(): string[] {
+    if (!hasList(this.database)) return [];
+    const reminding = this.database
+      .query<{ id: string }, []>(`
+        SELECT DISTINCT request_id AS id FROM request_events JOIN routines ON routine_id = ref_id
+        WHERE ref_kind = 'reminder' AND (next_due_at IS NOT NULL OR paused_at IS NOT NULL)
+      `)
+      .all();
+    return [...new Set([...this.open(), ...reminding].map(({ id }) => id))];
+  }
+
+  /** The sessions in which something was done for one of these. */
+  sessionsOf(ids: readonly string[]): string[] {
+    return this.database
+      .query<{ id: string }, [string]>(`
+        SELECT DISTINCT ref_session AS id FROM request_events
+        WHERE request_id IN (SELECT value FROM json_each(?)) AND ref_session IS NOT NULL
+      `)
+      .all(JSON.stringify(ids))
+      .map((session) => session.id);
+  }
+
+  /**
+   * For each of these requests, the work whose words can be in what is shown of it: its own, and that
+   * of each request that wrote to what it left somewhere, as a draft is shown as it was last saved.
+   */
+  drawnOn(requests: readonly string[]): Map<string, Work[]> {
+    const drawn = new Map(requests.map((id): [string, Work[]] => [id, []]));
+    if (!requests.length || !hasList(this.database)) return drawn;
+    const rows = this.database
+      .query(`
+        WITH writer AS (
+          SELECT value AS shown, value AS id FROM json_each(?)
+          UNION SELECT made.request_id, other.request_id
+          FROM json_each(?1) CROSS JOIN request_events made ON made.request_id = value
+            AND made.ref_kind IN ('draft', 'rule', 'reminder')
+          CROSS JOIN request_events other ON other.ref_kind = made.ref_kind
+            AND other.ref_id = made.ref_id AND other.place IS made.place
+            AND other.type IN ('made', 'work')
+        )
+        SELECT shown, ref_kind, ref_id, ref_session
+        FROM writer CROSS JOIN request_events event ON request_id = writer.id AND type = 'work'
+        WHERE ref_kind = 'task' OR NOT ${IS_ANOTHERS}
+        UNION SELECT shown, 'task', task_id, session_id
+        FROM writer CROSS JOIN request_events ON request_id = writer.id AND ${GAVE_MESSAGE}
+          CROSS JOIN task_dispatches ON ${TASK_OF_MESSAGE}
+      `)
+      .values(JSON.stringify(requests)) as [string, Work["kind"], string, string | null][];
+    for (const [shown, kind, id, sessionId] of rows)
+      drawn.get(shown)!.push(asWork(kind, id, sessionId));
+    return drawn;
+  }
+
   /** The tasks that something was done for it in, also those of messages that its workers were given. */
   tasks(id: string): (Extract<Work, { kind: "task" }> & ThreadOf)[] {
     if (!hasList(this.database)) return [];
@@ -726,6 +801,25 @@ export class RequestStore {
       `)
       .all(id)
       .map((task) => Object.assign(task, { kind: "task" as const }));
+  }
+
+  /**
+   * What the workers of a task did for it: in its own `tasks`, which are itself and each message that
+   * was passed on to one of them since. What a worker in `lent` finds is told with the request that
+   * this task passed a message on to.
+   */
+  jobOf(sessionId: string, taskId: string): { tasks: string[]; lent: string[] } {
+    if (!hasList(this.database)) return { tasks: [taskId], lent: [] };
+    const ids = entriesOf(this.database, { kind: "task", id: taskId, sessionId });
+    const messages = this.database.query<{ id: string }, [string]>(MESSAGES_OF("?1"));
+    const lent = this.database.query<{ id: string }, [string]>(`
+      SELECT DISTINCT ref_id AS id FROM request_events event
+      WHERE request_id = ? AND type = 'work' AND ref_kind = 'helper' AND ${IS_ANOTHERS}
+    `);
+    return {
+      tasks: [taskId, ...ids.flatMap((id) => messages.all(id).map((message) => message.id))],
+      lent: ids.flatMap((id) => lent.all(id).map((worker) => worker.id)),
+    };
   }
 
   /** What came of it, oldest first. A later answer replaces none. */
@@ -804,15 +898,25 @@ export class RequestStore {
     return [...looked.values()];
   }
 
-  #entry({ sessionId, isVerified, ...row }: RequestRow, live?: Live): RequestEntry {
-    const standing = standingOf(this.database, row.id, live);
-    const made = this.database
+  /** What it has left somewhere, oldest first, as it is now. */
+  made(id: string): MadeNow[] {
+    return this.database
       .query<{ kind: Made["kind"]; id: string; plugin: string | null }, [string]>(`
         SELECT ref_kind AS kind, ref_id AS id, place AS plugin FROM request_events
         WHERE request_id = ? AND (type = 'made' OR (type = 'work' AND ref_kind = 'reminder'))
         GROUP BY ref_kind, ref_id, place ORDER BY min(seq)
       `)
-      .all(row.id);
+      .all(id)
+      .map((one) =>
+        one.kind === "draft"
+          ? this.#draft(one.id, one.plugin!)
+          : one.kind === "rule"
+            ? this.#rule(one.id)
+            : this.#reminder(one.id),
+      );
+  }
+
+  #entry({ sessionId, isVerified, ...row }: RequestRow, live?: Live): RequestEntry {
     const turns = this.database
       .query<{ id: string }, [string]>(`
         SELECT ref_id AS id FROM request_events
@@ -824,14 +928,8 @@ export class RequestStore {
       ...(sessionId !== null && { sessionId }),
       isVerified: isVerified === 1,
       turns: turns.map((turn) => turn.id),
-      ...standing,
-      made: made.map(({ kind, id, plugin }) =>
-        kind === "draft"
-          ? this.#draft(id, plugin!)
-          : kind === "rule"
-            ? this.#rule(id)
-            : this.#reminder(id),
-      ),
+      ...standingOf(this.database, row.id, live),
+      made: this.made(row.id),
     };
   }
 

@@ -54,6 +54,7 @@ import { withoutCredentialsIn } from "./kept-for-owner.ts";
 import { localBrowse } from "./objective-browse.ts";
 import { Ledger } from "./ledger.ts";
 import { clockIn, OwnerClock } from "./owner-clock.ts";
+import { describeCovered } from "./said-elsewhere.ts";
 import { priceVoiceUsage } from "./usage-pricing.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
@@ -891,6 +892,14 @@ async function startDaemon(
     ownerClock,
     (requests) => describeSaves(ledger.database, requests, clockIn(ownerClock.timeZone)),
     offersMemory(ledger, hindsight),
+    (threadId, until) =>
+      describeCovered(
+        ledger.database,
+        threadId,
+        until,
+        clockIn(ownerClock.timeZone),
+        (id) => allowPointerIndex?.(id) === true,
+      ),
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.

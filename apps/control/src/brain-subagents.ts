@@ -105,6 +105,7 @@ import {
   type LookupRun,
   type PendingLookup,
   type Interim,
+  type JobTurns,
   type WorkerResult,
 } from "./worker-results.ts";
 import { noteGone, noteMade } from "./requests.ts";
@@ -1024,7 +1025,7 @@ export class BrainSubagentCoordinator {
     if (reason && this.#revokedPlugin(record)) reason = LOOKUP_UNAVAILABLE;
     const status = reason ? "failed" : "cancelled";
     store.database.transaction(() => {
-      if (this.results.settle(seq, status, reason))
+      if (this.results.settle(seq, status, { error: reason }))
         store.updateStatus(agentId, status, { lastError: reason ?? null });
     })();
     this.#checkingLookups.get(seq)?.abort.abort();
@@ -1269,17 +1270,19 @@ export class BrainSubagentCoordinator {
    * means that the session may hold no results at all.
    *
    * With `later`, as a model gets them that was not there: without the words of those that may
-   * repeat what a camera or a screen showed. The call that asked for one keeps it.
+   * repeat what a camera or a screen showed. The call that asked for one keeps it. With `tasks`,
+   * what they have finished for these.
    */
   workerResults(
     voiceSessionId: string,
     generations: Generations,
     later?: LaterCall,
+    task?: string,
   ): WorkerResult[] | undefined {
     if (!this.#filesResults(voiceSessionId)) return;
     const { database } = this.#options.store;
     return this.results
-      .list(voiceSessionId, generations)
+      .list(voiceSessionId, generations, task)
       .map((result): WorkerResult => {
         if (
           result.outcome !== "failed" ||
@@ -1287,11 +1290,12 @@ export class BrainSubagentCoordinator {
         )
           return result;
         // Only the fact of failure can cross a withdrawal, not even the name of the lookup.
-        const { handle, outcome, number, error } = result;
+        const { handle, outcome, number, attempt, error } = result;
         return {
           handle,
           outcome,
           number,
+          attempt,
           error,
           plugins: [],
           taskName: "Delayed lookup",
@@ -1467,15 +1471,26 @@ export class BrainSubagentCoordinator {
     return Boolean(given.findLast((readsOnly) => readsOnly !== null));
   }
 
-  /** What the workers of one job have done, for the owner to read. */
+  /**
+   * What the workers of one job have done, for the owner to read. What one of them did for another
+   * request is told with that one, and what each change of this request came to is told by itself:
+   * it can have come to nothing, and need not say again what was there before. For `job` see
+   * `RequestStore.jobOf`.
+   */
   jobWorkers(
     voiceSessionId: string,
     generations: Generations,
     taskId: string,
     locale?: VoiceLocale,
+    job?: JobTurns,
   ): JobWorkers {
-    const workers = this.results.forJob(voiceSessionId, generations, taskId);
-    const results = this.workerResults(voiceSessionId, generations) ?? [];
+    const tasks = job?.tasks ?? [taskId];
+    const workers = this.results.forJob(voiceSessionId, generations, taskId, job);
+    const all = this.workerResults(voiceSessionId, generations) ?? [];
+    const found = tasks.map((task) => ({
+      task,
+      results: this.workerResults(voiceSessionId, generations, undefined, task) ?? [],
+    }));
     const running = workers.filter((worker) => worker.running);
     const others = running.filter(
       ({ agentId, delayed }) => !delayed && !this.#live.get(agentId)?.look,
@@ -1489,23 +1504,28 @@ export class BrainSubagentCoordinator {
       onCard: others.length > 0 && isOnCard,
       onlyLooks: running.length > 0 && others.length === 0,
       finished: workers
-        .flatMap(({ agentId }) => {
-          const index = results.findIndex(({ handle }) => handle === agentId);
-          const result = results[index];
+        .flatMap(({ agentId }) => found.map((each) => Object.assign({ agentId }, each)))
+        .flatMap(({ agentId, task, results }) => {
+          const result = results.find(({ handle }) => handle === agentId);
           const record = this.#options.store.get(agentId);
           if (!result || !record) return [];
           const purchases = this.#purchasesOf(agentId);
           // The payment was made all the same, so what became of it is still open for the owner.
           if (result.outcome === "cancelled" && !purchases) return [];
           // What a newer look at all of them found takes the place of this one.
-          const isReplaced = results.slice(index + 1).some((later) => {
+          const index = all.findIndex(({ handle }) => handle === agentId);
+          const isReplaced = all.slice(index + 1).some((later) => {
             const covered = later.outcome === "answered" && this.#purchasesOf(later.handle);
             return covered && purchases?.every((one) => one !== null && covered.includes(one));
           });
           if (isReplaced) return [];
-          const { updatedAt, summary } = record;
-          const filedAt = this.results.finishedAt(result.handle) ?? updatedAt;
-          const cards = result.isHidden ? [] : this.results.messagesOfTurn(result.handle);
+          // The record of a worker that had other jobs too is about the last of them.
+          const turn = this.results.turnFor(agentId, task);
+          const summary = turn ? turn.words : record.summary;
+          const filedAt = turn
+            ? (turn.filedAt ?? turn.until ?? record.updatedAt)
+            : (this.results.finishedAt(agentId) ?? record.updatedAt);
+          const cards = result.isHidden ? [] : this.results.messagesOfTurn(agentId, turn);
           // The card's own record tells it. What the worker filed before does not have it, and one
           // that broke off files nothing any more.
           const messages = cards.filter(
@@ -1515,7 +1535,10 @@ export class BrainSubagentCoordinator {
           const recorded = cards.filter(
             (card) => messages.includes(card) || cameToNothing(card.state),
           );
-          const said = this.results.saidOnCall(voiceSessionId, result.handle);
+          const said = this.results.saidOnCall(voiceSessionId, agentId, task);
+          const toldAt = turn ? (turn.receivedAt ?? undefined) : this.results.toldAt(result);
+          // What came of a card since is not in what the job was told of that turn.
+          const hasNews = turn && messages.some(({ settledAt }) => settledAt > (toldAt ?? ""));
           const text = [
             ...(result.drafts ?? []).map(draftText),
             result.decision ?? (result.outcome === "unfiled" ? summary : undefined),
@@ -1529,6 +1552,9 @@ export class BrainSubagentCoordinator {
           const report = workerResultItem(result);
           // When it filed nothing, the worker's own last words are all we have besides its status.
           if (result.outcome === "unfiled" && summary) report.text += "\n" + summary;
+          const whole = all[index];
+          if (turn && whole && workerResultItem(whole).version !== report.version)
+            report.turn = turn.seq;
           return {
             id: answerId(result),
             // Closing a worker changes its record, but not what it had found.
@@ -1538,9 +1564,9 @@ export class BrainSubagentCoordinator {
               result.undone !== undefined ||
               recorded.some(({ state }) => state !== "done"),
             isUndone: result.undone !== undefined,
-            wentOn: !settlesJob(result) && this.results.wentOnAfter(result.handle),
+            wentOn: !settlesJob(result) && this.results.wentOnAfter(agentId, task, tasks),
             isOwed: purchases !== undefined,
-            toldAt: this.results.toldAt(result),
+            toldAt: hasNews ? undefined : toldAt,
             said: messages.length && said === "yes" ? "partly" : said,
             text: text.filter(Boolean).join("\n"),
             report,
@@ -3638,13 +3664,14 @@ export class BrainSubagentCoordinator {
     look?.also.end();
     const record = this.#options.store.get(agentId);
     if (!record) return;
-    const { status, lastError } = record;
+    const { status, lastError, summary } = record;
     // Nobody called a look off that broke off, and the owner still waits for its answer.
     const hasFailed = status === "failed" || (look && isBrokenOff && status !== "completed");
     const state = status === "completed" ? "unfiled" : hasFailed ? "failed" : "cancelled";
     const ofLook = { failed: LOOK_BROKE_OFF, cancelled: LOOK_STOPPED, unfiled: undefined };
     const error = look ? ofLook[state] : state === "failed" ? lastError : undefined;
-    const settled = this.results.settle(run, state, error ?? undefined);
+    const words = state === "unfiled" ? (summary ?? undefined) : undefined;
+    const settled = this.results.settle(run, state, { error: error ?? undefined, words });
     if (!settled && status === "failed")
       this.#options.store.updateStatus(agentId, "completed", { lastError: null });
   }
@@ -3715,7 +3742,7 @@ export class BrainSubagentCoordinator {
               if (lookup) {
                 this.results.progress(runId, result, sources);
                 if (lookup.final) {
-                  this.results.settle(runId, "failed", LOOKUP_EXPIRED);
+                  this.results.settle(runId, "failed", { error: LOOKUP_EXPIRED });
                   return;
                 }
                 this.results.defer(runId, { ...lookup, delayMs, due });
@@ -3756,7 +3783,7 @@ export class BrainSubagentCoordinator {
       const settleRun = () => {
         if (lookup && this.#closed) return;
         if (lookup && live.isBrokenOff && this.#revokedPlugin(live)) {
-          this.results.settle(lookup.seq, "failed", LOOKUP_UNAVAILABLE);
+          this.results.settle(lookup.seq, "failed", { error: LOOKUP_UNAVAILABLE });
           return;
         }
         if (lookup && this.results.pendingLookups(live.agentId).length) {
@@ -3768,11 +3795,9 @@ export class BrainSubagentCoordinator {
           }
         }
         if (lookup && this.#options.store.get(live.agentId)?.status === "completed")
-          this.results.settle(
-            lookup.seq,
-            "failed",
-            "The later lookup ended without filing an answer.",
-          );
+          this.results.settle(lookup.seq, "failed", {
+            error: "The later lookup ended without filing an answer.",
+          });
         if (runId !== undefined) this.#settleRun(live, runId);
         authorize?.turnEnded?.({
           worker: live.agentId,

@@ -2,7 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { readFileSync, rmSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
 import {
   callOutcomeTurnId,
   ownerMessageEventId,
@@ -17,16 +17,20 @@ import { Ledger } from "./ledger.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { linkWork } from "./main-conversation.ts";
 import { beginDeletion, epochOf, reset, startSession } from "./main-conversation-fixture.ts";
+import { onRequestsChanged } from "./request-changes.ts";
 import { HAS_STOPPED, stopOutcome } from "./request-tools.ts";
-import type { RequestState, Work } from "./request-work.ts";
+import { questionOf, type RequestState, type Work } from "./request-work.ts";
 import {
   listMissing,
   migrateRequests,
   noteEnd,
   noteGone,
   noteMade,
+  notePassing,
   noteReceipt,
   noteWork,
+  RequestStore,
+  settlePassing,
 } from "./requests.ts";
 import {
   BRIEF,
@@ -313,6 +317,22 @@ describe("an entry stands as its work does", () => {
     ).toMatchObject({ ok: true });
     stands.push(stateOf(objective));
     expect(stands).toEqual([["working"], ["waiting"], ["done"]]);
+  });
+
+  test("a goal that was merged into another waits for the owner with the question of that one", () => {
+    const { pursue, ledger, database, stateOf } = world();
+    const { objectives } = ledger;
+    const [from, into] = [pursue(), pursue()];
+    const of = ({ id }: Work) => ({ id, expectedRevision: objectives.read(id)!.revision });
+    const by = { by: "user" } as const;
+    const next = { kind: "waiting", for: "owner", text: "Which size?" } as const;
+    const { expectedRevision } = of(into);
+    expect(objectives.update(into.id, { expectedRevision, next }, by)).toMatchObject({ ok: true });
+    expect(questionOf(database, from)).toBeUndefined();
+    expect(objectives.merge({ from: of(from), into: of(into) }, by)).toMatchObject({
+      ok: true,
+    });
+    expect([stateOf(from), questionOf(database, from)]).toEqual([["waiting"], "Which size?"]);
   });
 
   test("a reminder is done once it is set, and does not say how its request ended", () => {
@@ -1030,6 +1050,25 @@ const refuse = (database: Database, how: "ABORT" | "ROLLBACK", table = "request_
   database.run(`CREATE TRIGGER refuses BEFORE INSERT ON ${table}
     BEGIN SELECT RAISE(${how}, 'the disk is full'); END`);
 
+test("whoever follows the list hears of all that words were sent to, also once that is settled", () => {
+  const { database, ask, requests } = world();
+  const [stopped, other] = [ask(), ask()].map((task) => requests.of(task)[0]!.id) as [
+    string,
+    string,
+  ];
+  const heard: string[][] = [];
+  onCleanup(onRequestsChanged(database, (ids) => void heard.push([...new Set(ids)].toSorted())));
+  const both = [stopped, other].toSorted();
+  const about = { to: { kind: "helper", id: "reader" }, turn: "1" } as const;
+
+  const refused = notePassing(database, both, about);
+  settlePassing(database, refused);
+  expect(heard.splice(0)).toEqual([both, both]);
+  settlePassing(database, notePassing(database, both, about), { id: stopped, type: "stop" });
+  expect(heard).toEqual([both, both]);
+  expect([stopped, other].map((id) => requests.get(id)!.state)).toEqual(["stopped", "asked"]);
+});
+
 describe("a note that fails", () => {
   test("costs only the note, and the next start makes up for it", () => {
     const [good, bad] = [world(), world()];
@@ -1282,6 +1321,13 @@ describe("the list lasts", () => {
       ]);
     },
   );
+
+  test("a ledger that has no list yet still says which task a helper worked for", () => {
+    const database = new Database(":memory:");
+    const requests = new RequestStore(database);
+    expect(requests.jobOf(SESSION, "task-1")).toEqual({ tasks: ["task-1"], lent: [] });
+    database.close();
+  });
 
   test("an update writes the entries that would have been written along the way", () => {
     const path = join(directory(), "ledger.sqlite");

@@ -470,6 +470,7 @@ import {
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import type { createVisionLane } from "./vision-lane.ts";
+import { onRequestsChanged } from "./request-changes.ts";
 import { listMissing } from "./requests.ts";
 import { helperNameSources, isVisualTask, mayName, nameOf, openWork } from "./open-work.ts";
 import {
@@ -3167,25 +3168,82 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       mayBriefSession(sessionId),
     writing: (callId: string) =>
       briefsDue.has(callKey(sessionId, callId)) || isRefining(sessionId, callId),
+    isWaiting: isCardUp,
   });
-  const sessionCall = (sessionId: string, callId: string) =>
-    callRecords.get(sessionId, callId, callState(sessionId));
-  const publishCall = (sessionId: string, callId: string) => {
+  /** Whether a card of this task waits for the owner, which no record says. */
+  const isCardUp = (sessionId: string, id: string) =>
+    service.waitingCards(sessionId).some((card) => card.taskId === id);
+  /**
+   * The cards that can change without the call and without a word on the list: something goes on for
+   * a request, in one of these sessions, or a reminder of its stands.
+   */
+  const movingCards = new Map<string, { isOpen: boolean; sessions: ReadonlySet<string> }>();
+  function givenOut(sessionId: string, call: SessionCall): SessionCall {
+    const key = callKey(sessionId, call.callId);
+    const { requests = [] } = call;
+    // On one that is up, they can ask for more at any time.
+    const isOpen = call.endedAt === null || requests.some(({ state }) => isOpenRequest(state));
+    const canMove =
+      isOpen ||
+      requests.some(({ made }) => made.some((one) => one.kind === "reminder" && one.stands));
+    if (canMove) {
+      const sessions = ledger.requests.sessionsOf(requests.map(({ id }) => id));
+      movingCards.set(key, { isOpen, sessions: new Set([sessionId, ...sessions]) });
+    } else movingCards.delete(key);
+    return call;
+  }
+  const sessionCall = (sessionId: string, callId: string) => {
+    const call = callRecords.get(sessionId, callId, callState(sessionId));
+    return call && givenOut(sessionId, call);
+  };
+  /** Tells the apps how a card is now, or only if its requests are not as they were last told. */
+  const publishCall = (sessionId: string, callId: string, onlyNews = false) => {
     if (closing) return;
     try {
       const call = sessionCall(sessionId, callId);
-      if (call) service.broadcastSessionCall(sessionId, call);
+      const isNews = call && callRecords.noteShown(sessionId, call);
+      if (call && (isNews || !onlyNews)) service.broadcastSessionCall(sessionId, call);
     } catch (error) {
       options.onError?.(error);
     }
   };
+  /** Work went on in this session or something was changed, so the cards that show it follow. */
+  function moveCards(sessionId?: string) {
+    for (const [key, { sessions }] of movingCards) {
+      if (sessionId !== undefined && !sessions.has(sessionId)) continue;
+      const [session, callId] = JSON.parse(key) as [string, string];
+      publishCall(session, callId, true);
+    }
+  }
+  /** Those that something was noted of, which can be about a card that nothing goes on for. */
+  const changedRequests = new Set<string>();
+  const forgetRequests = onRequestsChanged(ledger.database, (requests) => {
+    // What notes it is never open over an `await`, so it is saved or rolled back by then.
+    if (!changedRequests.size) queueMicrotask(() => followRequests([...changedRequests]));
+    for (const id of requests) changedRequests.add(id);
+  });
+  function followRequests(requests: readonly string[]) {
+    changedRequests.clear();
+    if (closing) return;
+    try {
+      for (const [sessionId, callId] of callRecords.callsOf(requests))
+        publishCall(sessionId, callId, true);
+    } catch (error) {
+      options.onError?.(error);
+    }
+  }
+  /** Something came of a job, or it goes on. */
+  function jobChanged(sessionId: string, id?: string) {
+    jobAlerts.changed(sessionId, id);
+    moveCards(sessionId);
+  }
   /** The call waits for a recovery. If none comes, its card shows it as ended and alerts go out. */
   const callMediaLost = (sessionId: string, connection: OpenAiConnection) => {
     clearTimeout(connection.recovery);
     connection.recovery = setTimeout(() => {
       delete connection.recovery;
       publishCall(sessionId, callIdForUsage(connection));
-      jobAlerts.changed(sessionId);
+      jobChanged(sessionId);
     }, CALL_RECOVERY_MS);
     connection.recovery.unref?.();
   };
@@ -3427,9 +3485,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ? options.hindsight?.ownerCard
       : undefined;
   const recallGrant = () => options.hindsight?.recallGrant ?? 0;
-  const listCalls = (sessionId: string) => {
+  const listCalls = (sessionId: string, callIds?: readonly string[]) => {
     try {
-      return callRecords.list(sessionId, callState(sessionId));
+      const now = callState(sessionId);
+      const calls = callIds
+        ? callRecords.named(sessionId, callIds, now)
+        : callRecords.list(sessionId, now);
+      return calls.map((call) => givenOut(sessionId, call));
     } catch (error) {
       // Cards are worth less than the connection that would show them.
       options.onError?.(error);
@@ -3447,17 +3509,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     conversationId: () => ledger.conversation.id,
     calls: listCalls,
     call: sessionCall,
-    unsettledCalls: () => [
-      ...[...openAiConnections.keys()].flatMap((sessionId): UnsettledCall[] => {
+    unsettledCalls: () => {
+      const live = [...openAiConnections.keys()].flatMap((sessionId) => {
         const callId = liveCallId(sessionId);
-        return callId ? [[sessionId, callId]] : [];
-      }),
-      ...[...briefsDue].map((key) => JSON.parse(key) as UnsettledCall),
-      ...[...pendingEpisodeRefines.values()].map((call): UnsettledCall => [
-        call.voiceSessionId,
-        call.logicalCallId,
-      ]),
-    ],
+        return callId ? callKey(sessionId, callId) : [];
+      });
+      const moving = [...movingCards].flatMap(([key, { isOpen }]) => (isOpen ? key : []));
+      const refining = [...pendingEpisodeRefines.values()].map((call) =>
+        callKey(call.voiceSessionId, call.logicalCallId),
+      );
+      const keys = new Set([...live, ...moving, ...briefsDue, ...refining]);
+      return [...keys].map((key) => JSON.parse(key) as UnsettledCall);
+    },
     chooseLeg: ({ deviceId }) =>
       chooseLeg(ledger, deviceId, {
         brainSelection(settings) {
@@ -6175,7 +6238,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             options.onError?.(error);
           }
         }
-    jobAlerts.changed(task.sessionId, task.taskId);
+    jobChanged(task.sessionId, task.taskId);
     return committed;
   };
 
@@ -7473,6 +7536,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           : ledger.currentGenerations(sessionId),
         jobId,
         sessionLocale(sessionId),
+        ledger.requests.jobOf(sessionId, jobId),
       ) ?? { running: false, onCard: false, onlyLooks: false, finished: [] },
     tellOfCall: (work) => {
       const { chat, about, text, event } = tellOwnerOfCallWork(ledger, work);
@@ -7765,7 +7829,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       };
     },
     post: postToOwner,
-    recheck: (sessionId) => jobAlerts.changed(sessionId),
+    recheck: (sessionId) => jobChanged(sessionId),
     tellCall,
     readHeard(work, callSession) {
       if (isCallUp(callSession)) return;
@@ -7798,8 +7862,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     queueMicrotask(() => {
       readUpdatesGiven(sessionId);
       if (isSavingLine(sessionId))
-        void allSaved(sessionId).then(() => jobAlerts.changed(sessionId), options.onError);
-      else jobAlerts.changed(sessionId);
+        void allSaved(sessionId).then(() => jobChanged(sessionId), options.onError);
+      else jobChanged(sessionId);
       drainSoon();
     });
 
@@ -9071,7 +9135,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // What was answered no longer waits on any device, unless the operator refuses the answer.
     service.cardsMoved(claimed.sessionId);
     const outcome = await controlTask(claimed, task);
-    if (outcome === "accepted") jobAlerts.changed(claimed.sessionId, claimed.taskId);
+    if (outcome === "accepted") jobChanged(claimed.sessionId, claimed.taskId);
     return outcome;
   };
 
@@ -11005,7 +11069,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           )
         );
       },
-      sessionCalls: listCalls,
+      sessionCalls: (sessionId) => listCalls(sessionId),
       conversation: conversationReader,
       retryCallBrief,
       excludeSessionFromHindsight:
@@ -11032,8 +11096,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         void ownPosts.stop();
         drainSoon();
       },
-      // Work that has ended does not wait with a card, whichever of them came first.
-      onCardsChanged: () => drainSoon(),
+      onCardsChanged(sessionId) {
+        // Work that has ended does not wait with a card, whichever of them came first.
+        drainSoon();
+        moveCards(sessionId);
+      },
       showFiles,
       ...(options.phoneFiles && { saveToPhone }),
       ...(options.visionLane && { lookAtPhoneScreen }),
@@ -11199,10 +11266,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return reach && noted !== state ? { state: "behind" } : reach;
       },
       onPluginApproval: (change) => {
-        if (change.state === "waiting") jobAlerts.changed(change.sessionId, change.taskId);
+        if (change.state === "waiting") jobChanged(change.sessionId, change.taskId);
+        else moveCards(change.sessionId);
         noteApprovalCard(change);
       },
       onWorkDone: (done) => noteWorkDone(done),
+      onRemindersMoved: () => moveCards(),
       onCardsMoved(waiting) {
         for (const change of waiting) noteApprovalCard(change, true);
       },
@@ -15445,6 +15514,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       deliverTerminalCallback(terminal).catch((error: unknown) => options.onError?.(error));
   }
   jobAlerts.start();
+  // What goes on over the restart moves its card also if no app has asked for that card since.
+  followRequests(ledger.requests.moving());
   void incomingCalls.recover().catch((error: unknown) => options.onError?.(error));
   recoverCutShort();
   service.resumeCardAlerts();
@@ -15865,10 +15936,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     watch_rule: "a watch",
   };
   /** What the records of a request do not say: whether a card of its is up. */
-  const liveCards = {
-    isWaiting: (sessionId: string, id: string) =>
-      service.waitingCards(sessionId).some((card) => card.taskId === id),
-  };
+  const liveCards = { isWaiting: isCardUp };
   /** The other requests that a helper or a coding job is for at this moment. A task has just one. */
   const alsoFor = (work: Work, entry: RequestEntry) =>
     ledger.requests
@@ -16068,18 +16136,34 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
      * that no request which the work is for loses it when nobody hears how that went.
      */
     async function sendWords(
-      { id }: RequestEntry,
+      entry: RequestEntry,
       others: readonly RequestEntry[],
       to: Work,
       type: "change" | "stop",
       send: () => Promise<RequestToolResult>,
     ): Promise<RequestToolResult> {
-      const ids = [id, ...others.map((other) => other.id)];
-      const passing = notePassing(ledger.database, ids, { to, turn });
-      const told = await send();
-      if (isDenied(told)) settlePassing(ledger.database, passing);
-      else if (told.status !== "unconfirmed") settlePassing(ledger.database, passing, { id, type });
-      return told;
+      const { id } = entry;
+      const entries = [entry, ...others];
+      const passing = notePassing(
+        ledger.database,
+        entries.map((one) => one.id),
+        { to, turn },
+      );
+      const jobs = to.kind === "helper" ? entries.flatMap(({ work }) => work) : [];
+      const taken = jobs.flatMap((job) =>
+        job.kind === "task" && isPrivateConversation(job.sessionId)
+          ? [jobAlerts.goesOn(job.sessionId, job.id)]
+          : [],
+      );
+      try {
+        const told = await send();
+        if (isDenied(told)) settlePassing(ledger.database, passing);
+        else if (told.status !== "unconfirmed")
+          settlePassing(ledger.database, passing, { id, type });
+        return told;
+      } finally {
+        for (const goOn of taken) goOn();
+      }
     }
 
     /** Passes the message on to a task, word for word. */
@@ -17458,7 +17542,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     try {
       if (!options.brainSubagents?.results.noteSaid(sessionId, handle, id, said)) return;
       // The verdict on her last words comes once the call is over.
-      if (!isCallUp(sessionId)) jobAlerts.changed(sessionId);
+      if (!isCallUp(sessionId)) jobChanged(sessionId);
     } catch (error) {
       options.onError?.(error);
     }
@@ -17474,11 +17558,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const sequence = ledger.taskOutcome(sessionId, task)?.terminalEventSequence;
     const end = sequence ? ledger.eventAt(sessionId, sequence) : undefined;
     if (end?.type !== "TaskCompleted") return;
-    for (const result of results.list(sessionId, ledger.currentGenerations(sessionId))) {
-      const toldAt = results.toldAt(result);
-      if (results.requestOf(result.handle) === task && toldAt && toldAt <= end.createdAt)
-        noteSaid(sessionId, result.handle, answerId(result), "partly");
-    }
+    // One of them can have been given a change to it in a message of its own.
+    const { tasks } = ledger.requests.jobOf(sessionId, task);
+    for (const each of tasks)
+      for (const result of results.list(sessionId, ledger.currentGenerations(sessionId), each)) {
+        const turn = results.turnFor(result.handle, each);
+        const toldAt = turn ? turn.receivedAt : results.toldAt(result);
+        if (toldAt && toldAt <= end.createdAt)
+          noteSaid(sessionId, result.handle, answerId(result), "partly");
+      }
   }
 
   function noteAnswerHeard(sessionId: string, task: string, states: readonly HeardState[]) {
@@ -18355,6 +18443,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
     if (isPrivateConversation(call.voiceSessionId))
       jobAlerts.track(call.voiceSessionId, delegatedTaskId);
+    moveCards(call.voiceSessionId);
     turnLedger?.linkRequest(call, delegatedTaskId, commandId);
     // Once the operator answers, send it even if the call never heard it was held.
     drainSoon();
@@ -19081,6 +19170,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // The caller can have hung up by now, and the session then no longer says that it was theirs.
     if (externalPhoneSession || ownerLine || isPrivateConversation(voiceSessionId))
       jobAlerts.track(voiceSessionId, delegatedTaskId);
+    moveCards(voiceSessionId);
     turnLedger?.linkRequest(call, delegatedTaskId, commandId);
     const pending = ledger.taskDispatchForCommand(commandId);
     if (!pending) throw new Error(`Missing task dispatch ${commandId}`);
@@ -20460,14 +20550,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     isOwnerIn: (sessionId: string) => isOwnerThere(sessionId) || !!unlockedLine(sessionId),
     readUpload: (sessionId: string, id: string) =>
       service.attachments.submitted(sessionId, id, true),
-    codingJobEnded: (sessionId: string) => jobAlerts.changed(sessionId),
+    codingJobEnded: (sessionId: string) => jobChanged(sessionId),
     /** A worker finished, was corrected or lost access to what it read. */
     workerResultsChanged(sessionId: string) {
       // A call that is still starting holds it and says it once she can be told.
       const calls = [openAiConnections.get(sessionId), creatingOpenAiCalls.get(sessionId)];
       for (const ambient of new Set(calls.map((call) => call?.ambient)))
         if (ambient) noteWorkerResults(ambient);
-      jobAlerts.changed(sessionId);
+      jobChanged(sessionId);
     },
     handleOpenAiSidebandReconnected,
     handleOwnerBack,
@@ -20492,6 +20582,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       await Promise.allSettled(pendingEpisodeRefines.keys());
       rehearsal.close();
       if (ownsOutboundErrands) outboundErrands?.close();
+      forgetRequests();
       unsubscribeErrands?.();
       unsubscribeWorkGraph?.();
       unsubscribePlugins?.();

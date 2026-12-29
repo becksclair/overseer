@@ -138,6 +138,8 @@ export type WorkerResult = {
   plugins: readonly string[];
   /** Counts the results this worker has filed. */
   number: number;
+  /** Which of the worker's turns this is from, if that filed nothing and was not the first. */
+  attempt?: number;
   outcome: WorkerOutcome;
   decision?: string;
   reference?: string;
@@ -207,6 +209,8 @@ type RunRow = {
   lookup_links: string | null;
   seq: number;
   agent_id: string;
+  task_id: string | null;
+  started_at: string;
   state: "running" | WorkerOutcome;
   project: string | null;
   asked_revision: string | null;
@@ -281,6 +285,8 @@ export type ResultItem = AmbientItem & {
   reportVersion?: string;
   /** How many results its worker had filed. */
   number?: number;
+  /** The turn that it is from, if that is not what its worker has to say as a whole by now. */
+  turn?: number;
   /** Its words were left out, unless `whole` names the version with them that a tool call returned. */
   isHidden?: true;
   whole?: string;
@@ -289,6 +295,8 @@ export type ResultItem = AmbientItem & {
 /** Which facts of this filing a thread was told with their words, if any. */
 const TOLD_WHOLE = `CASE WHEN told_json ->> '$.number' = $number THEN COALESCE(told_json ->> '$.whole',
   CASE WHEN told_json ->> '$.isHidden' IS NULL THEN ${TOLD_REPORT} END) END`;
+/** Whether a thread was not yet told of something that the worker filed after this. */
+const NOT_NEWER = (told: string) => `COALESCE(${told} ->> '$.number' <= $number, true)`;
 /** Whether a row holds no more than a line without the words. */
 const TOLD_LINE = "(told_json ->> '$.isHidden' AND told_json ->> '$.whole' IS NULL)";
 const reportOf = (item: ResultItem) => item.reportVersion ?? item.version;
@@ -300,30 +308,45 @@ const toldAs = (item: ResultItem) => ({
 /** The error of a run that ended without anyone recording why. */
 const STOPPED = "It stopped before finishing.";
 const clean = (text?: string) => (text ? scrubOwnerPointerText(text) : null);
+/** The tasks in which workers did something for a job, and those that work for another in its own. */
+export type JobTurns = { tasks: readonly string[]; lent: readonly string[] };
+/** Names `workers` and those for the reads that they put off in `turns`, as a part of a recursive query. */
+const WITH_READS = (name: string, workers: string) => `${name}(id) AS (${workers}
+  UNION SELECT read.key FROM ${name} JOIN turns ON turns.agent_id = ${name}.id
+    JOIN json_each(turns.lookup_links) read)`;
+const FILED = "state IN ('answered', 'empty', 'unknown')";
+const RUN_ROWS = `SELECT r.*, s.task_name, s.plugins_json, s.status
+  FROM brain_worker_runs r JOIN brain_subagents s USING (agent_id)`;
 const filed = (outcome: string) =>
   outcome === "answered" || outcome === "empty" || outcome === "unknown";
 
 /** Whether the owner has heard a result on a call, all of it or some. */
 export type SaidOnCall = "yes" | "partly" | "no";
-/** Names what a worker says by its content, so that a correction is not taken for what it corrects. */
+type Answer = Pick<
+  WorkerResult,
+  "handle" | "number" | "attempt" | "outcome" | "decision" | "uncertain" | "undone" | "error"
+>;
+/**
+ * Names what a worker says by its content, so that a correction is not taken for what it corrects.
+ * Two turns can break off in the same way, so one that filed nothing is named by its place as well.
+ */
 export const answerId = ({
   handle,
   number,
+  attempt,
   outcome,
   decision,
   uncertain,
   undone,
   error,
-}: Pick<
-  WorkerResult,
-  "handle" | "number" | "outcome" | "decision" | "uncertain" | "undone" | "error"
->): string => {
+}: Answer): string => {
   const words = JSON.stringify([
     outcome,
     decision ?? "",
     uncertain ?? "",
     error ?? "",
     ...(undone ? [undone] : []),
+    ...(attempt ? [attempt] : []),
   ]);
   return `${handle}/${number}/${createHash("sha256").update(words).digest("hex").slice(0, 16)}`;
 };
@@ -338,6 +361,22 @@ function threadParts(thread: string): [string, number] {
   return [thread.slice(0, at), Number(thread.slice(at + 1))];
 }
 
+/** From when to when a turn went. It is open if its worker was given nothing else since. */
+type Span = { from: string; until: string | null };
+/**
+ * The last turn that a worker took for a task, if it had others beside it. What it brought for those
+ * is not told with this one.
+ */
+type TurnFor = Span & {
+  /** The turn that brought what it has for the task. */
+  seq: number;
+  /** When what it brought was filed, and when the Brain thread was told of that. */
+  filedAt: string | null;
+  receivedAt: string | null;
+  /** Its own last words, if it filed nothing. */
+  words: string | null;
+};
+
 /** A run whose worker stopped without settling it, as after a restart. */
 function settledState(
   { state, status, lookup }: RunRow,
@@ -349,6 +388,28 @@ function settledState(
   if (state !== "running") return state;
   if (status === "interrupted" || status === "failed") return "failed";
   if (status === "cancelled" || status === "closed") return "cancelled";
+}
+
+/** The turn that was going on then. */
+const runAt = (runs: readonly RunRow[], at: string) =>
+  runs.findLast(({ started_at }) => started_at <= at);
+
+/** What a turn ended with, as its answer is named. */
+function answerOf(run: RunRow, all: readonly RunRow[], outcome: WorkerOutcome): Answer {
+  const place = all.findIndex(({ seq }) => seq === run.seq);
+  const error =
+    run.error ?? (run.state === "running" || outcome === "failed" ? STOPPED : undefined);
+  return {
+    handle: run.agent_id,
+    // Of all that it filed until then, so that no two answers of a worker have the same number.
+    number: all.filter(({ seq, state }) => filed(state) && seq <= run.seq).length,
+    ...(!filed(outcome) && place > 0 && { attempt: place + 1 }),
+    outcome,
+    ...(run.decision && { decision: run.decision }),
+    ...(run.uncertain && { uncertain: run.uncertain }),
+    ...(run.undone && { undone: run.undone }),
+    ...((outcome === "failed" || outcome === "cancelled") && error && { error }),
+  };
 }
 
 /**
@@ -400,6 +461,10 @@ export class WorkerResultStore {
           said TEXT,
           -- What the session's other thread was told, which did not start this worker.
           told_other_json TEXT,
+          -- When the Brain thread was told what this turn came to, and not only the last one.
+          received_at TEXT,
+          -- The worker's own last words, if it filed nothing.
+          words TEXT,
           started_at TEXT NOT NULL,
           finished_at TEXT
         ) STRICT;
@@ -425,6 +490,8 @@ export class WorkerResultStore {
         "told_other_json",
         "lookup",
         "lookup_links",
+        "received_at",
+        "words",
         // What the job was to do and did not, in the words of its worker.
         "undone",
       ])
@@ -613,7 +680,7 @@ export class WorkerResultStore {
     // The answer that this one takes the place of was given too, and may have been told.
     if (isOther)
       this.#db().run(
-        `UPDATE brain_worker_runs SET earlier = json_insert(coalesce(earlier, '[]'), '$[#]', json_object(
+        `UPDATE brain_worker_runs SET received_at = NULL, earlier = json_insert(coalesce(earlier, '[]'), '$[#]', json_object(
            'at', finished_at, 'outcome', state, 'decision', decision, 'reference', reference,
            'uncertain', uncertain, 'undone', undone, 'sources', json(sources))) WHERE seq = ?`,
         [seq],
@@ -696,10 +763,15 @@ export class WorkerResultStore {
   }
 
   /** Ends a turn. A result it already filed stands, whatever happened afterwards. */
-  settle(seq: number, state: "unfiled" | "failed" | "cancelled", error?: string): boolean {
+  settle(
+    seq: number,
+    state: "unfiled" | "failed" | "cancelled",
+    { error, words }: { error?: string | undefined; words?: string | undefined } = {},
+  ): boolean {
     const { changes } = this.#db().run(
-      "UPDATE brain_worker_runs SET state = ?, lookup = NULL, error = ?, finished_at = ? WHERE seq = ? AND state = 'running'",
-      [state, clean(error), new Date().toISOString(), seq],
+      `UPDATE brain_worker_runs SET state = ?, lookup = NULL, error = ?, words = ?, finished_at = ?
+       WHERE seq = ? AND state = 'running'`,
+      [state, clean(error), words ?? null, new Date().toISOString(), seq],
     );
     return changes === 1;
   }
@@ -748,10 +820,27 @@ export class WorkerResultStore {
    * Counts one worker's item as told. It is kept on the worker's first run. The same filing in other
    * words was told when it was told first. A line without the words tells nothing of the answer.
    * `at` is when the item was put together. What was told after that is newer. If the worker filed
-   * again after that, the item is out of date, even if it says the same, so it tells nothing.
+   * again after that, the item is out of date, even if it says the same, so it tells nothing. An item
+   * of what it had filed before is no news of what it filed last, and one of a single turn says
+   * nothing about the others.
    */
   tell(item: ResultItem, at = new Date().toISOString()) {
     const isLine = item.isHidden && !item.whole;
+    const now = new Date().toISOString();
+    if (item.turn === undefined) this.#tellWhole(item, at, now, isLine);
+    if (isLine || item.number === undefined) return;
+    // The turn that brought it has it too, as its worker can be given something else after that.
+    this.#db().run(
+      `UPDATE brain_worker_runs AS run SET received_at = ?1
+       WHERE agent_id = ?2 AND received_at IS NULL AND finished_at <= ?3 AND CASE WHEN ?5 IS NULL
+         THEN ?4 = (SELECT count(*) FROM brain_worker_runs
+           WHERE agent_id = ?2 AND seq <= run.seq AND ${FILED})
+         ELSE seq = ?5 END`,
+      [now, item.key, at, item.number, item.turn ?? null],
+    );
+  }
+
+  #tellWhole(item: ResultItem, at: string, now: string, isLine?: boolean) {
     this.#db()
       .query(
         // The thread still has the words that it was told before the line.
@@ -762,7 +851,7 @@ export class WorkerResultStore {
              WHEN EXISTS (SELECT 1 FROM brain_worker_runs AS run
                WHERE run.agent_id = $agent AND run.finished_at > $at) THEN NULL
              ELSE $now END
-         WHERE told_json IS NOT $told AND (told_at IS NULL OR told_at <= $at)
+         WHERE told_json IS NOT $told AND (told_at IS NULL OR told_at <= $at) AND ${NOT_NEWER("told_json")}
            AND seq = (SELECT MIN(seq) FROM brain_worker_runs WHERE agent_id = $agent)`,
       )
       .run({
@@ -771,17 +860,18 @@ export class WorkerResultStore {
         $isLine: isLine ? 1 : 0,
         $agent: item.key,
         $at: at,
-        $now: new Date().toISOString(),
+        $now: now,
       });
   }
 
   /** What tool calls told since `at` never reached the thread. */
   withhold(thread: string, at: string) {
-    this.#db().run(
-      `UPDATE brain_worker_runs SET told_at = NULL
-       WHERE voice_session_id = ? AND thread_generation = ? AND told_at >= ?`,
-      [...threadParts(thread), at],
-    );
+    for (const column of ["told_at", "received_at"])
+      this.#db().run(
+        `UPDATE brain_worker_runs SET ${column} = NULL
+         WHERE voice_session_id = ? AND thread_generation = ? AND ${column} >= ?`,
+        [...threadParts(thread), at],
+      );
   }
 
   /**
@@ -797,6 +887,25 @@ export class WorkerResultStore {
            ORDER BY r.state IN ('answered', 'empty', 'unknown') DESC, r.seq DESC LIMIT 1`,
         )
         .get(agentId)?.at ?? undefined
+    );
+  }
+
+  /** Nothing if all that the worker ever did was for this task. */
+  turnFor(agentId: string, task: string): TurnFor | undefined {
+    return (
+      this.#db()
+        .query<TurnFor, [string, string]>(`
+          WITH all_of_it AS (SELECT * FROM brain_worker_runs WHERE agent_id = ?1),
+            theirs AS (SELECT * FROM all_of_it WHERE task_id = ?2)
+          SELECT last.started_at AS "from",
+            (SELECT started_at FROM all_of_it WHERE seq > last.seq ORDER BY seq LIMIT 1) AS until,
+            brought.seq, brought.finished_at AS filedAt, brought.received_at AS receivedAt,
+            brought.words
+          FROM (SELECT * FROM theirs ORDER BY seq DESC LIMIT 1) last
+          JOIN (SELECT * FROM theirs ORDER BY ${FILED} DESC, seq DESC LIMIT 1) brought
+          WHERE (SELECT count(*) FROM theirs) < (SELECT count(*) FROM all_of_it)
+        `)
+        .get(agentId, task) ?? undefined
     );
   }
 
@@ -817,6 +926,13 @@ export class WorkerResultStore {
   /** Whether this particular filing reached the separate chat after the original job ended.
    * Receiving it there does not mean the owner was told. Copied history is not a new delivery. */
   givenToChatSince(item: ResultItem, chat: number, after: string): boolean {
+    if (item.turn !== undefined)
+      return !!this.#db()
+        .query(
+          `SELECT 1 FROM brain_worker_runs
+           WHERE seq = ? AND thread_generation = ? AND received_at > ?`,
+        )
+        .get(item.turn, chat, after);
     return (
       this.#db()
         .query(`
@@ -835,7 +951,8 @@ export class WorkerResultStore {
 
   /**
    * The owner has heard this answer on a call, or some of it. What was heard once stays heard. Says
-   * whether that is news: a verdict can come once the worker has corrected its answer.
+   * whether that is news. It is kept with the turn that brought the answer, because a verdict can come
+   * once the worker is at something else, and none is kept of an answer that was corrected in its turn.
    */
   noteSaid(
     voiceSessionId: string,
@@ -843,13 +960,14 @@ export class WorkerResultStore {
     answer: string,
     said: Exclude<SaidOnCall, "no">,
   ): boolean {
-    const known = this.#saidOf(voiceSessionId, agentId);
-    if (known?.current !== answer || known.said === "yes" || known.said === said) return false;
-    this.#db().run(
-      `UPDATE brain_worker_runs SET said = ?
-       WHERE seq = (SELECT MIN(seq) FROM brain_worker_runs WHERE agent_id = ?)`,
-      [JSON.stringify({ answer, said }), agentId],
-    );
+    const known = this.#knownSaid(agentId, answer);
+    if (known === "yes" || known === said) return false;
+    const turn = this.#turnWith(voiceSessionId, agentId, answer);
+    if (turn === undefined) return false;
+    this.#db().run("UPDATE brain_worker_runs SET said = ? WHERE seq = ?", [
+      JSON.stringify({ answer, said }),
+      turn,
+    ]);
     return true;
   }
 
@@ -857,34 +975,80 @@ export class WorkerResultStore {
    * Whether the owner has heard on a call what a worker says now. That she had it among what she
    * knows is not enough, and one that was corrected since is another answer. "yes" also covers one
    * that they want no word of. "partly" is one that they may have heard: some of it, or an answer
-   * that was written with it at hand and need not hold it.
+   * that was written with it at hand and need not hold it. With `task` it is what the worker said
+   * for this one.
    */
-  saidOnCall(voiceSessionId: string, agentId: string): SaidOnCall {
-    return this.#saidOf(voiceSessionId, agentId)?.said ?? "no";
-  }
-
-  #saidOf(voiceSessionId: string, agentId: string) {
+  saidOnCall(voiceSessionId: string, agentId: string, task?: string): SaidOnCall {
     const row = this.#db()
-      .query<{ generation: number; said: string | null }, [string, string]>(
-        `SELECT thread_generation AS generation, said FROM brain_worker_runs
+      .query<{ generation: number }, [string, string]>(
+        `SELECT thread_generation AS generation FROM brain_worker_runs
          WHERE agent_id = ? AND voice_session_id = ? ORDER BY seq LIMIT 1`,
       )
       .get(agentId, voiceSessionId);
     const result =
-      row && this.list(voiceSessionId, row.generation).find(({ handle }) => handle === agentId);
-    if (!result) return;
-    const current = answerId(result);
-    const known = row.said
-      ? (JSON.parse(row.said) as { answer: string; said: "yes" | "partly" })
-      : undefined;
-    return { current, said: known?.answer === current ? known.said : undefined };
+      row &&
+      this.list(voiceSessionId, row.generation, task).find(({ handle }) => handle === agentId);
+    return (result && this.#knownSaid(agentId, answerId(result))) ?? "no";
+  }
+
+  /** Earlier releases kept it on the first turn of the worker, whichever had brought the answer. */
+  #knownSaid(agentId: string, answer: string) {
+    return this.#db()
+      .query<{ said: "yes" | "partly" }, [string, string]>(
+        `SELECT said ->> '$.said' AS said FROM brain_worker_runs
+         WHERE agent_id = ? AND said ->> '$.answer' = ? ORDER BY said ->> '$.said' = 'yes' DESC LIMIT 1`,
+      )
+      .get(agentId, answer)?.said;
+  }
+
+  /** The turn that ended with this answer. */
+  #turnWith(voiceSessionId: string, agentId: string, answer: string): number | undefined {
+    const turns = this.#turnsOf(
+      this.#db()
+        .query<RunRow, [string, string]>(
+          `${RUN_ROWS} WHERE r.agent_id = ? AND r.voice_session_id = ? ORDER BY r.seq`,
+        )
+        .all(agentId, voiceSessionId),
+    );
+    return turns.find((run, index) => {
+      const span = { from: run.started_at, until: turns[index + 1]?.started_at ?? null };
+      const outcome = settledState(run, () => this.messagesOfTurn(agentId, span).length > 0);
+      return outcome && answerId(answerOf(run, turns, outcome)) === answer;
+    })?.seq;
+  }
+
+  /** The turns of a worker. `status` is that of the worker, which says only how the last one is. */
+  #turnsOf(all: readonly RunRow[]): RunRow[] {
+    return all.map((run, index) => {
+      const next = all[index + 1];
+      if (!next) return run;
+      // Nobody wrote down how it ended, or else that the daemon stopped it.
+      const isBrokenOff =
+        run.state === "running" || (run.state === "cancelled" && this.#wasInterrupted(run, next));
+      return Object.assign({}, run, { status: isBrokenOff ? "interrupted" : "completed" });
+    });
+  }
+
+  #wasInterrupted({ agent_id, started_at }: RunRow, next: RunRow): boolean {
+    return !!this.#db()
+      .query(
+        `SELECT 1 FROM brain_subagent_events
+         WHERE agent_id = ? AND event_type = 'interrupted' AND created_at >= ? AND created_at < ?`,
+      )
+      .get(agent_id, started_at, next.started_at);
   }
 
   /**
-   * The workers that took a turn for this job, and whether that turn is still going. It can go on
-   * for a little after it filed its result.
+   * The workers that took a turn for this job, and whether that turn is still going, or one in these
+   * `tasks`. It can go on for a little after it filed its result. A read that one of them put off is
+   * for the same job, and one put off by a worker in `lent` is for the job that it is lent to.
    */
-  forJob(voiceSessionId: string, generations: Generations, taskId: string) {
+  forJob(
+    voiceSessionId: string,
+    generations: Generations,
+    taskId: string,
+    { tasks, lent }: JobTurns = { tasks: [taskId], lent: [] },
+  ) {
     type Worker = {
       agentId: string;
       delayed: number;
@@ -893,16 +1057,26 @@ export class WorkerResultStore {
       about: string | null;
     };
     return this.#db()
-      .query<Worker, [string, string, string]>(
+      .query<Worker, [string, string, string, string, string]>(
         // With one maximum, the other columns come from the row that has it.
-        `SELECT r.agent_id AS agentId, MAX((${RUNS_NOW}) OR r.lookup IS NOT NULL) AS running,
+        `WITH RECURSIVE turns AS (SELECT * FROM brain_worker_runs
+             WHERE voice_session_id = ?1 AND task_id IN (SELECT value FROM json_each(?2))),
+           ${WITH_READS("own", "SELECT agent_id FROM turns WHERE task_id = ?3")},
+           ${WITH_READS("lent", "SELECT value FROM json_each(?5)")}
+         SELECT r.agent_id AS agentId, MAX((${RUNS_NOW}) OR r.lookup IS NOT NULL) AS running,
            r.lookup IS NOT NULL AS delayed, r.state != 'running' AS hasFiled, r.about
-         FROM brain_worker_runs r JOIN brain_subagents s USING (agent_id)
-         WHERE r.voice_session_id = ? AND r.task_id = ?
-           AND r.thread_generation IN (SELECT value FROM json_each(?))
+         FROM turns r JOIN brain_subagents s USING (agent_id)
+         WHERE r.agent_id IN (SELECT id FROM own) AND r.agent_id NOT IN (SELECT id FROM lent)
+           AND r.thread_generation IN (SELECT value FROM json_each(?4))
          GROUP BY r.agent_id`,
       )
-      .all(voiceSessionId, taskId, listed(generations));
+      .all(
+        voiceSessionId,
+        JSON.stringify(tasks),
+        taskId,
+        listed(generations),
+        JSON.stringify(lent),
+      );
   }
 
   /** The threads whose workers took a turn for this job. A later call on the line has another one. */
@@ -918,18 +1092,20 @@ export class WorkerResultStore {
 
   /**
    * Whether the request went on once this worker was over, and had another job done. That can have been
-   * the same one or not, which only their words say.
+   * the same one or not, which only their words say. With `task` it is about what the worker did for
+   * this one, and `tasks` are all those of the request.
    */
-  wentOnAfter(agentId: string): boolean {
+  wentOnAfter(agentId: string, task?: string, tasks: readonly string[] = []): boolean {
     return !!this.#db()
       .query(
-        `WITH run AS (SELECT seq, task_id, finished_at FROM brain_worker_runs WHERE agent_id = ?
-           ORDER BY state IN ('answered', 'empty', 'unknown') DESC, seq DESC LIMIT 1)
-         SELECT 1 FROM run JOIN brain_worker_runs later USING (task_id)
+        `WITH run AS (SELECT seq, task_id, finished_at FROM brain_worker_runs WHERE agent_id = ?1
+             AND (?2 IS NULL OR task_id = ?2) ORDER BY ${FILED} DESC, seq DESC LIMIT 1)
+         SELECT 1 FROM run JOIN brain_worker_runs later
+           ON later.task_id = run.task_id OR later.task_id IN (SELECT value FROM json_each(?3))
          WHERE later.seq > run.seq AND later.started_at >= run.finished_at
            AND later.state = 'answered' AND later.undone IS NULL LIMIT 1`,
       )
-      .get(agentId);
+      .get(agentId, task ?? null, JSON.stringify(tasks));
   }
 
   /** Whether a worker was given more after its first job. It can be about something else by then. */
@@ -981,21 +1157,29 @@ export class WorkerResultStore {
         )
         .all(...threadParts(thread))
         .map(({ told }) => JSON.parse(told) as ResultItem),
-    tell: (item) => this.#setToldOther(item.key, toldJson(item)),
+    tell: (item) => {
+      if (item.turn === undefined) this.#setToldOther(item.key, toldJson(item), item.number);
+    },
     setTold: (_thread, gone, items) =>
       this.#db().transaction(() => {
         for (const agentId of gone) this.#setToldOther(agentId, null);
-        for (const item of items) this.#setToldOther(item.key, toldJson(item));
+        for (const item of items) this.forOtherThread.tell(item);
       })(),
   };
 
-  #setToldOther(agentId: string, told: string | null) {
+  #setToldOther(agentId: string, told: string | null, number?: number) {
     this.#db()
       .query(
-        `UPDATE brain_worker_runs SET told_other_json = json_set(?1, '$.receivedAt', ?3)
-         WHERE seq = (SELECT MIN(seq) FROM brain_worker_runs WHERE agent_id = ?2)`,
+        `UPDATE brain_worker_runs SET told_other_json = json_set($told, '$.receivedAt', $now)
+         WHERE seq = (SELECT MIN(seq) FROM brain_worker_runs WHERE agent_id = $agent)
+           AND ${NOT_NEWER("told_other_json")}`,
       )
-      .run(told, agentId, new Date().toISOString());
+      .run({
+        $told: told,
+        $agent: agentId,
+        $now: new Date().toISOString(),
+        $number: number ?? null,
+      });
   }
 
   /** The other thread begins with the history of this one, so it knows what this one was told. */
@@ -1023,38 +1207,46 @@ export class WorkerResultStore {
 
   /** Every card of these workers in its latest state, oldest first. */
   #cards(voiceSessionId: string, generations: Generations) {
-    const cards = new Map<string, Map<string, WorkerCard>>();
+    const cards = new Map<string, Map<string, { card: WorkerCard; shownAt: string }>>();
     const rows = this.#db()
-      .query<{ agent_id: string; detail_json: string }, [string, string]>(
-        `SELECT agent_id, detail_json FROM brain_subagent_events
+      .query<{ agent_id: string; detail_json: string; created_at: string }, [string, string]>(
+        `SELECT agent_id, detail_json, created_at FROM brain_subagent_events
          WHERE event_type = 'owner_card' AND agent_id IN (SELECT agent_id FROM brain_worker_runs
            WHERE voice_session_id = ? AND thread_generation IN (SELECT value FROM json_each(?)))
          ORDER BY seq`,
       )
       .all(voiceSessionId, listed(generations));
-    for (const { agent_id, detail_json } of rows) {
+    const shown = new Map<string, string>();
+    for (const { agent_id, detail_json, created_at } of rows) {
       const card = JSON.parse(detail_json) as WorkerCard | UnansweredCard;
+      const shownAt = shown.get(card.id) ?? created_at;
+      shown.set(card.id, shownAt);
       if (isUnanswered(card)) continue;
-      cards.set(agent_id, (cards.get(agent_id) ?? new Map()).set(card.id, card));
+      cards.set(agent_id, (cards.get(agent_id) ?? new Map()).set(card.id, { card, shownAt }));
     }
     return cards;
   }
 
   /**
    * What became of each message that a worker was to send since its last instruction, and since when
-   * that is known. A card that an earlier instruction had left behind is not among them.
+   * that is known. A card that an earlier instruction had left behind is not among them. With `turn`
+   * they are those that came up in it, also if the worker is at something else since.
    */
-  messagesOfTurn(agentId: string): (WorkerCard & { settledAt: string })[] {
+  messagesOfTurn(agentId: string, turn?: Span): (WorkerCard & { settledAt: string })[] {
     const cards = new Map<string, (WorkerCard | UnansweredCard) & { settledAt: string }>();
     const rows = this.#db()
-      .query<{ detail_json: string; created_at: string }, [string]>(
-        `SELECT detail_json, created_at FROM brain_subagent_events
-         WHERE agent_id = ?1 AND event_type = 'owner_card'
-           AND seq > coalesce((SELECT max(seq) FROM brain_subagent_events
+      .query<{ detail_json: string; created_at: string }, [string, string | null, string | null]>(
+        `SELECT detail_json, created_at FROM brain_subagent_events card
+         WHERE agent_id = ?1 AND event_type = 'owner_card' AND CASE WHEN ?3 IS NULL
+           THEN seq > coalesce((SELECT max(seq) FROM brain_subagent_events
              WHERE agent_id = ?1 AND event_type = 'input'), 0)
+           ELSE (SELECT min(created_at) >= ?2 AND min(created_at) < ?3
+             FROM brain_subagent_events first
+             WHERE first.agent_id = ?1 AND first.event_type = 'owner_card'
+               AND first.detail_json ->> 'id' = card.detail_json ->> 'id') END
          ORDER BY seq`,
       )
-      .all(agentId);
+      .all(agentId, turn?.from ?? null, turn?.until ?? null);
     for (const { detail_json, created_at } of rows) {
       const card = JSON.parse(detail_json) as WorkerCard | UnansweredCard;
       cards.set(card.id, { ...card, settledAt: created_at });
@@ -1065,26 +1257,29 @@ export class WorkerResultStore {
   }
 
   /** What a worker had begun since its last instruction, if it was stopped before the answer. */
-  #cutOff(agentId: string, isCancelled: boolean): WorkerAction[] {
+  #cutOff(agentId: string, isCancelled: boolean, turn?: Span): WorkerAction[] {
     return this.#db()
-      .query<WorkerAction, [string, boolean]>(
+      .query<WorkerAction, [string, boolean, string | null, string | null]>(
         `WITH turn AS (SELECT event_type, detail_json FROM brain_subagent_events
-           WHERE agent_id = ?1 AND seq > coalesce((SELECT max(seq) FROM brain_subagent_events
-             WHERE agent_id = ?1 AND event_type = 'input'), 0))
+           WHERE agent_id = ?1 AND CASE WHEN ?4 IS NULL
+             THEN seq > coalesce((SELECT max(seq) FROM brain_subagent_events
+               WHERE agent_id = ?1 AND event_type = 'input'), 0)
+             ELSE created_at >= ?3 AND created_at < ?4 END)
          SELECT DISTINCT detail_json ->> 'plugin' AS plugin, detail_json ->> 'tool' AS tool
          FROM turn WHERE event_type = 'mcp_call' AND detail_json ->> 'isUnsettled'
            AND (?2 OR EXISTS (SELECT 1 FROM turn WHERE event_type = 'cancelled'))`,
       )
-      .all(agentId, isCancelled);
+      .all(agentId, isCancelled, turn?.from ?? null, turn?.until ?? null);
   }
 
-  /** Every worker of these threads of a session that has finished something, oldest first. */
-  list(voiceSessionId: string, generations: Generations): WorkerResult[] {
+  /**
+   * Every worker of these threads of a session that has finished something, oldest first. With
+   * `task` it is what they finished for this one, whatever they were given to do before or since.
+   */
+  list(voiceSessionId: string, generations: Generations, task?: string): WorkerResult[] {
     const rows = this.#db()
       .query<RunRow, [string, string]>(
-        `SELECT r.*, s.task_name, s.plugins_json, s.status
-         FROM brain_worker_runs r JOIN brain_subagents s USING (agent_id)
-         WHERE r.voice_session_id = ?
+        `${RUN_ROWS} WHERE r.voice_session_id = ?
            AND r.thread_generation IN (SELECT value FROM json_each(?)) ORDER BY r.seq`,
       )
       .all(voiceSessionId, listed(generations));
@@ -1102,46 +1297,42 @@ export class WorkerResultStore {
       workers.set(row.agent_id, [...(workers.get(row.agent_id) ?? []), row]);
     }
     const cards = this.#cards(voiceSessionId, generations);
-    return [...workers.values()].flatMap((runs) => {
-      const results = runs.filter(({ state }) => filed(state));
+    return [...workers.values()].flatMap((all) => {
+      const runs =
+        task === undefined ? all : this.#turnsOf(all).filter(({ task_id }) => task_id === task);
       const settled = runs.filter((run) => settledState(run));
-      const run = results.at(-1) ?? settled.at(-1);
+      const run = runs.findLast(({ state }) => filed(state)) ?? settled.at(-1);
       if (!run) return [];
-      const asked = cards.get(run.agent_id);
-      const hasMessage = () => this.messagesOfTurn(run.agent_id).length > 0;
+      const turn = task === undefined ? undefined : this.turnFor(run.agent_id, task);
+      const asked = [...(cards.get(run.agent_id)?.values() ?? [])].flatMap(({ card, shownAt }) =>
+        !turn || runs.some(({ seq }) => seq === runAt(all, shownAt)?.seq) ? [card] : [],
+      );
+      const hasMessage = () => this.messagesOfTurn(run.agent_id, turn).length > 0;
       const outcome = settledState(run, hasMessage)!;
       const last = settledState(settled.at(-1)!, hasMessage)!;
       const later = settled.filter(({ seq }) => seq > run.seq).length;
-      const error =
-        run.error ?? (run.state === "running" || outcome === "failed" ? STOPPED : undefined);
       const now = run.project ? latest.get(run.project) : undefined;
       // A correction that names no revision still rests on the one this worker read.
       const revision =
         run.used_revision ??
-        runs.findLast(({ seq, used_revision }) => seq < run.seq && used_revision)?.used_revision;
-      const drafts = this.pendingDrafts?.(run.agent_id);
-      const used = filed(outcome) && usesOf(run, runs);
+        all.findLast(({ seq, used_revision }) => seq < run.seq && used_revision)?.used_revision;
+      const drafts = turn?.until ? undefined : this.pendingDrafts?.(run.agent_id);
+      const used = filed(outcome) && usesOf(run, all);
       // The state of a run that had filed its result does not say that it was stopped afterwards.
-      const cutOff = this.#cutOff(run.agent_id, last === "cancelled");
+      const cutOff = this.#cutOff(run.agent_id, last === "cancelled", turn);
       const result: WorkerResult = {
-        handle: run.agent_id,
+        ...answerOf(run, all, outcome),
         taskName: scrubOwnerPointerText(run.task_name),
         plugins: JSON.parse(run.plugins_json) as string[],
-        number: results.length,
-        outcome,
         sources:
           filed(outcome) || run.sources
             ? parseSources(run.sources)
             : helperWorkSources(this.#db(), voiceSessionId, run.agent_id),
         ...(used && { used }),
-        ...(asked && { cards: [...asked.values()] }),
+        ...(asked.length > 0 && { cards: asked }),
         ...(drafts?.length && { drafts }),
         ...(cutOff.length && { cutOff }),
-        ...(run.decision && { decision: run.decision }),
         ...(run.reference && { reference: run.reference }),
-        ...(run.uncertain && { uncertain: run.uncertain }),
-        ...(run.undone && { undone: run.undone }),
-        ...((outcome === "failed" || outcome === "cancelled") && error && { error }),
         ...(run.profile && { profile: run.profile }),
         ...(run.about && { about: run.about }),
         ...(run.lookup_links && {
@@ -1526,6 +1717,7 @@ export const withoutWords = ({
   taskName,
   plugins,
   number,
+  attempt,
   outcome,
   undone,
   cards,
@@ -1534,6 +1726,7 @@ export const withoutWords = ({
   taskName,
   plugins,
   number,
+  ...(attempt && { attempt }),
   outcome,
   ...(undone && { undone: "" }),
   ...(cards && { cards: cards.map((card) => ({ ...card, to: undefined })) }),
