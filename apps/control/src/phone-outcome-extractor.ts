@@ -999,7 +999,7 @@ export function extractSpeakerAttributedOutcome(
         });
     }
 
-    if (groupEnquiry && turn.speaker === "venue") {
+    if (groupEnquiry && !isItalian && turn.speaker === "venue") {
       // A price alone does not identify which conditions belong to it.
       // Keep other technical terms (such as VAT) separate from these choices.
       for (let i = rawFacts.length - 1; i >= 0; i--) {
@@ -1152,7 +1152,11 @@ export function extractSpeakerAttributedOutcome(
     (review?.conditions?.minimum === null ? undefined : previous?.minimum);
   const notice =
     lastCondition("notice") ?? (review?.conditions?.notice === null ? undefined : previous?.notice);
-  const terms = [...new Set([minimum, notice, termsFact?.value].filter(Boolean))].join(" · ");
+  // The clause with an Italian condition can hold a price that was corrected later. It counts as an
+  // answer and is quoted in its place, but it is no term that stands on its own.
+  const terms = isItalian
+    ? ""
+    : [...new Set([minimum, notice, termsFact?.value].filter(Boolean))].join(" · ");
   const addressFact = latestAccepted("address");
   const partNumberFact = latestAccepted("part_number");
   const substitutionFact = latestAccepted("substitution");
@@ -1376,7 +1380,8 @@ export function extractSpeakerAttributedOutcome(
 
   /**
    * Everything the review relied on in an Italian call, where no pattern reads a price, a time or a
-   * code. It stays in the order it was said, because what comes last is what holds.
+   * code. The latest words come first, so wherever this is cut, an earlier price or time never
+   * stands without its correction.
    */
   const relied = new Set<number>();
   if (isItalian && classification !== "failed" && classification !== "unanswered") {
@@ -1408,9 +1413,10 @@ export function extractSpeakerAttributedOutcome(
   };
   if (relied.size) {
     if (verdict === "agreed") notesParts.push("The venue confirmed the requested action.");
-    for (const turn of turns)
-      if (relied.has(turn.turnIndex))
-        notesParts.push(`${turn.speaker === "venue" ? "Venue" : "Assistant"}: “${wordsOf(turn)}”`);
+    const quotes = turns
+      .filter((turn) => relied.has(turn.turnIndex))
+      .map((turn) => `${turn.speaker === "venue" ? "Venue" : "Assistant"}: “${wordsOf(turn)}”`);
+    notesParts.push(quotes.toReversed().join(" Before that, "));
     if (verdict === "answered" && classification !== "uncertain")
       notesParts.push("Information only. No new commitment.");
     if (classification === "declined" && nothingAgreed)
@@ -1559,8 +1565,8 @@ export function extractSpeakerAttributedOutcome(
     ...(dateFact ? { date: dateFact.value } : {}),
     ...(priceFact ? { price: priceFact.value } : {}),
     ...(terms ? { terms } : {}),
-    ...(minimum ? { minimum } : {}),
-    ...(notice ? { notice } : {}),
+    ...(minimum && !isItalian ? { minimum } : {}),
+    ...(notice && !isItalian ? { notice } : {}),
     ...(addressFact ? { address: addressFact.value } : {}),
     ...(partNumberFact ? { partNumber: partNumberFact.value } : {}),
     ...(substitutionFact ? { substitution: substitutionFact.value } : {}),

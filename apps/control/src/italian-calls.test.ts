@@ -233,7 +233,8 @@ describe("what an Italian venue said", () => {
       { verdict: "answered", stated: { price: 0 }, conditions: { minimum: chosen } },
       mandate,
     );
-    expect(reviewed.acceptedTerms.minimum).toBe(chosen.value);
+    expect(reviewed.missingAnswers).toEqual([]);
+    expect(reviewed.notes).toContain(chosen.value);
   });
 
   test("a price reaches the owner in the venue's words, and never as a figure of ours", () => {
@@ -341,7 +342,7 @@ describe("what an Italian venue said", () => {
     }
   });
 
-  test("the owner reads what was said in the order it was said, so a correction comes last", () => {
+  test("the owner reads the latest words first, so no cut leaves an old term without its correction", () => {
     for (const [first, asked, last, stated] of [
       [
         "No, aspetti, per venerdì alle nove non ho posto, solo alle otto.",
@@ -379,14 +380,34 @@ describe("what an Italian venue said", () => {
             review: { evidence: 2, supportingTurns: [2, 0], stated, ...review } as Review,
           },
         );
-        expect(notes.indexOf(first)).toBeGreaterThanOrEqual(0);
-        expect(notes.indexOf(last)).toBeGreaterThan(notes.indexOf(first));
+        expect(notes.indexOf(last)).toBeGreaterThanOrEqual(0);
+        expect(notes.indexOf(first)).toBeGreaterThan(notes.indexOf(last));
         expect(notes.split(first)).toHaveLength(2);
         expect(notes.split(last)).toHaveLength(2);
         if (review.verdict === "agreed")
-          expect(notes).toEndWith(`Venue: “${first}” Assistant: “${asked}” Venue: “${last}”`);
+          expect(notes).toEndWith(
+            `Venue: “${last}” Before that, Assistant: “${asked}” Before that, Venue: “${first}”`,
+          );
       }
     }
+  });
+
+  test("a price that was corrected does not come back with the condition said beside it", () => {
+    const old = "Il menù viene 45 euro a persona e va prenotato con almeno un giorno di anticipo.";
+    const corrected = "Ah, per sabato mi correggo, sono 60 euro a persona.";
+    const outcome = outcomeOf([old, corrected], {
+      verdict: "answered",
+      evidence: 1,
+      stated: { price: 1 },
+      conditions: { minimum: null, notice: { turn: 0, value: old } },
+    });
+    expect(outcome.classification).toBe("confirmed");
+    expect(outcome.missingAnswers).toEqual([]);
+    expect(outcome.notes).toContain(`Venue: “${corrected}” Before that, Venue: “${old}”`);
+    expect(outcome.acceptedTermsSummary).toBeUndefined();
+    expect(
+      JSON.stringify([outcome.facts, mergeAcceptedTerms(null, outcome, "it-IT")]),
+    ).not.toContain("45");
   });
 
   const awaited = (callbackWithin?: number) =>

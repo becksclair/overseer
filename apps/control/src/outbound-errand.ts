@@ -1662,8 +1662,8 @@ function outcomeLabel(outcome: OutboundCallOutcome): string {
 }
 
 /**
- * A report for a place that holds only so much. An Italian call is quoted in the order it was said,
- * so a cut at the end could leave an old price without its correction. The result is named instead.
+ * A report for a place that holds only so much. The result of an Italian call is in the venue's own
+ * words, and a cut could end a sentence before what it corrects. The result is named there instead.
  */
 function reportWithin(
   maxChars: number,
