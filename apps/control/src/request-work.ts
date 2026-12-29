@@ -203,7 +203,8 @@ export type HelperCard = (WorkerCard | UnansweredCard) & { by: Work; settledAt: 
 /**
  * What came of the cards that a helper put up for these tasks. It ends with an answer of its own
  * whether they were approved or not, so only they say so. While it is at work, one that waits for the
- * owner or for its app has come to nothing yet and is left out.
+ * owner or for its app has come to nothing yet and is left out. So is one that was withdrawn, as the
+ * helper can still put up another for it.
  */
 export function cardsOfHelper(
   database: Database,
@@ -234,10 +235,12 @@ export function cardsOfHelper(
     : [];
   const { state } = readHelper(database, id, { tasks }) ?? {};
   const isAtWork = state !== undefined && isOpenRequest(state);
+  const isOpen = (card: WorkerCard | UnansweredCard) =>
+    isAtWork && (isUnanswered(card) || card.state === "approved" || card.state === "withdrawn");
   return [...cards.values()].flatMap(({ card, shownAt, settledAt }) => {
     const run = runs.findLast(({ startedAt }) => startedAt <= shownAt);
     if (run?.task != null && !tasks.includes(run.task)) return [];
-    if (isAtWork && (isUnanswered(card) || card.state === "approved")) return [];
+    if (isOpen(card)) return [];
     return Object.assign(card, { by: { kind: "helper" as const, id }, settledAt });
   });
 }

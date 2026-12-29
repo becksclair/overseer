@@ -272,6 +272,14 @@ describe("the card of a call", () => {
       const { results } = await all.shows("done", "Tell Nora about eight");
       expect(all.work.notes).toEqual(["send_message See you at nine"]);
       expect(results).toMatchObject([{ by: "answer" }, onRecord(SENT)]);
+      // Also not while the other one was still to come, or waited. Only between the two turns of the
+      // helper the request stands stopped, and what was up is not sent.
+      const shown = all
+        .cards()
+        .flatMap(({ requests = [] }) => requests)
+        .filter(({ words, state }) => words === "Tell Nora about eight" && state !== "stopped")
+        .flatMap((row) => row.results.flatMap(({ isRecord, text }) => (isRecord ? text : [])));
+      expect(new Set(shown)).toEqual(new Set([SENT]));
     });
   });
 

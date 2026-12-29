@@ -536,7 +536,13 @@ describe("the inbox", () => {
 
     test("and nothing of one that was withdrawn for another", () => {
       const withdrawn = { state: "withdrawn", to: "Nora" } as const;
-      const one = asked([withdrawn, sent]);
+      const one = asked([withdrawn]);
+      // Its helper has the change, and has not put up the other one.
+      expect(one.summary()).toBe(SAID);
+      one.note({ to: "Nora" }, 1);
+      expect(one.summary()).toBe(SAID);
+      one.note(sent, 1);
+      expect(one.summary()).toBe(SAID);
       one.files();
       expect(one.summary()).toBe(SAID);
       const other = asked([{ ...withdrawn, to: "Tom" }, sent]);
