@@ -2180,8 +2180,9 @@ test("a worker that finishes and is told by a tool call while news is on its way
 
 /** News of the first answer is under way, and the worker has filed another since. */
 async function overtaken(sources: Sources = [], decision = "Pay €349.60") {
-  let now = Date.now();
-  const pass = () => setSystemTime((now += 1_000));
+  let now = 0;
+  // Later than all that has happened, however long that took.
+  const pass = () => setSystemTime((now = Math.max(now, Date.now()) + 1_000));
   cleanups.push(() => setSystemTime());
   const isFiled = Promise.withResolvers<void>();
   const isTaken = Promise.withResolvers<void>();
@@ -2244,9 +2245,10 @@ describe("an answer filed while news of the one before it is on its way", () => 
 });
 
 test("news counts from when the thread took it if its worker has filed nothing since", async () => {
-  let now = Date.now();
+  let now = 0;
   const pass = () => {
-    setSystemTime((now += 1_000));
+    // Later than all that has happened, however long that took.
+    setSystemTime((now = Math.max(now, Date.now()) + 1_000));
     return new Date(now).toISOString();
   };
   cleanups.push(() => setSystemTime());
