@@ -9,7 +9,8 @@
     "./testing/completions": "./src/testing/completions-fixture.ts",
     "./testing/anthropic": "./src/testing/anthropic-fixture.ts",
     "./testing/credential-reads": "./src/testing/credential-reads.ts",
-    "./testing/compile": "./src/testing/compile.ts"
+    "./testing/compile": "./src/testing/compile.ts",
+    "./testing/owners-manager": "./src/testing/owners-manager.ts"
   },
   "scripts": {
     "build": "../../node_modules/.bin/tsc -b",

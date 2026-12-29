@@ -3,7 +3,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GIVE_UP_MS, until } from "@overseer/test-support";
-import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { OwnersManager } from "@overseer/brain-operator/testing/owners-manager";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import { OpenAiLiveGateway, type TurnIntent, type VisualQuestion } from "@overseer/provider-openai";
 import {
@@ -66,7 +67,7 @@ async function setup(
     );
     fixture.answer(() => (typeof next === "string" ? next : ""));
   });
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     systemPrompt: "Desktop fixture",
     fireworksKeyFile: keyFile,
     fireworksTestBaseUrl: fixture.baseUrl,

@@ -15,7 +15,11 @@ import type {
   OperatorThreadMode,
   OperatorTarget,
 } from "@overseer/operator-contract";
-import { OperatorUnavailableError, type OperatorAvailability } from "@overseer/operator-contract";
+import {
+  ASKED_IN_APP,
+  OperatorUnavailableError,
+  type OperatorAvailability,
+} from "@overseer/operator-contract";
 import { T3McpError } from "@overseer/t3-operator";
 import {
   DEFAULT_VOICE_SETTINGS,
@@ -222,6 +226,7 @@ export function fakeBackgroundReads(manager: OperatorManagerContract, startup = 
           connectionEpoch,
           { instanceId: "fixture-read", model: "fixture", options: [] },
           "approval-required",
+          ASKED_IN_APP,
         ));
       workers.set(connectionEpoch, worker);
       return { operator: worker, async close() {} };

@@ -32,7 +32,6 @@ import {
   DEFAULT_SUBAGENT_MAX_TURNS,
   FIREWORKS_BRAIN_MODEL,
   FIREWORKS_PROVIDER,
-  BrainOperatorManager,
   OllamaCloudChildManager,
   brainRunReceipt,
   cutRecords,
@@ -45,6 +44,7 @@ import {
   type BrainTranscripts,
   type BrainUsageEvent,
 } from "./index.ts";
+import { OwnersManager } from "./testing/owners-manager.ts";
 import { fixtureOllamaCredentials } from "./testing/completions-fixture.ts";
 import { FileCredentialStore } from "./credential-store.ts";
 import { ObservationRun } from "./computer-use.ts";
@@ -126,7 +126,7 @@ async function setup(
   const { withCredential, fixture: providedFixture, ...managerOptions } = options;
   const fixture = providedFixture ?? startCodexSseFixture();
   const credentialsFile = await fixtureCredentials(withCredential ?? true);
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     credentialsFile,
     systemPrompt: "You are a test brain.",
     baseUrl: fixture.baseUrl,
@@ -1823,12 +1823,12 @@ describe("brain operator", () => {
   test("the endpoint override is loopback only", async () => {
     const credentialsFile = await fixtureCredentials();
     for (const baseUrl of ["https://chatgpt.com/backend-api", "http://10.0.0.5/x", "not a url"]) {
-      expect(
-        () => new BrainOperatorManager({ credentialsFile, systemPrompt: "", baseUrl }),
-      ).toThrow("loopback");
+      expect(() => new OwnersManager({ credentialsFile, systemPrompt: "", baseUrl })).toThrow(
+        "loopback",
+      );
     }
     for (const baseUrl of ["http://127.0.0.1:1/x", "http://localhost:1/x", "http://[::1]:1/x"]) {
-      const manager = new BrainOperatorManager({ credentialsFile, systemPrompt: "", baseUrl });
+      const manager = new OwnersManager({ credentialsFile, systemPrompt: "", baseUrl });
       cleanup.push(() => void manager.close());
     }
   });
@@ -3381,7 +3381,7 @@ const toolResults = (transcripts: ReturnType<typeof memoryTranscripts>) =>
 async function routineSetup(fixture = startCodexSseFixture()) {
   const sessions = memoryTranscripts(fixture);
   const routines = memoryTranscripts(fixture);
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     credentialsFile: await fixtureCredentials(),
     systemPrompt: "You are a test brain.",
     baseUrl: fixture.baseUrl,
@@ -3416,7 +3416,7 @@ describe("routine runs", () => {
   test("a routine run needs its own transcript and a well-formed run ID", async () => {
     const fixture = startCodexSseFixture();
     cleanup.push(() => fixture.stop());
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       credentialsFile: await fixtureCredentials(),
       systemPrompt: "You are a test brain.",
       baseUrl: fixture.baseUrl,
@@ -3609,7 +3609,7 @@ describe("ephemeral children", () => {
         expires_in: 3600,
       });
     }) as typeof fetch);
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       credentialsFile,
       systemPrompt: "You are a test brain.",
       baseUrl: fixture.baseUrl,
@@ -3649,7 +3649,7 @@ async function foregroundSetup(
   routines?: ReturnType<typeof memoryTranscripts>,
   chatSystemPrompt?: () => string,
 ) {
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     credentialsFile: await fixtureCredentials(),
     systemPrompt: "You are a test brain.",
     baseUrl: fixture.baseUrl,
@@ -3856,7 +3856,7 @@ async function effortSetup() {
   const transcripts = memoryTranscripts(fixture);
   const credentialsFile = await fixtureCredentials();
   const open = () => {
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       credentialsFile,
       systemPrompt: "You are a test brain.",
       baseUrl: fixture.baseUrl,
@@ -3974,7 +3974,7 @@ describe("Fireworks foreground Brain", () => {
     const transcripts = memoryTranscripts();
     const credentialsFile = await fixtureCredentials();
     const open = () => {
-      const manager = new BrainOperatorManager({
+      const manager = new OwnersManager({
         systemPrompt: "Fixture prompt",
         credentialsFile,
         baseUrl: codex.baseUrl,
@@ -15059,6 +15059,7 @@ describe("a thread that goes on from another one", () => {
     const transcripts = memoryTranscripts();
     const phone = await setup({ transcripts: transcripts.store });
     const operator = await phone.manager.create("call", 1, MODEL, "full-access", {
+      personaId: undefined,
       trustTier: "external_phone",
     });
     await askWith(operator, "c1", "Hello");
@@ -15185,7 +15186,7 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
       },
     });
     cleanup.push(() => server.stop(true));
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       systemPrompt: "Usage test",
       fireworksKeyFile: keyFile,
       fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
@@ -15245,7 +15246,7 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     expect(first.fixture.requests[0]?.promptCacheKey).toBe(persistedId);
 
     // Open a second live operator sharing the same persisted providerSessionId before closing the first.
-    const secondManager = new BrainOperatorManager({
+    const secondManager = new OwnersManager({
       systemPrompt: "You are a test brain.",
       credentialsFile: first.credentialsFile,
       baseUrl: first.fixture.baseUrl,
@@ -15589,7 +15590,7 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
 
     // Restore into a new manager: pre-compaction security (`excluded` and `obsidian` source) survives!
     await manager.close();
-    const reopened = new BrainOperatorManager({
+    const reopened = new OwnersManager({
       systemPrompt: "You are a test brain.",
       credentialsFile,
       baseUrl: fixture.baseUrl,
@@ -15665,7 +15666,7 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     const transcripts = memoryTranscripts();
     let summarizeCalls = 0;
     const backgroundReady = Promise.withResolvers<void>();
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       systemPrompt: "Background compaction test",
       fireworksKeyFile: keyFile,
       fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
@@ -15779,7 +15780,7 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     });
     cleanup.push(() => server.stop(true));
 
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       systemPrompt: "Overflow test",
       fireworksKeyFile: keyFile,
       fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
@@ -15863,7 +15864,7 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     let summarizeCalls = 0;
     const bgDone = Promise.withResolvers<void>();
     const makeManager = () =>
-      new BrainOperatorManager({
+      new OwnersManager({
         systemPrompt: "Fence and reuse test",
         fireworksKeyFile: keyFile,
         fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
@@ -16015,7 +16016,7 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     });
     cleanup.push(() => server.stop(true));
 
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       systemPrompt: "You are a test brain.",
       fireworksKeyFile: keyFile,
       fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
@@ -16197,7 +16198,7 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     cleanup.push(() => server.stop(true));
 
     const transcripts = memoryTranscripts();
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       systemPrompt: "You are a test brain.",
       fireworksKeyFile: keyFile,
       fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,

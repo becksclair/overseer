@@ -496,8 +496,6 @@ export function brainFromEnvironment(
   onUsage?: (event: BrainUsageEvent) => void,
   /** Set when `node_repl` is installed, so that she has a JavaScript session wherever she works. */
   offersNodeRepl = false,
-  /** Optional resolver returning the trust tier for a voice session thread (`owner` by default). */
-  resolveTrustTier?: (threadId: string) => TrustTier | undefined,
   foregroundPointerIndex?: BrainOperatorOptions["foregroundPointerIndex"],
   /** The options saved in Settings, read again for each use. */
   savedOptions?: () => OperatorSettings["options"],
@@ -545,7 +543,6 @@ export function brainFromEnvironment(
     ...(routineTranscripts && { routineTranscripts }),
     ...(onDiagnostic && { onDiagnostic }),
     ...(onUsage && { onUsage }),
-    ...(resolveTrustTier && { resolveTrustTier }),
     ...(environment.OVERSEER_BRAIN_BASE_URL && { baseUrl: environment.OVERSEER_BRAIN_BASE_URL }),
     speed,
   });
@@ -880,14 +877,14 @@ export class OperatorDrivers implements OperatorManagerContract {
     threadGeneration: number,
     model: OperatorModelSelection,
     runtimeMode: OperatorThreadMode,
-    options?: Partial<AskedBy> & { exact?: boolean; lane?: OperatorLane },
+    options: AskedBy & { exact?: boolean; lane?: OperatorLane },
   ): Promise<OperatorContract> {
     if (this.#generationDriver(voiceSessionId, threadGeneration) !== "brain") {
       return Promise.reject(
         new OperatorBackendError("No active Brain generation for this session"),
       );
     }
-    const brainModel = options?.exact ? model : this.brainSelection(model, options?.lane);
+    const brainModel = options.exact ? model : this.brainSelection(model, options.lane);
     return this.#brain.create(voiceSessionId, threadGeneration, brainModel, runtimeMode, options);
   }
 
@@ -918,10 +915,10 @@ export class OperatorDrivers implements OperatorManagerContract {
     };
   }
 
-  bind(target: OperatorTarget): Promise<OperatorContract> {
+  bind(target: OperatorTarget, askedBy: AskedBy): Promise<OperatorContract> {
     if (driverOf(target) !== "brain")
       return Promise.reject(new OperatorBackendError("Historical T3 threads cannot resume"));
-    return this.#brain.bind(target);
+    return this.#brain.bind(target, askedBy);
   }
 
   deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult> {

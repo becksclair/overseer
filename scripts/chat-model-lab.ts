@@ -10,11 +10,11 @@
  * models. `--refuse`
  * makes the stand-in answer every request with that status, and error code if one follows it.
  */
+import { OwnersManager } from "../packages/brain-operator/src/testing/owners-manager.ts";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { BrainOperatorManager } from "../packages/brain-operator/src/index.ts";
 import {
   FIXTURE_ANTHROPIC_KEY,
   startAnthropicFixture,
@@ -40,7 +40,7 @@ if (!values["no-key"]) {
   const key = { anthropic: { type: "api_key", key: FIXTURE_ANTHROPIC_KEY } };
   await writeFile(keyFile, JSON.stringify(key), { mode: 0o600 });
 }
-const manager = new BrainOperatorManager({
+const manager = new OwnersManager({
   systemPrompt: "Chat model lab",
   anthropicKeyFile: keyFile,
   anthropicTestBaseUrl: standIn.baseUrl,

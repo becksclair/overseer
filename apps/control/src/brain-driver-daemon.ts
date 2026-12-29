@@ -15,7 +15,6 @@ import {
   type OperatorResult,
   type OperatorTarget,
   OperatorUnavailableError,
-  type TrustTier,
 } from "@overseer/operator-contract";
 import type { BrainUsageEvent } from "@overseer/brain-operator";
 import { DEFAULT_VOICE_SETTINGS, type VoiceSettings } from "@overseer/protocol";
@@ -23,7 +22,6 @@ import { type ReplyJudge } from "@overseer/provider-openai";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import { z } from "zod";
 import { command } from "./brain-driver-fixture.ts";
-import { parseThreadId } from "./brain-transcript-store.ts";
 import { Ledger, type OperatorDriverName } from "./ledger.ts";
 import {
   type ChatDriver,
@@ -175,7 +173,6 @@ export async function daemonParts(
     wrapBrain?: (manager: OperatorManagerContract) => void,
     extra: Partial<OperatorRuntimeOptions> = {},
   ) => {
-    let sessionTrustTier: ((sessionId: string) => TrustTier) | undefined;
     const brain = brainFromEnvironment(
       {
         ...(brainEnabled && { OVERSEER_BRAIN_CREDENTIALS: credentials }),
@@ -191,8 +188,6 @@ export async function daemonParts(
       undefined,
       undefined,
       recordsUsage(ledger),
-      undefined,
-      (threadId) => sessionTrustTier?.(parseThreadId(threadId).voiceSessionId),
     );
     ledger.retireLegacyOperators();
     wrapBrain?.(brain.manager);
@@ -217,7 +212,6 @@ export async function daemonParts(
       ...(judgeReply && { judgeReply }),
       ...extra,
     });
-    ({ sessionTrustTier } = runtime);
     return { runtime, t3 };
   };
   return { directory, fixture, openLedger, start };

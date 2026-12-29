@@ -2,7 +2,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { holdCredentialRead } from "@overseer/brain-operator/testing/credential-reads";
-import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { ASKED_IN_APP, type OperatorToolBinding } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
 import { connect, daemonParts, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { developmentCollective, task } from "./brain-driver-fixture.ts";
@@ -951,7 +951,7 @@ describe("an addition while somebody else's phone call has the session", () => {
     const next = await restarted(running, path, { isPhoneCallSession: () => true }, (manager) => {
       const bind = manager.bind.bind(manager);
       manager.bind = async (target) => {
-        const operator = await bind(target);
+        const operator = await bind(target, ASKED_IN_APP);
         const dispatch = operator.dispatch.bind(operator);
         operator.dispatch = (action, context) => {
           if (action.kind === "prompt") sent.push(action.text);

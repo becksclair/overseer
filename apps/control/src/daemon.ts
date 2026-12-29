@@ -835,7 +835,6 @@ async function startDaemon(
   const helperRepl = new NodeReplWorkerPool();
   nodeRepl = nodeRepls;
   let allowPointerIndex: ((sessionId: string) => boolean) | undefined;
-  let resolveSessionTrustTier: ((sessionId: string) => "owner" | "external_phone") | undefined;
   const savedOperatorOptions = () => ledger.defaultSettings().settings.operator.options;
   const ownerClock = new OwnerClock();
   const brain = brainFromEnvironment(
@@ -850,11 +849,6 @@ async function startDaemon(
     allowFireworksPluginRoute,
     onBrainUsage,
     nodeRepls.work.available,
-    (threadId) => {
-      const slash = threadId.lastIndexOf("/");
-      const sessionId = slash > 0 ? threadId.slice(0, slash) : threadId;
-      return resolveSessionTrustTier?.(sessionId);
-    },
     (threadId) => {
       const index = brainPointerIndex(ledger, threadId, (id) => allowPointerIndex?.(id) === true);
       return {
@@ -1988,7 +1982,6 @@ async function startDaemon(
   });
   voice = runtime;
   allowPointerIndex = runtime.canPeekContext;
-  resolveSessionTrustTier = runtime.sessionTrustTier;
   const connectorEventDispatcher = new ConnectorEventDispatcher({
     store: ledger.connectorEvents,
     pool: pluginMcpPool,

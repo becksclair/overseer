@@ -14,7 +14,8 @@ import { openDiagnostics } from "../apps/control/src/diagnostics.ts";
 import { skyNative } from "../apps/control/src/sky-desktop-native.ts";
 import { skyDesktopTools } from "../apps/control/src/sky-desktop-tools.ts";
 import type { SkyDesktop } from "../apps/control/src/sky-desktop.ts";
-import { BrainOperatorManager, FIREWORKS_PROVIDER } from "../packages/brain-operator/src/index.ts";
+import { FIREWORKS_PROVIDER } from "../packages/brain-operator/src/index.ts";
+import { OwnersManager } from "../packages/brain-operator/src/testing/owners-manager.ts";
 import { startCompletionsFixture } from "../packages/brain-operator/src/testing/completions-fixture.ts";
 import { FIREWORKS_BRAIN_MODEL } from "../packages/operator-contract/src/index.ts";
 import { OpenAiLiveGateway } from "../packages/provider-openai/src/index.ts";
@@ -95,7 +96,7 @@ async function failingCall(root: string, log: boolean) {
     fixture.answer(() => (step > 2 ? "I typed the note." : ""));
   });
   const records: { kind: string; payload: string }[] = [];
-  const brain = new BrainOperatorManager({
+  const brain = new OwnersManager({
     systemPrompt: "Fixture",
     fireworksKeyFile: keyFile,
     fireworksTestBaseUrl: fixture.baseUrl,

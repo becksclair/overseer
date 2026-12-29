@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { arrival } from "@overseer/test-support";
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import {
+  ASKED_IN_APP,
   FIREWORKS_BRAIN_MODEL,
   requestedModelSchema,
   type OperatorContract,
@@ -220,7 +221,7 @@ describe("operator drivers", () => {
         model: latest,
         options: [{ id: "reasoningEffort", value: "high" }],
       };
-      const old = await drivers.bind({ ...BRAIN_TARGET, model });
+      const old = await drivers.bind({ ...BRAIN_TARGET, model }, ASKED_IN_APP);
       expect(old.target.model).toEqual(model);
       await configured.manager.probe(undefined, FIREWORKS_PROVIDER);
 
@@ -396,9 +397,10 @@ describe("operator drivers", () => {
         instanceId: "openai-codex",
         model: DEFAULT_BRAIN_MODEL,
       });
-      const work = await drivers.create("voice-work", 1, T3_MODEL, "full-access");
+      const work = await drivers.create("voice-work", 1, T3_MODEL, "full-access", ASKED_IN_APP);
       expect(work.target.model.instanceId).toBe("openai-codex");
       const operator = await drivers.create("voice-chat", 1, T3_MODEL, "full-access", {
+        ...ASKED_IN_APP,
         lane: "chat",
       });
       expect(operator.target.model).toEqual(chat);
@@ -564,7 +566,7 @@ describe("operator drivers", () => {
               1,
               T3_MODEL,
               "full-access",
-              { lane: "chat" },
+              { ...ASKED_IN_APP, lane: "chat" },
             );
             await runOnce(operator, `${model} ${effort}`);
           }
@@ -611,6 +613,7 @@ describe("operator drivers", () => {
     });
     try {
       const operator = await drivers.create("voice-chat", 1, T3_MODEL, "full-access", {
+        ...ASKED_IN_APP,
         lane: "chat",
       });
       const stop = new AbortController();
@@ -659,15 +662,27 @@ describe("operator drivers", () => {
     const manager = open();
     try {
       ledger.startSessionConnection("voice-1", "openai", "desktop");
-      const first = await before.create("voice-1", 1, {
-        instanceId: FIREWORKS_PROVIDER,
-        model: previous,
-        options: [{ id: "reasoningEffort", value: "high" }],
-      });
+      const first = await before.create(
+        "voice-1",
+        1,
+        {
+          instanceId: FIREWORKS_PROVIDER,
+          model: previous,
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+        "full-access",
+        ASKED_IN_APP,
+      );
       await runOnce(first, "before");
       await before.close();
-      const current = await manager.create("voice-1", 2, { ...first.target.model, model: latest });
-      const old = await manager.bind(first.target);
+      const current = await manager.create(
+        "voice-1",
+        2,
+        { ...first.target.model, model: latest },
+        "full-access",
+        ASKED_IN_APP,
+      );
+      const old = await manager.bind(first.target, ASKED_IN_APP);
       await runOnce(old, "resume");
       await runOnce(current, "new");
       await runOnce(old, "continue");
@@ -682,12 +697,12 @@ describe("operator drivers", () => {
         expect(request.fields).not.toContain("prompt_cache_key");
         expect(request.fields).not.toContain("parallel_tool_calls");
       }
-      await expect(manager.bind({ ...old.target, model: current.target.model })).rejects.toThrow(
-        "model changed",
-      );
-      await expect(manager.create("voice-1", 1, current.target.model)).rejects.toThrow(
-        "model changed",
-      );
+      await expect(
+        manager.bind({ ...old.target, model: current.target.model }, ASKED_IN_APP),
+      ).rejects.toThrow("model changed");
+      await expect(
+        manager.create("voice-1", 1, current.target.model, "full-access", ASKED_IN_APP),
+      ).rejects.toThrow("model changed");
     } finally {
       await before.close();
       await manager.close();
@@ -729,8 +744,15 @@ describe("operator drivers", () => {
         options: [{ id: "reasoningEffort", value: "low" }],
       });
       expect(
-        (await drivers.create("voice-1", 2, { ...T3_MODEL, options: saved.options }, "full-access"))
-          .target.model,
+        (
+          await drivers.create(
+            "voice-1",
+            2,
+            { ...T3_MODEL, options: saved.options },
+            "full-access",
+            ASKED_IN_APP,
+          )
+        ).target.model,
       ).toEqual(selected());
       // Back on DeepSeek, Terra's speed stays with Terra.
       saved = withBrainChoice(saved, latest, "ultrafast");
@@ -816,10 +838,10 @@ describe("operator drivers", () => {
           default: "high",
         },
       });
-      await expect(drivers.create("voice-1", 1, T3_MODEL, "full-access")).rejects.toThrow(
-        "No active Brain",
-      );
-      const thread = await drivers.create("voice-1", 2, T3_MODEL, "full-access");
+      await expect(
+        drivers.create("voice-1", 1, T3_MODEL, "full-access", ASKED_IN_APP),
+      ).rejects.toThrow("No active Brain");
+      const thread = await drivers.create("voice-1", 2, T3_MODEL, "full-access", ASKED_IN_APP);
       expect(thread.target.model).toEqual({
         instanceId: "fireworks",
         model,
@@ -831,6 +853,7 @@ describe("operator drivers", () => {
         1,
         { ...T3_MODEL, options: [{ id: "reasoningEffort", value: "medium" }] },
         "full-access",
+        ASKED_IN_APP,
       );
       expect(fallbackThread.target.model).toEqual({
         instanceId: "fireworks",
@@ -838,7 +861,7 @@ describe("operator drivers", () => {
         options: [{ id: "reasoningEffort", value: "high" }],
       });
       expect(configured.model).toBe(DEFAULT_BRAIN_MODEL);
-      expect((await drivers.bind(BRAIN_TARGET)).target.model).toEqual(BRAIN_MODEL);
+      expect((await drivers.bind(BRAIN_TARGET, ASKED_IN_APP)).target.model).toEqual(BRAIN_MODEL);
       await drivers.probeGeneration("voice-1", 2);
       await rm(key);
       await expect(drivers.probeGeneration("voice-1", 2)).rejects.toBeInstanceOf(
@@ -864,10 +887,10 @@ describe("operator drivers", () => {
       expect(driverOf(T3_TARGET)).toBe("t3");
       expect(driverOf(BRAIN_TARGET)).toBe("brain");
       for (const id of ["voice-1", "voice-1:background"])
-        await expect(drivers.create(id, 1, T3_MODEL, "full-access")).rejects.toThrow(
+        await expect(drivers.create(id, 1, T3_MODEL, "full-access", ASKED_IN_APP)).rejects.toThrow(
           "No active Brain",
         );
-      await expect(drivers.bind(T3_TARGET)).rejects.toThrow("cannot resume");
+      await expect(drivers.bind(T3_TARGET, ASKED_IN_APP)).rejects.toThrow("cannot resume");
       await expect(drivers.probeGeneration("voice-1", 1)).rejects.toThrow("No active Brain");
       await drivers.deleteTarget(T3_TARGET);
       expect(t3.calls).toEqual(["delete"]);
@@ -883,7 +906,7 @@ describe("operator drivers", () => {
       brainFromEnvironment({}, NO_TRANSCRIPTS),
       pinned,
     );
-    const operator = await drivers.create("voice-1", 2, T3_MODEL, "full-access");
+    const operator = await drivers.create("voice-1", 2, T3_MODEL, "full-access", ASKED_IN_APP);
     expect(await operator.dispatch({ kind: "prompt", text: "hi", commandId: "c1" })).toMatchObject({
       kind: "rejected",
       unavailable: "credential-missing",
@@ -1012,6 +1035,7 @@ describe("operator drivers", () => {
         1,
         { ...T3_MODEL, options: [] },
         "full-access",
+        ASKED_IN_APP,
       );
       expect(thread.target.model).toEqual({
         instanceId: FIREWORKS_PROVIDER,
@@ -1019,7 +1043,13 @@ describe("operator drivers", () => {
         options: [{ id: "reasoningEffort", value: "high" }],
       });
       ledger.startSessionConnection("voice-fw-low", "openai", "desktop");
-      const lowThread = await drivers.create("voice-fw-low", 1, T3_MODEL, "full-access");
+      const lowThread = await drivers.create(
+        "voice-fw-low",
+        1,
+        T3_MODEL,
+        "full-access",
+        ASKED_IN_APP,
+      );
       expect(lowThread.target.projectId).toBe(BRAIN_PROJECT_ID);
       ledger.startSessionConnection("voice-fw-max", "openai", "desktop");
       const maxThread = await drivers.create(
@@ -1027,6 +1057,7 @@ describe("operator drivers", () => {
         1,
         { ...T3_MODEL, options: [{ id: "reasoningEffort", value: "max" }] },
         "full-access",
+        ASKED_IN_APP,
       );
       expect(maxThread.target.model).toEqual({
         instanceId: FIREWORKS_PROVIDER,
@@ -1077,19 +1108,22 @@ describe("a brain generation's system prompt", () => {
       ledger.startSessionConnection("voice-1", "openai", "desktop", DEFAULT_VOICE_SETTINGS);
       const persona = ledger.personaSnapshot("voice-1");
       expect(persona.id).toBe("sky");
-      const first = await off.manager.bind(BRAIN_TARGET);
+      const first = await off.manager.bind(BRAIN_TARGET, ASKED_IN_APP);
       await runOnce(first, "old");
       await off.manager.close();
-      const restored = await selected.manager.bind(BRAIN_TARGET);
+      const restored = await selected.manager.bind(BRAIN_TARGET, ASKED_IN_APP);
       await runOnce(restored, "resume");
       expect(fixture.requests[1]!.instructions).toEqual(fixture.requests[0]!.instructions);
       const drivers = new OperatorDrivers(t3.manager, selected, pinned);
-      await expect(drivers.create("voice-1", 3, T3_MODEL, "full-access")).rejects.toThrow(
-        "No active Brain",
-      );
+      await expect(
+        drivers.create("voice-1", 3, T3_MODEL, "full-access", ASKED_IN_APP),
+      ).rejects.toThrow("No active Brain");
       expect(t3.calls).toEqual([]);
       const target = { ...BRAIN_TARGET, threadId: "voice-1/2" };
-      const [a, b] = await Promise.all([drivers.bind(target), drivers.bind(target)]);
+      const [a, b] = await Promise.all([
+        drivers.bind(target, ASKED_IN_APP),
+        drivers.bind(target, ASKED_IN_APP),
+      ]);
       expect(a).toBe(b);
       expect(ledger.brainTranscripts.transcripts.load(target.threadId)).toHaveLength(1);
       await runOnce(a, "fresh");
@@ -1140,10 +1174,13 @@ describe("a brain generation's system prompt", () => {
     const on = open(true);
     try {
       ledger.startSessionConnection("voice-1", "openai", "desktop", DEFAULT_VOICE_SETTINGS);
-      await runOnce(await off.bind(BRAIN_TARGET), "old");
+      await runOnce(await off.bind(BRAIN_TARGET, ASKED_IN_APP), "old");
       await off.close();
-      await runOnce(await on.bind(BRAIN_TARGET), "resumed");
-      await runOnce(await on.bind({ ...BRAIN_TARGET, threadId: "voice-1/2" }), "fresh");
+      await runOnce(await on.bind(BRAIN_TARGET, ASKED_IN_APP), "resumed");
+      await runOnce(
+        await on.bind({ ...BRAIN_TARGET, threadId: "voice-1/2" }, ASKED_IN_APP),
+        "fresh",
+      );
       await runOnce(await on.createRoutine("run-1", BRAIN_MODEL), "scheduled");
       expect(
         fixture.requests.map(({ instructions }) =>
@@ -1225,8 +1262,8 @@ describe("a brain generation's system prompt", () => {
         ledger.operatorGenerationDriver(session, generation),
       );
       // Interleaved, so neither session's prompt can be a leftover of the other's.
-      const onSky = await drivers.create("voice-sky", 1, T3_MODEL, "full-access");
-      const onBase = await drivers.create("voice-base", 1, T3_MODEL, "full-access");
+      const onSky = await drivers.create("voice-sky", 1, T3_MODEL, "full-access", ASKED_IN_APP);
+      const onBase = await drivers.create("voice-base", 1, T3_MODEL, "full-access", ASKED_IN_APP);
       await runOnce(onBase, "c-base");
       await runOnce(onSky, "c-sky");
       const [sentBase, sentSky] = fixture.requests.map((r) => r.instructions.join("\n"));
@@ -1268,12 +1305,12 @@ describe("a brain generation's system prompt", () => {
       }
 
       // A projection that no longer matches its hash, or no snapshot at all, opens nothing.
-      await expect(drivers.create("voice-tampered", 1, T3_MODEL, "full-access")).rejects.toThrow(
-        "no valid operator projection",
-      );
-      await expect(drivers.create("voice-missing", 1, T3_MODEL, "full-access")).rejects.toThrow(
-        "has no persona snapshot",
-      );
+      await expect(
+        drivers.create("voice-tampered", 1, T3_MODEL, "full-access", ASKED_IN_APP),
+      ).rejects.toThrow("no valid operator projection");
+      await expect(
+        drivers.create("voice-missing", 1, T3_MODEL, "full-access", ASKED_IN_APP),
+      ).rejects.toThrow("has no persona snapshot");
       expect(ledger.brainTranscripts.transcripts.load("voice-tampered/1")).toEqual([]);
       expect(ledger.brainTranscripts.transcripts.load("voice-missing/1")).toEqual([]);
       expect(fixture.requests).toHaveLength(2);

@@ -229,7 +229,9 @@ import { isTaskStopped } from "./stopped-tasks.ts";
 import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
 import { bindT3WatchTools, t3WatchTools } from "./t3-watch-tools.ts";
 import {
+  ASKED_IN_APP,
   operatorAvailabilitySchema,
+  type AskedBy,
   type OperatorAvailability,
   type OperatorLane,
   type OperatorToolBinding,
@@ -983,9 +985,13 @@ export type ControlServiceOptions = {
   operatorAvailabilitySnapshot?: () => OperatorAvailability | undefined;
   reportDefaultModel?: () => Promise<OperatorModelChoice>;
   threadModel?: (sessionId: string, choice?: OperatorModelChoice) => Promise<SessionModel>;
-  /** Has the owner's threads in this session take over the models that Settings has now, if they can. */
+  /**
+   * Has the owner's threads in this session take over the models that Settings has now, if they can.
+   * `askedBy` is who asks for what they do next.
+   */
   followSettings?: (
     sessionId: string,
+    askedBy: AskedBy,
     lanes: readonly OperatorLane[],
     isFromCall?: boolean,
   ) => void;
@@ -2452,6 +2458,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   /** Before what the owner asks for begins there, so that it runs on the model that they have picked. */
   function followSettings(
     sessionId: string,
+    askedBy: AskedBy,
     lanes: readonly OperatorLane[] = LANES,
     isFromCall?: boolean,
   ): void {
@@ -2459,7 +2466,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     const before = lanes.map(
       (lane) => [lane, ledger.operatorGeneration(sessionId, lane)?.threadGeneration] as const,
     );
-    options.followSettings(sessionId, lanes, isFromCall);
+    options.followSettings(sessionId, askedBy, lanes, isFromCall);
     const moved = before.filter(([lane, from]) => goOnFrom(sessionId, from, lane));
     if (moved.length) notifySettingsChanged([sessionId]);
   }
@@ -5369,7 +5376,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           notifySettingsChanged();
           // An app that is open sees at once what the model can do.
           for (const { sessionId, isVisit } of clients.values())
-            if (sessionId && !isVisit) followSettings(sessionId);
+            if (sessionId && !isVisit) followSettings(sessionId, ASKED_IN_APP);
           return json(defaultsFor(updated));
         } catch (error) {
           if (busy(error)) return ledgerBusy();
@@ -6288,7 +6295,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             callerNumber !== undefined ||
             callDirection !== undefined ||
             outboundBrief !== undefined;
-          if (!requestsPhoneCall) followSettings(body.sessionId);
+          if (!requestsPhoneCall) followSettings(body.sessionId, ASKED_IN_APP);
           const toolContext = daemonToolContext(body.sessionId, undefined, authenticated);
           if (requestsPhoneCall && authenticated.kind === "device") {
             const role = phoneLineControl.deviceRole(authenticated.deviceId);
@@ -7711,7 +7718,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               epoch: command.connectionEpoch,
             }));
           if (command.type === "TaskSteer") {
-            if (data.epoch === command.connectionEpoch) followSettings(command.sessionId);
+            if (data.epoch === command.connectionEpoch)
+              followSettings(command.sessionId, ASKED_IN_APP);
             if (data.epoch !== command.connectionEpoch) {
               // An exact replay can receive its durable receipt across reconnects.
               if (!ledger.commandResult(command))
