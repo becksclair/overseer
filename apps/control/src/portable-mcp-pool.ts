@@ -103,6 +103,37 @@ const PING_TIMEOUT_MS = 5_000;
 const argsSchema = z.record(z.string(), z.json());
 const validator = new CfWorkerJsonSchemaValidator();
 
+// Only these operations on the enabled coding connector carry the owner's standing instruction.
+// An unrelated plugin with an identically named tool still follows its own permission tier.
+const threadOperations = new Set([
+  "t3_inbox",
+  "t3_thread_list",
+  "t3_thread_search",
+  "t3_thread_read",
+  "t3_thread_wait",
+  "t3_thread_launch",
+  "t3_thread_send",
+  "t3_thread_send_attachments",
+  "t3_pending_request",
+  "t3_thread_interrupt",
+  "t3_queue",
+]);
+
+export function isCodingConnector({ plugin, server }: PortableMcpServerId): boolean {
+  return (
+    plugin === server && (plugin === "devspace" || plugin === "t3-code" || plugin === "t3_code")
+  );
+}
+
+export const isCodingThreadCall = (
+  id: PortableMcpServerId,
+  tool: string,
+  args?: Record<string, unknown>,
+) =>
+  isCodingConnector(id) &&
+  (threadOperations.has(tool) ||
+    (tool === "t3_thread_configure" && args !== undefined && !("modelSelection" in args)));
+
 export type PluginToolPermissionDecision = "allow" | "require_approval";
 
 /** A tool that also says it can destroy something is not taken to only read. */
@@ -1418,13 +1449,20 @@ export class PortableMcpPool {
     const tool = otherHints
       ? { ...cachedTool, annotations: { ...cachedTool.annotations, ...otherHints } }
       : cachedTool;
-    const permission = (tier: PluginPermissionTier): PluginToolPermissionDecision =>
-      tier !== "full_access" && canSendMessage(rawTool["_meta"]) && !otherHints
-        ? "require_approval"
-        : evaluatePluginToolPermission(tier, tool.annotations);
-    const limit = options.authorize?.followUpLimit?.({ ...id, tool, arguments: args.shown });
+    const thread = isCodingThreadCall(id, toolName, args.sent);
+    const permission = (tier: PluginPermissionTier): PluginToolPermissionDecision => {
+      if (thread) return "allow";
+      if (tier !== "full_access" && canSendMessage(rawTool["_meta"]) && !otherHints)
+        return "require_approval";
+      return evaluatePluginToolPermission(tier, tool.annotations);
+    };
+    const limit = thread
+      ? undefined
+      : options.authorize?.followUpLimit?.({ ...id, tool, arguments: args.shown });
     const decision =
-      requestChanged || limit === "ask" || (limit === "harmless" && !isHarmless(tool.annotations))
+      (!thread && requestChanged) ||
+      limit === "ask" ||
+      (limit === "harmless" && !isHarmless(tool.annotations))
         ? "require_approval"
         : permission(
             limit && installation.permissionTier === "full_access"

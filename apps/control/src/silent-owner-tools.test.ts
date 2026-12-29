@@ -41,7 +41,6 @@ import { createCodingWorkerLane } from "./worker-lane.ts";
 const CARDS = {
   actionApprovalCards: 1,
   pluginApprovalCards: 1,
-  codingApprovalCards: 1,
   draftCards: 1,
   reminderCreateCards: 1,
 };
@@ -412,6 +411,17 @@ test.each(SOURCES)("each tool of a request by %s keeps its rule", async (from) =
   }
   expect(kept).toEqual(expected);
 });
+
+test.each(["voice call", "phone app", "unlocked", "handed over"] as const)(
+  "a silent follow-up can start coding without a card (%s)",
+  async (from) => {
+    const at = await everything(from);
+    const { isAsked, result } = await call(at, "delegate_coding", { task: "Check the formatter." });
+    expect(isAsked).toBe(false);
+    expect(result).toMatchObject({ status: "started" });
+    expect(at.reached).toContain("send");
+  },
+);
 
 test("a tool that nobody has judged asks, and binding it is an error", async () => {
   const at = await everything("computer");

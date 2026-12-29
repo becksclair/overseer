@@ -428,7 +428,7 @@ import { considerMessages } from "./message-runner.ts";
 import { ownerReads } from "./owner-reads.ts";
 import { ObjectiveMessages } from "./objective-messages.ts";
 import { chooseObjectiveTools } from "./objective-authority.ts";
-import { objectiveLookups } from "./objective-lookups.ts";
+import { goalCoding, objectiveLookups } from "./objective-lookups.ts";
 import { GoalCalls, isGoalCall } from "./phone-errand-goal.ts";
 import { saveJobItem } from "./job-items.ts";
 import { type EndedWork, type MayWrite, OwnPosts } from "./own-posts.ts";
@@ -7199,6 +7199,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           objectiveMessages?.replies.pass(objective.id, receipt.receiptId, messageWakes);
         },
         offers: objectiveLookups({
+          coding: options.codingWorkers && goalCoding(ledger, options.codingWorkers, isOwnerThere),
           bookings,
           phone: () => outboundErrands,
           ...options.objectiveBrain,

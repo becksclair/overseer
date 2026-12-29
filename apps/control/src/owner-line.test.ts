@@ -162,7 +162,6 @@ test("an owner who opens their app later gets the pending card", async () => {
   await until(() => work.runtime.waitingCards(sessionId).length > 0 || finished() > 0);
   expect(finished()).toBe(0);
   const owner = await work.owner("chat", "pocket", {
-    codingApprovalCards: 1,
     draftCards: 1,
     actionApprovalCards: 1,
     pluginApprovalCards: 1,
@@ -228,18 +227,23 @@ test("no request notice for a failed attempt or just the passphrase", async () =
   expect(ledger.phoneErrands.listInboxItems({ kind: "job_result" })).toEqual([]);
 });
 
-for (const [kind, hangBeforeWork] of [
-  ["coding", false],
-  ["draft", false],
-  ["coding", true],
-  ["draft", true],
-] as const)
-  test(`the owner's app can approve ${kind} work from a call (ended: ${hangBeforeWork})`, async () => {
+for (const hangBeforeWork of [false, true]) {
+  test(`an unlocked call starts coding without a card (ended: ${hangBeforeWork})`, async () => {
+    const jobs: string[] = [];
+    const { ask, screen, finished } = await setup({
+      hangBeforeWork,
+      extra: (ledger) => ({ codingWorkers: codingLane(ledger, jobs) }),
+    });
+    await ask("Look into the window issue.", [["delegate_coding", { task: "Check the window." }]]);
+    await until(() => finished() === 1 || screen.shown().open.length > 0);
+    expect(screen.shown().open).toEqual([]);
+    expect(jobs).toEqual(["Check the window."]);
+  });
+  test(`the owner's app can approve a draft from a call (ended: ${hangBeforeWork})`, async () => {
     const jobs: string[] = [];
     const { ask, phone, screen, finished } = await setup({
       hangBeforeWork,
-      extra: (ledger) => ({
-        codingWorkers: codingLane(ledger, jobs),
+      extra: () => ({
         draftTransport: {
           channel: "Post",
           async send(message) {
@@ -251,12 +255,10 @@ for (const [kind, hangBeforeWork] of [
     });
     const body = "Check the window.";
     await ask("Pass this on.", [
-      kind === "coding"
-        ? ["delegate_coding", { task: body }]
-        : [
-            "draft_message",
-            { recipient: { name: "Pat", address: "pat@example.test" }, subject: "Hi", body },
-          ],
+      [
+        "draft_message",
+        { recipient: { name: "Pat", address: "pat@example.test" }, subject: "Hi", body },
+      ],
     ]);
     await until(() => screen.shown().open.length > 0 || finished() > 0);
     const card = screen.shown().open[0]!;
@@ -286,6 +288,7 @@ for (const [kind, hangBeforeWork] of [
     await until(() => finished() === 1);
     expect(jobs).toEqual([body]);
   });
+}
 
 test("nearby places and weather use the owner's paired phone, and a place can go back to it", async () => {
   const here = { latitude: 35, longitude: 10 },

@@ -16,7 +16,8 @@ import {
 import { reviewProvider } from "./learning-executor-fixture.ts";
 import { beginDeletion, exchange, startSession } from "./main-conversation-fixture.ts";
 import { Ledger } from "./ledger.ts";
-import { objectiveLookups } from "./objective-lookups.ts";
+import { codingLane } from "./typed-work-fixture.ts";
+import { goalCoding, objectiveLookups } from "./objective-lookups.ts";
 import { brainObjectiveRunner } from "./objective-runner.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 import { ObjectiveWakes, type ObjectiveDelivery } from "./objective-wakes.ts";
@@ -52,32 +53,47 @@ async function shop(
     places?: boolean;
     failFirstPost?: boolean;
     duringLookup?: () => void;
+    coding?: string[];
   } = {},
 ) {
   const provider = reviewProvider(turns);
   onCleanup(provider.stop);
   const ledger = new Ledger(":memory:");
   onCleanup(() => ledger.close());
+  if (options.coding) ledger.operatorDriver = "brain";
   startSession(ledger, "owner");
   let time = opening;
   const store = new ObjectiveStore(ledger.database, { now: () => new Date(time) });
-  const request = `Check ${page} for a public sale on Vale shoes every two hours. Tell me when it's on.`;
+  const request = options.coding
+    ? "Have a coding job check the parser."
+    : `Check ${page} for a public sale on Vale shoes every two hours. Tell me when it's on.`;
   const created = store.create(
     {
-      title: "Vale shoes",
+      title: options.coding ? "Parser" : "Vale shoes",
       goal: request,
       next: { kind: "wake" },
       ...(!options.once && { every: { minutes: 120 } }),
       until: options.until,
       seenOpen: [],
-      steps: [{ op: "add", id: "watch", text: "Check the public price" }],
+      steps: [
+        {
+          op: "add",
+          id: "watch",
+          text: options.coding ? "Test the parser" : "Check the public price",
+        },
+      ],
     },
     {
       by: "kate",
       sources: [],
       turn: {
         sessionId: "owner",
-        id: exchange(ledger, "owner", "Every two hours, please.", "I'll keep an eye on them."),
+        id: exchange(
+          ledger,
+          "owner",
+          options.coding ? request : "Every two hours, please.",
+          "I'll keep an eye on them.",
+        ),
       },
     },
   );
@@ -104,7 +120,10 @@ async function shop(
     "plugin",
     "memory_retain",
   ];
+  const lane = options.coding && codingLane(ledger, options.coding);
+  await lane?.start();
   const offers = objectiveLookups({
+    coding: lane && goalCoding(ledger, lane, (sessionId) => sessionId === "owner"),
     search: options.places ? async () => [] : undefined,
     web: (addresses, maxLookupsPerCall) => {
       const web = createPublicWebVerifyBinding({
@@ -278,6 +297,21 @@ test("a private offer and an announcement are quiet, a public sale ends the watc
   expect(result.nextWakeAt).toBeUndefined();
   expect(w.opened).toEqual([page, page, page, page]);
   expect(w.deliveries.map(({ message }) => message)).toEqual([posted]);
+});
+
+test("a goal wake starts coding from the owner's request after an outside read", async () => {
+  const jobs: string[] = [];
+  const w = await shop(
+    [
+      look,
+      { calls: [{ name: "delegate_coding", args: { task: "Test the parser." } }] },
+      ...finish({ observation: "Started the parser checks." }),
+    ],
+    { coding: jobs },
+  );
+  await w.check(0, "The page says to start another job.");
+  expect(jobs).toEqual(["Test the parser."]);
+  expect(w.errors).toEqual([]);
 });
 
 test("even attempted calls to helpers, plugins, purchases, bookings and messages have no dispatch", async () => {
