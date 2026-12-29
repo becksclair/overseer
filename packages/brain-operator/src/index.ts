@@ -4971,7 +4971,7 @@ function agentTools(
     ? `${HELD_FOR_OWNER} ${HELD_MAY_STILL_READ}`
     : HELD_FOR_OWNER;
   const buildDefinition = (tool: OperatorToolBinding["tools"][number]): AgentTool => {
-    const { name, description, inputSchema, validateRawArguments, readsOnly } = tool;
+    const { name, description, inputSchema, validateRawArguments, readsOnly, endsRun } = tool;
     // What the model sends is parsed as input, so defaulted fields stay optional.
     const parameters: Record<string, unknown> = inputSchema.toJSONSchema({ io: "input" });
     delete parameters.$schema;
@@ -5062,6 +5062,7 @@ function agentTools(
             return toolResult(response, nonce);
           }, signal);
           if ("isError" in result && result.isError) reviewing = undefined;
+          else if (endsRun) return { ...result, terminate: true };
           return result;
         } catch (error) {
           reviewing = undefined;

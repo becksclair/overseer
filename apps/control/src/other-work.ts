@@ -17,7 +17,7 @@ export const addToOtherWorkTool = {
   description:
     "Pass the message that the owner just gave you on to work of theirs that runs outside this " +
     "thread, such as what they asked for on a call. For a message that corrects, changes or adds to " +
-    "that work. The work gets the message word for word and nothing else from this thread. Files " +
+    "that work, or answers what it asks. The work gets the message word for word and nothing else from this thread. Files " +
     "that came with it do not go along. Such work is listed with the message.",
   inputSchema: z.strictObject({ work_id }),
   validateRawArguments: true,
@@ -76,6 +76,8 @@ type Listed = Pick<OpenWork, "what" | "state" | "by" | "sources"> & {
   call?: "up" | "over" | undefined;
   askedOn?: AskedOn | undefined;
   takesAdditions: boolean;
+  /** What it needs to know from the owner before it goes on. */
+  asks?: string;
 };
 
 /** What runs outside the thread of an owner request, for its prompt, if anything does. */
@@ -86,7 +88,7 @@ export function describeOtherWork(works: readonly Listed[]): LateBackground | un
       what === undefined ? [] : [own, askedOn ? [{ kind: "session" as const }] : []],
     ),
   );
-  const lines = works.map(({ id, what, by, state, call, askedOn, takesAdditions }) =>
+  const lines = works.map(({ id, what, by, state, call, askedOn, takesAdditions, asks }) =>
     JSON.stringify({
       work_id: id,
       ...(what === undefined ? { request: "not shown here" } : { request: what }),
@@ -94,7 +96,7 @@ export function describeOtherWork(works: readonly Listed[]): LateBackground | un
       ...(call && { asked_for: call === "up" ? "on the call that is up now" : "on a call" }),
       ...(askedOn && { on_device: askedOn.name ?? askedOn.kind ?? "another one" }),
       state: state === "held" ? "not_begun" : state,
-      takes_additions: takesAdditions,
+      ...(asks === undefined ? { takes_additions: takesAdditions } : { asks_the_owner: asks }),
     }),
   );
   return {

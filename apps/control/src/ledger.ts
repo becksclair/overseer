@@ -137,6 +137,7 @@ import {
   pendingTaskRequest as projectPendingTaskRequest,
   projectSessionChatMessages,
 } from "./ledger-projections.ts";
+import { isFromAskOwner } from "./ask-owner.ts";
 import {
   CONVERSATION_HISTORY_DEFAULT_LIMIT,
   readConversationHistory,
@@ -3652,8 +3653,12 @@ export class Ledger {
     threadGeneration: number,
     lane: OperatorLane = "work",
   ): string | undefined {
+    // The answer can go to another thread as well, and may never come.
+    const waiting = this.waitingForAnswer(sessionId).map(({ taskId }) => taskId);
     return (
-      (lane === "chat" ? this.openChatInside(sessionId) : this.openWorkInside(sessionId)) ??
+      (lane === "chat"
+        ? this.openChatInside(sessionId)
+        : this.openWorkInside(sessionId, waiting)) ??
       this.settlingInside(sessionId, lane === "chat" ? lane : undefined) ??
       whatHoldsThread(this.database, sessionId, threadGeneration, lane)
     );
@@ -4157,7 +4162,10 @@ export class Ledger {
   }
 
   resumePrompt(sessionId: string) {
-    return this.androidThreadStates([sessionId]).get(sessionId)?.prompt ?? null;
+    const { prompt } = this.androidThreadStates([sessionId]).get(sessionId) ?? {};
+    if (prompt) return prompt;
+    // Other requests can have come and gone since one asked something.
+    return this.waitingForAnswer(sessionId)[0]?.asked.event ?? null;
   }
 
   private decorateSessionCatalogRows(
@@ -5803,6 +5811,68 @@ export class Ledger {
         .get(new Date().toISOString(), commandId);
       if (!row) throw new Error(`Task dispatch ${commandId} is not a claimed queued task`);
       return this.mapDispatch(row);
+    });
+  }
+
+  /**
+   * The task asked the owner something and waits in the queue, where it takes the operator from
+   * nobody. Its question and the wait are both saved, or neither.
+   */
+  parkTaskDispatch(
+    commandId: string,
+    question: EventDraft,
+    publish: (event: EventEnvelope) => void,
+  ): void {
+    const event = this.transaction(() => {
+      const appended = this.appendTaskEvent(commandId, question);
+      this.queueAgainInside(commandId, "active");
+      return appended;
+    });
+    publish(event);
+  }
+
+  /** The owner's answer never reached the thread, so the task waits to be given it again. */
+  requeueAnsweredTask(commandId: string): void {
+    this.transaction(() => {
+      this.queueAgainInside(commandId, "indeterminate");
+      this.database
+        .query("DELETE FROM operator_followup_sends WHERE task_command_id = ?")
+        .run(commandId);
+    });
+  }
+
+  private queueAgainInside(commandId: string, from: TaskDispatchState): void {
+    const now = new Date().toISOString();
+    const { changes } = this.database
+      .query(`
+        UPDATE task_dispatches SET state = 'queued', queued_at = COALESCE(queued_at, ?), updated_at = ?
+        WHERE command_id = ? AND state = ?
+      `)
+      .run(now, now, commandId, from);
+    if (!changes) throw new Error(`Task dispatch ${commandId} is not ${from}`);
+  }
+
+  /** What a task asked the owner last by itself, and their answer if there is one. */
+  askedOwner({ sessionId, taskId }: Pick<TaskDispatch, "sessionId" | "taskId">) {
+    const request = projectPendingTaskRequest(this.database, sessionId, taskId);
+    if (request?.event.type !== "TaskQuestion" || !isFromAskOwner(request.requestId)) return;
+    const given = this.answerTo(sessionId, taskId, request.requestId);
+    const { questionId, prompt, questions } = request.event.payload;
+    return {
+      questionId,
+      prompt,
+      questions,
+      event: request.event,
+      answer: given ? this.operatorAction(given.command_id) : null,
+    };
+  }
+
+  /** The requests that wait for the owner's answer, for as long as that takes. */
+  waitingForAnswer(sessionId?: string) {
+    return this.queuedTaskDispatches().flatMap((task) => {
+      if (sessionId !== undefined && task.sessionId !== sessionId) return [];
+      const asked = this.askedOwner(task);
+      return asked && !asked.answer ? Object.assign(task, { asked }) : [];
     });
   }
 

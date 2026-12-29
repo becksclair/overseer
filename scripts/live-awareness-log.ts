@@ -382,10 +382,16 @@ const workingFor = (ledger: Database, besidesLooks = false) =>
         .map(({ task }) => task)
     : [];
 
-/** Whether something is still to be begun once other work has ended. */
+/** Whether something is still to be begun once other work has ended, and not once they answer. */
 const isQueued = (ledger: Database) =>
   tableExists(ledger, "task_dispatches") &&
-  ledger.query("SELECT 1 FROM task_dispatches WHERE state = 'queued' LIMIT 1").get() !== null;
+  ledger
+    .query(
+      `SELECT 1 FROM task_dispatches d WHERE state = 'queued' AND 'TaskQuestion' IS NOT (
+         SELECT event_type FROM session_events e WHERE e.session_id = d.session_id
+           AND e.envelope_json ->> '$.taskId' = d.task_id ORDER BY e.sequence DESC LIMIT 1) LIMIT 1`,
+    )
+    .get() !== null;
 
 /** The later looks at a purchase that she has started, and whether one of them still runs. */
 export const purchaseLooks = (ledger: Database) => ({

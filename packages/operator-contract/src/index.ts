@@ -439,6 +439,8 @@ export type OperatorToolBinding = {
      * not wait for something that was added to the request and that the model has not read.
      */
     readsOnly?: (args: unknown) => boolean;
+    /** The run is over once this was done, without a reply. A call that was denied ends nothing. */
+    endsRun?: true;
   }[];
   invoke(
     name: string,

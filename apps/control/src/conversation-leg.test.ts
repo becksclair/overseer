@@ -4,6 +4,7 @@ import { isPrivatePersona } from "@overseer/personas";
 import type { VoiceSettings } from "@overseer/protocol";
 import { temporaryDirectories } from "@overseer/test-support";
 import { delegate, PHONE } from "./conversation-fixture.ts";
+import { newQuestionId } from "./ask-owner.ts";
 import { chooseLeg, type BrainSelection } from "./conversation-leg.ts";
 import { Ledger } from "./ledger.ts";
 import {
@@ -269,8 +270,11 @@ const outdate = () => {
   change((now) => ({ ...now, realtime: { ...now.realtime, speech_eagerness: "low" } }));
 };
 
-const dispatch = (sessionId: string, state: string) => {
-  const taskId = exchange(ledger, sessionId, "Question", "Answer");
+const dispatch = (
+  sessionId: string,
+  state: string,
+  taskId = exchange(ledger, sessionId, "Question", "Answer"),
+) => {
   ledger.database.exec("PRAGMA foreign_keys = OFF");
   ledger.database.run(
     `INSERT INTO task_dispatches (command_id, session_id, task_id, connection_epoch,
@@ -334,6 +338,23 @@ describe("whatever changed, a device stays with", () => {
     dispatch("before", state);
     expect(choose()).toMatchObject({ sessionId: "before", mode: "resume" });
     ledger.database.run("UPDATE task_dispatches SET state = 'completed'");
+    expect(choose().mode).toBe("start");
+  });
+
+  test("no request that only waits for their answer", () => {
+    begin("before");
+    outdate();
+    const questionId = newQuestionId();
+    append(ledger, "before", {
+      type: "TaskQuestion",
+      payload: {
+        questionId,
+        prompt: "Which one?",
+        questions: [{ header: "", question: "Which one?", options: [], custom: true }],
+      },
+      taskId: "asks",
+    });
+    dispatch("before", "queued", "asks");
     expect(choose().mode).toBe("start");
   });
 

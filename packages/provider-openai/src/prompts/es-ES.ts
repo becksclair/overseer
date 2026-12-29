@@ -99,6 +99,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
       "Esto se atendió junto con la petición anterior, y ese trabajo se ha detenido. A continuación tienes lo que se sabe de él. No hace falta una respuesta aparte.",
     not_started:
       "Esto se atendió junto con la petición anterior, y ese trabajo no se ha empezado. A continuación tienes el motivo. No hace falta una respuesta aparte.",
+    asked:
+      "Esto se atendió junto con la petición anterior, y ese trabajo necesita una respuesta para seguir. A continuación tienes su pregunta. No hace falta una respuesta aparte.",
   },
   additionOpen:
     "El trabajo al que iba a añadirse esto ha terminado. Aún no se sabe si esto llegó a tiempo, y se te dirá si no llegó. A continuación tienes cómo ha terminado el trabajo. No hace falta una respuesta aparte.",

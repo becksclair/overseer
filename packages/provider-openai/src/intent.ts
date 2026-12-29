@@ -83,6 +83,8 @@ export type Job = {
   askedOn?: AskedOn;
   /** A call can tell of it, and not stop it. */
   isOutOfReach?: true;
+  /** What it needs to know from the user before it goes on. */
+  asks?: string;
 };
 /** The jobs that a turn stops. `unclear` is one that stops something, but not which. */
 export type Stops = readonly Job[] | "unclear" | "nothing";
@@ -416,12 +418,13 @@ const deviceText = ({ kind, name }: AskedOn) =>
   ]
     .filter(Boolean)
     .join(" ");
-const jobText = ({ request, by, isHeld, askedOn }: Job) =>
+const jobText = ({ request, by, isHeld, askedOn, asks }: Job) =>
   [
     request === undefined ? "Work that is not told here" : JSON.stringify(request),
     by && "(a helper, still at it after the request ended)",
     isHeld && "(held, not started yet)",
     askedOn && `(begun on ${deviceText(askedOn)})`,
+    asks !== undefined && `(waits for the user to answer: ${JSON.stringify(asks)})`,
   ]
     .filter(Boolean)
     .join(" ");
@@ -2816,6 +2819,68 @@ export function createAnswerPicker(options: DecisionsOptions): AnswerPicker {
     } catch (error) {
       options.onError?.(error);
       return none;
+    }
+  };
+}
+
+/** Tells which of the questions that earlier work waits with the user has answered, by their place. */
+export type AnswerMatcher = (
+  input: { questions: ReadonlyArray<{ request: string; question: string }>; said: string },
+  owner?: UsageOwner,
+) => Promise<{ answered: number[]; asksMore: boolean }>;
+
+/** An answer matcher backed by the Decisions API. In doubt nothing is answered. */
+export function createAnswerMatcher(options: DecisionsOptions): AnswerMatcher {
+  return async ({ questions, said }, owner) => {
+    try {
+      const [more, ...picks] = await decide(
+        { ...options, owner },
+        [
+          {
+            role: "developer",
+            text: `An assistant works on requests of a user. Some of them wait for the user to answer a question first:\n${questions
+              .map(
+                ({ request, question }, index) =>
+                  `${index + 1}. Request: ${JSON.stringify(request)}. Question: ${JSON.stringify(question)}`,
+              )
+              .join("\n")}\nLater, and possibly after other talk, the user says this on a call:`,
+          },
+          { role: "user", text: said },
+        ],
+        [
+          {
+            name: "more",
+            instructions:
+              "Do these words also ask for something that is no part of these requests?",
+            choices: [
+              { value: "yes", description: "They also ask for something else to be done or found" },
+              { value: "no", description: "They ask for nothing beyond those requests" },
+            ],
+          },
+          ...questions.map((_, index) => ({
+            name: `q${index}`,
+            instructions: `Do these words answer question ${index + 1}?`,
+            choices: [
+              {
+                value: "answers",
+                description:
+                  "They tell the assistant what it asked there, or settle it in another way, such as leaving the choice to the assistant",
+              },
+              {
+                value: "other",
+                description: "They are about something else, or a new request of their own",
+              },
+            ],
+          })),
+        ],
+      );
+      return {
+        answered: picks.flatMap((pick, index) => (pick === "answers" ? [index] : [])),
+        asksMore: more !== "no",
+      };
+    } catch (error) {
+      options.onError?.(error);
+      return { answered: [], asksMore: true };
     }
   };
 }

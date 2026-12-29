@@ -15,6 +15,7 @@ import {
 } from "@overseer/protocol";
 import {
   type UsageObserver,
+  createAnswerMatcher,
   createAnswerPicker,
   createTandemPicker,
   createPurchaseJudge,
@@ -1615,6 +1616,7 @@ async function startDaemon(
     judgeNarration: createNarrationJudge(decisions),
     judgeJob: createJobJudge(decisions),
     pickAnswers: createAnswerPicker(decisions),
+    matchAnswer: createAnswerMatcher(decisions),
     triageWatchEvent: createWatchTriage(decisions),
     judgeWhatsAppReply: createWhatsAppReplyJudge(decisions),
     judgeErrand: createErrandJudge(decisions),

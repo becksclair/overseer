@@ -142,6 +142,7 @@ export {
 } from "./live-fork.ts";
 export { createOpenAiEventChannel } from "./openai-event-channel.ts";
 export {
+  createAnswerMatcher,
   createAnswerPicker,
   createBackgroundJudge,
   type BackgroundJudge,
@@ -184,6 +185,7 @@ export {
   type WhatsAppReplyJudge,
   isFreeT3WatchEvent,
   TOOL_INTENT_LIMITS,
+  type AnswerMatcher,
   type AnswerPicker,
   type NarrationJudge,
   type Register,
@@ -7275,10 +7277,18 @@ export class OpenAiLiveGateway {
   private openJobs(call: ActiveCall): Job[] {
     try {
       return (this.opts.openWork?.(call.voiceSessionId) ?? []).flatMap(
-        ({ job, state, takesWordsOf }): Job[] => {
+        ({ job, state, takesWordsOf, question }): Job[] => {
           if (!job || state === "stopping") return [];
           const isOthers = takesWordsOf !== undefined && takesWordsOf !== call.providerSessionId;
-          return [isOthers ? { ...job, takesNoWords: true } : job];
+          // The work that runs is told with its question already.
+          const asks = job.isCalls ? undefined : question;
+          return [
+            {
+              ...job,
+              ...(isOthers && { takesNoWords: true }),
+              ...(asks !== undefined && { asks }),
+            },
+          ];
         },
       );
     } catch (error) {
@@ -13087,7 +13097,10 @@ export class OpenAiLiveGateway {
       told([failure, before].filter(Boolean).join("\n\n"));
     };
     const named = (text: string) => this.withWordsAhead(call, call.handedOver?.get(id), text);
+    /** The work asked and left the operator, so nothing goes on until it has its answer. */
+    const isParked = output.status === "question" && output.isParked === true;
     const isEnd =
+      isParked ||
       output.status === "completed" ||
       output.status === "failed" ||
       output.status === "cancelled" ||
@@ -13261,6 +13274,7 @@ export class OpenAiLiveGateway {
     } else if (output.status === "retrying") deliver("thinking", outputPrompts.retrying);
     else if (output.status === "finishing") deliver("thinking", outputPrompts.finishing);
     else if (output.status === "question") {
+      if (isParked) endWork("asked");
       const choices = Array.isArray(output.choices)
         ? output.choices.map(spoken).filter(Boolean)
         : [];

@@ -238,7 +238,9 @@ function workOf(
   for (const running of options.running) {
     if (running.sessionId !== sessionId || !isOwnersTask(running)) continue;
     listed.add(running.taskId);
-    if (running.lane === exceptLane) continue;
+    // One that has left its thread for an answer can still get it there.
+    const isParked = running.state === "queued";
+    if (running.lane === exceptLane && !isParked) continue;
     const { step, waitsFor, sources } = activeWork(sessionId, running.taskId) ?? {};
     const state: OpenWorkState = running.cancelledBy
       ? "stopping"
@@ -254,7 +256,7 @@ function workOf(
       running.taskId,
       running.instruction,
       work.what,
-      running.lane === "work" && !isElsewhere ? { isCalls: true } : {},
+      running.lane === "work" && !isElsewhere && !isParked ? { isCalls: true } : {},
     );
     const { question, takesWordsOf } = running;
     if (work.job.isCalls && takesWordsOf !== undefined) work.takesWordsOf = takesWordsOf;

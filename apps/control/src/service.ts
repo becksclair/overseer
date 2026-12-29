@@ -123,6 +123,7 @@ import type {
 } from "@overseer/protocol";
 import type { ServerWebSocket } from "bun";
 import { SQLiteError } from "bun:sqlite";
+import { askOwnerTool, bindAskOwner } from "./ask-owner.ts";
 import { bindOtherWorkTools, type OtherWork } from "./other-work.ts";
 import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
 import { phoneReadNames, phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
@@ -1070,6 +1071,8 @@ export type ControlServiceOptions = {
   /** Delivers owner-approved drafts. Without one, no draft tool is offered. */
   draftTransport?: DraftTransport;
   /** What the operator works on for a session, at most one request in each lane. */
+  /** The requests that left the operator with a question to the owner, which is still open. */
+  tasksAwaitingAnswer?: (sessionId: string) => string[];
   activeToolDispatches?: (
     sessionId: string,
   ) => readonly Pick<DaemonToolScope, "taskId" | "dispatchId">[];
@@ -2596,7 +2599,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
       } as ConversationCard;
     });
     if (onLine) return daemonCards.filter(({ cardId }) => ownerOnLine(sessionId, cardId));
-    const requests = scopes.flatMap(({ taskId }) => {
+    const asking = [
+      ...scopes.map(({ taskId }) => taskId),
+      ...(options.tasksAwaitingAnswer?.(sessionId) ?? []),
+    ];
+    const requests = asking.flatMap((taskId) => {
       const request = ledger.projectedTaskRequest(sessionId, taskId);
       if (!request) return [];
       const { kind, requestId: cardId, event } = request;
@@ -6614,9 +6621,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               }),
             );
             // A client may resume past the event that said a request waits.
+            const awaitsAnswer = new Set(options.tasksAwaitingAnswer?.(init.sessionId));
             const tasks = ledger
               .queuedTaskDispatches()
-              .filter(({ sessionId }) => sessionId === init.sessionId)
+              .filter(
+                ({ sessionId, taskId }) =>
+                  sessionId === init.sessionId && !awaitsAnswer.has(taskId),
+              )
               .map(({ taskId, instruction }) => ({ taskId, title: requestTitle(instruction) }));
             if (tasks.length) socket.send(JSON.stringify({ type: "waiting_tasks", tasks }));
             if (generation)
@@ -7802,6 +7813,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         said?: () => RequestWords;
         /** Other work that the owner can reach from this request. */
         otherWork?: OtherWork | undefined;
+        /** For what was asked for on a call. Tells whether the request can wait for an answer. */
+        askOwner?: ((question: string) => boolean) | undefined;
         /** For what the owner typed while they are on a call that a device shares its calendar with. */
         callCalendar?: CallCalendarRead | undefined;
         /** Present only for an eligible typed owner dispatch on the local desktop Brain. */
@@ -8949,6 +8962,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ownerRequest && bindOptions?.otherWork
           ? bindOtherWorkTools(bindOptions.otherWork, cardsLive)
           : undefined;
+      const askOwner = bindOptions?.askOwner && bindAskOwner(bindOptions.askOwner);
       const callReminders =
         (ownCall || unlocked) && !binding.tools.some((tool) => tool.name === "list_reminders")
           ? daemonTools.bindReminderRead()
@@ -8965,6 +8979,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             objectives,
             personal,
             callReminders,
+            askOwner,
             threadWatches,
             ownerWeb,
             memory,
@@ -9001,6 +9016,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(callReminders?.tools ?? []),
           ...(threadWatches?.tools ?? []),
           ...(otherWork?.tools ?? []),
+          ...(askOwner?.tools ?? []),
           ...(unlocked ? [lineWeather] : weather ? [getCallWeather] : []),
           ...(sceneHost?.phoneActive() ? [sceneHostTool] : []),
           ...actions.tools,
@@ -9090,6 +9106,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           if (otherWork?.tools.some((tool) => tool.name === name))
             return otherWork.invoke(name, args, call);
+          if (askOwner && name === askOwnerTool.name) return askOwner.invoke(name, args, call);
           if (actions.tools.some((tool) => tool.name === name))
             return actions.invoke(name, args, call);
           if (standingTools.some((tool) => tool.name === name))

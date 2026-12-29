@@ -210,7 +210,10 @@ export type OpenAiLivePrompts = {
   /** For a handoff that started nothing, and is no part of work that ends now. */
   readonly folded: string;
   /** For one that went into work which ends now. What came of that work is told right after. */
-  readonly foldedInto: Record<"completed" | "failed" | "cancelled" | "not_started", string>;
+  readonly foldedInto: Record<
+    "completed" | "failed" | "cancelled" | "not_started" | "asked",
+    string
+  >;
   /** The same for an addition of which nobody knows yet whether the work still got it. */
   readonly additionOpen: string;
   /** `said` is her transcript, which has the `code` right, in her words. `heard` is what the line carried. */
@@ -508,6 +511,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       "This was taken up together with the earlier request, and that work was stopped. What is known of it follows. No separate reply.",
     not_started:
       "This was taken up together with the earlier request, and that work was not started. The reason follows. No separate reply.",
+    asked:
+      "This was taken up together with the earlier request, and that work needs an answer before it can go on. Its question follows. No separate reply.",
   },
   additionOpen:
     "The work that this was to be added to has ended. Whether this still got there is not known yet, and you will be told if it did not. How the work ended follows. No separate reply.",

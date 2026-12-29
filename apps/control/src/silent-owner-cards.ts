@@ -58,6 +58,7 @@ import {
   SESSION_PLAN_READ_TOOL_NAME,
   SESSION_PLAN_UPDATE_TOOL_NAME,
 } from "./session-plan-store.ts";
+import { askOwnerTool } from "./ask-owner.ts";
 import { addToOtherWorkTool, stopOtherWorkTool } from "./other-work.ts";
 import { showInConversation } from "./show-files.ts";
 import {
@@ -163,6 +164,7 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [stopWatchingT3ThreadTool.name, "refused"],
   [addToOtherWorkTool.name, "refused"],
   [stopOtherWorkTool.name, "refused"],
+  [askOwnerTool.name, "free"],
 
   // The owner is never asked about an address. After a private read, service.ts opens only one that
   // somebody gave.

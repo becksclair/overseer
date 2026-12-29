@@ -18,6 +18,7 @@ import { z } from "zod";
 import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
 import { endVoiceCallToolName } from "./voice-call-tools.ts";
 import { reminderChangeTools } from "./reminder-changes.ts";
+import { askOwnerTool } from "./ask-owner.ts";
 import { otherWorkTools } from "./other-work.ts";
 import { saveReminderTool } from "./voice-reminders.ts";
 import { nodeReplToolNames } from "./node-repl-worker.ts";
@@ -40,6 +41,7 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   "nearby_places",
   showInConversation.name,
   ...otherWorkTools.map((tool) => tool.name),
+  askOwnerTool.name,
   ...PUBLIC_WEB_TOOL_NAMES,
   "spawn_agent",
   "send_input",
