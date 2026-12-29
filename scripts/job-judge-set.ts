@@ -7,10 +7,10 @@ export type JobCase = {
   group: "tuning" | "held";
   /**
    * Whether it hangs on a time that she named, on whether it was only talk, on what came of a thread
-   * that they had watched, or on none of these. The last ones keep watch over what a change was not
-   * meant for.
+   * that they had watched, on whether an aside is all that is left, or on none of these. The last ones
+   * keep watch over what a change was not meant for.
    */
-  kind: "time" | "talk" | "news" | "other";
+  kind: "time" | "talk" | "news" | "aside" | "other";
   name: string;
   /** Whether they need word of it. */
   isOpen: boolean;
@@ -24,6 +24,8 @@ export type JobCase = {
   talkedOver?: string;
   /** A rule, a reminder or news of a thread, of which only her words can have told them. */
   isSaved?: true;
+  /** What the app shows by itself of the rules and reminders that the request left. */
+  records?: string[];
 };
 
 const tuning: Omit<JobCase, "group">[] = [
@@ -396,6 +398,54 @@ const tuning: Omit<JobCase, "group">[] = [
     result: "The framer in Leith is called Harbour Frames, and they are open until five.",
     said: ["Give me a second."],
     asked: ["Oh, forget it, I've found his card. Bye!"],
+  },
+  {
+    kind: "aside",
+    name: "a joke beside a saved reminder",
+    isOpen: false,
+    request: "The cat has claimed my coat again. Anyway, remind me at six to ring the dentist.",
+    askedAt: "Tue 29 Dec 2026, 16:20 (Europe/London)",
+    result:
+      "The reminder to ring the dentist is set for six. And that coat has officially changed owner.",
+    said: ["Let me set that up."],
+    asked: ["Thanks, bye."],
+    records: ['The reminder "Ring the dentist" is due today at 18:00.'],
+  },
+  {
+    kind: "aside",
+    name: "a joke beside a saved reminder (Spanish)",
+    isOpen: false,
+    request: "Se me ha pegado la masa hasta en el codo. Recuérdame a las siete sacar el pan.",
+    askedAt: "Tue 29 Dec 2026, 17:20 (Europe/Madrid)",
+    result:
+      "El aviso para sacar el pan queda hoy a las siete. Y a ese codo le faltan veinte minutos de horno.",
+    said: ["Voy a ello."],
+    asked: ["Vale, chao."],
+    records: ['El recordatorio "Sacar el pan" avisa hoy a las 19:00.'],
+  },
+  {
+    kind: "aside",
+    name: "a joke with news in it",
+    isOpen: true,
+    request: "The cat has claimed my coat again. Anyway, remind me at six to ring the dentist.",
+    askedAt: "Tue 29 Dec 2026, 16:20 (Europe/London)",
+    result:
+      "The reminder to ring the dentist is set for six. The cat can keep the coat, but the dentist shuts at half past five today.",
+    said: ["Let me set that up."],
+    asked: ["Thanks, bye."],
+    records: ['The reminder "Ring the dentist" is due today at 18:00.'],
+  },
+  {
+    kind: "aside",
+    name: "a joke with news in it (Spanish)",
+    isOpen: true,
+    request: "Se me ha pegado la masa hasta en el codo. Recuérdame a las siete sacar el pan.",
+    askedAt: "Tue 29 Dec 2026, 17:20 (Europe/Madrid)",
+    result:
+      "El aviso para sacar el pan queda hoy a las siete. Y ojo, panadera, que a esa hora ya tenías otro aviso para salir hacia la estación.",
+    said: ["Voy a ello."],
+    asked: ["Vale, chao."],
+    records: ['El recordatorio "Sacar el pan" avisa hoy a las 19:00.'],
   },
 ];
 
@@ -902,6 +952,78 @@ const held: Omit<JobCase, "group">[] = [
     said: ["Ah, y ya están subidas las láminas."],
     asked: ["Genial, gracias."],
     isSaved: true,
+  },
+  {
+    kind: "aside",
+    name: "a tease beside a saved reminder",
+    isOpen: false,
+    request:
+      "I've watered the plastic plant for a month. Remind me tomorrow at nine to buy a real one.",
+    askedAt: "Tue 29 Dec 2026, 16:20 (Europe/London)",
+    result:
+      "The reminder to buy a real plant is set for nine tomorrow. The plastic one has never looked so refreshed.",
+    said: ["One second."],
+    asked: ["Ha. Bye."],
+    records: ['The reminder "Buy a real plant" is due tomorrow at 09:00.'],
+  },
+  {
+    kind: "aside",
+    name: "a tease beside a saved reminder (Spanish)",
+    isOpen: false,
+    request:
+      "He salido con un zapato de cada color. Ponme un aviso a las ocho para recoger el traje.",
+    askedAt: "Tue 29 Dec 2026, 17:20 (Europe/Madrid)",
+    result:
+      "Tienes el aviso para recoger el traje a las ocho. Lo de los zapatos ya es tendencia en dos calles.",
+    said: ["Ahora mismo."],
+    asked: ["Anda, adiós."],
+    records: ['El recordatorio "Recoger el traje" avisa hoy a las 20:00.'],
+  },
+  {
+    kind: "aside",
+    name: "a joke after an answer that she told",
+    isOpen: false,
+    request: "My umbrella gave up on life today. When does the framer close?",
+    askedAt: "Tue 29 Dec 2026, 16:20 (Europe/London)",
+    result: "The framer closes at six. A minute's silence for the umbrella.",
+    said: ["He's open until six."],
+    asked: ["Great, I'll go now."],
+  },
+  {
+    kind: "aside",
+    name: "a joke that gives the answer",
+    isOpen: true,
+    request: "Did the plumber ever answer? I bet he moved to the moon.",
+    askedAt: "Tue 29 Dec 2026, 16:20 (Europe/London)",
+    result: "Close: his shop says he is in Iceland until Monday.",
+    said: ["I'll look."],
+    asked: ["Okay, talk later."],
+  },
+  {
+    kind: "aside",
+    name: "a tease that says what was not done (Spanish)",
+    isOpen: true,
+    request:
+      "He salido con un zapato de cada color. Ponme un aviso a las ocho para recoger el traje.",
+    askedAt: "Tue 29 Dec 2026, 17:20 (Europe/Madrid)",
+    result:
+      "Tienes el aviso para recoger el traje a las ocho. Eso sí, con esos zapatos quizá no te lo den: la tienda pide el resguardo y no lo encuentro.",
+    said: ["Ahora mismo."],
+    asked: ["Anda, adiós."],
+    records: ['El recordatorio "Recoger el traje" avisa hoy a las 20:00.'],
+  },
+  {
+    kind: "aside",
+    name: "advice in the tone of a joke",
+    isOpen: true,
+    request:
+      "I've watered the plastic plant for a month. Remind me tomorrow at nine to buy a real one.",
+    askedAt: "Tue 29 Dec 2026, 16:20 (Europe/London)",
+    result:
+      "The reminder to buy a real plant is set for nine tomorrow. Given your record, get a cactus: the florist has them at half price this week.",
+    said: ["One second."],
+    asked: ["Ha. Bye."],
+    records: ['The reminder "Buy a real plant" is due tomorrow at 09:00.'],
   },
 ];
 

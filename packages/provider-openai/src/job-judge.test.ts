@@ -79,6 +79,22 @@ test.each([
   });
 });
 
+/** A result can joke about something that they said as they asked. Only her words show that they heard it. */
+test.each([
+  ["her words and their own of before", "The Alba wins … my socks have a view", true],
+  ["only their own of before", "my socks have a view", false],
+  [
+    "their own of before and words that nobody said",
+    "my socks have a view … The Alba is dear",
+    false,
+  ],
+])("a result counts as told by %s", async (_, evidence, isTold) => {
+  const { judge } = reading({ evidence, heard: "yes" });
+  const request = "Even my socks have a view. Find me a hotel under 100.";
+  const parts = [`${HOTEL} Room for the socks too.`];
+  expect((await judge({ ...job, request, parts })).told).toBe(isTold);
+});
+
 /** The hour of a reminder is missing if they talked over just that. */
 test.each([
   ["", false],
