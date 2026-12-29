@@ -3008,7 +3008,6 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       },
       callWork: {
         intoReport: async (_session, _waitMs, save) => save(undefined, false),
-        askAfter: () => undefined,
         reported: (sessionId) => void released.push(!orch.isReportDue(sessionId)),
       },
     });

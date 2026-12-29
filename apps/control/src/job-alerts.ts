@@ -399,6 +399,9 @@ type JobAlertsOptions = {
   startDelayMs?: number;
 };
 
+/** One that waits for the owner's card can take long, so nothing waits for it. */
+const isBusy = ({ running, onCard, onlyLooks }: JobWorkers) => running && !onCard && !onlyLooks;
+
 /** What the owner reads of a job where nobody wrote anything. */
 const TEXTS = {
   en: {
@@ -1259,6 +1262,14 @@ export class JobAlerts {
       .some(({ commandId }) => this.options.ledger.isAskedByCaller(commandId));
   }
 
+  /** Whether something that this call asked for is still at work and can change things. */
+  isCallAtWork(sessionId: string, providerSessionId: string): boolean {
+    const call = callOf(this.#database, sessionId, providerSessionId);
+    return this.#requestsOf(sessionId, call).some(
+      ({ terminal, workers }) => !terminal || (workers.running && !workers.onlyLooks),
+    );
+  }
+
   /**
    * What the requests of one call with somebody else came to. Those of which nothing is left to tell
    * are dropped.
@@ -1319,15 +1330,17 @@ export class JobAlerts {
     checkedAt: string,
     isForReport = false,
   ): CallWork | undefined {
-    const news = requests.flatMap(({ terminal, workers, toldThrough }) => {
+    const news = requests.flatMap(({ terminal, workers, isLastLook, toldThrough }) => {
       const isCalledOff = terminal?.type === "TaskCancelled" && !terminal.payload.reason;
       const answeredAt = terminal?.type === "TaskCompleted" ? terminal.createdAt : "";
-      return workers.finished.filter(
-        ({ at, toldAt, isOwed, isUndone, wentOn }) =>
-          (!isCalledOff || isOwed) &&
-          (!toldThrough || at >= toldThrough) &&
-          (!toldAt || toldAt > answeredAt || (isUndone && !wentOn)),
-      );
+      return workers.finished
+        .filter(
+          ({ at, toldAt, isOwed, isUndone, wentOn }) =>
+            (!isCalledOff || isOwed) &&
+            (!toldThrough || at >= toldThrough) &&
+            (!toldAt || toldAt > answeredAt || (isUndone && !wentOn)),
+        )
+        .map((found) => Object.assign({ isLastLook }, found));
     });
     const ends = requests.flatMap(({ terminal, isUnheard, isLastLook, answer }) => {
       // The report itself says that of the look at the calendar.
@@ -1345,9 +1358,8 @@ export class JobAlerts {
     });
     const told: readonly (Pick<JobWorkers["finished"][number], "text" | "failed" | "outcome"> &
       Pick<CallFinding, "isLastLook">)[] = [
-      ...ends.filter(({ isLastLook }) => !isLastLook),
-      ...news,
-      ...ends.filter(({ isLastLook }) => isLastLook),
+      ...[...ends, ...news].filter(({ isLastLook }) => !isLastLook),
+      ...[...ends, ...news].filter(({ isLastLook }) => isLastLook),
     ];
     if (!told.length) return undefined;
     const noWords = this.#texts(sessionId).noResult;
@@ -1420,10 +1432,7 @@ export class JobAlerts {
 
     const call = callOf(this.#database, sessionId, leg);
     const requests = this.#requestsOf(sessionId, call);
-    const isAtWork = requests.some(
-      ({ terminal, workers }) =>
-        !terminal || (workers.running && !workers.onCard && !workers.onlyLooks),
-    );
+    const isAtWork = requests.some(({ terminal, workers }) => !terminal || isBusy(workers));
     if (!requests.length || isAtWork || standing === "up" || isReportDue?.(sessionId)) return;
     const checkedAt = this.#settleTime(requests);
     if (!checkedAt) {
@@ -1476,7 +1485,10 @@ export class JobAlerts {
     try {
       while (!this.#closed) {
         const requests = this.#requestsOf(sessionId, call);
-        const answered = requests.filter(({ terminal }) => terminal);
+        // What the look at the calendar left to a helper is part of it.
+        const answered = requests.filter(
+          ({ terminal, isLastLook, workers }) => terminal && !(isLastLook && isBusy(workers)),
+        );
         if (answered.length < requests.length && !isLate) {
           await new Promise<void>((resolve) => this.#reportWaits.set(sessionId, resolve));
           continue;
@@ -1484,7 +1496,9 @@ export class JobAlerts {
         const checkedAt = this.#settleTime(answered);
         if (checkedAt) {
           const work = this.#workOf(sessionId, answered, checkedAt, true);
-          const isLooking = requests.some(({ isLastLook, terminal }) => isLastLook && !terminal);
+          const isLooking = requests.some(
+            (request) => request.isLastLook && !answered.includes(request),
+          );
           return this.#settleCall(answered, checkedAt, () => save(work, isLooking));
         }
         await Bun.sleep(1);

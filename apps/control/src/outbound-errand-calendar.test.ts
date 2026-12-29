@@ -7,7 +7,7 @@ import {
   type PhoneErrandMandate,
   type VoiceLocale,
 } from "@overseer/protocol";
-import type { AfterCallTurn } from "./after-call-turn.ts";
+import type { AfterCallTurn, AskAfterCall } from "./after-call-turn.ts";
 import type { BookingCall, BookingReading } from "./booking-reader.ts";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
@@ -106,7 +106,6 @@ async function bookingCall(
       options.lastTurn ? undefined : calendar.bind(isAuthorized),
     ...(options.lastTurn && {
       callWork: {
-        askAfter: (_session, turn) => (isAsked = options.lastTurn!(turn)),
         intoReport: async (_session, _waitMs, save) => {
           const outcome = "unrecorded" as const;
           const findings = [
@@ -219,7 +218,10 @@ async function bookingCall(
             createdAt: now,
           }) as unknown as EventEnvelope,
       );
-      const end = { phoneSessionId, connected: true, events };
+      const { lastTurn } = options;
+      const askAfter: AskAfterCall | undefined =
+        lastTurn && (async (turn) => (isAsked = lastTurn(turn)));
+      const end = { phoneSessionId, connected: true, events, askAfter };
       await errands.handlePhoneCallEnded(end);
       await errands.handlePhoneCallEnded(end);
       expect(messages).toHaveLength(1);

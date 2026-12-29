@@ -10,6 +10,18 @@ export type AfterCallTurn = Readonly<{
   note: string;
 }>;
 
+/**
+ * Gives the work of one finished call one more turn, in the thread it had and with the same rights.
+ * It waits this long until nothing else of the call can still write, and never runs once another
+ * call has the session. `stands` is asked before it begins and before each thing it does. Undefined
+ * if no app is connected that it could use, and false if it could not begin.
+ */
+export type AskAfterCall = (
+  turn: AfterCallTurn,
+  stands: () => boolean,
+  waitMs: number,
+) => Promise<boolean | undefined>;
+
 /** What the work of a call is asked once that is over: how the owner's calendar stands. */
 export const calendarTurn = ({
   turns,
