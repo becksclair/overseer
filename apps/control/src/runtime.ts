@@ -3462,7 +3462,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }, Date.now)
     : undefined;
   const callEpisodes = new CallEpisodeStore(ledger.database);
-  const callRecords = new CallRecords(ledger.database);
+  const callRecords = new CallRecords(ledger.database, (plugin) =>
+    options.brainSubagents?.appName(plugin),
+  );
   /** Calls that ended while their last words, and so the request for a brief, are still to come. */
   const briefsDue = new Set<string>();
   /** Calls that a stop of the daemon cut short, or their brief, until it is known that they are over. */

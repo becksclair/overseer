@@ -123,6 +123,11 @@ test("BrainSubagentCoordinator handles list_plugins, delta cues, warm follow-up 
     )) as { kind: string; reason: string };
     expect(deniedSpawn.kind).toBe("denied");
     expect(deniedSpawn.reason).toContain("currently disabled");
+    // People know its app by another name than the coordinator does.
+    expect(["media-mcp", "notes"].map((plugin) => coordinator.appName(plugin))).toEqual([
+      "Media",
+      undefined,
+    ]);
 
     // Enable plugin mid-session: delta cue fires ONCE on next turn!
     const resolved = await resolvePortableMcpTarget(

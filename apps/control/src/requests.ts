@@ -72,6 +72,11 @@ export type MadeNow = { id: string; stands: boolean } & (
   | { kind: "rule"; text?: string }
 );
 
+/** What people call the app of a plugin, if that is known. */
+export type AppNames = (plugin: string) => string | undefined;
+export const shownApp = (plugin: string, appName?: AppNames) =>
+  appName?.(plugin) ?? plugin.replaceAll("-", " ");
+
 /** Whether a place that was searched was read. An answer such as "that is all" depends on it. */
 export type LookedAt = { place: WorkerPlace; state: "reading" | "read" | "unread" };
 
