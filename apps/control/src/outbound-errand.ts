@@ -446,6 +446,8 @@ export type OutboundCallOutcome = Readonly<{
   callbackExpectedUntil?: string;
   acceptedTermsSummary?: string;
   openQuestion?: string;
+  /** What the owner should know of a result that stands. */
+  remark?: string;
   extractedFacts: readonly SpeakerAttributedFact[];
   notes: string;
   /** The notes tell the owner what came of the call. Otherwise they quote what was said on it. */
@@ -1581,6 +1583,7 @@ function buildOutcomeFromExtraction(
       ? { acceptedTermsSummary: extraction.acceptedTermsSummary }
       : {}),
     ...(extraction.openQuestion ? { openQuestion: extraction.openQuestion } : {}),
+    ...(extraction.remark ? { remark: extraction.remark } : {}),
     extractedFacts: extraction.facts,
     notes: extraction.notes,
     followupNeeded: extraction.followupNeeded,
@@ -1598,7 +1601,7 @@ function buildOutcomeFromExtraction(
 const noteUndecided = (
   review: import("@overseer/provider-openai").ErrandReview | null | undefined,
   session: string,
-) => review?.undecided && note("judge.undecided", { session, verdict: review.verdict });
+) => review?.undecided && note("judge.undecided", { session, verdict: review.undecided });
 
 const bookingMayStand = (
   review: import("@overseer/provider-openai").ErrandReview | null | undefined,
@@ -1744,7 +1747,8 @@ function inboxReport(
   language: string | undefined,
   locale: VoiceLocale | undefined,
 ): string {
-  const { acceptedOffer, agreement, classification, openQuestion, notes, isWritten } = outcome;
+  const { acceptedOffer, agreement, classification, openQuestion, remark, notes, isWritten } =
+    outcome;
   const open =
     classification === "uncertain" || classification === "escalated" || agreement === "doubted";
   const terms = agreedTerms(outcome)?.replaceAll(" · ", ", ");
@@ -1757,7 +1761,7 @@ function inboxReport(
     acceptedOffer && errandTexts(locale).report.saidYes(acceptedOffer),
     isOffer && question,
     isWritten ? notes : settled,
-    !isOffer && question,
+    !isOffer && (question ?? remark),
     calendar,
     !isWritten && notes,
   ]
@@ -1843,7 +1847,7 @@ function formatOwnerSummaryMessage(
     options?.isCallback && labelled(text.details, summary),
     labelled(text.callbackWindow, outcome.callbackWindowText),
     calendarNews(outcome, locale),
-    labelled(text.open, outcome.openQuestion),
+    labelled(text.open, outcome.openQuestion ?? outcome.remark),
     labelled(text.notes, outcome.notes),
   ];
   return withUnsaid(

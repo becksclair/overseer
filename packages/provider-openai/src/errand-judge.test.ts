@@ -452,8 +452,12 @@ test("any sign that a booking is not what the owner allowed is passed on with it
     [["agreed", 0.9], ["unclear", 0.6], { cost: ["yes", 0.95] }, ["cost", "standing"]],
     // Without a point there is nothing that the owner could check.
     [["outside", 0.4], made, {}, "undecided"],
-    [["changed", 0.4], made, {}, "undecided"],
     [["possible", 0.9], made, {}, "undecided"],
+    // One that is likely beyond their word is still said, and other terms than theirs always are.
+    [["outside", 0.7], made, {}, "may differ"],
+    [["changed", 0.4], made, {}, ["other"]],
+    [["changed", 0.92], ["made", 0.9], {}, ["other"]],
+    [["changed", 0.92], made, { cost: ["yes", 0.6] }, ["cost"]],
     // One that is surely beyond their word reaches them all the same.
     [["outside", 0.8], made, {}, ["permission"]],
     [["outside", 0.8], made, { time: ["ruled_out", 0.9] }, ["time"]],
@@ -467,11 +471,13 @@ test("any sign that a booking is not what the owner allowed is passed on with it
     [string, number],
     [string, number],
     NonNullable<Parameters<typeof reviewBooking>[3]>,
-    (string[] | "undecided")?,
+    (string[] | "undecided" | "may differ")?,
   ][]) {
     const review = await reviewBooking(outcome, commitment, "turn_1", points);
     expect(review?.verdict).toBe("agreed");
-    expect(review?.undecided ? "undecided" : review?.doubts).toEqual(doubts as never);
+    const swayed = review?.mayDiffer ? "may differ" : review?.undecided && "undecided";
+    expect(swayed ?? review?.doubts).toEqual(doubts as never);
+    if (swayed) expect([review?.undecided, review?.doubts]).toEqual([outcome[0], undefined]);
   }
 });
 

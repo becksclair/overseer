@@ -5536,7 +5536,15 @@ type Condition = { excerpt?: string; turn: number; value: string; kind: "minimum
  */
 export type ErrandCommitment = "none" | "made" | "beyond" | "possible";
 /** A point on which a booking can go beyond the owner's word, or whether it was made at all. */
-export type ErrandBeyond = "time" | "cost" | "extra" | "subject" | "permission" | "standing";
+export type ErrandBeyond =
+  | "time"
+  | "cost"
+  | "extra"
+  | "subject"
+  | "permission"
+  | "standing"
+  /** Something else, which none of the questions names. */
+  | "other";
 const STATED = {
   date: "the day or date of what was asked about or agreed",
   etaOrTime: "the time of what was asked about or agreed, such as when to come or when it is ready",
@@ -5575,8 +5583,10 @@ export type ErrandReview = {
   acceptedReadback?: boolean;
   /** With `agreed`: the points on which it may not be what the owner allowed. */
   doubts?: readonly ErrandBeyond[];
-  /** With `agreed`: the review swayed over it, but found no such point. */
-  undecided?: boolean;
+  /** With `agreed`: the review swayed to this answer, but found no such point. */
+  undecided?: string;
+  /** It swayed to a booking beyond the owner's word, and more likely than not it is one. */
+  mayDiffer?: true;
   /** Where the venue gave each of the `statedFields`. One that it did not give is absent. */
   stated?: Partial<Record<StatedField, number>>;
   /** Minutes after the call by which the venue should have rung back. Absent when it gave no time. */
@@ -6179,6 +6189,8 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       // An outcome that is surely outside the mandate always reaches the owner.
       if (!beyond.length && verdict.choice === "outside" && verdict.confidence >= 0.75)
         beyond.push("permission");
+      // Other terms than the owner's are a point as well, also when no question can name them.
+      if (!beyond.length && verdict.choice === "changed") beyond.push("other");
       if (standing && standing.choice !== "made") beyond.push("standing");
       // The outcome question weighs ten answers and swings on whether the owner allowed something.
       // That the venue booked it is steadier, so a doubt about the one never hides the other. Two of
@@ -6251,7 +6263,10 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       return {
         verdict: outcome as ErrandVerdict,
         ...(hasBooked && beyond.length ? { doubts: beyond } : {}),
-        ...(undecided ? { undecided } : {}),
+        ...(undecided ? { undecided: verdict.choice } : {}),
+        ...(undecided && verdict.choice === "outside" && verdict.confidence >= 0.5
+          ? { mayDiffer: true as const }
+          : {}),
         ...(commitment ? { commitment } : {}),
         ...(codes.length ? { codes: given } : {}),
         ...(kinds.length ? { conditions: selectedConditions } : {}),

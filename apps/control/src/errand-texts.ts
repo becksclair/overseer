@@ -191,6 +191,7 @@ const EN = {
         "it may be for somebody else, for another number of people, or not the thing that you asked for",
       permission: "it may be something that you had not allowed or wanted to be asked about first",
       standing: "it is not clear that they have really booked or ordered it",
+      other: "something about it may not be as you asked for it",
     } satisfies Record<ErrandBeyond, string> as Record<ErrandBeyond, string>,
     outside:
       "The venue believes a commitment was made outside your instructions. Check before taking further action.",
@@ -392,8 +393,9 @@ const ES: ErrandTexts = {
       subject:
         "puede que sea para otra persona, para otro número de personas o que no sea lo que pediste",
       permission:
-        "puede que sea algo que no habías permitido o que querías que se te preguntara antes",
+        "puede que sea algo que no habías permitido o que querías que te consultara antes",
       standing: "no está claro que de verdad lo hayan reservado o pedido",
+      other: "puede que algo no sea como lo pediste",
     },
     outside:
       "El local cree que se acordó algo fuera de tus instrucciones. Compruébalo antes de hacer nada más.",
