@@ -19,6 +19,11 @@ const READERS = {
 } as const satisfies Partial<Record<SourceKind, string>>;
 export type OwnerSource = keyof typeof READERS;
 const OWNER_SOURCES = Object.keys(READERS) as OwnerSource[];
+/** What these plugins hold, as the label of a result names no more than one kind. */
+const HOLD_SEVERAL: Readonly<Record<string, readonly SourceKind[]>> = {
+  fastmail: ["calendar", "contacts", "mail"],
+  "fastmail-mcp": ["calendar", "contacts", "mail"],
+};
 
 /**
  * What else holds something of the owner's that a tool of Overseer's own can search. A tool in
@@ -248,10 +253,12 @@ function withinReach({ tools, workerReads, usablePlugins, listsInNotes }: TurnSo
       const sources = pluginSources(plugin);
       // A password store is no place to look things up.
       if (!areNamed(sources)) continue;
-      const source = OWNER_SOURCES.find((owned) => sources.some(({ kind }) => kind === owned));
-      if (source) seen.add(source);
-      hasUnknown ||= sources.some(({ kind }) => kind === "connector");
-      plugins.push(source ? `${plugin} for ${source}` : plugin);
+      const held =
+        HOLD_SEVERAL[plugin] ??
+        OWNER_SOURCES.filter((owned) => sources.some(({ kind }) => kind === owned));
+      for (const source of held) seen.add(source);
+      hasUnknown ||= !held.length && sources.some(({ kind }) => kind === "connector");
+      plugins.push(held.length ? `${plugin} for ${and.format(held)}` : plugin);
     }
   }
   const ways = Object.entries({

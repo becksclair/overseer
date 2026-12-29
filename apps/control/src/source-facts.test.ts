@@ -435,6 +435,17 @@ describe("what a turn knows about the sources it has", () => {
     expect(facts).not.toContain("desktop app");
   });
 
+  // She read an empty week there and still wrote down that nobody knew whether it was free.
+  test("a plugin that holds several of them puts each within reach", async () => {
+    const without = ["calendar", "mail"] as const;
+    const { facts } = await asked("desktop", { without, plugins: { "fastmail-mcp": "connected" } });
+    expect(facts).toContain("fastmail-mcp for calendar, contacts, and mail");
+    expect(facts).not.toContain(NOT_EMPTY);
+    expect(facts).not.toContain(NO_CALENDAR);
+    const expired = await asked("desktop", { without, plugins: { "fastmail-mcp": "expired" } });
+    expect(expired.facts).toContain(beyond("calendar and mail"));
+  });
+
   // Asked about her afternoon with no calendar there, she once said that it was free.
   test.each(["phone", "desktop", "call"] as const)(
     "with no calendar connected, it hears so and where one could come from (%s)",
