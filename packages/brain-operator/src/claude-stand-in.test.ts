@@ -1,5 +1,5 @@
 import { onOwnClock } from "@overseer/test-support/clock";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, mock, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { rm } from "node:fs/promises";
 import {
@@ -567,4 +567,26 @@ test("a chat longer than the window of the model in Claude's place is condensed 
   for (const { lastUserText } of parts) expect(lastUserText.length / 4).toBeLessThan(500_000);
   expect(codex.requests).toHaveLength(parts.length + 1);
   expect(givenLast(codex.requests)).toContain("The garden, condensed.");
+});
+
+test.each([
+  ["Claude goes on with every word at 600,000 tokens", 600_000, "whole", CLAUDE],
+  ["Claude has a summary ready at 650,000", 650_000, "prepared", CLAUDE],
+  ["Claude goes on from a summary at 700,000", 700_000, "condensed", CLAUDE],
+  ["the usual model goes on from one at 400,000", 400_000, "condensed", USUAL],
+] as const)("%s", async (_, tokens, expected, model) => {
+  const summarize = mock(async () => "The garden, condensed.");
+  const { claude, codex, manager } = await setup(undefined, { summarize });
+  reportLong(claude, tokens);
+  // This one reports a token for each character.
+  codex.countTokens(1);
+  const operator = await manager.create("long", 1, { ...model, options: [...model.options] });
+  // More than what always stays as it is.
+  await send(operator, "The garden was quiet.".padEnd(tokens, " It rained."));
+  await send(operator, "second");
+
+  const given = givenLast((model === CLAUDE ? claude : codex).requests);
+  expect(given.includes("The garden, condensed.")).toBe(expected === "condensed");
+  expect(given.includes("The garden was quiet.")).toBe(expected !== "condensed");
+  expect(summarize.mock.calls.length > 0).toBe(expected !== "whole");
 });

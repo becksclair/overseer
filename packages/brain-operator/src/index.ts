@@ -86,6 +86,7 @@ import {
 } from "@overseer/operator-contract";
 import { abortable, ObservationRun, COMPUTER_SOURCE, OBSERVE } from "./computer-use.ts";
 import {
+  CLAUDE_COMPACTION_CONFIG,
   COMPACTION_SUMMARY_PREFIX,
   DEFAULT_AWAY_TIMES,
   DEFAULT_COMPACTION_CONFIG,
@@ -3377,7 +3378,12 @@ class BrainOperator implements OperatorContract {
   }
 
   #compactionThresholds(model: Model<any> = this.#deps.model): CompactionThresholds {
-    return effectiveCompactionThresholds(model.id, model.contextWindow, this.#deps.compaction);
+    return effectiveCompactionThresholds(
+      model.id,
+      model.contextWindow,
+      this.#deps.compaction,
+      model.provider === ANTHROPIC_PROVIDER ? CLAUDE_COMPACTION_CONFIG : DEFAULT_COMPACTION_CONFIG,
+    );
   }
 
   #firstKeptSequenceFor(toKeep: readonly AgentMessage[]): number {
