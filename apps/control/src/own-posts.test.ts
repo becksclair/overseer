@@ -917,7 +917,7 @@ async function codingJob(
         (reply) => {
           answers.push(reply);
           if (loseReply) {
-            state = { status: "running", running: true, runId: "run" };
+            state = { status: "running", running: true, runId: "run", questions: [] };
             throw new T3McpError("Reply lost", "ambiguous");
           }
         },

@@ -258,6 +258,10 @@ export function saveCodingQuestion(ledger: Ledger, job: StartedJob, question: Co
   })();
 }
 
+export const hasOpenQuestions = (database: Database, jobId: string): boolean =>
+  database.query("SELECT 1 FROM coding_questions WHERE job_id=? AND content<>''").get(jobId) !==
+  null;
+
 /** An answer or stop can overtake a pending alert. Keep its receipt so it cannot be offered twice. */
 export function closeCodingQuestions(
   ledger: Ledger,

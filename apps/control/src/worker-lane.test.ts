@@ -15,6 +15,7 @@ import {
 import { z } from "zod";
 import { refreshScopedPointers } from "./context-pointer-sources.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
+import { itemAlert } from "./job-alerts.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 import {
@@ -493,10 +494,11 @@ test.each(["elsewhere", "lost reply", "already gone"])(
     let pending = [question, next];
     let replies = 0;
     const lane = await local.lane(local.ledger, {
-      read: async () =>
-        pending.length
-          ? { status: "waiting", running: true, questions: pending }
-          : { status: "running", running: true },
+      read: async () => ({
+        status: pending.length ? "waiting" : "running",
+        running: true,
+        questions: pending,
+      }),
       answer: async () => {
         replies++;
         pending = [next];
@@ -525,6 +527,74 @@ test.each(["elsewhere", "lost reply", "already gone"])(
     pending = [];
     await lane.start();
     expect(items().map((i) => i.state)).toEqual(["read", "read"]);
+  },
+);
+
+describe.each(["completed", "failed", "interrupted"])(
+  "a question of a run that is %s",
+  (status) => {
+    const question = { requestId: "req", prompt: "Which color?" };
+    async function asked({ isSeenBefore }: { isSeenBefore: boolean }) {
+      const local = fixture();
+      const running: CodingWorkerState = { status: "waiting", running: true, runId: "run-1" };
+      const ended = { status, running: false, runId: "run-1", questions: [question] };
+      let state: CodingWorkerState = { ...running, questions: isSeenBefore ? [question] : [] };
+      const lane = await local.lane(local.ledger, { read: async () => state });
+      const tools = lane.bind(local.scope(), () => true)!;
+      const { jobId } = (await tools.invoke(
+        "delegate_coding",
+        { task: "Check colors" },
+        call("start"),
+      )) as Started;
+      await lane.start();
+      const reads = async (questions?: CodingWorkerState["questions"]) => {
+        const { questions: _, ...rest } = ended;
+        state = { ...rest, ...(questions && { questions }) };
+        await lane.start();
+      };
+      await reads(ended.questions);
+      const items = () => local.ledger.phoneErrands.listInboxItems();
+      const asks = () => items().find(({ summary }) => summary === question.prompt);
+      return {
+        local,
+        reads,
+        cancel: () => tools.invoke("coding_cancel", { jobId }, call("cancel")),
+        question: asks,
+        others: () => items().filter(({ summary }) => summary !== question.prompt),
+        isOwed: () =>
+          local.ledger.database
+            .query("SELECT 1 FROM job_alerts WHERE task_id = ?")
+            .get(itemAlert(asks()!.dedupeKey)) !== null,
+      };
+    }
+
+    test.each([true, false])(
+      "stays open until T3 no longer lists it (seen before the end: %p)",
+      async (isSeenBefore) => {
+        const at = await asked({ isSeenBefore });
+        using _ = at.local;
+        const isOpen = () => [at.question()?.state, at.isOwed()];
+        expect(isOpen()).toEqual(["unread", true]);
+        // How the run ended is told by itself, and once.
+        expect(at.others()).toHaveLength(1);
+        await at.reads([question]);
+        expect(isOpen()).toEqual(["unread", true]);
+        // T3 does not say which are pending.
+        await at.reads();
+        expect(isOpen()).toEqual(["unread", true]);
+        expect(at.others()).toHaveLength(1);
+
+        await at.reads([]);
+        expect(isOpen()).toEqual(["read", false]);
+      },
+    );
+
+    test("goes with the job if that is called off", async () => {
+      const at = await asked({ isSeenBefore: true });
+      using _ = at.local;
+      await at.cancel();
+      expect([at.question()?.state, at.isOwed()]).toEqual(["read", false]);
+    });
   },
 );
 

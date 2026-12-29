@@ -54,7 +54,7 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
         2,
         "over",
         "the job was stopped, or its end is saved in the inbox; `closeCodingQuestions` once T3 no " +
-          "longer lists the question, or its run ended",
+          "longer lists the question, or the owner had its job stopped",
       ),
     ],
   },
@@ -111,7 +111,7 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
         "worker-jobs",
         1,
         "over",
-        "`closeCodingQuestions`: T3 no longer lists the question, or its run ended",
+        "`closeCodingQuestions`: T3 no longer lists the question, or the owner had its job stopped",
       ),
     ],
   },

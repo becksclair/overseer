@@ -28,10 +28,11 @@ export async function pendingQuestionIds(client: Pick<T3McpClient, "call">, thre
     requestIds?: string[];
     requests?: Array<{ requestId?: string }>;
   }>("t3_pending_request", { action: "list", threadId });
-  const ids = res.requestIds ?? res.requests?.map((r) => r.requestId);
-  // A question that is missing from the list counts as answered, so a reply without one proves nothing.
-  if (!ids) throw new T3McpError("t3_pending_request: unrecognized list", "ambiguous");
-  return ids.filter(isId);
+  const ids: unknown = res.requestIds ?? res.requests?.map((r) => r?.requestId);
+  // A question that is missing from the list counts as answered, so the list has to be whole.
+  if (!Array.isArray(ids) || !ids.every(isId))
+    throw new T3McpError("t3_pending_request: unrecognized list", "ambiguous");
+  return ids;
 }
 
 /** A question can still be pending when the thread is not "waiting", such as with a message queued. */
@@ -43,6 +44,7 @@ export type CodingWorkerState = {
   status: string;
   running: boolean;
   latest?: string;
+  /** All that are pending, also after the run. Left out if T3 does not say which are. */
   questions?: CodingQuestion[];
   /** The last run of the thread, if it had one. */
   runId?: string;
@@ -358,11 +360,13 @@ export function codingWorkerHost(
       const status = typeof thread.status === "string" ? thread.status : "unknown";
       return {
         status,
-        ...(mayAsk(thread) && {
-          questions: await Promise.all(
-            (await pendingQuestionIds(client, threadId)).map((id) => question(threadId, id)),
-          ),
-        }),
+        ...(mayAsk(thread)
+          ? {
+              questions: await Promise.all(
+                (await pendingQuestionIds(client, threadId)).map((id) => question(threadId, id)),
+              ),
+            }
+          : thread.pendingRequestCount === 0 && { questions: [] }),
         running:
           (status !== "idle" && !TERMINAL_STATUSES.has(status)) || thread.activeRunId !== null,
         ...(latest && {
