@@ -33,6 +33,9 @@ const recallTool = {
   risk: "read-only",
   inputSchema: memoryRecallInput,
 } as const;
+/** Without it, the Brain told the owner that it could not keep a wish which was kept all the same. */
+export const SAVED_BY_ITSELF =
+  "What the owner says or types to you is saved there by itself soon after. That keeps a wish, a fact about somebody or where something is: it needs no other tool, and you find it there later.";
 const retainTool = {
   name: "memory_retain",
   description: "Retain a memory in the configured Hindsight bank.",
@@ -45,6 +48,8 @@ export const hindsightToolNames: readonly string[] = [recallTool.name, retainToo
 type Binding = {
   scope: HindsightScope;
   trigger: "user" | "read-only";
+  /** What is said here goes to memory while capture is on, so the owner may hear that it is kept. */
+  isCaptured?: boolean;
   isCurrent: () => boolean;
   claimRetain: (
     claim: Readonly<{ requestId: string; destination: string; content: string }>,
@@ -231,13 +236,15 @@ export class HindsightIntegration {
     }
   }
 
-  bind({ scope, trigger, isCurrent, claimRetain }: Binding) {
+  bind({ scope, trigger, isCaptured, isCurrent, claimRetain }: Binding) {
     const source = { ...scope };
     const collective = this.memory instanceof CollectiveMemory;
     const explicitRetain = trigger === "user" && !collective;
     const pages = new RecallPages(this.memory);
     const recall = {
       ...recallTool,
+      ...(isCaptured &&
+        this.captureEnabled && { description: `${recallTool.description} ${SAVED_BY_ITSELF}` }),
       inputSchema: (collective ? this.memory.recallInput : memoryRecallInput).extend({
         continuation: z.uuid().optional(),
       }),

@@ -8568,6 +8568,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ? options.hindsight?.bind({
             scope: { sessionId, threadGeneration: expected.threadGeneration },
             trigger: "read-only",
+            // What is said on the phone line stays out of memory, as it is no leg.
+            isCaptured:
+              ledger.conversation.has(sessionId) && !isWithheldFromMemory(ledger, expected),
             isCurrent: stillBound,
             claimRetain: () => false,
           })

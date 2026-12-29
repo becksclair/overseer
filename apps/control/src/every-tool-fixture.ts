@@ -88,7 +88,10 @@ export async function everyTool(onCleanup: (cleanup: () => unknown) => void) {
     });
     onCleanup(() => lane[Symbol.dispose]());
     void lane.start();
-    const memory = new HindsightIntegration({} as never, { database: ledger.database } as never);
+    const memory = new HindsightIntegration(
+      {} as never,
+      { database: ledger.database, captureDestination: () => null } as never,
+    );
     const subscription = {
       id: "subscription",
       plugin: "fixture",
