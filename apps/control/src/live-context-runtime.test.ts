@@ -1484,7 +1484,7 @@ test("speaks a confirmed price once to the originating owner after hanging up", 
       {
         voiceSessionId: "origin",
         providerSessionId: "live_origin",
-        content: "La Barraca — 22 euros por persona, 44 € para 2.",
+        content: "La Barraca — 22 euros por persona, €44 for 2.",
       },
     ]);
     // Later calls and typed requests list it with what the owner was told.
@@ -1492,7 +1492,7 @@ test("speaks a confirmed price once to the originating owner after hanging up", 
       const pointers = ledger.contextPointers.listPointers("origin");
       const { text } = renderPointerIndex(pointers, { surface, viewerSessionId: "origin" });
       expect(text).toContain("Phone errand: La Barraca");
-      expect(text).toContain("22 euros por persona, 44 € para 2.");
+      expect(text).toContain("22 euros por persona, €44 for 2.");
     }
   } finally {
     for (const socket of owners) socket.close();

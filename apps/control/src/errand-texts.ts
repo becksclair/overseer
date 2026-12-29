@@ -1,0 +1,422 @@
+import {
+  defineLocaleCatalog,
+  forLocale,
+  type PhoneErrandOutcomeClassification,
+  type VoiceLocale,
+} from "@overseer/protocol";
+import type { ErrandBeyond } from "@overseer/provider-openai";
+
+/** What a venue was asked for and has not said. The next call is given these words as they are. */
+export type MissingAnswer =
+  | "price"
+  | "pickup time"
+  | "appointment date"
+  | "appointment time"
+  | "reference number"
+  | "confirmation code"
+  | "part number"
+  | "minimum"
+  | "advance notice";
+
+const NOTHING_AGREED = "Nothing was agreed, booked or ordered on this call.";
+const NADA_ACORDADO = "En esta llamada no se acordó, reservó ni pidió nada.";
+
+/** What Overseer itself writes around the words of a call, for the owner to read. */
+const EN = {
+  report: {
+    summary: "Outbound call summary",
+    callback: "Callback update",
+    goal: "Goal",
+    number: "Number",
+    reference: "Reference",
+    date: "Date",
+    time: "ETA / Time",
+    price: "Price",
+    details: "Details",
+    callbackWindow: "Callback window",
+    calendar: "Calendar",
+    open: "Open",
+    notes: "Notes",
+    saidYes: (offer: string) => `You said yes to: ${offer}`,
+    /** Nobody on the call heard it, so it must not read like something said or agreed there. */
+    unsaid: "Not said on the call, from the assistant's work on it:",
+    restInChat: "The rest is in the chat, in the report of this call.",
+    /** Stands in place of a report that a cut could turn into its opposite. */
+    wholeInInbox: "What was said, with any correction, is in the phone inbox.",
+    wholeWithGoal: "What was said, with any correction, is in the call recorded with the goal.",
+  },
+  label: {
+    received: "Information received",
+    confirmed: "Confirmed",
+    partial: "Partially confirmed",
+    pending_callback: "Awaiting callback",
+    unanswered: "Unanswered",
+    escalated: "Needs your input",
+    failed: "Failed",
+    stillOpen: "Still open",
+    unchecked: "Agreed, details unchecked",
+    uncertain: "Needs verification",
+    declined: "Declined",
+    doubted: "Went ahead, please check",
+  },
+  calendar: {
+    failed: "The event could not be saved.",
+    unseen: "I can't tell yet whether this is in your calendar.",
+    missing: "No event was saved. Add it yourself if you want one.",
+    unknown: "A save was started, but its result is unknown. Check the calendar.",
+    earlier: "An event was already saved for this errand.",
+    saved: "Event saved.",
+    savedFor: (slot: string) => `Event saved for ${slot}.`,
+    unconfirmed: "The booking itself is not confirmed, so check whether the event should stay.",
+    checkTime: "Check that its time still matches.",
+  },
+  title: {
+    outcome: {
+      confirmed: "confirmed",
+      partial: "partial",
+      pending_callback: "pending_callback",
+      declined: "declined",
+      unanswered: "unanswered",
+      escalated: "escalated",
+      uncertain: "uncertain",
+      failed: "failed",
+    } satisfies Record<PhoneErrandOutcomeClassification, string> as Record<
+      PhoneErrandOutcomeClassification,
+      string
+    >,
+    doubted: "went ahead, please check",
+    calledBack: (venue: string) => `${venue} called back`,
+    cancelled: "Cancelled",
+    scheduled: "Scheduled for business hours",
+    needsDecision: "Decision needed",
+    noConfirmedAnswer: "No confirmed answer",
+    nobodyAnswered: "Nobody answered",
+    notCalled: "Not called",
+    notCalledYet: "Not called yet",
+    notConfirmed: "Call not confirmed",
+    cutOff: "Call cut off",
+  },
+  /** For a locked screen, so none of these names anybody. */
+  lockScreen: {
+    waiting: "Waiting for venue callback",
+    confirmed: "Phone errand confirmed",
+    update: "Phone errand update ready",
+    callbackConfirmed: "Callback received — errand confirmed",
+    callback: "Callback update received",
+    cancelled: "Phone errand cancelled",
+    scheduled: "Phone errand scheduled for business hours",
+    needsDecision: "Phone errand needs your decision",
+    noConfirmedAnswer: "No confirmed answer from the venue",
+    notCalled: "Phone errand was not called",
+    cutOff: "Phone errand was cut off",
+  },
+  action: {
+    open: "Open",
+    yes: "Yes, proceed",
+    no: "No, cancel",
+    other: "Other instructions",
+    correct: "Correct live instructions",
+    callback: "Call back for status",
+    cancel: "Cancel errand",
+  },
+  inbox: {
+    cancelled: (answer: string) => `Errand cancelled per owner instruction: ${answer}`,
+    scheduled: (at: string) => `Outside business hours; scheduled to dial at ${at}.`,
+    scheduledItem: (at: string) => `Scheduled retry at ${at}`,
+    decisionFor: (venue: string) => `Decision needed — ${venue}`,
+    noConfirmedAnswer: (venue: string, goal: string) =>
+      `No answer from ${venue} could be confirmed within the expected window for "${goal}". Needs review.`,
+    noConfirmedAnswerItem: "No confirmed answer from the venue — check its call back or ask again",
+    noConfirmedAnswerHeading: (venue: string) => `No confirmed answer — ${venue} (Needs review)`,
+    noConfirmedAnswerNote:
+      "No answer could be confirmed within the expected window. If the venue rang back, what it said is in that call.",
+    nobodyAnswered: (venue: string, retries: number, goal: string) =>
+      `No answer from ${venue} after ${retries} retries. Goal: ${goal}`,
+    notPlacedYet: "Not placed yet.",
+    lineAway: (since: string) => `The phone line has been away since ${since}.`,
+    notInTime: "The phone could not place it in time.",
+    plannedFor: (at: string) => `The call was planned for ${at}.`,
+    stillGoesOut: "It still goes out when the phone and the venue can both be reached.",
+    stopped: "Overseer stopped before the call went out, so it was not placed.",
+    planChanged: "The plan changed. Reassess the objective and dependencies before calling again.",
+    phoneRefused: "The phone could not place the call.",
+    neverConfirmed:
+      "The phone never confirmed this call, so it may have been placed. Check before calling again.",
+    preparingFailed: "Preparing the call failed, so it was not placed.",
+    cutOffOnCall:
+      "Overseer restarted during this call, so its outcome is unknown. The venue may have acted on it. Check with them before repeating the errand.",
+    cutOffOnDial:
+      "Overseer restarted while placing this call, so it is unknown whether the venue was reached. Check with them before repeating the errand.",
+  },
+  outcome: {
+    and: (items: readonly string[]) => items.join(" and "),
+    missing: {
+      price: "price",
+      "pickup time": "pickup time",
+      "appointment date": "appointment date",
+      "appointment time": "appointment time",
+      "reference number": "reference number",
+      "confirmation code": "confirmation code",
+      "part number": "part number",
+      minimum: "minimum",
+      "advance notice": "advance notice",
+    } satisfies Record<MissingAnswer, string> as Record<MissingAnswer, string>,
+    awaiting: (missing: string, venue: string) => `Awaiting ${missing} from ${venue}`,
+    awaitingWithin: (venue: string, window: string) =>
+      `Awaiting callback from ${venue} (${window})`,
+    awaitingAbout: (venue: string, goal: string) =>
+      `Awaiting callback from ${venue} regarding: ${goal}`,
+    needsOwner: "Owner decision needed to complete errand",
+    stillMissing: (missing: string) => `Still missing: ${missing}`,
+    partialOpen: (words: string) => `Partial confirmation — still open: ${words}`,
+    partialFrom: (venue: string) => `Partial confirmation from ${venue}; review remaining details`,
+    callAgain: "Decide whether to call again.",
+    nothingAgreed: NOTHING_AGREED,
+    unchecked:
+      "The result could not be checked, so it is unknown whether anything was settled. Ask the venue before repeating the errand.",
+    unclear: (venue: string) =>
+      `Call with ${venue} ended without clear venue confirmation — verify status before retrying or repeating any order`,
+    agreedMissing: (missing: string) => `Action agreed, still missing ${missing}`,
+    pleaseCheck: (doubts: string) => `Please check: ${doubts}.`,
+    /** What the owner should look at when something went ahead that may not be what they allowed. */
+    doubts: {
+      time: "the day or time may be one that you had ruled out",
+      cost: "a price, a deposit, a charge or a card guarantee may go beyond what you agreed to",
+      extra: "something else that you did not ask for may have been booked or ordered too",
+    } satisfies Record<ErrandBeyond, string> as Record<ErrandBeyond, string>,
+    someDoubt: "this may not be quite what you asked for",
+    outside:
+      "The venue believes a commitment was made outside your instructions. Check before taking further action.",
+    beyond:
+      "The venue says this went ahead, possibly on terms you did not ask for. Check the details below before taking further action.",
+    changed: "New terms require your decision. No agreement confirmed.",
+    made: "The venue says this went ahead, but it could not be checked against your request. Compare the details before relying on it or repeating the errand.",
+    possible:
+      "A commitment cannot be ruled out. Verify with the venue before repeating the errand.",
+    questionOpen: (question: string) => `The question from the call is still open: ${question}`,
+    wentAhead: "The venue says that it went ahead.",
+    confirmed: "The venue confirmed the requested action.",
+    onlyAsked: "Information only. No new commitment.",
+    venue: "Venue",
+    assistant: "Assistant",
+    venueDeclined: "Venue declined",
+    quotes: (words: readonly string[]) => `“${words.join("” · “")}”`,
+    nothingTranscribed: "Nothing the venue said was transcribed.",
+    noTranscript: "The call connected, but there was no usable transcript to confirm the result.",
+    voicemail: "Reached voicemail; no live confirmation.",
+    unanswered: "The call did not connect or went unanswered.",
+    endedWaiting: "The call ended while waiting for your decision.",
+    promisedCallback: (words: string) => `Venue promised callback: ${words}`,
+    finished: "Call finished.",
+    codes: "Codes they gave",
+    codesToCheck: "Codes to check with them",
+    codesTakenBack: "Codes they took back",
+    totalFor: (price: string, people: number) => `${price} total for ${people}`,
+    euroFor: (euro: string, people: number) => `€${euro} for ${people}`,
+    minimumOpen: "minimum unconfirmed",
+    noticeNeeded: "advance ordering required, timing unconfirmed",
+    noticeOpen: "advance notice unconfirmed",
+  },
+};
+
+export type ErrandTexts = typeof EN;
+
+const ES: ErrandTexts = {
+  report: {
+    summary: "Resumen de la llamada",
+    callback: "Han devuelto la llamada",
+    goal: "Objetivo",
+    number: "Número",
+    reference: "Referencia",
+    date: "Fecha",
+    time: "Hora",
+    price: "Precio",
+    details: "Detalles",
+    callbackWindow: "Cuándo llamarán",
+    calendar: "Calendario",
+    open: "Pendiente",
+    notes: "Notas",
+    saidYes: (offer) => `Dijiste que sí a: ${offer}`,
+    unsaid: "No se dijo en la llamada, viene del trabajo que se hizo para ella:",
+    restInChat: "El resto está en el chat, en el informe de esta llamada.",
+    wholeInInbox: "Lo que se dijo, con sus correcciones, está en la bandeja del teléfono.",
+    wholeWithGoal:
+      "Lo que se dijo, con sus correcciones, está en la llamada guardada con el objetivo.",
+  },
+  label: {
+    received: "Información recibida",
+    confirmed: "Confirmado",
+    partial: "Confirmado en parte",
+    pending_callback: "A la espera de que llamen",
+    unanswered: "Sin respuesta",
+    escalated: "Necesita tu decisión",
+    failed: "No salió bien",
+    stillOpen: "Sigue pendiente",
+    unchecked: "Acordado, detalles sin comprobar",
+    uncertain: "Por comprobar",
+    declined: "Rechazado",
+    doubted: "Salió adelante, compruébalo",
+  },
+  calendar: {
+    failed: "No se pudo guardar el evento.",
+    unseen: "Todavía no sé si está en tu calendario.",
+    missing: "No se guardó ningún evento. Añádelo tú si lo quieres.",
+    unknown: "Se empezó a guardar, pero no se sabe si quedó guardado. Mira el calendario.",
+    earlier: "Ya había un evento guardado para este encargo.",
+    saved: "Evento guardado.",
+    savedFor: (slot) => `Evento guardado para el ${slot}.`,
+    unconfirmed: "La reserva en sí no está confirmada, así que mira si el evento debe quedarse.",
+    checkTime: "Comprueba que la hora sigue siendo la misma.",
+  },
+  title: {
+    outcome: {
+      confirmed: "confirmado",
+      partial: "confirmado en parte",
+      pending_callback: "a la espera de que llamen",
+      declined: "rechazado",
+      unanswered: "sin respuesta",
+      escalated: "necesita tu decisión",
+      uncertain: "por comprobar",
+      failed: "no salió bien",
+    },
+    doubted: "salió adelante, compruébalo",
+    calledBack: (venue) => `${venue} ha devuelto la llamada`,
+    cancelled: "Cancelado",
+    scheduled: "Programado para el horario de apertura",
+    needsDecision: "Necesita tu decisión",
+    noConfirmedAnswer: "Sin respuesta confirmada",
+    nobodyAnswered: "Nadie contestó",
+    notCalled: "No se ha llamado",
+    notCalledYet: "Aún no se ha llamado",
+    notConfirmed: "Llamada sin confirmar",
+    cutOff: "Llamada interrumpida",
+  },
+  lockScreen: {
+    waiting: "A la espera de que devuelvan la llamada",
+    confirmed: "Encargo telefónico confirmado",
+    update: "Hay novedades de un encargo telefónico",
+    callbackConfirmed: "Han devuelto la llamada — encargo confirmado",
+    callback: "Han devuelto la llamada",
+    cancelled: "Encargo telefónico cancelado",
+    scheduled: "Encargo telefónico programado para el horario de apertura",
+    needsDecision: "Un encargo telefónico necesita tu decisión",
+    noConfirmedAnswer: "Sin respuesta confirmada del local",
+    notCalled: "No se hizo la llamada de un encargo",
+    cutOff: "Un encargo telefónico se interrumpió",
+  },
+  action: {
+    open: "Abrir",
+    yes: "Sí, adelante",
+    no: "No, cancela",
+    other: "Otras instrucciones",
+    correct: "Corregir las instrucciones",
+    callback: "Llamar para saber cómo va",
+    cancel: "Cancelar el encargo",
+  },
+  inbox: {
+    cancelled: (answer) => `Encargo cancelado como pediste: ${answer}`,
+    scheduled: (at) => `Está cerrado ahora. La llamada queda programada para: ${at}.`,
+    scheduledItem: (at) => `Llamada programada: ${at}`,
+    decisionFor: (venue) => `Necesita tu decisión — ${venue}`,
+    noConfirmedAnswer: (venue, goal) =>
+      `No se pudo confirmar ninguna respuesta de ${venue} en el plazo esperado para «${goal}». Revísalo.`,
+    noConfirmedAnswerItem:
+      "Sin respuesta confirmada del local — mira si llamaron o vuelve a preguntar",
+    noConfirmedAnswerHeading: (venue) => `Sin respuesta confirmada — ${venue} (por revisar)`,
+    noConfirmedAnswerNote:
+      "No se pudo confirmar ninguna respuesta en el plazo esperado. Si el local llamó, lo que dijo está en esa llamada.",
+    nobodyAnswered: (venue, retries, goal) =>
+      `${venue} no contestó. Reintentos: ${retries}. Objetivo: ${goal}`,
+    notPlacedYet: "Aún no se ha llamado.",
+    lineAway: (since) => `La línea de teléfono no está disponible desde: ${since}.`,
+    notInTime: "El teléfono no pudo hacer la llamada a tiempo.",
+    plannedFor: (at) => `La llamada estaba prevista para: ${at}.`,
+    stillGoesOut: "Se hará cuando el teléfono esté disponible y el local abierto.",
+    stopped: "Overseer se detuvo antes de que saliera la llamada, así que no se hizo.",
+    planChanged:
+      "El plan ha cambiado. Hay que revisar el objetivo y de qué depende antes de volver a llamar.",
+    phoneRefused: "El teléfono no pudo hacer la llamada.",
+    neverConfirmed:
+      "El teléfono no llegó a confirmar esta llamada, así que puede que se hiciera. Compruébalo antes de volver a llamar.",
+    preparingFailed: "Falló la preparación de la llamada, así que no se hizo.",
+    cutOffOnCall:
+      "Overseer se reinició durante esta llamada, así que no se sabe cómo acabó. Puede que el local ya haya hecho algo. Pregúntales antes de repetir el encargo.",
+    cutOffOnDial:
+      "Overseer se reinició mientras hacía esta llamada, así que no se sabe si llegó al local. Pregúntales antes de repetir el encargo.",
+  },
+  outcome: {
+    and: (items) =>
+      items.length > 1 ? `${items.slice(0, -1).join(", ")} y ${items.at(-1)}` : (items[0] ?? ""),
+    missing: {
+      price: "el precio",
+      "pickup time": "la hora de recogida",
+      "appointment date": "la fecha de la cita",
+      "appointment time": "la hora de la cita",
+      "reference number": "el número de referencia",
+      "confirmation code": "el código de confirmación",
+      "part number": "el número de pieza",
+      minimum: "el mínimo",
+      "advance notice": "la antelación",
+    },
+    awaiting: (missing, venue) => `A la espera de que ${venue} diga ${missing}`,
+    awaitingWithin: (venue, window) => `A la espera de que ${venue} llame (${window})`,
+    awaitingAbout: (venue, goal) => `A la espera de que ${venue} llame. Objetivo: ${goal}`,
+    needsOwner: "Hace falta tu decisión para terminar el encargo",
+    stillMissing: (missing) => `Falta confirmar ${missing}`,
+    partialOpen: (words) => `Confirmado en parte. Sigue pendiente: ${words}`,
+    partialFrom: (venue) => `${venue} lo confirmó en parte. Revisa lo que queda`,
+    callAgain: "Decide si hay que volver a llamar.",
+    nothingAgreed: NADA_ACORDADO,
+    unchecked:
+      "No se pudo comprobar el resultado, así que no se sabe si quedó algo cerrado. Pregunta al local antes de repetir el encargo.",
+    unclear: (venue) =>
+      `La llamada con ${venue} acabó sin una confirmación clara. Comprueba cómo quedó antes de volver a llamar o repetir un pedido`,
+    agreedMissing: (missing) => `Está acordado, pero falta saber ${missing}`,
+    pleaseCheck: (doubts) => `Compruébalo: ${doubts}.`,
+    doubts: {
+      time: "puede que el día o la hora sean de los que habías descartado",
+      cost: "puede que un precio, una señal, un cargo o una garantía con tarjeta vayan más allá de lo que aceptaste",
+      extra: "puede que también se haya reservado o pedido algo que no habías encargado",
+    },
+    someDoubt: "puede que no sea exactamente lo que pediste",
+    outside:
+      "El local cree que se acordó algo fuera de tus instrucciones. Compruébalo antes de hacer nada más.",
+    beyond:
+      "El local dice que salió adelante, quizá en condiciones que no pediste. Mira los detalles de abajo antes de hacer nada más.",
+    changed:
+      "Las condiciones son otras y hace falta tu decisión. No hay ningún acuerdo confirmado.",
+    made: "El local dice que salió adelante, pero no se pudo comprobar con lo que pediste. Compara los detalles antes de darlo por hecho o de repetir el encargo.",
+    possible:
+      "No se puede descartar que quedara algo acordado. Compruébalo con el local antes de repetir el encargo.",
+    questionOpen: (question) => `La pregunta de la llamada sigue pendiente: ${question}`,
+    wentAhead: "El local dice que salió adelante.",
+    confirmed: "El local confirmó lo que se pedía.",
+    onlyAsked: "Solo consulté, sin compromiso.",
+    venue: "Local",
+    assistant: "Asistente",
+    venueDeclined: "El local dijo que no",
+    quotes: (words) => `«${words.join("» · «")}»`,
+    nothingTranscribed: "No se transcribió nada de lo que dijo el local.",
+    noTranscript:
+      "La llamada se conectó, pero no hay una transcripción que sirva para confirmar el resultado.",
+    voicemail: "Saltó el buzón de voz. Nadie lo confirmó en persona.",
+    unanswered: "La llamada no se conectó o nadie contestó.",
+    endedWaiting: "La llamada terminó mientras se esperaba tu decisión.",
+    promisedCallback: (words) => `El local dijo que llamaría: ${words}`,
+    finished: "La llamada terminó.",
+    codes: "Códigos que dieron",
+    codesToCheck: "Códigos por comprobar",
+    codesTakenBack: "Códigos que corrigieron",
+    totalFor: (price, people) => `${price} en total para ${people}`,
+    euroFor: (euro, people) => `${euro} € para ${people}`,
+    minimumOpen: "no pude confirmar el mínimo",
+    noticeNeeded: "hay que encargarla con antelación, pero no pude confirmar con cuánto tiempo",
+    noticeOpen: "no pude confirmar la antelación",
+  },
+};
+
+const ERRAND_TEXTS = defineLocaleCatalog<ErrandTexts>({ en: EN, "es-ES": ES });
+
+/** By the owner's language, which is not always that of the call. */
+export const errandTexts = (locale?: VoiceLocale | null): ErrandTexts =>
+  forLocale(ERRAND_TEXTS, locale);

@@ -9,13 +9,10 @@ import type {
   ProvenanceRecord,
   SpeakerAttributedFact,
   SpeakerAttributedFactField,
+  VoiceLocale,
 } from "@overseer/protocol";
-import {
-  writtenCodes,
-  type ErrandBeyond,
-  type ErrandReview,
-  type StatedField,
-} from "@overseer/provider-openai";
+import { writtenCodes, type ErrandReview, type StatedField } from "@overseer/provider-openai";
+import { errandTexts, type ErrandTexts, type MissingAnswer } from "./errand-texts.ts";
 import { parseLocalizedEurAmount } from "./phone-errand-policy.ts";
 import type { NowFollowupSection } from "./now-followup-tool.ts";
 
@@ -33,6 +30,8 @@ export type PhoneOutcomeExtractionContext = Readonly<{
   goal: string;
   mandate?: PhoneErrandMandate;
   language?: CallLanguage;
+  /** What the owner reads is in their language, whatever the call was in. */
+  ownerLocale?: VoiceLocale | undefined;
   /** null means the post-call review failed. Never infer success in that case. */
   review?: ErrandReview | null;
   /** Previously accepted answers from this same errand, never from model tool arguments. */
@@ -90,13 +89,6 @@ export type PhoneOutcomeExtraction = Readonly<{
   isUnverified: boolean;
 }>;
 
-/** What the owner should look at when something went ahead that may not be what they allowed. */
-const DOUBTS: Record<ErrandBeyond, string> = {
-  time: "the day or time may be one that you had ruled out",
-  cost: "a price, a deposit, a charge or a card guarantee may go beyond what you agreed to",
-  extra: "something else that you did not ask for may have been booked or ordered too",
-};
-
 // Only fixed field labels can cross the public callback boundary.
 const answerLabels = {
   price: "price",
@@ -104,7 +96,7 @@ const answerLabels = {
   date: "appointment date",
   confirmationReference: "reference number",
   partNumber: "part number",
-} as const;
+} as const satisfies Record<string, MissingAnswer>;
 type AnswerKey = keyof typeof answerLabels;
 
 const DEFAULT_CALLBACK_WINDOW_MS = 4 * 60 * 60 * 1000;
@@ -333,6 +325,7 @@ function groupPriceNotes(
   minimum?: string,
   notice?: string,
 ) {
+  const text = errandTexts(context.ownerLocale).outcome;
   const people = context.mandate?.partySize;
   const minimumText = minimum?.trim().replace(/\s*[.]$/u, "");
   const normalized = minimumText && normalizeQuoteNumbers(minimumText);
@@ -341,11 +334,9 @@ function groupPriceNotes(
       ? /^[^\d.,;:!?]*\bdesde (\d+) raciones[.]?$/u.exec(normalized)?.[1]
       : undefined;
   const min = normalized ? Number(portions ?? minimumDiners.exec(normalized)?.[1]) : undefined;
-  const spanish = context.language !== "en";
+  const isInSpanish = context.ownerLocale === "es-ES";
   const clauses = [
-    people && context.review?.priceBasis === "total"
-      ? price + (spanish ? " en total para " : " total for ") + people
-      : price,
+    people && context.review?.priceBasis === "total" ? text.totalFor(price, people) : price,
   ];
   if (
     people &&
@@ -355,26 +346,27 @@ function groupPriceNotes(
     const unit = euroCents(perPerson);
     if (unit !== undefined && Number.isSafeInteger(unit * people)) {
       const cents = unit * people;
-      const total = (cents / 100).toLocaleString(spanish ? "es-ES" : "en", {
+      const total = (cents / 100).toLocaleString(context.ownerLocale ?? "en", {
         minimumFractionDigits: cents % 100 ? 2 : 0,
       });
       if (price === perPerson || (!unitPrice.test(price) && cents === euroCents(price))) {
         clauses[0] = perPerson;
-        clauses.push(spanish ? total + " € para " + people : "€" + total + " for " + people);
+        clauses.push(text.euroFor(total, people));
       }
     }
   }
-  if (portions && spanish) clauses.push("mínimo " + portions + " raciones");
+  if (portions && isInSpanish) clauses.push("mínimo " + portions + " raciones");
   else if (minimumText && minimum !== notice)
     clauses.push(minimumText.replace(/^mínimo (?:son|de|es de|para) /iu, "mínimo "));
   else if (!minimum && context.mandate?.requested?.includes("minimum"))
-    clauses.push(spanish ? "no pude confirmar el mínimo" : "minimum unconfirmed");
+    clauses.push(text.minimumOpen);
   if (notice) {
     const lead = notice.toLowerCase();
     clauses.push(
       !advanceNotice.test(notice) ||
         noNotice.test(notice) ||
-        !spanish ||
+        !isInSpanish ||
+        context.language === "en" ||
         advanceNotice.exec(notice)?.[0] !== notice
         ? notice
         : lead.endsWith(" de aviso")
@@ -384,15 +376,7 @@ function groupPriceNotes(
             lead,
     );
   } else if (context.mandate?.requested?.includes("notice"))
-    clauses.push(
-      context.review?.noticeRequired
-        ? spanish
-          ? "hay que encargarla con antelación, pero no pude confirmar con cuánto tiempo"
-          : "advance ordering required, timing unconfirmed"
-        : spanish
-          ? "no pude confirmar la antelación"
-          : "advance notice unconfirmed",
-    );
+    clauses.push(context.review?.noticeRequired ? text.noticeNeeded : text.noticeOpen);
   return clauses.join(", ").replace(/[.;,\s]+$/u, "") + ".";
 }
 
@@ -777,18 +761,16 @@ const wordsOf = ({ text }: TranscriptTurn) => text.replace(/^[\s.,;…]+/u, "");
  * The whole call in both sides' words. Any selection can turn its meaning round: a "yes, exactly" can
  * confirm that a code has expired, and live transcription splits "La prenotazione non è confermata".
  */
-function exchange(turns: readonly TranscriptTurn[]): string {
-  let quotes = "";
-  let speaker: TranscriptTurn["speaker"] | undefined;
+function exchange(turns: readonly TranscriptTurn[], text: ErrandTexts["outcome"]): string {
+  const said: { speaker: TranscriptTurn["speaker"]; words: string }[] = [];
   for (const turn of turns) {
-    const text = quotes ? turn.text.trim() : wordsOf(turn);
-    if (turn.speaker !== speaker)
-      quotes += `${quotes && "” "}${turn.speaker === "venue" ? "Venue" : "Assistant"}: “${text}`;
+    const last = said.at(-1);
+    const words = last ? turn.text.trim() : wordsOf(turn);
+    if (last?.speaker !== turn.speaker) said.push({ speaker: turn.speaker, words });
     // "2" and ",50 euro" are one price.
-    else quotes += (/^[.,;:…]/u.test(text) ? "" : " ") + text;
-    speaker = turn.speaker;
+    else last.words += (/^[.,;:…]/u.test(words) ? "" : " ") + words;
   }
-  return quotes + "”";
+  return said.map(({ speaker, words }) => `${text[speaker]}: ${text.quotes([words])}`).join(" ");
 }
 
 const plainCode = (text = "") => text.toUpperCase().replaceAll(/[^A-Z0-9]/gu, "");
@@ -1000,9 +982,8 @@ export function extractSpeakerAttributedOutcome(
   })();
   const nothingAgreed = commitment === "none" && !concern && verdict !== "agreed";
   const doubts = verdict === "agreed" ? review?.doubts : undefined;
-  const wentAhead = doubts
-    ? "The venue says that it went ahead."
-    : "The venue confirmed the requested action.";
+  const text = errandTexts(context.ownerLocale).outcome;
+  const wentAhead = doubts ? text.wentAhead : text.confirmed;
   const isVoicemail = verdict === "voicemail";
   const latestCallbackText = verdict === "callback" && evidence ? evidence.text : undefined;
   const latestDeclineText = verdict === "declined" && evidence ? evidence.text : undefined;
@@ -1210,7 +1191,7 @@ export function extractSpeakerAttributedOutcome(
   };
   /** Facts that the review found in the venue's words. They are quoted, not rewritten as fields. */
   const stated = review && review.verdict !== "unverified" ? review.stated : undefined;
-  const missing: string[] = requested
+  const missing: MissingAnswer[] = requested
     .filter(
       (key) =>
         !answers[key] &&
@@ -1305,60 +1286,52 @@ export function extractSpeakerAttributedOutcome(
 
   const incompleteQuote =
     groupEnquiry && (verdict === "answered" || verdict === "partial") && !priceFact;
+  const missingWords = missing.map((answer) => text.missing[answer]);
+  const allMissing = text.and(missingWords);
   let openQuestion: string | undefined;
   if (classification === "pending_callback") {
     openQuestion = missing.length
-      ? `Awaiting ${missing.join(" and ")} from ${context.venueName}`
+      ? text.awaiting(allMissing, context.venueName)
       : callbackTiming.windowText
-        ? `Awaiting callback from ${context.venueName} (${callbackTiming.windowText})`
-        : `Awaiting callback from ${context.venueName} regarding: ${context.goal}`;
+        ? text.awaitingWithin(context.venueName, callbackTiming.windowText)
+        : text.awaitingAbout(context.venueName, context.goal);
   } else if (classification === "escalated") {
-    openQuestion = context.lastEscalationQuestion ?? "Owner decision needed to complete errand";
+    openQuestion = context.lastEscalationQuestion ?? text.needsOwner;
   } else if (classification === "partial") {
-    if (missing.length && groupEnquiry && (verdict === "answered" || verdict === "partial")) {
-      openQuestion =
-        context.language === "es-ES" && missing.length === 1 && missing[0] === answerLabels.price
-          ? "Falta confirmar el precio para el grupo."
-          : "Still missing: " + missing.join(", ");
-    } else {
+    if (missing.length && groupEnquiry && (verdict === "answered" || verdict === "partial"))
+      openQuestion = text.stillMissing(missingWords.join(", "));
+    else
       openQuestion = latestPartialText
-        ? truncateChars(`Partial confirmation — still open: ${latestPartialText}`, 560)
-        : `Partial confirmation from ${context.venueName}; review remaining details`;
-    }
+        ? truncateChars(text.partialOpen(latestPartialText), 560)
+        : text.partialFrom(context.venueName);
   } else if (classification === "uncertain") {
     openQuestion = nothingAgreed
-      ? missing.length
-        ? `Nothing was agreed, booked or ordered on this call. Still missing: ${missing.join(" and ")}. Decide whether to call again.`
-        : "Nothing was agreed, booked or ordered on this call. Decide whether to call again."
+      ? [text.nothingAgreed, missing.length && `${text.stillMissing(allMissing)}.`, text.callAgain]
+          .filter(Boolean)
+          .join(" ")
       : verdict === "unverified"
-        ? "The result could not be checked, so it is unknown whether anything was settled. Ask the venue before repeating the errand."
-        : `Call with ${context.venueName} ended without clear venue confirmation — verify status before retrying or repeating any order`;
+        ? text.unchecked
+        : text.unclear(context.venueName);
   }
 
-  if (verdict === "agreed" && missing.length)
-    openQuestion = "Action agreed, still missing " + missing.join(" and ");
+  if (verdict === "agreed" && missing.length) openQuestion = text.agreedMissing(allMissing);
   if (doubts)
     openQuestion = [
-      `Please check: ${doubts.map((point) => DOUBTS[point]).join("; ") || "this may not be quite what you asked for"}.`,
-      missing.length && `Still missing: ${missing.join(" and ")}.`,
+      text.pleaseCheck(doubts.map((point) => text.doubts[point]).join("; ") || text.someDoubt),
+      missing.length && `${text.stillMissing(allMissing)}.`,
     ]
       .filter(Boolean)
       .join(" ");
   if (concern || verdict === "changed")
     openQuestion =
-      concern === "outside"
-        ? "The venue believes a commitment was made outside your instructions. Check before taking further action."
-        : concern === "beyond"
-          ? "The venue says this went ahead, possibly on terms you did not ask for. Check the details below before taking further action."
-          : verdict === "changed"
-            ? (context.lastEscalationQuestion ??
-              "New terms require your decision. No agreement confirmed.")
-            : concern === "made"
-              ? "The venue says this went ahead, but it could not be checked against your request. Compare the details before relying on it or repeating the errand."
-              : "A commitment cannot be ruled out. Verify with the venue before repeating the errand.";
+      concern === "outside" || concern === "beyond"
+        ? text[concern]
+        : verdict === "changed"
+          ? (context.lastEscalationQuestion ?? text.changed)
+          : text[concern === "made" ? "made" : "possible"];
 
   if ((concern || doubts) && context.escalated && context.lastEscalationQuestion)
-    openQuestion += ` The question from the call is still open: ${context.lastEscalationQuestion}`;
+    openQuestion += ` ${text.questionOpen(context.lastEscalationQuestion)}`;
 
   // Follow-up routing for `00 System/Now.md`.
   let followupNeeded = false;
@@ -1431,21 +1404,19 @@ export function extractSpeakerAttributedOutcome(
     turns.some(({ speaker }) => speaker === "venue");
   // The open question has its own line in every summary, so notes never repeat it.
   const notesParts: string[] = [];
-  const venueQuotes = (label = "Venue") => {
+  const venueQuotes = (label = text.venue) => {
     const chosen = new Set(review?.supportingTurns ?? []);
     if (evidence?.speaker === "venue") chosen.add(evidence.turnIndex);
     const venue = turns.filter((t) => t.speaker === "venue");
     const material = venue.filter((t) => chosen.has(t.turnIndex));
     const quotes = (material.length ? material : venue.slice(-1)).map(wordsOf);
-    return quotes.length ? `${label}: “${quotes.join("” · “")}”` : undefined;
+    return quotes.length ? `${label}: ${text.quotes(quotes)}` : undefined;
   };
   if (isQuotedWhole) {
     if (verdict === "agreed") notesParts.push(wentAhead);
-    notesParts.push(exchange(turns));
-    if (verdict === "answered" && classification !== "uncertain")
-      notesParts.push("Information only. No new commitment.");
-    if (classification === "declined" && nothingAgreed)
-      notesParts.push("Nothing was agreed, booked or ordered on this call.");
+    notesParts.push(exchange(turns, text));
+    if (verdict === "answered" && classification !== "uncertain") notesParts.push(text.onlyAsked);
+    if (classification === "declined" && nothingAgreed) notesParts.push(text.nothingAgreed);
   } else if (
     concern ||
     unchecked ||
@@ -1463,26 +1434,16 @@ export function extractSpeakerAttributedOutcome(
       if (incompleteQuote) {
         for (const condition of selectedConditions)
           if (!included.has(condition.turn)) statements.push(condition.value);
-        const quote = [...new Set(statements)].join(
-          context.language === "es-ES" ? "» · «" : "” · “",
-        );
-        notesParts.push(
-          context.language === "es-ES" ? `El local dijo «${quote}».` : `Venue: “${quote}”.`,
-        );
+        notesParts.push(`${text.venue}: ${text.quotes([...new Set(statements)])}.`);
       } else notesParts.push(...statements);
-      if (classification !== "uncertain")
-        notesParts.push(
-          context.language === "es-ES"
-            ? "Solo consulté, sin compromiso."
-            : "Information only. No new commitment.",
-        );
+      if (classification !== "uncertain") notesParts.push(text.onlyAsked);
     }
     if (verdict === "unverified" || verdict === "changed") {
-      notesParts.push(venueQuotes() ?? "Nothing the venue said was transcribed.");
+      notesParts.push(venueQuotes() ?? text.nothingTranscribed);
     } else if (evidence && verdict !== "answered" && !incompleteQuote) {
       const prior = turns[evidence.turnIndex - 1];
-      if (prior?.speaker === "assistant") notesParts.push("Assistant: " + prior.text);
-      notesParts.push((evidence.speaker === "venue" ? "Venue: " : "Assistant: ") + evidence.text);
+      if (prior?.speaker === "assistant") notesParts.push(`${text.assistant}: ${prior.text}`);
+      notesParts.push(`${text[evidence.speaker]}: ${evidence.text}`);
     }
     if (groupEnquiry && priceFact)
       notesParts.push(groupPriceNotes(context, priceFact.value, perPerson, minimum, notice));
@@ -1495,52 +1456,34 @@ export function extractSpeakerAttributedOutcome(
     for (const i of review?.supportingTurns ?? []) {
       const statement = turns[i];
       if (statement?.speaker === "venue" && verdict === "answered")
-        notesParts.push(
-          context.language === "en"
-            ? "Venue: “" + statement.text + "”"
-            : "El local dijo: «" + statement.text + "»",
-        );
+        notesParts.push(`${text.venue}: ${text.quotes([statement.text])}`);
     }
-    if (notesParts.length > 1 && verdict === "answered")
-      notesParts.push(
-        context.language === "en"
-          ? "Information only. No new commitment."
-          : "Solo consulté, sin compromiso.",
-      );
+    if (notesParts.length > 1 && verdict === "answered") notesParts.push(text.onlyAsked);
   } else if (classification === "failed") {
-    notesParts.push(
-      "The call connected, but there was no usable transcript to confirm the result.",
-    );
+    notesParts.push(text.noTranscript);
   } else if (classification === "unanswered") {
-    notesParts.push(
-      isVoicemail
-        ? "Reached voicemail; no live confirmation."
-        : "The call did not connect or went unanswered.",
-    );
+    notesParts.push(isVoicemail ? text.voicemail : text.unanswered);
   } else if (classification === "escalated" || (classification === "uncertain" && evidence)) {
-    notesParts.push(venueQuotes() ?? "The call ended while waiting for your decision.");
+    notesParts.push(venueQuotes() ?? text.endedWaiting);
   } else if (classification === "pending_callback" && latestCallbackText) {
-    notesParts.push(truncateChars(`Venue promised callback: ${latestCallbackText}`, 320));
+    notesParts.push(truncateChars(text.promisedCallback(latestCallbackText), 320));
   } else if (classification === "declined" && latestDeclineText) {
-    notesParts.push(venueQuotes("Venue declined")!);
-    if (nothingAgreed) notesParts.push("Nothing was agreed, booked or ordered on this call.");
+    notesParts.push(venueQuotes(text.venueDeclined)!);
+    if (nothingAgreed) notesParts.push(text.nothingAgreed);
   } else if (turns.length > 0) {
     const tail = turns
       .slice(-3)
-      .map((t) => `${t.speaker === "venue" ? "Venue" : "Assistant"}: ${t.text}`)
+      .map((t) => `${text[t.speaker]}: ${t.text}`)
       .join(" | ");
     notesParts.push(truncateChars(tail, 320));
   } else {
-    notesParts.push("Call finished.");
+    notesParts.push(text.finished);
   }
 
-  const spanish = context.language === "es-ES";
   const codeNotes = [
-    codes.length && `${spanish ? "Códigos que dieron" : "Codes they gave"}: ${codes.join(" · ")}.`,
-    doubtful.length &&
-      `${spanish ? "Códigos por comprobar" : "Codes to check with them"}: ${doubtful.join(" · ")}.`,
-    takenBack.length &&
-      `${spanish ? "Códigos que corrigieron" : "Codes they took back"}: ${takenBack.join(" · ")}.`,
+    codes.length && `${text.codes}: ${codes.join(" · ")}.`,
+    doubtful.length && `${text.codesToCheck}: ${doubtful.join(" · ")}.`,
+    takenBack.length && `${text.codesTakenBack}: ${takenBack.join(" · ")}.`,
   ];
   notesParts.unshift(...codeNotes.filter((note) => typeof note === "string"));
 
