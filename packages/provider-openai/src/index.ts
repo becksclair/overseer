@@ -5757,6 +5757,7 @@ export class OpenAiLiveGateway {
    * Two timers read what is open in a silence: this one, and the one for running work. Read twice at
    * once, the answers would count for the later reading alone, and to the earlier it would look as if
    * nothing were open. So whoever comes second looks `again` once the first has acted.
+   * Nothing begins in a quiet that they asked for, whatever the judge of the answers says to it.
    */
   private readInSilence(
     call: ActiveCall,
@@ -5765,8 +5766,8 @@ export class OpenAiLiveGateway {
     act: (judged: Judged) => void,
   ): void {
     if (call.silence) return void call.silence.then(again);
-    call.silence = this.judgeUnheard(call, answers, "silence")
-      .then(act)
+    call.silence = Promise.all([this.judgeUnheard(call, answers, "silence"), this.knowsQuiet(call)])
+      .then(([judged, isQuiet]) => act({ ...judged, mayBegin: judged.mayBegin && !isQuiet }))
       .finally(() => (call.silence = undefined));
   }
 

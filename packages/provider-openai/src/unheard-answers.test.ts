@@ -6833,6 +6833,27 @@ describe("a result that comes while they have asked for a moment", () => {
     return c;
   };
 
+  test.each([
+    ["nothing runs", false],
+    ["work runs", true],
+  ])("so does an earlier answer that they have not heard, while %s", async (_, isWorking) => {
+    // The judge of what was heard finds that she may begin.
+    const c = await call(() => "awaited", {
+      judgeQuiet: isMoment,
+      classify: async () => (isWorking ? "delegate" : "none"),
+    });
+    await c.result(TULIPS, 1_000);
+    c.owner(5_000, 5_900, MOMENT);
+    if (isWorking) c.push("session.delegation.created", { delegation: { id: "item_1" } });
+    await turnEnds();
+    const before = c.contents("commentary").length;
+    await Bun.sleep(60_000);
+    expect(c.contents("commentary")).toHaveLength(before);
+    c.owner(70_000, 70_500, "Here I am.");
+    await longSilence();
+    expect(c.contents("commentary").slice(before).join()).toContain(`“${TULIPS}”`);
+  });
+
   describe("so does a cue while work runs", () => {
     const CUE = "try a little hum";
     test("which comes once they are back", async () => {
