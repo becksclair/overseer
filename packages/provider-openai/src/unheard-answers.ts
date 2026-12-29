@@ -146,6 +146,8 @@ export type UnheardAnswer = {
    * else brings it back. She gets it once silently and once as a cue, and in doubt it is let go.
    */
   isAsked?: true;
+  /** The judge was not sure that they asked for anything, so it is not pressed on her. */
+  isUnsure?: boolean;
   /** It says that something waits for their tap on a card, which is all that they have to know. */
   waitsForUser?: true;
   /** Nothing moves before they tap its card, so it does not help that it also waits in the app. */
@@ -643,13 +645,14 @@ export class UnheardAnswers {
   }
 
   /** They asked her this, up to `atMs`. It is hers to answer as long as `isPending`. */
-  asked(turn: { text: string }, atMs: number, isPending: () => boolean): void {
+  asked(turn: { text: string }, atMs: number, isPending: () => boolean, isUnsure: boolean): void {
     const about = turn.text;
     const requestedIn = new Map([[about, [turn]]]);
     this.#answers.add({
       about,
       sources: [],
       isAsked: true,
+      isUnsure,
       atMs,
       turns: 0,
       isPending,
@@ -846,7 +849,8 @@ export class UnheardAnswers {
    * was read or is among the `visible` last ones. A silence is broken once for each, and never for
    * one that is kept out: nobody should hear a password read out into a quiet room. What was left
    * for her to deal with is not theirs to hear either. While they `wait` for something else the
-   * silence is broken anyway, so there it is no matter if one was brought up before.
+   * silence is broken anyway, so there it is no matter if one was brought up before. But what may
+   * be no question does not take the place of a sound over the work.
    */
   before(ms: number, visible: number, at: "turn" | "silence" | "wait"): UnheardAnswer[] {
     return [...this.#answers].filter(
@@ -856,7 +860,7 @@ export class UnheardAnswers {
         (answer.turns ?? 0) <= visible &&
         !(answer.isAsked && answer.isRaised) &&
         (at === "turn" ||
-          ((at === "wait" || !answer.isRaised) &&
+          ((at === "wait" ? !answer.isUnsure : !answer.isRaised) &&
             !answer.isLeftToHer &&
             !isProbablyTold(answer) &&
             !answer.isForHer &&
