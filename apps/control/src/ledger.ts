@@ -128,6 +128,7 @@ import {
   type AndroidEnrollmentTicketRequest,
   type AttachmentMetadata,
   attachmentMimeSchema,
+  isParkedQuestionId,
   resolveVoiceLocale,
   type EnrolledAndroidDevice,
   type OwnWriting,
@@ -137,7 +138,6 @@ import {
   pendingTaskRequest as projectPendingTaskRequest,
   projectSessionChatMessages,
 } from "./ledger-projections.ts";
-import { isFromAskOwner } from "./ask-owner.ts";
 import {
   CONVERSATION_HISTORY_DEFAULT_LIMIT,
   readConversationHistory,
@@ -4175,7 +4175,7 @@ export class Ledger {
     const { prompt } = this.androidThreadStates([sessionId]).get(sessionId) ?? {};
     if (prompt) return prompt;
     // Other requests can have come and gone since one asked something.
-    return this.waitingForAnswer(sessionId)[0]?.asked.event ?? null;
+    return this.waitingForAnswer(sessionId).at(-1)?.asked.event ?? null;
   }
 
   private decorateSessionCatalogRows(
@@ -5865,7 +5865,7 @@ export class Ledger {
   /** What a task asked the owner last by itself, and their answer if there is one. */
   askedOwner({ sessionId, taskId }: Pick<TaskDispatch, "sessionId" | "taskId">) {
     const request = projectPendingTaskRequest(this.database, sessionId, taskId);
-    if (request?.event.type !== "TaskQuestion" || !isFromAskOwner(request.requestId)) return;
+    if (request?.event.type !== "TaskQuestion" || !isParkedQuestionId(request.requestId)) return;
     const given = this.answerTo(sessionId, taskId, request.requestId);
     const { questionId, prompt, questions } = request.event.payload;
     return {
@@ -5877,13 +5877,15 @@ export class Ledger {
     };
   }
 
-  /** The requests that wait for the owner's answer, for as long as that takes. */
+  /** The requests that wait for the owner's answer, for as long as that takes. The last asked is last. */
   waitingForAnswer(sessionId?: string) {
-    return this.queuedTaskDispatches().flatMap((task) => {
-      if (sessionId !== undefined && task.sessionId !== sessionId) return [];
-      const asked = this.askedOwner(task);
-      return asked && !asked.answer ? Object.assign(task, { asked }) : [];
-    });
+    return this.queuedTaskDispatches()
+      .flatMap((task) => {
+        if (sessionId !== undefined && task.sessionId !== sessionId) return [];
+        const asked = this.askedOwner(task);
+        return asked && !asked.answer ? Object.assign(task, { asked }) : [];
+      })
+      .toSorted((a, b) => a.asked.event.sequence - b.asked.event.sequence);
   }
 
   /** The queued tasks, oldest first: the order they are sent in. */

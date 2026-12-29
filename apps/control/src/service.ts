@@ -1080,9 +1080,9 @@ export type ControlServiceOptions = {
   watchRules?: WatchRulesBroker;
   /** Delivers owner-approved drafts. Without one, no draft tool is offered. */
   draftTransport?: DraftTransport;
-  /** What the operator works on for a session, at most one request in each lane. */
   /** The requests that left the operator with a question to the owner, which is still open. */
   tasksAwaitingAnswer?: (sessionId: string) => string[];
+  /** What the operator works on for a session, at most one request in each lane. */
   activeToolDispatches?: (
     sessionId: string,
   ) => readonly Pick<DaemonToolScope, "taskId" | "dispatchId">[];
@@ -1128,14 +1128,17 @@ const ANSWERED_BY = {
   plugin: "pluginApprovalCards",
   watch: "actionApprovalCards",
 } as const satisfies Record<CardAnswer["kind"], keyof SocketData>;
-/** After these a card can be open, or no longer be. */
-const MOVES_CARDS: ReadonlySet<EventEnvelope["type"]> = new Set([
-  "SessionOwnerChanged",
-  "TaskQuestion",
-  "TaskApprovalRequired",
+const ENDS_TASK: ReadonlySet<EventEnvelope["type"]> = new Set([
   "TaskCompleted",
   "TaskFailed",
   "TaskCancelled",
+]);
+/** After these a card can be open, or no longer be. */
+const MOVES_CARDS: ReadonlySet<EventEnvelope["type"]> = new Set([
+  ...ENDS_TASK,
+  "SessionOwnerChanged",
+  "TaskQuestion",
+  "TaskApprovalRequired",
   "HistoryDeleted",
 ]);
 
@@ -3157,6 +3160,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
     ) {
       notifyDecisionWaiters();
     }
+    // An app shows one question at a time. After this one the next can have its place.
+    const openQuestion = ENDS_TASK.has(event.type)
+      ? ledger.waitingForAnswer(event.sessionId).at(-1)?.asked.event
+      : undefined;
     for (const [socket, data] of clients) {
       if (
         data.sessionId === event.sessionId &&
@@ -3164,7 +3171,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (socket as any).readyState === 1
       ) {
         try {
-          (socket as any).send(JSON.stringify({ type: "event", event }));
+          (socket as any).send(JSON.stringify({ type: "event", event, openQuestion }));
           if (event.type === "SessionOwnerChanged") {
             sendApprovalCards(socket);
             options.onApprovalScreen?.();

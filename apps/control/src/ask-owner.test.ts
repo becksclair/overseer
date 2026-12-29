@@ -254,9 +254,20 @@ test("two questions wait side by side, and each gets its own answer", async () =
   const paint = await call.asked("Order the paint for the shed", COLOUR);
   const table = await call.asked("Book a table", "For how many?");
   expect(call.waiting()).toHaveLength(2);
+  // An app shows one at a time: the last one, and the other as soon as that is done with.
+  expect(call.ledger.resumePrompt(MAC)).toMatchObject({ payload: { prompt: "For how many?" } });
   call.work.follow([{ says: "Booked for four." }]);
   call.answer(table.taskId, "Four");
   await until(() => call.endOf(table.taskId), "the table");
+  const told = await until(
+    () =>
+      call.socket.messages.find(
+        ({ event }) =>
+          (event as { eventId?: string })?.eventId === call.endOf(table.taskId)!.eventId,
+      ),
+    "the end in the app",
+  );
+  expect(told).toMatchObject({ openQuestion: { payload: { prompt: COLOUR } } });
   expect(call.waiting()).toMatchObject([{ question: COLOUR }]);
   call.work.follow([{ says: "Green ordered." }]);
   call.answer(paint.taskId, "Dark green");

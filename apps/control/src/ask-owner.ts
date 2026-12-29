@@ -28,11 +28,6 @@ export const askOwnerTool = {
   endsRun: true,
 } as const;
 
-/** The daemon asked it for the work, and not the operator, which has to be given the answer. */
-const ASKED = "asked-owner:";
-export const newQuestionId = () => `${ASKED}${crypto.randomUUID()}`;
-export const isFromAskOwner = (questionId: string) => questionId.startsWith(ASKED);
-
 /** `ask` tells whether the request can still wait for an answer. */
 export const bindAskOwner = (ask: (question: string) => boolean): OperatorToolBinding => ({
   tools: [askOwnerTool],

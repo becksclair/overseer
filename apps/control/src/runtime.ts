@@ -304,6 +304,7 @@ import {
   type SessionModel,
   type UnconnectedModel,
   OPENAI_OUT_OF_CREDITS,
+  newParkedQuestionId,
 } from "@overseer/protocol";
 import type {
   LateBackground,
@@ -453,7 +454,7 @@ import { PlaceBookmarkStore } from "./place-bookmarks.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
 import type { createVisionLane } from "./vision-lane.ts";
 import { helperNameSources, isVisualTask, mayName, nameOf, openWork } from "./open-work.ts";
-import { answerNote, askOwnerTool, newQuestionId } from "./ask-owner.ts";
+import { answerNote, askOwnerTool } from "./ask-owner.ts";
 import { describeOtherWork, nothingDone, type OtherWork } from "./other-work.ts";
 import { OperatorSlot } from "./operator-slot.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
@@ -13245,7 +13246,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const prompt = asks.join("\n\n");
     const { promisedAt, said } = task;
     const question = {
-      requestId: newQuestionId(),
+      requestId: newParkedQuestionId(),
       questions,
       ...(said && { heard: { turns: said, ...(promisedAt !== undefined && { promisedAt }) } }),
     };

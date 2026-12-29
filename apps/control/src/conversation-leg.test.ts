@@ -1,10 +1,9 @@
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { join } from "node:path";
 import { isPrivatePersona } from "@overseer/personas";
-import type { VoiceSettings } from "@overseer/protocol";
+import { newParkedQuestionId, type VoiceSettings } from "@overseer/protocol";
 import { temporaryDirectories } from "@overseer/test-support";
 import { delegate, PHONE } from "./conversation-fixture.ts";
-import { newQuestionId } from "./ask-owner.ts";
 import { chooseLeg, type BrainSelection } from "./conversation-leg.ts";
 import { Ledger } from "./ledger.ts";
 import {
@@ -344,7 +343,7 @@ describe("whatever changed, a device stays with", () => {
   test("no request that only waits for their answer", () => {
     begin("before");
     outdate();
-    const questionId = newQuestionId();
+    const questionId = newParkedQuestionId();
     append(ledger, "before", {
       type: "TaskQuestion",
       payload: {
