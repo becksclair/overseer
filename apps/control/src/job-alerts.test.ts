@@ -1864,7 +1864,7 @@ async function afterCall({
   /** What proves wrong something that she said on the call and never put right. */
   wrong?: string[];
   /** What she can write to them about by herself. Without it all goes to the inbox. */
-  tell?: (work: EndedWork) => void;
+  tell?: (work: EndedWork, alerts: JobAlerts) => void;
   /** How the reminders stand once the call is over. */
   reminders?: { id: string; text: string }[];
   /** What the user took their leave with, or that nobody could read that. */
@@ -1965,7 +1965,8 @@ async function afterCall({
   const happens = (what: Parameters<NonNullable<typeof during>>[0]) => {
     if (!watched || open(job.runtime.ledger) === 0) during?.(what, job.runtime.ledger);
   };
-  const { ledger, workers, alerts, taskId, about } = withWorkers(job, () => false, tell, {
+  const tells = tell && ((work: EndedWork) => tell(work, alerts));
+  const { ledger, workers, alerts, taskId, about } = withWorkers(job, () => false, tells, {
     remindersNow: () => reminders,
     ...(onError && { onError }),
     ...(isAnsweredElsewhere && { answeredOn: callSession }),
@@ -2808,6 +2809,37 @@ describe("what the inbox keeps of a job after the call", () => {
       ]);
     });
   });
+
+  test.each([
+    ["not said", false],
+    ["said wrong", true],
+  ])(
+    "an answer that was %s there is nothing for her to write once they have read it",
+    async (_how, isWrong) => {
+      const BOOKED = "The table is booked for nine.";
+      const LUNA = "Luna has a terrace.";
+      const told: unknown[] = [];
+      const { items } = await afterCall({
+        replies: [BOOKED],
+        turns: [
+          ["assistant", "There is no table."],
+          ["user", "Bye"],
+        ],
+        // The call took this for heard, and nothing else shows that they did.
+        found: [{ text: LUNA, said: "yes", cameAfter: 1 }],
+        wrong: isWrong ? [BOOKED] : [],
+        tell(work, alerts) {
+          const now = () => [work.heardBefore?.includes("take it back"), work.alertsAnyway!()];
+          told.push(now());
+          alerts.seen("voice-1", 10_000);
+          told.push(now(), work.isUntold());
+          work.settle("inbox");
+        },
+      });
+      expect(told).toEqual([[isWrong || undefined, true], [false, false], true]);
+      expect(items).toMatchObject([{ summary: LUNA, priority: "normal" }]);
+    },
+  );
 
   test("an attempt that did not work only as older than what came of the next one", async () => {
     const failed = "No draft was saved.";

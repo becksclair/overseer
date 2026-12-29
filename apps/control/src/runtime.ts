@@ -2913,13 +2913,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     watchNews: Set<string>;
     /** The newest watch event of each thing during this call, also if she was not given it. */
     newestNews: Map<string, string>;
-    /**
-     * By its ID, the outcome of work elsewhere that she is to tell there, whether she knows it, and
-     * whether newer updates took the place of the prompt to say it.
-     */
+    /** By its ID, the outcome of work elsewhere that she is to tell there. */
     endedWork: Map<
       string,
-      { outcome: string; isKnown: boolean; isDropped?: boolean; isFoundHeard?: boolean }
+      {
+        outcome: string;
+        /** Whether she knows it. */
+        isKnown: boolean;
+        /** Newer updates took the place of the prompt to say it. */
+        isDropped?: boolean;
+        /** The call found that they heard it. */
+        isFoundHeard?: boolean;
+        /** That was read while nobody could follow the call. If it was wrong, others tell them. */
+        isLeft?: boolean;
+      }
     >;
     /** The tasks of other sessions of which this call was given how they ended. */
     endsGiven: Set<string>;
@@ -7629,11 +7636,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   ): string[] {
     const { id: workId, sessionId, outcome, forCall, sources: own = "unknown" } = work;
     const request = work.taskId && { sessionId, taskId: work.taskId };
-    const calls = callsFor(work);
     const knownOn = (id: string) => {
       const known = openAiConnections.get(id)?.endedWork.get(workId);
       return known?.outcome === outcome ? known : undefined;
     };
+    const calls = callsFor(work).filter((id) => !knownOn(id)?.isLeft);
     const having = calls.filter(knownOn);
     const knowing = () => calls.filter((id) => knownOn(id)?.isKnown);
     if (having.some((id) => !knownOn(id)?.isDropped)) return knowing();
@@ -8110,6 +8117,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     reachedAt: (callSession) => options.openAiRealtime?.downSince?.(callSession) ?? Date.now(),
     readHeard(work, callSession, isLost) {
       if (!isLost && isCallUp(callSession)) return;
+      // It can be in touch again by the time that this is read, and would take it for heard again.
+      const known = openAiConnections.get(callSession)?.endedWork.get(work.id);
+      if (known?.outcome === work.outcome) known.isLeft = true;
       const news = { request: work.about, result: work.forCall };
       return readHeardOn(callSession, work.endedAt, news, {
         isFound: true,
