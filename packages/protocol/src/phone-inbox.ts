@@ -191,11 +191,15 @@ export function inboxRowLink([itemId, ...others]: readonly string[]): string | u
 export const inboxRefSchema = boundedSafeString(LINK_MAX);
 export const inboxRef = ({ itemId, deepLink }: PhoneInboxItem): string =>
   deepLink.startsWith(`${ITEM_LINK}${itemId}${ALSO}`) ? deepLink.slice(ITEM_LINK.length) : itemId;
-/** The item that it is named after, and whether it stands for another one as well. */
+/** The item that it is named after, and whether it stands for another one as well and says so. */
 export function readInboxRef(ref: string) {
-  const [itemId, others = ""] = ref.split(ALSO) as [string, string?];
-  const also = new Set(others.split(","));
-  return { itemId, holds: (id: string) => id === itemId || also.has(shortId(id)) };
+  const [itemId, others] = ref.split(ALSO) as [string, string?];
+  const also = new Set(others?.split(","));
+  return {
+    itemId,
+    holds: (id: string) => id === itemId || also.has(shortId(id)),
+    isList: others !== undefined,
+  };
 }
 /** The row in which this item is to be read. */
 export const inboxRowOf = (

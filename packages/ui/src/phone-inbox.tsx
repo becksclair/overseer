@@ -374,7 +374,8 @@ export function PhoneInboxItemCard({
   /** What a question is about can be left out of its own title, but not of the row's. */
   const { title } = below ?? item;
   /** Every job has a high one, so that it alerts them. That tells them nothing here. */
-  const showsPriority = item.priority === "critical" || !isWritten;
+  const priority = below?.priority === "critical" ? "critical" : item.priority;
+  const showsPriority = priority === "critical" || !isWritten;
 
   async function run(operation: ItemOperation) {
     if (inFlightRef.current) return;
@@ -454,7 +455,7 @@ export function PhoneInboxItemCard({
       tabIndex={-1}
       data-item-id={item.itemId}
       data-kind={item.kind}
-      data-priority={item.priority}
+      data-priority={priority}
       data-state={item.state}
       data-unread={String(unread)}
       data-focused={String(focused)}
@@ -469,8 +470,8 @@ export function PhoneInboxItemCard({
             </span>
           </span>
           {showsPriority && (
-            <span className="phone-inbox__priority" data-priority={item.priority}>
-              {PRIORITY_LABELS[item.priority]}
+            <span className="phone-inbox__priority" data-priority={priority}>
+              {PRIORITY_LABELS[priority]}
             </span>
           )}
           {unread && (

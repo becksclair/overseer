@@ -705,9 +705,12 @@ show, what alerts a device, and what a review or a removal covers all go by it.
 - A card or a question of a coding job stays an item of its own while it waits, because it is answered and
   alerts by itself. Its link names the row of its request, and the app shows the two as one with the question
   first. Once it is over it belongs to the row.
-- The newest result that alerts does so for the whole row, until the owner has read it.
+- Of the results that the owner has not read, the one that was saved last alerts for the whole row. It can
+  be about something from before the newest, such as a correction of what they were told on a call. Each
+  device alerts to a result only once, also when it is unread behind a later one that they have read.
 - A review or a removal names what the row held when the device showed it (`inboxRef`), so that what came
-  since stays as it is.
+  since stays as it is. An app from before there were rows names only the item that the row goes by, which
+  stands for the row as it is by then.
 - All items of a request expire together, with the last of them.
 
 Work that was for several requests keeps a row of its own, and so does what does not fit into one. What came

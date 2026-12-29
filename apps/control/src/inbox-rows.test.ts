@@ -62,6 +62,17 @@ function inbox(appName?: (plugin: string) => string | undefined) {
     phoneErrands.markInboxItemReviewed(item.itemId, state)!;
   const items = () => phoneErrands.getInboxSnapshot().items;
   const all = (mayShow = true) => rows.of(items(), () => mayShow);
+  const delivery = (isFor = () => true) => {
+    const alerting = new PhoneInboxDelivery({
+      database: ledger.database,
+      store: phoneErrands,
+      recipients: () => [{ deviceId: "phone", token: null }],
+      rowsFor: () => all().map(({ row }) => row),
+      isFor,
+    });
+    onCleanup(() => alerting.close());
+    return alerting;
+  };
   return {
     ...made,
     rows,
@@ -75,21 +86,23 @@ function inbox(appName?: (plugin: string) => string | undefined) {
       inboxEntries(all().map(({ row }) => row)).map(({ item, below }) =>
         below ? [item.summary, below.summary] : [item.summary],
       ),
+    delivery,
     /** What each device is alerted to, and with which item. */
     alerts() {
-      const delivery = new PhoneInboxDelivery({
-        database: ledger.database,
-        store: phoneErrands,
-        recipients: () => [{ deviceId: "phone", token: null }],
-        rowsFor: () => all().map(({ row }) => row),
-      });
-      onCleanup(() => delivery.close());
-      const { current, items: alerting } = delivery.pending("phone");
+      const { current, items: alerting } = delivery().pending("phone");
       expect(current).toHaveLength(alerting.length);
       return alerting;
     },
   };
 }
+
+/** What a device alerts to as it asks, which it then reports. */
+const alertsOf = (delivery: PhoneInboxDelivery) => (deviceId: string) => {
+  const ids = delivery.fetch(deviceId).items.map(({ itemId }) => itemId);
+  const keys = ids.map((id) => `item:${id}`);
+  delivery.acknowledge(deviceId, keys);
+  return ids;
+};
 
 /** With a request whose coding job can fail. */
 const failing = () => {
@@ -250,11 +263,12 @@ describe("the inbox", () => {
       finish(task, "I started it");
       const happenedAt = new Date().toISOString();
       clock(1);
-      const failure = upgrade(fail());
+      upgrade(fail());
       clock(2);
-      save(task, "17", "I started a coding job on it.", { happenedAt });
+      const late = save(task, "17", "I started a coding job on it.", { happenedAt });
       expect(shown()).toMatchObject([{ summary: BROKE, job: { status: "failed" } }]);
-      expect(alerts()).toMatchObject([{ itemId: failure.itemId, job: "failed" }]);
+      // Whatever is new alerts them, and the alert says how the request stands.
+      expect(alerts()).toMatchObject([{ itemId: late.itemId, job: "failed" }]);
     });
 
     test("says so, though the answer was written after it by somebody who had not heard", () => {
@@ -575,10 +589,67 @@ describe("the inbox", () => {
     expect(alerts()).toMatchObject([{ itemId: second.itemId, priority: "critical" }]);
     settle(first);
     expect(alerts()).toMatchObject([{ itemId: second.itemId, priority: "high" }]);
-    // They know the newest, so what is older brings no alert of its own back.
     settle(second);
-    save(task, "18", "I am looking for it.", { happenedAt: first.createdAt });
     expect(alerts()).toEqual([]);
+  });
+
+  test.each(["read", "unread"] as const)(
+    "alerts to a correction that is saved late, beside something newer that is %s",
+    (state) => {
+      const { ask, save, settle, alerts, shown } = inbox();
+      const task = ask();
+      clock(5);
+      const newer = save(task, "workers", "It is in the shed after all.");
+      if (state === "read") settle(newer);
+      clock(7);
+      const correction = save(task, "17", "It is not in the red bag, as I had said.", {
+        priority: "critical",
+        happenedAt: at(2),
+      });
+      expect(alerts()).toMatchObject([{ itemId: correction.itemId, priority: "critical" }]);
+      // The newest still stands on top.
+      expect(shown()[0]!.summary).toStartWith("It is in the shed after all.");
+      settle(correction);
+      expect(alerts().map(({ itemId }) => itemId)).toEqual(state === "read" ? [] : [newer.itemId]);
+    },
+  );
+
+  test("alerts a device to nothing twice, and to all that it has not alerted to yet", () => {
+    const { ask, save, settle, delivery } = inbox();
+    const task = ask();
+    const made = delivery();
+    const alerted = alertsOf(made);
+    const first = save(task, "17", "The charger is in the red bag.");
+    expect(alerted("phone")).toEqual([first.itemId]);
+    clock(20);
+    const second = save(task, "workers", "It is in the shed after all.");
+    expect(alerted("phone")).toEqual([second.itemId]);
+    // It has taken the first one down by now.
+    expect(alerted("phone")).toEqual([]);
+
+    // They read the second one in the conversation, and the first one is still new to the tablet.
+    settle(second);
+    expect(alerted("phone")).toEqual([]);
+    expect(alerted("tablet")).toEqual([first.itemId]);
+    settle(first);
+    for (const deviceId of ["phone", "tablet"]) {
+      expect(alerted(deviceId)).toEqual([]);
+      expect(made.postedBy(first)).not.toContain(deviceId);
+    }
+  });
+
+  test("alerts again to a card that has been on another device meanwhile", () => {
+    const { ask, save, delivery } = inbox();
+    const task = ask();
+    save(task, "17", "A draft to Alex is saved.", { priority: "normal" });
+    const card = save(task, cardKey("send"), "Shall I send it?", { status: "needs_decision" });
+    let isHere = true;
+    const alerted = alertsOf(delivery(() => isHere));
+    expect(alerted("phone")).toEqual([card.itemId]);
+    isHere = false;
+    expect(alerted("phone")).toEqual([]);
+    isHere = true;
+    expect(alerted("phone")).toEqual([card.itemId]);
   });
 
   test("alerts to another result beside one that has pages", () => {
@@ -637,19 +708,59 @@ describe("the inbox", () => {
       expect(items()).toEqual([late]);
     });
 
-    test("and what an older app names is that one item", () => {
-      const { rows, all, first, second, stateOf, shown } = opened();
-      expect(rows.read(second.itemId, all())).toBeTrue();
-      expect([first, second].map(stateOf)).toEqual(["unread", "read"]);
-      // The row is unread for as long as any of it is.
-      const [row] = shown();
-      expect(row).toMatchObject({ itemId: first.itemId, state: "unread", priority: "high" });
-      expect(row).not.toHaveProperty("reviewedAt");
+    test.each(["high", "normal"] as const)(
+      "and as a whole by an older app, which only names the row, with a %s result on top",
+      (priority) => {
+        const { rows, all, ask, save, shown, items } = inbox();
+        const task = ask();
+        save(task, "17", "The charger is in the red bag.");
+        clock(20);
+        save(task, "workers", "It is in the shed after all.", { priority });
+        const other = save(ask(), "18", "The train leaves at 9:40.");
+        const rowNow = () => shown().find(({ itemId }) => itemId !== other.itemId)!;
+        expect(rows.read(rowNow().itemId, all())).toBeTrue();
+        expect(rowNow()).toMatchObject({ state: "read", reviewedAt: at(20) });
+        rows.remove(rowNow().itemId, all());
+        expect(items()).toEqual([other]);
+      },
+    );
+
+    test("and by an older app without what came since, when the row goes by that", () => {
+      const { rows, all, ask, save, shown, items } = inbox();
+      const task = ask();
+      const first = save(task, "17", "The charger is in the red bag.");
+      clock(20);
+      const since = save(task, "workers", "It is in the shed after all.");
+      rows.read(first.itemId, all());
+      expect(shown()).toMatchObject([{ itemId: since.itemId, state: "unread", priority: "high" }]);
+      expect(shown()[0]).not.toHaveProperty("reviewedAt");
+      rows.remove(first.itemId, all());
+      expect(items()).toEqual([since]);
+    });
+
+    test("and never with something of another request whose ID begins the same", () => {
+      const { rows, all, ask, save, items, ledger } = inbox();
+      const [task, other] = [ask(), ask()];
+      save(task, "17", "The charger is in the red bag.");
+      const [held] = items();
+      clock(20);
+      save(task, "workers", "It is in the shed after all.");
+      const [{ row }] = all() as [ReturnType<typeof all>[number]];
+      const alike = ledger.phoneErrands.upsertInboxItem({
+        ...held!,
+        itemId: `${held!.itemId.slice(0, 8)}-another`,
+        dedupeKey: `job:${other.id}:18`,
+        summary: "The train leaves at 9:40.",
+      });
+      rows.read(inboxRef(row), all());
+      expect(items().filter(({ state }) => state === "unread")).toEqual([alike]);
+      rows.remove(inboxRef(row), all());
+      expect(items()).toEqual([alike]);
     });
 
     test("also when what it was named after is gone", () => {
-      const { rows, all, ref, first, second, stateOf } = opened();
-      rows.remove(first.itemId, all());
+      const { rows, all, ref, first, second, stateOf, ledger } = opened();
+      ledger.phoneErrands.removeInboxItem(first.itemId);
       expect(rows.read(ref, all())).toBeTrue();
       expect(stateOf(second)).toBe("read");
     });

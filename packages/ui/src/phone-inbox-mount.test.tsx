@@ -522,6 +522,16 @@ describe("mountPhoneInbox controller", () => {
     expect(entry).not.toContain("Your request");
     expect(entry!.indexOf("Shall I send it?")).toBeLessThan(entry!.indexOf("A draft to Alex"));
 
+    // Neither is louder than any other, unless the row below has something critical.
+    expect(entry).not.toContain("Critical");
+    const props = lastDrawerProps();
+    const snapshot = makeSnapshot({ items: [{ ...result, priority: "critical" }, question] });
+    const urgent = renderToStaticMarkup(<PhoneInboxDrawer {...props} snapshot={snapshot} />);
+    expect(urgent).toContain("Critical");
+    expect(new Set(urgent.match(/data-priority="[a-z]+"/g))).toEqual(
+      new Set(['data-priority="critical"']),
+    );
+
     // The row says what it held when it was shown, so nothing that came since is taken with it.
     const shown: [string][] = [["result?also=earlier"], ["question"]];
     await lastDrawerProps().onReview(question, result);

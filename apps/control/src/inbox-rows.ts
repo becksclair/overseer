@@ -37,6 +37,9 @@ const isUnread = ({ state }: PhoneInboxItem) => state === "unread";
 const isLoud = ({ priority }: PhoneInboxItem) => priority === "critical" || priority === "high";
 const createdMs = ({ createdAt }: PhoneInboxItem) => Date.parse(createdAt);
 const newestFirst = (a: PhoneInboxItem, b: PhoneInboxItem) => createdMs(b) - createdMs(a);
+/** For what is unread. What was read has the time of that instead. */
+const lastSavedFirst = (a: PhoneInboxItem, b: PhoneInboxItem) =>
+  Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
 
 const fits = (text: string) => text.length <= PHONE_INBOX_SUMMARY_MAX;
 const linkTo = (items: readonly PhoneInboxItem[]) =>
@@ -112,10 +115,20 @@ export class InboxRows {
       phoneErrands.removeInboxItem(other);
   }
 
-  /** What they saw, and not what else the row holds by now. */
+  /**
+   * What they saw, and not what else the row holds by now. An app from before there were rows names
+   * only the item that the row goes by, and means the row by that.
+   */
   #heldBy(ref: string, rows: readonly InboxRow[]) {
-    const { itemId, holds } = readInboxRef(ref);
-    const held = rows.flatMap(({ items }) => items).filter((item) => holds(item.itemId));
+    const { requests } = this.options.ledger;
+    const { itemId, holds, isList } = readInboxRef(ref);
+    const items = rows.flatMap((one) => one.items);
+    const named = items.find((item) => item.itemId === itemId);
+    const request = named && requests.ofItem(named);
+    const held = isList
+      ? // The list has only the beginning of each ID, which something of another request can share.
+        items.filter((item) => holds(item.itemId) && (!named || requests.ofItem(item) === request))
+      : (rows.find(({ row }) => row.itemId === itemId)?.items ?? []);
     return { itemId, others: held.filter((item) => item.itemId !== itemId) };
   }
 
@@ -152,11 +165,12 @@ export class InboxRows {
     const items = [...shown];
     for (const item of over) if (linkTo([...items, item])) items.push(item);
 
-    // It alerts by the newest that does so, and only until they have read that one.
+    // It alerts by what was saved last of what they have not read. That can be about something from
+    // before the newest, such as a correction of what they were told on a call.
     const unread = items.filter(isUnread);
-    const byTime = shown.toSorted(newestFirst);
-    const alert = byTime.find(isLoud);
-    const alerting = alert && isUnread(alert) ? alert : undefined;
+    const [alerting] = shown
+      .filter((item) => isUnread(item) && isLoud(item))
+      .toSorted(lastSavedFirst);
     const { itemId, dedupeKey } = alerting ?? lead;
     const isFailed = state === "failed" && lead.job?.status === "finished";
     const { reviewedAt, ...top } = lead;
@@ -167,7 +181,7 @@ export class InboxRows {
         itemId,
         dedupeKey,
         // The first result is named after the request itself, and a later one can be after a change.
-        title: byTime.at(-1)!.title,
+        title: shown.toSorted(newestFirst).at(-1)!.title,
         summary,
         ...(isFailed && {
           job: { ...lead.job, status: "failed" },
