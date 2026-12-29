@@ -172,6 +172,7 @@ export async function everyTool(onCleanup: (cleanup: () => unknown) => void) {
       apparition: { callReadOnlyTool: never, callTool: never } as never,
       voiceScenes: () => ({ phoneActive: () => true, control: noted("scene") }) as never,
       showFiles: noted("files"),
+      lookAtPhoneScreen: noted("screen"),
       ownerWeb: () => recorded(createPublicWebVerifyBinding({ ownerResearch: true }).tools),
       phoneCallBinding: (sessionId) =>
         recorded(
