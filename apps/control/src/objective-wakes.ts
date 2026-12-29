@@ -1,3 +1,4 @@
+import { goalCodingJobs } from "./coding-starts.ts";
 import type { Database } from "bun:sqlite";
 import { callNotice } from "./phone-errand-goal.ts";
 import { deletedBookingReport } from "./objective-bookings.ts";
@@ -57,6 +58,7 @@ type Bound<K extends "update" | "correct" | "end"> = (
 
 /** Everything that a run needs, up to the point where a model starts to think. */
 export type PreparedObjectiveRun = {
+  codingJobs?: ReturnType<typeof goalCodingJobs> | undefined;
   receipt?: NonNullable<ReturnType<ObjectiveStore["nextReceipt"]>>;
   /** Check only the outcome of an earlier click. Even a closed goal can owe the owner a receipt. */
   orderOnly?: boolean;
@@ -1119,6 +1121,7 @@ export class ObjectiveWakes {
       dueAt,
       objective,
       origin,
+      codingJobs: origin && !orderOnly ? goalCodingJobs(this.#database, id) : undefined,
       lastReply: run.reply?.text,
       agreementChange: this.#store.agreementChange(objective),
       agreementDialogue: run.dialogue?.map((row) => row.line),

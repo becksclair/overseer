@@ -14,6 +14,7 @@ import {
 import { cardScreen } from "./card-screen-fixture.ts";
 import { working } from "./chat-lane-fixture.ts";
 import { exchange } from "./main-conversation-fixture.ts";
+import { itemAlert } from "./job-alerts.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
 import type { PluginManager } from "./plugin-manager.ts";
 import { task } from "./brain-driver-fixture.ts";
@@ -163,7 +164,6 @@ test("an owner who opens their app later gets the pending card", async () => {
   await until(() => work.runtime.waitingCards(sessionId).length > 0 || finished() > 0);
   expect(finished()).toBe(0);
   const owner = await work.owner("chat", "pocket", {
-    codingApprovalCards: 1,
     draftCards: 1,
     actionApprovalCards: 1,
     pluginApprovalCards: 1,
@@ -229,18 +229,110 @@ test("no request notice for a failed attempt or just the passphrase", async () =
   expect(ledger.phoneErrands.listInboxItems({ kind: "job_result" })).toEqual([]);
 });
 
-for (const [kind, hangBeforeWork] of [
-  ["coding", false],
-  ["draft", false],
-  ["coding", true],
-  ["draft", true],
-] as const)
-  test(`the owner's app can approve ${kind} work from a call (ended: ${hangBeforeWork})`, async () => {
+test.each(["chat", "phone line"])(
+  "the owner can follow and stop a job from %s on the other surface",
+  async (from) => {
+    const jobs: string[] = [];
+    const { work, ledger, ask, screen, finished, socket } = await setup({
+      extra: (store) => ({ codingWorkers: codingLane(store, jobs) }),
+    });
+    const first = from === "chat";
+    const chat = async (id: string, steps: Step[]) => {
+      work.followInChat(steps);
+      socket.send({
+        ...task("chat", socket.epoch, id, "Manage the parser checks."),
+        source: "android",
+      });
+      await until(() => work.state(id) === "completed" || screen.shown().open.length > 0);
+    };
+    const start: Step = ["delegate_coding", { task: "Test the parser." }];
+    if (first) await chat("start", [start]);
+    else {
+      await ask("Check the parser.", [start]);
+      await until(() => finished() === 1 || screen.shown().open.length > 0);
+    }
+    expect(jobs).toEqual(["Test the parser."]);
+    const { jobId } = ledger.database
+      .query<{ jobId: string }, []>("SELECT job_id AS jobId FROM coding_worker_jobs")
+      .get()!;
+    const steps: Step[] = [
+      ["coding_status", {}],
+      ["coding_steer", { jobId, message: "Include the lexer." }],
+      ["coding_cancel", { jobId }],
+    ];
+    if (first) {
+      await ask("Include the lexer and then stop.", steps);
+      await until(() => finished() === 1 || screen.shown().open.length > 0);
+    } else await chat("follow", steps);
+    expect(screen.shown().open).toEqual([]);
+    expect(resultOf(work, "coding_status")).toContain(from);
+    expect(jobs).toEqual(["Test the parser.", "Include the lexer.", "stopped"]);
+  },
+);
+
+test("a question from an unlocked line job goes to the owner's chat after hang-up", async () => {
+  let lane: ReturnType<typeof codingLane> | undefined;
+  const { work, ledger, ask, hang, finished, screen } = await setup({
+    extra: (store) => ({
+      codingWorkers: (lane = codingLane(
+        store,
+        [],
+        async () => ({
+          status: "waiting",
+          running: true,
+          questions: [
+            { requestId: "req", questions: [{ id: "format", question: "Which format?" }] },
+          ],
+        }),
+        (id) => work.runtime.codingJobEnded(id),
+      )),
+    }),
+  });
+  await ask("Check the parser.", [["delegate_coding", { task: "Test the parser." }]]);
+  await until(() => finished() === 1 || screen.shown().open.length > 0);
+  expect(screen.shown().open).toEqual([]);
+  await hang();
+  work.follow([
+    () => {
+      const item = ledger.phoneErrands
+        .listInboxItems()
+        .find((i) => i.dedupeKey.startsWith("coding:"))!;
+      return ["write_to_owner", { message: "Which format?", covers: [itemAlert(item.dedupeKey)] }];
+    },
+  ]);
+  await lane!.start();
+  const posts = () =>
+    ledger.replay("chat", 0).events.filter(({ eventId }) => eventId.startsWith("own-post:"));
+  await until(
+    () =>
+      posts().length > 0 ||
+      ledger.phoneErrands
+        .listInboxItems()
+        .some(
+          (i) => i.dedupeKey.startsWith("coding:") && (i.priority === "high" || i.state === "read"),
+        ),
+  );
+  expect(posts()).toMatchObject([{ payload: { text: "Which format?" } }]);
+  expect(screen.shown().open).toEqual([]);
+});
+
+for (const hangBeforeWork of [false, true]) {
+  test(`an unlocked call starts coding without a card (ended: ${hangBeforeWork})`, async () => {
+    const jobs: string[] = [];
+    const { ask, screen, finished } = await setup({
+      hangBeforeWork,
+      extra: (ledger) => ({ codingWorkers: codingLane(ledger, jobs) }),
+    });
+    await ask("Look into the window issue.", [["delegate_coding", { task: "Check the window." }]]);
+    await until(() => finished() === 1 || screen.shown().open.length > 0);
+    expect(screen.shown().open).toEqual([]);
+    expect(jobs).toEqual(["Check the window."]);
+  });
+  test(`the owner's app can approve a draft from a call (ended: ${hangBeforeWork})`, async () => {
     const jobs: string[] = [];
     const { ask, phone, screen, finished } = await setup({
       hangBeforeWork,
-      extra: (ledger) => ({
-        codingWorkers: codingLane(ledger, jobs),
+      extra: () => ({
         draftTransport: {
           channel: "Post",
           async send(message) {
@@ -252,12 +344,10 @@ for (const [kind, hangBeforeWork] of [
     });
     const body = "Check the window.";
     await ask("Pass this on.", [
-      kind === "coding"
-        ? ["delegate_coding", { task: body }]
-        : [
-            "draft_message",
-            { recipient: { name: "Pat", address: "pat@example.test" }, subject: "Hi", body },
-          ],
+      [
+        "draft_message",
+        { recipient: { name: "Pat", address: "pat@example.test" }, subject: "Hi", body },
+      ],
     ]);
     await until(() => screen.shown().open.length > 0 || finished() > 0);
     const card = screen.shown().open[0]!;
@@ -287,6 +377,7 @@ for (const [kind, hangBeforeWork] of [
     await until(() => finished() === 1);
     expect(jobs).toEqual([body]);
   });
+}
 
 test("nearby places and weather use the owner's paired phone, and a place can go back to it", async () => {
   const here = { latitude: 35, longitude: 10 },

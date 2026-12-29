@@ -689,6 +689,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
         ownerClock: localClock(now(), { timeZone: options.timeZone?.() }),
         dueAt,
         objective: previewLookups(objective),
+        codingJobs: run.codingJobs,
         isLastLook: isLastLook(),
         lookupsLeft: CALLS - calls,
         origin,

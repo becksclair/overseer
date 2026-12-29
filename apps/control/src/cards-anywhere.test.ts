@@ -294,7 +294,7 @@ describe("a card is answered on whichever device the owner has", () => {
     },
   );
 
-  test("coding work of the Mac is approved on the phone, for as long as any card waits", async () => {
+  test("an attachment does not make coding work wait on either device", async () => {
     const { work, jobs, mac, phone } = await devices();
     const desk = await mac();
     const pocket = await phone();
@@ -303,14 +303,9 @@ describe("a card is answered on whichever device the owner has", () => {
     const input = task("mac", desk.socket.epoch, "code", "Do what the notes say");
     input.payload.attachmentIds.push(note);
     desk.socket.send(input);
-    const card = await pocket.sees();
-    expect(card).toMatchObject({ kind: "action", card: { tool: "delegate_coding" } });
-    const { expiresAt } = card.card as { expiresAt: number };
-    expect(expiresAt - Date.now()).toBeGreaterThan(0.9 * HOUR);
-    await desk.left();
-    pocket.elsewhere(pocket.approval(card));
     await isDone(work, "code");
     expect(jobs).toEqual(["Fix the formatter."]);
+    for (const app of [desk, pocket]) expect(app.shown().open).toEqual([]);
     // Or she would say that it was not started, and start it again when asked.
     expect(work.requests.at(-1)!.text).toContain("jobId");
     expect(work.requests.at(-1)!.text).not.toContain(REQUEST_OVER.reason);
@@ -346,15 +341,17 @@ describe("a card is answered on whichever device the owner has", () => {
   });
 
   test.each([
-    ["another computer took over", "other-computer", false],
-    ["the Mac reconnected", "client-mac", true],
-    ["the Mac left", undefined, true],
-  ])("coding work without a card after %s", async (_, client, mayStart) => {
+    ["another computer took over", "other-computer"],
+    ["the Mac reconnected", "client-mac"],
+    ["the Mac left", undefined],
+  ])("coding work without a card after %s", async (_, client) => {
     const { work, jobs, mac } = await devices();
     const desk = await mac();
     const release = work.keepBusy();
     work.follow([["delegate_coding", { task: "Fix the formatter." }], ["coding_status"]]);
-    desk.socket.send(task("mac", desk.socket.epoch, "code", "Fix the formatter."));
+    const input = task("mac", desk.socket.epoch, "code", "Fix the formatter.");
+    input.payload.attachmentIds.push(await desk.upload("notes.txt", "Formatting notes"));
+    desk.socket.send(input);
     await until(() => work.requests.length > 0);
     if (client) {
       const init = { type: "resume", owner: "desktop", ...ALL_CARDS };
@@ -364,9 +361,9 @@ describe("a card is answered on whichever device the owner has", () => {
     release();
 
     await isDone(work, "code");
-    expect(jobs).toEqual(mayStart ? ["Fix the formatter."] : []);
+    expect(jobs).toEqual(["Fix the formatter."]);
     const [started, status] = work.requests.slice(-2).map(({ text }) => text.includes("jobId"));
-    expect([started, status]).toEqual([mayStart, mayStart]);
+    expect([started, status]).toEqual([true, true]);
   });
 
   test("a call that runs on one device goes on while the card is answered on another", async () => {
@@ -570,7 +567,6 @@ describe("every kind of card that can open", () => {
   // A kind without an entry fails the type check. One that no other device shows needs a reason.
   const OPENED_BY: Record<Exclude<Kind, RetiredCardKind>, (file: string) => Call> = {
     plugin: (file) => send("Ana", `overseer-file:${file}`),
-    coding: () => ["delegate_coding", { task: "Fix the formatter." }],
     draft: () => [
       "draft_message",
       { recipient: { name: "Ana", address: "ana@example.test" }, subject: "Hi", body: "At six?" },
@@ -583,6 +579,7 @@ describe("every kind of card that can open", () => {
     ],
     pause: (reminderId) => ["pause_reminder", { reminderId }],
     move: (reminderId) => ["move_reminder", { reminderId, dueAt: "2099-02-03T18:00:00+01:00" }],
+    coding: () => ["delegate_coding", { task: "Fix the formatter." }],
     watch: (_, ruleId) => ["remove_watch_rule", { ruleId }],
   };
 
@@ -629,10 +626,8 @@ describe("work whose card waits", () => {
     { recipient: { name: "Ana", address: "ana@example.test" }, subject: "Hi", body: "At six?" },
   ];
 
-  test.each([
-    ["a message", draft],
-    ["coding work", ["delegate_coding", { task: "Fix the formatter." }] as Call],
-  ])("says what holds up later requests, while %s waits after its device left", async (_, call) => {
+  test("says what holds up later requests while a message waits after its device left", async () => {
+    const call = draft;
     const briefs: string[] = [];
     const realtime = Object.assign(new FakePhoneRealtime(), {
       noteWatch: ({ brief }: { brief: string }) => briefs.push(brief) > 0,

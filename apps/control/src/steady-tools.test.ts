@@ -20,7 +20,7 @@ const CARDS = {
   conversationCards: 1,
 };
 const PHONE = { ...CARDS, phoneActions: 1, intentActions: 1 };
-const MAC = { ...CARDS, codingApprovalCards: 1, reminderCreateCards: 1, desktopMapActions: 1 };
+const MAC = { ...CARDS, reminderCreateCards: 1, desktopMapActions: 1 };
 const find = (query: string): Call => ["tool_search", { query }];
 
 const work = () =>

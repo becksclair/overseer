@@ -1,5 +1,4 @@
 import type { CommandEnvelope } from "@overseer/protocol";
-import { codingApprovalPrefix, type CodingApprovals } from "./coding-approvals.ts";
 import type { DaemonDrafts } from "./daemon-drafts.ts";
 import { isReminderCreateId } from "./daemon-reminder-creates.ts";
 import {
@@ -21,9 +20,10 @@ type DraftCommand = Extract<CommandEnvelope, { type: "DraftRespond" | "DraftEdit
 type CardKind = "draft" | "pause" | "create" | "move" | "coding" | "plugin" | "watch";
 /**
  * Nothing opens these any more: a reminder is created, paused or moved without a card, and a watch
- * rule removed. An app that sends the answer to an earlier one again still gets its receipt.
+ * rule removed. Coding cards existed only in memory and ended with their request. An app that
+ * sends the answer to an earlier one again still gets its receipt.
  */
-export type RetiredCardKind = "pause" | "create" | "move" | "watch";
+export type RetiredCardKind = "coding" | "pause" | "create" | "move" | "watch";
 /** An answer to a card that the daemon keeps itself. */
 export type CardAnswer =
   | { kind: "draft"; command: DraftCommand }
@@ -41,7 +41,7 @@ export function cardAnswer(command: CommandEnvelope): CardAnswer | undefined {
       ? "create"
       : isReminderMoveId(approvalId)
         ? "move"
-        : approvalId.startsWith(codingApprovalPrefix)
+        : approvalId.startsWith("daemon:coding:")
           ? "coding"
           : approvalId.startsWith(pluginApprovalPrefix)
             ? "plugin"
@@ -60,7 +60,7 @@ export function createCardAnswers(cards: {
   pauses: DaemonReminderPauses;
   createReceipt: (command: DaemonApprovalCommand, owner: DaemonToolOwner) => Receipt;
   moves: DaemonReminderMoves;
-  coding: CodingApprovals;
+  codingReceipt: (command: DaemonApprovalCommand) => Receipt;
   plugins: PluginApprovals;
   watchReceipt: (command: DaemonApprovalCommand, owner: DaemonToolOwner) => Receipt;
   /** A due time may have changed. */
@@ -104,7 +104,7 @@ export function createCardAnswers(cards: {
         return lookup ? changes.lookup(command, owner) : answerReminder(changes, command, scope);
       }
       case "coding":
-        return cards.coding.respond(command, scope(), lookup);
+        return cards.codingReceipt(command);
       case "plugin":
         return cards.plugins.respond(command, owner, lookup, showsMessageReasons);
       case "watch":

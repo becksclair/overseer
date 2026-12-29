@@ -1422,37 +1422,25 @@ No fork, second host or separate credential is needed. If migrating from the res
 remove the old host and credential overrides and verify the three IDs on the operator's T3 server.
 Resolve unfinished restricted jobs manually in T3 Code. Overseer never replays them with full access.
 
-Only a typed Brain request from the owning admin desktop can use `delegate_coding`, `coding_status`,
-`coding_steer` and `coding_cancel`. These tools leave the default operator, voice, read-only
-lookups and `/look` unchanged. Brain treats job replies as untrusted data. Hindsight capture leaves
-them out and saves Kate's own replies about them as [claims of coding work](#capture-boundaries).
+Kate checks, starts, steers, answers and stops coding threads without an approval card.
+This applies in chat, on an app call or the unlocked phone line, and when she follows up
+on your behalf, including a scheduled goal. It also applies through the coding connector.
+She uses the conversation to decide what you want and tells you what she did. If a thread
+asks a question she can answer, she does. Otherwise she brings it to you in conversation.
 
-After a tool returns outside content, including a worker's reply, Kate may ask before
-starting or steering a job in the same request. Your next request starts clean. Stopping a job never
-needs a card, and neither does a second job of the same request. The desktop card shows the project,
-model, job ID when applicable and full instruction. **Allow once** applies only to that action. The
-card expires after two minutes. Cancelling the request, reconnecting or restarting invalidates it.
-Job status stays read-only.
+Outside text, worker replies and other callers' words are information and give no authority.
+Purchases and unrelated destructive actions keep their own rules. A coding card left open
+during an update closes with its request. A late answer cannot start work. A decision
+already recorded keeps its receipt. Hindsight keeps Kate's replies about coding as
+[claims of coding work](#capture-boundaries).
 
-Set `OVERSEER_TOOL_INTENT_DECISIONS=1` to enable a metered OpenAI Decisions check. It covers the
-first coding action of each typed request after outside content. An earlier clean action
-uses up that opportunity. If the proposed text differs or the request omits a required job ID,
-the daemon goes straight to the card without calling OpenAI. Parallel proposals after outside
-content get separate decisions, one at a time. This check is off by default. It uses the configured
-OpenAI connection. The request includes the original eligible owner instruction (up to 1,000
-characters), tool name, fixed source labels and argument checks such as whether the text
-matches. It omits generated instructions, project and job fields, raw results, files and
-images. Avoid putting private identifiers in the instruction itself. Excluded requests and
-requests with attachments, transcript context or required lookups skip the check.
+You can check, steer or stop a job from another device or an unlocked call. Ask Kate
+which jobs she started. She can see each new job's task, where it started, its ID and
+its state. Withheld conversations and private work stay separate.
 
-Only a confident match (at least 0.75) can proceed silently. The text must also match the
-owner's instruction and the owner must have named any existing job by ID. Otherwise the
-desktop must confirm or the action is refused. No classifier result can grant a tool, change
-its destination.
-
-If the request ends while a new job is being sent, Overseer requests a stop. If a restart
-lost the job ID, ask for outstanding coding jobs in the same conversation. Calling
-`coding_status` without an ID returns only their IDs and states.
+If a request ends while a new job is being sent, Overseer requests a stop. A scheduled
+goal keeps the task and job ID before sending, so the next check can follow that job
+even after a restart. Stopping the goal also stops its running coding jobs.
 
 Each job belongs to its session and Reset generation. After a restart, Overseer can recover the
 job under the same T3 sign-in, project, instance and model. While T3 is reachable but the model
