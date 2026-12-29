@@ -383,6 +383,7 @@ import {
 } from "./ledger-projections.ts";
 import type { SessionChannel } from "./session-channel.ts";
 import {
+  AFTER_CALL_WITH_OTHERS,
   bindPhoneCallTools,
   endPhoneCallToolName,
   sendDtmfToolName,
@@ -4242,6 +4243,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ? Promise.all(lastWords.map((line) => gate.sanitizeTranscript(line)))
             : lastWords;
         },
+        afterCall: () =>
+          sessionAuthState(sessionId) === "external_public" ? AFTER_CALL_WITH_OTHERS : undefined,
         onKeypadFailure() {
           const observation = connection.phoneObservation;
           if (

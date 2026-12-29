@@ -84,6 +84,7 @@ import {
   startSession,
   openAiCall,
 } from "./runtime-fixture.ts";
+import { AFTER_CALL_WITH_OTHERS } from "./phone-call-tools.ts";
 import { voiceNoteTag } from "./voice-note.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
 
@@ -1774,7 +1775,12 @@ describe("sending work back to the operator", () => {
           { reason: "Booking confirmed" },
           { toolCallId: "operator-end" },
         ),
-      ).toEqual({ ok: true, ended: true, reason: "Booking confirmed" });
+      ).toEqual({
+        ok: true,
+        ended: true,
+        reason: "Booking confirmed",
+        note: AFTER_CALL_WITH_OTHERS,
+      });
       expect(
         await voiceTools.invoke(
           "end_phone_call",
@@ -2076,7 +2082,12 @@ describe("sending work back to the operator", () => {
           name: "end_phone_call",
           arguments: { reason: "Call finished" },
         }),
-      ).toEqual({ ok: true, ended: true, reason: "Call finished" });
+      ).toEqual({
+        ok: true,
+        ended: true,
+        reason: "Call finished",
+        note: AFTER_CALL_WITH_OTHERS,
+      });
       expect(ended).toHaveLength(1);
       // Ending the call does not shed the PhoneTrustGate until the call actually disconnects.
       expect(runtime.sessionTrustTier("voice-1")).toBe("external_phone");
