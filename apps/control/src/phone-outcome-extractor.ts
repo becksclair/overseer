@@ -70,6 +70,8 @@ export type PhoneOutcomeExtraction = Readonly<{
   confirmationReference?: string;
   /** The venue took back the reference from an earlier call. */
   referenceTakenBack?: boolean;
+  /** An appointment was made on this call, but nobody can tell from it for when exactly. */
+  isHourOpen?: boolean;
   etaOrTime?: string;
   date?: string;
   price?: string;
@@ -240,6 +242,8 @@ function appointmentFragment(turns: readonly TranscriptTurn[], turn: TranscriptT
   return text;
 }
 
+const englishHours = "one two three four five six seven eight nine ten eleven twelve".split(" ");
+
 const timeWords = {
   en: { locale: "en-GB", on: "", open: ", morning or afternoon not clear" },
   "es-ES": { locale: "es-ES", on: "el ", open: ", mañana o tarde sin aclarar" },
@@ -248,10 +252,17 @@ const timeWords = {
 type Appointment = Pick<PhoneOutcomeExtractionContext, "ownerLocale" | "zone">;
 const inZone = (hour: string, { zone }: Appointment) => (zone ? `${hour} (${zone})` : hour);
 
-/** The local day and time of an ISO start, as the report says them. */
-function settledAppointment(start: string, owner: Appointment) {
+/** What stays of the terms once the appointment has moved to a time that nobody knows. */
+const withoutTime = <Terms extends object>(terms: Terms) => ({
+  ...terms,
+  date: undefined,
+  etaOrTime: undefined,
+});
+
+/** The local day of an ISO date or start, and its time if it has one, as the report says them. */
+function readAppointment(start: string, owner: Appointment) {
   const { locale, on } = timeWords[owner.ownerLocale ?? "en"];
-  const [day, time = ""] = start.split("T");
+  const [day, time] = start.split("T");
   const date = new Date(`${day}T00:00:00Z`).toLocaleDateString(locale, {
     weekday: "long",
     day: "numeric",
@@ -260,13 +271,15 @@ function settledAppointment(start: string, owner: Appointment) {
   });
   return [
     { field: "date" as const, value: on + date.replace(",", "") },
-    { field: "eta_or_time" as const, value: inZone(time.slice(0, 5), owner) },
+    ...(time ? [{ field: "eta_or_time" as const, value: inZone(time.slice(0, 5), owner) }] : []),
   ];
 }
 
 function appointmentUpdate(text: string, owner: Appointment) {
   const facts: Array<{ field: SpeakerAttributedFactField; value: string }> = [];
-  const normalized = normalizeSpokenNumbers(text);
+  const normalized = normalizeSpokenNumbers(text).replace(/\bat ([a-z]+)\b/g, (all, hour: string) =>
+    englishHours.includes(hour) ? `at ${englishHours.indexOf(hour) + 1}` : all,
+  );
   for (const clause of normalized.split(
     /(?<=[.!?;])\s*|\bpero\s+|,\s+(?:y\s+)?(?=(?:antes|ahora|no|la cita|anteriormente|el codigo|es a las|es el)\b)/u,
   )) {
@@ -292,6 +305,7 @@ function appointmentUpdate(text: string, owner: Appointment) {
       const [, hour = "", minutes, half = ""] = time;
       const { open } = timeWords[owner.ownerLocale ?? "en"];
       const isPm = /tarde|noche|pm/.test(half) && Number(hour) < 12;
+      const isMidnight = /noche|am/.test(half) && hour === "12";
       facts.push({
         field: "eta_or_time",
         // "A las cinco" alone may be either half of the day, so it is not settled here.
@@ -299,7 +313,7 @@ function appointmentUpdate(text: string, owner: Appointment) {
           !half && /^(?:[1-9]|1[01])$/.test(hour)
             ? inZone(hour + (minutes ? ":" + minutes : ""), owner) + open
             : inZone(
-                `${String(Number(hour) + (isPm ? 12 : 0)).padStart(2, "0")}:${minutes ?? "00"}`,
+                `${String(isMidnight ? 0 : Number(hour) + (isPm ? 12 : 0)).padStart(2, "0")}:${minutes ?? "00"}`,
                 owner,
               ),
       });
@@ -1024,6 +1038,19 @@ export function extractSpeakerAttributedOutcome(
   // On its own, a turn of an Italian call can hold a price that was corrected later.
   const latestPartialText =
     verdict === "partial" && evidence && !isItalian ? evidence.text : undefined;
+  const { reading } = context;
+  // Its answer to the whole call stands alone, also where it leaves something open. That there is no
+  // appointment says nothing of a pickup or of what the owner only asked. The hour of a promised
+  // call back is not one either.
+  const noTimeFromTurns =
+    (reading && (reading.appointment !== "none" || (transactional && appointment))) ||
+    (appointment && verdict === "callback");
+  const settlesNothing = statesNothing || verdict === "declined" || verdict === "callback";
+  const isHourOpen = reading?.appointment === "unclear" && !settlesNothing;
+  const previousTerms =
+    context.previousTerms && isHourOpen
+      ? withoutTime(context.previousTerms)
+      : context.previousTerms;
   const lastPositiveVenueTurn =
     (verdict === "answered" || verdict === "agreed") && evidence ? evidence.turnIndex : -1;
   for (const turn of turns) {
@@ -1075,6 +1102,9 @@ export function extractSpeakerAttributedOutcome(
       }
       rawFacts.push(...appointmentUpdate(appointmentFragment(turns, turn), context));
     }
+    if (noTimeFromTurns)
+      for (let i = rawFacts.length - 1; i >= 0; i--)
+        if (["date", "eta_or_time"].includes(rawFacts[i]!.field)) rawFacts.splice(i, 1);
 
     if (turn.speaker === "assistant") {
       // A caller cannot turn its own suggestion into a fact.
@@ -1152,15 +1182,19 @@ export function extractSpeakerAttributedOutcome(
   }
 
   // One turn may name only half of the time ("a las cinco"). The whole call says which one it was.
-  if (appointment && !statesNothing && evidence && context.reading?.appointment === "settled")
-    for (const { field, value } of settledAppointment(context.reading.event.start, context)) {
-      const earlier = lastAcceptedValueByField.get(field);
+  const read =
+    reading?.appointment === "settled"
+      ? reading.event.start
+      : reading?.appointment === "unclear"
+        ? reading.day
+        : undefined;
+  if (read && evidence && !settlesNothing)
+    for (const { field, value } of readAppointment(read, context))
       facts.push({
         field,
         value,
         speaker: "venue",
         turnIndex: evidence.turnIndex,
-        ...(earlier && earlier !== normalizeFactValue(value) ? { supersedesPrevious: true } : {}),
         acceptedByVenue: true,
         provenance: {
           sourceKind: "inference",
@@ -1171,7 +1205,6 @@ export function extractSpeakerAttributedOutcome(
           confidence: 0.95,
         },
       });
-    }
 
   // Resolve latest venue-accepted value for every field (Rule 2: corrections win!).
   const latestAccepted = (field: SpeakerAttributedFactField): SpeakerAttributedFact | undefined => {
@@ -1252,7 +1285,7 @@ export function extractSpeakerAttributedOutcome(
       (key) =>
         !answers[key] &&
         !(stated && Object.hasOwn(stated, key)) &&
-        (!context.previousTerms?.[key] || (referenceTakenBack && key === "confirmationReference")),
+        (!previousTerms?.[key] || (referenceTakenBack && key === "confirmationReference")),
     )
     .map((key) =>
       appointment && key === "etaOrTime"
@@ -1261,6 +1294,10 @@ export function extractSpeakerAttributedOutcome(
           ? "confirmation code"
           : answerLabels[key],
     );
+  if (isHourOpen)
+    for (const answer of ["appointment date", "appointment time"] as const)
+      if (!(answer === "appointment date" && dateFact) && !missing.includes(answer))
+        missing.push(answer);
   if (fields.includes("minimum") && !minimum) missing.push("minimum");
   if (fields.includes("notice") && !notice) missing.push("advance notice");
   // Rule 3: Rich classification.
@@ -1620,6 +1657,7 @@ export function extractSpeakerAttributedOutcome(
     acceptedTerms,
     ...(reference ? { confirmationReference: reference } : {}),
     ...(referenceTakenBack ? { referenceTakenBack } : {}),
+    ...(isHourOpen ? { isHourOpen } : {}),
     ...(etaFact ? { etaOrTime: etaFact.value } : {}),
     ...(dateFact ? { date: dateFact.value } : {}),
     ...(priceFact ? { price: priceFact.value } : {}),
@@ -1660,7 +1698,11 @@ export function mergeAcceptedTerms(
 ): PhoneErrandAcceptedTerms {
   const spoke = incoming.classification !== "failed" && incoming.classification !== "unanswered";
   const existing: typeof earlier =
-    language === "it-IT" && spoke ? { facts: earlier?.facts } : earlier;
+    language === "it-IT" && spoke
+      ? { facts: earlier?.facts }
+      : earlier && incoming.isHourOpen
+        ? withoutTime(earlier)
+        : earlier;
   const prevFacts = existing?.facts ?? [];
   const nextFacts = incoming.acceptedTerms.facts ?? [];
   const mergedFacts = [...prevFacts, ...nextFacts].slice(-64);

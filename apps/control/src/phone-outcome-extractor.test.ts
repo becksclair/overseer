@@ -110,6 +110,7 @@ describe("extractSpeakerAttributedOutcome", () => {
     ["diez de la mañana en punto", "10:00"],
     ["cinco de la tarde en punto", "17:00"],
     ["diecisiete", "17:00"],
+    ["doce de la noche", "00:00"],
   ])("an exact appointment time survives the spoken qualifier: %s", (time, expected) => {
     expect(
       appointmentCall(
@@ -515,6 +516,32 @@ describe("extractSpeakerAttributedOutcome", () => {
     expect(escalated.classification).toBe("escalated");
     expect(escalated.errandState).toBe("awaiting_owner_input");
     expect(escalated.openQuestion).toBe("Organic or metallic pads?");
+  });
+
+  test("a call back that moves the appointment and leaves the hour open drops the old one", () => {
+    const booking = {
+      ...baseContext,
+      mandate: { action: "transaction", requested: ["date", "etaOrTime"] },
+      review: { verdict: "agreed", commitment: "made", evidence: 0 },
+    } as const satisfies PhoneOutcomeExtractionContext;
+    const earlier = { date: "Thursday 7 January", etaOrTime: "10:00", price: "45 euros" };
+    const moved = extractSpeakerAttributedOutcome(
+      [turn("UserTurnFinal", "We had to move you to Friday, at five.")],
+      true,
+      {
+        ...booking,
+        isCallback: true,
+        previousTerms: earlier,
+        reading: { appointment: "unclear", day: "2027-01-08" },
+      },
+    );
+    expect(moved).toMatchObject({
+      classification: "partial",
+      openQuestion: expect.stringContaining("appointment time"),
+    });
+    const merged = mergeAcceptedTerms(earlier, moved, "en");
+    expect(merged).toMatchObject({ date: "Friday 8 January", price: "45 euros" });
+    expect(merged.etaOrTime).toBeUndefined();
   });
 
   test("mergeAcceptedTerms merges callback updates cleanly over prior tentative facts", () => {

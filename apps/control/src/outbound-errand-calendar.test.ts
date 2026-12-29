@@ -541,9 +541,11 @@ for (const { ownerLocale, settled: day, confirmedAs, open, hour } of owners) {
     `a $language call reports the hour it left open in ${ownerLocale}`,
     async (spoken) => {
       const { language, leavesHour } = spoken;
-      const lines = [spoken.lines[2]];
-      const reading: BookingReading = { appointment: "unclear" };
-      const call = await bookingCall({ language, ownerLocale, lines, mandate: eyeTest, reading });
+      const about = { language, ownerLocale, lines: [spoken.lines[2]], mandate: eyeTest };
+      const read = await bookingCall({ ...about, reading: { appointment: "unclear" } });
+      expect(await read.hangUp()).not.toContain(hour);
+      // Without the reading of the whole call, its last sentence is all there is.
+      const call = await bookingCall({ ...about, reading: new Error("reader down") });
       const report = await call.hangUp();
       if (leavesHour) expect(report).toContain(open);
       else expect(report).not.toContain(hour);
@@ -557,6 +559,57 @@ test("an appointment read in UTC is saved and told on the clock of the phone lin
   const call = await bookingCall({ reading: { appointment: "settled", event } });
   expect(await call.hangUp()).toContain(saved);
   expect(call.sent.map(({ start }) => start.dateTime)).toEqual([slot.start]);
+});
+
+const atTen = [
+  "I have a slot on Thursday the seventh at 10 am.",
+  "Could it be later in the day?",
+  "Then I have you down for Thursday the seventh at five.",
+];
+const onTheDay: BookingReading = { appointment: "unclear", day: "2027-01-07" };
+const midnight: BookingReading = {
+  appointment: "settled",
+  event: { ...slot, start: "2027-01-07T00:00:00+01:00", end: "2027-01-07T01:00:00+01:00" },
+};
+test.each([
+  { said: "settled", reading: atFive, day: "Thursday 7 January", hour: "17:00" },
+  { said: "settled at midnight", reading: midnight, day: "Thursday 7 January", hour: "00:00" },
+  { said: "open", reading: { appointment: "unclear" } as const, day: undefined, hour: undefined },
+  { said: "open on a known day", reading: onTheDay, day: "Thursday 7 January", hour: undefined },
+])("an appointment that the whole call leaves $said is told so", async ({ reading, day, hour }) => {
+  // It counts whether or not the owner had asked for a day.
+  for (const mandate of [eyeTest, { action: "transaction" as const }]) {
+    const review: ErrandReview = { ...confirmed, evidence: 2 };
+    const call = await bookingCall({ language: "en", lines: atTen, mandate, review, reading });
+    const terms = (await call.hangUp())!.split("\n");
+    expect(terms.find((line) => line.startsWith("- Date:"))).toBe(day && `- Date: ${day}`);
+    expect(terms.find((line) => line.startsWith("- ETA"))).toBe(hour && `- ETA / Time: ${hour}`);
+    const open = [day ? [] : ["appointment date"], hour ? [] : ["appointment time"]].flat();
+    const stillOpen = `- Open: Action agreed, still missing ${open.join(" and ")}`;
+    expect(terms.find((line) => line.startsWith("- Open:"))).toBe(open[0] && stillOpen);
+  }
+});
+
+test.each(["declined", "callback"] as const)("a %s call settles no time", async (verdict) => {
+  const review: ErrandReview = { verdict, commitment: "none", evidence: 2 };
+  const about = { language: "en", lines: atTen, mandate: eyeTest, review } as const;
+  for (const reading of [atFive, onTheDay]) {
+    const report = await (await bookingCall({ ...about, reading })).hangUp();
+    expect(report).not.toMatch(/- Date:|- ETA/);
+  }
+});
+
+test.each([
+  ["at five", "5, morning or afternoon not clear"],
+  ["at five pm", "17:00"],
+  ["at 12 am", "00:00"],
+  ["at twelve pm", "12:00"],
+])("without the reading, %s after another hour is %s", async (hour, told) => {
+  const lines = [atTen[0]!, atTen[1]!, atTen[2]!.replace("at five", hour)];
+  const reading = new Error("reader down");
+  const review: ErrandReview = { ...confirmed, evidence: 2 };
+  const call = await bookingCall({ language: "en", lines, mandate: eyeTest, review, reading });
+  expect((await call.hangUp())!.split("\n")).toContain(`- ETA / Time: ${told}`);
 });
 
 const dentist = calls[1];
@@ -587,7 +640,7 @@ test("an hour the call left open names the zone too", async () => {
     ownerTimeZone: "Europe/London",
     lines: [dentist.lines[2]],
     mandate: eyeTest,
-    reading: { appointment: "unclear" },
+    reading: new Error("reader down"),
   });
   expect(await call.hangUp()).toContain(
     "- ETA / Time: 5 (Europe/Madrid), morning or afternoon not clear",
