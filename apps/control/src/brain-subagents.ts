@@ -152,6 +152,13 @@ function sessionContextOf(input: {
   };
 }
 
+/**
+ * The plugins that work only during a phone call. A worker with one files no result, which could
+ * have it look again later, without that call.
+ */
+const callOnlyAmong = (packages: readonly DiscoveredPortablePluginPackage[]) =>
+  new Set(packages.filter((pkg) => pkg.sessionScope === "phone-call-only").map((pkg) => pkg.name));
+
 function pluginEnabled(
   pkg: DiscoveredPortablePluginPackage,
   install: { enabled: boolean } | undefined,
@@ -997,7 +1004,7 @@ export class BrainSubagentCoordinator {
         this.#endLookup(run, LOOKUP_UNAVAILABLE);
         return false;
       }
-      if (!this.#filesResults(session, {})) {
+      if (!this.#filesResults(session)) {
         this.#retryLookup(run);
         return false;
       }
@@ -1066,13 +1073,14 @@ export class BrainSubagentCoordinator {
     return reason && modelUnavailable(model, reason);
   }
 
-  #filesResults(voiceSessionId: string, context: SessionChannelContext) {
-    return !isPhoneCallSession(context) && this.#options.allowResults?.(voiceSessionId) === true;
+  /** Not for a caller on the phone, unless the owner unlocked the line. */
+  #filesResults(voiceSessionId: string) {
+    return this.#options.allowResults?.(voiceSessionId) === true;
   }
 
   /** What a general worker of this session can read. It is told where the notes are. */
   workerReads(voiceSessionId: string) {
-    const files = this.#filesResults(voiceSessionId, {});
+    const files = this.#filesResults(voiceSessionId);
     return { files, notes: files && this.#options.notesFolder !== undefined };
   }
 
@@ -1122,9 +1130,9 @@ export class BrainSubagentCoordinator {
    * Why a worker that files results may not be read or resumed now. Closing it stays possible.
    * A worker started where results are not allowed never filed any, and is not affected.
    */
-  #withheld(record: BrainSubagentRecord, context: SessionChannelContext): string | undefined {
+  #withheld(record: BrainSubagentRecord): string | undefined {
     if (!this.results.has(record.agentId)) return;
-    if (!this.#filesResults(record.voiceSessionId, context))
+    if (!this.#filesResults(record.voiceSessionId))
       return `Subagent "${record.agentId}" holds private results that this session may not open.`;
     const plugin = this.#revokedPlugin(record);
     if (plugin)
@@ -1157,7 +1165,7 @@ export class BrainSubagentCoordinator {
     generations: Generations,
     later?: LaterCall,
   ): WorkerResult[] | undefined {
-    if (!this.#filesResults(voiceSessionId, {})) return;
+    if (!this.#filesResults(voiceSessionId)) return;
     const { database } = this.#options.store;
     return this.results
       .list(voiceSessionId, generations)
@@ -1465,7 +1473,7 @@ export class BrainSubagentCoordinator {
     unheard = false,
     isOthers = false,
   ) {
-    const withheld = this.#withheld(record, sessionContext);
+    const withheld = this.#withheld(record);
     if (withheld) {
       const { agentId, taskName, status } = record;
       return { agentId, taskName, status, error: withheld };
@@ -1897,7 +1905,7 @@ export class BrainSubagentCoordinator {
       (options.threadGeneration !== undefined &&
         record.threadGeneration !== options.threadGeneration) ||
       (!isPhoneCallSession(options) && this.#syncRecordIsPhoneCallOnly(record)) ||
-      this.#withheld(record, options)
+      this.#withheld(record)
     ) {
       return undefined;
     }
@@ -1927,7 +1935,7 @@ export class BrainSubagentCoordinator {
       .listForSession(voiceSessionId, options)
       .filter((record) => isPhoneCallSession(options) || !this.#syncRecordIsPhoneCallOnly(record))
       .map((record) => {
-        const withheld = this.#withheld(record, options);
+        const withheld = this.#withheld(record);
         return withheld ? Object.assign(record, { summary: null, lastError: withheld }) : record;
       });
   }
@@ -2152,7 +2160,7 @@ export class BrainSubagentCoordinator {
         ? " For each message to send, put the recipient and the owner's exact text for that person in owner_asked.messages beside message as soon as both are clear. Keep their wording even when you could polish it, and keep out what they only said to you. If you also have a message to compose, leave only that one out. If several people fit, ask which one. A recent message from one of them does not settle it. Once the owner clarifies, include both parts in owner_asked on that job. Leave it out if you shape the text or they want to see it first. The same field takes what they asked a plugin to do for themselves alone, such as an entry in their calendar."
         : "") +
       " With full access or a tool without approval it can go out at once, so if they want to review it first, get the exact words back for them instead.";
-    const profiles = this.#filesResults(sessionId, sessionContext)
+    const profiles = this.#filesResults(sessionId)
       ? `\n\nprofile picks the model for the job, for plugin workers too. Keep small reads yourself. When you hand a job over, judge what its hardest part is and name the profile for that, from what each is for and what has been seen of it. Without one, the job runs on a general default that was not chosen for it. Give one worker the whole job, reading and decision together: a plugin worker can compute over its records in code, while a general worker can find and read the files and notes on this computer. Tell it what to look for and where, if you know, instead of pasting it in. It has no calendar, mail or web, and it changes nothing. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`
       : "";
     const allTools = [
@@ -2329,8 +2337,7 @@ export class BrainSubagentCoordinator {
           ) {
             return this.#phoneCallOnlyDenied(parsed.data.target);
           }
-          const withheld =
-            record?.voiceSessionId === sessionId && this.#withheld(record, sessionContext);
+          const withheld = record?.voiceSessionId === sessionId && this.#withheld(record);
           if (withheld) return { kind: "denied", reason: withheld };
           const inspected = this.inspectSubagent(sessionId, parsed.data.target, {
             threadGeneration: isOthers ? otherGeneration : threadGeneration,
@@ -2407,6 +2414,18 @@ export class BrainSubagentCoordinator {
           );
           if (!parsed.success) return { kind: "denied", reason: "Invalid spawn_agent arguments." };
           const { input, authorize } = asWorkerInput(parsed.data, params.authorizePluginCall);
+          const purchase = input[LOOK_FIELD];
+          let leftOut: string[] = [];
+          if (purchase && input.plugins) {
+            // A look goes on after the call and then reports, which no worker with one of these can.
+            const callOnly = await this.#loadPhoneCallOnlyPlugins();
+            leftOut = input.plugins.filter((plugin) => callOnly.has(plugin));
+            input.plugins = input.plugins.filter((plugin) => !callOnly.has(plugin));
+            if (leftOut.length && !input.plugins.length)
+              return noLook(
+                `It needs a plugin that also works after the call, unlike ${leftOut.join(", ")}.`,
+              );
+          }
           if (
             !(await this.#whenReplaced(sessionId, parsed.data.plugins ?? [], call.signal)) ||
             !isCurrent()
@@ -2424,9 +2443,8 @@ export class BrainSubagentCoordinator {
               params.taskId,
               call.ownerAdded,
             );
-          const purchase = input[LOOK_FIELD];
           if (!purchase) return spawn();
-          return this.#oneLook(sessionId, params.taskId, async (running) => {
+          const look = await this.#oneLook(sessionId, params.taskId, async (running) => {
             if (!running) return spawn();
             const allowed = authorize?.lookAfter?.(purchase, input.plugins ?? []);
             if (typeof allowed !== "function") return noLook(allowed ?? NO_CARDS);
@@ -2442,6 +2460,9 @@ export class BrainSubagentCoordinator {
             if (joined.kind !== "denied") allowed.joins();
             return joined;
           });
+          if (look.kind === "denied" || !leftOut.length) return look;
+          const pluginsLeftOut = `${leftOut.join(", ")}, which works only during a phone call`;
+          return { ...look, data: { ...look.data, pluginsLeftOut } };
         }
 
         if (name === SEND_INPUT_TOOL_NAME) {
@@ -2626,7 +2647,7 @@ export class BrainSubagentCoordinator {
 
     let chosen: ResolvedProfile | undefined;
     if (input.profile) {
-      const resolved = this.#filesResults(sessionId, sessionContext)
+      const resolved = this.#filesResults(sessionId)
         ? this.profiles.resolve(input.profile)
         : { refused: "Worker profiles are not available in this session." };
       if ("refused" in resolved) return notRun(resolved.refused);
@@ -2651,7 +2672,7 @@ export class BrainSubagentCoordinator {
       };
     }
 
-    const mayRead = this.#filesResults(sessionId, sessionContext);
+    const mayRead = this.#filesResults(sessionId);
     if (input.files?.length && (agentType !== "plugin" || !mayRead)) {
       return {
         kind: "denied" as const,
@@ -2755,7 +2776,7 @@ export class BrainSubagentCoordinator {
           this.#options.readUpload?.(sessionId, id),
         );
         if ("files" in result) handed = await withPhotoCopies(result.files);
-        if (isSpawnInvalidated() || !this.#filesResults(sessionId, sessionContext))
+        if (isSpawnInvalidated() || !this.#filesResults(sessionId))
           return { kind: "denied" as const, reason: "Subagent spawn was cancelled." };
         if ("refused" in result) return { kind: "denied" as const, reason: result.refused };
       }
@@ -2786,6 +2807,8 @@ export class BrainSubagentCoordinator {
       const namedFrom = this.#instructedBy(agentId, sessionId);
       this.#notifyChanged(sessionId);
 
+      const phoneCallOnlyPlugins = callOnlyAmong(scopedPackages);
+      const files = mayRead && !phoneCallOnlyPlugins.size;
       let systemPrompt = GENERAL_SUBAGENT_SYSTEM_PROMPT;
       if (agentType === "plugin") {
         pluginRuntime = await createPluginSubagentRuntime({
@@ -2817,7 +2840,7 @@ export class BrainSubagentCoordinator {
         }
         systemPrompt = pluginRuntime.systemPrompt;
       }
-      if (mayRead) systemPrompt += this.#ownerRules(agentType);
+      if (files) systemPrompt += this.#ownerRules(agentType);
       if (handed.length) systemPrompt += `\n\n${handedFilesRule(handed)}`;
 
       operator = await this.#options.brain.createSubagent(agentId, model, systemPrompt, {
@@ -2842,11 +2865,7 @@ export class BrainSubagentCoordinator {
         threadGeneration,
         agentType,
         plugins: requestedPlugins,
-        phoneCallOnlyPlugins: new Set(
-          scopedPackages
-            .filter((pkg) => pkg.sessionScope === "phone-call-only")
-            .map((pkg) => pkg.name),
-        ),
+        phoneCallOnlyPlugins,
         operator,
         pluginRuntime,
         currentAuthorize: authorizeCalls,
@@ -2855,7 +2874,7 @@ export class BrainSubagentCoordinator {
         awaitingApproval: new Set(),
         awaitingTurn: new Set(),
         namedFrom,
-        files: mayRead,
+        files,
         turnLock: Promise.resolve(),
         closing: false,
       };
@@ -2968,7 +2987,7 @@ export class BrainSubagentCoordinator {
         kind: "denied" as const,
         reason: "That lookup resumes by itself. Use close_agent if it is no longer needed.",
       };
-    const withheld = known?.voiceSessionId === sessionId && this.#withheld(known, sessionContext);
+    const withheld = known?.voiceSessionId === sessionId && this.#withheld(known);
     if (withheld) return { kind: "denied" as const, reason: withheld };
 
     let live = this.#live.get(input.target);
@@ -3270,11 +3289,7 @@ export class BrainSubagentCoordinator {
           }
           scopedPackages.push(pkg);
         }
-        phoneCallOnlyPlugins = new Set(
-          scopedPackages
-            .filter((pkg) => pkg.sessionScope === "phone-call-only")
-            .map((pkg) => pkg.name),
-        );
+        phoneCallOnlyPlugins = callOnlyAmong(scopedPackages);
         pluginRuntime = await createPluginSubagentRuntime({
           agentId,
           voiceSessionId: sessionId,
@@ -3301,7 +3316,7 @@ export class BrainSubagentCoordinator {
         }
         systemPrompt = pluginRuntime.systemPrompt;
       }
-      const files = this.#filesResults(sessionId, sessionContext);
+      const files = this.#filesResults(sessionId) && !phoneCallOnlyPlugins.size;
       if (files) systemPrompt += this.#ownerRules(record.agentType);
 
       // Pi restores the subagent's whole transcript from brain_subagent_entries.
@@ -3388,7 +3403,7 @@ export class BrainSubagentCoordinator {
       if (!isPhoneCallSession(sessionContext) && (await this.#recordIsPhoneCallOnly(record))) {
         return this.#phoneCallOnlyDenied(id);
       }
-      const withheld = this.#withheld(record, sessionContext);
+      const withheld = this.#withheld(record);
       if (withheld) return { kind: "denied" as const, reason: withheld };
       validIds.push(id);
     }

@@ -135,6 +135,24 @@ export function liftLimit(
   return lifted?.after;
 }
 
+/**
+ * The owner has unlocked the phone line. The words from before are on record without what was said,
+ * and out of memory, so what the call held until then limits nothing that comes after.
+ */
+export function liftLimitAtUnlock(database: Database, sessionId: string, callId: string): void {
+  if (!hasLimits(database)) return;
+  const lifted = database
+    .query(`
+      DELETE FROM ${LIMITS} WHERE session_id = ?1 AND cause = 'context'
+        AND (provider_session_id = ?2 OR provider_session_id IN (
+          SELECT provider_session_id FROM voice_call_usage
+          WHERE voice_session_id = ?1 AND logical_call_id = ?2))
+      RETURNING after_sequence
+    `)
+    .values(sessionId, callId) as [number][];
+  reportLimits(database, sessionId, lifted);
+}
+
 /** The calls that had a Reset, each with the last event before its first one. */
 export const resetCalls = (database: Database, sessionId: string): ReadonlyMap<string, number> =>
   new Map(
