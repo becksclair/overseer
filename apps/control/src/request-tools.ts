@@ -1,0 +1,193 @@
+import type { LateBackground, OperatorToolBinding } from "@overseer/operator-contract";
+import { joinSources } from "@overseer/protocol";
+import type { AskedOn, OpenWork } from "@overseer/provider-openai";
+import { z } from "zod";
+import type { Work } from "./request-work.ts";
+import type { MadeNow } from "./requests.ts";
+import { drawsOnOutside } from "./said-elsewhere.ts";
+
+/*
+ * What the owner types goes to the thread of the chat, also while something else is done for them
+ * there, on a call or on another device. Only the model can tell that a message is about one of
+ * those requests. So it is given the list of them, and can pass the message on to one or stop it.
+ */
+
+const request_id = z
+  .string()
+  .trim()
+  .min(1)
+  .max(256)
+  .describe("Its request_id in the list of open requests.");
+
+export const changeRequestTool = {
+  name: "change_request",
+  description:
+    "Pass the message that the owner just gave you on to one of their open requests. For a message " +
+    "that corrects, changes or adds to that request, or answers what it asks them. Whatever works on " +
+    "it gets the message word for word and hears what it has already made for the request, such as a " +
+    "saved draft. It gets nothing else from this thread, and no files. Their other requests go on as " +
+    "they are. Open requests are listed with the message.",
+  inputSchema: z.strictObject({ request_id }),
+  validateRawArguments: true,
+} as const;
+
+export const stopRequestTool = {
+  name: "stop_request",
+  description:
+    "Stop one open request of the owner's when they no longer want it. Their other requests go on, " +
+    "also one that the same worker is at. What was made for the request until then stays, and the " +
+    "result names it. Open requests are listed with the message.",
+  inputSchema: z.strictObject({ request_id }),
+  validateRawArguments: true,
+} as const;
+
+export const requestTools = [changeRequestTool, stopRequestTool] as const;
+
+/** Runs another tool of the same request, with whatever that may do. */
+export type UseTool = (name: string, args: unknown) => Promise<unknown>;
+/** What a message of the owner's can do with their other requests. */
+export type RequestChanges = {
+  change(requestId: string, use: UseTool): Promise<RequestToolResult>;
+  stop(requestId: string, use: UseTool): Promise<RequestToolResult>;
+};
+type Denied = { kind: "denied"; reason: string };
+type Done = {
+  status:
+    | "added"
+    | "answered"
+    | "kept"
+    | "on_its_way"
+    | "stopped"
+    | "dropped"
+    | "partly_stopped"
+    | "stop_requested"
+    | "unconfirmed";
+  note: string;
+  /** Why each piece of the work that was not stopped goes on. */
+  still_going?: string[];
+};
+export type RequestToolResult = Done | Denied;
+
+/** Why the tools did nothing, for the model. */
+export const nothingDone = (why: string): Denied => ({
+  kind: "denied",
+  reason: `Nothing was done. ${why}`,
+});
+export const isDenied = (result: unknown): result is Denied =>
+  (result as { kind?: unknown } | undefined)?.kind === "denied";
+export const IS_OVER = "The work on it has ended meanwhile.";
+
+/** Why these pieces of work can neither be told nor ended with the tools here. */
+export const goesOnAlone = ({ kind, id }: Work): string => {
+  switch (kind) {
+    case "objective":
+      return `It is the goal ${id}, which is changed and ended with objectives.`;
+    case "errand":
+      return "A phone call is being made for it. It takes nothing from here, and what it asks the owner is answered on its card.";
+    default:
+      return IS_OVER;
+  }
+};
+
+/** Nothing new begins for the request any more. */
+export const ENDED: ReadonlySet<Done["status"]> = new Set(["stopped", "stop_requested"]);
+const ENDS = ["unconfirmed", "stop_requested", "dropped", "stopped"] as const;
+/** What a stop came to, by what became of each piece of the work. */
+export function stopOutcome(
+  results: readonly RequestToolResult[],
+  made: readonly MadeNow[],
+): RequestToolResult {
+  const denied = results.flatMap((result) => (isDenied(result) ? result : []));
+  const done = results.flatMap((result) => (isDenied(result) ? [] : result));
+  if (done.length === 0) return denied[0] ?? nothingDone(IS_OVER);
+  const worst = ENDS.find((end) => done.some(({ status }) => status === end)) ?? done[0]!.status;
+  const left = whatStands(made);
+  return {
+    status: denied.length > 0 ? "partly_stopped" : worst,
+    note: [
+      ...new Set(done.map(({ note }) => note)),
+      ...(left ? [`This still stands from it: ${left}.`] : []),
+    ].join(" "),
+    ...(denied.length > 0 && { still_going: denied.map(({ reason }) => reason) }),
+  };
+}
+
+export function bindRequestTools(
+  { change, stop }: RequestChanges,
+  isCurrent: () => boolean,
+  use: OperatorToolBinding["invoke"],
+): OperatorToolBinding {
+  return {
+    tools: [...requestTools],
+    async invoke(name, args, call) {
+      const tool = requestTools.find((each) => each.name === name);
+      const input = tool?.inputSchema.safeParse(args);
+      if (!input?.success)
+        return nothingDone(input ? z.prettifyError(input.error) : "There is no such tool.");
+      if (!isCurrent()) return nothingDone("This request is over.");
+      return (tool === changeRequestTool ? change : stop)(
+        input.data.request_id,
+        async (other, given) => use(other, given, call),
+      );
+    },
+  };
+}
+
+/** What a request has made and that is still there, by what its tools know it by. */
+export function whatStands(made: readonly MadeNow[]): string | undefined {
+  const lines = made.flatMap((one) => {
+    if (!one.stands) return [];
+    const { kind, id } = one;
+    return JSON.stringify({
+      made: kind === "rule" ? "standing_instruction" : kind,
+      id,
+      ...(kind === "draft" && { in: one.plugin, state: "saved, not sent" }),
+      ...(kind === "reminder" && one.dueAt && { due: one.dueAt }),
+    });
+  });
+  return lines.length > 0 ? lines.join(", ") : undefined;
+}
+
+/** An open request, with what the thread that gets the list may know of it. */
+export type ListedRequest = Pick<OpenWork, "what" | "sources" | "question"> & {
+  id: string;
+  state: OpenWork["state"];
+  /** What still works on it, once the thread that began it is done. */
+  by?: "a helper" | "a coding job" | "a phone call" | undefined;
+  /** The call that it was asked for on, if any. */
+  call?: "up" | "over" | undefined;
+  askedOn?: AskedOn | undefined;
+  takesChanges: boolean;
+};
+
+/** The open requests of the owner beside the message that a thread is given, if there are any. */
+export function describeRequests(requests: readonly ListedRequest[]): LateBackground | undefined {
+  if (!requests.length) return;
+  const sources = joinSources(
+    requests.flatMap(({ what, sources: own, askedOn }) =>
+      what === undefined ? [] : [own, askedOn ? [{ kind: "session" as const }] : []],
+    ),
+  );
+  const lines = requests.map(({ id, what, by, state, question, call, askedOn, takesChanges }) =>
+    JSON.stringify({
+      request_id: id,
+      request: what ?? "not shown here",
+      ...(call && { asked_for: call === "up" ? "on the call that is up now" : "on a call" }),
+      ...(askedOn && { on_device: askedOn.name ?? askedOn.kind ?? "another one" }),
+      state: state === "held" ? "not_begun" : state,
+      ...(what !== undefined && question && { question }),
+      ...(by && { done_by: by }),
+      takes_changes: takesChanges,
+    }),
+  );
+  return {
+    text: [
+      "Open requests of the owner's as this message was given to you, beside the message itself:",
+      ...lines,
+      `What they ask for is being done. None of them has this message, and each goes on as it is unless you pass the message on to it with ${changeRequestTool.name} or stop it with ${stopRequestTool.name}.`,
+    ].join("\n"),
+    sources,
+    // The words of a request are the owner's, as in what was said elsewhere.
+    untrusted: drawsOnOutside(sources) ? ["transcript", "background"] : ["transcript"],
+  };
+}

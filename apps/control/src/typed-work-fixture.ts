@@ -7,6 +7,7 @@ import {
   FIREWORKS_BRAIN_MODEL,
   FIREWORKS_GLM_MODEL,
   type OperatorDispatchContext,
+  type OperatorEvent,
   type OperatorToolBinding,
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
@@ -27,12 +28,13 @@ import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import type { Ledger } from "./ledger.ts";
 import { installMessenger } from "./messenger-plugin-fixture.ts";
-import { addToOtherWorkTool } from "./other-work.ts";
+import { changeRequestTool } from "./request-tools.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { clockIn } from "./owner-clock.ts";
 import { describeSaves } from "./standing-instructions.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
+import { currentThread } from "./operator-lanes.ts";
 import { codingTask } from "./purchase.ts";
 import { createCodingWorkerLane } from "./worker-lane.ts";
 
@@ -62,7 +64,7 @@ const OF_CHAT = " Thread of the chat.";
 const markedAsChat = (context: OperatorDispatchContext | undefined) => {
   if (!context?.tools) return context;
   const tools = context.tools.tools.map((tool) =>
-    tool.name === addToOtherWorkTool.name
+    tool.name === changeRequestTool.name
       ? { ...tool, description: tool.description + OF_CHAT }
       : tool,
   );
@@ -190,6 +192,10 @@ export async function startTypedWork(
   let mayStartRequest: Promise<void> | undefined;
   /** The tools that the last request got, as the daemon bound them. */
   let bound: OperatorToolBinding | undefined;
+  /** Puts an event into those of a thread. */
+  const threads = new Map<string, (event: OperatorEvent) => void>();
+  /** What the owner answered to the questions of a thread. */
+  const answers: string[][][] = [];
   /** Requests reach their threads, and nobody can tell. */
   let losesReceipts = false;
   let runtime: Awaited<ReturnType<typeof start>>["runtime"] | undefined;
@@ -260,10 +266,25 @@ export async function startTypedWork(
     operators.create = async (...of) => {
       const operator = await create(...of);
       const dispatch = operator.dispatch.bind(operator);
+      const events = operator.events.bind(operator);
+      operator.events = async (signal) => {
+        const own = await events(signal);
+        return new ReadableStream<OperatorEvent>({
+          async start(stream) {
+            threads.set(operator.target.threadId, (event) => stream.enqueue(event));
+            for await (const event of own) stream.enqueue(event);
+            stream.close();
+          },
+        });
+      };
       operator.dispatch = async (action, context) => {
         await mayStartRequest;
-        if (context?.tools) bound = context.tools;
         const { kind, commandId } = action;
+        if (kind === "question") {
+          answers.push(action.answers);
+          return { kind: "accepted", commandId };
+        }
+        if (context?.tools) bound = context.tools;
         const isOfChat = ledger.taskDispatchForCommand(commandId)?.lane === "chat";
         const sent = dispatch(action, isOfChat ? markedAsChat(context) : context);
         if (kind !== "prompt" || !losesReceipts) return sent;
@@ -484,6 +505,20 @@ export async function startTypedWork(
     followInChat: (steps: Step[]) => void (chatScript = steps),
     /** The same for the workers alone. */
     followInWorkers: (steps: Step[]) => void (workerScript = steps),
+    answers,
+    /** The thread of a call asks the owner something in the middle of its work, as one of T3 can. */
+    askOwner(sessionId: string, question: string) {
+      const threadId = currentThread(ledger.database, { sessionId, lane: "work" })!;
+      threads.get(threadId)!({
+        kind: "question",
+        eventId: `question-${threadId}`,
+        threadId,
+        requestId: "question",
+        prompt: question,
+        questions: [{ header: "", question, options: [] }],
+        verbatim: {},
+      });
+    },
     loseReceipts: () => void (losesReceipts = true),
     /** Keeps requests from reaching their threads until the returned function runs. */
     holdRequests() {

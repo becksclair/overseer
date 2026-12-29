@@ -407,8 +407,8 @@ describe("external phone runtime integration", () => {
             phone ? { ...context, currentContext: () => context } : undefined,
             {
               skipDeferredWrap: true,
-              otherWork: {
-                add: async () => ({ status: "added", note: "Added" }),
+              requestChanges: {
+                change: async () => ({ status: "added", note: "Added" }),
                 stop: async () => ({ status: "stopped", note: "Stopped" }),
               },
             },
@@ -448,10 +448,10 @@ describe("external phone runtime integration", () => {
         });
         await use("public_web_search");
         expect(web.invocations).toEqual(["public_web_search"]);
-        expect(await use("stop_other_work", { work_id: "work" })).toMatchObject({
+        expect(await use("stop_request", { request_id: "one" })).toMatchObject({
           status: "stopped",
         });
-        expect(await use("add_to_other_work", { work_id: "work" })).toMatchObject({
+        expect(await use("change_request", { request_id: "one" })).toMatchObject({
           status: "added",
         });
         // A live binding can outlast the phone gate. The default owner trust of an

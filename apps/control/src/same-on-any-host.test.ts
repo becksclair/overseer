@@ -348,8 +348,8 @@ const ARGUMENTS: Record<string, Arguments> = {
     phoneNumber: "+34912345678",
   },
   show_in_conversation: { files: ["overseer-file:none"] },
-  add_to_other_work: { work_id: "none" },
-  stop_other_work: { work_id: "none" },
+  change_request: { request_id: "none" },
+  stop_request: { request_id: "none" },
   memory_recall: { query: "Book" },
   obsidian_read_note: { path: "Note.md" },
   obsidian_find_notes: { query: "Book" },
@@ -436,8 +436,8 @@ const NOTHING_TO_FIND: Record<string, string> = {
   read_procedure: "refused: Find it with find_procedures first",
   peek_context: "refused: Context pointer not found or inaccessible in this session.",
   look_at_phone_screen: "refused: The owner is not sharing their phone screen now.",
-  add_to_other_work: "refused: Nothing was done. No such work is under way any more.",
-  stop_other_work: "refused: Nothing was done. No such work is under way any more.",
+  change_request: "refused: Nothing was done. There is no such request",
+  stop_request: "refused: Nothing was done. There is no such request",
   show_in_conversation: 'refused: "overseer-file:none" could not be handed over.',
 };
 

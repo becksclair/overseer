@@ -44,6 +44,8 @@ export type RequestEntry = {
   state: RequestState;
   /** What was started for it, oldest first. */
   work: Work[];
+  /** Of that, what is not over. */
+  goingOn: Work[];
   /** What that has left somewhere, oldest first, as it is now. */
   made: MadeNow[];
   /**
@@ -109,9 +111,9 @@ export function migrateRequests(database: Database): void {
 
     -- Only ever added to. By code: "asked", a turn that asked for it; "work" that began, and the
     -- "end" of work whose own record does not keep it; "made" and "gone", what that left somewhere;
-    -- "change" and "stop", their receipts. By a reading of Kate's: "got_it", that the owner has the
-    -- answer. No CHECK names the types: SQLite cannot change one, and those for what is known about
-    -- telling a result are still to come.
+    -- "change", "stop" and "told", their receipts. By a reading of Kate's: "got_it", that the owner
+    -- has the answer. No CHECK names the types: SQLite cannot change one, and those for what is known
+    -- about telling a result are still to come.
     CREATE TABLE IF NOT EXISTS request_events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
       request_id TEXT NOT NULL REFERENCES requests(request_id) ON DELETE CASCADE,
@@ -240,15 +242,18 @@ function listCodingEnds(database: Database): void {
 export function noteWork(database: Database, work: Work): void {
   add(database, nameOf(work), () => {
     const known = entriesOf(database, work);
-    const askedFor = startedFrom(database, work).flatMap((from) => {
-      const entries = entriesOf(database, from);
+    const from = startedFrom(database, work).flatMap((one) => {
+      const entries = entriesOf(database, one);
       // Its own note is missing. This one must not make another entry of the same request.
-      if (entries.length > 0 || keyOf(from) === keyOf(work) || !isListed(database, from))
+      if (entries.length > 0 || keyOf(one) === keyOf(work) || !isListed(database, one))
         return entries;
-      noteWork(database, from);
-      return entriesOf(database, from);
+      noteWork(database, one);
+      return entriesOf(database, one);
     });
-    if (askedFor.length === 0 && known.length > 0) return;
+    if (from.length === 0 && known.length > 0) return;
+    // What goes on for another request is no longer for one that they called off.
+    const wanted = from.filter((id) => !isCalledOff(database, id));
+    const askedFor = wanted.length > 0 ? wanted : from;
     const record = readWork(database, work);
     if (!record) return;
 
@@ -305,9 +310,7 @@ function saveEnd(
       ), sender AS (
         SELECT begun.id FROM coding_worker_jobs job
         JOIN task_dispatches sent ON sent.command_id = job.send_task
-        JOIN request_events task ON task.ref_kind = 'task' AND task.ref_id = sent.task_id
-          AND task.ref_session = sent.session_id AND task.type = 'work'
-        JOIN begun ON begun.id = task.request_id
+        JOIN begun ON sent.task_id IN (${TASKS_OF("begun.id")})
         WHERE job.job_id = ?1
       )
       INSERT INTO request_events (request_id, type, ref_kind, ref_id, content, created_at)
@@ -356,18 +359,74 @@ export function noteGone(database: Database, made: Made): void {
   });
 }
 
+/**
+ * The receipt of a change to a request, or of its end, that the owner asked for in a turn. "told":
+ * the words were for another request, which the same worker is at.
+ */
+export type RequestReceipt = {
+  type: "change" | "stop" | "told";
+  /** What was told or ended. Words that were passed on to a task have a delivery record to go by. */
+  to: Work | { kind: "steer"; id: string };
+  turn: string;
+};
+export function noteReceipt(
+  database: Database,
+  id: string,
+  { type, to, turn }: RequestReceipt,
+): void {
+  add(database, `the ${type} of a request`, () => {
+    database
+      .query(`
+        INSERT INTO request_events (request_id, type, ref_kind, ref_id, ref_session, turn, created_at)
+        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE NOT EXISTS (
+          SELECT 1 FROM request_events WHERE request_id = ?1 AND type = ?2 AND ref_kind = ?3
+            AND ref_id = ?4 AND ref_session IS ?5 AND turn = ?6)
+      `)
+      .run(
+        id,
+        type,
+        to.kind,
+        to.id,
+        "sessionId" in to ? to.sessionId : null,
+        turn,
+        new Date().toISOString(),
+      );
+  });
+}
+
 /** For a log. What identifies a draft can be taken from it, so of that only its app is named. */
 const nameOf = (about: Work | Made) =>
   about.kind === "draft" ? `a draft in ${about.plugin}` : `${about.kind} ${about.id}`;
 
 const placeOf = (made: Made) => ("plugin" in made ? made.plugin : null);
 
+/**
+ * Of the `event` that some work began: a message of the owner's only passed this on, as a change to
+ * another request, which the work is for.
+ */
+const IS_ANOTHERS = `EXISTS (
+  SELECT 1 FROM request_events receipt
+  CROSS JOIN task_dispatches message ON message.command_id = substr(receipt.turn, 10)
+  CROSS JOIN request_events own ON own.ref_kind = 'task' AND own.ref_id = message.task_id
+    AND own.ref_session = message.session_id AND own.type = 'work'
+  WHERE receipt.ref_kind = event.ref_kind AND receipt.ref_id = event.ref_id
+    AND receipt.type IN ('change', 'stop') AND receipt.turn GLOB 'accepted:*'
+    AND receipt.request_id <> event.request_id
+    AND own.request_id = event.request_id)`;
+
+/** Selects the tasks of a request, and those of the messages that a worker of its was given since. */
+const TASKS_OF = (request: string) => `
+  SELECT ref_id AS id FROM request_events
+    WHERE request_id = ${request} AND type = 'work' AND ref_kind = 'task'
+  UNION SELECT task_id FROM request_events CROSS JOIN task_dispatches ON command_id = substr(turn, 10)
+    WHERE request_id = ${request} AND type IN ('change', 'told') AND turn GLOB 'accepted:*'`;
+
 /** The entries that some work is for. A helper can have several requests one after the other. */
 function entriesOf(database: Database, work: Work): string[] {
   return database
     .query<{ id: string }, [string, string, string | null]>(`
-      SELECT DISTINCT request_id AS id FROM request_events
-      WHERE type = 'work' AND ref_kind = ? AND ref_id = ? AND ref_session IS ?
+      SELECT DISTINCT request_id AS id FROM request_events event
+      WHERE type = 'work' AND ref_kind = ? AND ref_id = ? AND ref_session IS ? AND NOT ${IS_ANOTHERS}
     `)
     .all(work.kind, work.id, sessionOf(work))
     .map(({ id }) => id);
@@ -452,12 +511,15 @@ function askedWith(
 
 /**
  * Whether the owner called a request off. Work can still begin for it after that, by whoever had not
- * heard of the stop, and does not bring it back. Only a change of theirs does.
+ * heard of the stop, and does not bring it back. Only a change of theirs does. Words that did not
+ * reach the work changed and stopped nothing.
  */
 const isCalledOff = (database: Database, id: string): boolean =>
   database
     .query<{ type: "stop" | "change" }, [string]>(`
       SELECT type FROM request_events WHERE request_id = ? AND type IN ('stop', 'change')
+        AND NOT (ref_kind = 'steer' AND EXISTS (SELECT 1 FROM delegation_steers
+          WHERE steer_id = ref_id AND state IN ('failed', 'indeterminate')))
       ORDER BY seq DESC LIMIT 1
     `)
     .get(id)?.type === "stop";
@@ -465,16 +527,19 @@ const isCalledOff = (database: Database, id: string): boolean =>
 function workOf(database: Database, id: string): Work[] {
   return database
     .query<{ kind: Work["kind"]; id: string; sessionId: string | null }, [string]>(`
-      SELECT ref_kind AS kind, ref_id AS id, ref_session AS sessionId FROM request_events
-      WHERE request_id = ? AND type = 'work' ORDER BY seq
+      SELECT ref_kind AS kind, ref_id AS id, ref_session AS sessionId FROM request_events event
+      WHERE request_id = ? AND type = 'work' AND NOT ${IS_ANOTHERS} ORDER BY seq
     `)
     .all(id)
     .map(({ kind, id: ref, sessionId }) =>
       kind === "task" ? { kind, id: ref, sessionId: sessionId! } : { kind, id: ref },
     );
 }
-const tasksOf = (work: readonly Work[]) =>
-  work.flatMap((one) => (one.kind === "task" ? one.id : []));
+const tasksOf = (database: Database, id: string): string[] =>
+  database
+    .query<{ id: string }, [string]>(TASKS_OF("?1"))
+    .all(id)
+    .map((task) => task.id);
 
 type Piece = WorkRecord & { work: Work };
 
@@ -514,9 +579,9 @@ function standingOf(
   database: Database,
   id: string,
   { isWaiting }: Live = {},
-): { state: RequestState; work: Work[] } {
+): Pick<RequestEntry, "state" | "work" | "goingOn"> {
   const work = workOf(database, id);
-  const tasks = tasksOf(work);
+  const tasks = tasksOf(database, id);
   const pieces = work.flatMap((one): Piece | [] => {
     const record = readWork(database, one, { tasks, entry: id });
     if (!record) return [];
@@ -525,9 +590,12 @@ function standingOf(
     return { work: one, ...record, ...(isAsking && { state: "waiting" }) };
   });
 
+  const goingOn = pieces.filter((piece) => piece.state && isOpenRequest(piece.state));
   const state = (): RequestState => {
-    // What does it can go on for another request.
-    if (isCalledOff(database, id)) return "stopped";
+    // What does it can go on for another request. Nothing that stops the rest ends a goal or a phone
+    // call.
+    const isAlone = goingOn.some(({ work: { kind } }) => kind === "objective" || kind === "errand");
+    if (!isAlone && isCalledOff(database, id)) return "stopped";
     if (work.length === 0) return "asked";
     const states = new Set(pieces.map((piece) => piece.state));
     const open = (["waiting", "working", "asked"] as const).find((one) => states.has(one));
@@ -545,7 +613,7 @@ function standingOf(
       return ends.some((piece) => piece.state === "failed") ? "failed" : "stopped";
     return lacksWhatItIsFor(database, id) ? "asked" : "done";
   };
-  return { state: state(), work };
+  return { state: state(), work, goingOn: goingOn.map((piece) => piece.work) };
 }
 
 type RequestRow = {
@@ -613,7 +681,46 @@ export class RequestStore {
   results(id: string): RequestResult[] {
     if (!hasList(this.database)) return [];
     const work = workOf(this.database, id);
-    return readResults(this.database, { entry: id, work, tasks: tasksOf(work) });
+    return readResults(this.database, { entry: id, work, tasks: tasksOf(this.database, id) });
+  }
+
+  /** The requests that the owner changed or called off with words that were passed on to a task. */
+  passedOnFor(steerId: string): { type: RequestReceipt["type"]; entry: RequestEntry }[] {
+    if (!hasList(this.database)) return [];
+    return this.database
+      .query<{ type: RequestReceipt["type"]; id: string }, [string]>(`
+        SELECT type, request_id AS id FROM request_events
+        WHERE ref_kind = 'steer' AND ref_id = ? ORDER BY seq
+      `)
+      .all(steerId)
+      .map(({ type, id }) => ({ type, entry: this.get(id)! }));
+  }
+
+  /** Whether a worker or a question of this request has the words of this turn. */
+  hasReceipt(id: string, turn: string): boolean {
+    return (
+      this.database
+        .query(`
+          SELECT 1 FROM request_events
+          WHERE request_id = ? AND type = 'change' AND turn = ? AND ref_kind <> 'steer'
+        `)
+        .get(id, turn) !== null
+    );
+  }
+
+  /** The words of a request, or of the task that began for it. */
+  wordsOf({ id }: Pick<RequestEntry, "id">): string | undefined {
+    const row = this.database
+      .query<{ words: string | null }, [string]>(`
+        SELECT coalesce(request, (
+          SELECT task.instruction FROM request_events work JOIN task_dispatches task
+            ON task.task_id = work.ref_id AND task.session_id = work.ref_session
+          WHERE work.request_id = requests.request_id AND work.type = 'work'
+          ORDER BY work.seq, task.rowid DESC LIMIT 1)) AS words
+        FROM requests WHERE request_id = ?
+      `)
+      .get(id);
+    return row?.words ?? undefined;
   }
 
   /** Where its helpers looked for it, in the order in which they first went there. */
@@ -624,8 +731,7 @@ export class RequestStore {
         SELECT run.state, run.used FROM request_events helper
         JOIN brain_worker_runs run ON run.agent_id = helper.ref_id
         WHERE helper.request_id = ?1 AND helper.type = 'work' AND helper.ref_kind = 'helper'
-          AND run.task_id IN (SELECT ref_id FROM request_events
-            WHERE request_id = ?1 AND type = 'work' AND ref_kind = 'task')
+          AND run.task_id IN (${TASKS_OF("?1")})
         ORDER BY run.seq
       `)
       .all(id);
@@ -643,7 +749,7 @@ export class RequestStore {
   }
 
   #entry({ sessionId, isVerified, ...row }: RequestRow, live?: Live): RequestEntry {
-    const { state, work } = standingOf(this.database, row.id, live);
+    const standing = standingOf(this.database, row.id, live);
     const made = this.database
       .query<{ kind: Made["kind"]; id: string; plugin: string | null }, [string]>(`
         SELECT ref_kind AS kind, ref_id AS id, place AS plugin FROM request_events
@@ -668,8 +774,7 @@ export class RequestStore {
       ...(sessionId !== null && { sessionId }),
       isVerified: isVerified === 1,
       turns: turns.map((turn) => turn.id),
-      state,
-      work,
+      ...standing,
       made: made.map(({ kind, id, plugin }) =>
         kind === "draft"
           ? this.#draft(id, plugin!)

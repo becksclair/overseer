@@ -201,6 +201,26 @@ const hasThread = ({ database }: Ledger, { kind, id }: Work) =>
     .query("SELECT 1 FROM coding_worker_jobs WHERE job_id = ? AND thread_id IS NOT NULL")
     .get(id) !== null;
 
+/**
+ * The requests that some work was told of with a message of the owner's, if that message only passed
+ * something on. Without such a receipt, the work is for the request of the message itself.
+ */
+const passedOn = (
+  { database }: Ledger,
+  { kind, id }: Work,
+  task: string,
+  types: readonly string[],
+): string[] =>
+  database
+    .query<{ id: string }, [string, string, string, string]>(`
+      SELECT DISTINCT receipt.request_id AS id FROM task_dispatches message
+      JOIN request_events receipt ON receipt.turn = 'accepted:' || message.command_id
+      WHERE message.task_id = ? AND receipt.ref_kind = ? AND receipt.ref_id = ?
+        AND receipt.type IN (SELECT value FROM json_each(?))
+    `)
+    .all(task, kind, id, JSON.stringify(types))
+    .map((entry) => entry.id);
+
 /** The task that a helper was last instructed for. */
 const taskOfHelper = ({ database }: Ledger, agentId: string) =>
   tableExists(database, "brain_worker_runs")
@@ -243,11 +263,15 @@ export function compareOpen(ledger: Ledger, shown: readonly Shown[], live?: Live
     if (on.length === 0 && !hasThread(ledger, work)) continue;
     // A helper that has done one request can be at work for the next.
     const task = by === "helper" ? taskOfHelper(ledger, work.id) : undefined;
-    const isNow = on.filter((entry) =>
-      entry.work.some((it) => it.kind === "task" && it.id === task),
+    // Told that one of its requests has changed or is off, it is at work for all the others too.
+    const told = task ? passedOn(ledger, work, task, ["change", "told"]) : [];
+    const isNow = on.filter(
+      ({ id, work: own }) =>
+        told.includes(id) || own.some((it) => it.kind === "task" && it.id === task),
     );
     const entries = isNow.length > 0 ? isNow : on;
-    if (entries.length === 0 || (entries.length > 1 && by !== "coding_agent"))
+    const mayShare = by === "coding_agent" || told.length > 0;
+    if (entries.length === 0 || (entries.length > 1 && !mayShare))
       differences.push(
         `${state} by ${by} in ${one.sessionId} is from ${nameOf(work)} and on ${entries.length} entries`,
       );
@@ -440,7 +464,10 @@ function compareEnds(ledger: Ledger, entries: readonly RequestEntry[]) {
   let compared = 0;
   for (const entry of entries) {
     if (isOpenRequest(entry.state)) continue;
-    const tasks = entry.work.flatMap((work) => (work.kind === "task" ? work.id : []));
+    const tasks = [
+      ...entry.work.flatMap((work) => (work.kind === "task" ? work.id : [])),
+      ...messagesTo(ledger, entry),
+    ];
     const ends = entry.work.flatMap((work) => {
       const end = endOf(ledger, work, tasks);
       return end ? { ...end, work } : [];
@@ -466,15 +493,32 @@ function compareEnds(ledger: Ledger, entries: readonly RequestEntry[]) {
     );
     // The same request can have had it work again before it was closed, or not.
     const isClosed = ends.some(({ closed }) => closed === entry.state);
-    if (!isSo && isClosed)
+    const isKnown = isCutOff(ledger, entry) || isCalledOff(ledger, entry);
+    if (!isSo && !isKnown && isClosed)
       toRead.push(`${line(entry)}, and shown is ${said}, before the job was closed`);
-    else if (!isSo && !isCutOff(ledger, entry))
-      differences.push(`${line(entry)}, and shown is ${said}`);
+    else if (!isSo && !isKnown) differences.push(`${line(entry)}, and shown is ${said}`);
     else if (entry.state === "done" && ends.some(({ state }) => state !== "done"))
       toRead.push(`${line(entry)}, although not all of it is: ${said}`);
   }
   return { differences, toRead, compared };
 }
+
+/** The tasks of the messages that work of this request was told of. */
+const messagesTo = ({ database }: Ledger, { id }: RequestEntry): string[] =>
+  database
+    .query<{ id: string }, [string]>(`
+      SELECT DISTINCT task_id AS id FROM request_events receipt
+      JOIN task_dispatches ON 'accepted:' || command_id = receipt.turn
+      WHERE request_id = ? AND type IN ('change', 'told')
+    `)
+    .all(id)
+    .map((task) => task.id);
+
+/** The owner called it off, and its work went on for another request. */
+const isCalledOff = ({ database }: Ledger, { id, state }: RequestEntry) =>
+  state === "stopped" &&
+  database.query("SELECT 1 FROM request_events WHERE request_id = ? AND type = 'stop'").get(id) !==
+    null;
 
 /** A Reset ends what is at work for a request, and nothing says so of the work itself. */
 const isCutOff = ({ database }: Ledger, { state, work }: RequestEntry) =>
@@ -578,7 +622,8 @@ function compareRows(ledger: Ledger) {
 const JUDGED: Partial<Record<string, RequestState>> = { finished: "done", failed: "failed" };
 
 /** Checks that all work is on the entries of the requests that it is for, and on no other. */
-function comparePlaces({ database, requests }: Ledger, entries: readonly RequestEntry[]) {
+function comparePlaces(ledger: Ledger, entries: readonly RequestEntry[]) {
+  const { database, requests } = ledger;
   const differences: string[] = [];
   const all = allWork(database);
   for (const work of all) {
@@ -608,7 +653,12 @@ function comparePlaces({ database, requests }: Ledger, entries: readonly Request
       )
       .all(work.id);
     const theirs = new Set(
-      tasks.flatMap((task) => requests.of({ kind: "task", ...task }).map(({ id }) => id)),
+      tasks.flatMap((task) => {
+        const others = passedOn(ledger, work, task.id, ["change", "stop"]);
+        return others.length > 0
+          ? others
+          : requests.of({ kind: "task", ...task }).map(({ id }) => id);
+      }),
     );
     // One that nobody asked for in a conversation has an entry of its own.
     const isSame = theirs.size === 0 ? on.length === 1 : on.every((id) => theirs.has(id));

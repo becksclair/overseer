@@ -1622,14 +1622,6 @@ export class BrainSubagentCoordinator {
       : undefined;
   }
 
-  /** The worker that is at this now, by the ID that `jobOf` gives. */
-  workerAt(jobId: string): { agentId: string; sessionId: string } | undefined {
-    if (this.results.pendingLookups(jobId).length)
-      return { agentId: jobId, sessionId: this.#options.store.get(jobId)!.voiceSessionId };
-    const live = [...this.#live.values()].find((entry) => entry.jobId === jobId);
-    return live?.activeRun && { agentId: live.agentId, sessionId: live.voiceSessionId };
-  }
-
   /** Resolves once no worker is at work for this request any more. */
   async whenDone(taskId: string): Promise<void> {
     await Promise.allSettled(

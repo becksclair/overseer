@@ -90,11 +90,11 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "list_t3_threads",
   // They act.
   "add_standing_instruction",
-  "add_to_other_work",
   "apparition_host",
   "ask_to_buy",
   "cancel_after_call_playback",
   "change_reminder",
+  "change_request",
   "delete_reminder",
   "delete_standing_instruction",
   "draft_message",
@@ -116,7 +116,7 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "send_dtmf",
   "send_walking_directions_to_phone",
   "session_plan_update",
-  "stop_other_work",
+  "stop_request",
   "stop_watching_t3_thread",
   "show_in_conversation",
   "subscribe_connector_event",
@@ -147,6 +147,18 @@ export const STOPPED_MAC =
 /** For what the owner typed in the chat and the thread there passed on. */
 export const TYPED_TOO =
   "The owner typed this in the chat while you were at work, and it is passed on to you word for word. The thread of the chat answers there what in it is not about this work.";
+/** Comes before such words in a message to a helper or a coding job. */
+export const PASSED_ON =
+  "The owner has said this about your work. It is passed on to you word for word.";
+/** Goes with words that were passed on for a request, if its work is for more than one. */
+export const ABOUT_REQUEST = (request: string) =>
+  `It was passed on for this request of theirs: ${JSON.stringify(request)}.`;
+/** The same for one that they call off with them. */
+export const CALLED_OFF = (request: string) =>
+  `With it they call off this request of theirs: ${JSON.stringify(request)}. Do nothing more for that, and go on with what else you are doing for them.`;
+/** What the work may not know of, as a helper of its can have made it: without it, a second is made. */
+export const STANDS_ALREADY = (made: string) =>
+  `This was already made for that request and still stands: ${made}. What they want now is in their message.`;
 /** The prompt of such words from another device, which then come beside it. */
 export const TYPED_ELSEWHERE =
   "The owner has typed something for this work on another device. It comes with this message, unless it was taken back in the meantime.";

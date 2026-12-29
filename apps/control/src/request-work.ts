@@ -20,6 +20,16 @@ type OtherKind = "helper" | "coding" | "reminder" | "objective" | "errand" | "ca
 /** Work by its own ID. That of a task only holds within its session. */
 export type Work = TaskWork | { kind: OtherKind; id: string };
 
+export const workOfTask = ({ sessionId, taskId }: { sessionId: string; taskId: string }): Work => ({
+  kind: "task",
+  id: taskId,
+  sessionId,
+});
+export const isSameWork = (one: Work, other: Work) =>
+  one.kind === other.kind &&
+  one.id === other.id &&
+  (one.kind !== "task" || other.kind !== "task" || one.sessionId === other.sessionId);
+
 /** What the record of some work says. It says nothing of the state if that is not for it to say. */
 export type WorkRecord = {
   /** When it began. */

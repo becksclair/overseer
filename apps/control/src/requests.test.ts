@@ -18,14 +18,21 @@ import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { linkWork } from "./main-conversation.ts";
 import { beginDeletion, epochOf, reset, startSession } from "./main-conversation-fixture.ts";
 import type { RequestState, Work } from "./request-work.ts";
-import { listMissing, migrateRequests, noteEnd, noteGone, noteMade, noteWork } from "./requests.ts";
+import {
+  listMissing,
+  migrateRequests,
+  noteEnd,
+  noteGone,
+  noteMade,
+  noteReceipt,
+  noteWork,
+} from "./requests.ts";
 import {
   BRIEF,
   clock,
   commandOf,
   on,
   onCleanup,
-  receipt,
   SESSION,
   useRequests,
   world,
@@ -33,6 +40,8 @@ import {
 import { WorkerResultStore } from "./worker-results.ts";
 
 useRequests();
+
+const sorted = (works: Work[]) => works.map((work) => JSON.stringify(work)).toSorted();
 
 describe("each kind of work makes one entry", () => {
   test("a request that was typed", () => {
@@ -48,6 +57,7 @@ describe("each kind of work makes one entry", () => {
         createdAt: expect.any(String),
         state: "asked",
         work: [task],
+        goingOn: [task],
         made: [],
       },
     ]);
@@ -560,8 +570,10 @@ test("work that comes late brings back nothing that was called off, and a change
   clock(0);
   const task = ask();
   const { id } = requests.of(task)[0]!;
+  const say = (type: "stop" | "change") =>
+    noteReceipt(database, id, { type, to: task, turn: "voice:nine" });
   clock(1);
-  receipt(database, id, "stop");
+  say("stop");
   clock(2);
   // Whoever started it had not heard of the stop.
   const helper = help("late", task);
@@ -573,7 +585,7 @@ test("work that comes late brings back nothing that was called off, and a change
   expect(requests.open()).toEqual([]);
 
   clock(3);
-  receipt(database, id, "change");
+  say("change");
   expect(requests.get(id)!.state).toBe("working");
   expect(requests.open()).toMatchObject([{ id }]);
 });
@@ -1136,7 +1148,7 @@ describe("the list lasts", () => {
     expect(before!.state).toBe("working");
     reset(ledger, SESSION);
     // What the helper finds would reach nobody.
-    expect(all()).toEqual([{ ...before!, state: "stopped" }]);
+    expect(all()).toEqual([{ ...before!, state: "stopped", goingOn: [] }]);
   });
 
   test("a deleted session takes its requests, but not what goes on without it", () => {
@@ -1286,8 +1298,8 @@ describe("the list lasts", () => {
         on(before.ledger)
           .all()
           .map((entry) => {
-            const work = entry.work.map((each) => JSON.stringify(each)).toSorted();
-            return JSON.stringify({ ...entry, id: undefined, work });
+            const [work, goingOn] = [sorted(entry.work), sorted(entry.goingOn)];
+            return JSON.stringify({ ...entry, id: undefined, work, goingOn });
           }),
       );
     const written = entries();
