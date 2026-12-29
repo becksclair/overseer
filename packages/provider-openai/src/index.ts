@@ -10734,6 +10734,7 @@ export class OpenAiLiveGateway {
    * are not speaking. `isMinor` ones have a limit of their own, so that they push out nothing else.
    * One that waits, as in Analysis Mode, is dropped if it is not `isCurrent` once it could go out.
    * `onDropped` is told if newer ones or a Reset take one away that was never sent to her.
+   * One that is `onlyWhole` is refused if it is too long to go out uncut.
    */
   noteWatch(input: {
     voiceSessionId: string;
@@ -10744,6 +10745,7 @@ export class OpenAiLiveGateway {
     sources?: Sources;
     standing?: StandingRule;
     bare?: boolean;
+    onlyWhole?: boolean | undefined;
     isMinor?: boolean;
     toSay?: () => string | undefined;
     /** For `toSay` about what came of something that they approved: since when that was known. */
@@ -10759,6 +10761,7 @@ export class OpenAiLiveGateway {
     if (!call || live?.closed || call.providerSessionId !== input.providerSessionId) return false;
     // A bare fact is Overseer's own and goes whole. The append says so if it has to cut one.
     const brief = input.bare ? trimmed(input.brief) : trimmed(input.brief).slice(0, 600);
+    if (input.onlyWhole && brief.length > MAX_APPEND_CHARS) return false;
     const key = trimmed(input.key).slice(0, MAX_WATCH_KEY_CHARS);
     if (!brief || !key) return false;
     // The same fact again, as when two tool calls wait on one card, is not said twice.

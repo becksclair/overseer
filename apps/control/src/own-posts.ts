@@ -41,6 +41,8 @@ export type EndedWork = {
   taskId?: string;
   /** What a call is told of it, which can be one on another device. */
   forCall: string;
+  /** That a part of it could mislead, as a price without its correction. */
+  onlyWhole?: boolean;
   /** That they may know a part of it. */
   heardBefore?: string | undefined;
   /** That her own answer is in it, which they have not read yet. */

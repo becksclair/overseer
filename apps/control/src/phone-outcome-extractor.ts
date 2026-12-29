@@ -756,53 +756,34 @@ export function conditionCandidates(
 /** Live transcription can start a turn with the punctuation of the previous one. */
 const wordsOf = ({ text }: TranscriptTurn) => text.replace(/^[\s.,;…]+/u, "");
 
-/** Stands in the notes of an Italian call where both sides had finished, so a cut may go there. */
-export const LATER = " Later, ";
-
-const isFinished = (turn?: TranscriptTurn) =>
-  // Dots trail off.
-  !turn || /(?<![.…])[.!?]["”»\s]*$/u.test(turn.text);
-
 /**
- * The picked turns of a call as quotes, in the order they were said. Live transcription splits "La
- * prenotazione non è confermata" anywhere, also around a "sì" from the other side, and a piece alone
- * can say the opposite. So a picked piece brings the rest of its sentence.
+ * What was said on a call from this turn on, with nothing left out: a later "yes, exactly" can
+ * confirm something else than the last number that a selection would show. It starts where both sides
+ * had finished, because live transcription splits "La prenotazione non è confermata" anywhere, also
+ * around a "sì", and it never starts with an answer without its question.
  */
-function quotesOf(turns: readonly TranscriptTurn[], picked: ReadonlySet<number>): string {
-  const lastOf = (speaker: TranscriptTurn["speaker"], before: number) =>
-    turns.findLast((turn) => turn.turnIndex < before && turn.speaker === speaker);
-  const statements: TranscriptTurn[][] = [];
-  for (const turn of turns) {
-    const before = lastOf(turn.speaker, turn.turnIndex);
-    const goesOn =
-      before &&
-      (!/^["“«¿¡\s]*\p{Lu}/u.test(turn.text) ||
-        (!isFinished(before) &&
-          turns
-            .slice(before.turnIndex + 1, turn.turnIndex)
-            .every(({ text }) => text.trim().split(/\s+/u).length <= 3)));
-    if (!goesOn) statements.push([turn]);
-    else {
-      const own = statements.findIndex((parts) => parts.includes(before));
-      statements.push([...statements.splice(own).flat(), turn]);
-    }
-  }
+function quotesFrom(turns: readonly TranscriptTurn[], first: number): string {
+  const isFinished = (speaker: TranscriptTurn["speaker"], before: number) => {
+    const last = turns.findLast((turn) => turn.turnIndex < before && turn.speaker === speaker);
+    // Dots trail off.
+    return !last || /(?<![.…])[.!?]["”»\s]*$/u.test(last.text);
+  };
+  const isStart = ({ speaker, text, turnIndex }: TranscriptTurn) =>
+    /^["“«¿¡\s]*\p{Lu}/u.test(text) &&
+    isFinished("venue", turnIndex) &&
+    isFinished("assistant", turnIndex) &&
+    !(speaker === "venue" && turns[turnIndex - 1]?.speaker === "assistant");
 
+  const start = turns.findLastIndex((turn) => turn.turnIndex <= first && isStart(turn));
   let quotes = "";
-  let previous: TranscriptTurn | undefined;
-  for (const turn of statements
-    .filter((parts) => parts.some(({ turnIndex }) => picked.has(turnIndex)))
-    .flat()) {
-    const { speaker, text, turnIndex } = turn;
-    const who = speaker === "venue" ? "Venue" : "Assistant";
-    const mayCut =
-      isFinished(lastOf("venue", turnIndex)) && isFinished(lastOf("assistant", turnIndex));
-    if (!previous) quotes = `${who}: “${wordsOf(turn)}`;
-    else if (!mayCut && previous.speaker === speaker && previous.turnIndex === turnIndex - 1)
-      // "2" and ",50 euro" are one price.
-      quotes += (/^\s*[.,;:…]/u.test(text) ? "" : " ") + text.trim();
-    else quotes += `”${mayCut ? LATER : " "}${who}: “${text.trim()}`;
-    previous = turn;
+  let speaker: TranscriptTurn["speaker"] | undefined;
+  for (const turn of turns.slice(Math.max(start, 0))) {
+    const text = quotes ? turn.text.trim() : wordsOf(turn);
+    if (turn.speaker !== speaker)
+      quotes += `${quotes && "” "}${turn.speaker === "venue" ? "Venue" : "Assistant"}: “${text}`;
+    // "2" and ",50 euro" are one price.
+    else quotes += (/^[.,;:…]/u.test(text) ? "" : " ") + text;
+    speaker = turn.speaker;
   }
   return quotes + "”";
 }
@@ -1430,8 +1411,8 @@ export function extractSpeakerAttributedOutcome(
 
   /**
    * Everything the review relied on in an Italian call, where no pattern reads a price, a time or a
-   * code. Without a review it is the last thing the venue said. Whatever holds only a part of the
-   * notes keeps the end, because an earlier price or time must not stand without its correction.
+   * code. Without a review it is the last thing the venue said. Nothing may show only a part of the
+   * notes, because an earlier price or time must not stand without its correction.
    */
   const relied = new Set<number>();
   if (isItalian && classification !== "failed" && classification !== "unanswered") {
@@ -1442,15 +1423,7 @@ export function extractSpeakerAttributedOutcome(
       ...(review?.codeTurns ?? []),
     ])
       if (turns[turn]?.speaker === "venue") relied.add(turn);
-    if (evidence) {
-      relied.add(evidence.turnIndex);
-      // A bare "yes" means little without what was read back to them.
-      if (
-        turns[evidence.turnIndex - 1]?.speaker === "assistant" &&
-        (concern || verdict === "agreed")
-      )
-        relied.add(evidence.turnIndex - 1);
-    }
+    if (evidence) relied.add(evidence.turnIndex);
     const last = turns.findLast(({ speaker }) => speaker === "venue");
     if (!relied.size && last) relied.add(last.turnIndex);
   }
@@ -1466,7 +1439,7 @@ export function extractSpeakerAttributedOutcome(
   };
   if (relied.size) {
     if (verdict === "agreed") notesParts.push("The venue confirmed the requested action.");
-    notesParts.push(quotesOf(turns, relied));
+    notesParts.push(quotesFrom(turns, Math.min(...relied)));
     if (verdict === "answered" && classification !== "uncertain")
       notesParts.push("Information only. No new commitment.");
     if (classification === "declined" && nothingAgreed)

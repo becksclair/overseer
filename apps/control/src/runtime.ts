@@ -1295,6 +1295,8 @@ export type OperatorRuntimeOptions = Omit<
         sources?: Sources;
         standing?: { whenSending?: string };
         bare?: boolean;
+        /** Refused if it is too long to go out uncut. */
+        onlyWhole?: boolean | undefined;
         isMinor?: boolean;
         thisConnectionOnly?: boolean;
         isPassing?: boolean;
@@ -7054,6 +7056,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           sources,
           restsOn,
           bare: true,
+          onlyWhole: work.onlyWhole,
           isCurrent: isPending,
         });
         if (isNoted) {

@@ -416,9 +416,7 @@ describe("what an Italian venue said", () => {
         expect(notes.split(first)).toHaveLength(2);
         expect(notes.split(last)).toHaveLength(2);
         if (review.verdict === "agreed")
-          expect(notes).toEndWith(
-            `Venue: “${first}” Later, Assistant: “${asked}” Later, Venue: “${last}”`,
-          );
+          expect(notes).toEndWith(`Venue: “${first}” Assistant: “${asked}” Venue: “${last}”`);
       }
     }
   });
@@ -426,6 +424,7 @@ describe("what an Italian venue said", () => {
   const quoted = (
     said: readonly (readonly [speaker: "V" | "A", text: string])[],
     evidence: number,
+    supportingTurns: number[] = [],
   ) =>
     extractSpeakerAttributedOutcome(
       said.map(
@@ -436,7 +435,10 @@ describe("what an Italian venue said", () => {
           }) as Parameters<typeof extractSpeakerAttributedOutcome>[0][number],
       ),
       true,
-      { ...context, review: { verdict: "answered", commitment: "none", evidence } },
+      {
+        ...context,
+        review: { verdict: "answered", commitment: "none", evidence, supportingTurns },
+      },
     ).notes;
 
   test("pieces of one sentence are quoted as the sentence they are, whichever one was picked", () => {
@@ -482,27 +484,20 @@ describe("what an Italian venue said", () => {
           : `Venue: “${first} ${rest}”`,
       );
     // Whatever was said in between, and even after a full stop that nobody spoke.
-    for (const first of ["La prenotazione non", "La prenotazione non."]) {
-      const { notes } = extractSpeakerAttributedOutcome(
-        [
-          ["UserTurnFinal", first],
-          ["AssistantTurnFinal", "Mi scusi, la linea è disturbata, può ripetere?"],
-          ["UserTurnFinal", "È confermata."],
-        ].map(
-          ([type, text], i) =>
-            ({ type, payload: { turnId: `voice:${i}`, text } }) as Parameters<
-              typeof extractSpeakerAttributedOutcome
-            >[0][number],
-        ),
-        true,
-        {
-          ...context,
-          review: { verdict: "answered", commitment: "none", evidence: 2, supportingTurns: [0, 2] },
-        },
-      );
-      expect(notes.indexOf(first)).toBeLessThan(notes.indexOf("È confermata."));
-    }
-    // Live transcription often leaves out the full stop, and an answer to a question is its own.
+    const again = "Mi scusi, la linea è disturbata, può ripetere?";
+    for (const first of ["La prenotazione non", "La prenotazione non."])
+      for (const evidence of [0, 2])
+        expect(
+          quoted(
+            [
+              ["V", first],
+              ["A", again],
+              ["V", "È confermata."],
+            ],
+            evidence,
+          ),
+        ).toContain(`Assistant: “${again}” Venue: “È confermata.”`);
+    // An answer comes with its question.
     expect(
       quoted(
         [
@@ -512,12 +507,42 @@ describe("what an Italian venue said", () => {
         ],
         2,
       ),
-    ).toStartWith("Venue: “No, montato sono centoventi.” Info");
+    ).toStartWith(
+      "Venue: “Costa ottanta euro” Assistant: “Ottanta con il montaggio?” Venue: “No, montato sono centoventi.” Info",
+    );
     const { notes } = outcomeOf(["La prenotazione non", "è confermata."], {
       verdict: "unverified",
       evidence: undefined,
     });
     expect(notes).toContain("Venue: “La prenotazione non è confermata.”");
+  });
+
+  test("a yes never seems to confirm an older code than the one it was asked about", () => {
+    const old = "Per entrare digiti 4720.";
+    const yes = "Sì, esatto, confermo.";
+    for (const asked of [
+      [["A", "Nella mail invece leggo 4702. Mi conferma 4702?"]],
+      [
+        ["A", "Nella mail invece leggo 4702."],
+        ["V", "Mhm."],
+        ["A", "Me lo conferma?"],
+      ],
+    ] as const) {
+      const said = [
+        ["V", "Buongiorno."],
+        ["A", "Buongiorno."],
+        ["V", old],
+        ...asked,
+        ["V", yes],
+      ] as const;
+      // Also if the review overlooks the yes, or relies on something said after it.
+      for (const picked of [[said.length - 1, 2], [2], [said.length, 2]]) {
+        const notes = quoted([...said, ["V", "Colazione dalle otto."]], picked[0]!, picked);
+        expect(notes).toContain(old);
+        expect(notes.indexOf("4702")).toBeGreaterThan(notes.indexOf(old));
+        expect(notes.indexOf(yes)).toBeGreaterThan(notes.indexOf("4702"));
+      }
+    }
   });
 
   test("a price that was corrected does not come back with the condition said beside it", () => {
@@ -531,14 +556,14 @@ describe("what an Italian venue said", () => {
     });
     expect(outcome.classification).toBe("confirmed");
     expect(outcome.missingAnswers).toEqual([]);
-    expect(outcome.notes).toContain(`Venue: “${old}” Later, Venue: “${corrected}”`);
+    expect(outcome.notes).toContain(`Venue: “${old} ${corrected}”`);
     expect(outcome.acceptedTermsSummary).toBeUndefined();
     const partial = outcomeOf([old, corrected], {
       verdict: "partial",
       evidence: 0,
       supportingTurns: [0, 1],
     });
-    expect(partial.notes).toContain(`Venue: “${old}” Later, Venue: “${corrected}”`);
+    expect(partial.notes).toContain(`Venue: “${old} ${corrected}”`);
     const alone = [
       outcome.facts,
       mergeAcceptedTerms(null, outcome, "it-IT"),

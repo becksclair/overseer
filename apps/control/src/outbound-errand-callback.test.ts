@@ -2496,13 +2496,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         events: said.map((text) => makeTurnEvent("UserTurnFinal", text)),
       });
       const [item] = orch.store.listInboxItems({ nowIso: new Date().toISOString() });
-      expect(item?.summary).toContain(said.at(-1)!);
-      expect(item?.summary.includes(said[0]!)).toBe(!asides.length);
-      // The inbox leaves out the start of the call, and says so.
-      if (asides.length)
-        expect(item?.summary).toContain(
-          `Earlier words are in the transcript. Venue: “${aside.trim()}”`,
-        );
+      expect(item?.summary).toContain(`Venue: “${said.map((text) => text.trim()).join(" ")}”`);
 
       const [pointer] = ledger.contextPointers.listPointers("owner");
       const { text: shown } = renderPointerIndex([pointer!], {

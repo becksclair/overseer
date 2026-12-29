@@ -20,6 +20,7 @@ import {
   voiceTurnLeg,
   callQuestionTurnId,
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
+  PHONE_INBOX_SUMMARY_MAX,
   REDACTED_PASSPHRASE_MARKER,
   resolveCallLanguage,
   phoneErrandPolicySchema,
@@ -96,7 +97,6 @@ import {
   conditionCandidates,
   extractTranscriptTurns,
   confirmedInterval,
-  LATER,
   jobTickets,
   mergeAcceptedTerms,
   statedFields,
@@ -1634,22 +1634,6 @@ function inboxDetail(outcome: OutboundCallOutcome): string {
   ]
     .filter(Boolean)
     .join(" ");
-}
-
-/**
- * The same for an Italian call. What does not fit is left out from the start of the quotes, so that no
- * price or time stands there without its correction, and only where both sides had finished.
- */
-function italianInboxDetail(outcome: OutboundCallOutcome, maxChars: number): string {
-  const detail = inboxDetail(outcome);
-  if (detail.length <= maxChars) return detail;
-  const [first = "", ...later] = detail.split(LATER);
-  const lead = first.slice(0, first.search(/(?:Venue|Assistant): “/u));
-  for (let from = 0; from < later.length; from += 1) {
-    const kept = `${lead}Earlier words are in the transcript. ${later.slice(from).join(LATER)}`;
-    if (kept.length <= maxChars) return kept;
-  }
-  return `${outcomeLabel(outcome)}. What was said is in the transcript.`;
 }
 
 function outcomeLabel(outcome: OutboundCallOutcome): string {
@@ -5687,7 +5671,8 @@ export class OutboundErrandOrchestrator {
         title: truncateChars(`${outcome.venueName} — ${outcome.classification}`, 160),
         summary:
           active.brief.targetLanguage === "it-IT"
-            ? italianInboxDetail(outcome, 1_100)
+            ? // Whole, because the end of a call can correct its start.
+              inboxDetail(outcome)
             : truncateChars(
                 agreed ? `${agreed} (${inboxDetail(outcome)})` : inboxDetail(outcome),
                 1_100,
@@ -7015,7 +7000,7 @@ export class OutboundErrandOrchestrator {
         ...(input.callSessionId ? { callSessionId: input.callSessionId } : {}),
         sessionId: errand.originatingSessionId,
         title: truncateChars(input.title, 160),
-        summary: truncateChars(input.summary, 1_200),
+        summary: truncateChars(input.summary, PHONE_INBOX_SUMMARY_MAX),
         lockScreenSummary: truncateChars(collapseWhitespace(input.lockScreenSummary), 160),
         ...(input.agreements ? { agreements: inboxEntries(input.agreements) } : {}),
         ...(input.openItems ? { openItems: inboxEntries(input.openItems) } : {}),
