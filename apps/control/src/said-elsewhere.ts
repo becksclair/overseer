@@ -1335,6 +1335,23 @@ export function readSaidElsewhere(
 }
 
 /**
+ * When the last request that was made in a session by then had its end, if that is later. A thread
+ * only knows when an answer began.
+ */
+const answeredBy = (database: Database, sessionId: string, until: string) =>
+  database
+    .query<{ at: string }, [string, string]>(`
+      SELECT max(?2, ifnull(max(ended.created_at), '')) AS at
+      FROM session_events ended INDEXED BY session_events_history
+      CROSS JOIN session_events e INDEXED BY session_events_task_projection
+        ON e.session_id = ended.session_id AND e.event_type = 'TaskAccepted'
+          AND ${EVENT_TASK("e")} = ${EVENT_TASK("ended")}
+      WHERE ended.session_id = ?1 AND ended.event_type IN (${HISTORY_EVENT_TYPES})
+        AND ended.created_at > ?2 AND e.created_at <= ?2
+    `)
+    .get(sessionId, until)!.at;
+
+/**
  * What stands beside a summary in a thread, for all that was said until then. A summary can leave
  * out any part of it, and nothing tells that again.
  */
@@ -1343,12 +1360,13 @@ export function describeCovered(
   threadId: string,
   until: Date,
   clock: Clock,
+  canPeek: (sessionId: string) => boolean,
 ): string | undefined {
-  const sessionId = threadId.slice(0, threadId.lastIndexOf("/"));
-  if (conversationOf(database, sessionId) === undefined) return;
+  const sessionId = threadId.slice(0, Math.max(0, threadId.lastIndexOf("/")));
+  if (conversationOf(database, sessionId) === undefined || !canPeek(sessionId)) return;
   // Nothing opens there while the conversation is kept out of memory.
   if (new MainConversation(database).isWithheld(sessionId)) return;
-  const to = until.toISOString();
+  const to = answeredBy(database, sessionId, until.toISOString());
   const handle = handleOf(new Date(0).toISOString(), to, { isAll: true });
   return `The summary may leave out some of what was said before ${clock.day(to)}, ${clock.time(to)} (${clock.zone}), or its exact words. With ${handle}, peek_context opens all of it: what the owner and you wrote to each other here, and what was said on other devices and on calls. It starts from the newest, and \`focus\` finds words in any of it.`;
 }
@@ -2125,10 +2143,12 @@ function readPage(
   const [, all, first, last, sequence, key] = HANDLE.exec(handle) ?? [];
   const conversationId = conversationOf(database, readerId);
   if (!first || !last || conversationId === undefined) return;
+  // A year of more than four digits does not sort as a text.
   const [from, to] = [first, last].map((time) => {
     const at = new Date(Number.parseInt(time, 36));
-    return Number.isNaN(at.getTime()) ? "" : at.toISOString();
-  }) as [string, string];
+    return at.getUTCFullYear() <= 9999 ? at.toISOString() : undefined;
+  });
+  if (!from || !to) return;
 
   const query = database.query<
     Pick<Leg, "sessionId" | "isPhone"> & { sequence: number; at: string; isOfOther: number },

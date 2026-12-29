@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, jest, setSystemTime, spyOn, test } from "bun:test";
 import { chmod, readFile, stat, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { until } from "@overseer/test-support";
@@ -925,6 +925,39 @@ describe("brain operator", () => {
       expect(firstKept()).not.toBe(first);
       await runPrompt(await reopen(), "last", "Go on");
       expect(told()).toEqual([firstKept()]);
+    });
+
+    test("can be found up to its last message, also if what follows was sent before that", async () => {
+      const covered: Date[] = [];
+      const { fixture, operator } = await opened({
+        compaction: { compactAtTokens: 400, backgroundTriggerTokens: 399, keepRecentTokens: 300 },
+        describeCovered: (_, end) => {
+          covered.push(end);
+          return undefined;
+        },
+      });
+      fixture.answer((text) =>
+        text.includes("Conversation turns to summarize:") ? "They read a page." : undefined,
+      );
+      const sentAt = Date.now();
+      let readAt = 0;
+      const { tools } = letters([]);
+      const invoke: OperatorToolBinding["invoke"] = async () => {
+        const added = { text: "And water the fern. ".repeat(20), delivery: "steer" as const };
+        await operator.dispatch(eligiblePrompt("added", added));
+        setSystemTime(sentAt + 60_000);
+        readAt = Date.now();
+        return { page: "herons ".repeat(300) };
+      };
+      try {
+        await askWith(operator, "page", "call:read_page {}", { tools, invoke });
+        await askWith(operator, "next", "Go on");
+      } finally {
+        setSystemTime();
+      }
+      expect(JSON.stringify(fixture.requests.at(-1))).not.toContain("herons");
+      expect(JSON.stringify(fixture.requests.at(-1))).toContain("water the fern");
+      expect(covered[0]!.getTime()).toBeGreaterThanOrEqual(readAt);
     });
 
     test("stays with a request that the daemon died on, before or during its run", async () => {
