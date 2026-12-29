@@ -334,12 +334,20 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   initialScratchpad?: Record<string, unknown>;
 };
 
+/** A draft in an app, with the call that takes it back if the app has one. */
+type SavedByWorker = {
+  id: string;
+  takesBack?: { tool: string; arguments: Record<string, unknown> };
+};
+
 export type PluginSubagentRuntime = {
   readonly systemPrompt: string;
   readonly binding: OperatorToolBinding;
   readonly namespaces: readonly string[];
   readonly loadedSkills: () => string[];
   pendingDrafts(): PendingDraft[];
+  /** Drafts that it saved and that still stand, for the worker itself. */
+  savedDrafts(): SavedByWorker[];
   /** Returns and clears any skill override activated during single-skill init for turn 1. */
   consumeInitSkillOverride(): SkillModelEffortOverride | undefined;
   /** Restores default execution state when a subagent turn ends, fails, or aborts. */
@@ -378,7 +386,7 @@ export async function createPluginSubagentRuntime(
   const restarting = Symbol("restarting");
   // Only a pending draft needs extra context. After a decision the card record speaks for
   // itself. Even an uncertain send must never turn back into a suggestion to send.
-  const drafts = new Map<string, PendingDraft>();
+  const drafts = new Map<string, PendingDraft & { saved?: SavedByWorker }>();
   let draftNumber = 0;
   let asking = new AbortController();
   /** Ends a question with its call, or with the worker's turn. */
@@ -906,7 +914,17 @@ export async function createPluginSubagentRuntime(
               if (state === "gone") return;
               const known = drafts.get(key);
               if (state === "saved") {
-                if (!known) drafts.set(key, { number: ++draftNumber, state });
+                const takesBack = draft.withdrawal && {
+                  tool: `${bindingForNs!.namespace}__${draft.withdrawal.tool}`,
+                  arguments: draft.withdrawal.arguments,
+                };
+                // Saved again, it can have another revision.
+                if (known?.state !== "open")
+                  drafts.set(key, {
+                    number: known?.number ?? ++draftNumber,
+                    state,
+                    saved: { id: draft.id, ...(takesBack && { takesBack }) },
+                  });
                 savedHere.add(key);
               } else if (known) {
                 requested = { key, number: known.number };
@@ -1229,7 +1247,8 @@ export async function createPluginSubagentRuntime(
     binding,
     namespaces: pendingNamespaces,
     loadedSkills: () => [...loadedSkillKeys],
-    pendingDrafts: () => [...drafts.values()],
+    pendingDrafts: () => [...drafts.values()].map(({ number, state }) => ({ number, state })),
+    savedDrafts: () => [...drafts.values()].flatMap(({ saved }) => saved ?? []),
     consumeInitSkillOverride() {
       const override = pendingInitSkillOverride;
       pendingInitSkillOverride = undefined;

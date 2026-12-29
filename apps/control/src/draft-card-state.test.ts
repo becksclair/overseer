@@ -432,6 +432,49 @@ async function typedDraft(away = false, send?: Promise<void>) {
   return { work, owner, finish: finish.resolve, filed: filed.promise, told, thread };
 }
 
+test("a worker stopped right after a save is told of the draft with the next words for it", async () => {
+  const { work, owner, finish } = await typedDraft(false);
+  finish();
+  const target = work.ledger.subagents.listForSession("desk")[0]!.agentId;
+  const given: string[] = [];
+  const saving = Promise.withResolvers<void>();
+  work.helpWith(async (tools, job, signal) => {
+    given.push(job);
+    if (given.length > 1) return "Done.";
+    await tools.invoke("codemode", { code: saveSecond }, { toolCallId: "second" });
+    saving.resolve();
+    // It is stopped before it has read what the plugin answered.
+    await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+    return "Never said.";
+  });
+  const words = (message: string, wait: boolean): Step => [
+    "send_input",
+    { target, message, interrupt: true, wait },
+  ];
+  await owner.say(
+    "other",
+    "Use the other words.",
+    [],
+    [
+      words("Use the other words.", false),
+      () => {
+        void saving.promise.then(work.keepBusy());
+        return ["list_plugins"];
+      },
+      words("Make it Friday.", true),
+      "answers",
+    ],
+  );
+  expect(given.at(-1)).toContain("Make it Friday.");
+  for (const text of [saved, offered])
+    expect(given.at(-1)).toContain(
+      JSON.stringify({
+        id: text,
+        takesBack: { tool: "messenger__confirm_draft", arguments: cancelling(text).arguments },
+      }),
+    );
+});
+
 test("typed chat gets changes to a filed draft as the card opens and closes", async () => {
   const send = Promise.withResolvers<void>();
   const { work, owner, finish, filed, told } = await typedDraft(false, send.promise);

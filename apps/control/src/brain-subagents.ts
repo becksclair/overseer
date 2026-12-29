@@ -678,6 +678,17 @@ function openCards(live: LiveSubagent | undefined) {
   return { named: asks(true), unnamed: asks(false), drafts };
 }
 
+/**
+ * The drafts that a worker saved and that still stand. A run that is stopped right after a save ends
+ * before the worker reads what the plugin answered, and it then saved a second draft beside the first.
+ */
+function stillSaved({ pluginRuntime }: LiveSubagent) {
+  const drafts = pluginRuntime?.savedDrafts() ?? [];
+  return drafts.length
+    ? `\n\nYou have saved these drafts, and nothing here has sent or withdrawn them since, each with the call that takes it back if its app has one: ${JSON.stringify(drafts)}. If a draft that you save now replaces one of them, withdraw that one, or the owner finds both.`
+    : "";
+}
+
 /** The job as the worker gets it, and what it may do without asking. */
 function asWorkerInput<T extends { message: string; owner_asked?: OwnerAsked | undefined }>(
   { owner_asked: asked, ...input }: T,
@@ -3179,7 +3190,8 @@ export class BrainSubagentCoordinator {
         withClick(input) +
           (draftStatus
             ? `\n\nEarlier card withdrawn before the owner answered.${draftStatus}`
-            : ""),
+            : "") +
+          stillSaved(live),
         {
           ...(project &&
             input.source_revision && { source: { project, revision: input.source_revision } }),

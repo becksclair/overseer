@@ -52,6 +52,14 @@ Declining a request to cancel a draft also leaves it saved.
 Once the send or cancellation proceeds, the saved status goes away, even with full access or
 if the outcome is unknown.
 
+A worker that gets further words for its job also gets, for each draft that it saved and that still
+stands, its ID and the call that takes it back. If its run was stopped right after the save, it never
+read the plugin's answer, and it would leave a second draft beside the first.
+
+On a call, each private request comes with the note that a reply saves nothing and that a draft of a
+message belongs in the app that would send it. Without that note, the Brain wrote the draft into its
+reply, and it was saved nowhere.
+
 Calls, typed chat and turns she takes to write to the owner all get the same version of a report.
 A change in a draft's state changes that version even if the worker has filed nothing new. A
 separate update announces a card opening or being answered, including on another device. After
