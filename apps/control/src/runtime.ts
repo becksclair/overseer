@@ -4144,7 +4144,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     options.openAiRealtime?.updateSessionInstructions?.(
       sessionId,
-      buildOwnerUnlockedHotSwapPrompt({ ownerPersona, locale }),
+      buildOwnerUnlockedHotSwapPrompt({
+        ownerPersona,
+        locale,
+        timeZone: options.phoneTimeZone,
+      }),
       { assistantName: ownerPersona.displayName, language: locale, withOpenWork: true },
     );
     const status = {

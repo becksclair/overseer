@@ -1478,7 +1478,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         expect(created.persona.language).toBe("en");
         expect(created.persona.assistantName).toBe("Kate (Public)");
         expect(created.persona.effectiveLiveInstructions).toContain(
-          "locked verification mode (`owner_locked`)",
+          "a private phone line that is still locked (`owner_locked`)",
         );
         expect(created.persona.effectiveLiveInstructions).toContain(
           "The ONLY tool permitted while locked is `end_phone_call`.",
@@ -1699,7 +1699,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       ownerPersona: "marta",
       locale: "es-ES",
       unlockVia: "recordVoiceTurn" as const,
-      lockedCopy: "modo de verificación bloqueado",
+      lockedCopy: "una línea telefónica privada que aún está bloqueada",
       unlockedCopy: "LA LÍNEA ESTÁ ABIERTA",
       assistantName: "Marta",
     },
@@ -1709,7 +1709,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       ownerPersona: "sky",
       locale: "en",
       unlockVia: "recordPhoneTurn" as const,
-      lockedCopy: "locked verification mode",
+      lockedCopy: "a private phone line that is still locked",
       unlockedCopy: "THE LINE IS OPEN",
       assistantName: "Kate",
     },
@@ -1790,9 +1790,9 @@ describe("Wave 1 phone end-to-end integration", () => {
             language: testCase.locale,
             withOpenWork: true,
           });
-          // Live reads it in parts of up to 1,600 bytes, and the first one says who they both are.
+          // Live reads it in parts of up to 1,600 characters, and the first one says who they both are.
           const [whoSheIs] = ownerPersona.raw.live.split("\n");
-          const firstPart = update.content.slice(0, 1_000);
+          const firstPart = update.content.slice(0, 1_600);
           expect(firstPart).toContain(whoSheIs!);
           expect(firstPart).toContain("Bex");
 
