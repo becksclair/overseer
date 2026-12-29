@@ -4107,6 +4107,11 @@ export type JobJudge = (
      * and only what they said next can show that they took it in.
      */
     call?: readonly CallTurn[];
+    /**
+     * Some of it she said before the work began, from what she knew. They can have had her check that
+     * since, which only `call` shows.
+     */
+    answeredBefore?: boolean;
     /** The local time when they handed it over, in words. Without it, "this evening" has no date. */
     askedAt?: string;
     /** They said it aloud, and a laugh or a remark can be taken for a job then. */
@@ -4174,6 +4179,8 @@ alone: If they read their request and this part and nothing else, would they kno
 const CALL_INSTRUCTIONS = `
 
 call: All that either of them said since the user asked, in order. What the user asked for in their own words they know, such as what a reminder is about, its day or its hour. What they do not know from asking is that it was done, so the evidence needs her words that say it is, in any words: that it is set, noted, in or moved, that she will remind them then, or that hour as settled between them. Then they know the part, and lacks stays empty. Where talked_over is set, the user talked or laughed as well while she said it, so they may have missed it, and she_said leaves it out. Such a turn is evidence too if what the user says next shows that they were with her: they thank her, agree, or take up what she said in that turn. It is none if they ask again, show that they lost it, or only go on with their own story. Copy her words from it into evidence then, and theirs.`;
+const CHECKED_INSTRUCTIONS = `
+The user can also doubt what she told them, or ask her to check it, to look again or to make sure. Then they want to know what comes of that, and what she had said before no longer tells them, even if the part says the very same. Only what was said after they asked for it can be evidence for the part then: heard is no if nothing there tells it. That they ask her to check another matter changes nothing about this one.`;
 const turnForJudge = (
   { role, text, isTalkedOver, isGoodbye, isAfterGoodbye }: Exclude<CallStep, { cameIn: unknown }>,
   name = role === "user" ? "user" : "she",
@@ -4219,6 +4226,7 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
       asked,
       askedAt,
       call,
+      answeredBefore = false,
       isSpoken = false,
       callPlaced,
       isOutcome = false,
@@ -4266,7 +4274,10 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
         {
           model: JOB_JUDGE_MODEL,
           effort: "medium",
-          instructions: JOB_JUDGE_INSTRUCTIONS + (call ? CALL_INSTRUCTIONS : ""),
+          instructions:
+            JOB_JUDGE_INSTRUCTIONS +
+            (call ? CALL_INSTRUCTIONS : "") +
+            (call && answeredBefore ? CHECKED_INSTRUCTIONS : ""),
           input: {
             request,
             ...(askedAt && { asked_at: askedAt }),

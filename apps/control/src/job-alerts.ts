@@ -215,12 +215,26 @@ const talkOf = (
   const of = (role: CallTurn["role"]) => call.filter((turn) => turn.role === role);
   const said = of("assistant");
   const heard = textsOf(said.filter(({ isTalkedOver }) => !isTalkedOver));
+  const answeredBefore = said.some(({ isBefore }) => isBefore);
   return {
     said: read ? [...heard, read] : heard,
     asked: isTheirsToo ? textsOf(of("user")) : [],
-    // Only the order shows whether they took in what they talked over.
-    ...((isTheirsToo ? heard.length < said.length : said.length > 0) && { call }),
+    // Only the order shows whether they took in what they talked over, or had her check what she
+    // told them at first.
+    ...((isTheirsToo ? heard.length < said.length || answeredBefore : said.length > 0) && { call }),
+    ...(answeredBefore && { answeredBefore }),
   };
+};
+/** The turns in which they asked for a job on a call, and where the record has that it was taken. */
+type SpokenRequest = { turns: readonly string[]; sequence: number };
+/** Whether this was said after all of these turns, going by the clock of their connection. */
+const isSaidAfter = (eventId: string, turns: readonly string[]) => {
+  const leg = voiceTurnLeg(eventId);
+  return (
+    leg !== undefined &&
+    turns.length > 0 &&
+    turns.every((turn) => voiceTurnLeg(turn) === leg && startOf(turn) < startOf(eventId))
+  );
 };
 const joined = (texts: readonly (string | false | undefined)[]) =>
   texts.filter(Boolean).join("\n\n");
@@ -630,13 +644,14 @@ export class JobAlerts {
     const cleared = readCleared(this.#database, sessionId);
     const knownAt = this.options.outcomeKnownAt(sessionId, key);
     const isOutcome = knownAt !== undefined;
+    const spokenRequest = this.#spokenRequest(row, commandId);
     /**
      * The words that can have told them something. What came of an approval counts from when that was
      * known. What a worker found counts from when it came in at `cameAt`, also if that was earlier.
      */
     const readWords = (cameAt?: number) => {
       const isBefore = cameAt !== undefined && knownAt !== undefined && cameAt < knownAt;
-      const from = { cameAt, knownAt: isBefore ? undefined : knownAt };
+      const from = { cameAt, knownAt: isBefore ? undefined : knownAt, spokenRequest };
       return {
         said: this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared, from),
         asked: this.#saidSince(sessionId, since, "UserTurnFinal", cleared, from),
@@ -650,7 +665,8 @@ export class JobAlerts {
     /** What was found out before a Reset no longer counts, so this starts over after one. */
     const isOutdated = () => wasReadable && !isTaskReadable();
     let goodbyes: Promise<Goodbye[]> | undefined;
-    const readGoodbyes = () => (goodbyes ??= this.#goodbyes(sessionId, since, commandId));
+    const readGoodbyes = () =>
+      (goodbyes ??= this.#goodbyes(sessionId, since, commandId, spokenRequest));
     const reading = {
       readLate: async () => lateOf(await readGoodbyes()),
       onError: this.options.onError,
@@ -835,8 +851,8 @@ export class JobAlerts {
             open,
             this.#inOrder(
               sessionId,
-              this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared),
-              this.#saidSince(sessionId, since, "UserTurnFinal", cleared),
+              this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared, { spokenRequest }),
+              this.#saidSince(sessionId, since, "UserTurnFinal", cleared, { spokenRequest }),
             ),
             { readGoodbyes, answerId: terminal.eventId, commandId },
           )
@@ -854,7 +870,7 @@ export class JobAlerts {
       // What they have read of the answer, or are about to be told, can say it as well. What only
       // waits in the inbox tells them nothing yet, and neither does a sentence that is left out.
       joined([wasRead() && answer, ...(isDoubtful() ? [] : open.map(wordsOf))]),
-      { ...reading, cleared, isReadable },
+      { ...reading, cleared, spokenRequest, isReadable },
       commandId,
     );
     if (isTooEarly()) return;
@@ -1227,7 +1243,12 @@ export class JobAlerts {
   }
 
   /** Each call since then on which she said something, and where they took their leave on it. */
-  async #goodbyes(sessionId: string, at: string, commandId: string): Promise<Goodbye[]> {
+  async #goodbyes(
+    sessionId: string,
+    at: string,
+    commandId: string,
+    spokenRequest?: SpokenRequest,
+  ): Promise<Goodbye[]> {
     const cleared = readCleared(this.#database, sessionId);
     const calls: OneCall[] = [];
     for (const { eventId, sequence } of this.#saidSince(
@@ -1235,6 +1256,7 @@ export class JobAlerts {
       at,
       "AssistantTurnFinal",
       cleared,
+      { spokenRequest },
     ))
       if (!calls.some(({ legs }) => legs.has(voiceTurnLeg(eventId))))
         calls.push(this.#callOf(sessionId, eventId, sequence));
@@ -1397,8 +1419,9 @@ export class JobAlerts {
     goodbyes: readonly Goodbye[],
   ): Pick<Parameters<EntryJudges["toldWrong"]>[0], "call" | "neverCameIn" | "orderUnknown"> {
     const known = this.#turnTimes.get(sessionId);
-    // This was not running all that time, and nobody else kept what came in.
-    const isLost = turns.some(({ eventId }) => !known?.has(eventId));
+    // This was not running all that time, and nobody else kept what came in. Before the work began
+    // nothing of it could.
+    const isLost = turns.some(({ eventId, isBefore }) => !isBefore && !known?.has(eventId));
     const placeOf = (id: string): number | "never" | "unknown" => {
       const came = this.#arrivals.get(id);
       if (!came) return isLost ? "unknown" : "never";
@@ -1472,8 +1495,9 @@ export class JobAlerts {
     read: string,
     {
       cleared,
+      spokenRequest,
       ...reading
-    }: { cleared: Cleared } & Pick<
+    }: { cleared: Cleared; spokenRequest: SpokenRequest | undefined } & Pick<
       Parameters<typeof readHeard>[0],
       "isReadable" | "readLate" | "onError"
     >,
@@ -1486,8 +1510,8 @@ export class JobAlerts {
       count: parts.length,
       isFound: (index) => (parts[index]!.saved as Saved).isHeard === true,
       // No approval was needed for them, so she can have told them at any time.
-      said: this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared),
-      asked: this.#saidSince(sessionId, since, "UserTurnFinal", cleared),
+      said: this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared, { spokenRequest }),
+      asked: this.#saidSince(sessionId, since, "UserTurnFinal", cleared, { spokenRequest }),
       read: (hers, theirs) =>
         hers.length || read
           ? this.#judgeTalk(
@@ -1803,9 +1827,23 @@ export class JobAlerts {
   }
 
   /**
+   * How they asked for it on a call, where she can answer from what she knows before the work begins.
+   * Once something of it was told, only what came later is left to tell, and nothing from before the
+   * work can tell that.
+   */
+  #spokenRequest({ told_at }: JobRow, commandId: string): SpokenRequest | undefined {
+    const { ledger } = this.options;
+    if (told_at !== null) return;
+    const turns = ledger.heardOnCall(commandId)?.turns;
+    const accepted = ledger.findSessionEventById(`accepted:${commandId}`);
+    return turns && accepted && { turns, sequence: accepted.sequence };
+  }
+
+  /**
    * What either of them said on calls of this conversation since then, for a judge to read. With
    * `knownAt`, only what began once that was known. With `from`, also what stands on record from
-   * there on.
+   * there on. With `spokenRequest`, also what was said between that and the start of
+   * the work.
    */
   #saidSince(
     sessionId: string,
@@ -1816,25 +1854,36 @@ export class JobAlerts {
       knownAt,
       cameAt,
       from,
-    }: { knownAt?: number | undefined; cameAt?: number | undefined; from?: number } = {},
+      spokenRequest,
+    }: {
+      knownAt?: number | undefined;
+      cameAt?: number | undefined;
+      from?: number;
+      spokenRequest?: SpokenRequest | undefined;
+    } = {},
   ): Turn[] {
     const times = this.#turnTimes.get(sessionId);
+    const { turns = [], sequence: takenAt = 0 } = spokenRequest ?? {};
     return this.#database
       .query<
         Omit<Turn, "isTalkedOver"> & { isTalkedOver: 0 | 1 },
-        [string, string, string, number | null]
+        [string, string, string, number | null, string | null]
       >(
         `SELECT event_id AS eventId, sequence, created_at AS createdAt,
            envelope_json->>'$.payload.text' AS text,
            envelope_json->>'$.payload.spokenOver' IS TRUE AS isTalkedOver
          FROM session_events
-         WHERE session_id = ? AND event_type = ? AND (created_at >= ? OR sequence >= ?)
+         WHERE session_id = ?1 AND event_type = ?2 AND (created_at >= ?3 OR sequence >= ?4
+             OR (event_id > 'voice:' || ?5 || ':' AND event_id < 'voice:' || ?5 || ';'))
            AND envelope_json->>'$.source' = 'openai'
            AND envelope_json->>'$.ingestionPolicy' IS NOT 'exclude'
          ORDER BY sequence`,
       )
-      .all(sessionId, turn, at, from ?? null)
+      .all(sessionId, turn, at, from ?? null, voiceTurnLeg(turns[0] ?? "") ?? null)
       .flatMap((said) => {
+        const isBefore = said.sequence < takenAt;
+        const isSince = said.createdAt >= at || said.sequence >= (from ?? Infinity);
+        if ((isBefore || !isSince) && !isSaidAfter(said.eventId, turns)) return [];
         if (cleared.hides(said)) return [];
         const { beganAt = -Infinity, heardFrom = -Infinity } = times?.get(said.eventId) ?? {};
         if (knownAt !== undefined && heardFrom < knownAt) return [];
@@ -1846,6 +1895,7 @@ export class JobAlerts {
           createdAt: said.createdAt,
           text: isHidden ? REPLY_NOT_SHOWN : said.text,
           isTalkedOver: said.isTalkedOver === 1,
+          isBefore,
         };
       });
   }

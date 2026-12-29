@@ -17,7 +17,11 @@ const TOLD: Read = { evidence: "the Alba wins", heard: "yes" };
 
 /** What the model reads of each part. Without a word it asks nothing and can be understood alone. */
 function reading(...reads: Read[]) {
-  const asked: { input: { content: { text: string }[] }[]; text: { format: unknown } }[] = [];
+  const asked: {
+    instructions: string;
+    input: { content: { text: string }[] }[];
+    text: { format: unknown };
+  }[] = [];
   const fetcher = (async (_url, init) => {
     asked.push(JSON.parse(String(init?.body)));
     const text = JSON.stringify(
@@ -77,6 +81,23 @@ test.each([
       { user: "Lovely, thanks" },
     ],
   });
+});
+
+/** They can have had her check what she told them at first, and nothing but the order shows it. */
+test("is told what a check means only where she answered before the work began", async () => {
+  const { judge, asked } = reading({}, {});
+  const call = [
+    { role: "assistant" as const, text: "The Alba, ninety-two." },
+    { role: "user" as const, text: "Check that, would you?" },
+  ];
+  await judge({ ...job, answeredBefore: true });
+  await judge({ ...job, call });
+  await judge({ ...job, call, answeredBefore: true });
+  // Each is read twice.
+  const [alone, , inOrder, , before] = asked.map(({ instructions }) => instructions);
+  expect(inOrder!.startsWith(alone!)).toBe(true);
+  expect(before!.startsWith(inOrder!)).toBe(true);
+  expect(before!.slice(inOrder!.length)).toContain("ask her to check it");
 });
 
 /** What stands only in their own request shows nothing of what came of it. */

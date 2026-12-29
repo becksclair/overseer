@@ -666,7 +666,11 @@ start whether the screen is locked, and again each time it needs to know, until 
 owner unlocks it. It may have missed the unlock, and a Mac that slept without a lock screen counts as
 locked and reports none. Without an answer within five seconds the screen counts as not locked. If no app reports it, a judge compares the result with what was said
 on the call, part by part, because one that gives the outcome can stand beside a friend's message that
-she never got to. A part is settled only if the judge can quote the words from which they know it, and
+she never got to. That starts at the words in which they asked, and not when the work began, because she
+can answer at once from what she knows (`#spokenRequest`). They can then have her check it, and want to
+know what comes of that also if it is the same. So what she said before the words of the request itself
+is left out, and where they asked for the check while the work went on, the judge gets the order.
+A part is settled only if the judge can quote the words from which they know it, and
 the quote is found in what was said. It first names what the quote by itself leaves out of the part, so
 a promise to look does not count for what was found. It reads all of it twice. A part closes only if both
 readings agree that it was told. If they differ on all that is open, that waits in the inbox and alerts

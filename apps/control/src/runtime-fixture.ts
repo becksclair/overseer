@@ -928,6 +928,14 @@ export const operatorFail = (operator: FakeOperator, eventId: string, message = 
 export const operatorFinish = (operator: FakeOperator, eventId: string) =>
   operator.emit({ kind: "completed", eventId, threadId: operator.target.threadId });
 
+export type SpokenBefore = {
+  role: "user" | "assistant";
+  text: string;
+  startMs: number;
+  spokenOver?: true;
+  isRequest?: true;
+};
+
 /** A voice session with one delegated task running on the fake operator. */
 export async function voiceTask(
   operator: FakeOperator,
@@ -936,6 +944,8 @@ export async function voiceTask(
   start: Record<string, unknown> = {},
   /** Names the app that connects, for requests that have to come from the same one. */
   clientId?: string,
+  /** What was said on the call before the job was handed over. They made the request in `isRequest`. */
+  before: readonly SpokenBefore[] = [],
 ) {
   const openAiRealtime = new FakeOpenAiRealtime();
   const operators = options.operators ?? managerFor(operator);
@@ -974,10 +984,18 @@ export async function voiceTask(
     providerSessionId: "rtc_voice_1",
     providerCallId: "delegate-call",
   };
+  const { voiceSessionId, providerSessionId } = voiceCall;
+  for (const { isRequest: _, ...turn } of before)
+    runtime.recordVoiceTurn({ voiceSessionId, providerSessionId, sources: [], ...turn });
   await runtime.handleOpenAiFunctionCall({
     ...voiceCall,
     name: "delegate_to_operator",
     instruction: "Count the files and name the branch",
+    ...(before.length && {
+      said: before.flatMap(({ isRequest, role, startMs }) =>
+        isRequest ? [{ providerSessionId, role, startMs }] : [],
+      ),
+    }),
   });
   await until(() => operator.actions.length === 1);
   const types = () => runtime.ledger.replay("voice-1", 0).events.map(({ type }) => type);

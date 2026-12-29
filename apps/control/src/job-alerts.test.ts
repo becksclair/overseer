@@ -10,7 +10,7 @@ import {
   type PhoneInboxItem,
   voiceTurnId,
 } from "@overseer/protocol";
-import type { EntryJudges, JobJudge } from "@overseer/provider-openai";
+import { createJobJudge, type EntryJudges, type JobJudge } from "@overseer/provider-openai";
 import { JobAlerts, type JobWorkers } from "./job-alerts.ts";
 import { saveJobItem } from "./job-items.ts";
 import type { SavedThing } from "./done-so-far.ts";
@@ -41,6 +41,7 @@ import {
   operatorReply,
   resetCommand,
   runtimeDatabasePath,
+  type SpokenBefore,
   taskCommand,
   voiceTask,
 } from "./runtime-fixture.ts";
@@ -64,20 +65,28 @@ const open = (ledger: Ledger) =>
 async function delegated(
   verdict: (input: Judged) => Partial<Verdict> = () => ({}),
   options: Partial<OperatorRuntimeOptions> = {},
+  before?: readonly SpokenBefore[],
 ) {
   const operator = new FakeOperator();
   const operators = managerFor(operator);
   const judged: Judged[] = [];
-  const job = await voiceTask(operator, {
-    operators,
-    judgeJob: async (input) => {
-      judged.push(input);
-      return { told: false, stands: "done", ...verdict(input) };
+  const job = await voiceTask(
+    operator,
+    {
+      operators,
+      judgeJob: async (input) => {
+        judged.push(input);
+        return { told: false, stands: "done", ...verdict(input) };
+      },
+      judgeEntry: NO_GOODBYE,
+      jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0 },
+      ...options,
     },
-    judgeEntry: NO_GOODBYE,
-    jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0 },
-    ...options,
-  });
+    undefined,
+    {},
+    undefined,
+    before,
+  );
   cleanups.push(job.close);
   const { runtime, session, inbox } = job;
   const taskId = runtime.ledger
@@ -1953,6 +1962,211 @@ async function watchEnds(ledger: Ledger, alerts: JobAlerts, outcome: string) {
 const isNoraHeard = (part: string, said: string) => part === NORA && said.includes("Nora says");
 
 /** As five recorded calls ended, on which the inbox contradicted itself or lacked something. */
+/** The real judge, for whom a model quotes these words. */
+const quotes = (evidence: string, heard = "yes") =>
+  createJobJudge({
+    apiKey: "fixture",
+    fetch: (async () => {
+      const part = { evidence, lacks: "", heard, asks: "no", alone: "yes" };
+      const text = JSON.stringify({ part_1: part });
+      const output = [{ content: [{ type: "output_text", text }] }];
+      return Response.json({ status: "completed", output });
+    }) as unknown as typeof fetch,
+  });
+
+/** She can know the answer herself, and gives it before the work on it has begun. */
+describe("what she told them right as they asked", () => {
+  const LEFT = "It finishes at two in the afternoon";
+  const DONE = "Yes, it’s in your calendar until two this afternoon. Go on, he tends to stop at…?";
+  type Said = readonly [who: "they" | "she" | "over", text: string];
+  const REQUEST = [
+    "they",
+    "Perfect. And once you have dealt with that draft, um .what time is the pottery market outing uh down to finish in my calendar I just remembered Dev tends to stop",
+  ] as const;
+  const THANKS = [
+    "they",
+    "Oh okay, two o'clock Okay, thank you, that's really good to know. I just um I just know Dev tends to stop at every table on the way out, so we might be a bit late Okay, I— just Mhmh",
+  ] as const;
+
+  const turnOf = ([who, text]: Said, index: number) => ({
+    role: who === "they" ? ("user" as const) : ("assistant" as const),
+    text,
+    startMs: 1_000 * (index + 1),
+    ...(who === "over" && { spokenOver: true as const }),
+  });
+  /** What is left of it in the inbox. `requests` are the places of the turns in which they asked. */
+  async function after({
+    before,
+    requests = [0],
+    since = [],
+    result = DONE,
+    judge = () => ({}),
+    entry,
+  }: {
+    before: readonly Said[];
+    requests?: readonly number[];
+    since?: readonly Said[];
+    result?: string;
+    judge?: JobJudge | ((input: Judged) => Partial<Verdict>);
+    entry?: Partial<EntryJudges>;
+  }) {
+    const judged: Judged[] = [];
+    const job = await delegated(
+      undefined,
+      {
+        judgeJob: async (input) => {
+          judged.push(input);
+          return { told: false, stands: "done", ...(await judge(input)) };
+        },
+        judgeEntry: { ...NO_GOODBYE, ...entry },
+      },
+      before.map((said, index) => ({
+        ...turnOf(said, index),
+        ...(requests.includes(index) && { isRequest: true }),
+      })),
+    );
+    for (const { text, startMs, role, ...more } of since.map((said, index) =>
+      turnOf(said, before.length + index),
+    ))
+      job.says(text, startMs, role, more);
+    operatorReply(job.operator, "reply", result);
+    operatorFinish(job.operator, "done");
+    await until(() => job.types().includes("TaskCompleted"));
+    await job.hangUp();
+    await job.settled();
+    return { items: jobs(job.runtime.ledger), judged };
+  }
+
+  test("is no news, though she only said it again while they spoke as well", async () => {
+    const { items, judged } = await after({
+      before: [REQUEST, ["she", LEFT]],
+      since: [
+        ["they", "Oh, sorry. He just tends to stop at"],
+        ["over", "Two o’clock, yeah."],
+        THANKS,
+      ],
+      judge: quotes(`${LEFT}…Oh okay, two o'clock`),
+    });
+    expect(items).toEqual([]);
+    expect(judged).toMatchObject([
+      {
+        said: [LEFT],
+        call: [
+          { role: "assistant", text: LEFT, isTalkedOver: false },
+          { role: "user" },
+          { role: "assistant", isTalkedOver: true },
+          { role: "user", text: THANKS[1] },
+        ],
+        answeredBefore: true,
+      },
+    ]);
+  });
+
+  test("leaves what it did not say", async () => {
+    const result = `${DONE}\n\nThe hall itself closes at a quarter past.`;
+    const { items } = await after({
+      before: [REQUEST, ["she", LEFT]],
+      since: [THANKS],
+      result,
+      judge: quotes(LEFT, "partly"),
+    });
+    expect(items).toMatchObject([{ summary: result, state: "unread", priority: "high" }]);
+  });
+
+  test("does not count if they talked over it and never took it up", async () => {
+    const { items, judged } = await after({
+      before: [REQUEST, ["over", LEFT]],
+      since: [["they", "Hang on, the box is slipping. I have to go."]],
+      judge: quotes(LEFT),
+    });
+    expect(items).toMatchObject([{ summary: DONE, state: "unread" }]);
+    expect(judged[0]).toMatchObject({ said: [] });
+  });
+
+  test("does not count after their goodbye", async () => {
+    const { items } = await after({
+      before: [REQUEST, ["they", "Bye!"], ["she", LEFT]],
+      judge: quotes(LEFT),
+      entry: { farewell: async (turns) => turns.findIndex(({ text }) => text === "Bye!") },
+    });
+    expect(items).toMatchObject([{ summary: DONE, state: "unread" }]);
+  });
+
+  test("is put right if it was wrong", async () => {
+    const wrong = "It finishes at three";
+    const compared: Parameters<EntryJudges["toldWrong"]>[0][] = [];
+    const { items } = await after({
+      before: [REQUEST, ["she", wrong]],
+      since: [["they", "Three, lovely, thank you"]],
+      judge: quotes("", "no"),
+      entry: {
+        toldWrong: async (input) => {
+          compared.push(input);
+          return [0];
+        },
+      },
+    });
+    expect(items).toMatchObject([{ summary: expect.stringContaining(DONE), priority: "critical" }]);
+    expect(compared).toMatchObject([
+      { call: [{ text: wrong }, { role: "user" }], neverCameIn: [0], orderUnknown: [] },
+    ]);
+  });
+
+  /** They want to know what comes of the check, also if it finds the same. */
+  describe("and then they had her check it", () => {
+    const CHECK = ["they", "Can you check that again?"] as const;
+    test.each([
+      ["of its own", [2]],
+      ["with the one before", [0, 2]],
+    ])("as a request %s", async (_, requests) => {
+      const { items, judged } = await after({
+        before: [REQUEST, ["she", LEFT], CHECK],
+        requests,
+        judge: ({ said }: Judged) => ({ told: said.includes(LEFT) }),
+      });
+      expect(judged).toMatchObject([{ said: [] }]);
+      expect(items).toMatchObject([{ summary: DONE, state: "unread", priority: "high" }]);
+    });
+
+    test("while the work on it went on, which only the order shows", async () => {
+      const { items, judged } = await after({
+        before: [REQUEST, ["she", LEFT]],
+        since: [CHECK, ["she", "Sure."]],
+        judge: quotes("", "no"),
+      });
+      expect(judged).toMatchObject([
+        {
+          call: [LEFT, CHECK[1], "Sure."].map((text) => ({ text })),
+          answeredBefore: true,
+        },
+      ]);
+      expect(items).toMatchObject([{ summary: DONE, state: "unread", priority: "high" }]);
+    });
+  });
+
+  test("tells nothing of what came once the job had been told", async () => {
+    const job = await delegated(undefined, {}, [
+      { ...turnOf(REQUEST, 0), isRequest: true },
+      turnOf(["she", LEFT], 1),
+    ]);
+    await job.hangUp();
+    await job.finish();
+    await job.settled();
+    expect(job.judged).toMatchObject([{ said: [LEFT] }]);
+    const { ledger, taskId, workers, alerts, about } = withWorkers(job, () => false);
+    // One of its workers is given more to do.
+    ledger.database.run("DELETE FROM job_alerts");
+    const goOn = alerts.goesOn("voice-1", taskId);
+    alerts.saved(taskId, RULE);
+    Object.assign(about, { told: true });
+    workers.running = false;
+    goOn();
+    await until(() => open(ledger) === 0);
+    // Perhaps heard would be there too, but alert nobody.
+    expect(jobs(ledger)).toMatchObject([{ summary: `You have: ${RULE.text}`, priority: "high" }]);
+  });
+});
+
 describe("what the inbox keeps of a job after the call", () => {
   test("not that she still looked for what a later reply brought", async () => {
     const set = "I’ve set a reminder to order the basil for six this evening.";
