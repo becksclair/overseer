@@ -14017,9 +14017,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             return retained?.status === "completed";
           }
         : undefined,
-      readSessionEvents: (phoneSessionId, only) => {
+      readSessionEvents: (phoneSessionId, call) => {
         try {
-          const callId = only?.ofErrand && ledger.phoneErrands.errandCall(phoneSessionId)?.callId;
+          if (call === "current") {
+            const connection = openAiConnections.get(phoneSessionId);
+            return connection ? saidOnCall(ledger, phoneSessionId, callIdForUsage(connection)) : [];
+          }
+          const callId = ledger.phoneErrands.errandCall(phoneSessionId)?.callId;
           return callId
             ? saidOnCall(ledger, phoneSessionId, callId)
             : ledger.replay(phoneSessionId, 0).events;
