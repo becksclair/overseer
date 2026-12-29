@@ -378,7 +378,11 @@ describe("external phone runtime integration", () => {
         isPhoneCallSession: () => phone,
         canPeekContext: () => true,
         ownerWeb: () => web.binding,
-        showFiles: unavailable,
+        showFiles: async ({ onLine }, shown) => ({
+          kind: "untrusted",
+          source: "local-files",
+          data: { shown: [...shown], onScreen: !onLine },
+        }),
         t3Watcher: new T3ThreadWatcher({
           inspector: {
             listThreads: async () => ({ threads: [], nextCursor: null }),
@@ -440,8 +444,7 @@ describe("external phone runtime integration", () => {
           }),
         ).toMatchObject({ kind: "untrusted", data: { ok: true } });
         expect(await use("show_in_conversation", { files: ["/tmp/gallery.png"] })).toMatchObject({
-          kind: "denied",
-          reason: expect.stringContaining("Describe"),
+          data: { shown: ["/tmp/gallery.png"], onScreen: false },
         });
         await use("public_web_search");
         expect(web.invocations).toEqual(["public_web_search"]);

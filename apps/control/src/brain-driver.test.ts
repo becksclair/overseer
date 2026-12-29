@@ -193,7 +193,7 @@ describe("brain driver", () => {
   });
 
   test.each(
-    (["android", "invalid", "handoff"] as const).flatMap((scenario) =>
+    (["invalid", "handoff"] as const).flatMap((scenario) =>
       (
         [
           ["get_current_model", "current-model", DEFAULT_BRAIN_MODEL],
@@ -202,13 +202,8 @@ describe("brain driver", () => {
       ).map(([tool, source, secret]) => [tool, scenario, source, secret] as const),
     ),
   )("%s denies a forced or stale call (%s)", async (tool, scenario, source, secret) => {
-    const deviceId = crypto.randomUUID();
-    const owner = scenario === "android" ? "android" : "desktop";
-    const { fixture, openLedger, start } = await daemonParts(() =>
-      owner === "android" ? { kind: "device", deviceId } : { kind: "admin" },
-    );
+    const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
     const ledger = openLedger("brain");
-    if (owner === "android") enrollPhone(ledger, deviceId);
     const { portableRead, invocations } = collidingPortable(tool);
     const reached = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
@@ -243,15 +238,12 @@ describe("brain driver", () => {
     const socket = await connect(
       runtime.port!,
       "forced",
-      { type: "start", owner },
-      owner === "android" ? `android:${deviceId}` : "original",
+      { type: "start", owner: "desktop" },
+      "original",
     );
     try {
       const args = scenario === "invalid" ? '{"model":"forged"}' : "{}";
-      socket.send({
-        ...task("forced", socket.epoch, "read", `call:${tool} ${args}`),
-        source: owner,
-      });
+      socket.send(task("forced", socket.epoch, "read", `call:${tool} ${args}`));
       if (scenario === "handoff") {
         await reached.promise;
         runtime.appendEvent("forced", socket.epoch, {
@@ -264,9 +256,7 @@ describe("brain driver", () => {
         release.resolve();
       }
       await until(() => outcomes(ledger, "forced").length === 1);
-      expect(fixture.requests[0]!.tools.filter((t) => t === tool)).toHaveLength(
-        owner === "desktop" ? 1 : 0,
-      );
+      expect(fixture.requests[0]!.tools.filter((t) => t === tool)).toHaveLength(1);
       expect(fixture.requests[1]!.toolOutputs).toHaveLength(1);
       const output = fixture.requests[1]!.toolOutputs[0]!;
       expect(output).not.toContain(source);
@@ -979,7 +969,7 @@ describe("brain driver", () => {
         return;
       }
       const offered = fixture.requests[0]!.tools.filter((tool) => tool === name);
-      const sent = scenario === "admin" || scenario === "trashed" || scenario === "repick";
+      const sent = ["admin", "ordinary", "trashed", "repick"].includes(scenario);
       const acquired = sent || scenario === "reconnect";
       expect(offered).toEqual(acquired || scenario === "invalid" ? [name] : []);
       expect(tokens).toBe(acquired ? 1 : 0);
@@ -1000,11 +990,15 @@ describe("brain driver", () => {
         control.send(task(sessionId, control.epoch, "follow-up", "Check the selected Doc again"));
         await until(() => outcomes(ledger, sessionId).length === 2);
         expect(outcomes(ledger, sessionId)[1]?.type).toBe("TaskCompleted");
+        // This fixture's read belongs to the first request alone.
         expect(fixture.requests[next]!.tools).not.toContain(name);
         expect([tokens, requests]).toEqual([1, 1]);
+      } else if (scenario === "ordinary") {
+        // The owner's own words are enough, without a lookup chosen in the app.
+        expect(JSON.stringify(fixture.requests)).toContain(modifiedTime);
       } else {
         expect(JSON.stringify(fixture.requests)).not.toContain(modifiedTime);
-        if (scenario !== "ordinary") expect(captured(ledger, sessionId)).toEqual([]);
+        expect(captured(ledger, sessionId)).toEqual([]);
       }
       expect(invocations()).toBe(0);
       expect(t3.created).toEqual([]);
@@ -1443,7 +1437,7 @@ describe("brain driver", () => {
       );
       const read = {
         bind: (_expected: typeof scope, isAuthorized: () => boolean, prefix?: string) => {
-          if (!prefix) throw new Error("An ordinary task must never bind Contacts");
+          if (!prefix) throw new Error("Contacts needs a name");
           return adapter.bind(prefix, isAuthorized);
         },
       };
@@ -1529,7 +1523,8 @@ describe("brain driver", () => {
         );
         await until(() => outcomes(ledger, sessionId).length === 1);
         const offered = fixture.requests[0]!.tools.filter((tool) => tool === name);
-        expect(offered).toEqual(sent ? [name] : []);
+        expect(offered).toEqual(scenario === "absent" ? [] : [name]);
+        // Without a name to look for, nothing is asked.
         expect(tokens).toBe(sent ? 1 : 0);
         expect(requests).toHaveLength(sent ? 2 : 0);
         if (sent) {
@@ -1592,7 +1587,6 @@ describe("brain driver", () => {
           await until(() => outcomes(reopened, sessionId).length === turn + 1);
           expect(outcomes(reopened, sessionId).at(-1)?.type).toBe("TaskCompleted");
           const request = fixture.requests.at(-1)!;
-          expect(request.tools).not.toContain(name);
           expect(request.toolOutputs).toEqual([standsFor(prior)]);
           expect(captured(reopened, sessionId)).not.toContainEqual(
             expect.objectContaining({ text: expect.stringContaining("Ada Fixture") }),
@@ -3829,12 +3823,12 @@ describe("brain driver", () => {
           content: "Session summary for the call.",
         }),
       ]);
-      // The spoken run continues the same brain context, offered read-only tools only.
+      // The spoken run continues the same brain context, with the tools of a typed one.
       const voiceRequest = fixture.requests.at(-1)!;
       expect(voiceRequest.promptCacheKey).toBe(fixture.requests[0]!.promptCacheKey);
       expect(voiceRequest.tools).toContain("list_watch_rules");
-      expect(voiceRequest.tools).not.toContain("remove_watch_rule");
-      expect(voiceRequest.tools).not.toContain("draft_message");
+      expect(voiceRequest.tools).toContain("remove_watch_rule");
+      expect(voiceRequest.tools).toContain("draft_message");
 
       expect(outcomes(ledger, "voice-1").map((e) => e.type)).toEqual([
         "TaskCompleted",

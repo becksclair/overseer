@@ -373,9 +373,7 @@ async function owner(
       trigger,
       Promise.resolve(true),
       () => true,
-      weather
-        ? { isCurrent: () => true, read: () => ({ status: "unavailable" }) as never }
-        : undefined,
+      weather ? { isCurrent: () => true, read: () => ({ temperatureC: 17 }) as never } : undefined,
       undefined,
       replay,
       voice,

@@ -2,7 +2,7 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { joinSources, type Sources } from "@overseer/protocol";
 import { combineOperatorToolBindings } from "./external-phone-policy.ts";
 import { applyAsyncScrubber, type AsyncPersonalDataScrubber } from "./personal-data-scrubber.ts";
-import { isPrivate, mayOpenUngiven, OWNERS_READING, sourcesRead } from "./private-reads.ts";
+import { holdsPrivate, mayOpenUngiven, OWNERS_READING, sourcesRead } from "./private-reads.ts";
 import { PUBLIC_WEB_FETCH_TOOL_NAME, type WebAddresses } from "./public-web-verify.ts";
 import { pluginSources } from "./source-labels.ts";
 
@@ -49,7 +49,7 @@ export function followAddresses(
         !mayOpenUngiven(address, read, addresses)
       )
         return { kind: "denied", reason: HER_ADDRESS };
-      if (isPrivate(read)) addresses.wrote(args);
+      if (holdsPrivate(read)) addresses.wrote(args);
 
       const result = await tools.invoke(name, args, call);
       const outside = outsideResult(result);

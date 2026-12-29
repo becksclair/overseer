@@ -9,7 +9,7 @@ import {
   type PlaceSearch,
 } from "./phone-places.ts";
 
-type ActionOwner = "android" | "desktop";
+type Coordinates = Pick<NearbyPlace, "latitude" | "longitude" | "googlePlaceId">;
 
 export type MotionActivity = "walking" | "running" | "cycling" | "in_vehicle" | "still";
 export type CallMotion = {
@@ -31,7 +31,7 @@ export type PhoneAction =
     }
   | { kind: "location" }
   | { kind: "local_context" }
-  /** Session-scoped desktop-only visual triggers; never exposed in `toolsByOwner` on phone MCP. */
+  /** Session-scoped desktop-only visual triggers; never exposed as a tool. */
   | { kind: "capture_window_snapshot"; allowMessaging: false }
   | { kind: "read_selection" }
   | {
@@ -64,7 +64,10 @@ export type PhoneResult = {
     | "local_context"
     | "captured"
     | "selected_text"
+    | "queued"
     | "unavailable";
+  /** Set if it is not the device that asked. */
+  device?: "paired_phone";
   candidates?: IntentCandidate[];
   snapshotId?: string;
   text?: string;
@@ -74,6 +77,8 @@ export type PhoneResult = {
   weatherCenter?: { latitude: number; longitude: number };
   motion?: CallMotion;
   message?: string;
+  /** It may have been done all the same, so nothing may do it a second time. */
+  uncertain?: true;
   latitude?: number;
   longitude?: number;
   accuracyMeters?: number;
@@ -88,18 +93,22 @@ const coordinates = {
 };
 const travelModes = ["walking", "driving", "transit", "bicycling"] as const;
 const osmTagPattern = /^(?:shop|amenity|tourism|leisure|craft|office|healthcare):[a-z0-9_]{1,60}$/;
-const describeTools = (owner: ActionOwner) => [
+/**
+ * What opens somewhere the owner sees it. She has these wherever they ask from: on the device that
+ * asked, or else on their paired phone.
+ */
+export const deviceTools = [
   {
     name: "open_link",
     description:
-      "Open an HTTPS link on the device running this conversation. Take it from a search, an opened page, what you read or the user's own words, exactly as it stands there. Once this request has read something private of theirs, such as mail, messages, notes, the calendar, files or memories, a link that you put together or add to is not opened. After only their calendar, notes, reminders or memories you may add to the end of a page that a search led to or that they named, such as the date and time on a booking page. To open directions or show a place on the map, use open_map. On Android, awaiting_tap means the user must tap a notification.",
+      "Open an HTTPS link on the device running this conversation, or on their paired phone if that has no screen to open it. Take it from a search, an opened page, what you read or the user's own words, exactly as it stands there. Once this request has read something private of theirs, such as mail, messages, notes, the calendar, files or memories, a link that you put together or add to is not opened. After only their calendar, notes, reminders or memories you may add to the end of a page that a search led to or that they named, such as the date and time on a booking page. To open directions or show a place on the map, use open_map. On Android, awaiting_tap means the user must tap a notification. in_chat means that no device could open it and the link is in their chat.",
     validateRawArguments: true as const,
     inputSchema: z.strictObject({ url: z.string().max(4096) }),
   },
   {
     name: "find_nearby_place",
     description:
-      "Get places matching a local business or category near the device running this conversation. For an explicitly named starting area, supply its verified center coordinates to search there without requesting device location. For category searches include an osmTag such as shop:tobacco, amenity:pharmacy or amenity:cafe. Omit osmTag for a business name. Distances are straight-line meters. Set includeHours to request Google Maps opening hours, including special hours for the next seven days when listed. OpenStreetMap has no hours here.",
+      "Get places matching a local business or category near the user. For an explicitly named starting area, supply its verified center coordinates to search there without requesting their location. For category searches include an osmTag such as shop:tobacco, amenity:pharmacy or amenity:cafe. Omit osmTag for a business name. Distances are straight-line meters. Set includeHours to request Google Maps opening hours, including special hours for the next seven days when listed. OpenStreetMap has no hours here.",
     validateRawArguments: true as const,
     inputSchema: z.strictObject({
       query: boundedText,
@@ -111,20 +120,20 @@ const describeTools = (owner: ActionOwner) => [
   {
     name: "walk_to_place",
     description:
-      "Open walking directions to the selected place. Prefer its placeId from this session. Use label and coordinates together only for an exact destination already established with the user or verified by another search tool.",
+      "Open walking directions to the selected place, as open_link opens a link. Prefer its placeId from this session. Use label and coordinates together only for an exact destination already established with the user or verified by another search tool. mapsApp counts on a Mac.",
     validateRawArguments: true as const,
     inputSchema: z.strictObject({
       placeId: z.string().optional(),
       label: boundedText.optional(),
       latitude: coordinates.latitude.optional(),
       longitude: coordinates.longitude.optional(),
-      ...(owner === "desktop" ? { mapsApp: z.enum(["google", "apple"]).optional() } : {}),
+      mapsApp: z.enum(["google", "apple"]).optional(),
     }),
   },
   {
     name: "open_map",
     description:
-      "Open Google Maps on the device running this conversation, with directions to a place or the place itself. If asked for a link to keep or share, give the link in chat instead. Give the placeId of a place found in this session, or the destination in words, such as a name with its town, an address or coordinates. travelMode opens directions from where they are. Without it the map only shows the place. On Android, awaiting_tap means the user must tap a notification.",
+      "Open Google Maps, as open_link opens a link, with directions to a place or the place itself. If asked for a link to keep or share, give the link in chat instead. Give the placeId of a place found in this session, or the destination in words, such as a name with its town, an address or coordinates. travelMode opens directions from where they are. Without it the map only shows the place.",
     validateRawArguments: true as const,
     inputSchema: z.strictObject({
       placeId: z.string().optional(),
@@ -132,27 +141,17 @@ const describeTools = (owner: ActionOwner) => [
       travelMode: z.enum(travelModes).optional(),
     }),
   },
-];
-
-const toolsByOwner = {
-  android: describeTools("android"),
-  desktop: [
-    ...describeTools("desktop"),
-    {
-      name: "send_walking_directions_to_phone",
-      description:
-        "Send walking directions to the user's paired Android phone when they ask for them there. Use the selected placeId from find_nearby_place in this conversation. A queued result is pending delivery. An awaiting_tap result means the user must tap the phone notification.",
-      validateRawArguments: true as const,
-      inputSchema: z.strictObject({ placeId: z.string() }),
-    },
-  ],
-};
-
-const intentTools = [
+  {
+    name: "send_walking_directions_to_phone",
+    description:
+      "Send walking directions to the user's paired Android phone when they ask for them there. Use the selected placeId from find_nearby_place in this conversation. A queued result is pending delivery. An awaiting_tap result means the user must tap the phone notification.",
+    validateRawArguments: true as const,
+    inputSchema: z.strictObject({ placeId: z.string() }),
+  },
   {
     name: "find_android_intents",
     description:
-      "Discover actions the named Android app offers on this phone. Optionally describe the desired action in query. Choose a matching candidate.",
+      "Discover actions the named Android app offers on their phone. Optionally describe the desired action in query. Choose a matching candidate.",
     validateRawArguments: true as const,
     inputSchema: z.strictObject({ app: boundedText, query: boundedText.optional() }),
   },
@@ -176,6 +175,13 @@ const intentTools = [
     inputSchema: z.strictObject({}),
   },
 ];
+
+/** What acts on the apps of an Android phone. */
+export const intentToolNames: ReadonlySet<string> = new Set([
+  "find_android_intents",
+  "run_android_intent",
+  "cancel_after_call_playback",
+]);
 
 export function isIntentCandidateId(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value);
@@ -229,7 +235,7 @@ function handsetUri(url: URL): string {
 }
 
 /** Google Maps with a place, or the way there. Only these fields can differ. */
-function mapUrl(to: NearbyPlace | string, travelMode?: string) {
+function mapUrl(to: Coordinates | string, travelMode?: string) {
   const url = new URL(`https://www.google.com/maps/${travelMode ? "dir" : "search"}/`);
   const target = travelMode ? "destination" : "query";
   url.searchParams.set("api", "1");
@@ -248,18 +254,23 @@ function failure(message: string) {
   return toolResult({ status: "unavailable", message }, true);
 }
 
-export function deviceTools(owner: ActionOwner, intents: boolean) {
-  return owner === "android" && intents
-    ? [...toolsByOwner.android, ...intentTools]
-    : toolsByOwner[owner];
+/** The same action as the Android app takes it. */
+export function forHandset(action: PhoneAction): PhoneAction {
+  if (action.kind === "open_link") return { ...action, url: handsetUri(new URL(action.url)) };
+  if (action.kind !== "walk_to") return action;
+  const { kind, label, latitude, longitude } = action;
+  return { kind, label: androidWalkingLabel(label), latitude, longitude };
 }
 
-export function createDeviceActions(options: {
-  dispatch: (sessionId: string, action: PhoneAction) => Promise<PhoneResult>;
+/** `Asker` is who asks, and from where, as the callbacks need it. */
+export function createDeviceActions<Asker>(options: {
+  dispatch: (asker: Asker, action: PhoneAction) => Promise<PhoneResult>;
   handoff?: (
-    sessionId: string,
+    asker: Asker,
     action: Extract<PhoneAction, { kind: "walk_to" }>,
   ) => Promise<{ status: "queued" | "awaiting_tap" | "unavailable"; message?: string }>;
+  /** Leaves a link in their chat, for one who cannot be given it in the reply and still wants it. */
+  leaveLink?: (asker: Asker, link: string) => boolean;
   search?: PlaceSearch;
   now?: () => number;
 }) {
@@ -275,9 +286,23 @@ export function createDeviceActions(options: {
     if (entry?.contextId === contextId && entry.expiresAt > now()) return entry.place;
   }
 
+  /** Without a screen the link itself still helps. */
+  async function open(
+    asker: Asker,
+    action: Extract<PhoneAction, { kind: "open_link" | "walk_to" }>,
+    url: string,
+    signal: AbortSignal,
+  ) {
+    const result = await options.dispatch(asker, action);
+    signal.throwIfAborted();
+    if (result.status !== "unavailable") return toolResult(result);
+    return options.leaveLink?.(asker, url)
+      ? toolResult({ ...result, status: "in_chat", url })
+      : toolResult({ ...result, url }, true);
+  }
+
   async function callTool(
-    sessionId: string,
-    owner: ActionOwner,
+    asker: Asker,
     name: string,
     args: Record<string, unknown>,
     signal: AbortSignal,
@@ -286,7 +311,7 @@ export function createDeviceActions(options: {
     switch (name) {
       case "cancel_after_call_playback": {
         if (Object.keys(args).length) return failure("Cancellation takes no arguments.");
-        const result = await options.dispatch(sessionId, { kind: "cancel_after_call_playback" });
+        const result = await options.dispatch(asker, { kind: "cancel_after_call_playback" });
         return toolResult(result, result.status === "unavailable");
       }
       case "find_android_intents": {
@@ -296,7 +321,7 @@ export function createDeviceActions(options: {
           Object.keys(args).some((key) => key !== "app" && key !== "query")
         )
           return failure("Supply an app name and an optional search query.");
-        const result = await options.dispatch(sessionId, {
+        const result = await options.dispatch(asker, {
           kind: "find_intents",
           app: args.app.trim(),
           ...(args.query ? { query: args.query.trim() } : {}),
@@ -319,7 +344,7 @@ export function createDeviceActions(options: {
           return failure(
             "Supply a discovered candidateId. For typed media, supply its name as query and choose artist, track or playlist. Only a track accepts an additional artist name.",
           );
-        const result = await options.dispatch(sessionId, {
+        const result = await options.dispatch(asker, {
           kind: "run_intent",
           candidateId: args.candidateId,
           ...(args.query ? { query: args.query.trim() } : {}),
@@ -334,11 +359,7 @@ export function createDeviceActions(options: {
         const url = URL.parse(args.url);
         if (!url || url.protocol !== "https:" || url.username || url.password)
           return failure("Supply an HTTPS URL without embedded credentials.");
-        const result = await options.dispatch(sessionId, {
-          kind: "open_link",
-          url: owner === "android" ? handsetUri(url) : url.href,
-        });
-        return toolResult(result, result.status === "unavailable");
+        return open(asker, { kind: "open_link", url: url.href }, url.href, signal);
       }
       case "find_nearby_place": {
         if (
@@ -353,10 +374,10 @@ export function createDeviceActions(options: {
         signal.throwIfAborted();
         let center = args.center;
         if (center === undefined) {
-          const fix = await options.dispatch(sessionId, { kind: "location" });
+          const fix = await options.dispatch(asker, { kind: "location" });
           signal.throwIfAborted();
           if (fix.status !== "location" || !isCoordinates(fix))
-            return failure(fix.message ?? "Could not obtain the device’s current location.");
+            return failure(fix.message ?? "Could not obtain their current location.");
           center = { latitude: fix.latitude, longitude: fix.longitude };
         }
         if (
@@ -413,7 +434,7 @@ export function createDeviceActions(options: {
         if (!place)
           return failure("That place is unavailable in this session. Search for it again.");
         if (!options.handoff) return failure("Phone handoff is unavailable.");
-        const result = await options.handoff(sessionId, {
+        const result = await options.handoff(asker, {
           kind: "walk_to",
           latitude: place.latitude,
           longitude: place.longitude,
@@ -423,24 +444,19 @@ export function createDeviceActions(options: {
       }
       case "walk_to_place": {
         const { mapsApp, ...destination } = args;
-        if (
-          mapsApp !== undefined &&
-          (owner !== "desktop" || (mapsApp !== "google" && mapsApp !== "apple"))
-        )
-          return failure("Choose Google Maps or Apple Maps on a Mac.");
+        if (mapsApp !== undefined && mapsApp !== "google" && mapsApp !== "apple")
+          return failure("Choose Google Maps or Apple Maps.");
         let action: Extract<PhoneAction, { kind: "walk_to" }>;
+        let to: NearbyPlace | undefined;
         if (hasKeys(destination, ["placeId"]) && typeof destination.placeId === "string") {
-          const place = selectedPlace(contextId, destination.placeId);
-          if (!place)
+          to = selectedPlace(contextId, destination.placeId);
+          if (!to)
             return failure("That place is unavailable in this session. Search for it again.");
-          const { latitude, longitude } = place;
-          const label = owner === "android" ? androidWalkingLabel(place.name) : place.name;
+          const { latitude, longitude, name: label } = to;
           action = { kind: "walk_to", latitude, longitude, label };
           // Google formatted addresses identify the storefront. Photon may supply only a street or city.
-          if (mapsApp === "apple" && place.googlePlaceId && place.address)
-            action.address = place.address;
-          if (owner === "desktop" && mapsApp !== "apple" && place.googlePlaceId)
-            action.googlePlaceId = place.googlePlaceId;
+          if (mapsApp === "apple" && to.googlePlaceId && to.address) action.address = to.address;
+          if (mapsApp !== "apple" && to.googlePlaceId) action.googlePlaceId = to.googlePlaceId;
         } else if (
           hasKeys(destination, ["label", "latitude", "longitude"]) &&
           shortText(args.label) &&
@@ -457,8 +473,7 @@ export function createDeviceActions(options: {
             "Supply the placeId, or the verified destination's label, latitude and longitude.",
           );
         if (mapsApp) action.mapsApp = mapsApp;
-        const result = await options.dispatch(sessionId, action);
-        return toolResult(result, result.status === "unavailable");
+        return open(asker, action, mapUrl(to ?? action, "walking"), signal);
       }
       case "open_map": {
         const { placeId, destination, travelMode } = args;
@@ -468,11 +483,8 @@ export function createDeviceActions(options: {
           return failure("Supply a destination of up to 200 characters.");
         const to = destination?.trim() ?? selectedPlace(contextId, String(placeId));
         if (!to) return failure("That place is unavailable in this session. Search for it again.");
-        const result = await options.dispatch(sessionId, {
-          kind: "open_link",
-          url: mapUrl(to, travelMode as string | undefined),
-        });
-        return toolResult(result, result.status === "unavailable");
+        const url = mapUrl(to, travelMode as string | undefined);
+        return open(asker, { kind: "open_link", url }, url, signal);
       }
       default:
         return failure("Unknown device tool.");
@@ -480,20 +492,18 @@ export function createDeviceActions(options: {
   }
 
   return async (
-    sessionId: string,
-    owner: ActionOwner,
-    intents: boolean,
+    asker: Asker,
     name: string,
     args: unknown,
     signal = new AbortController().signal,
-    contextId = sessionId,
+    contextId = "",
   ) => {
-    const tool = deviceTools(owner, intents).find((t) => t.name === name);
+    const tool = deviceTools.find((t) => t.name === name);
     if (!tool || !record(args) || !tool.inputSchema.safeParse(args).success)
       return failure("Invalid device action.");
     try {
       signal.throwIfAborted();
-      return await callTool(sessionId, owner, name, args, signal, contextId);
+      return await callTool(asker, name, args, signal, contextId);
     } catch (error) {
       return failure(
         signal.aborted

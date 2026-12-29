@@ -24,7 +24,7 @@ export function sourcesRead(result: { source: string }): Sources {
 }
 
 /** Whether something private of the owner's was read, such as their mail, notes or memories. */
-export const isPrivate = (read: Sources) => !areOnly(read, PUBLIC_KINDS);
+export const holdsPrivate = (read: Sources) => !areOnly(read, PUBLIC_KINDS);
 
 /**
  * Whether an address that nobody gave as it is may be opened. After a private read she could have put
@@ -37,7 +37,7 @@ export const mayOpenUngiven = (
   addresses: WebAddresses,
   ownerWords = "",
 ) =>
-  !isPrivate(read) ||
+  !holdsPrivate(read) ||
   addresses.isRead(url) ||
   // The evening that is free goes into the booking page, unless she read what strangers write.
   (areOnly(read, KEPT_BY_OWNER) && addresses.addsToPage(url, ownerWords));
