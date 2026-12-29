@@ -27,6 +27,7 @@ import {
   createPromiseJudge,
   createDecisionsClassifier,
   createOpenTurnJudge,
+  createQuietJudge,
   createPassphraseSpeller,
   createScreenJudge,
   createJobJudge,
@@ -1112,6 +1113,7 @@ async function startDaemon(
         | "handleOpenAiMemoryRecall"
         | "handleOpenAiContextCompacted"
         | "handleOpenAiSidebandReconnected"
+        | "handleOwnerBack"
         | "handleVisualQuestion"
         | "desktopMode"
         | "desktopWaiting"
@@ -1280,6 +1282,8 @@ async function startDaemon(
     judgePromise: withoutCredentialsIn(createPromiseJudge(decisions)),
     onRequestDropped: (request) => voice?.handleLastWordsDropped(request),
     onSidebandReconnected: (call) => voice?.handleOpenAiSidebandReconnected(call),
+    judgeQuiet: createQuietJudge(decisions),
+    onOwnerBack: (call) => voice?.handleOwnerBack(call),
     desktopMode: (sessionId, providerSessionId) => voice?.desktopMode(sessionId, providerSessionId),
     onSceneSpeechStarted: (edge) => voice?.sceneSpeechStarted(edge),
     onPhoneSceneCommand: (turn) => voice?.phoneSceneCommand(turn),
