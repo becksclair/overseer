@@ -40,6 +40,7 @@ import {
 } from "./portable-plugins.ts";
 import type { SessionChannelContext } from "./session-channel.ts";
 import type { SkillModelEffortOverride } from "./skill-model-effort.ts";
+import { isSlowerThan } from "./time-limit.ts";
 import type { HandedFile } from "./worker-files.ts";
 import { draftText, MESSAGE_ANSWERED, type PendingDraft } from "./worker-results.ts";
 import { askToBuy, askToBuyTool, purchaseRule } from "./purchase.ts";
@@ -252,10 +253,10 @@ export function bindCameraCommand(tool: string, args: unknown, call?: { share?: 
   return { ...args, session: call.share };
 }
 
-/** A script's time limit. It stands still while the owner decides on a card. */
 /** How long an interruption waits for a message that is being sent. */
 const SEND_GRACE_MS = 15_000;
 
+/** A script's time limit. It stands still while the owner decides on a card. */
 function scriptClock(limitMs: number) {
   const expired = new AbortController();
   const expire = () =>
@@ -1216,7 +1217,7 @@ export async function createPluginSubagentRuntime(
       asking.abort(resumable ? restarting : undefined);
       const finishing = resumable ? [...sending] : [...sending, ...openDrafts];
       if (!finishing.length) return;
-      await Promise.race([Promise.allSettled(finishing), Bun.sleep(SEND_GRACE_MS)]);
+      await isSlowerThan(Promise.allSettled(finishing), SEND_GRACE_MS);
       // The worker's turn takes the result up in the same event-loop turn.
       await Bun.sleep(0);
     },
