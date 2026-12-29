@@ -166,7 +166,7 @@ async function play(scene: Scene) {
       },
       discard: (operator) => brain.manager.discard(operator),
     },
-    model: chatModelFromEnvironment(process.env),
+    model: () => chatModelFromEnvironment(process.env),
     messages,
     passReply: (goal, receipt) =>
       messages.replies.pass(goal.id, receipt.receiptId, {

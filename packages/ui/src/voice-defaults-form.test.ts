@@ -123,7 +123,33 @@ const capabilities = {
   })),
 } as unknown as SettingsCapabilities;
 
-async function form() {
+const chatModel = (model: string) => ({
+  provider: "anthropic",
+  provider_label: "Anthropic",
+  model,
+  model_label: model,
+  effort: { id: "reasoningEffort", values: ["low", "medium", "high"], default: "medium" },
+  speeds: [],
+});
+/** A daemon that offers a choice for the chat, with one account that it does not have. */
+const withChat = {
+  ...capabilities,
+  brain_use: { unconnected: [], now: { model: "deepseek", model_label: "deepseek" } },
+  chat: {
+    choices: [chatModel("sonnet"), chatModel("opus")],
+    unconnected: [
+      {
+        provider: "openai-codex",
+        provider_label: "ChatGPT",
+        model: "astra",
+        model_label: "Astra",
+      },
+    ],
+    now: { model: "sonnet", model_label: "sonnet" },
+  },
+} as unknown as SettingsCapabilities;
+
+async function form(offered = capabilities) {
   let record = {
     revision: 1,
     settings: {
@@ -141,7 +167,7 @@ async function form() {
       record = { revision: record.revision + 1, settings };
       return { kind: "saved", record };
     },
-    capabilities: () => capabilities,
+    capabilities: () => offered,
   });
   const document = new DocumentStub();
   const names = [
@@ -154,6 +180,13 @@ async function form() {
     "brainModel",
     "effort",
     "note",
+    "brainNow",
+    "chatModelField",
+    "chatModel",
+    "chatEffortField",
+    "chatEffort",
+    "chatNote",
+    "chatNow",
   ] as const;
   const elements = Object.fromEntries(
     names.map((name) => [name, new ElementStub(document)]),
@@ -167,7 +200,7 @@ async function form() {
     refreshSelect: (select) => refreshed.push(select as unknown as ElementStub),
   });
   await defaults.refresh();
-  bound.show(capabilities);
+  bound.show(offered);
   const problem = (after: ElementStub) => {
     const row = after.following[0]!;
     const [text, actions] = row.children as [ElementStub, ElementStub];
@@ -182,6 +215,7 @@ async function form() {
     refreshed,
     replies,
     problem,
+    bound,
     saved: () => record.settings,
     elsewhere: (settings: DefaultSettingsRecord["settings"]) =>
       (record = { revision: record.revision + 1, settings }),
@@ -240,6 +274,123 @@ test("a new Brain model saves with its own effort, not the one shown for the las
     "brainEffort:deepseek": "low",
   });
   expect(ui.note.textContent).not.toContain("Uses ");
+});
+
+test("the chat has its own model and effort, and leaves the Brain's alone", async () => {
+  const ui = await form(withChat);
+  expect(ui.chatModel.options.map((option) => [option.textContent, option.disabled])).toEqual([
+    ["sonnet", false],
+    ["opus", false],
+    ["Astra", true],
+  ]);
+  expect(ui.chatModel.options[2]!.dataset.description).toBe("Account not connected");
+  expect([ui.chatModel.value, ui.chatEffort.value]).toEqual(["sonnet", "medium"]);
+  expect([ui.brainModel.value, ui.effort.value]).toEqual(["deepseek", "low"]);
+
+  const before = ui.saved().operator.options;
+  ui.chatModel.pick("opus");
+  ui.chatEffort.pick("high");
+  await ui.defaults.settled();
+  expect(ui.statuses.at(-1)).toBe("Saved for your next message");
+  expect(ui.saved().operator.options).toEqual([
+    ...before,
+    { id: "chatModel", value: "opus" },
+    { id: "chatEffort:opus", value: "high" },
+  ]);
+  // Each model has its own effort here too.
+  ui.chatModel.pick("sonnet");
+  expect(ui.chatEffort.value).toBe("medium");
+  ui.chatModel.pick("opus");
+  expect(ui.chatEffort.value).toBe("high");
+
+  ui.brainModel.pick("glm");
+  await ui.defaults.settled();
+  expect([ui.chatModel.value, ui.chatEffort.value]).toEqual(["opus", "high"]);
+  expect(ui.statuses.at(-1)).toBe("Saved for the next time you talk");
+});
+
+test("a daemon without a choice for the chat shows none", async () => {
+  const ui = await form();
+  for (const hidden of [
+    ui.chatModelField,
+    ui.chatEffortField,
+    ui.chatNote,
+    ui.chatNow,
+    ui.brainNow,
+  ])
+    expect(hidden.hidden).toBe(true);
+});
+
+test("Settings says which model answers now, without touching a list that may be open", async () => {
+  const ui = await form(withChat);
+  expect(ui.chatNow.textContent).toBe("Now: sonnet.");
+  const lists = [ui.chatModel.options, ui.brainModel.options];
+  for (const [because, text] of [
+    ["busy", "Now: Terra, until its present work is done. Then sonnet."],
+    ["unavailable", "Now: Terra, because sonnet was unavailable."],
+    ["not_connected", "Now: Terra, because the account for sonnet is not connected."],
+  ] as const) {
+    const now = {
+      model: "terra",
+      model_label: "Terra",
+      instead_of: { model_label: "sonnet", because },
+    };
+    await ui.bound.refresh(
+      async () => ({ ...withChat, chat: { ...withChat.chat!, now } }),
+      () => {},
+    );
+    expect(ui.chatNow.textContent).toBe(text);
+    expect(ui.brainNow.textContent).toBe("Now: deepseek.");
+  }
+  expect([ui.chatModel.options, ui.brainModel.options]).toEqual(lists);
+  expect(ui.chatModel.options).toBe(lists[0]!);
+});
+
+test("the chat keeps a model that has lost its account, and Settings says so", async () => {
+  const { now: _now, ...chat } = withChat.chat!;
+  const ui = await form({ ...withChat, chat: { ...chat, first_unconnected: true } });
+  const shown = () =>
+    ui.chatModel.options.map(({ textContent, disabled, dataset }) => [
+      textContent,
+      disabled,
+      dataset.description,
+    ]);
+  expect(ui.chatModel.value).toBe("sonnet");
+  expect(shown()).toEqual([
+    ["sonnet", false, "Account not connected"],
+    ["opus", false, undefined],
+    ["Astra", true, "Account not connected"],
+  ]);
+  expect(ui.chatNow.textContent).toBe("The account for sonnet is not connected.");
+  expect(ui.chatNow.hidden).toBe(false);
+});
+
+test("an answer that was overtaken by a newer one changes nothing", async () => {
+  const ui = await form(withChat);
+  const adopted: string[] = [];
+  const older = Promise.withResolvers<SettingsCapabilities>();
+  const answer = (model: string) => ({
+    ...withChat,
+    chat: { ...withChat.chat!, now: { model, model_label: model } },
+  });
+  const adopt = ({ chat }: SettingsCapabilities) => void adopted.push(chat!.now!.model);
+  const first = ui.bound.refresh(() => older.promise, adopt);
+  await ui.bound.refresh(async () => answer("opus"), adopt);
+  older.resolve(answer("sonnet"));
+  await first;
+  expect(ui.chatNow.textContent).toBe("Now: opus.");
+  expect(adopted).toEqual(["opus"]);
+});
+
+test("a chat that follows the Brain says so until the owner picks a model", async () => {
+  const chat = { ...withChat.chat!, follows_brain: true as const };
+  const ui = await form({ ...withChat, chat });
+  expect(ui.chatModel.options[0]!.textContent).toBe("Same as the Brain");
+  expect(ui.chatModel.value).toBe("");
+  expect(ui.chatEffort.disabled).toBe(true);
+  ui.chatModel.pick("opus");
+  await ui.defaults.settled();
+  expect([ui.chatModel.value, ui.chatEffort.value]).toEqual(["opus", "medium"]);
 });
 
 test("a failed save is explained beside its own field and can be retried or undone", async () => {

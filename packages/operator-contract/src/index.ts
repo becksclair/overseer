@@ -147,6 +147,9 @@ export type OperatorResult =
 
 export type OperatorItemStatus = "completed" | "failed" | "cancelled" | "interrupted";
 
+/** An effort that an account cannot use with this model. */
+export type RefusedEffort = z.infer<typeof requestedModelSchema>;
+
 export type OperatorEvent =
   | ({ kind: "display"; eventId: string; threadId: string } & OperatorDisplay)
   | {
@@ -200,8 +203,10 @@ export type OperatorEvent =
       tryAgainInSeconds?: number;
       /** When the reason is over, in milliseconds since 1970, if the provider named a time. */
       until?: number;
+      /** The effort that the account cannot use with this model. */
+      refused?: RefusedEffort;
       /** Why the model that was to answer in its place did not either. */
-      also?: { message: string; until?: number };
+      also?: { message: string; until?: number; refused?: RefusedEffort };
       /** Another attempt right now would only end in the same way. */
       isFinal?: true;
       verbatim?: unknown;

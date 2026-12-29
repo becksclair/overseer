@@ -18,7 +18,7 @@ import { ObjectiveWakes } from "./objective-wakes.ts";
 import { currentOwner } from "./routine-transcripts.ts";
 import { beginDeletion, exchange, startSession } from "./main-conversation-fixture.ts";
 import { chooseObjectiveTools } from "./objective-authority.ts";
-import { PART_NOT_SHOWN } from "./objective-changes.ts";
+import { dialogueBehind, PART_NOT_SHOWN, seenByOthers } from "./objective-changes.ts";
 import { BOOKING_RESULT } from "./objective-bookings.ts";
 import {
   OutboundErrandOrchestrator,
@@ -861,7 +861,7 @@ test("a call cannot use a second payment even if a failed deposit frees the perm
 });
 
 /** Complete a real wake through finish_check. Its latest note, findings and report are progress. */
-async function checkReceipt(f: ReturnType<typeof setup>) {
+async function checkReceipt(f: ReturnType<typeof setup>, openPrivate = false) {
   const { id, nextWakeAt: dueAt } = f.read();
   const observation = "The venue call is pending.";
   const provider = reviewProvider([
@@ -896,11 +896,17 @@ async function checkReceipt(f: ReturnType<typeof setup>) {
   const errors: unknown[] = [];
   const runner = brainObjectiveRunner({
     brain: brain.manager,
-    model: { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] },
+    model: () => ({ instanceId: BRAIN_PROVIDER, model: brain.model, options: [] }),
     offers: () => [],
     rules: () => undefined,
     deliver: () => () => {},
   });
+  const run = runner.run;
+  if (openPrivate)
+    runner.run = (prepared) => {
+      prepared.openKeptOut();
+      return run(prepared);
+    };
   const wakes = new ObjectiveWakes(f.ledger.database, f.store, runner, {
     owner: currentOwner(),
     onArmed: () => {},
@@ -1871,4 +1877,147 @@ test("a promised callback leaves the booking unconfirmed when the owner stops", 
   expect(messages[0]).toContain("without a confirmed booking");
   expect(messages[0]).toContain("Copper Plum");
   expect(messages.join(" ")).not.toContain("Spoken exchange");
+});
+
+test("an open question about dinner does not imply a booking after the venue explicitly ruled it out", async () => {
+  const f = setup();
+  await f.dial();
+  f.connect();
+  replaceGrant(f, { ...grant, what: "Only ask about options and prices.", actions: ["call"] });
+  await Promise.resolve();
+  f.sim.review = { verdict: "unverified", commitment: "none" };
+  await f.end("I can offer dinner at eight or tapas at nine. I haven't reserved either.");
+  expect(f.bookings.history(f.read().id)).toEqual([]);
+  expect(f.read().evidence.at(-1)?.text).not.toContain("A reservation may exist");
+  f.stop();
+  const { messages } = watchDeletion(f);
+  expect(messages).toEqual([expect.stringContaining("answer is saved in the goal")]);
+});
+
+test.each(["made", "possible"] as const)(
+  "a callback with no new agreement preserves the earlier commitment (%s)",
+  async (commitment) => {
+    const f = setup();
+    await f.dial();
+    const id = f.connect()!.errandId;
+    f.sim.review = { verdict: "callback", evidence: 0, commitment };
+    await f.end(
+      commitment === "made"
+        ? "I've booked you for eight. I'll call back in 30 minutes about the menu."
+        : "I may have booked you for eight. I'll call back in 30 minutes.",
+    );
+    expect(f.calls.getErrand(id)?.brief?.earlierCommitment).toBe(commitment);
+    const callback = { callerNumber: number, phoneSessionId: "return" };
+    expect(f.calls.matchInboundCallbackContext(callback)?.matchMode).toBe("single_exact");
+    f.sim.review = { verdict: "answered", evidence: 0, commitment: "none" };
+    const result = await f.calls.handleInboundCallEnded({
+      ...callback,
+      events: [
+        {
+          type: "UserTurnFinal",
+          eventId: "menu",
+          payload: {
+            text: "It's Copper Plum, about your table for two on Friday at 20:00. The menu is 24 euros. No new bookings.",
+          },
+        } as EventEnvelope,
+      ],
+    });
+    expect(result?.outcome).toMatchObject({ classification: "uncertain", agreement: "none" });
+    expect(f.bookings.get(id)?.state).toBe(commitment === "made" ? "booked" : "checking");
+    await f.dial();
+    expect(f.dials).toEqual([number]);
+  },
+);
+
+test("the agreement dialogue does not carry private goal news onto a call", async () => {
+  const f = setup();
+  await f.dial();
+  f.connect();
+  const { id } = f.read();
+  f.store.recordReceipt(id, {
+    receiptId: "fact",
+    text: "A private observation",
+    sources: "kept-out",
+  });
+  await checkReceipt(f, true);
+  const goal = f.read();
+  expect(goal.latest?.from).toContainEqual(dialogueBehind(id));
+  expect(goal.latest?.sources).toBe("kept-out");
+  expect(seenByOthers(goal, { withPlan: true }).latest?.text).toBe(goal.latest!.text);
+  ok(
+    f.store.update(
+      id,
+      { expectedRevision: goal.revision, limits: [{ op: "add", text: "Only the terrace." }] },
+      { by: "user" },
+    ),
+  );
+  await Promise.resolve();
+  expect(f.updates).toEqual([expect.stringContaining("Only the terrace.")]);
+  expect(f.updates[0]).not.toContain(goal.latest!.text);
+  expect(f.updates[0]).toContain(PART_NOT_SHOWN);
+});
+
+test("a missed callback outside opening hours cannot schedule a retry after replacement", async () => {
+  const f = setup();
+  await f.dial({
+    businessHoursWindow: { openMinuteOfDay: 540, closeMinuteOfDay: 610, timezone: "UTC" },
+  });
+  const id = f.connect()!.errandId;
+  replaceGrant(f, { ...grant, what: "A later dinner." });
+  await Promise.resolve();
+  f.sim.review = { verdict: "callback", evidence: 0 };
+  await f.end("I will call back in 30 minutes.");
+  f.sim.now = new Date(Date.parse(f.calls.getErrand(id)!.callbackExpectedUntil!) + 1000);
+  await f.calls.processScheduledWork();
+  expect(f.calls.getErrand(id)?.nextRetryAt).toBeFalsy();
+  expect(f.goals.waiting()).toEqual([]);
+  expect(f.read().evidence.at(-1)?.text).not.toContain("Retry at");
+  expect(f.dials).toEqual([number]);
+});
+
+test("losing the second dial acknowledgement leaves the booking in doubt", async () => {
+  const f = setup();
+  await f.dial();
+  const id = f.goals.waiting()[0]!;
+  await f.calls.handlePhoneCallEnded({ errandId: id, connected: false });
+  f.sim.now = new Date(Date.parse(f.calls.getErrand(id)!.nextRetryAt!) + 1000);
+  f.line.placeCall = async (phone) => {
+    f.dials.push(phone);
+    throw new PhoneLineControlError("command_timeout", "command_timeout", 503, true);
+  };
+  await expect(f.calls.processScheduledWork()).rejects.toThrow("command_timeout");
+  expect(f.bookings.get(id)?.state).toBe("checking");
+  f.restart();
+  await f.dial();
+  expect(f.dials).toEqual([number, number]);
+});
+
+test("a stored replacement must match the current grant for a promised callback", async () => {
+  const f = setup();
+  await f.dial();
+  const id = f.connect()!.errandId;
+  replaceGrant(f, { ...grant, what: "A later dinner." });
+  await Promise.resolve();
+  f.sim.review = { verdict: "callback", evidence: 0 };
+  await f.end("I will call back in 30 minutes.");
+  expect(f.goals.live(id)).toBeDefined();
+  replaceGrant(f, { ...grant, what: "Another dinner." });
+  expect(f.goals.live(id)).toBeUndefined();
+  await until(() => !f.goals.waiting().length, "callback cancelled");
+});
+
+test("a stopped call reports a booked table and its open deposit together", async () => {
+  const f = setup(grant, true);
+  await f.dial();
+  const id = f.connect()!.errandId;
+  expect(await f.proposal({ ...fits, payment: "charge", quantity: 1 }, 20)).toMatchObject(accepted);
+  await f.end("Your table is booked for Friday at 20:30.");
+  f.stop();
+  const { messages } = watchDeletion(f);
+  expect(messages).toEqual([expect.stringContaining("EUR 20")]);
+  expect(messages[0]).toContain("reservation was confirmed");
+  expect(messages[0]).toContain("may have gone through");
+  expect(f.bookings.get(id)?.reported).toBe("booked");
+  expect(f.store.purchases.updates(f.read().id)).toEqual([]);
+  expect(f.store.purchases.pending(f.read().id)).toHaveLength(1);
 });

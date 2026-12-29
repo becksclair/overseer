@@ -41,9 +41,10 @@ const named = (sources: ObjectiveStamp["sources"]) =>
 function forApp(value: object) {
   const key = "objective" in value ? "objective" : "current" in value ? "current" : undefined;
   if (!key) return value;
-  const goal = (value as Record<string, Objective>)[key]!;
+  // The pause timestamp orders owner requests in the daemon. Older apps
+  // reject unknown fields on the goal, including in conflict responses.
+  const { pausedAt: _pause, ...goal } = (value as Record<string, Objective>)[key]!;
   const agreements = goal.limits.filter((l) => l.grant || l.previousGrant || l.purchase?.condition);
-  if (!agreements.length) return value;
   const limits = goal.limits.map(({ grant, previousGrant, purchaseGrantId: _linked, ...limit }) => {
     // Older clients parse the purchase strictly. Preserve the condition in the visible text.
     const condition = grant?.condition ?? previousGrant?.condition ?? limit.purchase?.condition;
@@ -54,7 +55,7 @@ function forApp(value: object) {
     const { condition: _condition, ...order } = purchase;
     return { ...rest, text, purchase: order };
   });
-  return { ...value, [key]: { ...goal, limits }, agreements };
+  return { ...value, [key]: { ...goal, limits }, ...(agreements.length && { agreements }) };
 }
 
 const respond = (value: object, status = 200) =>

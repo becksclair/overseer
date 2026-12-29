@@ -161,14 +161,18 @@ export class ObjectiveBookings {
     if (fact) return { notice: row.notice, fact };
   }
 
-  delivered(id: string, receiptId: string, payment?: string) {
+  delivered(
+    id: string,
+    receiptId: string,
+    payment?: ReturnType<ObjectiveStore["purchases"]["updates"]>[number],
+  ) {
     this.db
       .query("UPDATE objective_bookings SET reported=state WHERE objective=? AND notice=?")
       .run(id, receiptId);
     if (payment)
       this.db
-        .query("UPDATE objective_order_totals SET reported='bought' WHERE attempt=?")
-        .run(payment);
+        .query("UPDATE objective_order_totals SET reported=? WHERE attempt=?")
+        .run(payment.state, payment.attempt);
   }
 
   reported(id: string, reports: BookingReports) {

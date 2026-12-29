@@ -151,6 +151,18 @@ type OpenRun = {
 };
 type RunTimes = Pick<CheckRecord, "runId" | "dueAt" | "claimedAt">;
 
+function confirmationNotice(payment: ReturnType<ObjectiveStore["purchases"]["updates"]>[number]) {
+  const amount = `${payment.currency} ${payment.total}`;
+  switch (payment.state) {
+    case "checking":
+      return `The reservation was confirmed. The ${amount} payment or guarantee may have gone through. Check for a bank prompt now. Payment verification continues.`;
+    case "bought":
+      return `Your booking and the ${amount} payment are confirmed.`;
+    case "failed":
+      return `No ${amount} charge was made. The reservation was confirmed, but it may depend on the deposit.`;
+  }
+}
+
 /** What a run writes can repeat anything that it was given, so all of that stands behind it. */
 function authorOf(
   { claim, seen, reply, dialogue = [] }: OpenRun,
@@ -482,20 +494,17 @@ export class ObjectiveWakes {
           ? { text: notice, at: this.#isoNow(), sources: [] }
           : undefined
         : current.evidence.find((item) => item.id === evidenceId);
-      const paid =
+      const payment =
         original && !current.isUnconfirmed && explain
           ? this.#store.purchases
               .updates(id)
               .find(
                 (order) =>
-                  order.state === "bought" &&
                   this.#store.bookings.confirmation(current, order.attempt)?.notice ===
-                    receipt.receiptId,
+                  receipt.receiptId,
               )
           : undefined;
-      const payment = paid?.attempt;
-      const confirmed =
-        paid && `Your booking and the ${paid.currency} ${paid.total} payment are confirmed.`;
+      const confirmed = payment && confirmationNotice(payment);
       const fact =
         original && confirmed ? { ...original, text: `${original.text}\n${confirmed}` } : original;
       // Deletion or payment confirmation can change what may be said while Kate is writing.
@@ -551,7 +560,7 @@ export class ObjectiveWakes {
         })
         .immediate();
       publish?.();
-      if (paid) this.#saveOrderReport(current)?.();
+      if (payment) this.#saveOrderReport(current)?.();
     }
   }
 
@@ -581,11 +590,7 @@ export class ObjectiveWakes {
         if (
           !decision?.message &&
           (!isObjectiveOpen(objective) || isHeld(objective)) &&
-          updates.some(
-            (order) =>
-              order.state === "bought" &&
-              this.#store.bookings.confirmation(objective, order.attempt),
-          )
+          updates.some((order) => this.#store.bookings.confirmation(objective, order.attempt))
         )
           return;
         const next = decision?.progress?.next;

@@ -1279,6 +1279,7 @@ const voiceDefaults = createVoiceDefaults({
   onSaved() {
     if (!lastIdentity) showDefaultPersona();
     void legConnection.check();
+    refreshOffers();
   },
 });
 const voiceDefaultsForm = bindVoiceDefaults({
@@ -1293,6 +1294,13 @@ const voiceDefaultsForm = bindVoiceDefaults({
     brainModel: element("#settings-brain-model"),
     effort: element("#settings-effort"),
     note: element("#defaults-settings-form .settings-note"),
+    brainNow: element("#settings-brain-now"),
+    chatModelField: element("#settings-chat-model-field"),
+    chatModel: element("#settings-chat-model"),
+    chatEffortField: element("#settings-chat-effort-field"),
+    chatEffort: element("#settings-chat-effort"),
+    chatNote: element("#settings-chat-note"),
+    chatNow: element("#settings-chat-now"),
   },
   status: setSettingsStatus,
   refreshSelect: refreshEnhancedSelect,
@@ -1303,10 +1311,25 @@ configureVoicePreview(async (input) => {
   if (!result.available) throw new Error(result.reason);
   return result.body;
 });
-async function loadSettings() {
+async function readCapabilities() {
   const result = await window.overseer.settings.capabilities(undefined, false, true);
   if (!result.available) throw new Error(result.reason);
-  const capabilities = settingsCapabilitiesSchema.parse(result.body);
+  return settingsCapabilitiesSchema.parse(result.body);
+}
+const showStaleSettings = () => setSettingsStatus("Could not check for newer settings.");
+/** Which models answer now changes with every pick, and with what happened since Settings was open. */
+function refreshOffers() {
+  if (!settingsCapabilities) return;
+  voiceDefaultsForm
+    .refresh(readCapabilities, (next) => (settingsCapabilities = next))
+    .catch(showStaleSettings);
+}
+new MutationObserver(() => {
+  if (document.documentElement.dataset.panel !== "settings" || !settingsCapabilities) return;
+  void voiceDefaults.refresh().then(refreshOffers).catch(showStaleSettings);
+}).observe(document.documentElement, { attributeFilter: ["data-panel"] });
+async function loadSettings() {
+  const capabilities = await readCapabilities();
   settingsCapabilities = capabilities;
   settingsPersonas = capabilities.personas;
   await voiceDefaults.refresh();

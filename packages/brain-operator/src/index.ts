@@ -3222,6 +3222,10 @@ class BrainOperator implements OperatorContract {
           }
           const tryAgainInSeconds =
             claude && (this.#tryAgainInSeconds ?? this.#takeover?.tryAgainInSeconds);
+          const details = {
+            ...(chatGpt?.until && { until: chatGpt.until }),
+            ...(chatGpt?.refused && { refused: chatGpt.refused }),
+          };
           this.#terminal = {
             kind: "failed",
             ...this.#ids(),
@@ -3230,15 +3234,7 @@ class BrainOperator implements OperatorContract {
                 ? ATTACHMENT_OVERFLOW
                 : (claude ?? chatGpt?.message ?? BRAIN_FAILURES.provider),
             ...(tryAgainInSeconds && { tryAgainInSeconds }),
-            ...(chatGpt &&
-              (claude
-                ? {
-                    also: {
-                      message: chatGpt.message,
-                      ...(chatGpt.until && { until: chatGpt.until }),
-                    },
-                  }
-                : chatGpt.until && { until: chatGpt.until })),
+            ...(claude && chatGpt ? { also: { message: chatGpt.message, ...details } } : details),
             ...(chatGpt?.isFinal && { isFinal: true }),
           };
         } else if (!this.#hasReply) {
@@ -3485,7 +3481,9 @@ class BrainOperator implements OperatorContract {
             while (share >= 1 / 8 && part(share).text === text);
             if (share >= 1 / 8) continue;
           }
-          const isRefused = chatGptFailure(answer.error)?.isFinal;
+          // The effort of a summary is that of the thread, and the request can have another one.
+          const failure = chatGptFailure(answer.error);
+          const isRefused = failure?.isFinal && !failure.refused;
           if (isRefused) this.#isRefused = true;
           // Only a model keeps what matters, so the messages wait until one can be asked.
           if (answer.isPutOff) return undefined;

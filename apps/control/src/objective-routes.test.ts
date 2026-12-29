@@ -1,5 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import type { ObjectiveUpdate } from "@overseer/protocol";
+import { z } from "zod";
+import {
+  objectiveLimitSchema,
+  objectiveSchema,
+  purchaseTermsSchema,
+  type ObjectiveUpdate,
+} from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { exchange, startSession } from "./main-conversation-fixture.ts";
 import { createControlService, type ControlServiceOptions } from "./service.ts";
@@ -164,5 +170,79 @@ test.each(["pause", "end"])(
     expect(stopped.body.agreements[0].previousGrant.what).toBe("Ask the shop");
     expect(stopped.body.objective.limits[0]).not.toHaveProperty("previousGrant");
     expect(ledger.objectives.grants.current(id)).toBeUndefined();
+  },
+);
+
+// v17.25 accepts a strict goal and strict limits, but ignores additions to the envelope.
+const oldLimit = objectiveLimitSchema
+  .omit({ grant: true, previousGrant: true, purchaseGrantId: true })
+  .extend({
+    purchase: purchaseTermsSchema.omit({ condition: true }).optional(),
+  });
+const { pausedAt: _pause, ...oldFields } = objectiveSchema.shape;
+const releasedGoal = z.strictObject({ ...oldFields, limits: oldLimit.array() });
+test.each([true, false])(
+  "the released app can read and change a goal through pause and resume (permission: %s)",
+  async (permission) => {
+    const { ledger, call, id } = start();
+    if (permission) {
+      const turn = {
+        sessionId: "today",
+        id: exchange(
+          ledger,
+          "today",
+          "Book the pickup under €30 if it arrives today.",
+          "All right.",
+        ),
+      };
+      const condition = "Only if it arrives today";
+      const result = ledger.objectives.allowGrant(
+        id,
+        {
+          expectedRevision: 2,
+          grant: {
+            what: "Book the pickup",
+            actions: ["message", "book"],
+            contacts: [{ role: "shop" }],
+            condition,
+          },
+          purchase: {
+            what: "Pickup",
+            quantity: 1,
+            maxTotal: 30,
+            currency: "EUR",
+            sellers: ["Vale"],
+            condition,
+            expires: "2099-01-02T18:00:00Z",
+          },
+        },
+        { by: "kate", turn, sources: [] },
+      );
+      expect(result.ok).toBe(true);
+    }
+    const read = async () => releasedGoal.parse((await call("/" + id)).body.objective);
+    const change = async (action: string, expectedRevision: number, fields: object = {}) => {
+      const { body } = await call("/" + id + action, action ? "POST" : "PATCH", {
+        expectedRevision,
+        ...fields,
+      });
+      return releasedGoal.parse(body.ok ? body.objective : body.current);
+    };
+    const opened = await read();
+    if (permission) expect(opened.limits[0]?.text).toContain("Only if it arrives today");
+    expect((await change("/pause", opened.revision)).isPaused).toBe(true);
+    expect(ledger.objectives.read(id)?.pausedAt).toBeDefined();
+    const paused = await read();
+    expect(paused.isPaused).toBe(true);
+    expect((await change("", opened.revision, { title: "Changed" })).isPaused).toBe(true);
+    expect(
+      (await change("", paused.revision, { next: { kind: "wake" } })).isPaused,
+    ).toBeUndefined();
+    const resumed = await read();
+    expect(resumed.isPaused).toBeUndefined();
+    expect(
+      (await change("/end", resumed.revision, { state: "done", result: { text: "Here" } })).state,
+    ).toBe("done");
+    expect((await read()).state).toBe("done");
   },
 );

@@ -308,7 +308,7 @@ Spike evidence for this backend is in [docs/spikes/t3-operator-2026-11-25.md](do
 
 ### Brain driver
 
-**Change reasoning effort.** Set **Operator effort** in Settings, on any device. It applies to calls and other work from the next request, in the conversation you already have. Typed chat ignores it while it has [a model and effort of its own](docs/adr/0002-model-routing-and-fail-closed-auth.md). A task in progress keeps the level it started with. A conversation still on another Brain model than the one in Settings, and a phone call, keep the effort they started with.
+**Change reasoning effort.** Set **Operator effort** in Settings, on any device. It applies to calls and other work from the next request, in the conversation you already have. Typed chat has [a model and effort of its own](#model-for-typed-chat). A task in progress keeps the level it started with. A conversation still on another Brain model than the one in Settings, and a phone call, keep the effort they started with.
 
 On upgrade, the daemon preserves old T3 thread references for history and deletion. Settled T3 sessions start fresh Brain conversations. The daemon isolates sessions with unresolved work. Their saved messages stay in the conversation, and the apps go on in another session. Resolve the outstanding work before restarting to retry the migration. Overseer never resends it to Brain. Existing Brain bindings keep their models. The obsolete `OVERSEER_OPERATOR_DRIVER` and `OVERSEER_BACKGROUND_INSTANCE` settings have no effect.
 
@@ -316,6 +316,8 @@ On upgrade, the daemon preserves old T3 thread references for history and deleti
 | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `OVERSEER_BRAIN_CREDENTIALS`  | An owner-only Codex credential file. The Codex brain sends nothing without it; with it missing, expired or invalid, each Codex brain prompt is refused as unavailable, and interrupted brain work still ends cleanly.                                                               |
 | `OVERSEER_BRAIN_MODEL`        | Defaults to `gpt-6.1-terra`. Codex and Fireworks use the session’s reasoning effort. Fireworks falls back to high for unsupported levels.                                                                                                                                           |
+| `OVERSEER_CHAT_MODEL`         | The model that typed chat begins with, `claude-sonnet-5-6` unless this names `claude-opus-5-6`, `gpt-6.2-sol` or `gpt-6.3-astra`. A choice in **Settings → Chat model** wins.                                                                                                       |
+| `OVERSEER_CHAT_EFFORT`        | The effort that typed chat begins with, `medium` unless this names `low`, `high`, `xhigh` or `max`. A choice in **Settings → Chat effort** wins.                                                                                                                                    |
 | `OVERSEER_FIREWORKS_KEY_FILE` | Absolute path to a separate, owner-only file containing one Fireworks key. Required for the Fireworks models below. Beside another Brain model it keeps earlier Fireworks sessions working, and the model that examines a live camera picture on request. It never selects a model. |
 
 To use [Fireworks DeepSeek V4.1 Flash 1214](https://app.fireworks.ai/models/fireworks/deepseek-v4p1-flash-1214) Ultrafast for foreground Brain work, set the following in the daemon environment and restart the daemon.
@@ -327,9 +329,32 @@ OVERSEER_FIREWORKS_KEY_FILE=/absolute/path/to/fireworks-api.key
 
 Install a build that supports 1214 before changing the router. Overseer 9.0.1 rejects 1214 at startup. On the Mac that runs the daemon, change only `OVERSEER_BRAIN_MODEL` in `~/.overseer/daemon.env` if you already use 1017. Once calls and tasks are idle, quit and reopen Overseer. A value inherited from the launch environment takes precedence over the file.
 
-That model is the default. **Settings → Brain model** offers it with every other model the daemon has credentials for. The one you save does calls and other work, in new conversations and in the ones you already have, on each of your devices. Typed chat uses it only while it has no model of its own. Each model keeps its own effort. Each speed is its own entry. A full bolt is Ultrafast, a half-filled bolt is Priority and no bolt is Standard. A new speed reaches open chats on that model with their next request.
+That model is the default. **Settings → Brain model** offers it with every other model the daemon has credentials for, and lists the ones without as **Account not connected**. The one you save does calls and other work, in new conversations and in the ones you already have, on each of your devices. Typed chat has [its own choice](#model-for-typed-chat). Each model keeps its own effort. **Now** under the fields names the model in use, and why if it is not the saved one. Each speed is its own entry. A full bolt is Ultrafast, a half-filled bolt is Priority and no bolt is Standard. A new speed reaches open chats on that model with their next request.
 
 **A saved model takes over a conversation between two pieces of work.** One that is open on a device changes at once, and any other with your next request or call there. While a task, an approval, a helper or a call still needs the present model, the conversation keeps it and changes with the first request after that. She keeps the history, the plan and what is still open. The new model starts with the effort you saved for it. Phone calls with other people and the work that they left keep their model, and so does typed chat with a model of its own. If you have never saved a model here, or the saved one cannot run now, each existing thread stays on the model it has.
+
+#### Model for typed chat
+
+**Settings → Chat model** and **Chat effort** are for what you type, on all your devices. Changing them leaves the Brain's model and effort alone, and the other way round.
+
+| Model             | Account   |
+| ----------------- | --------- |
+| Claude Sonnet 5.6 | Anthropic |
+| Claude Opus 5.6   | Anthropic |
+| GPT-6.2 Sol       | ChatGPT   |
+| GPT-6.3 Astra     | ChatGPT   |
+
+Whether a ChatGPT account may use Astra, and at which efforts, [depends on its plan](https://learn.chatgpt.com/docs/models.md). Overseer learns that only when ChatGPT answers or refuses.
+
+**A new choice applies from your next message.** An answer that is being written is finished by the model and at the effort that it began with. What you typed in the meantime goes to the new model. It takes along the conversation, the plan, helpers' results, open work and answered approvals. While an approval card waits or a helper of the chat still runs, the chat keeps its present model until that is done. A call and its work do not hold it up.
+
+**Calls and what they ask for run on the Brain model,** also when you ask for something on the unlocked phone line while a call on another device has work in progress and the free thread of the chat takes it. Your next typed message goes to the chat model again.
+
+**Some work of her own follows this choice too:** the checks on your goals, and deciding whether an incoming message is worth telling you about. What she writes to you by herself follows the Brain model.
+
+If Anthropic cannot be used for a message, the Brain model answers in its place unless it is a Claude model too, and **Now** says so. A message that ChatGPT refuses fails with the reason. If a saved model's account is no longer connected, typed chat goes on with the model that the environment names, or the default. Where that one had no account when Overseer started, the Brain model answers. If it loses its account later, typed chat keeps it, Settings marks it as **Account not connected** and **Now** names the model that answers for it, if there is one. With `OVERSEER_CHAT_LANE=0` there is no choice for the chat, and the Brain model answers everything.
+
+#### Speeds and prices
 
 | DeepSeek V4.1 Flash 1214 | [Price per million output tokens](https://docs.fireworks.ai/serverless/pricing) | Trade-off                               |
 | ------------------------ | ------------------------------------------------------------------------------- | --------------------------------------- |
@@ -339,7 +364,7 @@ That model is the default. **Settings → Brain model** offers it with every oth
 
 [GLM 5.3 Flash](https://app.fireworks.ai/models/fireworks/glm-5p3-flash) uses the same Fireworks key and has the same three speeds. Output costs $1.25, $0.625 or $0.50 per million tokens. Ultrafast is a preview price. Cached input costs ten times as much as on DeepSeek. GLM always thinks, so its efforts are low, high and max, with high as the default. On lookups, low can answer before it opens the page with the details. Computer Use has not been tested with GLM.
 
-GPT-6.1 Terra runs on the Codex plan and needs `OVERSEER_BRAIN_CREDENTIALS`. Terra cannot control the Mac or read attachments. To make it the default, set `OVERSEER_BRAIN_MODEL=gpt-6.1-terra` and keep `OVERSEER_FIREWORKS_KEY_FILE` set. The model that examines a camera picture on request still uses Fireworks, and so do conversations that stay on a Fireworks model and each choice in Settings that names one, such as the **everyday** worker profile. Typed chat on its own model is not affected. The Claude models cannot control the Mac.
+GPT-6.1 Terra, GPT-6.2 Sol and GPT-6.3 Astra run on the ChatGPT plan and need `OVERSEER_BRAIN_CREDENTIALS`. Terra cannot control the Mac or read attachments. To make it the default, set `OVERSEER_BRAIN_MODEL=gpt-6.1-terra` and keep `OVERSEER_FIREWORKS_KEY_FILE` set. The model that examines a camera picture on request still uses Fireworks, and so do conversations that stay on a Fireworks model and each choice in Settings that names one, such as the **everyday** worker profile. Typed chat on its own model is not affected. The Claude models cannot control the Mac.
 
 The first Brain task in a session generation pins its router. A change of `OVERSEER_BRAIN_MODEL` alone moves no thread that exists: it keeps its router across restarts, and a new session or an unused generation picks up the new setting on its first task. Only a model saved in **Settings → Brain model** takes over existing conversations. Reset starts an empty generation. To switch new work back to 1017, keep the newer app, set `accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast` and restart. An unavailable router fails without trying another checkpoint. Scheduled learning and T3 coding keep their separate models.
 
@@ -428,6 +453,7 @@ A request to the Codex brain can be refused before any answer begins. This appli
 
 - **A refusal that passes** is sent again: a rate limit without a full plan behind it, an overload, or HTTP 502, 503 or 504. The same request goes out up to four more times, after 250 ms, 750 ms, 2 s and 5 s, or after the wait ChatGPT asks for if that is ten seconds or less. Steps before it are not repeated. A stop ends the wait. If it stays refused, the work ends and you are told so.
 - **A used-up plan** is not asked again. Overseer reads it from the type and code of the error, the time it names and the limits in its headers, never from its wording. You are told that the plan is used up, until when if ChatGPT says so, and that the work was not finished. A longer wait and a plan that does not include this use end the work in the same way. So does such a refusal of the summary that a long chat needs before it can go on. After any of these, no summary is prepared in the background until the next request. No other model answers instead.
+- **An effort that your plan does not have** for this model ends the work at once. You are told which model and effort it was, and which field in Settings has it.
 - **Once an answer has begun,** its request is not sent again. A used-up plan ends the work with that reason. After a refusal that passes, the task gets its one second attempt in the same conversation, which checks first what is already done. In all the cases above there is no second attempt.
 - **A chat that is too long** for the model is condensed and sent once more, whether ChatGPT says so with HTTP 400 or in the stream before an answer begins. As a rule Overseer condenses a chat before that: at 400,000 tokens, or at 85% of the model's context window if that is less. If the condensed chat is refused too, the work ends without a second attempt, and you are told that there was more to read than the model can take.
 - **In Claude's place,** a refusal by ChatGPT is told together with the reason why Claude did not answer.
