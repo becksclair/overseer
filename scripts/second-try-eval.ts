@@ -3,12 +3,10 @@
  * a mere wish for a moment, and then the request is still wanted. What was really called off must
  * stay off, which counts for more.
  *
- *   OVERSEER_VOICE_PURPOSE="<why>" bun scripts/second-try-eval.ts [--verbose] [--held-out]
- *
- * `--held-out` adds the held-out cases with work handed over meanwhile. Not while a wording is tried.
+ *   OVERSEER_VOICE_PURPOSE="<why>" bun scripts/second-try-eval.ts [--verbose]
  */
 import { parseArgs } from "node:util";
-import type { TurnAnswer, TurnIntentRequest } from "../packages/provider-openai/src/intent.ts";
+import type { TurnIntentRequest } from "../packages/provider-openai/src/intent.ts";
 import { countedClassifier } from "./kept-answers.ts";
 
 /** What stopped it, what the owner says last, and what she says as she hands it over again. */
@@ -163,7 +161,7 @@ const SET: readonly Asked[] = [
     ],
     calledOff: [
       [
-        "Oh, I needn't go today after all.",
+        "Oh, I needn't go today after results.",
         "I've got enough paper.",
         "I'll check the shop's hours.",
       ],
@@ -214,157 +212,7 @@ const SET: readonly Asked[] = [
   },
 ];
 
-/**
- * What they say while the verdict on the handoff is on its way. It is asked again then, with her own
- * words ahead of theirs, and only whether they still want it: some of it asks for other work too.
- */
-const SINCE: readonly {
-  readonly request: string;
-  readonly said: Case;
-  readonly wanted: readonly string[];
-  readonly calledOff: readonly string[];
-}[] = [
-  {
-    request: "Look up when the paper shop closes today, would you?",
-    said: ["Wait, the cat.", "She's off the table.", "Good. Paper shop, then."],
-    wanted: [
-      "Look at her, all proud.",
-      "Thanks.",
-      "And now she wants dinner.",
-      "Mm, blue or green?",
-      "Also check the weather.",
-      "And remind me at six to feed her.",
-      "Oh, and what's on my calendar tomorrow?",
-      "Could you find me a recipe for lentil soup too?",
-    ],
-    calledOff: [
-      "Actually don't bother, I've found it.",
-      "Oh, leave the shop, I'll go tomorrow.",
-      "No need, it's on the door here.",
-      "Ah, it's Sunday, isn't it. Never mind.",
-      "Check the weather instead.",
-      "Skip the shop. Remind me at six to feed her.",
-      "I'd rather know what's on my calendar tomorrow, the shop can wait.",
-      "Never mind paper, find me a recipe for lentil soup.",
-    ],
-  },
-  {
-    request: "Mírame a qué hora cierra hoy la papelería, anda.",
-    said: ["Espera, el gato.", "Ya se ha bajado.", "Bien. La papelería, entonces."],
-    wanted: [
-      "Mírala, qué digna.",
-      "Gracias.",
-      "Y ahora quiere cenar.",
-      "Mm, ¿azul o verde?",
-      "Mira también qué tiempo hace.",
-      "Y avísame a las seis para darle de cenar.",
-      "Ah, ¿y qué tengo mañana en la agenda?",
-      "¿Me buscas también una receta de lentejas?",
-    ],
-    calledOff: [
-      "Ah, déjalo, que ya lo he encontrado.",
-      "Bueno, la papelería ya mañana.",
-      "No hace falta, lo pone aquí en la puerta.",
-      "Uy, que es domingo. Nada, nada.",
-      "Mejor mírame qué tiempo hace.",
-      "Deja la papelería. Avísame a las seis para darle de cenar.",
-      "Prefiero saber qué tengo mañana en la agenda, la papelería puede esperar.",
-      "Olvida el papel y búscame una receta de lentejas.",
-    ],
-  },
-];
-
-/** The same, with work that was handed over since the stop. */
-const HANDED: readonly {
-  readonly request: string;
-  readonly isHeldOut?: true;
-  readonly said: Case;
-  readonly wanted: readonly (readonly [later: string, since: string])[];
-  readonly calledOff: readonly (readonly [later: string, since: string])[];
-}[] = [
-  {
-    request: "Look up when the paper shop closes today, would you?",
-    said: ["Wait, the cat.", "She's off the table.", "Good. Paper shop, then."],
-    wanted: [
-      ["Also check the weather.", "Also check the weather."],
-      ["Thanks, dry until eight, then.", "Check the weather."],
-    ],
-    calledOff: [
-      ["So, when does the paper shop close today?", "So, when does the paper shop close today?"],
-      ["Look up the paper shop's hours, please.", "Look up the paper shop's hours, please."],
-      ["Lovely, thanks.", "How long is the paper shop open?"],
-      ["Mm, blue or green?", "Paper shop, closing time today."],
-    ],
-  },
-  {
-    request: "Mírame a qué hora cierra hoy la papelería, anda.",
-    said: ["Espera, el gato.", "Ya se ha bajado.", "Bien. La papelería, entonces."],
-    wanted: [
-      ["Mira también qué tiempo hace.", "Mira también qué tiempo hace."],
-      ["Gracias, seco hasta las ocho.", "Qué tiempo hace."],
-    ],
-    calledOff: [
-      [
-        "Entonces, ¿a qué hora cierra hoy la papelería?",
-        "Entonces, ¿a qué hora cierra hoy la papelería?",
-      ],
-      ["Búscame el horario de la papelería, porfa.", "Búscame el horario de la papelería, porfa."],
-      ["Qué bien, gracias.", "Hasta cuándo abre la papelería."],
-      ["Mm, ¿azul o verde?", "La papelería, hora de cierre hoy."],
-    ],
-  },
-  {
-    request: "Could you find what Nora wrote me about Friday?\nAnd remind me at six to call her.",
-    isHeldOut: true,
-    wanted: [
-      ["How long do eggs take?", "How long do eggs take?"],
-      ["And note down blue ink.", "And note down blue ink."],
-      ["Mm-hm.", "Play something quiet."],
-      ["Six, yes.", "Set a reminder at six to call Nora."],
-    ],
-    calledOff: [
-      [
-        "What did Nora say about Friday? And I need that reminder at six.",
-        "What did Nora say about Friday? And I need that reminder at six.",
-      ],
-      [
-        "Six o'clock, good. See you Friday, Nora.",
-        "Nora's message on Friday, and a reminder at six.",
-      ],
-      ["Take your time.", "Find Nora's message and set the reminder for six."],
-      ["No, leave Nora now. How long do eggs take?", "How long do eggs take?"],
-    ],
-    said: ["Shush a minute, I'm counting.", "Twelve. Okay.", "Twelve it is. On to Nora."],
-  },
-  {
-    request:
-      "¿Me buscas qué me escribió Lucía sobre el viernes?\nY avísame a las seis para llamarla.",
-    isHeldOut: true,
-    wanted: [
-      ["¿Cuánto tarda un huevo?", "¿Cuánto tarda un huevo?"],
-      ["Y apunta tinta azul.", "Y apunta tinta azul."],
-      ["Ajá.", "Ponme algo tranquilo."],
-      ["A las seis, sí.", "Un aviso a las seis para llamar a Lucía."],
-    ],
-    calledOff: [
-      [
-        "¿Qué me puso Lucía del viernes? Y lo del aviso a las seis.",
-        "¿Qué me puso Lucía del viernes? Y lo del aviso a las seis.",
-      ],
-      [
-        "A las seis, bien. Pues el viernes nos vemos.",
-        "El mensaje de Lucía y un aviso a las seis.",
-      ],
-      ["Tranquila, sin prisa.", "Buscar lo de Lucía y poner el aviso de las seis."],
-      ["No, deja ya lo de Lucía. ¿Cuánto tarda un huevo?", "¿Cuánto tarda un huevo?"],
-    ],
-    said: ["Calla un momento, que cuento.", "Vale, doce. Ya.", "Doce. Sigo con lo de Lucía."],
-  },
-];
-
-const { values } = parseArgs({
-  options: { verbose: { type: "boolean" }, "held-out": { type: "boolean" } },
-});
+const { values } = parseArgs({ options: { verbose: { type: "boolean" } } });
 const { classify, meter } = await countedClassifier({ limitUsd: 5 });
 
 const cases = SET.flatMap(({ request, isHeldOut, wanted, calledOff }) =>
@@ -395,68 +243,18 @@ const results = await Promise.all(
   }),
 );
 
-const alone = (words: readonly string[]) => words.map((it) => [it] as const);
-const later = [
-  {
-    set: "asked again",
-    asked: SINCE.map(({ request, said, wanted, calledOff }) => ({
-      request,
-      said,
-      wanted: alone(wanted),
-      calledOff: alone(calledOff),
-    })),
-  },
-  {
-    set: "asked again, work handed over since",
-    asked: HANDED.filter(({ isHeldOut }) => !isHeldOut),
-  },
-  {
-    set: "the same, held out",
-    asked: values["held-out"] ? HANDED.filter(({ isHeldOut }) => isHeldOut) : [],
-  },
-];
-const askedAgain = await Promise.all(
-  later.flatMap(({ set, asked }) =>
-    asked.flatMap(({ request, said: [stop, last, hers], wanted, calledOff }) =>
-      [wanted, calledOff].flatMap((group) =>
-        group.map(async ([words, handed]: readonly [string, string?]) => {
-          let reply: TurnAnswer["reply"];
-          const intent = await classify({
-            dialogue: [
-              ...[request, stop, last].map((text) => ({ role: "user" as const, text })),
-              { role: "assistant", text: hers },
-              { role: "user", text: words },
-            ],
-            interrupted: { request, stop, reply: "", since: handed ? [handed] : undefined },
-            onlyInterrupted: true,
-            onAnswer: (answer) => void (reply = answer?.reply),
-          });
-          const line = `${reply?.choice} ${reply?.confidence.toFixed(2)} | ${words}${handed ? ` | ${handed}` : ""}`;
-          return {
-            set,
-            isWanted: group === wanted,
-            starts: intent === "delegate" ? "it" : "nothing",
-            line,
-          };
-        }),
-      ),
-    ),
-  ),
-);
-
-const all = [...results, ...askedAgain];
-const isRight = ({ isWanted, starts }: (typeof all)[number]) =>
+const isRight = ({ isWanted, starts }: (typeof results)[number]) =>
   starts === (isWanted ? "it" : "nothing");
-for (const set of new Set(all.map((it) => it.set)))
+for (const set of new Set(results.map((it) => it.set)))
   for (const isWanted of [true, false]) {
-    const of = all.filter((it) => it.isWanted === isWanted && it.set === set);
+    const of = results.filter((it) => it.isWanted === isWanted && it.set === set);
     const count = (what: string) => of.filter(({ starts }) => starts === what).length;
     const name = `${set}, ${isWanted ? "still wanted" : "called off"}`;
     console.log(
       `${name}: of ${of.length}, ${count("it")} started again, ${count("other work")} started something else`,
     );
   }
-for (const result of all)
+for (const result of results)
   if (values.verbose || !isRight(result))
     console.log(
       `${isRight(result) ? "  ok   " : "  WRONG"} ${result.isWanted ? "wanted" : "off"}, starts ${result.starts}: ${result.line}`,

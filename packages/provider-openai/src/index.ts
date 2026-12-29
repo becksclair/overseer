@@ -1041,8 +1041,8 @@ type DialogueTurn = {
   aboutJobs?: JobsVerdict;
   /** What they stop, given all that the judges heard. */
   stops?: Stops;
-  /** What she undertook to finish after an interruption. */
-  retry?: Retry;
+  /** The job she undertook to finish after an interruption, and her words for it. */
+  retry?: { of: InterruptedJob; reply: string };
   /** The judge heard that these words do not ask how things stand with what was asked for. */
   asksNoState?: true;
   /** The judge heard a wish for the future in them, or a correction of what is kept for the owner. */
@@ -1096,27 +1096,8 @@ type DialogueTurn = {
   resets?: number;
 };
 type Dialogue = DialogueTurn[];
-/** Work that a call started or added to. */
-type HandedWork = {
-  callId: string;
-  /** The call id of the work that it went into, if not into work of its own. */
-  into: string;
-  request: string;
-  /** One that may not have arrived counts as taken on, or it could be done twice. */
-  state: "starting" | "takenOn" | "refused";
-  /** It is no longer starting. */
-  settled: Promise<void>;
-  /** It is that job once more. */
-  again?: InterruptedJob;
-};
-/** `before` is how much the call had handed over up to the last that went into this job. */
-type InterruptedJob = { stop: DialogueTurn; request: string; before: number };
-/** `isWanted` goes by all that has happened since the handoff up to `read`. */
-type Retry = NonNullable<TurnIntentRequest["interrupted"]> & {
-  of: InterruptedJob;
-  isWanted: boolean;
-  read: string;
-};
+/** A job that a stop of the owner's left unfinished. */
+type InterruptedJob = { stop: DialogueTurn; request: string };
 /** What the judge is to be asked about a turn. Only `judge` hears the answers. */
 type TurnToJudge = Omit<TurnIntentRequest, "hiddenReply" | "onAsksNoState" | "stoppable"> & {
   hiddenReply?: { before?: string };
@@ -1754,9 +1735,8 @@ type ActiveCall = {
   expectVisualAssistantTurn?: OpenTurn["visualAnswer"];
   /** Settles once the latest work start has returned, so its task is visible. */
   starting?: Promise<void>;
-  /** The last job this call stopped, until another starts. */
+  /** The last job this call stopped, until anything is handed over again. */
   interrupted?: InterruptedJob;
-  handedWork: HandedWork[];
   /** The work in progress: its call id, later delegations folded into it, and its updates. */
   work?: {
     callId: string;
@@ -2728,7 +2708,6 @@ export class OpenAiLiveGateway {
     call.dialogue = dialogue;
     call.results = [];
     call.interrupted = undefined;
-    call.handedWork = [];
     call.unheard.clear();
     call.looks.clear();
     for (const state of call.visualTurnsById.values()) state.question = undefined;
@@ -3425,7 +3404,6 @@ export class OpenAiLiveGateway {
         dialogue,
         replies: [],
         unanswered: [],
-        handedWork: [],
         delegations: new Map(),
         claimed: new WeakSet(),
         heldBack: new WeakMap(),
@@ -5437,7 +5415,18 @@ export class OpenAiLiveGateway {
     const { judgeQuiet } = this.opts;
     // They stay on the line only for the result.
     if (!judgeQuiet || !this.mayJudgeHeard(call) || call.pendingEnd?.waitingForResult) return false;
-    const dialogue = this.saidSoFar(call).map(({ role, text }) => ({ role, text }));
+    const { user, assistant } = call.open;
+    const saying = this.spokenSoFar(call);
+    const words = user?.analysis ? "" : wordsSoFar(user);
+    // Where their words lead is decided only later. That they are back shows at once.
+    const spoken: Pick<DialogueTurn, "role" | "text">[] = judgedTurns(call).filter(
+      (turn) => isKept(turn) || (turn.role === "user" && !turn.analysis && !turn.whileLocked),
+    );
+    const open = [
+      ...(assistant && saying ? [{ ...assistant, role: "assistant" as const, text: saying }] : []),
+      ...(user && words ? [{ ...user, role: "user" as const, text: words }] : []),
+    ].toSorted((one, other) => one.startMs - other.startMs);
+    const dialogue = [...spoken, ...open].map(({ role, text }) => ({ role, text }));
     const theirs = dialogue.flatMap(({ role, text }) => (role === "user" ? [text] : []));
     const said = theirs.join("\n");
     // On a new connection they have said nothing yet that changes it.
@@ -5464,22 +5453,6 @@ export class OpenAiLiveGateway {
       });
     }
     return isQuietKnown(quiet) ? quiet.wishes.length > 0 : undefined;
-  }
-
-  /** What both have said, up to the words they are still saying. */
-  private saidSoFar(call: ActiveCall): DialogueTurn[] {
-    const { user, assistant } = call.open;
-    const saying = this.spokenSoFar(call);
-    const words = user?.analysis ? "" : wordsSoFar(user);
-    // Where their words lead is decided only later. That they are back shows at once.
-    const spoken = judgedTurns(call).filter(
-      (turn) => isKept(turn) || (turn.role === "user" && !turn.analysis && !turn.whileLocked),
-    );
-    const open = [
-      ...(assistant && saying ? [{ ...assistant, role: "assistant" as const, text: saying }] : []),
-      ...(user && words ? [{ ...user, role: "user" as const, text: words }] : []),
-    ].toSorted((one, other) => one.startMs - other.startMs);
-    return [...spoken, ...open];
   }
 
   /** Reads it again until nothing was said meanwhile. */
@@ -7828,13 +7801,11 @@ export class OpenAiLiveGateway {
     ) {
       const saying = call.sources.current !== "kept-out" && this.spokenSoFar(call);
       const reply = [this.replyForJudge(turn), saying].filter(Boolean).join(" ");
-      const { request, stop } = interrupted;
-      const since = this.handedSince(call, interrupted);
-      input.interrupted = { request, stop: stop.text, reply, since };
+      input.interrupted = { request: interrupted.request, stop: interrupted.stop.text, reply };
     }
-    const read = interrupted ? this.sinceHandoff(call, turn, interrupted) : "";
     let offeredScreen: DialogueTurn["offeredScreen"];
     const { attempt } = turn;
+    turn.retry = undefined;
     const judge = async () => {
       let answer: TurnAnswer | undefined;
       const intent = await this.judge(call, turn, {
@@ -7842,16 +7813,10 @@ export class OpenAiLiveGateway {
         onAnswer: (given) => void (answer = given),
         onOfferedScreen: (about) => void (offeredScreen = about),
       });
-      if (turn.attempt !== attempt) return intent;
-      turn.retry = undefined;
-      if (!interrupted || !input.interrupted || this.isForgotten(call, turn)) return intent;
       const { reply } = answer ?? {};
-      const isWanted = intent === "delegate" && reply?.choice === "retry" && isGoAhead(reply);
-      turn.retry = { ...input.interrupted, of: interrupted, isWanted, read };
-      // If more has happened since, that decides, even if these words were no work.
-      const isNoWork = intent === "none" || intent === "offer";
-      if (isWanted || (isNoWork && !this.isRetrySettled(call, turn))) return "delegate";
-      turn.retry = undefined;
+      if (turn.attempt !== attempt || !interrupted || intent !== "delegate") return intent;
+      if (reply?.choice === "retry" && isGoAhead(reply))
+        turn.retry = { of: interrupted, reply: input.interrupted?.reply ?? "" };
       return intent;
     };
     const speech = turn.desktopSpeech;
@@ -7875,55 +7840,20 @@ export class OpenAiLiveGateway {
     }
   }
 
-  /** The work that the call has handed over since a stop, that job once more or other work. */
-  private handedSince(call: ActiveCall, { before }: InterruptedJob) {
-    return call.handedWork
-      .slice(before)
-      .flatMap(({ request, state }) => (state === "refused" ? [] : [request]));
-  }
-
-  /** What they have said after a handoff, and what was handed over since the stop. */
-  private sinceHandoff(call: ActiveCall, turn: DialogueTurn, job: InterruptedJob): string {
-    const dialogue = this.saidSoFar(call);
-    const said = dialogue.slice(dialogue.indexOf(turn) + 1).filter(({ role }) => role === "user");
-    return JSON.stringify([said.map(({ text }) => text), this.handedSince(call, job)]);
-  }
-
-  private isStartedAgain(call: ActiveCall, job: InterruptedJob): boolean {
-    return call.handedWork.some(({ again, state }) => again === job && state !== "refused");
-  }
-
-  /** Nothing is left to find out that could still change whether this turn starts it. */
-  private isRetrySettled(call: ActiveCall, turn: DialogueTurn): boolean {
-    if (!turn.retry) return true;
-    const { of: job, read } = turn.retry;
-    if (call.handedWork.some(({ state }) => state === "starting")) return false;
-    return (
-      this.isStartedAgain(call, job) ||
-      this.isForgotten(call, turn) ||
-      this.sinceHandoff(call, turn, job) === read
-    );
-  }
-
   /**
-   * A verdict can take long, and what has happened since is not in it. It is only asked whether they
-   * still want this, since their last words can ask for other work as well.
+   * Whether the job that a turn takes up again is still to be done. Anything that was handed over
+   * since the stop can have been the same, and so can what they are saying or is still being judged.
    */
-  private async readRetry(call: ActiveCall, turn: DialogueTurn, retry: Retry): Promise<void> {
-    await Promise.all(call.handedWork.map(({ settled }) => settled));
-    if (this.isRetrySettled(call, turn)) return;
-    const { request, stop, of: job } = retry;
-    retry.read = this.sinceHandoff(call, turn, job);
-    const kept = this.keptFor(call);
-    const intent = await this.judgeOnce(call, turn, {
-      dialogue: this.saidSoFar(call),
-      // What she said is in the dialogue, ahead of their last words.
-      interrupted: { request, stop, reply: "", since: this.handedSince(call, job) },
-      onlyInterrupted: true,
-      signal: this.untilReset(call.voiceSessionId),
-      ...(kept && { kept }),
-    });
-    retry.isWanted = intent === "delegate";
+  private isStillOpen(call: ActiveCall, turn: DialogueTurn, job: InterruptedJob): boolean {
+    if (call.interrupted !== job || call.open.user?.text.trim()) return false;
+    const later = new Set(call.dialogue.slice(call.dialogue.indexOf(turn) + 1));
+    // Of two that take it up, the first to start it ends the other.
+    return ![...(call.unrouted?.values() ?? [])].some(
+      (other) =>
+        other.turn !== turn &&
+        (other.handedOff || later.has(other.turn)) &&
+        other.turn.retry?.of !== job,
+    );
   }
 
   /** Without Computer Use, work on the Mac is ordinary work. */
@@ -8879,25 +8809,22 @@ export class OpenAiLiveGateway {
     // Work another turn started while this one was judged: wait until it is visible, with
     // nothing awaited between that check and starting work, so one start never races another.
     let starting;
-    do {
-      if (retry) await this.readRetry(call, turn, retry);
-      await (starting = call.starting);
-    } while (starting !== call.starting || !this.isRetrySettled(call, turn));
+    do await (starting = call.starting);
+    while (starting !== call.starting);
     // What a call has not acted on is judged again as it ends. Her stop was, so the rest goes on.
     if (call.closed && !turn.isHandled) return;
-    const isStarted = retry && this.isStartedAgain(call, retry.of);
-    if (retry && !isStarted && (!retry.isWanted || this.isForgotten(call, turn))) {
+    if (retry && !this.isForgotten(call, turn) && !this.isStillOpen(call, turn, retry.of)) {
       turn.retry = undefined;
+      call.unrouted?.delete(turn);
       this.holdBack(call, request, delegationId ? [delegationId, ...folded] : folded);
+      // What she said to them is no promise to start it as the call ends either.
+      this.letGo(call, turn);
       return;
     }
     this.promoteNonVisualTurn(call, turn);
-    if (isStarted) {
-      this.recordRoute(turn, "no_handoff", "conversation");
-      for (const id of [delegationId, ...folded]) if (id) this.fold(call, id, turn);
-      return;
-    }
-    const instruction = retry ? [retry.request, retry.stop, turn.text].join("\n") : turn.text;
+    const instruction = retry
+      ? [retry.of.request, retry.of.stop.text, turn.text].join("\n")
+      : turn.text;
     if (this.opts.activeTask?.(call.voiceSessionId) === undefined) {
       const promised = retry?.reply
         ? [{ ...this.promiseTo(call, turn), reply: retry.reply }]
@@ -10550,7 +10477,8 @@ export class OpenAiLiveGateway {
       (name === "steer_operator" &&
         this.isOwnersCall(call) &&
         this.openJobs(call).some(({ isCalls, takesNoWords }) => isCalls && takesNoWords));
-    const interrupted = call.interrupted;
+    const { interrupted } = call;
+    if (name === "delegate_to_operator" || name === "steer_operator") call.interrupted = undefined;
     if (isRequest) {
       if (call.work?.timer) clearTimeout(call.work.timer);
       // Those of an earlier one that still waits are closed along with this one.
@@ -10612,16 +10540,6 @@ export class OpenAiLiveGateway {
       source && call.unclearStop?.turn === source && name !== "cancel_operator_task"
         ? call.unclearStop
         : undefined;
-    const settled = Promise.withResolvers<void>();
-    const handed: HandedWork = {
-      callId: providerCallId,
-      into: call.work?.callId ?? providerCallId,
-      request: instruction ?? "",
-      state: "starting",
-      settled: settled.promise,
-      again: source?.retry?.of,
-    };
-    if (name === "delegate_to_operator" || name === "steer_operator") call.handedWork.push(handed);
     // What the rest of these words starts does not end her question which job is to stop.
     if (asked) asked.isStarting = true;
     const sent = (async () => this.opts.onFunctionCall(request))().finally(() => {
@@ -10631,15 +10549,8 @@ export class OpenAiLiveGateway {
       asked.isStarting = false;
     });
     if (name === "delegate_to_operator") call.starting = sent.then(noop, noop);
-    const accepted = () => {
-      // Its receipt can have come first, and can say that it was refused.
-      if (handed.state === "starting") handed.state = "takenOn";
-      if (handed.state === "refused" || call.interrupted !== interrupted) return;
-      if (isRequest || handed.again) call.interrupted = undefined;
-    };
     try {
       await sent;
-      accepted();
     } catch (error) {
       sink?.({ type: "status", status: "failed" });
       this.diagnose(call, "request.failed", { name, providerCallId, error });
@@ -10648,7 +10559,6 @@ export class OpenAiLiveGateway {
       // Retry the receipt only. Never dispatch the underlying work again.
       if (error instanceof AcknowledgementFailed) {
         this.settleAddition(call, providerCallId, error.status);
-        accepted();
         const failed = failedAddition(error.status);
         if (failed && call.work)
           call.work.folded = call.work.folded.filter((id) => id !== providerCallId);
@@ -10673,7 +10583,8 @@ export class OpenAiLiveGateway {
           mayTouchRest: true,
         });
       if (name !== "delegate_to_operator" && name !== "steer_operator") return;
-      handed.state = "refused";
+      if (interrupted && !this.isForgotten(call, interrupted.stop))
+        call.interrupted ??= interrupted;
       // Nothing started or reached the work, so nothing will report back: say so instead of
       // leaving her waiting.
       if (isRequest) this.endWork(call, providerCallId, "not_started");
@@ -10692,8 +10603,6 @@ export class OpenAiLiveGateway {
       // With what goes on at hand, she takes none of it for what came to nothing.
       const note: HeldNote = { text, about: source, saysState: isRequest };
       this.tell(call, delegationId, note, kind, undefined, undefined, true);
-    } finally {
-      settled.resolve();
     }
   }
 
@@ -12604,14 +12513,8 @@ export class OpenAiLiveGateway {
     return true;
   }
 
-  private noteRefused(call: ActiveCall, id: string): void {
-    const handed = call.handedWork.find(({ callId }) => callId === id);
-    if (handed) handed.state = "refused";
-  }
-
   /** Now it is known whether the work in progress got an addition. If not, that is told by itself. */
   private settleAddition(call: ActiveCall, id: string, status: unknown): void {
-    if (status === "steer_refused") this.noteRefused(call, id);
     const took = call.work?.took;
     const words = call.handedOver?.get(id) ?? id;
     if (took?.get(words) !== "unconfirmed") return;
@@ -12620,7 +12523,6 @@ export class OpenAiLiveGateway {
   }
 
   private endWork(call: ActiveCall, callId: string, end: WorkEnd): void {
-    if (end === "not_started") this.noteRefused(call, callId);
     const work = call.work;
     if (work?.callId !== callId) return;
     if (work.timer) clearTimeout(work.timer);
@@ -12918,7 +12820,7 @@ export class OpenAiLiveGateway {
   private withWordsAhead(call: ActiveCall, turn: DialogueTurn | undefined, text: string): string {
     if (!turn || this.isForgotten(call, turn)) return text;
     const { heldWords, cutShort } = openAiPrompts(call.locale);
-    return `${heldWords(clip(turn.retry?.request ?? turn.text, 250, cutShort))} ${text}`;
+    return `${heldWords(clip(turn.retry?.of.request ?? turn.text, 250, cutShort))} ${text}`;
   }
 
   /** Close a held-back delegation with `note`, now or once the sideband is back. */
@@ -13361,11 +13263,7 @@ export class OpenAiLiveGateway {
             sources !== "kept-out" &&
             !this.isForgotten(call, work.stoppedBy)
           )
-            call.interrupted = {
-              stop: work.stoppedBy,
-              request,
-              before: call.handedWork.findLastIndex(({ into }) => into === id) + 1,
-            };
+            call.interrupted = { stop: work.stoppedBy, request };
           if (request || input.stillSaved) {
             const facts = JSON.stringify({
               interruptedRequest: request,

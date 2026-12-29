@@ -84,8 +84,6 @@ type Verdicts = {
   about_talk?: Verdict;
   /** It is not there before this. */
   after?: Promise<unknown>;
-  /** Whether the work handed over since a stop does the same as what was stopped. */
-  handed_over?: Verdict;
   /** What the judge of the jobs makes of it once told what is saved, if not the same. */
   told?: Pick<Verdicts, "stops" | "chance" | "asks_more">;
 };
@@ -257,6 +255,7 @@ async function call(
 }
 
 const STOP = "Stop that one, please.";
+const once = (providerCallId: string) => [{ name: "delegate_to_operator", providerCallId }];
 
 // Recorded: she was told that "that request" could not be started, took it for the message that was
 // on its way, and said that this had failed.
@@ -465,6 +464,7 @@ describe("several requests in one job", () => {
 
   describe("a handoff after a stop, and the verdict on it is slow:", () => {
     const wanted = { intent: ["none"], reply: ["retry"] } satisfies Verdicts;
+    const asking = { ...wanted, intent: ["delegate"] } satisfies Verdicts;
     const withdrawn = { intent: ["none"], reply: ["other"] } satisfies Verdicts;
 
     /** She hands it over again as "again". The verdict on that comes with `isRead`. */
@@ -493,189 +493,112 @@ describe("several requests in one job", () => {
       const before = c.calls.length;
       return { ...c, open, after, isRead, started: () => c.calls.slice(before) };
     };
-    const lastRead = ({ asked }: Awaited<ReturnType<typeof handedOver>>) =>
-      asked.findLast(({ names }) => names.includes("reply"))!.input;
-
-    test("nothing starts if they called it off meanwhile", async () => {
+    test("it starts once if nothing else came", async () => {
       const c = await handedOver();
-      const words = "Actually don't bother, I've found it.";
-      await c.hears(words, withdrawn);
-      c.isRead();
-      await Bun.sleep(4_000);
       expect(c.started()).toEqual([]);
-      expect(lastRead(c)).toContain(words);
-      expect(c.given("again")).toHaveLength(1);
-    });
-
-    test("it starts once if they went on about something else", async () => {
-      const c = await handedOver();
-      await c.hears("Look at her, all proud.", wanted);
       c.isRead();
       await Bun.sleep(4_000);
-      expect(c.started()).toMatchObject([
-        { name: "delegate_to_operator", providerCallId: "again" },
-      ]);
+      expect(c.started()).toMatchObject(once("again"));
       expect(c.started()[0]!.instruction).toContain(request);
     });
 
-    test.each([
-      ["runs", true],
-      ["is over already", false],
-    ])("a second handoff that was read faster is the only one, if its work %s", async (_, isOn) => {
-      const c = await handedOver({
-        onFunctionCall: async ({ providerCallId }) => {
-          if (isOn && providerCallId === "second") c.open.push(combined);
-        },
-      });
-      c.say("So, where were we?", wanted);
-      await c.handsOver("second");
-      expect(c.started()).toMatchObject([
-        { name: "delegate_to_operator", providerCallId: "second" },
-      ]);
-      c.isRead();
-      await Bun.sleep(4_000);
-      expect(c.started()).toHaveLength(1);
-      await c.gateway.sendFunctionOutput({
-        voiceSessionId: "session",
-        providerSessionId: "provider",
-        providerCallId: "second",
-        request,
-        output: { status: "completed", summary: "The ferry leaves at nine." },
-        sources: [],
-      });
-      // Nothing of hers stays open.
-      expect(c.given("again")).toHaveLength(1);
-      expect(c.given("second").join()).toContain("The ferry leaves at nine.");
-    });
-
-    test.each([
-      ["still runs", "steer_operator"],
-      ["is over already", "delegate_to_operator"],
-    ] as const)("it starts beside what else they ask for, if that %s", async (state, name) => {
-      const c = await handedOver({
-        onFunctionCall: async ({ providerCallId }) => {
-          if (state === "still runs" && providerCallId === "weather") c.open.push(CALLS_OWN);
-        },
-      });
-      const words = "Also check the weather.";
-      await c.hears(words, { intent: ["delegate"], reply: ["retry"] }, "weather");
-      c.isRead();
-      await Bun.sleep(4_000);
-      expect(c.started()).toMatchObject([
-        { name: "delegate_to_operator", providerCallId: "weather", instruction: words },
-        { name, providerCallId: "again" },
-      ]);
-      expect(c.started()[1]!.instruction).toContain(request);
-    });
-
-    test.each([
-      ["takes it", 1],
-      ["does not get it", 2],
-    ])("two handoffs add it once to other work, if that %s", async (state, times) => {
-      const { promise: answered, resolve: answer } = Promise.withResolvers<void>();
-      const c = await handedOver({
-        onFunctionCall: async ({ name }) => {
-          if (name !== "steer_operator") return;
-          const isFirst = c.started().length === 1;
-          await answered;
-          if (isFirst && state === "does not get it") throw new Error("Worker unavailable");
-        },
-      });
-      c.say("So, where were we?", { ...wanted, after: c.after });
-      await c.handsOver("second");
-      c.open.push(CALLS_OWN);
-      c.isRead();
-      await Bun.sleep(4_000);
-      expect(c.started()).toMatchObject([{ name: "steer_operator" }]);
-      answer();
-      await Bun.sleep(4_000);
-      expect(c.started().map(({ name }) => name)).toEqual(Array(times).fill("steer_operator"));
-      for (const { instruction } of c.started()) expect(instruction).toContain(request);
-      expect(new Set(c.started().map((started) => started.providerCallId)).size).toBe(times);
-    });
-
-    test.each([
-      ["runs", wanted],
-      ["is over already", wanted],
-      ["runs", withdrawn],
-      ["is over already", withdrawn],
-    ])("what they ask for again by themselves starts once, if it %s", async (state, verdict) => {
-      const c = await handedOver(
-        {
-          onFunctionCall: async ({ providerCallId }) => {
-            if (providerCallId === "asked") c.open.push(combined);
+    const cases = [wanted, withdrawn].flatMap((verdict) =>
+      ["the handoff", "their request"].flatMap((first) =>
+        ["runs", "is over"].map(
+          (state) => [verdict.reply[0], first, state === "runs", verdict] as const,
+        ),
+      ),
+    );
+    test.each(cases)(
+      "what they ask for again by themselves starts once (%s; %s is read first; it still runs: %p)",
+      async (_, first, isRunning, verdict) => {
+        const c = await handedOver(
+          {
+            onFunctionCall: async ({ providerCallId }) => {
+              if (providerCallId === "asked") c.open.push(combined);
+            },
+            // What she said to them counts as a promise that nobody kept.
+            judgePromise: async () => verdict === wanted,
           },
-        },
-        verdict,
-      );
-      await c.hears(
-        request,
-        { intent: ["delegate"], reply: ["retry"], handed_over: ["yes"] },
-        "asked",
-      );
-      if (state === "is over already") {
-        c.open.pop();
-        await c.gateway.sendFunctionOutput({
-          voiceSessionId: "session",
-          providerSessionId: "provider",
-          providerCallId: "asked",
-          request,
-          output: { status: "completed", summary: "The ferry leaves at nine." },
-          sources: [],
-        });
-      }
-      c.isRead();
-      await Bun.sleep(4_000);
-      expect(c.started()).toMatchObject([
-        { name: "delegate_to_operator", providerCallId: "asked", instruction: request },
-      ]);
-      const { input } = c.asked.findLast(({ names }) => names.includes("handed_over"))!;
-      const [told] = JSON.parse(input) as { content: string }[];
-      expect(told!.content).toContain(`Jobs since then: ${JSON.stringify([request])}`);
-      expect(c.given("again")).toHaveLength(1);
-    });
-
-    test("another handoff adds it if the first was refused", async () => {
-      const c = await handedOver({
-        onFunctionCall: async ({ name, providerCallId }) => {
-          if (name !== "steer_operator" || c.started().length > 1) return;
-          // As the app tells it: by a receipt, and nothing is thrown.
+          verdict,
+        );
+        const { promise: after, resolve: isReadToo } = Promise.withResolvers<void>();
+        await c.hears("Do look up all of that.", { ...asking, after }, "asked");
+        const read = first === "the handoff" ? [c.isRead, isReadToo] : [isReadToo, c.isRead];
+        for (const settle of read) {
+          settle();
+          await Bun.sleep(4_000);
+          if (isRunning || !c.open.length) continue;
+          c.open.pop();
           await c.gateway.sendFunctionOutput({
             voiceSessionId: "session",
             providerSessionId: "provider",
-            providerCallId,
-            output: { status: "steer_refused" },
+            providerCallId: "asked",
+            request,
+            output: { status: "completed", summary: "The ferry leaves at nine." },
             sources: [],
           });
-        },
-      });
-      c.say("So, where were we?", { ...wanted, after: c.after });
-      await c.handsOver("second");
-      c.open.push(CALLS_OWN);
+        }
+        expect(c.started()).toMatchObject(once("asked"));
+        // Nothing of hers stays open.
+        expect(c.given("again")).toHaveLength(1);
+        await c.gateway.closeCall("session", { hungUp: true });
+        await Bun.sleep(4_000);
+        expect(c.started()).toHaveLength(1);
+      },
+    );
+
+    test.each([
+      ["is part of it", "Just remind me at six, would you?", "reminder"],
+      ["is part of it, and she does not hand it over", "Just remind me at six.", undefined],
+      ["is something else", "Check the weather.", "weather"],
+    ])("only what they ask for meanwhile starts, if that %s", async (_, words, handoff) => {
+      const c = await handedOver();
+      await c.hears(words, asking, handoff);
       c.isRead();
       await Bun.sleep(4_000);
-      expect(c.started().map(({ name }) => name)).toEqual(["steer_operator", "steer_operator"]);
-      for (const { instruction } of c.started()) expect(instruction).toContain(request);
+      expect(c.started()).toMatchObject([{ name: "delegate_to_operator", instruction: words }]);
+      // It is dropped for good.
+      await c.hears("Mm.", wanted, "later");
+      expect(c.started()).toHaveLength(1);
+    });
+
+    test("nothing is added to the work of a newer request", async () => {
+      const c = await handedOver();
+      c.open.push(CALLS_OWN);
+      await c.hears("And for tomorrow.", { ...wanted, intent: ["steer"] }, "weather");
+      c.isRead();
+      await Bun.sleep(4_000);
+      expect(c.started()).toMatchObject([
+        { name: "steer_operator", instruction: "And for tomorrow." },
+      ]);
     });
 
     test.each([
-      ["called it off", wanted],
-      ["went on about something else", withdrawn],
-    ])("it starts if they %s and then want it after all", async (_, verdict) => {
-      const c = await handedOver({}, verdict);
-      const { promise: after, resolve: isReadToo } = Promise.withResolvers<void>();
-      await c.hears("Actually don't bother.", { ...withdrawn, after });
+      ["are still being said", 0],
+      ["are still being judged", 2_000],
+    ])("it waits for her next handoff if other words %s", async (_, waitMs) => {
+      const c = await handedOver();
+      c.say("Look at her, all proud.", wanted);
+      await Bun.sleep(waitMs);
+      c.isRead();
+      await Bun.sleep(8_000);
+      expect(c.started()).toEqual([]);
+      await c.hears("So, where were we?", wanted, "later");
+      expect(c.started()).toMatchObject(once("later"));
+      expect(c.started()[0]!.instruction).toContain(request);
+    });
+
+    test("of two handoffs one starts it", async () => {
+      const c = await handedOver();
+      c.say("So, where were we?", { ...wanted, after: c.after });
+      await c.handsOver("second");
       c.isRead();
       await Bun.sleep(4_000);
-      expect(c.started()).toEqual([]);
-      const words = "No, do look it up.";
-      await c.hears(words, wanted);
-      isReadToo();
-      await Bun.sleep(4_000);
-      expect(c.started()).toMatchObject([
-        { name: "delegate_to_operator", providerCallId: "again" },
-      ]);
-      expect(lastRead(c)).toContain(words);
+      expect(c.started()).toHaveLength(1);
+      expect(c.started()[0]!.instruction).toContain(request);
+      for (const id of ["again", "second"])
+        expect(c.given(id)).toHaveLength(c.started()[0]!.providerCallId === id ? 0 : 1);
     });
   });
 });

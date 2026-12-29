@@ -119,15 +119,7 @@ export type TurnIntentRequest = {
   /** The instruction of the task running for this call, if one is. */
   activeTask?: string;
   /** A handoff after a stop. The assistant may still be speaking. */
-  interrupted?: {
-    request: string;
-    stop: string;
-    reply: string;
-    /** The work that was handed over since that stop. */
-    since?: readonly string[];
-  };
-  /** Only whether that is still wanted, whatever else the last words ask for: "delegate" or "none". */
-  onlyInterrupted?: true;
+  interrupted?: { request: string; stop: string; reply: string };
   /** With no task running, the request that could not start and is offered or waiting to run. */
   waitingTask?: WaitingTask;
   /**
@@ -1393,60 +1385,11 @@ async function judgeReply(
       }
     : REPLY;
   try {
-    const [[answer], isHandedOver] = await Promise.all([
-      decideWithConfidence(options, input, [question], signal),
-      interrupted?.since?.length && isHandedOverSince(options, interrupted, signal),
-    ]);
-    return answer && isHandedOver ? { ...answer, choice: "other" } : answer;
+    const [answer] = await decideWithConfidence(options, input, [question], signal);
+    return answer;
   } catch (error) {
     if (!signal?.aborted) options.onError?.(error);
   }
-}
-
-/**
- * Whether a stopped request is among the work handed over since, as when the user asked for it again.
- * A question of its own: beside the talk, the judge took work that runs for work that is still to do.
- */
-async function isHandedOverSince(
-  options: DecisionsOptions,
-  { request, stop, since }: NonNullable<TurnIntentRequest["interrupted"]>,
-  signal?: AbortSignal,
-): Promise<boolean> {
-  const [answer] = await decideWithConfidence(
-    options,
-    [
-      {
-        role: "developer",
-        text: [
-          "The user of an assistant asked for something, and the job was stopped.",
-          `The stopped request, with later edits: ${JSON.stringify(request)}`,
-          `The words on which it was stopped: ${JSON.stringify(stop)}`,
-          `Jobs since then: ${JSON.stringify(since)}`,
-        ].join("\n"),
-      },
-    ],
-    [
-      {
-        name: "handed_over",
-        instructions:
-          "Do the jobs since then do what the stopped request asked for, so that starting it as well would do the same work twice?",
-        choices: [
-          {
-            value: "yes",
-            description:
-              "One of them asks for the same thing or finds out the same, in whatever words, or together they do",
-          },
-          {
-            value: "no",
-            description:
-              "They are about something else, or do only a part of it. What the stop itself gave up is no missing part",
-          },
-        ],
-      },
-    ],
-    signal,
-  );
-  return answer?.choice === "yes";
 }
 
 /**
@@ -1482,7 +1425,6 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       dialogue,
       activeTask,
       interrupted,
-      onlyInterrupted,
       waitingTask,
       stoppable,
       allowVisual,
@@ -1519,14 +1461,6 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     },
     owner,
   ) => {
-    if (onlyInterrupted) {
-      const reply = await judgeReply(
-        { ...options, owner, timeoutMs: options.timeoutMs ?? TURN_TIMEOUT_MS },
-        { dialogue, signal, interrupted, kept },
-      );
-      onAnswer?.(reply && { ...reply, reply });
-      return reply?.choice === "retry" && isGoAhead(reply) ? "delegate" : "none";
-    }
     if (analysis === "active" || analysis === "recall")
       return judgeAnalysisTurn(
         { ...options, owner },
