@@ -151,9 +151,33 @@ type OpenRun = {
 };
 type RunTimes = Pick<CheckRecord, "runId" | "dueAt" | "claimedAt">;
 
+function receiptPost(
+  deliver: ObjectiveDelivery,
+  objective: Objective,
+  runId: string,
+  { at, text, sources }: { at: string; text: string; sources: Sources },
+  message = text,
+) {
+  return deliver({
+    objective: objective.isUnconfirmed ? seenByOthers(objective) : objective,
+    check: {
+      runId,
+      at,
+      claimedAt: at,
+      dueAt: at,
+      text,
+      outcome: "completed",
+      author: { by: "overseer", sources },
+    },
+    message,
+    eventId: `own-post:objective:${objective.id}:${runId}`,
+  });
+}
+
 function paymentNotice(
   payment: ReturnType<ObjectiveStore["purchases"]["updates"]>[number],
   pending: boolean,
+  alerted = false,
 ) {
   const amount = `${payment.currency} ${payment.total}`;
   if (!pending && payment.state === "bought")
@@ -162,7 +186,7 @@ function paymentNotice(
     return `No ${amount} charge was made. The reservation was confirmed, but it may depend on the deposit.`;
   switch (payment.state) {
     case "checking":
-      return `${pending ? "" : "The reservation was confirmed. "}The ${amount} payment or guarantee may have gone through. Check for a bank prompt now. Payment verification continues.`;
+      return `${pending ? "" : "The reservation was confirmed. "}The ${amount} payment or guarantee may have gone through. ${alerted ? "" : "Check for a bank prompt now. "}Payment verification continues.`;
     case "bought":
       return `The ${amount} payment is confirmed. The reservation is still unverified.`;
     case "failed":
@@ -477,9 +501,34 @@ export class ObjectiveWakes {
   /** A late receipt is news for the owner. It never gives a stopped errand another turn. */
   #reportLateReceipts(id: string, report?: { evidenceId: string; text: string; message?: string }) {
     const { deliver, explainStop } = this.#runner;
-    if (!deliver || this.#explaining.has(id)) return;
+    if (!deliver) return;
     const stopped = this.#store.readable(id);
     if (!stopped || (isObjectiveOpen(stopped) && !isHeld(stopped))) return;
+    // A bank challenge can expire while the writer is explaining this or an earlier receipt.
+    if (explainStop && !stopped.isUnconfirmed) {
+      const { bookings, purchases } = this.#store;
+      for (const payment of purchases.updates(id)) {
+        if (
+          payment.state !== "checking" ||
+          !(
+            bookings.confirmation(stopped, payment.attempt) ||
+            bookings.pendingPayment(id, payment.attempt)
+          )
+        )
+          continue;
+        const at = this.#isoNow();
+        const runId = `${payment.attempt}:checking`;
+        const text = `Check for a bank prompt now. I haven't verified the ${payment.currency} ${payment.total} payment or guarantee yet.`;
+        const notify = this.#database
+          .transaction(() => {
+            bookings.paymentReported(payment);
+            return receiptPost(deliver, stopped, runId, { at, text, sources: [] });
+          })
+          .immediate();
+        notify();
+      }
+    }
+    if (this.#explaining.has(id)) return;
     if (!stopped.isUnconfirmed) {
       // Send both facts together before explaining a reservation on its own.
       if (
@@ -507,6 +556,7 @@ export class ObjectiveWakes {
         original && !current.isUnconfirmed && explain
           ? this.#store.purchases
               .updates(id)
+              .concat(explainStop ? this.#store.purchases.pending(id) : [])
               .find(
                 (order) =>
                   this.#store.bookings.confirmation(current, order.attempt)?.notice ===
@@ -516,7 +566,7 @@ export class ObjectiveWakes {
               )
           : undefined;
       const pending = payment && this.#store.bookings.pendingPayment(id, payment.attempt);
-      const paymentText = payment && paymentNotice(payment, !!pending);
+      const paymentText = payment && paymentNotice(payment, !!pending, !!explainStop);
       const fact =
         original && paymentText
           ? { ...original, text: `${original.text}\n${paymentText}` }
@@ -536,10 +586,12 @@ export class ObjectiveWakes {
           .catch(() => undefined)
           .then((message) => {
             this.#explaining.delete(id);
-            if (!this.#isStopped)
-              this.#attempt(() =>
-                this.#reportLateReceipts(id, { evidenceId, text: fact.text, message }),
-              );
+            if (this.#isStopped) return;
+            this.#behind.add(id);
+            this.#attempt(() => {
+              this.#reportLateReceipts(id, { evidenceId, text: fact.text, message });
+              this.#behind.delete(id);
+            });
           });
         return;
       }
@@ -549,28 +601,13 @@ export class ObjectiveWakes {
           this.#store.received(id, evidenceId);
           if (!fact || chatId) return;
           this.#store.bookings.delivered(id, receipt.receiptId, payment);
-          const { text, at, sources } = fact;
-          const runId = `receipt-${evidenceId}`;
-          return deliver({
-            objective: current.isUnconfirmed ? seenByOthers(current) : current,
-            check: {
-              runId,
-              at,
-              claimedAt: at,
-              dueAt: at,
-              text,
-              outcome: "completed",
-              author: { by: "overseer", sources },
-            },
-            message:
-              (ready ? report.message : undefined) ??
-              (explain
-                ? callNotice(this.#store.bookings, receipt.receiptId, sources, paymentText)
-                : undefined) ??
-              (pending ? text : paymentText) ??
-              text,
-            eventId: `own-post:objective:${id}:${runId}`,
-          });
+          const message =
+            (ready ? report.message : undefined) ??
+            (explain
+              ? callNotice(this.#store.bookings, receipt.receiptId, fact.sources, paymentText)
+              : undefined) ??
+            (pending ? fact.text : paymentText);
+          return receiptPost(deliver, current, `receipt-${evidenceId}`, fact, message);
         })
         .immediate();
       publish?.();

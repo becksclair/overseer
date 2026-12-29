@@ -182,7 +182,7 @@ function world(
       return result;
     },
     /** From now on every write to this table fails, until the returned function is called. */
-    refuseWrites(table: "routines" | "objectives") {
+    refuseWrites(table: "routines" | "objectives" | "objective_bookings") {
       daemon.ledger.database.run(`
         CREATE TRIGGER refuse BEFORE UPDATE ON ${table} BEGIN SELECT RAISE(ABORT, 'Disk full'); END
       `);
@@ -3046,9 +3046,73 @@ test("the stop fallback keeps both the confirmed page booking and the open depos
   w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
   await run.finish(failed("Paused"));
   await w.restart(2);
-  expect(messages).toEqual([expect.stringContaining("reservation was confirmed")]);
-  expect(messages[0]).toContain("EUR 20 payment or guarantee may have gone through");
+  expect(messages).toEqual([
+    expect.stringContaining("Check for a bank prompt now"),
+    expect.stringContaining("reservation was confirmed"),
+  ]);
+  expect(messages[1]).toContain("EUR 20 payment or guarantee may have gone through");
+  expect(messages[1]).not.toContain("Check for a bank prompt");
   expect(w.store.purchases.pending(id)).toHaveLength(1);
   expect(w.store.nextReceipt(id)).toBeNull();
   expect(w.errors).toEqual([]);
 });
+
+test("reconciliation retries a failed stop post and preserves both the table and the deposit", async () => {
+  const ready = Promise.withResolvers<string>();
+  const { w, id, run, messages, attempt } = await submittedTable(true, async () => ready.promise);
+  const { bookings, purchases } = w.store;
+  const table = bookings.get(attempt)!;
+  bookings.settle(table, "booked", "Table confirmed at Plum.");
+  purchases.settle(id, table.payment!, "failed");
+  w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+  await run.finish(failed("Paused"));
+  const restore = w.refuseWrites("objective_bookings");
+  ready.resolve("Plum confirmed the table, but the deposit failed.");
+  await settle();
+  expect(w.errors.map(String).join(" ")).toContain("Disk full");
+  expect(messages).toEqual([]);
+  expect(purchases.updates(id)).toHaveLength(1);
+  restore();
+  await w.reconcile();
+  await w.reconcile();
+  expect(messages).toEqual(["Plum confirmed the table, but the deposit failed."]);
+  expect(purchases.updates(id)).toEqual([]);
+  expect(w.store.nextReceipt(id)).toBeNull();
+});
+
+test.each(["waiting", "restarted", "settled"])(
+  "the bank prompt precedes a slow stop report and never repeats (%s)",
+  async (phase) => {
+    const ready = Promise.withResolvers<string>();
+    const reports: string[] = [];
+    const { w, id, run, messages, attempt } = await submittedTable(
+      true,
+      async (_goal, _origin, text) => {
+        reports.push(text);
+        return ready.promise;
+      },
+    );
+    const { bookings } = w.store;
+    const table = bookings.get(attempt)!;
+    bookings.settle(table, "booked", "Table confirmed at Plum.");
+    w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+    await run.finish(failed("Paused"));
+    expect(messages).toEqual([expect.stringContaining("Check for a bank prompt now")]);
+    expect(messages[0]).toContain("EUR 20");
+    expect(reports[0]).toContain("Table confirmed at Plum.");
+    expect(reports[0]).not.toContain("Check for a bank prompt");
+    if (phase === "restarted") await w.restart(2);
+    if (phase === "settled") w.store.purchases.settle(id, table.payment!, "failed");
+    await w.reconcile();
+    expect(messages).toHaveLength(1);
+    ready.resolve("The table is booked at Plum.");
+    await settle();
+    if (phase === "settled") expect(reports.at(-1)).toContain("No EUR 20 charge");
+    expect(messages).toEqual([
+      expect.stringContaining("bank prompt"),
+      "The table is booked at Plum.",
+    ]);
+    expect(w.store.nextReceipt(id)).toBeNull();
+    expect(w.errors).toEqual([]);
+  },
+);

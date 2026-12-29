@@ -2021,3 +2021,49 @@ test("a stopped call reports a booked table and its open deposit together", asyn
   expect(f.store.purchases.updates(f.read().id)).toEqual([]);
   expect(f.store.purchases.pending(f.read().id)).toHaveLength(1);
 });
+
+test.each([
+  { connected: true, classification: "uncertain", standing: "none", expected: "absent" },
+  { connected: false, classification: "uncertain", standing: "none", expected: "checking" },
+  { connected: true, classification: "unanswered", standing: "none", expected: "checking" },
+  { connected: true, classification: "uncertain", standing: "possible", expected: "checking" },
+] as const)(
+  "recovering an unresolved call requires a connected review ruling out a booking (%o)",
+  async ({ connected, classification, standing, expected }) => {
+    const f = setup();
+    await f.dial();
+    const id = f.goals.waiting()[0]!;
+    const store = f.ledger.phoneErrands;
+    const errand = store.getErrand(id)!;
+    store.recordAttempt({
+      errandId: id,
+      direction: "outbound",
+      startedAt: f.sim.now.toISOString(),
+      connected,
+      outcomeClassification: classification,
+    });
+    store.updateErrand(id, {
+      state: "uncertain",
+      brief: { ...errand.brief!, earlierCommitment: standing },
+    });
+    f.goals.publish(id);
+    expect(f.bookings.get(id)?.state).toBe(expected);
+  },
+);
+
+test("the stop fallback identifies the venue and keeps a failed deposit distinct from a booked table", async () => {
+  const f = setup(grant, true);
+  await f.dial();
+  const id = f.connect()!.errandId;
+  expect(await f.proposal({ ...fits, payment: "charge", quantity: 1 }, 20)).toMatchObject(accepted);
+  await f.end("Your table is booked for Friday at 20:30.");
+  const payment = f.bookings.get(id)!.payment!;
+  expect(f.store.purchases.settle(f.read().id, payment, "failed")).toBe(true);
+  f.stop();
+  const { messages } = watchDeletion(f);
+  expect(messages).toEqual([expect.stringContaining("Copper Plum")]);
+  expect(messages[0]).toContain("No EUR 20 charge was made.");
+  expect(messages[0]).toContain("reservation was confirmed");
+  expect(f.store.purchases.updates(f.read().id)).toEqual([]);
+  expect(f.store.nextReceipt(f.read().id)).toBeNull();
+});

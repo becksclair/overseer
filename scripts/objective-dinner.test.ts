@@ -1706,9 +1706,9 @@ test.each(["reported", "deleted", "different payment"])(
 );
 
 test.each([
-  ["during a check", "checking", "bank prompt"],
-  ["between checks", "checking", "bank prompt"],
-  ["after restart", "checking", "bank prompt"],
+  ["during a check", "checking", "payment or guarantee may have gone through"],
+  ["between checks", "checking", "payment or guarantee may have gone through"],
+  ["after restart", "checking", "payment or guarantee may have gone through"],
   ["after restart", "bought", "payment is confirmed"],
   ["after restart", "failed", "No EUR 55 charge was made"],
 ] as const)(
@@ -1750,10 +1750,16 @@ test.each([
     if (phase === "between checks") stop();
     if (phase === "during a check") await notices.check();
     await notices.flush();
-    expect(notices.messages).toHaveLength(1);
-    expect(notices.messages[0]).toContain("Friday table for two");
-    expect(notices.messages[0]).toContain("EUR 55");
-    expect(notices.messages[0]).toContain(notice);
+    expect(notices.messages).toHaveLength(state === "checking" ? 2 : 1);
+    if (state === "checking") {
+      expect(notices.messages[0]).toContain("Check for a bank prompt now");
+      expect(notices.messages[0]).toContain("EUR 55");
+    }
+    const report = notices.messages.at(-1);
+    expect(report).toContain("Friday table for two");
+    expect(report).toContain("EUR 55");
+    expect(report).toContain(notice);
+    expect(report).not.toContain("bank prompt");
     expect(w.messages.bookings.history(w.id)[0]?.reported).toBe("checking");
     expect(orders.updates(w.id)).toEqual([]);
     expect(orders.pending(w.id)).toHaveLength(state === "checking" ? 1 : 0);
