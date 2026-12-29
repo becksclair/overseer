@@ -138,7 +138,7 @@ async function call(
     judgeHeard: async (input) => {
       // Whether they are leaving is asked at every turn, and changes nothing if they are not.
       if (input.isReplyDue && !mayAdd && !isLeaving) return { verdicts: [], mayBegin: false };
-      asked.push(input);
+      if (input.results.length) asked.push(input);
       const said = await Promise.all(read(input).map((result) => heard(result, input)));
       // It goes by the last turn that is new to it, one of hers if there is any.
       const turns = said.map((each, index) => {
@@ -227,6 +227,11 @@ async function call(
     ids: (kind: string) =>
       socket.sent.flatMap(({ type, event_id }) =>
         type === `session.${kind}.append` ? [event_id] : [],
+      ),
+    /** The hand-offs of Live that were closed. */
+    released: () =>
+      socket.sent.flatMap(({ type, delegation_id }) =>
+        type === "session.commentary.append" && delegation_id ? [delegation_id] : [],
       ),
     owner: speaks("input"),
     she: speaks("output"),
@@ -4573,6 +4578,148 @@ describe("as they are leaving", () => {
   });
 });
 
+describe("after they have said goodbye", () => {
+  const CALL = { voiceSessionId: "session", providerSessionId: "provider" };
+  const ASK = "And what did Nora write?";
+  const BYE = "I have to run. Bye!";
+  const NORA = "Nora is on the seven o'clock train.";
+  const isLeaving = (asked: Asked) => finishes(asked, BYE);
+  /** They ask for something that takes a while, and say goodbye before it is there. */
+  async function leftEarly(options: Parameters<typeof call>[1] = {}, bye = BYE) {
+    const requests: string[] = [];
+    const c = await call(() => "awaited", {
+      isLeaving,
+      classify: async ({ dialogue }) => (dialogue.at(-1)!.text === ASK ? "delegate" : "none"),
+      onFunctionCall: ({ providerCallId }) => void requests.push(providerCallId),
+      ...options,
+    });
+    c.owner(0, 900, ASK);
+    c.push("session.delegation.created", { delegation: { id: "item_1" } });
+    await turnEnds();
+    c.she(2_000, 2_500, "I'll look.");
+    await turnEnds();
+    c.owner(5_000, 5_900, bye);
+    await turnEnds();
+    c.she(7_000, 7_400, "Bye, take care!");
+    await turnEnds();
+    const arrives = (output: Record<string, unknown> = { status: "completed", summary: NORA }) =>
+      c.gateway.sendFunctionOutput({
+        ...CALL,
+        providerCallId: requests[0]!,
+        output,
+        sources: [],
+        request: ASK,
+      });
+    return { ...c, arrives, all: () => [...c.contents("commentary"), ...c.contents("thinking")] };
+  }
+
+  test("a result that comes then is not given to her, and its hand-off is still completed", async () => {
+    const c = await leftEarly();
+    const before = c.sent().length;
+    await c.arrives();
+    await longSilence();
+    expect(c.all().join()).not.toContain(NORA);
+    // Live stays awake for the hand-off until it gets something for it.
+    const since = c.sent().slice(before);
+    expect(since).toEqual([
+      { kind: "commentary", content: expect.stringContaining("No separate reply") },
+    ]);
+    expect(c.released()).toEqual(["item_1"]);
+  });
+
+  test("the same goes for one that comes once the end of the call is asked for", async () => {
+    const c = await leftEarly({ isLeaving: () => false }, "Hang up, please.");
+    c.gateway.requestCallEnd(CALL, { onEnd: () => {} });
+    await c.arrives();
+    expect(c.all().join()).not.toContain(NORA);
+  });
+
+  test("so it is if the judge finds only then that these words were no goodbye", async () => {
+    const judged = Promise.withResolvers<void>();
+    const c = await leftEarly(
+      {
+        judgeHeard: async ({ results }) => {
+          await judged.promise;
+          return { verdicts: results.map(() => "awaited"), mayBegin: false, isLeaving: false };
+        },
+      },
+      "Hang up, please.",
+    );
+    c.gateway.requestCallEnd(CALL, { onEnd: () => {} });
+    judged.resolve();
+    await verdict();
+    await c.arrives();
+    expect(c.all().join()).not.toContain(NORA);
+  });
+
+  test("a result that the end of the call waits for is hers to say", async () => {
+    const c = await leftEarly();
+    c.gateway.requestCallEnd(CALL, { waitForResult: true, onEnd: () => {} });
+    await c.arrives();
+    expect(c.contents("commentary").at(-1)).toContain(NORA);
+  });
+
+  test("they go on after all, so she has it before she answers", async () => {
+    const c = await leftEarly();
+    await c.arrives();
+    await Bun.sleep(3_000);
+    c.owner(14_000, 14_600, "Oh wait, did she write?");
+    await turnEnds();
+    expect(c.notes()).toEqual([expect.stringContaining(NORA)]);
+  });
+
+  test("a result that comes once they talk on is hers to say as always", async () => {
+    const c = await leftEarly();
+    c.owner(9_000, 9_600, "Actually, how is your day?");
+    await turnEnds();
+    await c.arrives();
+    expect(c.contents("commentary").at(-1)).toContain(NORA);
+  });
+
+  test("a question about their request is still put to them", async () => {
+    const c = await leftEarly();
+    await c.arrives({ status: "question", prompt: "Which Nora do you mean?" });
+    expect(c.contents("commentary").at(-1)).toContain("Which Nora do you mean?");
+  });
+
+  test("the silence is not broken for an older result, but for a card that waits for a tap", async () => {
+    for (const needsTap of [undefined, true] as const) {
+      const c = await call(() => "awaited", { isLeaving });
+      await c.result(TULIPS, 1_000);
+      c.owner(2_000, 3_000, BYE);
+      await verdict();
+      // She is so quick with her goodbye that nothing can be added to it.
+      c.she(3_100, 3_600, "Bye!");
+      if (needsTap)
+        c.gateway.followResult(CALL, { ...late().result, about: "A card waits.", needsTap });
+      await longSilence();
+      await longSilence();
+      expect(c.cues().join()).not.toContain(TULIPS);
+      expect(c.cues()).toHaveLength(needsTap ? 1 : 0);
+    }
+  });
+
+  test("the silence is broken again once they have come back", async () => {
+    const c = await call(() => "awaited", { isLeaving });
+    await c.result(TULIPS, 1_000);
+    c.owner(2_000, 3_000, BYE);
+    await verdict();
+    c.she(3_100, 3_600, "Bye!");
+    await longSilence();
+    await exchange(c, 30, "Hm, where are my keys?", "On the hook?");
+    await longSilence();
+    expect(c.cues()).toHaveLength(1);
+  });
+
+  test("she may still hum over the work, but does not say how it stands", async () => {
+    const c = await leftEarly({ timing: { workingNudgeMs: [6_000, 8_000] } });
+    await Bun.sleep(60_000);
+    const [cue, ...more] = c.contents("commentary");
+    expect(cue).toContain("hum");
+    expect(more).toEqual([]);
+  });
+});
+
 /** They ask for something more, and an answer that they were not told is there already. */
 async function waiting(
   heard: Parameters<typeof call>[0] = () => "awaited",
@@ -5533,6 +5680,27 @@ test("the judge is asked once about all results, and one it is unsure of stays o
   expect(body.input.at(-1).content).toContain(`{"result":2,"text":"${ROSES}"}`);
 });
 
+test("with nothing open the judge is asked only whether they are leaving", async () => {
+  let body: any;
+  const { isLeaving, verdicts } = await judge((request) => {
+    body = request;
+    return Response.json({ answers: [likely({ leaving: 0.9, kept: 0 }), likely({ stays: 0.1 })] });
+  })({ ...asked(), unread: [], isReplyDue: true });
+  expect({ isLeaving, verdicts }).toEqual({ isLeaving: true, verdicts: [] });
+  expect(body.questions.map(({ name }: { name: string }) => name)).toEqual([
+    "kept",
+    "answer_first",
+  ]);
+  expect(JSON.stringify(body.input)).not.toContain("Results that");
+});
+
+test("somebody who leaves once they have heard the answer is not leaving yet", async () => {
+  const { isLeaving, mayAdd } = await judge(() =>
+    Response.json({ answers: [likely({ leaving: 0.9, kept: 0 }), likely({ stays: 0.8 })] }),
+  )({ ...asked(), unread: [], isReplyDue: true });
+  expect({ isLeaving, mayAdd }).toEqual({ isLeaving: false, mayAdd: true });
+});
+
 const CARD = "Not sent yet: the message to Nora. It waits for their tap.";
 const OPEN_CARD = { text: CARD, waitsForUser: true } as const;
 const KEPT_RULE = {
@@ -5705,7 +5873,7 @@ test("a standing rule that is saved as they say goodbye waits in the app", async
   const heard = judge((body) => allAre(body, 0.1));
   const c = await call(() => "awaited", {
     judgeHeard: (input) => {
-      unread.push(input.unread);
+      if (input.results.length) unread.push(input.unread);
       return heard(input);
     },
   });
@@ -6367,7 +6535,8 @@ test.each([
   })({ ...asked(TULIPS), isReplyDue: true });
   expect(judged).toMatchObject({ mayAdd, mayBegin: false });
   // What she had asked them does not matter, because they have replied to it.
-  expect(names).toHaveLength(4);
+  expect(names).toHaveLength(5);
+  expect(names).not.toContain("asked");
 });
 
 test.each([

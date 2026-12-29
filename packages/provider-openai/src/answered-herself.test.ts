@@ -42,6 +42,8 @@ async function asked(
     },
     classify: async ({ dialogue }) => (dialogue.at(-1)!.text === QUESTION ? "delegate" : "none"),
     judgeHeard: async (input) => {
+      // Whether they are leaving is asked with nothing open as well.
+      if (!input.results.length) return { verdicts: [], mayBegin: false };
       judged.push(input);
       const { dialogue } = input;
       const hers = dialogue.findLastIndex(({ role }) => role === "assistant");
@@ -755,6 +757,7 @@ test("what they talk over after she has told it takes nothing back", async () =>
   const c = await asked({}, HERS, {
     // Her first turn since the question is the one that says it.
     judgeHeard: async (input) => {
+      if (!input.results.length) return { verdicts: [], mayBegin: false };
       judged.push(input);
       return {
         verdicts: [judged.length > 1 ? "awaited" : "told"],

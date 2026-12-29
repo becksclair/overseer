@@ -507,6 +507,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
       `Ya has hablado de esto en la llamada. Esto es lo que ha llegado sobre ello: «${about}»`,
     completedAlreadyHeard:
       "Ese trabajo ya ha terminado. Ya ha oído la respuesta completa. No la repitas.",
+    afterGoodbye:
+      "Ya se ha despedido. Lo que ha salido de esto le espera en la app. No hace falta una respuesta aparte.",
     completedWrapUpThinking:
       "Si el resultado termina con una pregunta de cierre para quien llama, da el resultado, incluido cuándo surte efecto, y haz esa única pregunta. Termina tu turno en la pregunta y espera en silencio.",
     completedDefault: "Ya está.",
