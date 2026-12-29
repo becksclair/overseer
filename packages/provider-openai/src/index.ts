@@ -13301,7 +13301,7 @@ export class OpenAiLiveGateway {
       if (summary) {
         deliverResult(outputPrompts.completedRest(spoken(summary)));
         told(summary);
-      } else deliver("conclude", outputPrompts.completedAlreadyHeard);
+      } else deliver("conclude", outputPrompts.completedAlreadyGiven);
     } else if (output.status === "completed") {
       endWork("completed");
       if (summary && !isKeptBack) deliver("thinking", outputPrompts.completedWrapUpThinking);
