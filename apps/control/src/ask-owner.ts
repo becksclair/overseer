@@ -51,6 +51,14 @@ export const answerNote = (question: string, request: string, leavesRest: boolea
       : "Whatever else the owner asks for with the answer is yours to do as well."
   }`;
 
+/** Goes with words that came after the answer that the work has, and are for the same question. */
+export const correctionNote = (question: string, leavesRest: boolean) =>
+  `This is for the question that you asked with ${askOwnerTool.name}: ${JSON.stringify(question)}. It came after the answer that you were given, and is the owner's newer word on it.${
+    leavesRest
+      ? " Whatever else the owner asks for in the same message is done elsewhere. Leave that part alone."
+      : ""
+  }`;
+
 /** What a request is told whose words also answer what other work had asked. */
 export const settledNote = (questions: readonly string[]) =>
   `A part of this message answers what other work had asked: ${JSON.stringify(questions)}. That is settled there, so leave that part alone and do only what else the message asks for.`;
@@ -69,5 +77,9 @@ export const typedWordsId = (commandId: string) => wordsId("typed", commandId);
 export const answerCommandId = (words: string, questionId: string) => `${words}:${questionId}`;
 /** Whether the owner gave it in words, and not on a card. */
 export const isInWords = (commandId: string) => commandId.startsWith("answer:");
+/** Stands in for the ID of a provider's call where words correct an answer that the work has. */
+export const correctionId = (words: string, taskId: string) => `${words}:${taskId}`;
+/** The words that such an ID is for. */
+export const wordsOfCorrection = (id: string) => id.split(":", 2).join(":");
 /** The prompt that brings an answer to its work. The operator has a receipt for the request itself. */
 export const answeredId = (answer: { commandId: string }) => `answered:${answer.commandId}`;

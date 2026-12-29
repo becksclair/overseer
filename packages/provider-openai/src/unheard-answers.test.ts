@@ -7784,11 +7784,19 @@ describe("words that answer what earlier work had asked", () => {
     expect(await cues()).toEqual([]);
   });
 
-  test.each(["answered", "answered_already"])(
+  test("come with the answer that counted before them", async () => {
+    const { c, send } = await answersWork();
+    await send("item_2", { status: "answered_already", answer: "Light green" });
+    expect(c.contents("commentary").at(-1)).toContain(
+      "The answer it had before was: “Light green”",
+    );
+  });
+
+  test.each(["answered", "answered_already", "answer_unconfirmed"])(
     "wait for nothing if none goes on, %s",
     async (status) => {
       const { send, cues } = await answersWork();
-      await send("item_2", { status });
+      await send("item_2", { status }, { goesOnAs: () => undefined });
       expect(await cues()).toEqual([]);
       await send("item_1", { status: "completed", summary: PAINT });
       expect(await cues()).toEqual([]);

@@ -13579,6 +13579,7 @@ export class OpenAiLiveGateway {
       send("commentary", id, outputPrompts.stopped(what), what ? sources : []);
     } else if (output.status === "steered") deliver("conclude", prompts.acknowledged.steered);
     else if (failedAddition(output.status)) {
+      if (input.goesOnAs) this.goOnAs(call, id, input.goesOnAs());
       // Retire only the unsuccessful addition. The operator's original task can still finish.
       if (call.work) call.work.folded = call.work.folded.filter((item) => item !== id);
       const failure = named(prompts.acknowledged[output.status]);
@@ -13595,7 +13596,9 @@ export class OpenAiLiveGateway {
     } else if (output.status === "answered_already") {
       const isRequest = this.goOnAs(call, id, input.goesOnAs?.());
       const { answered_already } = isRequest ? prompts.answeredAndMore : prompts.acknowledged;
-      deliver("commentary", named(answered_already));
+      const [before] = requestsIn(spoken(output.answer).replace(/\s+/gu, " "), REQUEST_CHARS);
+      const settled = [answered_already, before && outputPrompts.answerWas(before)];
+      send("commentary", id, named(settled.filter(Boolean).join(" ")), before ? sources : []);
     } else if (output.status === "answer_refused") {
       const failure = named(outputPrompts.answerRefused);
       deliver("commentary", failure);

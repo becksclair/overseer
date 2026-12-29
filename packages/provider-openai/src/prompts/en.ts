@@ -150,6 +150,8 @@ export type FunctionOutputPrompts = {
   readonly spokenReply: (words: string) => string;
   /** The job in the owner's words, if the call may say it. */
   readonly stopped: (what: string) => string;
+  /** The answer that a question had before her words for it. */
+  readonly answerWas: (answer: string) => string;
   /** What she said is kept until work whose card she has just answered is done. */
   readonly keptAfterCard: (what: string) => string;
   /**
@@ -736,7 +738,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     answered:
       "Her answer was passed on and that work is going on. What else she asked for in the same words is a request of its own now, and its result comes by itself.",
     answered_already:
-      "What a part of these words answers had been settled already, in the app or because the work was stopped, so that part went to nobody and changed nothing. Tell her that briefly. What else she asked for in them is a request of its own now, and its result comes by itself.",
+      "What a part of these words answers had been settled already, by an earlier answer or because the work was stopped, so that part went to nobody and changed nothing. Tell her that briefly. What else she asked for in them is a request of its own now, and its result comes by itself.",
   },
   acknowledged: {
     steered: "Her addition was passed on to the running work.",
@@ -748,7 +750,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       "You could not confirm delivery of her answer. Tell her now. Do not assume it was accepted or repeat it.",
     answered: "Her answer was passed on and the work is going on.",
     answered_already:
-      "What these words answer had been settled already, in the app or because the work was stopped, so for that they went to nobody and changed nothing. Tell her that briefly. If she wants it another way, or something more, hand that over as a request of its own.",
+      "What these words answer had been settled already, by an earlier answer or because the work was stopped, so for that they went to nobody and changed nothing. Tell her that briefly. If she wants it another way, or something more, hand that over as a request of its own.",
     queued: "Tell her briefly that you're holding the request and will try when you can.",
     queued_behind_card: behindCard(false),
     queued_behind_card_elsewhere: behindCard(true),
@@ -972,6 +974,7 @@ facts>>>`,
 ${words.replace(/>{3,}/gu, ">")}
 speech>>>`,
     stopped,
+    answerWas: (answer) => `The answer it had before was: “${answer}”.`,
     keptAfterCard,
     keptAfterWork,
     unavailable:

@@ -1,4 +1,4 @@
-import { answeredId } from "./ask-owner.ts";
+import { answeredId, isInWords } from "./ask-owner.ts";
 import { createCodingStarts } from "./coding-starts.ts";
 import { pairPhone } from "./phone-pairing.ts";
 import { clockIn } from "./owner-clock.ts";
@@ -846,6 +846,9 @@ export const typedAdditionId = (commandId: string, taskId: string) =>
   `typed:${commandId}:${taskId}`;
 export const isTypedAddition = ({ providerCallId }: Pick<DelegationSteerInput, "providerCallId">) =>
   providerCallId.startsWith("typed:");
+/** Whether words correct an answer that this work was given before. */
+export const isCorrection = ({ providerCallId }: Pick<DelegationSteerInput, "providerCallId">) =>
+  isInWords(providerCallId);
 /** The command of the message that a typed addition is. */
 export const typedCommandOf = ({
   providerCallId,
@@ -5949,7 +5952,11 @@ export class Ledger {
     if (event?.type !== "TaskQuestion") return;
     const { questions } = event.payload;
     const answer = answerTo(this.database, event.sessionId, event.taskId!, questionId);
-    return { task: this.taskDispatch(row!.command_id)!, questions, answerId: answer?.command_id };
+    return {
+      task: this.taskDispatch(row!.command_id)!,
+      questions,
+      answer: answer && this.operatorAction(answer.command_id),
+    };
   }
 
   /** Whether what else the owner asked for with an answer went to other work. */
@@ -5964,11 +5971,12 @@ export class Ledger {
     );
   }
 
-  /** What these words of the owner answered. One that came too late was not used. */
+  /** What these words of the owner were for, also if it had its answer before them. */
   answersIn(words: string) {
     return this.database
-      .query<{ taskId: string; isUsed: 0 | 1; question: string | null }, [string, string]>(
-        `SELECT envelope_json ->> '$.taskId' AS taskId, state = 'succeeded' AS isUsed, (
+      .query<{ taskId: string; leavesRest: 0 | 1; question: string | null }, [string, string]>(
+        `SELECT envelope_json ->> '$.taskId' AS taskId,
+         ifnull(envelope_json ->> '$.leavesRest', 0) AS leavesRest, (
            SELECT asked.envelope_json ->> '$.payload.prompt'
            FROM session_events asked INDEXED BY session_events_type
            WHERE asked.session_id = answer.session_id AND asked.event_type = 'TaskQuestion'
@@ -5981,11 +5989,13 @@ export class Ledger {
       .all(`${words}:`, `${words};`);
   }
 
-  /** Notes that this answer came too late, so that the same words never count for anything again. */
-  recordUnusedAnswer(input: CommandEnvelope): void {
+  /** Notes that this came after the answer, so that the same words never count for anything again. */
+  recordLaterAnswer(input: CommandEnvelope, leavesRest: boolean): void {
     const command = parseCommandEnvelope(input);
     const outcome: CommandOutcome = { status: "failed", eventRefs: [] };
-    this.insertCommandReceipt(command, commandHash(command), outcome, new Date().toISOString());
+    const now = new Date().toISOString();
+    const hash = commandHash(command);
+    this.insertCommandReceipt(command, hash, outcome, now, false, false, undefined, leavesRest);
   }
 
   /** The requests that wait for the owner's answer, for as long as that takes. The last asked is last. */
@@ -7593,7 +7603,8 @@ export class Ledger {
 
   /**
    * Atomically accepts one additional prompt for an already-running delegation. What the owner typed
-   * is also kept for one that has not begun, which gets it with its first prompt.
+   * and what corrects an answer is also kept for one that has not begun, or not gone on, and which
+   * gets it with its next prompt.
    * This deliberately does not create a command receipt, task dispatch, event,
    * or delegation: the existing task remains the sole lifecycle owner.
    */
@@ -7621,8 +7632,9 @@ export class Ledger {
 
       this.assertSessionNotFrozenInside(input.sessionId);
       const session = this.session(input.sessionId);
-      // What was typed came with a request of its own, whose connection was checked.
-      if (!isTypedAddition(input) && session.connection_epoch !== input.connectionEpoch)
+      // These came with a request or a call of their own, whose connection was checked.
+      const isFromBeside = isTypedAddition(input) || isCorrection(input);
+      if (!isFromBeside && session.connection_epoch !== input.connectionEpoch)
         throw new Error(
           `Stale connection epoch ${input.connectionEpoch}; current epoch is ${session.connection_epoch}`,
         );
@@ -7645,7 +7657,7 @@ export class Ledger {
         .get(input.sessionId, input.taskId);
       if (!task || task.connection_epoch !== input.connectionEpoch)
         throw new Error("Steering task identity mismatch");
-      if (task.state !== "active" && !(isTypedAddition(input) && isBeforeStart(task.state)))
+      if (task.state !== "active" && !(isFromBeside && isBeforeStart(task.state)))
         throw new Error(`Task ${input.taskId} is not active`);
 
       const now = new Date().toISOString();
