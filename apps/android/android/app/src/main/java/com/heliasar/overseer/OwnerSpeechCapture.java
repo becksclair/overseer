@@ -17,6 +17,9 @@ final class OwnerSpeechCapture implements ExternalAudioProcessingFactory.AudioPr
     private volatile boolean failed;
     private boolean unavailable;
     private boolean muted;
+    private String lastKnownRoute = "unknown";
+    private String checkedRoute;
+    private String echoCancellation = "unknown";
     private int channels;
 
     OwnerSpeechCapture(Consumer<Runnable> post, Supplier<String> cancellation, Consumer<OwnerSpeech> send) {
@@ -33,7 +36,10 @@ final class OwnerSpeechCapture implements ExternalAudioProcessingFactory.AudioPr
         this.devices = devices;
         if (enabled && !unavailable) {
             muted = false;
-            if (detector == null) detector = new OwnerSpeechDetector();
+            if (detector == null) {
+                checkedRoute = null;
+                detector = new OwnerSpeechDetector();
+            }
         } else if (!muted) {
             muted = true;
             detector = null;
@@ -48,13 +54,21 @@ final class OwnerSpeechCapture implements ExternalAudioProcessingFactory.AudioPr
 
     private void stopped() {
         long now = System.currentTimeMillis();
-        deliver(new OwnerSpeech("stopped", now, now, route()));
+        // Focus loss clears the communication device before it stops our capture.
+        String current = route();
+        deliver(new OwnerSpeech("stopped", now, now, "unknown".equals(current) ? lastKnownRoute : current));
     }
 
-    private void deliver(OwnerSpeech event) {
+    // Main looper. Query the native processor on the first frame after enable or a route change.
+    void deliver(OwnerSpeech event) {
         try {
+            if (!"unknown".equals(event.route())) lastKnownRoute = event.route();
+            if (!"stopped".equals(event.phase()) && !event.route().equals(checkedRoute)) {
+                echoCancellation = cancellation.get();
+                checkedRoute = event.route();
+            }
             send.accept(new OwnerSpeech(event.phase(), event.atMs(), event.detectedAtMs(), event.route(),
-                cancellation.get()));
+                echoCancellation));
         } catch (RuntimeException | LinkageError ignored) {
             // Diagnostics must not interrupt a call during socket or peer teardown.
         }

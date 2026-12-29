@@ -49,8 +49,10 @@ tail -f "$log" | jq --unbuffered 'select(.type == "owner.speech" or .type == "ow
    Bluetooth one. Repeat on each available route. Verify actual route changes
    and the effective echo canceller, including after switching back.
 4. Mute mid-phrase for five seconds and resume. Repeat with a temporary focus
-   loss. Look for `stopped`, a fresh observation and no gap. Try backgrounding
-   the app and hanging up after five seconds of quiet. Check route counts.
+   loss. Look for `stopped` on the last known route, a fresh observation and
+   no gap. Hang up muted, then call again on a different route. Listen for
+   returning echo at the start. Check route counts after backgrounding the app
+   and hanging up after five seconds of quiet.
    A separate run with an older daemon should yield no errors and no reports.
 
 ### Physical acceptance
@@ -66,12 +68,13 @@ Keep an unavailable or unknown route unverified.
    and cases where the owner continues for at least 500 ms after playback stops.
    Keep route and volume fixed per run. Check the log for missing reports,
    gaps, stops and route changes before scoring. Repeat affected trials.
-2. Score each route against the limits below. Then replay result delivery with
-   the measured phone rates. At most 10% of results may land on the owner's
-   speech on any route. Until the used routes pass on hardware, keep the
-   feature flag off. A failing route needs the word-based fallback in the
-   future delivery path. Run two of the eight final scenes on a physical
-   loudspeaker.
+2. Score each route against the limits below. Replay result delivery using
+   the raw segments from each phone run. Preserve every start, end and pause
+   within an utterance, including splits that the aggregate end score hides.
+   At most 10% of results may land on the owner's speech on any route.
+   Keep the feature flag off until the used routes pass on hardware. A
+   failing route needs the word-based fallback in the future delivery path.
+   Run two of the eight final scenes on a physical loudspeaker.
 3. Only hardware can establish acoustic coupling, device cancellation, actual
    timestamp offsets and energy cost. Compare CPU and battery current on
    equal-duration calls with the same route, volume, screen and signal.
@@ -180,7 +183,38 @@ The Java 21 host replay used 2.1–3.2 µs of thread CPU per 10 ms frame
 existing audio processor, Android callback overhead, scheduling and network.
 The native hook supplies a direct buffer. The observer retains no samples.
 
-The opt-in `OwnerSpeechCaptureTest` runs two consecutive local calls on a
-disposable Android 16 emulator with `-e speechLoopback 1`. It injects a tone
-before processing, observes a start with software cancellation, mutes,
-resumes and observes another start on each call. There is no remote service.
+### Between calls
+
+Android WebRTC 150 exposes one process-wide processor for the capture hook.
+At hangup we mute and stop physical input. WebRTC can restart its input loop
+when we apply raw options, so we disable access to AudioRecord first. We
+check that all four software components are off. The next call applies
+WebRTC's defaults to fresh filters. If the check fails, subsequent calls in
+that process use their own default processors without the observer.
+
+The opt-in `OwnerSpeechCaptureTest` runs three consecutive local calls on a
+disposable Android 16 emulator with `-e speechLoopback 1`. Each negotiates,
+detects a tone after software cancellation, mutes and resumes. The test
+checks WebRTC's native reinitialization callback at both muted and live
+hangup. No remote service or acoustic echo is involved.
+
+To repeat the desktop WebRTC 150.7871.3.5 replay, feed 25 seconds of audio
+through a 48 kHz mono processor. Use 10 ms frames, 100 ms of leading
+silence, a 30 ms reported delay and a half-amplitude delayed copy as the
+only microphone input. Enable software echo cancellation, high noise
+suppression, fixed digital gain control and high-pass filtering. Change the
+echo delay and repeat the first two seconds. Compare a fresh processor with
+no hooks, a reused one with unchanged settings, and one switched to raw then
+back to the call settings. Only the first call on each processor gets an
+explicit format initialization.
+
+| Playback | Echo delay, ms | Fresh, dBFS | Reused, dBFS | Reset, dBFS |
+| -------- | -------------- | ----------: | -----------: | ----------: |
+| English  | 90 → 40        |       −63.5 |        −27.0 |       −63.5 |
+| English  | 40 → 160       |       −62.4 |        −31.3 |       −62.4 |
+| Spanish  | 90 → 40        |       −84.7 |        −24.9 |       −84.7 |
+| Spanish  | 40 → 160       |       −87.0 |        −26.0 |       −87.0 |
+
+After reset, all 96,000 output samples per trial matched the fresh processor.
+These measurements isolate filter history. They cannot establish a phone's
+acoustic behavior or its hardware canceller's state.

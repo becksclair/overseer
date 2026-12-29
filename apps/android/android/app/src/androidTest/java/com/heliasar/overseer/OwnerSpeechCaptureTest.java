@@ -10,6 +10,7 @@ import android.os.Looper;
 import androidx.test.core.app.ActivityScenario;
 import androidx.test.platform.app.InstrumentationRegistry;
 import com.heliasar.overseer.media.OpenAiRtcPeer;
+import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.List;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -26,8 +27,8 @@ public class OwnerSpeechCaptureTest {
         var context = inst.getTargetContext();
         inst.getUiAutomation().grantRuntimePermission(context.getPackageName(), Manifest.permission.RECORD_AUDIO);
         try (var scenario = ActivityScenario.launch(MainActivity.class)) {
-            // A second call exercises reuse of the process-wide audio processor after disposal.
-            for (int call = 0; call < 2; call++) {
+            // Reuse after both muted and live teardown must start with software cancellation.
+            for (int call = 0; call < 3; call++) {
                 var sender = new Sender();
                 try {
                     scenario.onActivity(activity -> sender.start(context));
@@ -38,9 +39,11 @@ public class OwnerSpeechCaptureTest {
                     assertEquals("stopped", sender.next().phase());
                     inst.runOnMainSync(() -> sender.enable(true));
                     assertEquals("start", sender.next().phase());
+                    if (call == 0) inst.runOnMainSync(() -> sender.enable(false));
                 } finally {
                     inst.runOnMainSync(sender::close);
                 }
+                assertTrue("WebRTC did not reinitialize processing at hangup", sender.reset);
             }
         }
     }
@@ -50,6 +53,8 @@ public class OwnerSpeechCaptureTest {
         final OwnerSpeechCapture speech = new OwnerSpeechCapture(this::post, this::echoCancellation, event -> {
             if ("start".equals(event.phase()) || "stopped".equals(event.phase())) events.add(event);
         });
+        volatile boolean reset;
+        volatile boolean closing;
         PeerConnectionFactory receiver;
         PeerConnection other;
 
@@ -64,14 +69,21 @@ public class OwnerSpeechCaptureTest {
         void start(Context context) {
             initialize(context);
             var adm = JavaAudioDeviceModule.builder(context).setAudioBufferCallback((b, fmt, ch, rate, n, t) -> {
+                if (closing) return t;
                 speech.timestamp(t);
                 b.order(ByteOrder.nativeOrder());
                 for (int i = 0; i < n / 2; i++)
                     b.putShort(i * 2, (short) (4000 * Math.sin(2 * Math.PI * 700 * i / rate)));
                 return t;
             }).createAudioDeviceModule();
-            assertTrue(observeCapture(speech));
-            speech.enabled(true, null);
+            assertTrue(observeCapture(new ExternalAudioProcessingFactory.AudioProcessing() {
+                public void initialize(int rate, int channels) {
+                    if (closing) reset = true;
+                    speech.initialize(rate, channels);
+                }
+                public void reset(int rate) { speech.reset(rate); }
+                public void process(int bands, int frames, ByteBuffer buffer) { speech.process(bands, frames, buffer); }
+            }));
             open(adm, true, true, false, this::answer);
         }
 
@@ -88,7 +100,8 @@ public class OwnerSpeechCaptureTest {
                 public void onIceConnectionReceivingChange(boolean b) {}
                 public void onIceGatheringChange(PeerConnection.IceGatheringState state) {
                     if (state == PeerConnection.IceGatheringState.COMPLETE)
-                        post(() -> acceptAnswer(other.getLocalDescription().description, ignored -> {}));
+                        post(() -> acceptAnswer(other.getLocalDescription().description,
+                            ignored -> speech.enabled(true, null)));
                 }
                 public void onIceCandidate(IceCandidate candidate) {}
                 public void onIceCandidatesRemoved(IceCandidate[] candidates) {}
@@ -118,6 +131,7 @@ public class OwnerSpeechCaptureTest {
         @Override protected void onChannel(String state) {}
 
         void close() {
+            closing = true;
             dispose();
             if (other != null) other.dispose();
             if (receiver != null) receiver.dispose();

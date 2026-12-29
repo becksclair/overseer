@@ -35,6 +35,7 @@ import livekit.org.webrtc.SessionDescription;
 import livekit.org.webrtc.VideoFrame;
 import livekit.org.webrtc.VideoSource;
 import livekit.org.webrtc.VideoTrack;
+import livekit.org.webrtc.audio.AudioProcessingOptions;
 import livekit.org.webrtc.audio.JavaAudioDeviceModule;
 
 /** One native OpenAI media connection. Its owner drives it, and receives events, on the main looper. */
@@ -93,7 +94,7 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
     // WebRTC 150 exposes one process-wide APM. Its destroy() clears an initialized callback
     // through a null pointer. Keep one factory for the process and unlink the peer after disposal.
     private static ExternalAudioProcessingFactory sharedProcessing;
-    private static boolean observing;
+    private static boolean processingAvailable = true;
     private static final ExternalAudioProcessingFactory.AudioProcessing IDLE =
         new ExternalAudioProcessingFactory.AudioProcessing() {
             @Override public void initialize(int rate, int channels) {}
@@ -103,12 +104,12 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
 
     protected final boolean observeCapture(ExternalAudioProcessingFactory.AudioProcessing observer) {
         synchronized (OpenAiRtcPeer.class) {
-            if (observing) return false;
+            if (!processingAvailable) return false;
             try {
                 if (sharedProcessing == null) sharedProcessing = new ExternalAudioProcessingFactory();
                 sharedProcessing.setCapturePostProcessing(observer);
                 processing = sharedProcessing;
-                observing = true;
+                processingAvailable = false;
                 return true;
             } catch (RuntimeException | LinkageError unavailable) {
                 return false;
@@ -116,11 +117,34 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
         }
     }
 
-    private void releaseProcessing() {
+    private boolean resetProcessing() {
+        if (processing == null || peer == null || microphone == null) return true;
+        try {
+            // WebRTC only applies options on an enabled sender. It can restart its input loop
+            // on a track change, so stop recording and prevent the loop from opening AudioRecord.
+            devices.setMicrophoneMute(true);
+            peer.setAudioRecording(false);
+            devices.setAudioRecordEnabled(false);
+            microphone.setAudioProcessingOptions(AudioProcessingOptions.raw());
+            if (!microphone.enabled()) microphone.setEnabled(true);
+
+            // STORED alone does not mean applied. Switching off the active software components
+            // reinitializes WebRTC's buffers and filters before the next call applies its defaults.
+            var state = factory.getAudioProcessingState();
+            return state.hasAudioProcessingModule && !state.echoCancellation.isSoftwareActive &&
+                !state.noiseSuppression.isSoftwareActive && !state.autoGainControl.isSoftwareActive &&
+                !state.highPassFilter.isSoftwareActive;
+        } catch (RuntimeException | LinkageError unavailable) {
+            return false;
+        }
+    }
+
+    private void releaseProcessing(boolean reusable) {
         synchronized (OpenAiRtcPeer.class) {
             if (processing == null) return;
             processing.setCapturePostProcessing(IDLE);
-            observing = false;
+            // A failed reset leaves subsequent calls on their usual per-call processor.
+            processingAvailable = reusable;
             processing = null;
         }
     }
@@ -561,6 +585,7 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
             channel.close();
             channel.dispose();
         }
+        boolean reusable = resetProcessing();
         if (peer != null) peer.dispose(); // also disposes the transceivers
         if (microphone != null) microphone.dispose();
         if (source != null) source.dispose();
@@ -573,7 +598,7 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
             videoSource = null;
         }
         if (factory != null) factory.dispose();
-        releaseProcessing();
+        releaseProcessing(reusable);
         if (devices != null) devices.release();
         if (eglBase != null) {
             eglBase.release();

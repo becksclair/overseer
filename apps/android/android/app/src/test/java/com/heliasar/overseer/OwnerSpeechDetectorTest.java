@@ -58,6 +58,24 @@ public final class OwnerSpeechDetectorTest {
         assertEquals("platform", OwnerSpeechCapture.frame("session", 1, events.get(1)).optString("echoCancellation"));
     }
 
+    @Test public void focusLossKeepsTheLastRouteAndOnlyNewRoutesOrResumesQueryCancellation() {
+        var events = new ArrayList<OwnerSpeech>();
+        var modes = List.of("platform", "software", "platform").iterator();
+        var capture = new OwnerSpeechCapture(Runnable::run, modes::next, events::add);
+        capture.enabled(true, null);
+        capture.deliver(new OwnerSpeech("quiet", 10, 10, "earpiece"));
+        capture.enabled(true, null);
+        capture.deliver(new OwnerSpeech("quiet", 1010, 1010, "earpiece"));
+        capture.deliver(new OwnerSpeech("start", 1200, 1260, "loudspeaker"));
+        capture.enabled(false, null);
+        capture.enabled(true, null);
+        capture.deliver(new OwnerSpeech("quiet", 1400, 1400, "loudspeaker"));
+        assertEquals(List.of("platform", "platform", "software", "software", "platform"),
+            events.stream().map(OwnerSpeech::echoCancellation).toList());
+        assertEquals("stopped", events.get(3).phase());
+        assertEquals("loudspeaker", events.get(3).route());
+    }
+
     @Test public void aRouteSwitchImmediatelyReportsTheActivePortWithoutDeviceIdentifiers() {
         var detector = new OwnerSpeechDetector();
         var input = tone(48000, 0);
