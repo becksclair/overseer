@@ -543,6 +543,7 @@ test("an offer the owner accepted is judged as part of the goal", async () => {
   expect(plain!.rules).not.toContain("acceptedOffer");
   // What is ordinary for a booking matters only where one may be made.
   expect(accepted!.rules).toContain("service charge");
+  expect(accepted!.rules).toContain("not include a deposit, payment in advance");
   expect(plain!.rules).not.toContain("service charge");
   expect(limited!.rules).not.toContain("service charge");
 });

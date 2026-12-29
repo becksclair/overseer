@@ -110,7 +110,7 @@ test("without a word on what it may accept, everything that costs more comes bac
     "May agree to":
       "What the goal says. A deposit, a card guarantee, a cancellation charge, an unexpected fee or a replacement comes back to you first.",
     "Spend at most":
-      "No amount was set. The usual price for what the goal says is fine. Anything to pay in advance comes back to you first.",
+      "No amount was set. The price of what the goal says is fine if it is paid there. Anything to pay in advance comes back to you first.",
     Replacements: "Each one comes back to you first.",
     When: "Once you approve.",
     "If nobody answers": "No further call to that number.",

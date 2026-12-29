@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { PhoneErrandPolicy } from "@overseer/protocol";
+import { buildFallbackConstraints } from "./outbound-errand.ts";
 import {
   authorizeProposalByStandingPolicy,
   formatPolicyPromptConstraints,
@@ -100,6 +101,53 @@ describe("standing errand policy", () => {
       { allowSubstitutions: false },
     ] satisfies PhoneErrandPolicy[])
       expect(formatPolicyPromptConstraints({ ...booking, ...limit }, "en")).toHaveLength(1);
+  });
+
+  test.each([
+    [
+      "en",
+      [
+        "substitution",
+        "deposit",
+        "full price in advance",
+        "card guarantee",
+        "cancellation charge",
+        "unexpected fee",
+      ],
+    ],
+    [
+      "es-ES",
+      [
+        "otro producto o servicio",
+        "señal",
+        "pago completo por adelantado",
+        "tarjeta como garantía",
+        "cargo por cancelar",
+        "recargo inesperado",
+      ],
+    ],
+    [
+      "it-IT",
+      [
+        "prodotto o un servizio diverso",
+        "caparra",
+        "intero prezzo in anticipo",
+        "carta a garanzia",
+        "penale",
+        "supplemento inatteso",
+      ],
+    ],
+  ] as const)("the rule in %s names what goes to the owner first", (language, named) => {
+    // It has to stand with limits as well, where the text on ordinary charges is left out.
+    for (const limits of [{}, { maxBudgetEur: 40 }]) {
+      const rules = buildFallbackConstraints(language, false, {
+        goal: "Book an eye test",
+        policy: { permittedActions: ["booking"], ...limits },
+      });
+      expect(
+        rules.filter((rule) => ["escalate_to_owner", ...named].every((it) => rule.includes(it))),
+      ).toHaveLength(1);
+    }
   });
 
   test("only a transaction errand can commit", () => {

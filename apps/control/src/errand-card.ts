@@ -85,7 +85,7 @@ function terms(policy: PhoneErrandPolicy, action?: PhoneErrandMandate["action"])
       policy.maxBudgetEur,
       limited
         ? "No amount was set. Every price comes back to you first."
-        : "No amount was set. The usual price for what the goal says is fine. Anything to pay in advance comes back to you first.",
+        : "No amount was set. The price of what the goal says is fine if it is paid there. Anything to pay in advance comes back to you first.",
     ),
     "Of that in fees": limit(policy.maxFeeEur),
     Replacements: replaces
