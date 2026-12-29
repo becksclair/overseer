@@ -1,11 +1,12 @@
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { phoneLineControlSnapshotSchema } from "@overseer/protocol";
+import { phoneLineControlSnapshotSchema, type OwnerSpeech } from "@overseer/protocol";
 import WebSocketClient from "ws";
 import {
   createHttpOverseerSignalingClient,
   PhoneLineBridge,
   type ActiveBridgedCall,
+  type PhoneLineBridgeOptions,
   type OverseerCallSignalingClient,
   type WebRtcAudioPeerFactory,
 } from "./bridge.ts";
@@ -255,6 +256,7 @@ export function createOverseerControlSessionAllocator(options: {
     sessionId: string;
     connectionEpoch: number;
     release: () => void;
+    reportSpeech: (report: OwnerSpeech) => void;
   }>;
   closeAll: () => void;
 } {
@@ -382,6 +384,9 @@ export function createOverseerControlSessionAllocator(options: {
       return {
         sessionId: ack.sessionId,
         connectionEpoch: ack.connectionEpoch,
+        reportSpeech(report) {
+          if (ws.readyState === WebSocketClient.OPEN) ws.send(JSON.stringify(report));
+        },
         release,
       };
     },
@@ -404,19 +409,7 @@ export type StandalonePhoneLineBridgeOptions = {
   discovery?: VocalisDiscoveryAdapter;
   cache?: Ipv4EndpointCache;
   signaling?: OverseerCallSignalingClient;
-  allocateSession?: (event: CellularCallStateEvent) =>
-    | Promise<{
-        sessionId: string;
-        connectionEpoch: number;
-        outputGainDb?: number;
-        release?: () => void;
-      }>
-    | {
-        sessionId: string;
-        connectionEpoch: number;
-        outputGainDb?: number;
-        release?: () => void;
-      };
+  allocateSession?: PhoneLineBridgeOptions["allocateSession"];
   fetchImpl?: typeof fetch;
   onCallStarted?: (call: ActiveBridgedCall) => void;
   onCallEnded?: (call: ActiveBridgedCall, reason: string) => void;

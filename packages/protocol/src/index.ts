@@ -135,6 +135,7 @@ export {
   computerUseStateSchema,
   desktopSpeechSchema,
 } from "./computer-use.ts";
+export { OWNER_SPEECH_INTERVAL_MS, ownerSpeechSchema, type OwnerSpeech } from "./owner-speech.ts";
 export type { ComputerUseControl, ComputerUseState, DesktopSpeech } from "./computer-use.ts";
 
 export {

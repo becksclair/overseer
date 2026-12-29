@@ -449,6 +449,56 @@ async function speaking(options?: Parameters<typeof harness>[0]) {
 
 const warning = { key: "card:1", brief: "Not sent.", toSay: () => "Not sent. Tell them." };
 
+test("owner reports only log timing, including a stalled capture loop and its recovery", async () => {
+  const events: Record<string, unknown>[] = [];
+  const live = harness({
+    desktopMode: "on",
+    onDiagnostic: (event) => {
+      if (String(event.type).startsWith("owner.speech")) events.push(event);
+    },
+  });
+  await live.start();
+  const before = [...live.sent];
+  const report = {
+    type: "client.owner-speech",
+    sessionId: "voice-1",
+    connectionEpoch: 1,
+    phase: "start",
+    atMs: 100,
+    detectedAtMs: 160,
+  } as const;
+  live.gateway.ownerSpeech(report, "old");
+  live.gateway.ownerSpeech(report, "live_1");
+  expect(live.gateway.ownerSpeechPending("voice-1")).toBe(false);
+  expect(live.sent).toEqual(before);
+  jest.advanceTimersByTime(3100);
+  live.gateway.ownerSpeech({ ...report, phase: "quiet", atMs: 3200, detectedAtMs: 3200 }, "live_1");
+  live.gateway.ownerSpeech({ ...report, phase: "start", atMs: 3400, detectedAtMs: 3460 }, "live_1");
+  live.gateway.ownerSpeech({ ...report, phase: "end", atMs: 3900, detectedAtMs: 4200 }, "live_1");
+  jest.advanceTimersByTime(3000);
+  live.gateway.closeCall("voice-1");
+  live.gateway.ownerSpeech(report, "live_1");
+  expect(events).toMatchObject([
+    { type: "owner.speech", phase: "start", atMs: 100, detectedAtMs: 160, previous: "missing" },
+    { phase: "quiet", previous: "stale" },
+    { phase: "start", previous: "current" },
+    { phase: "end", atMs: 3900, detectedAtMs: 4200 },
+    { type: "owner.speech.summary", reports: 4, starts: 2, ends: 1, status: "stale", gaps: 1 },
+  ]);
+});
+
+test("a call without an owner detector is distinguishable from silence", async () => {
+  const summaries: unknown[] = [];
+  const live = harness({
+    onDiagnostic: (event) => {
+      if (event.type === "owner.speech.summary") summaries.push(event);
+    },
+  });
+  await live.start();
+  live.gateway.closeCall("voice-1");
+  expect(summaries).toMatchObject([{ reports: 0, status: "missing" }]);
+});
+
 test("a message must wait for speech even before the first transcript delta", async () => {
   const live = harness();
   await live.start();

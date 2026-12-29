@@ -2138,6 +2138,17 @@ public class SecureCredentialPlugin extends Plugin {
         controlTimer.postDelayed(retry, immediately ? 0 : target.nextDelayMillis());
     }
 
+    static void reportOwnerSpeech(String callId, OwnerSpeech event) {
+        SecureCredentialPlugin plugin = current;
+        if (plugin == null) return;
+        synchronized (plugin) {
+            ControlResume session = plugin.resume;
+            if (session == null || plugin.controlSocket == null ||
+                    !plugin.ownsMedia(session.sessionId, session.epoch, callId)) return;
+            plugin.controlSocket.send(OwnerSpeechCapture.frame(session.sessionId, session.epoch, event).toString());
+        }
+    }
+
     private synchronized boolean ownsMedia(String sessionId, int epoch, String voiceCallId) {
         return resume != null && resume.ownsMedia(sessionId, epoch, voiceCallId, CallAudioPlugin.ownsCall(voiceCallId));
     }

@@ -284,6 +284,62 @@ describe("Control WebSocket analysis-mode.set", () => {
   });
 });
 
+test("owner speech requires the current control owner, including on phone calls", async () => {
+  const reports: unknown[] = [];
+  const service = createControlService({
+    port: 0,
+    authenticate: (request) =>
+      request.headers.get("authorization") === "Bearer device-token"
+        ? { kind: "device", deviceId: "phone" }
+        : { kind: "admin" },
+    prepareSession: async () => ({ commit: async () => {}, rollback: async () => {} }),
+    onOwnerSpeech: (report) => reports.push(report),
+  });
+  closers.push(() => service.close());
+  for (const [sessionId, owner, token, sessionChannel] of [
+    ["microphone", "desktop", "admin", "standard"],
+    ["mobile", "android", "device", "standard"],
+    ["line", "desktop", "admin", "phone_call"],
+    ["mismatch", "android", "admin", "standard"],
+  ]) {
+    const socket = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
+      headers: { Authorization: `Bearer ${token}-token`, "x-client-id": "test-client" },
+    } as never);
+    closers.push(async () => {
+      socket.close();
+    });
+    const ready = Promise.withResolvers<number>();
+    socket.addEventListener("message", ({ data }) => {
+      const msg = JSON.parse(String(data));
+      if (msg.type === "session") ready.resolve(msg.connectionEpoch);
+      if (msg.type === "error") ready.reject(new Error("session rejected"));
+    });
+    await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
+    socket.send(
+      JSON.stringify({ type: "start", sessionId, provider: "openai", owner, sessionChannel }),
+    );
+    const connectionEpoch = await ready.promise;
+    const frame = {
+      type: "client.owner-speech",
+      sessionId,
+      connectionEpoch,
+      phase: "end",
+      atMs: 2000,
+      detectedAtMs: 2300,
+    };
+    const before = [...reports];
+    for (const extra of [
+      { text: "private" },
+      { sessionId: "wrong" },
+      { connectionEpoch: connectionEpoch + 1 },
+      {},
+    ])
+      socket.send(JSON.stringify({ ...frame, ...extra }));
+    await roundTrip(socket);
+    expect(reports).toEqual(sessionId === "mismatch" ? before : [...before, frame]);
+  }
+});
+
 describe("Control WebSocket client.live_video.stats fencing, schema, and lifecycle cleanup", () => {
   test("fences superseded epochs and non-owning principals, rejects malformed payloads, and clears on camera disable and call teardown", async () => {
     let cameraOn = true;

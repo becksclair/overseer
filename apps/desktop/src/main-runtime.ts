@@ -123,6 +123,7 @@ import {
 import { validateDesktopAnalysisSelectMessage } from "./analysis-mode-ui.ts";
 import {
   btwAskCommandSchema,
+  ownerSpeechSchema,
   btwCancelCommandSchema,
   isSafePluginAuthorizationUrl,
   marketplaceIdSchema,
@@ -2123,6 +2124,16 @@ ipcMain.handle("control-send", (event, message) => {
     const validated = validateDesktopAnalysisSelectMessage(message, record.identity);
     if (!validated.ok) return { sent: false, reason: validated.reason };
     return sendControlFrame(record.socket, validated.payload);
+  }
+  if (message?.type === "client.owner-speech") {
+    const parsed = ownerSpeechSchema.safeParse(message);
+    if (
+      !parsed.success ||
+      parsed.data.sessionId !== record.identity?.sessionId ||
+      parsed.data.connectionEpoch !== record.identity.connectionEpoch
+    )
+      return { sent: false, reason: "invalid or stale speech report" };
+    return sendControlFrame(record.socket, parsed.data);
   }
   if (message?.type === CLIENT_DESKTOP_SPEECH_TYPE) {
     const validated = validateClientDesktopSpeechMessage(message, record.identity);

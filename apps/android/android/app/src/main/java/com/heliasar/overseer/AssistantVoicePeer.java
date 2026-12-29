@@ -10,6 +10,7 @@ import org.json.JSONObject;
 
 final class AssistantVoicePeer extends OpenAiRtcPeer {
     private final AssistantVoice owner;
+    private final OwnerSpeechCapture speech = new OwnerSpeechCapture();
 
     AssistantVoicePeer(AssistantVoice owner, Handler main) {
         super(main, true);
@@ -26,7 +27,13 @@ final class AssistantVoicePeer extends OpenAiRtcPeer {
                     JavaAudioDeviceModule.AudioRecordStartErrorCode code, String message) { failed(); }
                 @Override public void onWebRtcAudioRecordError(String message) { failed(); }
             });
+        speech.observe(audio, null, false, event -> post(() -> owner.reportSpeech(event)));
         open(audio.createAudioDeviceModule(), false, false, false, offer);
+    }
+
+    void focus(boolean focused) {
+        speech.enabled(focused);
+        setAudio(focused, focused);
     }
 
     void answer(String sdp) { acceptAnswer(sdp, applied -> {}); }

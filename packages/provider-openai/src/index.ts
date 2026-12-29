@@ -17,6 +17,7 @@ export {
   type UsageObserver,
   type UsageOwner,
 } from "./request-usage.ts";
+import { OwnerSpeechLog } from "./owner-speech.ts";
 import type { UsageObserver } from "./request-usage.ts";
 import {
   alternatives,
@@ -43,6 +44,7 @@ import {
   resolveVoiceLocale,
   type OPENAI_WEBRTC_DATA_CHANNEL_ID,
   type ContextSnapshot,
+  type OwnerSpeech,
   type OpenAiSpeechEagerness,
   type Sources,
   type VoiceLocale,
@@ -1476,6 +1478,7 @@ type UnsavedWishes = {
 };
 
 type ActiveCall = {
+  ownerSpeech: OwnerSpeechLog;
   reply?: CausalReply;
   exchange: Exchange;
   /** Every turn that began provisionally excluded, to count what became of them. */
@@ -3314,6 +3317,7 @@ export class OpenAiLiveGateway {
       const { providerSessionId, answerSdp } = await untilAborted(requestAnswer(), signal);
       signal.throwIfAborted();
       call = {
+        ownerSpeech: swapFrom?.ownerSpeech ?? new OwnerSpeechLog(),
         voiceSessionId: input.voiceSessionId,
         providerSessionId,
         startedAt: Math.max(Date.now(), (swapFrom?.startedAt ?? 0) + 1),
@@ -4560,6 +4564,13 @@ export class OpenAiLiveGateway {
     this.desktopPhase(call, "start", speech.turnId);
     this.noteDesktopActivity(call);
     return speech;
+  }
+
+  ownerSpeech(report: OwnerSpeech, providerSessionId: string): void {
+    const call = this.calls.get(report.sessionId);
+    if (!call || call.closed || call.providerSessionId !== providerSessionId) return;
+    const event = call.ownerSpeech.observe(report, Date.now());
+    if (event) this.diagnose(call, "owner.speech", event);
   }
 
   /** Synchronous edges from the existing microphone owner. Never open a second audio stream. */
@@ -13600,6 +13611,11 @@ export class OpenAiLiveGateway {
     });
     this.clearPrivateExit(call);
     this.closedObserver?.(voiceSessionId, call.providerSessionId, code);
+    this.diagnose(call, "owner.speech.summary", {
+      source:
+        call.sessionChannel === "phone_call" ? "phone_line" : (call.callDevice?.kind ?? "desktop"),
+      ...call.ownerSpeech.summary(Date.now()),
+    });
     this.diagnose(call, "call.end", { providerEnded: !!call.providerEnded });
     if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
     call.desktopRequest = undefined;

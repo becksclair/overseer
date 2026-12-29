@@ -1578,7 +1578,12 @@ final class PhoneLineNativeWebRtcSession {
         }
         if (offset > 0) {
             double rms = PhoneLineDuplexMonitor.computePcm16Rms(chunk, 0, offset);
-            duplexMonitor.onRxFrame(offset, rms, System.currentTimeMillis());
+            OwnerSpeech event = duplexMonitor.onRxFrame(offset, rms, System.currentTimeMillis());
+            if (event != null) mainHandler.post(() -> {
+                WebSocket socket = controlSocket;
+                if (!closed.get() && socket != null && mediaGate.allowCaptureToModel())
+                    socket.send(OwnerSpeechCapture.frame(sessionId, connectionEpoch, event).toString());
+            });
         }
         if (offset < capacity) {
             for (int i = offset; i < capacity; i++) {

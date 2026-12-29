@@ -43,6 +43,7 @@ type Other =
   | "noteDesktopMode"
   | "noteVideoTransmitting"
   | "offerAndroidScreen"
+  | "ownerSpeech"
   | "ownerSpeechPending"
   | "ownerUnlocked"
   | "phoneRequest"

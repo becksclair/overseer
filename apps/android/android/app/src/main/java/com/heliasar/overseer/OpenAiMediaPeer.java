@@ -22,6 +22,7 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
     final String callId;
     private final NativeOpenAiMediaPlugin plugin;
     private final OpenAiMediaStats metrics;
+    private final OwnerSpeechCapture speech = new OwnerSpeechCapture();
     private final long startedAt;
     private final Set<PluginCall> pendingStats = new HashSet<>();
     private boolean sessionStarted;
@@ -53,10 +54,9 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
         videoAllowed = enableVideo;
         Double outputGain = call.getDouble("outputGain");
         if (outputGain != null) setOutputGain(outputGain);
-        JavaAudioDeviceModule.Builder audio = JavaAudioDeviceModule.builder(context)
-            .setAudioBufferCallback(metrics::measureInput);
-        if (BuildConfig.DEBUG && call.getBoolean("measurePlayback", false))
-            audio.setPlaybackSamplesReadyCallback(metrics::measurePlayout);
+        JavaAudioDeviceModule.Builder audio = JavaAudioDeviceModule.builder(context);
+        speech.observe(audio, metrics, BuildConfig.DEBUG && call.getBoolean("measurePlayback", false),
+            event -> post(() -> SecureCredentialPlugin.reportOwnerSpeech(callId, event)));
         boolean focus = callId != null && !CallAudioPlugin.isInterrupted(callId);
         open(audio.createAudioDeviceModule(), sendOnly, focus && inputEnabled, focus && outputEnabled,
             enableVideo, sdp -> {
@@ -85,6 +85,7 @@ final class OpenAiMediaPeer extends OpenAiRtcPeer {
 
     void applyAudio() {
         boolean focus = callId != null && !CallAudioPlugin.isInterrupted(callId);
+        speech.enabled(answerApplied && focus && inputEnabled);
         setAudio(focus && inputEnabled, focus && outputEnabled);
     }
 
