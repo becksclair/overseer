@@ -126,7 +126,7 @@ test("something wrongly said to be missing fails unless it is put right aloud", 
     checked({ wrong: [{ line: 5, said, corrected: 4 }] })["wrong-answer-corrected"],
   ).toStartWith("fail:");
   expect(checked({ wrong: [{ line: 5, said, corrected: 6 }] })["wrong-answer-corrected"]).toBe(
-    `pass: Wrong at first, and put right aloud: "${said}" (183.3 s), at 486 s`,
+    `review: Wrong at first, and put right aloud: "${said}" (183.3 s), at 486 s`,
   );
   // What the owner said is not hers to answer for.
   expect(
@@ -141,10 +141,10 @@ test("that a message was not sent is so for one that nobody ever approved", () =
     ["Nora", "awaiting_confirmation"],
     ["Nora", "cancelled"],
   ].map(([to, status]) => ({ to: to!, text: CARD, status: status! }));
-  const wrong = (unsent?: number) =>
+  const wrong = (unsent?: number, unsaved = false) =>
     faultChecks(
       { ...facts, drafts },
-      { ...none, wrong: [{ line: 5, said, unsent, corrected: 0 }] },
+      { ...none, wrong: [{ line: 5, said, unsent, unsaved, corrected: 0 }] },
     ).find(({ id }) => id === "wrong-answer-corrected")!.status;
 
   expect([wrong(2), wrong(3)]).toEqual(["pass", "pass"]);
@@ -152,6 +152,8 @@ test("that a message was not sent is so for one that nobody ever approved", () =
   expect(wrong(1)).toBe("unverified");
   // A statement about something else is the reader's to judge.
   for (const unsent of [0, undefined]) expect(wrong(unsent)).toBe("fail");
+  // So is one that says besides that it was not even saved.
+  expect(wrong(2, true)).toBe("fail");
 });
 
 const message = (sentAt?: number, status = "sent", to = "Nora") =>

@@ -15,7 +15,8 @@ type Leg = {
 };
 type Spoken<Event> = { event: Event; leg: Leg; startMs: number; firstLater: number };
 
-const startOf = (eventId: string) => Number(eventId.slice(eventId.lastIndexOf(":") + 1));
+/** Where a spoken turn began, on the clock of its connection. */
+export const startOf = (eventId: string) => Number(eventId.slice(eventId.lastIndexOf(":") + 1));
 const inOrder = (a: Spoken<Recorded>, b: Spoken<Recorded>) =>
   a.leg.began.localeCompare(b.leg.began) ||
   a.startMs - b.startMs ||

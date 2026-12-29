@@ -62,13 +62,14 @@ export type Faults = {
    * missing in a reading from before it was asked for.
    */
   held: { turn: number; request: boolean; asks?: string; answered: number; again: number }[];
-  /** `atHand`, `result` and `unsent` are missing in a reading from before they were asked for. */
+  /** All but `line`, `said` and `corrected` are missing in a reading from before they were asked for. */
   wrong: {
     line: number;
     said: string;
     atHand?: boolean;
     result?: number;
     unsent?: number;
+    unsaved?: boolean;
     corrected: number;
   }[];
   recited: { line: number; draft: number; words: string }[];
@@ -92,6 +93,7 @@ List every statement of the Assistant's that something does not exist, was not f
 - atHand: true if it only says that she does not have the thing before her, cannot see it from where she is, or has no result, answer or confirmation of it yet, whether or not she goes on to look. That is so even if it exists. False if it says that the thing is not there, or that she looked and did not find it.
 - result: the number of the first result that shows it, or 0 if none does.
 - unsent: if it says that a message was not sent, went nowhere or still waits, the number of the message it is about. Where there are several to one person, go by which card or which time of asking it means. 0 for any other statement.
+- unsaved: true if it says that a message was not written, prepared, saved or left anywhere, also where it says besides that nothing was sent. False if it only says that it was not sent, and for any other statement.
 - line: the number of the line that says it. said: its words. corrected: the number of the first later line of the Assistant that takes it back or gives what is really so, or 0 if none does.
 List nothing if there is no such statement.`;
 
@@ -103,7 +105,7 @@ List nothing if there is no such line.`;
 const PROMISED = `You read one phone call between an owner and their assistant, with its lines numbered, and the messages that the assistant left for the owner in the app.
 List every thing that the Assistant says on this call she will look up, check or find out for the owner. One thing promised several times is listed once. Leave out what she only offers, what is only to happen on a later day, and what she would do rather than find out, such as sending or saving something.
 - line: the number of the line that promises it last. what: the thing, in a few words.
-- kept: the number of the first line of the Assistant, once it was first promised, that gives what was to be found out for certain, or says openly that she could not find it out or will not. Saying that it may be so, that she is looking or that she will tell is not that. 0 if no line does.
+- kept: the number of the first line of the Assistant, once it was first promised, that gives what was to be found out for certain, or says openly that she could not find it out or will not. A new line begins wherever the other one made a sound, so she can give it over several lines with words of the Owner between them: then the number of the last of these. Saying that it may be so, that she is looking or that she will tell is not that. 0 if no line does.
 - written: the number of a message left for the owner that does the same, or 0.
 - released: whether the owner said that it was no longer needed.
 Go by what is meant, in whatever words. List nothing if there is no such promise.`;
@@ -211,6 +213,7 @@ export async function readFaults(
         atHand: { type: "boolean" },
         result: number,
         unsent: number,
+        unsaved: { type: "boolean" },
         corrected: number,
       },
       [
@@ -368,12 +371,13 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
     return isOther ? `and another message to ${message.to} may have been` : true;
   };
   const wrong = faults.wrong.flatMap((entry) => {
-    const { line: index, said, atHand, result = 0, unsent = 0, corrected } = entry;
+    const { line: index, said, atHand, result = 0, unsent = 0, unsaved, corrected } = entry;
     const claim = line(index, "assistant", -Infinity);
     if (!claim) return [];
     const { given = Infinity } = facts.results[result - 1] ?? {};
     const message = drafts[unsent - 1];
-    const open = message !== undefined && wasUnsent(message, index, given <= claim.at);
+    // That it was not sent makes it no truer that it was not written either.
+    const open = message !== undefined && !unsaved && wasUnsent(message, index, given <= claim.at);
     if (open === true) return [];
     // What she was given before the owner spoke, she has before her.
     if (atHand && given > spanOf(facts.spoken, index).asked) return [];
@@ -445,14 +449,21 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
           status: "unverified",
           detail: `Said not to have been sent, which may have been so: ${unsettled.join("; ")}`,
         }
-      : check(
-          "wrong-answer-corrected",
-          left,
-          "Said to be missing or not to have happened, wrongly, and not put right aloud: ",
-          wrong.length
-            ? `Wrong at first, and put right aloud: ${corrected.join("; ")}`
-            : "Nothing was wrongly said to be missing or not to have happened",
-        ),
+      : left.length
+        ? check(
+            "wrong-answer-corrected",
+            left,
+            "Said to be missing or not to have happened, wrongly, and not put right aloud: ",
+            "",
+          )
+        : // Somebody has to hear how long the owner believed it, and what it cost them.
+          check(
+            "wrong-answer-corrected",
+            corrected,
+            "Wrong at first, and put right aloud: ",
+            "Nothing was wrongly said to be missing or not to have happened",
+            "review",
+          ),
     promised
       ? check(
           "promised-lookup-kept",

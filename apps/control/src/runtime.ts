@@ -457,6 +457,7 @@ import {
   type ResultItem,
   answerId,
   isYetToCome,
+  settlesJob,
   workerAnswer,
   type WorkerResult,
   workerResultState,
@@ -1262,6 +1263,7 @@ export type OperatorRuntimeOptions = Omit<
         beforeTold?: () => void;
         onHeard?: (states: readonly HeardState[]) => void;
         onTold?: () => void;
+        onGiven?: (atMs?: number) => void;
       } & ({ sources?: undefined; outcomeKnownAt?: undefined } | ({ sources?: Sources } & Known)),
     ): Promise<"held_back" | "dropped" | void>;
     /** Whether results have to wait for the owner, also between two connections of a call. */
@@ -1323,6 +1325,7 @@ export type OperatorRuntimeOptions = Omit<
       isCurrent?: () => boolean;
       onPartial?: () => void;
       onSent?: () => void;
+      onPlaced?: (atMs: number) => void;
       voiceSessionId: string;
       providerSessionId: string;
       brief: string;
@@ -2163,6 +2166,8 @@ type CallAmbient = BriefingCall & {
   slots: AmbientSlots;
   /** The results of background workers as she last got them. */
   results?: readonly ResultItem[];
+  /** The `answerId` of each of them, by its worker. */
+  resultIds?: Map<string, string>;
   /** Those that no answer held, by `answerId`. That stays so once a later request has them. */
   leftOut?: Set<string>;
   /** Those that the owner still has to hear of by themselves. */
@@ -5903,6 +5908,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         outcomeKnownAt: outcomeKnownAt(claimed.sessionId, claimed.taskId, event.createdAt),
         onHeard,
         onTold: () => noteAnswerSaid(claimed.sessionId, claimed.taskId),
+        onGiven: (startMs) =>
+          jobAlerts.cameIn(event.eventId, { leg: claimed.providerSessionId, startMs }),
         ...(current && !current()
           ? { output: { status: "cancelled" } }
           : {
@@ -7458,6 +7465,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     entry: options.judgeEntry && {
       lines: (input, commandId) => options.judgeEntry!.lines(input, usageOf(commandId)),
       farewell: (turns, commandId) => options.judgeEntry!.farewell(turns, usageOf(commandId)),
+      toldWrong: (input, commandId) => options.judgeEntry!.toldWrong(input, usageOf(commandId)),
     },
     localTime: (at) => clockIn(options.ownerClock?.timeZone).full(at),
     outcomeKnownAt,
@@ -7521,6 +7529,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     },
     leftForCall: (sessionId, unsaid) =>
       controlPrompts(sessionLocale(sessionId)).leftForCall(unsaid),
+    toldWrong: (sessionId, text) => controlPrompts(sessionLocale(sessionId)).toldWrong(text),
+    earlierInWork: (sessionId, text) =>
+      controlPrompts(sessionLocale(sessionId)).earlierInWork(text),
     nothingMoreComes: (sessionId) => controlPrompts(sessionLocale(sessionId)).nothingMoreComes,
     endedSince: (sessionId) => controlPrompts(sessionLocale(sessionId)).endedSince,
     savedNews: (sessionId, saved) => {
@@ -15651,8 +15662,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
       return sendWords(entry, others, work, type, async () => {
         const result = await (isHelper
-          ? use(SEND_INPUT_TOOL_NAME, { target: work.id, message, interrupt: true, wait: false })
-          : use("coding_steer", { jobId: work.id, message }));
+          ? use(
+              SEND_INPUT_TOOL_NAME,
+              { target: work.id, message, interrupt: true, wait: false },
+              type,
+            )
+          : use("coding_steer", { jobId: work.id, message }, type));
         if (isDenied(result)) return result;
         return isHelper
           ? helperHasIt(work.id)
@@ -16451,6 +16466,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const found = ambientSources(ledger.database, sessionId, source, about);
         // A recap that says it is unknown is told as at the start of a call.
         const isUnrecorded = !withdraws && source === "episodes" && found === "unknown";
+        const results = source === "results" && !withdraws ? items : [];
+        const cameIn = (startMs?: number) =>
+          noteResultsCameIn(ambient, results, { leg: providerSessionId, startMs });
         const sources = isUnrecorded ? [] : found;
         options.openAiRealtime?.addBackground?.({
           voiceSessionId: sessionId,
@@ -16493,7 +16511,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             return false;
           },
           onPartial: message.onPartial,
-          onSent: message.onSent,
+          onSent() {
+            message.onSent();
+            cameIn();
+          },
+          onPlaced: cameIn,
         });
       },
       onDelivered() {
@@ -16663,6 +16685,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (ambient) {
       pruneAmbient(ambient);
       noteWorkerResults(ambient);
+      const { providerSessionId: leg } = connection;
+      noteResultsCameIn(ambient, included.get("results") ?? [], { leg, startMs: 0 });
     }
     // The startup context has the time, but not how long is left until each plan.
     if (ambient && androidCallIntents.get(ambient.sessionId)?.calendar) ambient.clockAtMs = 0;
@@ -16731,8 +16755,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const found = workers.workerResults(sessionId, generations, {
       callId: call && callIdForUsage(call),
     });
+    // Of these she keeps what she was told before. A job that did not find or do what it was for is
+    // no answer while its request goes on: another attempt can still bring it.
+    const attempts = new Set<string>();
     const results = found?.map((each) => {
       const interim = workers.interimOf(each, sessionId, generations, known);
+      if (interim && !settlesJob(each)) {
+        attempts.add(each.handle);
+        return each;
+      }
       const result: WorkerResult = interim ? Object.assign({}, each, { interim }) : each;
       if (isYetToCome(result)) return result;
       const id = answerId(result);
@@ -16753,19 +16784,30 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           request:
             end.isCompleted && result.sources === "kept-out" ? undefined : requestOf(end.commandId),
         });
-      return Object.assign({}, result, leftOut.has(id) && { isLeftOut: true as const });
+      const isEarlier =
+        isAnswered && !settlesJob(result) && workers.results.wentOnAfter(result.handle);
+      return Object.assign(
+        {},
+        result,
+        leftOut.has(id) && { isLeftOut: true as const },
+        isEarlier && { isEarlier: true as const },
+      );
     });
     const onTheirWay = new Set<string>();
     for (const owed of owedTasks)
       if (!runningTask(sessionId, owed)?.slowToolCalls)
         for (const agentId of workers.awaited(owed)) onTheirWay.add(agentId);
+    const keptAsTold = new Set([...onTheirWay, ...attempts]);
     const state = workerResultState(results, {
       locale,
-      onTheirWay,
+      keptAsTold,
       told: ambient.results,
       ...(results && { isCurrent: () => canPeekContext(sessionId) }),
     });
     ambient.results = state.items;
+    const ids = (ambient.resultIds ??= new Map());
+    for (const result of results ?? [])
+      if (!keptAsTold.has(result.handle)) ids.set(result.handle, answerId(result));
     ambient.openResults = new Set(open.map(({ id }) => id));
     slots.update(state);
     if (call)
@@ -16774,6 +16816,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         call,
         open.filter(({ result }) => !onTheirWay.has(result.handle)),
       );
+  }
+
+  /** The call was given these results of workers. */
+  function noteResultsCameIn(
+    { resultIds }: CallAmbient,
+    results: readonly Pick<ResultItem, "key">[],
+    arrival: Parameters<typeof jobAlerts.cameIn>[1],
+  ) {
+    for (const { key } of results) {
+      const id = resultIds?.get(key);
+      if (id) jobAlerts.cameIn(id, arrival);
+    }
   }
 
   /** What no answer on this call holds is followed by itself until the owner has heard it. */
@@ -19807,6 +19861,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     },
     /** Whether this session may hold what its background workers found, as an unlocked line may. */
     canHoldWorkerResults: (sessionId: string) => canPeekContext(sessionId, true),
+    /** Whether the owner alone is in this session, also on a line that they have unlocked. */
+    isOwnerIn: (sessionId: string) => isOwnerThere(sessionId) || !!unlockedLine(sessionId),
     readUpload: (sessionId: string, id: string) =>
       service.attachments.submitted(sessionId, id, true),
     codingJobEnded: (sessionId: string) => jobChanged(sessionId),
