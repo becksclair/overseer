@@ -38,6 +38,8 @@ export type EndedWork = {
   };
   /** What of it has not ended. */
   stillOpen?: string;
+  /** The session that it ended in, if she tells it in another one. */
+  endedIn?: string;
   /** The request that it belongs to, if one is known. */
   taskId?: string;
   /** What a call is told of it, which can be one on another device. */
@@ -138,8 +140,8 @@ type Turn = {
   readonly reminded: Set<string>;
   /** How often she was refused for something that she could have got right. */
   refusals: number;
-  /** Something that she was given was told or changed meanwhile. */
-  hasStale?: boolean;
+  /** Where something that she was given was told or changed meanwhile. */
+  readonly stale: Set<string>;
   ending: ReturnType<typeof Promise.withResolvers<string | undefined>>;
   done: Promise<void>;
 };
@@ -457,6 +459,7 @@ export class OwnPosts {
       sessionId,
       isStopped: false,
       reminded: new Set(),
+      stale: new Set(),
       refusals: 0,
       ending: Promise.withResolvers(),
       done: Promise.resolve(),
@@ -671,8 +674,11 @@ export class OwnPosts {
       const stale = named.filter((id) => !open.get(id)!.isUntold());
       if (stale.length) {
         refusal = { reason: "The owner knows this meanwhile, or it has changed.", stale };
-        turn.hasStale = true;
-        for (const id of stale) this.#drop(turn, open.get(id)!);
+        for (const id of stale) {
+          const work = open.get(id)!;
+          turn.stale.add(sessionOf(work));
+          this.#drop(turn, work);
+        }
         return;
       }
       const works = covers.map((id) => open.get(id)!);
@@ -717,7 +723,7 @@ export class OwnPosts {
         turn.works ?? this.#readyIn(turn.sessionId),
         failure ?? "She did not say what becomes of it",
       );
-    if (turn.hasStale) this.options.recheck(turn.sessionId);
+    for (const sessionId of turn.stale) this.options.recheck(sessionId);
   }
 
   /** The owner gets the outcome as it is, once. No further turn is tried. */
@@ -731,7 +737,7 @@ export class OwnPosts {
           if (work.isUntold()) work.settle("alert");
           else stale = true;
         });
-        if (stale) this.options.recheck(work.sessionId);
+        if (stale) this.options.recheck(sessionOf(work));
       } catch (error) {
         this.options.onError?.(error);
       }
@@ -756,5 +762,7 @@ export class OwnPosts {
 
 /** The IDs of what she has not decided on yet. */
 const openIn = ({ works = [] }: Pick<Turn, "works">) => works.map(({ id }) => id);
+
+const sessionOf = ({ endedIn, sessionId }: EndedWork) => endedIn ?? sessionId;
 
 const abortId = ({ commandId }: Pick<Turn, "commandId">) => `${commandId}:abort`;

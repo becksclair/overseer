@@ -29,11 +29,14 @@ import { helperSource, recordedSources, recordSources } from "./source-labels.ts
 import {
   type Call,
   codingLane,
+  given,
+  lastBlock,
   send,
   startTypedWork,
   type Step,
   waitsAgain,
   write as writeToNora,
+  writes,
 } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -50,14 +53,6 @@ const looksUp = (note = NOTE): Call => [
   "spawn_agent",
   { task_name: "Look it up", message: note, plugins: ["messenger"], wait: false },
 ];
-const lastBlock = (request: string) => request.slice(request.lastIndexOf("BEGIN ENDED WORK"));
-/** The IDs of the work that she was given in the last block. */
-const given = (request: string) =>
-  [...lastBlock(request).matchAll(/\\"id\\":\\"([^\\]+)\\"/gu)].map(([, id]) => id!);
-const writes =
-  (message: string, more: object = {}): Step =>
-  (request) => ["write_to_owner", { message, covers: given(request), ...more }];
-
 /** What she says on a call that tells them what came of it, whatever the call itself makes of it. */
 const TELLS = "So, there it is, and now you know all of it.";
 

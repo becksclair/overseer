@@ -297,6 +297,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     leftToHer = [],
     wasApproved = false,
     isCardOpen = false,
+    isToTell = false,
   }) => {
     const isSpoken = askedOn?.isSpoken === true;
     const asked = isSpoken ? "de viva voz en una llamada" : "por escrito";
@@ -320,11 +321,13 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       cancelled: `se ha cancelado. ${known}${isRead}${reason ? ` El motivo: ${reason}` : ""}`,
     }[status];
     const forHer =
-      askedOn && !wasApproved ? "Esto es solo para que lo sepas, por si sale el tema. " : "";
+      askedOn && !wasApproved && !isToTell
+        ? "Esto es solo para que lo sepas, por si sale el tema. "
+        : "";
     const left = leftToHer.length
       ? ` De eso, esto se escribió para que te ocupes tú, y no le responde: «${leftToHer.join("\n\n")}»`
       : "";
-    return `${forHer}${what} ${became}${left}`;
+    return `${forHer}${what} ${became}${left}${isToTell ? " Si aún no se lo has dicho, ahora le sirve saberlo, en tus propias palabras." : ""}`;
   },
   approvalCardText: ({ plugin, to }, message) =>
     [

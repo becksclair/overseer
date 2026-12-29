@@ -1819,7 +1819,7 @@ export function describePromise(
  */
 export type RequestWords = {
   isTyped: boolean;
-  turns: readonly string[];
+  turns: readonly RuleWord[];
   passedOn?: readonly RuleWord[];
 };
 
@@ -2030,7 +2030,12 @@ export function readConversation(
       ),
     shows: (taskId, { isTyped, turns } = { isTyped: true, turns: [] }) =>
       (isTyped ? asked.some((event) => event.taskId === taskId) : turns.length > 0) &&
-      turns.every((id) => asked.some(({ eventId }) => eventId === id)),
+      turns.every((turn) =>
+        newest.some(
+          ({ sessionId, role, event }) =>
+            role === "user" && sessionId === turn.sessionId && event.eventId === turn.eventId,
+        ),
+      ),
   };
 }
 
