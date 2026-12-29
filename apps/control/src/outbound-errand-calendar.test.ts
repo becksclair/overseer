@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import type { ErrandReview } from "@overseer/provider-openai";
-import type { EventEnvelope, PhoneErrandMandate } from "@overseer/protocol";
+import { voiceTurnId, type EventEnvelope, type PhoneErrandMandate } from "@overseer/protocol";
 import type { BookingCall, BookingReading } from "./booking-reader.ts";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
@@ -176,7 +176,7 @@ async function bookingCall(
           ({
             eventId: "event-" + sequence,
             type,
-            payload: { text, turnId: "voice:" + sequence },
+            payload: { text, turnId: voiceTurnId("line", "assistant", sequence) },
             createdAt: now,
           }) as unknown as EventEnvelope,
       );

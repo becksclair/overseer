@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
-import type { ErrandReview } from "@overseer/provider-openai";
-import type { EventEnvelope, PhoneErrandMandate } from "@overseer/protocol";
+import type { ErrandJudge, ErrandReview } from "@overseer/provider-openai";
+import { voiceTurnId, type EventEnvelope, type PhoneErrandMandate } from "@overseer/protocol";
 import { renderPointerIndex } from "./context-pointers.ts";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
@@ -24,7 +24,7 @@ afterEach(() => {
 async function finish(call: {
   goal: string;
   mandate: PhoneErrandMandate;
-  /** "V" is the venue and "A" the assistant. */
+  /** "V" is the venue, "A" the assistant and "W" what her work wrote for her to say. */
   turns: readonly string[];
   review: ErrandReview | undefined;
   calendar?: "saved" | "failed" | "pending";
@@ -39,7 +39,7 @@ async function finish(call: {
   const messages: string[] = [];
   const dialed: string[] = [];
   const hers: string[] = [];
-  const asked: { callDate?: string }[] = [];
+  const asked: Pick<Parameters<ErrandJudge>[0], "callDate" | "turns">[] = [];
   const now = "2026-12-23T18:00:00.000Z";
   const errands = new OutboundErrandOrchestrator({
     calendarSaveWaitMs: 5,
@@ -127,15 +127,18 @@ async function finish(call: {
   }
 
   const spoken = (turns: readonly string[]) =>
-    turns.map(
-      (line, sequence) =>
-        ({
-          eventId: "event-" + sequence,
-          type: line.startsWith("V") ? "UserTurnFinal" : "AssistantTurnFinal",
-          payload: { text: line.slice(2), turnId: "voice:" + sequence },
-          createdAt: now,
-        }) as unknown as EventEnvelope,
-    );
+    turns.map((line, sequence) => {
+      const isVenue = line.startsWith("V");
+      return {
+        // A line of "W" is what the work handed to the voice, which nobody on the call heard.
+        eventId: line.startsWith("W")
+          ? "written-" + sequence
+          : voiceTurnId("line", isVenue ? "user" : "assistant", sequence),
+        type: isVenue ? "UserTurnFinal" : "AssistantTurnFinal",
+        payload: { text: line.slice(2) },
+        createdAt: now,
+      } as unknown as EventEnvelope;
+    });
   const end = { phoneSessionId, connected: true, events: spoken(call.turns) };
   await errands.handlePhoneCallEnded(end);
   await errands.handlePhoneCallEnded(end);
@@ -172,6 +175,7 @@ async function finish(call: {
     hers: items.filter(({ dedupeKey }) => hers.includes(dedupeKey)),
     agreements: inbox.agreements,
     saves,
+    reviewed: asked[0]!.turns,
     errand: errands.getErrand(placed.errandId)!,
     /** What a later chat reads of the call, at once and the next day. */
     remembered: [0, 24].map(
@@ -303,6 +307,20 @@ test("a confirmed booking gives the saved time and exactly one event", async () 
       "- Notes: The venue confirmed the requested action. Assistant: A las nueve y media, por favor. Venue: Anotada queda, mañana jueves 24 de diciembre a las nueve y media, dos personas.",
     ),
   );
+});
+
+test("only what was said on the line is reviewed, not what her work wrote for her", async () => {
+  const written = "W La reserva es para dos, mañana a las nueve y media.";
+  const review = { verdict: "agreed", evidence: 2, commitment: "made" } as const;
+  const [first, ...rest] = booked;
+  const { reviewed, message } = await finish({
+    goal: booking,
+    mandate: transaction,
+    turns: [first!, written, ...rest],
+    review,
+  });
+  expect(reviewed.map(({ text }) => text)).toEqual(booked.map((line) => line.slice(2)));
+  expect(message).not.toContain(written.slice(2));
 });
 
 test("the calendar line reports the actual effect, not the intention", async () => {

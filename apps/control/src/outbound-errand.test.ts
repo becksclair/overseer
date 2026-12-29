@@ -20,6 +20,7 @@ import {
   type PhoneLineControlSnapshot,
   type TrustTier,
   phoneErrandMandateSchema,
+  voiceTurnId,
 } from "@overseer/protocol";
 import type {
   OperatorAvailability,
@@ -254,7 +255,7 @@ function transcriptEvent(
 ): EventEnvelope {
   eventCounter += 1;
   return {
-    eventId: `evt-test-${eventCounter}`,
+    eventId: voiceTurnId("line", type === "UserTurnFinal" ? "user" : "assistant", eventCounter),
     type,
     payload: { text },
   } as unknown as EventEnvelope;

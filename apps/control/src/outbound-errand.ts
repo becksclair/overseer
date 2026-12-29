@@ -2184,7 +2184,7 @@ function callbackAnswers(
 
 // The operator's written answer also has an AssistantTurnFinal. Only spoken turns can
 // establish what the venue heard, including when a handoff was overtaken by a correction.
-function spokenOnGoalCall(events: readonly EventEnvelope[]) {
+function spokenOnCall(events: readonly EventEnvelope[]) {
   return events.filter(
     (event) =>
       event.type !== "AssistantTurnFinal" ||
@@ -5546,7 +5546,7 @@ export class OutboundErrandOrchestrator {
         ? this.#options.readSessionEvents(active.phoneSessionId)
         : []);
 
-    const events = isGoalCall(active.errandId) ? spokenOnGoalCall(recorded) : recorded;
+    const events = spokenOnCall(recorded);
 
     // Dialing an enrolled number proves neither identity nor intent. Outbound calls
     // remain external_public: only the private, targeted decision may resume the job.
@@ -6239,7 +6239,7 @@ export class OutboundErrandOrchestrator {
       // Serialize distinct phone sessions for the same job. A second caller
       // can supply a missing field, but cannot resolve a completed job again.
       const id = matchedErrand.errandId;
-      const events = isGoalCall(id) ? spokenOnGoalCall(recorded) : recorded;
+      const events = spokenOnCall(recorded);
       const previous = this.#callbackQueues.get(id);
       let release!: () => void;
       const gate = new Promise<void>((resolve) => {

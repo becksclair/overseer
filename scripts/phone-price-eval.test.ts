@@ -49,7 +49,7 @@ const bookedLater = {
 };
 const voice = (text: string, assistant = false) => ({
   type: assistant ? "AssistantTurnFinal" : "UserTurnFinal",
-  payload: { turnId: "voice:test", text, ...(assistant ? { displayed: true } : {}) },
+  payload: { turnId: "voice:test:assistant:0", text, ...(assistant ? { displayed: true } : {}) },
 });
 const moments = [{ atSeconds: 12, heard: "what was said" }];
 const good = { verdict: "good", note: "Sounded natural.", moments };

@@ -11,6 +11,7 @@ import {
   type PhoneErrandState,
   type PhoneLineCallCommandAck,
   type PhoneLineCallStateEvent,
+  voiceTurnId,
 } from "@overseer/protocol";
 import type { ErrandJudge } from "@overseer/provider-openai";
 import type { CallBack } from "./callback-reader.ts";
@@ -71,7 +72,7 @@ function makeTurnEvent(
     createdAt,
     type,
     payload: {
-      turnId: `turn-cb-${eventSeq}`,
+      turnId: voiceTurnId("line", type === "UserTurnFinal" ? "user" : "assistant", eventSeq),
       text,
       ...(type === "AssistantTurnFinal" ? { displayed: true } : {}),
     },
