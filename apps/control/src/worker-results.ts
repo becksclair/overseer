@@ -921,6 +921,13 @@ export class WorkerResultStore {
       .get(agentId);
   }
 
+  /** Whether a worker was given more after its first job. It can be about something else by then. */
+  wasGivenMore(agentId: string): boolean {
+    return !!this.#db()
+      .query("SELECT 1 FROM brain_worker_runs WHERE agent_id = ? LIMIT 1 OFFSET 1")
+      .get(agentId);
+  }
+
   /** The request for which a worker filed its result, or if it filed none, took its last turn. */
   requestOf(agentId: string): string | undefined {
     return (

@@ -117,7 +117,29 @@ describe("what she told them wrong on the call", () => {
     ],
   };
 
-  test("each turn of hers has a name", async () => {
+  test("each turn of hers has a name, and the call shows what came in and when they left", async () => {
+    const { judges, sent } = answering(found(""));
+    const [before, bye, after] = input.call;
+    const call = [
+      before!,
+      { cameIn: [1] },
+      { ...bye!, isGoodbye: true as const },
+      { ...after!, isAfterGoodbye: true as const },
+    ];
+    await judges.toldWrong({ ...input, call, neverCameIn: [0], orderUnknown: [] });
+    expect(sent()).toMatchObject({
+      call: [
+        { she_1: "I couldn't save it." },
+        { came_in: ["part_2"] },
+        { user: "Oh. Bye then!", says_goodbye: true },
+        { she_2: "It is saved af", talked_over: true, after_goodbye: true },
+      ],
+      never_came_in: ["part_1"],
+    });
+    expect(sent()).not.toHaveProperty("order_unknown");
+  });
+
+  test("a call of which nothing else is known is given as it was said", async () => {
     const { judges, sent } = answering(found(""));
     expect(await judges.toldWrong(input)).toEqual([]);
     expect(sent()).toEqual({
@@ -131,20 +153,20 @@ describe("what she told them wrong on the call", () => {
     });
   });
 
-  test.each<[string, [string, string?], number[]]>([
-    ["she never put it right", ["she_1"], [0]],
-    ["she put it right later", ["she_1", "she_2"], []],
-    ["she put it right with the next words", ["she_2", "she_2"], []],
-    ["she had it right before and then wrong", ["she_2", "she_1"], [2]],
-    ["it names no turn of hers", ["user"], []],
-  ])("a part shows it if %s", async (_, [wrong, putRight], turns) => {
+  test.each<[string, [string, string?], boolean]>([
+    ["she never put it right", ["she_1"], true],
+    ["she put it right later", ["she_1", "she_2"], false],
+    ["she put it right with the next words", ["she_2", "she_2"], false],
+    ["she had it right before and then wrong", ["she_2", "she_1"], true],
+    ["it names no turn of hers", ["user"], false],
+  ])("a part shows it if %s", async (_, [wrong, putRight], isShown) => {
     const { judges } = answering(found(wrong, putRight));
-    expect(await judges.toldWrong(input)).toEqual(turns.map((turn) => ({ part: 1, turn })));
+    expect(await judges.toldWrong(input)).toEqual(isShown ? [1] : []);
   });
 
   test("one reading of three is not enough to take anything back", async () => {
     const twice = answering(found("she_1"), found("she_1"), found(""));
-    expect(await twice.judges.toldWrong(input)).toEqual([{ part: 1, turn: 0 }]);
+    expect(await twice.judges.toldWrong(input)).toEqual([1]);
     const once = answering(found("she_1"), found(""));
     expect(await once.judges.toldWrong(input)).toEqual([]);
     // Two that name different words of hers do not agree on anything.

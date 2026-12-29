@@ -2,7 +2,12 @@ import { jest, afterEach, describe, expect, setSystemTime, spyOn, test } from "b
 import type { OperatorDispatchContext, OperatorToolBinding } from "@overseer/operator-contract";
 import { OWNER_NAME } from "@overseer/personas";
 import type { Sources } from "@overseer/protocol";
-import type { HeardState, StoredAnswer } from "@overseer/provider-openai";
+import {
+  type EntryJudges,
+  type HeardState,
+  OpenAiLiveGateway,
+  type StoredAnswer,
+} from "@overseer/provider-openai";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -23,6 +28,7 @@ import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import type { WorkerCard } from "./brain-subagent-store.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
+import { NO_GOODBYE } from "./spoken-conversation-fixture.ts";
 import {
   createT3OperatorRuntime,
   managerFor,
@@ -3375,9 +3381,13 @@ async function delegated(
     files,
     /** Each search that is under way, to be answered by the test. */
     searches,
-    /** Runs one of the request's own tools, as its model would. */
-    use: (name: string, args: Record<string, unknown>) =>
-      tools!.invoke(name, args, { toolCallId: `use-${++calls}`, sources: [] }) as Promise<Reply>,
+    /** Runs one of the request's own tools, as its model would, or as another tool of it does. */
+    use: (name: string, args: Record<string, unknown>, passesOn?: "change" | "stop") =>
+      tools!.invoke(name, args, {
+        toolCallId: `use-${++calls}`,
+        sources: [],
+        passesOn,
+      }) as Promise<Reply>,
     /** Ends the request with these words. */
     answer(text: string) {
       const run = operator.actions.length;
@@ -3410,6 +3420,98 @@ async function delegated(
       ),
     /** Until so many have filed what they have, whether or not the voice is told of it. */
     filed: (count: number) => until(() => coordinator.workerResults(SESSION, 1)?.length === count),
+  };
+}
+
+const BYE = "That's all, bye!";
+
+/** The same on a real gateway. Live puts whatever is sent where the call is at just then. */
+async function onRealCall() {
+  /** All that went to the voice, in any way. */
+  const reached: string[] = [];
+  const judged: Parameters<EntryJudges["toldWrong"]>[0][] = [];
+  let at: Awaited<ReturnType<typeof delegated>> | undefined;
+  let receive!: (data: string) => void;
+  let nowMs = 0;
+  const push = (type: string, data: object) =>
+    receive(JSON.stringify({ type, event_id: crypto.randomUUID(), ...data }));
+  const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
+    apiKey: "synthetic",
+    onFunctionCall: (call) => at!.call.runtime.handleOpenAiFunctionCall(call),
+    onTurn: (turn) => at?.call.runtime.recordVoiceTurn(turn),
+    activeTask: (id) => at?.call.runtime.activeTaskInstruction(id),
+    activeWork: (id, callId) => at?.call.runtime.activeWork(id, callId),
+    openWork: (id) => at?.call.runtime.openWork(id),
+    waitingTask: (id) => at?.call.runtime.waitingTask(id),
+    classify: async () => "none",
+    judgePromise: async () => false,
+    judgeHeard: async ({ dialogue, results, isReplyDue }) => {
+      const isLeaving = dialogue.at(-1)?.text === BYE;
+      return {
+        verdicts: results.map(() => "awaited"),
+        isMissed: results.map(() => true),
+        mayBegin: false,
+        ...(isReplyDue && { mayAdd: isLeaving, isLeaving }),
+      };
+    },
+    fetch: async () =>
+      Response.json({ session: { id: "rtc_voice_1" }, transport: { sdp: "v=0\r\nanswer" } }),
+    socketFactory: async () => ({
+      on(event, callback) {
+        if (event === "open") queueMicrotask(callback);
+        if (event === "message") receive = callback;
+      },
+      send(data) {
+        const { type, content, event_id: client_event_id } = JSON.parse(String(data));
+        if (!type.endsWith(".append") || content === undefined) return;
+        reached.push(content);
+        const start_ms = nowMs;
+        queueMicrotask(() => push(`${type}ed`, { client_event_id, start_ms }));
+      },
+      close() {},
+    }),
+    timing: { userTurnGapMs: 20, assistantTurnGapMs: 20, idleNudgeQuietMs: NEVER_SLOW_MS },
+  });
+  at = await delegated({
+    runtime: {
+      openAiRealtime: gateway,
+      judgeJob: async () => ({ told: false, stands: "done" }),
+      judgeEntry: {
+        ...NO_GOODBYE,
+        farewell: async (turns) => {
+          const place = turns.findLastIndex(({ text }) => text === BYE);
+          return place < 0 ? "none" : place;
+        },
+        toldWrong: async (input) => {
+          judged.push(input);
+          return [];
+        },
+      },
+      jobAlertTiming: { seenWaitMs: 0, startDelayMs: 0 },
+    },
+  });
+  const { ledger, call } = at;
+  const isRecorded = (words: string) =>
+    ledger
+      .replay(SESSION, 0)
+      .events.some(({ payload }) => (payload as { text?: string }).text === words);
+  /** One of them says this, and the call goes on for a second. */
+  const says = (side: "input" | "output") => async (delta: string) => {
+    push(`session.${side}_transcript.delta`, { delta, start_ms: nowMs, end_ms: nowMs + 500 });
+    nowMs += 1_000;
+    await until(() => isRecorded(delta));
+  };
+  return {
+    ...at,
+    judged,
+    owner: says("input"),
+    she: says("output"),
+    /** What went to the voice with these words. */
+    reached: (words: string) => reached.filter((text) => text.includes(words)),
+    async hangUp() {
+      await openAiCall(call.runtime, "DELETE", { connectionEpoch: call.session.connectionEpoch });
+      call.inbox.socket.close();
+    },
   };
 }
 
@@ -3753,28 +3855,73 @@ describe("a result that the call is about to be given to say", () => {
       expect(at.last(FREE)).toContain("still running: Message to Nora");
     });
 
-    test.each([
-      ["looks for the same", KILN, false, true],
-      ["looks for something else", NORA, false, false],
-      ["only waits on its card", KILN, true, false],
-    ] as const)(
-      "is held if it found nothing only while the other %s",
-      async (_, other, isOnCard, isHeld) => {
+    describe.each([
+      ["found nothing", "empty", "Nothing was found: No chat names the kiln."],
+      [
+        "did not do what it was for",
+        "undone",
+        "No chat names the kiln. Still to do: Save the reply as a draft.",
+      ],
+    ] as const)("where it %s", (_what, outcome, about) => {
+      const NONE = "No chat names the kiln";
+
+      test.each([
+        ["looks for the same", KILN, false, true],
+        ["looks for something else", NORA, false, false],
+        ["only waits on its card", KILN, true, false],
+      ] as const)("is held only while the other %s", async (_, other, isOnCard, isHeld) => {
         const at = await afterAnswer({ other });
         if (!isOnCard) at.isOnCard.mockReturnValue(false);
-        at.files[1]!("No chat names the kiln", "empty");
+        at.files[1]!(NONE, outcome);
         await at.filed(1);
         if (isHeld) {
-          expect(at.places("No chat names")).toEqual([]);
+          expect(at.places(NONE)).toEqual([]);
           expect(at.late(at.kiln)).toBeUndefined();
           // Nobody finds it any more.
-          at.files[0]!("No note does either", "empty");
+          at.files[0]!("No note does either", outcome);
         }
         await until(() => at.late(at.kiln) !== undefined);
-        expect(at.places("No chat names")).toHaveLength(1);
-        expect(at.late(at.kiln)!.about).toBe("Nothing was found: No chat names the kiln.");
-      },
-    );
+        expect(at.places(NONE)).toHaveLength(1);
+        expect(at.late(at.kiln)!.about).toBe(about);
+      });
+
+      // What it was started for says nothing of what it was given since.
+      test("is held while another is at work if its worker was given more", async () => {
+        const { call, coordinator, use, files, answer, places, line } = await delegated();
+        const search = { task_name: "Search the chats", message: "Do it.", about: KILN };
+        const first = use("spawn_agent", search);
+        await until(() => files.length === 1);
+        files[0]!(FREE);
+        const { agentId } = (await first).data;
+        await use("send_input", { target: agentId, message: "Tell Nora", wait: false });
+        await use("spawn_agent", {
+          task_name: "Nora",
+          message: "Do it.",
+          about: NORA,
+          wait: false,
+        });
+        await until(() => files.length === 3);
+        answer("Both are under way.");
+        await until(() => line() >= 0);
+        files[1]!(NONE, outcome);
+        const isFiled = () =>
+          coordinator.workerResults(SESSION, 1)?.some(({ decision }) => decision === NONE);
+        await until(() => isFiled() === true);
+        call.runtime.workerResultsChanged(SESSION);
+        expect(places(NONE)).toEqual([]);
+        files[2]!("The message is out");
+        await until(() => places(NONE).length === 1);
+      });
+    });
+
+    test("is told that it found nothing although another could not do the same either", async () => {
+      const at = await afterAnswer({ other: KILN });
+      at.isOnCard.mockReturnValue(false);
+      at.files[0]!("The board has no room for it", "undone");
+      await at.filed(1);
+      at.files[1]!("No chat names the kiln", "empty");
+      await until(() => at.late(at.kiln) !== undefined && at.late(at.nora) !== undefined);
+    });
 
     test.each([
       ["another worker has answered the same", KILN, false],
@@ -4022,6 +4169,113 @@ describe("a result that the call is about to be given to say", () => {
         "alsoEnded",
       );
     });
+
+    // The request sees only that its message was passed on, and nothing else that this returns.
+    test.each(["change", "stop"] as const)(
+      "still reaches the request after it had another worker told of a %s",
+      async (passesOn) => {
+        const { coordinator, files, filed, use } = await delegated();
+        const start = async (job: object) =>
+          (await use("spawn_agent", { ...job, wait: false })).data.agentId;
+        const agentId = await start(save);
+        const target = await start(schedule);
+        await until(() => files.length === 2);
+        files[0]!(REFUSED, "undone");
+        await filed(1);
+        const [refused] = coordinator.workerResults(SESSION, 1)!;
+        const tell = (message: string, by?: typeof passesOn) =>
+          use("send_input", { target, message, interrupt: true, wait: false }, by);
+        expect((await tell("Also the kiln", passesOn)).data.agentId).toBe(target);
+        expect(coordinator.results.toldAt(refused!)).toBeUndefined();
+
+        expect((await tell("And Nora")).data).toMatchObject({
+          alsoEnded: [{ agentId, result: expect.stringContaining(REFUSED) }],
+        });
+        expect(coordinator.results.toldAt(refused!)).toBeDefined();
+      },
+    );
+
+    /** On a recorded call she said goodbye with that failure, while the draft was being saved. */
+    test.each(["waits for that", "has ended meanwhile"])(
+      "is nothing to tell them as they leave while another worker does it, and the request %s",
+      async (how) => {
+        const at = await onRealCall();
+        const { files, use, answer, reached, call, operator } = at;
+        await at.owner("Save my reply to Nora as a draft.");
+        const first = use("spawn_agent", save);
+        await until(() => files.length === 1);
+        files[0]!(REFUSED, "undone");
+        await first;
+        const second = use("spawn_agent", { ...save, wait: how === "waits for that" });
+        await until(() => files.length === 2);
+        const STILL = "The draft is still being saved.";
+        if (how !== "waits for that") {
+          await second;
+          answer(STILL);
+          await until(() => reached(STILL).length > 0);
+        }
+        await at.she("I'm still saving it.");
+        call.runtime.workerResultsChanged(SESSION);
+        await at.owner(BYE);
+        await at.she("Bye! You'll find it in the app.");
+        call.runtime.workerResultsChanged(SESSION);
+        expect(reached(REFUSED)).toEqual([]);
+
+        await at.hangUp();
+        files[1]!(SAVED);
+        if (how === "waits for that") {
+          await second;
+          answer(`${SAVED}.`);
+        }
+        // She writes to them, and has it in its order.
+        await until(() => operator.actions.length > 1);
+        const [, news] = operator.actions.map((action) => JSON.stringify(action));
+        expect(news!.indexOf(SAVED)).toBeGreaterThan(news!.indexOf(REFUSED));
+        expect(reached(REFUSED)).toEqual([]);
+      },
+    );
+
+    test("is not named with another worker if its words may not be told", async () => {
+      const { coordinator, ledger, files, filed, use } = await delegated();
+      await use("spawn_agent", { ...save, plugins: ["notes"], wait: false });
+      await until(() => files.length === 1);
+      files[0]!(REFUSED, "undone");
+      await filed(1);
+      ledger.plugins.upsertInstallation({ plugin: "notes", enabled: false });
+      await coordinator.closeForPlugin("notes");
+      expect((await use("spawn_agent", { ...schedule, wait: false })).data).not.toHaveProperty(
+        "alsoEnded",
+      );
+    });
+  });
+
+  test("reaches whoever judges the call with the place where it came in, and so does the answer", async () => {
+    const at = await onRealCall();
+    const { files, use, answer, reached } = at;
+    await at.owner("What am I still waiting for?");
+    await use("spawn_agent", { ...spawn, wait: false });
+    await until(() => files.length === 1);
+    await at.she("Let me look.");
+    files[0]!(FRAMER);
+    await until(() => reached(FRAMER).length > 0);
+    await at.she("Something is still open.");
+    const BOARD = "The board is up to date.";
+    answer(BOARD);
+    await until(() => reached(BOARD).length > 0);
+    await at.owner(BYE);
+    await at.hangUp();
+    await until(() => at.judged.length > 0);
+    const { parts, call, neverCameIn, orderUnknown } = at.judged[0]!;
+    const partWith = (words: string) => parts.findIndex((part) => part.includes(words));
+    expect(call.map((step) => ("cameIn" in step ? step.cameIn : step.text))).toEqual([
+      "What am I still waiting for?",
+      "Let me look.",
+      [partWith(FRAMER)],
+      "Something is still open.",
+      [partWith(BOARD)],
+      BYE,
+    ]);
+    expect([neverCameIn, orderUnknown]).toEqual([[], []]);
   });
 
   test("is known at once when the request goes on working with it", async () => {

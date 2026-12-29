@@ -18,7 +18,7 @@ import {
   sentencesOf,
 } from "@overseer/provider-openai";
 import { readCleared, type Cleared } from "./call-limits.ts";
-import { inSpokenOrder } from "./spoken-order.ts";
+import { inSpokenOrder, startOf } from "./spoken-order.ts";
 import { readRepliesSince } from "./said-elsewhere.ts";
 import { idOf, type SavedThing } from "./done-so-far.ts";
 import {
@@ -99,6 +99,8 @@ export type JobWorkers = {
   onlyLooks: boolean;
   /** Oldest first. Workers that were stopped on purpose are left out, but for those that are owed. */
   finished: ReadonlyArray<{
+    /** Its `answerId`. */
+    id: string;
     at: string;
     /** The parent can finish successfully even when this worker failed. */
     failed?: boolean;
@@ -158,9 +160,25 @@ const inOrder = (parts: readonly Part[]) => [
   ...parts.filter(({ of, isEarlier }) => of && !isEarlier),
 ];
 const isHeardOnCall = ({ said }: JobWorkers["finished"][number]) => said === "yes";
+const afterGoodbye = ({ turns, place }: Goodbye) =>
+  typeof place === "number" ? turns.slice(place + 1) : [];
+/** What was said after they took their leave. All of a call is late if nobody can say when they did. */
+const lateOf = (goodbyes: readonly Goodbye[]): Late =>
+  new Set(
+    goodbyes.flatMap((goodbye) => {
+      const after = goodbye.place === "unknown" ? goodbye.turns : afterGoodbye(goodbye);
+      return after.some(({ role }) => role === "assistant")
+        ? after.map(({ eventId }) => eventId)
+        : [];
+    }),
+  );
 const textsOf = (turns: readonly Turn[]) => turns.map(({ text }) => text);
 type TurnTimes = Pick<LiveTurn, "beganAt" | "heardFrom">;
 type CallTurn = Turn & { role: "assistant" | "user" };
+/** Where something reached a call: on which of its connections, and when on the clock of that. */
+type Arrival = { leg: string; startMs?: number | undefined };
+/** One call, and the place of the turn in which they took their leave. */
+type Goodbye = { turns: readonly CallTurn[]; place: Awaited<ReturnType<EntryJudges["farewell"]>> };
 /**
  * The words of a call, for whether they told some news. `isTheirsToo` if what the owner said can settle
  * it by itself. That they asked for something does not show that they know it is there.
@@ -274,6 +292,11 @@ export class JobAlerts {
    * has only when it was recorded. After a restart nobody knows that any more.
    */
   readonly #turnTimes = new Map<string, Map<string, TurnTimes>>();
+  /**
+   * Where answers and results of workers first reached a call, by the event of the one and the
+   * `answerId` of the other. It is kept like those times.
+   */
+  readonly #arrivals = new Map<string, Arrival>();
   /** When an app was last closed or lost its connection. */
   #leftAt = Number.NEGATIVE_INFINITY;
   #start: ReturnType<typeof setTimeout> | undefined;
@@ -448,11 +471,20 @@ export class JobAlerts {
    */
   spoke(sessionId: string, eventId: string, { beganAt, heardFrom }: TurnTimes): void {
     // A call can be told of a job of another device.
-    if (!this.#database.query("SELECT 1 FROM job_alerts LIMIT 1").get())
-      return void this.#turnTimes.clear();
+    if (!this.#database.query("SELECT 1 FROM job_alerts LIMIT 1").get()) {
+      this.#turnTimes.clear();
+      return this.#arrivals.clear();
+    }
     const turns = this.#turnTimes.get(sessionId) ?? new Map<string, TurnTimes>();
     this.#turnTimes.set(sessionId, turns);
     turns.set(eventId, { beganAt, heardFrom });
+  }
+
+  /** A call was given an answer or what a worker found, and may only learn later where that came. */
+  cameIn(id: string, arrival: Arrival): void {
+    const first = this.#arrivals.get(id);
+    if (!first || (first.startMs === undefined && first.leg === arrival.leg))
+      this.#arrivals.set(id, arrival);
   }
 
   close(): void {
@@ -553,9 +585,10 @@ export class JobAlerts {
     const wasReadable = isTaskReadable();
     /** What was found out before a Reset no longer counts, so this starts over after one. */
     const isOutdated = () => wasReadable && !isTaskReadable();
-    let late: Promise<Late> | undefined;
+    let goodbyes: Promise<Goodbye[]> | undefined;
+    const readGoodbyes = () => (goodbyes ??= this.#goodbyes(sessionId, since, commandId));
     const reading = {
-      readLate: () => (late ??= this.#saidLate(sessionId, since, commandId)),
+      readLate: async () => lateOf(await readGoodbyes()),
       onError: this.options.onError,
     };
     const callPlaced = ledger.phoneErrands
@@ -731,8 +764,18 @@ export class JobAlerts {
             commandId,
           )
         : new Map<Part, string>(),
-      isJudged && isReadable()
-        ? this.#toldWrong(row, open, call, commandId, terminal.createdAt)
+      // What she said before anything was known can be wrong as well.
+      !isSettled && isReadable()
+        ? this.#toldWrong(
+            row,
+            open,
+            this.#inOrder(
+              sessionId,
+              this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared),
+              this.#saidSince(sessionId, since, "UserTurnFinal", cleared),
+            ),
+            { readGoodbyes, answerId: terminal.eventId, commandId },
+          )
         : new Set<Part>(),
     ]);
     if (isTooEarly()) return;
@@ -932,13 +975,9 @@ export class JobAlerts {
     });
   }
 
-  /**
-   * What was said since then after they had taken their leave, on each call by itself. All of a call
-   * is late if nobody can say when they did.
-   */
-  async #saidLate(sessionId: string, at: string, commandId: string): Promise<Late> {
+  /** Each call since then on which she said something, and where they took their leave on it. */
+  async #goodbyes(sessionId: string, at: string, commandId: string): Promise<Goodbye[]> {
     const cleared = readCleared(this.#database, sessionId);
-    const late = new Set<string>();
     const calls: OneCall[] = [];
     for (const { eventId, sequence } of this.#saidSince(
       sessionId,
@@ -948,25 +987,21 @@ export class JobAlerts {
     ))
       if (!calls.some(({ legs }) => legs.has(voiceTurnLeg(eventId))))
         calls.push(this.#callOf(sessionId, eventId, sequence));
-    const readCall = async ({ legs, from }: OneCall) => {
+    const readCall = async ({ legs, from }: OneCall): Promise<Goodbye> => {
       // They can have said goodbye before this was news.
       const of = (turn: "AssistantTurnFinal" | "UserTurnFinal") =>
         this.#saidSince(sessionId, at, turn, cleared, { from }).filter(({ eventId }) =>
           legs.has(voiceTurnLeg(eventId)),
         );
       const turns = this.#inOrder(sessionId, of("AssistantTurnFinal"), of("UserTurnFinal"));
-      if (!turns.some(({ role }) => role === "user")) return;
+      if (!turns.some(({ role }) => role === "user")) return { turns, place: "none" };
       const place = await this.options.entry?.farewell(
         turns.map(({ role, text }) => ({ role, text })),
         commandId,
       );
-      if (place === "none") return;
-      const after = typeof place === "number" && turns[place] ? turns.slice(place + 1) : turns;
-      if (after.some(({ role }) => role === "assistant"))
-        for (const { eventId } of after) late.add(eventId);
+      return { turns, place: place ?? "unknown" };
     };
-    await Promise.all(calls.map(readCall));
-    return late;
+    return Promise.all(calls.map(readCall));
   }
 
   /** Both sides as they spoke. A goodbye can be on record only after what she said to it. */
@@ -1071,34 +1106,88 @@ export class JobAlerts {
 
   /**
    * The open parts that prove wrong what she told them on the call, where it ended before she could put
-   * it right. They believe that now, so it is no ordinary news. What she said once a part was there is
-   * newer than the part, and does not count.
+   * it right. They believe that now, so it is no ordinary news. The judge gets the whole call as it
+   * went, and with it where each part came in and where they said goodbye. No clock decides anything.
    */
   async #toldWrong(
     row: JobRow,
     open: readonly Part[],
     call: readonly CallTurn[],
-    commandId: string,
-    answeredAt: string,
+    {
+      readGoodbyes,
+      answerId,
+      commandId,
+    }: { readGoodbyes: () => Promise<readonly Goodbye[]>; answerId: string; commandId: string },
   ): Promise<ReadonlySet<Part>> {
     const written = inOrder(open).filter(({ text }) => text);
+    if (!written.length || !call.some(({ role }) => role === "assistant")) return new Set();
+    const ids = written.map(({ of }) => of?.id ?? answerId);
     const found = await askWhile(
       () => !this.#isCleared(row),
-      () =>
+      async () =>
         this.options.entry?.toldWrong(
-          { request: this.#request(row), parts: written.map(({ text }) => text), call },
+          {
+            request: this.#request(row),
+            parts: written.map(({ text }) => text),
+            ...this.#courseOf(row, call, ids, await readGoodbyes()),
+          },
           commandId,
         ),
       this.options.onError,
     );
-    const times = this.#turnTimes.get(row.session_id);
-    return new Set(
-      found?.flatMap(({ part: index, turn }) => {
-        const part = written[index]!;
-        const { beganAt = -Infinity } = times?.get(call[turn]!.eventId) ?? {};
-        return beganAt <= Date.parse(part.of?.at ?? answeredAt) ? part : [];
-      }),
+    return new Set(found?.map((index) => written[index]!));
+  }
+
+  /** The turns with their goodbye, and between them where each of these came in. */
+  #courseOf(
+    { session_id: sessionId }: JobRow,
+    turns: readonly CallTurn[],
+    ids: readonly string[],
+    goodbyes: readonly Goodbye[],
+  ): Pick<Parameters<EntryJudges["toldWrong"]>[0], "call" | "neverCameIn" | "orderUnknown"> {
+    const known = this.#turnTimes.get(sessionId);
+    // This was not running all that time, and nobody else kept what came in.
+    const isLost = turns.some(({ eventId }) => !known?.has(eventId));
+    const placeOf = (id: string): number | "never" | "unknown" => {
+      const came = this.#arrivals.get(id);
+      if (!came) return isLost ? "unknown" : "never";
+      const { leg, startMs } = came;
+      const isOnLeg = ({ eventId }: CallTurn) => voiceTurnLeg(eventId) === leg;
+      const last = turns.findLastIndex(isOnLeg);
+      if (startMs === undefined || last < 0) return "unknown";
+      const next = turns.findIndex((turn) => isOnLeg(turn) && startOf(turn.eventId) >= startMs);
+      return next < 0 ? last + 1 : next;
+    };
+    const places = ids.map(placeOf);
+    const partsAt = (place: ReturnType<typeof placeOf>) =>
+      places.flatMap((at, part) => (at === place ? [part] : []));
+
+    const goodbyeTurns = new Set(
+      goodbyes.flatMap(({ turns: said, place }) =>
+        typeof place === "number" ? said[place]!.eventId : [],
+      ),
     );
+    const late = new Set(goodbyes.flatMap(afterGoodbye).map(({ eventId }) => eventId));
+    const cameInAt = (place: number) => {
+      const cameIn = partsAt(place);
+      return cameIn.length ? [{ cameIn }] : [];
+    };
+    return {
+      call: [
+        ...turns.flatMap((turn, place) => [
+          ...cameInAt(place),
+          Object.assign(
+            {},
+            turn,
+            goodbyeTurns.has(turn.eventId) && { isGoodbye: true as const },
+            late.has(turn.eventId) && { isAfterGoodbye: true as const },
+          ),
+        ]),
+        ...cameInAt(turns.length),
+      ],
+      neverCameIn: partsAt("never"),
+      orderUnknown: partsAt("unknown"),
+    };
   }
 
   /**
@@ -1232,7 +1321,7 @@ export class JobAlerts {
               { owner, isReadable },
             )
           : undefined,
-      readLate: () => this.#saidLate(sessionId, at, owner),
+      readLate: async () => lateOf(await this.#goodbyes(sessionId, at, owner)),
       isReadable,
       onError: this.options.onError,
     });

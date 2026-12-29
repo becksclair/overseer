@@ -4393,6 +4393,63 @@ const tapStored = (states: readonly HeardState[]) => {
   return { stored };
 };
 
+describe("whoever sent it learns when it reached her on the clock of the call", () => {
+  const ids = { voiceSessionId: "session", providerSessionId: "provider" };
+
+  test("of an answer as it goes out, and with the place once Live gives that", async () => {
+    const c = await call(() => "awaited");
+    const given: (number | undefined)[] = [];
+    const onGiven = (atMs?: number) => void given.push(atMs);
+    await c.result(TULIPS, undefined, { onGiven });
+    expect(given).toEqual([undefined]);
+    await c.result(ROSES, 5_000, { onGiven });
+    expect(given).toEqual([undefined, undefined, 5_000]);
+  });
+
+  test("of what she reads in the background only with its last part", async () => {
+    const c = await call(() => "awaited");
+    const given: string[] = [];
+    const { length } = c.ids("instructions");
+    const brief = Array.from({ length: 40 }, () => `${TULIPS} ${ROSES}`.repeat(8)).join("\n");
+    c.gateway.addBackground({
+      ...ids,
+      brief,
+      sources: [],
+      onSent: () => given.push("sent"),
+      onPlaced: (atMs) => given.push(`placed at ${atMs}`),
+    });
+    const parts = c.ids("instructions").slice(length);
+    expect(parts.length).toBeGreaterThan(1);
+    expect(given).toEqual(["sent"]);
+    for (const [part, client_event_id] of parts.entries())
+      c.push("session.instructions.appended", { client_event_id, start_ms: 1_000 * (part + 1) });
+    expect(given).toEqual(["sent", `placed at ${1_000 * parts.length}`]);
+  });
+
+  test("and of one that is kept back because they said goodbye there is nothing to learn", async () => {
+    const BYE = "That's all I need. Bye!";
+    const c = await call(() => "awaited", { isLeaving: (asked) => finishes(asked, BYE) });
+    const onGiven = jest.fn();
+    c.owner(1_000, 2_000, BYE);
+    await turnEnds();
+    const { length } = c.sent();
+    await c.gateway.sendFunctionOutput({
+      ...ids,
+      providerCallId: "item_1",
+      output: { status: "completed", summary: TULIPS },
+      sources: [],
+      onGiven,
+    });
+    expect(
+      c
+        .sent()
+        .slice(length)
+        .filter(({ content }) => content.includes(TULIPS)),
+    ).toEqual([]);
+    expect(onGiven).not.toHaveBeenCalled();
+  });
+});
+
 describe("as they are leaving", () => {
   const BYE = "That's all I need. Bye!";
   const isLeaving = (asked: Asked) => finishes(asked, BYE);

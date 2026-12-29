@@ -625,6 +625,11 @@ async function typedOn(mayBeSeen = () => false, tell?: (work: EndedWork) => void
   return withWorkers({ ...job, taskId }, mayBeSeen, tell);
 }
 
+type Workers = { -readonly [K in Exclude<keyof JobWorkers, "finished">]: JobWorkers[K] } & {
+  /** They get an id by their place, as few tests are about that. */
+  finished: readonly Omit<JobWorkers["finished"][number], "id">[];
+};
+
 function withWorkers(
   { runtime, taskId }: Awaited<ReturnType<typeof delegated>>,
   mayBeSeen: () => boolean,
@@ -638,7 +643,7 @@ function withWorkers(
 ) {
   const { ledger } = runtime;
   for (const { itemId } of jobs(ledger)) ledger.phoneErrands.removeInboxItem(itemId);
-  const workers: { -readonly [K in keyof JobWorkers]: JobWorkers[K] } = {
+  const workers: Workers = {
     running: true,
     onCard: false,
     onlyLooks: false,
@@ -677,7 +682,10 @@ function withWorkers(
     }),
     callActive: () => call.isUp,
     mayBeSeen,
-    workers: () => ({ ...workers }),
+    workers: () => ({
+      ...workers,
+      finished: workers.finished.map((one, index) => ({ id: `found-${index}`, ...one })),
+    }),
     leftForCall: (_sessionId, note) => note,
     toldWrong: (_sessionId, text) => `Put right: ${text}`,
     earlierInWork: (_sessionId, text) => `Earlier: ${text}`,
@@ -1707,7 +1715,6 @@ async function afterCall({
   unfinished = [],
   polite = [],
   wrong = [],
-  wrongly,
   tell,
   reminders = [],
   leave,
@@ -1721,6 +1728,7 @@ async function afterCall({
   found = [],
   knownAfter,
   answeredAfter,
+  isRestarted = false,
   over,
 }: {
   replies: string[];
@@ -1738,9 +1746,8 @@ async function afterCall({
   gone?: string[];
   unfinished?: string[];
   polite?: string[];
-  /** What proves wrong something that she said on the call and never put right, and her words. */
+  /** What proves wrong something that she said on the call and never put right. */
   wrong?: string[];
-  wrongly?: string;
   /** What she can write to them about by herself. Without it all goes to the inbox. */
   tell?: (work: EndedWork) => void;
   /** How the reminders stand once the call is over. */
@@ -1762,19 +1769,23 @@ async function afterCall({
   /**
    * What a worker brought, and whether the call found that they heard it. It came in before anything
    * was said, or after so many turns, and the answer was written without it, or with it at hand.
+   * She was given it after `givenAfter` turns, or never.
    */
   found?: {
     text: string;
     said: SaidOnCall;
     cameAfter?: number;
+    givenAfter?: number;
     isUndone?: boolean;
     wentOn?: boolean;
     wasAtHand?: boolean;
   }[];
   /** After how many turns it was known what came of something that they had approved. */
   knownAfter?: number;
-  /** After how many turns the job was done. Without it all was said once it was. */
+  /** After how many turns she was given the answer, if she was. */
   answeredAfter?: number;
+  /** Nobody knows any more when what was said, and where anything came in. */
+  isRestarted?: boolean;
 }) {
   // None of the replies is only narration, so the result holds all of them.
   const job = await delegated(undefined, { judgeNarration: async () => false });
@@ -1815,6 +1826,7 @@ async function afterCall({
         voiceTurnId("rtc_voice_1", role, at),
       ]);
   const read: Parameters<EntryJudges["lines"]>[0][] = [];
+  const judged: Parameters<EntryJudges["toldWrong"]>[0][] = [];
   /** Which models read something, in that order. */
   const asked: string[] = [];
   // Of a watched thread it is only read once the job is settled, and that is what this is about then.
@@ -1853,28 +1865,35 @@ async function afterCall({
         const at = said.findLastIndex(({ role }) => role === "user");
         return at >= 0 && said[at]!.text === leave ? at : "none";
       },
-      toldWrong: async ({ parts, call }) =>
-        placed(parts, wrong).map((part) => ({
-          part,
-          turn: call.findIndex(({ text }) => text === wrongly),
-        })),
+      toldWrong: async (input) => {
+        judged.push(input);
+        return placed(input.parts, wrong);
+      },
     },
   });
   // Everything was said after the job was handed over.
   ledger.database.run("UPDATE job_alerts SET created_at = '2026'");
-  if (answeredAfter !== undefined)
-    ledger.database.run(
-      "UPDATE session_events SET envelope_json = json_set(envelope_json, '$.createdAt', ?) WHERE event_type = 'TaskCompleted'",
-      [new Date(start + answeredAfter * 1_000 + 500).toISOString()],
-    );
   if (saved) alerts.saved(taskId, saved);
   if (saved && isSavedHeard) alerts.savedHeard(taskId, saved);
-  for (const { role, leg = "rtc_voice_1", at } of spoken)
-    alerts.spoke("voice-1", voiceTurnId(leg, role, at), {
-      beganAt: start + at,
-      heardFrom: start + at,
-    });
+  if (!isRestarted)
+    for (const { role, leg = "rtc_voice_1", at } of spoken)
+      alerts.spoke("voice-1", voiceTurnId(leg, role, at), {
+        beganAt: start + at,
+        heardFrom: start + at,
+      });
   if (knownAfter !== undefined) about.knownAt = start + knownAfter * 1_000 + 400;
+  /** The ones that spoke have their times on the clock of the connection. */
+  const cameIn = (id: string, after: number | undefined) => {
+    if (after !== undefined && !isRestarted)
+      alerts.cameIn(id, { leg: "rtc_voice_1", startMs: after * 1_000 + 500 });
+  };
+  const answer = ledger.database
+    .query<{ event_id: string }, []>(
+      "SELECT event_id FROM session_events WHERE event_type = 'TaskCompleted'",
+    )
+    .get()!;
+  cameIn(answer.event_id, answeredAfter);
+  for (const [index, { givenAfter }] of found.entries()) cameIn(`found-${index}`, givenAfter);
   const finished = found.map(({ cameAfter = 0, wasAtHand, ...one }) => ({
     ...one,
     ...(wasAtHand && { toldAt: "2026" }),
@@ -1889,7 +1908,7 @@ async function afterCall({
       "UPDATE session_events SET created_at = '2025' WHERE event_type = 'UserTurnFinal'",
     );
   if (watched) await watchEnds(ledger, alerts, watched);
-  return { items: jobs(ledger), read, asked };
+  return { items: jobs(ledger), read, judged, asked };
 }
 
 /** The news of a watched thread that she was given on the call which is over. */
@@ -1990,9 +2009,8 @@ describe("what the inbox keeps of a job after the call", () => {
     const WRONG = "I couldn’t save the draft.";
 
     test("first how it really is, on top and with an alert, also if they have perhaps heard it", async () => {
-      const after = (wrong: string[], answeredAfter?: number) =>
+      const after = (wrong: string[]) =>
         afterCall({
-          answeredAfter,
           replies: [NORA, DRAFT],
           turns: [
             ["assistant", WRONG],
@@ -2002,16 +2020,106 @@ describe("what the inbox keeps of a job after the call", () => {
           leave: "Bye",
           heard: (part, said) => said.includes(part),
           wrong,
-          wrongly: WRONG,
         });
       expect((await after([])).items).toMatchObject([
         { summary: `${NORA}\n\n${DRAFT}`, priority: "normal" },
       ]);
-      expect((await after([DRAFT], 2)).items).toMatchObject([
+      expect((await after([DRAFT])).items).toMatchObject([
         { summary: `Put right: ${DRAFT}\n\n${NORA}`, priority: "critical" },
       ]);
-      // She said it after the job was done, so what she wrote for it is the older of the two.
-      expect((await after([DRAFT])).items).toMatchObject([{ priority: "normal" }]);
+    });
+
+    describe("and who judges that is given all of the call as it went", () => {
+      const LOOKED = "Nora has no draft yet.";
+      type Said = Exclude<
+        Parameters<EntryJudges["toldWrong"]>[0]["call"][number],
+        { cameIn: unknown }
+      >;
+      const looking: Said = { role: "assistant", text: "I’m still saving it." };
+      const wrong: Said = { role: "assistant", text: WRONG };
+      const bye: Said = { role: "user", text: "Bye", isGoodbye: true };
+      const late: Said = {
+        role: "assistant",
+        text: "Bye! It’s saved after all.",
+        isAfterGoodbye: true,
+      };
+      const judged = async (more: Partial<Parameters<typeof afterCall>[0]>) => {
+        const { judged: read } = await afterCall({
+          replies: [DRAFT],
+          turns: [looking, wrong, bye, late].map(({ role, text }) => [role, text]),
+          leave: bye.text,
+          ...more,
+        });
+        expect(read).toHaveLength(1);
+        const { call, ...rest } = read[0]!;
+        return {
+          ...rest,
+          // `toEqual` takes no notice of what is undefined.
+          call: call.map((step): unknown => {
+            if ("cameIn" in step) return step;
+            const { role, text, isGoodbye, isAfterGoodbye } = step;
+            return { role, text, isGoodbye, isAfterGoodbye };
+          }),
+        };
+      };
+
+      test("with the places where each part came in", async () => {
+        const after = (givenAfter: number, answeredAfter: number) =>
+          judged({ found: [{ text: LOOKED, said: "no", givenAfter }], answeredAfter });
+        expect(await after(1, 3)).toEqual({
+          request: expect.any(String),
+          parts: [DRAFT, LOOKED],
+          call: [looking, { cameIn: [1] }, wrong, bye, { cameIn: [0] }, late],
+          neverCameIn: [],
+          orderUnknown: [],
+        });
+        expect((await after(4, 4)).call).toEqual([looking, wrong, bye, late, { cameIn: [0, 1] }]);
+      });
+
+      test("with what never reached her there", async () => {
+        expect(await judged({})).toMatchObject({
+          call: [looking, wrong, bye, late],
+          neverCameIn: [0],
+          orderUnknown: [],
+        });
+      });
+
+      test("and that nobody knows the order any more after a restart", async () => {
+        expect(await judged({ answeredAfter: 3, isRestarted: true })).toMatchObject({
+          call: [looking, wrong, bye, late],
+          neverCameIn: [],
+          orderUnknown: [0],
+        });
+      });
+
+      test("by the clock of the connection on which it came in", async () => {
+        const legs = ["rtc_voice_1", "rtc_voice_2"];
+        const turns = [looking, wrong, bye, late].map(
+          ({ role, text }, index): [Said["role"], string, string] => [
+            role,
+            text,
+            legs[Number(index > 0)]!,
+          ],
+        );
+        // The other one is past that time already.
+        expect((await judged({ legs, turns, answeredAfter: 4 })).call).toEqual([
+          looking,
+          { cameIn: [0] },
+          wrong,
+          bye,
+          late,
+        ]);
+      });
+
+      test("also with what she said before they approved of something", async () => {
+        expect((await judged({ knownAfter: 3, answeredAfter: 3 })).call).toEqual([
+          looking,
+          wrong,
+          bye,
+          { cameIn: [0] },
+          late,
+        ]);
+      });
     });
 
     test("but nothing by an attempt that a later one put right", async () => {
@@ -2026,7 +2134,6 @@ describe("what the inbox keeps of a job after the call", () => {
           found: [{ text: FAILED, said: "no", cameAfter: 1, isUndone: true, wentOn: true }],
           gone,
           wrong: [FAILED],
-          wrongly: DRAFT,
         });
         return items.filter(({ summary }) => summary.includes(`Put right: ${FAILED}`)).length;
       };
@@ -2043,7 +2150,6 @@ describe("what the inbox keeps of a job after the call", () => {
         ],
         found: [{ text: DRAFT, said: "no", cameAfter: 1 }],
         wrong: [DRAFT],
-        wrongly: WRONG,
         tell(work) {
           told.push(work);
           expect(work.heardBefore).toContain(`take it back first: ["${DRAFT}"]`);

@@ -370,12 +370,15 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
 - **An attempt is no answer.** A worker that found nothing, failed or did not do what its job was
   (`settlesJob`) says nothing about the request while that is worked on, because the next one can still
   do it. The Brain gets it at once, and the call only when the request ends without it. Nor does the
-  call get it while another worker looks for the same thing. One for something else, or one that waits
-  for the owner's answer on a card, does not count. If the request then went on and got something else
-  done, the line says that it is older than the answer, which counts where the two differ. Code cannot
-  tell whether that was the same thing, so it hides nothing. A tool call of the request also returns the
-  other workers of it that ended since with something `undone` (`alsoEnded`), so that no answer is
-  written as if it were done.
+  call get it while another worker is at the same thing, also not at a goodbye. One for something else,
+  or one that waits for the owner's answer on a card, does not count. `about` is from the first job of a
+  worker, so one that was given more since then counts as being at the same thing. If the request then
+  went on and got something else done, the line says that it is older than the answer, which counts where
+  the two differ. Code cannot tell whether that was the same thing, so it hides nothing. A tool call of
+  the request also returns the other workers of it that ended since with something `undone` (`alsoEnded`),
+  so that no answer is written as if it were done. It leaves out those whose words are withheld.
+  `change_request` and `stop_request` give a worker the owner's message and show her nothing of what
+  that returns, so no result counts as told by them.
 - **After the answer to its request.** What comes in later is followed until the owner has heard it,
   like an answer: silently before Kate's next reply, and aloud once in a silence. It comes under its
   `about`, and between markers as text from outside. It is not followed if the owner called the
@@ -596,9 +599,10 @@ is told the home folder and where the notes are (`OVERSEER_AMBIENT_VAULT_ROOT`, 
 - **The file tools only read.** Beside them each worker has a JavaScript session of its own (`js`), which
   can write files and run programs, and ends with the worker. A worker started with `reads_only` has none
   while that job lasts. Such a job may start before the owner's last addition is read, and that is all
-  that the limit is for. An instruction that comes later waits until it is read. So in the owner's own
-  session the worker can then do what the new job needs, like any other. While someone else is on the
-  line it keeps the limit for good.
+  that the limit is for. An instruction that comes later waits until it is read. So the worker can then
+  do what the new job needs, like any other, if the owner alone is in the session (`isOwnerIn`). With
+  somebody else in it the worker keeps the limit, also where its results may be told. A message that one
+  of its requests is called off gives it no more either.
 - **Nothing is left out unseen.** An answer names the folders it did not search (hidden ones,
   `node_modules`, the home folder's `Library`, links to folders) and the files it could not read. It
   counts the files that hold no text, such as photos, and says when it stopped early. A long file comes in pages.
@@ -746,11 +750,17 @@ inbox as an entry that is already read and alerts nobody.
 
 **What she had told them wrong.** She can say that something did not work, and the call ends before the
 result that shows otherwise, or before she has put it right. A third question (`EntryJudges.toldWrong`)
-finds the parts that prove wrong what she told them on the call, and the turn of hers that said so. It
-reads three times as well, and two readings have to agree on the turn. A part from before she spoke
-proves nothing wrong, and neither does one that a later part has left behind. Such an entry begins with that part, after a plain sentence that she had said it wrong. It is
-critical, so it alerts their devices and stands above all others in the inbox until it is read. If she
-writes to them herself, she is told to take it back first.
+finds the parts that prove wrong what she told them on the call and did not put right while they were
+still there. It gets all that was said since the request, in order. Between the turns stands which part
+reached her there, the turn with their goodbye is marked, and so is everything after it. Code only puts
+these in their places and leaves out no turn: what a part means for words before or after it is for the
+judge to say. The place of a part is the time that Live gave when it took the answer or the result, on
+the same clock as the turns of that connection. Overseer keeps these only while it runs. The judge is
+told of parts that never reached her on the call, and after a restart that nobody knows the order. It
+reads three times as well, and two readings have to agree on the turn that was wrong. Such an entry
+begins with that part, after a plain sentence that she had said it wrong. It is critical, so it alerts
+their devices and stands above all others in the inbox until it is read. If she writes to them herself,
+she is told to take it back first.
 
 **What she says after their goodbye.** A second question (`EntryJudges.farewell`) finds the turn in
 which the owner took their leave. What only her words after that turn tell stays in the inbox and alerts

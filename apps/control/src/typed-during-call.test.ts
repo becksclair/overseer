@@ -1173,6 +1173,26 @@ describe("one of several open requests", () => {
     expect(states()).toEqual(["stopped", "done"]);
   });
 
+  test.each([
+    ["still only reads once it is stopped", stopRequestTool.name, "This job only reads."],
+    ["may do more once it is changed", changeRequestTool.name, "Your earlier job only read."],
+  ] as const)("has a helper that only reads, which %s", async (_, tool, says) => {
+    const all = await onCall();
+    const release = all.work.holdWorkers();
+    await all.typeAndWait("ferns", "Look for the ferns", [
+      ["spawn_agent", { task_name: "ferns", message: "Note ferns", reads_only: true, wait: false }],
+      { says: "On it." },
+    ]);
+    const tickets = await alsoAsk(all, "Order the ferry tickets", all.helpers()[0]!.id);
+    await all.typeAndWait("next", "Forget the ferry", [
+      [tool, { request_id: tickets }],
+      { says: "Done." },
+    ]);
+    await until(() => all.work.workers.at(-1)!.task.includes("Forget the ferry"));
+    expect(all.work.workers.at(-1)!.task).toContain(says);
+    release();
+  });
+
   test("goes on as the goal that it has if only the rest was stopped", async () => {
     const all = await onCall();
     const release = await all.working("ferns");

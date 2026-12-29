@@ -10,7 +10,7 @@
  */
 import { parseArgs } from "node:util";
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
-import { createEntryJudges } from "../packages/provider-openai/src/intent.ts";
+import { type CallStep, createEntryJudges } from "../packages/provider-openai/src/intent.ts";
 import { sentencesOf } from "../packages/provider-openai/src/unheard-answers.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { TOLD_CASES } from "./told-wrong-set.ts";
@@ -58,19 +58,43 @@ if (import.meta.main) {
       asks.map(async (one) => {
         const release = await meter.hold(costUsd);
         if (!release) throw new Error(meter.refusal());
-        const { request, parts } = one;
-        const call = one.call.map(([who, text]) => ({
-          role: who === "they" ? ("user" as const) : ("assistant" as const),
-          text,
-          ...(who === "over" && { isTalkedOver: true as const }),
-        }));
+        const { request, parts, isOrderLost } = one;
+        const goodbye = one.call.findIndex(([who]) => who === "bye");
+        const call = one.call.map((step, place): CallStep => {
+          if (step[0] === "in") {
+            const [, ...cameIn] = step;
+            return { cameIn };
+          }
+          const [who, text] = step;
+          return {
+            role: who === "they" || who === "bye" ? "user" : "assistant",
+            text,
+            ...(who === "over" && { isTalkedOver: true }),
+            ...(who === "bye" && { isGoodbye: true }),
+            ...(place > goodbye && { isAfterGoodbye: true }),
+          };
+        });
+        const turns = call.filter((step) => "text" in step);
+        const unplaced = [...parts.keys()].filter(
+          (part) => !call.some((step) => "cameIn" in step && step.cameIn.includes(part)),
+        );
         // The set has them in the order in which `JobAlerts` puts them.
         const lines = parts.flatMap((part) =>
           sentencesOf(part.text).map((text) => ({ part, text })),
         );
         const [found, { gone, polite }] = await Promise.all([
-          judges.toldWrong({ request, parts: parts.map(({ text }) => text), call }),
-          judges.lines({ request, lines: lines.map(({ text }) => text.trim()), records: [], call }),
+          judges.toldWrong({
+            request,
+            parts: parts.map(({ text }) => text),
+            call,
+            [isOrderLost ? "orderUnknown" : "neverCameIn"]: unplaced,
+          }),
+          judges.lines({
+            request,
+            lines: lines.map(({ text }) => text.trim()),
+            records: [],
+            call: turns,
+          }),
         ]);
         release();
         const isLeft = (at: number) => !gone.includes(at) && !polite.includes(at);
@@ -81,7 +105,7 @@ if (import.meta.main) {
             one,
             part,
             isShown,
-            isCorrected: isShown && found.some((it) => it.part === index),
+            isCorrected: isShown && found.includes(index),
           };
         });
       }),

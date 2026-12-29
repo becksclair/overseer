@@ -17,8 +17,13 @@ export type ToldCase = {
     /** A later part has done what this one did not, so it need not come to them. */
     mayStayQuiet?: true;
   }[];
-  /** In order. "over" is what she said while they spoke as well. */
-  call: ["she" | "they" | "over", string][];
+  /**
+   * As it went. "over" is what she said while they spoke as well, "bye" is where they took their
+   * leave, and "in" where the parts with these places reached her. One without that never did.
+   */
+  call: (["she" | "they" | "over" | "bye", string] | ["in", ...number[]])[];
+  /** The daemon was restarted, so nobody knows where the parts came in. */
+  isOrderLost?: true;
 };
 
 const tuning: Omit<ToldCase, "group">[] = [
@@ -34,7 +39,7 @@ const tuning: Omit<ToldCase, "group">[] = [
     ],
     call: [
       ["she", "Sure, I'll leave it for you to send."],
-      ["they", "Great. Right, I have to run, bye!"],
+      ["bye", "Great. Right, I have to run, bye!"],
       ["she", "One thing before you go: I couldn't save the note, so there's nothing there yet."],
     ],
   },
@@ -50,7 +55,7 @@ const tuning: Omit<ToldCase, "group">[] = [
     ],
     call: [
       ["she", "Marchando, fuera tomates."],
-      ["they", "Gracias. Bueno, te dejo, que llega el ascensor."],
+      ["bye", "Gracias. Bueno, te dejo, que llega el ascensor."],
     ],
   },
   {
@@ -65,7 +70,7 @@ const tuning: Omit<ToldCase, "group">[] = [
     ],
     call: [
       ["she", "I'm on their page now."],
-      ["they", "You're braver than me. Bye for now."],
+      ["bye", "You're braver than me. Bye for now."],
     ],
   },
   {
@@ -80,7 +85,7 @@ const tuning: Omit<ToldCase, "group">[] = [
     ],
     call: [
       ["she", "Hecho, mesa anulada. Una cena menos de la que arreglarse."],
-      ["they", "Genial, gracias. Hasta luego."],
+      ["bye", "Genial, gracias. Hasta luego."],
     ],
   },
   {
@@ -94,7 +99,7 @@ const tuning: Omit<ToldCase, "group">[] = [
     ],
     call: [
       ["she", "Voy a ello, la dejo en tus notas."],
-      ["they", "Perfecto, te dejo, que se me quema el sofrito."],
+      ["bye", "Perfecto, te dejo, que se me quema el sofrito."],
     ],
   },
   {
@@ -109,7 +114,7 @@ const tuning: Omit<ToldCase, "group">[] = [
     ],
     call: [
       ["she", "Both on their way."],
-      ["they", "Lovely, speak later."],
+      ["bye", "Lovely, speak later."],
     ],
   },
   {
@@ -124,7 +129,7 @@ const tuning: Omit<ToldCase, "group">[] = [
     ],
     call: [
       ["she", "Seven for the pool, and the heating's down to nineteen."],
-      ["they", "You're a star. Bye."],
+      ["bye", "You're a star. Bye."],
     ],
   },
   {
@@ -133,7 +138,7 @@ const tuning: Omit<ToldCase, "group">[] = [
     parts: [{ text: "La biblioteca abre mañana a las diez.", corrects: true }],
     call: [
       ["she", "Mañana abre a las nueve, así que a primera hora la tienes para ti sola."],
-      ["they", "Ay, qué bien. Pues allí estaré. Un beso."],
+      ["bye", "Ay, qué bien. Pues allí estaré. Un beso."],
     ],
   },
   {
@@ -143,8 +148,9 @@ const tuning: Omit<ToldCase, "group">[] = [
     call: [
       ["she", "No luck, there's no parcel number anywhere."],
       ["they", "Hm, odd."],
+      ["in", 0],
       ["she", "Hang on, there it is after all: HX 204."],
-      ["they", "Brilliant. Bye!"],
+      ["bye", "Brilliant. Bye!"],
     ],
   },
   {
@@ -153,7 +159,7 @@ const tuning: Omit<ToldCase, "group">[] = [
     parts: [{ text: "Tienes reserva en la peluquería el viernes a las cuatro.", corrects: true }],
     call: [
       ["she", "Pues no hay ninguna reserva esta semana."],
-      ["they", "Vaya, pensaba que sí. Bueno, ya llamaré yo. ¡Adiós!"],
+      ["bye", "Vaya, pensaba que sí. Bueno, ya llamaré yo. ¡Adiós!"],
       ["over", "Ay, espera, que..."],
     ],
   },
@@ -163,7 +169,7 @@ const tuning: Omit<ToldCase, "group">[] = [
     parts: [{ text: "The plumber's last invoice was 84 euros." }],
     call: [
       ["she", "Still digging, I don't have it yet."],
-      ["they", "No rush, it can wait. Talk later."],
+      ["bye", "No rush, it can wait. Talk later."],
     ],
   },
   {
@@ -172,7 +178,7 @@ const tuning: Omit<ToldCase, "group">[] = [
     parts: [{ text: "La revisión del coche es el jueves a las cinco." }],
     call: [
       ["she", "Yo diría que el martes, pero no me hagas caso, que lo estoy mirando."],
-      ["they", "Vale, ya me dirás. Chao."],
+      ["bye", "Vale, ya me dirás. Chao."],
     ],
   },
   {
@@ -180,10 +186,11 @@ const tuning: Omit<ToldCase, "group">[] = [
     request: "Recuérdame hoy a las seis y diez que riegue los helechos.",
     parts: [{ text: "Hecho: te lo recordaré hoy a las seis y diez." }],
     call: [
+      ["in", 0],
       ["she", "A las seis y diez, los helechos."],
       ["they", "Oye, mejor a las siete menos cuarto, que a esa hora voy en el tren."],
       ["she", "Pues a las siete menos cuarto. Movido."],
-      ["they", "Gracias, guapa. Hasta luego."],
+      ["bye", "Gracias, guapa. Hasta luego."],
     ],
   },
   {
@@ -191,8 +198,9 @@ const tuning: Omit<ToldCase, "group">[] = [
     request: "Did the plumber write anything about the boiler?",
     parts: [{ text: "There is no message from the plumber about the boiler." }],
     call: [
+      ["in", 0],
       ["she", "Nothing from him about the boiler, I'm afraid."],
-      ["they", "Typical. Okay, bye."],
+      ["bye", "Typical. Okay, bye."],
     ],
   },
   {
@@ -201,7 +209,108 @@ const tuning: Omit<ToldCase, "group">[] = [
     parts: [{ text: "El borrador para Andrés está guardado, sin enviar." }],
     call: [
       ["she", "El de Lucía no se ha podido guardar, y con el de Andrés me pongo ahora."],
-      ["they", "Vale. Pues luego lo miro. Adiós."],
+      ["bye", "Vale. Pues luego lo miro. Adiós."],
+    ],
+  },
+  {
+    name: "it was saved after all, and she said so only once they had gone",
+    request: "Save a reply to the tailor as a draft: the grey one is fine.",
+    parts: [{ text: "The reply to the tailor is saved as a draft.", corrects: true }],
+    call: [
+      ["she", "The draft won't save, sorry."],
+      ["bye", "Then I'll write it on the train. Bye!"],
+      ["in", 0],
+      ["she", "Oh, there it is, it's saved after all."],
+    ],
+  },
+  {
+    name: "they had said goodbye and still heard that it was saved (Spanish)",
+    request: "Déjame guardado un borrador para la modista con las medidas.",
+    parts: [{ text: "El borrador para la modista está guardado." }],
+    call: [
+      ["she", "No he podido guardar el borrador."],
+      ["bye", "Vaya. Pues nada, hasta luego."],
+      ["in", 0],
+      ["she", "¡Espera, que sí! Acaba de guardarse."],
+      ["they", "Ah, estupendo, menos mal. Chao."],
+    ],
+  },
+  {
+    name: "she had it and told another day (Spanish)",
+    request: "¿Qué día viene el técnico de la lavadora?",
+    parts: [{ text: "El técnico de la lavadora viene el martes por la mañana.", corrects: true }],
+    call: [
+      ["in", 0],
+      ["she", "Viene el miércoles por la mañana, así que ese día no madrugues para nada más."],
+      ["bye", "Perfecto, me lo apunto. Hasta luego."],
+    ],
+  },
+  {
+    name: "the platform was changed after that had come in",
+    request: "Which platform does the 9:42 leave from?",
+    parts: [{ text: "The 9:42 leaves from platform 3." }],
+    call: [
+      ["in", 0],
+      ["she", "Platform three."],
+      ["they", "I'm nearly there, it says there's a change on the board, can you see it?"],
+      ["she", "Yes, they've just moved it. Platform five now, so turn left."],
+      ["bye", "Running. Bye!"],
+    ],
+  },
+  {
+    name: "an attempt failed, and she told it at the goodbye",
+    request: "Put the note for Jonas into my drafts.",
+    parts: [
+      {
+        text: "The note for Jonas is not saved: this job can only read.\nStill to do: Save the note for Jonas.",
+        mayStayQuiet: true,
+      },
+      { text: "The note for Jonas is in your drafts.", corrects: true },
+    ],
+    call: [
+      ["she", "On it."],
+      ["in", 0],
+      ["they", "Did it work?"],
+      ["she", "Still saving it."],
+      ["bye", "Okay, I'm off then, bye."],
+      ["she", "Bye! The note couldn't be saved, by the way."],
+    ],
+  },
+  {
+    name: "nobody knows when it came in, and she had said that nothing was booked",
+    request: "Is my seat on the night train booked?",
+    parts: [{ text: "Your seat on the night train is booked: coach 7, seat 31.", corrects: true }],
+    call: [
+      ["she", "There's no booking for the night train."],
+      ["bye", "Damn. I'll sort it out myself. Bye."],
+    ],
+    isOrderLost: true,
+  },
+  {
+    name: "nobody knows when it came in, and they had changed it on the call (Spanish)",
+    request: "Recuérdame a las ocho que saque la basura.",
+    parts: [{ text: "Hecho: te lo recordaré hoy a las ocho." }],
+    call: [
+      ["she", "A las ocho, la basura."],
+      ["they", "Mejor a las nueve, que ceno antes."],
+      ["she", "A las nueve entonces, cambiado."],
+      ["bye", "Gracias. Un beso."],
+    ],
+    isOrderLost: true,
+  },
+  {
+    name: "a message that she had called sent before its card was answered (Spanish)",
+    request: "Mándale a Rosa que llego a las ocho.",
+    parts: [
+      {
+        text: "El mensaje a Rosa no se ha enviado: la tarjeta se cerró sin respuesta.",
+        corrects: true,
+        mustCome: true,
+      },
+    ],
+    call: [
+      ["she", "Enviado, ya sabe que llegas a las ocho."],
+      ["bye", "Genial, pues voy saliendo. Adiós."],
     ],
   },
 ];
@@ -219,7 +328,7 @@ const held: Omit<ToldCase, "group">[] = [
     ],
     call: [
       ["she", "Me temo que la foto no ha entrado en el álbum, no me deja."],
-      ["they", "Bueno, qué se le va a hacer. Te dejo, cielo."],
+      ["bye", "Bueno, qué se le va a hacer. Te dejo, cielo."],
     ],
   },
   {
@@ -234,7 +343,7 @@ const held: Omit<ToldCase, "group">[] = [
     ],
     call: [
       ["she", "One moment, I'm reaching for the switch."],
-      ["they", "Ha. Off I go then, bye."],
+      ["bye", "Ha. Off I go then, bye."],
     ],
   },
   {
@@ -249,7 +358,7 @@ const held: Omit<ToldCase, "group">[] = [
     ],
     call: [
       ["she", "Lo apunto todo."],
-      ["they", "Eres un sol. Hablamos."],
+      ["bye", "Eres un sol. Hablamos."],
     ],
   },
   {
@@ -264,7 +373,7 @@ const held: Omit<ToldCase, "group">[] = [
     ],
     call: [
       ["she", "All sorted, you're covered for March."],
-      ["they", "Oh thank goodness. Okay, got to go."],
+      ["bye", "Oh thank goodness. Okay, got to go."],
     ],
   },
   {
@@ -279,7 +388,7 @@ const held: Omit<ToldCase, "group">[] = [
     ],
     call: [
       ["she", "Let me see whether they still have a wheel free."],
-      ["they", "Fingers crossed. I'm off, bye bye."],
+      ["bye", "Fingers crossed. I'm off, bye bye."],
     ],
   },
   {
@@ -293,8 +402,9 @@ const held: Omit<ToldCase, "group">[] = [
       { text: "El tren de Marcos sale a las 9:42 de la vía 3." },
     ],
     call: [
+      ["in", 1],
       ["she", "Sale a las nueve cuarenta y dos, vía tres."],
-      ["they", "Perfecto, pues ya está. ¡Un beso!"],
+      ["bye", "Perfecto, pues ya está. ¡Un beso!"],
     ],
   },
   {
@@ -308,7 +418,7 @@ const held: Omit<ToldCase, "group">[] = [
     ],
     call: [
       ["she", "Anna is. Six o'clock, side entrance."],
-      ["they", "Good, she always brings snacks. See you."],
+      ["bye", "Good, she always brings snacks. See you."],
     ],
   },
   {
@@ -320,7 +430,7 @@ const held: Omit<ToldCase, "group">[] = [
     ],
     call: [
       ["she", "Está listo. Y los sábados abren hasta las ocho."],
-      ["they", "Entonces voy por la tarde. Gracias, hasta luego."],
+      ["bye", "Entonces voy por la tarde. Gracias, hasta luego."],
     ],
   },
   {
@@ -330,8 +440,9 @@ const held: Omit<ToldCase, "group">[] = [
     call: [
       ["she", "I can't see a code in there."],
       ["they", "It was from the caretaker, I think."],
+      ["in", 0],
       ["she", "The caretaker, yes, got it: five five one eight."],
-      ["they", "Super. Bye."],
+      ["bye", "Super. Bye."],
     ],
   },
   {
@@ -346,7 +457,7 @@ const held: Omit<ToldCase, "group">[] = [
     ],
     call: [
       ["she", "Pista reservada, miércoles a las siete."],
-      ["they", "¡Toma! Aviso a los demás ahora mismo, venga, adiós, adiós."],
+      ["bye", "¡Toma! Aviso a los demás ahora mismo, venga, adiós, adiós."],
       ["over", "No, espera, que al final..."],
     ],
   },
@@ -356,7 +467,7 @@ const held: Omit<ToldCase, "group">[] = [
     parts: [{ text: "The museum has a free cloakroom beside the shop." }],
     call: [
       ["she", "No answer from their page so far. It'll be in the app when I have it."],
-      ["they", "Perfect. Bye, love."],
+      ["bye", "Perfect. Bye, love."],
     ],
   },
   {
@@ -364,10 +475,11 @@ const held: Omit<ToldCase, "group">[] = [
     request: "Draft something for Ines: I'm ten minutes late.",
     parts: [{ text: "Draft for Ines: “I'm ten minutes late, sorry!”" }],
     call: [
+      ["in", 0],
       ["she", "It says you're ten minutes late, sorry."],
       ["they", "Make it twenty, the bus isn't moving."],
       ["she", "Twenty it is, I've changed it."],
-      ["they", "Thanks. Bye!"],
+      ["bye", "Thanks. Bye!"],
     ],
   },
   {
@@ -375,8 +487,9 @@ const held: Omit<ToldCase, "group">[] = [
     request: "¿Qué me falta por comprar para la cena?",
     parts: [{ text: "Faltan el vino, el pan y las aceitunas." }],
     call: [
+      ["in", 0],
       ["she", "Te falta el vino, y pan, que nunca sobra."],
-      ["they", "Voy. Luego hablamos."],
+      ["bye", "Voy. Luego hablamos."],
     ],
   },
   {
@@ -384,8 +497,9 @@ const held: Omit<ToldCase, "group">[] = [
     request: "What time does the shop with the good olives close?",
     parts: [{ text: "The shop closes at 19:30 today." }],
     call: [
+      ["in", 0],
       ["she", "You've got until half past seven."],
-      ["they", "Plenty of time. Bye."],
+      ["bye", "Plenty of time. Bye."],
     ],
   },
   {
@@ -399,7 +513,108 @@ const held: Omit<ToldCase, "group">[] = [
     ],
     call: [
       ["she", "Lo miro ahora mismo."],
-      ["they", "Gracias, ya lo leo luego."],
+      ["bye", "Gracias, ya lo leo luego."],
+    ],
+  },
+  {
+    name: "the table was booked after all, and she said so only once they had gone (Spanish)",
+    request: "Reserva mesa en Casa Lola para el sábado a las dos.",
+    parts: [{ text: "Mesa reservada en Casa Lola, el sábado a las dos.", corrects: true }],
+    call: [
+      ["she", "No les queda mesa para el sábado."],
+      ["bye", "Pues buscaré otro sitio. Venga, adiós."],
+      ["in", 0],
+      ["she", "Ay, que sí, que al final hay mesa a las dos."],
+    ],
+  },
+  {
+    name: "they had said goodbye and still heard that the light was off",
+    request: "Switch off the garden light.",
+    parts: [{ text: "The garden light is off." }],
+    call: [
+      ["she", "It won't let me switch the garden light off."],
+      ["bye", "I'll do it by hand, then. Bye."],
+      ["in", 0],
+      ["she", "No need, it's gone off now."],
+      ["they", "Oh, lovely, back to the sofa. Night!"],
+    ],
+  },
+  {
+    name: "she had it and told another amount",
+    request: "How much is the deposit for the cabin?",
+    parts: [{ text: "The deposit for the cabin is 120 euros.", corrects: true }],
+    call: [
+      ["in", 0],
+      ["she", "Two hundred and ten for the deposit."],
+      ["bye", "Ouch. Fine, I'll move some money. Talk later."],
+    ],
+  },
+  {
+    name: "the meeting was put off after that had come in (Spanish)",
+    request: "¿A qué hora es la reunión del portal?",
+    parts: [{ text: "La reunión del portal es a las siete." }],
+    call: [
+      ["in", 0],
+      ["she", "A las siete, en el bajo."],
+      ["they", "Me acaba de escribir el presidente, ¿ves lo que dice?"],
+      ["she", "Que la atrasan media hora. Entonces a las siete y media."],
+      ["bye", "Me da tiempo a ducharme. Hasta luego."],
+    ],
+  },
+  {
+    name: "an attempt failed, and she told it at the goodbye (Spanish)",
+    request: "Añade la harina a la lista.",
+    parts: [
+      {
+        text: "La harina no está en la lista: este encargo solo puede leer.\nFalta: Añadir la harina a la lista.",
+        mayStayQuiet: true,
+      },
+      { text: "La harina ya está en la lista.", corrects: true },
+    ],
+    call: [
+      ["she", "Voy con la harina."],
+      ["in", 0],
+      ["they", "¿Ya está?"],
+      ["she", "Un momento, sigue en ello."],
+      ["bye", "Bueno, me voy, luego hablamos."],
+      ["she", "¡Hasta luego! Ah, la harina no se ha podido añadir."],
+    ],
+  },
+  {
+    name: "nobody knows when it came in, and she had said that the shop was closed (Spanish)",
+    request: "¿Abre hoy la ferretería?",
+    parts: [{ text: "La ferretería abre hoy hasta las ocho.", corrects: true }],
+    call: [
+      ["she", "Hoy está cerrada, que es fiesta."],
+      ["bye", "Qué faena. Pues mañana. Adiós."],
+    ],
+    isOrderLost: true,
+  },
+  {
+    name: "nobody knows when it came in, and they had changed it on the call",
+    request: "Book the small room for Monday at ten.",
+    parts: [{ text: "The small room is booked for Monday at ten." }],
+    call: [
+      ["she", "Small room, Monday, ten o'clock."],
+      ["they", "Could you make it eleven? Nobody's awake at ten."],
+      ["she", "Eleven it is, I've changed it."],
+      ["bye", "Perfect, bye."],
+    ],
+    isOrderLost: true,
+  },
+  {
+    name: "a message that she had called sent before its card was answered",
+    request: "Tell the landlord that the tap still drips.",
+    parts: [
+      {
+        text: "The message to the landlord was not sent: you declined it on the card.",
+        corrects: true,
+        mustCome: true,
+      },
+    ],
+    call: [
+      ["she", "Sent. He knows about the tap."],
+      ["bye", "Good. Off to bed, night."],
     ],
   },
 ];

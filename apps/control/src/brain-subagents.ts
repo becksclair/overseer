@@ -88,6 +88,7 @@ import {
 import { isTaskStopped } from "./stopped-tasks.ts";
 import { askedRule, ownerAskedSchema, type OwnerAsked } from "./owner-asked.ts";
 import {
+  answerId,
   draftText,
   forLaterReader,
   messageOutcome,
@@ -388,6 +389,11 @@ export type BrainSubagentCoordinatorOptions = {
    * anyone but the owner may not, and their workers answer in plain text as before.
    */
   allowResults?: (voiceSessionId: string) => boolean;
+  /**
+   * Whether the owner alone is in this session. Only then can a worker that was started to read be
+   * given more than that. A session with somebody else in it may hold results as well.
+   */
+  isOwnerIn?: (voiceSessionId: string) => boolean;
   /** Gives each worker a JavaScript session of its own. */
   nodeRepl?: NodeReplSessions;
   /** What the main Brain has not heard about the cards on the owner's screen. */
@@ -521,6 +527,8 @@ type EndOfTurn = [
 ];
 type AwaitedCall = Parameters<PortableMcpCallAuthorization>[0];
 type ResumeDenied = { denied: string; cause?: "full" | "invalidated" | "call-only" | "reopen" };
+
+type ToolCall = Parameters<OperatorToolBinding["invoke"]>[2];
 
 type LiveSubagent = {
   agentId: string;
@@ -1292,13 +1300,13 @@ export class BrainSubagentCoordinator {
 
   /**
    * What still goes on for the request that this result is for, if anything does. Next to an answer
-   * all of it counts. For one that found nothing only what may still find the same does: neither a
-   * worker for something else nor one that waits for the owner's answer on a card. `isWorkedOn` says
-   * whether a request goes on, and `nameSources` what the name of a worker draws on, if it may be
-   * told.
+   * all of it counts. For one that did not find or do what it was for, only what may still do the
+   * same does: neither a worker for something else nor one that waits for the owner's answer on a
+   * card. `isWorkedOn` says whether a request goes on, and `nameSources` what the name of a worker
+   * draws on, if it may be told.
    */
   interimOf(
-    { handle, outcome, about }: WorkerResult,
+    result: WorkerResult,
     voiceSessionId: string,
     generations: Generations,
     {
@@ -1309,13 +1317,20 @@ export class BrainSubagentCoordinator {
       nameSources: (agentId: string) => Sources | undefined;
     },
   ): Interim | undefined {
+    const { handle } = result;
     const taskId = this.results.requestOf(handle);
     if (taskId === undefined) return;
+    // A worker that was given more goes by the label of its first job, which says nothing here.
+    const labelOf = (agentId: string, about: string | null | undefined) =>
+      this.results.wasGivenMore(agentId) ? undefined : about;
+    const mayDoTheSame = ({ agentId, about }: { agentId: string; about: string | null }) => {
+      const [one, other] = [labelOf(handle, result.about), labelOf(agentId, about)];
+      return !one || !other || isSameJob(one, other);
+    };
     const others = this.#runningFor(taskId, voiceSessionId, generations).filter(
       (other) =>
         other.agentId !== handle &&
-        (outcome === "answered" ||
-          (!other.isOnCard && (!about || !other.about || isSameJob(about, other.about)))),
+        (settlesJob(result) || (!other.isOnCard && mayDoTheSame(other))),
     );
     if (!others.length && !isWorkedOn(taskId)) return;
     return { isWorkedOn: isWorkedOn(taskId), ...this.#namesOf(others, nameSources) };
@@ -1407,7 +1422,7 @@ export class BrainSubagentCoordinator {
   ) {
     return results.some(
       (other) =>
-        other.outcome === "answered" &&
+        settlesJob(other) &&
         other.about !== undefined &&
         isSameJob(about, other.about) &&
         this.results.requestOf(other.handle) === taskId &&
@@ -1499,6 +1514,7 @@ export class BrainSubagentCoordinator {
           // When it filed nothing, the worker's own last words are all we have besides its status.
           if (result.outcome === "unfiled" && summary) report.text += "\n" + summary;
           return {
+            id: answerId(result),
             // Closing a worker changes its record, but not what it had found.
             at: [filedAt, ...messages.map(({ settledAt }) => settledAt)].toSorted().at(-1)!,
             failed:
@@ -1637,9 +1653,9 @@ export class BrainSubagentCoordinator {
         : [];
     const others = workers.flatMap(({ agentId, running }) => {
       const other = running || agentIds.includes(agentId) ? undefined : store.get(agentId);
-      const result = other && this.results.get(other);
-      const isNew = result?.undone !== undefined && !this.results.toldAt(result);
-      return other && isNew ? [other] : [];
+      if (!other || this.#withheld(other)) return [];
+      const result = this.results.get(other);
+      return result?.undone !== undefined && !this.results.toldAt(result) ? [other] : [];
     });
     return {
       kind: "untrusted" as const,
@@ -2580,8 +2596,8 @@ export class BrainSubagentCoordinator {
             const joined = await this.#alsoCheck(
               running,
               input,
-              call,
-              sessionContext,
+              (record) => this.#summary(record, sessionContext, call.toolCallId),
+              call.signal,
               params.taskId,
             );
             if (!joined) return spawn();
@@ -2613,12 +2629,10 @@ export class BrainSubagentCoordinator {
             sessionId,
             threadGeneration,
             input,
-            call.toolCallId,
+            call,
             authorize,
-            call.signal,
             sessionContext,
             params.taskId,
-            call.ownerAdded,
           );
         }
 
@@ -2687,12 +2701,12 @@ export class BrainSubagentCoordinator {
   async #alsoCheck(
     live: LiveSubagent,
     { message, [LOOK_FIELD]: purchase }: { message: string; [LOOK_FIELD]?: string | undefined },
-    call: { toolCallId: string; signal?: AbortSignal | undefined },
-    sessionContext: SessionChannelContext,
+    summary: (record: BrainSubagentRecord) => object,
+    signal: AbortSignal | undefined,
     taskId: string | undefined,
   ) {
     const { agentId, voiceSessionId } = live;
-    const came = await live.look?.also.pass(message, call.signal);
+    const came = await live.look?.also.pass(message, signal);
     if (came === "withdrawn")
       return { kind: "denied" as const, reason: "The instruction was withdrawn." };
     const record = this.#options.store.get(agentId);
@@ -2707,7 +2721,7 @@ export class BrainSubagentCoordinator {
       source: "portable-mcp",
       sourceLabels: this.#labels([record]),
       data: {
-        ...this.#summary(record, sessionContext, call.toolCallId),
+        ...summary(record),
         note: "A request has one look at a time. This one ran already, so it was told to check this too.",
       },
     };
@@ -3096,15 +3110,15 @@ export class BrainSubagentCoordinator {
     sessionId: string,
     threadGeneration: number,
     input: z.infer<typeof sendInputArgsSchema>,
-    callId: string,
+    { toolCallId: callId, signal: parentSignal, ownerAdded, passesOn }: ToolCall,
     authorizePluginCall: PortableMcpCallAuthorization | undefined,
-    parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
     taskId: string | undefined,
-    ownerAdded?: () => boolean,
   ) {
+    // The tool that passes on what the owner said about a request keeps what this returns.
+    const isUnheard = () => passesOn !== undefined || parentSignal?.aborted;
     const summary = (record: BrainSubagentRecord) =>
-      this.#summary(record, sessionContext, callId, parentSignal?.aborted);
+      this.#summary(record, sessionContext, callId, isUnheard());
     const known = this.#options.store.get(input.target);
     if (known?.voiceSessionId === sessionId && this.results.pendingLookups(input.target).length > 0)
       return {
@@ -3145,21 +3159,22 @@ export class BrainSubagentCoordinator {
       };
     }
     if (live.look) {
-      const call = { toolCallId: callId, signal: parentSignal };
-      const joined = await this.#alsoCheck(live, input, call, sessionContext, taskId);
+      const joined = await this.#alsoCheck(live, input, summary, parentSignal, taskId);
       return joined ?? { kind: "denied" as const, reason: lookIsOver(live.agentId).denied };
     }
 
     // Its first job could start before the owner's last words were read, which is why it only read.
     // An instruction waits until they are, so what it asks for can be done like by any other worker.
-    // Whoever else is on the line gets no more from a worker than it began with.
-    const mayDoMore = live.readsOnly && this.#filesResults(sessionId);
-    if (input[HAND_OVER_FIELD] && live.readsOnly && !mayDoMore) {
-      return {
-        kind: "denied" as const,
-        reason: "Not delivered. A worker that only reads makes no click. Start another one for it.",
-      };
-    }
+    // Whoever else is on the line gets no more from a worker than it began with, and calling
+    // something off asks for no more.
+    const onlyReads = () =>
+      live.readsOnly && (passesOn === "stop" || this.#options.isOwnerIn?.(sessionId) !== true);
+    const noClick = {
+      kind: "denied" as const,
+      reason: "Not delivered. A worker that only reads makes no click. Start another one for it.",
+    };
+    const approvalId = input[HAND_OVER_FIELD];
+    if (approvalId && onlyReads()) return noClick;
 
     const last = this.results.tiers(live.agentId).at(-1);
     const refused =
@@ -3230,10 +3245,13 @@ export class BrainSubagentCoordinator {
       }
 
       live.currentAuthorize = authorizePluginCall;
-      if (mayDoMore) live.readsOnly = false;
-      const approvalId = input[HAND_OVER_FIELD];
+      // Somebody else can have come into the session meanwhile.
+      const staysReadOnly = onlyReads();
+      if (approvalId && staysReadOnly) return { ...noClick, reason: noClick.reason + gone() };
       const kept = approvalId && handClick(live, approvalId);
       if (kept) return { kind: "denied" as const, reason: `Not delivered. ${kept}${gone()}` };
+      const mayDoMore = live.readsOnly && !staysReadOnly;
+      if (mayDoMore) live.readsOnly = false;
       const project = this.results.project(live.agentId);
       const draftStatus = open?.drafts();
       runPromise = this.#startTurn(

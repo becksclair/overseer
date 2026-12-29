@@ -161,7 +161,7 @@ Pick scenes with `--scene`, repeat them with `--runs`, and read a finished folde
 
 ## What she had told them wrong
 
-`bun scripts/told-wrong-eval.ts` asks the real judges about invented calls that ended before she could put something right, and about calls where nothing was wrong. It counts corrections that are missed, corrections of what was true, failures that are hidden, and attempts that are still shown although a later one worked. To hide a failure is the serious mistake, and to show an attempt that no longer matters the least. A run of the 15 `held` calls costs about 1.5 cents. The options are as above. Run it after any change to `createEntryJudges`, with `--runs 2` or more.
+`bun scripts/told-wrong-eval.ts` asks the real judges about invented calls that ended before she could put something right, and about calls where nothing was wrong. Each call says where its results came in and where they said goodbye, and some have lost that order, as after a restart. It counts corrections that are missed, corrections of what was true, failures that are hidden, and attempts that are still shown although a later one worked. To hide a failure is the serious mistake, and to show an attempt that no longer matters the least. A run of the 23 `held` calls costs about 3 cents. The options are as above. Run it after any change to `createEntryJudges`, with `--runs 2` or more.
 
 ## Claims about papers
 

@@ -1675,8 +1675,9 @@ test("a worker that only reads is one after a restart too, until the owner has m
       }),
       stateDirectory,
       pluginsRoots: [pluginsRoot],
-      // A look reports to the owner.
+      // A look reports to the owner, who is the one in this session.
       allowResults: () => true,
+      isOwnerIn: () => true,
       resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
     });
     ledgers.push(ledger);

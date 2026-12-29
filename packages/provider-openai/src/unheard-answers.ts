@@ -177,6 +177,11 @@ export type UnheardAnswer = {
   /** It asks them something, or is about a question that still waits for its answer. */
   isQuestion?: boolean;
   result?: KeptResult;
+  /**
+   * Called each time that it goes out to her, and again once Live says where it put that on the clock
+   * of the call.
+   */
+  onGiven?: ((atMs?: number) => void) | undefined;
   /** When it was sent to her, on whichever connection of the call. */
   sentAt?: number;
   /** Where Live put it on the session clock. Without that it has not reached her yet. */
