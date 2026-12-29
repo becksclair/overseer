@@ -1,5 +1,6 @@
 import { onOwnClock } from "@overseer/test-support/clock";
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { rm } from "node:fs/promises";
 import {
   operatorModelSelectionSchema,
@@ -79,12 +80,16 @@ async function send(
   operator: OperatorContract,
   text: string,
   context: { isChat?: true; tools?: OperatorToolBinding } = { isChat: true },
+  attachments?: Extract<
+    Parameters<OperatorContract["dispatch"]>[0],
+    { kind: "prompt" }
+  >["attachments"],
 ) {
   const controller = new AbortController();
   cleanup.push(() => controller.abort());
   const events = (await operator.events(controller.signal))[Symbol.asyncIterator]();
   const result = await operator.dispatch(
-    { kind: "prompt", text, commandId: `c${++prompts}` },
+    { kind: "prompt", text, commandId: `c${++prompts}`, ...(attachments && { attachments }) },
     context,
   );
   const seen = result.kind === "accepted" ? await untilTerminal(events) : [];
@@ -425,6 +430,16 @@ type Asked = { lastUserText: string; dialogue: string[] };
 const givenLast = (requests: Asked[]) =>
   requests.findLast((request) => !isSummary(request.lastUserText))!.dialogue.join("\n");
 
+/** Claude reports a context of this many tokens from now on. */
+const reportLong = (claude: ReturnType<typeof startAnthropicFixture>, input_tokens = 40_000) =>
+  claude.editStream((events) =>
+    events.map(([type, data]): SseEvent => {
+      if (type !== "message_start") return [type, data];
+      const message = data.message as object;
+      return [type, { message: { ...message, usage: { input_tokens, output_tokens: 1 } } }];
+    }),
+  );
+
 /**
  * Two turns. In the second, Claude calls a tool and reports a context too long to go on with as it
  * is, and from then on it answers nothing but `refusal`.
@@ -438,13 +453,7 @@ async function longChat(
   const { claude, codex, operator } = fixtures;
   await send(operator, "first");
   before(codex);
-  claude.editStream((events) =>
-    events.map(([type, data]): SseEvent => {
-      if (type !== "message_start") return [type, data];
-      const message = data.message as object;
-      return [type, { message: { ...message, usage: { input_tokens: 40_000, output_tokens: 1 } } }];
-    }),
-  );
+  reportLong(claude);
   claude.callToolOnce();
   const asked = claude.nextRequest();
   const sent = send(operator, "second", {
@@ -495,4 +504,66 @@ test("a long chat stays whole while no model can condense it", async () => {
   expect(ended(both.seen)).toBe("completed");
   expect(givenLast(both.codex.requests)).toContain("user: first");
   expect(givenLast(both.codex.requests)).not.toContain("Compacted conversation summary");
+});
+
+test.each([
+  ["condensed first", undefined, true, false],
+  ["condensed first, with the file that came with the request", undefined, true, true],
+  [
+    "whole if no model can condense it",
+    (usual: Codex) => usual.fail(400, "{}", isSummary),
+    false,
+    false,
+  ],
+] as const)(
+  "a chat above the limit of the model in Claude's place is sent to it %s",
+  async (_, before, isCondensed, hasFile) => {
+    const { claude, codex, operator } = await setup(undefined, {
+      modelOverrides: { [USUAL.model]: { compactAtTokens: 30_000, keepRecentTokens: 10 } },
+    });
+    codex.answer((text) => (isSummary(text) ? "The garden, condensed." : undefined));
+    before?.(codex);
+    reportLong(claude);
+    await send(operator, "The garden was quiet.");
+    // Claude itself has room for much more.
+    expect(claude.requests).toHaveLength(1);
+    expect(codex.requests).toEqual([]);
+
+    claude.fail(...BAD_KEY);
+    const note = Buffer.from("The spare key is with Mira.");
+    const file = {
+      filename: "note.txt",
+      mime: "text/plain",
+      sizeBytes: note.length,
+      dataBase64: note.toString("base64"),
+      sha256: createHash("sha256").update(note).digest("hex"),
+    };
+    const { seen } = await send(operator, "second", undefined, hasFile ? [file] : undefined);
+    expect(ended(seen)).toBe("completed");
+    const [given, ...others] = codex.requests.filter(
+      ({ lastUserText }) => !isSummary(lastUserText),
+    );
+    expect(others).toEqual([]);
+    expect(given!.lastUserText).toContain("second");
+    expect(given!.userBlocks.join("\n").includes("The spare key is with Mira.")).toBe(hasFile);
+    const dialogue = given!.dialogue.join("\n");
+    expect(dialogue.includes("The garden, condensed.")).toBe(isCondensed);
+    expect(dialogue.includes("user: The garden was quiet.")).toBe(!isCondensed);
+  },
+);
+
+test("a chat longer than the window of the model in Claude's place is condensed by it in parts", async () => {
+  const { claude, codex, operator } = await setup(undefined, { compactAtTokens: 800_000 });
+  codex.answer((text) => (isSummary(text) ? "The garden, condensed." : undefined));
+  // Claude takes a million tokens, and the other model half of that.
+  reportLong(claude, 600_000);
+  await send(operator, "The garden was quiet. ".repeat(110_000));
+  claude.fail(...BAD_KEY);
+  expect(ended((await send(operator, "second")).seen)).toBe("completed");
+
+  const parts = codex.requests.filter(({ lastUserText }) => isSummary(lastUserText));
+  expect(parts.length).toBeGreaterThan(1);
+  for (const { lastUserText } of parts) expect(lastUserText.length / 4).toBeLessThan(500_000);
+  expect(codex.requests).toHaveLength(parts.length + 1);
+  expect(givenLast(codex.requests)).toContain("The garden, condensed.");
 });
