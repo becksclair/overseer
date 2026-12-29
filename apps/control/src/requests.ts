@@ -475,13 +475,16 @@ const IS_ANOTHERS = `EXISTS (
     AND receipt.request_id <> event.request_id
     AND own.request_id = event.request_id)`;
 
-/** Selects the tasks of a request, and those of the messages that a worker of its was given since. */
+/** Selects the tasks of the messages that a worker of a request was given since. */
+const MESSAGES_OF = (request: string) => `
+  SELECT task_id AS id FROM request_events CROSS JOIN task_dispatches ON command_id = substr(turn, 10)
+    WHERE request_id = ${request} AND type IN ('change', 'told', 'passing')
+      AND turn GLOB 'accepted:*'`;
+/** Selects the tasks of a request, and those messages. */
 const TASKS_OF = (request: string) => `
   SELECT ref_id AS id FROM request_events
     WHERE request_id = ${request} AND type = 'work' AND ref_kind = 'task'
-  UNION SELECT task_id FROM request_events CROSS JOIN task_dispatches ON command_id = substr(turn, 10)
-    WHERE request_id = ${request} AND type IN ('change', 'told', 'passing')
-      AND turn GLOB 'accepted:*'`;
+  UNION ${MESSAGES_OF(request)}`;
 
 /** The entries that some work is for. A helper can have several requests one after the other. */
 function entriesOf(database: Database, work: Work): string[] {
@@ -722,6 +725,25 @@ export class RequestStore {
       `)
       .all(id)
       .map((task) => Object.assign(task, { kind: "task" as const }));
+  }
+
+  /**
+   * What the workers of a task did for it: in its own `tasks`, which are itself and each message that
+   * was passed on to one of them since. What a worker in `lent` finds is told with the request that
+   * this task passed a message on to.
+   */
+  jobOf(sessionId: string, taskId: string): { tasks: string[]; lent: string[] } {
+    const task: Work = { kind: "task", id: taskId, sessionId };
+    const ids = hasList(this.database) ? entriesOf(this.database, task) : [];
+    const messages = this.database.query<{ id: string }, [string]>(MESSAGES_OF("?1"));
+    const lent = this.database.query<{ id: string }, [string]>(`
+      SELECT DISTINCT ref_id AS id FROM request_events event
+      WHERE request_id = ? AND type = 'work' AND ref_kind = 'helper' AND ${IS_ANOTHERS}
+    `);
+    return {
+      tasks: [taskId, ...ids.flatMap((id) => messages.all(id).map((message) => message.id))],
+      lent: ids.flatMap((id) => lent.all(id).map((worker) => worker.id)),
+    };
   }
 
   /** What came of it, oldest first. A later answer replaces none. */
