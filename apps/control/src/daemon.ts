@@ -1835,7 +1835,7 @@ async function startDaemon(
     },
     ownerWeb,
     // Security invariant (PR #264): NEVER pass PhoneLinePassphraseStore into public-web-verify!
-    // Cached per active phone call (`callId`) so the 8-lookup-per-call cap holds across turns.
+    // One binding for each active phone call (`callId`), kept across its turns.
     publicWebVerify: (sessionId) => {
       const callKey = voice?.phoneTrustGate(sessionId)?.callId ?? sessionId;
       const cached = publicWebBySession.get(sessionId);

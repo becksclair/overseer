@@ -164,6 +164,7 @@ import {
   createDeviceActions,
   deviceTools,
   forHandset,
+  intentToolNames,
   type CallMotion,
   type PhoneAction,
   type PhoneResult,
@@ -956,9 +957,12 @@ export type ControlServiceOptions = {
   onSeen?: (sessionId: string, throughSequence: number) => void;
   /** An app closed its connection. */
   onAppLeft?: (sessionId: string) => void;
-  /** Shows the owner files in this conversation, on the device they use for it. */
+  /**
+   * Shows the owner files in this conversation, on the device they use for it, or in their chat if
+   * they asked on the phone line.
+   */
   showFiles?: (
-    task: { sessionId: string; taskId: string },
+    task: { sessionId: string; taskId: string; onLine: boolean },
     files: readonly string[],
     signal?: AbortSignal,
   ) => Promise<ShowFilesResult>;
@@ -1584,6 +1588,10 @@ function describeConversationDevice(
   callDevice?: CallDevice,
   locale?: VoiceLocale,
   clock = "",
+  { hasIntents, reachesPhone }: { hasIntents: boolean; reachesPhone: boolean } = {
+    hasIntents: true,
+    reachesPhone: true,
+  },
 ): string {
   const prompts = controlPrompts(locale);
   if (owner !== "desktop" && owner !== "android")
@@ -1604,7 +1612,9 @@ function describeConversationDevice(
       : wrist
         ? prompts.directionsWrist
         : prompts.directionsDefault;
-  return `${identity} ${directions}${prompts.nearbyPlaces}${prompts.androidIntents}${owner === "desktop" ? prompts.desktopOpenConfirm : ""}`;
+  const fallback = reachesPhone ? prompts.phoneFallback : "";
+  const intents = hasIntents ? prompts.androidIntents : "";
+  return `${identity} ${directions}${fallback}${prompts.nearbyPlaces}${intents}${owner === "desktop" ? prompts.desktopOpenConfirm : ""}`;
 }
 
 // Only device-authenticated calls can bind a logical call to an Android call service.
@@ -2296,23 +2306,29 @@ export function createControlService(options: ControlServiceOptions = {}) {
    */
   const heldByAsker = (expected: DaemonToolScope) =>
     currentDispatchScope(expected)?.ownerId === expected.ownerId;
-  /** Whether the session is the owner's own and the Brain has it, on any of their devices. */
-  const hasOwnersBrain = (sessionId: string) =>
-    isOwnersSession(sessionId) && ledger.operatorGeneration(sessionId)?.driver === "brain";
   /**
-   * Whether the owner's desktop app is connected from the computer that the daemon runs on. Only
-   * what acts on the screen or the windows of that computer asks this.
+   * Whether the owner's desktop app has the session, on the Brain. What acts on the screen or the
+   * windows of the computer that the daemon runs on asks for the app that is `here`.
    */
-  function hasDesktopHere(sessionId: string): boolean {
+  function hasDesktop(sessionId: string, here: boolean): boolean {
     const target = targetFor(ledger.actionSession(sessionId), false);
     const on = target?.socket?.data.principal;
     return (
       target?.session.owner === "desktop" &&
       on?.kind === "admin" &&
-      on.ownedDesktop === true &&
-      hasOwnersBrain(sessionId)
+      (!here || on.ownedDesktop === true) &&
+      ledger.operatorGeneration(sessionId)?.driver === "brain"
     );
   }
+  const hasDesktopHere = (sessionId: string) => hasDesktop(sessionId, true);
+  /**
+   * Whether the session is the owner's own and the Brain has it, on any of their devices. A public
+   * persona has this only in the desktop app.
+   */
+  const hasOwnersBrain = (sessionId: string, publicOnlyHere = false) =>
+    isOwnersSession(sessionId) &&
+    ledger.operatorGeneration(sessionId)?.driver === "brain" &&
+    (mayUsePrivateMemory(ledger, sessionId, false) || hasDesktop(sessionId, publicOnlyHere));
   function ownsCompanion(data: SocketData): boolean {
     return data.sessionChannel !== "phone_call" && ownsControlSession(data);
   }
@@ -2869,6 +2885,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     expectedScope?: DaemonToolScope,
     resolveCurrentScope?: () => DaemonToolScope | undefined,
     trustTier?: TrustTier,
+    isLive?: () => boolean,
   ) {
     const effectiveTrustTier: TrustTier =
       trustTier ?? (options.isPhoneCallSession?.(sessionId) === true ? "external_phone" : "owner");
@@ -2878,6 +2895,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (() => daemonToolScopes(sessionId).find((scope) => scope.dispatchId === dispatchId)),
       expectedScope,
       effectiveTrustTier,
+      isLive,
     );
   }
   function connectedCallDevice(sessionId: string, epoch: number) {
@@ -2914,6 +2932,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       activeDevice ?? (client?.callDevice?.kind === "ipad" ? client.callDevice : undefined),
       locale,
       clock,
+      // A public persona has only what the app in use can do.
+      mayUsePrivateMemory(ledger, sessionId)
+        ? undefined
+        : { hasIntents: client?.intentActions === true, reachesPhone: false },
     );
   }
   async function callLocality(
@@ -2947,10 +2969,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
   /** The app on a phone of theirs, never the device that carries the public line. */
   const isOwnerPhone = (deviceId: string) => phoneLineControl.deviceRole(deviceId) !== "full_line";
-  function connectedPhone(needsIntents: boolean) {
+  function connectedPhone(
+    needsIntents: boolean,
+    isWanted: (data: SocketData, socket: ServerWebSocket<SocketData>) => boolean,
+  ) {
     return [...clients].findLast(
       ([socket, data]) =>
         socket.readyState === 1 &&
+        isWanted(data, socket) &&
         data.principal.kind === "device" &&
         isOwnerPhone(data.principal.deviceId) &&
         data.owner === "android" &&
@@ -2964,10 +2990,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
     status: "unavailable",
     message: "Their phone is not connected. Overseer has to be open on it.",
   };
+  /** The app that offered an action or has music waiting. Another phone knows nothing of it. */
+  type PhoneApp = Pick<SocketData, "clientId" | "sessionId">;
+  const intentPhones = new Map<string, PhoneApp>();
+  const playbackPhones = new Map<string, PhoneApp>();
+  const MAX_INTENT_PHONES = 1024;
   /** Who asks for something on a screen. The bridge of the phone line has none itself. */
   type ScreenAsker = {
     sessionId: string;
     onLine: boolean;
+    /** Whether the owner's paired phone answers too. Not for a public persona. */
+    reachesPhone: boolean;
+    /** Whether they still want it. A stop can come while a device is asked. */
+    isActive: () => boolean;
     /** Leaves a link in their chat, if the reply is spoken. */
     leaveLink?: (link: string) => boolean;
   };
@@ -2984,8 +3019,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
   async function locate(asker: ScreenAsker): Promise<PhoneResult> {
     const own = askedOn(asker);
     const measured = own && (await sendAction(own, { kind: "location" }));
-    if (measured?.status === "location") return measured;
-    const point = await options.phoneReadings?.currentLocation();
+    if (measured?.status === "location" || (measured && !asker.reachesPhone)) return measured;
+    const point = asker.reachesPhone && (await options.phoneReadings?.currentLocation());
     return point
       ? { status: "location", ...point }
       : (measured ?? {
@@ -2996,25 +3031,51 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const deviceAction = createDeviceActions<ScreenAsker>({
     search: options.findPlaces,
     handoff: (action) => handoffs.send(action, isOwnerPhone),
-    leaveLink: ({ leaveLink }, link) => leaveLink?.(link) === true,
+    leaveLink: ({ leaveLink, isActive }, link) => isActive() && leaveLink?.(link) === true,
     async dispatch(asker, action) {
       const { kind } = action;
       if (kind === "location") return locate(asker);
       const needsIntents =
         kind === "find_intents" || kind === "run_intent" || kind === "cancel_after_call_playback";
       const own = askedOn(asker);
-      if (own && (!needsIntents || own.data.intentActions)) {
-        const result = await sendAction(own, action);
-        return askedOn(asker) === own
-          ? result
-          : {
-              status: "unavailable",
-              message: "The owning connection changed before the action was confirmed.",
-            };
+      const known =
+        kind === "run_intent"
+          ? intentPhones.get(action.candidateId)
+          : kind === "cancel_after_call_playback"
+            ? playbackPhones.get(asker.sessionId)
+            : undefined;
+      const isKnown = ({ clientId, sessionId }: SocketData) =>
+        !known || (clientId === known.clientId && sessionId === known.sessionId);
+      async function sendTo(socket: ServerWebSocket<SocketData>) {
+        const result = await sendAction(socket, action);
+        const { clientId, sessionId } = socket.data;
+        for (const { id } of result.candidates ?? []) intentPhones.set(id, { clientId, sessionId });
+        for (const id of intentPhones.keys()) {
+          if (intentPhones.size <= MAX_INTENT_PHONES) break;
+          intentPhones.delete(id);
+        }
+        if (kind === "run_intent" && (result.status === "after_call" || result.uncertain))
+          playbackPhones.set(asker.sessionId, { clientId, sessionId });
+        return result;
       }
-      const phone = connectedPhone(needsIntents);
-      if (phone) return { ...(await sendAction(phone, action)), device: "paired_phone" };
-      if (kind !== "walk_to") return NO_PHONE;
+
+      let failed: PhoneResult | undefined;
+      if (own && (!needsIntents || (own.data.intentActions && isKnown(own.data)))) {
+        const result = await sendTo(own);
+        if (result.status !== "unavailable" && askedOn(asker) !== own)
+          return {
+            status: "unavailable",
+            message: "The owning connection changed before the action was confirmed.",
+            uncertain: true,
+          };
+        // Only what surely did not happen is tried on another device.
+        if (result.status !== "unavailable" || result.uncertain) return result;
+        failed = result;
+      }
+      if (!asker.reachesPhone || !asker.isActive()) return failed ?? NO_PHONE;
+      const phone = connectedPhone(needsIntents, (data, socket) => socket !== own && isKnown(data));
+      if (phone) return { ...(await sendTo(phone)), device: "paired_phone" };
+      if (kind !== "walk_to" || own?.data.owner === "android") return failed ?? NO_PHONE;
       // The route also reaches a phone that has to be woken.
       const sent = await handoffs.send(action, isOwnerPhone);
       return { ...sent, device: "paired_phone" };
@@ -7821,6 +7882,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
     /** The owner still holds this dispatch, on the Brain and on any of their devices. */
     isOwnersRequest: (expected: DaemonToolScope) =>
       heldByAsker(expected) && hasOwnersBrain(expected.sessionId),
+    /** The same, and what it shows may become a procedure. */
+    mayLearnFrom: (expected: DaemonToolScope) =>
+      heldByAsker(expected) && hasOwnersBrain(expected.sessionId, true),
     checkingNow: () => objectiveWakes?.checkingNow() ?? [],
     checkingObjective: (id: string) => objectiveWakes?.isChecking(id) ?? false,
     bindOperatorTools(
@@ -8258,6 +8322,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
       // The owner's own voice call: not the phone line, another person's or a sandbox.
       const ownCall = ownerApp && allowVoicePlugins;
       const isSpoken = ownCall || unlocked;
+      // Others may be speaking to a public persona. It has what the app that asks gives it, and
+      // nothing of the owner's from anywhere else.
+      const isPrivate = unlocked || mayUsePrivateMemory(ledger, sessionId, false);
       const objectives = ownerRequest ? bindOptions?.objectives : undefined;
       const standing = {
         tools: ownerRequest ? standingTools : [],
@@ -8285,24 +8352,40 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
       const denied = REQUEST_OVER;
       const askedNow = () => (unlocked ? stillUnlocked() : jobContinues());
-      const asker: ScreenAsker = {
+      const askerFor = (signal: AbortSignal | undefined): ScreenAsker => ({
         sessionId,
         onLine: unlocked,
-        ...(isSpoken && {
-          leaveLink: (link) => options.writeInChat?.(sessionId, link, drawnOn()) === true,
-        }),
-      };
+        reachesPhone: isPrivate,
+        isActive: () => askedNow() && !signal?.aborted,
+        ...(isSpoken &&
+          isPrivate && {
+            leaveLink: (link) => options.writeInChat?.(sessionId, link, drawnOn()) === true,
+          }),
+      });
+      const askingDevice = targetFor(ledger.actionSession(sessionId));
+      const ownDeviceTools = () =>
+        deviceTools.filter(({ name }) =>
+          name === "send_walking_directions_to_phone"
+            ? askingDevice?.session.owner === "desktop"
+            : !intentToolNames.has(name) ||
+              (askingDevice?.session.owner === "android" &&
+                askingDevice.socket?.data.intentActions !== false),
+        );
       const actions: OperatorToolBinding = {
         tools:
           unlocked || (ownerApp && ledger.operatorGeneration(sessionId)?.driver === "brain")
-            ? deviceTools
+            ? isPrivate
+              ? deviceTools
+              : askingDevice
+                ? ownDeviceTools()
+                : []
             : [],
         async invoke(name, args, call) {
           if (!(await admissionAccepted)) return denied;
           const active = () => askedNow() && !call.signal?.aborted;
           if (!active()) return denied;
           const result = await deviceAction(
-            asker,
+            askerFor(call.signal),
             name,
             args,
             call.signal,
@@ -8385,10 +8468,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const rawBinding = bindDaemonTools(
         sessionId,
         dispatchId,
-        ownerRequest ? "user" : trigger,
+        ownerRequest && isPrivate ? "user" : trigger,
         expected,
         ephemeralReplay || isSpoken ? () => (stillBound() ? expected : undefined) : undefined,
         initialTrustTier,
+        // The app of the call can connect again, or be gone, while its job goes on.
+        isSpoken ? stillBound : undefined,
       );
       const binding = ephemeralReplay
         ? {
@@ -8419,7 +8504,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const draftTool =
         !ephemeralReplay &&
         drafts.available &&
-        (unlocked || ((trigger === "user" || ownCall) && ownerShowsDrafts()))
+        (unlocked || ((trigger === "user" || (ownCall && isPrivate)) && ownerShowsDrafts()))
           ? {
               name: draftMessageToolName,
               description:
@@ -8436,14 +8521,20 @@ export function createControlService(options: ControlServiceOptions = {}) {
           : jobContinues() &&
             (readPhoneContext !== undefined || !options.isPhoneCallSession?.(sessionId)) &&
             ledger.operatorGeneration(sessionId)?.driver === "brain";
-      // What the owner asks for, typed or spoken, on any device or host. Others may be speaking to a
-      // public persona on a call.
+      // What the owner asks for, typed or spoken, on any device or host.
       const ownerBrain =
         unlocked ||
         (initialTrustTier === "owner" &&
           ledger.operatorGeneration(sessionId)?.driver === "brain" &&
-          (trigger === "user" || (ownCall && mayUsePrivateMemory(ledger, sessionId, false))));
-      const procedures = ownerBrain ? options.procedureDiscovery : undefined;
+          (isPrivate
+            ? trigger === "user" || ownCall
+            : trigger === "user" && hasDesktop(sessionId, false)));
+      const procedures =
+        ownerBrain && (isPrivate || hasDesktopHere(sessionId))
+          ? options.procedureDiscovery
+          : undefined;
+      const weatherTool =
+        ownerBrain && (isPrivate || callWeather?.isCurrent()) ? getCallWeather : undefined;
       const coding =
         ownerRequest && ledger.operatorGeneration(sessionId)?.driver === "brain"
           ? options.codingWorkers?.bind(
@@ -8482,10 +8573,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ? [
             ...ownerStatus,
             personal,
-            !lookup || lookup.kind === "drive"
+            (!lookup && isPrivate) || lookup?.kind === "drive"
               ? options.googleDriveRead?.bind(expected, ownerBrainCurrent)
               : undefined,
-            !lookup && options.googleContactsRead
+            !lookup && isPrivate && options.googleContactsRead
               ? spokenContactLookup((prefix) =>
                   options.googleContactsRead?.bind(expected, ownerBrainCurrent, prefix),
                 )
@@ -8631,8 +8722,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ? options.voiceScenes?.(sessionId, expected.connectionEpoch, "android")
         : undefined;
       const surfaceSignal = sceneHost?.surfaceSignal;
-      // Others may be speaking to a public persona.
-      const isOwnerAlone = ownerApp && mayUsePrivateMemory(ledger, sessionId, false);
+      const isOwnerAlone = ownerApp && isPrivate;
+      const placesTool = (isPrivate ? ownerRequest : ownerVisuals) ? voicePlaces : undefined;
       const speechPending = () => options.ownerSpeechPending?.(sessionId);
       const wordsToJudge = (after?: number) => {
         const dispatch = judgedDispatch(ledger, expected);
@@ -8858,7 +8949,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? bindConnectorEventTools({
               connectorEvents: options.connectorEvents,
               isPluginEnabled: (plugin) => ledger.plugins.getInstallation(plugin)?.enabled === true,
-              isCurrent: isOwnerCurrent,
+              isCurrent: jobContinues,
             })
           : undefined;
       // Binding precedes dispatch admission. The run and owner were checked above,
@@ -8899,7 +8990,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           !effectivePhoneTrust &&
           !options.isPhoneCallSession?.(sessionId) &&
           !lookup &&
-          (ownerApp || ephemeralReplay))
+          ((ownerApp && (isPrivate || trigger === "user")) || ephemeralReplay))
           ? createSessionPlanToolBinding({
               store: sessionPlans,
               voiceSessionId: sessionId,
@@ -8918,7 +9009,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         options.outboundErrandTool
           ? options.outboundErrandTool({
               sessionId,
-              isCurrent,
+              isCurrent: stillBound,
               progress,
               refusedOnCard: (details, signal) =>
                 refusedOnCard(approve, {
@@ -8988,30 +9079,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const callReminders = isSpoken ? daemonTools.bindReminderRead() : undefined;
       const maySearch = () => ownerRun() || jobContinues();
       const hasFullTools = () => ownerRun() || lineJobAfterHangUp();
+      /** Only what acts on the call itself ends with it. The job keeps everything else. */
       const outlivesCall = (name: string) =>
         jobContinues() &&
-        (name === saveTool?.name ||
-          name === buyTool?.name ||
-          name === draftTool?.name ||
-          name === getCallWeather.name ||
-          name === voicePlaces.name ||
-          changeTools.some((tool) => tool.name === name) ||
-          [
-            binding,
-            standing,
-            objectives,
-            actions,
-            ...ownerTools,
-            sessionPlanBinding,
-            callReminders,
-            threadWatches,
-            ownerWeb,
-            memory,
-            subagentBinding,
-            nodeReplBinding,
-            pointers,
-            portable,
-          ].some((group) => group?.tools.some((tool) => tool.name === name)));
+        name !== sceneHostTool.name &&
+        ![phoneCallBinding, voiceCallBinding].some((group) =>
+          group?.tools.some((tool) => tool.name === name),
+        );
       /** How each tool call under way ends, for the card it may show first. */
       const outcomes = new WeakMap<object, Promise<OwnCallOutcome>>();
       const registry: OperatorToolBinding = {
@@ -9042,13 +9116,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(callReminders?.tools ?? []),
           ...(threadWatches?.tools ?? []),
           ...(otherWork?.tools ?? []),
-          ...(ownerBrain ? [getCallWeather] : []),
+          ...(weatherTool ? [weatherTool] : []),
           ...(onlyThere("Pictures on the screen of a call.", {
             tools: sceneHost?.phoneActive() ? [sceneHostTool] : [],
           })?.tools ?? []),
           ...actions.tools,
           ...(ownerWeb?.tools ?? []),
-          ...(ownerRequest ? [voicePlaces] : []),
+          ...(placesTool ? [placesTool] : []),
           ...(showFiles ? [showInConversation] : []),
           ...(memory?.tools ?? []),
           ...ownerTools.flatMap((group) => group?.tools ?? []),
@@ -9153,16 +9227,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
             if (!jobContinues()) return denied;
             const { taskId } = expected;
-            if (unlocked)
-              return {
-                kind: "denied",
-                reason:
-                  "This phone line has no screen for the owner. Describe the content aloud and offer to show it in the app.",
-              };
-            return showFiles({ sessionId, taskId }, input.data.files, call.signal);
+            const asked = { sessionId, taskId, onLine: unlocked };
+            return showFiles(asked, input.data.files, call.signal);
           }
-          if (name === voicePlaces.name) {
-            const input = voicePlaces.inputSchema.safeParse(args);
+          if (name === placesTool?.name) {
+            const input = placesTool.inputSchema.safeParse(args);
             if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
             if (!askedNow()) return denied;
             const active = () => askedNow() && !call.signal?.aborted;
@@ -9170,14 +9239,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const { area, category } = input.data;
               const point = area
                 ? await (options.resolveArea ?? resolveArea)(area, call.signal)
-                : await locate(asker);
+                : await locate(askerFor(call.signal));
               if (!active()) return denied;
               if (!point || !isCoordinates(point))
                 return {
                   kind: "denied",
                   reason: "No fresh location. Ask for a public landmark and city.",
                 };
-              const data = await voicePlaceChoices(category, point, call.signal);
+              const data = await voicePlaceChoices(
+                category,
+                point,
+                call.signal,
+                options.findPlaces,
+              );
               if (!active()) return denied;
               turnTainted = true;
               return { kind: "untrusted", source: "nearby_places", data };
@@ -9203,10 +9277,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return { kind: "denied", reason: "Scene unavailable. Do not claim it was shown." };
             }
           }
-          if (name === getCallWeather.name) {
-            const input = getCallWeather.inputSchema.safeParse(args);
+          if (name === weatherTool?.name) {
+            const input = weatherTool.inputSchema.safeParse(args);
             if (!input.success) return { kind: "denied", reason: "Invalid weather arguments" };
-            if (!ownerBrain || !ownerBrainCurrent()) return denied;
+            if (!ownerBrainCurrent()) return denied;
             turnTainted = true;
             const { area } = input.data;
             // The device of a call measures it where the owner is, but the phone line is not there.
@@ -9216,7 +9290,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
             const point = area
               ? await (options.resolveArea ?? resolveArea)(area, call.signal).catch(() => undefined)
-              : await options.phoneReadings?.currentLocation();
+              : isPrivate
+                ? await options.phoneReadings?.currentLocation()
+                : undefined;
             if (!ownerBrainCurrent() || call.signal?.aborted) return denied;
             if (!point)
               return {
@@ -9309,9 +9385,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return result;
           }
           if (connectorEventBinding?.tools.some((tool) => tool.name === name)) {
-            if (call.signal?.aborted || !isOwnerCurrent()) return denied;
+            if (call.signal?.aborted || !jobContinues()) return denied;
             const result = await connectorEventBinding.invoke(name, args, call);
-            if (call.signal?.aborted || !isOwnerCurrent()) return denied;
+            if (call.signal?.aborted || !jobContinues()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
@@ -9345,10 +9421,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return result;
           }
           if (outboundErrandBinding?.tools.some((tool) => tool.name === name)) {
-            if (!isCurrent()) return denied;
+            if (!stillBound()) return denied;
             if (readPhoneContext && isSandboxedPhoneContext(readPhoneContext())) return denied;
             const result = await outboundErrandBinding.invoke(name, args, call);
-            return call.signal?.aborted || !isCurrent() ? denied : result;
+            return call.signal?.aborted || !stillBound() ? denied : result;
           }
           if (voiceCallBinding?.tools.some((tool) => tool.name === name)) {
             if (!isCurrent()) return denied;

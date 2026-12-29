@@ -133,11 +133,13 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   conversationDeviceIdentity: (surface, detail, delivery, clock) =>
     `Dispositivo de conversación de Overseer: ${surface}.${detail}${delivery}${clock}`,
   directionsComputer:
-    "Para indicaciones a pie en este ordenador, usa por defecto Google Maps en el navegador. En un Mac, usa la app nativa Apple Maps cuando lo pida. Envía indicaciones a pie al teléfono Android vinculado solo cuando lo pida explícitamente. Indica las indicaciones en cola como pendientes. Di que la notificación está lista para pulsar solo cuando el teléfono confirme que la ha mostrado.",
+    "Para indicaciones a pie en este ordenador, usa por defecto Google Maps en el navegador. En un Mac, usa la app nativa Apple Maps cuando lo pida. Para tener las indicaciones a pie en su teléfono Android cuando las pida allí, llama a send_walking_directions_to_phone. Indica las indicaciones en cola como pendientes. Di que la notificación está lista para pulsar solo cuando el teléfono confirme que la ha mostrado.",
   directionsWrist:
     "El teléfono emparejado gestiona las acciones compatibles del dispositivo cuando esté disponible.",
   directionsDefault:
-    "Para indicaciones, usa el dispositivo actual cuando admita la acción solicitada o, si no, su teléfono vinculado.",
+    "Para indicaciones, usa el dispositivo actual cuando admita la acción solicitada.",
+  phoneFallback:
+    " Lo que el dispositivo seguro que no pudo abrir pasa por sí solo a su teléfono vinculado, y el resultado lo dice.",
   nearbyPlaces:
     " Para el negocio más cercano o un sitio cerca de mí, usa find_nearby_place de Overseer sin centro para que el dispositivo aporte una ubicación reciente. Usa un centro cuando la usuaria nombre otra zona de búsqueda. Para indicaciones a un resultado, llama a walk_to_place con su placeId. Para ir de otra forma, o para enseñar un sitio en el mapa, llama a open_map.",
   visitHours: (hasMaps) =>

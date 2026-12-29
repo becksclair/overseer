@@ -212,6 +212,8 @@ export class DaemonToolPolicy {
     currentScope: () => DaemonToolScope | undefined,
     expectedScope = currentScope(),
     trustTier: TrustTier = "owner",
+    /** Whether a job from a call still goes on. It outlives the connection of the call. */
+    jobIsLive?: () => boolean,
   ) {
     if (!expectedScope) throw new Error("An active task and authenticated owner are required");
     if (trustTier !== "owner") {
@@ -224,7 +226,9 @@ export class DaemonToolPolicy {
       };
     }
     const key = daemonToolScopeKey(expectedScope);
-    const offerOwnerReads = trigger === "user" && this.isLiveOwner(expectedScope);
+    const isLive = jobIsLive ?? ((scope: DaemonToolScope) => this.isLiveOwner(scope));
+    const offerOwnerReads =
+      trigger === "user" && (jobIsLive !== undefined || isLive(expectedScope));
     const tools = [
       listWatchRules,
       ...(trigger === "user" ? [removeWatchRule] : []),
@@ -242,7 +246,7 @@ export class DaemonToolPolicy {
           return { kind: "result", rules: this.watchRules.listRules() };
         }
         if (name === listReminders.name || name === getDaemonHealth.name) {
-          if (!offerOwnerReads || !this.isLiveOwner(current))
+          if (!offerOwnerReads || !isLive(current))
             return { kind: "denied", reason: "Tool is unavailable for this trigger or owner" };
           if (name === getDaemonHealth.name) {
             if (!getDaemonHealth.inputSchema.safeParse(args).success)

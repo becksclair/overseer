@@ -7955,7 +7955,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !claimed.queuedAt &&
       !ledger.isFromCall(claimed) &&
       claimed.ingestionPolicy === "eligible" &&
-      service.isOwnersRequest(owner)
+      service.mayLearnFrom(owner)
     ) {
       // Only this typed, eligible owner dispatch gets the learning tools. The Brain decides
       // whether her words ask to learn the previous task or correct it.
@@ -8180,7 +8180,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             // The tools stay the same from request to request, or the thread would be read in anew.
             const fromOwnerLine = !!phoneRequest;
             const canReachOtherWork =
-              currentTrustTier === "owner" && (effectiveTrigger === "user" || allowVoicePlugins);
+              currentTrustTier === "owner" &&
+              (claimed.lane === "chat" ||
+                fromOwnerLine ||
+                (isPrivateTask(claimed) && (effectiveTrigger === "user" || allowVoicePlugins)));
             let bound: ReadonlySet<string> = new Set();
             let rights: (() => RequestRights) | undefined;
             const tools =
@@ -8235,9 +8238,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         }),
                       previousTask: previousTaskOf(claimed),
                       ...(canReachOtherWork && { otherWork: otherWorkOf(claimed, fromOwnerLine) }),
-                      ...(canReachOtherWork && {
-                        callCalendar: calendarForRequest(claimed.sessionId),
-                      }),
+                      ...(currentTrustTier === "owner" &&
+                        (effectiveTrigger === "user" || allowVoicePlugins) && {
+                          callCalendar: calendarForRequest(claimed.sessionId),
+                        }),
                     },
                   );
             // A correction of a completed file change has only file tools.
@@ -13142,7 +13146,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !native.signal.aborted &&
       isActive(task) &&
       !task.cancelledBy &&
-      service.isOwnersRequest(owner);
+      service.mayLearnFrom(owner);
     const { sessionId, threadGeneration, ownerId } = owner;
     await lastRecovery;
     if (!current()) return "invalidated";
@@ -13175,7 +13179,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const owner = task.learningOwner;
     if (!native || !owner) return;
     const { sessionId, threadGeneration, ownerId } = owner;
-    const current = () => !closing && !native.signal.aborted && service.isOwnersRequest(owner);
+    const current = () => !closing && !native.signal.aborted && service.mayLearnFrom(owner);
     // Never hold the operator slot or the voice callback on learning I/O.
     const failed = () => options.onError?.(new Error("Automatic procedure review failed"));
     const review = async () => {
@@ -13743,22 +13747,24 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /** Shows the owner files in the conversation, for the task they asked it in. */
   async function showFiles(
-    asked: { sessionId: string; taskId: string },
+    asked: { sessionId: string; taskId: string; onLine: boolean },
     names: readonly string[],
     signal?: AbortSignal,
   ): Promise<ShowFilesResult> {
-    const { sessionId } = asked;
+    // The phone line has no screen and is no part of the chat, where the files go instead.
+    const sessionId = asked.onLine ? ownerSession() : asked.sessionId;
+    const over = notShown("This conversation cannot show files now. Do not claim it was shown.");
+    if (!sessionId) return over;
     const current = () =>
       !signal?.aborted && canPeekContext(sessionId)
-        ? runningTask(sessionId, asked.taskId)
+        ? runningTask(asked.sessionId, asked.taskId)
         : undefined;
-    const over = notShown("This conversation cannot show files now. Do not claim it was shown.");
     if (!current()) return over;
     const handed = await handFiles(names, { ledger: ledger.database.filename }, signal, (id) =>
       service.attachments.submitted(sessionId, id),
     );
     if ("refused" in handed) return notShown(handed.refused);
-    const threadId = ledger.operatorBinding(sessionId, current()?.lane)?.opencodeSessionId;
+    const threadId = ledger.operatorBinding(asked.sessionId, current()?.lane)?.opencodeSessionId;
     if (!threadId) return over;
     const unknown = handed.files.find(
       ({ base64, name }) => !mediaMime(Buffer.from(base64.slice(0, 64), "base64"), name),
@@ -13768,18 +13774,26 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const assets: DisplayAsset[] = [];
     for (const { name: title, mime, base64 } of handed.files) {
       const source = { type: "bytes" as const, title, mime, base64 };
-      assets.push(await service.attachments.importDisplayAsset({ sessionId, threadId, source }));
+      const input = { sessionId, threadSession: asked.sessionId, threadId, source };
+      assets.push(await service.attachments.importDisplayAsset(input));
     }
     const task = current();
     if (!task) return over;
-    const publish = () =>
-      append(task, {
-        eventId: `shown:${crypto.randomUUID()}`,
-        source: "operator",
-        ingestionPolicy: "exclude",
-        type: "TaskDisplay",
-        payload: { text: "", assets },
-      }).sequence;
+    const display = {
+      eventId: `shown:${crypto.randomUUID()}`,
+      source: "operator",
+      ingestionPolicy: "exclude",
+      type: "TaskDisplay",
+      taskId: asked.taskId,
+      payload: { text: "", assets },
+    } as const;
+    const publish = () => {
+      if (!asked.onLine) return append(task, display).sequence;
+      const { connectionEpoch } = ledger.currentSessionConnection(sessionId)!;
+      const event = ledger.appendEvent(sessionId, connectionEpoch, display);
+      service.publish(event);
+      return event.sequence;
+    };
     const onScreen = await publishAndWatch(sessionId, publish, seenListeners, signal);
     const shown = assets.map(({ title }) => title);
     return { kind: "untrusted", source: "local-files", data: { shown, onScreen } };

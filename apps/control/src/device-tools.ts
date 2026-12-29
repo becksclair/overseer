@@ -77,6 +77,8 @@ export type PhoneResult = {
   weatherCenter?: { latitude: number; longitude: number };
   motion?: CallMotion;
   message?: string;
+  /** It may have been done all the same, so nothing may do it a second time. */
+  uncertain?: true;
   latitude?: number;
   longitude?: number;
   accuracyMeters?: number;
@@ -174,6 +176,13 @@ export const deviceTools = [
   },
 ];
 
+/** What acts on the apps of an Android phone. */
+export const intentToolNames: ReadonlySet<string> = new Set([
+  "find_android_intents",
+  "run_android_intent",
+  "cancel_after_call_playback",
+]);
+
 export function isIntentCandidateId(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value);
 }
@@ -259,7 +268,7 @@ export function createDeviceActions<Asker>(options: {
   handoff?: (
     action: Extract<PhoneAction, { kind: "walk_to" }>,
   ) => Promise<{ status: "queued" | "awaiting_tap" | "unavailable"; message?: string }>;
-  /** Leaves a link in their chat, for one who cannot be given it in the reply. */
+  /** Leaves a link in their chat, for one who cannot be given it in the reply and still wants it. */
   leaveLink?: (asker: Asker, link: string) => boolean;
   search?: PlaceSearch;
   now?: () => number;
@@ -281,8 +290,10 @@ export function createDeviceActions<Asker>(options: {
     asker: Asker,
     action: Extract<PhoneAction, { kind: "open_link" | "walk_to" }>,
     url: string,
+    signal: AbortSignal,
   ) {
     const result = await options.dispatch(asker, action);
+    signal.throwIfAborted();
     if (result.status !== "unavailable") return toolResult(result);
     return options.leaveLink?.(asker, url)
       ? toolResult({ ...result, status: "in_chat", url })
@@ -347,7 +358,7 @@ export function createDeviceActions<Asker>(options: {
         const url = URL.parse(args.url);
         if (!url || url.protocol !== "https:" || url.username || url.password)
           return failure("Supply an HTTPS URL without embedded credentials.");
-        return open(asker, { kind: "open_link", url: url.href }, url.href);
+        return open(asker, { kind: "open_link", url: url.href }, url.href, signal);
       }
       case "find_nearby_place": {
         if (
@@ -461,7 +472,7 @@ export function createDeviceActions<Asker>(options: {
             "Supply the placeId, or the verified destination's label, latitude and longitude.",
           );
         if (mapsApp) action.mapsApp = mapsApp;
-        return open(asker, action, mapUrl(to ?? action, "walking"));
+        return open(asker, action, mapUrl(to ?? action, "walking"), signal);
       }
       case "open_map": {
         const { placeId, destination, travelMode } = args;
@@ -472,7 +483,7 @@ export function createDeviceActions<Asker>(options: {
         const to = destination?.trim() ?? selectedPlace(contextId, String(placeId));
         if (!to) return failure("That place is unavailable in this session. Search for it again.");
         const url = mapUrl(to, travelMode as string | undefined);
-        return open(asker, { kind: "open_link", url }, url);
+        return open(asker, { kind: "open_link", url }, url, signal);
       }
       default:
         return failure("Unknown device tool.");

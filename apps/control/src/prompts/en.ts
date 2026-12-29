@@ -37,6 +37,7 @@ export interface ControlPrompts {
   readonly directionsComputer: string;
   readonly directionsWrist: string;
   readonly directionsDefault: string;
+  readonly phoneFallback: string;
   readonly nearbyPlaces: string;
   readonly visitHours: (hasMaps: boolean) => string;
   readonly androidIntents: string;
@@ -456,10 +457,12 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   conversationDeviceIdentity: (surface, detail, delivery, clock) =>
     `Overseer conversation device: ${surface}.${detail}${delivery}${clock}`,
   directionsComputer:
-    "For walking directions on this computer, default to Google Maps in the browser. On a Mac, use the native Apple Maps app when requested. Only send walking directions to the enrolled Android phone when explicitly asked. Report queued directions as pending. Say the notification is ready to tap only after the phone confirms posting it.",
+    "For walking directions on this computer, default to Google Maps in the browser. On a Mac, use the native Apple Maps app when requested. To have walking directions on their Android phone when they ask for them there, call send_walking_directions_to_phone. Report queued directions as pending. Say the notification is ready to tap only after the phone confirms posting it.",
   directionsWrist: "The paired phone handles supported device actions when available.",
   directionsDefault:
-    "For directions, use the current device when it supports the requested action, or else their paired phone.",
+    "For directions, use the current device when it supports the requested action.",
+  phoneFallback:
+    " What the device surely could not open goes to their paired phone by itself, and the result says so.",
   nearbyPlaces:
     " For the nearest business or a place near me, use Overseer’s find_nearby_place without a center so the device supplies a fresh fix. Use a center when the user names a different search area. For directions to a search result, call walk_to_place with its placeId. For another way of travelling, or to show a place on the map, call open_map.",
   visitHours: (hasMaps) =>

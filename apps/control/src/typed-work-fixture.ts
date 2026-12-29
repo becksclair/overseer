@@ -188,6 +188,8 @@ export async function startTypedWork(
   const outages = new Set<string>();
   /** What a request waits for before its thread gets it. */
   let mayStartRequest: Promise<void> | undefined;
+  /** The tools that the last request got, as the daemon bound them. */
+  let bound: OperatorToolBinding | undefined;
   /** Requests reach their threads, and nobody can tell. */
   let losesReceipts = false;
   let runtime: Awaited<ReturnType<typeof start>>["runtime"] | undefined;
@@ -260,6 +262,7 @@ export async function startTypedWork(
       const dispatch = operator.dispatch.bind(operator);
       operator.dispatch = async (action, context) => {
         await mayStartRequest;
+        if (context?.tools) bound = context.tools;
         const { kind, commandId } = action;
         const isOfChat = ledger.taskDispatchForCommand(commandId)?.lane === "chat";
         const sent = dispatch(action, isOfChat ? markedAsChat(context) : context);
@@ -502,6 +505,7 @@ export async function startTypedWork(
     },
     /** Keeps the workers from reporting back once they have sent. */
     holdReports: () => void (mayReport = new Promise(() => {})),
+    bound: () => bound!,
     /** Keeps her at work on her next request until the returned function runs. */
     keepBusy: () => model.hold(),
     state: (id: string) => ledger.taskDispatchForCommand(id)?.state,
