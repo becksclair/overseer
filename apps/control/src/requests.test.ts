@@ -590,45 +590,6 @@ test("work that comes late brings back nothing that was called off, and a change
   expect(requests.open()).toMatchObject([{ id }]);
 });
 
-test("a request that nothing has begun for is open", () => {
-  const { ask, finish, requests, database } = world();
-  const task = ask();
-  finish(task, "It is blue");
-  const { id } = requests.of(task)[0]!;
-  expect(requests.open()).toEqual([]);
-  database.run("DELETE FROM request_events WHERE type = 'work'");
-  expect(requests.open()).toMatchObject([{ id, state: "asked", work: [] }]);
-});
-
-test("a request for a draft, a reminder or a rule is done once there is one", () => {
-  const { ask, finish, remind, ledger, database, requests } = world();
-  const kinds = ["draft", "reminder", "rule"] as const;
-  const [draft, reminder, rule] = kinds.map((kind) => {
-    const task = ask();
-    // Only a reading of the owner's words can tell, and nothing reads them yet.
-    database.run("UPDATE requests SET to_make = ? WHERE request_id = ?", [
-      kind,
-      requests.of(task)[0]!.id,
-    ]);
-    finish(task, "Here are the words for it");
-    return task;
-  }) as [Work, Work, Work];
-  const standing = () =>
-    [draft, reminder, rule].map((task) => requests.of(task)[0]!.state).join(" ");
-  expect(standing()).toBe("asked asked asked");
-  expect(requests.open()).toHaveLength(3);
-
-  noteMade(database, draft, { kind: "draft", plugin: "mail", id: "1" });
-  const { id } = remind(reminder);
-  noteMade(database, rule, { kind: "rule", id: "metric" });
-  expect(standing()).toBe("done done done");
-  // They took it back later, which does not leave the request undone.
-  noteGone(database, { kind: "draft", plugin: "mail", id: "1" });
-  ledger.reminders.cancel(id, Date.now());
-  expect(standing()).toBe("done done done");
-  expect(requests.open()).toEqual([]);
-});
-
 test("the same task ID in two sessions is two requests, and each repeat joins its own", () => {
   const { ask, finish, ledger, all } = world();
   startSession(ledger, "kitchen");
@@ -891,23 +852,6 @@ describe("made", () => {
       { plugin: "chat", stands: false },
     ]);
   });
-});
-
-test("a reading that they have the answer is kept as a reading, and moves nothing", () => {
-  const { ask, database, requests } = world();
-  const [task, other] = [ask(), ask()];
-  const { id, ...before } = requests.of(task)[0]!;
-  expect(before).not.toHaveProperty("gotIt");
-  const at = new Date().toISOString();
-  // Nothing writes one yet.
-  database.run(
-    `INSERT INTO request_events (request_id, type, ref_kind, ref_id, turn, created_at)
-     VALUES (?, 'got_it', 'reading', 'reading-1', 'voice:one', ?)`,
-    [id, at],
-  );
-  const gotIt = { reading: "reading-1", turn: "voice:one", at };
-  expect(requests.get(id)).toEqual({ id, ...before, gotIt });
-  expect(requests.of(other)[0]).not.toHaveProperty("gotIt");
 });
 
 test("where it was looked for, and what could not be read", () => {

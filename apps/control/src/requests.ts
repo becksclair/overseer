@@ -51,11 +51,6 @@ export type RequestEntry = {
   goingOn: Work[];
   /** What that has left somewhere, oldest first, as it is now. */
   made: MadeNow[];
-  /**
-   * When Kate read, in what the two have said since, that the owner has the answer. It is her
-   * reading and no fact, and holds only for the answers from before it.
-   */
-  gotIt?: { reading: string; turn: string; at: string };
 };
 
 /** Something that outlives the work that made it. */
@@ -101,12 +96,10 @@ export function migrateRequests(database: Database): void {
       session_id TEXT REFERENCES sessions(session_id) ON DELETE CASCADE,
       line TEXT NOT NULL CHECK (line IN ('chat', 'call', 'phone', 'app')),
       is_verified INTEGER NOT NULL CHECK (is_verified IN (0, 1)),
-      -- Only whoever reads the owner's turn can tell: the request in one sentence that stands alone,
-      -- what kind it is, and the entries that have to finish first.
+      -- These four are empty and nothing reads them. They can go with the next change of the schema.
       request TEXT,
       kind TEXT CHECK (kind IN ('errand', 'question', 'preference')),
       after TEXT CHECK (json_valid(after)),
-      -- What has to stand somewhere before it is done. An answer with the words of it is not enough.
       to_make TEXT CHECK (to_make IN ('draft', 'reminder', 'rule')),
       created_at TEXT NOT NULL
     ) STRICT;
@@ -125,7 +118,7 @@ export function migrateRequests(database: Database): void {
       ref_session TEXT,
       -- The plugin that has a draft, or the watch that news is from.
       place TEXT,
-      -- The owner's turn that asked for a change or a stop, or that a reading rests on.
+      -- The owner's turn that asked for a change or a stop.
       turn TEXT,
       -- The words of a draft as it was saved, or how work ended and what it said then.
       content TEXT CHECK (json_valid(content)),
@@ -319,6 +312,13 @@ function saveEnd(
       INSERT INTO request_events (request_id, type, ref_kind, ref_id, content, created_at)
       SELECT DISTINCT id, 'end', 'coding', ?1, ?2, ?3 FROM begun
       WHERE (${ENDS_FOR[after]})
+        OR NOT EXISTS (SELECT 1 FROM request_events before
+          WHERE before.request_id = begun.id AND before.type = 'end'
+            AND before.ref_kind = 'coding' AND before.ref_id = ?1)
+    `)
+    .run(jobId, JSON.stringify(end), at ?? new Date().toISOString(), at ?? null);
+}
+
 type Watch = { kind: WatchKind; id: string };
 /** Notes that a watch is over. Belongs in the transaction that deletes its own record. */
 export function noteWatchEnd(database: Database, watch: Watch, state: WorkEnd["state"]): void {
@@ -361,13 +361,6 @@ export function noteHeard(database: Database, newsId: string, standing: Standing
       `)
       .run(newsId, JSON.stringify({ standing }), new Date().toISOString());
   });
-}
-
-        OR NOT EXISTS (SELECT 1 FROM request_events before
-          WHERE before.request_id = begun.id AND before.type = 'end'
-            AND before.ref_kind = 'coding' AND before.ref_id = ?1)
-    `)
-    .run(jobId, JSON.stringify(end), at ?? new Date().toISOString(), at ?? null);
 }
 
 /** Notes what some work has left somewhere, for the requests that it is for. */
@@ -607,20 +600,6 @@ function wasReplaced(database: Database, piece: Piece, pieces: readonly Piece[])
   );
 }
 
-/** Whether something of this kind was left somewhere for a request, also if it is gone by now. */
-const HAS_MADE = (id: string, kind: string) => `EXISTS (
-  SELECT 1 FROM request_events made WHERE made.request_id = ${id} AND made.ref_kind = ${kind}
-    AND (made.type = 'made' OR (made.type = 'work' AND made.ref_kind = 'reminder')))`;
-
-/** Whether a request is for something that has to stand somewhere, and does not. */
-const lacksWhatItIsFor = (database: Database, id: string): boolean =>
-  database
-    .query(`
-      SELECT 1 FROM requests WHERE request_id = ? AND to_make IS NOT NULL
-        AND NOT ${HAS_MADE("request_id", "to_make")}
-    `)
-    .get(id) !== null;
-
 /** How a request stands now, by all that was started for it. */
 function standingOf(
   database: Database,
@@ -643,7 +622,6 @@ function standingOf(
     // call.
     const isAlone = goingOn.some(({ work: { kind } }) => kind === "objective" || kind === "errand");
     if (!isAlone && isCalledOff(database, id)) return "stopped";
-    if (work.length === 0) return "asked";
     const states = new Set(pieces.map((piece) => piece.state));
     const open = (["waiting", "working", "asked"] as const).find((one) => states.has(one));
     if (open) return open;
@@ -658,7 +636,7 @@ function standingOf(
     const ends = left.length > 0 || undone.length < said.length ? left : undone;
     if (ends.length > 0)
       return ends.some((piece) => piece.state === "failed") ? "failed" : "stopped";
-    return lacksWhatItIsFor(database, id) ? "asked" : "done";
+    return "done";
   };
   return { state: state(), work, goingOn: goingOn.map((piece) => piece.work) };
 }
@@ -695,14 +673,10 @@ export class RequestStore {
     if (!hasList(this.database)) return [];
     return this.database
       .query<RequestRow, []>(`
-        SELECT ${ROW} FROM requests WHERE is_verified = 1 AND (request_id IN (
+        SELECT ${ROW} FROM requests WHERE is_verified = 1 AND request_id IN (
           SELECT event.request_id FROM (${GOING_ON}) work CROSS JOIN request_events event
             ON event.ref_kind = work.kind AND event.ref_id = work.id AND event.type = 'work'
-        ) OR NOT EXISTS (
-          -- Nothing has begun for it yet.
-          SELECT 1 FROM request_events event
-          WHERE event.request_id = requests.request_id AND event.type = 'work'
-        ) OR (to_make IS NOT NULL AND NOT ${HAS_MADE("requests.request_id", "to_make")})) ORDER BY created_at, rowid
+        ) ORDER BY created_at, rowid
       `)
       .all()
       .map((row) => this.#entry(row, live))
@@ -759,7 +733,7 @@ export class RequestStore {
   wordsOf({ id }: Pick<RequestEntry, "id">): string | undefined {
     const row = this.database
       .query<{ words: string | null }, [string]>(`
-        SELECT coalesce(request, (
+        SELECT coalesce((
           SELECT task.instruction FROM request_events work JOIN task_dispatches task
             ON task.task_id = work.ref_id AND task.session_id = work.ref_session
           WHERE work.request_id = requests.request_id AND work.type = 'work'
@@ -810,12 +784,6 @@ export class RequestStore {
         GROUP BY ref_kind, ref_id, place ORDER BY min(seq)
       `)
       .all(row.id);
-    const gotIt = this.database
-      .query<NonNullable<RequestEntry["gotIt"]>, [string]>(`
-        SELECT ref_id AS reading, turn, created_at AS at FROM request_events
-        WHERE request_id = ? AND type = 'got_it' ORDER BY seq DESC LIMIT 1
-      `)
-      .get(row.id);
     const turns = this.database
       .query<{ id: string }, [string]>(`
         SELECT ref_id AS id FROM request_events
@@ -835,7 +803,6 @@ export class RequestStore {
             ? this.#rule(id)
             : this.#reminder(id),
       ),
-      ...(gotIt && { gotIt }),
     };
   }
 

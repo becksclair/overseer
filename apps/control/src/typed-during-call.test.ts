@@ -994,14 +994,14 @@ async function shared() {
   const all = await onCall();
   const release = await all.working("ferns");
   const id = all.callsTask();
-  alsoRequest(all.ledger, "tickets", "Order the ferry tickets", [
+  const tickets = await alsoRequest(all, "Order the ferry tickets", [
     { kind: "task", id, sessionId: MAC },
   ]);
   const ferns = entryOf(all, id).id;
   const states = () =>
-    ["tickets", ferns].map((entry) => all.ledger.requests.get(entry)!.state) as unknown[];
+    [tickets, ferns].map((entry) => all.ledger.requests.get(entry)!.state) as unknown[];
   expect(states()).toEqual(["working", "working"]);
-  return { ...all, release, ferns, states };
+  return { ...all, release, tickets, ferns, states };
 }
 
 /** A helper of the call has saved a draft, and the work goes on. */
@@ -1077,7 +1077,7 @@ describe("one of several open requests", () => {
     const all = await shared();
     all.work.follow([working("cactus"), { says: "The ferns are noted." }]);
     const requests = await all.typeAndWait("drop", "Forget the ferry", [
-      [stopRequestTool.name, { request_id: "tickets" }],
+      [stopRequestTool.name, { request_id: all.tickets }],
       { says: "Dropped." },
     ]);
     expect(resultOf(requests.at(-1)!)).toContain('"status":"dropped"');
@@ -1086,7 +1086,7 @@ describe("one of several open requests", () => {
 
     // What it starts from now on is only for the other one.
     await until(() => all.helpers().length === 2);
-    expect(all.ledger.requests.get("tickets")!.work).toHaveLength(1);
+    expect(all.ledger.requests.get(all.tickets)!.work).toHaveLength(2);
     expect(all.ledger.requests.get(all.ferns)!.work).toHaveLength(3);
     all.release();
     await until(() => all.heard().includes("completed"));
@@ -1102,15 +1102,15 @@ describe("one of several open requests", () => {
     const release = all.work.holdWorkers();
     await all.typeAndWait("ferns", "Note the ferns", [note("ferns"), { says: "On it." }]);
     const [helper] = all.helpers();
-    alsoRequest(all.ledger, "tickets", "Order the ferry tickets", [
+    const tickets = await alsoRequest(all, "Order the ferry tickets", [
       { kind: "task", id: "task-ferns", sessionId: MAC },
       { kind: "helper", id: helper!.id },
     ]);
     const states = () =>
-      ["tickets", entryOf(all, "task-ferns").id].map((id) => all.ledger.requests.get(id)!.state);
+      [tickets, entryOf(all, "task-ferns").id].map((id) => all.ledger.requests.get(id)!.state);
     expect(states()).toEqual(["working", "working"]);
     const requests = await all.typeAndWait("drop", "Forget the ferry", [
-      [stopRequestTool.name, { request_id: "tickets" }],
+      [stopRequestTool.name, { request_id: tickets }],
       { says: "Dropped." },
     ]);
     expect(resultOf(requests.at(-1)!)).toContain('"status":"dropped"');
@@ -1152,7 +1152,7 @@ describe("one of several open requests", () => {
     const all = await shared();
     all.work.follow([{ says: "All noted." }]);
     const requests = await all.typeAndWait("change", "For three people", [
-      [changeRequestTool.name, { request_id: "tickets" }],
+      [changeRequestTool.name, { request_id: all.tickets }],
       { says: "Passed on." },
     ]);
     expect(resultOf(requests.at(-1)!)).toContain('"status":"added"');
@@ -1169,7 +1169,7 @@ describe("one of several open requests", () => {
     const all = await shared();
     all.work.follow([working("cactus"), { says: "The ferns are noted." }]);
     await all.typeAndWait("drop", "Forget the ferry", [
-      [stopRequestTool.name, { request_id: "tickets" }],
+      [stopRequestTool.name, { request_id: all.tickets }],
       { says: "Dropped." },
     ]);
     // Until these are let go, the work of the call goes on.
@@ -1279,14 +1279,12 @@ const addWork = ({ database }: Ledger, request: string, work: Work) =>
       new Date().toISOString(),
     ],
   );
-/** Lets work be for a second request, as Kate finds when she reads two of them in one turn. */
-function alsoRequest(ledger: Ledger, id: string, words: string, works: Work[]) {
-  ledger.database.run(
-    `INSERT INTO requests (request_id, session_id, line, is_verified, request, created_at)
-     VALUES (?, ?, 'call', 1, ?, ?)`,
-    [id, MAC, words, new Date().toISOString()],
-  );
-  for (const work of works) addWork(ledger, id, work);
+/** Something else that they ask for in the chat, with work that is for it too. */
+async function alsoRequest(all: Awaited<ReturnType<typeof onCall>>, words: string, works: Work[]) {
+  await all.typeAndWait("also", words, [{ says: "On it." }]);
+  const { id } = entryOf(all, "task-also");
+  for (const work of works) addWork(all.ledger, id, work);
+  return id;
 }
 /** Words as they stand in a request that was sent as JSON. */
 const asSent = (words: string) => JSON.stringify(words).slice(1, -1);
