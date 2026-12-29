@@ -231,9 +231,13 @@ test.each([false, true])(
   },
 );
 
-test.each(["inbound", "outbound"] as const)(
-  "work of one call ends for the owner while the next call is up (%s)",
-  async (callDirection) => {
+test.each([
+  ["inbound", "works on it"],
+  ["outbound", "works on it"],
+  ["inbound", "gets a thread for it"],
+] as const)(
+  "work of one call ends for the owner if the next call (%s) begins while she %s",
+  async (callDirection, moment) => {
     const realtime = new FakePhoneLines();
     const work = await startTypedWork({ openAiRealtime: realtime });
     const { runtime, ledger, requests, follow, keepBusy } = work;
@@ -264,17 +268,31 @@ test.each(["inbound", "outbound"] as const)(
       return outcomes(ledger, "caller").find(({ taskId }) => taskId === asked?.taskId)?.type;
     };
     let release: (() => void) | undefined;
-    follow([
-      () => {
-        release = keepBusy();
-        return ["list_reminders"];
-      },
-      { says: "The code is found." },
-    ]);
+    const found = { says: "The code is found." };
+    if (moment === "works on it")
+      follow([
+        () => {
+          release = keepBusy();
+          return ["list_reminders"];
+        },
+        found,
+      ]);
+    else {
+      follow([found]);
+      const { create } = BrainOperatorManager.prototype;
+      const mayCreate = Promise.withResolvers<void>();
+      const created = spyOn(BrainOperatorManager.prototype, "create");
+      created.mockImplementation(async function (this: BrainOperatorManager, ...args) {
+        release = mayCreate.resolve;
+        await mayCreate.promise;
+        return create.apply(this, args);
+      });
+      onCleanup(() => created.mockRestore());
+    }
 
     const WANTED = "They want the code that they sent.";
     const first = await rings("start", "outbound");
-    await first.asks(WANTED);
+    const asked = first.asks(WANTED);
     await until(() => release !== undefined);
     await first.hangUp();
 
@@ -285,6 +303,7 @@ test.each(["inbound", "outbound"] as const)(
     else await expect(early).rejects.toThrow("already handling task");
     expect(ended(1, WANTED)).toBeUndefined();
     release!();
+    await asked;
     await until(() => ended(1, WANTED) !== undefined);
     expect(ended(1, WANTED)).toBe("TaskCompleted");
     expect(requests.every(({ text }) => !text.includes("at home"))).toBe(true);

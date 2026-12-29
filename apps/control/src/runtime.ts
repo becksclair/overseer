@@ -11671,9 +11671,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               expectedContextEpoch: binding.contextEpoch,
             };
             // One of the owner's own is kept: a caller's words are passed on and never go into it.
+            // The one of an earlier call can still be in the making, and nothing says then whose it is.
+            const isBeingMadeForCaller = () =>
+              !ledger.operatorBinding(sessionId) &&
+              runningIn(sessionId).some(({ commandId }) => ledger.isAskedByCaller(commandId));
             const earlierThread = recoveringMediaConnection
               ? recoveringMediaConnection.earlierThread
-              : resolvedSessionChannel === "phone_call" && ledger.isCallersThread(sessionId)
+              : resolvedSessionChannel === "phone_call" &&
+                  (ledger.isCallersThread(sessionId) || isBeingMadeForCaller())
                 ? binding.threadGeneration
                 : undefined;
             // A call that goes on keeps what it said from a camera or screen. A new one does not get
