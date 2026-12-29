@@ -152,7 +152,7 @@ async function shop(
           discard: async () => {},
         }
       : brain.manager,
-    model: { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] },
+    model: () => ({ instanceId: BRAIN_PROVIDER, model: brain.model, options: [] }),
     now: () => time,
     offers,
     rules: () => "Use metric units.",
@@ -322,7 +322,7 @@ test("an over-budget quote reaches the conversation and main phone once and the 
   const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
     objectiveBrain: {
       brain: brain.manager,
-      model: { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] },
+      model: () => ({ instanceId: BRAIN_PROVIDER, model: brain.model, options: [] }),
       web: () => ({ tools: [], invoke: async () => ({}) }),
     },
     onError: (error) => errors.push(error),

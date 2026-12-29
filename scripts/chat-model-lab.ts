@@ -6,7 +6,8 @@
  *   bun scripts/chat-model-lab.ts --refuse 429:enforced_spend_limit_reached "Hello"
  *   bun scripts/chat-model-lab.ts --no-key "Hello"
  *
- * `OVERSEER_CHAT_MODEL` and `OVERSEER_CHAT_EFFORT` choose as they do for the daemon. `--refuse`
+ * `OVERSEER_CHAT_MODEL` and `OVERSEER_CHAT_EFFORT` choose as they do for the daemon, among the Claude
+ * models. `--refuse`
  * makes the stand-in answer every request with that status, and error code if one follows it.
  */
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -25,6 +26,8 @@ const { values, positionals } = parseArgs({
   allowPositionals: true,
 });
 const model = chatModelFromEnvironment(process.env);
+if (model.instanceId !== "anthropic")
+  throw new Error("The stand-in answers for Claude models only");
 const standIn = startAnthropicFixture();
 if (values.refuse) {
   const [status, code] = values.refuse.split(":");

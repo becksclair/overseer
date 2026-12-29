@@ -111,7 +111,7 @@ function fixture(events?: FakeOperator["events"]) {
         discarded.push(operator.target.threadId);
       },
     },
-    model: OPERATOR_MODEL,
+    model: () => OPERATOR_MODEL,
     web: () => ({
       tools: [{ name: "send", description: "A write", inputSchema: z.object({}) }],
       async invoke() {

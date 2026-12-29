@@ -12,7 +12,14 @@ import type { CodingWorkerState } from "@overseer/t3-operator";
 import { until } from "@overseer/test-support";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { connect, daemonParts, onCleanup, outcomes, RecordingT3 } from "./brain-driver-daemon.ts";
+import {
+  connect,
+  daemonParts,
+  onCleanup,
+  outcomes,
+  RecordingT3,
+  recordsUsage,
+} from "./brain-driver-daemon.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
@@ -173,6 +180,7 @@ export async function startTypedWork(
       transcripts: ledger.brainTranscripts.transcripts,
       fireworksKeyFile: keyFile,
       fireworksTestBaseUrl: model.baseUrl,
+      onUsage: recordsUsage(ledger),
       describeSaves: (requests) => describeSaves(ledger.database, requests, clockIn("UTC")),
     });
     coordinator = new BrainSubagentCoordinator({
@@ -191,6 +199,7 @@ export async function startTypedWork(
       allowResults: (id) => runtime!.canHoldWorkerResults(id),
       readUpload: (id, upload) => runtime!.readUpload(id, upload),
     });
+    const other = { provider: FIREWORKS_PROVIDER, model: FIREWORKS_GLM_MODEL };
     const operators = new OperatorDrivers(
       new RecordingT3(),
       {
@@ -199,14 +208,20 @@ export async function startTypedWork(
         foreground: { provider: FIREWORKS_PROVIDER, model: FIREWORKS_BRAIN_MODEL },
         ...(chatLane.isOn && {
           chat: {
-            instanceId: FIREWORKS_PROVIDER,
-            model: FIREWORKS_BRAIN_MODEL,
-            options: [{ id: "reasoningEffort", value: "low" }],
+            starting: {
+              instanceId: FIREWORKS_PROVIDER,
+              model: FIREWORKS_BRAIN_MODEL,
+              options: [{ id: "reasoningEffort", value: "low" }],
+            },
+            effort: "low",
+            alternatives: () => [other],
           },
         }),
-        alternatives: () => [{ provider: FIREWORKS_PROVIDER, model: FIREWORKS_GLM_MODEL }],
+        alternatives: () => [other],
       },
       (id, generation) => ledger.operatorGenerationDriver(id, generation),
+      undefined,
+      () => ledger.defaultSettings().settings.operator.options,
     );
     const probe = operators.probeGeneration.bind(operators);
     operators.probeGeneration = async (id, generation) => {
@@ -412,6 +427,8 @@ export async function startTypedWork(
     helpWith: (does: typeof helper) => void (helper = does),
     stored,
     requests,
+    /** The model and effort of each request, in the order they came in. */
+    askedOf: () => model.requests.map((request) => [request.model, request.reasoningEffort]),
     /** Who asked the model, what was new to them, and what the script made of it, in that order. */
     exchange: () =>
       requests.map(({ text, tools, got }) => {

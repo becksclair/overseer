@@ -130,7 +130,7 @@ async function rehearse(scene: Scene, bridge: Browse) {
   const messages: string[] = [];
   const runner = brainObjectiveRunner({
     brain: brain.manager,
-    model: chatModelFromEnvironment(process.env),
+    model: () => chatModelFromEnvironment(process.env),
     rules: () => undefined,
     purchases,
     offers: (objective) => [

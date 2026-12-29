@@ -2452,6 +2452,7 @@ ipcMain.handle(
     if (includeBrain) {
       params.set("includeBrain", "1");
       params.set("brainChoices", "1");
+      params.set("chatChoices", "1");
     }
     const query = params.toString();
     return controlHttpRequest(`/v1/settings/capabilities${query ? `?${query}` : ""}`);
@@ -2497,9 +2498,11 @@ ipcMain.handle("connection-preference-set", async (_event, input) => {
   app.quit();
   return { available: true };
 });
-ipcMain.handle("settings-defaults-get", () => controlHttpRequest("/v1/settings/defaults"));
+ipcMain.handle("settings-defaults-get", () =>
+  controlHttpRequest("/v1/settings/defaults?chatChoices=1"),
+);
 ipcMain.handle("settings-defaults-patch", (_event, body) =>
-  controlHttpRequest("/v1/settings/defaults", {
+  controlHttpRequest("/v1/settings/defaults?chatChoices=1", {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),

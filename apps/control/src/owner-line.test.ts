@@ -3,7 +3,14 @@ import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { OpenAiLiveGateway } from "@overseer/provider-openai";
-import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
+import { FIREWORKS_BRAIN_MODEL, FIREWORKS_GLM_MODEL } from "@overseer/operator-contract";
+import {
+  type OperatorSettings,
+  PURCHASE_CARD_TOOL,
+  withBrainChoice,
+  withChatChoice,
+  withOperatorOption,
+} from "@overseer/protocol";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { working } from "./chat-lane-fixture.ts";
 import { exchange } from "./main-conversation-fixture.ts";
@@ -388,7 +395,7 @@ test("without a paired location the owner can still name a center", async () => 
   expect(calls).toEqual([center]);
 });
 
-async function whileDesktopCallWorks(call?: Awaited<ReturnType<typeof incoming>>) {
+async function whileDesktopCallWorks(call?: Awaited<ReturnType<typeof setup>>) {
   const active =
     call ??
     (await setup({
@@ -511,6 +518,64 @@ test("watch news is spoken only while the owner has the line unlocked", async ()
   await clock.pass(10_000);
   expect(inbox()).toEqual(["Locked", "Tide table"]);
 });
+
+for (const [which, change, brain, chat] of [
+  [
+    "the chat has another",
+    (at) => withChatChoice(at, FIREWORKS_GLM_MODEL, "high"),
+    [FIREWORKS_BRAIN_MODEL, "max"],
+    [FIREWORKS_GLM_MODEL, "high"],
+  ],
+  [
+    "the Brain has another",
+    (at) => withBrainChoice(at, FIREWORKS_GLM_MODEL, undefined),
+    [FIREWORKS_GLM_MODEL, "max"],
+    [FIREWORKS_BRAIN_MODEL, "low"],
+  ],
+] as [string, (operator: OperatorSettings) => OperatorSettings, string[], string[]][])
+  test(`what a phone call asks for beside a desktop call runs as the Brain while ${which}`, async () => {
+    const { work, ask, say, finished, hang, release } = await whileDesktopCallWorks(
+      await setup({
+        extra(ledger) {
+          const { revision, settings } = ledger.defaultSettings();
+          const operator = change(withOperatorOption(settings.operator, "reasoningEffort", "max"));
+          ledger.updateDefaultSettings(revision, { ...settings, operator });
+          return {};
+        },
+      }),
+    );
+    onCleanup(release);
+    /** The model and effort of the first request with these words. */
+    const ranOn = (words: string) =>
+      work.askedOf()[work.requests.findIndex(({ text }) => text.includes(words))];
+
+    await ask("Is the ferry late?", [{ says: "It is on time." }], work.followInChat);
+    await until(() => finished() === 1);
+    expect(ranOn("Is the ferry late?")).toEqual(brain);
+
+    // The thread that the call began is the chat's again.
+    await hang();
+    const typing = await work.owner(sessionId);
+    const type = async (words: string) => {
+      const [first] = await typing.say(crypto.randomUUID(), words, [], [{ says: "Yes." }]);
+      return first!.text;
+    };
+    expect(await type("And tomorrow?")).toContain("It is on time.");
+    expect(ranOn("And tomorrow?")).toEqual(chat);
+
+    // The next call borrows it, and gives it back.
+    await openCall(work.runtime, sessionId, typing.socket.epoch, line);
+    await say(passphrase);
+    await ask("Is there a bus?", [{ says: "At nine." }], work.followInChat);
+    await until(() => finished() === 3);
+    expect(ranOn("Is there a bus?")).toEqual(brain);
+    await openAiCall(work.runtime, "DELETE", {
+      sessionId,
+      connectionEpoch: typing.socket.epoch,
+    });
+    expect(await type("Thank you")).toContain("At nine.");
+    expect(ranOn("Thank you")).toEqual(chat);
+  });
 
 for (const tool of ["add_to_other_work", "stop_other_work"] as const)
   test(`a verified caller can use ${tool} during work on a desktop call`, async () => {

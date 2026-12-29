@@ -27,6 +27,7 @@ import {
   createPromiseJudge,
   createDecisionsClassifier,
   createOpenTurnJudge,
+  createPassphraseSpeller,
   createScreenJudge,
   createJobJudge,
   createNarrationJudge,
@@ -140,6 +141,7 @@ import {
   anthropicBrainKeyFromEnvironment,
   anthropicFromEnvironment,
   brainFromEnvironment,
+  chatFromEnvironment,
   chatLaneFromEnvironment,
   fireworksKeyFromEnvironment,
   fireworksServiceTierFromEnvironment,
@@ -489,10 +491,15 @@ async function startDaemon(
   // only why it failed.
   const chatLane = await chatLaneFromEnvironment(process.env);
   if (chatLane.problem)
-    console.error("Chat configuration", `The chat lane is off: ${chatLane.problem}`);
+    console.error(
+      "Chat configuration",
+      chatLane.canChoose
+        ? `The Brain's model answers typed chat until another one is picked in Settings: ${chatLane.problem}`
+        : `The chat lane is off: ${chatLane.problem}`,
+    );
   else if (chatLane.model) {
     const { model, options } = chatLane.model;
-    console.log(`The chat lane is on: ${model} at ${options![0]!.value} effort`);
+    console.log(`The chat lane is on and begins with ${model} at ${options[0]!.value} effort`);
   }
 
   const ledgerPath = await overseerLedgerPath(process.env, macAppOwned);
@@ -1065,9 +1072,9 @@ async function startDaemon(
     transcripts: ledger.routineTranscripts,
     owner: routineOwner,
   });
-  const operators = new OperatorDrivers(
+  const operators: OperatorDrivers = new OperatorDrivers(
     t3Operators,
-    { ...brain, chat: chatLane.model },
+    { ...brain, chat: chatFromEnvironment(process.env, chatLane) },
     (voiceSessionId, threadGeneration) =>
       ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
     (id, generation) => {
@@ -1075,9 +1082,14 @@ async function startDaemon(
         const current = ledger.operatorBinding(id, lane);
         if (current?.threadGeneration === generation) return current.providerId;
       }
-      // It has begun, but no request has been sent to it yet.
-      if (ledger.operatorGeneration(id, "chat")?.threadGeneration === generation)
-        return chatLane.model?.instanceId;
+      // It has begun, but no request has been sent to it yet. One from a call runs the Brain's model.
+      if (ledger.operatorGeneration(id, "chat")?.threadGeneration === generation) {
+        const first = ledger
+          .queuedTaskDispatches()
+          .find(({ sessionId, lane }) => sessionId === id && lane === "chat");
+        if (!first || !ledger.delegationForTask(id, first.taskId))
+          return operators.chatModel()?.instanceId;
+      }
       return businessCalls.model(id)?.instanceId;
     },
     savedOperatorOptions,
@@ -1169,6 +1181,13 @@ async function startDaemon(
   const toolIntentJudge = createToolIntentJudge(decisions);
   const liveDecisions = { ...decisions, fetch: checks.wrap() };
   const classifier = createDecisionsClassifier(liveDecisions);
+  // Outside the diagnostics, as it is given the passphrase.
+  void phoneLinePassphrase.keepSpellings(createPassphraseSpeller(liveDecisions), {
+    signal: shutdown.signal,
+    onError: checks.report((error) =>
+      console.error("Spellings of the phone line passphrase", errorMessage(error)),
+    ),
+  });
   const judgeToolIntent =
     process.env.OVERSEER_TOOL_INTENT_DECISIONS === "1" ? toolIntentJudge : undefined;
   if (judgeToolIntent)
@@ -1519,7 +1538,7 @@ async function startDaemon(
   };
   const unattended: import("./objective-runner.ts").ObjectiveBrain = {
     brain: brain.manager,
-    model: chatLane.model ?? defaultGeneralSubagentModel,
+    model: () => operators.chatModel() ?? defaultGeneralSubagentModel,
     web: (addresses, limit) => ownerWeb(undefined, addresses, limit),
     ...(!phoneToolsFixture && {
       search: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
