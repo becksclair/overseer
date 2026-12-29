@@ -4,6 +4,7 @@ import { until } from "@overseer/test-support";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
+import { stopRequestTool } from "./request-tools.ts";
 import { recordedSources } from "./source-labels.ts";
 import { T3ThreadWatcher } from "./t3-thread-watcher.ts";
 import { T3WatchStore } from "./t3-watch-store.ts";
@@ -300,6 +301,16 @@ test("the owner asks for a watch in the chat, and she finds the tools and the th
   expect(new T3WatchStore(ledger.database).list()).toMatchObject([
     { threadId: "harbour", once: true, state: expect.any(String) },
   ]);
+
+  // The request goes on after its answer, until the watch ends or the owner no longer wants it.
+  const [entry] = ledger.requests.of({ kind: "task", id: "task-watch", sessionId: "chat" });
+  expect(entry).toMatchObject({ state: "working", goingOn: [{ kind: "watch" }] });
+  const drop: Call[] = [[stopRequestTool.name, { request_id: entry!.id }]];
+  const [given, stopped] = await mac.say("drop", "Never mind the harbour map.", [], drop);
+  expect(given!.text).toContain(entry!.id);
+  expect(stopped!.text).toContain("stopped");
+  expect(new T3WatchStore(ledger.database).list()).toEqual([]);
+  expect(ledger.requests.get(entry!.id)!.state).toBe("stopped");
 });
 
 test("a goal reads the threads, watches and state of the daemon it runs on, and keeps them when it breaks off", async () => {

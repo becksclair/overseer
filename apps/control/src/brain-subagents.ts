@@ -1628,6 +1628,12 @@ export class BrainSubagentCoordinator {
     return Boolean(this.#live.get(agentId)?.awaitingApproval.size);
   }
 
+  /** The same, or whether its card first has to come up, behind another one. */
+  hasOpenCard(agentId: string): boolean {
+    const live = this.#live.get(agentId);
+    return live !== undefined && callsOnCards(live).length > 0;
+  }
+
   /** What a worker is at now, and the request that gave it that, if known. */
   jobOf(
     agentId: string,
@@ -1638,14 +1644,6 @@ export class BrainSubagentCoordinator {
     return live?.activeRun && live.jobId !== undefined
       ? { id: live.jobId, taskId: live.taskId, isStopping: this.#stoppedRuns.has(live.activeRun) }
       : undefined;
-  }
-
-  /** The worker that is at this now, by the ID that `jobOf` gives. */
-  workerAt(jobId: string): { agentId: string; sessionId: string } | undefined {
-    if (this.results.pendingLookups(jobId).length)
-      return { agentId: jobId, sessionId: this.#options.store.get(jobId)!.voiceSessionId };
-    const live = [...this.#live.values()].find((entry) => entry.jobId === jobId);
-    return live?.activeRun && { agentId: live.agentId, sessionId: live.voiceSessionId };
   }
 
   /** Resolves once no worker is at work for this request any more. */

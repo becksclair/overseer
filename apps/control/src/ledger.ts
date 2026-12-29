@@ -191,6 +191,7 @@ import {
   restorePhoneLineSettings,
   writePhoneLineSettings,
 } from "./phone-line-settings.ts";
+import { createT3Watches } from "./t3-watch-store.ts";
 import { migrateWatchRules } from "./watch-rule-store.ts";
 import { migrateJobAlerts } from "./job-alerts.ts";
 import { forgetPhoneContacts, migratePhoneContacts } from "./phone-contacts.ts";
@@ -1295,6 +1296,7 @@ export class Ledger {
       throw error;
     }
     createCodingStarts(this.database);
+    createT3Watches(this.database);
     this.addSteerColumn();
     migrateOwnWriting(this.database);
     markOutsideRecaps(this.database);
