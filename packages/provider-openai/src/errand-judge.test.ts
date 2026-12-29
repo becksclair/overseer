@@ -533,12 +533,12 @@ test("an answer that only she said is not the venue's, whatever it said before",
   });
 });
 
-test("a requested fact is found in a venue turn, and a price by weight has no basis to multiply", async () => {
+test("a requested fact is found in a venue turn", async () => {
   const questions: { name: string; choices: { value: string }[] }[] = [];
   const answers: Record<string, { choice: string; confidence: number }> = {
     outcome: { choice: "answered", confidence: 0.99 },
     evidence: { choice: "turn_0", confidence: 1 },
-    quote: { choice: "price_0", confidence: 1 },
+    stated_price: { choice: "turn_0", confidence: 0.9 },
     stated_etaOrTime: { choice: "turn_1", confidence: 0.9 },
     stated_partNumber: { choice: "none", confidence: 0.9 },
   };
@@ -553,17 +553,16 @@ test("a requested fact is found in a venue turn, and a price by weight has no ba
   })({
     goal: "Chiedi quanto costa la bistecca e quando è pronta",
     partySize: 2,
-    prices: [{ turn: 0, value: "55 euro per kilo", byWeight: true }],
-    statedFields: ["etaOrTime", "partNumber"],
+    prices: [],
+    statedFields: ["price", "etaOrTime", "partNumber"],
     turns: [
       { speaker: "venue", text: "Cinquantacinque euro al chilo." },
       { speaker: "venue", text: "È pronta alle cinque." },
     ],
   });
-  const quote = questions.find(({ name }) => name === "quote")!;
-  expect(quote.choices.map(({ value }) => value)).toEqual(["none", "price_0"]);
-  expect(review).toMatchObject({ verdict: "answered", stated: { etaOrTime: 1 } });
-  expect(review).not.toHaveProperty("priceBasis");
+  expect(questions.map(({ name }) => name)).not.toContain("quote");
+  expect(review).toMatchObject({ verdict: "answered", stated: { price: 0, etaOrTime: 1 } });
+  expect(review).not.toHaveProperty("price");
   expect(review?.stated).not.toHaveProperty("partNumber");
 });
 
@@ -602,6 +601,15 @@ test("the wait for a call back is chosen by the review, and only where it is ask
     await reviewOfCallback(true, "two_hours", 0.3),
   ])
     expect(result).not.toHaveProperty("callbackWithin");
+  // From just after midnight to the last minute of the range.
+  for (const [choice, hours] of [
+    ["today", 24],
+    ["tomorrow", 48],
+    ["week", 8 * 24],
+    ["month", 32 * 24],
+    ["later", 366 * 24],
+  ] as const)
+    expect((await reviewOfCallback(true, choice)).result?.callbackWithin).toBe(hours * 60);
   const { asked, result } = await reviewOfCallback(false);
   expect(asked).toBe(false);
   expect(result).not.toHaveProperty("callbackWithin");

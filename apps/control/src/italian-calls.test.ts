@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { applyPublicPersonaSurname, loadBundledPersonas } from "@overseer/personas";
 import { settingsCapabilitiesSchema } from "@overseer/protocol";
-import { italianAmounts } from "./italian-speech.ts";
 import {
   extractVenuePhoneNumber,
   inferLanguageFromPhoneNumber,
@@ -11,6 +10,7 @@ import {
 import { buildExternalPublicPhoneInstructions } from "./phone-call-prompt.ts";
 import {
   extractSpeakerAttributedOutcome,
+  mergeAcceptedTerms,
   quoteCandidates,
   statedFields,
   type PhoneOutcomeExtractionContext,
@@ -87,20 +87,26 @@ describe("Italian numbers", () => {
   test("a number is only read when it is certain where it ends", () => {
     for (const [text, number] of [
       ["+39 055 1234567 09.00-18.00", "+390551234567"],
-      ["+39 055 123456 9-13 15-19", "+39055123456"],
-      ["+39 055 12345 10-13 15-19", "+3905512345"],
-      ["+39 055 123456 24 ore su 24", "+39055123456"],
-      ["+39 055 123456 24/7", "+39055123456"],
+      ["+39 055 1234567 24 ore su 24", "+390551234567"],
       ["+39 055 1234567 12/01/2027", "+390551234567"],
+      ["+39 055 123 45 67, ore 9-18", "+390551234567"],
+      ["+39 055 123456 24/7", "+39055123456"],
+      ["+39 055 123456 50122 Firenze", "+39055123456"],
       ["+39 333 1234567 055 1234567", "+393331234567"],
+      ["+39 333 123 45 67 ore 9-18", "+393331234567"],
       ["055 1234567 333 1234567", "+390551234567"],
       ["+39 (055) 1234567", "+390551234567"],
       ["+39 055/1234567", "+390551234567"],
       ["Numero verde 800 000 000", "+39800000000"],
+      // Hours, counts and extensions that could be the end of the number.
+      ["+39 055 123 45 67 ore 9-18", undefined],
+      ["+39 055 12345 09 — 18", undefined],
+      ["+39 055 12345 24 camere", undefined],
+      ["+39 055 12345 10-13 15-19", undefined],
+      ["+39 055 12 34 56 78", undefined],
       ["+39 055 123456 3 piani", undefined],
-      ["+39 055 123456 50122 Firenze", undefined],
-      ["+39 055 1234567/8", undefined],
       ["+39 333 1234", undefined],
+      ["0034 91 2345 678", undefined],
       ["Ordine 055-2026-12-29", undefined],
     ] as const)
       expect([text, find(text)]).toEqual([text, number]);
@@ -145,25 +151,6 @@ test("she is told about her call in Italian, without Marta's or Kate's rules", (
 });
 
 describe("what an Italian venue said", () => {
-  test("amounts are read with what they are for", () => {
-    for (const [said, amount] of [
-      ["sono ventiquattro e cinquanta a testa", "24,50 euro per person"],
-      ["la bistecca viene cinquantacinque euro al chilo", "55 euro per kilo"],
-      ["il tartufo fa sei euro all'etto", "6 euro per 100 g"],
-      ["sei euro l'etto", "6 euro per 100 g"],
-      ["cinquantacinque euro per chilo", "55 euro per kilo"],
-      ["centoventi euro in tutto", "120 euro"],
-      ["milleduecento euro in tutto", "1200 euro"],
-      ["duemila e cinquanta euro", "2050 euro"],
-      ["mille euro e cinquanta", "1000,50 euro"],
-      ["Grazie mille, sono venti euro", "Grazie mille, sono 20 euro"],
-      ["quarantacinque euro e cinquanta per il menù", "45,50 euro"],
-      ["quarantacinque euro e due coperti inclusi", "45 euro e 2 coperti"],
-      ["quarantacinque euro e dieci minuti di attesa", "45 euro e 10 minuti"],
-    ] as const)
-      expect(italianAmounts(said)).toContain(amount);
-  });
-
   const context: PhoneOutcomeExtractionContext = {
     errandId: "errand_it",
     venueName: "Osteria della Civetta",
@@ -195,12 +182,6 @@ describe("what an Italian venue said", () => {
         review: {
           evidence: 0,
           commitment: "none",
-          price:
-            quoteCandidates(
-              said.map((text) => ({ speaker: "venue", text })),
-              mandate,
-              "it-IT",
-            )[0] ?? null,
           ...review,
         } as Review,
       },
@@ -211,26 +192,56 @@ describe("what an Italian venue said", () => {
   test("a price with the notice the review found is a whole answer", () => {
     const outcome = outcomeOf([quote], {
       verdict: "answered",
-      priceBasis: "each",
+      stated: { price: 0 },
       conditions: { minimum: null, notice: { turn: 0, value: `e ${notice}` } },
     });
     expect(outcome.classification).toBe("confirmed");
     expect(outcome.missingAnswers).toEqual([]);
-    expect(outcome.notes).toContain("€92 for 2");
-    expect(outcome.notes).toContain(notice);
+    expect(outcome.notes).toContain(quote);
+  });
+
+  test("a price reaches the owner in the venue's words, and never as a figure of ours", () => {
+    for (const said of [
+      "Di solito costa tra venti e trenta euro a persona.",
+      "Di solito costa tra 20 e 30 euro a persona.",
+      "Il menù viene trenta euro e dieci per il vino.",
+      "Per tre notti la camera costa 100 euro a notte.",
+      "La bistecca viene 55 euro al chilo.",
+      "Sono 45 euro a testa, bevande escluse e coperto di 3 euro a persona.",
+    ]) {
+      const turns = [{ speaker: "venue", text: said }] as const;
+      expect(quoteCandidates(turns, context.mandate, "it-IT")).toEqual([]);
+      for (const [verdict, action] of [
+        ["answered", "information"],
+        ["partial", "information"],
+        ["agreed", "transaction"],
+      ] as const) {
+        const outcome = outcomeOf(
+          [said, "Confermato."],
+          { verdict, stated: { price: 0 }, ...(verdict === "agreed" && { commitment: "made" }) },
+          { action, partySize: 2, requested: ["price"] },
+        );
+        expect(outcome.missingAnswers).toEqual([]);
+        expect(outcome.price).toBeUndefined();
+        expect(outcome.acceptedTermsSummary).toBeUndefined();
+        expect(mergeAcceptedTerms(null, outcome).summary).toBeUndefined();
+        expect(outcome.notes).toContain(said);
+        expect(outcome.notes).not.toMatch(/€|total/u);
+      }
+    }
   });
 
   test("a requested fact that the review did not find stays missing", () => {
     const outcome = outcomeOf(["Quarantasei euro a testa."], {
       verdict: "answered",
-      priceBasis: "each",
+      stated: { price: 0 },
       conditions: { minimum: null, notice: null },
     });
     expect(outcome.classification).toBe("partial");
     expect(outcome.missingAnswers).toEqual(["advance notice"]);
     const part = outcomeOf(
       ["Confermato, venga giovedì alle cinque.", "Il codice del pezzo non glielo so dire."],
-      { verdict: "agreed", commitment: "made", price: null, stated: { date: 0, etaOrTime: 0 } },
+      { verdict: "agreed", commitment: "made", stated: { date: 0, etaOrTime: 0 } },
       { action: "transaction", requested: ["date", "etaOrTime", "partNumber"] },
     );
     expect(part.missingAnswers).toEqual(["part number"]);
@@ -240,7 +251,7 @@ describe("what an Italian venue said", () => {
   test("an old part number is not reported, whether or not the new one was given", () => {
     const mandate = { action: "transaction", requested: ["partNumber"] } as const;
     const said = "Prima era SKU AB123, adesso è CD456.";
-    const settled = { verdict: "agreed", commitment: "made", price: null } as const;
+    const settled = { verdict: "agreed", commitment: "made" } as const;
     const found = outcomeOf(
       [said],
       { ...settled, stated: { partNumber: 0 } },
@@ -257,22 +268,6 @@ describe("what an Italian venue said", () => {
     expect(missing.missingAnswers).toEqual(["part number"]);
   });
 
-  test("a cover charge named with the price reaches the owner", () => {
-    const said = "Quarantacinque euro a testa, bevande escluse e coperto di tre euro a persona.";
-    for (const verdict of ["answered", "partial"] as const)
-      expect(
-        outcomeOf(
-          [said],
-          { verdict, priceBasis: "each" },
-          {
-            action: "information",
-            partySize: 2,
-            requested: ["price"],
-          },
-        ).notes,
-      ).toContain(said);
-  });
-
   test("a day and a time given in another turn reach the owner in the venue's words", () => {
     const outcome = outcomeOf(
       ["Giovedì alle cinque è pronto.", "Allora siamo d'accordo."],
@@ -280,7 +275,6 @@ describe("what an Italian venue said", () => {
         verdict: "agreed",
         commitment: "made",
         evidence: 1,
-        price: null,
         stated: { date: 0, etaOrTime: 0 },
       },
       { action: "transaction", requested: ["date", "etaOrTime"] },
@@ -302,7 +296,7 @@ describe("what an Italian venue said", () => {
     for (const verdict of ["partial", "callback", "changed", "declined", "answered"] as const) {
       const { notes } = outcomeOf(
         said,
-        { verdict, evidence: 4, price: null, stated: { date: 0, partNumber: 0 } },
+        { verdict, evidence: 4, stated: { date: 0, partNumber: 0 } },
         { action: "status", requested: ["date", "price", "partNumber"] },
       );
       expect(notes).toContain(day);
@@ -314,7 +308,6 @@ describe("what an Italian venue said", () => {
   const awaited = (callbackWithin?: number) =>
     outcomeOf(["Il codice è 4702. La richiamo tra venti minuti."], {
       verdict: "callback",
-      price: null,
       ...(callbackWithin ? { callbackWithin } : {}),
     });
 
@@ -331,22 +324,11 @@ describe("what an Italian venue said", () => {
     expect(awaited().callbackWindowText).toBeUndefined();
   });
 
-  test("a price by weight is never multiplied by the party", () => {
-    for (const priceBasis of ["each", "total", undefined] as const) {
-      const { notes } = outcomeOf(
-        ["La bistecca viene cinquantacinque euro al chilo."],
-        { verdict: "answered", priceBasis },
-        { action: "information", partySize: 2, requested: ["price"] },
-      );
-      expect(notes).toContain("55 euro per kilo");
-      expect(notes).not.toMatch(/110|per person|for 2/u);
-    }
-  });
-
   test("the review looks for what no pattern finds in Italian", () => {
     const mandate = { action: "status", requested: ["date", "price", "partNumber"] } as const;
     expect(statedFields({ ...mandate, requested: [...mandate.requested] }, "it-IT")).toEqual([
       "date",
+      "price",
       "partNumber",
     ]);
     expect(statedFields({ ...mandate, requested: [...mandate.requested] }, "es-ES")).toEqual([]);

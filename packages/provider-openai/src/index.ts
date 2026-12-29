@@ -127,11 +127,11 @@ import {
   isOutOfCredits,
 } from "./live-session-rate-limit.ts";
 import { type CodeEar, codesIn } from "./code-ear.ts";
-import { dictatedDigits, italianNumbers, readableSigns } from "./italian-signs.ts";
+import { dictatedDigits, readableSigns } from "./italian-signs.ts";
 import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 export { createCodeEar, writtenCodes } from "./code-ear.ts";
 export { createPassphraseSpeller } from "./passphrase-speller.ts";
-export { dictatedDigits, italianNumbers, readableSigns, withMarkedCodes, withSpokenCodes };
+export { dictatedDigits, readableSigns, withMarkedCodes, withSpokenCodes };
 export { partsOf };
 export type { HeardState, LookKind, NoteToHer, StoredAnswer };
 export { LiveCreditsExhausted, LiveSessionRateLimit, liveSessionRefusal, isOutOfCredits };

@@ -4720,8 +4720,6 @@ type ErrandPrice = {
   value: string;
   segment?: string;
   readbackTurn?: number;
-  /** For a kilo, say. What that comes to for the party is anyone's guess. */
-  byWeight?: true;
 };
 type Condition = { excerpt?: string; turn: number; value: string; kind: "minimum" | "notice" };
 /**
@@ -4733,12 +4731,14 @@ const STATED = {
   date: "the day or date of what was asked about or agreed",
   etaOrTime: "the time of what was asked about or agreed, such as when to come or when it is ready",
   partNumber: "the part or model number that was asked for",
+  price: "the price of what was asked for",
 };
 export type StatedField = keyof typeof STATED;
 
 /**
- * How long until a promised call back, as ranges a reader can place without arithmetic. Each ends in
- * the most minutes it can take, so that nobody is rung before the time the venue gave.
+ * How long until a promised call back, as ranges a reader can place without arithmetic. Each comes
+ * with the most minutes it can take, whatever the hour of the call, so that nobody is rung before the
+ * time the venue gave.
  */
 const CALLBACK_WAITS = {
   quarter: [15, "In a quarter of an hour or less, or in a moment"],
@@ -4746,10 +4746,11 @@ const CALLBACK_WAITS = {
   hour: [60, "In more than half an hour, up to one hour"],
   two_hours: [120, "In more than one hour, up to two hours"],
   four_hours: [240, "In more than two hours, up to four hours"],
-  today: [720, "Later today, at a clock time or part of the day, or in more than four hours"],
-  tomorrow: [2_160, "Tomorrow, at any time"],
-  week: [10_080, "On a later day, within a week"],
-  later: [20_160, "More than a week from now"],
+  today: [1_440, "Later today, at a clock time or part of the day, or in more than four hours"],
+  tomorrow: [2_880, "Tomorrow, at any time"],
+  week: [11_520, "On a later day, within a week"],
+  month: [46_080, "In more than a week, up to a month"],
+  later: [527_040, "In more than a month"],
 } as const;
 
 export type ErrandReview = {
@@ -4854,7 +4855,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       // Bind the basis to the exact candidate in one choice. Independent
       // questions can confuse a quoted total with a different unit rate.
       const quoteOptions = prices?.flatMap((price, index) => {
-        const bases = partySize && !price.byWeight ? (["each", "total"] as const) : [undefined];
+        const bases = partySize ? (["each", "total"] as const) : [undefined];
         return bases.map((basis) => ({
           price,
           basis,

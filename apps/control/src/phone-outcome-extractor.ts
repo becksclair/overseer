@@ -11,7 +11,6 @@ import type {
   SpeakerAttributedFactField,
 } from "@overseer/protocol";
 import { readableSigns, writtenCodes, type StatedField } from "@overseer/provider-openai";
-import { italianAmounts } from "./italian-speech.ts";
 import { parseLocalizedEurAmount } from "./phone-errand-policy.ts";
 import type { NowFollowupSection } from "./now-followup-tool.ts";
 
@@ -286,12 +285,10 @@ const PRICE_NUM_SRC =
   "(?:\\d{1,3}(?:\\.\\d{3})+(?:,\\d{1,2})?|\\d{1,3}(?:,\\d{3})+(?:\\.\\d{1,2})?|\\d{1,7}(?:[.,]\\d{1,2})?)";
 
 const PRICE_RE = new RegExp(
-  `(?:[€£$]\\s*${PRICE_NUM_SRC}(?![.,]?\\d)|(?<![\\d.,])${PRICE_NUM_SRC}(?![.,]?\\d)\\s*(?:€|£|\\$|euros?|eur\\b|pounds?|gbp\\b|dollars?|usd\\b))(?:\\s+(?:por (?:persona|comensal|cabeza)|per person|per kilo|per 100 g))?`,
+  `(?:[€£$]\\s*${PRICE_NUM_SRC}(?![.,]?\\d)|(?<![\\d.,])${PRICE_NUM_SRC}(?![.,]?\\d)\\s*(?:€|£|\\$|euros?|eur\\b|pounds?|gbp\\b|dollars?|usd\\b))(?:\\s+(?:por (?:persona|comensal|cabeza)|per person))?`,
   "giu",
 );
 
-/** A price by weight says nothing about the bill. */
-const weightPrice = / per (?:kilo|100 g)$/iu;
 const unitPrice = / (?:por (?:persona|comensal|cabeza)|per person)$/iu;
 const minimumDiners =
   /\bm[ií]nimo(?: de| son| es de| para)? (\d+|dos|tres|cuatro|cinco|seis)(?: (?:personas?|comensales|raciones)\b|(?=$|[,.:;?!]| (?:y|para|en|de marisco)\b))/iu;
@@ -312,10 +309,6 @@ function euroCents(price: string) {
   return Number.isSafeInteger(cents) ? cents : undefined;
 }
 
-/** Notes to the owner are in Spanish or English, so those about an Italian call are in English. */
-const inSpanish = ({ language }: Pick<PhoneOutcomeExtractionContext, "language">) =>
-  language === undefined || language === "es-ES";
-
 function groupPriceNotes(
   context: PhoneOutcomeExtractionContext,
   price: string,
@@ -331,9 +324,9 @@ function groupPriceNotes(
       ? /^[^\d.,;:!?]*\bdesde (\d+) raciones[.]?$/u.exec(normalized)?.[1]
       : undefined;
   const min = normalized ? Number(portions ?? minimumDiners.exec(normalized)?.[1]) : undefined;
-  const spanish = inSpanish(context);
+  const spanish = context.language !== "en";
   const clauses = [
-    people && context.review?.priceBasis === "total" && !weightPrice.test(price)
+    people && context.review?.priceBasis === "total"
       ? price + (spanish ? " en total para " : " total for ") + people
       : price,
   ];
@@ -647,22 +640,20 @@ function amountsInSegment(segment: string, previousPrice?: string) {
   );
 }
 
-type QuoteCandidate = {
-  byWeight?: true;
-  turn: number;
-  value: string;
-  segment: string;
-  readbackTurn?: number;
-};
+type QuoteCandidate = { turn: number; value: string; segment: string; readbackTurn?: number };
 
+/**
+ * The prices the venue named, for the review to choose from. None on an Italian call: "tra venti e
+ * trenta euro" and "trenta euro e dieci" read alike to a pattern, so there the review names the turn
+ * with the price and the owner gets the venue's words.
+ */
 export function quoteCandidates(
   turns: readonly Pick<TranscriptTurn, "speaker" | "text">[],
   mandate?: PhoneErrandMandate,
   language?: CallLanguage,
 ) {
-  if (language === "it-IT")
-    turns = turns.map(({ speaker, text }) => ({ speaker, text: italianAmounts(text) }));
   const prices: QuoteCandidate[] = [];
+  if (language === "it-IT") return prices;
   const readbacks =
     mandate?.action === "information" && mandate.requested?.includes("price")
       ? turns.flatMap(({ speaker, text }, readbackTurn) =>
@@ -681,8 +672,7 @@ export function quoteCandidates(
         segment,
         prices.findLast((p) => p.readbackTurn === undefined)?.value,
       );
-      for (const value of explicit)
-        prices.push({ turn, value, segment, ...(weightPrice.test(value) && { byWeight: true }) });
+      for (const value of explicit) prices.push({ turn, value, segment });
       if (
         !readbacks.length ||
         explicit.length ||
@@ -713,7 +703,8 @@ export const statedFields = (
 ): StatedField[] =>
   language === "it-IT"
     ? (mandate?.requested ?? []).filter(
-        (field) => field === "date" || field === "etaOrTime" || field === "partNumber",
+        (field) =>
+          field === "date" || field === "etaOrTime" || field === "partNumber" || field === "price",
       )
     : [];
 
@@ -1021,9 +1012,9 @@ export function extractSpeakerAttributedOutcome(
       rawFacts.push(...appointmentUpdate(appointmentFragment(turns, turn)));
     }
     // The patterns for these know no Italian. A stray match is no answer, and could be an old one.
-    if (context.language === "it-IT")
+    if (isItalian)
       for (let i = rawFacts.length - 1; i >= 0; i--)
-        if (["date", "eta_or_time", "part_number"].includes(rawFacts[i]!.field))
+        if (["date", "eta_or_time", "part_number", "price"].includes(rawFacts[i]!.field))
           rawFacts.splice(i, 1);
 
     if (turn.speaker === "assistant") {
@@ -1075,9 +1066,8 @@ export function extractSpeakerAttributedOutcome(
         item.field === "price" &&
         accepted &&
         review?.priceBasis === "each" &&
-        !weightPrice.test(item.value) &&
         !unitPrice.test(item.value)
-          ? item.value + (inSpanish(context) ? " por persona" : " per person")
+          ? item.value + (context.language === "en" ? " per person" : " por persona")
           : item.value;
       const prevNorm = lastAcceptedValueByField.get(item.field);
       const nextNorm = normalizeFactValue(value);
@@ -1255,7 +1245,7 @@ export function extractSpeakerAttributedOutcome(
   if (etaFact) summaryParts.push(etaFact.value);
   if (priceFact)
     summaryParts.push(
-      groupEnquiry || unitPrice.test(priceFact.value) || weightPrice.test(priceFact.value)
+      groupEnquiry || unitPrice.test(priceFact.value)
         ? priceFact.value
         : "total " + priceFact.value,
     );
@@ -1383,7 +1373,6 @@ export function extractSpeakerAttributedOutcome(
       ? [
           ...new Set([
             ...(evidence ? [evidence.turnIndex] : []),
-            ...(selectedPrice ? [selectedPrice.turn] : []),
             ...(review?.supportingTurns ?? []),
             ...selectedConditions.map((condition) => condition.turn),
             ...statedTurns,
@@ -1457,14 +1446,14 @@ export function extractSpeakerAttributedOutcome(
       const statement = turns[i];
       if (statement?.speaker === "venue" && verdict === "answered")
         notesParts.push(
-          inSpanish(context)
+          context.language !== "en"
             ? "El local dijo: «" + statement.text + "»"
             : "Venue: “" + statement.text + "”",
         );
     }
-    if ((notesParts.length > 1 || reliedOn.length) && verdict === "answered")
+    if (notesParts.length > 1 && verdict === "answered")
       notesParts.push(
-        inSpanish(context)
+        context.language !== "en"
           ? "Solo consulté, sin compromiso."
           : "Information only. No new commitment.",
       );
@@ -1657,7 +1646,7 @@ export function mergeAcceptedTerms(
     merged.date,
     merged.etaOrTime,
     merged.price
-      ? unitPrice.test(merged.price) || weightPrice.test(merged.price)
+      ? unitPrice.test(merged.price)
         ? merged.price
         : "total " + merged.price
       : undefined,
