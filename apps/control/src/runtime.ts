@@ -16992,6 +16992,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       {
         queued: true,
         transcriptTailOf: offeredCommandId,
+        heard: ledger.heardOnCall(offeredCommandId),
       },
     );
     if (isPrivateConversation(call.voiceSessionId))
