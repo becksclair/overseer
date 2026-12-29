@@ -169,6 +169,7 @@ export function buildPhoneCallContextBlock(input: {
         allowOwnerEscalation: input.allowOwnerEscalation,
         goalCall: input.goalCall === true,
         courierCheckAvailable: input.courierCheckAvailable === true,
+        canSaveToCalendar: canSave,
       }),
       ...callbackAndBrief(input),
     ].join("\n");

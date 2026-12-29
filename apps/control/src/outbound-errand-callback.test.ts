@@ -2240,7 +2240,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       const call = { phoneSessionId: "civetta-back", callerNumber };
       const context = orch.matchInboundCallbackContext(call);
       if (callerNumber === italianPhone)
-        expect(context?.promptHint).toContain("append_now_followup");
+        expect(context?.promptHint).toContain("delega un appunto per lei");
 
       const calendar = orch.wrapPhoneCalendarBinding(call.phoneSessionId, {
         tools: [],

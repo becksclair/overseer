@@ -8,7 +8,10 @@ import {
   isPremiumRatePhoneNumber,
   resolveOutboundTargetPersona,
 } from "./outbound-errand.ts";
-import { buildExternalPublicPhoneInstructions } from "./phone-call-prompt.ts";
+import {
+  buildExternalPublicPhoneInstructions,
+  buildPhoneCallContextBlock,
+} from "./phone-call-prompt.ts";
 import {
   codeCandidates,
   conditionCandidates,
@@ -124,6 +127,37 @@ test("she is told about her call in Italian, without Marta's or Kate's rules", (
     "Sei Renata Conti.",
   );
 });
+
+test.each(["it-IT", "es-ES", "en"] as const)(
+  "a call in %s is told what it can look up, and saves a time only where it can",
+  (locale) => {
+    const words = {
+      "it-IT": ["Cosa puoi consultare", "non si può salvare in agenda", "I codici usa e getta"],
+      "es-ES": [
+        "Lo que puedes consultar",
+        "no se puede guardar en el calendario",
+        "Los códigos de un solo uso",
+      ],
+      en: ["What you can look up", "cannot be saved to her calendar", "One-time codes"],
+    } as const;
+    const [reads, unsaved, codes] = words[locale];
+    for (const callDirection of ["inbound", "outbound"] as const)
+      for (const canSaveToCalendar of [true, false])
+        for (const goalCall of [true, false]) {
+          const rules = buildPhoneCallContextBlock({
+            locale,
+            callDirection,
+            canSaveToCalendar,
+            goalCall,
+            allowOwnerEscalation: false,
+          });
+          expect(rules).toContain(reads);
+          expect(rules.includes("PA Calendar")).toBe(canSaveToCalendar && !goalCall);
+          expect(rules.includes(unsaved)).toBe(!canSaveToCalendar && !goalCall);
+          expect(rules.includes(codes)).toBe(callDirection === "inbound");
+        }
+  },
+);
 
 test("she leaves an Italian call back as a follow-up, and is told nothing against it", () => {
   const { instructions } = buildExternalPublicPhoneInstructions({
