@@ -2572,7 +2572,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       : pluginApprovals.ownerOnLine(sessionId, cardId);
   }
   const cardOwner = (sessionId: string) =>
-    daemonToolOwner(sessionId) ?? ownerOnLine(sessionId) ?? awayContext(sessionId, "work");
+    // The card of a call is still its own while the next one has the line.
+    ownerOnLine(sessionId) ?? daemonToolOwner(sessionId) ?? awayContext(sessionId, "work");
   /** The request that has a card up, also through a helper. Only one card is up at a time. */
   const requestWithCard = (sessionId: string): string | undefined => {
     const [plugin] = pluginApprovals.waitingIn(new Set([sessionId]));
@@ -8227,7 +8228,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 asyncScrubber: options.phoneDataScrubber,
               })
             : undefined;
-        /** Nothing has replaced the thread of the call. The app that carried the line leaves with it. */
+        /** Nothing has replaced the thread of the call. */
         const isSameThread = () => {
           const { threadGeneration, contextEpoch } = heldScope(expected);
           const now = ledger.operatorGeneration(sessionId, ledger.laneOf(dispatchId));
@@ -8235,12 +8236,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
         };
         /** The call can be over before the work for it is. What needs the line itself ends with it. */
         const goesOn = () => isCurrent() || (jobRuns() && isSameThread());
+        /**
+         * What a subagent does for the call goes on after it, and its card stays up, until the owner
+         * answers, stops that work or starts over. The next call on the line changes nothing of it.
+         */
+        const workGoesOn = () =>
+          bindOptions?.afterCall?.ownerHolds() === true &&
+          !isTaskStopped(ledger.database, sessionId, expected.taskId) &&
+          ledger.actionSession(sessionId) !== null;
         const workers =
           isExternalPublic && !lookup && !ephemeralReplay
             ? options.brainSubagents?.bind({
                 sessionId,
                 threadGeneration: expected.threadGeneration,
-                otherGeneration: ledger.otherGeneration(sessionId, expected.threadGeneration),
                 taskId: expected.taskId,
                 isCurrent: goesOn,
                 isPhoneCallSession: true,
@@ -8254,9 +8262,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   () => cardsChanged(sessionId),
                   {
                     fromOwnerLine: true,
-                    ownerStays: isSameThread,
+                    ownerStays: workGoesOn,
                     ownerReturns: () => !!ownerCards && !!ledger.conversation.id,
-                    goesOn,
+                    goesOn: workGoesOn,
                     turn: (signal, onQueued) => turnForCard(expected, signal, onQueued),
                     progress,
                     onDecision({ mayChange, approved }) {

@@ -524,7 +524,7 @@ test.each(["outbound", "inbound"] as const)(
       release();
       const report =
         direction === "outbound"
-          ? "Work for a call that you had me make was finished"
+          ? "this was finished after the call could be told of it"
           : "The work on it is finished, but the call was over";
       await until(() => app.chat.some((text) => text.includes(report)), "the message to the owner");
 
@@ -534,29 +534,29 @@ test.each(["outbound", "inbound"] as const)(
       const begun = { ...daemon.jobTo(appointments.tool, "Free days"), wait: false };
       expect((await next("spawn_agent", begun)).output).toContain("beforeYouAnswer");
       await until(() => daemon.calendar.reads, "the worker to look");
+      await until(() => next.ended() === 1, "her answer without the worker");
       release();
-      await until(
-        () =>
-          app.chat.some((text) => text.includes("Work for a call") && text.includes("Free days")),
-        "what the worker did",
-      );
 
       // The same after the next call on the session has begun a thread of its own.
       release = daemon.holdCalendar();
       const { reads } = daemon.calendar;
-      const ended = next.ended();
       const late = { ...daemon.jobTo(appointments.tool, "Other days"), wait: false };
       await next("spawn_agent", late);
       await until(() => daemon.calendar.reads > reads, "the second worker to look");
-      await until(() => next.ended() > ended, "her answer without it");
+      await until(() => next.ended() === 2, "her answer without the second");
       await next.hangUp();
       const after = await daemon.call(direction, "-next", true);
       expect((await after("list_reminders")).tools).toContain("spawn_agent");
       release();
       await until(
         () =>
-          app.chat.some((text) => text.includes("Work for a call") && text.includes("Other days")),
-        "what the second worker did",
+          app.chat.some(
+            (text) =>
+              text.includes("this was finished after") &&
+              // All that came of the call is in one message.
+              text.split("Echo: ").length === 3,
+          ),
+        "what both workers did",
       );
     } catch (error) {
       throw new Error(daemon.log().slice(-4_000), { cause: error });

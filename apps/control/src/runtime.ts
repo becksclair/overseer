@@ -218,7 +218,7 @@ import {
   createCallerRequests,
   describeCallerMessages,
   endUnsent,
-  isCallToOthers,
+  nameOfCall,
   recordCallerRequest,
   recordCallersTold,
   tellOwnerOfCaller,
@@ -472,6 +472,7 @@ import {
   describeRequests,
   ENDED,
   goesOnAlone,
+  IS_OF_CALL,
   HAS_STOPPED,
   helperHasIt,
   IS_OVER,
@@ -486,7 +487,7 @@ import {
   type UseTool,
   whatStands,
 } from "./request-tools.ts";
-import { isOpenRequest, isSameWork, type Work, workOfTask } from "./request-work.ts";
+import { isOpenRequest, isSameWork, taskRow, type Work, workOfTask } from "./request-work.ts";
 import { notePassing, noteReceipt, type RequestEntry, settlePassing } from "./requests.ts";
 import { OperatorSlot } from "./operator-slot.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
@@ -657,8 +658,6 @@ type ActiveTask = TaskDispatch & {
   };
   /** What the text that came with it draws on, such as a file or a sign. It read none of it. */
   givenSources?: Sources;
-  /** Only on a call with somebody else: the threads that the request and its subagents belong to. */
-  callThreads?: number[];
   /** When the owner said the oldest words in it that the voice had promised to see to. */
   promisedAt?: number;
   /** The owner's turns on a call that it was given, by their events. One not known has none. */
@@ -6120,69 +6119,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             options.onError?.(error);
           }
         }
-    if (terminalState) succeeds(() => followCallWork(task, committed));
     jobAlerts.changed(task.sessionId, task.taskId);
     return committed;
-  };
-
-  /**
-   * What is still to come of the subagents of requests on calls with somebody else that have ended.
-   * No answer on the call can hold it any more, so the owner gets it. By then the next call on the
-   * session can have a thread of its own, so they are looked up in those of the request.
-   */
-  const lateCallWork = new Map<string, ActiveTask>();
-  /** Whether a call with somebody else still works on something, or has left something to come. */
-  const hasCallWork = (sessionId: string) =>
-    [...runningIn(sessionId), ...lateCallWork.values()].some(
-      (task) => task.sessionId === sessionId && task.callThreads,
-    );
-  const tellOfLateCallWork = (sessionId: string) => {
-    const workers = options.brainSubagents;
-    for (const [agentId, task] of lateCallWork) {
-      if (!workers || hasClosed || task.sessionId !== sessionId) continue;
-      const generations = [...task.callThreads!, ...ledger.currentGenerations(sessionId)];
-      const job = workers.results
-        .forJob(sessionId, generations, task.taskId)
-        .find((each) => each.agentId === agentId);
-      const worker = workers.inspectSubagent(sessionId, agentId, {
-        includeEvents: false,
-        includeTranscript: false,
-        isPhoneCallSession: true,
-      })?.agent;
-      if (job?.running || worker?.status === "running") continue;
-      const result = workers
-        .workerResults(sessionId, generations)
-        ?.find(({ handle }) => handle === agentId);
-      lateCallWork.delete(agentId);
-      // One that filed no result has said it in its last words.
-      const text =
-        result &&
-        (workerAnswer(result, sessionLocale(sessionId)) ?? (worker?.summary || undefined));
-      if (text)
-        succeeds(() =>
-          tellOwnerOfCallWork(
-            ledger,
-            task,
-            { id: agentId, text: `${result.taskName}: ${text}`, sources: result.sources },
-            service.publish,
-          ),
-        );
-    }
-  };
-  /** Notes at the end of a request which of its subagents go on, and tells what nobody can hear. */
-  const followCallWork = (task: ActiveTask, event: EventEnvelope) => {
-    const { sessionId, commandId, callThreads } = task;
-    if (!callThreads || event.type === "TaskCancelled") return;
-    const jobs = options.brainSubagents?.results.forJob(sessionId, callThreads, task.taskId) ?? [];
-    for (const { agentId, running } of jobs) if (running) lateCallWork.set(agentId, task);
-    // A caller's request that nobody hears the end of is passed on anyway.
-    if (!jobs.length || isCallUp(sessionId) || !isCallToOthers(ledger.database, commandId)) return;
-    const text =
-      event.type === "TaskCompleted"
-        ? wholeReply(event.payload.summary, event.payload.forVoice)
-        : event.type === "TaskFailed" && event.payload.message;
-    const sources = recordedSources(ledger.database, sessionId, task.taskId);
-    if (text) tellOwnerOfCallWork(ledger, task, { id: commandId, text, sources }, service.publish);
   };
 
   /** Saves that the owner's Cancel `commandId` ended the task, or tells them that it could not. */
@@ -7464,14 +7402,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // found: without that the outcome would be recorded short of it.
     callActive: (sessionId) =>
       isCallUp(sessionId) || !isOwnersSession(sessionId) || isSavingLine(sessionId),
+    otherCall(sessionId, providerSessionId) {
+      if (sessionAuthState(sessionId) === "owner_locked") return "unread";
+      const call = callOf(ledger.database, sessionId, providerSessionId);
+      return call === liveCallId(sessionId) ? "up" : "over";
+    },
     mayBeSeen: (sessionId) => service.mayBeSeen(sessionId),
-    workers: (sessionId, jobId) =>
+    workers: (sessionId, jobId, ofCall) =>
       options.brainSubagents?.jobWorkers(
         sessionId,
-        ledger.currentGenerations(sessionId),
+        ofCall
+          ? options.brainSubagents.results.threadsOf(sessionId, jobId)
+          : ledger.currentGenerations(sessionId),
         jobId,
         sessionLocale(sessionId),
       ) ?? { running: false, onCard: false, onlyLooks: false, finished: [] },
+    tellOfCall: (work) => {
+      const { chat, about, text, event } = tellOwnerOfCallWork(ledger, work);
+      const alert = jobAlerts.posted(chat, event, text, [{ about, status: work.status }]);
+      return () => {
+        service.publish(event);
+        alert();
+      };
+    },
     tell: (work) => {
       // The public line never joins the conversation. Only the verified owner's coding job can
       // return a question here, and only an owner session can receive it.
@@ -8120,7 +8073,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const resultsForOperator = ({ sessionId, lane }: ThreadOf) => {
     const generation = ledger.operatorGeneration(sessionId, lane)?.threadGeneration;
     if (!generation) return;
-    const other = ledger.otherGeneration(sessionId, generation);
+    // What the owner's chat had done here before is no news for somebody else's call.
+    const other = ledger.isCallersThread(sessionId)
+      ? undefined
+      : ledger.otherGeneration(sessionId, generation);
     return options.brainSubagents?.nextResults(sessionId, generation, other);
   };
 
@@ -8466,7 +8422,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             const runs = () =>
               isUnderWay() && sessionTrustTier(claimed.sessionId) === currentTrustTier;
             const isWithOthers = currentPhoneTrust?.authState === "external_public";
-            if (isWithOthers) claimed.callThreads = ledger.currentGenerations(claimed.sessionId);
             noteGiven(claimed, attachments.length ? from("files") : [], background?.sources ?? []);
             // The tools stay the same from request to request, or the thread would be read in anew.
             const fromOwnerLine = !!phoneRequest;
@@ -11735,6 +11690,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             // The one of an earlier call can still be in the making, and nothing says then whose it is.
             const isBeingMadeForCaller = () =>
               !ledger.operatorBinding(sessionId) &&
+              !ledger.operatorGeneration(sessionId, "chat") &&
               runningIn(sessionId).some(({ commandId }) => ledger.isAskedByCaller(commandId));
             const earlierThread = recoveringMediaConnection
               ? recoveringMediaConnection.earlierThread
@@ -15369,6 +15325,26 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
         const task = goingOn.find(({ kind }) => kind === "task");
         const helper = goingOn.find(({ kind }) => kind === "helper");
+        const state = stateOf(entry, first);
+        const by = task ? undefined : doneBy[first.kind];
+        if (!entry.isVerified) {
+          const names = goingOn.flatMap(({ kind, id }) =>
+            kind === "helper" ? (ledger.subagents.get(id)?.taskName ?? []) : [],
+          );
+          const command = entry.work.flatMap((work) =>
+            work.kind === "task" ? (taskRow(database, work)?.commandId ?? []) : [],
+          )[0];
+          return {
+            id: entry.id,
+            what: names.join(", ") || undefined,
+            // Kate named it after what somebody on the phone had said.
+            sources: [{ kind: "outside" }],
+            state,
+            by,
+            onCall: command && nameOfCall(ledger, entry.sessionId, command),
+            takesChanges: false,
+          };
+        }
         const now = works.get(
           task?.id ?? (helper && options.brainSubagents?.jobOf(helper.id)?.id) ?? "",
         );
@@ -15414,8 +15390,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             watched ? [{ kind: "coding" }] : [],
           ]),
           question: now?.question,
-          state: now?.state ?? stateOf(entry, first),
-          by: task ? undefined : doneBy[first.kind],
+          state: now?.state ?? state,
+          by,
           askedOn: now?.job?.askedOn,
           call: askedOn === undefined ? undefined : isUp ? ("up" as const) : ("over" as const),
           takesChanges: typeof takerOf(request, entry, fromOwnerLine) !== "string",
@@ -15438,8 +15414,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   function isReached(request: TaskDispatch, entry: RequestEntry, fromOwnerLine: boolean): boolean {
     const { sessionId } = request;
     const mayReach = (id: string) => (fromOwnerLine ? isOwnersPart(id) : canStopIn(sessionId, id));
+    // It is the owner's to see and to stop, whoever was on the line.
+    if (!entry.isVerified) return fromOwnerLine || isOwnersPart(sessionId);
     return (
-      entry.isVerified &&
       !entry.work.some((work) => isSameWork(work, workOfTask(request))) &&
       (entry.sessionId === undefined || entry.sessionId === sessionId || mayReach(entry.sessionId))
     );
@@ -15452,6 +15429,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     fromOwnerLine: boolean,
   ): { task: ActiveTask } | { worker: Work } | string {
     const { sessionId, lane } = request;
+    if (!entry.isVerified) return IS_OF_CALL;
     if (entry.sessionId !== undefined && !mayTellIn(sessionId, entry.sessionId, fromOwnerLine))
       return "It runs on a device that takes no part in this conversation now.";
     const work = entry.goingOn.find(({ kind }) => kind === "task");
@@ -18409,7 +18387,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }),
       );
     // The caller can have hung up by now, and the session then no longer says that it was theirs.
-    if (!externalPhoneSession && (ownerLine || isPrivateConversation(voiceSessionId)))
+    if (externalPhoneSession || ownerLine || isPrivateConversation(voiceSessionId))
       jobAlerts.track(voiceSessionId, delegatedTaskId);
     turnLedger?.linkRequest(call, delegatedTaskId, commandId);
     const pending = ledger.taskDispatchForCommand(commandId);
@@ -19776,7 +19754,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     },
     /** Whether this session may hold what its background workers found, as an unlocked line may. */
     canHoldWorkerResults: (sessionId: string) =>
-      canPeekContext(sessionId, true) || hasCallWork(sessionId),
+      canPeekContext(sessionId, true) ||
+      // While a line waits for the passphrase, the work of an earlier call does not open it.
+      (sessionAuthState(sessionId) !== "owner_locked" && jobAlerts.hasCallWork(sessionId)),
     readUpload: (sessionId: string, id: string) =>
       service.attachments.submitted(sessionId, id, true),
     codingJobEnded: (sessionId: string) => jobAlerts.changed(sessionId),
@@ -19786,7 +19766,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const calls = [openAiConnections.get(sessionId), creatingOpenAiCalls.get(sessionId)];
       for (const ambient of new Set(calls.map((call) => call?.ambient)))
         if (ambient) noteWorkerResults(ambient);
-      tellOfLateCallWork(sessionId);
       jobAlerts.changed(sessionId);
     },
     handleOpenAiSidebandReconnected,

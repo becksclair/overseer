@@ -881,6 +881,17 @@ export class WorkerResultStore {
       .all(voiceSessionId, taskId, listed(generations));
   }
 
+  /** The threads whose workers took a turn for this job. A later call on the line has another one. */
+  threadsOf(voiceSessionId: string, taskId: string): number[] {
+    return this.#db()
+      .query<{ generation: number }, [string, string]>(
+        `SELECT DISTINCT thread_generation AS generation FROM brain_worker_runs
+         WHERE voice_session_id = ? AND task_id = ?`,
+      )
+      .all(voiceSessionId, taskId)
+      .map(({ generation }) => generation);
+  }
+
   /** The request for which a worker filed its result, or if it filed none, took its last turn. */
   requestOf(agentId: string): string | undefined {
     return (
