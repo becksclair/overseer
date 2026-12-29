@@ -320,7 +320,7 @@ const uploadPrompt = (commandId: string) => ({
   ingestionPolicy: "eligible" as const,
 });
 
-test("uploads named by reference open only into a run that then has no tools", async () => {
+test("uploads named by reference open on demand, beside all of her tools", async () => {
   const limit = 8_000;
   const key = join(await freshTestDirectory("fireworks-uploads-"), "key");
   await writeFile(key, "fw_synthetic\n", { mode: 0o600 });
@@ -331,13 +331,15 @@ test("uploads named by reference open only into a run that then has no tools", a
     fireworksKeyFile: key,
     fireworksTestBaseUrl: fixture.baseUrl,
   });
-  const requests: { text: string; tools: string[]; last: { role?: unknown; text: string } }[] = [];
-  const invoked: string[] = [];
+  const requests: { messages: string[]; tools: string[] }[] = [];
+  /** For each call, whether it is known to come after a look into the files. */
+  const invoked: (boolean | undefined)[] = [];
   const tools = {
     tools: [
       { name: "spawn_agent", description: "Fixture", inputSchema: openAttachmentsTool.inputSchema },
     ],
-    invoke: async (name: string) => void invoked.push(name),
+    invoke: async (_name: string, _args: unknown, call: { untrustedSources?: readonly string[] }) =>
+      void invoked.push(call.untrustedSources?.includes("attachment")),
   };
   let opened = 0;
   let text = "private α";
@@ -361,11 +363,9 @@ test("uploads named by reference open only into a run that then has no tools", a
       const before = requests.length;
       fixture.inspect((messages, offered) => {
         const names = offered.map((tool) => tool.function.name);
-        const last = messages.at(-1);
         requests.push({
-          text: JSON.stringify(messages),
+          messages: messages.map((message) => JSON.stringify(message)),
           tools: names,
-          last: { role: last?.role, text: JSON.stringify(last) },
         });
         const toolCall = script.shift();
         // Without the fixture's made-up usage, the conversation counts at its real size.
@@ -393,43 +393,36 @@ test("uploads named by reference open only into a run that then has no tools", a
     });
     expect((await phone.dispatch(uploadPrompt("phone"), { uploads })).kind).toBe("rejected");
 
-    // A tool still works before the files are open, and none does afterwards.
+    // Her tools work before and after the files are open, and learn that she has read from outside.
     const read = await turn("read", ["spawn_agent", "open_attachments", "spawn_agent"]);
-    expect(read.map((request) => request.tools)).toEqual([
-      ["spawn_agent", "open_attachments"],
-      ["spawn_agent", "open_attachments"],
-      [],
-      [],
-    ]);
-    expect(read.map((request) => request.text.includes("private α"))).toEqual([
-      false,
-      false,
-      true,
-      true,
-    ]);
-    expect(invoked).toEqual(["spawn_agent"]);
-    // The files come after the call that opened them. Set into what she had read before she made
-    // it, they looked to her as if they had never arrived.
-    for (const request of read.slice(2)) {
-      expect(request.last.role).toBe("user");
-      expect(request.last.text).toContain("private α");
-    }
+    for (const request of read) expect(request.tools).toEqual(["spawn_agent", "open_attachments"]);
+    expect(invoked).toEqual([false, true]);
+    // The files come right after the call that opened them, and stay there. Set into what she had
+    // read before she made it, they looked to her as if they had never arrived.
+    const files = read.map(({ messages }) =>
+      messages.flatMap((message, at) => (message.includes("private α") ? [at] : [])),
+    );
+    const at = read[2]!.messages.length - 1;
+    expect(files).toEqual([[], [], [at], [at]]);
+    expect(read[3]!.messages.slice(0, at + 1)).toEqual(read[2]!.messages);
 
-    // What the owner adds while the files are being opened keeps its tools, so they stay closed.
+    // What the owner adds while the files are being opened is read with them.
     whileOpening = async () => {
       const added = { ...uploadPrompt("added"), text: "Wait", delivery: "steer" as const };
       expect((await operator.dispatch(added, { voiceSteerTools: tools })).kind).toBe("accepted");
     };
     const steered = await turn("steered", ["open_attachments"]);
     expect(opened).toBe(2);
-    for (const request of steered) expect(request.text).not.toContain("private α");
-    expect(steered.at(-1)?.text).toContain("has just added something");
+    expect(steered.at(-1)?.messages.at(-2)).toContain("private α");
+    expect(steered.at(-1)?.messages.at(-1)).toContain("Wait");
 
     // Files that would fit an empty conversation but not this one are refused, not a failed run.
     whileOpening = undefined;
     text = "x".repeat(limit - 200);
     const full = await turn("full", ["open_attachments"]);
-    expect(full.at(-1)?.text).toContain("Attachments exceed the available Brain context");
+    expect(full.at(-1)?.messages.at(-1)).toContain(
+      "Attachments exceed the available Brain context",
+    );
     expect(full.at(-1)?.tools).toContain("spawn_agent");
   } finally {
     await manager.close();

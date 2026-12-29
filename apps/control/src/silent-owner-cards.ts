@@ -3,7 +3,7 @@
  * in that reply is still open, so nothing goes out, is destroyed or changes what holds later
  * without a card.
  *
- * Every tool of Overseer's own has a rule here. One without a rule asks like a script does, and
+ * Every tool of Overseer's own has a rule here. One without a rule asks on a card, and
  * binding it reports an error, which fails the tests that bind it.
  */
 import { currentModelToolName, NothingDoneError } from "@overseer/operator-contract";
@@ -156,13 +156,9 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   ["delete_standing_instruction", "destroys"],
   ["add_standing_instruction", "free"],
   [deleteReminderTool.name, "destroys"],
-  // A script can carry anything out, and nothing here can tell what it does.
-  [NODE_REPL_JS_TOOL_NAME, "destroys"],
 
   [PURCHASE_CARD_TOOL, "own_card"],
   ["draft_message", "own_card"],
-  ["delegate_coding", "own_card"],
-  ["coding_steer", "own_card"],
   [placeOutboundPhoneErrandToolName, "own_card"],
 
   [learnFromPreviousToolName, "refused"],
@@ -185,6 +181,8 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [SUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME, "free"],
   [UPDATE_CONNECTOR_EVENT_SUBSCRIPTION_TOOL_NAME, "free"],
   [UNSUBSCRIBE_CONNECTOR_EVENT_TOOL_NAME, "free"],
+  ["delegate_coding", "free"],
+  ["coding_steer", "free"],
   ["coding_cancel", "free"],
   ["run_android_intent", "free"],
   [sendDtmfToolName, "free"],
@@ -203,6 +201,8 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   ["send_walking_directions_to_phone", "free"],
   ["cancel_after_call_playback", "free"],
   [SESSION_PLAN_UPDATE_TOOL_NAME, "free"],
+  // The owner decided that her JavaScript session never asks.
+  [NODE_REPL_JS_TOOL_NAME, "free"],
   [NODE_REPL_RESET_TOOL_NAME, "free"],
   [NODE_REPL_ADD_MODULE_DIR_TOOL_NAME, "free"],
   [endPhoneCallToolName, "free"],

@@ -57,7 +57,7 @@ import { parseThreadId } from "./brain-transcript-store.ts";
 import type { OwnerClock } from "./owner-clock.ts";
 import { describeSaid } from "./said-elsewhere.ts";
 import { PROCEDURE_DISCOVERY_PROMPT } from "./learning/discovery.ts";
-import { loadNodeReplSkillGuidance, TWO_TIER_ROUTING_GUIDANCE } from "./node-repl-worker.ts";
+import { loadNodeReplSkillGuidance, NODE_REPL_GUIDANCE } from "./node-repl-worker.ts";
 
 /** The driver a generation was created on, recorded as its binding's `agent`. */
 export type OperatorDriver = "t3" | "brain";
@@ -127,7 +127,7 @@ export const pluginDiscoveryPrompt = (hasMemory: boolean) =>
 
 let cachedNodeReplGuidance: string | undefined;
 function nodeReplPromptBlock(): string {
-  cachedNodeReplGuidance ??= `${TWO_TIER_ROUTING_GUIDANCE}\n\n${loadNodeReplSkillGuidance()}`;
+  cachedNodeReplGuidance ??= `${NODE_REPL_GUIDANCE}\n\n${loadNodeReplSkillGuidance()}`;
   return cachedNodeReplGuidance;
 }
 
@@ -165,12 +165,13 @@ export function brainForegroundPrompt(
     const effectiveOperator =
       options.externalPhoneContext?.operatorPromptOverride?.trim() || operator;
     const extraGuidance = options.externalPhoneContext?.extraGuidance?.trim();
-    // Never include private owner rules (`OVERSEER_BRAIN_RULE`), procedure discovery,
-    // general plugin discovery, or privileged `node_repl` prompts in `external_phone` threads.
+    // Never include private owner rules (`OVERSEER_BRAIN_RULE`), procedure discovery or
+    // general plugin discovery in `external_phone` threads.
     return [
       BRAIN_SYSTEM_PROMPT,
       effectiveOperator,
       ...(extraGuidance ? [extraGuidance] : []),
+      ...(offersNodeRepl ? [nodeReplPromptBlock()] : []),
       BRAIN_OPERATOR_CONTRACT,
     ].join("\n\n");
   }
@@ -482,7 +483,7 @@ export function brainFromEnvironment(
   allowFireworksPluginRoute = false,
   /** Receives per-message LLM usage telemetry for the durable usage ledger. */
   onUsage?: (event: BrainUsageEvent) => void,
-  /** Set when the privileged local `node_repl` worker is available for foreground Brain sessions. */
+  /** Set when `node_repl` is installed, so that she has a JavaScript session wherever she works. */
   offersNodeRepl = false,
   /** Optional resolver returning the trust tier for a voice session thread (`owner` by default). */
   resolveTrustTier?: (threadId: string) => TrustTier | undefined,

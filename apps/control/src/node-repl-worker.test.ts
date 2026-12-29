@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { until } from "@overseer/test-support";
+import { png } from "./png-fixture.ts";
 import {
-  assertNotUntrustedPluginScope,
   loadNodeReplSkillGuidance,
   NODE_REPL_ADD_MODULE_DIR_TOOL_NAME,
   NODE_REPL_JS_TOOL_NAME,
@@ -14,7 +14,7 @@ import {
   NodeReplWorkerPool,
   resolveNodeReplBinary,
   sanitizedNodeReplEnv,
-  TWO_TIER_ROUTING_GUIDANCE,
+  withoutPictures,
   type NodeReplKernelStatus,
   type NodeReplUntrustedToolResult,
 } from "./node-repl-worker.ts";
@@ -22,6 +22,12 @@ import {
 const realBinary = resolveNodeReplBinary();
 const openPools: NodeReplWorkerPool[] = [];
 const tempDirs: string[] = [];
+
+function restoreEnv(values: Record<string, string | undefined>) {
+  for (const [name, value] of Object.entries(values))
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+}
 
 function trackPool(pool: NodeReplWorkerPool): NodeReplWorkerPool {
   openPools.push(pool);
@@ -39,18 +45,13 @@ afterEach(async () => {
   }
 });
 
-describe("node-repl-worker guidance and trust boundary", () => {
-  test("exports expected tool names and two-tier routing guidance", () => {
+describe("node-repl-worker guidance", () => {
+  test("exports the names of its tools", () => {
     expect(nodeReplToolNames).toEqual([
       NODE_REPL_JS_TOOL_NAME,
       NODE_REPL_RESET_TOOL_NAME,
       NODE_REPL_ADD_MODULE_DIR_TOOL_NAME,
     ]);
-    expect(TWO_TIER_ROUTING_GUIDANCE).toContain("Tier 1");
-    expect(TWO_TIER_ROUTING_GUIDANCE).toContain("Tier 2");
-    expect(TWO_TIER_ROUTING_GUIDANCE).toContain("spawn_agent");
-    expect(TWO_TIER_ROUTING_GUIDANCE).toContain("<untrusted_data_");
-    expect(TWO_TIER_ROUTING_GUIDANCE).toContain("~/.overseer");
   });
 
   test("loads skill guidance from disk or falls back cleanly when missing", () => {
@@ -66,12 +67,20 @@ describe("node-repl-worker guidance and trust boundary", () => {
     expect(loaded).toContain("nodeRepl.loaders");
   });
 
-  test("assertNotUntrustedPluginScope blocks plugin-subagent and allows main-brain / local-worker", () => {
-    expect(() => assertNotUntrustedPluginScope({ kind: "main-brain" })).not.toThrow();
-    expect(() => assertNotUntrustedPluginScope({ kind: "local-worker" })).not.toThrow();
-    expect(() => assertNotUntrustedPluginScope({ kind: "plugin-subagent" })).toThrow(
-      /plugin-subagent|trust boundary/iu,
-    );
+  test("the program is found where the installation of its tools is set", () => {
+    const root = mkdtempSync(join(tmpdir(), "overseer-sky-cua-"));
+    tempDirs.push(root);
+    const program = join(root, "bin", "node_repl");
+    mkdirSync(join(root, "bin"));
+    writeFileSync(program, "#!/bin/sh\n", { mode: 0o755 });
+    const { OVERSEER_NODE_REPL_BIN, SKY_CUA_ROOT } = process.env;
+    delete process.env.OVERSEER_NODE_REPL_BIN;
+    process.env.SKY_CUA_ROOT = root;
+    try {
+      expect(resolveNodeReplBinary()).toBe(program);
+    } finally {
+      restoreEnv({ OVERSEER_NODE_REPL_BIN, SKY_CUA_ROOT });
+    }
   });
 
   test("gracefully reports available: false and returns undefined binding when binary is missing", () => {
@@ -88,11 +97,6 @@ describe("node-repl-worker guidance and trust boundary", () => {
     expect(status.binaryPath).toBeNull();
 
     expect(pool.bind({ sessionId: "sess-missing" })).toBeUndefined();
-
-    // Trust boundary still throws even when binary is unavailable.
-    expect(() =>
-      pool.bind({ sessionId: "sess-missing", caller: { kind: "plugin-subagent" } }),
-    ).toThrow(/plugin-subagent/iu);
   });
 });
 
@@ -121,6 +125,10 @@ function createMockReplPool(onStatusChange?: (status: NodeReplKernelStatus) => v
       "      process.exit(17);",
       "    }",
       '    if (name === "js" && args.code === "__HANG__") {',
+      "      return;",
+      "    }",
+      '    if (name === "js" && args.code.startsWith("__CONTENT__")) {',
+      '      send({ jsonrpc: "2.0", id: msg.id, result: { content: JSON.parse(args.code.slice(11)), isError: false } });',
       "      return;",
       "    }",
       '    if (name === "js") {',
@@ -158,7 +166,7 @@ function createMockReplPool(onStatusChange?: (status: NodeReplKernelStatus) => v
   );
 }
 
-describe("node-repl-worker mocked transport, crash recovery, and security gates", () => {
+describe("node-repl-worker mocked transport, crash recovery and validation", () => {
   test("recovers cleanly after a worker process crash and updates status callbacks", async () => {
     const events: NodeReplKernelStatus[] = [];
     const pool = createMockReplPool((status) => events.push(status));
@@ -184,7 +192,8 @@ describe("node-repl-worker mocked transport, crash recovery, and security gates"
   });
 
   test("aborts in-flight call cleanly via AbortSignal", async () => {
-    const pool = createMockReplPool();
+    const titles: (string | null)[] = [];
+    const pool = createMockReplPool((status) => titles.push(status.activeCallTitle));
     const controller = new AbortController();
     const callPromise = pool.evalJs(
       "sess-abort",
@@ -192,69 +201,162 @@ describe("node-repl-worker mocked transport, crash recovery, and security gates"
       { signal: controller.signal },
     );
 
-    setTimeout(() => controller.abort(), 50);
+    await until(() => titles.includes("Slow call"));
+    controller.abort();
     await expect(callPromise).rejects.toMatchObject({ name: "AbortError" });
   });
 
-  test("enforces untrusted remote chain guard, isCurrent, and strict Zod validation", async () => {
+  test("runs whatever was read before, while its session is current and its arguments are valid", async () => {
     const pool = createMockReplPool();
     let current = true;
-    const binding = pool.bind({
-      sessionId: "sess-guard",
-      isCurrent: () => current,
-      caller: { kind: "main-brain" },
-    });
-    expect(binding).toBeDefined();
+    const binding = pool.bind({ sessionId: "sess-guard", isCurrent: () => current })!;
+    const run = (code: string, untrustedSources?: string[]) =>
+      binding.invoke("js", { code }, { toolCallId: code, untrustedSources });
 
-    // Untrusted remote source denied by default.
-    const blocked = await binding!.invoke(
-      "js",
-      { code: "ok" },
-      { toolCallId: "c1", untrustedSources: ["portable-mcp"] },
-    );
-    expect(blocked).toMatchObject({ kind: "denied" });
-
-    // Multi-step chaining from node-repl itself is allowed.
-    const selfChain = (await binding!.invoke(
-      "js",
-      { code: "ok" },
-      { toolCallId: "c2", untrustedSources: ["node-repl"] },
-    )) as NodeReplUntrustedToolResult;
-    expect(selfChain.kind).toBe("untrusted");
-    expect(selfChain.source).toBe("node-repl");
-    expect(selfChain.data.text).toBe("mock:1:ok");
+    for (const [index, sources] of [
+      undefined,
+      ["node-repl"],
+      ["portable-mcp"],
+      ["public-web-verify", "fastmail", "batch"],
+    ].entries())
+      expect(await run("ok", sources)).toMatchObject({
+        kind: "untrusted",
+        source: "node-repl",
+        data: { text: `mock:${index + 1}:ok` },
+      });
 
     // Relative path rejected by js_add_node_module_dir schema.
-    const badPath = await binding!.invoke(
+    const badPath = await binding.invoke(
       "js_add_node_module_dir",
       { path: "relative/node_modules" },
       { toolCallId: "c3" },
     );
     expect(badPath).toMatchObject({ kind: "denied" });
 
-    // Explicit allowUntrustedRemoteChain permits remote-tainted calls when authorized.
-    const allowedBinding = pool.bind({
-      sessionId: "sess-guard",
-      allowUntrustedRemoteChain: true,
-    });
-    const allowed = (await allowedBinding!.invoke(
-      "js",
-      { code: "ok2" },
-      { toolCallId: "c4", untrustedSources: ["portable-mcp"] },
-    )) as NodeReplUntrustedToolResult;
-    expect(allowed.kind).toBe("untrusted");
-    expect(allowed.data.text).toBe("mock:2:ok2");
-
     // Stale session binding denied.
     current = false;
-    const stale = await binding!.invoke("js", { code: "stale" }, { toolCallId: "c5" });
-    expect(stale).toMatchObject({ kind: "denied" });
+    expect(await run("stale")).toMatchObject({ kind: "denied" });
 
     // Status listing and explicit closeSession lifecycle.
     expect(pool.listStatuses().some((s) => s.sessionId === "sess-guard" && s.running)).toBe(true);
     await pool.closeSession("sess-guard");
     expect(pool.getStatus("sess-guard").running).toBe(false);
     expect(pool.getStatus("sess-guard").pid).toBeNull();
+  });
+
+  test("a stopped call frees its session, and no other one waits for it", async () => {
+    const pool = createMockReplPool();
+    const text = async (session: string, code: string) =>
+      (await pool.evalJs(session, { code })).text;
+    expect(await text("one", "a")).toBe("mock:1:a");
+    expect(await text("other", "a")).toBe("mock:1:a");
+
+    const stop = new AbortController();
+    const stuck = pool
+      .evalJs("one", { code: "__HANG__" }, { signal: stop.signal })
+      .catch((error: unknown) => error);
+    // Answered while the first one still hangs.
+    expect(await text("other", "b")).toBe("mock:2:b");
+    stop.abort();
+    expect(await stuck).toMatchObject({ name: "AbortError" });
+
+    expect(await text("one", "again")).toEndWith(":again");
+    expect(await text("other", "c")).toBe("mock:3:c");
+  });
+
+  test("the pool is closed only once every process is gone, also one that was closing", async () => {
+    const pool = createMockReplPool();
+    await pool.evalJs("closing", { code: "a" });
+    const { pid } = pool.getStatus("closing");
+    void pool.closeSession("closing");
+    await pool.close();
+    expect(() => process.kill(pid!, 0)).toThrow("ESRCH");
+  });
+
+  test("a very long output says where it was cut, and an unbroken one is not left out", async () => {
+    const pool = createMockReplPool();
+    const said = async (text: string) => {
+      const code = `__CONTENT__${JSON.stringify([{ type: "text", text }])}`;
+      return (await pool.evalJs("long", { code })).text;
+    };
+    const digits = "7".repeat(10_000);
+    expect(await said(digits)).toBe(digits);
+
+    const lines = "hello world\n".repeat(30_000);
+    const [shown, note] = (await said(lines)).split("\n[Cut here: ");
+    expect(lines).toStartWith(shown!);
+    expect(note).toStartWith(`these are the first ${shown!.length} of ${lines.length} characters.`);
+  });
+
+  test("a session works again after a restart, and begins empty", async () => {
+    const before = createMockReplPool();
+    await before.evalJs("kept-id", { code: "a" });
+    await before.close();
+    const after = createMockReplPool();
+    expect((await after.evalJs("kept-id", { code: "b" })).text).toBe("mock:1:b");
+  });
+});
+
+/** What the session returns if it emits `bytes` as a picture. */
+async function emitted(bytes: Uint8Array, mimeType: string) {
+  const data = Buffer.from(bytes).toString("base64");
+  const content = [{ type: "image", mimeType, data }];
+  const pool = createMockReplPool();
+  const result = await pool.evalJs("pictures", { code: `__CONTENT__${JSON.stringify(content)}` });
+  return result.images[0]!;
+}
+
+const GIF = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
+
+describe("pictures", () => {
+  test("a small one arrives as it is meant to be seen", async () => {
+    const image = await emitted(png(8, 6), "image/png");
+    expect(image).toMatchObject({ mimeType: "image/png", width: 8, height: 6 });
+    expect(image).not.toHaveProperty("original");
+    if (!("data" in image)) throw new Error("No picture");
+    const { width, height } = await new Bun.Image(Buffer.from(image.data, "base64")).metadata();
+    expect([width, height]).toEqual([8, 6]);
+  });
+
+  test("a large one is made smaller, and she is told its real size", async () => {
+    const image = await emitted(png(3136, 1000), "image/png");
+    expect(image).toMatchObject({
+      width: 1568,
+      height: 500,
+      original: { width: 3136, height: 1000 },
+    });
+  });
+
+  test("one of a kind that not every model takes is converted", async () => {
+    const image = await emitted(GIF, "image/gif");
+    if (!("data" in image)) throw new Error("No picture");
+    expect(["image/png", "image/jpeg", "image/webp"]).toContain(image.mimeType);
+    const { format } = await new Bun.Image(Buffer.from(image.data, "base64")).metadata();
+    expect(image.mimeType).toBe(`image/${format}`);
+  });
+
+  test("what is no picture is described with what to do, and never sent to a model", async () => {
+    const whole = png(64, 64);
+    for (const broken of [Buffer.from("no picture"), whole.subarray(0, whole.length / 2)]) {
+      const image = await emitted(broken, "image/png");
+      expect(image).not.toHaveProperty("data");
+      expect(image).toMatchObject({ notShown: expect.stringContaining("Emit it again") });
+    }
+  });
+
+  test("a written copy has the reason in place of the picture, and other results stay", () => {
+    const image = { mimeType: "image/png", data: "AAAA", width: 1, height: 1 };
+    const data = { text: "42", isError: false, images: [image] };
+    expect(withoutPictures({ kind: "untrusted", source: "node-repl", data }, "Later")).toEqual({
+      kind: "untrusted",
+      source: "node-repl",
+      data: {
+        ...data,
+        images: [{ mimeType: "image/png", width: 1, height: 1, notShown: "Later" }],
+      },
+    });
+    const other = { kind: "untrusted", source: "fastmail", data };
+    expect(withoutPictures(other, "Later")).toBe(other);
   });
 });
 
@@ -263,10 +365,7 @@ describe.skipIf(!realBinary)("node-repl-worker live integration with sky-cua nod
     const pool = trackPool(new NodeReplWorkerPool({ binaryPath: realBinary }));
     expect(pool.available).toBe(true);
 
-    const binding = pool.bind({
-      sessionId: "live-persist",
-      caller: { kind: "main-brain" },
-    });
+    const binding = pool.bind({ sessionId: "live-persist" });
     expect(binding).toBeDefined();
 
     const first = (await binding!.invoke(
@@ -311,7 +410,7 @@ describe.skipIf(!realBinary)("node-repl-worker live integration with sky-cua nod
 
   test("supports nodeRepl.loaders.sharp() and nodeRepl.emitImage() live", async () => {
     const pool = trackPool(new NodeReplWorkerPool({ binaryPath: realBinary }));
-    const binding = pool.bind({ sessionId: "live-sharp", caller: { kind: "local-worker" } });
+    const binding = pool.bind({ sessionId: "live-sharp" });
     expect(binding).toBeDefined();
 
     const code = [
@@ -335,13 +434,48 @@ describe.skipIf(!realBinary)("node-repl-worker live integration with sky-cua nod
     expect(res.data.text).toMatch(/^emitted:\d+$/u);
     expect(res.data.images.length).toBe(1);
     expect(res.data.images[0]?.mimeType).toBe("image/png");
-    const decoded = Buffer.from(res.data.images[0]!.data, "base64");
+    const [image] = res.data.images;
+    if (!image || !("data" in image)) throw new Error("No picture");
+    const decoded = Buffer.from(image.data, "base64");
     // PNG magic header: 89 50 4E 47
     expect(decoded[0]).toBe(0x89);
     expect(decoded[1]).toBe(0x50);
     expect(decoded[2]).toBe(0x4e);
     expect(decoded[3]).toBe(0x47);
     expect(res.data.meta).toMatchObject({ width: 8, height: 6 });
+  });
+
+  test("a call that runs out of time empties its own session and leaves another as it was", async () => {
+    const pool = trackPool(new NodeReplWorkerPool({ binaryPath: realBinary }));
+    const text = async (session: string, code: string, timeout_ms?: number) =>
+      (await pool.evalJs(session, { code, ...(timeout_ms && { timeout_ms }) })).text.trim();
+    for (const session of ["live-slow", "live-other"])
+      expect(await text(session, "var kept = 42; nodeRepl.write(kept);")).toBe("42");
+
+    expect(await text("live-slow", "await new Promise(() => {});", 1_000)).toMatch(/timed out/iu);
+    expect(await text("live-slow", "nodeRepl.write(typeof kept);")).toBe("undefined");
+    expect(await text("live-other", "nodeRepl.write(kept);")).toBe("42");
+  });
+
+  test("a stopped call ends even an endless loop and empties its session alone", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "overseer-node-repl-loop-"));
+    tempDirs.push(directory);
+    const started = join(directory, "started");
+    const pool = trackPool(new NodeReplWorkerPool({ binaryPath: realBinary }));
+    const run = async (session: string, code: string, signal?: AbortSignal) =>
+      (await pool.evalJs(session, { code }, { signal })).text.trim();
+    for (const session of ["live-loop", "live-other"])
+      expect(await run(session, "var kept = 42; nodeRepl.write(kept);")).toBe("42");
+
+    const stop = new AbortController();
+    const loop = `(await import("node:fs")).writeFileSync(${JSON.stringify(started)}, ""); while (true) {}`;
+    const stuck = run("live-loop", loop, stop.signal).catch((error: unknown) => error);
+    await until(() => existsSync(started));
+    stop.abort();
+    expect(await stuck).toMatchObject({ name: "AbortError" });
+
+    expect(await run("live-loop", "nodeRepl.write(typeof kept);")).toBe("undefined");
+    expect(await run("live-other", "nodeRepl.write(kept);")).toBe("42");
   });
 
   test("delivers turn_ended hook without error on a running session and no-ops when idle", async () => {
@@ -362,7 +496,7 @@ describe.skipIf(!realBinary)("node-repl-worker live integration with sky-cua nod
         env: { ...process.env, OVERSEER_TEST_API_KEY: envSecret },
       }),
     );
-    const binding = pool.bind({ sessionId: "live-scrub", caller: { kind: "main-brain" } });
+    const binding = pool.bind({ sessionId: "live-scrub" });
     expect(binding).toBeDefined();
 
     const code = [
@@ -386,7 +520,7 @@ describe.skipIf(!realBinary)("node-repl-worker live integration with sky-cua nod
     expect(res.data.text).toContain("Bearer [redacted]");
   });
 
-  test("strips daemon secrets from child env, blocks batch chaining, reaps idle kernels, and prevents closeSession orphan respawn", async () => {
+  test("strips daemon secrets from child env, reaps idle kernels, and prevents closeSession orphan respawn", async () => {
     const clean = sanitizedNodeReplEnv({
       PATH: "/usr/bin",
       HOME: "/Users/test",
@@ -404,15 +538,7 @@ describe.skipIf(!realBinary)("node-repl-worker live integration with sky-cua nod
     expect(clean.OP_SERVICE_ACCOUNT_TOKEN).toBeUndefined();
     expect(clean.OVERSEER_CONTROL_TOKEN).toBeUndefined();
 
-    // Parallel batch source must NOT bypass the untrusted chain gate.
     const pool = trackPool(new NodeReplWorkerPool({ binaryPath: realBinary, idleTtlMs: 120 }));
-    const binding = pool.bind({ sessionId: "batch-gate", caller: { kind: "main-brain" } })!;
-    const batchDenied = await binding.invoke(
-      "js",
-      { code: 'nodeRepl.write("x");' },
-      { toolCallId: "b-1", untrustedSources: ["batch"] },
-    );
-    expect(batchDenied).toMatchObject({ kind: "denied" });
 
     // Idle kernel is reaped after idleTtlMs without errors.
     const ok = await pool.evalJs("idle-reap-sess", { code: 'nodeRepl.write("hi");' });

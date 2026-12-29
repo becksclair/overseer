@@ -29,50 +29,7 @@ const watchApproval = z.discriminatedUnion("state", [
   }),
 ]);
 
-const CODING_APPROVAL_PREFIX = "daemon:coding:";
-
-const codingApprovalId = z
-  .string()
-  .startsWith(CODING_APPROVAL_PREFIX)
-  .refine((id) => uuid.safeParse(id.slice(CODING_APPROVAL_PREFIX.length)).success, {
-    message: "Coding approval ID must end with a UUID",
-  });
-
 export const codingInstructionSchema = approvalText.max(8_000);
-
-const codingTarget = z.strictObject({
-  projectId: approvalLine,
-  instanceId: approvalLine,
-  model: approvalLine,
-  reasoningEffort: approvalLine.optional(),
-});
-
-const codingApprovalBase = {
-  state: z.literal("pending"),
-  taskId: z.string().min(1),
-  approvalId: codingApprovalId,
-  expiresAt: z.number().int().positive(),
-  reason: z.string().min(1),
-  target: codingTarget,
-};
-
-const codingApproval = z.discriminatedUnion("tool", [
-  z.strictObject({
-    ...codingApprovalBase,
-    tool: z.literal("delegate_coding"),
-    args: z.strictObject({ task: codingInstructionSchema }),
-  }),
-  z.strictObject({
-    ...codingApprovalBase,
-    tool: z.literal("coding_steer"),
-    args: z.strictObject({ jobId: uuid, message: codingInstructionSchema }),
-  }),
-  z.strictObject({
-    ...codingApprovalBase,
-    tool: z.literal("coding_cancel"),
-    args: z.strictObject({ jobId: uuid }),
-  }),
-]);
 
 const PLUGIN_APPROVAL_PREFIX = "daemon:plugin:";
 
@@ -182,7 +139,7 @@ export const pluginMcpApprovalSchema = z.strictObject({
   }),
 });
 
-const actionApproval = z.union([watchApproval, codingApproval, pluginMcpApprovalSchema]);
+const actionApproval = z.union([watchApproval, pluginMcpApprovalSchema]);
 
 export const actionApprovalControlMessageSchema = z.strictObject({
   type: z.literal("action.approval"),
@@ -219,7 +176,6 @@ export const approvalFileResponseSchema = z.union([
   }),
 ]);
 
-export type CodingApproval = z.infer<typeof codingApproval>;
 export type PluginMcpApproval = z.infer<typeof pluginMcpApprovalSchema>;
 export type OutgoingEmail = z.infer<typeof outgoingEmailSchema>;
 export type OutgoingChat = z.infer<typeof outgoingChatSchema>;

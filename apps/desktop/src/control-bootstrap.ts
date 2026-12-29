@@ -19,7 +19,6 @@ export function readBootstrap(request: unknown): ControlBootstrap | undefined {
 /** What the window can show. The daemon sends nothing that is not in here. */
 const SHOWS = {
   actionApprovalCards: 1,
-  codingApprovalCards: 1,
   pluginApprovalCards: 1,
   messageApprovalCards: 1,
   chatApprovalCards: 1,

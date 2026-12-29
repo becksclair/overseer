@@ -2,7 +2,7 @@
  * Counts, with the real classifier and no call, how often it looks at the screen when nobody asked,
  * how often it misses a request to look, and on a Mac how often it misses one to do something.
  * With a camera on beside an offered phone screen it also counts how often the wrong one is read.
- * Costs a fraction of a cent a run.
+ * Costs about 33 cents with the three runs it makes by default, so about 11 with `--runs 1`.
  *
  * Usage: bun scripts/screen-look-eval.ts [--runs 3] [--group tuning|held] [--verbose]
  */

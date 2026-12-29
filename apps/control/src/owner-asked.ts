@@ -23,8 +23,51 @@ import {
   RISKS,
   unknownRecipient,
 } from "./card-reasons.ts";
+import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
+import type { Ledger, TaskDispatch } from "./ledger.ts";
 import type { OwnerCard } from "./plugin-approvals.ts";
 import { canonicalJson } from "./portable-mcp-target.ts";
+
+// Never forward dynamic plugin names, project IDs, args, or a worker's response to Decisions.
+const knownSources = new Set([
+  "background",
+  "call-calendar",
+  "coding-worker",
+  "daemon",
+  "fastmail",
+  "gmail",
+  "google-calendar",
+  "google-contacts",
+  "google-drive",
+  "hindsight",
+  "node-repl",
+  "obsidian",
+  "portable-mcp",
+  "sky-cua",
+  "transcript",
+  "weather",
+]);
+
+/** What layer 3 may be told of what the request had read. */
+export const sourceLabels = (sources: Iterable<string>) => [
+  ...new Set([...sources].map((source) => (knownSources.has(source) ? source : "unknown"))),
+];
+
+/** The dispatch of a request that layer 3 may be shown, if it is no more than the owner's words. */
+export function judgedDispatch(
+  ledger: Ledger,
+  { sessionId, taskId, dispatchId }: DaemonToolScope,
+): TaskDispatch | undefined {
+  const dispatch = ledger.taskDispatchForCommand(dispatchId);
+  if (
+    dispatch?.ingestionPolicy === "eligible" &&
+    !dispatch.requiredLookup &&
+    dispatch.sessionId === sessionId &&
+    dispatch.taskId === taskId &&
+    !ledger.taskAttachmentRecords(dispatchId).length
+  )
+    return dispatch;
+}
 
 const askedMessageSchema = z.strictObject({
   to: z

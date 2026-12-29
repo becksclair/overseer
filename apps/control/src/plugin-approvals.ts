@@ -69,7 +69,7 @@ import type {
   PhoneActionOpen,
   PortableMcpCallAuthorization,
 } from "./portable-mcp-pool.ts";
-import { isHarmless } from "./portable-mcp-pool.ts";
+import { isCodingThreadCall, isHarmless } from "./portable-mcp-pool.ts";
 import { fingerprint } from "./portable-mcp-target.ts";
 import {
   lookLimits,
@@ -1290,7 +1290,13 @@ export class PluginApprovals {
       named: readonly Click[] = [],
     ): Click[] | undefined => {
       const { plugin, tool, arguments: args, by } = call;
-      if (!hasBought() || isHarmless(tool.annotations) || onlyScrolls(tool.name, args)) return;
+      if (
+        !hasBought() ||
+        isCodingThreadCall(call, tool.name, args) ||
+        isHarmless(tool.annotations) ||
+        onlyScrolls(tool.name, args)
+      )
+        return;
       if (
         acted.some((what) => what.purchase?.worker === by && !what.purchase?.outcome && holds(what))
       )
@@ -1347,9 +1353,10 @@ export class PluginApprovals {
       if (options.signal) signals.push(options.signal);
       if (callSignal) signals.push(callSignal);
       const signal = signals.length === 1 ? signals[0]! : AbortSignal.any(signals);
+      const thread = isCodingThreadCall({ plugin, server }, tool.name, toolArgs);
       const withMessage = message !== undefined;
       const outlivesTurn =
-        withMessage || decision !== "allow" || tool.annotations?.readOnlyHint === true;
+        thread || withMessage || decision !== "allow" || tool.annotations?.readOnlyHint === true;
       const valid = () =>
         !signal.aborted && (current() || (outlivesTurn && options.ownerStays?.() === true));
       const thisCall = { plugin, server, tool, arguments: toolArgs, by };
@@ -1470,7 +1477,8 @@ export class PluginApprovals {
         // approval. Once a look has begun, any answer does.
         if (purchase && (state === "declined" || purchase.isChanged || hasLook())) closeAll();
         const opens = purchase || message || isRead ? undefined : openingOf(tool.name, toolArgs);
-        const canPay = !purchase && !isOwnTool && !isScroll && !isHarmless(tool.annotations);
+        const canPay =
+          !purchase && !isOwnTool && !thread && !isScroll && !isHarmless(tool.annotations);
         const held = canPay
           ? callsSoFar().filter((what) => what.purchase?.worker === by && holds(what))
           : [];
@@ -1674,7 +1682,7 @@ export class PluginApprovals {
       const same = purchase
         ? undefined
         : madeEarlier({ plugin, server, tool }).findLast(({ what }) => shareOne(what.matches, own));
-      if (same?.repeat === "unasked" && valid()) {
+      if (same?.repeat === "unasked" && !(thread && same.what.state === "declined") && valid()) {
         const { state } = same.what;
         refuse?.(
           state === "declined"

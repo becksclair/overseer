@@ -1,3 +1,4 @@
+import { createCodingStarts } from "./coding-starts.ts";
 import { pairPhone } from "./phone-pairing.ts";
 import { clockIn } from "./owner-clock.ts";
 import { wasSent } from "./said-elsewhere.ts";
@@ -1277,6 +1278,7 @@ export class Ledger {
       calls: (...withdrawal) => withdrawFromCalls(this.database, ...withdrawal),
     });
     this.migrate(path);
+    createCodingStarts(this.database);
     this.addSteerColumn();
     migrateOwnWriting(this.database);
     markOutsideRecaps(this.database);

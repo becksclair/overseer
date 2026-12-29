@@ -1,3 +1,4 @@
+import { finishGoalCodingCheck, stopGoalCoding } from "./coding-starts.ts";
 import type { Database } from "bun:sqlite";
 import {
   areNamed,
@@ -811,6 +812,7 @@ export class ObjectiveStore {
         updatedAt: now,
         updatedBy: author.by,
       });
+      stopGoalCoding(this.#database, id);
       return { objective };
     });
   }
@@ -882,6 +884,7 @@ export class ObjectiveStore {
       if (check.isInterrupted && !isObjectiveOpen(current)) return;
       const now = this.#now().toISOString();
       const { runId, outcome } = check;
+      if (outcome === "completed" && !check.unfinished) finishGoalCodingCheck(this.#database, id);
       const isRemoved =
         check.isRemoved ||
         authorTurns(check.author).some((turn) => !availableSource(this.#database, turn));
@@ -1359,6 +1362,12 @@ function saveObjective(database: Database, changed: Objective): Objective {
     revision: changed.revision + 1,
   });
   const { id, state, nextWakeAt, updatedAt } = objective;
+  if (
+    state === "stopped" &&
+    !objective.mergedInto &&
+    readObjective(database, id)?.state !== "stopped"
+  )
+    stopGoalCoding(database, id);
   database
     .query(`
       INSERT INTO objectives (objective_id, state, next_wake_at, updated_at, body)
@@ -1367,6 +1376,12 @@ function saveObjective(database: Database, changed: Objective): Objective {
         updated_at = excluded.updated_at, body = excluded.body
     `)
     .run(id, state, nextWakeAt ?? null, updatedAt, JSON.stringify(objective));
+
+  if (objective.mergedInto && tableExists(database, "coding_job_starts"))
+    database.run("UPDATE coding_job_starts SET goal_id=? WHERE goal_id=?", [
+      objective.mergedInto,
+      id,
+    ]);
 
   // With those that a text no longer names itself.
   linkTurns(database, changed);

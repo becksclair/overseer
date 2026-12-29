@@ -4309,7 +4309,7 @@ describe("brain driver", () => {
     }
   });
 
-  test("authenticated uploads are named to the native Brain, and their content leaves its run no tools", async () => {
+  test("authenticated uploads are named to the native Brain, and it keeps its tools once they are open", async () => {
     const { directory, openLedger, start } = await daemonParts();
     const keyFile = join(directory, "fireworks.key");
     writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
@@ -4352,7 +4352,9 @@ describe("brain driver", () => {
     const record = (...[messages, tools]: Parameters<Parameters<typeof fireworks.inspect>[0]>) => {
       wire.push(JSON.stringify(messages));
       const offered = tools.some((tool) => tool.function.name === "open_attachments");
-      const opens = offered && messages.at(-1)?.role === "user";
+      // What she opened comes right after her call.
+      const asked = messages.at(-1)?.role === "user" && messages.at(-2)?.role !== "tool";
+      const opens = offered && asked;
       fireworks.end(opens ? { toolCall: "open_attachments" } : {});
     };
     fireworks.inspect(record);
@@ -4400,7 +4402,7 @@ describe("brain driver", () => {
       expect(wire[0]).not.toContain("unique file contents");
       expect(wire[1]).toContain("unique file contents");
       if (files.length === 2) expect(wire[1]).toContain("data:image/png;base64,");
-      expect(fireworks.requests[1]?.tools).toBe(0);
+      expect(fireworks.requests[1]?.tools).toBe(fireworks.requests[0]?.tools);
       const kept = captured(ledger, sessionId);
       expect(kept.map(({ role, text }) => [role, text])).toEqual([
         ["user", "Compare these files"],
