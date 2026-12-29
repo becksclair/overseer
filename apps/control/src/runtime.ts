@@ -4852,10 +4852,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     openAiConnections.get(sessionId) === voice &&
     voice.connectionEpoch === voice.screen.connectionEpoch &&
     ledger.currentSessionConnection(sessionId)?.connectionEpoch === voice.connectionEpoch;
-  /** The call on which the owner shares their phone screen: this one, or else another of theirs. */
+  /** The private call on which the owner shares their phone screen: this one, or else another. */
   const callWithScreen = (sessionId: string) =>
     [sessionId, ...openAiConnections.keys()].find((id) => {
-      const voice = isOwnersSession(id) && openAiConnections.get(id);
+      const voice = isPrivateConversation(id) && openAiConnections.get(id);
       return voice && sharesScreen(id, voice);
     });
   /**

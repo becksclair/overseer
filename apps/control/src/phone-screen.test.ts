@@ -157,3 +157,16 @@ test("a public persona neither hears of it nor can look", async () => {
     expect(call.bound().tools.map(({ name }) => name)).not.toContain(lookAtPhoneScreen.name);
   });
 });
+
+test("a screen shared with a public persona stays out of the owner's own conversations", async () => {
+  const call = await sharing({ persona: "kate-public" });
+  const { say } = await call.owner("desk");
+  const release = call.keepBusy();
+  const typing = say("typed", "Until when can I cancel for free?", [], []);
+  await until(() => call.requests.length > 0);
+  expect(hinted(call)).toBe(false);
+  expect(await call.look()).toEqual(NO_PHONE_SCREEN);
+  release();
+  await typing;
+  expect(call.asked).toEqual([]);
+});
