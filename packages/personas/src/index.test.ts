@@ -392,7 +392,7 @@ describe("persona packages", () => {
       /delegate_to_operator|steer_operator|cancel_operator_task/,
     );
     expect(es.spokenFarewellRule).toContain("adiós");
-    expect(es.openAiLiveDesktopRules).toContain("Control del ordenador");
+    expect(es.openAiLiveDesktopRules).toContain("Basta con que te lo pida");
   });
 
   test("Kate's waiting cues leave the answer open until the result lands", () => {
@@ -420,7 +420,8 @@ describe("persona packages", () => {
     expect(OPENAI_LIVE_DESKTOP_RULES).not.toContain("full request");
     expect(OPENAI_LIVE_DESKTOP_RULES).toContain("only for the missing detail");
     expect(OPENAI_LIVE_DESKTOP_RULES).toContain("verified progress");
-    expect(OPENAI_LIVE_DESKTOP_RULES).toContain("one read");
+    expect(OPENAI_LIVE_DESKTOP_RULES).toContain("Her request is all it takes");
+    expect(OPENAI_LIVE_DESKTOP_RULES).not.toContain("Computer Use");
     expect(OPENAI_LIVE_DESKTOP_RULES).toContain("Never say you can't see her screen");
     expect(OPENAI_LIVE_CALL_RULES).not.toContain("Computer Use");
   });
