@@ -6139,7 +6139,11 @@ export class OutboundErrandOrchestrator {
       )
         continue;
       const maxRetries = errand.policy?.maxRetryAttempts ?? DEFAULT_MAX_RETRY_ATTEMPTS;
-      if (errand.retryCount < maxRetries && this.#options.phoneLineControl) {
+      if (
+        errand.retryCount < maxRetries &&
+        this.#options.phoneLineControl &&
+        (!isGoalCall(errand.errandId) || this.#options.goalCalls?.retry(errand))
+      ) {
         if (
           errand.policy?.businessHoursWindow &&
           !isWithinBusinessHours(nowDate, errand.policy.businessHoursWindow)

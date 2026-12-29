@@ -1938,7 +1938,7 @@ const noModel = {
     },
     discard: async () => {},
   },
-  model: { instanceId: "openai-codex", model: "fixture", options: [] },
+  model: () => ({ instanceId: "openai-codex", model: "fixture", options: [] }),
 };
 test("a stopped send is checked again after the connector comes back", async () => {
   const w = await ready({

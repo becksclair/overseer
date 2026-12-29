@@ -63,14 +63,19 @@ async function setup(compaction?: CompactionConfig) {
 }
 
 let prompts = 0;
-async function begin(operator: OperatorContract, text: string, tools?: OperatorToolBinding) {
+async function begin(
+  operator: OperatorContract,
+  text: string,
+  tools?: OperatorToolBinding,
+  effort?: "max",
+) {
   const controller = new AbortController();
   cleanup.push(() => controller.abort());
   const events = (await operator.events(controller.signal))[Symbol.asyncIterator]();
   const commandId = `c${++prompts}`;
   const result = await operator.dispatch(
     { kind: "prompt", text, commandId },
-    { isChat: true, ...(tools && { tools }) },
+    { isChat: true, ...(tools && { tools }), ...(effort && { effort }) },
   );
   expect(result.kind).toBe("accepted");
   return { commandId, end: () => untilTerminal(events) };
@@ -245,6 +250,42 @@ test.each<[string, () => Refusal, string, number | undefined]>([
   expect(usableFrom(seen)).toBe(seconds && Date.now() + seconds * 1000);
   expect(codex.requests).toHaveLength(1);
   expect(refused()).toMatchObject([{ reason }]);
+});
+
+/** What ChatGPT says of an effort that the plan does not have for this model. */
+const NO_EFFORT: Refusal = {
+  error: { code: "unsupported_value", param: "reasoning.effort", message: "Not this one." },
+};
+
+test.each<[string, Refusal]>([
+  ["as HTTP 400", { ...NO_EFFORT, status: 400 }],
+  ["in the stream", NO_EFFORT],
+])("an effort that is refused %s ends the request, with the model and it", async (_, refusal) => {
+  const { codex, operator, refused } = await setup();
+  await send(operator, "before");
+  codex.refuseNext(refusal);
+  // Pi goes on naming the first effort at the top of a request, and the one that counts at its end.
+  const seen = await (await begin(operator, "hello", undefined, "max")).end();
+  expect(seen.at(-1)).toMatchObject({
+    kind: "failed",
+    message: CHATGPT_FAILURES.chatGptEffort,
+    refused: { model: MODEL.model, effort: "max" },
+    isFinal: true,
+  });
+  expect(codex.requests).toHaveLength(2);
+  expect(refused()).toMatchObject([
+    { reason: CHATGPT_FAILURES.chatGptEffort, errorCode: "unsupported_value" },
+  ]);
+  expect(replies(await send(operator, "again"))).toEqual(["Echo: again"]);
+});
+
+test("another value that ChatGPT does not support is no refused effort", async () => {
+  const { codex, operator } = await setup();
+  codex.refuseNext({
+    status: 400,
+    error: { code: "unsupported_value", param: "text.verbosity", message: "reasoning.effort" },
+  });
+  expect(ending(await send(operator, "hello"))).toEqual([BRAIN_FAILURES.provider, undefined]);
 });
 
 test("the words of a refusal decide nothing", async () => {
@@ -637,6 +678,16 @@ test("a used-up plan ends the summary of a long chat, and the request that waits
     false,
     true,
   ]);
+});
+
+test("a summary with an effort that is refused does not stop the request that waits for it", async () => {
+  const { codex, operator } = await setup();
+  await send(operator, "before");
+  codex.refuseNext({ ...TOO_LONG, status: 400 }, { ...NO_EFFORT, status: 400 });
+  // The summary has the effort that the thread began with, and Settings can have another by now.
+  const seen = await (await begin(operator, "after", undefined, "max")).end();
+  expect(replies(seen)).toEqual(["Echo: after"]);
+  expect(asked(codex)).toEqual(["before", "after", "summary", "after"]);
 });
 
 /** Settings that count the summaries as they are started: each one reads its time limit first. */

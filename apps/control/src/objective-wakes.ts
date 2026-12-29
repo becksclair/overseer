@@ -162,7 +162,7 @@ function paymentNotice(
     return `No ${amount} charge was made. The reservation was confirmed, but it may depend on the deposit.`;
   switch (payment.state) {
     case "checking":
-      return `The ${amount} payment or guarantee may have gone through. Check for a bank prompt now. Payment verification continues.`;
+      return `${pending ? "" : "The reservation was confirmed. "}The ${amount} payment or guarantee may have gone through. Check for a bank prompt now. Payment verification continues.`;
     case "bought":
       return `The ${amount} payment is confirmed. The reservation is still unverified.`;
     case "failed":
@@ -509,9 +509,8 @@ export class ObjectiveWakes {
               .updates(id)
               .find(
                 (order) =>
-                  (order.state !== "checking" &&
-                    this.#store.bookings.confirmation(current, order.attempt)?.notice ===
-                      receipt.receiptId) ||
+                  this.#store.bookings.confirmation(current, order.attempt)?.notice ===
+                    receipt.receiptId ||
                   this.#store.bookings.pendingPayment(id, order.attempt)?.notice ===
                     receipt.receiptId,
               )
@@ -607,8 +606,7 @@ export class ObjectiveWakes {
           (!isObjectiveOpen(objective) || isHeld(objective)) &&
           updates.some(
             (order) =>
-              (order.state !== "checking" &&
-                this.#store.bookings.confirmation(objective, order.attempt)) ||
+              this.#store.bookings.confirmation(objective, order.attempt) ||
               (!objective.isUnconfirmed && this.#store.bookings.pendingPayment(id, order.attempt)),
           )
         )
@@ -662,7 +660,9 @@ export class ObjectiveWakes {
         const sources: Sources[] = [];
         // The bank settles the payment, even if the owner has already heard about the table.
         const reservations =
-          objective.isUnconfirmed || decision?.message ? [] : this.#store.bookings.history(id);
+          objective.isUnconfirmed || decision?.message
+            ? []
+            : this.#store.bookings.history(id, true);
         const message =
           (objective.isUnconfirmed ? undefined : decision?.message) ??
           updates
@@ -678,7 +678,11 @@ export class ObjectiveWakes {
               const reservation = reservations.find((row) => row.payment === attempt);
               if (reservation?.state === "checking" || reservation?.state === "working")
                 return paymentNotice(payment, true);
-              if (reservation?.state !== "booked")
+              if (reservation?.state === "cancelled" || reservation?.state === "absent")
+                return state === "bought"
+                  ? `The ${currency} ${total} payment is confirmed.`
+                  : `No ${currency} ${total} charge was made.`;
+              if (!reservation)
                 return state === "bought"
                   ? `Purchase confirmed: ${order}.`
                   : `No order or charge was made for ${order}.`;

@@ -173,6 +173,13 @@ label.ui-select-field.ui-select-field:has(> .ui-select-mount > .ui-pacing):not([
   height: 36px;
   font-size: 16px;
 }
+/* The line under a choice that is off says why, so only its name is dimmed. */
+.ui-select-content .ui-select-item[data-disabled]:has(small) {
+  opacity: 1;
+}
+.ui-select-content .ui-select-item[data-disabled]:has(small) .ui-select-item-info > span {
+  opacity: 0.45;
+}
 .ui-select-content .ui-select-item[data-state="checked"] {
   color: var(--pick-accent);
   background: var(--pick-selected);

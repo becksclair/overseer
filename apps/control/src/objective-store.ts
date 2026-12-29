@@ -1520,6 +1520,13 @@ function forget(
     canStillBeRead,
     true,
   );
+  // A checkout offer can repeat the owner's words. Keep the attempt to prevent a second click.
+  if (context.length || (cleaned.isUnconfirmed && !objective.isUnconfirmed))
+    database
+      .query(
+        "DELETE FROM objective_page_offers WHERE attempt IN (SELECT attempt FROM objective_bookings WHERE objective=?)",
+      )
+      .run(id);
   if (context.length && !cleaned.isUnconfirmed) {
     // Match a quoted reply or an uncertain send without retaining the original words.
     const remember = database.query(

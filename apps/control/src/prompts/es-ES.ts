@@ -499,7 +499,11 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       "El plan de ChatGPT no incluye este tipo de uso, así que esto no se ha terminado",
     chatGptBusy:
       "ChatGPT ha rechazado la petición por ahora, así que esto no se ha terminado. Puedes volver a pedirlo en un momento",
+    chatGptEffort:
+      "ChatGPT ha rechazado el esfuerzo elegido para este modelo, así que esto no se ha terminado",
   },
+  refusedEffort: (model, effort, field) =>
+    `Era ${effort} para ${model}. Puedes cambiarlo en los ajustes, en ${field}`,
   passingFailures: {
     claudeRateLimit: "Se ha alcanzado el límite de peticiones de Claude",
     claudeBusy: "Claude está sobrecargado",

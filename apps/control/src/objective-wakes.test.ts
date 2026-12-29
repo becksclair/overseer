@@ -2561,9 +2561,10 @@ test("a grant ending without a reply wakes the goal to report", async () => {
   expect(w.runs).toHaveLength(1);
 });
 
-async function submittedTable(paid = false) {
+async function submittedTable(paid = false, explainStop?: ObjectiveRunner["explainStop"]) {
   const messages: string[] = [];
   const w = world({
+    explainStop,
     deliver:
       ({ message }) =>
       () =>
@@ -2830,7 +2831,7 @@ test("an interrupted site after deletion records only a generic warning", async 
   await settle();
   w.store.bookings.interrupted(attempt);
   await run.finish(failed("Stopped"));
-  expect(w.store.bookings.get(attempt)?.notice).toBeNull();
+  expect(w.store.bookings.get(attempt)).toMatchObject({ notice: null, offer: null });
   expect(messages).toEqual([expect.stringContaining("before the conversation was deleted")]);
   expect(
     w
@@ -2971,6 +2972,7 @@ test.each(["active", "stopped", "reported"])(
       await settle();
     }
     await run.finish(failed("Cut off after checking the bank"));
+    if (phase !== "reported") expect(w.store.nextReceipt(id)).toBeNull();
     await w.restart(2);
     expect(messages).toEqual([expect.stringContaining("No EUR 20 charge was made")]);
     expect(messages[0]).toContain("reservation was confirmed");
@@ -2980,3 +2982,73 @@ test.each(["active", "stopped", "reported"])(
     expect(w.errors).toEqual([]);
   },
 );
+
+test("a paid table that was cancelled reports only the payment as confirmed", async () => {
+  const { w, id, run, messages, attempt } = await submittedTable(true);
+  const { bookings, purchases } = w.store;
+  const table = bookings.get(attempt)!;
+  expect(bookings.settle(table, "booked", "Table confirmed.")).toBe(true);
+  expect(purchases.settle(id, table.payment!, "bought")).toBe(true);
+  expect(
+    bookings.settle(bookings.get(attempt)!, "cancelled", "The venue cancelled the table."),
+  ).toBe(true);
+  await run.finish(failed("Lost the answer"));
+  expect(messages).toEqual(["The EUR 20 payment is confirmed."]);
+  expect(bookings.get(attempt)?.state).toBe("cancelled");
+  expect(purchases.updates(id)).toEqual([]);
+});
+
+test("a stop waits for a single notice about the booked table and failed deposit", async () => {
+  const ready = Promise.withResolvers<string>();
+  const reports: string[] = [];
+  const { w, id, run, messages, attempt } = await submittedTable(
+    true,
+    async (_goal, _origin, text) => {
+      reports.push(text);
+      return ready.promise;
+    },
+  );
+  const { bookings, purchases } = w.store;
+  const table = bookings.get(attempt)!;
+  bookings.settle(table, "booked", "Table confirmed at Plum.");
+  purchases.settle(id, table.payment!, "failed");
+  w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+  await run.finish(failed("Paused"));
+  expect(reports).toEqual([expect.stringContaining("Table confirmed at Plum.")]);
+  expect(reports[0]).toContain("No EUR 20 charge");
+  expect(messages).toEqual([]);
+  expect(purchases.updates(id)).toHaveLength(1);
+  const message = "Plum confirmed the table, but the deposit failed.";
+  ready.resolve(message);
+  await settle();
+  await w.restart(2);
+  expect(messages).toEqual([message]);
+  expect(w.store.purchases.updates(id)).toEqual([]);
+  expect(w.errors).toEqual([]);
+});
+
+test("forgetting the dialogue clears the page offer without freeing the submitted attempt", async () => {
+  const { w, id, attempt, offer } = await submittedTable();
+  const turn = exchange(w.ledger, "today", offer, "I'll check.");
+  w.store.readDialogue(id, [{ sessionId: "today", id: turn }]);
+  expect(w.store.bookings.get(attempt)?.offer).toBe(offer);
+  excludeTask(w.ledger, "today", turn);
+  expect(w.read(id).isUnconfirmed).toBeFalsy();
+  expect(w.store.bookings.history(id)).toMatchObject([{ attempt, offer: null, state: "checking" }]);
+});
+
+test("the stop fallback keeps both the confirmed page booking and the open deposit", async () => {
+  const { w, id, run, messages, attempt } = await submittedTable(true, async () => {
+    throw new Error("No explanation available");
+  });
+  const { bookings } = w.store;
+  expect(bookings.settle(bookings.get(attempt)!, "booked", "Table confirmed at Plum.")).toBe(true);
+  w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+  await run.finish(failed("Paused"));
+  await w.restart(2);
+  expect(messages).toEqual([expect.stringContaining("reservation was confirmed")]);
+  expect(messages[0]).toContain("EUR 20 payment or guarantee may have gone through");
+  expect(w.store.purchases.pending(id)).toHaveLength(1);
+  expect(w.store.nextReceipt(id)).toBeNull();
+  expect(w.errors).toEqual([]);
+});

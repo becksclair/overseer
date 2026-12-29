@@ -294,7 +294,7 @@ export class GoalCalls {
         goal: goal.goal,
         limits,
         until: goal.until,
-        latest: seenByOthers(goal, { withPlan: true }).latest?.text,
+        latest: seenByOthers(goal).latest?.text,
       });
     return { revision, brief };
   }
@@ -426,9 +426,14 @@ export class GoalCalls {
     const standing = errand?.brief?.earlierCommitment;
     const waiting =
       errand?.state === "scheduled_retry" || errand?.state === "awaiting_venue_callback";
+    // The reviewer can rule out a commitment even if the errand itself is unresolved.
+    // An answered inquiry without a stated commitment also counts as none.
+    // A lost dial acknowledgement or a restart has no such review of the latest attempt.
+    const ruledOut =
+      last?.connected && last.outcomeClassification === "uncertain" && standing === "none";
     const uncertain =
       (!errand && !queued) ||
-      errand?.state === "uncertain" ||
+      (errand?.state === "uncertain" && !ruledOut) ||
       standing === "possible" ||
       (last?.connected && standing !== "none");
     let state: "working" | "booked" | "checking" | "absent" = "absent";

@@ -3,12 +3,15 @@
  * HTTP 429 a used-up plan, although most are over in a moment. What a refusal means is read from
  * its status, its type and code, and the limits it reports, never from its words.
  */
+import { zstdDecompressSync } from "node:zlib";
+import type { RefusedEffort } from "@overseer/operator-contract";
 import {
   OWN_MARK,
   ownError,
   retryAfterSeconds,
   waitForClaude as wait,
 } from "./anthropic-foreground.ts";
+import { requestedModel } from "./requested-model.ts";
 
 /** Waits before the same request is sent again. */
 const RESEND_DELAYS_MS = [250, 750, 2_000, 5_000];
@@ -20,11 +23,17 @@ export const CHATGPT_FAILURES = {
   chatGptUsedUp: "ChatGPT could not answer: the plan is used up",
   chatGptNotIncluded: "ChatGPT could not answer: the plan does not include this use",
   chatGptBusy: "ChatGPT could not answer: it turned the request down for now",
+  chatGptEffort: "ChatGPT could not answer: it refused the effort for this model",
 } as const;
 
 type ProviderError = Record<string, unknown>;
 /** `until` is when ChatGPT expects to answer again, if it says. */
-type Refusal = { reason: string; isShort: boolean; until?: number | undefined };
+type Refusal = {
+  reason: string;
+  isShort: boolean;
+  until?: number | undefined;
+  refused?: RefusedEffort;
+};
 
 const USED_UP = new Set<unknown>([
   "credit_balance_exhausted",
@@ -36,6 +45,20 @@ const LIMITED = new Set<unknown>(["rate_limit_exceeded", "usage_limit_reached"])
 const TOO_LONG = "context_length_exceeded";
 const OVERLOADED = new Set<unknown>(["overloaded_error", "server_is_overloaded", "slow_down"]);
 const UNAVAILABLE = new Set([502, 503, 504]);
+
+/** The model and effort in the body of a request, which Pi can have compressed. */
+function askedIn(init: RequestInit | undefined): RefusedEffort | undefined {
+  const body = init?.body;
+  let text = typeof body === "string" ? body : undefined;
+  if (body instanceof Uint8Array) {
+    const isCompressed = new Headers(init?.headers).get("content-encoding") === "zstd";
+    text = new TextDecoder().decode(isCompressed ? zstdDecompressSync(body) : body);
+  }
+  const request = parsed(text ?? "");
+  const asked =
+    typeof request.model === "string" ? requestedModel(request, request.model) : undefined;
+  return asked?.effort === "unspecified" ? undefined : asked;
+}
 
 /** When the last of the plan's full limits is over, by the headers. Undefined if none is full. */
 function fullUntil(headers: Headers, now: number): number | undefined {
@@ -56,11 +79,12 @@ const inMs = (seconds: unknown) => (typeof seconds === "number" ? seconds * 1000
 
 /**
  * What a refusal means, wherever it arrives: a short one, or one that lasts, and until when. Nothing
- * for an error that no waiting, no plan and no size explains.
+ * for an error that no waiting, no plan, no size and no effort explains.
  */
 function refusalOf(
   response: Response,
   error: ProviderError,
+  init: RequestInit | undefined,
   now = Date.now(),
 ): Refusal | undefined {
   const { status, headers } = response;
@@ -69,6 +93,11 @@ function refusalOf(
   if (names.includes(TOO_LONG)) return { reason: TOO_LONG, isShort: false };
   if (names.includes("usage_not_included"))
     return { reason: CHATGPT_FAILURES.chatGptNotIncluded, isShort: false };
+  // Which efforts an account can use is not known before it refuses one.
+  if (error.code === "unsupported_value" && error.param === "reasoning.effort") {
+    const refused = askedIn(init);
+    return { reason: CHATGPT_FAILURES.chatGptEffort, isShort: false, ...(refused && { refused }) };
+  }
 
   const isLimit = status === 429 || has(LIMITED);
   const full = isLimit ? fullUntil(headers, now) : undefined;
@@ -100,6 +129,8 @@ export type ChatGptFailure = {
   until?: number;
   /** False if one more attempt is worth it. */
   isFinal: boolean;
+  /** The effort that ChatGPT does not accept for this model. */
+  refused?: RefusedEffort;
   /** Why Claude did not answer, if ChatGPT was asked in its place. */
   claude?: string;
 };
@@ -126,7 +157,7 @@ const LATE_TOO_LONG = ownError("ChatGPT ran out of room in its answer");
 export const wasTooLongForChatGpt = (error: unknown) =>
   error === EARLY_TOO_LONG || error === LATE_TOO_LONG;
 
-const refused = ({ reason, isShort, until }: Refusal, hasBegun = false) =>
+const refusedWith = ({ reason, isShort, until, refused }: Refusal, hasBegun = false) =>
   new Error(
     reason === TOO_LONG
       ? hasBegun
@@ -135,6 +166,7 @@ const refused = ({ reason, isShort, until }: Refusal, hasBegun = false) =>
       : errorText({
           message: reason,
           ...(until && { until }),
+          ...(refused && { refused }),
           // Nobody asked again yet if the answer had begun.
           isFinal: !(hasBegun && isShort && !until),
         }),
@@ -225,6 +257,7 @@ function eventsOf() {
  */
 async function beginning(
   response: Response,
+  init: RequestInit | undefined,
   late: (error: ProviderError) => Error | undefined,
 ): Promise<{ error: ProviderError } | { answer: Response }> {
   if (!response.body) return { answer: response };
@@ -236,7 +269,7 @@ async function beginning(
     const chunk = await next();
     read.push(chunk);
     const first = early(chunk).find(({ type }) => !isPreamble(type));
-    if (first?.error && refusalOf(response, first.error)) {
+    if (first?.error && refusalOf(response, first.error, init)) {
       await reader.cancel();
       return { error: first.error };
     }
@@ -277,29 +310,29 @@ export function chatGptFetch(
         onRefusal({ ...detailsOf(response, error), reason: refusal.reason, ...more });
       let error: ProviderError;
       if (response.ok) {
-        const begun = await beginning(response, (late) => {
-          const refusal = refusalOf(response, late);
+        const begun = await beginning(response, init, (late) => {
+          const refusal = refusalOf(response, late, init);
           if (!refusal) return;
           tell(late, refusal, { refusedIn: "answer" });
-          return refused(refusal, true);
+          return refusedWith(refusal, true);
         });
         if ("answer" in begun) return begun.answer;
         ({ error } = begun);
       } else {
         const text = await response.text();
         error = asError(parsed(text).error);
-        if (!refusalOf(response, error)) {
+        if (!refusalOf(response, error, init)) {
           const { status, statusText, headers } = response;
           return new Response(text, { status, statusText, headers });
         }
       }
 
       const now = Date.now();
-      const refusal = refusalOf(response, error, now)!;
+      const refusal = refusalOf(response, error, init, now)!;
       const delay = refusal.isShort ? RESEND_DELAYS_MS[attempt] : undefined;
       const waitMs = delay && Math.max(delay, (refusal.until ?? 0) - now);
       tell(error, refusal, { refusedIn: response.ok ? "stream" : "status", resendInMs: waitMs });
-      if (!waitMs) throw refused(refusal);
+      if (!waitMs) throw refusedWith(refusal);
       await wait(waitMs, init?.signal ?? undefined);
     }
   }) as typeof fetch;
