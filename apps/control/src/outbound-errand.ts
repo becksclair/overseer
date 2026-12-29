@@ -96,6 +96,7 @@ import {
   conditionCandidates,
   extractTranscriptTurns,
   confirmedInterval,
+  EARLIER_STATEMENT,
   jobTickets,
   mergeAcceptedTerms,
   statedFields,
@@ -1633,6 +1634,17 @@ function inboxDetail(outcome: OutboundCallOutcome): string {
   ]
     .filter(Boolean)
     .join(" ");
+}
+
+/** The same for an Italian call, which is cut only between the statements it quotes. */
+function italianInboxDetail(outcome: OutboundCallOutcome, maxChars: number): string {
+  const detail = inboxDetail(outcome);
+  if (detail.length <= maxChars) return detail;
+  const rest = " The rest is in the transcript.";
+  const cut = detail.lastIndexOf(EARLIER_STATEMENT, maxChars - rest.length);
+  return cut > 0
+    ? detail.slice(0, cut) + rest
+    : `${outcomeLabel(outcome)}. What was said is in the transcript.`;
 }
 
 function outcomeLabel(outcome: OutboundCallOutcome): string {
@@ -5668,10 +5680,13 @@ export class OutboundErrandOrchestrator {
         isHers: chat.isHers,
         callSessionId: active.phoneSessionId,
         title: truncateChars(`${outcome.venueName} — ${outcome.classification}`, 160),
-        summary: truncateChars(
-          agreed ? `${agreed} (${inboxDetail(outcome)})` : inboxDetail(outcome),
-          1_100,
-        ),
+        summary:
+          active.brief.targetLanguage === "it-IT"
+            ? italianInboxDetail(outcome, 1_100)
+            : truncateChars(
+                agreed ? `${agreed} (${inboxDetail(outcome)})` : inboxDetail(outcome),
+                1_100,
+              ),
         lockScreenSummary:
           outcome.classification === "pending_callback"
             ? "Waiting for venue callback"

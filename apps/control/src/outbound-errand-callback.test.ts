@@ -2498,6 +2498,9 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       const [item] = orch.store.listInboxItems({ nowIso: new Date().toISOString() });
       expect(item?.summary).toContain(said.at(-1)!);
       expect(item?.summary.includes(said[0]!)).toBe(!asides.length);
+      // The inbox leaves out whole statements, and says so.
+      if (asides.length)
+        expect(item?.summary).toEndWith(`${asides[0]!.trim()}” The rest is in the transcript.`);
 
       const [pointer] = ledger.contextPointers.listPointers("owner");
       const { text: shown } = renderPointerIndex([pointer!], {

@@ -423,6 +423,56 @@ describe("what an Italian venue said", () => {
     }
   });
 
+  const quoted = (
+    said: readonly (readonly [speaker: "V" | "A", text: string])[],
+    evidence: number,
+  ) =>
+    extractSpeakerAttributedOutcome(
+      said.map(
+        ([speaker, text], i) =>
+          ({
+            type: speaker === "V" ? "UserTurnFinal" : "AssistantTurnFinal",
+            payload: { turnId: `voice:${i}`, text },
+          }) as Parameters<typeof extractSpeakerAttributedOutcome>[0][number],
+      ),
+      true,
+      { ...context, review: { verdict: "answered", commitment: "none", evidence } },
+    ).notes;
+
+  test("pieces of one sentence are quoted as the sentence they are, whichever one was picked", () => {
+    const tax = [
+      ["V", "Buongiorno."],
+      ["V", "La tassa di soggiorno è 2"],
+      ["V", ",50 euro a persona a notte."],
+    ] as const;
+    const notConfirmed = [
+      ["V", "La prenotazione non"],
+      ["V", "è confermata. Serve la caparra."],
+    ] as const;
+    const around = [
+      ["V", "La prenotazione non"],
+      ["A", "Sì."],
+      ["V", "è confermata."],
+    ] as const;
+    for (const evidence of [1, 2])
+      expect(quoted(tax, evidence)).toStartWith(
+        "Venue: “La tassa di soggiorno è 2,50 euro a persona a notte.” Info",
+      );
+    for (const evidence of [0, 1])
+      expect(quoted(notConfirmed, evidence)).toStartWith(
+        "Venue: “La prenotazione non è confermata. Serve la caparra.”",
+      );
+    for (const evidence of [0, 2])
+      expect(quoted(around, evidence)).toStartWith(
+        "Venue: “La prenotazione non” Assistant: “Sì.” Venue: “è confermata.”",
+      );
+    const { notes } = outcomeOf(["La prenotazione non", "è confermata."], {
+      verdict: "unverified",
+      evidence: undefined,
+    });
+    expect(notes).toContain("Venue: “La prenotazione non è confermata.”");
+  });
+
   test("a price that was corrected does not come back with the condition said beside it", () => {
     const old = "Il menù viene 45 euro a persona e va prenotato con almeno un giorno di anticipo.";
     const corrected = "Ah, per sabato mi correggo, sono 60 euro a persona.";

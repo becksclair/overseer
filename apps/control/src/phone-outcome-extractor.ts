@@ -756,6 +756,41 @@ export function conditionCandidates(
 /** Live transcription can start a turn with the punctuation of the previous one. */
 const wordsOf = ({ text }: TranscriptTurn) => text.replace(/^[\s.,;…]+/u, "");
 
+/** Comes before each older statement in the notes of an Italian call. A cut belongs right before it. */
+export const EARLIER_STATEMENT = " Before that, ";
+
+/**
+ * The turns of a call, with the pieces of one sentence together. Live transcription splits "La
+ * prenotazione non è confermata" anywhere, also around a "sì" from the other side, and either piece
+ * alone can say the opposite.
+ */
+function wholeStatements(turns: readonly TranscriptTurn[]): TranscriptTurn[][] {
+  const statements: TranscriptTurn[][] = [];
+  for (const turn of turns) {
+    const own = statements.findLastIndex((parts) =>
+      parts.some(({ speaker }) => speaker === turn.speaker),
+    );
+    const before = turns[turn.turnIndex - 1];
+    const goesOn =
+      !/^["“«¿¡\s]*\p{Lu}/u.test(turn.text) ||
+      (before?.speaker === turn.speaker && !/[.!?…]["”»\s]*$/u.test(before.text));
+    if (own >= 0 && goesOn) statements.push([...statements.splice(own).flat(), turn]);
+    else statements.push([turn]);
+  }
+  return statements;
+}
+
+function quoteStatement(parts: readonly TranscriptTurn[]): string {
+  let quote = "";
+  for (const [i, { speaker, text }] of parts.entries()) {
+    if (speaker !== parts[i - 1]?.speaker)
+      quote += `${i ? "” " : ""}${speaker === "venue" ? "Venue" : "Assistant"}: “${i ? text.trim() : wordsOf(parts[0]!)}`;
+    // "2" and ",50 euro" are one price.
+    else quote += (/^\s*[.,;:…]/u.test(text) ? "" : " ") + text.trim();
+  }
+  return quote + "”";
+}
+
 const plainCode = (text = "") => text.toUpperCase().replaceAll(/[^A-Z0-9]/gu, "");
 
 type KnownCodes = Pick<PhoneOutcomeExtractionContext, "goal" | "orderOrDetails" | "previousTerms">;
@@ -1379,8 +1414,8 @@ export function extractSpeakerAttributedOutcome(
 
   /**
    * Everything the review relied on in an Italian call, where no pattern reads a price, a time or a
-   * code. The latest words come first, so wherever this is cut, an earlier price or time never
-   * stands without its correction.
+   * code. The latest statement comes first, so wherever this is cut, an earlier price or time never
+   * stands without its correction. Without a review it is the last thing the venue said.
    */
   const relied = new Set<number>();
   if (isItalian && classification !== "failed" && classification !== "unanswered") {
@@ -1400,6 +1435,8 @@ export function extractSpeakerAttributedOutcome(
       )
         relied.add(evidence.turnIndex - 1);
     }
+    const last = turns.findLast(({ speaker }) => speaker === "venue");
+    if (!relied.size && last) relied.add(last.turnIndex);
   }
   // The open question has its own line in every summary, so notes never repeat it.
   const notesParts: string[] = [];
@@ -1413,10 +1450,10 @@ export function extractSpeakerAttributedOutcome(
   };
   if (relied.size) {
     if (verdict === "agreed") notesParts.push("The venue confirmed the requested action.");
-    const quotes = turns
-      .filter((turn) => relied.has(turn.turnIndex))
-      .map((turn) => `${turn.speaker === "venue" ? "Venue" : "Assistant"}: “${wordsOf(turn)}”`);
-    notesParts.push(quotes.toReversed().join(" Before that, "));
+    const quotes = wholeStatements(turns)
+      .filter((parts) => parts.some((turn) => relied.has(turn.turnIndex)))
+      .map(quoteStatement);
+    notesParts.push(quotes.toReversed().join(EARLIER_STATEMENT));
     if (verdict === "answered" && classification !== "uncertain")
       notesParts.push("Information only. No new commitment.");
     if (classification === "declined" && nothingAgreed)
