@@ -843,6 +843,8 @@ export type LiveGatewayOptions = {
   activeWork?: (voiceSessionId: string, callId: string) => ActiveWork | undefined;
   /** All that the owner asked for and that is not over for them. Undefined if that is not known. */
   openWork?: (voiceSessionId: string) => readonly OpenWork[] | undefined;
+  /** What the owner asked for on the call that has this connection and that is done, in their words. */
+  doneWork?: (voiceSessionId: string, providerSessionId: string) => readonly string[];
   /** What is saved for the owner now, such as their standing rules and reminders. */
   kept?: (voiceSessionId: string) => readonly string[];
   /** The request that could not start, awaiting consent or held for a later attempt. */
@@ -7771,12 +7773,15 @@ export class OpenAiLiveGateway {
     if (held.judged?.reply !== reply)
       try {
         // Her answer can be about these as well. Not all of their words may be read here.
+        const done = this.opts.doneWork?.(voiceSessionId, providerSessionId) ?? [];
         const askedEarlier = (this.opts.openWork?.(voiceSessionId) ?? []).flatMap(
           ({ what, state, sources }) =>
-            what && state !== "offered" && sources !== "kept-out" ? [what] : [],
+            what && state !== "offered" && sources !== "kept-out" && !done.includes(what)
+              ? [what]
+              : [],
         );
         const promised = await this.judgePromise(
-          { said: turn.text, reply, askedEarlier },
+          { said: turn.text, reply, askedEarlier, ...(done.length && { done }) },
           { voiceSessionId, providerSessionId },
         );
         held.judged = { reply, promised };

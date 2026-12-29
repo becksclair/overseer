@@ -83,12 +83,13 @@ export function savedOnCall(
 /** The judge of what she promised, which is given no credential either. */
 export const withoutCredentialsIn =
   (judge: PromiseJudge): PromiseJudge =>
-  ({ said, reply, askedEarlier }, owner) =>
+  ({ said, reply, askedEarlier, done }, owner) =>
     judge(
       {
         said: withoutCredentials(said),
         reply: withoutCredentials(reply),
         askedEarlier: askedEarlier.map(withoutCredentials),
+        ...(done && { done: done.map(withoutCredentials) }),
       },
       owner,
     );

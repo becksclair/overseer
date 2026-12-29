@@ -2402,6 +2402,8 @@ export type PromiseJudge = (
     reply: string;
     /** What the user asked for on the call and got started, which her words can be about as well. */
     askedEarlier: readonly string[];
+    /** The same of what is done by now. She can still take on something new about it. */
+    done?: readonly string[];
   },
   owner?: UsageOwner,
 ) => Promise<boolean>;
@@ -2435,7 +2437,13 @@ const PROMISE_MIN_CONFIDENCE = 0.6;
  * takes something on there, nobody does it.
  */
 export function createPromiseJudge(options: DecisionsOptions): PromiseJudge {
-  return async ({ said, reply, askedEarlier }, owner) => {
+  return async ({ said, reply, askedEarlier, done = [] }, owner) => {
+    const earlier = [
+      askedEarlier.length > 0 &&
+        `Work that the user had asked for earlier: ${JSON.stringify(askedEarlier)}`,
+      done.length > 0 &&
+        `Work that the user had asked for earlier and that is done by now: ${JSON.stringify(done)}`,
+    ].filter(Boolean);
     const [answer] = await decideWithConfidence(
       { ...options, owner },
       [
@@ -2443,9 +2451,7 @@ export function createPromiseJudge(options: DecisionsOptions): PromiseJudge {
           // One block: as a dialogue, a promise behind a joke was missed.
           role: "developer",
           text: `A voice call between a user and her assistant, who can do things for her. ${
-            askedEarlier.length
-              ? `Work that the user had asked for earlier: ${JSON.stringify(askedEarlier)}`
-              : "No work had been asked for earlier."
+            earlier.join("\n") || "No work had been asked for earlier."
           }\n\nuser: ${JSON.stringify(said)}\nassistant: ${JSON.stringify(reply)}`,
         },
       ],

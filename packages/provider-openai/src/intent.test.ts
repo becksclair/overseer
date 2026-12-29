@@ -2027,6 +2027,27 @@ test("a promise counts only if the judge is sure of it, and a failure is not tak
   await expect(judgePromise([])).rejects.toThrow();
 });
 
+/** What the judge of a promise reads beside these requests. */
+async function promiseQuestion(work: { askedEarlier: string[]; done?: string[] }) {
+  const { bodies, fetcher } = answering([{ choice: "earlier", confidence: 0.9 }]);
+  await createPromiseJudge({ apiKey: "dummy-key", fetch: fetcher })({
+    said: "Lovely.",
+    reply: "It's set for six.",
+    ...work,
+  });
+  return JSON.stringify(bodies).replaceAll("\\", "");
+}
+test("a promise is judged beside what runs and what is done", async () => {
+  const NONE = "No work had been asked for earlier.";
+  expect(await promiseQuestion({ askedEarlier: [] })).toContain(NONE);
+  const both = await promiseQuestion({ askedEarlier: ["Find the ferry"], done: ["Water at six"] });
+  expect(both).toContain('Work that the user had asked for earlier: ["Find the ferry"]');
+  expect(both).toContain('and that is done by now: ["Water at six"]');
+  const done = await promiseQuestion({ askedEarlier: [], done: ["Water at six"] });
+  expect(done).toContain("done by now");
+  for (const text of [both, done]) expect(text).not.toContain(NONE);
+});
+
 test("only a rule that the owner wants themselves is changed, and a failure is not taken for a no", async () => {
   const errors: unknown[] = [];
   const ask = (answers: { choice: string; confidence: number }[], before?: string) =>

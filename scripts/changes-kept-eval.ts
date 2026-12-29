@@ -6,7 +6,9 @@
  * words. Costs a few cents a run.
  *
  * Usage: bun scripts/changes-kept-eval.ts [--group tuning|held]
- *   [--only corrections|wishes|unsaved|promises|rules] [--verbose]
+ *   [--only corrections|wishes|unsaved|promises|rules] [--verbose] [--books <file>]
+ *
+ * `--books` notes the cost in another file than the one that all scripts share.
  */
 import { parseArgs } from "node:util";
 import {
@@ -35,12 +37,13 @@ const { values } = parseArgs({
     group: { type: "string" },
     only: { type: "string" },
     verbose: { type: "boolean" },
+    books: { type: "string" },
   },
 });
 const apiKey = projectOpenAiKey();
 if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
 
-const meter = meterCalls();
+const meter = meterCalls(values.books === undefined ? {} : { path: values.books });
 const options = {
   apiKey,
   timeoutMs: 20_000,
@@ -134,11 +137,13 @@ if (isWanted("promises")) {
   report(
     "Promises",
     await Promise.all(
-      REPLIES.filter(inGroup).map(async ({ promises, said, reply, askedEarlier = [] }) => ({
-        wanted: promises,
-        got: await isPromised({ said, reply, askedEarlier }),
-        line: `"${said}" "${reply}"`,
-      })),
+      REPLIES.filter(inGroup).map(
+        async ({ promises, said, reply, askedEarlier = [], done = [] }) => ({
+          wanted: promises,
+          got: await isPromised({ said, reply, askedEarlier, done }),
+          line: `"${said}" "${reply}"`,
+        }),
+      ),
     ),
   );
 }
