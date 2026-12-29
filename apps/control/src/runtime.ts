@@ -660,6 +660,8 @@ type ActiveTask = TaskDispatch & {
   accumulate?: boolean;
   /** What the user added while it ran. */
   additions?: string[];
+  /** Voice edits still on their way when the owner asked to stop. */
+  interruptedEdits?: string[];
   /** Which of them went with its first prompt, so that every reply can answer them. */
   givenAtStart?: string[];
   /** How often they said something, also if it was refused. It only goes up. */
@@ -5491,10 +5493,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       writtenAt(ledger.database, event, told),
     );
     // A write can win the race with a stop. Give the call the state that actually stands.
-    const saved =
-      event.type === "TaskCancelled" && !event.payload.reason
-        ? savedForCall(delegation.sessionId)
-        : undefined;
+    const cancelled = event.type === "TaskCancelled" && !event.payload.reason;
+    const saved = cancelled ? savedForCall(delegation.sessionId) : undefined;
     const claimed = ledger.claimDelegationCallback(
       delegation.delegationId,
       delegation.sessionId,
@@ -5573,7 +5573,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           recordedSources(ledger.database, claimed.sessionId, claimed.taskId),
           saved?.sources ?? [],
         ]),
-        request: requestOf(delegation.commandId),
+        request: requestOf(
+          delegation.commandId,
+          cancelled ? { interrupted: task?.interruptedEdits } : undefined,
+        ),
         ...(saved?.lines.length && { stillSaved: saved.lines }),
         restsOn:
           offered === undefined
@@ -5790,6 +5793,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           run.finish({ verified, pending });
         }
       }
+      if (isCalledOff && task.interruptedEdits?.length) endedTasks.set(task.taskId, task);
+
       // A result too long for a later call must not stop the job from settling.
       deliverTerminalCallback(committed).catch((error: unknown) => options.onError?.(error));
       try {
@@ -8560,6 +8565,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     if (claimed.kind === "abort") {
       const slot = slotOf(task);
+      // A stop can overtake an edit before dispatch and mark it failed. Keep only the IDs
+      // so that the call gets the words still available when it hears of the stop.
+      if (!task.cancelledBy && listeningCall(task))
+        task.interruptedEdits = additionsTo(task).flatMap((edit) =>
+          !isTypedAddition(edit) && (edit.state === "pending" || edit.state === "dispatching")
+            ? [edit.steerId]
+            : [],
+        );
       task.cancelledBy ??= claimed.commandId;
       // The operator never got a task whose prompt is not sent yet, so it is cancelled here
       // without T3: there is nothing to interrupt, and no interrupt is left to stop the next
@@ -8703,7 +8716,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return result.kind;
     }
     if (result.kind === "rejected") {
-      if (task.cancelledBy === claimed.commandId) task.cancelledBy = undefined;
+      if (task.cancelledBy === claimed.commandId) {
+        task.cancelledBy = undefined;
+        delete task.interruptedEdits;
+      }
       ledger.transitionOperatorAction(
         claimed.commandId,
         "dispatching",
@@ -13509,7 +13525,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ),
         createResponse: false,
         sources: recordedSources(ledger.database, task.sessionId, task.taskId),
-        request: requestOf(task.commandId, open),
+        request: requestOf(task.commandId, { open }),
         isPending: current ? () => current() && isPending?.() !== false : isPending,
         ...(output.status === "partial" && {
           beforeTold: () => noteWhatIsKept(recipient, task.taskId),
@@ -14209,20 +14225,25 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /**
    * What the owner had asked for by now, one request a line. An answer can be to any of them, and
-   * nothing says to which. It is not to what is still `open`.
+   * nothing says to which. It is not to what is still `open`. A stop names what it interrupted,
+   * including edits that never reached the operator.
    */
   const requestOf = (
     commandId: string,
-    open: ReturnType<typeof addedSince> = [],
+    {
+      open,
+      interrupted,
+    }: { open?: ReturnType<typeof addedSince>; interrupted?: ActiveTask["interruptedEdits"] } = {},
   ): string | undefined => {
     const task = ledger.taskDispatchForCommand(commandId);
     if (!task) return;
     const added = additionsTo(task).filter(
       ({ state, steerId }) =>
-        state !== "pending" &&
-        state !== "dispatching" &&
-        state !== "failed" &&
-        !open.some((each) => each.steerId === steerId),
+        interrupted?.includes(steerId) ||
+        (state !== "pending" &&
+          state !== "dispatching" &&
+          state !== "failed" &&
+          !open?.some((each) => each.steerId === steerId)),
     );
     return (
       [task, ...added]
@@ -18029,13 +18050,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     activeTaskInstruction(sessionId: string): string | undefined {
       const task = workKnownToCall(sessionId);
       if (!task) return undefined;
+      const request = task.additions?.length
+        ? [task.instruction, ...addedWords(task)].join("\n")
+        : task.instruction;
       // Named so that her answer is recognised as being about the work, not small talk.
       const waiting = openQuestion(task);
       return waiting
-        ? `${task.instruction}\n(It is waiting for her answer to: ${waiting.questions
+        ? `${request}\n(It is waiting for her answer to: ${waiting.questions
             .map((question) => question.question)
             .join(" ")})`
-        : task.instruction;
+        : request;
     },
     /** What the operator is at for a session, or has held for it, in each lane. */
     foregroundTasks: (sessionId: string): WorkGraphForegroundTaskInput[] =>
