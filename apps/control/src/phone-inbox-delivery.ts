@@ -145,6 +145,9 @@ export class PhoneInboxDelivery {
    */
   fetch(deviceId: string) {
     const pending = this.pending(deviceId);
+    const woken = this.#wakes.get(deviceId)?.woken;
+    // What stood behind another one and no longer does is to be taken down once more when it is read.
+    for (const key of pending.current) woken?.delete(settledKey(key));
     const settled = this.#settled(deviceId, pending.current);
     if (settled.length === 0) return pending;
     const rows = this.#rowsFor(deviceId);
@@ -156,7 +159,7 @@ export class PhoneInboxDelivery {
     const behind = new Set(unread.filter(isBehind).map(itemKey));
     for (const key of settled) {
       if (behind.has(key)) continue;
-      this.#wakes.get(deviceId)?.woken.delete(settledKey(key));
+      woken?.delete(settledKey(key));
       this.options.database
         .query("DELETE FROM phone_inbox_notifications WHERE device_id = ? AND entry_key = ?")
         .run(deviceId, key);

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
-import { assistantMessageLink, type PhoneInboxItem } from "@overseer/protocol";
+import { assistantMessageLink, inboxRowLink, type PhoneInboxItem } from "@overseer/protocol";
 import { GoogleAuth } from "google-auth-library";
 import { fcmPhoneInboxPush, fcmPhoneRefresh, fcmPhoneTexts } from "./handoff-push.ts";
 import { Ledger } from "./ledger.ts";
@@ -105,7 +105,12 @@ function openLedger(path = ":memory:") {
   return ledger;
 }
 
-function delivery(ledger: Ledger, push: PhoneInboxPush, deviceId = "phone-1") {
+function delivery(
+  ledger: Ledger,
+  push: PhoneInboxPush,
+  deviceId = "phone-1",
+  rowsFor?: () => readonly PhoneInboxItem[],
+) {
   const recipient = { deviceId, token: "token-1" as string | null };
   const recipients = [recipient];
   const inbox = new PhoneInboxDelivery({
@@ -113,6 +118,7 @@ function delivery(ledger: Ledger, push: PhoneInboxPush, deviceId = "phone-1") {
     store: ledger.phoneErrands,
     dueReminders: () => ledger.reminders.unacknowledged(),
     recipients: () => recipients,
+    ...(rowsFor && { rowsFor }),
     push,
   });
   cleanups.push(() => inbox.close());
@@ -417,6 +423,39 @@ describe("phone inbox delivery to a closed app", () => {
     expect(pushes).toEqual([true, false, true]);
     jest.advanceTimersByTime(TAKE_DOWN_DELAY_MS);
     expect(pushes).toEqual([true, false, true]);
+  });
+
+  test("takes down a result that stood behind a later one while the phone was offline", () => {
+    jest.useFakeTimers();
+    cleanups.push(() => jest.useRealTimers());
+    const ledger = openLedger();
+    const pushes: boolean[] = [];
+    const [first, second] = ["first", "second"].map((name) =>
+      errand(ledger).upsertInboxItem(result(name)),
+    ) as [PhoneInboxItem, PhoneInboxItem];
+    let row = first;
+    const { inbox } = delivery(
+      ledger,
+      async (_token, _id, { urgent }) => void pushes.push(urgent),
+      "phone-1",
+      () => [row],
+    );
+    inbox.wake();
+    inbox.acknowledge("phone-1", ["item:first"]);
+    row = { ...second, deepLink: inboxRowLink(["second", "first"])! };
+    inbox.wake();
+    expect(pushes).toEqual([true, true]);
+
+    // They read the later one on the desktop before the phone is back, which still shows the first.
+    row = first;
+    ledger.phoneErrands.markInboxItemReviewed("second", "read");
+    inbox.wake();
+    expect(inbox.fetch("phone-1")).toMatchObject({ current: ["item:first"], items: [] });
+    row = ledger.phoneErrands.markInboxItemReviewed("first", "read")!;
+    inbox.wake();
+    jest.advanceTimersByTime(TAKE_DOWN_DELAY_MS);
+    expect(pushes).toEqual([true, true, false]);
+    expect(inbox.fetch("phone-1")).toMatchObject({ current: [] });
   });
 
   test("each device is told once, keeps its own receipt and fails on its own", async () => {
