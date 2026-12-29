@@ -999,6 +999,11 @@ export function extractSpeakerAttributedOutcome(
       }
       rawFacts.push(...appointmentUpdate(appointmentFragment(turns, turn)));
     }
+    // The patterns for these know no Italian. A stray match is no answer, and could be an old one.
+    if (context.language === "it-IT")
+      for (let i = rawFacts.length - 1; i >= 0; i--)
+        if (["date", "eta_or_time", "part_number"].includes(rawFacts[i]!.field))
+          rawFacts.splice(i, 1);
 
     if (turn.speaker === "assistant") {
       // A caller cannot turn its own suggestion into a fact.
@@ -1417,9 +1422,14 @@ export function extractSpeakerAttributedOutcome(
     priceFact
   ) {
     notesParts.push(groupPriceNotes(context, priceFact.value, perPerson, minimum, notice));
-    for (const i of new Set([...(review?.supportingTurns ?? []), ...statedTurns])) {
+    const quoted = new Set([...(review?.supportingTurns ?? []), ...statedTurns]);
+    // What else an Italian venue attached to the price, such as a cover charge, is only in its words.
+    const isItalian = context.language === "it-IT";
+    if (isItalian && evidence) quoted.add(evidence.turnIndex);
+    if (isItalian && selectedOffer) quoted.add(selectedOffer.turn);
+    for (const i of [...quoted].toSorted((a, b) => a - b)) {
       const statement = turns[i];
-      if (statement?.speaker === "venue" && verdict === "answered")
+      if (statement?.speaker === "venue" && (verdict === "answered" || isItalian))
         notesParts.push(
           inSpanish(context)
             ? "El local dijo: «" + statement.text + "»"
@@ -1618,7 +1628,7 @@ export function mergeAcceptedTerms(
     merged.date,
     merged.etaOrTime,
     merged.price
-      ? unitPrice.test(merged.price)
+      ? unitPrice.test(merged.price) || weightPrice.test(merged.price)
         ? merged.price
         : "total " + merged.price
       : undefined,

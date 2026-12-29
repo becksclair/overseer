@@ -628,11 +628,11 @@ const EMAIL_RECEIPT_KEYWORDS = [
 const PHONE_CANDIDATE_RE = /(?<!\d)\+[1-9](?:[\s().-]?\d){6,14}(?!\d)/gu;
 const SPANISH_LOCAL_PHONE_RE = /(?<![+\d])([6789]\d{2}[\s.-]?\d{3}[\s.-]?\d{3})(?!\d)/gu;
 /**
- * An Italian mobile, or a landline, which keeps its zero after +39. A date is neither, and opening
- * hours after the number ("24 ore su 24") are no part of it.
+ * An Italian mobile, or a landline, which keeps its zero after +39. Dates and
+ * opening hours are neither, and hours after the number ("24 ore su 24") are no part of it.
  */
 const ITALIAN_LOCAL_PHONE_RE =
-  /(?<![+\d./-])(?!\d{2}([./-])\d{2}\1\d{2,4}(?!\d|[./-]\d))(3\d{2}[\s./-]?\d(?:[\s.-]?\d){6}|0\d{1,3}[\s./-]?\d(?:[\s.-]?\d){3,7})(?!\d|[./-]\d|\s*(?:ore|h)\b)/gu;
+  /(?<![+\d./-])(?!\d{2}([./-])\d{2}\1\d{2,4}(?!\d|[./-]\d))(?!\d{1,2}[.:]\d{2}\s*[-–\s]\s*\d{1,2}[.:]\d{2}(?!\d))(3\d{2}[\s./-]?\d(?:[\s.-]?\d){6}|0\d{1,3}[\s./-]?\d(?:[\s.-]?\d){3,7})(?!\d|[./-]\d|\s*(?:ore|h)\b)/gu;
 const UK_LOCAL_PHONE_RE = /(?<![+\d])(0[1237]\d{2,3}[\s.-]?\d{3}[\s.-]?\d{3,4})(?!\d)/gu;
 
 const GENERIC_VENUE_CATEGORY_WORDS = new Set([

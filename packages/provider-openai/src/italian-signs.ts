@@ -71,7 +71,8 @@ const SPELLED = word(String.raw`${Object.keys(SHORT_LETTERS).join("|")}|\p{L}`);
 const SPELLED_BY = new RegExp(`${SPELLED.source}\\s+come\\s+(?=\\p{L})`, "giu");
 /** One letter long, but words unless a city follows. "È 4702" and "4702. E se arriva" have no E in the code. */
 const LITTLE_WORDS: Record<string, string> = { è: "is", e: "and", a: "to", o: "or", i: "the" };
-const LITTLE_WORD = /(?<!\p{L})(?:[èÈeaoi]|[EAOI](?=\s+\p{Ll}))(?!\p{L}|\s+como\s)/gu;
+const LITTLE_WORD =
+  /(?<!\p{L})[èÈ](?!\p{L})|(?<![\p{L}\d])(?:[eaoi]|[EAOI](?=\s+\p{Ll}))(?![\p{L}\d]|\s+como\s)/gu;
 const OTHER_SIGNS = new Map([
   ["zeri", "zeros"],
   ["doppio", "double"],

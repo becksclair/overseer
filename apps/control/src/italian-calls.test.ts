@@ -79,6 +79,8 @@ describe("Italian numbers", () => {
   test("what stands beside a number is not taken for part of it", () => {
     expect(find("333 0000000 24 ore su 24")).toBe("+393330000000");
     expect(find("055 000000 24 ore su 24")).toBe("+39055000000");
+    expect(find("Aperto 09.00-18.00, tel. 333 0000000")).toBe("+393330000000");
+    expect(find("Aperto 09.00 18.00")).toBeUndefined();
     expect(find("Chiusi dal 02/01/2027, riapriamo il 07.01.2027")).toBeUndefined();
   });
 
@@ -124,6 +126,8 @@ describe("what an Italian venue said", () => {
       ["sono ventiquattro e cinquanta a testa", "24,50 euro per person"],
       ["la bistecca viene cinquantacinque euro al chilo", "55 euro per kilo"],
       ["il tartufo fa sei euro all'etto", "6 euro per 100 g"],
+      ["sei euro l'etto", "6 euro per 100 g"],
+      ["cinquantacinque euro per chilo", "55 euro per kilo"],
       ["centoventi euro in tutto", "120 euro"],
       ["milleduecento euro in tutto", "1200 euro"],
       ["duemila e cinquanta euro", "2050 euro"],
@@ -144,8 +148,14 @@ describe("what an Italian venue said", () => {
       ["Fra due ore e mezza", "in 3 hours"],
       ["Fra dieci minuti, anzi fra venti minuti", "in 20 minutes"],
       ["Un quarto d'ora", "in 15 minutes"],
+      ["Tra un'ora e tre quarti", "in 2 hours"],
+      ["Tra un'ora e un quarto", "in 75 minutes"],
+      ["Tra tre quarti d'ora", "in 45 minutes"],
+      ["Fra dieci minuti, anzi venti", "in 20 minutes"],
+      ["Fra due ore, anzi tre", "in 3 hours"],
       ["La richiamo domani, tra le nove e le dieci", "tomorrow"],
       ["Appena so qualcosa", ""],
+      ["La richiamo alle tre e mezza", ""],
     ] as const)
       expect(italianWait(said)).toBe(wait);
   });
@@ -221,6 +231,42 @@ describe("what an Italian venue said", () => {
     );
     expect(part.missingAnswers).toEqual(["part number"]);
     expect(part.classification).toBe("partial");
+  });
+
+  test("an old part number is not reported, whether or not the new one was given", () => {
+    const mandate = { action: "transaction", requested: ["partNumber"] } as const;
+    const said = "Prima era SKU AB123, adesso è CD456.";
+    const settled = { verdict: "agreed", commitment: "made", price: null } as const;
+    const found = outcomeOf(
+      [said],
+      { ...settled, stated: { partNumber: 0 } },
+      { ...mandate, requested: ["partNumber"] },
+    );
+    expect(found.missingAnswers).toEqual([]);
+    expect(found.acceptedTerms?.partNumber).toBeUndefined();
+    expect(found.notes).toContain(said);
+    const missing = outcomeOf(
+      ["Prima era SKU AB123, quello nuovo non glielo so dire."],
+      { ...settled, stated: {} },
+      { ...mandate, requested: ["partNumber"] },
+    );
+    expect(missing.missingAnswers).toEqual(["part number"]);
+  });
+
+  test("a cover charge named with the price reaches the owner", () => {
+    const said = "Quarantacinque euro a testa, bevande escluse e coperto di tre euro a persona.";
+    for (const verdict of ["answered", "partial"] as const)
+      expect(
+        outcomeOf(
+          [said],
+          { verdict, priceBasis: "each" },
+          {
+            action: "information",
+            partySize: 2,
+            requested: ["price"],
+          },
+        ).notes,
+      ).toContain(said);
   });
 
   test("a day and a time given in another turn reach the owner in the venue's words", () => {

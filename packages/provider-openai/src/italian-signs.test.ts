@@ -17,6 +17,8 @@ test("a little word beside a code is no letter of it, and a letter with its city
   expect(read("Quello giusto è quattro sette zero due. E se arriva dopo?")).toEqual(["4702"]);
   expect(read("Il 4702 o il 4720, a scelta")).toEqual(["4702", "4720"]);
   expect(read("E come Empoli, a come Ancona, 4702")).toEqual(["EA4702"]);
+  expect(read("il pezzo a4702")).toContain("A4702");
+  expect(read("il codice è4702")).toEqual(["4702"]);
   // Nobody can tell a letter from a word here, so both readings go to the reviewer.
   expect(read("E quattro sette zero due")).toEqual(["E4702", "4702"]);
 });
