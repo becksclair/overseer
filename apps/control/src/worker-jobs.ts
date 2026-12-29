@@ -242,7 +242,7 @@ export function saveCodingQuestion(ledger: Ledger, job: StartedJob, question: Co
       content,
     ]);
     if (!changes) return false;
-    saveJobItem(ledger.phoneErrands, {
+    saveJobItem(ledger, {
       sessionId: job.session_id,
       dedupeKey: key,
       title: "A coding job has a question",
@@ -339,7 +339,7 @@ export function saveCodingEnd(
       { kind: "coding", id: job.job_id },
       { state: ENDED_AS[status] ?? "failed", text: said },
     );
-    saveJobItem(ledger.phoneErrands, {
+    saveJobItem(ledger, {
       sessionId,
       dedupeKey,
       title: request?.instruction.trim() || "A coding job",

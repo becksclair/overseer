@@ -465,6 +465,49 @@ describe("a call that is lost without a hang-up", () => {
     expect(c.toWrite()).toEqual([]);
   });
 
+  test("what it wrongly took for heard reaches them also if it is in touch again meanwhile", async () => {
+    const HALF = "Nora, let me see.";
+    let reading: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+    let isReading = false;
+    const c = await brisk("sent", {
+      ownPostPatienceMs: PATIENCE_MS,
+      judgeJob: async () => {
+        isReading = !!reading;
+        await reading?.promise;
+        return { told: false, stands: "done" };
+      },
+    });
+    using clock = stoppedClock();
+    c.desk.approve(c.card);
+    await clock.until(() => c.reached("thinking", FACT).length > 0);
+    c.owner("Did it work?");
+    await clock.pass(2 * USER_GAP_MS);
+    c.telling.add(HALF);
+    await clock.through(c.she(HALF, 3_600_000));
+    await clock.pass(2 * USER_GAP_MS);
+    c.owner("Go on.");
+    await clock.pass(2 * PATIENCE_MS);
+    c.desk.socket.close();
+    reading = Promise.withResolvers();
+    c.losesTouch();
+    await clock.pass(PATIENCE_MS);
+    await clock.until(() => isReading);
+    c.isInTouch();
+    await clock.pass(RECONNECT_MS);
+    expect(c.gateway.downSince(POCKET)).toBeUndefined();
+    expect(c.alerts()).toEqual([]);
+    const news = () => [...c.reached("thinking", FACT), ...c.reached("commentary", FACT)];
+    const before = news();
+    reading.resolve();
+    await clock.pass(PATIENCE_MS);
+    await clock.until(() => c.alerts().length > 0);
+    expect(c.alerts()).toHaveLength(1);
+    // The call goes on, and she is not given it there once more.
+    expect(c.work.runtime.openCall(POCKET)).toBeDefined();
+    await clock.pass(2 * PATIENCE_MS);
+    expect(news()).toEqual(before);
+  });
+
   test("news stays on it if it is in touch again soon, and is given once", async () => {
     const c = await brisk("sent", HELD);
     using clock = stoppedClock();

@@ -27,7 +27,7 @@ function shows(
   dedupeKey: string,
   status?: "finished" | "failed" | "needs_decision",
 ) {
-  saveJobItem(ledger.phoneErrands, {
+  saveJobItem(ledger, {
     sessionId: SESSION,
     dedupeKey,
     title: "A job",

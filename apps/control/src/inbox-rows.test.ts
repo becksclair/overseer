@@ -53,7 +53,7 @@ function inbox(appName?: (plugin: string) => string | undefined) {
   type Saved = Partial<Parameters<typeof saveJobItem>[1]>;
   /** What came of a task, as its answer in the conversation or as what a helper of it found. */
   const save = ({ id }: Work, part: string, text: string, more: Saved = {}) =>
-    saveJobItem(phoneErrands, {
+    saveJobItem(ledger, {
       sessionId: SESSION,
       dedupeKey: `job:${id}:${part}`,
       title: "Look at the charger",
@@ -753,7 +753,7 @@ describe("the inbox", () => {
 
     // What is too long for one item keeps its pages.
     const other = ask();
-    saveJobPages(ledger.phoneErrands, {
+    saveJobPages(ledger, {
       sessionId: SESSION,
       dedupeKey: `job:${other.id}:workers`,
       title: "A long list",
@@ -770,7 +770,7 @@ describe("the inbox", () => {
     const task = ask();
     const job = code("codes", task);
     for (const [run, text] of ["The build broke.", "It is blue now."].entries())
-      saveJobItem(ledger.phoneErrands, {
+      saveJobItem(ledger, {
         sessionId: SESSION,
         dedupeKey: `coding:${job.id}:${run}`,
         title: "Paint it",
@@ -883,7 +883,7 @@ describe("the inbox", () => {
     const task = ask();
     const other = save(task, "17", "The charger is in the red bag.");
     clock(10);
-    const [page] = saveJobPages(ledger.phoneErrands, {
+    const [page] = saveJobPages(ledger, {
       sessionId: SESSION,
       dedupeKey: `job:${task.id}:workers`,
       title: "A long list",

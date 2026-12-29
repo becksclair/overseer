@@ -97,6 +97,7 @@ import {
   draftText,
   forLaterReader,
   settlesJob,
+  partFailed,
   stillToDo,
   WORKER_REPORT_RULE,
   WorkerResultFeed,
@@ -1585,9 +1586,7 @@ export class BrainSubagentCoordinator {
             result.decision ?? (result.outcome === "unfiled" ? summary : undefined),
             stillToDo(result, locale),
             result.uncertain,
-            purchases
-              ? result.error
-              : result.outcome === "failed" && `A part of it failed. ${result.error ?? ""}`.trim(),
+            purchases ? result.error : result.outcome === "failed" && partFailed(result, locale),
             ...recorded.map((card) => cardOutcome(card, locale)),
             ...(result.isHidden ? [] : begunActions(result, locale)),
           ];

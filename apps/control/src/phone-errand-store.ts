@@ -36,8 +36,10 @@ import {
   type PhoneInboxSnapshot,
   type WhatsAppAudio,
   type SpeakerAttributedFact,
+  type VoiceLocale,
 } from "@overseer/protocol";
 import { z } from "zod";
+import { errandTexts } from "./errand-texts.ts";
 import { ledgerHint } from "./ledger-hint.ts";
 import type { OutboundCallOutcome } from "./outbound-errand.ts";
 import { migratePhoneAuthThrottle } from "./phone-auth-throttle.ts";
@@ -1800,8 +1802,14 @@ export class PhoneErrandStore {
   }
 
   /** An interrupted errand has no wrap-up to tell the owner how it ended. */
-  #reportInterrupted(errand: PhoneErrandRecord, key: string, interrupted: "call" | "dial"): void {
+  #reportInterrupted(
+    errand: PhoneErrandRecord,
+    key: string,
+    interrupted: "call" | "dial",
+    locale: VoiceLocale | undefined,
+  ): void {
     if (isGoalCall(errand.errandId)) return;
+    const text = errandTexts(locale);
     const itemId = `inbox_${randomUUID()}`;
     this.upsertInboxItem({
       itemId,
@@ -1810,15 +1818,12 @@ export class PhoneErrandStore {
       state: "unread",
       errandId: errand.errandId,
       sessionId: errand.originatingSessionId,
-      title: `${errand.venueName.slice(0, 140)} — Call cut off`,
-      summary:
-        interrupted === "call"
-          ? "Overseer restarted during this call, so its outcome is unknown. The venue may have acted on it. Check with them before repeating the errand."
-          : "Overseer restarted while placing this call, so it is unknown whether the venue was reached. Check with them before repeating the errand.",
-      lockScreenSummary: "Phone errand was cut off",
+      title: `${errand.venueName.slice(0, 130)} — ${text.title.cutOff}`,
+      summary: interrupted === "call" ? text.inbox.cutOffOnCall : text.inbox.cutOffOnDial,
+      lockScreenSummary: text.lockScreen.cutOff,
       agreements: [],
       openItems: [errand.goal.slice(0, 280)],
-      actions: [{ id: "open", label: "Open", kind: "open" }],
+      actions: [{ id: "open", label: text.action.open, kind: "open" }],
       deepLink: `overseer://phone-inbox/${itemId}`,
       createdAt: errand.updatedAt,
       updatedAt: errand.updatedAt,
@@ -2203,7 +2208,10 @@ export class PhoneErrandStore {
    *   preserved intact across restarts.
    * - Each interruption is reported in the inbox in the same transaction, so it is told exactly once.
    */
-  recoverOnStartup(nowIso = new Date().toISOString()): StartupRecoveryResult {
+  recoverOnStartup(
+    nowIso = new Date().toISOString(),
+    ownerLocale?: (sessionId: string) => VoiceLocale | undefined,
+  ): StartupRecoveryResult {
     const canonicalNow = toCanonicalUtcIso(nowIso);
     return this.#runTx(() => {
       const staleRows = this.#database
@@ -2230,7 +2238,12 @@ export class PhoneErrandStore {
         });
         if (!updated) continue;
         recoveredById.set(updated.errandId, updated);
-        this.#reportInterrupted(updated, `${existing.errandId}:${existing.updatedAt}`, "call");
+        this.#reportInterrupted(
+          updated,
+          `${existing.errandId}:${existing.updatedAt}`,
+          "call",
+          ownerLocale?.(updated.originatingSessionId),
+        );
       }
 
       const staleEffects = this.#database
@@ -2276,7 +2289,12 @@ export class PhoneErrandStore {
               updatedAt: canonicalNow,
             });
             if (updated && !recoveredById.has(updated.errandId))
-              this.#reportInterrupted(updated, `${errand.errandId}:${effect.created_at}`, "dial");
+              this.#reportInterrupted(
+                updated,
+                `${errand.errandId}:${effect.created_at}`,
+                "dial",
+                ownerLocale?.(updated.originatingSessionId),
+              );
             if (updated) recoveredById.set(updated.errandId, updated);
           }
         }

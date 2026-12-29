@@ -125,6 +125,25 @@ test("the owner hears once what a caller wanted, in the chat and as they write n
   expect(notices()).toHaveLength(1);
 });
 
+test("an owner who reads Spanish reads in it who called, around the words of the call", async () => {
+  const { ledger, leaveMessage, notices } = await call();
+  ledger.database.run(
+    "UPDATE session_persona_snapshots SET snapshot_json=json_set(snapshot_json,'$.language','es-ES')",
+  );
+  await leaveMessage();
+  await leaveMessage("Also ask about the fig tree.");
+  const [first, second] = notices();
+  expect(first).toStartWith(
+    `Ha llamado alguien. La llamada venía del ${NUMBER}, pero nadie ha comprobado quién era. Fue el `,
+  );
+  expect(first).toContain(
+    "Nadie se ha ocupado de ello. Lo que quería, según se anotó en la llamada:",
+  );
+  expect(first).toContain(MESSAGE);
+  expect(second).toStartWith("Quien llamó ha pedido algo más. ");
+  expect(second).toContain("Also ask about the fig tree.");
+});
+
 test("the owner's next call brings up what a caller wanted, and what they write then does not", async () => {
   const { owner, runtime, voice, leaveMessage, hangUp } = await call();
   await leaveMessage();

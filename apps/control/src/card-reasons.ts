@@ -1,6 +1,4 @@
 import { type OutgoingMessage, ownCardTitle, type VoiceLocale } from "@overseer/protocol";
-import { personaLanguage } from "@overseer/personas";
-import type { Ledger } from "./ledger.ts";
 import type { PluginPermissionTier } from "./plugin-state-store.ts";
 import { quotedLabel } from "./prompts/en.ts";
 
@@ -20,15 +18,6 @@ export const together = (reasons: readonly Reason[]): Reason => {
   const joined = (part: keyof Reason) => reasons.map((one) => one[part]).join(" ");
   return { exact: joined("exact"), en: joined("en"), "es-ES": joined("es-ES") };
 };
-
-/** The language of a session's cards. One without a persona has them in English. */
-export function cardLanguage(ledger: Ledger, sessionId: string): VoiceLocale {
-  try {
-    return personaLanguage(ledger.personaSnapshot(sessionId));
-  } catch {
-    return "en";
-  }
-}
 
 export const reviewMessage = reason(
   "Review this message before sending.",

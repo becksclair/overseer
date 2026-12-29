@@ -95,6 +95,7 @@ const TEXTS = {
     lead: (number: string | null, at: string) =>
       `Somebody called ${number ? `from ${number}` : "without showing a number"}. It was ${at}. Nobody checked who it was.`,
     nothingSaid: "None of their words were recorded.",
+    lockScreen: "Open Overseer to review a call.",
     locked:
       "That is one of your own numbers, but they did not give the passphrase. What was said is not kept, because it can hold attempts at it.",
     unread: "The call could not be summed up. This is what was said:",
@@ -108,6 +109,7 @@ const TEXTS = {
     lead: (number: string | null, at: string) =>
       `Ha llamado alguien ${number ? `desde el ${number}` : "sin mostrar el número"}. Fue el ${at}. Nadie ha comprobado quién era.`,
     nothingSaid: "No se ha registrado nada de lo que dijo.",
+    lockScreen: "Abre Overseer para ver una llamada.",
     locked:
       "Es uno de tus números, pero no dio la contraseña. Lo que se dijo no se guarda, porque puede contener intentos de decirla.",
     unread: "No se ha podido resumir la llamada. Esto es lo que se dijo:",
@@ -329,7 +331,7 @@ export class IncomingCallReports {
           .slice(0, PHONE_INBOX_SUMMARY_MAX)
           // The cut can leave half a character, which the inbox refuses.
           .replace(/[\uD800-\uDBFF]$/u, ""),
-        lockScreenSummary: "Open Overseer to review a call.",
+        lockScreenSummary: TEXTS[locale].lockScreen,
         scrubbedTranscript: transcript,
         actions: [],
         deepLink: `overseer://phone-inbox/${itemId}`,

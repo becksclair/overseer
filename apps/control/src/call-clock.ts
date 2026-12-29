@@ -1,12 +1,18 @@
+import type { VoiceLocale } from "@overseer/protocol";
+
 /**
  * The day, time and offset of a phone call, for whoever has to turn "tomorrow" into a date. Pass the
  * zone the phone line works in. Without one it uses this computer's, which may travel with the
  * owner, so it leaves out the name of the place.
  */
-export function callClock(at: string | Date, timeZone?: string): string {
+export function callClock(
+  at: string | Date,
+  timeZone?: string,
+  locale: VoiceLocale = "en",
+): string {
   const date = new Date(at);
   const zone = timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const spoken = new Intl.DateTimeFormat("en-GB", {
+  const spoken = new Intl.DateTimeFormat(locale === "en" ? "en-GB" : locale, {
     dateStyle: "full",
     timeStyle: "short",
     timeZone: zone,

@@ -1,7 +1,12 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import type { ErrandJudge, ErrandReview } from "@overseer/provider-openai";
-import { voiceTurnId, type EventEnvelope, type PhoneErrandMandate } from "@overseer/protocol";
+import {
+  voiceTurnId,
+  type EventEnvelope,
+  type PhoneErrandMandate,
+  type VoiceLocale,
+} from "@overseer/protocol";
 import { createContextPointerToolBinding, PEEK_CONTEXT_TOOL_NAME } from "./context-pointer-peek.ts";
 import { renderPointerIndex } from "./context-pointers.ts";
 import { Ledger } from "./ledger.ts";
@@ -35,6 +40,7 @@ async function finish(call: {
   callback?: { turns: readonly string[]; review: ErrandReview | undefined };
   /** She writes to the owner herself once an errand has ended. */
   isHers?: true;
+  ownerLocale?: VoiceLocale;
 }) {
   const ledger = new Ledger(":memory:");
   const messages: string[] = [];
@@ -49,6 +55,7 @@ async function finish(call: {
     schedulerIntervalMs: 0,
     researchSources: {},
     getPhoneLineSettings: () => ledger.phoneLineSettings(),
+    ownerLocale: () => call.ownerLocale,
     judgeErrand: async (input) => {
       asked.push(input);
       return call.review;
@@ -172,6 +179,15 @@ async function finish(call: {
   return {
     message: messages.at(call.callback ? 1 : 0) ?? "",
     inbox: inbox.summary,
+    title: inbox.title,
+    lockScreen: inbox.lockScreenSummary,
+    /** What the owner was asked during the call, as the inbox and the card show it. */
+    question: items
+      .filter(({ kind }) => kind === "owner_decision")
+      .map((item) => ({
+        item,
+        card: ledger.phoneErrands.getDecisionCard(item.decisionCardId!)!,
+      }))[0],
     priority: inbox.priority,
     /** The inbox items that she was given to write about. */
     hers: items.filter(({ dedupeKey }) => hers.includes(dedupeKey)),
@@ -620,4 +636,97 @@ test("a callback never claims an earlier calendar event as its own", async () =>
   expect(message).toContain(
     "- Calendar: An event was already saved for this errand. Check that its time still matches.",
   );
+});
+
+describe("an owner who reads Spanish", () => {
+  const spanish = { ownerLocale: "es-ES", mandate: transaction, goal: booking } as const;
+
+  test("reads all of a booking in it, with the day of the event", async () => {
+    const { message, inbox, title, lockScreen } = await finish({
+      ...spanish,
+      turns: booked,
+      calendar: "saved",
+      review: { verdict: "agreed", evidence: 2, commitment: "made" },
+    });
+    expect(message).toBe(
+      lines(
+        "Resumen de la llamada — Taberna del Mar (Confirmado)",
+        "- Objetivo: " + booking,
+        "- Número: " + phoneNumber,
+        "- Fecha: jueves 24 de diciembre",
+        "- Calendario: Evento guardado para el jueves, 24 de diciembre de 2026, 21:30–23:00.",
+        "- Notas: El local confirmó lo que se pedía. Asistente: A las nueve y media, por favor. Local: Anotada queda, mañana jueves 24 de diciembre a las nueve y media, dos personas.",
+      ),
+    );
+    expect(inbox).toContain("Calendario: Evento guardado para el jueves, 24 de diciembre de 2026");
+    expect(title).toBe("Taberna del Mar — confirmado");
+    expect(lockScreen).toBe("Encargo telefónico confirmado");
+  });
+
+  test("reads in it what the venue has not said", async () => {
+    const { message, title, lockScreen } = await finish({
+      ...spanish,
+      goal: enquiry,
+      mandate: { ...information, requested: [...information.requested] },
+      turns: ["A ¿Tenéis la bandeja de 40 cm y cuánto cuesta?", "V Un segundo, sigo mirando."],
+      review: { verdict: "unverified", commitment: "none", supportingTurns: [1] },
+    });
+    expect(message).toBe(
+      lines(
+        "Resumen de la llamada — Taberna del Mar (Sigue pendiente)",
+        "- Objetivo: " + enquiry,
+        "- Número: " + phoneNumber,
+        "- Pendiente: En esta llamada no se acordó, reservó ni pidió nada. Falta confirmar el precio y el número de pieza. Decide si hay que volver a llamar.",
+        "- Notas: Local: «Un segundo, sigo mirando.»",
+      ),
+    );
+    expect(title).toBe("Taberna del Mar — por comprobar");
+    expect(lockScreen).toBe("Hay novedades de un encargo telefónico");
+  });
+
+  test("is asked in it during the call, and what they choose is still sent on as before", async () => {
+    const { question } = await finish({
+      ...spanish,
+      asked: "¿Aceptas la mesa de las 21:15?",
+      turns: ["V Podría ser a las 21:15.", "A Lo consulto y os digo."],
+      review: { verdict: "unverified", commitment: "possible" },
+    });
+    expect(question).toMatchObject({
+      item: {
+        title: "Taberna del Mar — Necesita tu decisión",
+        lockScreenSummary: "Un encargo telefónico necesita tu decisión",
+        actions: [
+          { id: "correct", label: "Corregir las instrucciones" },
+          { id: "callback", label: "Llamar para saber cómo va" },
+          { id: "cancel", label: "Cancelar el encargo" },
+        ],
+      },
+      card: {
+        title: "Necesita tu decisión — Taberna del Mar",
+        lockScreenPrompt: "Un encargo telefónico necesita tu decisión",
+        options: [
+          { id: "yes", label: "Sí, adelante", value: "Yes, proceed" },
+          { id: "no", label: "No, cancela", value: "No, cancel" },
+          { id: "other", label: "Otras instrucciones" },
+        ],
+      },
+    });
+  });
+
+  test("reads in it that the venue rang back", async () => {
+    const { message, title, lockScreen } = await finish({
+      ...spanish,
+      ...ringBack,
+      callback: {
+        turns: [
+          "V Hola, de Taberna del Mar, por la reserva de la mesa para dos: no va a poder ser.",
+        ],
+        review: { verdict: "declined", evidence: 0, commitment: "none" },
+      },
+    });
+    expect(message).toStartWith("Han devuelto la llamada — Taberna del Mar (Rechazado)\n");
+    expect(message).toContain("- Notas: El local dijo que no: «Hola, de Taberna del Mar");
+    expect(title).toBe("Taberna del Mar ha devuelto la llamada");
+    expect(lockScreen).toBe("Han devuelto la llamada");
+  });
 });

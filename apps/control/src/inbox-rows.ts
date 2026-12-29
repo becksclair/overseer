@@ -7,7 +7,7 @@ import {
   type PhoneInboxItem,
   type VoiceLocale,
 } from "@overseer/protocol";
-import { cardLanguage } from "./card-reasons.ts";
+import { cardLanguage } from "./card-language.ts";
 import { beginningOf, isAside, isPageAmong, LOCK_SCREEN } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
 import { asItIsNow, cameOfCard, settledCards } from "./made-now.ts";
@@ -188,7 +188,7 @@ export class InboxRows {
     const { said } = top ?? short;
     // Only the row says what came of a card. The rest of what was written is in the conversation.
     const cut = () =>
-      outcomes.length > 0 ? beginningOf(short.text, PHONE_INBOX_SUMMARY_MAX) : lead.summary;
+      outcomes.length > 0 ? beginningOf(short.text, PHONE_INBOX_SUMMARY_MAX, locale) : lead.summary;
     let summary = top?.text ?? cut();
 
     // One that does not fit any more keeps a row of its own.
@@ -223,7 +223,7 @@ export class InboxRows {
         summary,
         ...(isFailed && {
           job: { ...lead.job, status: "failed" },
-          lockScreenSummary: LOCK_SCREEN.failed,
+          lockScreenSummary: LOCK_SCREEN[locale].failed,
         }),
         ...(unread.length > 0
           ? {

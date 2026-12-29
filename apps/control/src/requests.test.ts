@@ -1333,7 +1333,7 @@ describe("the list lasts", () => {
         finish(task, "I passed it on");
         clock(at + 10);
         if (status)
-          saveJobItem(ledger.phoneErrands, {
+          saveJobItem(ledger, {
             sessionId: SESSION,
             dedupeKey: `coding:${job.id}:${at}`,
             title: "A job",
