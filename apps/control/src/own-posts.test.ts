@@ -1142,6 +1142,7 @@ describe("during a call on another device", () => {
     line.followed[0]!.onTold!();
     // She does not tell it again, and nothing is settled before the call is over.
     expect(line.followed[0]!.isPending!()).toBeFalse();
+    await quiet();
     expect(open()).toHaveLength(1);
     await hangUp();
     await until(() => open().length === 0);
