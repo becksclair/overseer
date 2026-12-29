@@ -2,6 +2,16 @@ import type { ConversationCard } from "@overseer/protocol";
 import { useId, useRef, useState } from "react";
 import { Button } from "./button";
 
+/** A question that can be answered wherever it is shown. */
+export type WaitingQuestion = {
+  /** Changes when it is asked again, so that it can be answered again. */
+  key: string;
+  question: CardOf<"question">;
+  /** Why it cannot be answered right now. */
+  notice?: string | undefined;
+  answer: (answers: string[][]) => Promise<void>;
+};
+
 type CardOf<K extends ConversationCard["kind"]> = Extract<ConversationCard, { kind: K }>["card"];
 
 /** Sends one answer at a time. The card closes with the daemon's next message, not with this. */
@@ -76,15 +86,17 @@ export function QuestionCard({
   question: { prompt, questions },
   answer,
   decided,
-}: {
-  question: CardOf<"question">;
-  answer: (answers: string[][]) => Promise<void>;
+  inEntry = false,
+}: Pick<WaitingQuestion, "question" | "answer"> & {
+  /** It is a part of an inbox entry, which has a heading and a frame of its own. */
+  inEntry?: boolean;
   /** What was decided elsewhere. It takes the place of the button. */
   decided?: string;
 }) {
   const [picked, setPicked] = useState<readonly (readonly string[])[]>([]);
   const [typed, setTyped] = useState<readonly string[]>([]);
   const { busy, error, run } = useAnswer("The answer could not be sent.");
+  const Heading = inEntry ? "h4" : "h2";
   const name = useId();
 
   const answers = questions.map((_, index) => {
@@ -97,11 +109,11 @@ export function QuestionCard({
 
   return (
     <section
-      className="action-approval-card question-card"
+      className={inEntry ? "question-card" : "action-approval-card question-card"}
       aria-label="Question"
       aria-live="polite"
     >
-      <h2 dir="auto">{prompt}</h2>
+      <Heading dir="auto">{prompt}</Heading>
       <form
         onSubmit={(event) => {
           event.preventDefault();

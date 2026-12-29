@@ -16,11 +16,13 @@ import { placeOf } from "./chat/conversation.ts";
 import { DraftCard } from "./draft-card.tsx";
 import type { ObjectiveLinksSource } from "./objectives-api.ts";
 import { ObjectiveLinks } from "./objectives.tsx";
-import { PromptApprovalCard, QuestionCard } from "./prompt-cards.tsx";
+import { PromptApprovalCard, QuestionCard, type WaitingQuestion } from "./prompt-cards.tsx";
 import { ReminderCreateCard } from "./reminder-create-card.tsx";
 
 type AnswerType = "ApprovalRespond" | "DraftRespond" | "DraftEdit" | "QuestionRespond";
 type AnswerCard = (card: ConversationCard, type: AnswerType, payload: object) => Promise<void>;
+const answerQuestion = (answer: AnswerCard, card: ConversationCard, answers: string[][]) =>
+  answer(card, "QuestionRespond", { questionId: card.cardId, answers });
 type Snapshot = Extract<ConversationCardsMessage, { type: "conversation.cards" }>;
 /** A card of this device's own leg, which the app shows itself while it waits. */
 export type OwnCard = { cardId: string } & (ConversationCard extends infer C
@@ -125,9 +127,7 @@ function CardBody({
         <QuestionCard
           question={card.card}
           decided={decided}
-          answer={(answers) =>
-            answer(card, "QuestionRespond", { questionId: card.cardId, answers })
-          }
+          answer={(answers) => answerQuestion(answer, card, answers)}
         />
       );
   }
@@ -406,6 +406,18 @@ export function mountOwnerCards(
   }
 
   return {
+    /** A question that waits, to be answered in the inbox as well. */
+    question(cardId: string): WaitingQuestion | undefined {
+      const card = open.find((one) => one.cardId === cardId);
+      if (card?.kind !== "question") return;
+      const opening = openingOf(cardId);
+      return {
+        key: `${cardId} ${opening}`,
+        question: card.card,
+        notice: isAway ? AWAY : undefined,
+        answer: (answers) => answerQuestion(answerIn(cardId, opening), card, answers),
+      };
+    },
     /** Puts a card first, also once it comes. Returns whether it is on the screen. */
     focus(cardId: string): boolean {
       focused = cardId;

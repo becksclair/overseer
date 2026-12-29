@@ -115,6 +115,7 @@ function makeMount(options: { callGet?: boolean } = {}) {
       open: mock(() => {}),
       close: mock(() => {}),
       dispose: mock(() => {}),
+      questionsChanged: mock(() => {}),
     };
     mounts.push({ root, api, controller });
     if (options.callGet) {

@@ -11,13 +11,21 @@ import {
 } from "@overseer/protocol";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { PhoneInboxDrawerProps } from "./phone-inbox.tsx";
-import { settle, recordRoots } from "./component-fixture.ts";
+import type { WaitingQuestion } from "./prompt-cards.tsx";
+import {
+  elementTree,
+  mountComponent,
+  recordRoots,
+  settle,
+  type RenderedElement,
+} from "./component-fixture.ts";
 
 const roots = recordRoots();
 const lastDrawerProps = () => roots.lastElement().props as PhoneInboxDrawerProps;
 
 // Imported after the mock is registered so mountPhoneInbox picks up the fake root.
 const { PhoneInboxDrawer, mountPhoneInbox } = await import("./phone-inbox.tsx");
+const { ChatMarkdown } = await import("./chat/timeline.tsx");
 
 afterAll(() => {
   mock.restore();
@@ -543,6 +551,112 @@ describe("mountPhoneInbox controller", () => {
     // It does the same without a question.
     await lastDrawerProps().onReview(result);
     expect(harness.review.mock.calls.at(-1)).toEqual(shown[0]!);
+    controller.dispose();
+  });
+
+  test("an open question is answered in its entry, for as long as it waits", async () => {
+    roots.reset();
+    const item = makeItem({
+      kind: "job_result",
+      sessionId: "s1",
+      title: "Order the desk lamp",
+      summary: "Which finish?\n• Brass\n• Steel",
+      job: { status: "needs_decision" },
+      dedupeKey: cardItemKey({ taskId: "task", cardId: "finish" }),
+    });
+    const harness = createMountHarness(makeSnapshot({ items: [item], pendingDecisions: [] }));
+    const lacks = Promise.withResolvers<void>();
+    const given: string[][][] = [];
+    const ask: WaitingQuestion = {
+      key: "finish 0",
+      question: {
+        questionId: "finish",
+        prompt: "Which finish?",
+        questions: [
+          {
+            header: "Finish",
+            question: "Which finish?",
+            options: [
+              { label: "Brass", description: "Warm" },
+              { label: "Steel", description: "" },
+            ],
+          },
+        ],
+      },
+      async answer(answers) {
+        given.push(answers);
+        if (given.length === 1) throw new Error("Your answer did not arrive.");
+        await lacks.promise;
+      },
+    };
+    let waiting: WaitingQuestion | undefined = ask;
+    const controller = mountPhoneInbox({} as HTMLElement, harness.api, {
+      isOpen: () => true,
+      open() {},
+      input: {} as HTMLTextAreaElement,
+      hasAttachments: () => false,
+      openConversation() {},
+      waitingQuestion: (cardId) => (cardId === "finish" ? waiting : undefined),
+    });
+    await settle();
+    controller.open({ itemId: "item-1" });
+    await settle();
+
+    const screen = mountComponent(PhoneInboxDrawer, lastDrawerProps(), {
+      nested: true,
+      whole: [ChatMarkdown],
+    });
+    const look = () => {
+      screen.setProps(lastDrawerProps());
+      return screen.markup();
+    };
+    const find = (matches: (element: RenderedElement) => boolean) =>
+      [...elementTree(screen.tree())].find(matches)!;
+    const send = () =>
+      screen.fire(
+        find(({ type }) => type === "form"),
+        "onSubmit",
+        { preventDefault() {} },
+      );
+    // It is asked once, with what the options mean, and the way to the conversation stays.
+    expect(look().match(/Which finish\?/g)).toHaveLength(2);
+    expect(screen.markup()).toContain("Warm");
+    expect(screen.markup()).toContain("Show in conversation");
+
+    const typed = find(({ props }) => props["aria-label"] === "Other answer");
+    screen.fire(typed, "onChange", { target: { value: "Black, matt" } });
+    // Something else came meanwhile. What they typed stays.
+    controller.questionsChanged();
+    expect(look()).toContain('value="Black, matt"');
+    send();
+    await settle();
+    expect(look()).toContain("Your answer did not arrive.");
+    send();
+    expect(given).toEqual([[["Black, matt"]], [["Black, matt"]]]);
+
+    const reads = harness.getSnapshot.mock.calls.length;
+    waiting = undefined;
+    harness.setSnapshot(
+      makeSnapshot({ items: [{ ...item, state: "acted" }], pendingDecisions: [] }),
+    );
+    lacks.resolve();
+    await settle();
+    expect(harness.getSnapshot).toHaveBeenCalledTimes(reads + 1);
+    expect(look()).toContain("This does not wait for you any more.");
+    expect(screen.markup()).not.toContain("<form");
+
+    // This device cannot answer it, so the entry says what is asked.
+    harness.setSnapshot(makeSnapshot({ items: [item], pendingDecisions: [] }));
+    await controller.refresh();
+    expect(look()).not.toContain("<form");
+    expect(find(({ type }) => type === ChatMarkdown).props.row.text).toBe(item.summary);
+
+    waiting = { ...ask, notice: "Not connected right now." };
+    const shown = roots.last().nodes.length;
+    controller.questionsChanged();
+    expect(roots.last().nodes).toHaveLength(shown + 1);
+    expect(look()).toContain("Not connected right now.");
+    expect(screen.markup()).toContain("<form");
     controller.dispose();
   });
 

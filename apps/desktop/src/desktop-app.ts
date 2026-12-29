@@ -363,6 +363,7 @@ const ownerCards = mountOwnerCards(ownerCardsRoot, {
   onUntold: showError,
   onChange() {
     conversation.cards(ownerCards.shown());
+    phoneInbox.questionsChanged();
     attention.check();
     reportDesktopIdleState();
   },
@@ -678,6 +679,11 @@ const phoneInbox = mountPhoneInbox(element("#phone-inbox-root"), desktopPhoneInb
   hasAttachments: () => composerAttachments.size > 0,
   openLink: (url) => void window.overseer.openLink(url),
   openConversation: (sessionId, item) => void showInChat(sessionId, item).catch(showError),
+  waitingQuestion(cardId) {
+    const own = pendingQuestion;
+    if (own?.questionId !== cardId) return ownerCards.question(cardId);
+    return { key: cardId, question: own, answer: (answers) => respondToQuestion(own, answers) };
+  },
   onSnapshot: showOutsideCalls(
     // Every device's part of the conversation is in this chat.
     () => true,
@@ -688,13 +694,10 @@ let attachmentRoots: Root[] = [];
 // renderAttachments rebuilds every chip; only chips not shown before animate in.
 let renderedAttachmentIds = new Set<string>();
 let pendingApproval: { approvalId: string; taskId: string } | undefined;
-let pendingQuestion:
-  | {
-      questionId: string;
-      taskId: string;
-      questions: Extract<EventEnvelope, { type: "TaskQuestion" }>["payload"]["questions"];
-    }
-  | undefined;
+type PendingQuestion = Extract<EventEnvelope, { type: "TaskQuestion" }>["payload"] & {
+  taskId: string;
+};
+let pendingQuestion: PendingQuestion | undefined;
 let questionSubmitting = false;
 let running = false;
 let finishCostReceipt: ReturnType<typeof callCostReceipt> | undefined;
@@ -2950,9 +2953,7 @@ function showPrompt(event: OpenPrompt | undefined) {
   // An answer that was begun stays.
   if (own?.cardId === shownId && (pendingQuestion ?? pendingApproval)?.taskId === taskId) return;
   pendingQuestion =
-    taskId && event?.type === "TaskQuestion"
-      ? { questionId: event.payload.questionId, taskId, questions: event.payload.questions }
-      : undefined;
+    taskId && event?.type === "TaskQuestion" ? { ...event.payload, taskId } : undefined;
   pendingApproval =
     taskId && event?.type === "TaskApprovalRequired"
       ? { approvalId: event.payload.approvalId, taskId }
@@ -2970,6 +2971,7 @@ function showPrompt(event: OpenPrompt | undefined) {
 function renderQuestion() {
   questionFields.replaceChildren();
   questionSubmit.disabled = questionSubmitting;
+  phoneInbox.questionsChanged();
   if (!pendingQuestion) {
     questionForm.dataset.visible = "false";
     return;
@@ -5119,6 +5121,10 @@ async function answerQuestion() {
   if (answers.some((answer) => answer.length === 0)) {
     throw new Error("Answer every operator question before sending");
   }
+  await respondToQuestion(pending, answers);
+}
+
+async function respondToQuestion(pending: PendingQuestion, answers: string[][]) {
   questionSubmitting = true;
   questionSubmit.disabled = true;
   reportDesktopIdleState();

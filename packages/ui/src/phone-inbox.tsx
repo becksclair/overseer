@@ -47,6 +47,7 @@ import { ChatMarkdown } from "./chat/timeline.tsx";
 import { WhatsAppAudioPlayer, WhatsAppClips, type LoadWhatsAppClip } from "./whatsapp-audio.tsx";
 import { TRANSCRIPT_ROLE_LABELS } from "./outside-calls.ts";
 import { PhoneDecisionCard, type PhoneDecisionReplyHandler } from "./phone-decision-card.tsx";
+import { QuestionCard, type WaitingQuestion } from "./prompt-cards.tsx";
 
 export type PhoneInboxActionResult = {
   ok?: boolean;
@@ -69,12 +70,17 @@ export type PhoneInboxItemHandler = (
 
 export type PhoneInboxLinkHandler = (item: PhoneInboxItem, id: string) => void;
 
+/** The question of a card, if this device can answer it now. */
+type FindQuestion = (cardId: string) => WaitingQuestion | undefined;
+
 type DraftWhatsAppReply = (item: PhoneInboxItem) => string | undefined;
 
 export type PhoneInboxItemCardProps = {
   item: PhoneInboxItem;
   /** All that came of the request that the item asks something about. */
   below?: PhoneInboxItem;
+  /** What it asks, if that waits for an answer that can be given here. */
+  question?: WaitingQuestion;
   focused?: boolean;
   /** Set by the host when this snapshot is older than the durable inbox. */
   stale?: boolean;
@@ -316,6 +322,7 @@ function JobResult({ text, openLink }: { text: string; openLink?: (url: string) 
 export function PhoneInboxItemCard({
   item,
   below,
+  question,
   focused = false,
   stale = false,
   onAction,
@@ -495,6 +502,20 @@ export function PhoneInboxItemCard({
         <p className="phone-inbox__summary">
           This does not wait for you any more. It was answered, or it ended without an answer.
         </p>
+      ) : question ? (
+        <>
+          {question.notice && (
+            <p className="phone-inbox__blocked" role="status">
+              {question.notice}
+            </p>
+          )}
+          <QuestionCard
+            key={question.key}
+            inEntry
+            question={question.question}
+            answer={question.answer}
+          />
+        </>
       ) : isWritten ? (
         <JobResult text={item.summary} openLink={openLink} />
       ) : (
@@ -824,6 +845,8 @@ export type PhoneInboxController = {
   open(target?: PhoneInboxTarget): void;
   close(): void;
   dispose(): void;
+  /** What `waitingQuestion` finds may be another one now. */
+  questionsChanged(): void;
 };
 
 export type PhoneInboxDrawerProps = {
@@ -849,6 +872,7 @@ export type PhoneInboxDrawerProps = {
   onOpenChat?: () => void;
   onDraftReply?: DraftWhatsAppReply;
   onLoadAudio?: LoadWhatsAppClip;
+  waitingQuestion?: FindQuestion;
 };
 
 function describeDrawerFailure(failure: unknown, fallback: string): string {
@@ -878,6 +902,7 @@ export function PhoneInboxDrawer({
   onOpenChat,
   onDraftReply,
   onLoadAudio,
+  waitingQuestion,
 }: PhoneInboxDrawerProps) {
   const headingId = useId();
   const panelId = useId();
@@ -1180,6 +1205,7 @@ export function PhoneInboxDrawer({
                       </p>
                     ) : (
                       history.map(({ item, below }) => {
+                        const cardId = alertedCard(item);
                         const linked = pendingCards.find(
                           (card) =>
                             card.cardId === item.decisionCardId &&
@@ -1197,6 +1223,9 @@ export function PhoneInboxDrawer({
                             <PhoneInboxItemCard
                               item={item.kind === "whatsapp" ? item : { ...item, actions }}
                               below={below}
+                              question={
+                                cardId === undefined ? undefined : waitingQuestion?.(cardId)
+                              }
                               focused={[item.itemId, below?.itemId].includes(focusedItemId ?? "")}
                               stale={stale}
                               onReview={onReview}
@@ -1307,6 +1336,7 @@ type InboxChat = {
   /** Goes to where this item belongs in the conversation. */
   openConversation?(sessionId: string, item: PhoneInboxItem): void;
   openLink?(url: string): void;
+  waitingQuestion?: FindQuestion;
   /** What the inbox shows from now on, or nothing once this device may no longer see it. */
   onSnapshot?(snapshot: PhoneInboxSnapshot | null): void;
 };
@@ -1375,6 +1405,7 @@ export function mountPhoneInbox(
         }
         onDraftReply={chat ? handleDraftReply : undefined}
         onLoadAudio={clips.load}
+        waitingQuestion={waitingQuestion}
       />,
     );
   };
@@ -1499,6 +1530,19 @@ export function mountPhoneInbox(
     return response;
   }
 
+  function waitingQuestion(cardId: string): WaitingQuestion | undefined {
+    const waiting = chat?.waitingQuestion?.(cardId);
+    return (
+      waiting && {
+        ...waiting,
+        async answer(answers) {
+          await waiting.answer(answers);
+          await refresh();
+        },
+      }
+    );
+  }
+
   const settle =
     (one: (itemId: string) => Promise<void>): PhoneInboxItemHandler =>
     async (item, below) => {
@@ -1523,5 +1567,6 @@ export function mountPhoneInbox(
     open,
     close,
     dispose,
+    questionsChanged: render,
   };
 }

@@ -182,6 +182,7 @@ import {
   type HistoryChange,
   type HistoryScope,
   type OwnCard,
+  type PhoneInboxController,
   type PlanChecklistPanelApi,
   type VoiceOrbActivity,
 } from "@overseer/ui";
@@ -641,22 +642,32 @@ const phoneInboxNotifications =
         },
       }
     : undefined;
+let phoneInbox: PhoneInboxController | undefined;
 phoneInboxHost = createAndroidPhoneInboxHost({
   root: $("#phone-inbox-root"),
   client: phoneInboxClient,
   mount: (root, api) =>
-    mountPhoneInbox(root, api, {
+    (phoneInbox = mountPhoneInbox(root, api, {
       isOpen: () => chatDrawer.dataset.open === "true",
       open: () => chatDrawerController.open(),
       input: taskInput,
       hasAttachments: () => selectedFiles.size > 0,
       openConversation: (sessionId, item) => void showInChat(sessionId, item).catch(showError),
+      waitingQuestion(cardId) {
+        const own = pendingQuestion;
+        if (own?.payload.questionId !== cardId) return ownerCards.question(cardId);
+        return {
+          key: cardId,
+          question: own.payload,
+          answer: (answers) => respondToQuestion(own, answers),
+        };
+      },
       onSnapshot: showOutsideCalls(
         // Every device's part of the conversation is in this chat.
         () => true,
         (calls) => chatTimeline.setOutsideCalls(calls),
       ),
-    }),
+    })),
   checkEligibility: phoneInboxEligible,
   showCard: showWaitingCard,
   showMessage: showInChat,
@@ -797,7 +808,8 @@ const renderWaitingMessages = createWaitingMessages($("#waiting-messages"), asyn
 });
 let stoppingTaskId: string | undefined;
 let pendingApproval: { approvalId: string; taskId: string } | undefined;
-let pendingQuestion: Extract<EventEnvelope, { type: "TaskQuestion" }> | undefined;
+type PendingQuestion = Extract<EventEnvelope, { type: "TaskQuestion" }>;
+let pendingQuestion: PendingQuestion | undefined;
 const commands = createCommandSender({
   connection: () => thread.identity,
   send: sendControl,
@@ -1763,10 +1775,11 @@ function clearTask(taskId?: string) {
     pendingQuestion = undefined;
     question.hidden = true;
   }
+  phoneInbox?.questionsChanged();
   updateComposer();
 }
 
-function renderQuestion(event: Extract<EventEnvelope, { type: "TaskQuestion" }>) {
+function renderQuestion(event: PendingQuestion) {
   chatDrawerController.reveal();
   pendingQuestion = event;
   ownerCards.own({
@@ -1843,6 +1856,7 @@ function showPendingPrompt(
     approval.hidden = false;
     chatDrawerController.reveal();
   }
+  phoneInbox?.questionsChanged();
   updateComposer();
 }
 
@@ -2051,6 +2065,7 @@ const ownerCards = mountOwnerCards($("#owner-cards-root"), {
   onUntold: showError,
   onChange() {
     chat.cards(ownerCards.shown());
+    phoneInbox?.questionsChanged();
     attention.check();
   },
 });
@@ -4052,16 +4067,13 @@ questionForm.addEventListener("submit", (event) => {
     showError(new Error("Answer every question"));
     return;
   }
-  void sendCommand(
-    "QuestionRespond",
-    { questionId: pending.payload.questionId, answers },
-    pending.taskId,
-  )
-    .then(() => {
-      if (pendingQuestion === pending) showPendingPrompt(null);
-    })
-    .catch(showError);
+  void respondToQuestion(pending, answers).catch(showError);
 });
+async function respondToQuestion(pending: PendingQuestion, answers: string[][]) {
+  const { questionId } = pending.payload;
+  await sendCommand("QuestionRespond", { questionId, answers }, pending.taskId);
+  if (pendingQuestion === pending) showPendingPrompt(null);
+}
 function confirmForget() {
   return confirm(
     "Couldn’t connect to Overseer. Forget this computer on this phone? Unsent work will be lost. The computer will still list this phone until you remove it there.",
