@@ -3131,11 +3131,14 @@ export function createLastWordsJudge(options: DecisionsOptions): LastWordsJudge 
   };
 }
 
-/** Whether the user has asked for a moment and is not back yet, so that a result has to wait. */
+/**
+ * Whether the user has asked for a moment and is not back yet, so that a result has to wait.
+ * Undefined if that could not be read.
+ */
 export type QuietJudge = (
   dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>,
   owner?: UsageOwner,
-) => Promise<boolean>;
+) => Promise<boolean | undefined>;
 
 const QUIET_CHOICES = [
   {
@@ -3155,7 +3158,7 @@ const QUIET_THRESHOLD = 0.65;
 /** It is read as soon as they have finished, so it has more time than a verdict that is waited for. */
 const QUIET_TIMEOUT_MS = 6_000;
 
-/** A quiet judge backed by the Decisions API. Any failure means that nothing has to wait. */
+/** A quiet judge backed by the Decisions API. */
 export function createQuietJudge(options: DecisionsOptions): QuietJudge {
   return async (dialogue, owner) => {
     try {
@@ -3177,10 +3180,10 @@ export function createQuietJudge(options: DecisionsOptions): QuietJudge {
           },
         ],
       );
-      return (answer?.probabilities.quiet ?? 0) >= QUIET_THRESHOLD;
+      return answer && (answer.probabilities.quiet ?? 0) >= QUIET_THRESHOLD;
     } catch (error) {
       options.onError?.(error);
-      return false;
+      return undefined;
     }
   };
 }

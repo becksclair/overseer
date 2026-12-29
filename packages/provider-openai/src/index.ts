@@ -1512,18 +1512,24 @@ type Quiet = {
   words?: string;
   /** While that is being read. */
   reading?: Promise<void>;
-  /** What the last reading came to. */
+  /** What the last reading that came to anything found, and which one that was. */
   isAsked: boolean;
+  knownAs: number;
   /** With which words they asked for it, and in which reading, for as long as it lasts. */
   request?: { words: string; readAs: number };
   /** How often it was read. */
   readings: number;
   /** Results wait. It lasts until the end of the turn in which they are back. */
   holdsResults: boolean;
-  /** The last reading failed or took too long. */
-  isUnknown?: boolean;
+  /** The last reading failed or took too long. What was known before it still holds. */
+  hasFailed?: boolean;
 };
-const newQuiet = (): Quiet => ({ isAsked: false, readings: 0, holdsResults: false });
+const newQuiet = (): Quiet => ({
+  isAsked: false,
+  knownAs: 0,
+  readings: 0,
+  holdsResults: false,
+});
 
 type ActiveCall = {
   ownerSpeech: OwnerSpeechLog;
@@ -5454,13 +5460,21 @@ export class OpenAiLiveGateway {
         const { request: known } = quiet;
         if (isAsked && (!known || last.includes(known.words) || readAs < known.readAs))
           quiet.request = { words: last, readAs };
+        if (isAsked !== undefined && readAs > quiet.knownAs) {
+          quiet.knownAs = readAs;
+          quiet.isAsked = isAsked;
+          if (!isAsked) quiet.request = undefined;
+        }
+        if (quiet.reading === reading) {
+          quiet.reading = undefined;
+          quiet.hasFailed = isAsked === undefined;
+        }
         // They have said more since, and that is being read.
-        if (quiet.reading !== reading) return;
-        quiet.reading = undefined;
-        quiet.isAsked = isAsked === true;
-        quiet.isUnknown = isAsked === undefined;
+        if (quiet.reading) return;
         quiet.holdsResults ||= quiet.isAsked;
-        if (!isAsked) quiet.request = undefined;
+        // Results can have come to wait for this, whoever asked for it to be read.
+        const now = this.calls.get(call.voiceSessionId);
+        if (!quiet.isAsked && now?.quiet === quiet) void this.releaseResults(now);
       });
       quiet.reading = reading;
     }
@@ -5483,9 +5497,13 @@ export class OpenAiLiveGateway {
   ): Promise<boolean | undefined> {
     const { voiceSessionId, providerSessionId } = call;
     const started = Date.now();
+    let isLate = false;
     let timer: Timer | undefined;
     const late = new Promise<undefined>((resolve) => {
-      timer = setTimeout(() => resolve(undefined), this.timing.quietJudgeMs);
+      timer = setTimeout(() => {
+        isLate = true;
+        resolve(undefined);
+      }, this.timing.quietJudgeMs);
     });
     try {
       const isQuiet = await Promise.race([
@@ -5493,7 +5511,7 @@ export class OpenAiLiveGateway {
         late,
       ]);
       const latencyMs = Date.now() - started;
-      this.diagnose(call, "quiet.judged", { isQuiet, isLate: isQuiet === undefined, latencyMs });
+      this.diagnose(call, "quiet.judged", { isQuiet, isLate, latencyMs });
       return isQuiet;
     } catch (error) {
       this.opts.onError?.(error);
@@ -5509,10 +5527,14 @@ export class OpenAiLiveGateway {
    * work runs too. What waits already is given now if they are back.
    */
   private async followQuiet(call: ActiveCall): Promise<void> {
+    if (!(await this.knowsQuiet(call))) await this.releaseResults(call);
+  }
+
+  /** They want no quiet, so what waits is given. */
+  private async releaseResults(call: ActiveCall): Promise<void> {
     const { quiet, voiceSessionId, providerSessionId } = call;
-    if ((await this.knowsQuiet(call)) || !quiet.holdsResults) return;
     // If they have gone on, the end of that turn is read as well.
-    if (!this.mayJudgeHeard(call) || call.open.user) return;
+    if (!quiet.holdsResults || !this.mayJudgeHeard(call) || call.open.user) return;
     quiet.holdsResults = false;
     try {
       await this.opts.onOwnerBack?.({ voiceSessionId, providerSessionId });
@@ -10627,7 +10649,10 @@ export class OpenAiLiveGateway {
     work.timer.unref?.();
   }
 
-  /** Nothing is brought up while they have asked for a moment, nor if somebody spoke meanwhile. */
+  /**
+   * No cue goes out while they have asked for a moment, nor if somebody spoke while that was read. If
+   * nobody can tell, what was known before decides: a judge that is down must not silence her.
+   */
   private async cueUnlessQuiet(
     call: ActiveCall,
     work: NonNullable<ActiveCall["work"]>,
@@ -10635,20 +10660,18 @@ export class OpenAiLiveGateway {
     alsoOpen: readonly UnheardAnswer[] = [],
   ): Promise<void> {
     const { lastTranscriptAt, quiet } = call;
-    // A result is given if nobody could tell. A cue is not worth that, so it is read once more.
-    if (quiet.isUnknown) delete quiet.words;
     const isQuiet = await this.knowsQuiet(call);
     if (call.work !== work || work.isDone || call.closed || call.standby) return;
+    const hasSpoken = call.lastTranscriptAt !== lastTranscriptAt;
     // A result can wait for the same reading, and then that is what they hear.
-    if (
-      !isQuiet &&
-      !quiet.isUnknown &&
-      !work.judging &&
-      call.lastTranscriptAt === lastTranscriptAt &&
-      this.isNobodySpeaking(call)
-    )
+    if (!isQuiet && !work.judging && !hasSpoken && this.isNobodySpeaking(call))
       this.cueWait(call, work, kind, alsoOpen);
-    this.scheduleNudge(call, work);
+    if (quiet.hasFailed) {
+      // Read again now, so that the next cue need not wait for it.
+      delete quiet.words;
+      this.wantsQuiet(call);
+    }
+    this.scheduleNudge(call, work, hasSpoken ? call.lastTranscriptAt : Date.now());
   }
 
   /** A sound at first, and then how the work stands. That comes after what is open besides it. */
