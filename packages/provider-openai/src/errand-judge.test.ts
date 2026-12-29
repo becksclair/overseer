@@ -463,6 +463,9 @@ test("an offer the owner accepted is judged as part of the goal", async () => {
   expect(accepted!.rules).toContain("goal.acceptedOffer");
   expect(plain).toMatchObject({ goal: call.goal, asksForTerms: false });
   expect(plain!.rules).not.toContain("acceptedOffer");
+  // What is ordinary for a booking matters only where one may be made.
+  expect(accepted!.rules).toContain("service charge");
+  expect(plain!.rules).not.toContain("service charge");
 });
 
 test("a call that may follow an earlier booking is asked what stands, not only what is new", async () => {
