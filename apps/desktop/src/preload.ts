@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { OwningClientSession, ProblemReportRequest } from "@overseer/protocol";
+import type { ChatMedia } from "./chat-media.ts";
 import type { ControlBootstrap } from "./control-bootstrap.ts";
 
 type Listener = (message: string) => void;
@@ -13,6 +14,12 @@ async function problemReportReply(
   return result.body;
 }
 
+async function mediaReply(pending: Promise<{ value?: any; failed?: string }>) {
+  const { value, failed } = await pending;
+  if (failed) throw new Error(failed);
+  return value;
+}
+
 const regionOverlay = process.argv.includes("--overseer-region-overlay");
 
 if (regionOverlay) {
@@ -23,8 +30,10 @@ if (regionOverlay) {
   });
 } else {
   const localCommands = process.argv.includes("--overseer-local-commands");
-  const localComputerUse =
-    (process.platform === "darwin" || process.platform === "linux") && localCommands;
+  // The service can start after the window, so each new connection says it again.
+  let isDaemonHere = process.argv.includes("--overseer-local-desktop");
+  // On a Mac the daemon looks at a window with the helper in the app, which a service does not have.
+  const canLook = () => isDaemonHere && (localCommands || process.platform !== "darwin");
 
   contextBridge.exposeInMainWorld("overseer", {
     app: {
@@ -49,6 +58,12 @@ if (regionOverlay) {
       defaultModel: () => problemReportReply(ipcRenderer.invoke("problem-report-default-model")),
       send: (report: ProblemReportRequest) =>
         problemReportReply(ipcRenderer.invoke("problem-report-send", report)),
+    },
+    media: {
+      hasShareMenu: process.platform === "darwin",
+      save: (media: ChatMedia) => mediaReply(ipcRenderer.invoke("chat-media-save", media)),
+      share: (media: ChatMedia) => mediaReply(ipcRenderer.invoke("chat-media-share", media)),
+      read: (media: ChatMedia) => mediaReply(ipcRenderer.invoke("chat-media-read", media)),
     },
     githubPreview: (href: string) => ipcRenderer.invoke("github-preview", href),
     createCall: (
@@ -280,14 +295,17 @@ if (regionOverlay) {
         ipcRenderer.invoke("history-deletion-retry", clientId, deletionOperationId),
     },
     localCommands,
-    localComputerUse,
+    isDaemonHere: () => isDaemonHere,
+    localComputerUse: () =>
+      (process.platform === "darwin" || process.platform === "linux") && isDaemonHere,
     commands: {
       list: () => ipcRenderer.invoke("desktop-commands"),
       preview: (id: string) => ipcRenderer.invoke("desktop-commands", id),
     },
     windows: {
+      canLook,
       list: () =>
-        localCommands
+        canLook()
           ? ipcRenderer.invoke("desktop-eligible-windows")
           : Promise.resolve({
               status: "unavailable",
@@ -372,7 +390,11 @@ if (regionOverlay) {
       clear: () => ipcRenderer.invoke("bookmarks-clear"),
     },
     control: {
-      connect: (bootstrap: ControlBootstrap) => ipcRenderer.invoke("control-connect", bootstrap),
+      connect: async (bootstrap: ControlBootstrap) => {
+        const connected = await ipcRenderer.invoke("control-connect", bootstrap);
+        if (connected.available) ({ isDaemonHere } = connected);
+        return connected;
+      },
       send: (message: unknown) => ipcRenderer.invoke("control-send", message),
       disconnect: () => ipcRenderer.invoke("control-disconnect"),
       onMessage: (listener: Listener) => {

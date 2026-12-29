@@ -85,6 +85,44 @@ export function isWithinBusinessHours(
   return minuteOfDay >= window.openMinuteOfDay && minuteOfDay < window.closeMinuteOfDay;
 }
 
+/** The moment a local day reaches this minute. */
+function zonedMinuteMs(
+  { year, month, day }: { year: number; month: number; day: number },
+  minuteOfDay: number,
+  timeZone?: string,
+): number {
+  const target = Date.UTC(year, month - 1, day, 0, minuteOfDay);
+  // Start from the same clock time in UTC, then adjust by the observed offset.
+  let ms = target;
+  for (let iter = 0; iter < 3; iter += 1) {
+    const seen = zonedClockParts(new Date(ms), timeZone);
+    const diffMs =
+      target - Date.UTC(seen.year, seen.month - 1, seen.day, seen.hour, seen.minute, 0, 0);
+    if (diffMs === 0) break;
+    ms += diffMs;
+  }
+  return ms;
+}
+
+/**
+ * When the opening ends that a call was planned for. That is closing time, or the end of the day in
+ * `timeZone` when the venue's hours are not known.
+ */
+export function openingEnds(
+  plannedAt: Date,
+  window: PhoneErrandBusinessHoursWindow | null | undefined,
+  timeZone: string,
+): Date {
+  const opening =
+    window && !isWithinBusinessHours(plannedAt, window)
+      ? new Date(nextBusinessHoursOpenIso(plannedAt, window))
+      : plannedAt;
+  const zone = window ? window.timezone : timeZone;
+  return new Date(
+    zonedMinuteMs(zonedClockParts(opening, zone), window?.closeMinuteOfDay ?? 24 * 60, zone),
+  );
+}
+
 /**
  * Computes the earliest UTC ISO timestamp strictly after `date` when the venue's business-hours
  * window next opens. Handles timezone offsets cleanly.
@@ -94,8 +132,6 @@ export function nextBusinessHoursOpenIso(
   window: PhoneErrandBusinessHoursWindow,
 ): string {
   const allowedDays = new Set(window.daysOfWeek ?? [0, 1, 2, 3, 4, 5, 6]);
-  const openHour = Math.floor(window.openMinuteOfDay / 60);
-  const openMinute = window.openMinuteOfDay % 60;
 
   // Step day-by-day in UTC calendar slots starting from today and solve the local open time.
   for (let dayOffset = 0; dayOffset <= 8; dayOffset += 1) {
@@ -103,33 +139,7 @@ export function nextBusinessHoursOpenIso(
     const local = zonedClockParts(probe, window.timezone);
     if (!allowedDays.has(local.weekday)) continue;
 
-    // Initial guess: construct UTC date with the target local Y-M-D H:M, then adjust by observed offset.
-    let candidateMs = Date.UTC(local.year, local.month - 1, local.day, openHour, openMinute, 0, 0);
-    for (let iter = 0; iter < 3; iter += 1) {
-      const obs = zonedClockParts(new Date(candidateMs), window.timezone);
-      const obsUtcEquivalent = Date.UTC(
-        obs.year,
-        obs.month - 1,
-        obs.day,
-        obs.hour,
-        obs.minute,
-        0,
-        0,
-      );
-      const targetUtcEquivalent = Date.UTC(
-        local.year,
-        local.month - 1,
-        local.day,
-        openHour,
-        openMinute,
-        0,
-        0,
-      );
-      const diffMs = targetUtcEquivalent - obsUtcEquivalent;
-      if (diffMs === 0) break;
-      candidateMs += diffMs;
-    }
-
+    const candidateMs = zonedMinuteMs(local, window.openMinuteOfDay, window.timezone);
     if (candidateMs > date.getTime() && isWithinBusinessHours(new Date(candidateMs), window)) {
       return new Date(candidateMs).toISOString();
     }

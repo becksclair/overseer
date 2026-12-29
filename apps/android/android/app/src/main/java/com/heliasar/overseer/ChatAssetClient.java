@@ -47,7 +47,7 @@ final class ChatAssetClient extends BridgeWebViewClient {
         if (request.isForMainFrame()) onDocumentError.run();
     }
 
-    private static boolean isAsset(Uri uri) {
+    static boolean isAsset(Uri uri) {
         return "https".equals(uri.getScheme()) && HOST.equals(uri.getEncodedAuthority());
     }
 

@@ -22,6 +22,7 @@ import {
 } from "./halo-desktop-conversation.mjs";
 import { createFakeConversation } from "../packages/ui/src/chat/conversation-fixture.ts";
 import { installCalls, proveAnalysisStart } from "./halo-analysis-start.mjs";
+import { proveMedia } from "./halo-media.mjs";
 import { proveNothingIsLost } from "./halo-nothing-is-lost.mjs";
 import {
   proveCallCards,
@@ -300,6 +301,16 @@ try {
     proveOnDesktop(proveObjectives, "desktop", { width: 1280, height: 800 }),
     provePlace(proveObjectives, "ipad", { width: 834, height: 1112 }),
     provePlace(proveObjectives, "phone", { width: 360, height: 780 }, installAndroid),
+    proveOnDesktop(proveMedia("Copy image", "Saved to Downloads"), "desktop", {
+      width: 1194,
+      height: 834,
+    }),
+    provePlace(
+      proveMedia("Share", "Saved to the gallery"),
+      "phone",
+      { width: 393, height: 852 },
+      installAndroid,
+    ),
     proveOnDesktop(proveLegs, "desktop", { width: 1194, height: 834 }),
     proveOnDesktop(proveLegs, "desktop-narrow", { width: 420, height: 640 }),
     proveOnDesktop(proveUnsent, "desktop", { width: 1194, height: 834 }),

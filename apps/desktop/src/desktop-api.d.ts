@@ -33,6 +33,18 @@ interface Window {
         report: import("@overseer/protocol").ProblemReportRequest,
       ): Promise<import("@overseer/protocol").ProblemReportResult>;
     };
+    /** Each fails with a sentence for the owner. */
+    media: {
+      /** Only macOS has a share menu that an app can open. */
+      hasShareMenu: boolean;
+      /** Ends with what to say. */
+      save(media: import("./chat-media.ts").ChatMedia): Promise<string>;
+      share(media: import("./chat-media.ts").ChatMedia): Promise<undefined>;
+      /** Only pictures. */
+      read(
+        media: import("./chat-media.ts").ChatMedia,
+      ): Promise<{ bytes: ArrayBuffer; mime: string }>;
+    };
     githubPreview(href: string): Promise<import("@overseer/ui/chat").GithubPreview | null>;
     createCall(
       sdp: string,
@@ -285,13 +297,18 @@ interface Window {
       preview(clientId: string, scope: unknown): Promise<SettingsResponse>;
       retry(clientId: string, deletionOperationId: string): Promise<SettingsResponse>;
     };
+    /** The app has started the daemon. */
     localCommands: boolean;
-    localComputerUse: boolean;
+    /** The daemon runs on this computer, also as a service. The newest connection decides. */
+    isDaemonHere(): boolean;
+    localComputerUse(): boolean;
     commands: {
       list(): Promise<Array<{ label: string; id: string }> | null>;
       preview(id: string): Promise<string | null>;
     };
     windows: {
+      /** Whether the daemon can look at a window that the owner picks here. */
+      canLook(): boolean;
       list(): Promise<import("./mac-snapshot.ts").MacWindowListResult>;
     };
     attachments: {

@@ -57,6 +57,7 @@ import { controlPrompts } from "./prompts/index.ts";
 import { DesktopAccess, type DesktopAhead, type DesktopRun } from "./desktop-access.ts";
 import { openingReads, readAhead, type EarlyReads } from "./desktop-ahead.ts";
 import { bindDesktop } from "./desktop-binding.ts";
+import { fittedDesktop } from "./desktop-fit.ts";
 import type { DesktopFiles } from "./desktop-files.ts";
 import {
   SEND_INPUT_TOOL_NAME,
@@ -220,6 +221,8 @@ import {
   recordCallersTold,
   tellOwnerOfCaller,
 } from "./caller-messages.ts";
+import { createIncomingCalls, IncomingCallReports, saidOnCall } from "./incoming-call-reports.ts";
+import { scrubPersonalData } from "./personal-data-scrubber.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
 import { withToolDiagnostics } from "./diagnostic-tools.ts";
@@ -358,11 +361,7 @@ import {
   type ThreadOf,
 } from "./operator-lanes.ts";
 import { brainThreadId, parseThreadId } from "./brain-transcript-store.ts";
-import {
-  ANTHROPIC_PROVIDER,
-  isForegroundSelection,
-  LATER_WORDS_MARK,
-} from "@overseer/brain-operator";
+import { ANTHROPIC_PROVIDER, LATER_WORDS_MARK } from "@overseer/brain-operator";
 import { isBrainFailure, spokenFailureReason } from "./brain-failure.ts";
 import { selectWindow, skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
@@ -1465,6 +1464,7 @@ export type OperatorRuntimeOptions = Omit<
   judgeCallEnd?: import("@overseer/provider-openai").CallEndJudge;
   readBooking?: import("./booking-reader.ts").BookingReader;
   summarizeCall?: import("./call-summary.ts").CallSummarizer;
+  readIncomingCall?: import("./call-summary.ts").IncomingCallReader;
   /** The zone the phone line's calendar is kept in. */
   phoneTimeZone?: string;
   whatsappRead?: WhatsAppRead;
@@ -1965,7 +1965,7 @@ const desktopLookups = {
   drive: { name: googleDriveReadToolName, error: "Drive lookup is unavailable." },
   window: {
     name: skyCuaObserveToolName,
-    error: "Window observation requires Fireworks Brain and a fresh selection.",
+    error: "Window observation requires a Brain session and a fresh selection.",
   },
 };
 
@@ -1979,9 +1979,6 @@ function desktopLookup(
   if (contactNamePrefix !== undefined) return { kind: "contact", prefix: contactNamePrefix };
 }
 
-function allowsWindowObservation(target: OperatorTarget) {
-  return driverOf(target) === "brain" && isForegroundSelection(target.model);
-}
 const SHARED_ID = "The command ID is shared with earlier operator work";
 const REPORT_COMMAND_PREFIX = "coordinator-report:";
 /** The suffixes of the IDs the runtime derives from a task's: its send-backs and their aborts. */
@@ -2207,6 +2204,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const effortChoices = new TaskEffortChoices(ledger.database);
   try {
     createCallerRequests(ledger.database);
+    createIncomingCalls(ledger.database);
     // A choice settles before its task is sent, so a task whose choice a previous process was still
     // making was never sent: it ends as unsent (or waits again, if she held it), never in doubt.
     // Ended first, then abandoned, so a stop between the two repeats only what is left.
@@ -2367,6 +2365,32 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       threadOperators.delete(threadKey({ sessionId, lane }));
       if (operator) void options.operators.discard(operator).catch(() => undefined);
     }
+  };
+  /** Gives the session a new thread. Nothing may be running in the present one. */
+  const startOtherThread = (sessionId: string, origin: "unlock" | "session") => {
+    if (!ledger.rotateOperatorThread(sessionId, origin)) return;
+    discardOperators(sessionId);
+    const connection = openAiConnections.get(sessionId);
+    const generation = ledger.operatorGeneration(sessionId);
+    if (!connection?.toolContext || !generation) return;
+    const { threadGeneration, contextEpoch } = generation;
+    connection.toolContext = { ...connection.toolContext, threadGeneration, contextEpoch };
+  };
+  /**
+   * The thread of an earlier phone call was told of that call: its direction, what may be said on it,
+   * and every word. What whoever is on the line now asks for begins in a new one. The old one stays
+   * until then, and for as long as it works on something, as the owner still gets that. Tells
+   * whether the call has the old one still.
+   */
+  const hasEarlierThread = (sessionId: string, { earlierThread }: OpenAiConnection): boolean => {
+    if (
+      earlierThread === undefined ||
+      ledger.operatorGeneration(sessionId)?.threadGeneration !== earlierThread
+    )
+      return false;
+    if (allLines.some(({ slot }) => slot.holder === sessionId)) return true;
+    startOtherThread(sessionId, "session");
+    return false;
   };
   /** Whether the task under `commandId` was claimed for sending, so T3 may hold its receipt. */
   const taskClaimed = (commandId: string) => {
@@ -2688,6 +2712,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     cardsNoted: Map<string, NotedCard>;
     /** The call was given at its start what had ended by this event. Analysis Mode keeps it. */
     givenThrough?: number;
+    /** The call came in, and the owner gets a report of it. */
+    incomingCallId?: string;
     state: "ready" | "provider-ended" | "closed";
     startedAtIso?: string;
     lastTurnAtMs?: number;
@@ -2705,6 +2731,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     pointerSnapshot?: PointerIndexSnapshot;
     ambient?: CallAmbient;
     pointerBinding?: Pick<ContextSnapshot, "threadGeneration" | "contextEpoch">;
+    /** The generation of the thread that an earlier phone call on the session was given. */
+    earlierThread?: number;
     episodeSaved?: boolean;
     privateStartup?: boolean;
     /** The jobs that it stopped and has yet to be told of as stopped, by ID. */
@@ -3902,6 +3930,65 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.onError?.(error);
     }
   };
+  /** The line shows a number of the owner's, so what is said there can be attempts at the passphrase. */
+  const canHoldPassphrase = (sessionId: string) => {
+    const gate = phoneTrustSessions.get(sessionId)?.gate;
+    return (
+      gate !== undefined &&
+      gate.authState !== "owner_unlocked" &&
+      (gate.routeReason === "owner_passphrase_required" ||
+        gate.routeReason === "owner_auth_cooldown")
+    );
+  };
+  /** Lets an errand take what a call back answered, once for each call. */
+  const callbackWrapUps = new Map<string, Promise<unknown>>();
+  const wrapUpCallback = (phoneSessionId: string) => {
+    if (!outboundErrands?.hasInboundCallbackSession(phoneSessionId)) return;
+    const connection = openAiConnections.get(phoneSessionId);
+    const callId = connection && callIdForUsage(connection);
+    const key = callId ?? phoneSessionId;
+    if (callbackWrapUps.has(key)) return;
+    const callerNumber = phoneCallMeta.get(phoneSessionId)?.callerNumber;
+    const done = Promise.resolve(phoneTurnQueues.get(phoneSessionId))
+      .catch(() => undefined)
+      .then(() =>
+        outboundErrands?.handleInboundCallEnded({
+          phoneSessionId,
+          callerNumber,
+          ...(callId && { events: saidOnCall(ledger, phoneSessionId, callId) }),
+        }),
+      )
+      .then((settled) => {
+        if (settled && connection?.incomingCallId)
+          incomingCalls.settled(connection.incomingCallId, "errand");
+      })
+      .catch((error: unknown) => options.onError?.(error))
+      .finally(() => callbackWrapUps.delete(key));
+    callbackWrapUps.set(key, done);
+  };
+  const incomingCalls = new IncomingCallReports({
+    ledger,
+    read: options.readIncomingCall,
+    localeOf: (sessionId) => sessionLocale(sessionId),
+    scrub: (text) => scrubPersonalData(text, { stripForbiddenSections: true }),
+    timeZone: options.phoneTimeZone,
+    publish: (event) => service.publish(event),
+    onError: options.onError,
+    isClosing: () => closing,
+  });
+  /** A phone call will not go on. An errand takes what it answered, or the owner gets a report. */
+  const phoneCallOver = (sessionId: string, connection: OpenAiConnection) => {
+    if (!outboundErrands?.activeCallForSession(sessionId)) wrapUpCallback(sessionId);
+    if (!connection.incomingCallId) return;
+    const wrapUp = callbackWrapUps.get(callIdForUsage(connection));
+    void incomingCalls
+      .ended(connection.incomingCallId, Promise.all([allSaved(sessionId), wrapUp]))
+      .catch((error: unknown) => options.onError?.(error));
+  };
+  const isOwnersCall = (sessionId: string) => {
+    const id = openAiConnections.get(sessionId)?.incomingCallId;
+    if (id) incomingCalls.settled(id, "owner");
+  };
   const emitPhoneCallToolEvent = (event: PhoneCallToolEvent) => {
     if (event.name === endPhoneCallToolName && event.outcome === "completed") {
       // Ending the phone call immediately retires phone-call mode for this session. The existing
@@ -3925,18 +4012,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             }),
           )
           .catch((error: unknown) => options.onError?.(error));
-      } else if (outboundErrands?.hasInboundCallbackSession(event.sessionId)) {
-        const meta = phoneCallMeta.get(event.sessionId);
-        const pendingTurns = phoneTurnQueues.get(event.sessionId);
-        void Promise.resolve(pendingTurns)
-          .catch(() => undefined)
-          .then(() =>
-            outboundErrands?.handleInboundCallEnded({
-              phoneSessionId: event.sessionId,
-              callerNumber: meta?.callerNumber,
-            }),
-          )
-          .catch((error: unknown) => options.onError?.(error));
+      } else {
+        wrapUpCallback(event.sessionId);
       }
     }
     try {
@@ -4192,6 +4269,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   ): void => {
     if (entry.unlockNotified) return;
     entry.unlockNotified = true;
+    isOwnersCall(sessionId);
     const locale = resolveSessionLocale(sessionId);
     const ownerPersona = resolveOwnerPersonaForLocale(locale);
     entry.unlockedPersonaId = ownerPersona.id;
@@ -4202,18 +4280,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     // If a pre-unlock `external_phone` operator thread was already created while `owner_locked`,
     // rotate to a fresh unbound generation so post-unlock dispatches get a true `"owner"` thread.
-    if (ledger.rotateOperatorThreadOnOwnerUnlock(sessionId)) {
-      discardOperators(sessionId);
-      const connection = openAiConnections.get(sessionId);
-      const nextGeneration = ledger.operatorGeneration(sessionId);
-      if (connection?.toolContext && nextGeneration) {
-        connection.toolContext = {
-          ...connection.toolContext,
-          threadGeneration: nextGeneration.threadGeneration,
-          contextEpoch: nextGeneration.contextEpoch,
-        };
-      }
-    }
+    startOtherThread(sessionId, "unlock");
     const unlocked = openAiConnections.get(sessionId);
     if (unlocked)
       setLimit(() => liftLimitAtUnlock(ledger.database, sessionId, callIdForUsage(unlocked)));
@@ -7654,6 +7721,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         connection.pendingMediaReplacement = false;
         lostCallOver(sessionId, connection);
         giveWaitingReentries(sessionId);
+        phoneCallOver(sessionId, connection);
         const isOwnerCall =
           sessionTrustTier(sessionId) === "owner" && !isPhoneCallSessionId(sessionId);
         endCallCard(sessionId, connection, isOwnerCall);
@@ -7718,16 +7786,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     const endedPhoneErrandSession =
       !recovering && outboundErrands?.activeCallForSession(sessionId) ? sessionId : undefined;
-    const endedInboundCallbackSession =
-      !recovering &&
-      !endedPhoneErrandSession &&
-      outboundErrands?.hasInboundCallbackSession(sessionId)
-        ? { sessionId, callerNumber: phoneCallMeta.get(sessionId)?.callerNumber }
-        : undefined;
-    const pendingTurns =
-      endedPhoneErrandSession || endedInboundCallbackSession
-        ? phoneTurnQueues.get(sessionId)
-        : undefined;
+    const pendingTurns = endedPhoneErrandSession ? phoneTurnQueues.get(sessionId) : undefined;
+    // Before the number and the queue of its words are forgotten below.
+    if (!recovering) phoneCallOver(sessionId, connection);
     if (!recovering) {
       phoneCallSessions.delete(sessionId);
       (options.phoneLineControl ?? service?.phoneLineControl)?.unbindSessionDevice(sessionId);
@@ -7743,16 +7804,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           outboundErrands?.handlePhoneCallEnded({
             phoneSessionId: endedPhoneErrandSession,
             connected: true,
-          }),
-        )
-        .catch((error: unknown) => options.onError?.(error));
-    } else if (endedInboundCallbackSession) {
-      void Promise.resolve(pendingTurns)
-        .catch(() => undefined)
-        .then(() =>
-          outboundErrands?.handleInboundCallEnded({
-            phoneSessionId: endedInboundCallbackSession.sessionId,
-            callerNumber: endedInboundCallbackSession.callerNumber,
           }),
         )
         .catch((error: unknown) => options.onError?.(error));
@@ -8114,7 +8165,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         operator &&
         lookup &&
         isVisualTask(claimed) &&
-        !allowsWindowObservation(operator.target)
+        driverOf(operator.target) !== "brain"
       )
         result = {
           kind: "rejected",
@@ -9441,15 +9492,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const unboundBrainModel = (sessionId: string) =>
     options.businessCalls?.model(sessionId) ??
     options.operators.brainSelection?.(askedModel(sessionId));
+  /** The desktop for this chat, in pictures that its model sees whole. */
+  const openDesktop = (sessionId: string) => {
+    const native = options.desktop?.open();
+    const binding = ledger.operatorBinding(sessionId);
+    const model = binding ? targetFromBinding(binding).model : unboundBrainModel(sessionId);
+    return native && fittedDesktop(native, model);
+  };
   const desktopAccess = options.desktop
     ? new DesktopAccess({
         preview: options.desktop.preview,
         available(sessionId) {
           if (closing || !options.desktop?.installed()) return false;
           const binding = ledger.operatorBinding(sessionId);
-          if (binding) return allowsWindowObservation(targetFromBinding(binding));
-          const model = unboundBrainModel(sessionId);
-          return !model || isForegroundSelection(model);
+          return !binding || driverOf(targetFromBinding(binding)) === "brain";
         },
         invalidate(sessionId) {
           options.openAiRealtime?.clearVisualSnapshot?.({
@@ -9563,7 +9619,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (waitForDesktopStop) return;
     const ahead = desktopAccess?.ahead(owner, turn.turnId);
     if (!ahead) return;
-    const native = desktop.open();
+    const native = openDesktop(turn.voiceSessionId);
     if (!native) return ahead.stop();
     const { signal, current } = ahead;
     desktopTelemetry({ kind: "ahead", status: "start" });
@@ -9769,7 +9825,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             kind: "desktop",
             bind: (admitted, current, authorize) => {
               const early = prepared?.early;
-              const native = prepared?.native ?? options.desktop?.open();
+              const native = prepared?.native ?? openDesktop(sessionId);
               prepared = undefined;
               if (!native) return;
               return bindDesktop(native, run, {
@@ -11340,6 +11396,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             };
           }
           finishPhoneObservation(conn, "transferred");
+          isOwnersCall(sessionId);
           // Drop Marta's Realtime session while keeping the cellular call alive on the phone.
           closeOpenAiConnection(sessionId, conn, false);
           activePhoneCalls.delete(sessionId);
@@ -11513,16 +11570,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             const callZone = zoneOf(sessionId, callDevice);
             if (creatingOpenAiCalls.has(sessionId))
               throw new Error("Voice call creation is already in progress");
-            const binding = ledger.operatorGeneration(sessionId);
-            if (!binding)
-              throw new Error(`Voice session ${sessionId} has no active operator binding`);
-            const snapshotRequest = {
-              snapshotId: `openai-startup:${crypto.randomUUID()}`,
-              voiceSessionId: sessionId,
-              connectionEpoch,
-              expectedThreadGeneration: binding.threadGeneration,
-              expectedContextEpoch: binding.contextEpoch,
-            };
             // Decided once: whatever a call keeps over new media goes by this, from what it may
             // read of its own words to what it was already told.
             const continued = openAiConnections.get(sessionId);
@@ -11545,6 +11592,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 resolvedSessionChannel !== "phone_call");
             if (!analysisSwap && continued && isAbandoned && !recoveringMediaConnection)
               closeOpenAiConnection(sessionId, continued, false);
+            const binding = ledger.operatorGeneration(sessionId);
+            if (!binding)
+              throw new Error(`Voice session ${sessionId} has no active operator binding`);
+            const snapshotRequest = {
+              snapshotId: `openai-startup:${crypto.randomUUID()}`,
+              voiceSessionId: sessionId,
+              connectionEpoch,
+              expectedThreadGeneration: binding.threadGeneration,
+              expectedContextEpoch: binding.contextEpoch,
+            };
+            // One of the owner's own is kept: a caller's words are passed on and never go into it.
+            const earlierThread = recoveringMediaConnection
+              ? recoveringMediaConnection.earlierThread
+              : resolvedSessionChannel === "phone_call" && ledger.isCallersThread(sessionId)
+                ? binding.threadGeneration
+                : undefined;
             // A call that goes on keeps what it said from a camera or screen. A new one does not get
             // it from earlier calls.
             const later: LaterCall = {
@@ -11677,7 +11740,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   });
                   // A call that Kate places runs on the model it was placed with. A simulated call
                   // brings only a brief, so its model is read here. A call whose thread was already
-                  // created stays on that thread's model.
+                  // created stays on that thread's model, unless that was made for an earlier call.
                   const { businessCalls } = options;
                   const toBusiness =
                     !claimedErrand &&
@@ -11691,7 +11754,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     businessCalls &&
                     (claimedErrand?.kind === "errand" || dialed || (toBusiness && outboundBrief)) &&
                     !businessCalls.model(sessionId) &&
-                    !ledger.operatorBinding(sessionId)
+                    (earlierThread !== undefined || !ledger.operatorBinding(sessionId))
                   ) {
                     const model = claimedErrand?.callModel ?? dialed?.model;
                     const chosen = model ? { model } : await businessCalls.resolve();
@@ -11738,8 +11801,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     skyphoneSkills = await loadSkyphoneSkills({
                       pluginRoots: options.skyphonePluginRoots,
                     });
+                    // Words that can be tries at the passphrase settle nothing and are not passed on.
                     const inboundCallbackMatch =
-                      (effectiveInitDirection ?? "inbound") === "inbound"
+                      (effectiveInitDirection ?? "inbound") === "inbound" &&
+                      !canHoldPassphrase(sessionId)
                         ? outboundErrands?.matchInboundCallbackContext({
                             callerNumber: callerNumber ?? existingMeta?.callerNumber,
                             phoneSessionId: sessionId,
@@ -12178,6 +12243,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       canSaveToCalendar: canSaveToCalendar(sessionId),
                       outboundBrief: effectiveOutboundBrief,
                       goalCall: isGoalCall(currentPhoneMeta?.errandId ?? ""),
+                      isWithheld: canHoldPassphrase(sessionId),
                       ...(currentPhoneMeta?.inboundCallbackHint
                         ? { inboundCallbackHint: currentPhoneMeta.inboundCallbackHint }
                         : {}),
@@ -12250,6 +12316,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   : {
                       callDevice,
                       pointerBinding: binding,
+                      earlierThread,
                       connectionEpoch: owner.connectionEpoch,
                       desktopAttemptId,
                       providerSessionId: call.providerSessionId,
@@ -12411,12 +12478,32 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         ? priorObservation
                         : new PhoneCallObservation(effectiveCallDirection);
                   }
+                  const startedAt = existingRecord?.startedAt ?? new Date().toISOString();
+                  if (recoveringMediaConnection)
+                    connection.incomingCallId = recoveringMediaConnection.incomingCallId;
+                  else if (
+                    !currentPhoneMeta?.rehearsal &&
+                    effectiveCallDirection === "inbound" &&
+                    // The owner can have unlocked the line while the call was being connected.
+                    sessionAuthState(sessionId) !== "owner_unlocked"
+                  )
+                    connection.incomingCallId = incomingCalls.started({
+                      sessionId,
+                      voiceCall: callIdForUsage(connection),
+                      number: callerNumber ?? currentPhoneMeta?.callerNumber ?? null,
+                      assistant: applyPhonePersonaSurname(
+                        effectivePhonePersona(sessionId, ledger.personaSnapshot(sessionId)),
+                        ledger.phoneLineSettings(),
+                      ).displayName,
+                      isLocked: canHoldPassphrase(sessionId),
+                      startedAt,
+                    });
                   activePhoneCalls.set(sessionId, {
                     sessionId,
                     phase: "active",
                     callerNumber: callerNumber ?? existingRecord?.callerNumber ?? null,
                     callDirection: effectiveCallDirection,
-                    startedAt: existingRecord?.startedAt ?? new Date().toISOString(),
+                    startedAt,
                     whispers: existingRecord?.whispers ?? [],
                   });
                 } else {
@@ -12470,7 +12557,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               if (claimedErrandId) {
                 outboundErrands?.releaseClaimedOutboundCall(sessionId, claimedErrandId);
               }
-              if (registeredInboundCallback) {
+              // A call that only lost its media can still be hung up, and its errand takes the answer.
+              if (registeredInboundCallback && !recoveringMediaConnection) {
                 outboundErrands?.releaseInboundCallbackSession(sessionId);
               }
               if (!analysisSwap && resolvedSessionChannel === "phone_call" && !hadActivePhoneConn) {
@@ -12611,6 +12699,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   connection.pendingMediaReplacement = false;
                   lostCallOver(sessionId, connection);
                   giveWaitingReentries(sessionId);
+                  phoneCallOver(sessionId, connection);
                   const isOwnerCall =
                     connection.state === "closed" &&
                     !wasSwap &&
@@ -14971,6 +15060,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       deliverTerminalCallback(terminal).catch((error: unknown) => options.onError?.(error));
   }
   jobAlerts.start();
+  void incomingCalls.recover().catch((error: unknown) => options.onError?.(error));
   recoverCutShort();
   service.resumeCardAlerts();
   // A question outlives a restart, also on the devices that did not ask it.
@@ -17796,6 +17886,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     await preparing.finally(() => callerRequests.delete(preparing));
     // A new request replaces whatever was offered to be held, or is still being offered.
     endOffer(connection);
+    const isBehindEarlierCall =
+      openAiConnections.get(voiceSessionId) === connection &&
+      hasEarlierThread(voiceSessionId, connection);
     const toolContext = connection.toolContext;
     const isCurrentCall = () =>
       openAiConnections.get(voiceSessionId) === connection &&
@@ -17862,7 +17955,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !comesAfter &&
       !isEndingStopped &&
       service.isActingOnCard(line.slot.task!.sessionId, line.slot.task!.taskId);
-    const isHeld = !line.slot.free && (comesAfter || isEndingStopped || isAfterCard);
+    // What waits its turn behind the work of an earlier call would begin in the thread of that.
+    const isHeld =
+      !line.slot.free && !isBehindEarlierCall && (comesAfter || isEndingStopped || isAfterCard);
     const runningNow = comesAfter && !holder && !isEndingStopped ? line.slot.task : undefined;
     const isCardElsewhere =
       holder !== undefined &&
@@ -18829,6 +18924,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         canSaveToCalendar: canSaveToCalendar(sessionId),
         outboundBrief: currentPhoneBrief(meta),
         goalCall: isGoalCall(meta?.errandId ?? ""),
+        isWithheld: canHoldPassphrase(sessionId),
         ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
         locale,
         allowOwnerEscalation,
@@ -18891,6 +18987,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         canSaveToCalendar: canSaveToCalendar(sessionId),
         outboundBrief: currentPhoneBrief(meta),
         goalCall: isGoalCall(meta?.errandId ?? ""),
+        isWithheld: canHoldPassphrase(sessionId),
         ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
         locale,
         allowOwnerEscalation,
@@ -19028,7 +19125,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           if (answer) deliver(answer.text);
           return;
         }
-        if (voice.owner === "desktop" && options.desktop) {
+        if (
+          voice.owner === "desktop" &&
+          options.desktop &&
+          service.isAppHere(question.voiceSessionId)
+        ) {
           // A scoped question would already have gone to spokenDesktopRequest. Missing
           // scope is not permission to capture a selection or send a stored snapshot.
           fail(visualCopy.visualDesktopRequired);

@@ -2345,6 +2345,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
     );
   }
   const hasDesktopHere = (sessionId: string) => hasDesktop(sessionId, true);
+  /** Whether the app that has the session runs on the computer of the daemon. */
+  function isAppHere(sessionId: string): boolean {
+    const on = targetFor(ledger.actionSession(sessionId), false)?.socket?.data.principal;
+    return on?.kind === "admin" && on.ownedDesktop === true;
+  }
   /**
    * Whether the session is the owner's own and the Brain has it, on any of their devices. A public
    * persona has this only in the desktop app.
@@ -2429,7 +2434,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           connectionEpoch: epoch,
           available: false,
           enabled: false,
-          reason: "Choose Fireworks Brain on high for this conversation.",
+          reason: "Choose a Brain model for this conversation.",
         }),
       );
       return;
@@ -6962,7 +6967,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               frame.sessionId !== owner.sessionId ||
               frame.connectionEpoch !== owner.connectionEpoch
             )
-              throw new Error("Computer Use requires the current local Mac owner");
+              throw new Error("Computer Use requires the owner’s app on this computer");
             if (frame.type === "client.computer-use") {
               if (!access.set(owner, frame.enabled))
                 throw new Error("Computer Use session changed");
@@ -7821,7 +7826,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   (!hasDesktopHere(command.sessionId) || !options.resolveWindowCapture?.())
                 )
                   throw new Error(
-                    "Window observation requires the local Mac app with sky-cua and Fireworks.",
+                    "Window observation requires the Overseer app on this computer with sky-cua.",
                   );
               } else if (foregroundToolScope) held = options.holdTask?.(command);
             }
@@ -10342,6 +10347,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
     },
+    isAppHere,
     /** Returns the current live daemon tool context for the active owning control connection. */
     currentDaemonToolContext(sessionId: string): OpenAiCallRequest["toolContext"] {
       return daemonToolContext(sessionId);

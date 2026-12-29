@@ -1,0 +1,561 @@
+import { expect, spyOn, test } from "bun:test";
+import { loadBundledPersonas } from "@overseer/personas";
+import { PHONE_INBOX_SUMMARY_MAX, type PhoneInboxItem } from "@overseer/protocol";
+import { until } from "@overseer/test-support";
+import { connect, enrollPhone, onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { createIncomingCallReader, type IncomingCallReader } from "./call-summary.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { buildPhoneCallContextBlock } from "./phone-call-prompt.ts";
+import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { openAiCall } from "./runtime-fixture.ts";
+import { startTypedWork } from "./typed-work-fixture.ts";
+
+useBrainDaemon();
+
+const NUMBER = "+390550000001";
+const SAID = [
+  "caller: Buongiorno, sono Tullio della Bottega dei Limoni.",
+  "assistant: Buongiorno, mi dica.",
+  "caller: La lampada è pronta, sono quaranta euro. Chiudiamo alle sei.",
+];
+const REPORT =
+  "Tullio of Bottega dei Limoni says the lamp is ready. It costs €40, and they close at 6.";
+const readsAs =
+  (report: string, isSpam = false): IncomingCallReader =>
+  async () => ({ report, isSpam });
+
+/** The owner has a conversation, and other people ring the phone line. */
+async function phoneLine(
+  readIncomingCall?: IncomingCallReader,
+  { persona, ...options }: Partial<OperatorRuntimeOptions> & { persona?: string } = {},
+) {
+  const voice = new FakePhoneRealtime();
+  const work = await startTypedWork({
+    openAiRealtime: voice,
+    ...(readIncomingCall && { readIncomingCall }),
+    ...options,
+  });
+  enrollPhone(work.ledger, "phone");
+  const mac = await work.owner("mac");
+  await mac.say("before", "Good morning", [], []);
+  if (persona)
+    work.ledger.database.run(
+      "UPDATE session_persona_snapshots SET snapshot_json = ? WHERE session_id = 'mac'",
+      [JSON.stringify(loadBundledPersonas().get(persona))],
+    );
+  const items = (): PhoneInboxItem[] => work.ledger.phoneErrands.listInboxItems();
+  return Object.assign(work, {
+    mac,
+    voice,
+    items,
+    async ring({
+      id = "phone-line-1",
+      number = NUMBER,
+      callDirection = "inbound",
+      leg = `rtc_${id}`,
+      socket,
+    }: {
+      id?: string;
+      number?: string | null;
+      callDirection?: "inbound" | "outbound";
+      /** The connections to the provider and the phone, if the session had another call. */
+      leg?: string;
+      socket?: Awaited<ReturnType<typeof connect>>;
+    } = {}) {
+      const desktopAttemptId = crypto.randomUUID();
+      const answered = { answerSdp: "v=0\r\nanswer", providerSessionId: leg };
+      const line =
+        socket ??
+        (await connect(work.runtime.port!, id, {
+          type: "start",
+          owner: "desktop",
+          sessionChannel: "phone_call",
+          callerNumber: number,
+          callDirection,
+        }));
+      if (!socket) onCleanup(() => line.close());
+      const connects = () =>
+        openCall(work.runtime, id, line.epoch, {
+          sessionChannel: "phone_call",
+          desktopAttemptId,
+          ...(socket && { callerNumber: number, callDirection }),
+        });
+      const create = spyOn(voice, "createCall").mockImplementationOnce(async (input) => {
+        voice.created.push(input);
+        return answered;
+      });
+      await connects();
+      create.mockRestore();
+      const end = async (reason?: string) => {
+        const ended = { sessionId: id, connectionEpoch: line.epoch, desktopAttemptId, reason };
+        expect((await openAiCall(work.runtime, "DELETE", ended)).ok).toBe(true);
+      };
+      let startMs = 0;
+      return {
+        socket: line,
+        async say(...turns: string[]) {
+          for (const turn of turns) {
+            const [role, text] = turn.split(": ", 2) as [string, string];
+            await work.runtime.recordPhoneTurn({
+              voiceSessionId: id,
+              providerSessionId: leg,
+              role: role === "caller" ? "user" : "assistant",
+              text,
+              startMs: (startMs += 1_000),
+            });
+          }
+        },
+        hangUp: () => end(),
+        /** Its media is lost, and nothing replaces it. */
+        async hangUpAfterReconnectFailed() {
+          await end("media-recovery");
+          const failing = spyOn(voice, "createCall").mockRejectedValueOnce(new Error("No line"));
+          await expect(connects()).rejects.toThrow("OpenAI call failed");
+          failing.mockRestore();
+          await end();
+        },
+        /** Its media is lost, and they hang up while it is being replaced. */
+        async hangUpWhileReconnecting() {
+          await end("media-recovery");
+          const isUnderWay = Promise.withResolvers<void>();
+          const replacing = spyOn(voice, "createCall").mockImplementationOnce(({ signal }) => {
+            isUnderWay.resolve();
+            return new Promise((_, reject) =>
+              signal!.addEventListener("abort", () => reject(new Error("Aborted"))),
+            );
+          });
+          const isConnected = connects().then(
+            () => true,
+            () => false,
+          );
+          await isUnderWay.promise;
+          await end();
+          expect(await isConnected).toBe(false);
+          replacing.mockRestore();
+        },
+      };
+    },
+    /** What the chat of the owner says about calls. */
+    told: () =>
+      work.ledger
+        .replay("mac", 0)
+        .events.flatMap((event) =>
+          event.type === "AssistantTurnFinal" && event.source === "system"
+            ? event.payload.text
+            : [],
+        ),
+    reported: () =>
+      work.ledger.database
+        .query<{ reported: string | null }, []>("SELECT reported FROM incoming_calls")
+        .all()
+        .map(({ reported }) => reported),
+  });
+}
+const PROMISES = {
+  en: "- After this call Rebecca gets a report",
+  "es-ES": "- Después de esta llamada, Rebecca recibe un informe",
+  "it-IT": "- Dopo questa telefonata Rebecca riceve un resoconto",
+} as const;
+/** What the voice was told as the last call began. */
+const liveRulesOf = ({ voice }: Awaited<ReturnType<typeof phoneLine>>) =>
+  voice.created.at(-1)!.persona.effectiveLiveInstructions;
+const isReported = (line: Awaited<ReturnType<typeof phoneLine>>, count = 1) =>
+  until(() => line.reported().length === count && !line.reported().includes(null));
+
+test("the owner gets what a caller wanted, with the conversation below it, and hears of it once", async () => {
+  const line = await phoneLine(readsAs(REPORT));
+  const call = await line.ring();
+  await call.say(...SAID);
+  expect(line.told()).toEqual([]);
+  await call.hangUp();
+  await isReported(line);
+
+  expect(line.told()).toEqual([expect.stringContaining(`Somebody called from ${NUMBER}.`)]);
+  expect(line.told()[0]).toEndWith(REPORT);
+  const [item, ...others] = line.items();
+  expect(others).toEqual([]);
+  expect(item).toMatchObject({
+    kind: "call_summary",
+    sessionId: "mac",
+    callSessionId: "phone-line-1",
+    title: `Call from ${NUMBER}`,
+    summary: REPORT,
+    priority: "high",
+    state: "unread",
+  });
+  expect(item!.scrubbedTranscript?.map(({ role, text }) => `${role}: ${text}`)).toEqual(SAID);
+  const response = await fetch(`http://127.0.0.1:${line.runtime.port}/v1/phone-inbox`);
+  expect(await response.json()).toMatchObject({ unreadCount: 1 });
+
+  const [next] = await line.mac.say("next", "Anything new?", [], []);
+  expect(next!.text).toContain(REPORT);
+  const [later] = await line.mac.say("later", "And the weather?", [], []);
+  expect(later!.text.split("<<<caller")).toHaveLength(2);
+  await line.restart();
+  expect(line.told()).toHaveLength(1);
+});
+
+test.each([
+  ["has nothing to say", async () => undefined],
+  [
+    "fails",
+    async () => {
+      throw new Error("Out of reach");
+    },
+  ],
+  ["is missing", undefined],
+])("the call itself is shown if its reader %s", async (_, read) => {
+  const line = await phoneLine(read);
+  const call = await line.ring();
+  await call.say(...SAID);
+  await call.hangUp();
+  await isReported(line);
+  for (const turn of SAID) expect(line.told()[0]).toContain(turn.split(": ")[1]!);
+  expect(line.told()[0]).toContain("> Caller: Buongiorno");
+  expect(line.items()[0]!.scrubbedTranscript).toHaveLength(SAID.length);
+});
+
+test("a caller who hangs up without a word is told in a line, and alerts nobody", async () => {
+  const line = await phoneLine(readsAs(REPORT));
+  await (await line.ring({ number: null })).hangUp();
+  await isReported(line);
+  expect(line.told()).toHaveLength(1);
+  expect(line.told()[0]).toContain("Somebody called without showing a number.");
+  expect(line.told()[0]).toContain("None of their words were recorded.");
+  expect(line.items()).toMatchObject([{ priority: "normal" }]);
+});
+
+test("an unwanted call is there to read, but alerts nobody and is not brought up", async () => {
+  const line = await phoneLine(readsAs("Someone tried to sell you a boat.", true));
+  const call = await line.ring();
+  await call.say("caller: You have won a boat.");
+  await call.hangUp();
+  await isReported(line);
+  expect(line.told()[0]).toEndWith("Someone tried to sell you a boat.");
+  expect(line.items()).toMatchObject([{ priority: "normal" }]);
+  const [next] = await line.mac.say("next", "Anything new?", [], []);
+  expect(next!.text).not.toContain("boat");
+});
+
+test.each(["during the call", "while it is summed up"])(
+  "a call is told once if the daemon stops %s",
+  async (when) => {
+    const [reading, release] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    let isFirst = when === "while it is summed up";
+    const line = await phoneLine(async () => {
+      if (isFirst) {
+        isFirst = false;
+        reading.resolve();
+        await release.promise;
+      }
+      return { report: REPORT, isSpam: false };
+    });
+    const call = await line.ring();
+    await call.say(...SAID);
+    if (isFirst) {
+      await call.hangUp();
+      await reading.promise;
+    }
+    await line.restart(() => {
+      expect(line.told()).toEqual([]);
+      release.resolve();
+    });
+    await isReported(line);
+    expect(line.told()).toEqual([expect.stringContaining(REPORT)]);
+    expect(line.items()).toHaveLength(1);
+  },
+);
+
+test("a call from the number of an open errand says so and settles nothing", async () => {
+  const line = await phoneLine(readsAs(REPORT, true));
+  const errand = line.ledger.phoneErrands.createErrand({
+    errandId: "lamp",
+    originatingSessionId: "mac",
+    venueName: "Bottega dei Limoni",
+    normalizedPhone: NUMBER,
+    goal: "Ask when the lamp is ready.",
+    state: "awaiting_venue_callback",
+    createdAt: new Date().toISOString(),
+  });
+  const call = await line.ring();
+  await call.say(...SAID);
+  await call.hangUp();
+  await isReported(line);
+  expect(line.items()[0]!.summary).toContain("The number belongs to Bottega dei Limoni");
+  expect(line.items()[0]!.summary).toContain("Ask when the lamp is ready.");
+  // The conversation is also on the phone that carries the line.
+  expect(line.told()[0]).toContain("You are still waiting for an answer from this number.");
+  expect(line.told()[0]).not.toContain("when the lamp is ready");
+  expect(line.ledger.phoneErrands.getErrand("lamp")).toEqual(errand);
+  // Whatever the reader made of it, they wait for this one.
+  expect(line.items()).toMatchObject([{ priority: "high" }]);
+});
+
+const SHOP = "+34910000001";
+const REPAIR = [
+  "caller: This is Talleres Quebrada about the bicycle repair, ticket Q-7731.",
+  "assistant: Go ahead.",
+  "caller: The repair is finished. It costs 40 euros, and you can collect it tomorrow at five.",
+];
+const repair = (line: Awaited<ReturnType<typeof phoneLine>>) =>
+  line.ledger.phoneErrands.createErrand({
+    errandId: "repair",
+    originatingSessionId: "mac",
+    venueName: "Talleres Quebrada",
+    normalizedPhone: SHOP,
+    goal: "Ask when the bicycle repair, ticket Q-7731, is finished.",
+    state: "awaiting_venue_callback",
+    createdAt: new Date().toISOString(),
+  });
+
+test.each(["hangUp", "hangUpWhileReconnecting", "hangUpAfterReconnectFailed"] as const)(
+  "a call back that settles an errand is told by that errand alone (%s)",
+  async (hangUp) => {
+    const line = await phoneLine(readsAs(REPORT));
+    repair(line);
+    const call = await line.ring({ number: SHOP });
+    await call.say(...REPAIR);
+    await call[hangUp]();
+    await isReported(line);
+    expect(line.reported()).toEqual(["errand"]);
+    expect(line.items()).toMatchObject([{ kind: "callback_update", errandId: "repair" }]);
+    await line.restart();
+    expect(line.items()).toHaveLength(1);
+  },
+);
+
+test("an errand takes nothing from an earlier call in the same session", async () => {
+  const line = await phoneLine(readsAs(REPORT));
+  const first = await line.ring({ number: SHOP });
+  await first.say(...REPAIR);
+  await first.hangUp();
+  await isReported(line);
+  const errand = repair(line);
+  const second = await line.ring({ number: SHOP, leg: "rtc_second", socket: first.socket });
+  await second.say("caller: I have a parcel for the third floor.");
+  await second.hangUp();
+  await isReported(line, 2);
+  expect(line.reported()).toEqual(["told", "told"]);
+  expect(line.ledger.phoneErrands.getErrand("repair")).toEqual(errand);
+});
+
+test("two calls in one session are told apart, also while the first is summed up", async () => {
+  const [reading, release] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const line = await phoneLine(async ({ number, turns }) => {
+    if (number === NUMBER) {
+      reading.resolve();
+      await release.promise;
+    }
+    return { report: `${number}: ${turns.map(({ text }) => text).join(" ")}`, isSpam: false };
+  });
+  const first = await line.ring();
+  await first.say("caller: The lamp is ready.");
+  await first.hangUp();
+  await reading.promise;
+  const second = await line.ring({ number: SHOP, leg: "rtc_second", socket: first.socket });
+  await second.say("caller: The bicycle is ready.");
+  release.resolve();
+  await until(() => line.told().length === 1);
+  expect(line.reported()).toEqual(["told", null]);
+  await second.hangUp();
+  await isReported(line, 2);
+  expect(line.told().map((text) => text.split("\n\n")[1])).toEqual([
+    `${NUMBER}: The lamp is ready.`,
+    `${SHOP}: The bicycle is ready.`,
+  ]);
+});
+
+test.each(["hangUpWhileReconnecting", "hangUpAfterReconnectFailed"] as const)(
+  "a caller whose line did not come back is told at once (%s)",
+  async (hangUp) => {
+    const line = await phoneLine(readsAs(REPORT));
+    const call = await line.ring();
+    await call.say(...SAID);
+    await call[hangUp]();
+    await isReported(line);
+    expect(line.told()).toEqual([expect.stringContaining(REPORT)]);
+  },
+);
+
+test("a call that the owner had made is not one that came in", async () => {
+  const line = await phoneLine(readsAs(REPORT));
+  const call = await line.ring({ callDirection: "outbound" });
+  await call.say(...SAID);
+  await call.hangUp();
+  await line.restart();
+  expect(line.reported()).toEqual([]);
+  expect(line.told()).toEqual([]);
+});
+
+test.each(["while they can try", "while no more tries are taken"])(
+  "what was tried as the passphrase is neither repeated nor read %s",
+  async (when) => {
+    const read: unknown[] = [];
+    const line = await phoneLine(async (call) => void read.push(call), {
+      phoneLinePassphrase: {
+        hasPassphrase: async () => true,
+        verifySpokenUtterance: async () => false,
+        scrubPassphrase: async (text: string) => text,
+      } as unknown as PhoneLinePassphraseStore,
+    });
+    const { revision, ...settings } = line.ledger.phoneLineSettings();
+    line.ledger.setPhoneLineSettings(revision, { ...settings, ownerPhoneNumbers: [NUMBER] });
+    // An errand that waits on this number does not make it any louder.
+    line.ledger.phoneErrands.createErrand({
+      errandId: "lamp",
+      originatingSessionId: "mac",
+      venueName: "Bottega dei Limoni",
+      normalizedPhone: NUMBER,
+      goal: "Ask when the lamp is ready.",
+      state: "awaiting_venue_callback",
+      createdAt: new Date().toISOString(),
+    });
+    let count = 1;
+    if (when === "while no more tries are taken")
+      for (const tries of [3, 2]) {
+        const id = `phone-line-try-${count++}`;
+        const earlier = await line.ring({ id });
+        for (let nth = 0; nth < tries; nth++)
+          await line.runtime.phoneTrustGate(id)!.handleCallerUtterance(`A guess ${nth}`);
+        await earlier.hangUp();
+      }
+    const call = await line.ring();
+    expect(line.runtime.phoneTrustGate("phone-line-1")!.snapshot().routeReason).toBe(
+      count === 1 ? "owner_passphrase_required" : "owner_auth_cooldown",
+    );
+    // Neither the report nor the errand that waits on this number is a reason to take a message.
+    expect(liveRulesOf(line)).not.toMatch(
+      /gets a report|recibe un informe|riceve un resoconto|Pending Callback/iu,
+    );
+    await call.say("caller: Is it the purple teapot?");
+    await call.hangUp();
+    await isReported(line, count);
+    expect(read).toEqual([]);
+    const reports = line.items().filter(({ kind }) => kind === "call_summary");
+    expect(reports).toHaveLength(count);
+    for (const { priority } of reports) expect(priority).toBe("normal");
+    for (const told of line.told()) expect(told).toContain("one of your own numbers");
+    expect(JSON.stringify([line.told(), line.items()])).not.toContain("teapot");
+  },
+);
+
+test("she knows that the owner hears of the call of a stranger", async () => {
+  const line = await phoneLine(readsAs(REPORT));
+  await line.ring();
+  expect(liveRulesOf(line)).toContain(PROMISES["it-IT"]);
+});
+
+test.each(["en", "es-ES", "it-IT"] as const)(
+  "she promises to pass things on only if the report has them (%s)",
+  (locale) => {
+    const rules = (isWithheld: boolean, callDirection: "inbound" | "outbound" = "inbound") =>
+      buildPhoneCallContextBlock({
+        callDirection,
+        locale,
+        allowOwnerEscalation: false,
+        isWithheld,
+      });
+    const promise = PROMISES[locale];
+    expect(rules(false)).toContain(promise);
+    expect(rules(true)).not.toContain(promise);
+    expect(rules(false, "outbound")).not.toContain(promise);
+  },
+);
+
+test.each(["before the call", "while it is summed up"])(
+  "the inbox has it if the owner's conversation is deleted %s",
+  async (when) => {
+    const forget = () =>
+      line.ledger.database.query("DELETE FROM sessions WHERE session_id = 'mac'").run();
+    const line = await phoneLine(async () => {
+      if (when === "while it is summed up") forget();
+      return { report: REPORT, isSpam: false };
+    });
+    const call = await line.ring();
+    await call.say(...SAID);
+    if (when === "before the call") forget();
+    await call.hangUp();
+    await isReported(line);
+    expect(line.items()).toMatchObject([{ summary: REPORT, priority: "high" }]);
+    // Nothing is written where whoever rang is on the line.
+    expect(JSON.stringify(line.ledger.replay("phone-line-1", 0).events)).not.toContain(REPORT);
+  },
+);
+
+test("a report that has to be cut is saved, wherever the cut falls", async () => {
+  const cut = `${"a".repeat(PHONE_INBOX_SUMMARY_MAX - 1)}🍋`;
+  const line = await phoneLine(readsAs(cut));
+  const call = await line.ring();
+  await call.say(...SAID);
+  await call.hangUp();
+  await isReported(line);
+  expect(line.items()[0]!.summary).toBe(cut.slice(0, -2));
+});
+
+test("a busy chat does not push an unread report out of the inbox", async () => {
+  const line = await phoneLine(readsAs(REPORT));
+  const call = await line.ring();
+  await call.say(...SAID);
+  await call.hangUp();
+  await isReported(line);
+  const [report] = line.items();
+  const later = new Date(Date.now() + 1_000).toISOString();
+  for (let nth = 0; nth < 201; nth++)
+    line.ledger.phoneErrands.upsertInboxItem({
+      ...report!,
+      callSessionId: undefined,
+      scrubbedTranscript: undefined,
+      itemId: `chat-${nth}`,
+      kind: "whatsapp",
+      createdAt: later,
+      updatedAt: later,
+      dedupeKey: `chat-${nth}`,
+    });
+  expect(
+    line.ledger.phoneErrands.listInboxItems({ limit: 200 }).map(({ itemId }) => itemId),
+  ).toContain(report!.itemId);
+});
+
+test("the owner reads it in the language of their conversation", async () => {
+  const asked: string[] = [];
+  const line = await phoneLine(
+    async ({ assistant }, locale) => {
+      asked.push(assistant, locale);
+      return { report: "La lámpara está lista.", isSpam: false };
+    },
+    { persona: "marta" },
+  );
+  const call = await line.ring();
+  await call.say(...SAID);
+  await call.hangUp();
+  await isReported(line);
+  expect(asked).toEqual(["Renata Valli", "es-ES"]);
+  expect(line.told()[0]).toStartWith(`Ha llamado alguien desde el ${NUMBER}.`);
+  expect(line.items()[0]!.title).toBe(`Llamada de ${NUMBER}`);
+});
+
+test("the reader is asked in the owner's language and answers in JSON", async () => {
+  const asked: string[] = [];
+  const answers = [
+    '```json\n{"isSpam":false,"report":" Ready. "}\n```',
+    "Ready.",
+    '{"isSpam":false,"report":"\\u0000"}',
+    undefined,
+  ];
+  const read = createIncomingCallReader({
+    ask: async (system, prompt) => {
+      asked.push(system, prompt);
+      return answers.shift();
+    },
+  });
+  const call = { callClock: "now", assistant: "Renata Valli", number: null, turns: [] };
+  expect(await read(call, "es-ES", "phone")).toEqual({ isSpam: false, report: "Ready." });
+  expect(asked[0]).toContain("Spanish");
+  expect(asked[0]).toContain("Renata Valli answered");
+  expect(JSON.parse(asked[1]!)).toEqual(call);
+  // An answer in another form is no summary, so the call itself is shown.
+  await expect(read(call, "en", "phone")).rejects.toThrow();
+  await expect(read(call, "en", "phone")).rejects.toThrow();
+  expect(await read(call, "en", "phone")).toBeUndefined();
+});

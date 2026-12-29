@@ -53,6 +53,26 @@ test("what a source says arrives as it is, apart from the phrase that opens the 
   expect(read).toMatchObject({ data: { text: `${text} [REDACTED]` } });
 });
 
+test("a photo of the owner's phone arrives whole, without the phrase in its words, and is private", async () => {
+  const images = [{ mimeType: "image/jpeg", data: PHRASE }];
+  const photo = source("open_phone_file", () => ({
+    kind: "untrusted",
+    source: "phone_files",
+    sourceLabels: [{ kind: "files" }],
+    data: { name: `${PHRASE}.jpg`, images },
+  }));
+  const binding = reads(photo);
+  expect(await binding.invoke("open_phone_file", {}, call)).toMatchObject({
+    data: { name: "[REDACTED].jpg", images },
+  });
+  // Another source can have words in a field of that name.
+  expect(await reads(mail({ images })).invoke("read_mail", {}, call)).toMatchObject({
+    data: { images: [{ data: "[REDACTED]" }] },
+  });
+  const url = "https://example.org/?photo=ticket";
+  expect(await binding.invoke("public_web_fetch", { url }, call)).toMatchObject({ kind: "denied" });
+});
+
 test("a source that carries secrets is not read, and one cannot take the name of a control", async () => {
   const vault = source("read_vault", () => ({
     kind: "untrusted",
@@ -70,6 +90,16 @@ test("a source that carries secrets is not read, and one cannot take the name of
   });
   // Its server never hears of it.
   expect(asked).toEqual([]);
+
+  const servers = ["fastmail-mcp", "onepassword"].map((plugin) => ({ plugin, server: plugin }));
+  const apps = source("list_connected_reads", () => ({
+    kind: "untrusted",
+    source: "daemon",
+    data: { servers },
+  }));
+  expect(await reads(apps).invoke("list_connected_reads", {}, call)).toMatchObject({
+    data: { servers: [servers[0]] },
+  });
 
   expect(reads(source("end_phone_call", () => 1)).tools.map(({ name }) => name)).toEqual([
     "public_web_fetch",

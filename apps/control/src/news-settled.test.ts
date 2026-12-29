@@ -137,6 +137,12 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
       site("worker-jobs", 2, "kept", "how a coding job ended, and a question of it"),
       site("card-alerts", 1, "kept", "a card that waits"),
       site("outbound-errand", 1, "kept", "how an errand ended"),
+      site(
+        "incoming-call-reports",
+        1,
+        "kept",
+        "a call that came in; unwanted calls and those without a word do not alert",
+      ),
       site("whatsapp-awareness", 1, "kept", "a message"),
       site(
         "runtime",

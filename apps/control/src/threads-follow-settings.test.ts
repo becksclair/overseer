@@ -508,21 +508,25 @@ test("a visit to another session moves nothing until the owner asks for somethin
   expect(modelOf(work)).toBe(NEW);
 });
 
-test("the thread of somebody who called stays as it is, also during another call", async () => {
+test("the thread of somebody who called stays as it is until somebody calls there again", async () => {
   const work = await startTypedWork({ onError });
-  const caller = await connect(
-    work.runtime.port!,
-    MAC,
-    {
-      type: "start",
-      owner: "desktop",
-      sessionChannel: "phone_call",
-      callerNumber: "+34600111222",
-      callDirection: "inbound",
-    },
-    `client-${MAC}`,
-  );
-  onCleanup(() => caller.close());
+  const rings = async (type: "start" | "resume") => {
+    const caller = await connect(
+      work.runtime.port!,
+      MAC,
+      {
+        type,
+        owner: "desktop",
+        sessionChannel: "phone_call",
+        callerNumber: "+34600111222",
+        callDirection: "inbound",
+      },
+      `client-${MAC}`,
+    );
+    onCleanup(() => caller.close());
+    await openCall(work.runtime, MAC, caller.epoch, { sessionChannel: "phone_call" });
+    return { sessionId: MAC, connectionEpoch: caller.epoch };
+  };
   const asks = async (providerCallId: string) => {
     const ended = outcomes(work.ledger, MAC).length;
     await work.runtime.handleOpenAiFunctionCall({
@@ -534,19 +538,31 @@ test("the thread of somebody who called stays as it is, also during another call
     });
     await until(() => outcomes(work.ledger, MAC).length > ended);
   };
-  const call = { sessionId: MAC, connectionEpoch: caller.epoch };
-  await openCall(work.runtime, MAC, caller.epoch, { sessionChannel: "phone_call" });
+  const thread = () => work.ledger.operatorBinding(MAC);
+  const ownerWrites = async (id: string) => {
+    const owner = await work.owner(MAC);
+    await owner.say(id, "Any calls?", [], ["answers"]);
+    owner.socket.close();
+  };
+
+  const first = await rings("start");
   await asks("first");
   expect(work.ledger.isCallersThread(MAC)).toBe(true);
-  const before = work.ledger.operatorBinding(MAC);
+  const ofFirst = thread();
   await pick(work, NEW);
-  await openAiCall(work.runtime, "DELETE", call);
-  await openCall(work.runtime, MAC, caller.epoch, { sessionChannel: "phone_call" });
+  await openAiCall(work.runtime, "DELETE", first);
+  await ownerWrites("after the first");
+  expect(thread()).toEqual(ofFirst);
+
+  // Only a new call gets a thread of its own, as it may be with somebody else. The picked model has
+  // no part in that, and the thread then stays for the whole call and after it.
+  const second = await rings("resume");
   await asks("second");
-  await openAiCall(work.runtime, "DELETE", call);
-  // Nor does it once the owner writes there.
-  await (await work.owner(MAC)).say("owner", "Any calls?", [], ["answers"]);
-  expect(work.ledger.operatorBinding(MAC)).toEqual(before);
+  const ofSecond = thread();
+  expect(ofSecond).toMatchObject({ threadGeneration: 2, modelId: OLD });
+  await openAiCall(work.runtime, "DELETE", second);
+  await ownerWrites("after the second");
+  expect(thread()).toEqual(ofSecond);
 });
 
 test("a conversation with a public persona stays as it is", async () => {
