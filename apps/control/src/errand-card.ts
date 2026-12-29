@@ -65,12 +65,12 @@ function terms(policy: PhoneErrandPolicy, action?: PhoneErrandMandate["action"])
     action === "transaction" &&
     permittedActions.length > 0 &&
     !standingPreferences?.length;
-  const limit = (amount: number | undefined) =>
+  const limit = (amount: number | undefined, unset?: string) =>
     amount !== undefined
       ? euros(amount)
       : decides
         ? "Nothing. No amount was set, so whatever costs money comes back to you first."
-        : "No limit was set.";
+        : unset;
 
   const named = approvedSubstitutions.join("\n");
   const replaces = decides && named && policy.allowSubstitutions !== false;
@@ -81,7 +81,12 @@ function terms(policy: PhoneErrandPolicy, action?: PhoneErrandMandate["action"])
       : limited
         ? "What the goal says. Every price, fee and replacement comes back to you first."
         : "What the goal says. A deposit, a card guarantee, a cancellation charge, an unexpected fee or a replacement comes back to you first.",
-    "Spend at most": limit(policy.maxBudgetEur),
+    "Spend at most": limit(
+      policy.maxBudgetEur,
+      limited
+        ? "No amount was set. Every price comes back to you first."
+        : "No amount was set. The usual price for what the goal says is fine. Anything to pay in advance comes back to you first.",
+    ),
     "Of that in fees": limit(policy.maxFeeEur),
     Replacements: replaces
       ? `${named}\nAny other comes back to you first.`
