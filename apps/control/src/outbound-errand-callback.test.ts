@@ -2206,6 +2206,98 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     );
   });
 
+  test("a call back from an Italian venue is read as Italian, whatever language the errand had", async () => {
+    const venuePhone = "+390550000000";
+    const venueName = "Osteria della Civetta";
+    const goal = "Ask what a table for four costs per person.";
+    const earlier = { price: "45 euros", minimum: "almeno quattro persone a 45 euro a testa" };
+    const said =
+      "Sono dell'Osteria della Civetta, per il tavolo: 35 euro a testa, a parte 3 euro di coperto.";
+    for (const targetLanguage of ["en", "it-IT"] as const) {
+      const asked: Array<Parameters<typeof reviewUpdate>[0]> = [];
+      const orch = new OutboundErrandOrchestrator({
+        judgeCallback: async (call) => {
+          asked.push(call);
+          return { ...(await reviewUpdate(call)), stated: { price: 0 } };
+        },
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: new FakePhoneLineControl(),
+        schedulerIntervalMs: 0,
+        now: () => new Date("2026-12-19T11:00:00.000Z"),
+      });
+      cleanups.push(() => orch.close());
+      orch.store.createErrand({
+        errandId: "civetta",
+        originatingSessionId: "owner",
+        venueName,
+        normalizedPhone: venuePhone,
+        goal,
+        state: "awaiting_venue_callback",
+        acceptedTerms: { ...earlier, summary: Object.values(earlier).join(" · ") },
+        brief: {
+          goal,
+          venueName,
+          phoneNumber: venuePhone,
+          targetLanguage,
+          personaId: targetLanguage === "en" ? "kate-public" : "renata-public",
+          personaDisplayName: targetLanguage === "en" ? "Kate Vance" : "Renata Valli",
+          orderOrDetails: "Dinner for four.",
+          officialBusiness: false,
+          clientNameForExternalParty: "Rebecca",
+          mandate: { action: "information", partySize: 4, requested: ["price"] },
+        },
+        createdAt: "2026-12-19T09:00:00.000Z",
+      });
+
+      const result = await orch.handleInboundCallEnded({
+        phoneSessionId: "civetta-back-" + targetLanguage,
+        callerNumber: venuePhone,
+        events: [makeTurnEvent("UserTurnFinal", said)],
+      });
+
+      expect(asked).toMatchObject([
+        { callbackAsked: true, statedFields: ["price"], prices: [], codes: [] },
+      ]);
+      expect(result?.outcome.classification).toBe("confirmed");
+      expect(result?.outcome.notes).toContain(said);
+      expect(result?.outcome.confirmationReference).toBeUndefined();
+      expect(result?.outcome.acceptedTermsSummary).toBeUndefined();
+      expect(orch.getErrand("civetta")?.acceptedTerms?.summary).toBeUndefined();
+    }
+  });
+
+  test("a charge in an Italian call is no job number", async () => {
+    const orch = new OutboundErrandOrchestrator({
+      judgeCallback: reviewUpdate,
+      getPhoneLineSettings: () => makeSettings(),
+      schedulerIntervalMs: 0,
+    });
+    cleanups.push(() => orch.close());
+    const createdAt = new Date().toISOString();
+    orch.store.createErrand({
+      originatingSessionId: "owner",
+      createdAt,
+      state: "awaiting_venue_callback",
+      errandId: "bike",
+      venueName: "Cicli Vento",
+      normalizedPhone: "+390550000001",
+      goal: "Ask when the bicycle on ticket 35 is ready.",
+    });
+    const call = (phoneSessionId: string, text: string) =>
+      orch.handleInboundCallEnded({
+        phoneSessionId,
+        callerNumber: "+390550000002",
+        events: [makeTurnEvent("UserTurnFinal", text)],
+      });
+    expect(
+      await call("other", "Osteria della Civetta. Si pagano a parte 35 euro a persona."),
+    ).toBeUndefined();
+    expect(
+      (await call("bike-back", "Sono di Cicli Vento, la bici è pronta, a parte 12 euro di camera."))
+        ?.errandId,
+    ).toBe("bike");
+  });
+
   test("a delayed outbound delivery cannot reopen a resolved callback", async () => {
     const vault = await createIsolatedVault("# Now\n\n## Waiting\n");
     const waiting = Promise.withResolvers<void>();

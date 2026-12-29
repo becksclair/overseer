@@ -1142,7 +1142,8 @@ export function extractSpeakerAttributedOutcome(
     (!priceFact || priceFact.value === context.previousTerms?.price) &&
     !conflictingOffer &&
     selectedPrice !== null;
-  const previous = sameQuote ? context.previousTerms : undefined;
+  // An Italian correction is quoted, so an earlier minimum could contradict it unnoticed.
+  const previous = sameQuote && !isItalian ? context.previousTerms : undefined;
   const minimum =
     lastCondition("minimum") ??
     (review?.conditions?.minimum === null ? undefined : previous?.minimum);
@@ -1603,11 +1604,20 @@ export function extractSpeakerAttributedOutcome(
 /**
  * Merges newly extracted venue-confirmed facts from a callback or follow-up call into an
  * errand's existing accepted terms (newer venue-confirmed values supersede earlier ones).
+ *
+ * An Italian call's corrections are quoted, not read into fields. Of the earlier terms only the
+ * reference and the history stay, because an old price, day or minimum could contradict the quote.
  */
 export function mergeAcceptedTerms(
-  existing: PhoneErrandAcceptedTerms | null | undefined,
+  earlier: PhoneErrandAcceptedTerms | null | undefined,
   incoming: PhoneOutcomeExtraction,
+  language?: CallLanguage,
 ): PhoneErrandAcceptedTerms {
+  const spoke = incoming.classification !== "failed" && incoming.classification !== "unanswered";
+  const existing: typeof earlier =
+    language === "it-IT" && spoke
+      ? { confirmationReference: earlier?.confirmationReference, facts: earlier?.facts }
+      : earlier;
   const prevFacts = existing?.facts ?? [];
   const nextFacts = incoming.acceptedTerms.facts ?? [];
   const mergedFacts = [...prevFacts, ...nextFacts].slice(-64);

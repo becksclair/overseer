@@ -74,6 +74,9 @@ describe("Italian numbers", () => {
       "+39 335 121 212 4,7 (325 recensioni)",
       "+39 055 123 45 67 ore 9-18",
       "+39 803 123 325 recensioni",
+      "+378 0549 000000 24 ore su 24",
+      "+39 800 123 456",
+      "+39 02 0121 234 5678",
       "Prenotazioni allo 055 1234567",
       "Cell. 333 1234567",
     ])
@@ -190,6 +193,24 @@ describe("what an Italian venue said", () => {
       expect(mergeAcceptedTerms(null, outcome).summary).toBeUndefined();
       expect(outcome.notes).toContain(said);
     }
+  });
+
+  test("what an earlier call was told is not repeated beside a correction", () => {
+    const earlier = {
+      price: "45 euros",
+      minimum: "almeno quattro persone a 45 euro a testa",
+      confirmationReference: "AB12",
+    };
+    const corrected = outcomeOf(["Mi correggo, sono 35 euro."], {
+      verdict: "answered",
+      stated: { price: 0 },
+    });
+    expect(mergeAcceptedTerms(earlier, corrected, "it-IT")).toEqual({
+      confirmationReference: "AB12",
+      summary: "ref AB12",
+    });
+    const unanswered = { ...corrected, classification: "unanswered" as const };
+    expect(mergeAcceptedTerms(earlier, unanswered, "it-IT").price).toBe("45 euros");
   });
 
   test("a minimum is only one that the review chose, in the venue's words", () => {
