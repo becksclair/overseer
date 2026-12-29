@@ -893,7 +893,13 @@ async function startDaemon(
     (requests) => describeSaves(ledger.database, requests, clockIn(ownerClock.timeZone)),
     offersMemory(ledger, hindsight),
     (threadId, until) =>
-      describeCovered(ledger.database, threadId, until, clockIn(ownerClock.timeZone)),
+      describeCovered(
+        ledger.database,
+        threadId,
+        until,
+        clockIn(ownerClock.timeZone),
+        (id) => allowPointerIndex?.(id) === true,
+      ),
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.

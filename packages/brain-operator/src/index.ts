@@ -3693,8 +3693,12 @@ class BrainOperator implements OperatorContract {
     const summaryMessage = syntheticCompactionMessage(summary, this.#nonce, compactedMs);
     const covered = messages.slice(0, cutIndex);
     promptIds.set(summaryMessage, promptIdsOf(covered));
-    // What is kept follows on what is covered.
-    const until = toKeep.find(({ role }) => role !== "system")?.timestamp ?? compactedMs;
+    // What is kept follows on what is covered, but a message can be older than the turn that it was
+    // added to.
+    const until = Math.max(
+      toKeep.find(({ role }) => role !== "system")?.timestamp ?? compactedMs,
+      ...covered.map(({ timestamp }) => timestamp),
+    );
     const whole = this.#canReopen
       ? this.#deps.describeCovered?.(this.target.threadId, new Date(until))
       : undefined;
