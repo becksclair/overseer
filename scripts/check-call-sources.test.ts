@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Ledger } from "../apps/control/src/ledger.ts";
+import { PERSONAL_REFERENCE_NOTE_PATH } from "../apps/control/src/personal-reference-tool.ts";
 import { linuxLedgerPaths } from "../apps/control/src/project-directory.ts";
 import { checkCallSources, report } from "./check-call-sources.ts";
 import { collective } from "./live-awareness-lab.ts";
@@ -105,12 +106,16 @@ test("names each source that answers, shows no contents and changes nothing", as
       .run(JSON.stringify([{ name: PRIVATE }]));
     ledger.database.exec("INSERT INTO phone_file_access VALUES ('phone-1', 1, 'on', 'on')");
     ledger.close();
+    // An installation can name its vault for errands alone. Calls still read this note from it.
+    const vault = join(home, "vault");
+    await Bun.write(join(vault, PERSONAL_REFERENCE_NOTE_PATH), `- Mobile: ${PRIVATE}\n`);
     const envFile = join(home, ".overseer/daemon.env");
     const { NODE_EXTRA_CA_CERTS, ...settings } = memory.env;
     const given = {
       ...settings,
       OPENAI_API_KEY: "offline-placeholder",
       OVERSEER_OTHER: "secret-x",
+      OVERSEER_PHONE_ERRAND_VAULT_ROOT: vault,
     };
     await writeFile(
       envFile,
@@ -136,6 +141,7 @@ test("names each source that answers, shows no contents and changes nothing", as
         "read_phone_calendar",
         "read_phone_texts",
         "memory_recall",
+        "read_personal_reference",
       ])
         expect(row(source)[direction]).toStartWith("answered, ");
       expect(row("whatsapp-mcp")[direction]).toBe("NO, no tool is marked as a read");

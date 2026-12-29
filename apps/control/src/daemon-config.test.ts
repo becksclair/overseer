@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { controlListener, phoneErrandVault } from "./daemon-config.ts";
+import { controlListener, personalReferenceVault, phoneErrandVault } from "./daemon-config.ts";
 test("the errand vault is private, never overrides a general vault and cannot leak into phone fixtures", () => {
   const config = { OVERSEER_PHONE_ERRAND_VAULT_ROOT: "/private" };
   expect(phoneErrandVault({})).toEqual({ root: undefined, privateOnly: false });
@@ -11,6 +11,23 @@ test("the errand vault is private, never overrides a general vault and cannot le
   expect(
     phoneErrandVault({ ...config, OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE: "yes" }).root,
   ).toBeUndefined();
+});
+
+test("calls read the Personal Reference note from whichever vault is configured", () => {
+  const ambient = { OVERSEER_AMBIENT_VAULT_ROOT: "/ambient" };
+  const errands = { ...ambient, OVERSEER_PHONE_ERRAND_VAULT_ROOT: "/errands" };
+  expect(personalReferenceVault({})).toBeUndefined();
+  expect(personalReferenceVault(ambient)).toBe("/ambient");
+  expect(personalReferenceVault(errands)).toBe("/errands");
+  expect(personalReferenceVault({ ...errands, OVERSEER_OBSIDIAN_VAULT_ROOT: "/general" })).toBe(
+    "/general",
+  );
+  // A fixture reads only the vault made for it.
+  const fixture = { ...errands, OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE: "yes" };
+  expect(personalReferenceVault(fixture)).toBeUndefined();
+  expect(personalReferenceVault({ ...fixture, OVERSEER_OBSIDIAN_VAULT_ROOT: "/made" })).toBe(
+    "/made",
+  );
 });
 
 describe("overseerd listener contract", () => {

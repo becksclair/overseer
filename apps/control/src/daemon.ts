@@ -141,7 +141,12 @@ import { desktopWindowObservation } from "./mac-window-observation.ts";
 import { skyCuaClient, sweepSkyCuaObservations } from "./sky-cua-client.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
 import { watchWrittenFiles } from "./written-files.ts";
-import { controlListener, phoneErrandVault, StartupError } from "./daemon-config.ts";
+import {
+  controlListener,
+  personalReferenceVault,
+  phoneErrandVault,
+  StartupError,
+} from "./daemon-config.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
 import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
 import {
@@ -842,6 +847,7 @@ async function startDaemon(
   const helperRepl = new NodeReplWorkerPool();
   nodeRepl = nodeRepls;
   let allowPointerIndex: ((sessionId: string) => boolean) | undefined;
+  let isThreadAtRest: ((threadId: string) => boolean) | undefined;
   const savedOperatorOptions = () => ledger.defaultSettings().settings.operator.options;
   const ownerClock = new OwnerClock();
   const brain = brainFromEnvironment(
@@ -885,6 +891,7 @@ async function startDaemon(
         clockIn(ownerClock.timeZone),
         (id) => allowPointerIndex?.(id) === true,
       ),
+    (threadId) => isThreadAtRest?.(threadId) === true,
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
@@ -2035,6 +2042,7 @@ async function startDaemon(
   });
   voice = runtime;
   allowPointerIndex = runtime.canPeekContext;
+  isThreadAtRest = runtime.isThreadAtRest;
   const connectorEventDispatcher = new ConnectorEventDispatcher({
     store: ledger.connectorEvents,
     pool: pluginMcpPool,
@@ -2099,7 +2107,7 @@ async function startDaemon(
       })
       .catch(() => undefined),
     configurePersonalReferenceRead(
-      vaultRoot,
+      personalReferenceVault(process.env),
       () => console.error("Personal Reference note reading is unavailable"),
       { asyncScrubber: phoneDataScrubber },
     )

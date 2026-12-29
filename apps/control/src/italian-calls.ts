@@ -1,5 +1,5 @@
 import type { PhoneErrandMandate, PhoneErrandPolicy } from "@overseer/protocol";
-import { formatPolicyPromptConstraints } from "./phone-errand-policy.ts";
+import { CONTACT_RULE, formatPolicyPromptConstraints } from "./phone-errand-policy.ts";
 
 /** What Renata may do on an errand. The English and Spanish wording is in `buildFallbackConstraints`. */
 export function italianConstraints(
@@ -25,6 +25,7 @@ export function italianConstraints(
     return [
       "PRIMA CHIEDI A CHE PUNTO È: NIENTE ORDINI DOPPI. Solo informazioni sullo stato. Non fare né cambiare ordini, prenotazioni o impegni, nemmeno se non trovano quello di prima.",
       nameRule,
+      CONTACT_RULE["it-IT"],
       enquiryLimits,
       justNoted,
     ];
@@ -37,6 +38,7 @@ export function italianConstraints(
         ]
       : []),
     nameRule,
+    CONTACT_RULE["it-IT"],
     // Limits that the owner set are checked against every charge, the ordinary ones too.
     ...(limits.length
       ? limits

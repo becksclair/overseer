@@ -25,6 +25,19 @@ export function currentThread(
   return thread ? brainThreadId(sessionId, thread.generation) : undefined;
 }
 
+/** The lane of a thread, current or not. One that nobody bound belongs to the work. */
+export const laneOfThread = (
+  database: Database,
+  sessionId: string,
+  generation: number,
+): OperatorLane =>
+  database
+    .query<{ lane: OperatorLane }, [string, number]>(`
+      SELECT lane FROM operator_thread_bindings
+      WHERE voice_session_id = ? AND thread_generation = ?
+    `)
+    .get(sessionId, generation)?.lane ?? "work";
+
 /** Whether an event belongs to a request of this lane. One without a request belongs to the work. */
 export const IS_IN_LANE = (event: string, lane: OperatorLane) =>
   `${lane === "chat" ? "" : "NOT "}EXISTS (SELECT 1 FROM task_dispatches request

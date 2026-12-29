@@ -1830,6 +1830,30 @@ describe("size", () => {
   });
 
   test.each([
+    ["of the other lane", "chat", "eligible"],
+    ["that is kept out", "work", "exclude"],
+  ] as const)("the handle beside a summary does not wait for a task %s", (_, lane, policy) => {
+    const taskId = "errand";
+    const event = { taskId, ingestionPolicy: policy };
+    append(ledger, MAC, {
+      type: "TaskAccepted",
+      payload: { title: "Errand", submission: { text: "Fetch the kettle", attachments: [] } },
+      ...event,
+    });
+    ledger.database.exec("PRAGMA foreign_keys = OFF");
+    ledger.database.run(
+      `INSERT INTO task_dispatches (command_id, session_id, task_id, connection_epoch, instruction,
+         state, created_at, updated_at, lane) VALUES (?1, ?2, ?1, 1, '', 'completed', ?3, ?3, ?4)`,
+      [taskId, MAC, new Date().toISOString(), lane],
+    );
+    minutes(1);
+    const until = new Date();
+    minutes(1);
+    append(ledger, MAC, { type: "TaskCompleted", payload: { summary: "Fetched." }, ...event });
+    expect(besideSummary({ until })).toContain("before Fri, 20 Nov 2026, 15:01 (Europe/Madrid)");
+  });
+
+  test.each([
     ["no time", "zzzzzzzzzzzz"],
     ["the year 10000", Date.UTC(10_000, 0).toString(36)],
   ])("a handle that begins at %s opens nothing", async (_, start) => {
