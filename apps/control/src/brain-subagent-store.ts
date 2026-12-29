@@ -42,6 +42,8 @@ export type BrainSubagentEventType =
   | "codemode_run"
   | "mcp_begun"
   | "mcp_call"
+  // The worker filed its result. What it noted before that was over by then.
+  | "filed"
   | "approval"
   | "owner_card"
   | "completed"

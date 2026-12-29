@@ -116,9 +116,12 @@ also if they had heard a result that the worker filed before. Nothing is blocked
 again: a model can look whether the thing is there.
 
 A result covers everything that was over when the worker filed it, also a call that failed without an
-answer, since the worker could look into that. Only a call that ends or is cut off after the filing
-can add to it. If a stop in the rest of that turn cuts nothing off, the result stays as it was and is
-not told again.
+answer, since the worker could look into that. What came to its end after the last filing is news if
+the daemon ended: `Answered without an error between that result and the stop: the "messenger" action
+"post".`, or that it may have gone through. It is told also if the owner had heard the result, and
+from the time of the stop on. A stop that finds nothing of that leaves the result as it was, and it is
+not told again. The order counts and not the clock: each filing has its place among the events of the
+worker (`filed`). For results that an older release filed, the time decides.
 
 Whether a call can do more than read is taken from the tool as the plugin lists it at that moment. One
 that is made again under a new sign-in counts once. A beginning that a release without these entries

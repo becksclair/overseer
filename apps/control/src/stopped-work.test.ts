@@ -302,6 +302,7 @@ const thatEnds = (all: Owner, release: () => void) =>
   });
 
 const isAlertedAtOnce = () => ({ jobAlertTiming: { startDelayMs: 0, seenWaitMs: 0 } });
+const POSTS = script(["messenger.post", "Open"]);
 const ACTIONS = script(["messenger.post", "Open"], ["browser.click", "Publish"]);
 const FILED: Call = [
   "report_result",
@@ -319,23 +320,24 @@ async function acting(more?: object, ...first: Call[]) {
 }
 
 /**
- * Its worker has done the same, and the answer to the click was lost. It has filed what came of both,
- * and its turn goes on with something that it reads. The request is over. `isAwaited`: it had the result.
+ * Its worker has done this, and its turn goes on with something that it only reads. The answer to a
+ * click gets lost. `waits`: the request waits for it, and otherwise it is over. `isAwaited`: it had the
+ * result by then.
  */
-async function closing(isAwaited = false) {
+async function reading(does: Call[], { waits = false, isAwaited = false } = {}) {
   const all = await owner(isAlertedAtOnce);
   all.loseAnswers("click");
   const release = all.holdShown();
   const reads = 'await tools.messenger.show_message({ text: "Open", proof: "v1" });';
-  all.followInWorkers([ACTIONS, FILED, ["codemode", { code: reads }]]);
+  all.followInWorkers([...does, ["codemode", { code: reads }]]);
   const asks = (request: string): Call | undefined => {
     if (request.includes("The page is up")) return;
     all.follow([asks]);
     return ["list_agents", {}];
   };
-  const start = spawn("Post", { wait: false });
+  const start = spawn("Post", { wait: waits });
   await all.delegate("Post that we are open", start, ...(isAwaited ? [asks] : []));
-  await until(() => all.jobs()[0]!.state === "completed");
+  if (!waits) await until(() => all.jobs()[0]!.state === "completed");
   await until(() => all.requests.some(({ got }) => got.includes("show_message")));
   expect(all.ledger.subagents.listForSession("mac")).toMatchObject([{ status: "running" }]);
   return thatEnds(all, release);
@@ -364,6 +366,15 @@ describe("an action without a card when the daemon ends", () => {
     isDoneOnce(all);
   });
 
+  test("is told to the request that goes on after a kill, also if it followed a result", async () => {
+    const all = await reading([FILED, POSTS], { waits: true });
+    const asked = await all.ends("kill");
+    await until(() => all.jobs()[0]!.state === "completed");
+    const since = `Answered without an error between that result and the stop: ${POST}.`;
+    for (const fact of ["The page is up", since]) expect(asked().join()).toContain(fact);
+    expect(all.notes).toEqual(["post Open"]);
+  });
+
   test("is told with the next request after a stop", async () => {
     const all = await acting();
     const asked = await all.ends("restart");
@@ -383,13 +394,13 @@ describe("an action without a card when the daemon ends", () => {
       const told = () => inbox(all).find((summary) => summary.includes(CLICK));
       await until(() => told() !== undefined);
       if (hasFiled) expect(told()).toContain("The page is up");
-      expect(told()).toContain(`Done before that: ${POST}.`);
+      expect(told()).toContain(`Done ${hasFiled ? "since then" : "before that"}: ${POST}.`);
       expect(told()).toContain(`Nobody knows whether ${CLICK} was done.`);
       isDoneOnce(all);
     });
 
     test("is no news if the worker had filed what came of it", async () => {
-      const all = await closing();
+      const all = await reading([ACTIONS, FILED]);
       expect(isOpen(all)).toBeTrue();
       await all.ends(how);
       await until(() => !isOpen(all));
@@ -400,8 +411,19 @@ describe("an action without a card when the daemon ends", () => {
       isDoneOnce(all);
     });
 
+    test("is told if the worker did it after the result that the request had", async () => {
+      const all = await reading([FILED, POSTS], { isAwaited: true });
+      await all.ends(how);
+      await until(() => !isOpen(all));
+      const [told, ...others] = inbox(all);
+      for (const fact of ["The page is up", `Done since then: ${POST}.`])
+        expect(told).toContain(fact);
+      expect(others).toEqual([]);
+      expect(all.notes).toEqual(["post Open"]);
+    });
+
     test("does not tell a result again that the request had", async () => {
-      const all = await closing(true);
+      const all = await reading([ACTIONS, FILED], { isAwaited: true });
       expect(isOpen(all)).toBeTrue();
       await all.ends(how);
       await until(() => !isOpen(all));

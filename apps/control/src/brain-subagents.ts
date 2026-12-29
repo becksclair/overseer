@@ -1543,10 +1543,10 @@ export class BrainSubagentCoordinator {
           );
           const said = this.results.saidOnCall(voiceSessionId, agentId, task);
           const toldAt = turn ? (turn.receivedAt ?? undefined) : this.results.toldAt(result);
-          // What came of a card since is not in what the job was told of that turn, nor is what was
-          // cut off after it had filed that.
+          // What came of a card since is not in what the job was told of that turn, nor is what the
+          // worker did after it had filed that and before it was stopped.
           const later = messages.map(({ settledAt }) => settledAt);
-          if (result.cutOffAt && !result.isHidden) later.push(result.cutOffAt);
+          if (result.stoppedAt && !result.isHidden) later.push(result.stoppedAt);
           const hasNews = turn && later.some((at) => at > (toldAt ?? ""));
           const text = [
             ...(result.drafts ?? []).map((draft) => draftLeft(draft, locale)),
