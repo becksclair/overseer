@@ -501,7 +501,7 @@ export function callArguments(input: {
     "--hold-resume-after-ms",
     "6000",
     "--partner-s",
-    "100",
+    "180",
     "--partner-audio-profile",
     counterpart.audio,
     ...(counterpart.answerLoss ? ["--partner-answer-loss"] : []),
