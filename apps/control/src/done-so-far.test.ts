@@ -401,12 +401,15 @@ describe.each([
     since?.(work.ledger);
     expect((await hangUp()).status).toBe(200);
     await allChecked(at);
-    return { judged, items: inInbox(work.ledger) };
+    const inbox = work.ledger.phoneErrands.listInboxItems({ kind: "job_result" });
+    const isLoud = inbox.some(({ priority }) => priority !== "normal");
+    return { judged, items: inInbox(work.ledger), isLoud };
   }
 
   test("is in the inbox after the call if nobody spoke of it", async () => {
-    const { judged, items } = await saved(NORA);
+    const { judged, items, isLoud } = await saved(NORA);
     expect(items).toEqual([thing.shown]);
+    expect(isLoud).toBeTrue();
     expect(judged.map(({ result }) => result)).toEqual([NORA, thing.kept]);
   });
 
@@ -415,15 +418,22 @@ describe.each([
   });
 
   test("is there if they talked over her as she said it and nothing shows that they heard", async () => {
-    const { judged, items } = await saved(`${NORA} And that is done for the ${thing.name}.`, {
-      spokenOver: true,
-    });
+    const { judged, items, isLoud } = await saved(
+      `${NORA} And that is done for the ${thing.name}.`,
+      { spokenOver: true },
+    );
+    // They have perhaps heard it, so it waits for them there and alerts nobody.
     expect(items).toEqual([thing.shown]);
+    expect(isLoud).toBeFalse();
     // What they said next can show it, so the judge gets those words of hers, marked as such.
     const call = [
       { role: "assistant", text: expect.stringContaining(thing.name), isTalkedOver: true },
     ];
-    expect(judged).toMatchObject([{ result: NORA }, { result: thing.kept, said: [], call }]);
+    expect(judged).toMatchObject([
+      { result: NORA },
+      { result: thing.kept, said: [], call },
+      { result: thing.kept, said: [expect.stringContaining(thing.name)] },
+    ]);
   });
 
   test("is there if only the call took it for told, and not if she said it as well", async () => {

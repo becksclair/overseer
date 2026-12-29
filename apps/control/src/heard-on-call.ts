@@ -20,6 +20,10 @@ export type Heard = { standing: Standing; asksThem: boolean };
 /** The turns that say nothing for it, by their events: they came after the goodbye of their call. */
 export type Late = ReadonlySet<string>;
 
+/** Whether a reading found this one told. */
+export const isToldBy = (verdict: Verdict | undefined, index: number) =>
+  verdict?.told === true || verdict?.open?.includes(index) === false;
+
 /** What a model answers. Nothing if it failed, or if it may not read this now or by the end of it. */
 export async function askWhile<Answer>(
   isReadable: () => boolean,
@@ -71,8 +75,6 @@ export async function readHeard({
   onError?: ((error: unknown) => void) | undefined;
 }): Promise<{ standings: Standing[]; verdict?: Verdict | undefined; asksThem: boolean }> {
   const ask = <Answer>(work: () => Answer | Promise<Answer>) => askWhile(isReadable, work, onError);
-  const isToldBy = (verdict: Verdict | undefined, index: number) =>
-    verdict?.told === true || verdict?.open?.includes(index) === false;
 
   const each = Array.from({ length: count }, (_, index) => index);
   const verdict = count ? await ask(() => read(said, asked)) : undefined;

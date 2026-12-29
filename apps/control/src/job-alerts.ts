@@ -22,6 +22,7 @@ import { readRepliesSince } from "./said-elsewhere.ts";
 import { idOf, type SavedThing } from "./done-so-far.ts";
 import {
   askWhile,
+  isToldBy,
   type Heard,
   type Late,
   readHeard,
@@ -1021,23 +1022,46 @@ export class JobAlerts {
       asked: this.#saidSince(sessionId, since, "UserTurnFinal", cleared),
       read: (hers, theirs) =>
         hers.length || read
-          ? this.options.judge?.(
+          ? this.#judgeTalk(
               {
                 ...this.#requested(row),
                 result: joined(texts),
                 ...(texts.length > 1 && { parts: texts }),
-                // What they talked over did not tell them either, unless they went on to show that
-                // they had heard it.
-                ...talkOf(this.#inOrder(sessionId, hers, theirs), read),
                 callPlaced: false,
               },
-              commandId,
+              this.#inOrder(sessionId, hers, theirs),
+              { read, owner: commandId, isReadable: reading.isReadable },
             )
           : undefined,
     });
     return parts.flatMap((part, index) =>
       standings[index] === "heard" ? [] : [{ ...part, isUnsure: standings[index] === "unsure" }],
     );
+  }
+
+  /**
+   * Whether the words of a call told news, of which only they can have. What the owner talked over did
+   * not tell them, unless they went on to show that they had heard it. If it takes those words to tell
+   * it, they have perhaps heard it.
+   */
+  async #judgeTalk(
+    news: Omit<Parameters<JobJudge>[0], "said" | "asked" | "call">,
+    call: readonly CallTurn[],
+    { read = "", owner, isReadable }: { read?: string; owner: string; isReadable: () => boolean },
+  ): Promise<Awaited<ReturnType<JobJudge>> | undefined> {
+    const { judge, onError } = this.options;
+    const verdict = await judge?.({ ...news, ...talkOf(call, read) }, owner);
+    if (!verdict || verdict.told || !call.some(({ isTalkedOver }) => isTalkedOver)) return verdict;
+
+    const all = talkOf(
+      call.map((turn) => Object.assign({}, turn, { isTalkedOver: false })),
+      read,
+    );
+    const whole = await askWhile(isReadable, () => judge!({ ...news, ...all }, owner), onError);
+    const perhaps = [...(news.parts ?? [news.result]).keys()].filter(
+      (index) => whole && isToldBy(whole, index),
+    );
+    return { ...verdict, doubtful: [...(verdict.doubtful ?? []), ...perhaps] };
   }
 
   /**
@@ -1057,6 +1081,7 @@ export class JobAlerts {
   ): Promise<Heard> {
     const cleared = readCleared(this.#database, sessionId);
     const owner = `${sessionId}:${at}`;
+    const isReadable = () => readCleared(this.#database, sessionId).at < at && isStillNews();
     const { standings, asksThem } = await readHeard({
       count: 1,
       isFound: () => isFound,
@@ -1064,19 +1089,19 @@ export class JobAlerts {
       asked: this.#saidSince(sessionId, at, "UserTurnFinal", cleared, { knownAt }),
       read: (hers, theirs) =>
         hers.length
-          ? this.options.judge?.(
+          ? this.#judgeTalk(
               {
                 ...news,
                 askedAt: this.options.localTime(at),
-                ...talkOf(this.#inOrder(sessionId, hers, theirs)),
                 callPlaced: false,
                 ...(knownAt !== undefined && { isOutcome: true }),
               },
-              owner,
+              this.#inOrder(sessionId, hers, theirs),
+              { owner, isReadable },
             )
           : undefined,
       readLate: () => this.#saidLate(sessionId, at, owner),
-      isReadable: () => readCleared(this.#database, sessionId).at < at && isStillNews(),
+      isReadable,
       onError: this.options.onError,
     });
     return { standing: standings[0]!, asksThem };

@@ -616,7 +616,9 @@ as a part of its own. So does each standing rule and each reminder that the job 
 removed, from the records and not from the answer: it is told unless she said so on a call, or the answer
 that they have read or are about to get says it. What is left out of that answer does not count, so a
 reminder and the sentence that confirms it cannot both go. Words of hers that they talked over count only if
-what they said next shows that they took them in, such as thanks for it. The judge has to quote both. The judge also gets the local
+what they said next shows that they took them in, such as thanks for it. The judge has to quote both.
+If nothing shows it, but her words tell the news in full, they have perhaps heard it, so it stays unread
+without an alert. A second question finds that out, with nothing in it about who talked over whom. The judge also gets the local
 time at which they asked. So "at half past six" tells of a reminder if it is the same moment as the one
 that was saved, and not if that is on another day. Seeing the chat alone does not settle it, and it is let
 go once it no longer stands like that, as when a reminder has come up. The records are read again right
