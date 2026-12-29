@@ -235,7 +235,8 @@ const TEXTS = `${WHAT_TEXTS_ARE} ${NO_SMS}`;
 // Typed requests get visit guidance after the device, and requests from a call who the reply is for.
 const factsOf = (deviceContext: string) => {
   const [, ...parts] = deviceContext.split("\n\n").filter((part) => part !== REPLY_IS_FOR_VOICE);
-  if (parts[0] === controlPrompts("en").visitHours(true)) parts.shift();
+  const { visitHours } = controlPrompts("en");
+  if ([true, false].some((hasMaps) => parts[0] === visitHours(hasMaps))) parts.shift();
   return parts.join("\n\n").replace(` ${TEXTS}`, "");
 };
 

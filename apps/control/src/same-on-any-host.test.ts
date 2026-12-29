@@ -162,7 +162,15 @@ async function onSurface<Tried>(
     isHost = false,
     persona,
     answer,
-  }: { app: "phone" | "computer"; isHost?: boolean; persona?: string; answer?: Answer },
+    canAct = true,
+  }: {
+    app: "phone" | "computer";
+    isHost?: boolean;
+    persona?: string;
+    answer?: Answer;
+    /** Whether the app that asks can open links and maps, which an old one cannot. */
+    canAct?: boolean;
+  },
   attempt: (work: Work, screens: Screen[]) => Promise<Tried>,
 ) {
   const extra = (await everything()) as never;
@@ -194,8 +202,8 @@ async function onSurface<Tried>(
   }
   const connectApp = async () => {
     const owner = await (app === "phone"
-      ? work.owner("owner", "pocket", PHONE)
-      : work.owner("owner", undefined, COMPUTER));
+      ? work.owner("owner", "pocket", canAct ? PHONE : CARDS)
+      : work.owner("owner", undefined, canAct ? COMPUTER : CARDS));
     answersActions(owner, "owner", answer);
     return owner;
   };
@@ -515,6 +523,7 @@ const TYPED = [
   "session_plan_read",
   "session_plan_update",
 ];
+const OPENS = new Set(["find_nearby_place", "open_link", "open_map", "walk_to_place"]);
 const ON_PHONE = ["cancel_after_call_playback", "find_android_intents", "run_android_intent"];
 const ON_COMPUTER = ["send_walking_directions_to_phone"];
 const DESK = [
@@ -537,11 +546,30 @@ test.each([
   ["call", { app: "phone" }, [...CALL, ...ON_PHONE]],
   ["call", { app: "computer" }, [...CALL, ...ON_COMPUTER]],
   ["call", { app: "computer", isHost: true }, [...CALL, ...ON_COMPUTER]],
+  // An app that never said that it can open anything is asked for nothing.
+  ["typed", { app: "phone", canAct: false }, TYPED],
+  ["typed", { app: "computer", canAct: false }, [...TYPED, ...DESK]],
+  ["call", { app: "phone", canAct: false }, CALL],
+  ["call", { app: "computer", canAct: false }, CALL],
 ] as const)("a public persona gets nothing more: %s, %p", async (surface, from, more) => {
   const tools = await onSurface(surface, { ...from, persona: "kate-public" }, async (work) =>
     work.bound().tools.map(({ name }) => name),
   );
-  expect(tools.toSorted()).toEqual([...PUBLIC, ...more].toSorted());
+  const base =
+    (from as { canAct?: boolean }).canAct === false
+      ? PUBLIC.filter((name) => !OPENS.has(name))
+      : PUBLIC;
+  expect(tools.toSorted()).toEqual([...base, ...more].toSorted());
+});
+
+test("a job of a public persona ends with its call", async () => {
+  const from = { app: "phone", persona: "kate-public" } as const;
+  await onSurface("job after the call", from, async (work) => {
+    expect(await use(work, "save_reminder", ARGUMENTS.save_reminder as object)).toMatchObject({
+      kind: "denied",
+      reason: expect.stringContaining("no longer active"),
+    });
+  });
 });
 
 const NOT_HERE = { status: "unavailable", message: "No browser." };

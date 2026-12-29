@@ -247,7 +247,7 @@ describe("operator phone tools", () => {
     const tool = "send_walking_directions_to_phone";
     const handoffs: PhoneAction[] = [];
     let status: "queued" | "awaiting_tap" | "unavailable" = "queued";
-    const { call, actions, expire } = harness(async (action) => {
+    const { call, actions, expire } = harness(async (_asker, action) => {
       handoffs.push(action);
       return { status };
     });
@@ -283,7 +283,7 @@ describe("operator phone tools", () => {
 
   test("long place names fit the Android notification without moving the destination", async () => {
     const prefix = "A".repeat(255);
-    const { call } = harness(async (action) => {
+    const { call } = harness(async (_asker, action) => {
       expect(action).toEqual({
         kind: "walk_to",
         label: prefix,

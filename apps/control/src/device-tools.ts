@@ -266,6 +266,7 @@ export function forHandset(action: PhoneAction): PhoneAction {
 export function createDeviceActions<Asker>(options: {
   dispatch: (asker: Asker, action: PhoneAction) => Promise<PhoneResult>;
   handoff?: (
+    asker: Asker,
     action: Extract<PhoneAction, { kind: "walk_to" }>,
   ) => Promise<{ status: "queued" | "awaiting_tap" | "unavailable"; message?: string }>;
   /** Leaves a link in their chat, for one who cannot be given it in the reply and still wants it. */
@@ -433,7 +434,7 @@ export function createDeviceActions<Asker>(options: {
         if (!place)
           return failure("That place is unavailable in this session. Search for it again.");
         if (!options.handoff) return failure("Phone handoff is unavailable.");
-        const result = await options.handoff({
+        const result = await options.handoff(asker, {
           kind: "walk_to",
           latitude: place.latitude,
           longitude: place.longitude,

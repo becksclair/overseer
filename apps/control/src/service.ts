@@ -2254,6 +2254,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       keptRequestEpoch(expected.sessionId, expected.dispatchId) !== undefined
     );
   }
+  function ownerAway(sessionId: string, dispatchId: string): boolean {
+    return (
+      !targetFor(ledger.actionSession(sessionId), false)?.socket &&
+      keptRequestEpoch(sessionId, dispatchId) !== undefined
+    );
+  }
   /** The scopes of what runs in a session now. */
   const daemonToolScopes = (
     sessionId: string,
@@ -2967,6 +2973,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ...(result.motion ? { motion: result.motion } : {}),
     };
   }
+  /** What the app on each phone could do when it was last here. Only a public persona depends on it. */
+  const deviceSupport = new Map<string, "none" | "actions" | "intents">();
   /** The app on a phone of theirs, never the device that carries the public line. */
   const isOwnerPhone = (deviceId: string) => phoneLineControl.deviceRole(deviceId) !== "full_line";
   function connectedPhone(
@@ -3017,7 +3025,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
     );
   /** What their phone last measured also answers for a device that cannot tell. */
   async function locate(asker: ScreenAsker): Promise<PhoneResult> {
-    const own = askedOn(asker);
+    // An app on a call can tell where it is even if it can open nothing.
+    const onCall = asker.onLine
+      ? undefined
+      : targetFor(ledger.actionSession(asker.sessionId), false)?.socket;
+    const own = askedOn(asker) ?? (onCall?.data.callLocality ? onCall : undefined);
     const measured = own && (await sendAction(own, { kind: "location" }));
     if (measured?.status === "location" || (measured && !asker.reachesPhone)) return measured;
     const point = asker.reachesPhone && (await options.phoneReadings?.currentLocation());
@@ -3030,7 +3042,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
   const deviceAction = createDeviceActions<ScreenAsker>({
     search: options.findPlaces,
-    handoff: (action) => handoffs.send(action, isOwnerPhone),
+    async handoff(asker, action) {
+      if (!asker.reachesPhone && askedOn(asker)?.data.owner !== "desktop")
+        return {
+          status: "unavailable",
+          message: "A connected computer must own this conversation.",
+        };
+      return handoffs.send(action, isOwnerPhone);
+    },
     leaveLink: ({ leaveLink, isActive }, link) => isActive() && leaveLink?.(link) === true,
     async dispatch(asker, action) {
       const { kind } = action;
@@ -6625,6 +6644,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
               data.actionProvider = init.provider;
               data.intentActions = init.owner === "android" && value.intentActions === 1;
             }
+            if (data.principal.kind === "device") {
+              const { deviceId } = data.principal;
+              if (data.intentActions) deviceSupport.set(deviceId, "intents");
+              else if (data.actionProvider) deviceSupport.set(deviceId, "actions");
+              // Its call, its phone line or its watch can connect without them, which says nothing
+              // about the app.
+              else if (
+                !voiceCallId &&
+                init.sessionChannel !== "phone_call" &&
+                !deviceSupport.has(deviceId)
+              )
+                deviceSupport.set(deviceId, "none");
+            }
             data.callLocality =
               value.callLocality === 1 &&
               (!!data.actionProvider ||
@@ -8362,27 +8394,37 @@ export function createControlService(options: ControlServiceOptions = {}) {
             leaveLink: (link) => options.writeInChat?.(sessionId, link, drawnOn()) === true,
           }),
       });
-      const askingDevice = targetFor(ledger.actionSession(sessionId));
-      const ownDeviceTools = () =>
-        deviceTools.filter(({ name }) =>
-          name === "send_walking_directions_to_phone"
-            ? askingDevice?.session.owner === "desktop"
-            : !intentToolNames.has(name) ||
-              (askingDevice?.session.owner === "android" &&
-                askingDevice.socket?.data.intentActions !== false),
-        );
+      const hasDeviceTools =
+        unlocked || (ownerApp && ledger.operatorGeneration(sessionId)?.driver === "brain");
+      // A public persona acts only through the app that asks, and only if that app can. While the
+      // phone is away, it is taken to support what it did when it was here, or everything if that is
+      // not known.
+      const asking =
+        hasDeviceTools && !isPrivate ? targetFor(ledger.actionSession(sessionId)) : undefined;
+      const awayId = asking?.session.deviceId;
+      const isAway =
+        !!awayId && ownerAway(sessionId, dispatchId) && deviceSupport.get(awayId) !== "none";
+      const hasIntents = isAway
+        ? deviceSupport.get(awayId) !== "actions"
+        : !!asking?.socket?.data.intentActions;
+      const publicDeviceTools =
+        asking && (asking.socket || isAway)
+          ? deviceTools.filter(({ name }) =>
+              name === "send_walking_directions_to_phone"
+                ? asking.session.owner === "desktop"
+                : !intentToolNames.has(name) || (asking.session.owner === "android" && hasIntents),
+            )
+          : [];
+      const publicAsksStill = () =>
+        isOwnerCurrent() &&
+        ((!!awayId && ownerReturns(expected)) ||
+          targetFor(ledger.actionSession(sessionId))?.socket === asking?.socket);
       const actions: OperatorToolBinding = {
-        tools:
-          unlocked || (ownerApp && ledger.operatorGeneration(sessionId)?.driver === "brain")
-            ? isPrivate
-              ? deviceTools
-              : askingDevice
-                ? ownDeviceTools()
-                : []
-            : [],
+        tools: !hasDeviceTools ? [] : isPrivate ? deviceTools : publicDeviceTools,
         async invoke(name, args, call) {
           if (!(await admissionAccepted)) return denied;
-          const active = () => askedNow() && !call.signal?.aborted;
+          const active = () =>
+            (isPrivate ? askedNow() : publicAsksStill()) && !call.signal?.aborted;
           if (!active()) return denied;
           const result = await deviceAction(
             askerFor(call.signal),
@@ -9239,7 +9281,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const { area, category } = input.data;
               const point = area
                 ? await (options.resolveArea ?? resolveArea)(area, call.signal)
-                : await locate(askerFor(call.signal));
+                : isPrivate ||
+                    targetFor(ledger.actionSession(sessionId), false)?.socket?.data.callLocality
+                  ? await locate(askerFor(call.signal))
+                  : undefined;
               if (!active()) return denied;
               if (!point || !isCoordinates(point))
                 return {
