@@ -2,6 +2,10 @@ import { join } from "node:path";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import type { CallCalendarRead } from "./call-calendars.ts";
+import {
+  bindConnectorEventTools,
+  LIST_CONNECTOR_EVENT_SUBSCRIPTIONS_TOOL_NAME,
+} from "./connector-event-tools.ts";
 import { currentWeather } from "./current-weather.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { DaemonToolPolicy, getCallWeather } from "./daemon-tool-policy.ts";
@@ -76,6 +80,8 @@ type Options = Pick<
   | "googleDriveRead"
   | "procedureDiscovery"
   | "t3Watcher"
+  | "watchRules"
+  | "connectorEvents"
   | "operatorAvailabilitySnapshot"
   | "resolveArea"
   | "fetchLocalWeather"
@@ -101,6 +107,15 @@ function weather(options: Options, isCurrent: () => boolean): OperatorToolBindin
   };
 }
 
+/** The connector events that the owner is subscribed to. What else there is to subscribe to serves
+ * only a next step that this work does not take. */
+function subscriptions({ tools, invoke }: OperatorToolBinding): OperatorToolBinding {
+  return {
+    tools: tools.filter(({ name }) => name === LIST_CONNECTOR_EVENT_SUBSCRIPTIONS_TOOL_NAME),
+    invoke,
+  };
+}
+
 /** A private owner request already has stateful bindings for these reads (including the list
  * reviewed before a rule edit). An independent run has no request, cards or connection. */
 function independentReads(
@@ -112,8 +127,9 @@ function independentReads(
   const rules = standingTools[0]!;
   const daemon = new DaemonToolPolicy(ledger, {
     availabilitySnapshot: options.operatorAvailabilitySnapshot,
+    watchRules: options.watchRules,
   });
-  const { googleContactsRead } = options;
+  const { googleContactsRead, connectorEvents } = options;
   const reads: (OperatorToolBinding | undefined)[] = [
     daemon.bindReminderRead(),
     daemon.bindRoutineRead(),
@@ -122,6 +138,7 @@ function independentReads(
       ...bindT3WatchTools(options.t3Watcher, isCurrent),
       tools: [listT3ThreadsTool],
     },
+    connectorEvents && subscriptions(bindConnectorEventTools({ connectorEvents, isCurrent })),
     options.googleDriveRead?.bind(scope, isCurrent),
     googleContactsRead &&
       spokenContactLookup((prefix) => googleContactsRead.bind(scope, isCurrent, prefix)),

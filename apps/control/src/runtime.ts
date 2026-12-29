@@ -7420,7 +7420,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const operatorAvailabilitySnapshot = () => options.operators.availabilitySnapshot?.();
   /** What she can look up in work that nobody waits for. */
   const unattendedReads = (sessionId: string, signal: AbortSignal) =>
-    ownerReads({ ...options, operatorAvailabilitySnapshot }, ledger, { sessionId, signal });
+    ownerReads({ ...options, operatorAvailabilitySnapshot, watchRules, t3Watcher }, ledger, {
+      sessionId,
+      signal,
+    });
   const objectiveRunner =
     options.objectiveRunner ??
     (options.objectiveBrain &&

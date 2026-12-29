@@ -227,10 +227,11 @@ const NOT_ALONE = [
   "get_current_model",
   "get_session_voice",
   "session_plan_read",
+  // It answers a call in which the owner offered the screen.
+  "look_at_phone_screen",
   // They choose what a next step acts on, which such work does not do.
   "find_android_intents",
   "list_agents",
-  "list_connector_event_subscriptions",
   "list_connector_events",
   "list_plugins",
   "read_agent",
@@ -305,6 +306,15 @@ test("it reads the weather, a contact, a document, a procedure and how the daemo
       }),
     },
     operatorAvailabilitySnapshot: () => ({ status: "available" }) as never,
+    connectorEvents: {
+      snapshot: () => ({
+        configured: true,
+        eventsOrigin: null,
+        allowLoopback: false,
+        catalogs: [],
+        subscriptions: [],
+      }),
+    } as never,
   });
 
   const fair = { kind: "untrusted", source: "weather", data: { temperatureC: 27 } };
@@ -318,10 +328,19 @@ test("it reads the weather, a contact, a document, a procedure and how the daemo
     data: { modifiedTime: "2026-01-02T03:04:05Z" },
   });
   expect(await read("get_daemon_health")).toMatchObject({
-    kind: "result",
-    operator: { status: "available" },
+    kind: "untrusted",
+    source: "daemon",
+    data: { ok: true, operator: { status: "available" } },
   });
-  expect(await read("list_watch_rules")).toEqual({ kind: "result", rules: [] });
+  expect(await read("list_watch_rules")).toEqual({
+    kind: "untrusted",
+    source: "daemon",
+    data: { rules: [] },
+  });
+  expect(await read("list_connector_event_subscriptions")).toMatchObject({
+    source: "connector-events",
+    data: { subscriptions: [] },
+  });
   expect(await read("list_routines")).toMatchObject({ kind: "untrusted", source: "routines" });
   expect(await read("find_procedures", { task: "Buy clay" })).toMatchObject({
     reason: "There are no saved procedures",
@@ -329,7 +348,13 @@ test("it reads the weather, a contact, a document, a procedure and how the daemo
   expect(await read("list_t3_threads")).toMatchObject({ data: { threads: [] } });
 
   // The ones that change something share a source with a read, and are out of reach.
-  for (const name of ["remove_watch_rule", "watch_t3_thread", "stop_watching_t3_thread"])
+  for (const name of [
+    "remove_watch_rule",
+    "watch_t3_thread",
+    "stop_watching_t3_thread",
+    "subscribe_connector_event",
+    "unsubscribe_connector_event",
+  ])
     expect(await read(name)).toMatchObject({ kind: "denied" });
   stop.abort();
   expect(await read("get_call_weather")).toMatchObject({ kind: "denied" });

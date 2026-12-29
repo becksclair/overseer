@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
+import { until } from "@overseer/test-support";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
 import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
@@ -285,4 +286,44 @@ test("the owner asks for a watch in the chat, and she finds the tools and the th
   expect(new T3WatchStore(ledger.database).list()).toMatchObject([
     { threadId: "harbour", once: true, state: expect.any(String) },
   ]);
+});
+
+test("a goal reads the threads, watches and state of the daemon it runs on, and keeps them when it breaks off", async () => {
+  const { inspector } = fakeT3(planner);
+  const work = await startTypedWork(
+    { t3Inspector: inspector },
+    { isOn: true, goalsAcrossProviders: true },
+  );
+  const mac = await work.owner("chat");
+  const start = {
+    action: "start",
+    title: "Harbour map",
+    goal: "Know how the harbour map gets on",
+    next: { kind: "waiting", for: "person", text: "news", at: "2099-05-01T10:00:00Z" },
+  };
+  await mac.say(
+    "goal",
+    "Keep an eye on the harbour map.",
+    [],
+    [["objectives", { request: start }]],
+  );
+  const store = work.ledger.objectives;
+  const { id } = store.list()[0]!;
+  work.follow([
+    ["list_t3_threads", { titleContains: "harbour" }],
+    ["list_watch_rules", {}],
+    ["get_daemon_health", {}],
+    "fails",
+  ]);
+  expect(store.recordReceipt(id, { receiptId: "news", text: "The map moved on." })).toBe(true);
+  await until(() => store.read(id)!.lastCheck !== undefined);
+
+  const kept = store.read(id)!.evidence.map(({ text }) => text);
+  expect(kept).toEqual(
+    expect.arrayContaining([
+      expect.stringMatching(/^Lookup from list_t3_threads[^]*Harbour map/),
+      expect.stringMatching(/^Lookup from list_watch_rules[^]*"rules":\[\]/),
+      expect.stringMatching(/^Lookup from get_daemon_health[^]*"ok":true/),
+    ]),
+  );
 });

@@ -207,12 +207,18 @@ export class DaemonToolPolicy {
     };
   }
 
-  /** What work that nobody waits for can look up of the daemon itself. */
+  /** What work that nobody waits for can look up of the daemon itself. It keeps what it looked up
+   * as evidence, so these come as the other lookups do. */
   bindStatusReads(): OperatorToolBinding {
     return {
       tools: [listWatchRules, getDaemonHealth],
-      invoke: async (name, args) =>
-        name === listWatchRules.name ? this.listedWatchRules(args) : this.health(args),
+      invoke: async (name, args) => {
+        const found =
+          name === listWatchRules.name ? this.listedWatchRules(args) : this.health(args);
+        if (found.kind !== "result") return found;
+        const { kind: _, ...data } = found;
+        return { kind: "untrusted", source: "daemon", data };
+      },
     };
   }
 
