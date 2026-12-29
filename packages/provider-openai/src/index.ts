@@ -1842,6 +1842,10 @@ type ActiveCall = {
     isCancelled?: true;
     /** Its last result is there and waits for the owner. */
     isDone?: boolean;
+    /** It was asked for in another session, and this call told the owner's answer to it. */
+    isElsewhere?: boolean;
+    /** More of that kind. Once this ends, the same words wait for the next of them. */
+    next?: Set<string>;
   };
   /** Work that a newer request took the place of, by its call id, until its last result is told. */
   earlierWork?: Map<string, NonNullable<ActiveCall["work"]>>;
@@ -2830,13 +2834,17 @@ export class OpenAiLiveGateway {
     call.unsaved.wishes = undefined;
     call.quiet = newQuiet();
     call.asked = undefined;
-    if (call.work) call.work.askedInWords = undefined;
+    if (call.work) {
+      call.work.askedInWords = undefined;
+      // What was asked for here goes on. The rest is told in its own session.
+      call.work.next = undefined;
+      if (call.work.isElsewhere) this.endWork(call, call.work.callId, "dropped");
+    }
     call.earlierWork = undefined;
     call.replies = [];
     call.unanswered = [];
     call.lateRequest = undefined;
     call.heldAgain = undefined;
-    if (call.work) this.endWork(call, call.work.callId, "dropped");
     for (const turn of call.held.keys()) this.letGo(call, turn);
     call.recentDesktopAction = undefined;
     // A turn that waited for its delegation would take the one of the next request.
@@ -12864,10 +12872,18 @@ export class OpenAiLiveGateway {
    * Words that were handed over like a request turned out to answer an earlier one. What she waits
    * for from here on is that, so it ends with its result, and the words are closed along with it.
    * Without one nothing goes on. What else they asked for can also go on as a request under their
-   * own ID, which has a result of its own. Tells whether they do.
+   * own ID, which has a result of its own. Tells whether they do. They can have answered work of
+   * other sessions as well, and she waits for each of these.
    */
-  private goOnAs(call: ActiveCall, callId: string, request: string | undefined): boolean {
+  private goOnAs(
+    call: ActiveCall,
+    callId: string,
+    going: { goesOnAs?: () => string | undefined; alsoWaitsFor?: () => readonly string[] },
+  ): boolean {
     const { work } = call;
+    const request = going.goesOnAs?.();
+    const elsewhere = going.alsoWaitsFor?.() ?? [];
+    if (work && elsewhere.length) work.next = new Set([...(work.next ?? []), ...elsewhere]);
     if (request === undefined) this.endWork(call, callId, "dropped");
     else if (request === callId) {
       if (work) work.folded = work.folded.filter((id) => id !== callId);
@@ -12881,8 +12897,21 @@ export class OpenAiLiveGateway {
   private endWork(call: ActiveCall, callId: string, end: WorkEnd): void {
     call.earlierWork?.delete(callId);
     const work = call.work;
+    work?.next?.delete(callId);
     if (work?.callId !== callId) return;
     if (work.timer) clearTimeout(work.timer);
+    const [next] = work.next ?? [];
+    if (next !== undefined) {
+      const { folded, took, isHandedOff } = work;
+      // Its own handoff can be the only one that keeps the voice awake.
+      if (call.delegations.get(callId) === "open") folded.push(callId);
+      const startedAt = Date.now();
+      const goesOn = { callId: next, isElsewhere: true, folded, took, nudges: 0, startedAt };
+      call.work = { ...goesOn, next: work.next, ...(isHandedOff && { isHandedOff }) };
+      work.next?.delete(next);
+      this.scheduleNudge(call, call.work);
+      return;
+    }
     call.work = undefined;
     call.workEndedAt = Date.now();
     const { folded, foldedInto, additionOpen } = openAiPrompts(call.locale);
@@ -13397,6 +13426,8 @@ export class OpenAiLiveGateway {
     isPending?: () => boolean;
     /** For an answer: the earlier request that goes on with it here, if one still does. */
     goesOnAs?: () => string | undefined;
+    /** For an answer: the work of other sessions that goes on with it and is told on this call. */
+    alsoWaitsFor?: () => readonly string[];
     /** It is of work that was not asked for on this call. */
     isElsewhere?: boolean;
     /** What has changed since it was written that it does not know of, if anything has. */
@@ -13752,7 +13783,7 @@ export class OpenAiLiveGateway {
       send("commentary", id, outputPrompts.stopped(what), what ? sources : []);
     } else if (output.status === "steered") deliver("conclude", prompts.acknowledged.steered);
     else if (failedAddition(output.status)) {
-      if (input.goesOnAs) this.goOnAs(call, id, input.goesOnAs());
+      if (input.goesOnAs) this.goOnAs(call, id, input);
       // Retire only the unsuccessful addition. The operator's original task can still finish.
       if (call.work) call.work.folded = call.work.folded.filter((item) => item !== id);
       if (privately) deliver("commentary", privately.text);
@@ -13766,11 +13797,11 @@ export class OpenAiLiveGateway {
       deliverResult(outputPrompts.partial(spoken(summary), sent));
       if (summary) told(summary);
     } else if (output.status === "answered") {
-      const isRequest = this.goOnAs(call, id, input.goesOnAs?.());
+      const isRequest = this.goOnAs(call, id, input);
       if (isRequest) deliver("thinking", prompts.answeredAndMore.answered);
       else deliver("conclude", prompts.acknowledged.answered);
     } else if (output.status === "answered_already") {
-      const isRequest = this.goOnAs(call, id, input.goesOnAs?.());
+      const isRequest = this.goOnAs(call, id, input);
       const { answered_already } = isRequest ? prompts.answeredAndMore : prompts.acknowledged;
       const { standingAnswer } = outputPrompts;
       const standing = spoken(output.answer).replace(/\s+/gu, " ");

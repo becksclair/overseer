@@ -1316,6 +1316,7 @@ export type OperatorRuntimeOptions = Omit<
         notesToHer?: readonly NoteToHer[];
         isPending?: () => boolean;
         goesOnAs?: () => string | undefined;
+        alsoWaitsFor?: () => readonly string[];
         isElsewhere?: boolean;
         changedSince?: (() => string | undefined) | undefined;
         readyAt?: number;
@@ -16288,37 +16289,34 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         outcomeKnownAt: undefined,
         restsOn: NOTHING,
         goesOnAs,
+        alsoWaitsFor: () => owedElsewhere([...taken, ...corrected.map(({ task }) => task)], call),
       }),
     );
   };
 
-  /**
-   * What the call waits for once these have their answer: the request of one that it asked for, or
-   * else the work of another session of which it now owes the result. Live stays awake for it.
-   */
-  const requestGoingOn = (
-    tasks: readonly ActiveTask[],
-    {
-      voiceSessionId,
-      providerSessionId,
-    }: Pick<FunctionCall, "voiceSessionId" | "providerSessionId">,
-  ) => {
-    const own = tasks
+  /** What the call waits for once these have their answer: the request of one that it asked for. */
+  const requestGoingOn = (tasks: readonly ActiveTask[], providerSessionId: string) =>
+    tasks
       .map((task) => ledger.delegationForTask(task.sessionId, task.taskId))
       .find(
         (request) =>
           request?.callbackState === "waiting_terminal" &&
           request.providerSessionId === providerSessionId,
-      );
-    if (own) return own.providerCallId;
-    const elsewhere = tasks.find(
-      (task) =>
-        isOwedHere(voiceSessionId, task.taskId) &&
-        !ledger.taskOutcome(task.sessionId, task.taskId)?.terminalEventSequence &&
-        !parkedTasks(task.sessionId).some((other) => other.taskId === task.taskId),
-    );
-    return elsewhere && workElsewhere(elsewhere);
-  };
+      )?.providerCallId;
+  /**
+   * The work of other sessions among these of which the call now owes the result. Live stays awake
+   * for it as for what was asked for there.
+   */
+  const owedElsewhere = (tasks: readonly ActiveTask[], { voiceSessionId }: FunctionCall) =>
+    tasks
+      .filter(
+        (task) =>
+          task.sessionId !== voiceSessionId &&
+          isOwedHere(voiceSessionId, task.taskId) &&
+          !ledger.taskOutcome(task.sessionId, task.taskId)?.terminalEventSequence &&
+          !parkedTasks(task.sessionId).some((other) => other.taskId === task.taskId),
+      )
+      .map(workElsewhere);
 
   /** Whether they hung up while their words were matched. These are then their last on that call. */
   const hasHungUp = ({ afterHangUp, providerSessionId }: FunctionCall) =>
@@ -16335,7 +16333,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (isActedOn(call)) return;
     const settled = settleAnswers(answers);
     const goingOn = [...settled.taken, ...settled.corrected.map(({ task }) => task)];
-    await tellSettled(call, answers, settled, () => requestGoingOn(goingOn, call));
+    await tellSettled(call, answers, settled, () =>
+      requestGoingOn(goingOn, call.providerSessionId),
+    );
   };
 
   /** For work that began with words which also answered what other work had asked. */
@@ -19267,7 +19267,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               output: { status },
               restsOn: NOTHING,
               isPending: isOpen,
-              goesOnAs: () => requestGoingOn([task], call),
+              goesOnAs: () => requestGoingOn([task], call.providerSessionId),
+              alsoWaitsFor: () => owedElsewhere([task], call),
             });
           await (status === "answer_refused" ? tell() : delivered(status, tell));
           return;

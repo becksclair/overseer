@@ -8,6 +8,7 @@ import { stoppedClock } from "@overseer/test-support/clock";
 import {
   type AnswerMatcher,
   type FunctionCall,
+  type HeardJudge,
   OpenAiLiveGateway,
   type PurchaseJudge,
 } from "@overseer/provider-openai";
@@ -190,9 +191,18 @@ async function asked({
     const { socket } = await work.owner("mac");
     live?.dials("mac");
     await openCall(work.runtime, "mac", socket.epoch);
+    let providerSessionId = "rtc_mac";
     return {
+      /** The line drops, and the same call goes on with a new connection. */
+      async reconnects() {
+        const call = { sessionId: "mac", connectionEpoch: socket.epoch };
+        await openAiCall(work.runtime, "DELETE", { ...call, reason: "media-recovery" });
+        providerSessionId = "rtc_mac_again";
+        live?.dials("mac", providerSessionId);
+        await openCall(work.runtime, "mac", socket.epoch);
+      },
       async asks(instruction: string, steps: Step[], more: Partial<FunctionCall> = {}) {
-        const turn = { providerSessionId: "rtc_mac", role: "user" as const };
+        const turn = { providerSessionId, role: "user" as const };
         const said = [{ ...turn, startMs: (time += 1000) }];
         work.runtime.recordVoiceTurn({
           ...said[0]!,
@@ -204,7 +214,7 @@ async function asked({
         if (steps.length) work.follow(steps);
         await work.runtime.handleOpenAiFunctionCall({
           voiceSessionId: "mac",
-          providerSessionId: "rtc_mac",
+          providerSessionId,
           providerCallId: crypto.randomUUID(),
           name: "delegate_to_operator",
           instruction,
@@ -604,14 +614,17 @@ test.each([
  * The real gateway for all calls. It keeps what each is given to say, and whether that came while the
  * owner wanted quiet. `reads` has the readings of that which the test holds back.
  */
-function liveCalls() {
-  const given: { on: string; words: string; isQuiet: boolean }[] = [];
+function liveCalls({ judgeHeard }: { judgeHeard?: HeardJudge } = {}) {
+  const given: { on: string; words: string; isQuiet: boolean; awakeFor: string[] }[] = [];
+  /** What the calls were given silently. */
+  const read: { leg: string; words: string }[] = [];
   const eventOn = new Map<string, (type: string, data?: object) => void>();
   /** The handoffs that keep a call awake. Live lets go of one with the words that answer it. */
   const open = new Set<string>();
   const all = { given, isQuiet: false, reads: undefined as Promise<void> | undefined };
   let runtime!: Awaited<ReturnType<typeof setup>>["work"]["runtime"];
   let dialed!: string;
+  let leg!: string;
   let handOver: ((call: FunctionCall) => Promise<void>) | undefined;
   let at = 0;
   const hears = (on: string, delta: string) =>
@@ -623,10 +636,10 @@ function liveCalls() {
   const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
     apiKey: "fixture",
     timing: { userTurnGapMs: 1, missedDelegationMs: 1 },
-    fetch: async () =>
-      Response.json({ session: { id: `rtc_${dialed}` }, transport: { sdp: "v=0\r\nanswer" } }),
+    fetch: async () => Response.json({ session: { id: leg }, transport: { sdp: "v=0\r\nanswer" } }),
     socketFactory: async () => {
       const on = dialed;
+      const here = leg;
       return {
         on(event, callback) {
           if (event === "open") queueMicrotask(callback);
@@ -637,9 +650,10 @@ function liveCalls() {
         },
         send(data) {
           const { type, content, delegation_id } = JSON.parse(String(data));
+          if (type === "session.thinking.append") read.push({ leg: here, words: content });
           if (type !== "session.commentary.append") return;
-          given.push({ on, words: content, isQuiet: all.isQuiet });
           open.delete(delegation_id);
+          given.push({ on, words: content, isQuiet: all.isQuiet, awakeFor: [...open] });
         },
         close() {},
       };
@@ -650,6 +664,7 @@ function liveCalls() {
       await all.reads;
       return isAsked;
     },
+    judgeHeard,
     onFunctionCall: (call) => handOver?.(call),
     onStandby: (change) => runtime.recordVoiceStandby(change),
     onOwnerBack: (call) => runtime.handleOwnerBack(call),
@@ -658,7 +673,11 @@ function liveCalls() {
   });
   return Object.assign(all, {
     gateway,
-    dials: (sessionId: string) => void (dialed = sessionId),
+    read,
+    dials(sessionId: string, providerSessionId = `rtc_${sessionId}`) {
+      dialed = sessionId;
+      leg = providerSessionId;
+    },
     serves: (daemon: typeof runtime) => void (runtime = daemon),
     hears,
     isAwakeFor: (id: string) => open.has(id),
@@ -841,6 +860,50 @@ test.each(["they stop it", "a Reset"])(
     release();
   },
 );
+
+test("the voice stays awake until the last of the work that the same words answered has ended", async () => {
+  const live = liveCalls();
+  const at = await asked({ live });
+  const mac = await at.callOnMac();
+  at.matches(async () => ({ answered: [] }));
+  await mac.asks("Book a table for Friday", [asks("At what time?")]);
+  await until(() => at.ledger.waitingForAnswer("mac").length === 1, "the other question");
+  await mac.hang();
+  const next = await at.ring();
+  at.matches(async () => ({ answered: [0, 1] }));
+  const words = "Dark green, and at eight";
+  const id = await live.handsOver(NEXT, words, (providerCallId) =>
+    next.asks(words, [{ says: "The first is done." }, { says: "So is the other." }], {
+      providerCallId,
+    }),
+  );
+  await until(() => live.asked("So is the other.").length > 0, "the second result");
+  expect(live.asked("The first is done.")).toMatchObject([{ awakeFor: [id] }]);
+  expect(live.isAwakeFor(id)).toBe(false);
+});
+
+test("a question that was asked before the line dropped is still hers to ask on the new connection", async () => {
+  const live = liveCalls({
+    judgeHeard: async ({ results }) => ({
+      verdicts: results.map(() => "awaited"),
+      mayBegin: true,
+    }),
+  });
+  const at = await asked({ live });
+  const next = await at.callOnMac();
+  await next.asks("The dark green", [asks(FINISH)]);
+  await until(() => live.asked(FINISH).length > 0, "the question");
+  await next.reconnects();
+  expect(at.unread()).not.toContain(FINISH);
+  live.hears("mac", "Are you still there?");
+  await until(
+    () => live.read.some(({ leg, words }) => leg === "rtc_mac_again" && words.includes(FINISH)),
+    "the question on the new connection",
+  );
+  await next.asks("Matt", [{ says: "Green is ordered." }]);
+  await at.ended();
+  expect(at.waiting()).toBe(0);
+});
 
 test("what the work asks while the voice sleeps alerts them, and is asked once it wakes", async () => {
   const { live, at, next, on } = await onLiveCall("the phone line");
