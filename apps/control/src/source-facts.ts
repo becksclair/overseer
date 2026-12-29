@@ -20,10 +20,10 @@ const READERS = {
 export type OwnerSource = keyof typeof READERS;
 const OWNER_SOURCES = Object.keys(READERS) as OwnerSource[];
 /** What these plugins hold, as the label of a result names no more than one kind. */
-const HOLD_SEVERAL: Readonly<Record<string, readonly SourceKind[]>> = {
-  fastmail: ["calendar", "contacts", "mail"],
-  "fastmail-mcp": ["calendar", "contacts", "mail"],
-};
+const HOLD_SEVERAL: ReadonlyMap<string, readonly SourceKind[]> = new Map([
+  ["fastmail", ["calendar", "contacts", "mail"]],
+  ["fastmail-mcp", ["calendar", "contacts", "mail"]],
+]);
 
 /**
  * What else holds something of the owner's that a tool of Overseer's own can search. A tool in
@@ -254,7 +254,7 @@ function withinReach({ tools, workerReads, usablePlugins, listsInNotes }: TurnSo
       // A password store is no place to look things up.
       if (!areNamed(sources)) continue;
       const held =
-        HOLD_SEVERAL[plugin] ??
+        HOLD_SEVERAL.get(plugin) ??
         OWNER_SOURCES.filter((owned) => sources.some(({ kind }) => kind === owned));
       for (const source of held) seen.add(source);
       hasUnknown ||= !held.length && sources.some(({ kind }) => kind === "connector");
@@ -264,7 +264,8 @@ function withinReach({ tools, workerReads, usablePlugins, listsInNotes }: TurnSo
   const ways = Object.entries({
     "own tools": own,
     "general worker": files,
-    "plugin worker": plugins,
+    // What one of them holds is a list of its own.
+    "plugin worker": plugins.length ? [plugins.join("; ")] : [],
   }).flatMap(([way, places]) => (places.length ? `${way} (${places.join(", ")})` : []));
   return { ways, seen, hasUnknown };
 }
