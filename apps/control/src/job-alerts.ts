@@ -967,7 +967,6 @@ export class JobAlerts {
     const texts = parts.map(({ text }) => text);
     const { standings } = await readHeard({
       ...reading,
-      canAsk: false,
       count: parts.length,
       isFound: (index) => (parts[index]!.saved as Saved).isHeard === true,
       // No approval was needed for them, so she can have told them at any time.

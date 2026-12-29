@@ -90,7 +90,7 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
     pattern: /\.clearUnread\(/g,
     sites: [
       site("watch-rules", 1, "store", "passes it on"),
-      site("service", 1, "owner", "they opened the list"),
+      site("service", 1, "owner", "they cleared all of them, which is a request of its own"),
     ],
   },
   {

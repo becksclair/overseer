@@ -655,8 +655,8 @@ function withWorkers(
     localTime: clockIn("Europe/Madrid").full,
     judge: async (input) => {
       said.push([input.result]);
-      const { knownAt: _knownAt, whileRead, ...verdict } = about;
-      whileRead?.(input.result);
+      about.whileRead?.(input.result);
+      const { knownAt: _knownAt, whileRead: _whileRead, ...verdict } = about;
       return judges ? judges.judge(input) : verdict;
     },
     ...(judges && {
@@ -1459,19 +1459,23 @@ describe("a job that left work to background workers", () => {
 
   test("leaves out what the owner has heard on a call, and says what they may have heard", async () => {
     const offered: EndedWork[] = [];
-    const { ledger, workers, alerts, said, received } = await handedOn(undefined, (work) =>
+    const { ledger, workers, alerts, about, received } = await handedOn(undefined, (work) =>
       offered.push(work),
     );
     workers.running = false;
     const replies = ["Hotel Luna has no rooms.", "Hotel Sol has two.", "Hotel Mar is closed."];
-    const hear = (...heard: SaidOnCall[]) =>
-      (workers.finished = heard.map((of, index) => ({
+    const hear = (...heard: SaidOnCall[]) => {
+      // The reading after the call finds the same as the call.
+      about.whileRead = (result) =>
+        (about.told = replies.some((text, at) => heard[at] === "yes" && result.includes(text)));
+      workers.finished = heard.map((of, index) => ({
         at: later(index),
         text: replies[index]!,
         said: of,
         report: { key: String(index), text: replies[index]!, number: 1 },
         sources: [],
-      })));
+      }));
+    };
     hear("yes", "partly", "no");
     const offer = async (count: number) => {
       alerts.changed("voice-1");
@@ -1483,7 +1487,6 @@ describe("a job that left work to background workers", () => {
     expect(received).toEqual(["1", "2"]);
     expect(first.outcome).toBe(`Hotel Sol has two.\n\nHotel Mar is closed.\n\n${RESULT}`);
     expect(first.heardBefore).toContain("may know some of this already");
-    expect(said.flat().join()).not.toContain("Luna");
 
     // A verdict on her last words comes in after the call.
     hear("yes", "yes", "no");
@@ -1965,6 +1968,7 @@ const resetsAt = (which: string) => {
  */
 describe("news from any source", () => {
   const TOLD = "Here it comes: Friday at six, with the ladder.";
+  const ANNOUNCED = "Right, the ladder. One sec.";
   const BYE = "I’ve got to go. Bye";
   const NEWS = "Friday at six, with the long ladder.";
   const VOICE = voiceNoteTag("voice-1");
@@ -2001,6 +2005,18 @@ describe("news from any source", () => {
   /** Which call has a goodbye, what is said of it, and what happens to the models. */
   const endings: [string, () => Partial<Call>][] = [
     ["she told it only after their goodbye", () => ({ turns: toldLate, leave: BYE })],
+    // The call can take this for told, and it can end right there.
+    ["she only announced it", () => ({ turns: [["assistant", ANNOUNCED]] })],
+    [
+      "she only announced it, and they said goodbye",
+      () => ({
+        turns: [
+          ["assistant", ANNOUNCED],
+          ["user", BYE],
+        ],
+        leave: BYE,
+      }),
+    ],
     [
       "she told it after the goodbye of one call and there was another one since",
       () => ({ turns: [...toldLate, ...another], leave: BYE }),

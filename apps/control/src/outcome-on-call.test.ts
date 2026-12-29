@@ -103,7 +103,11 @@ async function brisk(
   });
   const all = await session({
     openAiRealtime: gateway,
-    judgeJob: async () => ({ told: false, stands: "done" }),
+    // It goes by what she said, whatever the call itself took for told.
+    judgeJob: async ({ said }) => ({
+      told: OUTCOMES.some(([, , , told]) => said.includes(told)),
+      stands: "done",
+    }),
     judgeEntry: {
       ...NO_GOODBYE,
       farewell: async (turns) => {
@@ -271,6 +275,26 @@ describe.each(OUTCOMES)("a call without a pause, and the message: %s", (what, _,
     c.owner(BYE);
     c.telling.add(told);
     await c.she(told, 3_600_000);
+    c.work.follow([takesForKnown, takesForKnown]);
+    c.desk.socket.close();
+    await c.hangUp();
+    await until(() => c.alerts().length > 0);
+    expect(c.toWrite()[0]).toContain("The owner approved something for this.");
+  });
+
+  test.each([
+    ["they hang up right after it", undefined],
+    ["they say goodbye after it", BYE],
+  ])("it reaches them if the call only took it for told, and %s", async (_when, goodbye) => {
+    const c = await brisk(what);
+    await c.she("So, the drawing has nerve.");
+    c.desk.approve(c.card);
+    await until(() => c.reached("thinking", fact).length > 0);
+    const announced = "Nora’s message, right. One sec.";
+    c.owner("Did it work?");
+    c.telling.add(announced);
+    await c.she(announced, 3_600_000);
+    if (goodbye) c.owner(goodbye);
     c.work.follow([takesForKnown, takesForKnown]);
     c.desk.socket.close();
     await c.hangUp();

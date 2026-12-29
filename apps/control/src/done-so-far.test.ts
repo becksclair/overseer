@@ -426,10 +426,10 @@ describe.each([
     expect(judged).toMatchObject([{ result: NORA }, { result: thing.kept, said: [], call }]);
   });
 
-  test("is not if they had heard it on the call, and nobody asks again", async () => {
-    const { judged, items } = await saved(NORA, { isHeard: true });
-    expect(items).toEqual([]);
-    expect(judged.map(({ result }) => result)).toEqual([NORA]);
+  test("is there if only the call took it for told, and not if she said it as well", async () => {
+    expect((await saved(NORA, { isHeard: true })).items).toEqual([thing.shown]);
+    const told = `${NORA} And that is done for the ${thing.name}.`;
+    expect((await saved(told, { isHeard: true })).items).toEqual([]);
   });
 
   test("is there once if the result that they missed says it too", async () => {

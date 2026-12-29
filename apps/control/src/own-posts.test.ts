@@ -58,6 +58,9 @@ const writes =
   (message: string, more: object = {}): Step =>
   (request) => ["write_to_owner", { message, covers: given(request), ...more }];
 
+/** What she says on a call that tells them what came of it, whatever the call itself makes of it. */
+const TELLS = "So, there it is, and now you know all of it.";
+
 /** The owner asked for something on the Mac, whose worker is still at it when they leave. */
 async function asked(
   options:
@@ -69,7 +72,7 @@ async function asked(
   const work = await startTypedWork(
     (ledger) => ({
       openAiRealtime: new FakePhoneRealtime(),
-      judgeJob: async () => ({ told: false, stands: "done" }),
+      judgeJob: async ({ said }) => ({ told: said.includes(TELLS), stands: "done" }),
       jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0 },
       ...(typeof options === "function" ? options(ledger) : options),
     }),
@@ -1060,6 +1063,19 @@ class Speaking extends FakePhoneRealtime {
   }
 }
 
+/** Said on the call on the phone, one after the other. */
+const saysOnPhone =
+  ({ runtime }: Awaited<ReturnType<typeof asked>>["work"], startMs = 0) =>
+  (text: string, role: "assistant" | "user" = "assistant") =>
+    runtime.recordVoiceTurn({
+      voiceSessionId: "pocket",
+      providerSessionId: "rtc_pocket",
+      role,
+      text,
+      startMs: (startMs += 1_000),
+      sources: [],
+    });
+
 /** A worker of the Mac finishes while the owner is on a call on the phone. */
 async function calling(patience = 60_000) {
   const line = new Speaking();
@@ -1072,6 +1088,7 @@ async function calling(patience = 60_000) {
   return {
     ...at,
     line,
+    says: saysOnPhone(work),
     ends: () => at.finish(),
     isGiven: () => until(() => line.nudges.length > 0),
     hangUp: () =>
@@ -1126,7 +1143,7 @@ describe("during a call on another device", () => {
   });
 
   test("she tells them there, and nothing more comes once they have heard it", async () => {
-    const { line, ends, isGiven, hangUp, posts, items, open, turns } = await calling();
+    const { line, says, ends, isGiven, hangUp, posts, items, open, turns } = await calling();
     ends();
     await isGiven();
     expect(line.nudges).toMatchObject([
@@ -1139,6 +1156,7 @@ describe("during a call on another device", () => {
     expect(line.followed[0]!.isPending!()).toBeTrue();
     // That she was given it does not say that they heard it.
     expect(open()).toHaveLength(1);
+    says(TELLS);
     line.followed[0]!.onTold!();
     // She does not tell it again, and nothing is settled before the call is over.
     expect(line.followed[0]!.isPending!()).toBeFalse();
@@ -1148,6 +1166,24 @@ describe("during a call on another device", () => {
     await until(() => open().length === 0);
     await quiet();
     expect([posts(), items(), turns(), line.nudges.length]).toEqual([[], [], [], 1]);
+  });
+
+  test.each([
+    ["hung up right after it", undefined],
+    ["said goodbye after it", "I have to go. Bye"],
+  ])("it is not let go if the call only took it for told, and they %s", async (_, goodbye) => {
+    const { line, says, ends, isGiven, hangUp, items, open, turns } = await calling();
+    ends();
+    await isGiven();
+    line.pause();
+    says("The bakery, right. One sec.");
+    line.followed[0]!.onTold!();
+    if (goodbye) says(goodbye, "user");
+    await hangUp();
+    await until(() => open().length === 0);
+    // The call can have been right, so it waits for them there and alerts nobody.
+    expect(items()).toMatchObject([{ state: "unread", priority: "normal" }]);
+    expect(turns()).toEqual([]);
   });
 
   test("she writes after it if they did not hear it, and knows that she had it to say", async () => {
@@ -1284,6 +1320,7 @@ describe("during a call on another device", () => {
       expect(line.nudges).toHaveLength(1);
       expect(line.pause()).toMatch(/^Have the parser fixed: .*Two tests were wrong\./su);
       expect(item()).toMatchObject({ state: "unread", priority: "normal" });
+      saysOnPhone(work)(TELLS);
       line.followed[0]!.onTold!();
       expect(item()).toMatchObject({ state: "unread", priority: "normal" });
       await openAiCall(work.runtime, "DELETE", { sessionId: "pocket", connectionEpoch });

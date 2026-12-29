@@ -649,8 +649,9 @@ answer to the job nor what the others found. What comes of it later is told by i
 **Who decides that they heard it.** One place does, `readHeard` in `apps/control/src/heard-on-call.ts`,
 for the answer, what a worker found, a rule or a reminder, what came of a watched thread, and work that
 a call on another device was told of. What the call finds about it while it goes on is only a hint: it
-keeps her from saying it twice, and settles nothing before the call is over and was read. It lets
-news go only if a whole reading that still holds shows that she told them before they took their leave.
+keeps her from saying it twice, and never settles anything. The words are read after the call all the
+same, also if nobody spoke after the call found it told. It lets news go only if a whole reading that
+still holds finds in her words that she told them before they took their leave.
 Whatever else happens, the news stays as it was written. If something speaks for it that they heard it,
 it stays unread and alerts no device: only one of two readings found it told, the call itself found it
 told and the reading after the call cannot confirm that, she told it after their goodbye, or nobody

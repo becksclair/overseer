@@ -30,3 +30,29 @@ test.each([
     expect(heard).toMatchObject({ standings: [standing], asksThem: true });
   },
 );
+
+test.each<[string, () => { told: boolean }, string]>([
+  ["finds it in her words as well", () => ({ told: true }), "heard"],
+  ["does not find it there", () => ({ told: false }), "unsure"],
+  [
+    "failed",
+    () => {
+      throw new Error("The judge gave no answer");
+    },
+    "unsure",
+  ],
+])(
+  "what the call found told, with no word after it, is let go only if the reading %s",
+  async (_, read, standing) => {
+    const { standings } = await readHeard({
+      count: 1,
+      isFound: () => true,
+      said: [TOLD],
+      asked: [],
+      read: () => ({ ...read(), stands: "done" }),
+      readLate: async () => new Set(),
+      isReadable: () => true,
+    });
+    expect(standings).toEqual([standing] as typeof standings);
+  },
+);
