@@ -13,9 +13,8 @@ type Word = readonly [atMs: number, startMs: number, text: string, role?: "owner
 
 /** Live sends her words about 200 ms at a time. */
 const WORD_MS = 200;
-/** As recorded: the owner has heard them this long after they came in, and a line closes this late. */
+/** As recorded: the owner has heard them this long after they came in. */
 const HEARD_AFTER_MS = 1_100;
-const CLOSES_AFTER_MS = 200;
 
 /** A call whose end has just been asked for. Times count from that moment. */
 async function leaving(options: { waitForResult?: boolean } = {}) {
@@ -31,11 +30,13 @@ async function leaving(options: { waitForResult?: boolean } = {}) {
     },
     classify: async () => "none",
     onFunctionCall: async () => {},
-    // She has told them nothing of what she was given to say.
-    judgeHeard: async ({ results }) => ({
-      verdicts: results.map(() => "awaited"),
-      mayBegin: false,
-    }),
+    // Whatever she said of Friday settles what she was given to say of it.
+    judgeHeard: async ({ results, dialogue }) => {
+      const isTold = dialogue.some(
+        ({ role, text }) => role === "assistant" && /Friday/u.test(text),
+      );
+      return { verdicts: results.map(() => (isTold ? "told" : "awaited")), mayBegin: false };
+    },
   });
   const target = { voiceSessionId: "session", providerSessionId: "provider" };
   await gateway.createCall({
@@ -266,31 +267,38 @@ test("nothing is left to close once the owner has hung up", async () => {
   expect(call.closedAt()).toBeUndefined();
 });
 
-/** About two and a half minutes, in sentences of 4 s with no pause in between. */
-const STORY = speech(
-  " And then the tide came in at 3.50 and took p.m. with it, for good.".repeat(40),
+test("a transcript of nothing but a space does not hold the line", async () => {
+  const call = await leaving();
+  call.arm();
+  await call.say([
+    [500, 180_500, " Bye!"],
+    [2_000, 182_000, " "],
+  ]);
+  await call.until(20_000);
+  expect(call.closedAt()).toBe(3_000);
+});
+
+/** A voice that goes on and on, and is cut off after two minutes. */
+const STORY = speech(" And then the tide came in.".repeat(100));
+const LIMIT_MS = 120_000;
+
+test.each([
+  // She had said it, but the line closed before it was played.
+  { saidAt: LIMIT_MS - 500, isHeard: false },
+  { saidAt: LIMIT_MS - 10_000, isHeard: true },
+])(
+  "a voice without end is cut off, and only what was played counts as told: %j",
+  async ({ saidAt, isHeard }) => {
+    let isTold = false;
+    const call = await leaving();
+    // Their own words place hers in time, about a second after they come in.
+    await call.say([[0, 180_000 - HEARD_AFTER_MS, " Bye!", "owner"]]);
+    await call.result("The hang is on Friday.", () => (isTold = true));
+    call.arm();
+    const news: Word = [saidAt, 180_000 + saidAt, " It is on Friday."];
+    await call.say([...STORY.filter(([at]) => at !== saidAt), news].toSorted(([a], [b]) => a - b));
+    expect(call.closedAt()).toBe(LIMIT_MS);
+    await call.until(LIMIT_MS + 60_000);
+    expect(isTold).toBe(isHeard);
+  },
 );
-
-test("a voice that goes on without end is ended after a sentence", async () => {
-  let isTold = false;
-  const call = await leaving();
-  await call.result("The hang is on Friday at seven.", () => (isTold = true));
-  call.arm();
-  const said = await call.say(STORY);
-  const closedAt = call.closedAt()!;
-  expect(closedAt).toBeGreaterThan(60_000);
-  expect(closedAt).toBeLessThan(65_000);
-  // Words of the next sentence had come in by then, and they were not heard yet.
-  const heard = said.filter(([at]) => at + HEARD_AFTER_MS <= closedAt + CLOSES_AFTER_MS);
-  expect(textOf(heard)).toEndWith(" for good.");
-  // She never told them that, so it is still open for the inbox.
-  await call.until(200_000);
-  expect(isTold).toBe(false);
-});
-
-test("sounds that never become a sentence do not hold the line for ever", async () => {
-  const call = await leaving();
-  call.arm();
-  await call.say(speech(" la la la —".repeat(400)));
-  expect(call.closedAt()).toBe(120_000);
-});
