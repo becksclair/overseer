@@ -4032,13 +4032,16 @@ describe("what may no longer hold", () => {
 /** The judge of what they say hears a request in these words alone. */
 const asksIn = (
   text: string,
-  intent: "none" | "delegate" = "none",
+  intent: "none" | "delegate" | "unsure" = "none",
 ): Partial<LiveGatewayOptions> => ({
   classify: async ({ dialogue, onAnswer }) => {
     const isIt = dialogue.at(-1)!.text === text;
     const choice = isIt ? intent : "none";
     const asked = { choice: isIt ? "yes" : "no", confidence: 0.8 };
-    onAnswer?.({ choice, confidence: 0.9, probabilities: {}, asked });
+    // Of an unsure one it says what it leaned to.
+    const leaning =
+      choice === "unsure" ? { choice: "delegate", confidence: 0.4 } : { choice, confidence: 0.9 };
+    onAnswer?.({ ...leaning, probabilities: {}, asked });
     return choice;
   },
 });
@@ -4079,6 +4082,57 @@ describe("a question that she took on herself", () => {
     await longSilence();
     expect(all(c)).toHaveLength(2);
     expect(c.asked).toHaveLength(length);
+  });
+
+  test("is with her too if the judge was unsure whether it is work", async () => {
+    const c = await call(() => "awaited", asksIn(STIFF, "unsure"));
+    await asksHer(c, 0);
+    await exchange(c, 10, "Anyway, the ink is dry.", "Lovely.");
+    expect(c.asked[0]).toMatchObject({ results: [{ text: STIFF, askedByUser: true }] });
+    expect(about(c)).toEqual([expect.stringContaining(`“${STIFF}”`)]);
+  });
+
+  test("stays apart from what the judge is unsure of right after it, and none is pressed on her", async () => {
+    const NEXT = "And how long does the fixative need?";
+    const words = [STIFF, "Mm.", NEXT];
+    // It never finds an answer, not even to the sound that asked for nothing.
+    const c = await call(() => "awaited", {
+      classify: async ({ dialogue, onAnswer }) => {
+        const isIt = words.includes(dialogue.at(-1)!.text);
+        const asked = { choice: isIt ? "yes" : "no", confidence: 0.9 };
+        onAnswer?.({ choice: "delegate", confidence: 0.4, probabilities: {}, asked });
+        return isIt ? "unsure" : "none";
+      },
+    });
+    for (const [index, text] of words.entries()) {
+      c.owner(index * 4_000, index * 4_000 + 900, text);
+      await turnEnds();
+    }
+    await Bun.sleep(4_000);
+    await exchange(c, 16, "Anyway, the ink is dry.", "Lovely.");
+    const times = () =>
+      words.map((text) => all(c).filter((note) => note.includes(`“${text}”`)).length);
+    expect(times()).toEqual([1, 1, 1]);
+
+    // Once more in a silence, and that is all.
+    await longSilence();
+    expect(times()).toEqual([2, 2, 2]);
+    for (const at of [80, 86, 92]) await exchange(c, at, "And so on.", "I see.");
+    await longSilence();
+    await longSilence();
+    expect(times()).toEqual([2, 2, 2]);
+  });
+
+  test("is work if the judge was unsure and she hands it over", async () => {
+    const onFunctionCall = jest.fn(async () => {});
+    const c = await call(() => "awaited", { ...asksIn(STIFF, "unsure"), onFunctionCall });
+    c.owner(0, 900, STIFF);
+    await Bun.sleep(500);
+    c.push("session.delegation.created", { delegation: { id: "item_1" } });
+    await Bun.sleep(4_000);
+    await exchange(c, 10, "Anyway, the ink is dry.", "Lovely.");
+    expect(onFunctionCall).toHaveBeenCalledTimes(1);
+    expect(all(c)).toEqual([]);
   });
 
   test.each([

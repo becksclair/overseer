@@ -1061,6 +1061,8 @@ type DialogueTurn = {
   mayBeWork?: boolean;
   /** They ask for something, and the judge found no work in it, so she has to answer it herself. */
   isHersToAnswer?: boolean;
+  /** They ask for something, and the judge was not sure whether it is work. */
+  mayBeHersToAnswer?: boolean;
   /** Whether they have had her answer is looked for. */
   isFollowed?: true;
   /** She was told that these words were held, and handed them over once more. */
@@ -7320,12 +7322,14 @@ export class OpenAiLiveGateway {
     // Whether it takes her computer is not for the judge to overrule: she says so by handing it over.
     // Held back is what asked for nothing, and what she can answer from what she has. With the Mac's
     // screen or the camera, and for a caller, it was not asked.
-    turn.isHersToAnswer =
-      (intent === "none" || intent === "offer") &&
-      answer?.choice === intent &&
-      answer.asked?.choice === "yes" &&
+    const isAsked =
+      answer?.asked?.choice === "yes" &&
       // What calls something off is not taken for a request on that answer alone.
       answer.calledOff?.choice !== "other";
+    turn.isHersToAnswer =
+      isAsked && answer?.choice === intent && (intent === "none" || intent === "offer");
+    // The answer has what it leaned to then.
+    turn.mayBeHersToAnswer = isAsked && intent === "unsure";
     turn.mayBeWork =
       turn.isHersToAnswer &&
       !turn.knownPlans &&
@@ -8902,6 +8906,8 @@ export class OpenAiLiveGateway {
         else this.recordRoute(request.turn, "no_handoff", "conversation");
         const note = this.answerYourself(call, request.turn, request, intent === "offer");
         if (delegationId) for (const id of [delegationId, ...folded]) this.tell(call, id, note);
+        // Nothing was started for them, and she did not hand them over either.
+        else if (request.turn.mayBeHersToAnswer) request.turn.isHersToAnswer = true;
         return;
       }
       if (hasStop(request.turn))
