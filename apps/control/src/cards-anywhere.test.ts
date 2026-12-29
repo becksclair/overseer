@@ -1454,7 +1454,7 @@ describe("the result of a job alerts the owner", () => {
     const id = taskOfItem(first!.dedupeKey)!;
     const save = (key: string) => {
       const about = { sessionId: "mac", title: "Plan the week", text: `Found for ${key}` };
-      const { itemId } = saveJobItem(store, { ...about, dedupeKey: key, status: "finished" });
+      const { itemId } = saveJobItem(work.ledger, { ...about, dedupeKey: key, status: "finished" });
       return `item:${itemId}`;
     };
     const later = save(`job:${id}:workers`);
@@ -1574,7 +1574,7 @@ async function answered(idle = 1) {
     first,
     id,
     save: (part: string, text: string, status: "finished" | "needs_decision" = "finished") =>
-      saveJobItem(store, {
+      saveJobItem(all.work.ledger, {
         sessionId: "mac",
         dedupeKey: `job:${id}:${part}`,
         title: "Plan the week",

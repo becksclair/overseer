@@ -1170,7 +1170,7 @@ for (const isTold of [false, true])
     expect(reports()).toEqual([
       expect.stringContaining(isTold ? "I am still looking" : "I could not finish looking"),
     ]);
-    expect(told()).toEqual(isTold ? [expect.stringContaining("It did not begin")] : []);
+    expect(told()).toEqual(isTold ? [expect.stringContaining("I could not finish looking")] : []);
   });
 
 /** The yard rings back about a slot that it had given, and calls it off. */

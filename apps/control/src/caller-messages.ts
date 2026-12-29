@@ -15,6 +15,7 @@ import { phoneHandoffDialogue } from "@overseer/provider-openai";
 import { callClock } from "./call-clock.ts";
 import { readCleared } from "./call-limits.ts";
 import type { CallFindings } from "./call-summary.ts";
+import { cardLanguage } from "./card-language.ts";
 import type { CallWork } from "./job-alerts.ts";
 import type { EventDraft, Ledger, TaskDispatch } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";
@@ -95,32 +96,84 @@ type AskedTask = Pick<TaskDispatch, "commandId" | "instruction" | "createdAt">;
  */
 export type CallerWork = PassedOnWork | "unheard" | "cut_off";
 export type PassedOnWork = "untouched" | "unfinished" | "call_ended";
-const WORK: Record<CallerWork, string> = {
-  untouched: "Nobody has worked on it.",
-  unfinished: "The work on it stopped before it was finished.",
-  call_ended: "The assistant ended the call, and nobody has worked on it.",
-  unheard: "The work on it is finished, but the call was over before the caller heard the answer.",
-  cut_off:
-    "Overseer restarted while it was being worked on. The work is finished now, but the caller has not heard the answer.",
-};
-/**
- * The same if the operator finished another request among these words. It had all that was said by
- * then and nobody knows which of it that settled, so the owner gets every word.
- */
-const HELPED =
-  "The assistant has already worked on an earlier part of this call, and its answer may stand below. Nobody has worked on the rest.";
-/** The same while the operator has not finished it. */
-const HELPING =
-  "The assistant was still working on an earlier part of this call then, and its answer may stand below. Nobody has worked on the rest.";
-/** Follows that sentence if the work then ended without an answer. */
-const HELP_STOPPED =
-  "The assistant was still working on this part of the call when the caller asked for more. That work stopped before it was finished, and no answer to it will come.";
-const besideHelp = (help: string): typeof WORK => ({
-  ...WORK,
-  untouched: help,
-  call_ended: `The assistant ended the call. ${help}`,
-});
-const WORK_BESIDE_HELP = { done: besideHelp(HELPED), underway: besideHelp(HELPING) };
+/** The same if the operator has worked on another request of the call, or still does. */
+type Help = "done" | "underway";
+
+const TEXTS = {
+  en: {
+    first: "Somebody called.",
+    again: "The caller asked for more.",
+    later: "This belongs to a call that was already reported.",
+    from: (number: string) => `The call came from ${number}, but nobody checked who it was.`,
+    unknown: "It is not known who it was, and the number is not known either.",
+    at: (clock: string) => `It was ${clock}.`,
+    work: {
+      untouched: "Nobody has worked on it.",
+      unfinished: "The work on it stopped before it was finished.",
+      call_ended: "The assistant ended the call, and nobody has worked on it.",
+      unheard:
+        "The work on it is finished, but the call was over before the caller heard the answer.",
+      cut_off:
+        "Overseer restarted while it was being worked on. The work is finished now, but the caller has not heard the answer.",
+    },
+    callEnded: "The assistant ended the call.",
+    /**
+     * The operator had all that was said by then and nobody knows which of it that settled, so the
+     * owner gets every word.
+     */
+    help: {
+      done: "The assistant has already worked on an earlier part of this call, and its answer may stand below. Nobody has worked on the rest.",
+      underway:
+        "The assistant was still working on an earlier part of this call then, and its answer may stand below. Nobody has worked on the rest.",
+    },
+    /** Follows that sentence if the work then ended without an answer. */
+    helpStopped:
+      "The assistant was still working on this part of the call when the caller asked for more. That work stopped before it was finished, and no answer to it will come.",
+    withheld:
+      "That is one of your own numbers, but they did not give the passphrase. What was said is not shown, because it can hold attempts at it.",
+    said: "What was said on the call:",
+    saidSince: "What was said on the call since then:",
+    nothingSaid: "None of their words were recorded.",
+    wanted: "What they wanted, as noted on the call:",
+    found: "What the work on it found:",
+  },
+  "es-ES": {
+    first: "Ha llamado alguien.",
+    again: "Quien llamó ha pedido algo más.",
+    later: "Esto es de una llamada de la que ya te informé.",
+    from: (number: string) => `La llamada venía del ${number}, pero nadie ha comprobado quién era.`,
+    unknown: "No se sabe quién era ni desde qué número llamó.",
+    at: (clock: string) => `Fue el ${clock}.`,
+    work: {
+      untouched: "Nadie se ha ocupado de ello.",
+      unfinished: "Se dejó de trabajar en ello antes de terminar.",
+      call_ended: "La asistente terminó la llamada, y nadie se ha ocupado de ello.",
+      unheard:
+        "Ya se ha terminado de trabajar en ello, pero la llamada acabó antes de que quien llamó oyera la respuesta.",
+      cut_off:
+        "Overseer se reinició mientras se trabajaba en ello. El trabajo ya ha terminado, pero quien llamó no ha oído la respuesta.",
+    },
+    callEnded: "La asistente terminó la llamada.",
+    help: {
+      done: "La asistente ya se ha ocupado de una parte anterior de esta llamada, y puede que su respuesta esté abajo. Nadie se ha ocupado del resto.",
+      underway:
+        "En ese momento la asistente todavía se estaba ocupando de una parte anterior de esta llamada, y puede que su respuesta esté abajo. Nadie se ha ocupado del resto.",
+    },
+    helpStopped:
+      "La asistente todavía se estaba ocupando de esta parte de la llamada cuando quien llamó pidió algo más. Ese trabajo se detuvo antes de terminar, y no habrá respuesta.",
+    withheld:
+      "Es uno de tus números, pero no dio la contraseña. Lo que se dijo no se muestra, porque puede contener intentos de decirla.",
+    said: "Lo que se dijo en la llamada:",
+    saidSince: "Lo que se dijo en la llamada desde entonces:",
+    nothingSaid: "No se ha registrado nada de lo que dijo.",
+    wanted: "Lo que quería, según se anotó en la llamada:",
+    found: "Lo que se ha encontrado:",
+  },
+} satisfies Record<
+  VoiceLocale,
+  Record<string, unknown> & { work: Record<CallerWork, string>; help: Record<Help, string> }
+>;
+
 /** How a request ended that went to the owner instead of the operator. */
 export const passedOnEventId = (commandId: string) => `passed-on:${commandId}`;
 
@@ -171,9 +224,9 @@ const helpBeside = (
   database: Database,
   commandId: string,
   before: Told | undefined,
-): keyof typeof WORK_BESIDE_HELP | undefined =>
+): Help | undefined =>
   database
-    .query<{ help: "done" | "underway" }, [string, string, number, string]>(`
+    .query<{ help: Help }, [string, string, number, string]>(`
       SELECT iif(work.state = 'completed', 'done', 'underway') AS help FROM delegations asked
       JOIN delegations other ON other.provider_session_id = asked.provider_session_id
       JOIN task_dispatches work ON work.command_id = other.command_id
@@ -279,7 +332,9 @@ function callerMessage(
     wasRunning,
     answer,
     isWithheld,
+    locale,
   }: {
+    locale: VoiceLocale;
     number: string | null;
     /** The message goes out without what was said and what was found. */
     isWithheld: boolean;
@@ -298,25 +353,25 @@ function callerMessage(
   // The request was only the assistant's wish to hang up, unless the caller said more before it.
   if (work === "call_ended" && isDialogue && !/^Caller:/mu.test(words)) return;
   const turnId = callerMessageTurnId(commandId);
-  const who = number
-    ? `The call came from ${number}, but nobody checked who it was.`
-    : "It is not known who it was, and the number is not known either.";
-  const lead = wasRunning
-    ? "This belongs to a call that was already reported."
-    : before
-      ? "The caller asked for more."
-      : "Somebody called.";
+  const text = TEXTS[locale];
+  const lead = wasRunning ? text.later : before ? text.again : text.first;
+  const who = number ? text.from(number) : text.unknown;
+  const at = text.at(callClock(createdAt, timeZone, locale));
   const became =
     wasRunning && answer === undefined
-      ? HELP_STOPPED
-      : (help ? WORK_BESIDE_HELP[help] : WORK)[work];
+      ? text.helpStopped
+      : help && work === "untouched"
+        ? text.help[help]
+        : help && work === "call_ended"
+          ? `${text.callEnded} ${text.help[help]}`
+          : text.work[work];
   const quote = isWithheld
-    ? "That is one of your own numbers, but they did not give the passphrase. What was said is not shown, because it can hold attempts at it."
+    ? text.withheld
     : isDialogue
       ? words
-        ? `What was said on the call${before ? " since then" : ""}:`
-        : "None of their words were recorded."
-      : "What they wanted, as noted on the call:";
+        ? text[before ? "saidSince" : "said"]
+        : text.nothingSaid
+      : text.wanted;
   return {
     eventId: ownerMessageEventId(turnId),
     source: "system",
@@ -325,9 +380,9 @@ function callerMessage(
     payload: {
       turnId,
       text: [
-        `${lead} ${who} It was ${callClock(createdAt, timeZone)}. ${became}${words || !before ? ` ${quote}` : ""}`,
+        [lead, who, at, became, (words || !before) && quote].filter(Boolean).join(" "),
         ...(words && !isWithheld ? [quoted(words)] : []),
-        ...(answer && !isWithheld ? ["What the work on it found:", quoted(answer)] : []),
+        ...(answer && !isWithheld ? [text.found, quoted(answer)] : []),
       ].join("\n\n"),
       displayed: true,
     },
@@ -374,10 +429,12 @@ export function tellOwnerOfCaller(
   const help = helpBeside(database, task.commandId, before);
   // A message about a later request has these words too, but says that an answer may come.
   const wasRunning = before?.isLater === 1;
+  const chat = newestOwnerSession(database) ?? task.sessionId;
   const message = callerMessage(
     { ...task, instruction },
     {
       ...how,
+      locale: cardLanguage(ledger, chat),
       number,
       isWithheld: canHoldPassphrase(database, task.commandId),
       help,
@@ -386,7 +443,6 @@ export function tellOwnerOfCaller(
     },
   );
   if (!message || ledger.findSessionEventById(message.eventId)) return true;
-  const chat = newestOwnerSession(database) ?? task.sessionId;
   const { connectionEpoch } = ledger.currentSessionConnection(chat)!;
   const event = inOneTransaction(database, () => {
     // No secret of this part is in it, so the other devices of the owner show it as well.

@@ -1,7 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import type { ErrandReview } from "@overseer/provider-openai";
-import { voiceTurnId, type EventEnvelope, type PhoneErrandMandate } from "@overseer/protocol";
+import {
+  voiceTurnId,
+  type EventEnvelope,
+  type PhoneErrandMandate,
+  type VoiceLocale,
+} from "@overseer/protocol";
 import type { AfterCallTurn } from "./after-call-turn.ts";
 import type { BookingCall, BookingReading } from "./booking-reader.ts";
 import { Ledger } from "./ledger.ts";
@@ -48,6 +53,7 @@ async function bookingCall(
     /** What the work of the call has said that nobody on it heard. */
     said?: string;
     language?: "en" | "es-ES" | "it-IT";
+    ownerLocale?: VoiceLocale;
     /** What was said on the call, the venue first. */
     lines?: string[];
   } = {},
@@ -82,6 +88,7 @@ async function bookingCall(
     store: ledger.phoneErrands,
     now: () => new Date(at),
     timeZone: "Europe/Madrid",
+    ownerLocale: () => options.ownerLocale,
     schedulerIntervalMs: 0,
     researchSources: {},
     calendarSaveWaitMs: options.calendarSaveWaitMs,
@@ -460,8 +467,7 @@ const calls = [
       "Me va bien, gracias.",
       "Entonces queda para el jueves siete a las cinco.",
     ],
-    settled: "- Date: el jueves 7 de enero\n- ETA / Time: a las 17:00",
-    open: "a las 5 (mañana o tarde sin aclarar)",
+    leavesHour: true,
   },
   {
     language: "en",
@@ -470,8 +476,7 @@ const calls = [
       "That works, thank you.",
       "Then I have you down for Thursday the seventh at 5.",
     ],
-    settled: "- Date: Thursday 7 January\n- ETA / Time: at 17:00",
-    open: "at 5 (morning or afternoon not clear)",
+    leavesHour: true,
   },
   {
     language: "it-IT",
@@ -480,32 +485,72 @@ const calls = [
       "Va benissimo, grazie.",
       "Allora è fissato per giovedì sette alle cinque.",
     ],
-    settled: "- Date: giovedì 7 gennaio\n- ETA / Time: alle 17:00",
     // Nothing reads an hour from Italian words, so the report quotes them.
-    open: undefined,
+    leavesHour: false,
   },
 ] as const;
 
-test.each(calls)("the report has the time the whole call settled: $language", async (spoken) => {
-  const { language, settled: day } = spoken;
-  const lines = [...spoken.lines];
-  const review: ErrandReview = { ...confirmed, evidence: 2 };
-  const call = await bookingCall({ language, lines, review, mandate: eyeTest, reading: atFive });
-  const report = await call.hangUp();
-  expect(report).toContain(day);
-  expect(report).toContain("(Confirmed)");
-  expect(report).not.toContain("05:00");
-  // The report and the calendar go by one reading.
-  expect(call.read).toHaveLength(1);
-  expect(call.sent.map(({ start }) => start.dateTime)).toEqual([atFive.event.start]);
-});
+/** Whatever language the call was in. */
+const owners = [
+  {
+    ownerLocale: "en",
+    settled: "- Date: Thursday 7 January\n- ETA / Time: 17:00",
+    confirmedAs: "(Confirmed)",
+    open: "- ETA / Time: 5 (morning or afternoon not clear)",
+    hour: "ETA / Time",
+  },
+  {
+    ownerLocale: "es-ES",
+    settled: "- Fecha: el jueves 7 de enero\n- Hora: 17:00",
+    confirmedAs: "(Confirmado)",
+    open: "- Hora: 5 (mañana o tarde sin aclarar)",
+    hour: "Hora:",
+  },
+] as const;
 
-test.each(calls)("an hour the call left open is reported as open: $language", async (spoken) => {
-  const { language, open } = spoken;
-  const lines = [spoken.lines[2]];
-  const reading: BookingReading = { appointment: "unclear" };
-  const report = await (await bookingCall({ language, lines, mandate: eyeTest, reading })).hangUp();
-  if (open) expect(report).toContain(`- ETA / Time: ${open}`);
-  else expect(report).not.toContain("ETA / Time");
-  expect(report).not.toMatch(/05:00|17:00/);
+for (const { ownerLocale, settled: day, confirmedAs, open, hour } of owners) {
+  test.each(calls)(
+    `a $language call reports the time it settled in ${ownerLocale}`,
+    async (spoken) => {
+      const { language } = spoken;
+      const lines = [...spoken.lines];
+      const review: ErrandReview = { ...confirmed, evidence: 2 };
+      const call = await bookingCall({
+        language,
+        ownerLocale,
+        lines,
+        review,
+        mandate: eyeTest,
+        reading: atFive,
+      });
+      const report = await call.hangUp();
+      expect(report).toContain(day);
+      expect(report).toContain(confirmedAs);
+      expect(report).not.toContain("05:00");
+      // The report and the calendar go by one reading.
+      expect(call.read).toHaveLength(1);
+      expect(call.sent.map(({ start }) => start.dateTime)).toEqual([atFive.event.start]);
+    },
+  );
+
+  test.each(calls)(
+    `a $language call reports the hour it left open in ${ownerLocale}`,
+    async (spoken) => {
+      const { language, leavesHour } = spoken;
+      const lines = [spoken.lines[2]];
+      const reading: BookingReading = { appointment: "unclear" };
+      const call = await bookingCall({ language, ownerLocale, lines, mandate: eyeTest, reading });
+      const report = await call.hangUp();
+      if (leavesHour) expect(report).toContain(open);
+      else expect(report).not.toContain(hour);
+      expect(report).not.toMatch(/05:00|17:00/);
+    },
+  );
+}
+
+test("an appointment read in UTC is saved and told on the clock of the phone line", async () => {
+  const event = { ...slot, start: "2026-12-24T19:00:00Z", end: "2026-12-24T20:30:00Z" };
+  const call = await bookingCall({ reading: { appointment: "settled", event } });
+  expect(await call.hangUp()).toContain(saved);
+  expect(call.sent.map(({ start }) => start.dateTime)).toEqual([slot.start]);
 });

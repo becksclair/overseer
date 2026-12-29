@@ -146,7 +146,9 @@ test("hanging up first still saves the booking once, and leaves the operator not
   await using booking = await bookingOnTheLine();
   await booking.hangUp();
   expect(await booking.report()).toContain("- Calendar: Event saved");
-  expect(booking.sent.map(({ start }) => start.dateTime)).toEqual([slot.start]);
+  expect(booking.sent.map(({ start }) => Date.parse(start.dateTime))).toEqual([
+    Date.parse(slot.start),
+  ]);
   expect(booking.read[0]!.turns.map(({ speaker }) => speaker)).toEqual(["venue", "assistant"]);
 
   const invoke = (name: string, args: unknown) =>

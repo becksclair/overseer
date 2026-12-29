@@ -1732,6 +1732,7 @@ const forOwner = {
     empty: "Nothing was found: ",
     unknown: "Not certain: ",
     failed: "This could not be finished",
+    partFailed: "A part of it failed.",
     uncertain: "Still open: ",
     action: ({ plugin, tool }: WorkerAction) =>
       `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`,
@@ -1772,6 +1773,7 @@ const forOwner = {
     empty: "No se ha encontrado nada: ",
     unknown: "No es seguro: ",
     failed: "Esto no se ha podido terminar",
+    partFailed: "Una parte ha fallado.",
     uncertain: "Queda abierto: ",
     action: ({ plugin, tool }: WorkerAction) =>
       `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`,
@@ -1851,6 +1853,10 @@ export function begunActions(
 /** A draft that the job left, for the owner. The app shows what it says. */
 export const draftLeft = (draft: LeftDraft, locale: VoiceLocale = "en") =>
   forOwner[locale].draft(draft);
+
+/** That something in a job went wrong, for the owner, with what is known of it. */
+export const partFailed = ({ error }: WorkerResult, locale: VoiceLocale = "en") =>
+  [forOwner[locale].partFailed, error].filter(Boolean).join(" ");
 
 /** What the job was to do and did not, for the owner. */
 export const stillToDo = ({ undone }: WorkerResult, locale: VoiceLocale = "en") =>

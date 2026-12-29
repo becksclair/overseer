@@ -2172,6 +2172,8 @@ function alone(isHeld = false, opens = true) {
     /** What is read of it once that call is over, and whether it still goes on. */
     read: { standing: "heard", asksThem: false } as Heard,
     isUp: false,
+    /** Since when it can neither be told anything nor be followed. */
+    downSince: undefined as number | undefined,
   };
   let turn: { commandId: string; context: OperatorDispatchContext } | undefined;
   const aborted: string[] = [];
@@ -2211,9 +2213,11 @@ function alone(isHeld = false, opens = true) {
     tellCall(_work, hasIt, found) {
       onCall.heard = () => found("phone");
       if (onCall.isGiven) hasIt();
-      return onCall.isGiven;
+      return onCall.isGiven ? ["phone"] : [];
     },
-    readHeard: () => (onCall.isUp ? undefined : Promise.resolve(onCall.read)),
+    reachedAt: () => onCall.downSince ?? Date.now(),
+    readHeard: (_work, _call, isLost) =>
+      onCall.isUp && !isLost ? undefined : Promise.resolve(onCall.read),
     whenFree,
     onAbort() {},
     stopWaitMs: 0,
@@ -2545,6 +2549,57 @@ describe("one turn, without a daemon", () => {
     posts.heldUp(() => true);
     expect(settled).toEqual(["alert"]);
   });
+
+  test("a call out of reach has it for as long as any other work waits, also with a card", async () => {
+    using clock = stoppedClock();
+    const { posts, ends, mayWrite, onCall, settled } = alone();
+    mayWrite("wait");
+    onCall.isGiven = true;
+    ends();
+    // Right before it would be looked at again.
+    await clock.pass(TWO_MINUTES - 1);
+    onCall.downSince = Date.now();
+    await clock.pass(TWO_MINUTES - 1);
+    posts.heldUp(() => true);
+    expect(settled).toEqual([]);
+    await clock.pass(1);
+    expect(settled).toEqual(["alert"]);
+  });
+
+  test("a call that is back in reach goes on having it", async () => {
+    using clock = stoppedClock();
+    const { posts, ends, mayWrite, onCall, settled } = alone();
+    mayWrite("wait");
+    onCall.isGiven = true;
+    ends();
+    onCall.downSince = Date.now();
+    await clock.pass(TWO_MINUTES - 1);
+    onCall.downSince = undefined;
+    await clock.pass(3 * TWO_MINUTES);
+    expect(settled).toEqual([]);
+    posts.close();
+  });
+
+  test.each([
+    ["heard", ["told"]],
+    ["open", ["alert"]],
+  ] as const)(
+    "what a call found told is read once that call is out of reach for too long: %s",
+    async (standing, expected) => {
+      using clock = stoppedClock();
+      const { ends, mayWrite, onCall, settled } = alone();
+      mayWrite("wait");
+      Object.assign(onCall, { isGiven: true, isUp: true, read: { standing, asksThem: false } });
+      ends();
+      onCall.heard();
+      await clock.pass(2 * TWO_MINUTES);
+      onCall.downSince = Date.now();
+      await clock.pass(TWO_MINUTES - 1);
+      expect(settled).toEqual([]);
+      await clock.pass(2);
+      expect(settled).toEqual([...expected]);
+    },
+  );
 
   test("goes out as it is if a call no longer has it to say", async () => {
     using clock = stoppedClock();

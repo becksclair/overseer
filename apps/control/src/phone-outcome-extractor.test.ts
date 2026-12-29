@@ -48,6 +48,8 @@ const baseContext: PhoneOutcomeExtractionContext = {
   observedAt: "2026-12-19T10:00:00.000Z",
   phoneSessionId: "phone-session-1",
 };
+/** Reads Spanish, whatever the call was in. */
+const spanishOwner = { ...baseContext, ownerLocale: "es-ES" } as const;
 
 const extract = (
   text: string,
@@ -114,7 +116,7 @@ describe("extractSpeakerAttributedOutcome", () => {
         "La cita es el jueves 26 de agosto de 2027 a las " + time + ".",
         "El código es RM-8841.",
       ),
-    ).toMatchObject({ classification: "confirmed", etaOrTime: "a las " + expected });
+    ).toMatchObject({ classification: "confirmed", etaOrTime: expected });
   });
   test("a split code survives across adjacent venue turns", () => {
     expect(
@@ -136,7 +138,7 @@ describe("extractSpeakerAttributedOutcome", () => {
       ),
     ).toMatchObject({
       classification: "confirmed",
-      etaOrTime: "a las 11:00",
+      etaOrTime: "11:00",
       confirmationReference: "RM-8814",
     });
   });
@@ -173,7 +175,7 @@ describe("extractSpeakerAttributedOutcome", () => {
       classification: "confirmed",
       confirmationReference: "RM-8841",
       date: "el jueves 26 de agosto de 2027",
-      etaOrTime: "a las 10:00",
+      etaOrTime: "10:00",
     });
     expect(
       appointmentCall(
@@ -182,14 +184,14 @@ describe("extractSpeakerAttributedOutcome", () => {
     ).toMatchObject({
       classification: "confirmed",
       date: "el jueves 26 de agosto de 2027",
-      etaOrTime: "a las 10:00",
+      etaOrTime: "10:00",
       confirmationReference: "RM-8841",
     });
     expect(appointmentCall(ticket, date, code)).toMatchObject({
       classification: "confirmed",
       confirmationReference: "RM-8841",
       date: "el jueves 26 de agosto",
-      etaOrTime: "a las 10:00",
+      etaOrTime: "10:00",
     });
   });
   test("ticket identity and a callback window do not answer a price and pickup question", () => {
@@ -705,7 +707,7 @@ describe("restaurant price enquiries", () => {
       lines.map((line) => turn("UserTurnFinal", line)),
       true,
       {
-        ...baseContext,
+        ...spanishOwner,
         goal,
         mandate: noticeMandate,
         review: {
@@ -747,7 +749,7 @@ describe("restaurant price enquiries", () => {
       lines.map((text) => turn("UserTurnFinal", text)),
       true,
       {
-        ...baseContext,
+        ...spanishOwner,
         goal,
         mandate: noticeMandate,
         review: {
@@ -775,7 +777,7 @@ describe("restaurant price enquiries", () => {
           turn("UserTurnFinal", "Un momento."),
         ],
         true,
-        { ...baseContext, goal, mandate: noticeMandate },
+        { ...spanishOwner, goal, mandate: noticeMandate },
       ).price,
     ).toBeUndefined();
   });
@@ -793,7 +795,7 @@ describe("price corrections", () => {
   const goal = "Pregunta cuánto cuesta una paella para dos.";
   const read = (...events: EventEnvelope[]) =>
     extractSpeakerAttributedOutcome(events, true, {
-      ...baseContext,
+      ...spanishOwner,
       goal,
       mandate: priceMandate,
       review: {
@@ -817,7 +819,7 @@ describe("price corrections", () => {
         ],
         true,
         {
-          ...baseContext,
+          ...spanishOwner,
           goal,
           mandate: priceMandate,
           review: {
@@ -832,7 +834,7 @@ describe("price corrections", () => {
       [first, turn("UserTurnFinal", "No son veintidós euros, me he equivocado.")],
       true,
       {
-        ...baseContext,
+        ...spanishOwner,
         goal,
         mandate: priceMandate,
         review: { verdict: "open", evidence: 1, price: null },
@@ -864,7 +866,7 @@ describe("price corrections", () => {
         ],
         true,
         {
-          ...baseContext,
+          ...spanishOwner,
           goal: request,
           mandate: noticeMandate,
           review: {
@@ -901,7 +903,7 @@ describe("price corrections", () => {
         ],
         true,
         {
-          ...baseContext,
+          ...spanishOwner,
           goal,
           mandate: priceMandate,
           review: { verdict: "answered", evidence: 0, conditions: { minimum: null } },
@@ -945,7 +947,7 @@ test("the shop can volunteer a spoken pickup window even while explaining early 
   const goal = "Averigua la hora de recogida de la bici hoy.";
   const pickup = (text: string) =>
     extractSpeakerAttributedOutcome([turn("UserTurnFinal", text)], true, {
-      ...baseContext,
+      ...spanishOwner,
       goal,
       mandate: { action: "information", requested: ["etaOrTime"] },
     });
@@ -970,7 +972,7 @@ test("transcription spacing on the reviewed minimum preserves the total for two"
     [turn("UserTurnFinal", text), turn("UserTurnFinal", "Con dos horas de antelación.")],
     true,
     {
-      ...baseContext,
+      ...spanishOwner,
       goal: "Marisco para dos",
       mandate: noticeMandate,
       review: {
@@ -990,7 +992,7 @@ test("transcription spacing on the reviewed minimum preserves the total for two"
 
 test("a decimal correction keeps the established currency without requiring a spoken recap", () => {
   const request = {
-    ...baseContext,
+    ...spanishOwner,
     mandate: noticeMandate,
     review: {
       verdict: "answered" as const,
@@ -1078,7 +1080,7 @@ test("currency from the requested dish cannot price a different dish", () => {
       ],
       true,
       {
-        ...baseContext,
+        ...spanishOwner,
         goal,
         mandate: priceMandate,
         review: {
@@ -1109,7 +1111,7 @@ test("review grounds bookings and changed terms in the actual venue turn", () =>
     turn("UserTurnFinal", "Queda en firme para mañana a las ocho."),
   ];
   const ctx = {
-    ...baseContext,
+    ...spanishOwner,
     mandate: { action: "transaction" as const },
     goal: "Reserva una mesa para dos mañana a las ocho.",
   };
@@ -1145,7 +1147,7 @@ test("only grounded model decisions classify a callback, decline and voicemail",
     ["Please leave a message after the tone.", "unanswered"],
   ] as const) {
     const result = extractSpeakerAttributedOutcome([turn("UserTurnFinal", line)], true, {
-      ...baseContext,
+      ...spanishOwner,
       review: {
         verdict:
           classification === "pending_callback"
@@ -1158,7 +1160,7 @@ test("only grounded model decisions classify a callback, decline and voicemail",
     });
     expect(
       extractSpeakerAttributedOutcome([turn("UserTurnFinal", line)], true, {
-        ...baseContext,
+        ...spanishOwner,
         review: null,
       }).classification,
     ).toBe("uncertain");
@@ -1222,7 +1224,7 @@ test("the semantic answer survives negated instructions and unrelated negatives"
       ],
       true,
       {
-        ...baseContext,
+        ...spanishOwner,
         goal,
         mandate: { action: "information" },
         review: { verdict: "answered", evidence: 0 },
@@ -1241,7 +1243,7 @@ test("the semantic answer survives negated instructions and unrelated negatives"
       [turn("UserTurnFinal", "Sale a veintidós euros por persona, mínimo dos.")],
       true,
       {
-        ...baseContext,
+        ...spanishOwner,
         goal,
         mandate: priceMandate,
         review: {
@@ -1265,7 +1267,7 @@ test.each([16, 22, 18])(
     const offers = quoteCandidates([{ speaker: "venue", text }]);
     expect(offers).toHaveLength(2);
     const context: PhoneOutcomeExtractionContext = {
-      ...baseContext,
+      ...spanishOwner,
       goal: "¿A cómo sale la de marisco para dos?",
       mandate: { ...priceMandate, requested: ["price", "minimum", "notice"] },
     };
@@ -1296,7 +1298,7 @@ test.each([16, 22, 18])(
 );
 test("a callback resolves only the missing terms of the same offer", () => {
   const context: PhoneOutcomeExtractionContext = {
-    ...baseContext,
+    ...spanishOwner,
     goal: "Marisco para dos",
     mandate: { ...priceMandate, requested: ["price", "minimum", "notice"] },
   };
@@ -1350,7 +1352,7 @@ test("the corrected offer retains its next sentence about notice", () => {
     lines.map((text) => turn("UserTurnFinal", text)),
     true,
     {
-      ...baseContext,
+      ...spanishOwner,
       goal: "Marisco para dos",
       mandate: noticeMandate,
       review: { verdict: "answered", evidence: 2, price: prices.at(-1) },
@@ -1374,7 +1376,7 @@ test.each([
   expect(options).toContainEqual({ turn: 0, kind: "notice", value });
   const extractNotice = (notice: string) =>
     extractSpeakerAttributedOutcome([turn("UserTurnFinal", text)], true, {
-      ...baseContext,
+      ...spanishOwner,
       goal: "¿Con cuánto tiempo?",
       mandate: { action: "information", requested: ["price", "notice", "minimum"], partySize: 2 },
       review: {
@@ -1400,7 +1402,7 @@ test("the spoken total supplies the currency for the unit price in the same quot
   const offers = quoteCandidates([{ speaker: "venue", text }]);
   expect(offers.map((o) => o.value)).toEqual(["42 euros", "21 euros por persona"]);
   const result = extractSpeakerAttributedOutcome([turn("UserTurnFinal", text)], true, {
-    ...baseContext,
+    ...spanishOwner,
     goal: "Marisco para dos",
     mandate: noticeMandate,
     review: {
@@ -1422,12 +1424,49 @@ const assess = (
   language: "es-ES" | "en" = "es-ES",
 ) =>
   extractSpeakerAttributedOutcome([turn("UserTurnFinal", text)], true, {
-    ...baseContext,
+    ...spanishOwner,
     goal: "Cuánto cuesta la de marisco para dos",
     language,
+    ownerLocale: language,
     mandate: priceMandate,
     review: { verdict: "answered", evidence: 0, price, priceBasis },
   });
+
+test("an English owner reads a Spanish quote in English around the venue's words", () => {
+  const context = {
+    ...baseContext,
+    goal: "Pregunta cuánto cuesta una paella para dos.",
+    language: "es-ES",
+    mandate: {
+      action: "information",
+      partySize: 2,
+      requested: ["price", "minimum", "notice"],
+    },
+    review: {
+      verdict: "answered",
+      evidence: 0,
+      price: { turn: 0, value: "22 euros por persona" },
+    },
+  } satisfies PhoneOutcomeExtractionContext;
+  const heard = [turn("UserTurnFinal", "Son 22 euros por persona.")];
+  const read = (ownerLocale: "en" | "es-ES") => {
+    const { openQuestion, missingAnswers } = extractSpeakerAttributedOutcome(heard, true, {
+      ...context,
+      ownerLocale,
+    });
+    return { openQuestion, missingAnswers };
+  };
+  // The next call is given the same labels, whoever the owner is.
+  const missingAnswers = ["minimum", "advance notice"];
+  expect(read("en")).toEqual({
+    openQuestion: "Still missing: minimum and advance notice",
+    missingAnswers,
+  });
+  expect(read("es-ES")).toEqual({
+    openQuestion: "Falta confirmar el mínimo y la antelación",
+    missingAnswers,
+  });
+});
 
 describe("venue quote selection", () => {
   test.each([
@@ -1501,7 +1540,7 @@ test("spoken veintiún and lead time survive a run-on offer for another day", ()
   };
   expect(conditionCandidates(turns, true, true)).toContainEqual(notice);
   const result = extractSpeakerAttributedOutcome([turn("UserTurnFinal", text)], true, {
-    ...baseContext,
+    ...spanishOwner,
     goal: "Cuánto cuesta para dos y con cuánto aviso",
     mandate: noticeMandate,
     review: { verdict: "answered", evidence: 0, price, priceBasis: "each", conditions: { notice } },
@@ -1534,7 +1573,7 @@ test.each([
     [turn("UserTurnFinal", "Son 23 euros por persona. " + minimum)],
     true,
     {
-      ...baseContext,
+      ...spanishOwner,
       goal: "¿Cuánto cuesta para dos?",
       language: "es-ES",
       mandate: priceMandate,
@@ -1575,7 +1614,7 @@ describe("a venue correction with currency in the readback", () => {
     conditions: { notice: { turn: 2, value: "y hay que pedirla con cinco horas de margen" } },
   };
   const ctx = {
-    ...baseContext,
+    ...spanishOwner,
     goal: "Cuánto cuesta para dos y con cuánto aviso",
     mandate: noticeMandate,
     review,
@@ -1667,7 +1706,7 @@ test.each(["answered", "partial"] as const)(
       ],
       true,
       {
-        ...baseContext,
+        ...spanishOwner,
         language: "es-ES",
         mandate: noticeMandate,
         review: {
@@ -1688,7 +1727,7 @@ test.each(["answered", "partial"] as const)(
 
 test("a missing lead time does not reopen a previously confirmed group price", () => {
   const result = extractSpeakerAttributedOutcome([turn("UserTurnFinal", "Lo consulto.")], true, {
-    ...baseContext,
+    ...spanishOwner,
     language: "es-ES",
     mandate: noticeMandate,
     previousTerms: { price: "58 euros" },

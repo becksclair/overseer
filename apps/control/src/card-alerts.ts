@@ -8,8 +8,8 @@ import {
   type PhoneInboxItem,
   type VoiceLocale,
 } from "@overseer/protocol";
+import { cardLanguage } from "./card-language.ts";
 import {
-  cardLanguage,
   HOW_TO_ANSWER,
   messageWaits,
   ownTitle,
@@ -555,7 +555,7 @@ export class CardAlerts {
     const request = task && ledger.taskDispatchForCommand(task.commandId)?.instruction.trim();
     const isWhole = isShared(card);
     const language = cardLanguage(ledger, sessionId);
-    saveJobItem(ledger.phoneErrands, {
+    saveJobItem(ledger, {
       sessionId,
       dedupeKey: cardItemKey(card),
       title: (isWhole && request) || YOUR_REQUEST[language],
