@@ -970,6 +970,7 @@ describe("multi-source pre-call research and zero approval friction", () => {
     });
     const binding = orchestrator.bindOwnerTool({
       sessionId: "owner-session",
+      taskId: "task-1",
       isCurrent: () => true,
       getPolicyContext: () => ({ trustTier: "owner" }),
     });
@@ -1000,6 +1001,8 @@ describe("multi-source pre-call research and zero approval friction", () => {
     const data = (result as { data: { errandId: string; commandId?: string } }).data;
     expect(data.errandId).toMatch(/^errand_/);
     expect(data.commandId).toBe("cmd-1");
+    // What asked for it is kept with it, so that it stands with that request.
+    expect(orchestrator.getErrand(data.errandId)?.brief?.originatingTaskId).toBe("task-1");
     expect(control.placeCalls).toEqual([KEBAB_NUMBER]);
     const pending = orchestrator.pendingCalls();
     expect(pending).toHaveLength(1);

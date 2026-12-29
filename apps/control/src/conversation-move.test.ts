@@ -782,6 +782,7 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
           `http://127.0.0.1:${service.port}/v1/settings/phone-line?pairing=1`,
         );
         expect(response.status).toBe(200);
+        expect(ledger.requests.open()).toEqual([]);
       } finally {
         client.close();
       }
@@ -789,6 +790,13 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
       await service.close();
       ledger.close();
     }
+
+    // Once a later start moves it, what was asked for meanwhile is on the list too.
+    rmSync(backup, { recursive: true });
+    using(path, ({ conversationMove, requests }) => {
+      expect(conversationMove.error).toBeUndefined();
+      expect(requests.of({ kind: "task", id: "task-note", sessionId: "request" })).toHaveLength(1);
+    });
   });
 
   test("a move that fails leaves the old ledger working", () => {

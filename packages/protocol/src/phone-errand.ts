@@ -231,6 +231,8 @@ export const phoneErrandBriefSnapshotSchema = z
     mandate: phoneErrandMandateSchema.optional(),
     planDigest: z.string().length(64).optional(),
     originatingGeneration: z.number().int().positive().optional(),
+    /** The request of the owner that it was placed for. */
+    originatingTaskId: boundedSafeString(160).optional(),
     checkStatusFirst: z.boolean().optional(),
     /** What the calls so far may have left standing at the venue. `possible` includes unreviewed calls. */
     earlierCommitment: z.enum(["none", "possible", "made"]).optional(),

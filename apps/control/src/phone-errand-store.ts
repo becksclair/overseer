@@ -42,6 +42,7 @@ import { ledgerHint } from "./ledger-hint.ts";
 import type { OutboundCallOutcome } from "./outbound-errand.ts";
 import { migratePhoneAuthThrottle } from "./phone-auth-throttle.ts";
 import { normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
+import { noteWork } from "./requests.ts";
 
 export type CallbackMatchMode = "none" | "single_exact" | "ambiguous_multiple" | "no_number_match";
 
@@ -839,6 +840,8 @@ export class PhoneErrandStore {
         validated.completedAt ?? null,
       );
 
+    if (!validated.brief?.rehearsal)
+      noteWork(this.#database, { kind: "errand", id: validated.errandId });
     this.#errandChanged(validated.originatingSessionId, validated.errandId);
     return validated;
   }

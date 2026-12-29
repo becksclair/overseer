@@ -1,5 +1,6 @@
 import type { CodingQuestion } from "@overseer/t3-operator";
 import type { Database } from "bun:sqlite";
+import { awaitCodingEnd, awaited, awaitsCodingEnd } from "./coding-ends.ts";
 import { itemAlert } from "./job-alerts.ts";
 import { saveJobItem } from "./job-items.ts";
 import { inOneTransaction } from "./leg-reads.ts";
@@ -126,8 +127,6 @@ type StartedJob = {
   thread_generation: number;
 };
 
-/** The owner has to hear once of the end, so a row waits for it from when the worker is instructed. */
-const awaited = (jobId: string) => `coding:${jobId}`;
 /** The ID of a run holds that of its thread, which can be longer than a key may be. */
 const endedKey = (jobId: string, runId: string) =>
   `${awaited(jobId)}:${new Bun.CryptoHasher("sha256").update(runId).digest("hex")}`;
@@ -150,19 +149,6 @@ export function codingResultSources(database: Database, sessionId: string, dedup
   const thread = codingThreadOf(database, dedupeKey);
   return thread ? codingWorkSources(database, sessionId, thread) : undefined;
 }
-
-export function awaitCodingEnd(
-  database: Database,
-  job: Pick<StartedJob, "job_id" | "session_id">,
-): void {
-  database.run(
-    "INSERT OR IGNORE INTO job_alerts (task_id, session_id, created_at) VALUES (?, ?, ?)",
-    [awaited(job.job_id), job.session_id, new Date().toISOString()],
-  );
-}
-
-export const awaitsCodingEnd = (database: Database, jobId: string): boolean =>
-  database.query("SELECT 1 FROM job_alerts WHERE task_id = ?").get(awaited(jobId)) !== null;
 
 /** What a watch tells of a run that is over. */
 const RUN_ENDS = ["completed", "failed", "stopped"];

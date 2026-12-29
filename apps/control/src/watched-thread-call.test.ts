@@ -5,7 +5,8 @@ import { conversation } from "./spoken-conversation-fixture.ts";
 import { T3WatchNews } from "./t3-watch-news.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import { WatchRulesBroker } from "./watch-rules.ts";
-import { awaitCodingEnd, saveCodingEnd } from "./worker-jobs.ts";
+import { awaitCodingEnd } from "./coding-ends.ts";
+import { saveCodingEnd } from "./worker-jobs.ts";
 
 const LOOK_MS = 5_000;
 /** Delegated threads have long IDs. */

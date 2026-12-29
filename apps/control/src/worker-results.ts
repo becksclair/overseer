@@ -26,6 +26,7 @@ import { RUNS_NOW } from "./ended-work.ts";
 import { quotedLabel } from "./prompts/en.ts";
 import { HAND_OVER_FIELD } from "./purchase-order.ts";
 import { helperWorkSources, parseSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
+import { parseUses, type UseOutcome, type WorkerPlace, type WorkerUse } from "./worker-uses.ts";
 
 export const REPORT_RESULT_TOOL_NAME = "report_result" as const;
 
@@ -114,22 +115,6 @@ export const workerReportSchema = z
 export type WorkerReport = z.infer<typeof workerReportSchema>;
 
 export const WORKER_REPORT_RULE = `Your sources stay with you. The main Brain sees only what you file with ${REPORT_RESULT_TOOL_NAME}, so call it once for each new job, and again if a correction changes your answer. What you file reaches it at once, also while you go on. A message that you send can wait long for the owner to approve it on a card, and whatever you have found and not filed by then waits with it. So if the job asks for more than the message, file the rest before you send it, and once you know what came of the message, file all of it again. A source still preparing the answer is unfinished work, even if it returned no rows. File unknown with lookAgain for the outstanding read instead of giving up or polling in a loop. A read-only worker will check for you, also after the call. Decide when and for how long from the source and what the owner needs. File that before waiting on a card. Then end with one short line of text. When a follow-up only asks for a detail, answer it in text and leave the filed result as it is. Overseer adds its own record of what the owner was asked on an approval card and answered, so leave cards out of your account.`;
-
-/** A source that a worker's tools go to. The notes are files too, but the owner's own. */
-export type WorkerPlace = "files" | "notes" | { plugin: string };
-/** What came of a call to a source. A closed place is one that no worker can open. */
-export type UseOutcome = "worked" | "failed" | "closed";
-const workerUsesSchema = z.array(
-  z.strictObject({
-    place: z.union([z.enum(["files", "notes"]), z.strictObject({ plugin: z.string() })]),
-    /** Whether a call to it brought an answer, and whether one was refused or failed. */
-    worked: z.boolean(),
-    failed: z.boolean(),
-    /** Whether one of those that failed asked for a place that is closed to workers. */
-    closed: z.boolean().optional(),
-  }),
-);
-type WorkerUse = z.infer<typeof workerUsesSchema>[number];
 
 /** What a finished run says. Only code sets `failed` and `cancelled`. */
 export type WorkerOutcome = WorkerReport["outcome"] | "unfiled" | "failed" | "cancelled";
@@ -233,12 +218,6 @@ export type WorkerRunTiers = {
   /** What the provider last said it used. Codex can report `default` for a priority request. */
   reportedTier: string | null;
 };
-
-/** Undefined if nobody recorded any, as in a run of an earlier version. */
-function parseUses(used: string | null): WorkerUse[] | undefined {
-  if (used === null) return;
-  return workerUsesSchema.safeParse(JSON.parse(used)).data;
-}
 
 const findUse = (uses: readonly WorkerUse[], place: WorkerPlace) =>
   uses.find((use) => Bun.deepEquals(use.place, place));

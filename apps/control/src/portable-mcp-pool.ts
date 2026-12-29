@@ -578,6 +578,15 @@ export type PurchaseLook = PortableMcpCallAuthorization & {
   joins: () => void;
 };
 
+/** A draft in an app, by the fields with which its connector recognises it. */
+export type PluginDraft = { key: string; id: string };
+
+function draftOf({ plugin, server }: PortableMcpServerId, subject: string[]): PluginDraft {
+  const [, ...fields] = subject;
+  const id = fields.length === 1 ? fields[0]! : JSON.stringify(fields);
+  return { key: fingerprint([plugin, server, ...subject]), id };
+}
+
 export type PortableMcpCallOutcome = {
   trust: "untrusted";
   data: unknown;
@@ -1299,8 +1308,10 @@ export class PortableMcpPool {
       /** Return an embedded file. Off by default so its bytes never reach a model. */
       includeFile?: boolean;
       includeResources?: boolean;
-      /** A connector identified a pending draft, or its send/cancel tool took it up. */
-      onDraft?: (key: string, state: "saved" | "requested") => void;
+      /** A connector identified a pending draft, or its send/cancel tool took it up or ended it. */
+      onDraft?: (draft: PluginDraft, state: "saved" | "requested" | "gone") => void;
+      /** What it says, as a card would show it. Follows "saved" if it could be read. */
+      onDraftRead?: (draft: PluginDraft, message: OutgoingMessage) => void;
       /** Files an argument may name by reference. Only the server receives their bytes. */
       files?: readonly HandedFile[];
       /** Whether the job that this call belongs to was stopped, so that it may begin nothing more. */
@@ -1337,6 +1348,20 @@ export class PortableMcpPool {
       ...outgoingMessage(shown["_meta"], args[review.digest]),
       subject: subjectOf(id.server, review, args),
     };
+  }
+
+  /** What a draft says, without its files. */
+  async #savedMessage(
+    id: PortableMcpServerId,
+    conn: PooledConnection,
+    send: Tool,
+    saved: Record<string, unknown>,
+    limits: CallLimits,
+  ): Promise<OutgoingMessage | undefined> {
+    const review = sendReviewOf(send["_meta"]);
+    if (!review || "instead" in review) return;
+    const shown = await this.#readReview(id, conn, review, saved, limits);
+    return outgoingMessage(shown["_meta"], saved[review.digest]).message;
   }
 
   /** Reads what a card is about, through the read-only tool its plugin names for that. */
@@ -1446,10 +1471,10 @@ export class PortableMcpPool {
 
     // A send card takes over from the saved label once review succeeds. A cancellation
     // can need approval too, but the draft stays saved until the cancellation goes out.
-    const takeDraft = () => {
+    const noteDraft = (state: "requested" | "gone") => {
       if (!options.onDraft) return;
       const subject = draftSubject(rawTool["_meta"], args.sent);
-      if (subject) options.onDraft(fingerprint([id.plugin, id.server, ...subject]), "requested");
+      if (subject) options.onDraft(draftOf(id, subject), state);
     };
     const otherHints = hintsWithoutSending(rawTool["_meta"], args.sent);
     const tool = otherHints
@@ -1505,7 +1530,7 @@ export class PortableMcpPool {
         // The owner may take minutes to answer, and the approved call needs this connection.
         allowed = await this.#use(conn, "cards", async () => {
           card = await readCard(conn);
-          if (asksToSend) takeDraft();
+          if (asksToSend) noteDraft("requested");
           const cleanup =
             card.reviewed && !options.readOnlyOnly ? cancelledDraft(rawTool, args.sent) : undefined;
           let withdrawn = false;
@@ -1561,6 +1586,7 @@ export class PortableMcpPool {
                 limitMs,
                 {},
               );
+              if (!cancelled.isError) noteDraft("gone");
               draftStatus = cancelled.isError
                 ? "Overseer could not cancel the draft in the app."
                 : "Overseer automatically cancelled the draft when the card was withdrawn, without an owner decision.";
@@ -1698,7 +1724,7 @@ export class PortableMcpPool {
     const signal = card.reviewed ? undefined : options.signal;
     const timeoutMs = card.reviewed ? MAX_CALL_TIMEOUT_MS : limitMs;
     const started = performance.now();
-    if (!asksToSend) takeDraft();
+    if (!asksToSend) noteDraft("requested");
     cameTo = "unknown";
     const owner = isAsked ? "The owner asked for this message" : "The owner approved this message";
     const noRetry = "Do not retry on your own.";
@@ -1735,6 +1761,7 @@ export class PortableMcpPool {
         throw new PortableMcpError(unreadable("It did not match the declared output schema."));
       }
       cameTo = result.isError ? "refused" : "done";
+      if (!result.isError) noteDraft("gone");
       const said = extractToolText(result as { content?: unknown[]; structuredContent?: unknown });
       // The review tool's own answer says that the owner is looking at the message.
       const unseen =
@@ -1763,7 +1790,17 @@ export class PortableMcpPool {
         for (const send of conn.rawTools.values()) {
           const subject = draftSubject(send["_meta"], saved);
           if (!subject) continue;
-          options.onDraft(fingerprint([id.plugin, id.server, ...subject]), "saved");
+          const draft = draftOf(id, subject);
+          options.onDraft(draft, "saved");
+          if (options.onDraftRead) {
+            const values = saved as Record<string, unknown>;
+            const limits = { signal, isStopped: options.isStopped };
+            // It is saved all the same if it cannot be read.
+            const read = await this.#savedMessage(id, conn, send, values, limits).catch(
+              () => undefined,
+            );
+            if (read) options.onDraftRead(draft, read);
+          }
           break;
         }
       }

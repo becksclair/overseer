@@ -2208,6 +2208,17 @@ test.each(["first instruction", "follow-up"])(
   },
 );
 
+test("a coding job is listed with the request that started it, once it has its task", async () => {
+  using local = fixture();
+  runningRequest(local);
+  const lane = await local.lane();
+  const tools = lane.bind(local.scope(), () => true)!;
+  const listed = () => local.ledger.requests.open().map(({ work }) => work.map(({ kind }) => kind));
+  expect(listed()).toEqual([["task"]]);
+  await tools.invoke("delegate_coding", { task: "Fix it" }, call("start"));
+  expect(listed()).toEqual([["task", "coding"]]);
+});
+
 test("a Cancel leaves an instruction of another request to be sent again", async () => {
   using local = fixture();
   local.fail.send = "ambiguous";

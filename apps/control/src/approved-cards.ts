@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import type { OwnerCard } from "./plugin-approvals.ts";
+import { noteWork } from "./requests.ts";
 import { tableExists } from "./main-conversation.ts";
 
 type CardRow = {
@@ -144,6 +145,7 @@ export class ApprovedCardStore {
         toldJson(card),
         card.toldOnCall ? JSON.stringify(card.toldOnCall) : null,
       );
+    noteWork(this.database, { kind: "card", id: card.approvalId });
   }
 
   /** Does nothing for a card that a Reset or a deletion has taken since. */

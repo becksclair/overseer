@@ -16,14 +16,14 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { refreshOpenPointers } from "./context-pointer-sources.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { Ledger } from "./ledger.ts";
+import { awaitCodingEnd, awaitsCodingEnd } from "./coding-ends.ts";
 import { ledgerHint } from "./ledger-hint.ts";
 import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
 import { isPrivateWork, linkWork, settleDelivery } from "./main-conversation.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
+import { noteWork } from "./requests.ts";
 import { codingTask } from "./purchase.ts";
 import {
-  awaitCodingEnd,
-  awaitsCodingEnd,
   dropPendingSend,
   forgetCodingEnd,
   closeCodingQuestions,
@@ -402,6 +402,7 @@ export function createCodingWorkerLane(options: {
                 // An earlier stop is not about this.
                 stop_id: null,
               });
+              noteWork(database, { kind: "coding", id: job.job_id });
             });
         }),
       );

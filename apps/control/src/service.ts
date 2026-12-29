@@ -412,6 +412,7 @@ import { handleConversationRoute, matchConversationRoute } from "./conversation-
 import { isPhoneLineSession } from "./conversation-move.ts";
 import { readableConversation } from "./main-conversation.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
+import { noteMade } from "./requests.ts";
 import { type LiveCall, restartEndsWork } from "./restart-loss.ts";
 import {
   parseOptionalCallerNumber,
@@ -439,7 +440,7 @@ import {
   type VoiceCallEndRequest,
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
-import { stillHolds, type WorkDone, watchForDone } from "./done-so-far.ts";
+import { idOf, stillHolds, type WorkDone, watchForDone } from "./done-so-far.ts";
 import { changeReminder, deleteReminderTool, reminderChangeTools } from "./reminder-changes.ts";
 import type { OwnCallOutcome, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 import {
@@ -8864,6 +8865,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         options.outboundErrandTool
           ? options.outboundErrandTool({
               sessionId,
+              taskId: expected.taskId,
               isCurrent,
               progress,
               refusedOnCard: (details, signal) =>
@@ -9362,19 +9364,25 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const told = result.catch((error: unknown) => {
           throw isPortable(name) ? error : brokenOff(name, error);
         });
-        if (!whatWasDone || !options.onWorkDone) return told;
+        if (!whatWasDone) return told;
         return told.then((outcome) => {
           try {
             const what = whatWasDone(outcome);
             const { taskId } = expected;
-            if (what)
-              options.onWorkDone!({
-                sessionId,
-                taskId,
-                commandId: dispatchId,
-                what,
-                stillHolds: () => stillHolds(records, what),
-              });
+            if (!what) return outcome;
+            options.onWorkDone?.({
+              sessionId,
+              taskId,
+              commandId: dispatchId,
+              what,
+              stillHolds: () => stillHolds(records, what),
+            });
+            if (what.kind !== "thread" && what.did !== "refused" && what.did !== "deleted")
+              noteMade(
+                ledger.database,
+                { kind: "task", id: taskId, sessionId },
+                { kind: what.kind, id: idOf(what) },
+              );
           } catch (error) {
             // It is done all the same, and the request still gets its outcome.
             options.onError?.(error);

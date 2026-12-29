@@ -15,7 +15,7 @@ import {
   type CodeModeTool,
 } from "@overseer/brain-operator/codemode";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
-import { joinSources } from "@overseer/protocol";
+import { joinSources, type OutgoingMessage } from "@overseer/protocol";
 import { pluginSources } from "./source-labels.ts";
 import { z } from "zod";
 import type { BrainSubagentStore, UnansweredCard } from "./brain-subagent-store.ts";
@@ -29,6 +29,7 @@ import type {
   AllowedCallOutcome,
   CardToAnswer,
   OwnerAnswer,
+  PluginDraft,
   PortableMcpCallAuthorization,
   PortableMcpPool,
 } from "./portable-mcp-pool.ts";
@@ -51,6 +52,9 @@ import {
   waitToLookTool,
   type Reopening,
 } from "./purchase-look.ts";
+
+/** With what it says, once that has been read. */
+export type NotedDraft = { plugin: string; id: string; message?: OutgoingMessage };
 
 const CODEMODE_TOOL_NAME = "codemode";
 const LOAD_SKILL_TOOL_NAME = "load_plugin_skill";
@@ -307,6 +311,8 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   files?: readonly HandedFile[];
   /** Asked as a call to a plugin starts, for who is to hear whether it brought an answer. */
   noteUse?: () => (plugin: string, worked: boolean) => void;
+  /** The same, for whose request a draft in an app was saved, or is no longer there. */
+  noteDraft?: () => (draft: NotedDraft, state: "saved" | "gone") => void;
   draftsChanged?: () => void;
   timeoutMs?: number;
   maxConcurrentWorkers?: number;
@@ -882,7 +888,10 @@ export async function createPluginSubagentRuntime(
 
             called.add(pkg.name);
             let requested: { key: string; number: number } | undefined;
-            function onDraft(key: string, state: "saved" | "requested") {
+            const noteDraft = options.noteDraft?.();
+            function onDraft({ key, id }: PluginDraft, state: "saved" | "requested" | "gone") {
+              if (state !== "requested") noteDraft?.({ plugin: pkg.name, id }, state);
+              if (state === "gone") return;
               const known = drafts.get(key);
               if (state === "saved") {
                 if (!known) drafts.set(key, { number: ++draftNumber, state });
@@ -1054,6 +1063,10 @@ export async function createPluginSubagentRuntime(
                     readOnlyOnly: true,
                   }),
                   onDraft,
+                  ...(noteDraft && {
+                    onDraftRead: ({ id }, message) =>
+                      noteDraft({ plugin: pkg.name, id, message }, "saved"),
+                  }),
                   isStopped,
                   ...(options.files && { files: options.files }),
                 },
