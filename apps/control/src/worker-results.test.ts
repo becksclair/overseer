@@ -302,6 +302,42 @@ function background() {
   return { ...made, turns, next };
 }
 
+/** Looks at a purchase from the unlocked phone line, where `handset` works only during a call. */
+function looksFromLine() {
+  const offered: string[][] = [];
+  const begun: string[][] = [];
+  const made = session(async (_id, _prompt, _turn, tools) => {
+    offered.push(tools!.tools.map(({ name }) => name));
+    await report(tools, answered);
+    return "Looked";
+  });
+  made.phoneOnly("handset");
+  const look = (plugins: string[]) =>
+    Object.assign(async () => true, {
+      taskId: "kiln",
+      mayOpen: () => [],
+      begin: () => (begun.push(plugins), () => {}),
+      joins: () => {},
+    });
+  const phone = made.coordinator.bind({
+    sessionId: SESSION,
+    threadGeneration: 1,
+    sessionChannel: "phone_call",
+    taskId: "kiln",
+    isCurrent: () => true,
+    authorizePluginCall: Object.assign(async () => true, {
+      lookAfter: (_approval: string, plugins: readonly string[]) => look([...plugins]),
+    }),
+  });
+  const starts = (plugins: string[]) =>
+    phone.invoke(
+      "spawn_agent",
+      { task_name: "Look", message: "Look", plugins, look_after_purchase: "approval-1" },
+      { toolCallId: "look" },
+    );
+  return { ...made, starts, offered, begun };
+}
+
 function slot() {
   const sent: AmbientMessage[] = [];
   const slots = new AmbientSlots({
@@ -1449,43 +1485,8 @@ describe("a source still preparing the answer", () => {
   });
 
   describe("a look at a purchase from the unlocked phone line", () => {
-    function line() {
-      const offered: string[][] = [];
-      const begun: string[][] = [];
-      const made = session(async (_id, _prompt, _turn, tools) => {
-        offered.push(tools!.tools.map(({ name }) => name));
-        await report(tools, answered);
-        return "Looked";
-      });
-      made.phoneOnly("handset");
-      const look = (plugins: string[]) =>
-        Object.assign(async () => true, {
-          taskId: "kiln",
-          mayOpen: () => [],
-          begin: () => (begun.push(plugins), () => {}),
-          joins: () => {},
-        });
-      const phone = made.coordinator.bind({
-        sessionId: SESSION,
-        threadGeneration: 1,
-        sessionChannel: "phone_call",
-        taskId: "kiln",
-        isCurrent: () => true,
-        authorizePluginCall: Object.assign(async () => true, {
-          lookAfter: (_approval: string, plugins: readonly string[]) => look([...plugins]),
-        }),
-      });
-      const starts = (plugins: string[]) =>
-        phone.invoke(
-          "spawn_agent",
-          { task_name: "Look", message: "Look", plugins, look_after_purchase: "approval-1" },
-          { toolCallId: "look" },
-        );
-      return { ...made, starts, offered, begun };
-    }
-
     test("goes without a plugin that works only during a call, and reports", async () => {
-      const { starts, offered, begun, coordinator } = line();
+      const { starts, offered, begun, coordinator } = looksFromLine();
       expect(await starts(["handset", "notes"])).toMatchObject({
         kind: "untrusted",
         data: { plugins: ["notes"], pluginsLeftOut: expect.stringContaining("handset") },
@@ -1499,7 +1500,7 @@ describe("a source still preparing the answer", () => {
     });
 
     test("does not begin with nothing but such a plugin", async () => {
-      const { starts, offered, begun } = line();
+      const { starts, offered, begun } = looksFromLine();
       expect(await starts(["handset"])).toMatchObject({
         kind: "denied",
         reason: expect.stringContaining("handset"),

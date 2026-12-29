@@ -273,20 +273,20 @@ const limits = (ledger: Ledger) =>
 const spoken = ({ ledger, sessionId }: { ledger: Ledger; sessionId: string }) =>
   turns(ledger, sessionId).filter(({ text }) => text !== "Done");
 
+const PASSPHRASE = { text: "[REDACTED_PASSPHRASE]", isKept: false, sources: "unknown" };
+const theirs = (text: string) => ({ text, isKept: true, sources: [] });
+const locked = (text: string) => ({ text, isKept: false, sources: "unknown" });
+
+/** Ends the call, and gives what was said on it in the order of their time. */
+async function wordsOf(at: Awaited<ReturnType<typeof incoming>>, count: number) {
+  await at.hang();
+  await until(() => spoken(at).length === count);
+  expect(at.errors).toEqual([]);
+  expect(limits(at.ledger)).toEqual([]);
+  return spoken(at);
+}
+
 describe("the passphrase comes while she speaks", () => {
-  const PASSPHRASE = { text: "[REDACTED_PASSPHRASE]", isKept: false, sources: "unknown" };
-  const theirs = (text: string) => ({ text, isKept: true, sources: [] });
-  const locked = (text: string) => ({ text, isKept: false, sources: "unknown" });
-
-  /** Ends the call, and gives what was said on it in the order of their time. */
-  async function said(at: Awaited<ReturnType<typeof incoming>>, count: number) {
-    await at.hang();
-    await until(() => spoken(at).length === count);
-    expect(at.errors).toEqual([]);
-    expect(limits(at.ledger)).toEqual([]);
-    return spoken(at);
-  }
-
   test("the sentence that she ends after it stays out, and her next one is theirs", async () => {
     const at = await incoming();
     at.says("Who is calling", 500, 1_000);
@@ -295,8 +295,7 @@ describe("the passphrase comes while she speaks", () => {
     at.says(", please?", 1_000, 1_500);
     at.hear("It's me.", 3_000, 3_500);
     at.says("Hello, you.", 6_000, 6_500);
-    const all = await said(at, 4);
-    expect(all).toHaveLength(4);
+    const all = await wordsOf(at, 4);
     expect(all).toEqual(
       expect.arrayContaining([
         PASSPHRASE,
@@ -315,8 +314,7 @@ describe("the passphrase comes while she speaks", () => {
     await at.unlocks();
     at.hear("It's me.", 2_100, 2_500);
     at.says("The tulips are on the balcony.", 3_000, 3_500);
-    const all = await said(at, 4);
-    expect(all).toHaveLength(4);
+    const all = await wordsOf(at, 4);
     expect(all).toEqual(
       expect.arrayContaining([
         PASSPHRASE,
@@ -332,7 +330,7 @@ describe("the passphrase comes while she speaks", () => {
     at.says("Who is calling?", 500, 500);
     at.hear(passphrase, 700, 900);
     await at.unlocks();
-    expect(await said(at, 2)).toEqual(
+    expect(await wordsOf(at, 2)).toEqual(
       expect.arrayContaining([PASSPHRASE, locked("Who is calling?")]),
     );
   });

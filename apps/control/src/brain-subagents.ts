@@ -2419,8 +2419,8 @@ export class BrainSubagentCoordinator {
           if (purchase && input.plugins) {
             // A look goes on after the call and then reports, which no worker with one of these can.
             const callOnly = await this.#loadPhoneCallOnlyPlugins();
-            leftOut = input.plugins.filter((name) => callOnly.has(name));
-            input.plugins = input.plugins.filter((name) => !callOnly.has(name));
+            leftOut = input.plugins.filter((plugin) => callOnly.has(plugin));
+            input.plugins = input.plugins.filter((plugin) => !callOnly.has(plugin));
             if (leftOut.length && !input.plugins.length)
               return noLook(
                 `It needs a plugin that also works after the call, unlike ${leftOut.join(", ")}.`,

@@ -20,7 +20,13 @@ import { openAiCall } from "./runtime-fixture.ts";
 import { openCall, settledTurn } from "./phone-runtime-fixture.ts";
 import { PhoneReadings } from "./phone-readings.ts";
 import { AndroidHandoffs } from "./android-handoffs.ts";
-import { incoming, lineSession as sessionId, passphrase, setup } from "./owner-line-fixture.ts";
+import {
+  incoming,
+  line,
+  lineSession as sessionId,
+  passphrase,
+  setup,
+} from "./owner-line-fixture.ts";
 import { codingLane, startTypedWork, type Step, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
