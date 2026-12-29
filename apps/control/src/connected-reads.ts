@@ -17,7 +17,7 @@ const list = {
 const read = {
   name: "read_connected_app",
   description:
-    "Read a connected app using a plugin, server, tool and JSON arguments from list_connected_reads. Use '{}' for no arguments. Repeat with next as offset for more results. If something is about to arrive, such as a code by message, read once and then repeat the same read with waitForChange: it comes back as soon as the answer is another one, or after half a minute with what is there.",
+    "Read a connected app using a plugin, server, tool and JSON arguments from list_connected_reads. Use '{}' for no arguments. Several reads, also of different apps, can run side by side in one step. All their answers come together with the slowest, so leave one that says it takes long for a step of its own. Repeat with next as offset for more results. If something is about to arrive, such as a code by message, read once and then repeat the same read with waitForChange: it comes back as soon as the answer is another one, or after half a minute with what is there.",
   inputSchema: z.strictObject({
     plugin: z.string().min(1),
     server: z.string(),
