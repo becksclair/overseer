@@ -1,17 +1,17 @@
-import {
-  createCipheriv,
-  createDecipheriv,
-  createHmac,
-  randomBytes,
-  randomUUID,
-  timingSafeEqual,
-} from "node:crypto";
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
   PHONE_LINE_PASSPHRASE_MAX_LENGTH,
   PHONE_LINE_PASSPHRASE_MIN_LENGTH,
 } from "@overseer/protocol";
+import {
+  type PassphraseSpelling,
+  type TextSpan,
+  passphraseFinder,
+  spokenWords,
+  usableSpellings,
+} from "./passphrase-spellings.ts";
 
 export const PHONE_LINE_PASSPHRASE_KEY_FILE = "phone-line-passphrase.key" as const;
 export const PHONE_LINE_PASSPHRASE_ENC_FILE = "phone-line-passphrase.enc" as const;
@@ -27,6 +27,11 @@ const MAX_SPOKEN_UTTERANCE_CHARS = 8_192;
 const READ_LIMIT_MS = 10_000;
 /** How long a check may take with that wait, which can also be for a new passphrase to be saved. */
 const CHECK_LIMIT_MS = 30_000;
+/** Raise it to have the spellings of a passphrase that is already saved written again. */
+const SPELLINGS_VERSION = 1;
+/** After a failure. Each further one doubles it. */
+const SPELLINGS_RETRY_MS = 60_000;
+const SPELLINGS_MAX_RETRY_MS = 60 * 60_000;
 const ENVELOPE_AAD = Buffer.from("overseer:phone-line-passphrase:v1", "utf8");
 
 type EncryptedPassphraseEnvelope = {
@@ -37,15 +42,21 @@ type EncryptedPassphraseEnvelope = {
   ct: string;
 };
 
+/** What is encrypted. Releases before the spellings read the passphrase and pass over the rest. */
+type StoredPassphrase = {
+  passphrase: string;
+  spellings?: { v: number; parts: PassphraseSpelling[] };
+};
+
+/** Writes down how a call's transcript can spell a passphrase. */
+export type PassphraseSpeller = (
+  passphrase: string,
+  signal: AbortSignal,
+) => Promise<PassphraseSpelling[]>;
+
 /** Normalizes spoken or transcribed text into lowercase diacritic-free alphanumeric tokens. */
 export function normalizeSpokenTokens(input: string): string[] {
-  const normalized = input
-    .normalize("NFD")
-    .replace(/\p{M}+/gu, "")
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .trim();
-  return normalized ? normalized.split(" ") : [];
+  return spokenWords(input).map(({ word }) => word);
 }
 
 /** Validates and returns a trimmed passphrase suitable for spoken verification and scrubbing. */
@@ -113,6 +124,8 @@ export class PhoneLinePassphraseStore {
   readonly keyPath: string;
   readonly encryptedPath: string;
   #chain: Promise<unknown> = Promise.resolve();
+  /** Tells `keepSpellings` of a new passphrase. */
+  #saved: () => void = () => {};
 
   constructor(
     readonly stateDirectory: string,
@@ -125,27 +138,37 @@ export class PhoneLinePassphraseStore {
   setPassphrase(passphrase: string): Promise<void> {
     const trimmed = validatePhoneLinePassphrase(passphrase);
     return this.#serial(async () => {
-      const key = await this.#loadOrCreateKey();
-      const plaintext = Buffer.from(JSON.stringify({ passphrase: trimmed }), "utf8");
-      try {
-        const iv = randomBytes(IV_BYTES);
-        const cipher = createCipheriv(ENVELOPE_ALG, key, iv);
-        cipher.setAAD(ENVELOPE_AAD);
-        const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-        const tag = cipher.getAuthTag();
-        const envelope: EncryptedPassphraseEnvelope = {
-          v: ENVELOPE_VERSION,
-          alg: ENVELOPE_ALG,
-          iv: iv.toString("base64"),
-          tag: tag.toString("base64"),
-          ct: ciphertext.toString("base64"),
-        };
-        await atomicWriteFile0600(this.encryptedPath, `${JSON.stringify(envelope)}\n`);
-      } finally {
-        plaintext.fill(0);
-        key.fill(0);
-      }
+      await this.#write({ passphrase: trimmed });
+      this.#saved();
     });
+  }
+
+  /**
+   * Has `write` spell out the saved passphrase, now and after every save, until `signal` aborts.
+   * Nothing waits for it: until it is done, and while it fails, only joined and split words are
+   * matched besides the passphrase as it was saved.
+   */
+  async keepSpellings(
+    write: PassphraseSpeller,
+    { signal, onError }: { signal: AbortSignal; onError: (error: unknown) => void },
+  ): Promise<void> {
+    signal.addEventListener("abort", () => this.#saved(), { once: true });
+    for (let retryMs = SPELLINGS_RETRY_MS; !signal.aborted;) {
+      const again = Promise.withResolvers<void>();
+      this.#saved = again.resolve;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await this.#addSpellings(write, signal);
+        retryMs = SPELLINGS_RETRY_MS;
+      } catch (error) {
+        if (signal.aborted) return;
+        onError(error);
+        timer = setTimeout(again.resolve, retryMs);
+        retryMs = Math.min(2 * retryMs, SPELLINGS_MAX_RETRY_MS);
+      }
+      await again.promise;
+      clearTimeout(timer);
+    }
   }
 
   clearPassphrase(): Promise<void> {
@@ -163,82 +186,63 @@ export class PhoneLinePassphraseStore {
       if (typeof utterance !== "string" || utterance.length > MAX_SPOKEN_UTTERANCE_CHARS) {
         return false;
       }
-      const stored = await this.#readDecrypted();
-      if (stored === null) return false;
-      const targetTokens = normalizeSpokenTokens(stored);
-      if (targetTokens.length === 0) return false;
-      const utteranceTokens = normalizeSpokenTokens(utterance);
-      const hmacKey = randomBytes(32);
-      const digest = (phrase: string) =>
-        createHmac("sha256", hmacKey).update(phrase, "utf8").digest();
-      const targetDigest = digest(targetTokens.join(" "));
-      let matched = timingSafeEqual(digest(utteranceTokens.join(" ")), targetDigest) ? 1 : 0;
-      const windowLength = targetTokens.length;
-      if (utteranceTokens.length >= windowLength) {
-        for (let index = 0; index <= utteranceTokens.length - windowLength; index += 1) {
-          const candidate = utteranceTokens.slice(index, index + windowLength).join(" ");
-          if (timingSafeEqual(digest(candidate), targetDigest)) matched |= 1;
-        }
-      }
-      return matched === 1;
+      return (await this.#find(utterance)).length > 0;
     });
   }
 
   scrubPassphrase(text: string): Promise<string> {
     return this.#check(async () => {
       if (!text) return text;
-      const stored = await this.#readDecrypted();
-      if (stored === null) return text;
-      const targetTokens = normalizeSpokenTokens(stored);
-      if (targetTokens.length === 0) return text;
-
-      const wordTokens: Array<{ start: number; end: number; norm: string }> = [];
-      for (const match of text.matchAll(/[\p{L}\p{M}\p{N}]+/gu)) {
-        const norm = match[0]
-          .normalize("NFD")
-          .replace(/\p{M}+/gu, "")
-          .toLowerCase();
-        if (!norm) continue;
-        wordTokens.push({
-          start: match.index,
-          end: match.index + match[0].length,
-          norm,
-        });
-      }
-      if (wordTokens.length < targetTokens.length) return text;
-
-      const spans: Array<{ start: number; end: number }> = [];
-      const windowLength = targetTokens.length;
-      for (let index = 0; index <= wordTokens.length - windowLength;) {
-        let equal = true;
-        for (let offset = 0; offset < windowLength; offset += 1) {
-          if (wordTokens[index + offset]!.norm !== targetTokens[offset]) {
-            equal = false;
-            break;
-          }
-        }
-        if (equal) {
-          spans.push({
-            start: wordTokens[index]!.start,
-            end: wordTokens[index + windowLength - 1]!.end,
-          });
-          index += windowLength;
-        } else {
-          index += 1;
-        }
-      }
-      if (spans.length === 0) return text;
-
       let out = "";
       let cursor = 0;
-      for (const span of spans) {
+      for (const span of await this.#find(text)) {
         out += text.slice(cursor, span.start);
         out += REDACTED_PASSPHRASE_TOKEN;
         cursor = span.end;
       }
-      out += text.slice(cursor);
-      return out;
+      return out + text.slice(cursor);
     });
+  }
+
+  /** Where the text says the stored passphrase, in any spelling that opens the line. */
+  async #find(text: string): Promise<TextSpan[]> {
+    const stored = await this.#readDecrypted();
+    return stored ? passphraseFinder(stored.passphrase, stored.spellings?.parts)(text) : [];
+  }
+
+  async #addSpellings(write: PassphraseSpeller, signal: AbortSignal): Promise<void> {
+    const stored = await this.#check(() => this.#readDecrypted());
+    if (!stored || stored.spellings?.v === SPELLINGS_VERSION) return;
+    const { passphrase } = stored;
+    const parts = usableSpellings(passphrase, await write(passphrase, signal));
+    await this.#serial(async () => {
+      // The owner can have saved another one, or none, while these were written.
+      if (signal.aborted || (await this.#readDecrypted())?.passphrase !== passphrase) return;
+      await this.#write({ passphrase, spellings: { v: SPELLINGS_VERSION, parts } });
+    });
+  }
+
+  async #write(stored: StoredPassphrase): Promise<void> {
+    const key = await this.#loadOrCreateKey();
+    const plaintext = Buffer.from(JSON.stringify(stored), "utf8");
+    try {
+      const iv = randomBytes(IV_BYTES);
+      const cipher = createCipheriv(ENVELOPE_ALG, key, iv);
+      cipher.setAAD(ENVELOPE_AAD);
+      const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      const envelope: EncryptedPassphraseEnvelope = {
+        v: ENVELOPE_VERSION,
+        alg: ENVELOPE_ALG,
+        iv: iv.toString("base64"),
+        tag: tag.toString("base64"),
+        ct: ciphertext.toString("base64"),
+      };
+      await atomicWriteFile0600(this.encryptedPath, `${JSON.stringify(envelope)}\n`);
+    } finally {
+      plaintext.fill(0);
+      key.fill(0);
+    }
   }
 
   async #loadOrCreateKey(): Promise<Buffer> {
@@ -258,7 +262,7 @@ export class PhoneLinePassphraseStore {
   }
 
   /** The stored passphrase. A read that never ends fails, so that later checks still get theirs. */
-  #readDecrypted(): Promise<string | null> {
+  #readDecrypted(): Promise<StoredPassphrase | null> {
     return within(
       READ_LIMIT_MS,
       this.#decrypt(),
@@ -266,7 +270,7 @@ export class PhoneLinePassphraseStore {
     );
   }
 
-  async #decrypt(): Promise<string | null> {
+  async #decrypt(): Promise<StoredPassphrase | null> {
     let raw: string;
     try {
       await ensureMode0600(this.encryptedPath);
@@ -305,11 +309,11 @@ export class PhoneLinePassphraseStore {
       decipher.setAAD(ENVELOPE_AAD);
       decipher.setAuthTag(tag);
       decryptedBuffer = Buffer.concat([decipher.update(ct), decipher.final()]);
-      const payload = JSON.parse(decryptedBuffer.toString("utf8")) as { passphrase?: unknown };
+      const payload = JSON.parse(decryptedBuffer.toString("utf8")) as Partial<StoredPassphrase>;
       if (typeof payload?.passphrase !== "string" || !payload.passphrase.trim()) {
         throw new Error("Invalid decrypted phone line passphrase payload");
       }
-      return payload.passphrase;
+      return { passphrase: payload.passphrase, spellings: payload.spellings };
     } finally {
       decryptedBuffer?.fill(0);
       key.fill(0);

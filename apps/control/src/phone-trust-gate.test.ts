@@ -1,4 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { until } from "@overseer/test-support";
 import { REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
 import type { CollectiveFetch } from "./hindsight-collective.ts";
 import { configureHindsight } from "./hindsight-daemon.ts";
@@ -36,6 +40,7 @@ import {
   buildPhoneCallContextBlock,
 } from "./phone-call-prompt.ts";
 import { Ledger } from "./ledger.ts";
+import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 
 const OWNER_NUMBER = "+34669910242";
 const OWNER_NUMBER_FORMATTED = "+34 669 910 242";
@@ -110,6 +115,55 @@ function makeVerifier(options: VerifierOptions = {}) {
 describe("phone trust gate", () => {
   afterEach(() => {
     clearRuntimeSecrets();
+  });
+
+  test.each([
+    ["harbour 42 grey", ["harbor 42 gray", "harbour forty-two gray", "Harbor, forty two, grey"]],
+    ["faroles 42 psicología", ["faroles cuarenta y dos sicologia", "faroles 42 sicología"]],
+  ])("%s opens in another spelling, which then stays nowhere", async (passphrase, said) => {
+    const directory = mkdtempSync(join(tmpdir(), "phone-trust-gate-"));
+    const closing = new AbortController();
+    try {
+      const verifier = new PhoneLinePassphraseStore(directory);
+      await verifier.setPassphrase(passphrase);
+      void verifier.keepSpellings(
+        async () => [
+          { part: "harbour", spellings: ["harbor"] },
+          { part: "grey", spellings: ["gray"] },
+          { part: "psicología", spellings: ["sicología"] },
+          { part: "42", spellings: ["forty two", "cuarenta y dos"] },
+        ],
+        { signal: closing.signal, onError: () => {} },
+      );
+      await until(() => verifier.verifySpokenUtterance(said[0]!));
+
+      for (const words of said) {
+        clearRuntimeSecrets();
+        const gate = await createPhoneTrustGate({
+          callId: "spelled",
+          callerId: OWNER_NUMBER,
+          ownerPhoneNumbers: [OWNER_NUMBER],
+          verifier,
+        });
+        const wrong = await gate.handleCallerUtterance("Hi, it's the harbour 43 grey");
+        expect(wrong).toMatchObject({ outcome: "failed", attemptsUsed: 1, remainingAttempts: 2 });
+        const opened = await gate.handleCallerUtterance(`Hi, it's ${words}, thanks`);
+        expect(opened).toMatchObject({
+          outcome: "unlocked",
+          sanitizedText: REDACTED_PASSPHRASE_MARKER,
+          excludeFromHindsight: true,
+        });
+        // What she or the owner says of it later, and what the diagnostics keep.
+        expect(await gate.sanitizeTranscript(`You said ${words}.`)).toBe(
+          `You said ${REDACTED_PASSPHRASE_MARKER}.`,
+        );
+        const kept = JSON.stringify(sanitize({ text: `You said ${words}.` }));
+        expect(kept).not.toContain(words);
+      }
+    } finally {
+      closing.abort();
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   test("defaults and input validation", async () => {
