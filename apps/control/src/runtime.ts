@@ -1218,7 +1218,12 @@ export type OperatorRuntimeOptions = Omit<
     updateSessionInstructions?(
       voiceSessionId: string,
       content: string,
-      options?: { assistantName?: string; language?: VoiceLocale; sources?: Sources },
+      options?: {
+        assistantName?: string;
+        language?: VoiceLocale;
+        sources?: Sources;
+        withOpenWork?: boolean;
+      },
     ): boolean;
     /** Scrub a buffered in-memory dialogue turn so spoken passphrases never linger. */
     scrubDialogueTurn?(
@@ -4140,7 +4145,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     options.openAiRealtime?.updateSessionInstructions?.(
       sessionId,
       buildOwnerUnlockedHotSwapPrompt({ ownerPersona, locale }),
-      { assistantName: ownerPersona.displayName, language: locale },
+      { assistantName: ownerPersona.displayName, language: locale, withOpenWork: true },
     );
     const status = {
       type: "phone_auth_unlocked" as const,

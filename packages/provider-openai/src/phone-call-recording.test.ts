@@ -126,6 +126,16 @@ async function setupCall(options: TestCallOptions = {}) {
     socketFactory: async () => {
       const socket = new FakeSocket();
       sockets.push(socket);
+      // The next part of long instructions waits for the answer to the one before it.
+      const send = socket.send.bind(socket);
+      socket.send = (raw) => {
+        send(raw);
+        const { type, event_id } = JSON.parse(raw) as { type: string; event_id?: string };
+        if (type === "session.instructions.append")
+          queueMicrotask(() =>
+            socket.emit({ type: "session.instructions.appended", client_event_id: event_id }),
+          );
+      };
       setTimeout(() => socket.onopen?.(), 0);
       return socket;
     },
@@ -550,12 +560,9 @@ describe("updateSessionInstructions and scrubDialogueTurn", () => {
       while (ctx.sockets.length < 2 && Date.now() < reconnectDeadline) await Bun.sleep(5);
       expect(ctx.sockets.length).toBeGreaterThanOrEqual(2);
       const reconnected = ctx.sockets.at(-1)!;
-      const flushDeadline = Date.now() + 1_000;
-      while (
-        !reconnected.sent.some((message) => message.type === "session.instructions.append") &&
-        Date.now() < flushDeadline
-      )
-        await Bun.sleep(5);
+      await until(() =>
+        String(reconnected.sent.at(-1)?.content).endsWith("END_OF_OWNER_PERSONA_MARKER"),
+      );
 
       // Flushed directly by attach, with no assistant turn-event flush opportunity.
       const chunks = reconnected.sent
@@ -590,6 +597,7 @@ describe("updateSessionInstructions and scrubDialogueTurn", () => {
           language: "en",
         }),
       ).toBe(true);
+      await until(() => String(ctx.socket.sent.at(-1)?.content).endsWith("TAIL"));
 
       const chunks = ctx.socket.sent
         .filter((message) => message.type === "session.instructions.append")

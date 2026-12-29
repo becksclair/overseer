@@ -1788,7 +1788,13 @@ describe("Wave 1 phone end-to-end integration", () => {
           expect(update.options).toMatchObject({
             assistantName: testCase.assistantName,
             language: testCase.locale,
+            withOpenWork: true,
           });
+          // Live reads it in parts of up to 1,600 bytes, and the first one says who they both are.
+          const [whoSheIs] = ownerPersona.raw.live.split("\n");
+          const firstPart = update.content.slice(0, 1_000);
+          expect(firstPart).toContain(whoSheIs!);
+          expect(firstPart).toContain("Bex");
 
           // Sentinel spoken passphrase turn is scrubbed and excluded from Hindsight.
           const unlockTurn = await settledTurn(fixture.ledger, sessionId, {
