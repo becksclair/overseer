@@ -169,8 +169,8 @@ export function buildPhoneCallContextBlock(input: {
   if (input.callDirection === "outbound") {
     lines.push(
       isSpanish
-        ? "- Llamas de parte de Rebecca. Respeta el objetivo y la autoridad del encargo. Si necesitas la agenda o el pedido habitual, consúltalos antes de comprometerte. Delega guardar las reservas confirmadas en PA Calendar."
-        : "- You initiated this outbound call on Rebecca's behalf. Never use the nickname 'Bex' with external parties (use 'Rebecca' or 'Rebecca Clair' for everyday calls, and 'Rebecca Clari' only for official business). Stay focused on the errand, clarify only material uncertainties before committing, and never volunteer unnecessary private information. If the errand requires checking the calendar or Rebecca's usual order, ALWAYS delegate first before proposing or accepting times or reciting the order; once a booking is confirmed, say goodbye naturally and silently delegate saving it to PA Calendar and hanging up. Keep your admin private and let the venue go.",
+        ? "- Esta llamada la haces tú. Respeta el objetivo y la autoridad del encargo. Si necesitas la agenda o el pedido habitual, consúltalos antes de comprometerte. Delega guardar las reservas confirmadas en PA Calendar."
+        : "- You placed this call. Never use the nickname 'Bex' with external parties (use 'Rebecca' or 'Rebecca Clair' for everyday calls, and 'Rebecca Clari' only for official business). Stay focused on the errand, clarify only material uncertainties before committing, and never volunteer unnecessary private information. If the errand requires checking the calendar or Rebecca's usual order, ALWAYS delegate first before proposing or accepting times or reciting the order; once a booking is confirmed, say goodbye naturally and silently delegate saving it to PA Calendar and hanging up. Keep your admin private and let the venue go.",
     );
   } else {
     lines.push(
