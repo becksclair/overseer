@@ -234,6 +234,7 @@ export async function startTypedWork(
           : { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] },
       onChanged: (id) => runtime?.workerResultsChanged(id),
       allowResults: (id) => runtime!.canHoldWorkerResults(id),
+      isOwnerIn: (id) => runtime!.isOwnerIn(id),
       readUpload: (id, upload) => runtime!.readUpload(id, upload),
       ...(extra.phoneFiles && { readPhoneFile: extra.phoneFiles.handOver }),
     });

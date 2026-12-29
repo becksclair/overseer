@@ -848,21 +848,23 @@ test("a job that only reads calls what reads and is refused the rest, also with 
       model: { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] },
     });
     const approvalsSeen: string[] = [];
+    let readsOnly = true;
     const runtime = await createPluginSubagentRuntime({
       agentId: "ag_reads",
       voiceSessionId: "session-reads",
       plugins: (await discoverPortablePluginPackages([pluginsRoot])).plugins,
       pool,
       store: ledger.subagents,
-      readsOnly: true,
+      readsOnly: () => readsOnly,
       authorize: async ({ tool }) => {
         approvalsSeen.push(tool.name);
+        // The next job comes while a script of this one still runs.
+        readsOnly = false;
         return true;
       },
     });
 
     try {
-      expect(runtime.systemPrompt).toContain("This job only reads.");
       expect(runtime.binding.tools.map((tool) => tool.name)).toEqual([
         "codemode",
         "load_plugin_skill",
@@ -890,6 +892,13 @@ test("a job that only reads calls what reads and is refused the rest, also with 
       });
       // Nobody is asked to approve what the job may not do.
       expect(approvalsSeen).toEqual(["now_playing"]);
+
+      expect(runtime.binding.tools.map((tool) => tool.name)).toContain("ask_to_buy");
+      const code = `return await tools.tidal.delete_playlist({ id: "pl-1" });`;
+      expect(
+        await runtime.binding.invoke("codemode", { code }, { toolCallId: "tc-more" }),
+      ).toMatchObject({ kind: "untrusted" });
+      expect(approvalsSeen).toEqual(["now_playing", "delete_playlist"]);
     } finally {
       await runtime.close();
     }

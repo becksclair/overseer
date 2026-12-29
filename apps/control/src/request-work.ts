@@ -40,6 +40,8 @@ export type WorkRecord = {
   state?: RequestState | undefined;
   /** When it was over. Missing if nobody wrote that down, which says nothing of when it was. */
   endedAt?: string | null | undefined;
+  /** It says itself that it did not do what it was for. */
+  isUndone?: true;
 };
 /** The request that work is read for. The same helper or coding job can be on several. */
 export type ReadFor = { tasks: readonly string[]; entry?: string };
@@ -101,6 +103,15 @@ type HelperRow = {
   isAsking: number;
 };
 
+/**
+ * What a run was to do and did not. `WorkerResultStore` adds the column on its first use, and the list
+ * can be read before that.
+ */
+export const UNDONE_OF_RUN = (database: Database) =>
+  database.query("SELECT 1 FROM pragma_table_info('brain_worker_runs') WHERE name = 'undone'").get()
+    ? "undone"
+    : "NULL";
+
 /** One helper can work for several requests, one after the other. This is how it stands for `tasks`. */
 function readHelper(database: Database, id: string, { tasks }: ReadFor): WorkRecord | undefined {
   const row = database
@@ -126,10 +137,17 @@ function readHelper(database: Database, id: string, { tasks }: ReadFor): WorkRec
   const run = tableExists(database, "brain_worker_runs")
     ? database
         .query<
-          { state: RunState; startedAt: string; finishedAt: string | null; isLast: number },
+          {
+            state: RunState;
+            isUndone: number;
+            startedAt: string;
+            finishedAt: string | null;
+            isLast: number;
+          },
           [string, string]
         >(`
-          SELECT state, started_at AS startedAt, finished_at AS finishedAt,
+          SELECT state, ${UNDONE_OF_RUN(database)} IS NOT NULL AS isUndone,
+            started_at AS startedAt, finished_at AS finishedAt,
             NOT EXISTS (SELECT 1 FROM brain_worker_runs later
               WHERE later.agent_id = run.agent_id AND later.seq > run.seq) AS isLast
           FROM brain_worker_runs run
@@ -149,10 +167,16 @@ function readHelper(database: Database, id: string, { tasks }: ReadFor): WorkRec
   const isFiled = run && run.state !== "running";
   // The daemon ended while it was at work, which files the turn as cancelled. Nobody had stopped it.
   const isCutOff = run?.isLast && status === "interrupted" && run.state === "cancelled";
+  const isUndone = isFiled && run.isUndone === 1;
   // One that was closed after it had finished was only put away.
   const ended =
     isFiled && !isCutOff ? run.state : status === "closed" && !run ? (lastEnd ?? status) : status;
-  return { ...began, state: HELPER_ENDS[ended] ?? "done", endedAt: run?.finishedAt ?? updatedAt };
+  return {
+    ...began,
+    state: isUndone ? "failed" : (HELPER_ENDS[ended] ?? "done"),
+    endedAt: run?.finishedAt ?? updatedAt,
+    ...(isUndone && { isUndone }),
+  };
 }
 const HELPER_ENDS: Partial<Record<string, RequestState>> = {
   failed: "failed",

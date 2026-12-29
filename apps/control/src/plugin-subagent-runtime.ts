@@ -306,8 +306,11 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   authorize?: PortableMcpCallAuthorization;
   /** Its job only looks at what became of a purchase. This is what it may open again for that. */
   look?: { mayOpen: () => readonly Reopening[]; also: AlsoToCheck } | undefined;
-  /** Its job only reads: a tool that is not marked as one that only reads is refused to it. */
-  readsOnly?: boolean | undefined;
+  /**
+   * Whether its present job only reads: a tool that is not marked as one that only reads is then
+   * refused to it. A later job of the same worker can do more.
+   */
+  readsOnly?: () => boolean;
   /**
    * Asked as a call to a plugin starts, for whether the turn that makes it was stopped since, by
    * itself or with its job, so that it may begin nothing more.
@@ -667,9 +670,7 @@ export async function createPluginSubagentRuntime(
     "6. Inside `codemode`, `store(key, value)` and `load(key)` persist compact structured data across codemode runs and daemon restarts (up to 256 KB total). Do not `store()` raw API responses when a projection, summary, or direct return suffices, and clear stale keys with `store(key, undefined)` before storing new data.",
     options.look
       ? `7. ${lookRule(options.look.mayOpen())}`
-      : options.readsOnly
-        ? "7. This job only reads. Every tool that could change or send something is refused to you: report what you found, and what would still have to be done."
-        : `7. ${purchaseRule} That is ${askToBuyTool.name}, called on its own and not inside \`codemode\`, so end the script before that click.`,
+      : `7. ${purchaseRule} That is ${askToBuyTool.name}, called on its own and not inside \`codemode\`, so end the script before that click.`,
     ...(skillSections.length > 0 ? ["## Scoped Plugin Skills\n" + skillSections.join("\n\n")] : []),
     ...(preloadedSkillBodies.length > 0
       ? ["## Preloaded Skills\n" + preloadedSkillBodies.join("\n\n")]
@@ -679,37 +680,41 @@ export async function createPluginSubagentRuntime(
 
   const binding: OperatorToolBinding = {
     getSkillOverride: () => activeTurnSkillOverride,
-    tools: [
-      {
-        name: CODEMODE_TOOL_NAME,
-        description:
-          CODEMODE_TOOL_DESCRIPTION +
-          "\nScoped namespaces: " +
-          (pendingNamespaces.length > 0 ? pendingNamespaces.join(", ") : "(none)"),
-        inputSchema: codemodeInputSchema,
-        validateRawArguments: true as const,
-      },
-      {
-        name: LOAD_SKILL_TOOL_NAME,
-        description:
-          "Load the full SKILL.md instructions (and list available references) for a skill in one of this subagent's scoped plugins.",
-        inputSchema: loadSkillInputSchema,
-        validateRawArguments: true as const,
-      },
-      {
-        name: READ_REFERENCE_TOOL_NAME,
-        description:
-          "Read one contained reference document under a scoped plugin skill's references/ directory.",
-        inputSchema: readReferenceInputSchema,
-        validateRawArguments: true as const,
-      },
-      ...(options.look
-        ? [waitToLookTool]
-        : options.authorize && !options.readsOnly
-          ? [askToBuyTool]
-          : []),
-    ],
+    get tools() {
+      return [
+        {
+          name: CODEMODE_TOOL_NAME,
+          description:
+            CODEMODE_TOOL_DESCRIPTION +
+            "\nScoped namespaces: " +
+            (pendingNamespaces.length > 0 ? pendingNamespaces.join(", ") : "(none)"),
+          inputSchema: codemodeInputSchema,
+          validateRawArguments: true as const,
+        },
+        {
+          name: LOAD_SKILL_TOOL_NAME,
+          description:
+            "Load the full SKILL.md instructions (and list available references) for a skill in one of this subagent's scoped plugins.",
+          inputSchema: loadSkillInputSchema,
+          validateRawArguments: true as const,
+        },
+        {
+          name: READ_REFERENCE_TOOL_NAME,
+          description:
+            "Read one contained reference document under a scoped plugin skill's references/ directory.",
+          inputSchema: readReferenceInputSchema,
+          validateRawArguments: true as const,
+        },
+        ...(options.look
+          ? [waitToLookTool]
+          : options.authorize && !options.readsOnly?.()
+            ? [askToBuyTool]
+            : []),
+      ];
+    },
     async invoke(name, rawArgs, call) {
+      // A script that a stopped job left behind keeps to what that job could do.
+      const readsOnly = options.readsOnly?.() === true;
       if (options.look?.also.isOver) return LOOK_FILED;
       if (name === waitToLookTool.name && options.look) {
         if (closed) return NOT_ACTIVE;
@@ -718,7 +723,7 @@ export async function createPluginSubagentRuntime(
         return closed ? NOT_ACTIVE : waited;
       }
       if (name === askToBuyTool.name) {
-        if (closed || options.look || options.readsOnly || !options.authorize) return NOT_ACTIVE;
+        if (closed || options.look || readsOnly || !options.authorize) return NOT_ACTIVE;
         const signal = whileAsking(call.signal);
         const answer = await askToBuy(options.authorize, rawArgs, signal, agentId);
         const approval = sanitizeEventPayload({
@@ -873,7 +878,7 @@ export async function createPluginSubagentRuntime(
                 `Tool "${rawToolSuffix}" does not exist in namespace "${bindingForNs.namespace}". Call api("${bindingForNs.namespace}") to inspect available tools.`,
               );
             }
-            if (options.readsOnly && matched.annotations?.readOnlyHint !== true) {
+            if (readsOnly && matched.annotations?.readOnlyHint !== true) {
               throw new Error(`This job only reads, and "${matched.name}" can do more than read.`);
             }
 
@@ -1084,7 +1089,7 @@ export async function createPluginSubagentRuntime(
                   signal: AbortSignal.any([clock.signal, toolCtx.signal]),
                   authorize: wrappedAuthorize,
                   // The pool holds the call to it too, by what the server says at that moment.
-                  ...((options.readsOnly ||
+                  ...((readsOnly ||
                     (options.look && matched.annotations?.readOnlyHint === true)) && {
                     readOnlyOnly: true,
                   }),

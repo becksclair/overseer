@@ -148,8 +148,8 @@ export function on(ledger: Ledger) {
       { taskId: task.id },
     );
   };
-  const answer = (seq: number, decision = "It is blue") =>
-    helpers.file(seq, { outcome: "answered", decision, reference: "the shed" }, []);
+  const answer = (seq: number, decision = "It is blue", undone?: string) =>
+    helpers.file(seq, { outcome: "answered", decision, reference: "the shed", undone }, []);
 
   function code(id: string, task: Work, state = "open"): Work & { kind: "coding" } {
     database.run(

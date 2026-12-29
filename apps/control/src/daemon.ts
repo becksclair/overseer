@@ -996,6 +996,7 @@ async function startDaemon(
     ...(brain.speed && { brainSpeed: brain.speed }),
     timeZone: () => ownerClock.timeZone,
     allowResults: (voiceSessionId) => voice?.canHoldWorkerResults(voiceSessionId) === true,
+    isOwnerIn: (voiceSessionId) => voice?.isOwnerIn(voiceSessionId) === true,
     ownerCardNews: (voiceSessionId, generation) => voice?.ownerCardNews(voiceSessionId, generation),
     readUpload: async (voiceSessionId, id) => voice?.readUpload(voiceSessionId, id),
     readPhoneFile: phoneFiles.handOver,
@@ -1176,6 +1177,7 @@ async function startDaemon(
         | "phoneTrustGate"
         | "outboundErrands"
         | "canHoldWorkerResults"
+        | "isOwnerIn"
         | "ownerCardNews"
         | "workerResultsChanged"
         | "codingJobEnded"

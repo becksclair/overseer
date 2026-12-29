@@ -442,6 +442,35 @@ describe("an entry is done only if nothing that was tried for it was left undone
     expect(stateOf(task)).toEqual(["failed"]);
   });
 
+  test("a helper that did not do its job, unless the request went on after it", () => {
+    const { ledger, task, help, turnOf, answer, finish, stateOf, requests } = handedOver();
+    const run = turnOf(help("saves", task), task);
+    clock(2);
+    answer(run, "The mailbox is locked", "Save the draft");
+    ledger.subagents.updateStatus("saves", "idle");
+    clock(3);
+    // It knew of that, and can have told them just that.
+    finish(task, "The draft is not saved");
+    expect(stateOf(task)).toEqual(["failed"]);
+    expect(requests.results(requests.of(task)[0]!.id)[0]).toMatchObject({
+      text: "The mailbox is locked",
+      undone: "Save the draft",
+    });
+
+    clock(4);
+    const again = turnOf(help("again", task), task);
+    expect(stateOf(task)).toEqual(["working"]);
+    clock(5);
+    answer(again, "The draft is saved");
+    ledger.subagents.updateStatus("again", "idle");
+    expect(stateOf(task)).toEqual(["done"]);
+
+    // The list can be read before the column is there.
+    ledger.database.run("ALTER TABLE brain_worker_runs DROP COLUMN undone");
+    expect(stateOf(task)).toEqual(["done"]);
+    expect(requests.results(requests.of(task)[0]!.id)[0]).not.toHaveProperty("undone");
+  });
+
   test("what came after it says how it ended", () => {
     const { ledger, task, phone, finish, ask, stateOf } = handedOver();
     const call = phone("calls", "active", task);
