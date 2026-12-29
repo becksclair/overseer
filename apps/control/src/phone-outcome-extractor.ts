@@ -1189,12 +1189,11 @@ export function extractSpeakerAttributedOutcome(
   };
   /** Facts that the review found in the venue's words. They are quoted, not rewritten as fields. */
   const stated = review && review.verdict !== "unverified" ? review.stated : undefined;
-  const statedKeys = requested.filter((key) => stated && Object.hasOwn(stated, key));
   const missing: string[] = requested
     .filter(
       (key) =>
         !answers[key] &&
-        !statedKeys.includes(key) &&
+        !(stated && Object.hasOwn(stated, key)) &&
         (!context.previousTerms?.[key] || (referenceTakenBack && key === "confirmationReference")),
     )
     .map((key) =>
