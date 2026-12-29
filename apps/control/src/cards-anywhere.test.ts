@@ -3,7 +3,13 @@
  * real daemon, with scripted models and a made-up plugin that counts what reached it.
  */
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
-import type { ConversationCard, DraftMessage, PhoneInboxItem } from "@overseer/protocol";
+import {
+  inboxRef,
+  type PhoneInboxItem,
+  type ConversationCard,
+  type DraftMessage,
+  type PhoneInboxSnapshot,
+} from "@overseer/protocol";
 import { HeldByApproval } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import {
@@ -20,7 +26,10 @@ import { cardScreen } from "./card-screen-fixture.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
+import { saveJobItem, taskOfItem } from "./job-items.ts";
+import { noteGone, noteMade } from "./requests.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { recordSources } from "./source-labels.ts";
 import {
   deleteHistory,
   type Call,
@@ -1221,6 +1230,24 @@ describe("a card alerts the owner", () => {
   });
 });
 
+type InboxResponse = {
+  type: string;
+  requestId: string;
+  ok: boolean;
+  snapshot?: PhoneInboxSnapshot;
+};
+async function askInbox(
+  { socket, received }: Device,
+  request: { action: string; itemId?: string },
+) {
+  const requestId = crypto.randomUUID();
+  socket.send({ type: "phone_inbox.request", requestId, ...request });
+  const found = () =>
+    received<InboxResponse>("phone_inbox.response").find((one) => one.requestId === requestId);
+  await until(() => found() !== undefined, "the inbox");
+  return found()!;
+}
+
 /** Phones that a push can wake, once they have a token. */
 async function phones(options: Parameters<typeof devices>[0] = {}) {
   const pushes: string[] = [];
@@ -1272,16 +1299,9 @@ async function phones(options: Parameters<typeof devices>[0] = {}) {
       });
       expect(saved.status).toBe(200);
     },
+    askInbox,
     /** The inbox as the app reads it to find what a notification is about. */
-    async inbox({ socket, received }: Device) {
-      const requestId = crypto.randomUUID();
-      socket.send({ type: "phone_inbox.request", requestId, action: "get" });
-      type Response = { type: string; requestId: string; items?: PhoneInboxItem[] };
-      const found = () =>
-        received<Response>("phone_inbox.response").find((one) => one.requestId === requestId);
-      await until(() => found() !== undefined, "the inbox");
-      return JSON.stringify(found());
-    },
+    inbox: async (on: Device) => JSON.stringify(await askInbox(on, { action: "get" })),
   };
 }
 
@@ -1427,6 +1447,29 @@ describe("the result of a job alerts the owner", () => {
     expect(await onMac(work, 1)).toEqual([]);
   });
 
+  test("once for a request, on no other device again after a restart", async () => {
+    const { work, phone, call } = await finished("mac", 1, 60);
+    const store = work.ledger.phoneErrands;
+    const [first] = store.listInboxItems({});
+    const id = taskOfItem(first!.dedupeKey)!;
+    const save = (key: string) => {
+      const about = { sessionId: "mac", title: "Plan the week", text: `Found for ${key}` };
+      const { itemId } = saveJobItem(store, { ...about, dedupeKey: key, status: "finished" });
+      return `item:${itemId}`;
+    };
+    const later = save(`job:${id}:workers`);
+    await work.restart();
+    await until(async () => Bun.deepEquals(await phone(), [later]), "only the newest on the phone");
+    const own = "/v1/android/devices/self/inbox-notifications/ack";
+    await call("phone", own, "POST", { keys: [later] });
+
+    // Nobody ever showed the first one, and nothing of the later one is on the Mac.
+    const other = save("job:another:workers");
+    await work.restart();
+    await until(async () => (await onMac(work, 1)).includes(other), "the other one on the Mac");
+    expect(await onMac(work, 1)).toEqual([other]);
+  });
+
   test("on the phone at once if they left the Mac", async () => {
     const { work, phone, pushes } = await finished("mac", 90);
     await until(() => pushes.length > 0, "a push to the phone");
@@ -1513,6 +1556,110 @@ describe("the result of a job alerts the owner", () => {
     await work.restart();
     expect(await onMac(work, 1)).toEqual(current);
     expect(await phone()).toEqual([]);
+  });
+});
+
+/** A request typed on the Mac, and the inbox on the Mac and on the phone that gets results. */
+async function answered(idle = 1) {
+  const all = await finished("mac", idle);
+  const { work, call } = all;
+  const store = work.ledger.phoneErrands;
+  const [first] = store.listInboxItems({}) as [PhoneInboxItem];
+  const id = taskOfItem(first.dedupeKey)!;
+  const pocket = await device(work, "pocket", "phone");
+  return {
+    ...all,
+    pocket,
+    store,
+    first,
+    id,
+    save: (part: string, text: string, status: "finished" | "needs_decision" = "finished") =>
+      saveJobItem(store, {
+        sessionId: "mac",
+        dedupeKey: `job:${id}:${part}`,
+        title: "Plan the week",
+        text,
+        status,
+      }),
+    onMac: async () =>
+      (await (await call(undefined, "/v1/phone-inbox")).json()) as PhoneInboxSnapshot,
+    onPhone: async () => (await askInbox(pocket, { action: "get" })).snapshot!,
+  };
+}
+
+describe("the inbox shows what came of a request as one", () => {
+  test.each(["the Mac", "the phone"])(
+    "on each device, and handles it as one on %s",
+    async (where) => {
+      const { pocket, call, store, first, save, onMac: mac, onPhone } = await answered();
+      const states = () => new Set(store.listInboxItems({}).map(({ state }) => state));
+      // So many that no ID of a single item is as long as what names them all.
+      for (let part = 0; part < 12; part += 1) save(`${900 + part}`, `Part ${part}`);
+      const [row, ...others] = (await onPhone()).items;
+      expect(others).toEqual([]);
+      expect(row!.summary).toContain(first.summary);
+      expect((await mac()).items).toEqual([row!]);
+
+      const handle = async (action: "review" | "remove", itemId: string) => {
+        if (where === "the phone") return (await askInbox(pocket, { action, itemId })).ok;
+        return (await call(undefined, `/v1/phone-inbox/${action}`, "POST", { itemId })).ok;
+      };
+      expect(await handle("review", inboxRef(row!))).toBeTrue();
+      expect(states()).toEqual(new Set(["read"]));
+      expect(await handle("remove", inboxRef(row!))).toBeTrue();
+      expect(store.listInboxItems({})).toEqual([]);
+      expect(await handle("review", inboxRef(row!))).toBeFalse();
+    },
+  );
+
+  test("with a question of it, which counts as one and alerts only where it is asked", async () => {
+    const { first, save, onMac: mac, onPhone } = await answered();
+    const { itemId } = save("card:lamps", "Which lamp?", "needs_decision");
+    const onDesk = await mac();
+    expect(onDesk.items.map((item) => item.itemId).toSorted()).toEqual(
+      [itemId, first.itemId].toSorted(),
+    );
+    expect(onDesk.unreadCount).toBe(1);
+    // An open app posts a notification of what is unread, and no card of this kind waits for them.
+    expect((await onPhone()).items.map((item) => item.itemId)).toEqual([first.itemId]);
+  });
+
+  test("and leaves out on a device what it may not see of that", async () => {
+    const { work, store, id, first, save, onMac: mac, onPhone, phone } = await answered(90);
+    const { conversation, database } = work.ledger;
+    conversation.withhold("mac");
+    recordTaskSources(database, "mac", id, [{ kind: "web" }]);
+    await until(async () => (await phone()).length === 1, "the alert for the answer");
+    const secret = save("workers", "The code is 1234.");
+    recordSources(database, "mac", secret.dedupeKey, "kept-out");
+    const card = save("card:lamps", "Is it 1234?", "needs_decision");
+    store.markInboxItemReviewed(card.itemId, "read");
+
+    expect((await mac()).items.map(({ summary }) => summary)).toEqual(
+      expect.arrayContaining(["Is it 1234?", expect.stringContaining(first.summary)]),
+    );
+    expect(await onPhone()).toMatchObject({ items: [{ summary: first.summary }], unreadCount: 1 });
+    // What it may not see does not take the alert for the rest of it away.
+    expect(await phone()).toEqual([`item:${first.itemId}`]);
+  });
+
+  test("and says anew how something is that it left, also in an app that has it open", async () => {
+    const { work, id, pocket, onPhone } = await answered();
+    const { database } = work.ledger;
+    const draft = { kind: "draft", plugin: "mail", id: "1" } as const;
+    const { messages } = pocket.socket;
+    const isTold = () => messages.some(({ type }) => type === "phone_inbox.changed");
+    const change = async (noted: () => void) => {
+      messages.length = 0;
+      noted();
+      await until(isTold, "that the inbox has changed");
+      return (await onPhone()).items.map(({ summary }) => summary);
+    };
+    const made = () => noteMade(database, { kind: "task", id, sessionId: "mac" }, draft);
+    expect(await change(made)).toEqual([expect.stringContaining("A draft is saved in mail.")]);
+    expect(await change(() => noteGone(database, draft))).toEqual([
+      expect.stringContaining("The draft in mail is no longer there."),
+    ]);
   });
 });
 

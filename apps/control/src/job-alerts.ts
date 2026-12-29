@@ -31,7 +31,7 @@ import {
   type Standing,
   type Turn,
 } from "./heard-on-call.ts";
-import { saveJobItem, saveJobPages } from "./job-items.ts";
+import { type Aside, saveJobItem, saveJobPages } from "./job-items.ts";
 import {
   isHiddenReply,
   isHiddenTask,
@@ -209,6 +209,7 @@ const talkOf = (
 };
 const joined = (texts: readonly (string | false | undefined)[]) =>
   texts.filter(Boolean).join("\n\n");
+const latest = (times: readonly string[]) => times.toSorted().at(-1);
 
 /**
  * What came of a request, and then what came of each message that changed it, below the words of that
@@ -863,19 +864,23 @@ export class JobAlerts {
     if (isTooEarly()) return;
     // From here on nothing is waited for until all of it is saved.
     if (isOutdated()) return this.#check(key);
-    if (setAside.length)
+    if (setAside.length) {
+      const found = setAside.map(({ of }) => of!);
       this.#save(
         this.#subject(row),
         "finished",
         byMessage(setAside, messages, ({ text }) => text, afterMessage),
-        undefined,
-        "read",
-        toldThrough,
-        joinSources([
-          ...setAside.map(({ of }) => of!.sources),
-          ...sourcesOfMessages(setAside.map(({ of }) => of!)),
-        ]),
+        {
+          as: "aside",
+          after: toldThrough,
+          sources: joinSources([
+            ...found.map(({ sources: of }) => of),
+            ...sourcesOfMessages(found),
+          ]),
+          happenedAt: latest(found.map(({ at }) => at)),
+        },
       );
+    }
     const saved = openSaved.filter(holds);
     open = [
       ...open.filter((part) => !isAnswer(part)),
@@ -916,18 +921,17 @@ export class JobAlerts {
         ),
       ]);
     };
-    const save = (as?: "normal" | "read") => {
+    const save = (as?: "normal" | "off") => {
       if (!open.some(holds)) return;
-      const priority = open.some((part) => wrong.has(part)) ? "critical" : as;
-      this.#save(
-        this.#subject(row),
-        status,
-        textOf(),
-        isMore ? undefined : terminalSequence,
-        priority,
-        toldThrough,
-        isMore ? sources : undefined,
-      );
+      this.#save(this.#subject(row), status, textOf(), {
+        as: open.some((part) => wrong.has(part)) ? "critical" : as,
+        after: toldThrough,
+        ...(isMore ? { sources } : { eventSequence: terminalSequence }),
+        happenedAt: latest([
+          ...news.map(({ at }) => at),
+          ...(isAnswerOpen ? [terminal.createdAt] : []),
+        ]),
+      });
     };
     // They have probably heard it, so it is there to read, and no device alerts them. She keeps what
     // she has of it for the chat and the next call.
@@ -936,7 +940,7 @@ export class JobAlerts {
     // payment, of what is set for them, and of what they believe by mistake.
     const isOwed = open.some((part) => part.of?.isOwed || part.saved || wrong.has(part));
     if (!isOwed && ledger.requests.isCalledOff({ kind: "task", id: key, sessionId }))
-      return settle(() => save("read"));
+      return settle(() => save("off"));
     // The chat does not show what came in after her answer. After a Reset no model may read it.
     const last = news.at(-1);
     if (!last || !this.options.tell || this.#isCleared(row)) return settle(save);
@@ -1605,22 +1609,34 @@ export class JobAlerts {
     { sessionId, key, title }: { sessionId: string; key: string; title: string },
     status: NonNullable<PhoneInboxItem["job"]>["status"],
     text: string,
-    eventSequence?: number,
-    /** A device alerts them without it or with a critical one. What is saved as read is to look up. */
-    priority?: "critical" | "normal" | "read",
-    after?: string | null,
-    sources?: Sources,
+    {
+      eventSequence,
+      as,
+      after,
+      sources,
+      happenedAt,
+    }: {
+      eventSequence?: number;
+      /** A device alerts them without it or with a critical one. What is put aside is only to look up. */
+      as?: "critical" | "normal" | Aside | undefined;
+      after?: string | null;
+      sources?: Sources | undefined;
+      happenedAt?: string | undefined;
+    } = {},
   ) {
     const part = eventSequence ?? (after ? `workers:${after}` : "workers");
-    const dedupeKey = `job:${key}:${part}${priority === "read" ? ":aside" : ""}`;
+    const isPutAside = as === "aside" || as === "off";
+    const dedupeKey = `job:${key}:${part}${isPutAside ? `:${as}` : ""}`;
     const store = this.options.ledger.phoneErrands;
+    const priority = isPutAside ? ("normal" as const) : as;
     const item = {
       sessionId,
       dedupeKey,
       title,
       text,
       status,
-      ...(priority && { priority: priority === "read" ? ("normal" as const) : priority }),
+      happenedAt,
+      ...(priority && { priority }),
     };
     this.#database.transaction(() => {
       // The conversation shows the rest of an answer that is too long for an item, and of nothing else.
@@ -1629,8 +1645,8 @@ export class JobAlerts {
         : saveJobPages(store, item);
       for (const saved of items) {
         if (sources) recordSources(this.#database, sessionId, saved.dedupeKey, sources);
-        if (priority === "read")
-          store.upsertInboxItem({ ...saved, state: "read", reviewedAt: saved.createdAt });
+        if (isPutAside)
+          store.upsertInboxItem({ ...saved, state: "read", reviewedAt: saved.updatedAt });
       }
     })();
     if (!priority || priority === "critical") this.options.onSaved?.(sessionId, dedupeKey);

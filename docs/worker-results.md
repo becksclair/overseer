@@ -694,12 +694,25 @@ them. Whoever reads the end of the job gets these words too, with the lines that
 message. Only that reading finds out whether an earlier answer still holds. One that does not is kept in the inbox
 as read.
 
-The inbox shows all items about one request as one row (`InboxRows` in `inbox-rows.ts`), and the ledger
-keeps each of them. The newest one that is unread is on top, and it alone alerts a device. If the request
-left a reminder, a rule or a draft, the row begins with how that is now. What waits for the owner's answer
-has a row of its own until it is answered, and so has work that was for several requests. What came of a request
-that the owner dropped is saved as read, unless it is about a payment, about something that is set for
-them or about something that they were told wrong.
+The inbox shows all items about one request as one row, and the ledger keeps each of them. `InboxRows` in
+`inbox-rows.ts` alone says which items a row holds, what is on top and how the request stands. What the apps
+show, what alerts a device, and what a review or a removal covers all go by it.
+
+- On top is what still asks the owner something in words. Otherwise it is what failed, if the request did,
+  or else the newest. How urgent an item is only decides whether it alerts. One that was found out of date is
+  never on top while there is another. The rest follows, newest first, each with its day and time.
+- If the request left a reminder, a rule or a draft, the row begins with how that is now.
+- A card or a question of a coding job stays an item of its own while it waits, because it is answered and
+  alerts by itself. Its link names the row of its request, and the app shows the two as one with the question
+  first. Once it is over it belongs to the row.
+- The newest result that alerts does so for the whole row, until the owner has read it.
+- A review or a removal names what the row held when the device showed it (`inboxRef`), so that what came
+  since stays as it is.
+- All items of a request expire together, with the last of them.
+
+Work that was for several requests keeps a row of its own, and so does what does not fit into one. What came
+of a request that the owner dropped is saved as read, unless it is about a payment, about something that is
+set for them or about something that they were told wrong.
 
 A worker that waits for the owner's answer to a card can wait for days. It holds back neither the
 answer to the job nor what the others found. What comes of it later is told by itself.

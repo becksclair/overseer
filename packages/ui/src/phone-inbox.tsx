@@ -1,5 +1,9 @@
 import {
   alertedCard,
+  type InboxEntry,
+  inboxEntries,
+  inboxRef,
+  isUnreadEntry,
   type PhoneDecisionReplyRequest,
   type PhoneDecisionReplyResponse,
   type PhoneInboxAction,
@@ -57,7 +61,11 @@ export type PhoneInboxActionHandler = (
   action: PhoneInboxAction,
 ) => Promise<PhoneInboxOperationResult>;
 
-export type PhoneInboxItemHandler = (item: PhoneInboxItem) => Promise<PhoneInboxOperationResult>;
+/** `below`: what the entry of a question shows below it, which they have seen and handled with it. */
+export type PhoneInboxItemHandler = (
+  item: PhoneInboxItem,
+  below?: PhoneInboxItem,
+) => Promise<PhoneInboxOperationResult>;
 
 export type PhoneInboxLinkHandler = (item: PhoneInboxItem, id: string) => void;
 
@@ -65,6 +73,8 @@ type DraftWhatsAppReply = (item: PhoneInboxItem) => string | undefined;
 
 export type PhoneInboxItemCardProps = {
   item: PhoneInboxItem;
+  /** All that came of the request that the item asks something about. */
+  below?: PhoneInboxItem;
   focused?: boolean;
   /** Set by the host when this snapshot is older than the durable inbox. */
   stale?: boolean;
@@ -172,6 +182,9 @@ function incomingWhatsApp(item: PhoneInboxItem) {
     [ref.chatId, ref.messageId].every((value) => /^[A-Za-z0-9._:@+-]+$/.test(value))
   );
 }
+
+const canReview = ({ reviewedAt, state }: PhoneInboxItem) =>
+  !reviewedAt && (state === "unread" || state === "read");
 
 function unreadWhatsAppUpdate(item: PhoneInboxItem) {
   return item.kind === "whatsapp" && item.state === "unread" && !isPast(item.expiresAt);
@@ -302,6 +315,7 @@ function JobResult({ text, openLink }: { text: string; openLink?: (url: string) 
 
 export function PhoneInboxItemCard({
   item,
+  below,
   focused = false,
   stale = false,
   onAction,
@@ -316,8 +330,9 @@ export function PhoneInboxItemCard({
   onLoadAudio,
 }: PhoneInboxItemCardProps) {
   const isClosedCard = item.state === "acted" && alertedCard(item) !== undefined;
-  const canOpenConversation =
-    (item.job || item.kind === "assistant_message") && item.sessionId && onOpenConversation;
+  /** She or a worker of hers wrote it, also if it does not say how a job stands. */
+  const isWritten = item.kind === "job_result" || item.kind === "assistant_message";
+  const canOpenConversation = isWritten && item.sessionId && onOpenConversation;
   const [busyOperation, setBusyOperation] = useState<"action" | "review" | "delete" | null>(null);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [error, setError] = useState<ItemError | null>(null);
@@ -347,15 +362,19 @@ export function PhoneInboxItemCard({
     setStatus("");
     setExpired(item.state === "expired" || isPast(item.expiresAt));
     inFlightRef.current = false;
-  }, [item.itemId, item.state, item.updatedAt]);
+  }, [item.itemId, item.state, item.updatedAt, below?.itemId, below?.state, below?.updatedAt]);
 
   const expiredNow = item.state === "expired" || expired || isPast(item.expiresAt);
   const alreadyHandled = item.state === "acted" || item.state === "dismissed";
   const busy = busyOperation !== null;
   const actionLocked = busy || stale || expiredNow || alreadyHandled;
   const deleteLocked = busy || stale || expiredNow;
-  const reviewAvailable = !item.reviewedAt && (item.state === "unread" || item.state === "read");
-  const unread = item.state === "unread";
+  const reviewAvailable = canReview(item) || (below !== undefined && canReview(below));
+  const unread = isUnreadEntry({ item, below });
+  /** What a question is about can be left out of its own title, but not of the row's. */
+  const { title } = below ?? item;
+  /** Every job has a high one, so that it alerts them. That tells them nothing here. */
+  const showsPriority = item.priority === "critical" || !isWritten;
 
   async function run(operation: ItemOperation) {
     if (inFlightRef.current) return;
@@ -378,9 +397,9 @@ export function PhoneInboxItemCard({
       if (operation.kind === "action") {
         result = await onAction!(item, operation.action);
       } else if (operation.kind === "review") {
-        result = await onReview!(item);
+        result = await onReview!(item, below);
       } else {
-        result = await onDelete!(item);
+        result = await onDelete!(item, below);
       }
       if (result && result.ok === false) {
         const fallback =
@@ -431,7 +450,7 @@ export function PhoneInboxItemCard({
   return (
     <article
       className={`phone-inbox__item phone-inbox__item--${item.kind}${focused ? " phone-inbox__item--focused" : ""}`}
-      aria-label={item.title}
+      aria-label={title}
       tabIndex={-1}
       data-item-id={item.itemId}
       data-kind={item.kind}
@@ -449,9 +468,11 @@ export function PhoneInboxItemCard({
               {item.job && !isClosedCard ? JOB_LABELS[item.job.status] : KIND_LABELS[item.kind]}
             </span>
           </span>
-          <span className="phone-inbox__priority" data-priority={item.priority}>
-            {PRIORITY_LABELS[item.priority]}
-          </span>
+          {showsPriority && (
+            <span className="phone-inbox__priority" data-priority={item.priority}>
+              {PRIORITY_LABELS[item.priority]}
+            </span>
+          )}
           {unread && (
             <span className="phone-inbox__unread-badge">
               <span className="phone-inbox__unread-dot" aria-hidden="true" />
@@ -467,18 +488,28 @@ export function PhoneInboxItemCard({
       </header>
 
       <h3 className="phone-inbox__item-title" dir="auto">
-        {item.title}
+        {title}
       </h3>
       {isClosedCard ? (
         <p className="phone-inbox__summary">
           This does not wait for you any more. It was answered, or it ended without an answer.
         </p>
-      ) : item.job || item.kind === "assistant_message" ? (
+      ) : isWritten ? (
         <JobResult text={item.summary} openLink={openLink} />
       ) : (
         <p className="phone-inbox__summary" dir="auto">
           {item.summary}
         </p>
+      )}
+      {below && (
+        <section
+          className="phone-inbox__below"
+          aria-label="What came of it so far"
+          tabIndex={-1}
+          data-item-id={below.itemId}
+        >
+          <JobResult text={below.summary} openLink={openLink} />
+        </section>
       )}
       {item.whatsappAudio && (
         <WhatsAppAudioPlayer item={item} audio={item.whatsappAudio} onLoad={onLoadAudio} />
@@ -692,7 +723,7 @@ export function PhoneInbox({
 
   if (!snapshot) return null;
 
-  const hasItems = snapshot.items.length > 0;
+  const entries = inboxEntries(snapshot.items);
   const hasDecisions = snapshot.pendingDecisions.length > 0;
 
   return (
@@ -743,19 +774,20 @@ export function PhoneInbox({
 
       <section className="phone-inbox__items" aria-labelledby={itemsLabelId}>
         <p id={itemsLabelId} className="phone-inbox__section-label">
-          Updates ({snapshot.items.length})
+          Updates ({entries.length})
         </p>
-        {!hasItems ? (
+        {entries.length === 0 ? (
           <p className="phone-inbox__empty" role="status">
             {hasDecisions ? "No updates yet." : emptyMessage}
           </p>
         ) : (
           <div className="phone-inbox__item-list">
-            {snapshot.items.map((item) => (
+            {entries.map(({ item, below }) => (
               <PhoneInboxItemCard
                 key={item.itemId}
                 item={item}
-                focused={focusedItemId === item.itemId}
+                below={below}
+                focused={[item.itemId, below?.itemId].includes(focusedItemId ?? "")}
                 stale={stale}
                 onAction={onAction}
                 onReview={onReview}
@@ -866,10 +898,10 @@ export function PhoneInboxDrawer({
   const pendingCards = snapshot?.pendingDecisions.filter((card) => card.state === "pending") ?? [];
   const pendingCount = pendingCards.length;
   const unreadWhatsApp: PhoneInboxItem[] = [];
-  const history: PhoneInboxItem[] = [];
-  for (const item of snapshot?.items ?? []) {
-    if (unreadWhatsAppUpdate(item)) unreadWhatsApp.push(item);
-    else history.push(item);
+  const history: InboxEntry[] = [];
+  for (const entry of inboxEntries(snapshot?.items ?? [])) {
+    if (unreadWhatsAppUpdate(entry.item)) unreadWhatsApp.push(entry.item);
+    else history.push(entry);
   }
   const stale = Boolean(error && snapshot);
   const triggerLabel = snapshot
@@ -1146,7 +1178,7 @@ export function PhoneInboxDrawer({
                         No updates yet.
                       </p>
                     ) : (
-                      history.map((item) => {
+                      history.map(({ item, below }) => {
                         const linked = pendingCards.find(
                           (card) =>
                             card.cardId === item.decisionCardId &&
@@ -1163,7 +1195,8 @@ export function PhoneInboxDrawer({
                           <div key={item.itemId}>
                             <PhoneInboxItemCard
                               item={item.kind === "whatsapp" ? item : { ...item, actions }}
-                              focused={focusedItemId === item.itemId}
+                              below={below}
+                              focused={[item.itemId, below?.itemId].includes(focusedItemId ?? "")}
                               stale={stale}
                               onReview={onReview}
                               onDelete={onDelete}
@@ -1465,17 +1498,16 @@ export function mountPhoneInbox(
     return response;
   }
 
-  async function handleReview(item: PhoneInboxItem): Promise<PhoneInboxOperationResult> {
-    if (disposed) return { ok: false, reason: "Phone inbox is closed." };
-    await api.review(item.itemId);
-    if (!disposed) await refresh();
-  }
-
-  async function handleRemove(item: PhoneInboxItem): Promise<PhoneInboxOperationResult> {
-    if (disposed) return { ok: false, reason: "Phone inbox is closed." };
-    await api.remove(item.itemId);
-    if (!disposed) await refresh();
-  }
+  const settle =
+    (one: (itemId: string) => Promise<void>): PhoneInboxItemHandler =>
+    async (item, below) => {
+      if (disposed) return { ok: false, reason: "Phone inbox is closed." };
+      if (below) await one(inboxRef(below));
+      await one(inboxRef(item));
+      if (!disposed) await refresh();
+    };
+  const handleReview = settle((itemId) => api.review(itemId));
+  const handleRemove = settle((itemId) => api.remove(itemId));
 
   function handleOpenDecisionCard(_item: PhoneInboxItem, cardId: string): void {
     if (disposed) return;

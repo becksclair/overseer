@@ -36,7 +36,7 @@ const RUNS_MS = 15_000;
 /** An enrolled device by its ID, or one installation of the desktop app. */
 type Recipient = string;
 const DESKTOP = "desktop:";
-const isDesktop = (recipient: Recipient) => recipient.startsWith(DESKTOP);
+export const isDesktop = (recipient: Recipient) => recipient.startsWith(DESKTOP);
 
 type Alert = {
   /** The inbox item that it is about. */

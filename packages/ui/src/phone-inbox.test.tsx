@@ -296,6 +296,18 @@ describe("PhoneInbox rendering", () => {
     expect(html).toContain("Expired");
   });
 
+  test("says of a job how urgent it is only if that is more than an alert", () => {
+    for (const [item, label, isShown] of [
+      [{ priority: "high" }, "High", true],
+      [{ kind: "job_result", priority: "high" }, "High", false],
+      [{ kind: "assistant_message", priority: "normal" }, "Normal", false],
+      [{ kind: "job_result", priority: "critical" }, "Critical", true],
+    ] as const)
+      expect(
+        renderToStaticMarkup(<PhoneInboxItemCard item={makeItem(item)} />).includes(label),
+      ).toBe(isShown);
+  });
+
   test("disables interactions on expired items and duplicate states", () => {
     const expired = renderInbox(
       makeSnapshot({
@@ -420,7 +432,7 @@ describe("PhoneInboxItemCard interactions", () => {
     expect(reviewCard.markup()).toContain("Saving…");
     await reviewCard.settle();
     reviewCard.render();
-    expect(onReview).toHaveBeenCalledWith(makeItem());
+    expect(onReview).toHaveBeenCalledWith(makeItem(), undefined);
     expect(reviewCard.markup()).toContain("Marked reviewed.");
 
     const onDelete = mock(async () => {});
@@ -429,7 +441,7 @@ describe("PhoneInboxItemCard interactions", () => {
     expect(deleteCard.markup()).toContain("Deleting…");
     await deleteCard.settle();
     deleteCard.render();
-    expect(onDelete).toHaveBeenCalledWith(makeItem());
+    expect(onDelete).toHaveBeenCalledWith(makeItem(), undefined);
     expect(deleteCard.markup()).toContain("Deleted.");
   });
 
@@ -465,6 +477,17 @@ describe("PhoneInboxItemCard interactions", () => {
     const card = createItemHarness({ item: job("finished"), onOpenConversation: opened });
     card.elements("phone-inbox__link").at(-1)!.props.onClick();
     expect(opened).toHaveBeenCalledWith(job("finished"), "session-fixture-1");
+  });
+
+  test("shows the end of a job that says nothing of how it stands as any other", () => {
+    const { job: _, ...stopped } = { ...job("finished"), summary: "**Stopped** by you." };
+    const html = renderToStaticMarkup(
+      <PhoneInboxItemCard item={stopped} onOpenConversation={() => {}} />,
+    );
+    expect(html).toContain("<strong>Stopped</strong>");
+    expect(html).not.toContain("**");
+    expect(html).toContain("Show in conversation");
+    expect(html).not.toContain("High");
   });
 
   test("shows failure alerts and retries the failed action with fresh state", async () => {

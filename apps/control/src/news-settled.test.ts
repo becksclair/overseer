@@ -71,10 +71,11 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
     sites: [
       site(
         "phone-errand-store",
-        9,
+        10,
         ["store", "over", "kept"],
         "a migration, Reset, saving and its update, a device that is well again, removing, " +
-          "marking as read, what was sent on WhatsApp, and expiry",
+          "marking as read, what was sent on WhatsApp, expiry, and that what came of one request " +
+          "expires together",
       ),
     ],
   },
@@ -118,7 +119,7 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
   {
     what: "removes an inbox entry",
     pattern: /\.removeInboxItem\(/g,
-    sites: [site("inbox-rows", 2, "owner", "they removed its row, in an app or by command")],
+    sites: [site("inbox-rows", 1, "owner", "they removed its row, in an app or by command")],
   },
   {
     what: "writes an inbox entry, which can also set it to read or keep it from alerting",

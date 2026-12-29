@@ -65,8 +65,8 @@ export class PhoneInboxDelivery {
       recipients: () => readonly Recipient[];
       /** Whether an entry alerts this device, and not only another one of the owner's. */
       isFor?: (item: PhoneInboxItem, deviceId: string) => boolean;
-      /** Leaves out what a newer entry stands for, which alerts the owner instead. */
-      newest?: (items: readonly PhoneInboxItem[]) => readonly PhoneInboxItem[];
+      /** The inbox as this device shows it, so that it alerts once for each row. */
+      rowsFor?: (deviceId: string) => readonly PhoneInboxItem[];
       push?: PhoneInboxPush;
       takeDownDelayMs?: number;
       onError?: (error: unknown) => void;
@@ -83,11 +83,10 @@ export class PhoneInboxDelivery {
     const reminders = onlyCards ? [] : (this.options.dueReminders?.() ?? []);
     const snapshot = this.options.store.getInboxSnapshot();
     const pendingDecisions = onlyCards ? [] : snapshot.pendingDecisions;
-    const items = onlyCards
-      ? snapshot.items.filter((item) => alertedCard(item) !== undefined)
-      : snapshot.items;
-    const unread = items.filter(
+    const rows = this.options.rowsFor?.(deviceId) ?? snapshot.items;
+    const results = rows.filter(
       (item) =>
+        (!onlyCards || alertedCard(item) !== undefined) &&
         (item.errandId ||
           item.callSessionId ||
           item.kind === "job_result" ||
@@ -100,7 +99,6 @@ export class PhoneInboxDelivery {
           (alertedCard(item) === undefined && posted.has(itemKey(item)))) &&
         (item.priority === "high" || item.priority === "critical"),
     );
-    const results = this.options.newest?.(unread) ?? unread;
     return {
       /** The device takes down any of these notifications that is not listed here. */
       current: [

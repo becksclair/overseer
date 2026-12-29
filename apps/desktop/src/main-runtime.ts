@@ -138,7 +138,7 @@ import {
   OPENAI_WEBRTC_DATA_CHANNEL_ID,
   operatorModelChoiceSchema,
   PhoneDecisionReplyRequestSchema,
-  PhoneInboxSnapshotSchema,
+  inboxRefSchema,
   problemReportRequestSchema,
   problemReportResultSchema,
   reminderAckPath,
@@ -721,9 +721,7 @@ function parsePhoneInboxItemRequest(body: unknown) {
   if (typeof body !== "object" || body === null || Array.isArray(body)) return undefined;
   const keys = Object.keys(body);
   if (keys.length !== 1 || keys[0] !== "itemId") return undefined;
-  const parsed = PhoneInboxSnapshotSchema.shape.items.element.shape.itemId.safeParse(
-    (body as { itemId?: unknown }).itemId,
-  );
+  const parsed = inboxRefSchema.safeParse((body as { itemId?: unknown }).itemId);
   return parsed.success ? { itemId: parsed.data } : undefined;
 }
 

@@ -194,7 +194,7 @@ describe("createAndroidPhoneInboxHost", () => {
     const row = {
       ...itemSnapshot.items[0]!,
       itemId: "item-2",
-      deepLink: inboxRowLink(["item-2", "item-1"]),
+      deepLink: inboxRowLink(["item-2", "item-1"])!,
     };
     const host = createAndroidPhoneInboxHost({
       root: makeRoot(),
@@ -732,7 +732,7 @@ describe("createAndroidPhoneInboxHost", () => {
       phoneInboxNotificationTargetMatches(
         {
           ...itemSnapshot,
-          items: [{ ...itemSnapshot.items[0]!, job: { status: "finished" }, state: "read" }],
+          items: [{ ...itemSnapshot.items[0]!, kind: "job_result", state: "read" }],
         },
         itemTarget,
       ),

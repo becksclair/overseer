@@ -363,6 +363,9 @@ import {
   phoneDecisionReplyRequestSchema,
   deviceHealthReportSchema,
   alertedCard,
+  inboxEntries,
+  inboxRefSchema,
+  isUnreadEntry,
   phoneInboxWsRequestSchema,
   type PhoneInboxItem,
   type PhoneInboxSnapshot,
@@ -445,7 +448,7 @@ import {
 import { createVoicePreviewer, type GenerateVoicePreview } from "./voice-preview.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
 import { handleObjectiveRoute, matchObjectiveRoute } from "./objective-routes.ts";
-import { CardAlerts, type CardAlertTiming } from "./card-alerts.ts";
+import { CardAlerts, type CardAlertTiming, isDesktop } from "./card-alerts.ts";
 import {
   cardAnswer,
   type CardAnswer,
@@ -2114,7 +2117,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const isLine = phoneLineControl.deviceRole(deviceId) === "full_line";
       return token && !isLine ? { deviceId, token, onlyCards: true } : [];
     });
-  const inboxRows = new InboxRows({ ledger, timeZone: () => ownerClock.timeZone });
+  const inboxRows = new InboxRows({
+    ledger,
+    timeZone: () => ownerClock.timeZone,
+    appName: (plugin) => options.brainSubagents?.appName(plugin),
+  });
   const inboxDelivery = new PhoneInboxDelivery({
     database: ledger.database,
     store: ledger.phoneErrands,
@@ -2122,7 +2129,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
     recipients: alertedPhones,
     push: options.phoneInboxPush,
     isFor: (item, deviceId) => cardAlerts.isFor(item, deviceId),
-    newest: (items) => inboxRows.newest(items),
+    rowsFor(recipient) {
+      const reader = isDesktop(recipient) ? {} : { deviceId: recipient };
+      return rowsOf(reader, ledger.phoneErrands.getInboxSnapshot().items).map(({ row }) => row);
+    },
     takeDownDelayMs: options.phoneInboxTakeDownDelayMs,
     onError: options.onError,
   });
@@ -2724,25 +2734,26 @@ export function createControlService(options: ControlServiceOptions = {}) {
     cardAlerts.changed(sessionId);
     options.onCardsChanged?.(sessionId);
   }
-  /** The inbox as this device of the owner's sees it, with all that belongs to one request together. */
+  /** These items as a device of the owner's sees them, with all that belongs to one request together. */
+  const rowsOf = (reader: Reader, items: readonly PhoneInboxItem[]) =>
+    inboxRows.of(
+      items.filter((item) => cardAlerts.mayShow(item, reader.deviceId)),
+      (sessionId, request) =>
+        options.conversation?.showsRequest(reader, sessionId, request) ?? true,
+    );
   function inboxFor(auth: AuthPrincipal) {
     const reader = readerOf(auth);
     const { deviceId } = reader;
     const snapshot = ledger.phoneErrands.getInboxSnapshot();
+    // An open phone app posts what is unread here as notifications.
     const isShown = (item: PhoneInboxItem) =>
-      cardAlerts.mayShow(item, deviceId) &&
-      // An open phone app posts what is unread here as notifications.
-      (deviceId === undefined ||
-        item.state !== "unread" ||
-        alertedCard(item) === undefined ||
-        cardAlerts.isFor(item, deviceId));
-    const rows = inboxRows.of(
-      snapshot.items.filter(isShown),
-      (sessionId, request) =>
-        options.conversation?.showsRequest(reader, sessionId, request) ?? true,
-    );
+      deviceId === undefined ||
+      item.state !== "unread" ||
+      alertedCard(item) === undefined ||
+      cardAlerts.isFor(item, deviceId);
+    const rows = rowsOf(reader, snapshot.items.filter(isShown));
     const items = rows.map(({ row }) => row);
-    const unreadCount = items.filter(({ state }) => state === "unread").length;
+    const unreadCount = inboxEntries(items).filter(isUnreadEntry).length;
     return { rows, snapshot: { ...snapshot, items, unreadCount } };
   }
   const showsTask = (sessionId: string, taskId: string) =>
@@ -5700,9 +5711,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           url.pathname === "/v1/phone-inbox/remove" ||
           url.pathname === "/v1/phone-inbox/audio"
         ) {
-          const parsed = z
-            .strictObject({ itemId: z.string().trim().min(1).max(128) })
-            .safeParse(body);
+          const parsed = z.strictObject({ itemId: inboxRefSchema }).safeParse(body);
           if (!parsed.success) return errorResponse("invalid_request", "Invalid inbox item");
           if (url.pathname.endsWith("/audio")) {
             if (!options.readWhatsAppAudio)

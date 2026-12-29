@@ -708,6 +708,9 @@ export class PhoneErrandStore {
   readonly #database: Database;
   readonly #schedule: () => { expiry: string | null; work: string | null };
 
+  /** The request that an item is about. All that the inbox has of one is a single row there. */
+  requestOf?: (item: PhoneInboxItem) => string | undefined;
+
   constructor(database: Database, options?: { ensureSchema?: boolean }) {
     this.#database = database;
     this.#schedule = ledgerHint(database, () =>
@@ -1884,6 +1887,7 @@ export class PhoneErrandStore {
       }
 
       onSave?.(effectiveItem);
+      this.#expireTogether(effectiveItem);
       this.#inboxChanged();
       return effectiveItem;
     });
@@ -1965,6 +1969,7 @@ export class PhoneErrandStore {
         `,
         )
         .run(nextState, canonicalNow, canonicalNow, nextExpiryIso, itemId);
+      this.#expireTogether(rowToInboxItem(row));
       this.#inboxChanged();
 
       const updated = this.#database
@@ -1972,6 +1977,34 @@ export class PhoneErrandStore {
         .get(itemId);
       return updated ? rowToInboxItem(updated) : undefined;
     });
+  }
+
+  /**
+   * What came of one request stays and goes as a whole, for as long as its last part does. An answer
+   * that is out of date would otherwise outlive the one that replaced it, and stand there alone.
+   */
+  #expireTogether(item: PhoneInboxItem): void {
+    const request = this.requestOf?.(item);
+    if (request === undefined) return;
+    const row = this.#database
+      .query<PhoneInboxItemRow, []>("SELECT * FROM phone_inbox_items WHERE kind = 'job_result'")
+      .all()
+      .map(rowToInboxItem)
+      .filter((one) => this.requestOf!(one) === request);
+    const until = Math.max(
+      ...row.map(({ state, expiresAt, reviewedAt }) => {
+        const ownMs = Date.parse(expiresAt);
+        return state === "unread" || !reviewedAt
+          ? ownMs
+          : Math.min(ownMs, Date.parse(reviewedAt) + PHONE_INBOX_POST_REVIEW_TTL_MS);
+      }),
+    );
+    const expiresAt = new Date(until).toISOString();
+    for (const one of row)
+      if (one.expiresAt !== expiresAt)
+        this.#database
+          .query("UPDATE phone_inbox_items SET expires_at = ? WHERE item_id = ?")
+          .run(expiresAt, one.itemId);
   }
 
   listInboxItems(options?: {

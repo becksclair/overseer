@@ -9,18 +9,25 @@ import type { PhoneErrandStore } from "./phone-errand-store.ts";
 type Job = NonNullable<PhoneInboxItem["job"]>;
 export type JobStatus = Job["status"];
 
-const LOCK_SCREEN: Record<JobStatus, string> = {
+export const LOCK_SCREEN: Record<JobStatus, string> = {
   needs_decision: "A job needs your decision.",
   failed: "A job could not be finished.",
   finished: "A job is finished.",
 };
 
+/** Kept only to look it up: found out of date, or of a request that they called off. */
+export type Aside = "aside" | "off";
 /**
  * The task that an item with this key tells of. The rest of the key says what of it: a card, what its
  * helpers found, or the answer in the conversation.
  */
 export const taskOfItem = (key: string): string | undefined =>
-  /^job:(.+?):(?:card:|workers(?::|$)|\d+(?::aside)?$)/s.exec(key)?.[1];
+  /^job:(.+?):(?:card:|workers(?::|$)|\d+(?::aside|:off)?$)/s.exec(key)?.[1];
+export const isAside = (key: string): boolean => /^job:.*:aside$/s.test(key);
+
+/** What the row of a request adds to a text of its own: when it was written, and what stands now. */
+const ROOM_IN_ROW = 4_000;
+export const JOB_TEXT_MAX = PHONE_INBOX_SUMMARY_MAX - ROOM_IN_ROW;
 
 /** Puts what the owner has to know of a job into the inbox, from where it alerts their devices. */
 export function saveJobItem(
@@ -34,6 +41,7 @@ export function saveJobItem(
     eventSequence,
     message,
     priority = "high",
+    happenedAt,
   }: Pick<PhoneInboxItem, "dedupeKey" | "title"> &
     Pick<Job, "eventSequence"> & {
       sessionId: string;
@@ -44,6 +52,8 @@ export function saveJobItem(
       message?: { sequence: number };
       /** Only from high on it alerts a device. A critical one stays on top until it is read. */
       priority?: "critical" | "high" | "normal";
+      /** When it was written or found, if it is saved later than that. */
+      happenedAt?: string | undefined;
     },
 ): PhoneInboxItem {
   const itemId = crypto.randomUUID();
@@ -58,7 +68,7 @@ export function saveJobItem(
     title: shorten(title, 160, "…"),
     summary: shorten(
       text,
-      PHONE_INBOX_SUMMARY_MAX,
+      JOB_TEXT_MAX,
       "…\n\nThis is only the beginning. The rest is in the conversation.",
     ),
     ...(status && { job: { status, ...(eventSequence && { eventSequence }) } }),
@@ -71,7 +81,7 @@ export function saveJobItem(
     deepLink: message
       ? assistantMessageLink(itemId, message.sequence)
       : `overseer://phone-inbox/${itemId}`,
-    createdAt: at,
+    createdAt: happenedAt ?? at,
     updatedAt: at,
     expiresAt: new Date(now + PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS).toISOString(),
     dedupeKey,
@@ -86,7 +96,7 @@ export function saveJobPages(
   store: PhoneErrandStore,
   item: Omit<Parameters<typeof saveJobItem>[1], "eventSequence" | "message">,
 ): PhoneInboxItem[] {
-  const pages = pagesOf(item.text, PHONE_INBOX_SUMMARY_MAX);
+  const pages = pagesOf(item.text, JOB_TEXT_MAX);
   if (pages.length === 1) return [saveJobItem(store, item)];
   // The first one is saved last, so that it stands on top.
   return [...pages.entries()]

@@ -111,7 +111,8 @@ export function phoneInboxNotificationTargetMatches(
       !!item &&
       // Reconnecting to its conversation marks a job's result read before the tap is handled.
       (item.state === "unread" ||
-        ((item.job || item.kind === "assistant_message") && item.state === "read") ||
+        ((item.kind === "job_result" || item.kind === "assistant_message") &&
+          item.state === "read") ||
         // It says that the card was answered in the meantime.
         alertedCard(item) !== undefined)
     );

@@ -4,7 +4,9 @@
  * read from those each time. Nothing here is a copy that could fall behind them.
  */
 import type { Database } from "bun:sqlite";
-import type { OutgoingMessage } from "@overseer/protocol";
+import type { OutgoingMessage, PhoneInboxItem } from "@overseer/protocol";
+import { codingJobOf } from "./coding-ends.ts";
+import { taskOfItem } from "./job-items.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import { ASKED_BY_CALLER, tableExists } from "./main-conversation.ts";
 import type { ThreadOf } from "./operator-lanes.ts";
@@ -644,7 +646,8 @@ type Piece = WorkRecord & { work: Work };
  * not say how the request ended. That is known in two ways. Other work began for the request after
  * the piece was over. Or the task or the goal that had started the piece ended after it, and so knew
  * of it. If nobody wrote down when the piece was over, nothing is known to have come after it. Of one
- * that says what it did not do, the task can have told the owner just that.
+ * that says what it did not do, the task can have told the owner just that. And a task only starts a
+ * coding job. Nobody tells it how that ended, so its answer can still say that the job is under way.
  */
 function wasReplaced(database: Database, piece: Piece, pieces: readonly Piece[]): boolean {
   const { work, endedAt, isUndone } = piece;
@@ -653,7 +656,10 @@ function wasReplaced(database: Database, piece: Piece, pieces: readonly Piece[])
     (other) =>
       other !== piece &&
       (other.at >= endedAt ||
-        (!isUndone && (other.endedAt ?? "") >= endedAt && comesFrom(database, work, other.work))),
+        (!isUndone &&
+          !(work.kind === "coding" && other.work.kind === "task") &&
+          (other.endedAt ?? "") >= endedAt &&
+          comesFrom(database, work, other.work))),
   );
 }
 
@@ -725,10 +731,35 @@ export class RequestStore {
     return entriesOf(this.database, work).map((id) => this.get(id, live)!);
   }
 
-  /** The one request that this work is for, unless it is for several. */
-  onlyOneOf(work: Work): string | undefined {
-    const ids = hasList(this.database) ? entriesOf(this.database, work) : [];
+  /** The request that an item of the inbox is about, unless its work was for several. */
+  ofItem({
+    kind,
+    sessionId,
+    dedupeKey,
+  }: Pick<PhoneInboxItem, "kind" | "sessionId" | "dedupeKey">): string | undefined {
+    if (kind !== "job_result" || !sessionId || !hasList(this.database)) return;
+    const task = taskOfItem(dedupeKey);
+    const job = codingJobOf(dedupeKey);
+    const work: Work | undefined =
+      task !== undefined
+        ? { kind: "task", id: task, sessionId }
+        : job
+          ? { kind: "coding", id: job }
+          : undefined;
+    const ids = work ? entriesOf(this.database, work) : [];
     return ids.length === 1 ? ids[0] : undefined;
+  }
+
+  /** Whether the owner changed or stopped a request after that, or something new began for it. */
+  wentOnAfter(id: string, at: string): boolean {
+    return (
+      this.database
+        .query(`
+          SELECT 1 FROM request_events
+          WHERE request_id = ? AND type IN ('change', 'stop', 'work') AND created_at > ?
+        `)
+        .get(id, at) !== null
+    );
   }
 
   /** Whether the owner has called off all that this work was for. */

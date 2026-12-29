@@ -269,6 +269,12 @@ describe("an entry stands as its work does", () => {
       { sessionId: SESSION, work: [first, job] },
       { sessionId: "kitchen", work: [second, job] },
     ]);
+    // It is called off once nobody wants it any more.
+    const isCalledOff = [first, second].map((task) => {
+      noteReceipt(database, requests.of(task)[0]!.id, "stop", { to: job, turn: "" });
+      return requests.isCalledOff(job);
+    });
+    expect(isCalledOff).toEqual([false, true]);
   });
 
   test("a helper that is still at work keeps it open after the answer", () => {
@@ -430,6 +436,22 @@ describe("an entry is done only if nothing that was tried for it was left undone
     database.run("UPDATE coding_worker_jobs SET send_task = 'unknown'");
     noteEnd(database, job, { state: "done", text: "It is fixed" });
     expect(stateOf(task)).toEqual(["done"]);
+  });
+
+  test("a coding job that ended badly while its task was still writing", () => {
+    const { database, task, code, finish, stateOf, requests } = handedOver();
+    const job = code("codes", task);
+    clock(20);
+    noteEnd(database, job, { state: "failed", text: "The build broke" });
+    clock(21);
+    // Nobody tells a task how its coding job ends.
+    finish(task, "The coding job is under way");
+    expect(stateOf(task)).toEqual(["failed"]);
+    const { id } = requests.of(task)[0]!;
+    expect([20, 21].map((at) => requests.wentOnAfter(id, clock(at)))).toEqual([false, false]);
+    code("again", task);
+    expect(requests.wentOnAfter(id, clock(20))).toBe(true);
+    expect(stateOf(task)).not.toEqual(["failed"]);
   });
 
   test("work that was all stopped in the same instant that it began", () => {
