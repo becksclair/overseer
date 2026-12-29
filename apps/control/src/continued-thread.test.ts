@@ -33,7 +33,7 @@ import {
   SESSION_PLAN_READ_TOOL_NAME,
   SESSION_PLAN_UPDATE_TOOL_NAME,
 } from "./session-plan-store.ts";
-import { voiceNoteTag } from "./voice-note.ts";
+import { REPLY_IS_FOR_VOICE, voiceNoteTag } from "./voice-note.ts";
 import { REPORT_RESULT_TOOL_NAME } from "./worker-results.ts";
 import { everyCommit, inBothLanes } from "./test-support.ts";
 
@@ -633,6 +633,11 @@ const said = (role: string, text: string) => ({
   payload: JSON.stringify({ message: { role, content: [{ type: "text", text }], timestamp: 0 } }),
 });
 
+const textsOf = (record: { payload: string }) =>
+  (JSON.parse(record.payload) as { message: { content: { text: string }[] } }).message.content.map(
+    ({ text }) => text,
+  );
+
 test("the first thread of the chat has what the work read at the same place", () => {
   const ledger = new Ledger(":memory:");
   onCleanup(() => ledger.close());
@@ -684,7 +689,7 @@ test("the first thread of the chat has what the work read at the same place", ()
 test.each([
   ["before both had a paragraph of their own", " "],
   ["since then", "\n\n"],
-])("only how to leave a note goes from what the work was asked %s", (_, between) => {
+])("only what is for the voice goes from what the work was asked %s", (_, between) => {
   const ledger = new Ledger(":memory:");
   onCleanup(() => ledger.close());
   startSession(ledger, CHAT);
@@ -697,18 +702,35 @@ test.each([
     // What was said elsewhere, which the chat counts as told.
     `Said elsewhere:\n\n${JSON.stringify([{ role: "user", text: `What is <${tag}>?` }])}`,
   ];
-  const content = asked([CALENDAR_STOPPED, instruction].join(between)).map((text) => ({
-    type: "text",
-    text,
-  }));
+  const content = asked([CALENDAR_STOPPED, instruction].join(between), REPLY_IS_FOR_VOICE).map(
+    (text) => ({
+      type: "text",
+      text,
+    }),
+  );
   const payload = JSON.stringify({ message: { role: "user", content, timestamp: 0 } });
+  // Without a calendar on the call nothing names the tag.
+  const untagged = JSON.stringify({
+    message: {
+      role: "user",
+      content: ["Hello.", `Device context: A phone.\n\n${REPLY_IS_FOR_VOICE}`].map((text) => ({
+        type: "text",
+        text,
+      })),
+      timestamp: 0,
+    },
+  });
   shareHistory(ledger.database, { sessionId: CHAT, from: 1, to: 2 }, () => ({
-    records: [said("system", "Prompt"), { kind: "message", payload }],
+    records: [
+      said("system", "Prompt"),
+      { kind: "message", payload },
+      { kind: "message", payload: untagged },
+    ],
     placeOf: (count) => count,
   }));
   const copied = ledger.brainTranscripts.transcripts.load(`${CHAT}/2`);
-  const { message } = JSON.parse(copied[1]!.payload) as {
-    message: { content: { text: string }[] };
-  };
-  expect(message.content.map(({ text }) => text)).toEqual(asked(CALENDAR_STOPPED));
+  expect(copied.slice(1).map(textsOf)).toEqual([
+    asked(CALENDAR_STOPPED),
+    ["Hello.", "Device context: A phone."],
+  ]);
 });

@@ -578,6 +578,7 @@ import {
 import {
   addsNothing,
   NOTHING_TO_ADD,
+  REPLY_IS_FOR_VOICE,
   replyForVoice,
   splitVoiceNote,
   wholeReply,
@@ -4839,8 +4840,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const scene = driver === "brain" ? options.camera?.recentLog(sessionId) : undefined;
     if (scene) noteGiven(task, from("shown"));
     const calendar = callCalendarContext(voice?.ambient?.slots);
+    const reader = driver === "brain" && ledger.isFromCall(task) && REPLY_IS_FOR_VOICE;
     return {
-      deviceContext: [local, calendar, scene].filter(Boolean).join("\n\n"),
+      deviceContext: [local, calendar, reader, scene].filter(Boolean).join("\n\n"),
       ...(scene && { deviceSources: from("shown") }),
     };
   };
