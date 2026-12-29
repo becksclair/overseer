@@ -4,7 +4,7 @@
  * that they never heard hides it from them, which is the serious mistake. The reverse only tells it
  * twice.
  *
- * Usage: bun scripts/job-judge-eval.ts [--runs 1] [--group tuning|held] [--name <part of it>] [--limit 0.05] [--price]
+ * Usage: bun scripts/job-judge-eval.ts [--runs 1] [--group tuning|held] [--kind early] [--name <part of it>] [--limit 0.05] [--price]
  *          [--judge <another version of intent.ts>] [--books <file>]
  *
  * `--price` asks nothing and prints the most that a run can cost. `--limit` is the most, in dollars,
@@ -14,7 +14,11 @@
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
-import type { createEntryJudges, createJobJudge } from "../packages/provider-openai/src/intent.ts";
+import type {
+  CallTurn,
+  createEntryJudges,
+  createJobJudge,
+} from "../packages/provider-openai/src/intent.ts";
 import { sentencesOf } from "../packages/provider-openai/src/unheard-answers.ts";
 import { JOB_CASES, type JobCase } from "./job-judge-set.ts";
 import { projectOpenAiKey } from "./project-env.ts";
@@ -22,10 +26,16 @@ import { meterCalls } from "./voice-spend.ts";
 
 /** What one of its two readings can come to, rounded up. */
 const TOKENS = { inputTokens: 3_000, outputTokens: 1_500 };
-const KINDS = ["time", "talk", "news", "aside", "other"] as const;
+const KINDS = ["time", "talk", "news", "aside", "early", "other"] as const;
 
 /** The call in order, as the record of it has it. */
-function callOf({ said, asked = [], talkedOver }: JobCase) {
+function callOf({ said = [], asked = [], talkedOver, call }: JobCase): CallTurn[] {
+  if (call)
+    return call.map(([who, text]) => ({
+      role: who === "they" ? ("user" as const) : ("assistant" as const),
+      text,
+      ...(who === "over" && { isTalkedOver: true }),
+    }));
   const hers = said.map((text) => ({ role: "assistant" as const, text }));
   const theirs = asked.map((text) => ({ role: "user" as const, text }));
   const [first, second] = theirs.length > hers.length ? [theirs, hers] : [hers, theirs];
@@ -42,6 +52,7 @@ if (import.meta.main) {
     options: {
       runs: { type: "string", default: "1" },
       group: { type: "string" },
+      kind: { type: "string" },
       name: { type: "string", default: "" },
       limit: { type: "string", default: "0.05" },
       judge: { type: "string", default: "packages/provider-openai/src/intent.ts" },
@@ -52,7 +63,10 @@ if (import.meta.main) {
   const asks = Array.from({ length: Number(values.runs) }, () => JOB_CASES)
     .flat()
     .filter(
-      ({ group, name }) => (!values.group || group === values.group) && name.includes(values.name),
+      ({ group, kind, name }) =>
+        (!values.group || group === values.group) &&
+        (!values.kind || kind === values.kind) &&
+        name.includes(values.name),
     );
   const costUsd = 2 * priceLlmUsage({ provider: "openai", model: "gpt-6-luna", ...TOKENS }).costUsd;
   console.log(`${asks.length} results, at most about $${(asks.length * costUsd).toFixed(3)}`);
@@ -92,7 +106,12 @@ if (import.meta.main) {
             return response;
           }) as typeof fetch,
         };
-        const { request, askedAt, result, said, asked = [], isSaved, records = [] } = one;
+        const { request, askedAt, result, isSaved, records = [] } = one;
+        const call = callOf(one);
+        const wordsOf = (role: CallTurn["role"]) =>
+          call.flatMap((turn) => (turn.role === role && !turn.isTalkedOver ? [turn.text] : []));
+        const said = wordsOf("assistant");
+        const asked = wordsOf("user");
         const verdict = await version.createJobJudge(options)({
           request,
           askedAt,
@@ -100,16 +119,16 @@ if (import.meta.main) {
           said,
           asked: isSaved ? [] : asked,
           // As `JobAlerts` and the news of a watch ask it.
-          ...(isSaved ? { call: callOf(one) } : { isSpoken: true }),
+          call,
+          ...((isSaved || call.some(({ isTalkedOver }) => isTalkedOver)) && { needsOrder: true }),
+          ...(!isSaved && { isSpoken: true }),
           callPlaced: false,
         });
         const lines = isSaved || verdict.told ? [] : sentencesOf(result);
         // An answer that is open then goes through its sentences, which can leave nothing of it.
         const left =
           lines.length + records.length + asked.length > 1 && lines.length
-            ? await version
-                .createEntryJudges?.(options)
-                .lines({ request, lines, records, call: callOf(one) })
+            ? await version.createEntryJudges?.(options).lines({ request, lines, records, call })
             : undefined;
         const kept = left && [...lines.keys()].filter((at) => !left.gone.includes(at));
         const isGone = kept?.every((at) => left!.polite.includes(at)) === true;

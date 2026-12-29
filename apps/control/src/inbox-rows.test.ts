@@ -98,6 +98,9 @@ function inbox(appName?: (plugin: string) => string | undefined) {
   };
 }
 
+/** An item that stands alone, as the inbox shows it: its link says that there is nothing else. */
+const alone = (item: PhoneInboxItem) => ({ ...item, deepLink: `${item.deepLink}?also=` });
+
 /** What a device alerts to as it asks, which it then reports. */
 const alertsOf = (delivery: PhoneInboxDelivery) => (deviceId: string) => {
   const ids = delivery.fetch(deviceId).items.map(({ itemId }) => itemId);
@@ -165,7 +168,7 @@ describe("the inbox", () => {
     const { ask, save, shown, items } = inbox();
     save(ask(), "17", "The charger is in the red bag.");
     save(ask(), "18", "The train leaves at 9:40.");
-    expect(shown()).toEqual(items());
+    expect(shown()).toEqual(items().map(alone));
   });
 
   test("shows something that is said twice only once", () => {
@@ -361,7 +364,7 @@ describe("the inbox", () => {
     const task = ask();
     remind(task);
     save(task, "17", "Done.");
-    expect(shown(false)).toEqual(items());
+    expect(shown(false)).toEqual(items().map(alone));
   });
 
   test("tells what became of something that is not there any more", () => {
@@ -583,7 +586,7 @@ describe("the inbox", () => {
     save(other, "20", "I have a long list for you.");
     const pages = items().filter(({ title }) => title.endsWith("A long list"));
     expect(pages).toHaveLength(2);
-    expect(shown()).toEqual(expect.arrayContaining(pages));
+    expect(shown()).toEqual(expect.arrayContaining(pages.map(alone)));
   });
 
   test("puts together nothing whose work was for more than one request", () => {
@@ -736,6 +739,39 @@ describe("the inbox", () => {
       expect([first, second, late].map(stateOf)).toEqual(["read", "read", state]);
       rows.remove(ref, all());
       expect(items().map(({ itemId }) => itemId)).toEqual([late.itemId]);
+    });
+
+    test("without something quiet that came after its only item", () => {
+      const { rows, all, ask, save, shown, items } = inbox();
+      const task = ask();
+      const only = save(task, "17", "The charger is in the red bag.");
+      const ref = inboxRef(shown()[0]!);
+      clock(20);
+      const late = save(task, "workers", "Alex has it.", { priority: "normal" });
+      // The row still goes by the one that alerts.
+      expect(shown()).toMatchObject([
+        { itemId: only.itemId, summary: expect.stringMatching(/^Alex/) },
+      ]);
+      rows.read(ref, all());
+      expect(items().filter(({ state }) => state === "unread")).toEqual([late]);
+      rows.remove(ref, all());
+      expect(items()).toEqual([late]);
+    });
+
+    test("without what it was not shown with, for lack of room", () => {
+      const { rows, all, ask, save, shown, items, ledger } = inbox();
+      const task = ask();
+      const short = save(task, "17", "The charger is in the red bag.");
+      const [long, longer] = ["lime ", "plum "].map((word, index) => {
+        clock(20 + index);
+        return save(task, `${18 + index}`, word.repeat(PHONE_INBOX_SUMMARY_MAX / 10));
+      }) as [PhoneInboxItem, PhoneInboxItem];
+      const ref = inboxRef(shown().find(({ itemId }) => itemId === long.itemId)!);
+      // Another device removes the one that took the room.
+      ledger.phoneErrands.removeInboxItem(longer.itemId);
+      expect(shown()).toMatchObject([{ itemId: long.itemId }]);
+      rows.remove(ref, all());
+      expect(items()).toMatchObject([{ itemId: short.itemId }]);
     });
 
     test("with what a longer result has pushed into a row of its own since", () => {

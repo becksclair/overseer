@@ -102,7 +102,12 @@ export class InboxRows {
       const deepLink = inboxQuestionLink(question.itemId, row.row.itemId);
       rows.set(question, { row: { ...question, deepLink }, items: [question] });
     }
-    return [...new Set(items.map((item) => rows.get(item) ?? { row: item, items: [item] }))];
+    // One that has no place in the row of its request can get it while a device still shows it alone.
+    const alone = (item: PhoneInboxItem): InboxRow => {
+      const deepLink = this.options.ledger.requests.ofItem(item) && linkTo([item]);
+      return { row: deepLink ? { ...item, deepLink } : item, items: [item] };
+    };
+    return [...new Set(items.map((item) => rows.get(item) ?? alone(item)))];
   }
 
   /** The owner has read what a device showed them under this reference. False if none of it is left. */
@@ -214,9 +219,7 @@ export class InboxRows {
                   : "high",
             }
           : reviewedAt && { reviewedAt }),
-        ...(items.length > 1 && {
-          deepLink: linkTo([alerting ?? lead, ...items.filter((item) => item.itemId !== itemId)])!,
-        }),
+        deepLink: linkTo([alerting ?? lead, ...items.filter((item) => item.itemId !== itemId)])!,
       },
     };
   }

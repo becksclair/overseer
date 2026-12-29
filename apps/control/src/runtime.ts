@@ -482,7 +482,14 @@ import { mayUsePrivateMemory } from "./private-memory.ts";
 import type { createVisionLane } from "./vision-lane.ts";
 import { onRequestsChanged } from "./request-changes.ts";
 import { listMissing } from "./requests.ts";
-import { helperNameSources, isVisualTask, mayName, nameOf, openWork } from "./open-work.ts";
+import {
+  doneWork,
+  helperNameSources,
+  isVisualTask,
+  mayName,
+  nameOf,
+  openWork,
+} from "./open-work.ts";
 import {
   answerCommandId,
   answeredId,
@@ -20075,6 +20082,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     },
     activeWork,
     openWork: workFor,
+    doneWork: (sessionId: string, leg: string): string[] =>
+      isOwnersSession(sessionId) ? doneWork({ ledger, service }, sessionId, leg) : [],
     savedForCall,
     // The correction judge already knew rules and reminders on any owner session.
     keptForCall: (sessionId: string) =>

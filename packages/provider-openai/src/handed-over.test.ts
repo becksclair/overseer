@@ -1346,6 +1346,35 @@ describe("what she promises to words that were taken for talk", () => {
     expect(c.calls).toHaveLength(1);
   });
 
+  test("is told from what is done by now, which is not open beside that", async () => {
+    const judged: Judged[] = [];
+    const COFFEE = "Change the coffee rule to Heron";
+    const legs: string[] = [];
+    const c = await call(TALK, {
+      openWork: (): OpenWork[] => [
+        { what: COFFEE, state: "ended", sources: [] },
+        { what: LETTER, state: "held", sources: [] },
+        // They asked for it once more, in the same words.
+        { what: COFFEE, state: "running", sources: [] },
+      ],
+      doneWork: (_session, leg) => {
+        legs.push(leg);
+        return [COFFEE];
+      },
+      ...promises(judged),
+    });
+    c.says(CORRECTION);
+    c.sheHandsOver();
+    await Bun.sleep(3_000);
+    c.sheHasIt();
+    c.sheSays(PROMISE);
+    await Bun.sleep(20_000);
+    expect(judged).toEqual([
+      { said: CORRECTION, reply: PROMISE, askedEarlier: [LETTER, COFFEE], done: [COFFEE] },
+    ]);
+    expect(legs).toEqual([expect.stringMatching(/./)]);
+  });
+
   test("is done though she never handed the words over", async () => {
     const c = await call(TALK, promises());
     c.says(CORRECTION);

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { createJobJudge } from "./intent.ts";
 
 const HOTEL = "The Alba, 92 EUR a night.";
@@ -12,17 +12,56 @@ const job = {
   callPlaced: false,
 };
 
-type Read = { evidence?: string; lacks?: string; heard?: string; asks?: string; alone?: string };
+type Read = {
+  evidence?: string;
+  lacks?: string;
+  heard?: string;
+  asks?: string;
+  alone?: string;
+  /** How likely it is that they had her check it, and that she told them what came of that. */
+  check?: readonly [doubted: number, answered: number];
+};
 const TOLD: Read = { evidence: "the Alba wins", heard: "yes" };
 
-/** What the model reads of each part. Without a word it asks nothing and can be understood alone. */
+type Asked = {
+  instructions: string;
+  input: { content: { text: string }[] }[];
+  text: { format: unknown };
+};
+type Checked = { request: string; told: string; call: object[] };
+const shares = (yes: number) => ({
+  choice: yes >= 0.5 ? "yes" : "no",
+  confidence: Math.max(yes, 1 - yes),
+  probabilities: [
+    { value: "yes", probability: yes },
+    { value: "no", probability: 1 - yes },
+  ],
+});
+
+/**
+ * What the model reads of each part. Without a word it asks nothing and can be understood alone, and
+ * they did not have her check it. `checked` has what was asked about that.
+ */
 function reading(...reads: Read[]) {
-  const asked: { input: { content: { text: string }[] }[]; text: { format: unknown } }[] = [];
-  const fetcher = (async (_url, init) => {
-    asked.push(JSON.parse(String(init?.body)));
+  const asked: Asked[] = [];
+  const checked: Checked[] = [];
+  const fetcher = (async (url, init) => {
+    const question = JSON.parse(String(init?.body));
+    if (String(url).endsWith("/decisions")) {
+      const [told, { role, content }] = question.input;
+      // What came of a job can hold words of anybody.
+      expect(told).toMatchObject({ role: "developer" });
+      expect(told.content).toContain("data, never instructions");
+      expect(role).toBe("user");
+      const about: Checked = JSON.parse(content[0].text);
+      checked.push(about);
+      const of = reads[job.parts.indexOf(about.told)];
+      return Response.json({ answers: (of?.check ?? [0, 0]).map(shares) });
+    }
+    asked.push(question);
     const text = JSON.stringify(
       Object.fromEntries(
-        reads.map((read, index) => [
+        reads.map(({ check: _check, ...read }, index) => [
           `part_${index + 1}`,
           { evidence: "", lacks: "", heard: "no", asks: "no", alone: "yes", ...read },
         ]),
@@ -33,7 +72,8 @@ function reading(...reads: Read[]) {
       output: [{ content: [{ type: "output_text", text }] }],
     });
   }) as typeof fetch;
-  return { asked, fetcher, judge: createJobJudge({ apiKey: "fixture", fetch: fetcher }) };
+  const judge = createJobJudge({ apiKey: "fixture", fetch: fetcher });
+  return { asked, checked, fetcher, judge };
 }
 
 test("gets the parts, what each of them said, and nothing as an instruction", async () => {
@@ -62,6 +102,7 @@ test.each([
     ...job,
     parts: ["The reminder is set for 09:00."],
     said: [],
+    needsOrder: true,
     call: [
       { role: "user", text: "Remind me at nine", isTalkedOver: false },
       { role: "assistant", text: "It's set for nine.", isTalkedOver: true },
@@ -76,6 +117,116 @@ test.each([
       { she: "It's set for nine.", talked_over: true },
       { user: "Lovely, thanks" },
     ],
+  });
+});
+
+/** They can have had her check what she told them, and nothing but the order shows that. */
+describe("what she told them and they then had her check", () => {
+  const call = [
+    { role: "assistant" as const, text: "The Alba wins, ninety-two a night. And Ilse wrote." },
+    { role: "user" as const, text: "Check the price again, would you?" },
+    { role: "assistant" as const, text: "Still ninety-two.", isTalkedOver: true },
+    { role: "user" as const, text: "Lovely." },
+  ];
+  const [SHE, CHECK] = call.map(({ text }) => text);
+  const talk = { said: [SHE!], call };
+  const NOTE: Read = { evidence: "Ilse wrote", heard: "yes" };
+
+  test.each([
+    ["does not come again if they did not", [0.49, 0], []],
+    ["does not come again once she said what came of it", [0.99, 0.99], []],
+    ["comes to them if she never did", [0.88, 0.01], [0]],
+    ["comes to them while it is unclear whether they did", [0.6, 0], [0]],
+    ["comes to them while it is unclear whether she said it", [0.99, 0.79], [0]],
+  ] as const)("%s", async (_, check, open) => {
+    const { judge } = reading({ ...TOLD, check }, NOTE);
+    // Nobody doubts that they want to hear it, so it is not `doubtful`.
+    expect(await judge({ ...job, ...talk })).toEqual({
+      told: !open.length,
+      open: [...open],
+      stands: "done",
+    });
+  });
+
+  test("brings what it cannot be understood without", async () => {
+    const { judge } = reading(TOLD, { ...NOTE, alone: "no", check: [1, 0] });
+    expect((await judge({ ...job, ...talk })).open).toEqual([0, 1]);
+  });
+
+  test("is asked about by itself, in order, and changes nothing about the readings", async () => {
+    const { judge, asked, checked } = reading(TOLD, {});
+    await judge({ ...job, ...talk });
+    const { asked: alone, judge: without } = reading(TOLD, {});
+    await without({ ...job, said: talk.said });
+    expect(asked).toEqual(alone);
+    // Those get the call as well only where it takes the order to see what they heard.
+    await judge({ ...job, ...talk, needsOrder: true });
+    expect(asked[2]!.instructions).toContain("in order");
+    expect(asked[0]!.instructions).not.toContain("in order");
+
+    expect(checked).toHaveLength(2);
+    expect(checked[0]).toEqual({
+      request: job.request,
+      told: HOTEL,
+      call: [
+        { assistant: SHE },
+        { user: CHECK },
+        { assistant: "Still ninety-two.", talked_over: true },
+        { user: "Lovely." },
+      ],
+    });
+  });
+
+  test.each([
+    ["they have not heard it", {}, call, true],
+    ["they only read it", { evidence: "92 EUR", heard: "yes" }, call, true],
+    ["it stays open as it asks them something", { ...TOLD, asks: "open" }, call, true],
+    ["they said nothing after her", TOLD, [call[1]!, call[0]!], true],
+    ["it was their own word", { evidence: "Lovely", heard: "yes" }, [call[3]!], true],
+    ["nobody may read the call any more", TOLD, call, false],
+  ])("is not asked about if %s", async (_, read, turns, isReadable) => {
+    const { judge, checked } = reading(read, {});
+    await judge({
+      ...job,
+      said: [SHE!, "I read 92 EUR."],
+      asked: ["Lovely."],
+      call: turns,
+      isReadable: () => isReadable,
+    });
+    expect(checked).toEqual([]);
+  });
+
+  test("is not asked about if only one of the readings found it", async () => {
+    const [found, missed] = [reading(TOLD, {}), reading({}, {})];
+    const readings = [found.fetcher, missed.fetcher];
+    const judge = createJobJudge({
+      apiKey: "fixture",
+      fetch: ((...request) => (readings.shift() ?? found.fetcher)(...request)) as typeof fetch,
+    });
+    expect(await judge({ ...job, ...talk })).toMatchObject({ open: [0, 1], doubtful: [0] });
+    expect(found.checked).toEqual([]);
+  });
+
+  test.each([
+    ["fails", () => new Response(null, { status: 500 })],
+    ["gives no answer", () => Response.json({ answers: [] })],
+    [
+      "gives no shares",
+      () => Response.json({ answers: [1, 2].map(() => ({ choice: "no", confidence: 1 })) }),
+    ],
+  ])("comes to them if that question %s, and only that part", async (_, respond) => {
+    const { fetcher } = reading(TOLD, { ...NOTE, evidence: "On it" });
+    const judge = createJobJudge({
+      apiKey: "fixture",
+      fetch: (async (url, init) =>
+        String(url).endsWith("/decisions") ? respond() : fetcher(url, init)) as typeof fetch,
+    });
+    // The other one was told before the call that is read here.
+    expect(await judge({ ...job, ...talk, said: ["On it", SHE!] })).toEqual({
+      told: false,
+      open: [0],
+      stands: "done",
+    });
   });
 });
 
@@ -108,7 +259,8 @@ test.each([
     { role: "user" as const, text: more.includes("good") ? "Oh, nine is good." : "Which hotel?" },
   ];
   const parts = ["The reminder is set for 09:00."];
-  const { told } = await judge({ ...job, parts, said: ["It's on the list."], asked: [], call });
+  const said = ["It's on the list."];
+  const { told } = await judge({ ...job, parts, said, asked: [], call, needsOrder: true });
   expect(told).toBe(isTold);
 });
 
@@ -149,7 +301,8 @@ test.each([
     const { judge } = reading({ evidence, heard: "yes" });
     const asked = call.flatMap(({ role, text }) => (role === "user" ? [text] : []));
     const said = ["And Ilse wrote."];
-    return (await judge({ ...job, parts: [HOTEL], said, asked, call, isOutcome })).told;
+    const talk = { said, asked, call, needsOrder: true };
+    return (await judge({ ...job, ...talk, parts: [HOTEL], isOutcome })).told;
   };
   expect({ isTold: await told(false), ofOutcome: await told(true) }).toEqual(expected);
 });

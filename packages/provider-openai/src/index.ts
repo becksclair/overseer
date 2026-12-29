@@ -67,6 +67,7 @@ import {
   settleStop,
   type BackgroundJudge,
   type HangupJudge,
+  type CheckJudge,
   type HeardJudge,
   type HeardVerdict,
   type Job,
@@ -155,6 +156,7 @@ export {
   createBackgroundJudge,
   type BackgroundJudge,
   createDecisionsClassifier,
+  createCheckJudge,
   createHeardJudge,
   createLastWordsJudge,
   createQuietJudge,
@@ -165,6 +167,7 @@ export {
   createRegisterJudge,
   createHangupJudge,
   type HangupJudge,
+  type CheckJudge,
   type HeardJudge,
   createCallEndJudge,
   type CallEndJudge,
@@ -843,6 +846,8 @@ export type LiveGatewayOptions = {
   activeWork?: (voiceSessionId: string, callId: string) => ActiveWork | undefined;
   /** All that the owner asked for and that is not over for them. Undefined if that is not known. */
   openWork?: (voiceSessionId: string) => readonly OpenWork[] | undefined;
+  /** What the owner asked for on the call that has this connection and that is done, in their words. */
+  doneWork?: (voiceSessionId: string, providerSessionId: string) => readonly string[];
   /** What is saved for the owner now, such as their standing rules and reminders. */
   kept?: (voiceSessionId: string) => readonly string[];
   /** The request that could not start, awaiting consent or held for a later attempt. */
@@ -879,6 +884,11 @@ export type LiveGatewayOptions = {
    * be unheard. Without it, only an arrival over their words is noted.
    */
   judgeHeard?: HeardJudge;
+  /**
+   * Whether the owner had her check what she told them and has not heard what came of it, asked where
+   * a result is about to count as told by her already. Without it, her first answer counts.
+   */
+  judgeCheck?: CheckJudge;
   /**
    * Whether the owner has asked for a moment and is not back yet. A result that comes meanwhile is
    * held back, and `onOwnerBack` says when it can be given. Without it none waits.
@@ -5546,6 +5556,24 @@ export class OpenAiLiveGateway {
   }
 
   /**
+   * All that a judge may read of what was said until now, with what either of them is still saying.
+   * Where the owner's words lead is decided only later, and they are here at once.
+   */
+  private saidByNow(call: ActiveCall): DialogueTurn[] {
+    const { user, assistant } = call.open;
+    const saying = this.spokenSoFar(call);
+    const words = user?.analysis ? "" : wordsSoFar(user);
+    const spoken = judgedTurns(call).filter(
+      (turn) => isKept(turn) || (turn.role === "user" && !turn.analysis && !turn.whileLocked),
+    );
+    const open = [
+      ...(assistant && saying ? [{ ...assistant, role: "assistant" as const, text: saying }] : []),
+      ...(user && words ? [{ ...user, role: "user" as const, text: words }] : []),
+    ].toSorted((one, other) => one.startMs - other.startMs);
+    return [...spoken, ...open];
+  }
+
+  /**
    * Whether they have asked for a moment and are not back, by all that was said until now, or
    * undefined while that is read. It is read once for the same words of theirs.
    */
@@ -5554,18 +5582,8 @@ export class OpenAiLiveGateway {
     const { judgeQuiet } = this.opts;
     // They stay on the line only for the result.
     if (!judgeQuiet || !this.mayJudgeHeard(call) || call.pendingEnd?.waitingForResult) return false;
-    const { user, assistant } = call.open;
-    const saying = this.spokenSoFar(call);
-    const words = user?.analysis ? "" : wordsSoFar(user);
-    // Where their words lead is decided only later. That they are back shows at once.
-    const spoken: Pick<DialogueTurn, "role" | "text">[] = judgedTurns(call).filter(
-      (turn) => isKept(turn) || (turn.role === "user" && !turn.analysis && !turn.whileLocked),
-    );
-    const open = [
-      ...(assistant && saying ? [{ ...assistant, role: "assistant" as const, text: saying }] : []),
-      ...(user && words ? [{ ...user, role: "user" as const, text: words }] : []),
-    ].toSorted((one, other) => one.startMs - other.startMs);
-    const dialogue = [...spoken, ...open].map(({ role, text }) => ({ role, text }));
+    // That they are back shows at once.
+    const dialogue = this.saidByNow(call).map(({ role, text }) => ({ role, text }));
     const theirs = dialogue.flatMap(({ role, text }) => (role === "user" ? [text] : []));
     const said = theirs.join("\n");
     // On a new connection they have said nothing yet that changes it.
@@ -7782,12 +7800,19 @@ export class OpenAiLiveGateway {
     if (held.judged?.reply !== reply)
       try {
         // Her answer can be about these as well. Not all of their words may be read here.
+        const done = this.opts.doneWork?.(voiceSessionId, providerSessionId) ?? [];
         const askedEarlier = (this.opts.openWork?.(voiceSessionId) ?? []).flatMap(
           ({ what, state, sources }) =>
-            what && state !== "offered" && sources !== "kept-out" ? [what] : [],
+            what &&
+            state !== "offered" &&
+            sources !== "kept-out" &&
+            // Asked for in the same words, another one can still go on.
+            !(state === "ended" && done.includes(what))
+              ? [what]
+              : [],
         );
         const promised = await this.judgePromise(
-          { said: turn.text, reply, askedEarlier },
+          { said: turn.text, reply, askedEarlier, ...(done.length && { done }) },
           { voiceSessionId, providerSessionId },
         );
         held.judged = { reply, promised };
@@ -13333,7 +13358,8 @@ export class OpenAiLiveGateway {
     // Without its words nobody can tell whether hers were right.
     const judged = result.sources === "kept-out" ? undefined : forJudge(result);
     if (!this.opts.judgeHeard || !judged) return false;
-    if (!recent.includes(asked) || !this.mayJudgeHeard(call)) return false;
+    const mayRead = () => judgedTurns(call).includes(asked) && this.mayJudgeHeard(call);
+    if (!mayRead()) return false;
     const additions = result.requestedIn?.additions;
     const dialogue: DialogueTurn[] = recent.filter(isKept);
     // She can still be speaking when the result comes.
@@ -13355,6 +13381,24 @@ export class OpenAiLiveGateway {
     );
     if (!hasReplied || !unread.length) return false;
     const { voiceSessionId, providerSessionId } = call;
+    const hasOpenCheck = async () => {
+      if (!this.opts.judgeCheck) return false;
+      if (!mayRead()) return true;
+      // They can have asked for the check only while the other judge read.
+      const since = this.saidByNow(call).filter(({ startMs = -Infinity }) => startMs > askedMs);
+      return this.opts.judgeCheck(
+        {
+          request: asked.text,
+          result: judged.text,
+          call: since.map((turn) => ({
+            role: turn.role,
+            text: turn.text,
+            isTalkedOver: this.isTalkedOver(call, turn),
+          })),
+        },
+        { voiceSessionId, providerSessionId },
+      );
+    };
     const started = Date.now();
     let timer: Timer | undefined;
     const late = new Promise<undefined>((resolve) => {
@@ -13375,14 +13419,18 @@ export class OpenAiLiveGateway {
       ]);
       const verdict = answer?.verdicts[0];
       const settledIn = answer?.settledIn?.[0];
+      const openCheck = verdict === "told" ? await Promise.race([hasOpenCheck(), late]) : false;
+      // If nobody can tell in time, they hear the result.
+      const isCheckOpen = openCheck !== false;
       this.diagnose(call, "answered_herself", {
         verdict,
         settledIn,
+        isCheckOpen,
         ...answer?.readings?.[0],
-        isLate: !answer,
+        isLate: !answer || openCheck === undefined,
         latencyMs: Date.now() - started,
       });
-      if (verdict !== "told") return false;
+      if (verdict !== "told" || isCheckOpen) return false;
       const turn = dialogue[settledIn ?? -1];
       const isPlaying =
         isSpeaking && turn === dialogue.findLast(({ role }) => role === "assistant");

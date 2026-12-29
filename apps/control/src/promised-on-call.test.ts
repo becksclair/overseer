@@ -91,6 +91,7 @@ async function droppedCall({
     onTurn: (turn) => work.runtime.recordVoiceTurn(turn),
     activeTask: (session) => work.runtime.activeTaskInstruction(session),
     openWork: (session) => work.runtime.openWork(session),
+    doneWork: (session, leg) => work.runtime.doneWork(session, leg),
     classify: createDecisionsClassifier(decisions),
     judgePromise: async (...input) => (await promise(...input)) && judge(),
     fetch: async () =>

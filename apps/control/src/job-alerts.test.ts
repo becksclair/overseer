@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
 import { DEFAULT_VOICE_SETTINGS, type PhoneInboxItem, voiceTurnId } from "@overseer/protocol";
-import type { EntryJudges, JobJudge } from "@overseer/provider-openai";
+import { createJobJudge, type EntryJudges, type JobJudge } from "@overseer/provider-openai";
 import { JobAlerts, type JobWorkers } from "./job-alerts.ts";
 import { JOB_TEXT_MAX, saveJobItem } from "./job-items.ts";
 import { noteReceipt } from "./requests.ts";
@@ -39,6 +39,7 @@ import {
   operatorReply,
   resetCommand,
   runtimeDatabasePath,
+  type SpokenBefore,
   taskCommand,
   voiceTask,
 } from "./runtime-fixture.ts";
@@ -57,25 +58,43 @@ const jobs = (ledger: Ledger) =>
   ledger.phoneErrands.listInboxItems({ kind: "job_result" }).toReversed();
 const open = (ledger: Ledger) =>
   ledger.database.query<{ n: number }, []>("SELECT count(*) AS n FROM job_alerts").get()!.n;
+/** Makes these the connections of one call, in this order. */
+function onOneCall({ database }: Ledger, legs: readonly string[]) {
+  for (const [index, leg] of legs.entries())
+    database.run(
+      `INSERT INTO voice_call_usage (voice_session_id, provider_session_id, logical_call_id,
+         pricing_version, first_seen_at, updated_at) VALUES ('voice-1', ?1, 'call', '', ?2, ?2)
+       ON CONFLICT DO UPDATE SET logical_call_id = 'call', first_seen_at = ?2`,
+      [leg, `2026-01-01T00:00:0${index}.000Z`],
+    );
+}
 
 /** A job delegated on a live call. */
 async function delegated(
   verdict: (input: Judged) => Partial<Verdict> = () => ({}),
   options: Partial<OperatorRuntimeOptions> = {},
+  before?: readonly SpokenBefore[],
 ) {
   const operator = new FakeOperator();
   const operators = managerFor(operator);
   const judged: Judged[] = [];
-  const job = await voiceTask(operator, {
-    operators,
-    judgeJob: async (input) => {
-      judged.push(input);
-      return { told: false, stands: "done", ...verdict(input) };
+  const job = await voiceTask(
+    operator,
+    {
+      operators,
+      judgeJob: async (input) => {
+        judged.push(input);
+        return { told: false, stands: "done", ...verdict(input) };
+      },
+      judgeEntry: NO_GOODBYE,
+      jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0 },
+      ...options,
     },
-    judgeEntry: NO_GOODBYE,
-    jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0 },
-    ...options,
-  });
+    undefined,
+    {},
+    undefined,
+    before,
+  );
   cleanups.push(job.close);
   const { runtime, session, inbox } = job;
   const taskId = runtime.ledger
@@ -1831,13 +1850,7 @@ async function afterCall({
     operatorReply(job.operator, `reply-${index}`, reply);
   operatorFinish(job.operator, "done");
   await until(() => job.types().includes("TaskCompleted"));
-  for (const [index, leg] of legs.entries())
-    job.runtime.ledger.database.run(
-      `INSERT INTO voice_call_usage (voice_session_id, provider_session_id, logical_call_id,
-         pricing_version, first_seen_at, updated_at) VALUES ('voice-1', ?1, 'call', '', ?2, ?2)
-       ON CONFLICT DO UPDATE SET logical_call_id = 'call', first_seen_at = ?2`,
-      [leg, `2026-01-01T00:00:0${index}.000Z`],
-    );
+  onOneCall(job.runtime.ledger, legs);
   const spoken = turns.map(([role, text, leg], index) => ({
     role,
     text,
@@ -2146,6 +2159,278 @@ test("what they dropped after a change keeps the earlier answer beside the later
 });
 
 const isNoraHeard = (part: string, said: string) => part === NORA && said.includes("Nora says");
+
+/** The real judge, for whom a model quotes these words. `isChecked` if they had her check them. */
+const quotes = (evidence: string, heard = "yes", isChecked = false) =>
+  createJobJudge({
+    apiKey: "fixture",
+    fetch: (async (url: string) => {
+      if (url.endsWith("/decisions")) {
+        const answers = [Number(isChecked), 0].map((probability) => ({
+          choice: "yes",
+          confidence: probability,
+          probabilities: [{ value: "yes", probability }],
+        }));
+        return Response.json({ answers });
+      }
+      const part = { evidence, lacks: "", heard, asks: "no", alone: "yes" };
+      const text = JSON.stringify({ part_1: part });
+      const output = [{ content: [{ type: "output_text", text }] }];
+      return Response.json({ status: "completed", output });
+    }) as unknown as typeof fetch,
+  });
+
+/** She can know the answer herself, and gives it before the work on it has begun. */
+describe("what she told them right as they asked", () => {
+  const LEFT = "It finishes at two in the afternoon";
+  const DONE = "Yes, it’s in your calendar until two this afternoon. Go on, he tends to stop at…?";
+  type Said = readonly [who: "they" | "she" | "over", text: string];
+  const REQUEST = [
+    "they",
+    "Perfect. And once you have dealt with that draft, um .what time is the pottery market outing uh down to finish in my calendar I just remembered Dev tends to stop",
+  ] as const;
+  const THANKS = [
+    "they",
+    "Oh okay, two o'clock Okay, thank you, that's really good to know. I just um I just know Dev tends to stop at every table on the way out, so we might be a bit late Okay, I— just Mhmh",
+  ] as const;
+
+  const LEGS = ["rtc_voice_1", "rtc_again"] as const;
+  const turnOf = ([who, text]: Said, index: number) => ({
+    role: who === "they" ? ("user" as const) : ("assistant" as const),
+    text,
+    startMs: 1_000 * (index + 1),
+    ...(who === "over" && { spokenOver: true as const }),
+  });
+  /**
+   * What is left of it in the inbox. `requests` are the places of the turns in which they asked. From
+   * `reconnectedAt` on, they spoke over another connection of the call, whose clock starts anew.
+   */
+  async function after({
+    before,
+    requests = [0],
+    reconnectedAt,
+    since = [],
+    result = DONE,
+    judge = () => ({}),
+    entry,
+  }: {
+    before: readonly Said[];
+    requests?: readonly number[];
+    reconnectedAt?: number;
+    since?: readonly Said[];
+    result?: string;
+    judge?: JobJudge | ((input: Judged) => Partial<Verdict>);
+    entry?: Partial<EntryJudges>;
+  }) {
+    const judged: Judged[] = [];
+    const job = await delegated(
+      undefined,
+      {
+        judgeJob: async (input) => {
+          judged.push(input);
+          return { told: false, stands: "done", ...(await judge(input)) };
+        },
+        judgeEntry: { ...NO_GOODBYE, ...entry },
+      },
+      before.map((said, index) => ({
+        ...turnOf(said, index),
+        ...(requests.includes(index) && { isRequest: true }),
+      })),
+    );
+    const { ledger } = job.runtime;
+    if (reconnectedAt !== undefined) onOneCall(ledger, LEGS);
+    // The runtime takes words only of the connection that is up.
+    for (const [index, said] of before.entries())
+      if (index >= (reconnectedAt ?? Infinity)) {
+        const { role, startMs } = turnOf(said, index);
+        ledger.database.run(
+          `UPDATE session_events SET event_id = replace(event_id, ?1, ?2),
+             envelope_json = replace(envelope_json, ?1, ?2)`,
+          [voiceTurnId(LEGS[0], role, startMs), voiceTurnId(LEGS[1], role, index)],
+        );
+      }
+    for (const { text, startMs, role, ...more } of since.map((said, index) =>
+      turnOf(said, before.length + index),
+    ))
+      job.says(text, startMs, role, more);
+    operatorReply(job.operator, "reply", result);
+    operatorFinish(job.operator, "done");
+    await until(() => job.types().includes("TaskCompleted"));
+    await job.hangUp();
+    await job.settled();
+    return { items: jobs(ledger), judged };
+  }
+
+  test("is no news, though she only said it again while they spoke as well", async () => {
+    const { items, judged } = await after({
+      before: [REQUEST, ["she", LEFT]],
+      since: [
+        ["they", "Oh, sorry. He just tends to stop at"],
+        ["over", "Two o’clock, yeah."],
+        THANKS,
+      ],
+      judge: quotes(`${LEFT}…Oh okay, two o'clock`),
+    });
+    expect(items).toEqual([]);
+    expect(judged).toMatchObject([
+      {
+        said: [LEFT],
+        call: [
+          { role: "assistant", text: LEFT, isTalkedOver: false },
+          { role: "user" },
+          { role: "assistant", isTalkedOver: true },
+          { role: "user", text: THANKS[1] },
+        ],
+        needsOrder: true,
+      },
+    ]);
+  });
+
+  test("is no news either if they were connected anew before she said it", async () => {
+    const { items } = await after({
+      before: [REQUEST, ["she", LEFT]],
+      reconnectedAt: 1,
+      judge: quotes(LEFT),
+    });
+    expect(items).toEqual([]);
+  });
+
+  test("does not count if she said it on the connection before that of the request", async () => {
+    const { items, judged } = await after({
+      before: [["she", LEFT], REQUEST],
+      requests: [1],
+      reconnectedAt: 1,
+      judge: quotes(LEFT),
+    });
+    expect(items).toMatchObject([{ summary: DONE, state: "unread" }]);
+    expect(judged[0]).toMatchObject({ said: [] });
+  });
+
+  test("leaves what it did not say", async () => {
+    const result = `${DONE}\n\nThe hall itself closes at a quarter past.`;
+    const { items } = await after({
+      before: [REQUEST, ["she", LEFT]],
+      since: [THANKS],
+      result,
+      judge: quotes(LEFT, "partly"),
+    });
+    expect(items).toMatchObject([{ summary: result, state: "unread", priority: "high" }]);
+  });
+
+  test("does not count if they talked over it and never took it up", async () => {
+    const { items, judged } = await after({
+      before: [REQUEST, ["over", LEFT]],
+      since: [["they", "Hang on, the box is slipping. I have to go."]],
+      judge: quotes(LEFT),
+    });
+    expect(items).toMatchObject([{ summary: DONE, state: "unread" }]);
+    expect(judged[0]).toMatchObject({ said: [] });
+  });
+
+  test("does not count after their goodbye", async () => {
+    const { items } = await after({
+      before: [REQUEST, ["they", "Bye!"], ["she", LEFT]],
+      judge: quotes(LEFT),
+      entry: { farewell: async (turns) => turns.findIndex(({ text }) => text === "Bye!") },
+    });
+    expect(items).toMatchObject([{ summary: DONE, state: "unread" }]);
+  });
+
+  test("is put right if it was wrong", async () => {
+    const wrong = "It finishes at three";
+    const compared: Parameters<EntryJudges["toldWrong"]>[0][] = [];
+    const { items } = await after({
+      before: [REQUEST, ["she", wrong]],
+      since: [["they", "Three, lovely, thank you"]],
+      judge: quotes("", "no"),
+      entry: {
+        toldWrong: async (input) => {
+          compared.push(input);
+          return [0];
+        },
+      },
+    });
+    expect(items).toMatchObject([{ summary: expect.stringContaining(DONE), priority: "critical" }]);
+    expect(compared).toMatchObject([
+      { call: [{ text: wrong }, { role: "user" }], neverCameIn: [0], orderUnknown: [] },
+    ]);
+  });
+
+  /** They want to know what comes of the check, also if it finds the same. */
+  describe("and then they had her check it", () => {
+    const CHECK = ["they", "Can you check that again?"] as const;
+    test.each([
+      ["of its own", [2]],
+      ["with the one before", [0, 2]],
+    ])("as a request %s", async (_, requests) => {
+      const { items, judged } = await after({
+        before: [REQUEST, ["she", LEFT], CHECK],
+        requests,
+        judge: ({ said }: Judged) => ({ told: said.includes(LEFT) }),
+      });
+      expect(judged).toMatchObject([{ said: [] }]);
+      expect(items).toMatchObject([{ summary: DONE, state: "unread", priority: "high" }]);
+    });
+
+    test.each([
+      ["what she had said before it", 1],
+      ["what she said while it went on", 0],
+    ])("while the work went on, of %s", async (_, early) => {
+      const talk = [["she", LEFT], CHECK, ["she", "Sure."]] as const;
+      const { items, judged } = await after({
+        before: [REQUEST, ...talk.slice(0, early)],
+        since: talk.slice(early),
+        judge: quotes(LEFT, "yes", true),
+      });
+      expect(judged).toMatchObject([{ call: talk.map(([, text]) => ({ text })) }]);
+      expect(items).toMatchObject([{ summary: DONE, state: "unread", priority: "high" }]);
+    });
+
+    test("over another connection, before the work began", async () => {
+      const talk = [["she", LEFT], CHECK, ["she", "Sure."]] as const;
+      const { items, judged } = await after({
+        before: [REQUEST, ...talk],
+        reconnectedAt: 2,
+        judge: quotes(LEFT, "yes", true),
+      });
+      expect(judged).toMatchObject([{ call: talk.map(([, text]) => ({ text })) }]);
+      expect(items).toMatchObject([{ summary: DONE, state: "unread", priority: "high" }]);
+    });
+  });
+
+  test("still counts from the start of the job if the request names no turn", async () => {
+    // All in one millisecond, so that by the clock she said it once the job had begun.
+    setSystemTime(new Date());
+    const before = [turnOf(REQUEST, 0), turnOf(["she", LEFT], 1)];
+    const job = await delegated(undefined, {}, before).finally(() => setSystemTime());
+    await job.hangUp();
+    await job.finish();
+    await job.settled();
+    expect(job.judged).toMatchObject([{ said: [LEFT] }]);
+  });
+
+  test("tells nothing of what came once the job had been told", async () => {
+    const job = await delegated(undefined, {}, [
+      { ...turnOf(REQUEST, 0), isRequest: true },
+      turnOf(["she", LEFT], 1),
+    ]);
+    await job.hangUp();
+    await job.finish();
+    await job.settled();
+    expect(job.judged).toMatchObject([{ said: [LEFT] }]);
+    const { ledger, taskId, workers, alerts, about } = withWorkers(job, () => false);
+    // One of its workers is given more to do.
+    ledger.database.run("DELETE FROM job_alerts");
+    const goOn = alerts.goesOn("voice-1", taskId);
+    alerts.saved(taskId, RULE);
+    Object.assign(about, { told: true });
+    workers.running = false;
+    goOn();
+    await until(() => open(ledger) === 0);
+    // Perhaps heard would be there too, but alert nobody.
+    expect(jobs(ledger)).toMatchObject([{ summary: `You have: ${RULE.text}`, priority: "high" }]);
+  });
+});
 
 /** They told her on the call to leave it, and something came of it all the same. */
 describe("what came of a request that they dropped", () => {

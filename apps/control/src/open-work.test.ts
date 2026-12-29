@@ -2,10 +2,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { linkWork } from "./main-conversation.ts";
-import { startSession } from "./main-conversation-fixture.ts";
+import { reset, startSession } from "./main-conversation-fixture.ts";
+import { workOfTask } from "./request-work.ts";
+import { noteWork } from "./requests.ts";
 import {
   cleanUpRuntimeDatabases,
   FakeOperator,
+  operatorFail,
   operatorFinish,
   operatorReply,
   taskCommand,
@@ -526,6 +529,103 @@ describe("what is open for the owner", () => {
       const held = c.works().at(-1)!;
       expect(held.state).toBe("held");
       expect(held.what).toBeUndefined();
+    } finally {
+      await c.close();
+    }
+  });
+});
+
+describe("what is done of all that was asked for on a call", () => {
+  const LEG = "rtc_voice_1";
+  async function called(end: "answers" | "fails" = "answers") {
+    const c = await open();
+    const done = (leg = LEG) => c.runtime.doneWork(SESSION, leg);
+    expect(done()).toEqual([]);
+    if (end === "fails") {
+      // The first failure is retried quietly.
+      operatorFail(c.operator, "failed");
+      await until(() => c.operator.actions.length === 2);
+      operatorFail(c.operator, "failed-again");
+      await until(() => c.types().includes("TaskFailed"));
+    } else {
+      operatorReply(c.operator, "result", "Three files");
+      operatorFinish(c.operator, "finished");
+      await until(() => c.types().includes("TaskCompleted"));
+    }
+    return { ...c, done };
+  }
+
+  test("the request that was answered, on each connection of that call and on no other", async () => {
+    const c = await called();
+    try {
+      expect(c.done()).toEqual([REQUEST]);
+      expect(c.done("rtc_voice_2")).toEqual([]);
+      for (const leg of [LEG, "rtc_voice_2"])
+        c.ledger.database.run(
+          `INSERT INTO voice_call_usage (voice_session_id, provider_session_id, logical_call_id,
+             pricing_version, first_seen_at, updated_at) VALUES (?1, ?2, 'call', '', ?3, ?3)
+           ON CONFLICT DO UPDATE SET logical_call_id = 'call'`,
+          [SESSION, leg, LONG_AGO],
+        );
+      expect(c.done("rtc_voice_2")).toEqual([REQUEST]);
+    } finally {
+      await c.close();
+    }
+  });
+
+  test("not one from before a Reset, which the call can go on after", async () => {
+    const c = await called();
+    try {
+      reset(c.ledger, SESSION);
+      expect(c.done()).toEqual([]);
+      const since = new Date(Date.now() + 1_000).toISOString();
+      c.ledger.database.run("UPDATE delegations SET created_at = ?", [since]);
+      expect(c.done()).toEqual([REQUEST]);
+    } finally {
+      await c.close();
+    }
+  });
+
+  test("not one that failed", async () => {
+    const c = await called("fails");
+    try {
+      expect(c.done()).toEqual([]);
+    } finally {
+      await c.close();
+    }
+  });
+
+  test("not one that a helper is still at work for", async () => {
+    const c = await called();
+    try {
+      const { subagents, database } = c.ledger;
+      subagents.create({
+        agentId: "rest",
+        voiceSessionId: SESSION,
+        threadGeneration: c.generation,
+        taskName: "Count the rest",
+        agentType: "general",
+        plugins: [],
+        model: { instanceId: "test", model: "test-model", options: [] },
+      });
+      subagents.updateStatus("rest", "running");
+      const task = workOfTask({ sessionId: SESSION, taskId: c.taskId });
+      noteWork(database, { kind: "helper", id: "rest" }, task);
+      expect(c.done()).toEqual([]);
+    } finally {
+      await c.close();
+    }
+  });
+
+  test("not one whose words the call may not have", async () => {
+    const c = await called();
+    try {
+      c.ledger.database.run(
+        `UPDATE command_receipts SET envelope_json =
+           json_set(envelope_json, '$.requiresDesktopDispatch', json('true'))
+         WHERE command_id = (SELECT command_id FROM delegations)`,
+      );
+      expect(c.done()).toEqual([]);
     } finally {
       await c.close();
     }

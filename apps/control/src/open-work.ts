@@ -8,12 +8,14 @@ import {
   type OpenWork,
   type OpenWorkState,
 } from "@overseer/provider-openai";
+import { readCleared } from "./call-limits.ts";
 import type { ConversationReader } from "./conversation-reader.ts";
 import type { Ledger, TaskDispatch } from "./ledger.ts";
 import { readableConversation } from "./main-conversation.ts";
+import { workOfTask } from "./request-work.ts";
 import { requestState } from "./said-elsewhere.ts";
 import type { ControlService } from "./service.ts";
-import { contributors, helperWorkSources } from "./source-labels.ts";
+import { callOf, contributors, helperWorkSources } from "./source-labels.ts";
 import { openCodingJobs, sessionsWithCodingJobs } from "./worker-jobs.ts";
 
 /** The ledger only knows that a coding job was handed over, and not whether its agent works on it. */
@@ -130,6 +132,34 @@ export function openWork(sessionId: string, options: Options): OpenWork[] {
         });
   }
   return works;
+}
+
+/**
+ * What was asked for on the call with this connection and is done, oldest first. Of what a Reset
+ * cleared, no model gets to know.
+ */
+export function doneWork(
+  options: Parameters<typeof nameOf>[0],
+  sessionId: string,
+  leg: string,
+): string[] {
+  const { database, requests } = options.ledger;
+  return database
+    .query<{ taskId: string }, [string, string, string]>(
+      `SELECT asked.task_id AS taskId FROM delegations asked LEFT JOIN voice_call_usage leg
+         ON leg.voice_session_id = asked.session_id
+         AND leg.provider_session_id = asked.provider_session_id
+       WHERE asked.session_id = ?
+         AND coalesce(leg.logical_call_id, asked.provider_session_id) = ?
+         AND asked.created_at > ?
+       ORDER BY asked.created_at, asked.rowid`,
+    )
+    .all(sessionId, callOf(database, sessionId, leg), readCleared(database, sessionId).at)
+    .flatMap(({ taskId }) => {
+      const entries = requests.of(workOfTask({ sessionId, taskId }));
+      const isDone = entries.length > 0 && entries.every(({ state }) => state === "done");
+      return (isDone && nameOf(options, sessionId, { sessionId, taskId }).what) || [];
+    });
 }
 
 /** Whether a session is a part of the owner's one conversation that the others may draw on. */
