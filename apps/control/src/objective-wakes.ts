@@ -639,10 +639,18 @@ export class ObjectiveWakes {
         }
         const at = this.#isoNow();
         const sources: Sources[] = [];
+        // A table the owner already heard about can still be unverified.
+        const unresolved =
+          objective.isUnconfirmed || decision?.message
+            ? []
+            : this.#store.bookings
+                .history(id)
+                .filter((row) => row.state === "checking" || row.state === "working");
         const message =
           (objective.isUnconfirmed ? undefined : decision?.message) ??
           updates
-            .map(({ attempt, state, total, currency, quantity, submittedAt }) => {
+            .map((payment) => {
+              const { attempt, state, total, currency, quantity, submittedAt } = payment;
               const order = objective.isUnconfirmed
                 ? `The ${currency} ${total} payment at ${submittedAt}`
                 : `${objective.title} (${quantity} items, ${currency} ${total} total)`;
@@ -650,6 +658,8 @@ export class ObjectiveWakes {
                 return `${order} may have gone through. Checks have stopped because the original conversation was removed. Please check the shop or bank, or tell me in chat or on a call to resume checking this order.`;
               if (state === "checking")
                 return `${order} may have gone through. Check for a bank prompt now. Order verification is still in progress.`;
+              if (unresolved.some((row) => row.payment === attempt))
+                return paymentNotice(payment, true);
               if (state !== "bought") return `No order or charge was made for ${order}.`;
               const booking = this.#store.bookings.confirmation(objective, attempt);
               if (!booking) return `Purchase confirmed: ${order}.`;
@@ -674,6 +684,9 @@ export class ObjectiveWakes {
           message,
           eventId,
         });
+        // An order-only run can report a booking without writing a regular goal check.
+        if (!objective.isUnconfirmed && decision?.message && decision.reportedBookings?.length)
+          this.#store.bookings.reported(id, decision.reportedBookings);
         purchases.reported(id, objective.isUnconfirmed);
         return { notify, last, question };
       })
