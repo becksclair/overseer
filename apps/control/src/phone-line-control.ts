@@ -21,6 +21,13 @@ import type { PhoneCallControlAdapter } from "./phone-call-tools.ts";
 const MAX_PHONE_LINE_BODY_BYTES = 16_384;
 const DEFAULT_COMMAND_TIMEOUT_MS = 10_000;
 const DEFAULT_KEEPALIVE_INTERVAL_MS = 20_000;
+/** Every second keepalive in a row that a phone lets pass asks it for an answer. */
+const PING_EVERY = 2;
+/**
+ * A phone counts as gone 100 to 120 seconds after its last word. By then it has had at least 40
+ * seconds for each of two pings. It gives up on an answer that does not get through after 25.
+ */
+const GONE_AFTER = 6;
 /** Longer than the longest pause of a phone that reconnects by itself, which is 15 seconds. */
 const DEFAULT_WAKE_WAIT_MS = 20_000;
 const DTMF_TONE_BUDGET_PER_CHAR_MS = 1_100;
@@ -86,6 +93,8 @@ type Subscriber = {
   id: string;
   deviceId: string;
   connectedAtMs: number;
+  /** Keepalives since the phone was last heard of. */
+  unanswered: number;
   send(chunk: string): boolean;
   close(): void;
 };
@@ -96,6 +105,8 @@ type PendingCommand = {
   resolve(ack: PhoneLineCallCommandAck): void;
   reject(error: Error): void;
   timer: ReturnType<typeof setTimeout>;
+  /** The phone opened another stream, so it may never read the one this was sent into. */
+  move?(next: Subscriber): void;
 };
 
 type WakeWaiter = {
@@ -123,6 +134,13 @@ export class PhoneLineControlError extends Error {
   }
 }
 
+const phoneOffline = () =>
+  new PhoneLineControlError(
+    "device_offline",
+    "The phone that carries the calls cannot be reached.",
+    503,
+  );
+
 function unrefTimer(timer: ReturnType<typeof setTimeout> | ReturnType<typeof setInterval>): void {
   if (typeof timer === "object" && timer !== null && "unref" in timer) {
     (timer as { unref?: () => void }).unref?.();
@@ -135,6 +153,16 @@ function formatSseEvent(event: string, data: unknown, id?: string): string {
   lines.push(`event: ${event}`);
   lines.push(`data: ${JSON.stringify(data)}`);
   return `${lines.join("\n")}\n\n`;
+}
+
+/**
+ * Asks a phone whether it is still there. Apps that do not know this command refuse it like any
+ * other they do not know, and that is an answer too.
+ */
+function formatPing(now: Date): string {
+  const commandId = crypto.randomUUID();
+  const ping = { type: "ping", commandId, issuedAt: now.toISOString() };
+  return formatSseEvent("command", ping, commandId);
 }
 
 function callStatePriority(state: string | undefined): number {
@@ -224,6 +252,7 @@ export class PhoneLineControlBridge {
   readonly #sessionDevices = new Map<string, string>();
   readonly #pendingCommands = new Map<string, PendingCommand>();
   readonly #listeners = new Set<PhoneLineCallStateListener>();
+  readonly #reachListeners = new Set<() => void>();
   readonly #wakeWaiters = new Set<WakeWaiter>();
   /** When each phone's last stream ended. */
   readonly #leftAt = new Map<string, string>();
@@ -325,6 +354,7 @@ export class PhoneLineControlBridge {
       this.#activeDeviceId = null;
     }
     this.#notifyWakeWaiters();
+    this.#reachChanged();
   }
 
   /** Broadcasts updated phone-line settings (including per-device role and BT listen-in) to all subscribers. */
@@ -510,7 +540,7 @@ export class PhoneLineControlBridge {
     if (forPrincipal?.kind === "device") {
       this.assertDeviceAuthorized(forPrincipal);
       const deviceId = forPrincipal.deviceId;
-      const connected = this.#subscribers.has(deviceId);
+      const connected = this.#reachable(deviceId) !== undefined;
       const entry = this.#deviceStates.get(deviceId);
       return phoneLineControlSnapshotSchema.parse({
         connected,
@@ -526,7 +556,7 @@ export class PhoneLineControlBridge {
     const deviceId = activeCallDeviceId ?? subscriber?.deviceId ?? this.#resolvedLineDeviceId();
     const entry = deviceId ? this.#deviceStates.get(deviceId) : undefined;
     return phoneLineControlSnapshotSchema.parse({
-      connected: deviceId ? this.#subscribers.has(deviceId) : subscriber !== undefined,
+      connected: deviceId ? this.#reachable(deviceId) !== undefined : subscriber !== undefined,
       deviceId,
       callState: entry?.event ?? null,
       updatedAt: entry?.updatedAt ?? null,
@@ -539,6 +569,50 @@ export class PhoneLineControlBridge {
     return () => {
       this.#listeners.delete(listener);
     };
+  }
+
+  /** Tells when a phone comes or goes, and when another phone may have become the line. */
+  onReachChange(listener: () => void): () => void {
+    this.#reachListeners.add(listener);
+    return () => {
+      this.#reachListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Anything a phone sends shows that it is there. Once it was gone, only an answer brings its
+   * stream back: a phone that returns speaks before it has opened the stream that replaces it.
+   */
+  heardFrom(deviceId: string): void {
+    const subscriber = this.#reachable(deviceId);
+    if (subscriber) subscriber.unanswered = 0;
+  }
+
+  /** The phone answered something that it got over its stream. */
+  #answered(deviceId: string): void {
+    const subscriber = this.#subscribers.get(deviceId);
+    if (!subscriber) return;
+    const wasGone = !this.#reachable(deviceId);
+    subscriber.unanswered = 0;
+    if (!wasGone) return;
+    this.#notifyWakeWaiters();
+    this.#reachChanged();
+  }
+
+  /** The stream of a phone that is there. A command for a call that is under way goes to any. */
+  #reachable(deviceId: string): Subscriber | undefined {
+    const subscriber = this.#subscribers.get(deviceId);
+    return subscriber && subscriber.unanswered < GONE_AFTER ? subscriber : undefined;
+  }
+
+  #reachChanged(): void {
+    for (const listener of Array.from(this.#reachListeners)) {
+      try {
+        listener();
+      } catch (error) {
+        this.#onError?.(error);
+      }
+    }
   }
 
   /**
@@ -630,8 +704,10 @@ export class PhoneLineControlBridge {
       }
       const current = this.#subscribers.get(deviceId);
       if (current?.id === subscriberId) {
+        // One that counted as gone already left before.
+        if (this.#reachable(deviceId)) this.#leftAt.set(deviceId, this.#now().toISOString());
         this.#subscribers.delete(deviceId);
-        this.#leftAt.set(deviceId, this.#now().toISOString());
+        this.#reachChanged();
       }
     };
 
@@ -641,6 +717,7 @@ export class PhoneLineControlBridge {
           id: subscriberId,
           deviceId,
           connectedAtMs: this.#now().getTime(),
+          unanswered: 0,
           send: (chunk: string) => {
             if (streamClosed) return false;
             try {
@@ -663,8 +740,8 @@ export class PhoneLineControlBridge {
         };
 
         const existing = this.#subscribers.get(deviceId);
-        if (existing) existing.close();
         this.#subscribers.set(deviceId, subscriber);
+        existing?.close();
         if (
           this.#activeDeviceId === null &&
           (deviceId === "admin" || this.deviceRole(deviceId) !== "disabled")
@@ -712,11 +789,28 @@ export class PhoneLineControlBridge {
           );
         }
         this.#notifyWakeWaiters();
+        for (const pending of this.#pendingCommands.values())
+          if (pending.targetDeviceId === deviceId) pending.move?.(subscriber);
+        this.#reachChanged();
 
         if (this.#keepaliveIntervalMs > 0) {
           keepalive = setInterval(() => {
-            if (!subscriber.send(": keepalive\n\n")) {
-              cleanup();
+            // Whoever listens as the owner need not be a phone that answers.
+            if (deviceId === "admin") {
+              subscriber.send(": keepalive\n\n");
+              return;
+            }
+            // A phone that lost its network, or was killed without one, never closes the stream,
+            // and what is sent to it seems to arrive. Only a word from it shows that it is there.
+            const unanswered = subscriber.unanswered + 1;
+            const isAsked = unanswered % PING_EVERY === 0;
+            // A stream that takes nothing more has ended, and that is told already.
+            if (!subscriber.send(isAsked ? formatPing(this.#now()) : ": keepalive\n\n")) return;
+            subscriber.unanswered = unanswered;
+            // The stream stays: a slow phone needs it for its call, and a gone one opens another.
+            if (unanswered === GONE_AFTER) {
+              this.#leftAt.set(deviceId, this.#now().toISOString());
+              this.#reachChanged();
             }
           }, this.#keepaliveIntervalMs);
           unrefTimer(keepalive);
@@ -788,6 +882,7 @@ export class PhoneLineControlBridge {
       );
     }
     const ack = parsed.data;
+    this.#answered(principalDeviceId(principal));
     const pending = this.#pendingCommands.get(ack.commandId);
     if (!pending) {
       return ack;
@@ -839,22 +934,23 @@ export class PhoneLineControlBridge {
     const select = () => this.#selectSubscriberForCommand(reqData, options);
     let subscriber = select();
     let waited = false;
+    /** Whether the phone opened the stream since this began, so that it surely reads it. */
+    let isFresh = false;
     if (!subscriber && !options.singleAttempt && reqData.type === "place_call") {
       const wakeCandidates = this.#resolvePlaceCallTargetIds(role(), options.targetDeviceId).filter(
         (id) => id !== "admin",
       );
       if (wakeCandidates.length > 0) {
         waited = true;
+        const before = wakeCandidates.map((id) => this.#subscribers.get(id));
         await this.#wakeAndAwaitSubscriber(wakeCandidates, select);
         subscriber = select();
+        // A late answer can bring back a stream that the woken phone is about to replace.
+        isFresh = !before.includes(subscriber);
       }
     }
     if (!subscriber) {
-      throw new PhoneLineControlError(
-        "device_offline",
-        "No authorized phone-line Android device is connected to the command stream.",
-        503,
-      );
+      throw phoneOffline();
     }
     const commandId = this.#createCommandId();
     const wireRequest =
@@ -879,18 +975,30 @@ export class PhoneLineControlBridge {
       if (options.beforeSend && !options.beforeSend())
         throw new PhoneLineControlError("withdrawn", "Command no longer authorized.", 409);
     };
+    const isTarget = (id: string) =>
+      this.#resolvePlaceCallTargetIds(role(), options.targetDeviceId).includes(id);
+    // The phone takes a command ID once, however often it gets it. One that is in a call already
+    // may have it, and then only its answer is missing.
+    const mayMove =
+      reqData.type === "place_call" && !options.singleAttempt && subscriber.deviceId !== "admin"
+        ? ({ deviceId }: Subscriber) => {
+            if (!isTarget(deviceId) || this.isCellularCallInProgress(deviceId)) return false;
+            if (options.beforeSend?.() === false) return false;
+            return (isFresh = true);
+          }
+        : undefined;
     if (waited) assertLineFree(subscriber);
     assertWanted();
     try {
-      return await this.#sendAndAwaitAck(subscriber, command, timeoutMs, options.onSent);
+      return await this.#sendAndAwaitAck(subscriber, command, timeoutMs, options.onSent, mayMove);
     } catch (error) {
       const canRetryStaleSocket =
         reqData.type === "place_call" &&
         !options.singleAttempt &&
-        !waited &&
+        !isFresh &&
         !this.#closed &&
         subscriber.deviceId !== "admin" &&
-        this.#wakeDevice !== null &&
+        (waited || this.#wakeDevice !== null) &&
         error instanceof PhoneLineControlError &&
         (error.code === "command_timeout" || error.code === "device_offline");
       if (!canRetryStaleSocket) {
@@ -907,15 +1015,19 @@ export class PhoneLineControlBridge {
       // Wake the SAME target device and retry ONCE with the identical commandId
       // (idempotent via Android PhoneLineDaemonTransport's seenCommands dedup).
       const refreshed = await this.#wakeAndAwaitSubscriber([staleDeviceId], () =>
-        this.#resolvePlaceCallTargetIds(role(), options.targetDeviceId).includes(staleDeviceId)
-          ? this.#subscribers.get(staleDeviceId)
-          : undefined,
+        isTarget(staleDeviceId) ? this.#reachable(staleDeviceId) : undefined,
       );
       if (!refreshed) throw error;
       try {
         assertLineFree(refreshed);
         assertWanted();
-        const ack = await this.#sendAndAwaitAck(refreshed, command, timeoutMs, options.onSent);
+        const ack = await this.#sendAndAwaitAck(
+          refreshed,
+          command,
+          timeoutMs,
+          options.onSent,
+          mayMove,
+        );
         if (ack.ok || !error.sent) return ack;
       } catch (retryError) {
         if (!error.sent) throw retryError;
@@ -930,11 +1042,12 @@ export class PhoneLineControlBridge {
     command: PhoneLineCallCommand,
     timeoutMs: number,
     onSent?: () => void,
+    mayMove?: (next: Subscriber) => boolean,
   ): Promise<PhoneLineCallCommandAck> {
     const commandId = command.commandId;
+    const event = formatSseEvent("command", command, commandId);
     return new Promise<PhoneLineCallCommandAck>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.#pendingCommands.delete(commandId);
+      const rejectUnconfirmed = () =>
         reject(
           new PhoneLineControlError(
             "command_timeout",
@@ -943,29 +1056,37 @@ export class PhoneLineControlBridge {
             true,
           ),
         );
-      }, timeoutMs);
-      unrefTimer(timer);
-
-      this.#pendingCommands.set(commandId, {
+      const startTimer = () => {
+        const timer = setTimeout(() => {
+          this.#pendingCommands.delete(commandId);
+          rejectUnconfirmed();
+        }, timeoutMs);
+        unrefTimer(timer);
+        return timer;
+      };
+      const pending: PendingCommand = {
         commandId,
         targetDeviceId: subscriber.deviceId,
         resolve,
         reject,
-        timer,
-      });
+        timer: startTimer(),
+        move: (next) => {
+          if (!mayMove?.(next) || !next.send(event)) return;
+          clearTimeout(pending.timer);
+          pending.timer = startTimer();
+          // A refusal now cannot undo the first send. An app that restarted knows nothing of it.
+          pending.resolve = (ack) => (ack.ok ? resolve(ack) : rejectUnconfirmed());
+          onSent?.();
+        },
+      };
+      this.#pendingCommands.set(commandId, pending);
 
-      const sent = subscriber.send(formatSseEvent("command", command, commandId));
+      const sent = subscriber.send(event);
       if (sent) onSent?.();
       else {
-        clearTimeout(timer);
+        clearTimeout(pending.timer);
         this.#pendingCommands.delete(commandId);
-        reject(
-          new PhoneLineControlError(
-            "device_offline",
-            "Phone-line Android command stream disconnected while sending command.",
-            503,
-          ),
-        );
+        reject(phoneOffline());
       }
     });
   }
@@ -975,7 +1096,7 @@ export class PhoneLineControlBridge {
     const targets = () => this.#resolvePlaceCallTargetIds(this.#defaultOutboundDeviceRole);
     const find = () =>
       targets()
-        .map((id) => this.#subscribers.get(id))
+        .map((id) => this.#reachable(id))
         .find(Boolean);
     if (find()) return true;
     const phones = targets().filter((id) => id !== "admin");
@@ -985,7 +1106,7 @@ export class PhoneLineControlBridge {
   /** Since when no phone that would place a call is connected. Undefined while one is. */
   lineAwaySince(role = this.#defaultOutboundDeviceRole): string | undefined {
     const phones = this.#resolvePlaceCallTargetIds(role);
-    if (phones.some((id) => this.#subscribers.has(id))) return;
+    if (phones.some((id) => this.#reachable(id))) return;
     const left = phones.flatMap((id) => this.#leftAt.get(id) ?? []);
     return left.toSorted().at(-1) ?? this.#startedAt;
   }
@@ -1141,11 +1262,7 @@ export class PhoneLineControlBridge {
           return;
         }
         if (strict && !current && (!targetDeviceId || !this.#subscribers.has(targetDeviceId))) {
-          throw new PhoneLineControlError(
-            "device_offline",
-            "No authorized phone-line Android device is connected to the command stream.",
-            503,
-          );
+          throw phoneOffline();
         }
         const ack = await this.endCallCommand({
           callId: current?.callId ?? undefined,
@@ -1168,11 +1285,7 @@ export class PhoneLineControlBridge {
           throw new Error(`Cannot send DTMF while cellular call state is ${current.state}.`);
         }
         if (strict && !current && (!targetDeviceId || !this.#subscribers.has(targetDeviceId))) {
-          throw new PhoneLineControlError(
-            "device_offline",
-            "No authorized phone-line Android device is connected to the command stream.",
-            503,
-          );
+          throw phoneOffline();
         }
         const ack = await this.sendDtmfCommand(digits, {
           callId: current?.callId ?? undefined,
@@ -1208,6 +1321,7 @@ export class PhoneLineControlBridge {
       );
     }
     this.#listeners.clear();
+    this.#reachListeners.clear();
   }
 
   #authorizedDeviceIds(): string[] {
@@ -1298,7 +1412,9 @@ export class PhoneLineControlBridge {
     if (options.targetDeviceId) {
       const trimmed = options.targetDeviceId.trim();
       if (trimmed === "admin" || this.deviceRole(trimmed) !== "disabled") {
-        return this.#subscribers.get(trimmed);
+        return request.type === "place_call"
+          ? this.#reachable(trimmed)
+          : this.#subscribers.get(trimmed);
       }
       return undefined;
     }
@@ -1306,7 +1422,7 @@ export class PhoneLineControlBridge {
       const role =
         options.targetDeviceRole ?? request.targetDeviceRole ?? this.#defaultOutboundDeviceRole;
       for (const id of this.#resolvePlaceCallTargetIds(role)) {
-        const sub = this.#subscribers.get(id);
+        const sub = this.#reachable(id);
         if (sub) return sub;
       }
       return undefined;
@@ -1340,11 +1456,12 @@ export class PhoneLineControlBridge {
    * - Never routes to any unpinned Android device.
    */
   #selectSubscriber(): Subscriber | undefined {
-    for (const id of this.#authorizedDeviceIds()) {
-      const sub = this.#subscribers.get(id);
+    const ids = [...this.#authorizedDeviceIds(), "admin"];
+    for (const id of ids) {
+      const sub = this.#reachable(id);
       if (sub) return sub;
     }
-    return this.#subscribers.get("admin");
+    return ids.map((id) => this.#subscribers.get(id)).find(Boolean);
   }
 
   #notifyWakeWaiters(): void {
