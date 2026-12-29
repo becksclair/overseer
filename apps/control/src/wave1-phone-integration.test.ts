@@ -1700,7 +1700,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       locale: "es-ES",
       unlockVia: "recordVoiceTurn" as const,
       lockedCopy: "modo de verificación bloqueado",
-      unlockedCopy: "SESIÓN DESBLOQUEADA",
+      unlockedCopy: "LA LÍNEA ESTÁ ABIERTA",
       assistantName: "Marta",
     },
     {
@@ -1710,7 +1710,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       locale: "en",
       unlockVia: "recordPhoneTurn" as const,
       lockedCopy: "locked verification mode",
-      unlockedCopy: "SESSION UNLOCKED",
+      unlockedCopy: "THE LINE IS OPEN",
       assistantName: "Kate",
     },
   ])(

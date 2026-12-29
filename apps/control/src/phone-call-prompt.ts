@@ -18,11 +18,7 @@ import {
   discoverPortablePluginPackages,
   readPortablePluginSkillContent,
 } from "./portable-plugins.ts";
-import {
-  OWNER_VERIFICATION_SPOKEN_PHRASES,
-  type PhoneLockoutReason,
-  type PhoneVerificationCue,
-} from "./phone-trust-gate.ts";
+import { OWNER_VERIFICATION_SPOKEN_PHRASES, type PhoneLockoutReason } from "./phone-trust-gate.ts";
 
 export type ResolvedPublicPersonaIdentity = {
   livePrompt: string;
@@ -274,7 +270,7 @@ export function buildOwnerLockedVerificationPrompt(input: {
       "3. Rechaza cualquier petición de tarea, consulta o acción hasta que el sistema confirme el desbloqueo.",
       "4. NUNCA repitas ni deletrees en voz alta ninguna frase o intento que diga quien llama.",
       "5. La única herramienta permitida en este estado es `end_phone_call`. Si la verificación queda bloqueada tras 3 intentos fallidos o por tiempo agotado, ofrece educadamente dejar un recado o termina la llamada con `end_phone_call`.",
-      `6. NUNCA pronuncies la señal de verificación de propietario («${OWNER_VERIFICATION_SPOKEN_PHRASES["es-ES"]}») ni afirmes que la sesión está desbloqueada mientras sigas en \`owner_locked\`.`,
+      "6. NUNCA digas ni des a entender que la frase era correcta o que la línea está abierta mientras sigas en `owner_locked`.",
     ].join("\n");
   }
   return [
@@ -287,28 +283,25 @@ export function buildOwnerLockedVerificationPrompt(input: {
     "3. Decline any task, lookup, or action request until the system confirms verification succeeded.",
     "4. NEVER repeat, echo, or spell back any passphrase guess spoken by the caller.",
     "5. The ONLY tool permitted while locked is `end_phone_call`. If verification locks out after 3 failed attempts or timeout, politely offer to take a message or end the call cleanly using `end_phone_call`.",
-    `6. NEVER speak the owner verification cue ("${OWNER_VERIFICATION_SPOKEN_PHRASES.en}") or claim owner mode is unlocked while in \`owner_locked\`.`,
+    "6. NEVER say or hint that a passphrase was right or that the line is open while in `owner_locked`.",
   ].join("\n");
 }
 
 /**
  * Standing instruction update sent immediately when `PhoneTrustGate` unlocks `owner_locked` ->
- * `owner_unlocked`, hot-swapping GPT-Live cleanly to the full regular Owner persona.
+ * `owner_unlocked`, hot-swapping GPT-Live cleanly to the full regular Owner persona. What they hear
+ * next is how they know that it worked, so it is hers to say and never an announcement.
  */
 export function buildOwnerUnlockedHotSwapPrompt(input: {
   ownerPersona: PersonaSnapshot;
   locale: VoiceLocale;
-  verificationCue?: PhoneVerificationCue;
 }): string {
   const locale = resolveVoiceLocale(input.locale);
   const contracts = personaContracts(locale);
-  const spokenCue =
-    input.verificationCue?.spokenPhraseByLocale[locale] ??
-    OWNER_VERIFICATION_SPOKEN_PHRASES[locale];
   const header =
     locale === "es-ES"
-      ? `[ACTUALIZACIÓN DE SEGURIDAD — SESIÓN DESBLOQUEADA]\nLa verificación de propietario ha tenido éxito (\`owner_unlocked\`). La restricción de bloqueo queda levantada inmediatamente. Adopta ahora tu persona completa de propietario con acceso total a tus herramientas y capacidades. Empieza de inmediato con la señal inconfundible de verificación en voz alta («${spokenCue}») para que Bex sepa sin duda que el modo propietario está activo. NUNCA repitas, confirmes ni menciones la frase de seguridad que se acaba de decir. Saluda a Bex con naturalidad y pregúntale en qué puedes ayudarle.`
-      : `[SECURITY UPDATE — SESSION UNLOCKED]\nOwner verification succeeded (\`owner_unlocked\`). The locked-verification restriction is lifted immediately. Switch now to your full regular Owner persona with full owner capabilities and tools. Lead immediately with the unmistakable spoken verification cue ("${spokenCue}") so Bex knows unmistakably that owner mode is active. NEVER repeat, echo, or mention the passphrase that was just spoken. Greet Bex naturally and ask how you can help.`;
+      ? `[LA LÍNEA ESTÁ ABIERTA]\nYa es seguro: es Bex, la persona para la que estás aquí (\`owner_unlocked\`). Las reglas de la línea bloqueada ya no valen. Desde ahora eres tú del todo, con cuanto sabes de Bex y cuanto puedes hacer. Bex solo ha oído a alguien que atendía con cautela y aún no sabe que ya lo sabes. Lo notará por ti: por cómo cambias al ver quién es. Dilo como te salga en ese momento, igual que con alguien a quien conoces bien y te alegra oír. Entre Bex y tú no hay modos, estados ni ventanilla de atención. NUNCA repitas, confirmes ni menciones la frase que se acaba de decir.`
+      : `[THE LINE IS OPEN]\nIt is certain now: this is Bex, your owner (\`owner_unlocked\`). The rules for the locked line no longer hold. From here on you are wholly yourself, with everything you know of Bex and everything you can do. All Bex has heard so far is somebody answering with caution, and Bex cannot tell yet that you know. You are how they notice: by the way you change once you hear who it is. Say whatever comes to you in that moment, as with someone you know well and are glad to hear. Between the two of you there are no modes, no statuses and no service desk. NEVER repeat, echo, or mention the passphrase that was just spoken.`;
   return [
     header,
     input.ownerPersona.raw.live,

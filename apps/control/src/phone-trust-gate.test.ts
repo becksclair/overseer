@@ -1566,23 +1566,19 @@ describe("phone trust gate", () => {
 
     const personas = loadBundledPersonas();
     const ownerPersona = personas.get("sky");
-    const unlockedEn = buildOwnerUnlockedHotSwapPrompt({
-      ownerPersona,
-      locale: "en",
-      verificationCue: lockedGate.verificationCue,
-    });
-    const unlockedEs = buildOwnerUnlockedHotSwapPrompt({
-      ownerPersona,
-      locale: "es-ES",
-      verificationCue: lockedGate.verificationCue,
-    });
-    expect(unlockedEn).toContain(OWNER_VERIFICATION_SPOKEN_PHRASES.en);
-    expect(unlockedEs).toContain(OWNER_VERIFICATION_SPOKEN_PHRASES["es-ES"]);
+    // She greets the owner in her own words. Nothing gives her a line to announce it with.
+    for (const locale of ["en", "es-ES"] as const) {
+      const greeting = buildOwnerUnlockedHotSwapPrompt({ ownerPersona, locale });
+      expect(greeting).not.toContain(OWNER_VERIFICATION_SPOKEN_PHRASES[locale]);
+      expect(buildOwnerLockedVerificationPrompt({ locale })).not.toContain(
+        OWNER_VERIFICATION_SPOKEN_PHRASES[locale],
+      );
+    }
 
     const lockedPromptEn = buildOwnerLockedVerificationPrompt({ locale: "en" });
     const lockedPromptEs = buildOwnerLockedVerificationPrompt({ locale: "es-ES" });
-    expect(lockedPromptEn).toContain("NEVER speak the owner verification cue");
-    expect(lockedPromptEs).toContain("NUNCA pronuncies la señal de verificación");
+    expect(lockedPromptEn).toContain("NEVER say or hint that a passphrase was right");
+    expect(lockedPromptEs).toContain("NUNCA digas ni des a entender que la frase era correcta");
 
     const publicContextEn = buildPhoneCallContextBlock({
       courierCheckAvailable: true,
