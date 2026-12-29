@@ -19,6 +19,7 @@ import {
   readPortablePluginSkillContent,
 } from "./portable-plugins.ts";
 import type { PhoneLockoutReason } from "./phone-trust-gate.ts";
+import { liveStandingGuidance } from "./standing-instructions.ts";
 
 export type ResolvedPublicPersonaIdentity = {
   livePrompt: string;
@@ -282,6 +283,8 @@ export function buildOwnerLockedVerificationPrompt(input: {
       "",
       openAiLiveCallRules,
       "",
+      liveStandingGuidance,
+      "",
       phoneFarewellRule,
       "",
       "Reglas estrictas mientras la línea esté bloqueada, por encima de todo lo anterior:",
@@ -300,6 +303,8 @@ export function buildOwnerLockedVerificationPrompt(input: {
     "This is how calls go once the line is open. None of it holds before:",
     "",
     openAiLiveCallRules,
+    "",
+    liveStandingGuidance,
     "",
     phoneFarewellRule,
     "",
