@@ -47,6 +47,7 @@ import {
   type TrustTier,
 } from "@overseer/protocol";
 import { z } from "zod";
+import { CONTEXT_POINTER_SHOWN_SUMMARY_CHARS } from "./context-pointers.ts";
 import { note } from "./diagnostic-note.ts";
 import {
   isSandboxedPhoneContext,
@@ -1626,15 +1627,6 @@ const resultPriority = ({ state }: PhoneErrandRecord) =>
 const inboxEntries = (texts: string[]) =>
   texts.flatMap((text) => text.match(/\S(?:[\s\S]{0,298}\S)?(?=\s|$)|\S{1,300}/g) ?? []);
 
-/**
- * Notes for a place that holds only so much. An Italian call is quoted in the order it was said, so
- * a cut at the end could leave an old price without its correction.
- */
-const notesWithin = (notes: string, maxChars: number, language: CallLanguage) =>
-  language === "it-IT" && notes.length > maxChars
-    ? "What was said is too long to repeat here. The phone inbox has all of it."
-    : notes;
-
 /** The inbox shows one text, so what is still open and what was saved belong in it. */
 function inboxDetail(outcome: OutboundCallOutcome): string {
   const { acceptedOffer, classification, openQuestion, notes } = outcome;
@@ -1649,13 +1641,7 @@ function inboxDetail(outcome: OutboundCallOutcome): string {
     .join(" ");
 }
 
-function formatOwnerSummaryMessage(
-  outcome: OutboundCallOutcome,
-  options?: { isCallback?: boolean },
-): string {
-  if (!options?.isCallback && outcome.status === "confirmed" && outcome.informationOnly) {
-    return `${outcome.venueName} — ${outcome.notes}`;
-  }
+function outcomeLabel(outcome: OutboundCallOutcome): string {
   const statusLabel: Record<OutboundCallOutcomeStatus, string> = {
     confirmed: outcome.informationOnly ? "Information received" : "Confirmed",
     partial: "Partially confirmed",
@@ -1664,20 +1650,43 @@ function formatOwnerSummaryMessage(
     escalated: "Needs your input",
     failed: "Failed",
   };
-  const label =
-    outcome.classification === "uncertain"
-      ? outcome.agreement === "none"
-        ? "Still open"
-        : outcome.agreement === "unchecked"
-          ? "Agreed, details unchecked"
-          : "Needs verification"
-      : outcome.classification === "declined"
-        ? "Declined"
-        : statusLabel[outcome.status];
+  return outcome.classification === "uncertain"
+    ? outcome.agreement === "none"
+      ? "Still open"
+      : outcome.agreement === "unchecked"
+        ? "Agreed, details unchecked"
+        : "Needs verification"
+    : outcome.classification === "declined"
+      ? "Declined"
+      : statusLabel[outcome.status];
+}
+
+/**
+ * A report for a place that holds only so much. An Italian call is quoted in the order it was said,
+ * so a cut at the end could leave an old price without its correction. The result is named instead.
+ */
+function reportWithin(
+  maxChars: number,
+  report: string,
+  outcome: OutboundCallOutcome,
+  { targetLanguage, errandId }: OutboundCallBrief,
+): string {
+  if (targetLanguage !== "it-IT" || report.length <= maxChars) return report;
+  const place = isGoalCall(errandId) ? "call recorded with the goal" : "phone inbox";
+  return `${outcomeLabel(outcome)}. What was said, with any correction, is in the ${place}.`;
+}
+
+function formatOwnerSummaryMessage(
+  outcome: OutboundCallOutcome,
+  options?: { isCallback?: boolean },
+): string {
+  if (!options?.isCallback && outcome.status === "confirmed" && outcome.informationOnly) {
+    return `${outcome.venueName} — ${outcome.notes}`;
+  }
   const calendarLine = formatCalendarLine(outcome);
   const prefix = options?.isCallback ? "Callback update" : "Outbound call summary";
   const lines = [
-    `${prefix} — ${outcome.venueName} (${label})`,
+    `${prefix} — ${outcome.venueName} (${outcomeLabel(outcome)})`,
     `- Goal: ${outcome.goal}`,
     ...(outcome.acceptedOffer ? [`- You said yes to: ${outcome.acceptedOffer}`] : []),
     `- Number: ${outcome.phoneNumber}`,
@@ -5513,7 +5522,7 @@ export class OutboundErrandOrchestrator {
         outcomeClassification: extraction.classification,
         extractedFacts: extraction.facts,
         scrubbedSummary: truncateChars(
-          notesWithin(scrubbedNotes, 900, active.brief.targetLanguage),
+          reportWithin(900, scrubbedNotes, rawOutcome, active.brief),
           900,
         ),
         createdAt: nowIso,
@@ -5751,10 +5760,12 @@ export class OutboundErrandOrchestrator {
         originatingSessionId,
         originatingGeneration,
         createdAt,
-        summary: formatOwnerSummaryMessage({
-          ...outcome,
-          notes: notesWithin(outcome.notes, 1_500, active.brief.targetLanguage),
-        }),
+        summary: reportWithin(
+          CONTEXT_POINTER_SHOWN_SUMMARY_CHARS,
+          formatOwnerSummaryMessage(outcome),
+          outcome,
+          active.brief,
+        ),
       });
       this.#tryDrainQueuedOwnerCallback();
       return wrapUp;

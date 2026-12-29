@@ -12,6 +12,7 @@ import {
   type PhoneLineCallStateEvent,
 } from "@overseer/protocol";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
+import { renderPointerIndex } from "./context-pointers.ts";
 import { Ledger } from "./ledger.ts";
 import { summarizeNowFollowups } from "./live-context-briefing.ts";
 import {
@@ -2441,51 +2442,78 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     },
   );
 
-  test("a correction late in a long Italian call is never cut off after the old price", async () => {
-    const summaries: string[] = [];
-    const orch = new OutboundErrandOrchestrator({
-      judgeErrand: async () => ({
-        verdict: "agreed",
-        evidence: 4,
-        commitment: "made",
-        supportingTurns: [0, 1, 2, 3, 4],
-      }),
-      getPhoneLineSettings: () => makeSettings(),
-      phoneLineControl: new FakePhoneLineControl(),
-      schedulerIntervalMs: 0,
-      onWrapUpComplete: (_, { summary }) => summaries.push(summary),
-    });
-    cleanups.push(() => orch.close());
-    const placed = await orch.executeOutboundErrand("owner", {
-      goal: "Book a room for Saturday.",
-      venueName: "Locanda del Girasole Blu",
-      phoneNumber: "+390550000000",
-    });
-    if (placed.status !== "dialing") throw new Error("not dialing");
-    orch.claimPendingOutboundCall({
-      phoneSessionId: "locanda",
-      dialedNumber: "+390550000000",
-      callDirection: "outbound",
-    });
-    const aside = "Il parcheggio è dietro la chiesa e la cena si serve fino alle dieci. ".repeat(9);
-    const correction = "Mi correggo sul prezzo, sono centoquaranta euro, non centoventi.";
-    await orch.handlePhoneCallEnded({
-      phoneSessionId: "locanda",
-      connected: true,
-      events: ["Sono centoventi euro in tutto.", aside, aside, aside, correction].map((text) =>
-        makeTurnEvent("UserTurnFinal", text),
-      ),
-    });
-    const [item] = orch.store.listInboxItems({ nowIso: new Date().toISOString() });
-    expect(item?.summary).toContain("centoventi euro in tutto");
-    expect(item?.summary).toContain(correction);
-    const stored = orch.store.listAttempts(placed.errandId)[0]?.scrubbedSummary;
-    expect(summaries).toHaveLength(1);
-    for (const short of [stored, summaries[0]]) {
-      expect(short).toContain("The phone inbox has all of it.");
-      expect(short).not.toContain("centoventi");
-    }
-  });
+  const aside = "Il parcheggio è dietro la chiesa e la cena si serve fino alle dieci. ".repeat(9);
+  test.each([
+    ["short", []],
+    ["long", [aside, aside, aside]],
+  ])(
+    "a correction in a %s Italian call is never cut off after the old price",
+    async (_, asides) => {
+      const said = [
+        "Centoventi euro. Colazione inclusa.",
+        ...asides,
+        "Mi correggo, centoquaranta euro. Confermo per sabato.",
+      ];
+      const ledger = new Ledger(":memory:");
+      const orch = new OutboundErrandOrchestrator({
+        judgeErrand: async () => ({
+          verdict: "agreed",
+          evidence: said.length - 1,
+          commitment: "made",
+          supportingTurns: said.map((_text, turn) => turn),
+        }),
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: new FakePhoneLineControl(),
+        schedulerIntervalMs: 0,
+        onWrapUpComplete: ({ errandId }, { summary, createdAt }) => {
+          ledger.contextPointers.upsertPointer({
+            parentSessionId: "owner",
+            kind: "phone_call",
+            refId: errandId,
+            title: "Phone errand",
+            summary,
+            state: "completed",
+            createdAt,
+          });
+        },
+      });
+      cleanups.push(() => ledger.close());
+      cleanups.push(() => orch.close());
+      const placed = await orch.executeOutboundErrand("owner", {
+        goal: "Book a room for Saturday.",
+        venueName: "Locanda del Girasole Blu",
+        phoneNumber: "+390550000000",
+      });
+      if (placed.status !== "dialing") throw new Error("not dialing");
+      orch.claimPendingOutboundCall({
+        phoneSessionId: "locanda",
+        dialedNumber: "+390550000000",
+        callDirection: "outbound",
+      });
+      await orch.handlePhoneCallEnded({
+        phoneSessionId: "locanda",
+        connected: true,
+        events: said.map((text) => makeTurnEvent("UserTurnFinal", text)),
+      });
+      const [item] = orch.store.listInboxItems({ nowIso: new Date().toISOString() });
+      for (const text of [said[0]!, said.at(-1)!]) expect(item?.summary).toContain(text);
+
+      const [pointer] = ledger.contextPointers.listPointers("owner");
+      const { text: shown } = renderPointerIndex([pointer!], {
+        surface: "live",
+        viewerSessionId: "owner",
+      });
+      const stored = orch.store.listAttempts(placed.errandId)[0]?.scrubbedSummary;
+      expect(shown).toContain(
+        "Confirmed. What was said, with any correction, is in the phone inbox.",
+      );
+      for (const text of [pointer?.summary, shown, stored])
+        if (text?.includes("Centoventi"))
+          expect(text).toContain("Mi correggo, centoquaranta euro.");
+      expect(pointer?.summary).not.toContain("Centoventi");
+      expect(stored?.includes("Centoventi")).toBe(!asides.length);
+    },
+  );
 
   test("a delayed outbound delivery cannot reopen a resolved callback", async () => {
     const vault = await createIsolatedVault("# Now\n\n## Waiting\n");
