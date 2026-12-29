@@ -103,16 +103,22 @@ type OwnPostsOptions = {
   /** Work of this session that is not settled may be ready again, or no longer untold. */
   recheck: (sessionId: string) => void;
   /**
-   * Has a call that the owner is on told of it, once. Returns whether she knows it there, which is not
-   * yet that they heard it. `given` is called once she gets it to say, and `found` with the session of
-   * the call once that finds that they heard it, also after the call.
+   * Has a call that the owner is on told of it, once. Returns the calls, by session, on which she
+   * knows it, which is not yet that they heard it. `given` is called once she gets it to say, and
+   * `found` with the session of the call once that finds that they heard it, also after the call.
    */
-  tellCall?: (work: EndedWork, given: () => void, found: (callSession: string) => void) => boolean;
+  tellCall?: (
+    work: EndedWork,
+    given: () => void,
+    found: (callSession: string) => void,
+  ) => readonly string[];
+  /** When this call could last be told something and be followed, which is now if it still can. */
+  reachedAt: (callSession: string) => number;
   /**
    * Decides whether they heard it on the call of this session that found so. Nothing while that call
-   * goes on.
+   * goes on, unless it `isLost`: nobody could follow it for too long.
    */
-  readHeard: (work: EndedWork, callSession: string) => Promise<Heard> | undefined;
+  readHeard: (work: EndedWork, callSession: string, isLost: boolean) => Promise<Heard> | undefined;
   /** Tries again once the operator is free. */
   whenFree: () => void;
   /** An idle thread answers this interrupt with an ending that belongs to no later task. */
@@ -295,15 +301,23 @@ export class OwnPosts {
     let next = Infinity;
     for (const work of this.#ready.values()) {
       if (this.#isHers(work)) continue;
-      if (this.#isBeingRead(work)) {
-        this.#since.set(work.id, now);
+      const isRead = this.#isBeingRead(work);
+      const may = this.options.mayWrite(work.sessionId);
+      const calls = isRead
+        ? [this.#found.get(work.id)!.callSession]
+        : may === "wait"
+          ? this.#tellCall(work)
+          : [];
+      const isOnCall = calls.length > 0;
+      // While she can tell them there, and for as long after it as if it had just ended. A call that
+      // goes on out of our reach counts up to where that was lost.
+      const since = Math.max(this.#since.get(work.id) ?? now, ...calls.map(this.options.reachedAt));
+      this.#since.set(work.id, since);
+      const left = since + this.#patienceMs - now;
+      if (isRead) {
+        if (!this.#checking.has(work)) next = Math.min(next, left);
         continue;
       }
-      const may = this.options.mayWrite(work.sessionId);
-      // While she can tell them there, and for as long after it as if it had just ended.
-      const isOnCall = may === "wait" && this.#tellCall(work);
-      if (isOnCall) this.#since.set(work.id, now);
-      const left = (this.#since.get(work.id) ?? now) + this.#patienceMs - now;
       if (typeof may === "object") this.#giveUp([work], may.no);
       else if (!isOnCall && byCard())
         this.#giveUp([work], "The operator waits for the owner's answer to a card");
@@ -315,7 +329,7 @@ export class OwnPosts {
     this.#impatience.unref?.();
   }
 
-  #tellCall(work: EndedWork): boolean {
+  #tellCall(work: EndedWork): readonly string[] {
     const { id, outcome } = work;
     const given = () => {
       if (this.#ready.get(id)?.outcome === outcome) this.#given.set(id, outcome);
@@ -327,7 +341,7 @@ export class OwnPosts {
       this.#found.set(id, { outcome, callSession });
       this.#isBeingRead(now);
     };
-    return this.options.tellCall?.(work, given, found) === true;
+    return this.options.tellCall?.(work, given, found) ?? [];
   }
 
   /**
@@ -338,7 +352,9 @@ export class OwnPosts {
     const found = this.#found.get(work.id);
     if (found?.outcome !== work.outcome) return false;
     if (this.#checking.has(work)) return true;
-    const reading = this.options.readHeard(work, found.callSession);
+    const { callSession } = found;
+    const isLost = this.options.reachedAt(callSession) + this.#patienceMs <= Date.now();
+    const reading = this.options.readHeard(work, callSession, isLost);
     if (!reading) return true;
     this.#checking.add(work);
     void reading

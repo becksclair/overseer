@@ -1449,6 +1449,8 @@ export type OperatorRuntimeOptions = Omit<
         | ({ toSay?: () => string | undefined } & Known)
       ),
     ): boolean;
+    /** Since when this call can be told nothing, though it goes on. */
+    downSince?(voiceSessionId: string): number | undefined;
     /** How far one of these has got, if the call has it. */
     reachOf?(voiceSessionId: string, key: string): FactReach | undefined;
     bindVisualTurnGeneration?(input: {
@@ -3332,6 +3334,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       delete connection.recovery;
       publishCall(sessionId, callIdForUsage(connection));
       jobChanged(sessionId);
+      drainSoon();
     }, CALL_RECOVERY_MS);
     connection.recovery.unref?.();
   };
@@ -7617,13 +7620,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /**
    * Gives a call of the owner how work ended, at once for her to know and in a pause to say, and
    * follows it until the call finds that they heard it. A brisk call may have no pause, and she can
-   * then still tell it by herself or as they leave. Returns whether she knows it on a call.
+   * then still tell it by herself or as they leave. Returns the calls on which she knows it.
    */
   function tellCall(
     work: EndedWork,
     onGiven: () => void,
     onFound: (callSession: string) => void,
-  ): boolean {
+  ): string[] {
     const { id: workId, sessionId, outcome, forCall, sources: own = "unknown" } = work;
     const request = work.taskId && { sessionId, taskId: work.taskId };
     const calls = callsFor(work);
@@ -7632,8 +7635,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return known?.outcome === outcome ? known : undefined;
     };
     const having = calls.filter(knownOn);
-    const isKnown = () => having.some((id) => knownOn(id)?.isKnown);
-    if (having.some((id) => !knownOn(id)?.isDropped)) return isKnown();
+    const knowing = () => calls.filter((id) => knownOn(id)?.isKnown);
+    if (having.some((id) => !knownOn(id)?.isDropped)) return knowing();
     for (const id of having.length ? having : calls) {
       const connection = openAiConnections.get(id);
       if (connection?.state !== "ready") continue;
@@ -7722,14 +7725,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           nowKnown();
           follow();
         }
-        return known.isKnown;
+        return knowing();
       }
       if (connection.endedWork.get(workId) !== known) continue;
       // An earlier outcome of it can still wait there.
       if (before) connection.endedWork.set(workId, before);
       else connection.endedWork.delete(workId);
     }
-    return isKnown();
+    return knowing();
   }
 
   /** Reads once a call is over whether they heard this there, by all that was said until its end. */
@@ -8104,8 +8107,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     post: postToOwner,
     recheck: (sessionId) => jobChanged(sessionId),
     tellCall,
-    readHeard(work, callSession) {
-      if (isCallUp(callSession)) return;
+    reachedAt: (callSession) => options.openAiRealtime?.downSince?.(callSession) ?? Date.now(),
+    readHeard(work, callSession, isLost) {
+      if (!isLost && isCallUp(callSession)) return;
       const news = { request: work.about, result: work.forCall };
       return readHeardOn(callSession, work.endedAt, news, {
         isFound: true,

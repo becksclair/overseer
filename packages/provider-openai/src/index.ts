@@ -1737,6 +1737,8 @@ type ActiveCall = {
     onEnd?: () => void;
   };
   reconnectAttempt: number;
+  /** Set while the sideband is gone. The caller and the voice model can still hear each other. */
+  downSince?: number | undefined;
   reconnectTimer?: Timer;
   reconnectAbort: AbortController;
   /** Flagged server-side input audio mute controller (off by default). */
@@ -3907,6 +3909,7 @@ export class OpenAiLiveGateway {
           }
           call.socket = socket;
           call.connected = true;
+          call.downSince = undefined;
           this.diagnose(call, "call.connected", { attempts: call.reconnectAttempt });
           call.reconnectAttempt = 0;
           call.muteController.onSidebandReconnected((event) =>
@@ -3937,6 +3940,7 @@ export class OpenAiLiveGateway {
           if (call.socket === socket) {
             if (!call.pendingSwap) call.exitSwapTakeaway = undefined;
             call.connected = false;
+            call.downSince = Date.now();
             call.socket = undefined;
             // Nobody will say on the next one that they have stopped speaking.
             call.userSpeechStopped = undefined;
@@ -11583,6 +11587,11 @@ export class OpenAiLiveGateway {
     if (live?.work && live.work.callId === input.endsWork?.callId) live.work.isDone = true;
     if (live) this.flushWatch(live);
     return true;
+  }
+
+  /** Since when this call can be told nothing, because its sideband is gone. */
+  downSince(voiceSessionId: string): number | undefined {
+    return this.calls.get(voiceSessionId)?.downSince;
   }
 
   /** What is known of it on this call, or on the connection that is being replaced. */

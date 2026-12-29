@@ -37,6 +37,7 @@ type Other =
   | "hasPendingAnalysisSwap"
   | "hasUnsettledTurns"
   | "holdsResults"
+  | "downSince"
   | "isAnalysisMode"
   | "isCallActive"
   | "isPrivateHandoff"
