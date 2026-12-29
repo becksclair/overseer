@@ -683,6 +683,8 @@ export const DEFAULT_TIMING = {
    * waited for about 5.4 s. What has no answer after this long will not get one.
    */
   appendAnswerMs: 6_000,
+  /** So long after the last part that was let through, more may go although nobody has said a word. */
+  partsPauseMs: 10_000,
   reconnectMinMs: 250,
   reconnectMaxMs: 5_000,
   /** The recording is polled for at this interval after hang-up. */
@@ -1360,6 +1362,8 @@ type OpenTurn = {
   /** When `timer` ends the turn. */
   endsAt?: number;
   delegationId?: string;
+  /** She has handed them over and nothing was said since, so she took them for complete. */
+  isHandedOver?: true;
   /** Further delegations raised for the same words; they are closed with its work. */
   folded?: string[];
   /** True when a screen capture was armed while this user turn was in progress. */
@@ -1408,6 +1412,14 @@ type InstructionPart = {
  * again, so one at a time would take twice as long. A result or note waits for no more than these.
  */
 const PARTS_AT_ONCE = 2;
+/**
+ * She does not hear them well while she is read something, and their words are known only a second
+ * or two after they are said. So she is read this many while she is expected to speak. That is what
+ * was measured to be through before the owner of a line that was just unlocked asks for something.
+ */
+const PARTS_IN_A_PAUSE = 5;
+/** And this many once they have finished. With more, she stumbles in what she answers. */
+const PARTS_A_TURN = 2;
 /** A finished user turn with the conversation that led up to it. */
 type Request = { turn: DialogueTurn; context: Dialogue; activeHandoff?: string[] };
 /** Words that nothing was started for, and what she has answered to them. It outlives a connection. */
@@ -1531,6 +1543,8 @@ type ActiveCall = {
   instructionParts: number;
   /** The last part that went out. */
   lastPart?: InstructionPart;
+  /** How many more may go before they speak again, and when the first and the last one of them went. */
+  partsDue: { left: number; firstAt: number; lastAt: number };
   /** What Live has not answered yet, by the name of the append. */
   unansweredAppends: Map<
     string,
@@ -3346,6 +3360,7 @@ export class OpenAiLiveGateway {
         instructionParts: 0,
         unansweredAppends: new Map(),
         toGiveAgain: [],
+        partsDue: { left: 0, firstAt: 0, lastAt: 0 },
         provisional: [],
         settling: new Set(),
         screenRetries: new Map(),
@@ -4750,6 +4765,8 @@ export class OpenAiLiveGateway {
       return;
     }
     this.appendTranscript(call, role, event, speech);
+    if (role === "user" && event.delta.trim() && call.open.user)
+      call.open.user.isHandedOver = undefined;
     if (startsTurn) this.judgeInTurn(call);
   }
 
@@ -6081,6 +6098,7 @@ export class OpenAiLiveGateway {
     call.open[role] = undefined;
     if (role === "user") {
       call.userSpeechStopped = undefined;
+      if (!turn.isHandedOver && turn.text.trim()) this.takeTurn(call, turn);
       this.giveNext(call);
     }
     clearTimeout(turn.timer);
@@ -6564,6 +6582,10 @@ export class OpenAiLiveGateway {
       speech.handedOff = true;
     if (speaking) {
       const firstDelegation = !speaking.delegationId;
+      // She took what they said for complete, which is known before their turn has settled.
+      if (!speaking.isHandedOver) this.takeTurn(call, speaking);
+      speaking.isHandedOver = true;
+      this.giveNext(call);
       if (speaking.delegationId) (speaking.folded ??= []).push(delegationId);
       else speaking.delegationId = delegationId;
       if (call.analysis && firstDelegation) {
@@ -11951,6 +11973,9 @@ export class OpenAiLiveGateway {
         const fact = call.watchFacts.get(key);
         // An instruction can cut her short, so it waits while she is speaking.
         if (fact?.standing && (call.open.assistant || call.standby)) continue;
+        // How things stand on this connection can wait for who she is and what the owner wants.
+        if (fact?.thisConnectionOnly && !fact.isPassing && call.pendingInstructions.length)
+          continue;
         if (
           fact &&
           !(fact.standing
@@ -12410,18 +12435,31 @@ export class OpenAiLiveGateway {
     const answers = [...call.unansweredAppends.values()].map(
       ({ sentAt }) => sentAt + appendAnswerMs - Date.now(),
     );
-    const waits = [...answers, this.wordlessFor(call)].filter((wait) => wait > 0);
+    const waits = [...answers, this.wordlessFor(call), this.partsPauseFor(call)].filter(
+      (wait) => wait > 0,
+    );
     call.appendTimer = setTimeout(() => this.giveNext(call), Math.min(appendAnswerMs, ...waits));
     call.appendTimer.unref?.();
+  }
+
+  /** They have finished, so a few more may go. What they said before the others went changes nothing. */
+  private takeTurn({ partsDue }: ActiveCall, turn: OpenTurn): void {
+    if (turn.startedAt >= partsDue.firstAt) partsDue.left = Math.max(partsDue.left, PARTS_A_TURN);
+  }
+
+  private partsPauseFor(call: ActiveCall): number {
+    return call.partsDue.lastAt + this.timing.partsPauseMs - Date.now();
   }
 
   /** Whether the next part went out or fell away, so that another may be due. */
   private sendPart(call: ActiveCall): boolean {
     const [part] = call.pendingInstructions;
     if (!part) return false;
-    // She does not hear them well while she is read something. But the first part says where she
-    // stands now, so that one does not wait.
-    if (part.place !== part.first && this.isOwnerSaying(call)) return false;
+    // The first part says where she stands now, so that one does not wait for them.
+    if (part.place !== part.first) {
+      if (this.isOwnerSaying(call) && !call.open.user?.isHandedOver) return false;
+      if (!part.isRefused && !call.partsDue.left && this.partsPauseFor(call) > 0) return false;
+    }
     // What was refused goes again first, and by itself.
     if (call.toGiveAgain.length || (part.isRefused && this.isAnswerDue(call))) return false;
     const ahead = this.partsAhead(call);
@@ -12435,6 +12473,11 @@ export class OpenAiLiveGateway {
     if (written) {
       call.unansweredAppends.get(call.lastAppend!)!.part = part;
       call.lastPart = part;
+      const now = Date.now();
+      if (this.partsPauseFor(call) <= 0)
+        call.partsDue = { left: PARTS_IN_A_PAUSE, firstAt: now, lastAt: now };
+      call.partsDue.left = Math.max(0, call.partsDue.left - 1);
+      call.partsDue.lastAt = now;
     }
     return true;
   }
@@ -13315,8 +13358,9 @@ export class OpenAiLiveGateway {
    * (for example switching from `owner_locked` to the full regular Owner persona on unlock, or
    * notifying the model of permanent passphrase lockout). Splits large prompts cleanly into
    * `<= MAX_APPEND_CHARS` chunks so nothing is silently clipped, and has only a few of them on
-   * their way at a time. All but the first wait while they speak. What is not sent yet goes on after
-   * a reconnect. With `withOpenWork` she reads right after the first chunk what is open for the
+   * their way at a time. All but the first wait while they speak, and what is more than she is read
+   * before they may speak again waits for their next turn. What is not sent yet goes on after a
+   * reconnect. With `withOpenWork` she reads right after the first chunk what is open for the
    * owner. Without `sources`, nothing that she says from then on is kept in memory or read by a
    * judge. Returns whether the line is up to take them.
    */
@@ -13353,6 +13397,7 @@ export class OpenAiLiveGateway {
       );
     }
     parts.push(...rest.map(instructions));
+    if (!call.pendingInstructions.length) call.partsDue.lastAt = 0;
     this.queueParts(call, ...parts);
     this.giveNext(call);
     // The phone may have been unlocked, and what came until then is still open.

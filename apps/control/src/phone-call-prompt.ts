@@ -19,6 +19,7 @@ import {
   readPortablePluginSkillContent,
 } from "./portable-plugins.ts";
 import type { PhoneLockoutReason } from "./phone-trust-gate.ts";
+import { liveStandingGuidance } from "./standing-instructions.ts";
 
 export type ResolvedPublicPersonaIdentity = {
   livePrompt: string;
@@ -282,6 +283,8 @@ export function buildOwnerLockedVerificationPrompt(input: {
       "",
       openAiLiveCallRules,
       "",
+      liveStandingGuidance,
+      "",
       phoneFarewellRule,
       "",
       "Reglas estrictas mientras la línea esté bloqueada, por encima de todo lo anterior:",
@@ -300,6 +303,8 @@ export function buildOwnerLockedVerificationPrompt(input: {
     "This is how calls go once the line is open. None of it holds before:",
     "",
     openAiLiveCallRules,
+    "",
+    liveStandingGuidance,
     "",
     phoneFarewellRule,
     "",
@@ -324,6 +329,8 @@ export function buildOwnerUnlockedHotSwapPrompt(input: {
   locale: VoiceLocale;
   /** The phone line's zone. Defaults to this computer's. */
   timeZone?: string;
+  /** The list of them. How new ones are saved is in the instructions of the locked line. */
+  standingRules?: string;
 }): string {
   const locale = resolveVoiceLocale(input.locale);
   const now = callClock(new Date(), input.timeZone);
@@ -331,7 +338,8 @@ export function buildOwnerUnlockedHotSwapPrompt(input: {
     locale === "es-ES"
       ? `[LA LÍNEA ESTÁ ABIERTA]\nYa es seguro: es Bex, la persona para la que estás aquí (\`owner_unlocked\`). Las reglas de la línea bloqueada ya no valen, y sí las de las llamadas con la línea abierta. Desde ahora eres tú del todo, con todo lo que sabes de Bex y todo lo que puedes hacer. Bex solo ha oído a alguien que atendía con cautela y aún no sabe que ya lo sabes. Lo notará por ti: por cómo cambias al oír quién es. Dilo como te salga en ese momento, igual que con alguien a quien conoces bien y te alegra oír. Entre Bex y tú no hay modos, estados ni ventanilla de atención. NUNCA repitas, confirmes ni menciones la frase que se acaba de decir.\nAhora es: ${now}. Cuenta desde ahí «mañana» o «el viernes». La zona horaria es solo para ti.`
       : `[THE LINE IS OPEN]\nIt is certain now: this is Bex, your owner (\`owner_unlocked\`). The rules for the locked line no longer hold, and those for calls on an open line do. From here on you are wholly yourself, with everything you know of Bex and everything you can do. All Bex has heard so far is somebody answering with caution, and she cannot tell yet that you know. You are how she notices: by the way you change once you hear who it is. Say whatever comes to you in that moment, as with someone you know well and are glad to hear. Between the two of you there are no modes, no statuses and no service desk. NEVER repeat, echo, or mention the passphrase that was just spoken.\nIt is now: ${now}. Count "tomorrow" or "Friday" from there. The time zone is only for you.`;
-  return `${header}\n\n${input.ownerPersona.raw.live}`;
+  // She may be asked for something before all of this has reached her, and is held to them by then.
+  return [header, input.standingRules, input.ownerPersona.raw.live].filter(Boolean).join("\n\n");
 }
 
 /** Brief silent hint sent after a failed spoken passphrase attempt (never echoes caller text). */

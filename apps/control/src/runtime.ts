@@ -4180,13 +4180,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const unlocked = openAiConnections.get(sessionId);
     if (unlocked)
       setLimit(() => liftLimitAtUnlock(ledger.database, sessionId, callIdForUsage(unlocked)));
+    const timeZone = zoneOf(sessionId);
     options.openAiRealtime?.ownerUnlocked?.(sessionId);
     options.openAiRealtime?.updateSessionInstructions?.(
       sessionId,
       buildOwnerUnlockedHotSwapPrompt({
         ownerPersona,
         locale,
-        timeZone: options.phoneTimeZone,
+        timeZone,
+        standingRules: ownerRules(sessionId, timeZone),
       }),
       {
         assistantName: ownerPersona.displayName,
@@ -4196,6 +4198,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         withOpenWork: true,
       },
     );
+    if (unlocked)
+      noteSendApproval(sessionId, unlocked).catch((error: unknown) => options.onError?.(error));
     const status = {
       type: "phone_auth_unlocked" as const,
       callId: upgradeEvent.callId,
@@ -4268,14 +4272,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     commandId,
   }: Pick<TaskDispatch, "sessionId" | "commandId">): TrustTier =>
     ledger.isAskedByCaller(commandId) ? "external_phone" : sessionTrustTier(sessionId);
+  /** The owner has them wherever it is certain that they are there, also on their unlocked line. */
   const hasRules = (sessionId: string) =>
-    sessionTrustTier(sessionId) === "owner" && !isPhoneCallSessionId(sessionId);
-  /** Where a call is, by its own device. Another one can have been in use last. */
-  const zoneOf = (device: CallDevice | undefined) =>
-    device?.timeZone ?? options.ownerClock?.timeZone;
+    isOwnersSession(sessionId) && (!isPhoneCallSessionId(sessionId) || !!unlockedLine(sessionId));
+  /**
+   * Where the owner on a call is, by its own device. Another one can have been in use last. What
+   * holds an unlocked phone line can be somewhere else than they are.
+   */
+  const zoneOf = (sessionId: string, device?: CallDevice) =>
+    unlockedLine(sessionId)
+      ? (options.ownerClock?.timeZone ?? options.phoneTimeZone)
+      : (device?.timeZone ?? options.ownerClock?.timeZone);
   const ownerRules = (
     sessionId: string,
-    timeZone = options.ownerClock?.timeZone,
+    timeZone = zoneOf(sessionId),
     said?: ReturnType<typeof readRefusedWords>["said"],
   ) =>
     hasRules(sessionId)
@@ -4295,7 +4305,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ledger.database,
       task.sessionId,
       ledger.standingInstructions.refused,
-      canPeekContext(task.sessionId),
+      canPeekContext(task.sessionId, true),
     );
     recordRead(task, refused.given);
     return ownerRules(task.sessionId, undefined, refused.said);
@@ -7025,7 +7035,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             knownSince:
               knownSince === undefined
                 ? undefined
-                : clockIn(zoneOf(connection.callDevice), true).full(
+                : clockIn(zoneOf(id, connection.callDevice), true).full(
                     new Date(knownSince).toISOString(),
                   ),
           }),
@@ -10253,7 +10263,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ...told,
           ...(isWithheld && { keptTo: isSameDevice ? "this device" : "another device" }),
           ...(change.expiresAt && {
-            openUntil: clockIn(zoneOf(connection.callDevice)).full(
+            openUntil: clockIn(zoneOf(voiceSessionId, connection.callDevice)).full(
               new Date(change.expiresAt).toISOString(),
             ),
           }),
@@ -10381,9 +10391,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !areNamed(recordedSources(ledger.database, sessionId, done.taskId)) ||
       service.isWithheldTask(sessionId, done.taskId) ||
       (!!task && task.ingestionPolicy === "exclude");
-    const mayHearOfIt = (voiceSessionId: string, { sessionChannel }: OpenAiConnection) => {
+    const mayHearOfIt = (voiceSessionId: string) => {
       // Every call that has the rules is given each change of them, whatever else was read for it.
-      if (what.kind === "rule") return sessionChannel === "standard" && hasRules(voiceSessionId);
+      if (what.kind === "rule") return hasRules(voiceSessionId);
       // What they asked for on this call is told there in any case, as its result will be.
       if (voiceSessionId === sessionId)
         return isOwnersSession(sessionId) && (!ledger.isTyped(commandId) || !isPrivate());
@@ -10406,7 +10416,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         // A request that does much must not push out how a card stands.
         isMinor: true,
       };
-      const isCurrent = () => done.stillHolds() && mayHearOfIt(voiceSessionId, connection);
+      const isCurrent = () => done.stillHolds() && mayHearOfIt(voiceSessionId);
       if (isCurrent()) {
         const isRule = what.kind === "rule";
         options.openAiRealtime?.noteWatch?.({
@@ -10495,13 +10505,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       showFiles,
       onStandingInstructionsChanged() {
         for (const [id, connection] of openAiConnections) {
-          if (
-            connection.state === "closed" ||
-            connection.sessionChannel !== "standard" ||
-            options.openAiRealtime?.isAnalysisMode?.(id)
-          )
+          if (connection.state === "closed" || options.openAiRealtime?.isAnalysisMode?.(id))
             continue;
-          const rules = ownerRules(id, zoneOf(connection.callDevice));
+          const rules = ownerRules(id, zoneOf(id, connection.callDevice));
           // As in the instructions that a call starts with, rules draw on nothing.
           if (rules)
             options.openAiRealtime?.updateSessionInstructions?.(id, rules, { sources: [] });
@@ -11255,7 +11261,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 ? intent?.callDevice
                 : service.connectedCallDevice(sessionId, connectionEpoch);
             // Decided once, as whatever the call starts with is compared by its times.
-            const callZone = zoneOf(callDevice);
+            const callZone = zoneOf(sessionId, callDevice);
             if (creatingOpenAiCalls.has(sessionId))
               throw new Error("Voice call creation is already in progress");
             const binding = ledger.operatorGeneration(sessionId);
@@ -11698,10 +11704,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 : source
                   ? { providerSessionId: source.providerSessionId, required: !!forkPointerId }
                   : undefined;
-              const rules =
-                resolvedSessionChannel === "standard" && analysisSwap !== "enter"
-                  ? liveRules(sessionId, callZone)
-                  : "";
+              const rules = analysisSwap !== "enter" ? liveRules(sessionId, callZone) : "";
               const ownerInstructions = () => {
                 const locale = personaLanguage(persona);
                 const contracts = personaContracts(locale);
@@ -16588,7 +16591,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           isCurrent: plan.stillHere,
         });
       }
-      const clock = clockIn(zoneOf(plan.conn.callDevice));
+      const clock = clockIn(zoneOf(plan.call.voiceSessionId, plan.conn.callDevice));
       const arrived = fresh.filter((u) => !u.failed).map((u) => whatsappItem(u, clock));
       if (arrived.length)
         noteWhatsApp(plan.call.voiceSessionId, plan.lane, {
@@ -16736,7 +16739,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       lane.asking = call.providerSessionId;
       const { completed, items } = await whatsappUnread(
         read,
-        zoneOf(connection.callDevice),
+        zoneOf(call.voiceSessionId, connection.callDevice),
         options.onError,
         (ready) => report(ready, false),
       );
