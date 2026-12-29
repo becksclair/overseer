@@ -2347,6 +2347,40 @@ test("a coding job is listed with the request that started it, once it has its t
   expect(listed()).toEqual([["task", "coding"]]);
 });
 
+test.each([
+  ["took", undefined, ["task-1", "task-2"]],
+  ["may have taken", "ambiguous", ["task-1", "task-2"]],
+  ["refused", "definite", ["task-1"]],
+  ["never got", "unreachable", ["task-1"]],
+] as const)(
+  "a coding job is also for the request of a message that it %s",
+  async (_, failure, tasks) => {
+    using local = fixture();
+    runningRequest(local);
+    const { lane, tools, jobId } = await startedFor(local);
+    answered(local);
+    runningRequest(local, 2);
+    if (failure) local.fail.send = failure;
+    await tools(otherRequest(local)).invoke(
+      "coding_steer",
+      { jobId, message: "Then lint" },
+      call("steer"),
+    );
+    const { requests, database } = local.ledger;
+    const isFor = () =>
+      requests.of({ kind: "coding", id: jobId }).map(({ work: [task] }) => task?.id);
+    expect(isFor()).toEqual([...tasks]);
+    listMissing(database);
+    expect(isFor()).toEqual([...tasks]);
+    delete local.fail.send;
+    Object.assign(local.state, { running: false, endedAs: "completed" });
+    await lane.start();
+    // What came of it is no answer to a request that it never heard of.
+    const [other] = requests.of({ kind: "task", id: "task-2", sessionId: "voice-1" });
+    expect(requests.results(other!.id)).toHaveLength(tasks.length - 1);
+  },
+);
+
 const entryOf = ({ ledger }: ReturnType<typeof fixture>) =>
   ledger.requests.of({ kind: "coding", id: jobOf(ledger) })[0]!;
 const jobOf = ({ database }: Ledger) =>

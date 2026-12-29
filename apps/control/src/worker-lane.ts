@@ -393,6 +393,8 @@ export function createCodingWorkerLane(options: {
       for (const steer of waiting) steer.isAfterStop = false;
     };
     const thread = threadOf(job);
+    /** Is that of the request once the job can know of it. After a crash, the next start notes it. */
+    const asWork = { kind: "coding", id: job.job_id } as const;
     try {
       await settle(
         host.send(job.thread_id!, fresh?.text ?? job.send_text!, fresh?.id ?? job.send_id!, () => {
@@ -420,7 +422,6 @@ export function createCodingWorkerLane(options: {
                 // An earlier stop is not about this.
                 stop_id: null,
               });
-              noteWork(database, { kind: "coding", id: job.job_id });
             });
         }),
       );
@@ -434,6 +435,7 @@ export function createCodingWorkerLane(options: {
       }
       if (isAmbiguousWorkerFailure(error)) {
         worksAgain();
+        noteWork(database, asWork);
         return "unconfirmed";
       }
       onError?.(error);
@@ -453,8 +455,10 @@ export function createCodingWorkerLane(options: {
         delivery_unknown: earlier,
         ...(outcome !== "sent" && job.state === "stopped" && { state: "stopped" }),
       });
-      if (outcome === "sent") awaitCodingEnd(database, job);
-      else {
+      if (outcome === "sent") {
+        awaitCodingEnd(database, job);
+        noteWork(database, asWork);
+      } else {
         if (fresh?.task || (!fresh && job.send_id === `overseer-worker:${job.job_id}:task`))
           database.run("DELETE FROM coding_job_starts WHERE job_id=?", [job.job_id]);
         if (!wasAwaited) forgetCodingEnd(database, job.job_id);
