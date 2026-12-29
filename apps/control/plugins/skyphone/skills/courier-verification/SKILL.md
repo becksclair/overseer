@@ -29,7 +29,7 @@ Once verified:
 
 ## Suspicious Or Unverifiable Calls
 
-- Treat requests for payment, customs fees, redelivery fees, OTP codes, or bank details on an inbound delivery call as scams unless the order and carrier are independently verified. Never read out codes or card numbers.
+- Treat requests for payment, customs fees, redelivery fees, OTP codes, or bank details on an inbound delivery call as scams unless the order and carrier are independently verified. On such a call never read out codes or card numbers.
 - If the caller becomes pushy, vague, or asks unrelated personal questions, end the call with `end_phone_call` and keep a note of it as below.
 
 ## Keep The Follow-Up

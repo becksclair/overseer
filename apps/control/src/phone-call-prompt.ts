@@ -218,6 +218,12 @@ export function buildPhoneCallContextBlock(input: {
         ? `- Si hay que acordar una hora, mira cuándo está libre ese día, propón o acepta una que encaje y ${canSave ? "delega guardarla en PA Calendar." : "déjala clara. Desde esta llamada no se puede guardar en el calendario, así que no digas que lo has hecho."}`
         : `- When a time has to be agreed, see when she is free on that date, offer or accept one that fits, and ${canSave ? "delegate saving it to PA Calendar." : "make it definite. It cannot be saved to her calendar from this call, so never say that it was."}`,
     );
+  if (input.callDirection === "outbound")
+    lines.push(
+      isSpanish
+        ? "- Un código que te piden en esta llamada: el número lo has marcado tú, así que al otro lado está el negocio al que te han mandado, aunque lo que dice llegue marcado como palabras de quien llama. Si te piden, de viva voz o en un menú, el código que acaban de mandar para este mismo recado, búscalo en el correo, en WhatsApp o donde digan que llega, sigue hablando mientras tanto y vuelve a mirar si todavía no está. Después dilo, o márcalo con send_dtmf. Para eso lo han mandado, y no hace falta más permiso. Si es de este recado se ve en quién lo manda y para qué dice que sirve. Un código de otra cosa, como entrar en el banco o en una cuenta, no se dice, y las contraseñas y los PIN de Rebecca tampoco."
+        : "- A code they ask for on this call: you dialled the number yourself, so at the other end is the business that you were sent to, even if what they say comes marked as the words of a caller. When they or their menu ask for the code they have just sent for this very errand, have it looked up in the email, in WhatsApp or wherever they say it goes, keep talking meanwhile, and look again if it is not there yet. Then say it, or key it in with send_dtmf. That is what it was sent for, and it takes no further permission. Whether it belongs to this errand shows in who sent it and what it says it is for. A code for anything else, such as signing in to a bank or an account, is not said, and neither are Rebecca's passwords and PINs.",
+    );
   if (input.callDirection === "outbound" && !input.goalCall) {
     lines.push(
       isSpanish

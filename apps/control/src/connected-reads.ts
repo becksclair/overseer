@@ -16,16 +16,21 @@ const list = {
 const read = {
   name: "read_connected_app",
   description:
-    "Read a connected app using a plugin, server, tool and JSON arguments from list_connected_reads. Use '{}' for no arguments. Repeat with next as offset for more results.",
+    "Read a connected app using a plugin, server, tool and JSON arguments from list_connected_reads. Use '{}' for no arguments. Repeat with next as offset for more results. If something is about to arrive, such as a code by message, read once and then repeat the same read with waitForChange: it comes back as soon as the answer is another one, or after half a minute with what is there.",
   inputSchema: z.strictObject({
     plugin: z.string().min(1),
     server: z.string(),
     tool: z.string(),
     argumentsJson: z.string(),
     offset: z.int().nonnegative().optional(),
+    waitForChange: z.boolean().optional(),
   }),
   validateRawArguments: true,
 } as const;
+
+/** How often an app is asked again for something that is about to arrive. */
+const LOOKS = 15;
+const BETWEEN_LOOKS_MS = 2_000;
 
 // Keep the app’s ranking. A single oversized item or free text can still be read in pieces.
 const pageSize = 16_384;
@@ -84,8 +89,11 @@ export function connectedReads(
   apps: Pick<BrainSubagentCoordinator, "listPlugins">,
   pool: Pick<PortableMcpPool, "listTools" | "callReadOnlyTool">,
   current: () => boolean,
+  sleep: (ms: number) => Promise<unknown> = Bun.sleep,
 ): OperatorToolBinding {
   const unavailable = { kind: "unavailable", reason: "The app read has ended." };
+  /** What each read of this request gave last. */
+  const seen = new Map<string, string>();
   return {
     tools: [list, read],
     async invoke(name, args, { signal }) {
@@ -179,11 +187,21 @@ export function connectedReads(
           return { kind: "denied", reason: "argumentsJson must contain valid JSON." };
         }
         if (!active()) return unavailable;
-        const answer = await pool.callReadOnlyTool(id, request.tool, input, {
-          signal,
-          authorize: active,
-          includeResources: true,
-        });
+        const ask = () =>
+          pool.callReadOnlyTool(id, request.tool, input, {
+            signal,
+            authorize: active,
+            includeResources: true,
+          });
+        const key = JSON.stringify([id, request.tool, input]);
+        const before = request.waitForChange ? seen.get(key) : undefined;
+        let answer = await ask();
+        const isSame = () => !answer.isError && JSON.stringify(answer.data) === before;
+        for (let look = 1; look < LOOKS && isSame() && active(); look++) {
+          await sleep(BETWEEN_LOOKS_MS);
+          if (active()) answer = await ask();
+        }
+        if (!answer.isError) seen.set(key, JSON.stringify(answer.data) ?? "");
         if (!active()) return unavailable;
         return result(
           answer.isError

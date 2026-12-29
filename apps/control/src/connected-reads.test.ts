@@ -7,7 +7,7 @@ const id = { plugin: "catalog", server: "library" };
 const request = { ...id, tool: "find", argumentsJson: "{}" };
 const call = { toolCallId: "lookup" };
 
-function fixture(answer: () => unknown, isError = false) {
+function fixture(answer: () => unknown, isError = false, sleep?: () => Promise<unknown>) {
   const binding = connectedReads(
     {
       listPlugins: async () =>
@@ -28,6 +28,7 @@ function fixture(answer: () => unknown, isError = false) {
       }),
     },
     () => true,
+    sleep,
   );
   return (input: unknown = request, name = "read_connected_app") =>
     binding.invoke(name, input, call);
@@ -114,4 +115,29 @@ test("a large search keeps server order, counts remaining matches and pages to t
     expect(reply.data.next).toBe(offset < matches.length ? offset : undefined);
   }
   expect(found).toEqual(matches.map((item) => item.rank));
+});
+
+test("a repeated read can wait for what is about to arrive, and gives up in the end", async () => {
+  let messages = ["Hello"];
+  let slept = 0;
+  const read = fixture(
+    () => ({ messages }),
+    false,
+    async () => {
+      if (++slept === 3) messages = ["Hello", "Your code is 593027"];
+    },
+  );
+  const waiting = { ...request, waitForChange: true };
+  // Nothing is there yet that the first read could be compared with.
+  expect(await read(waiting)).toMatchObject({ data: { messages: ["Hello"] } });
+  expect(slept).toBe(0);
+  expect(await read(waiting)).toMatchObject({
+    data: { messages: ["Hello", "Your code is 593027"] },
+  });
+  expect(slept).toBe(3);
+
+  expect(await read(request)).toMatchObject({ kind: "untrusted" });
+  expect(slept).toBe(3);
+  expect(await read(waiting)).toMatchObject({ kind: "untrusted" });
+  expect(slept).toBe(17);
 });
