@@ -1,5 +1,6 @@
 import { onOwnClock } from "@overseer/test-support/clock";
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { rm } from "node:fs/promises";
 import {
   operatorModelSelectionSchema,
@@ -79,12 +80,16 @@ async function send(
   operator: OperatorContract,
   text: string,
   context: { isChat?: true; tools?: OperatorToolBinding } = { isChat: true },
+  attachments?: Extract<
+    Parameters<OperatorContract["dispatch"]>[0],
+    { kind: "prompt" }
+  >["attachments"],
 ) {
   const controller = new AbortController();
   cleanup.push(() => controller.abort());
   const events = (await operator.events(controller.signal))[Symbol.asyncIterator]();
   const result = await operator.dispatch(
-    { kind: "prompt", text, commandId: `c${++prompts}` },
+    { kind: "prompt", text, commandId: `c${++prompts}`, ...(attachments && { attachments }) },
     context,
   );
   const seen = result.kind === "accepted" ? await untilTerminal(events) : [];
@@ -502,11 +507,17 @@ test("a long chat stays whole while no model can condense it", async () => {
 });
 
 test.each([
-  ["condensed first", undefined, true],
-  ["whole if no model can condense it", (usual: Codex) => usual.fail(400, "{}", isSummary), false],
+  ["condensed first", undefined, true, false],
+  ["condensed first, with the file that came with the request", undefined, true, true],
+  [
+    "whole if no model can condense it",
+    (usual: Codex) => usual.fail(400, "{}", isSummary),
+    false,
+    false,
+  ],
 ] as const)(
   "a chat above the limit of the model in Claude's place is sent to it %s",
-  async (_, before, isCondensed) => {
+  async (_, before, isCondensed, hasFile) => {
     const { claude, codex, operator } = await setup(undefined, {
       modelOverrides: { [USUAL.model]: { compactAtTokens: 30_000, keepRecentTokens: 10 } },
     });
@@ -519,12 +530,22 @@ test.each([
     expect(codex.requests).toEqual([]);
 
     claude.fail(...BAD_KEY);
-    expect(ended((await send(operator, "second")).seen)).toBe("completed");
+    const note = Buffer.from("The spare key is with Mira.");
+    const file = {
+      filename: "note.txt",
+      mime: "text/plain",
+      sizeBytes: note.length,
+      dataBase64: note.toString("base64"),
+      sha256: createHash("sha256").update(note).digest("hex"),
+    };
+    const { seen } = await send(operator, "second", undefined, hasFile ? [file] : undefined);
+    expect(ended(seen)).toBe("completed");
     const [given, ...others] = codex.requests.filter(
       ({ lastUserText }) => !isSummary(lastUserText),
     );
     expect(others).toEqual([]);
     expect(given!.lastUserText).toContain("second");
+    expect(given!.userBlocks.join("\n").includes("The spare key is with Mira.")).toBe(hasFile);
     const dialogue = given!.dialogue.join("\n");
     expect(dialogue.includes("The garden, condensed.")).toBe(isCondensed);
     expect(dialogue.includes("user: The garden was quiet.")).toBe(!isCondensed);

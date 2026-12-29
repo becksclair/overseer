@@ -321,7 +321,7 @@ describe("until the new summary is complete, the messages stay", () => {
 /** Too long together with what `writing` begins with, and short enough without it. */
 const LATER = filler(70_000);
 
-/** A thread whose summary in the background waits before its end, as do `count` of them. */
+/** A thread whose summary in the background waits before its end, as do `count` answers from it. */
 async function writing({ count = 1, limitMs = 299_999, first = "The first summary." } = {}) {
   const opened = await thread({
     compactAtTokens: 30_000,
@@ -365,8 +365,11 @@ describe("a limit that is reached while a summary is being written in the backgr
 
   test("goes on without a summary if none is written in time", async () => {
     using timers = stoppedClock();
-    const { say, summaries } = await writing({ count: 2, limitMs: 100 });
+    const { fixture, say, summaries } = await writing({ count: Infinity, limitMs: 100 });
     const { ended } = await say(LATER);
+    // Nothing is answered until the turn goes on, however many summaries were asked for by then.
+    await timers.until(() => summaries().length === 1);
+    fixture.resume();
     expect(await timers.through(ended)).toBe("completed");
     expect(summaries()).toEqual([expect.stringContaining("The ferry leaves at 06:40.")]);
   });

@@ -1987,34 +1987,8 @@ class BrainOperator implements OperatorContract {
             const seen = { ...ctx, messages };
             return this.#observation.stream(seen, streamOptions, last ? "limit" : undefined);
           }
-          if (this.#attachments) {
-            const { blocks, tokens } = this.#attachments;
-            const context = this.#withDialogue(m, ctx);
-            // A call to a tool this turn does not have leaves its refusal after the owner's message.
-            const at = context.messages.findLastIndex((message) => message.role === "user");
-            const asked = context.messages[at];
-            const available = Math.min(
-              this.#compactionThresholds(m).compactAtTokens,
-              m.contextWindow - m.maxTokens,
-            );
-            if (
-              asked?.role !== "user" ||
-              estimateMessagesTokens(context.messages) + tokens > available
-            ) {
-              throw new Error(ATTACHMENT_OVERFLOW);
-            }
-            const content =
-              typeof asked.content === "string"
-                ? [{ type: "text" as const, text: asked.content }]
-                : asked.content;
-            const messages = context.messages.with(at, {
-              ...asked,
-              content: [...content, ...blocks],
-            });
-            return this.#send(m, { ...context, messages }, streamOptions, options);
-          }
           if (deps.budget || !this.#compactionEnabled()) {
-            return this.#send(m, this.#withDialogue(m, ctx), streamOptions, options);
+            return this.#send(m, this.#asSent(m, ctx), streamOptions, options);
           }
           return this.#streamWithOverflowRetry(m, ctx, streamOptions, options);
         });
@@ -3868,6 +3842,28 @@ class BrainOperator implements OperatorContract {
     };
   }
 
+  /** The context with what only the request has: the dialogue, and the files the owner attached. */
+  #asSent(model: Model<any>, context: Parameters<MutableModels["streamSimple"]>[1]) {
+    const said = this.#withDialogue(model, context);
+    if (!this.#attachments) return said;
+    const { blocks, tokens } = this.#attachments;
+    // A call to a tool this turn does not have leaves its refusal after the owner's message.
+    const at = said.messages.findLastIndex((message) => message.role === "user");
+    const asked = said.messages[at];
+    const available = Math.min(
+      this.#compactionThresholds(model).compactAtTokens,
+      model.contextWindow - model.maxTokens,
+    );
+    if (asked?.role !== "user" || estimateMessagesTokens(said.messages) + tokens > available)
+      throw new Error(ATTACHMENT_OVERFLOW);
+    const content =
+      typeof asked.content === "string"
+        ? [{ type: "text" as const, text: asked.content }]
+        : asked.content;
+    const messages = said.messages.with(at, { ...asked, content: [...content, ...blocks] });
+    return { ...said, messages };
+  }
+
   /** Why a prompt cannot be sent now. For what the owner typed, another model can stand in. */
   async #unavailable(isChat: OperatorDispatchContext["isChat"]) {
     const unavailable = await this.#deps.checkAuth();
@@ -4148,7 +4144,7 @@ class BrainOperator implements OperatorContract {
         let emittedStart = false;
         const inner = this.#send(
           model,
-          this.#withDialogue(model, activeContext),
+          this.#asSent(model, activeContext),
           streamOptions,
           asked,
           canCondense,
