@@ -20,8 +20,8 @@ const COLOUR = "Which colour is it to be?";
 const asks = (question: string): Call => [askOwnerTool.name, { question }];
 /** Passes the message on to the work that asks this, as listed in the prompt. */
 const passesOnTo =
-  (question: string): Step =>
-  (text) => {
+  (question: string) =>
+  (text: string): Call => {
     const listed = JSON.parse(text) as { content: string | null | { text?: string }[] }[];
     const words = listed
       .flatMap(({ content }) =>
@@ -250,7 +250,24 @@ test("what they type after the call can be the answer", async () => {
   const call = await onCall();
   const paint = await call.asked("Order the paint for the shed", COLOUR);
   await call.hangUp();
-  const prompt = await call.typed("The dark green", "It goes on.", [passesOnTo(COLOUR)]);
+  const before = call.requests.length;
+  let goOn!: () => void;
+  let answer!: () => void;
+  const typing = call.typed("The dark green", "It goes on.", [
+    (text) => {
+      goOn = call.work.holdRequests();
+      return passesOnTo(COLOUR)(text);
+    },
+    // The work goes on while the chat still answers, so the last request is not the chat's.
+    () => {
+      answer = call.work.keepBusy();
+      goOn();
+      return undefined;
+    },
+  ]);
+  await until(() => call.requests.length === before + 3, "the work beside the chat");
+  answer();
+  const prompt = await typing;
   const { questionId } = call.questions()[0]!.payload as { questionId: string };
   // The call that passes it on is in there too.
   expect(openRequestsIn(prompt.replaceAll('\\"', '"'))[0]).toMatchObject({
