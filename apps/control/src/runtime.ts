@@ -577,6 +577,8 @@ import {
   requestTitle,
   isBeforeStart,
   isCorrection,
+  afterCallId,
+  isAfterCall,
   isTypedAddition,
   typedCommandOf,
   typedAdditionId,
@@ -7184,6 +7186,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const startFromRecord = (task: TaskDispatch): DispatchStart | undefined => {
     const { sessionId, commandId, lane } = task;
+    // What a call with somebody else went by is not on record, so no work of it begins without that.
+    if (taskTrustTier(task) === "external_phone") return { lacksCallTools: true };
     // What the owner asked for on their phone line keeps the rights of that, whoever she is there.
     const isOfLine =
       isPhoneLineSession(ledger.database, sessionId) && taskTrustTier(task) === "owner";
@@ -13918,18 +13922,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       bookingCalendar: (phoneSessionId, isAuthorized) =>
         options.phoneCalendar?.(phoneSessionId, ledger.phoneLineSettings(), isAuthorized),
       callWork: {
-        intoReport: (sessionId, waitMs, save, lastLook) =>
-          jobAlerts.intoReport(
-            sessionId,
-            waitMs,
-            (work) => {
-              if (!work) return save(undefined);
-              const sources = toldSources(work.sources);
-              recordSources(ledger.database, sessionId, CALL_REPORT, sources);
-              save({ text: work.text, sources, findings: work.findings });
-            },
-            lastLook,
-          ),
+        intoReport: (sessionId, waitMs, save) =>
+          jobAlerts.intoReport(sessionId, waitMs, (work, isLooking) => {
+            if (!work) return save(undefined, isLooking);
+            const sources = toldSources(work.sources);
+            recordSources(ledger.database, sessionId, CALL_REPORT, sources);
+            save({ text: work.text, sources, findings: work.findings }, isLooking);
+          }),
         askAfter: (sessionId, turn) => askAfterCall(sessionId, turn),
         reported: (sessionId) => jobChanged(sessionId),
       },
@@ -14839,7 +14838,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   const canPromptAgain = (task: ActiveTask) =>
-    !isVisualTask(task) && ledger.taskAttachmentRecords(task.commandId).length === 0;
+    !isVisualTask(task) &&
+    ledger.taskAttachmentRecords(task.commandId).length === 0 &&
+    // A second run has no tools left, but could still say that it looked at the calendar.
+    !isAfterCall(ledger.delegationForTask(task.sessionId, task.taskId));
 
   /** Complete the task, unless its reply leaves part of the request out and can be sent back. */
   async function completeIfWhole(task: ActiveTask, base: OperatorEventBase) {
@@ -19835,18 +19837,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   /**
    * Gives the work of a call with somebody else that is over one more turn, in the thread it had and
-   * with the same rights. Undefined if no app is connected that it could use, and without a command
-   * if the line has gone on to another call.
+   * with the same rights. Undefined if no app is connected that it could use, and false if the line
+   * has gone on to another call.
    */
   const askAfterCall = (
     sessionId: string,
     { instruction, note: afterCall }: AfterCallTurn,
-  ): { commandId?: string } | undefined => {
+  ): boolean | undefined => {
     const apps = options.brainSubagents?.connectedApps();
     if (!apps || !appsOnCall(apps)) return;
     const connection = openAiConnections.get(sessionId);
     const { externalPhone, toolContext } = connection ?? {};
-    if (closing || !connection || !externalPhone || !toolContext) return {};
+    if (closing || !connection || !externalPhone || !toolContext) return false;
     const jobId = crypto.randomUUID();
     const commandId = crypto.randomUUID();
     const command: Extract<CommandEnvelope, { type: "TaskSteer" }> = {
@@ -19875,7 +19877,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         taskId: jobId,
         commandId,
         providerSessionId: connection.providerSessionId,
-        providerCallId: commandId,
+        providerCallId: afterCallId(commandId),
       },
       undefined,
       { queued },
@@ -19903,7 +19905,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       dispatchPending(ledger.taskDispatchForCommand(commandId)!, start).catch((error: unknown) =>
         options.onError?.(error),
       );
-    return { commandId };
+    return true;
   };
 
   const commitVoiceTurn = (

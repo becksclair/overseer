@@ -80,6 +80,8 @@ async function setup({
     },
     /** The reports of the calls that she placed. */
     reports: () => messages("errand-summary:"),
+    /** Those of the calls that a place made back to her. */
+    ofBacks: () => messages("errand-callback:"),
     calls: realtime,
     owner,
     screen: cardScreen(owner.socket, "mac", "desktop"),
@@ -1050,6 +1052,7 @@ test("whoever writes the report knows which finding is the last look at the cale
 
 test("a slow look at the calendar does not hold the report up, and is told of after it", async () => {
   const { work, call, reports, told } = await books({ callWorkWaitMs: 1 });
+  await call.ask("They have booked it.", [HANG_UP, { says: FOUND }]);
   let release: (() => void) | undefined;
   work.follow([
     () => {
@@ -1060,7 +1063,7 @@ test("a slow look at the calendar does not hold the report up, and is told of af
   ]);
   await call.hangUp();
   await until(() => reports().length > 0 && release !== undefined);
-  expect(reports()).toEqual([expect.stringContaining("I can't tell yet")]);
+  expect(reports()).toEqual([expect.stringContaining("I am still looking whether")]);
   expect(told()).toEqual([]);
   release!();
   await until(() => told().length > 0);
@@ -1070,10 +1073,11 @@ test("a slow look at the calendar does not hold the report up, and is told of af
 
 test("a look at the calendar that fails leaves the report without a claim", async () => {
   const { work, call, reports } = await books();
-  work.follow(["fails", "fails"]);
+  // Without its tools a second attempt could only say that it saved it.
+  work.follow(["fails", { says: SAVED }]);
   await call.hangUp();
   await until(() => reports().length > 0);
-  expect(reports()).toEqual([expect.stringContaining("I can't tell yet")]);
+  expect(reports()).toEqual([expect.stringContaining("I could not finish looking")]);
 });
 
 test("the look at the calendar waits for other work of the owner", async () => {
@@ -1104,24 +1108,75 @@ test("the look at the calendar waits for other work of the owner", async () => {
 
 test("a restart during the look at the calendar leaves one report without a claim", async () => {
   const { work, call, reports } = await books();
-  let isLooking = false;
+  let release: (() => void) | undefined;
   work.follow([
     () => {
-      work.keepBusy();
-      isLooking = true;
+      release = work.keepBusy();
       return ["list_reminders"];
     },
   ]);
   await call.hangUp();
-  await until(() => isLooking);
+  await until(() => release !== undefined);
   await until(() => work.ledger.phoneErrands.pendingOutcome("line") !== undefined);
-  await work.kill();
+  const before = work.exchange().length;
+  await work.kill(undefined, () => {
+    release!();
+    work.follow([SAVES, { says: SAVED }]);
+  });
   await work.runtime.outboundErrands.processScheduledWork();
-  expect(reports()).toEqual([expect.stringContaining("I can't tell yet")]);
+  expect(work.exchange()).toHaveLength(before);
+  expect(reports()).toEqual([expect.stringContaining("I could not finish looking")]);
 });
 
-test("a call back that calls the booking off has the calendar brought up to date", async () => {
-  const { work, rings, told, inbox } = await setup({
+for (const isTold of [false, true])
+  test(`a look at the calendar that still waits as the daemon ends does not begin again, ${isTold ? "and the owner hears of it" : "and the report says so"}`, async () => {
+    const { work, call, owner, reports, told } = await books({
+      ...(isTold && { callWorkWaitMs: 1 }),
+    });
+    let release: (() => void) | undefined;
+    // It is cut off with the daemon.
+    owner
+      .say(
+        "tidy",
+        "Tidy the list.",
+        [],
+        [
+          () => {
+            release = work.keepBusy();
+            return ["list_reminders"];
+          },
+        ],
+      )
+      .catch(() => undefined);
+    await until(() => release !== undefined);
+    await call.hangUp();
+    await until(() => work.ledger.queuedTaskDispatches().length > 0);
+    await until(() =>
+      isTold ? reports().length > 0 : work.ledger.phoneErrands.pendingOutcome("line") !== undefined,
+    );
+    const before = work.exchange().length;
+    await work.kill(undefined, () => {
+      release!();
+      work.follow([{ says: "Tidied." }, SAVES, { says: SAVED }]);
+    });
+    await work.runtime.outboundErrands.processScheduledWork();
+    await until(() => outcomes(work.ledger, "line").length > 0);
+    await until(() => (isTold ? told() : reports()).length > 0);
+
+    // Without the rules of its call it would look at nothing, and could still say that it saved it.
+    expect(outcomes(work.ledger, "line").map(({ type }) => type)).toEqual(["TaskFailed"]);
+    expect(work.exchange().slice(before).join("\n")).not.toContain("The call is over");
+    expect(work.notes).toEqual([]);
+    expect(reports()).toEqual([
+      expect.stringContaining(isTold ? "I am still looking" : "I could not finish looking"),
+    ]);
+    expect(told()).toEqual(isTold ? [expect.stringContaining("It did not begin")] : []);
+  });
+
+/** The yard rings back about a slot that it had given, and calls it off. */
+async function callsOff(options: Partial<OperatorRuntimeOptions> = {}) {
+  const line = await setup({
+    ...options,
     judgeCallback: async () => ({ verdict: "declined", commitment: "none", evidence: 0 }),
     readBooking: async () => ({ appointment: "none" }),
   });
@@ -1131,7 +1186,7 @@ test("a call back that calls the booking off has the calendar brought up to date
     phoneNumber: NUMBER,
     targetLanguage: "en" as const,
   };
-  work.ledger.phoneErrands.createErrand({
+  line.work.ledger.phoneErrands.createErrand({
     ...errand,
     errandId: "lift",
     originatingSessionId: "mac",
@@ -1149,17 +1204,48 @@ test("a call back that calls the booking off has the calendar brought up to date
     },
     createdAt: new Date().toISOString(),
   });
-  const back = await rings("inbound");
+  const back = await line.rings("inbound");
   back.says(
     "user",
     "Harbour yard, about ticket Q-7731. The boat cannot be lifted on Friday.",
     1_000,
   );
-  work.follow([{ says: "I took the lift on Friday out of your calendar." }]);
+  return { ...line, back };
+}
+const TAKEN_OUT = "I took the lift on Friday out of your calendar.";
+
+test("a call back that calls the booking off has the calendar brought up to date, and its report says so", async () => {
+  const { work, back, ofBacks, told, inbox } = await callsOff();
+  work.follow([{ says: TAKEN_OUT }]);
   await back.hangUp();
-  await until(() => told().length > 0);
-  expect(told()).toEqual([expect.stringContaining("out of your calendar")]);
-  expect(told()[0]).toStartWith("Call to Harbour yard");
+  await until(() => ofBacks().length > 0);
+  expect(ofBacks()).toEqual([expect.stringMatching(/^Callback update.*out of your calendar/su)]);
+  expect(ofBacks()[0]).not.toContain("- Calendar:");
   expect(work.exchange().at(-1)).toContain("The boat cannot be lifted on Friday.");
-  expect(inbox()).toHaveLength(1);
+  expect(work.ledger.phoneErrands.listInboxItems({ limit: 9 })).toEqual([
+    expect.objectContaining({
+      kind: "callback_update",
+      summary: expect.stringContaining(TAKEN_OUT),
+    }),
+  ]);
+  expect([told(), inbox()]).toEqual([[], []]);
+});
+
+test("a slow look does not hold up the report of a call back, and is told of after it", async () => {
+  const { work, back, ofBacks, told } = await callsOff({ callWorkWaitMs: 1 });
+  let release: (() => void) | undefined;
+  work.follow([
+    () => {
+      release = work.keepBusy();
+      return ["list_reminders"];
+    },
+    { says: TAKEN_OUT },
+  ]);
+  await back.hangUp();
+  await until(() => ofBacks().length > 0 && release !== undefined);
+  expect(ofBacks()).toEqual([expect.stringContaining("I am still looking whether")]);
+  release!();
+  await until(() => told().length > 0);
+  expect(told()).toEqual([expect.stringContaining(TAKEN_OUT)]);
+  expect(told()[0]).toStartWith("Call to Harbour yard");
 });

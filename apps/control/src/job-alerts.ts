@@ -44,7 +44,7 @@ import {
   recordSources,
   REPLY_NOT_SHOWN,
 } from "./source-labels.ts";
-import type { Ledger } from "./ledger.ts";
+import { isAfterCall, type Ledger } from "./ledger.ts";
 import type { EndedWork } from "./own-posts.ts";
 import { wholeReply } from "./voice-note.ts";
 import type { ResultItem, SaidOnCall } from "./worker-results.ts";
@@ -85,6 +85,8 @@ type CallRequest = {
   terminal: EventEnvelope | undefined;
   workers: ReturnType<JobAlertsOptions["workers"]>;
   isUnheard: boolean;
+  /** The last turn of the call's work, for the calendar. */
+  isLastLook: true | undefined;
   /** Its answer, if nobody was given it. */
   answer: string;
   toldThrough: string | null;
@@ -1244,12 +1246,23 @@ export class JobAlerts {
           isUnheard && terminal?.type === "TaskCompleted"
             ? wholeReply(terminal.payload.summary, terminal.payload.forVoice)
             : "";
-        // Without a worker its answer was all.
-        if (terminal && !workers.running && !workers.finished.length && !answer) {
+        const isLastLook = isAfterCall(job) || undefined;
+        // Without a worker its answer was all. The owner may wait to hear of the calendar.
+        const isOwed = isLastLook && terminal?.type === "TaskFailed";
+        if (terminal && !workers.running && !workers.finished.length && !answer && !isOwed) {
           this.#dropJob(taskId);
           return [];
         }
-        return { taskId, commandId, terminal, workers, isUnheard, answer, toldThrough: toldAt };
+        return {
+          taskId,
+          commandId,
+          terminal,
+          workers,
+          isUnheard,
+          isLastLook,
+          answer,
+          toldThrough: toldAt,
+        };
       });
   }
 
@@ -1265,7 +1278,7 @@ export class JobAlerts {
     sessionId: string,
     requests: readonly CallRequest[],
     checkedAt: string,
-    lastLook?: string,
+    isForReport = false,
   ): CallWork | undefined {
     const news = requests.flatMap(({ terminal, workers, toldThrough }) => {
       const isCalledOff = terminal?.type === "TaskCancelled" && !terminal.payload.reason;
@@ -1277,12 +1290,13 @@ export class JobAlerts {
           (!toldAt || toldAt > answeredAt || (isUndone && !wentOn)),
       );
     });
-    const ends = requests.flatMap(({ commandId, terminal, isUnheard, answer }) => {
+    const ends = requests.flatMap(({ terminal, isUnheard, isLastLook, answer }) => {
+      // The report itself says that of the look at the calendar.
       if (isUnheard && terminal?.type === "TaskFailed")
-        return { text: terminal.payload.message, failed: true, isLastLook: undefined };
-      return answer
-        ? { text: answer, failed: false, isLastLook: commandId === lastLook || undefined }
-        : [];
+        return isLastLook && isForReport
+          ? []
+          : { text: terminal.payload.message, failed: true, isLastLook };
+      return answer ? { text: answer, failed: false, isLastLook } : [];
     });
     const told: readonly (Pick<JobWorkers["finished"][number], "text" | "failed" | "outcome"> &
       Pick<CallFinding, "isLastLook">)[] = [
@@ -1397,19 +1411,18 @@ export class JobAlerts {
   }
 
   /**
-   * Gives the report of a placed call that is over what came of its requests and no answer on it had.
+   * Gives the report of an errand's call that is over what came of its requests and no answer on it had.
    * `save` runs in the step that settles that here, so it is told once. Waits this long for a request
-   * that is still being answered. What comes after that is a message of its own. `lastLook` is the
-   * request that looked at the calendar after all the rest.
+   * that is still being answered. What comes after that is a message of its own. `isLooking` says that
+   * the last turn of its work is still at the calendar.
    */
   async intoReport(
     sessionId: string,
     waitMs: number,
-    save: (work: CallWork | undefined) => void,
-    lastLook?: string,
+    save: (work: CallWork | undefined, isLooking: boolean) => void,
   ): Promise<void> {
     const call = this.options.ledger.phoneErrands.errandCall(sessionId)?.callId;
-    if (call === undefined) return save(undefined);
+    if (call === undefined) return save(undefined, false);
     let isLate = false;
     const timer = setTimeout(() => {
       isLate = true;
@@ -1425,8 +1438,9 @@ export class JobAlerts {
         }
         const checkedAt = this.#settleTime(answered);
         if (checkedAt) {
-          const work = this.#workOf(sessionId, answered, checkedAt, lastLook);
-          return this.#settleCall(answered, checkedAt, () => save(work));
+          const work = this.#workOf(sessionId, answered, checkedAt, true);
+          const isLooking = requests.some(({ isLastLook, terminal }) => isLastLook && !terminal);
+          return this.#settleCall(answered, checkedAt, () => save(work, isLooking));
         }
         await Bun.sleep(1);
       }
