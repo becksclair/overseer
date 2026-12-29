@@ -234,16 +234,20 @@ const talkOf = (
     ...((isTheirsToo ? heard.length < said.length : said.length > 0) && { needsOrder: true }),
   };
 };
-/** The turns in which they asked for a job on a call, and where the record has that it was taken. */
-type SpokenRequest = { turns: readonly string[]; sequence: number };
-/** Whether this was said after all of these turns, going by the clock of their connection. */
-const isSaidAfter = (eventId: string, turns: readonly string[]) => {
-  const leg = voiceTurnLeg(eventId);
-  return (
-    leg !== undefined &&
-    turns.length > 0 &&
-    turns.every((turn) => voiceTurnLeg(turn) === leg && startOf(turn) < startOf(eventId))
-  );
+/**
+ * The turns in which they asked for a job on a call, all connections of that call in their order, and
+ * where the record has that the job was taken.
+ */
+type SpokenRequest = { turns: readonly string[]; legs: readonly string[]; sequence: number };
+/** Whether this was said on that call after they had asked. Each connection has a clock of its own. */
+const isSaidAfter = (eventId: string, { turns, legs }: SpokenRequest) => {
+  const legOf = (turn: string) => legs.indexOf(voiceTurnLeg(turn) ?? "");
+  const leg = legOf(eventId);
+  const isAfter = (turn: string) => {
+    const askedOn = legOf(turn);
+    return askedOn === leg ? startOf(turn) < startOf(eventId) : askedOn >= 0 && askedOn < leg;
+  };
+  return leg >= 0 && turns.every(isAfter);
 };
 const joined = (texts: readonly (string | false | undefined)[]) =>
   texts.filter(Boolean).join("\n\n");
@@ -1396,7 +1400,7 @@ export class JobAlerts {
     return [...inSpokenOrder(this.#database, sessionId, recorded)].toReversed();
   }
 
-  /** The call that this turn belongs to: all its connections, and its first turn. */
+  /** The call that this turn belongs to: all its connections in their order, and its first turn. */
   #callOf(sessionId: string, eventId: string, sequence: number): OneCall {
     const leg = voiceTurnLeg(eventId);
     if (leg === undefined) return { legs: new Set([leg]), from: sequence };
@@ -1411,7 +1415,8 @@ export class JobAlerts {
            WHERE u.voice_session_id = ?1 AND u.provider_session_id = ?2)
          SELECT leg, (SELECT min(sequence) FROM session_events e WHERE e.session_id = ?1
            AND e.event_id > 'voice:' || leg || ':' AND e.event_id < 'voice:' || leg || ';') AS start
-         FROM legs`,
+         FROM legs ORDER BY (SELECT first_seen_at FROM voice_call_usage
+           WHERE voice_session_id = ?1 AND provider_session_id = leg)`,
       )
       .all(sessionId, leg);
     return {
@@ -1989,13 +1994,18 @@ export class JobAlerts {
    * Once something of it was told, only what came later is left to tell, and nothing from before the
    * work can tell that.
    */
-  #spokenRequest({ told_at }: JobRow, commandId: string): SpokenRequest | undefined {
+  #spokenRequest(
+    { session_id: sessionId, told_at }: JobRow,
+    commandId: string,
+  ): SpokenRequest | undefined {
     const { ledger } = this.options;
     if (told_at !== null) return;
+    const turns = ledger.heardOnCall(commandId)?.turns;
+    const sequence = ledger.findSessionEventById(`accepted:${commandId}`)?.sequence;
     // A request that names none of their turns has an empty one.
-    const turns = ledger.heardOnCall(commandId)?.turns.filter(Boolean);
-    const accepted = ledger.findSessionEventById(`accepted:${commandId}`);
-    return turns?.length && accepted ? { turns, sequence: accepted.sequence } : undefined;
+    if (!turns?.[0] || sequence === undefined) return;
+    const { legs } = this.#callOf(sessionId, turns[0], sequence);
+    return { turns, legs: [...legs].filter((leg) => leg !== undefined), sequence };
   }
 
   /**
@@ -2022,27 +2032,29 @@ export class JobAlerts {
     } = {},
   ): Turn[] {
     const times = this.#turnTimes.get(sessionId);
-    const { turns = [], sequence: takenAt = 0 } = spokenRequest ?? {};
     return this.#database
       .query<
         Omit<Turn, "isTalkedOver"> & { isTalkedOver: 0 | 1 },
-        [string, string, string, number | null, string | null]
+        [string, string, string, number | null, string]
       >(
         `SELECT event_id AS eventId, sequence, created_at AS createdAt,
            envelope_json->>'$.payload.text' AS text,
            envelope_json->>'$.payload.spokenOver' IS TRUE AS isTalkedOver
          FROM session_events
          WHERE session_id = ?1 AND event_type = ?2 AND (created_at >= ?3 OR sequence >= ?4
-             OR (event_id > 'voice:' || ?5 || ':' AND event_id < 'voice:' || ?5 || ';'))
+             OR EXISTS (SELECT 1 FROM json_each(?5) leg
+               WHERE event_id > 'voice:' || leg.value || ':' AND event_id < 'voice:' || leg.value || ';'))
            AND envelope_json->>'$.source' = 'openai'
            AND envelope_json->>'$.ingestionPolicy' IS NOT 'exclude'
          ORDER BY sequence`,
       )
-      .all(sessionId, turn, at, from ?? null, voiceTurnLeg(turns[0] ?? "") ?? null)
+      .all(sessionId, turn, at, from ?? null, JSON.stringify(spokenRequest?.legs ?? []))
       .flatMap((said) => {
-        const isBefore = said.sequence < takenAt;
+        const isBefore = said.sequence < (spokenRequest?.sequence ?? 0);
         const isSince = said.createdAt >= at || said.sequence >= (from ?? Infinity);
-        if ((isBefore || !isSince) && !isSaidAfter(said.eventId, turns)) return [];
+        const isAfterAsking =
+          spokenRequest !== undefined && isSaidAfter(said.eventId, spokenRequest);
+        if ((isBefore || !isSince) && !isAfterAsking) return [];
         if (cleared.hides(said)) return [];
         const { beganAt = -Infinity, heardFrom = -Infinity } = times?.get(said.eventId) ?? {};
         if (knownAt !== undefined && heardFrom < knownAt) return [];

@@ -58,6 +58,16 @@ const jobs = (ledger: Ledger) =>
   ledger.phoneErrands.listInboxItems({ kind: "job_result" }).toReversed();
 const open = (ledger: Ledger) =>
   ledger.database.query<{ n: number }, []>("SELECT count(*) AS n FROM job_alerts").get()!.n;
+/** Makes these the connections of one call, in this order. */
+function onOneCall({ database }: Ledger, legs: readonly string[]) {
+  for (const [index, leg] of legs.entries())
+    database.run(
+      `INSERT INTO voice_call_usage (voice_session_id, provider_session_id, logical_call_id,
+         pricing_version, first_seen_at, updated_at) VALUES ('voice-1', ?1, 'call', '', ?2, ?2)
+       ON CONFLICT DO UPDATE SET logical_call_id = 'call', first_seen_at = ?2`,
+      [leg, `2026-01-01T00:00:0${index}.000Z`],
+    );
+}
 
 /** A job delegated on a live call. */
 async function delegated(
@@ -1840,13 +1850,7 @@ async function afterCall({
     operatorReply(job.operator, `reply-${index}`, reply);
   operatorFinish(job.operator, "done");
   await until(() => job.types().includes("TaskCompleted"));
-  for (const [index, leg] of legs.entries())
-    job.runtime.ledger.database.run(
-      `INSERT INTO voice_call_usage (voice_session_id, provider_session_id, logical_call_id,
-         pricing_version, first_seen_at, updated_at) VALUES ('voice-1', ?1, 'call', '', ?2, ?2)
-       ON CONFLICT DO UPDATE SET logical_call_id = 'call', first_seen_at = ?2`,
-      [leg, `2026-01-01T00:00:0${index}.000Z`],
-    );
+  onOneCall(job.runtime.ledger, legs);
   const spoken = turns.map(([role, text, leg], index) => ({
     role,
     text,
@@ -2190,16 +2194,21 @@ describe("what she told them right as they asked", () => {
     "Oh okay, two o'clock Okay, thank you, that's really good to know. I just um I just know Dev tends to stop at every table on the way out, so we might be a bit late Okay, I— just Mhmh",
   ] as const;
 
+  const LEGS = ["rtc_voice_1", "rtc_again"] as const;
   const turnOf = ([who, text]: Said, index: number) => ({
     role: who === "they" ? ("user" as const) : ("assistant" as const),
     text,
     startMs: 1_000 * (index + 1),
     ...(who === "over" && { spokenOver: true as const }),
   });
-  /** What is left of it in the inbox. `requests` are the places of the turns in which they asked. */
+  /**
+   * What is left of it in the inbox. `requests` are the places of the turns in which they asked. From
+   * `reconnectedAt` on, they spoke over another connection of the call, whose clock starts anew.
+   */
   async function after({
     before,
     requests = [0],
+    reconnectedAt,
     since = [],
     result = DONE,
     judge = () => ({}),
@@ -2207,6 +2216,7 @@ describe("what she told them right as they asked", () => {
   }: {
     before: readonly Said[];
     requests?: readonly number[];
+    reconnectedAt?: number;
     since?: readonly Said[];
     result?: string;
     judge?: JobJudge | ((input: Judged) => Partial<Verdict>);
@@ -2227,6 +2237,18 @@ describe("what she told them right as they asked", () => {
         ...(requests.includes(index) && { isRequest: true }),
       })),
     );
+    const { ledger } = job.runtime;
+    if (reconnectedAt !== undefined) onOneCall(ledger, LEGS);
+    // The runtime takes words only of the connection that is up.
+    for (const [index, said] of before.entries())
+      if (index >= (reconnectedAt ?? Infinity)) {
+        const { role, startMs } = turnOf(said, index);
+        ledger.database.run(
+          `UPDATE session_events SET event_id = replace(event_id, ?1, ?2),
+             envelope_json = replace(envelope_json, ?1, ?2)`,
+          [voiceTurnId(LEGS[0], role, startMs), voiceTurnId(LEGS[1], role, index)],
+        );
+      }
     for (const { text, startMs, role, ...more } of since.map((said, index) =>
       turnOf(said, before.length + index),
     ))
@@ -2236,7 +2258,7 @@ describe("what she told them right as they asked", () => {
     await until(() => job.types().includes("TaskCompleted"));
     await job.hangUp();
     await job.settled();
-    return { items: jobs(job.runtime.ledger), judged };
+    return { items: jobs(ledger), judged };
   }
 
   test("is no news, though she only said it again while they spoke as well", async () => {
@@ -2262,6 +2284,26 @@ describe("what she told them right as they asked", () => {
         needsOrder: true,
       },
     ]);
+  });
+
+  test("is no news either if they were connected anew before she said it", async () => {
+    const { items } = await after({
+      before: [REQUEST, ["she", LEFT]],
+      reconnectedAt: 1,
+      judge: quotes(LEFT),
+    });
+    expect(items).toEqual([]);
+  });
+
+  test("does not count if she said it on the connection before that of the request", async () => {
+    const { items, judged } = await after({
+      before: [["she", LEFT], REQUEST],
+      requests: [1],
+      reconnectedAt: 1,
+      judge: quotes(LEFT),
+    });
+    expect(items).toMatchObject([{ summary: DONE, state: "unread" }]);
+    expect(judged[0]).toMatchObject({ said: [] });
   });
 
   test("leaves what it did not say", async () => {
@@ -2338,6 +2380,17 @@ describe("what she told them right as they asked", () => {
       const { items, judged } = await after({
         before: [REQUEST, ...talk.slice(0, early)],
         since: talk.slice(early),
+        judge: quotes(LEFT, "yes", true),
+      });
+      expect(judged).toMatchObject([{ call: talk.map(([, text]) => ({ text })) }]);
+      expect(items).toMatchObject([{ summary: DONE, state: "unread", priority: "high" }]);
+    });
+
+    test("over another connection, before the work began", async () => {
+      const talk = [["she", LEFT], CHECK, ["she", "Sure."]] as const;
+      const { items, judged } = await after({
+        before: [REQUEST, ...talk],
+        reconnectedAt: 2,
         judge: quotes(LEFT, "yes", true),
       });
       expect(judged).toMatchObject([{ call: talk.map(([, text]) => ({ text })) }]);

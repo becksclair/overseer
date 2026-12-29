@@ -690,7 +690,8 @@ owner unlocks it. It may have missed the unlock, and a Mac that slept without a 
 locked and reports none. Without an answer within five seconds the screen counts as not locked. If no app reports it, a judge compares the result with what was said
 on the call, part by part, because one that gives the outcome can stand beside a friend's message that
 she never got to. That starts at the words in which they asked, and not when the work began, because she
-can answer at once from what she knows (`#spokenRequest`). What she said before those words is left out,
+can answer at once from what she knows (`#spokenRequest`). It holds over all connections of the call,
+in their order. What she said before those words is left out,
 since the request can be to check just that. They can also have her check it while the work goes on, and
 want to know what comes of that also if it is the same. So where a part is about to count as heard, a
 short question of its own asks for that (`createCheckJudge`). It can only bring the part back. If it
