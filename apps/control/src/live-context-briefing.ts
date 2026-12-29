@@ -1612,8 +1612,14 @@ export class LiveContextBriefingBuilder {
           ...group(isEs ? "Trabajo activo en marcha:" : "Active work in flight:", [
             ...lines("threads", false),
             ...lines("work"),
-            ...lines("now", false),
           ]),
+          // Without its source the list reads as all that Bex is waiting for.
+          ...group(
+            isEs
+              ? "Lo que Bex tiene abierto, solo según su lista Now. Nadie ha buscado en WhatsApp ni en el correo si hay algo más:"
+              : "What Bex has open, from the Now list alone. Nobody has searched WhatsApp or mail for more:",
+            lines("now", false),
+          ),
           ...group(
             isEs
               ? "Recordatorios posteriores / recados menores:"

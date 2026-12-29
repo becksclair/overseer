@@ -613,19 +613,28 @@ profile>>>`,
     expect(sent).toEqual([]);
   });
 
-  test("what Bex waits for is not presented as waiting on her", async () => {
-    const fixture = liveContextFixtureSchema.parse({
-      nowIso: "2026-12-19T08:45:00.000Z",
-      nowMdText:
-        "## Needs review\n- Check the release notes\n## Waiting\n- The framer, to name a pickup day",
-    });
-    const builder = new LiveContextBriefingBuilder({ fixture });
-    const { instructionsBlock } = await builder.prepareOwnerBriefing({ sessionId: "waiting" });
-    const lines = instructionsBlock!.split("\n");
-    const over = (text: string) => lines[lines.indexOf(text) - 1];
-    expect(over("- [Needs review] Check the release notes")).toStartWith("Waiting on Bex");
-    expect(over("- [Waiting] The framer, to name a pickup day")).toBe("Active work in flight:");
-  });
+  test.each([
+    ["en", "Waiting on Bex", "from the Now list alone"],
+    ["es-ES", "Esperando por Bex", "solo según su lista Now"],
+  ] as const)(
+    "what Bex waits for is not what waits on Bex, and names its source, in %s",
+    async (locale, onBex, reach) => {
+      const fixture = liveContextFixtureSchema.parse({
+        nowIso: "2026-12-19T08:45:00.000Z",
+        nowMdText:
+          "## Needs review\n- Check the release notes\n## Waiting\n- The framer, to name a pickup day",
+      });
+      const builder = new LiveContextBriefingBuilder({ fixture });
+      const { instructionsBlock } = await builder.prepareOwnerBriefing({
+        sessionId: "waiting",
+        locale,
+      });
+      const lines = instructionsBlock!.split("\n");
+      const over = (text: string) => lines[lines.indexOf(text) - 1];
+      expect(over("- [Needs review] Check the release notes")).toStartWith(onBex);
+      expect(over("- [Waiting] The framer, to name a pickup day")).toContain(reach);
+    },
+  );
 
   test("the greeting names an open loop only if it is known to be the owner's own", async () => {
     const episode = { ...recapOf("lisbon", "Bex asked for a train."), openLoops: ["Pay Morgan"] };
