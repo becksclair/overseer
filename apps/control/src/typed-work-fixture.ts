@@ -1,6 +1,7 @@
 /** Work the owner types in the app, on the real daemon runtime with scripted models. */
 import { expect } from "bun:test";
 import { BrainOperatorManager, fence, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { fixtureCredentials } from "@overseer/brain-operator/testing";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import {
   FIREWORKS_BRAIN_MODEL,
@@ -66,15 +67,20 @@ export async function startTypedWork(
     | ((ledger: Ledger) => Partial<OperatorRuntimeOptions>) = {},
   /**
    * Whether what the owner types gets a thread of its own, from the next start of the daemon on. It
-   * runs the same scripted model.
+   * runs the same scripted model unless a goal test also needs the loopback Codex provider.
    */
-  chatLane: { isOn: boolean } = { isOn: false },
+  chatLane: { isOn: boolean; goalsAcrossProviders?: boolean } = { isOn: false },
   /** The desktop app runs on the Mac that it can hand over. */
   ownsMac = false,
   /** The workers run on the real loop as well, and follow the same scripted model as she does. */
   hasRealWorkers = false,
 ) {
-  const { directory, openLedger, start } = await daemonParts((request) => {
+  const {
+    directory,
+    openLedger,
+    start,
+    fixture: codex,
+  } = await daemonParts((request) => {
     const client = request.headers.get("x-client-id");
     return client?.startsWith("android:")
       ? { kind: "device", deviceId: client.slice("android:".length) }
@@ -178,6 +184,10 @@ export async function startTypedWork(
       projectId: BRAIN_PROJECT_ID,
       systemPrompt: "Fixture prompt",
       transcripts: ledger.brainTranscripts.transcripts,
+      ...(chatLane.goalsAcrossProviders && {
+        credentialsFile: await fixtureCredentials(),
+        baseUrl: codex.baseUrl,
+      }),
       fireworksKeyFile: keyFile,
       fireworksTestBaseUrl: model.baseUrl,
       onUsage: recordsUsage(ledger),
@@ -214,7 +224,10 @@ export async function startTypedWork(
               options: [{ id: "reasoningEffort", value: "low" }],
             },
             effort: "low",
-            alternatives: () => [other],
+            alternatives: () =>
+              chatLane.goalsAcrossProviders
+                ? [other, { provider: "openai-codex", model: "gpt-6.2-sol" }]
+                : [other],
           },
         }),
         alternatives: () => [other],
@@ -245,6 +258,13 @@ export async function startTypedWork(
     ({ runtime } = await start(ledger, undefined, true, async () => "complete", undefined, {
       operators,
       brainSubagents: coordinator,
+      ...(chatLane.goalsAcrossProviders && {
+        objectiveBrain: {
+          brain: manager,
+          model: () => operators.chatModel()!,
+          web: () => ({ tools: [], invoke: async () => ({}) }),
+        },
+      }),
       openAiRealtime: new FakePhoneRealtime(),
       recoveryRetryMs: 50,
       ...extra,
@@ -391,6 +411,7 @@ export async function startTypedWork(
       brain.created.map((id) => ledger.subagents.listEvents(id)),
     ]);
   return {
+    codex,
     owner,
     get ledger() {
       return ledger;

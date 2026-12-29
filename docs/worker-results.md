@@ -100,7 +100,8 @@ and does not prevent a model change. A full session waits for a place. A plugin 
 resume after the swap. A temporary failure to open the worker, use the model or hold results in
 the session uses the last delay the worker chose. Delays shorter than a second round up to a second
 so they cannot start paid turns milliseconds apart. A disabled source or one now limited to a phone
-line ends the read with a reason the owner can hear. A phone line itself cannot file a report.
+line ends the read with a reason the owner can hear. A worker with a plugin that works only during a
+phone call cannot file a report.
 
 After a restart a due read can safely run again, even if the daemon stopped mid-read. The worker
 can file further findings with a fresh delay while the source is still getting ready. Its first
@@ -549,8 +550,8 @@ is told the home folder and where the notes are (`OVERSEER_AMBIENT_VAULT_ROOT`, 
   counts the files that hold no text, such as photos, and says when it stopped early. A long file comes in pages.
 - **macOS asks once** before Overseer may open Desktop, Documents or Downloads. Until the owner
   allows it, the worker reports that the system refused.
-- Phone calls, public personas and anyone but the owner get no file tools, as with results. A plugin
-  worker keeps to its plugins.
+- Phone calls, public personas and anyone but the owner get no file tools, as with results. The phone
+  line has them once the owner has unlocked it. A plugin worker keeps to its plugins.
 
 ## Files a plugin worker passes on
 
@@ -647,7 +648,8 @@ before the app reports the hang-up. If it may not have worked, or if it needed t
 an item that says so. A call that is only lost starts nothing.
 
 Phone calls, public personas, excluded sessions and anyone but the owner receive none of this. Their
-workers answer in plain text, as they did before.
+workers answer in plain text, as they did before. On the phone line, the owner's workers file results
+once it is unlocked, and what comes of them after the call goes to the inbox.
 
 ## What she writes by herself
 

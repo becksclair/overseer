@@ -51,6 +51,7 @@ async function shop(
     once?: boolean;
     places?: boolean;
     failFirstPost?: boolean;
+    duringLookup?: () => void;
   } = {},
 ) {
   const provider = reviewProvider(turns);
@@ -117,6 +118,7 @@ async function shop(
         dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
         fetch: (async (input) => {
           opened.push(String(input));
+          options.duringLookup?.();
           return new Response(html, {
             status: html ? 200 : 503,
             headers: { "content-type": "text/html" },
@@ -206,6 +208,46 @@ async function shop(
     },
   };
 }
+
+test("a granted goal waiting for a person keeps a visible wait and a fallback check", async () => {
+  const observation = "Waiting to hear back from Vale.";
+  const next = { kind: "waiting", for: "person", text: "A reply from Vale" };
+  const w = await shop(
+    [
+      ...finish({ observation, next }).slice(0, 1),
+      ...finish({ observation, next: { ...next, at: at(2) } }),
+      ...finish({ observation: "No answer yet.", next: { ...next, at: at(6) } }),
+    ],
+    { once: true },
+  );
+  const goal = w.read();
+  expect(
+    w.store.allowGrant(
+      w.id,
+      {
+        expectedRevision: goal.revision,
+        grant: {
+          what: "Ask Vale about the sale",
+          actions: ["message"],
+          contacts: [{ role: "Vale" }],
+        },
+      },
+      { by: "kate", turn: goal.origin!, sources: [] },
+    ).ok,
+  ).toBe(true);
+  expect(await w.check(0)).toMatchObject({
+    state: "waiting",
+    waitingFor: { text: next.text },
+    nextWakeAt: at(2),
+  });
+  expect(JSON.stringify(w.provider.requests[1])).toContain("next.at");
+  expect(await w.check(2)).toMatchObject({
+    state: "waiting",
+    waitingFor: { text: next.text },
+    nextWakeAt: at(6),
+  });
+  expect(w.deliveries).toEqual([]);
+});
 
 test("a private offer and an announcement are quiet, a public sale ends the watch and posts once", async () => {
   const w = await shop([
@@ -687,6 +729,33 @@ test("a pending question restated in next stays linked to the original post", as
   expect(last.waitingFor).toEqual(first.waitingFor);
 });
 
+test.each(["before", "during"])(
+  "a reply %s a lookup reaches the running brain and keeps its own wake",
+  async (when) => {
+    const turns = [
+      look,
+      ...finish({ observation: "Checking Friday", next: { kind: "wake", at: at(3) } }),
+    ];
+    const reply = () => {
+      w.store.recordReceipt(w.id, { receiptId: "ana", text: "Friday instead!" });
+    };
+    const w = await shop(
+      () => {
+        if (turns.length === 3 && when === "before") reply();
+        return turns.shift();
+      },
+      { once: true, duringLookup: when === "during" ? reply : undefined },
+    );
+    const result = await w.check(0);
+    expect(w.opened).toHaveLength(when === "before" ? 0 : 1);
+    expect(JSON.stringify(w.provider.requests[0])).not.toContain("Friday instead!");
+    expect(JSON.stringify(w.provider.requests[1])).toContain("Friday instead!");
+    expect(result.latest?.text).toBe("Checking Friday");
+    expect(w.store.nextReceipt(w.id)?.receiptId).toBe("ana");
+    expect(result.nextWakeAt! < at(3)).toBe(true);
+  },
+);
+
 test("a changed objective comes back in the refusal for the same check to reconsider", async () => {
   const turns = [
     ...finish({ observation: "Original plan" }).slice(0, 1),
@@ -798,6 +867,51 @@ test("an owner edit that reschedules a look keeps the observations and the new t
   expect(result.nextWakeAt).toBe(at(12));
   expect(result.evidence).toHaveLength(24);
   expect(result.failedChecks).toBeUndefined();
+  expect(w.deliveries).toEqual([]);
+});
+
+test("each wake sees the conditions on the reservation and its payment", async () => {
+  const w = await shop([
+    ...finish({ observation: "Full price" }),
+    ...finish({ observation: "Only club members get the lower price" }),
+  ]);
+  const goal = w.read();
+  const arrange = "Solo si queda sitio para los dos";
+  const pay = "When the public sale opens";
+  const result = w.store.allowGrant(
+    w.id,
+    {
+      expectedRevision: goal.revision,
+      grant: {
+        what: "Reserve places at the Vale workshop",
+        actions: ["book"],
+        contacts: [
+          { name: "Vale", destination: { kind: "site", origin: "https://shop.example.org" } },
+        ],
+        condition: arrange,
+      },
+      purchase: {
+        what: "Workshop places",
+        quantity: 2,
+        sellers: ["Vale"],
+        currency: "EUR",
+        maxTotal: 70,
+        expires: at(6),
+        condition: pay,
+      },
+    },
+    { by: "kate", turn: goal.origin!, sources: [] },
+  );
+  expect(result.ok).toBe(true);
+  for (const hour of [0, 2]) {
+    const before = w.provider.requests.length;
+    await w.check(hour);
+    const input = JSON.stringify(w.provider.requests[before]);
+    expect(input).toContain(arrange);
+    expect(input).toContain(pay);
+    expect(input).toContain("current evidence");
+    expect(input).toContain("agreementDialogue");
+  }
   expect(w.deliveries).toEqual([]);
 });
 

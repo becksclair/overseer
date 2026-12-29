@@ -1,4 +1,6 @@
 import type { Database } from "bun:sqlite";
+import { callNotice } from "./phone-errand-goal.ts";
+import { deletedBookingReport } from "./objective-bookings.ts";
 import {
   isObjectiveOpen,
   joinSources,
@@ -16,6 +18,7 @@ import {
 } from "./objective-authority.ts";
 import {
   authorTurns,
+  dialogueBehind,
   everythingBehind,
   isHeld,
   objectiveSources,
@@ -38,6 +41,7 @@ import {
   type RoutineExecutor,
   type RoutineOutcome,
 } from "./routine-runs.ts";
+import { dialogueThrough } from "./said-elsewhere.ts";
 import { ownerLost, type RoutineOwner } from "./routine-transcripts.ts";
 
 /**
@@ -53,6 +57,7 @@ type Bound<K extends "update" | "correct" | "end"> = (
 
 /** Everything that a run needs, up to the point where a model starts to think. */
 export type PreparedObjectiveRun = {
+  receipt?: NonNullable<ReturnType<ObjectiveStore["nextReceipt"]>>;
   /** Check only the outcome of an earlier click. Even a closed goal can owe the owner a receipt. */
   orderOnly?: boolean;
   runId: string;
@@ -65,6 +70,9 @@ export type PreparedObjectiveRun = {
   objective: Objective;
   origin: ObjectiveOrigin | null;
   lastReply?: string;
+  agreementSources?: Sources;
+  agreementDialogue?: NonNullable<ReturnType<typeof dialogueThrough>>[number]["line"][];
+  agreementChange?: ReturnType<ObjectiveStore["agreementChange"]>;
   claimedAt: string;
   refusal: (proposal: ObjectiveDecision, drawnOn: RunSources) => string | undefined;
   /** A purchase message must reach the owner's conversation or inbox before the tool acknowledges it. */
@@ -76,6 +84,8 @@ export type PreparedObjectiveRun = {
    * here, so that all that is behind it also stands behind what the run writes.
    */
   read: (id?: string) => Objective | undefined;
+  /** New evidence since the run last looked, while the owner's instructions still hold. */
+  newFacts?: (revision: number) => Objective | undefined;
   /**
    * All of this objective, for a run that cannot do without what is kept out. From then on
    * everything that it writes is kept out too.
@@ -113,15 +123,25 @@ export type ObjectiveRunner = {
   /** Writes the post and inbox entry in the check transaction. Publish only after commit. */
   deliver?: ObjectiveDelivery;
   postsInChat?: () => boolean;
+  routeReplies?: (signal: AbortSignal, onError?: (error: unknown) => void) => void | Promise<void>;
+  explainStop?: (
+    objective: Objective,
+    origin: ObjectiveOrigin | null,
+    receipt: string,
+    signal: AbortSignal,
+  ) => Promise<string | undefined>;
+  passReply?: (objective: Objective, receipt: NonNullable<PreparedObjectiveRun["receipt"]>) => void;
   forget?: (id: string) => void;
   run: (prepared: PreparedObjectiveRun) => Promise<ObjectiveRunResult>;
 };
 
 type OpenRun = {
   claim: RoutineClaim;
+  orderOnly: boolean;
   abort: AbortController;
   /** The objective and any other that it read, in each version that it was given. */
   seen: Objective[];
+  dialogue?: ReturnType<typeof dialogueThrough>;
   reply?: ReturnType<ObjectiveStore["lastReply"]>;
   /** How it decided that the objective goes on, each time. */
   chosen: Going[];
@@ -131,17 +151,35 @@ type OpenRun = {
 };
 type RunTimes = Pick<CheckRecord, "runId" | "dueAt" | "claimedAt">;
 
+function confirmationNotice(payment: ReturnType<ObjectiveStore["purchases"]["updates"]>[number]) {
+  const amount = `${payment.currency} ${payment.total}`;
+  switch (payment.state) {
+    case "checking":
+      return `The reservation was confirmed. The ${amount} payment or guarantee may have gone through. Check for a bank prompt now. Payment verification continues.`;
+    case "bought":
+      return `Your booking and the ${amount} payment are confirmed.`;
+    case "failed":
+      return `No ${amount} charge was made. The reservation was confirmed, but it may depend on the deposit.`;
+  }
+}
+
 /** What a run writes can repeat anything that it was given, so all of that stands behind it. */
 function authorOf(
-  { claim, seen, reply }: OpenRun,
+  { claim, seen, reply, dialogue = [] }: OpenRun,
   { sources, read = [] }: RunSources,
 ): ObjectiveAuthor {
   const own = objectiveIdOf(claim);
   return {
     by: "kate",
-    sources: joinSources([sources, reply?.sources ?? [], ...seen.map(objectiveSources)]),
+    sources: joinSources([
+      sources,
+      reply?.sources ?? [],
+      ...dialogue.map((row) => row.sources),
+      ...seen.map(objectiveSources),
+    ]),
     read: [
       ...(reply ? [reply.turn] : []),
+      ...(dialogue.length ? [dialogueBehind(own)] : []),
       // Each check would add one that nobody can take back.
       ...read.filter(({ sessionId, id }) => sessionId !== own || id !== claim.runId),
       ...seen.flatMap((objective) =>
@@ -192,6 +230,8 @@ export class ObjectiveWakes {
   readonly #onArmed: () => void;
   readonly #onError?: (error: unknown) => void;
   readonly #open = new Map<string, OpenRun>();
+  readonly #routing = new AbortController();
+  readonly #explaining = new Map<string, AbortController>();
   /** What became of runs, by their ID, while it could not be written. */
   readonly #unsaved = new Map<string, { id: string; record: CheckRecord }>();
   /** Objectives whose wake was not written since the start. */
@@ -243,6 +283,8 @@ export class ObjectiveWakes {
       changed: (id, isForgotten) => this.#attempt(() => this.#changed(id, isForgotten)),
     });
     for (const { id } of this.#store.list({ isOpen: true })) this.#behind.add(id);
+    for (const { id } of this.#store.pendingReceipts()) this.#behind.add(id);
+    for (const { id } of this.#store.bookings.unreportedGoals()) this.#behind.add(id);
     for (const { id } of this.#store.purchases.followUps()) this.#behind.add(id);
     this.catchUp();
   }
@@ -252,11 +294,14 @@ export class ObjectiveWakes {
    * Call it now and then. Nothing else would look at them before the next start.
    */
   catchUp(): void {
-    if (this.#behind.size === 0 || this.#isStopped) return;
+    if (this.#isStopped) return;
+    void this.#runner.routeReplies?.(this.#routing.signal, this.#onError);
+    if (this.#behind.size === 0) return;
     for (const id of this.#behind)
       this.#attempt(() => {
         const objective = this.#store.readable(id);
         if (objective) {
+          this.#reportLateReceipts(id);
           this.#saveOrderReport(objective)?.();
           this.#settleQuestion(id);
           const current = this.#store.readable(id);
@@ -270,6 +315,8 @@ export class ObjectiveWakes {
   /** Call while the ledger is still open. What is cut off here is made up for by the next start. */
   stop(): void {
     this.#isStopped = true;
+    this.#routing.abort();
+    for (const controller of this.#explaining.values()) controller.abort();
     for (const id of this.#open.keys())
       this.#attempt(() => this.#interrupt(id, "Overseer stopped during this check"));
     for (const runId of this.#unsaved.keys()) this.#attempt(() => this.#saveAgain(runId));
@@ -297,12 +344,21 @@ export class ObjectiveWakes {
     const run = this.#open.get(id);
     if (run && !run.isInterrupted && !run.hasEndedIt) {
       const objective = this.#store.readable(id);
-      if (!objective || objective.isPaused || !isObjectiveOpen(objective)) {
+      // A receipt check may have started on an already stopped goal. Recording what it
+      // observed must not interrupt its own report, or give it any other authority.
+      const reporting = run.orderOnly && this.#store.ownerRevision(id) <= run.seen[0]!.revision;
+      if (!objective || (!reporting && (objective.isPaused || !isObjectiveOpen(objective)))) {
         run.abort.abort();
         if (objective && !isForgotten) this.#saveOrderReport(objective)?.();
       }
     }
     this.#onArmed();
+    try {
+      this.#reportLateReceipts(id);
+    } catch (error) {
+      this.#behind.add(id);
+      throw error;
+    }
   }
 
   /** Nothing that a run had read of this objective may come back through what it still writes. */
@@ -411,6 +467,103 @@ export class ObjectiveWakes {
     return true;
   }
 
+  /** A late receipt is news for the owner. It never gives a stopped errand another turn. */
+  #reportLateReceipts(id: string, report?: { evidenceId: string; text: string; message?: string }) {
+    const { deliver, explainStop } = this.#runner;
+    if (!deliver || this.#explaining.has(id)) return;
+    const stopped = this.#store.readable(id);
+    if (!stopped || (isObjectiveOpen(stopped) && !isHeld(stopped))) return;
+    if (!stopped.isUnconfirmed) {
+      // Send both facts together before explaining a reservation on its own.
+      if (
+        !this.#open.has(id) &&
+        this.#store.purchases.updates(id).some((o) => o.state === "bought")
+      )
+        this.#saveOrderReport(stopped)?.();
+      this.#store.bookings.reportOpenRequests(id);
+    }
+    this.#store.bookings.remind(id, stopped.isUnconfirmed);
+    const warning = stopped.isUnconfirmed ? this.#store.bookings.deletedReceipt(id) : undefined;
+    for (let receipt; (receipt = this.#store.nextReceipt(id));) {
+      const current = this.#store.readable(id);
+      if (!current || (isObjectiveOpen(current) && !isHeld(current))) return;
+      const { evidenceId, chatId, explain } = receipt;
+      const notice = deletedBookingReport(receipt.receiptId, warning);
+      const original = current.isUnconfirmed
+        ? notice
+          ? { text: notice, at: this.#isoNow(), sources: [] }
+          : undefined
+        : current.evidence.find((item) => item.id === evidenceId);
+      const payment =
+        original && !current.isUnconfirmed && explain
+          ? this.#store.purchases
+              .updates(id)
+              .find(
+                (order) =>
+                  this.#store.bookings.confirmation(current, order.attempt)?.notice ===
+                  receipt.receiptId,
+              )
+          : undefined;
+      const confirmed = payment && confirmationNotice(payment);
+      const fact =
+        original && confirmed ? { ...original, text: `${original.text}\n${confirmed}` } : original;
+      // Deletion or payment confirmation can change what may be said while Kate is writing.
+      const ready = report?.evidenceId === evidenceId && report.text === fact?.text;
+      if (fact && explain && explainStop && !ready) {
+        const controller = new AbortController();
+        this.#explaining.set(id, controller);
+        // Keep the receipt pending until the post commits. An interrupted report resumes at startup.
+        void explainStop(
+          seenByOthers(current),
+          this.#store.origin(current),
+          fact.text,
+          controller.signal,
+        )
+          .catch(() => undefined)
+          .then((message) => {
+            this.#explaining.delete(id);
+            if (!this.#isStopped)
+              this.#attempt(() =>
+                this.#reportLateReceipts(id, { evidenceId, text: fact.text, message }),
+              );
+          });
+        return;
+      }
+      const publish = this.#database
+        .transaction(() => {
+          if (chatId) this.#runner.passReply?.(current, receipt);
+          this.#store.received(id, evidenceId);
+          if (!fact || chatId) return;
+          this.#store.bookings.delivered(id, receipt.receiptId, payment);
+          const { text, at, sources } = fact;
+          const runId = `receipt-${evidenceId}`;
+          return deliver({
+            objective: current.isUnconfirmed ? seenByOthers(current) : current,
+            check: {
+              runId,
+              at,
+              claimedAt: at,
+              dueAt: at,
+              text,
+              outcome: "completed",
+              author: { by: "overseer", sources },
+            },
+            message:
+              (ready ? report.message : undefined) ??
+              (explain
+                ? callNotice(this.#store.bookings, receipt.receiptId, sources, confirmed)
+                : undefined) ??
+              confirmed ??
+              text,
+            eventId: `own-post:objective:${id}:${runId}`,
+          });
+        })
+        .immediate();
+      publish?.();
+      if (payment) this.#saveOrderReport(current)?.();
+    }
+  }
+
   /** A cut-off run, a paused owner or a lost stream can leave no assistant message. A receipt
    * and the notice that it is still pending each go out once, even after daemon recovery. */
   #saveOrderReport(
@@ -432,6 +585,14 @@ export class ObjectiveWakes {
         // Only the daemon's automatic fallback is once per state. A later sign-in request,
         // for instance, is news even when payment still has exactly the same status.
         if (!last && !decision?.message) return;
+        // A stopped goal explains a paid reservation in its own language. Both receipts remain
+        // outstanding until the single post commits, including if the daemon restarts meanwhile.
+        if (
+          !decision?.message &&
+          (!isObjectiveOpen(objective) || isHeld(objective)) &&
+          updates.some((order) => this.#store.bookings.confirmation(objective, order.attempt))
+        )
+          return;
         const next = decision?.progress?.next;
         const question = next?.kind === "waiting" && next.for === "owner";
         const runId = result?.check.runId ?? `${last!.attempt}:${last!.state}`;
@@ -478,10 +639,11 @@ export class ObjectiveWakes {
           recipient = resumed.objective;
         }
         const at = this.#isoNow();
+        const sources: Sources[] = [];
         const message =
           (objective.isUnconfirmed ? undefined : decision?.message) ??
           updates
-            .map(({ state, total, currency, quantity, submittedAt }) => {
+            .map(({ attempt, state, total, currency, quantity, submittedAt }) => {
               const order = objective.isUnconfirmed
                 ? `The ${currency} ${total} payment at ${submittedAt}`
                 : `${objective.title} (${quantity} items, ${currency} ${total} total)`;
@@ -489,9 +651,13 @@ export class ObjectiveWakes {
                 return `${order} may have gone through. Checks have stopped because the original conversation was removed. Please check the shop or bank, or tell me in chat or on a call to resume checking this order.`;
               if (state === "checking")
                 return `${order} may have gone through. Check for a bank prompt now. Order verification is still in progress.`;
-              return state === "bought"
-                ? `Purchase confirmed: ${order}.`
-                : `No order or charge was made for ${order}.`;
+              if (state !== "bought") return `No order or charge was made for ${order}.`;
+              const booking = this.#store.bookings.confirmation(objective, attempt);
+              if (!booking) return `Purchase confirmed: ${order}.`;
+              sources.push(booking.fact.sources ?? []);
+              this.#store.received(id, booking.fact.id);
+              this.#store.bookings.delivered(id, booking.notice);
+              return `Your booking and the ${currency} ${total} payment are confirmed.`;
             })
             .join("\n");
         const check: CheckRecord = result?.check ?? {
@@ -501,7 +667,7 @@ export class ObjectiveWakes {
           claimedAt: at,
           text: message,
           outcome: "completed",
-          author: { by: "overseer" },
+          author: { by: "overseer", sources: joinSources(sources) },
         };
         const notify = deliver({
           objective: recipient,
@@ -595,9 +761,21 @@ export class ObjectiveWakes {
     const { id } = current;
     const objective = seenByOthers(current, { withPlan: true });
 
-    const run: OpenRun = { claim, abort: new AbortController(), seen: [objective], chosen: [] };
+    const run: OpenRun = {
+      claim,
+      orderOnly: order.only,
+      abort: new AbortController(),
+      seen: [objective],
+      chosen: [],
+    };
     this.#open.set(id, run);
+    const receipt = !order.only && this.#store.nextReceipt(id);
     const recordOf = (result: ObjectiveRunResult): CheckRecord => ({
+      receipt: receipt
+        ? receipt.evidenceId
+        : !order.only && result.decision?.end
+          ? this.#store.nextReceipt(id)?.evidenceId
+          : undefined,
       runId,
       dueAt,
       claimedAt,
@@ -612,8 +790,9 @@ export class ObjectiveWakes {
     let posted: RoutineOutcome | undefined;
     let result: ObjectiveRunResult;
     try {
-      const prepared = this.#prepare(run, objective, dueAt);
+      const prepared = this.#prepare(run, objective, dueAt, order.only);
       if (order.only) prepared.orderOnly = true;
+      if (receipt) prepared.receipt = receipt;
       prepared.postPurchase = (proposal) => {
         const { decision } = proposal;
         const latest = this.#store.readable(id);
@@ -747,6 +926,15 @@ export class ObjectiveWakes {
           });
           return;
         }
+        // The revision check covers every reply shown in the final snapshot.
+        // Ending hands unused replies back to the inbox synchronously.
+        if (decision.end && record.outcome === "completed") {
+          for (let reply; (reply = this.#store.nextReceipt(id, true));) {
+            if (decision.passReply) this.#runner.passReply?.(current, reply);
+            this.#store.received(id, reply.evidenceId);
+          }
+          if (record.receipt) this.#store.received(id, record.receipt);
+        }
         const updated = this.#store.decide(id, decision, record.author, "save");
         if (!updated.ok) throw new Error(`Objective decision refused: ${updated.reason}`);
         if (decision.progress?.next) record.chosen = [goingOf(updated.objective)];
@@ -774,6 +962,22 @@ export class ObjectiveWakes {
           )
             record.questionEventId = current.waitingFor.eventId;
         }
+        if (message && this.#runner.deliver && current.limits.some((l) => l.grant) && !decision.end)
+          record.toOwner = message;
+        if (
+          !decision.end &&
+          decision.passReply &&
+          record.receipt &&
+          record.outcome === "completed"
+        ) {
+          const receipt = this.#store.nextReceipt(id);
+          if (receipt?.evidenceId === record.receipt) this.#runner.passReply?.(current, receipt);
+        }
+        if (record.outcome === "completed" && !record.unfinished)
+          this.#store.bookings.reported(
+            id,
+            message && this.#runner.deliver ? decision.reportedBookings : undefined,
+          );
         this.#store.recordCheck(id, record);
         const objective = this.#store.readable(id);
         if (!objective || objective.lastCheck?.isRemoved) return;
@@ -790,13 +994,31 @@ export class ObjectiveWakes {
       .immediate();
   }
 
-  #prepare(run: OpenRun, objective: Objective, dueAt: string): PreparedObjectiveRun {
+  #prepare(
+    run: OpenRun,
+    objective: Objective,
+    dueAt: string,
+    orderOnly: boolean,
+  ): PreparedObjectiveRun {
     const { id } = objective;
     const { signal } = run.abort;
     const origin = this.#store.origin(objective);
     run.reply = this.#store.lastReply(id);
+    const agreement = objective.limits.findLast((limit) => limit.purchase || limit.grant)?.from[0];
+    if (agreement && !orderOnly) {
+      run.dialogue = dialogueThrough(this.#database, agreement);
+      if (run.dialogue)
+        this.#store.readDialogue(
+          id,
+          run.dialogue.map((row) => row.turn),
+        );
+    }
     const tools = chooseObjectiveTools(
-      this.#runner.offers(objective, signal, origin, (current) => run.seen.push(current)),
+      this.#runner
+        .offers(objective, signal, origin, (current) => run.seen.push(current))
+        .map((offer) =>
+          orderOnly && offer.grant ? Object.assign({}, offer, { grant: undefined }) : offer,
+        ),
       objective,
     );
     const by = (drawnOn: RunSources) => {
@@ -821,6 +1043,13 @@ export class ObjectiveWakes {
       objective,
       origin,
       lastReply: run.reply?.text,
+      agreementChange: this.#store.agreementChange(objective),
+      agreementDialogue: run.dialogue?.map((row) => row.line),
+      agreementSources: joinSources(
+        run.dialogue?.map(({ sources }) =>
+          typeof sources === "string" ? [{ kind: "outside" as const }] : sources,
+        ) ?? [],
+      ),
       claimedAt: run.claim.claimedAt,
       refusal: (proposal, drawnOn) => {
         const result = this.#store.decide(id, proposal, by(drawnOn), "check");
@@ -836,6 +1065,20 @@ export class ObjectiveWakes {
             signal: call.signal ? AbortSignal.any([signal, call.signal]) : signal,
           });
         },
+      },
+      newFacts: (revision) => {
+        const current = this.#store.readable(id);
+        if (
+          !current ||
+          current.revision <= revision ||
+          this.#store.ownerRevision(id) > revision ||
+          current.isUnconfirmed ||
+          (!orderOnly && (!isObjectiveOpen(current) || isHeld(current)))
+        )
+          return;
+        const shown = seenByOthers(current, { withPlan: true });
+        run.seen.push(shown);
+        return shown;
       },
       read: (wanted = id) =>
         read(wanted, (current) => seenByOthers(current, { withPlan: wanted === id })),

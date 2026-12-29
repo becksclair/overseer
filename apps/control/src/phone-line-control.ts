@@ -107,7 +107,12 @@ export class PhoneLineControlError extends Error {
   readonly code: string;
   readonly status: number;
 
-  constructor(code: string, message: string, status = 400) {
+  constructor(
+    code: string,
+    message: string,
+    status = 400,
+    readonly sent = false,
+  ) {
     super(message);
     this.name = "PhoneLineControlError";
     this.code = code;
@@ -752,6 +757,7 @@ export class PhoneLineControlBridge {
           "device_offline",
           "Phone-line Android device was disconnected or revoked.",
           503,
+          true,
         ),
       );
     }
@@ -792,6 +798,8 @@ export class PhoneLineControlBridge {
     options: {
       timeoutMs?: number;
       singleAttempt?: boolean;
+      /** Recheck authority after a wake and before every send of this command. */
+      beforeSend?: () => boolean;
       targetDeviceRole?: PhoneLineOutboundDeviceRole;
       targetDeviceId?: string;
     } = {},
@@ -840,6 +848,8 @@ export class PhoneLineControlBridge {
     });
     const timeoutMs = options.timeoutMs ?? this.#defaultTimeoutFor(command);
 
+    if (options.beforeSend && !options.beforeSend())
+      throw new PhoneLineControlError("withdrawn", "Command no longer authorized.", 409);
     try {
       return await this.#sendAndAwaitAck(subscriber, command, timeoutMs);
     } catch (error) {
@@ -866,10 +876,13 @@ export class PhoneLineControlBridge {
       // Wake the SAME target device and retry ONCE with the identical commandId
       // (idempotent via Android PhoneLineDaemonTransport's seenCommands dedup).
       const refreshed = await this.#wakeAndAwaitSubscriber([staleDeviceId]);
-      if (!refreshed) {
-        throw error;
+      if (!refreshed || (options.beforeSend && !options.beforeSend())) throw error;
+      try {
+        return await this.#sendAndAwaitAck(refreshed, command, timeoutMs);
+      } catch (retryError) {
+        // A failed retry cannot undo a first send whose acknowledgment was lost.
+        throw options.beforeSend && error.sent ? error : retryError;
       }
-      return await this.#sendAndAwaitAck(refreshed, command, timeoutMs);
     }
   }
 
@@ -887,6 +900,7 @@ export class PhoneLineControlBridge {
             "command_timeout",
             `Timed out waiting for phone-line ack for ${command.type} (${commandId}).`,
             504,
+            true,
           ),
         );
       }, timeoutMs);
@@ -962,6 +976,8 @@ export class PhoneLineControlBridge {
     options: {
       timeoutMs?: number;
       singleAttempt?: boolean;
+      /** Recheck authority after a wake and before every send of this command. */
+      beforeSend?: () => boolean;
       targetDeviceRole?: PhoneLineOutboundDeviceRole;
       targetDeviceId?: string;
     } = {},
@@ -975,6 +991,7 @@ export class PhoneLineControlBridge {
       {
         timeoutMs: options.timeoutMs,
         singleAttempt: options.singleAttempt,
+        beforeSend: options.beforeSend,
         targetDeviceRole: options.targetDeviceRole,
         targetDeviceId: options.targetDeviceId,
       },
@@ -1123,7 +1140,7 @@ export class PhoneLineControlBridge {
       clearTimeout(pending.timer);
       this.#pendingCommands.delete(commandId);
       pending.reject(
-        new PhoneLineControlError("unavailable", "Phone-line control bridge closed.", 503),
+        new PhoneLineControlError("unavailable", "Phone-line control bridge closed.", 503, true),
       );
     }
     this.#listeners.clear();

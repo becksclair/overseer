@@ -1,5 +1,12 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { OBJECTIVE_MESSAGE_TOOLS, type ObjectiveMessages } from "./objective-messages.ts";
+import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
+import type { ObjectiveGrants } from "./objective-grants.ts";
+import { goalCalendar, removeAppointment } from "./objective-calendar.ts";
 import type { Browse } from "./objective-browse.ts";
+import { BOOKING_RESULT, type ObjectiveBookings } from "./objective-bookings.ts";
+import { GOAL_CALL } from "./phone-errand-goal.ts";
+import type { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { objectiveBrowser, OBJECTIVE_BROWSER_TOOLS } from "./objective-browser.ts";
 import type { ObjectivePurchases } from "./objective-purchase-store.ts";
 import { z } from "zod";
@@ -46,7 +53,12 @@ function places(search: PlaceSearch): OperatorToolBinding {
 // A portable reader may share a name with a built-in lookup or one of the run's own tools.
 const reserved = new Set<string>([
   ...PUBLIC_WEB_TOOL_NAMES,
+  BOOKING_RESULT,
+  GOAL_CALL,
   ...OBJECTIVE_BROWSER_TOOLS,
+  ...OBJECTIVE_MESSAGE_TOOLS,
+  paCalendarCreateEventToolName,
+  removeAppointment,
   "find_nearby_place",
   "open_evidence",
   "open_kept_out",
@@ -59,7 +71,13 @@ export function objectiveLookups(options: {
   web: (addresses: WebAddresses, maxLookups: number) => OperatorToolBinding;
   search?: PlaceSearch;
   browse?: Browse | undefined;
+  bookings?: ObjectiveBookings;
+  phone?: () => OutboundErrandOrchestrator | undefined;
   purchases?: ObjectivePurchases | undefined;
+  messages?: ObjectiveMessages | undefined;
+  grants?: ObjectiveGrants;
+  timeZone?: () => string | undefined;
+  calendar?: (id: string, current: () => boolean) => OperatorToolBinding | undefined;
   reads?: (id: string, signal: AbortSignal) => OperatorToolBinding;
 }) {
   return (
@@ -83,10 +101,22 @@ export function objectiveLookups(options: {
         binding: places(options.search),
         effectOf: (name) => (name === "find_nearby_place" ? "read" : undefined),
       });
+    if ("limits" in objective && options.bookings) {
+      offers.push(options.bookings.offer(objective));
+      const call = options.phone?.()?.goalOffer(objective, signal);
+      if (call) offers.push(call);
+    }
     if ("limits" in objective && options.browse && options.purchases)
       offers.push(
         objectiveBrowser(options.browse, options.purchases, objective, undefined, onSeen),
       );
+    if ("limits" in objective && options.messages) offers.push(options.messages.offer(objective));
+    if ("limits" in objective && objective.limits.some((limit) => limit.grant)) {
+      const current = () => !signal.aborted && !!options.grants?.permission(objective);
+      const calendar = current() && options.calendar?.(id, current);
+      if (calendar && options.grants)
+        offers.push(goalCalendar(id, calendar, current, options.timeZone?.(), options.grants));
+    }
     if (options.reads) {
       const binding = options.reads(id, signal);
       offers.push({

@@ -585,6 +585,8 @@ describe("what keeps it going", () => {
         { op: "add", id: "t", text: "Tell her", dependsOn: ["s"] },
       ],
     });
+    const transfers: string[][] = [];
+    const off = world.store.onMerge((source, target) => void transfers.push([source, target]));
     const merged = done(
       world.store.merge(
         {
@@ -594,6 +596,8 @@ describe("what keeps it going", () => {
         kate,
       ),
     );
+    off();
+    expect(transfers).toEqual([[from.id, into.id]]);
     expect(merged).toMatchObject({
       id: into.id,
       nextWakeAt: at("2026-03-04T09:00:00Z"),

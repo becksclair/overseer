@@ -6,6 +6,7 @@ import {
   type OperatorModelSelection,
 } from "@overseer/operator-contract";
 import {
+  type ObjectiveGrant,
   type OperatorSettings,
   type SettingsCapabilities,
   settingsCapabilitiesSchema,
@@ -32,7 +33,7 @@ import {
   SESSION_PLAN_READ_TOOL_NAME,
   SESSION_PLAN_UPDATE_TOOL_NAME,
 } from "./session-plan-store.ts";
-import { write } from "./typed-work-fixture.ts";
+import { startTypedWork, write } from "./typed-work-fixture.ts";
 
 /** What both lanes begin on here, and another model that both can run. */
 const OLD = FIREWORKS_BRAIN_MODEL;
@@ -135,6 +136,61 @@ describe("the next message in the chat", () => {
     expect(await effortOf("Three")).toEqual([NEW, "low"]);
     await pickForChat(at, OLD);
     expect(await effortOf("Four")).toEqual([OLD, "max"]);
+  });
+
+  test("a goal started in chat keeps its agreement and takes the current chat choice at each wake", async () => {
+    const work = await startTypedWork({ onError }, { isOn: true, goalsAcrossProviders: true });
+    const { say } = await work.owner(MAC);
+    const store = work.ledger.objectives;
+    const next = {
+      kind: "waiting",
+      for: "person",
+      text: "Ana’s answer",
+      at: "2099-05-01T10:00:00Z",
+    };
+    const sol = "gpt-6.2-sol";
+    await save(work, (op) => withChatChoice(op, sol, "high"));
+    work.codex.answerTools("Understood.");
+    const requestGoal = async (command: string, words: string, request: object) => {
+      work.codex.callToolFor(words, "objectives", { request });
+      await say(command, words, [], []);
+      expect(work.codex.requests.at(-1)?.model).toBe(sol);
+    };
+    await requestGoal("dinner", "Arrange dinner with Ana.", {
+      action: "start",
+      title: "Dinner",
+      goal: "Dinner with Ana",
+      next: { kind: "waiting", for: "owner", text: "Shall I write?" },
+    });
+    const { id } = store.list()[0]!;
+    const grant: ObjectiveGrant = {
+      what: "Arrange dinner",
+      actions: ["message"],
+      contacts: [{ name: "Ana", destination: { kind: "whatsapp", chatId: "ana" } }],
+    };
+    await requestGoal("confirm", "Yes, message Ana.", {
+      action: "allow_grant",
+      id,
+      grant,
+      expectedRevision: store.read(id)!.revision,
+      next,
+    });
+    expect(store.grants.current(id)?.terms).toEqual(grant);
+    for (const [model, effort, text] of [
+      [OLD, "low", "Thursday might work."],
+      [NEW, "high", "Make it Friday."],
+    ] as const) {
+      await save(work, (op) => withChatChoice(op, model, effort));
+      work.follow([
+        ["finish_check", { outcome: "completed", observation: text, next }],
+        { says: "Submitted." },
+      ]);
+      expect(store.recordReceipt(id, { receiptId: model, text })).toBe(true);
+      await until(() => store.read(id)?.lastCheck?.text === text || errors.length > 0);
+      expect(store.read(id)?.lastCheck?.text).toBe(text);
+      expect(work.askedOf().at(-1)).toEqual([model, effort]);
+      expect(store.grants.current(id)?.terms).toEqual(grant);
+    }
   });
 
   test("still has the plan, and what was approved before", async () => {

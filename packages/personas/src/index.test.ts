@@ -67,9 +67,9 @@ describe("persona packages", () => {
   test("bundled package hashes stay fixed for a given revision so installed ledgers can reopen", () => {
     const released: Record<string, string> = {
       "base:7": "73bca91ae7624d8ef6316f01f3d0fb0a31585aa3f649fe216dab1184e4fff17d",
-      "kate-public:8": "5fee487b00b104bda3a28e3d03f0f41c93aca74eff95a82e6e8b0629b9c70505",
+      "kate-public:9": "5018845ac76fd5455e9eac2ee40f13499d3ac2aed8b7b491957d605125167ba2",
       "marta:10": "537ad5de6fca118dc23ff8a64de54668c9713ddc5cee1f208e51590a4b91d058",
-      "marta-public:14": "10bc9dc8908ddd0edf10eb0b54626aacf842b489ef1ace1b2e64d395276c422f",
+      "marta-public:15": "ad2799c4feb6efba9c4324c600a8490e424cc95af587159dc2649843c718d71a",
       "sky:21": "60e4f24265f92efe31ce682ea51445d322ec1609b9ea0573a6816d65d78553c4",
     };
     for (const persona of loadBundledPersonas().all()) {
@@ -99,9 +99,9 @@ describe("persona packages", () => {
   test("voice prompts are what they were before Kate's identity was shared with her text prompt", () => {
     const spoken: Record<string, string> = {
       "base:7": "14bf633e0f4303f40aabc9bd91918527e37e30d554e7b4ea70095731a8c87b70",
-      "kate-public:8": "74be685ca53bd697fcbb1c233b2d6938c0b7d3020dba60aa1a04ce7c42581f57",
+      "kate-public:9": "6126bc1e9f5148d695916788e21fdf1ef5c087c16c9f2cd94cfe6d57506f7644",
       "marta:10": "00c1b07f3a3bf40271e69af5010a593a69a145f94e0824401438e7fc51a93a77",
-      "marta-public:14": "478ba9f6e1bac7780bc37cb38654b7da4d7ff4bd7060ad8e331090ad72ff739d",
+      "marta-public:15": "651deadd57bded54e28746d22d1e07d09f149a6ecf1495a64a44d5552bf17e48",
       "sky:21": "3a6e81aa03735af27321446f16e79d7ab4cf4498463ac1902daf3909be0f7146",
     };
     const now = loadBundledPersonas()
@@ -134,9 +134,9 @@ describe("persona packages", () => {
         .toSorted((a, b) => a.id.localeCompare(b.id)),
     ).toEqual([
       { id: "base", revision: 7 },
-      { id: "kate-public", revision: 8, audience: "public" },
+      { id: "kate-public", revision: 9, audience: "public" },
       { id: "marta", revision: 10 },
-      { id: "marta-public", revision: 14, audience: "public" },
+      { id: "marta-public", revision: 15, audience: "public" },
       { id: "sky", revision: 21 },
     ]);
     const base = registry.get("base");

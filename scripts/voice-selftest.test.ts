@@ -314,6 +314,17 @@ test("keeps the English partner framing and plain voice for Kate", () => {
   );
 });
 
+test("a partner who was rung up isn't told who is calling", () => {
+  for (const [language, assistantName] of [
+    ["en", "Kate"],
+    ["es-ES", "Marta"],
+  ] as const) {
+    const rungUp = { brief: "…", voice: "willow", language, assistantName, rungUp: true };
+    const { instructions, input } = partnerSessionPayload(rungUp).session;
+    expect(instructions + JSON.stringify(input)).not.toContain(assistantName);
+  }
+});
+
 test("a partner is told to hand nothing on, and waits before it would say it will", () => {
   const { session } = partnerSessionPayload({ brief: "You are drawing.", voice: "willow" });
   expect(session.delegation).toEqual({ type: "client", acknowledgement_delay_ms: 800 });

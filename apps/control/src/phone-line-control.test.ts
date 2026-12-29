@@ -1473,3 +1473,68 @@ test("single-attempt dialing never wakes and retries an unacknowledged companion
     bridge.close();
   }
 });
+
+test.each([false, true])(
+  "recheck authority after waking the phone, even after a previous send (%s)",
+  async (sent) => {
+    const awake = Promise.withResolvers<Awaited<ReturnType<typeof openStream>>>();
+    let allowed = true;
+    let checks = 0;
+    const { bridge } = makeBridge({
+      wakeDevice: async () => {
+        allowed = false;
+        awake.resolve(await openStream(bridge));
+        return true;
+      },
+    });
+    const first = sent ? await openStream(bridge) : undefined;
+    if (first) await first.sse.nextEvent();
+    const pending = bridge.placeCall("+12025550173", {
+      beforeSend: () => {
+        checks++;
+        return allowed;
+      },
+    });
+    const rejected = expect(pending).rejects.toMatchObject({
+      sent,
+      code: sent ? "device_offline" : "withdrawn",
+    });
+    if (first) {
+      expect(await readCommandEvent(first.sse)).toMatchObject({ type: "place_call" });
+      bridge.disconnectDevice(DEVICE_ID);
+    }
+    const stream = await awake.promise;
+    await rejected;
+    expect(checks).toBe(sent ? 2 : 1);
+    bridge.close();
+    expect((await stream.sse.nextEvent())?.event).toBe("connected");
+    expect(await stream.sse.nextEvent()).toBeNull();
+  },
+);
+
+test("a failed reconnect cannot erase the earlier send of a goal call", async () => {
+  const awake = Promise.withResolvers<Awaited<ReturnType<typeof openStream>>>();
+  const { bridge } = makeBridge({
+    wakeDevice: async () => {
+      awake.resolve(await openStream(bridge));
+      return true;
+    },
+  });
+  const first = await openStream(bridge);
+  await first.sse.nextEvent();
+  let checks = 0;
+  const pending = bridge.placeCall("+12025550173", {
+    beforeSend: () => {
+      if (++checks === 2) bridge.disconnectDevice(DEVICE_ID);
+      return true;
+    },
+  });
+  const rejected = expect(pending).rejects.toMatchObject({ sent: true, code: "device_offline" });
+  await readCommandEvent(first.sse);
+  bridge.disconnectDevice(DEVICE_ID);
+  const second = await awake.promise;
+  await rejected;
+  expect(checks).toBe(2);
+  expect((await second.sse.nextEvent())?.event).toBe("connected");
+  expect(await second.sse.nextEvent()).toBeNull();
+});

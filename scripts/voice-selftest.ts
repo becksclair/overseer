@@ -2299,6 +2299,8 @@ export type PartnerSessionInput = {
   name?: string;
   language?: VoiceLocale;
   assistantName?: string;
+  /** This side was rung up, so it hears who is calling only if she says so. */
+  rungUp?: boolean;
   audio?: PartnerAudioConfig;
   /** What was said before this call begins, when it starts in the middle of a conversation. */
   opening?: readonly Turn[];
@@ -2308,24 +2310,50 @@ const PARTNER_FRAMING = defineLocaleCatalog({
   en: {
     named: (name: string, brief: string) =>
       `Your name is ${name}. Introduce yourself by that name.\n\n${brief}`,
-    instructions: (scene: string, assistantName: string) =>
-      `${scene.trim()}\n\nYou are on a voice call with ${assistantName}. Stay in character the whole time and speak like a real person on the phone: short turns, natural reactions, and let her talk. Never say you are an AI, and never mention a scene, a test or these instructions.\n\nDelegation policy: never delegate. There is nothing behind you to hand work to. You are only a person talking on a call.`,
+    instructions: (scene: string, call: string) =>
+      `${scene.trim()}\n\n${call} Stay in character the whole time and speak like a real person on the phone: short turns, natural reactions, and let her talk. Never say you are an AI, and never mention a scene, a test or these instructions.\n\nDelegation policy: never delegate. There is nothing behind you to hand work to. You are only a person talking on a call.`,
     unheard: "Nothing was handed on. There is nobody to hand it to.",
-    opening: (assistantName: string) =>
-      `${assistantName} just picked up and said hello. Open the call in character now.`,
+    rang: (assistantName: string) => ({
+      call: `You are on a voice call with ${assistantName}.`,
+      opening: `${assistantName} just picked up and said hello. Open the call in character now.`,
+      nudge: `${assistantName} already picked up and said hello. Go ahead and open the call in character now.`,
+    }),
+    rungUp: {
+      call: "Your phone rang and you picked it up.",
+      opening: "You have just picked up. Answer the phone in character now.",
+      nudge: "The caller is waiting for you to speak. Answer the phone in character now.",
+    },
     resuming: "The line dropped for a moment and is back. Go on in character from where you were.",
   },
   "es-ES": {
     named: (name: string, brief: string) =>
       `Tu nombre es ${name}. Preséntate con ese nombre.\n\n${brief}`,
-    instructions: (scene: string, assistantName: string) =>
-      `${scene.trim()}\n\nEstás en una llamada de voz con ${assistantName}. Mantén tu personaje todo el tiempo y habla en español peninsular natural como una persona real por teléfono: turnos cortos, reacciones naturales y déjala hablar. Nunca digas que eres una IA ni menciones una escena, una prueba ni estas instrucciones.\n\nPolítica de delegación: no delegues nunca. No tienes nada detrás a lo que pasar trabajo. Solo eres una persona hablando por teléfono.`,
+    instructions: (scene: string, call: string) =>
+      `${scene.trim()}\n\n${call} Mantén tu personaje todo el tiempo y habla en español peninsular natural como una persona real por teléfono: turnos cortos, reacciones naturales y déjala hablar. Nunca digas que eres una IA ni menciones una escena, una prueba ni estas instrucciones.\n\nPolítica de delegación: no delegues nunca. No tienes nada detrás a lo que pasar trabajo. Solo eres una persona hablando por teléfono.`,
     unheard: "No se ha pasado nada. No hay a quién pasarlo.",
-    opening: (assistantName: string) =>
-      `${assistantName} acaba de descolgar y saludar. Empieza la llamada en personaje ahora.`,
+    rang: (assistantName: string) => ({
+      call: `Estás en una llamada de voz con ${assistantName}.`,
+      opening: `${assistantName} acaba de descolgar y saludar. Empieza la llamada en personaje ahora.`,
+      nudge: `${assistantName} ya ha descolgado y te ha saludado. Empieza la conversación en personaje ahora.`,
+    }),
+    rungUp: {
+      call: "Te han llamado por teléfono y has descolgado.",
+      opening: "Acabas de descolgar. Contesta al teléfono en personaje ahora.",
+      nudge: "Quien llama espera a que hables. Contesta al teléfono en personaje ahora.",
+    },
     resuming: "La línea se ha cortado un momento y ya ha vuelto. Sigue en personaje donde estabas.",
   },
 });
+
+/** What a partner is told about the call it is on. Only a partner who rang knows who answers. */
+const partnerCall = ({
+  language,
+  assistantName,
+  rungUp,
+}: Pick<PartnerSessionInput, "language" | "assistantName" | "rungUp">) => {
+  const framing = forLocale(PARTNER_FRAMING, resolveVoiceLocale(language));
+  return rungUp ? framing.rungUp : framing.rang(assistantName?.trim() || "Kate");
+};
 
 /** The GPT-Live session payload for a partner playing the other side of the call. */
 export function partnerSessionPayload(partner: PartnerSessionInput) {
@@ -2333,7 +2361,7 @@ export function partnerSessionPayload(partner: PartnerSessionInput) {
   const framing = forLocale(PARTNER_FRAMING, locale);
   const brief = partner.brief.trim();
   const scene = partner.name ? framing.named(partner.name, brief) : brief;
-  const assistantName = partner.assistantName?.trim() || "Kate";
+  const call = partnerCall(partner);
   const resolvedVoice = resolvePartnerVoice(partner.voice, locale);
   const opening = partner.opening ?? [];
   return {
@@ -2341,7 +2369,7 @@ export function partnerSessionPayload(partner: PartnerSessionInput) {
       model: "gpt-live-1.2",
       // Only the main call is recorded. It already has both voices.
       store: false,
-      instructions: framing.instructions(scene, assistantName),
+      instructions: framing.instructions(scene, call.call),
       // A Live session always delegates to someone, and by default says at once that it will see to
       // it. This side has nobody, so it takes the longest wait the API allows, in which
       // `partnerDelegationAnswer` calls that off.
@@ -2360,7 +2388,7 @@ export function partnerSessionPayload(partner: PartnerSessionInput) {
           content: [
             {
               type: "input_text",
-              text: opening.length ? framing.resuming : framing.opening(assistantName),
+              text: opening.length ? framing.resuming : call.opening,
             },
           ],
         },
@@ -2922,6 +2950,7 @@ export async function placeCall(
           voice: resolvePartnerVoice(selected.partner.voice, partnerLocale),
           language: partnerLocale,
           assistantName,
+          rungUp: selected.callDirection === "outbound",
         }
       : undefined;
     if (partnerConfig) {
@@ -3213,6 +3242,7 @@ export async function placeCall(
           name: partnerConfig.name,
           language: partnerConfig.language,
           assistantName: partnerConfig.assistantName,
+          rungUp: partnerConfig.rungUp,
           audio: partnerConfig.audio,
         },
         mergedEnv.OPENAI_API_KEY ?? "",
@@ -3226,11 +3256,7 @@ export async function placeCall(
         const channel = window.__partnerEvents;
         const mic = window.overseerSyntheticMic;
         if (!channel || !mic) return;
-        const nudgeText = ${JSON.stringify(
-          resolveVoiceLocale(partnerConfig.language) === "es-ES"
-            ? `${partnerConfig.assistantName ?? "Kate"} ya ha descolgado y te ha saludado. Empieza la conversación en personaje ahora.`
-            : `${partnerConfig.assistantName ?? "Kate"} already picked up and said hello. Go ahead and open the call in character now.`,
-        )};
+        const nudgeText = ${JSON.stringify(partnerCall(partnerConfig).nudge)};
         setTimeout(() => {
           const spoke = mic.trace.some((e) => e.type === "partner.session.output_transcript.delta");
           if (spoke || channel.readyState !== "open") return;
