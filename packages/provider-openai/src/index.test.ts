@@ -4522,6 +4522,37 @@ describe("OpenAiLiveGateway", () => {
         },
       );
 
+      test("she still waits for it once what they asked for meanwhile is done", async () => {
+        const call = await answering(["one"]);
+        try {
+          call.push({
+            type: "session.input_transcript.delta",
+            delta: "And how is the weather there?",
+            start_ms: 60_000,
+            end_ms: 61_000,
+          });
+          call.delegate("item_2");
+          while (call.calls.length < 2) await Bun.sleep(10);
+          await call.gateway.sendFunctionOutput({
+            voiceSessionId: "voice-1",
+            providerSessionId: "live_1",
+            providerCallId: "item_2",
+            output: { status: "completed", summary: "It is a fine day." },
+          });
+          await Bun.sleep(1_000);
+          expect(call.isAwake()).toBe(true);
+          await call.cue();
+          call.gateway.leaveWork("voice-1", "one");
+          expect(call.isAwake()).toBe(false);
+          // Now there is nothing that she could say how it stands with.
+          const told = call.appends("commentary").length;
+          await Bun.sleep(60_000);
+          expect(call.appends("commentary")).toHaveLength(told);
+        } finally {
+          call.gateway.closeAll();
+        }
+      });
+
       test("while the line is down they stay awake for the result, and it follows right after", async () => {
         const call = await answering(["one"]);
         try {

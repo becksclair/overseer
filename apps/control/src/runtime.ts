@@ -1368,6 +1368,8 @@ export type OperatorRuntimeOptions = Omit<
     ownerUnlocked?(voiceSessionId: string): void;
     /** After a Reset, what was said on the call until then goes to no other model. */
     forgetConversation?(voiceSessionId: string): void;
+    /** The call waits no more for this work, which goes on without it. She is told nothing of it. */
+    leaveWork?(voiceSessionId: string, callId: string): void;
     waitForTurnEligibility?(call: CallIdentity, signal: AbortSignal): Promise<void>;
     setOwnerBriefingCoverage?(call: CallIdentity, areas: readonly OwnerBriefingArea[]): void;
     followResult?(
@@ -16236,9 +16238,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ? liveCallId(callSession)
       : undefined;
     /** This call told them the answer that the work goes by, so it tells what comes of it. */
-    const owesResult = ({ taskId: jobId, sessionId }: ActiveTask) => {
+    const owesResult = (task: ActiveTask) => {
+      const { taskId: jobId, sessionId } = task;
+      const before = answeredOn.get(jobId)?.callSession;
       if (sessionId === callSession) answeredOn.delete(jobId);
       else if (callId !== undefined) answeredOn.set(jobId, { sessionId, callSession, callId });
+      // The call that owed it until now can still be up, and waits for it no more.
+      if (before !== undefined && before !== answeredOn.get(jobId)?.callSession)
+        options.openAiRealtime?.leaveWork?.(before, workElsewhere(task));
     };
     const heardHere = heardIn(callSession, heardOn(call));
     const { turns, promisedAt } = heardHere;

@@ -10759,6 +10759,8 @@ export class OpenAiLiveGateway {
         (call.earlierWork ??= new Map()).set(earlier.callId, earlier);
       // Those of an earlier one that still waits are closed along with this one.
       const before = earlier?.folded.filter((id) => id !== providerCallId) ?? [];
+      // She still waits for what goes on in other sessions once this has ended.
+      const next = [earlier?.isElsewhere ? earlier.callId : [], ...(earlier?.next ?? [])].flat();
       call.work = {
         callId: providerCallId,
         folded: [...before, ...folded],
@@ -10769,6 +10771,7 @@ export class OpenAiLiveGateway {
         startedAt: Date.now(),
         asked: source,
         askedInWords,
+        next: new Set(next),
         ...(delegationId !== undefined && { isHandedOff: true }),
       };
       this.scheduleNudge(call, call.work);
@@ -11270,6 +11273,12 @@ export class OpenAiLiveGateway {
       }
     }
     setTimeout(() => this.sayFact(call, key, fact), 100).unref?.();
+  }
+
+  /** Another call has the result of this work to tell, so this one waits for it no more. */
+  leaveWork(voiceSessionId: string, callId: string): void {
+    const call = this.calls.get(voiceSessionId);
+    if (call) this.endWork(call, callId, "dropped");
   }
 
   /** What came of it follows right after. */

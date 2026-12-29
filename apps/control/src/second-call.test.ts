@@ -984,6 +984,44 @@ test("of two calls, the one that gave the answer is asked, and the other one onl
   expect(at.waiting()).toBe(0);
 });
 
+test.each(["answers what the work asked next", "corrects the answer"])(
+  "once another call %s, the first one waits for that work no more",
+  async (what) => {
+    const isNext = what !== "corrects the answer";
+    const live = liveCalls();
+    const at = await asked({ live });
+    const [colour] = at.questionIds();
+    const first = await at.callOnMac();
+    const asksNext = at.work.keepBusy();
+    const steps: Step[] = [{ says: "Green is ordered." }];
+    const id = await live.handsOver("mac", "The dark green", (providerCallId) =>
+      first.asks("The dark green", isNext ? [asks(FINISH)] : steps, { providerCallId }),
+    );
+    let ends = asksNext;
+    if (isNext) {
+      live.hears("mac", DOOR);
+      asksNext();
+      await until(() => at.questionIds().some((each) => each !== colour), "the question");
+      await until(() => live.gateway.holdsResults("mac"), "that it waits");
+      ends = at.work.keepBusy();
+    }
+    expect(live.isAwakeFor(id)).toBe(true);
+
+    const second = await at.ring();
+    const more = isNext ? {} : { askedThen: [colour!], beganAt: Date.now() };
+    await second.asks(isNext ? "Matt" : "No, the light green", steps, more);
+    await until(() => !live.isAwakeFor(id), "the end of the handoff");
+    expect(live.given.at(-1)).toMatchObject({
+      on: "mac",
+      words: expect.stringContaining("No separate reply"),
+    });
+    ends();
+    await until(() => live.asked("Green is ordered.").length > 0, "the result");
+    expect(live.asked("Green is ordered.")).toMatchObject([{ on: NEXT }]);
+    expect(live.asked(FINISH)).toEqual([]);
+  },
+);
+
 test("a call that starts in the session of the work is not asked what another one has been asked", async () => {
   const { live, at, next } = await onLiveCall("their call in the app");
   await next.asks("The dark green", [asks(FINISH)]);
