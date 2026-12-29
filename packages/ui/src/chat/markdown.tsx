@@ -11,6 +11,7 @@ import { EditableTableCard } from "../editable-table-card.tsx";
 import { embedApparitionScenes } from "./apparition-scene.tsx";
 import { CopyButton } from "./copy-button.tsx";
 import { MarkdownLink } from "./markdown-link.tsx";
+import { drawings, FOLLOWS_APPEARANCE } from "./media-actions.tsx";
 import { Media, PreviewableImage } from "./media.tsx";
 import { assetId, type ChatTimelineOptions, type ChatTimelineRow } from "./model.ts";
 
@@ -61,7 +62,7 @@ function MathExpression({ value, block }: { value: string; block: boolean }) {
 // Blob images cannot inherit the host's CSS variables. Keep T3's diagram colors in
 // the SVG so the existing image (including an open gallery) follows system appearance.
 const diagramTheme = `<style>:root {
-  color-scheme: light dark;
+  ${FOLLOWS_APPEARANCE}
   --pele-bg: light-dark(#f5ecf9, #1f1a24);
   --pele-fg: light-dark(#501854, #f9f8fb);
   --pele-accent: light-dark(#d62675, #c66290);
@@ -101,6 +102,7 @@ function Diagram({
           // Keep generated SVG in the browser's script-free image document mode.
           const themedSvg = svg.replace(">", `>${diagramTheme}`);
           url = URL.createObjectURL(new Blob([themedSvg], { type: "image/svg+xml" }));
+          drawings.set(url, themedSvg);
           setImage({ source: code, url });
         },
         () => {
@@ -109,7 +111,9 @@ function Diagram({
       );
     return () => {
       alive = false;
-      if (url) URL.revokeObjectURL(url);
+      if (!url) return;
+      URL.revokeObjectURL(url);
+      drawings.delete(url);
     };
   }, [code]);
   if (image === "failed")

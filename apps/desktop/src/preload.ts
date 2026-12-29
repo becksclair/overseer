@@ -14,10 +14,10 @@ async function problemReportReply(
   return result.body;
 }
 
-async function mediaReply(pending: Promise<{ said?: string; failed?: string }>) {
-  const { said, failed } = await pending;
+async function mediaReply(pending: Promise<{ value?: any; failed?: string }>) {
+  const { value, failed } = await pending;
   if (failed) throw new Error(failed);
-  return said;
+  return value;
 }
 
 const regionOverlay = process.argv.includes("--overseer-region-overlay");
@@ -61,7 +61,7 @@ if (regionOverlay) {
       hasShareMenu: process.platform === "darwin",
       save: (media: ChatMedia) => mediaReply(ipcRenderer.invoke("chat-media-save", media)),
       share: (media: ChatMedia) => mediaReply(ipcRenderer.invoke("chat-media-share", media)),
-      copy: (media: ChatMedia) => mediaReply(ipcRenderer.invoke("chat-media-copy", media)),
+      read: (media: ChatMedia) => mediaReply(ipcRenderer.invoke("chat-media-read", media)),
     },
     githubPreview: (href: string) => ipcRenderer.invoke("github-preview", href),
     createCall: (

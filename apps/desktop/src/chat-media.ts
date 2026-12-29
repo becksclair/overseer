@@ -23,7 +23,7 @@ export async function openChatMedia(read: Read, { url, title }: ChatMedia) {
   if (!response.ok || !response.body)
     throw new Error(`The file is not available (HTTP ${response.status}).`);
   const mime = response.headers.get("content-type")?.split(";", 1)[0]!.trim();
-  return { name: mediaFileName(title, mime), body: response.body };
+  return { name: mediaFileName(title, mime), mime, body: response.body };
 }
 
 /** Writes the whole file or nothing. A name that is taken gets a number. */

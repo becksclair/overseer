@@ -3,13 +3,10 @@
 import {
   app,
   BrowserWindow,
-  clipboard,
-  ClipboardItem,
   desktopCapturer,
   dialog,
   globalShortcut,
   ipcMain,
-  nativeImage,
   nativeTheme,
   net,
   Notification,
@@ -273,7 +270,7 @@ const launchOpenAiKey = process.env.OPENAI_API_KEY;
 delete process.env.OPENAI_API_KEY;
 
 /** The default session also serves the chat's own files, with the control token. */
-const readMedia = (url: string) => net.fetch(url);
+const readMedia = (url: string) => (url.startsWith("data:") ? fetch(url) : net.fetch(url));
 
 protocol.registerSchemesAsPrivileged([
   { scheme: "overseer-asset", privileges: { standard: true, secure: true, stream: true } },
@@ -864,12 +861,12 @@ function createWindow() {
   const handleMedia = (
     channel: string,
     failure: string,
-    use: (media: ChatMedia) => Promise<string | undefined>,
+    use: (media: ChatMedia) => Promise<unknown>,
   ) =>
     window.webContents.ipc.handle(channel, async (event, media: unknown) => {
       if (!fromDesktopPage(event) || !isChatMedia(media)) return { failed: failure };
       try {
-        return { said: await use(media) };
+        return { value: await use(media) };
       } catch (error) {
         return { failed: `${failure} ${error instanceof Error ? error.message : ""}`.trim() };
       }
@@ -883,13 +880,10 @@ function createWindow() {
     new ShareMenu({ filePaths: [file] }).popup({ window });
     return undefined;
   });
-  handleMedia("chat-media-copy", "Not copied.", async (media) => {
-    const { body } = await openChatMedia(readMedia, media);
-    const image = nativeImage.createFromBuffer(Buffer.from(await new Response(body).arrayBuffer()));
-    if (image.isEmpty()) throw new Error("Save this picture instead.");
-    const png = new Blob([new Uint8Array(image.toPNG())], { type: "image/png" });
-    await clipboard.write([new ClipboardItem({ "image/png": png })]);
-    return "Copied";
+  handleMedia("chat-media-read", "Not copied.", async (media) => {
+    const { mime = "", body } = await openChatMedia(readMedia, media);
+    if (!mime.startsWith("image/")) throw new Error("This is not a picture.");
+    return { bytes: await new Response(body).arrayBuffer(), mime };
   });
   window.webContents.ipc.handle("learning-status", (event) =>
     fromDesktopPage(event)

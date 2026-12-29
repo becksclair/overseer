@@ -10,8 +10,8 @@ import { useMediaActions } from "./media-actions.tsx";
 import { mediaFileName } from "./media-file-name.ts";
 import type { MediaAction, OpenMedia } from "./model.ts";
 
-const first = { url: "https://example.org/a.png", title: "First" };
-const second = { url: "https://example.org/b.png", title: "Second" };
+const first: OpenMedia = { kind: "image", url: "https://example.org/a.png", title: "First" };
+const second: OpenMedia = { kind: "image", url: "https://example.org/b.png", title: "Second" };
 
 function viewer(run: MediaAction["run"]) {
   const options = {
@@ -62,11 +62,11 @@ test("success is said only once the file is written", async () => {
   view.button("Save").props.onClick();
   await settle();
   expect(view.note()!.props.children).toBeUndefined();
-  expect(view.button("Save").props.disabled).toBe(true);
+  expect(view.button("Save").props["aria-disabled"]).toBe(true);
   written.resolve("Saved to the gallery");
   await settle();
   expect(view.note()!.props).toMatchObject({ role: "status", children: "Saved to the gallery" });
-  expect(view.button("Save").props.disabled).toBe(false);
+  expect(view.button("Save").props["aria-disabled"]).toBe(false);
 });
 
 test("a failure is said plainly, also after the picture was closed, and can be tried again", async () => {
@@ -81,7 +81,7 @@ test("a failure is said plainly, also after the picture was closed, and can be t
     children: "Not saved. Check the connection.",
   });
   view.setProps({ media: first });
-  expect(view.button("Save").props.disabled).toBe(false);
+  expect(view.button("Save").props["aria-disabled"]).toBe(false);
 });
 
 test("a title becomes a file name that fits the type", () => {

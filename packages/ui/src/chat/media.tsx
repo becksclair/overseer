@@ -63,7 +63,7 @@ export function PreviewableImage({
   mime,
   options,
   onError,
-}: OpenMedia & { options: ChatTimelineOptions; onError?: () => void }) {
+}: Omit<OpenMedia, "kind"> & { options: ChatTimelineOptions; onError?: () => void }) {
   const [gallery, setGallery] = useState<OpenMedia[]>([]);
   const [index, setIndex] = useState(0);
   const selected = gallery[index];
@@ -89,8 +89,13 @@ export function PreviewableImage({
           const position = images.indexOf(button.querySelector("img")!);
           setGallery(
             position < 0
-              ? [{ url, title, mime }]
-              : images.map((img) => ({ url: img.src, title: img.alt, mime: img.dataset.mime })),
+              ? [{ kind: "image", url, title, mime }]
+              : images.map((img) => ({
+                  kind: "image",
+                  url: img.src,
+                  title: img.alt,
+                  mime: img.dataset.mime,
+                })),
           );
           setIndex(Math.max(0, position));
         }}
@@ -136,8 +141,8 @@ function Video({
   mime,
   options,
   onError,
-}: OpenMedia & { options: ChatTimelineOptions; onError: () => void }) {
-  const { buttons, note } = useMediaActions({ url, title, mime }, options);
+}: Omit<OpenMedia, "kind"> & { options: ChatTimelineOptions; onError: () => void }) {
+  const { buttons, note } = useMediaActions({ kind: "video", url, title, mime }, options);
   return (
     <span className="chat-player">
       <span className="chat-media-title">

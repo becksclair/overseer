@@ -11,16 +11,23 @@ const pictures = {
 /** Runs in the page after the other stand-ins: a device that keeps what it is asked to do. */
 export function installMedia() {
   const asked = (window.qaMedia = { asked: [] });
-  const act = (name, said) => async (media) => {
-    asked.asked.push({ name, ...media });
-    if (asked.refuses) throw new Error(asked.refuses);
-    return said;
-  };
+  const act =
+    (name, said) =>
+    async ({ url, title }) => {
+      asked.asked.push({ name, url, title });
+      if (asked.refuses) throw new Error(asked.refuses);
+      return said;
+    };
   if (window.overseer) {
     const media = {
       hasShareMenu: false,
       save: act("save", "Saved to Downloads"),
-      copy: act("copy", "Copied"),
+      read: async (picture) => {
+        await act("copy")(picture);
+        // A picture of one pixel.
+        const drawn = await new OffscreenCanvas(1, 1).getContext("2d").canvas.convertToBlob();
+        return { bytes: await drawn.arrayBuffer(), mime: "image/png" };
+      },
     };
     window.overseer = new Proxy(window.overseer, {
       get: (target, key) => (key === "media" ? media : target[key]),
@@ -69,10 +76,17 @@ export const proveMedia =
 
     // No gallery shows SVG, and the other side cannot read an address of this page.
     await button("Next image").click();
-    await button("Save").click();
-    await page.waitForFunction(() => window.qaMedia.asked.length === 3);
-    assert.match((await asked()).at(-1).url, /^data:image\/png;base64,.{500}/);
-    await note.filter({ hasText: said }).waitFor();
+    const drawn = [];
+    for (const appearance of ["light", "dark"]) {
+      await theme(appearance);
+      const before = (await asked()).length;
+      await button("Save").click();
+      await page.waitForFunction((count) => window.qaMedia.asked.length > count, before);
+      await note.filter({ hasText: said }).waitFor();
+      drawn.push((await asked()).at(-1).url);
+    }
+    for (const url of drawn) assert.match(url, /^data:image\/png;base64,.{500}/);
+    assert.notEqual(drawn[0], drawn[1], "A saved drawing has the colors of the app");
     await button("Next image").click();
 
     const refusal = "Not saved. Check the connection and the free space, then try again.";

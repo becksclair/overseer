@@ -16,6 +16,7 @@ export interface ChatAsset {
 
 /** The picture or video that a reader has in front of them. */
 export interface OpenMedia {
+  kind: "image" | "video";
   /** An address of the chat's own files, `https:`, or `data:` for what the chat drew itself. */
   url: string;
   title: string;

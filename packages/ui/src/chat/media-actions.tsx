@@ -39,8 +39,11 @@ export function useMediaActions(media: OpenMedia | undefined, options: ChatTimel
         aria-label={action.label}
         title={action.label}
         aria-busy={running === action.label}
-        disabled={running !== undefined}
-        onClick={() => void run(action, media!)}
+        // A disabled button would lose the focus, and with it the keys of the viewer.
+        aria-disabled={running !== undefined}
+        onClick={() => {
+          if (running === undefined) void run(action, media!);
+        }}
       >
         <Icon />
       </button>
@@ -55,23 +58,28 @@ export function useMediaActions(media: OpenMedia | undefined, options: ChatTimel
   return { buttons, note, failed: result?.failed ?? false };
 }
 
-/** Only this page can read what it drew itself. No gallery shows SVG, so a drawing becomes a PNG. */
+/** The source of each diagram on the page, by the address of its image. */
+export const drawings = new Map<string, string>();
+/** In the style of a diagram, so that its image follows the appearance of the app. */
+export const FOLLOWS_APPEARANCE = "color-scheme: light dark;";
+
+/**
+ * Only this page can read an address of its own, and no gallery shows SVG. So a diagram becomes a
+ * PNG. A canvas follows the system instead of the app, so the appearance is written into it.
+ */
 async function portableUrl(url: string) {
-  if (!url.startsWith("blob:")) return url;
+  const drawing = drawings.get(url);
+  if (drawing === undefined) return url;
+  const { colorScheme } = getComputedStyle(document.documentElement);
+  const svg = drawing.replace(FOLLOWS_APPEARANCE, `color-scheme: ${colorScheme};`);
   const image = new Image();
-  image.src = url;
-  // Its colors follow the appearance of the app only while it is part of the page.
-  image.style.cssText = "position:fixed;visibility:hidden;pointer-events:none";
-  document.body.append(image);
-  try {
-    await image.decode();
-    const canvas = document.createElement("canvas");
-    // Lines and letters stay sharp on a phone.
-    canvas.width = image.naturalWidth * 3;
-    canvas.height = image.naturalHeight * 3;
-    canvas.getContext("2d")!.drawImage(image, 0, 0, canvas.width, canvas.height);
-    return canvas.toDataURL("image/png");
-  } finally {
-    image.remove();
-  }
+  image.src = `data:image/svg+xml,${encodeURIComponent(svg)}`;
+  await image.decode();
+
+  const canvas = document.createElement("canvas");
+  // Lines and letters stay sharp on a phone.
+  canvas.width = image.naturalWidth * 3;
+  canvas.height = image.naturalHeight * 3;
+  canvas.getContext("2d")!.drawImage(image, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL("image/png");
 }
