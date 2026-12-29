@@ -1084,10 +1084,7 @@ describe("a job that left work to background workers", () => {
     );
   });
 
-  test.each([
-    ["it-IT", true],
-    ["es-ES", false],
-  ] as const)("a call is told of an errand in %s only whole: %p", async (language, onlyWhole) => {
+  test("a call is told of an errand only whole", async () => {
     const offered: EndedWork[] = [];
     const { ledger, alerts } = await handedOn(
       () => false,
@@ -1107,7 +1104,7 @@ describe("a job that left work to background workers", () => {
       brief: {
         ...call,
         phoneNumber: "+390550000000",
-        targetLanguage: language,
+        targetLanguage: "es-ES",
         personaDisplayName: "Renata",
         orderOrDetails: "The code of the front door",
         officialBusiness: false,
@@ -1137,7 +1134,7 @@ describe("a job that left work to background workers", () => {
     await until(() => offered.length > 0);
     expect(offered[0]).toMatchObject({
       forCall: "Locanda del Girasole Blu\nVenue: “4720. No, 4702.”",
-      onlyWhole,
+      onlyWhole: true,
     });
   });
 

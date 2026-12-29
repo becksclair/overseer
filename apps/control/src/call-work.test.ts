@@ -454,7 +454,7 @@ test("what she found for a call that she placed and did not say there is in its 
   await call.ask("They can lift it at nine.", [HANG_UP, { says: FOUND }]);
   await until(() => reports().length > 0);
   await call.hangUp();
-  expect(work.exchange().join("\n")).toContain(AFTER_CALL_WITHOUT_SUMMARY);
+  expect(work.exchange().join("\n")).toContain(AFTER_CALL_WITH_OTHERS);
   expect(reports()).toEqual([expect.stringContaining(`Not said on the call`)]);
   expect(reports()[0]!.split(FOUND)).toHaveLength(2);
   const [item] = work.ledger.phoneErrands.listInboxItems({ limit: 5 });
@@ -463,10 +463,10 @@ test("what she found for a call that she placed and did not say there is in its 
 });
 
 for (const [kind, direction, language, isAsked] of [
-  ["placed in English", "outbound", "en", true],
-  ["placed in Spanish", "outbound", "es-ES", true],
   ["placed without an errand", "outbound", undefined, true],
   // Somebody writes up these for the owner, with what is still open.
+  ["placed in English", "outbound", "en", false],
+  ["placed in Spanish", "outbound", "es-ES", false],
   ["placed in Italian", "outbound", "it-IT", false],
   ["incoming", "inbound", undefined, false],
 ] as const)
@@ -501,7 +501,7 @@ for (const direction of ["inbound", "outbound"] as const)
     const messages = () => [...reports(), ...ofCallers(), ...told()];
     await until(() => messages().some((text) => text.includes(FOUND)));
     expect(work.exchange().join("\n")).toContain(
-      `There is no active phone call to end. ${direction === "outbound" ? AFTER_CALL_WITHOUT_SUMMARY : AFTER_CALL_WITH_OTHERS}`,
+      `There is no active phone call to end. ${AFTER_CALL_WITH_OTHERS}`,
     );
     // That somebody called has a message of its own, whatever came of the work.
     expect(messages().filter((text) => text.includes(FOUND))).toHaveLength(1);

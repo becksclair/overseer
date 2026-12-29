@@ -4228,7 +4228,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (sessionAuthState(sessionId) !== "external_public" || canHoldPassphrase(sessionId)) return;
     const isWrittenUp =
       phoneCallMeta.get(sessionId)?.callDirection !== "outbound" ||
-      outboundErrands?.activeCallForSession(sessionId)?.brief.targetLanguage === "it-IT";
+      outboundErrands?.activeCallForSession(sessionId) !== undefined;
     return isWrittenUp ? AFTER_CALL_WITH_OTHERS : AFTER_CALL_WITHOUT_SUMMARY;
   };
   /** Lets an errand take what a call back answered, once for each call. */
