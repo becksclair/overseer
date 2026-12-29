@@ -523,7 +523,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   visualUnavailable: "La inspección visual no está disponible ahora mismo.",
   visualNoScreenText: "No he podido leer ningún texto en esa pantalla.",
   visualDesktopRequired:
-    "Necesito Sky CUA y el Brain local de Fireworks en modo alto para mirar tu Mac.",
+    "Necesito Sky CUA y un modelo Brain en este ordenador para mirar tu pantalla.",
   visualNoDesktopConnection:
     "No hay ninguna conexión activa con la pantalla del escritorio ahora mismo.",
   visualDesktopChanged:

@@ -285,7 +285,10 @@ interface Window {
       preview(clientId: string, scope: unknown): Promise<SettingsResponse>;
       retry(clientId: string, deletionOperationId: string): Promise<SettingsResponse>;
     };
+    /** The app has started the daemon. */
     localCommands: boolean;
+    /** The daemon runs on this computer, also as a service. */
+    localDesktop: boolean;
     localComputerUse: boolean;
     commands: {
       list(): Promise<Array<{ label: string; id: string }> | null>;

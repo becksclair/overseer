@@ -141,6 +141,8 @@ Pick scenes with `--scene`, repeat them with `--runs`, and read a finished folde
 
 ## Spellings of the phone line's passphrase
 
+`OVERSEER_VOICE_PURPOSE=<name> OVERSEER_BRAIN_MODEL=<model> bun scripts/computer-models-eval.ts` has a real Claude or ChatGPT plan model click a small square on an invented screen, the size of a 4K display and of a laptop's, and say what changed. It takes the key file or the sign-in that the model needs, runs behind the wall and reaches no desktop. Run it after a change to how pictures or points reach a model.
+
 `bun scripts/passphrase-spellings-eval.ts` has the real model write the other spellings of invented passphrases in English and Spanish, as it does once for a saved one, and counts which transcripts then open the line. Opening for other words is the serious mistake. It prints every spelling the model wrote, so read them too: a wrong one can be missing from the set. The requests leave from behind the wall, `--limit` (10 cents unless given) is the most a run spends, and one run of all 80 costs about 6 cents. Run it after any change to `passphrase-speller.ts`. The groups work as above, and `fresh` was first run on the finished speller.
 
 ## Replies that end too early, or rightly wait

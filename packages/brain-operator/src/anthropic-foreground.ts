@@ -146,6 +146,7 @@ const FIELDS = new Set([
   "messages",
   "system",
   "tools",
+  "tool_choice",
   "max_tokens",
   "stream",
   "thinking",

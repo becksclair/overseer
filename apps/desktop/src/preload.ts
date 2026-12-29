@@ -23,8 +23,9 @@ if (regionOverlay) {
   });
 } else {
   const localCommands = process.argv.includes("--overseer-local-commands");
+  const localDesktop = process.argv.includes("--overseer-local-desktop");
   const localComputerUse =
-    (process.platform === "darwin" || process.platform === "linux") && localCommands;
+    (process.platform === "darwin" || process.platform === "linux") && localDesktop;
 
   contextBridge.exposeInMainWorld("overseer", {
     app: {
@@ -280,6 +281,7 @@ if (regionOverlay) {
         ipcRenderer.invoke("history-deletion-retry", clientId, deletionOperationId),
     },
     localCommands,
+    localDesktop,
     localComputerUse,
     commands: {
       list: () => ipcRenderer.invoke("desktop-commands"),
@@ -287,7 +289,7 @@ if (regionOverlay) {
     },
     windows: {
       list: () =>
-        localCommands
+        localDesktop
           ? ipcRenderer.invoke("desktop-eligible-windows")
           : Promise.resolve({
               status: "unavailable",

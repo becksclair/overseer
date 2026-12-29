@@ -647,9 +647,9 @@ describe("DOM binding, markup, keyboard, and theme checks", () => {
     expect(html).toContain('id="look-dialog"');
     expect(desktopApp).toContain('if (lookup === "/look")');
 
-    // Gated to local app-owned macOS and Linux desktops only.
+    // Only on the macOS or Linux computer of the daemon, which can also run as a service.
     expect(preload).toContain(
-      '(process.platform === "darwin" || process.platform === "linux") && localCommands',
+      '(process.platform === "darwin" || process.platform === "linux") && localDesktop',
     );
     expect(desktopApp).toContain("window.overseer.localComputerUse");
     expect(mainRuntime).toContain("validateClientComputerUseMessage");

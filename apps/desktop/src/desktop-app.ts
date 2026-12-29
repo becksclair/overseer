@@ -3818,7 +3818,7 @@ function watchDesktopSpeech(source: AudioNode, sink: AudioNode, sessionId: strin
         : undefined,
     report: (message) => window.overseer.control.send(message),
     async send(edge) {
-      if (!window.overseer.localCommands) return { sent: false };
+      if (!window.overseer.localDesktop) return { sent: false };
       // Scripted runs compare these times with the recording and the Mac's own actions.
       const trace = (step: string) =>
         syntheticMicrophone?.record({ type: `overseer.desktop-speech.${edge.phase}.${step}` });
@@ -3829,7 +3829,7 @@ function watchDesktopSpeech(source: AudioNode, sink: AudioNode, sessionId: strin
     },
   });
   desktopSpeech.ready.catch(() => {
-    if (window.overseer.localCommands)
+    if (window.overseer.localDesktop)
       entry("error", "Computer Use can't hear when you start talking");
   });
 }
@@ -4623,7 +4623,7 @@ const lookPicker = windowPicker({
     lookRefresh.disabled = false;
     lookConfirm.disabled = !view.canConfirm;
     lookStatus.textContent = view.selectedKey
-      ? "One window selected. Confirm to share one image with Fireworks."
+      ? "One window selected. Confirm to share one image with the Brain model."
       : "Choose one eligible window below.";
     if (renderedLookWindows !== view.windows) {
       renderedLookWindows = view.windows;
@@ -5022,7 +5022,7 @@ taskForm.addEventListener("submit", (event) => {
   try {
     const lookup = lookupCommand(
       instruction,
-      window.overseer.localCommands,
+      window.overseer.localDesktop,
       composerAttachments.size > 0,
     );
     if (lookup) void submitLookup(lookup, instruction).catch(showError);

@@ -139,6 +139,7 @@ import {
   voicePreviewRequestSchema,
   type OwningClientSession,
 } from "@overseer/protocol";
+import { readDesktopInstance } from "@overseer/protocol/desktop-instance";
 
 type ControlSendResult = {
   sent: boolean;
@@ -597,6 +598,23 @@ function controlToken() {
   return controlRoute().token;
 }
 
+/**
+ * What proves to the daemon that this app runs on its computer. The daemon can be the app's own, or
+ * a service in the same login. Undefined for one on another computer.
+ */
+function desktopInstance(token: string | undefined) {
+  if (ownsDaemon) return ownedRoute && daemon?.desktopInstance;
+  return token ? readDesktopInstance(token, process.env) : undefined;
+}
+
+function isDaemonHere() {
+  try {
+    return ownsDaemon || Boolean(desktopInstance(controlToken()));
+  } catch {
+    return false;
+  }
+}
+
 function controlHttpUrl() {
   const url = new URL(controlUrl());
   url.protocol = url.protocol === "wss:" ? "https:" : "http:";
@@ -783,7 +801,10 @@ function createWindow() {
     webPreferences: {
       ...(offscreen ? { offscreen: true, backgroundThrottling: false } : {}),
       preload: path.join(bundleRoot, "preload.cjs"),
-      additionalArguments: ownsDaemon ? ["--overseer-local-commands"] : [],
+      additionalArguments: [
+        ...(ownsDaemon ? ["--overseer-local-commands"] : []),
+        ...(isDaemonHere() ? ["--overseer-local-desktop"] : []),
+      ],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -818,20 +839,20 @@ function createWindow() {
         return null;
       }
     });
-    window.webContents.ipc.handle("desktop-eligible-windows", async (event) => {
-      if (!fromDesktopPage(event))
-        return {
-          status: "unavailable" as const,
-          reason: "forbidden",
-          message: "Window list must come from the desktop window.",
-        };
-      return listEligibleDesktopWindows({
-        bundleRoot,
-        excludePid: process.pid,
-        policy: parsePolicyFromEnv(process.env),
-      });
-    });
   }
+  window.webContents.ipc.handle("desktop-eligible-windows", async (event) => {
+    if (!fromDesktopPage(event) || !isDaemonHere())
+      return {
+        status: "unavailable" as const,
+        reason: "forbidden",
+        message: "Window list must come from the desktop window.",
+      };
+    return listEligibleDesktopWindows({
+      bundleRoot,
+      excludePid: process.pid,
+      policy: parsePolicyFromEnv(process.env),
+    });
+  });
   window.webContents.ipc.on("appearance-set", (event, appearance: unknown) => {
     if (!fromDesktopPage(event) || !isAppearance(appearance)) return;
     nativeTheme.themeSource = appearance;
@@ -1774,10 +1795,9 @@ ipcMain.handle("control-connect", async (event, request) => {
   if (!bootstrap) return { available: false, reason: "invalid control bootstrap" };
 
   closeControl(event.sender.id);
+  const instance = desktopInstance(token);
   const ownedDesktop = Boolean(
-    ownsDaemon &&
-    daemon &&
-    ownedRoute &&
+    instance &&
     event.senderFrame === event.sender.mainFrame &&
     snapshotUiByWindow.has(event.sender.id),
   );
@@ -1787,9 +1807,7 @@ ipcMain.handle("control-connect", async (event, request) => {
       headers: {
         Authorization: `Bearer ${token}`,
         "X-Client-Id": bootstrap.clientId,
-        ...(ownedDesktop && daemon
-          ? { "X-Overseer-Desktop-Instance": daemon.desktopInstance }
-          : {}),
+        ...(ownedDesktop && instance ? { "X-Overseer-Desktop-Instance": instance } : {}),
         ...(bootstrap.provider === "openai"
           ? { "X-Overseer-OpenAI-Dcid": String(OPENAI_WEBRTC_DATA_CHANNEL_ID) }
           : {}),
