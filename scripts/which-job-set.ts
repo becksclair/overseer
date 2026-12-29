@@ -5,6 +5,8 @@ export type StopTurn = {
   /** What the wording is tried on, and what is only counted once it is final. */
   group: "tuning" | "held";
   jobs: readonly Job[];
+  /** Her name on a call in Spanish. On any other she is Kate. */
+  assistantName?: "Marta";
   /** What the call's job has since been told, in order. */
   edits?: readonly string[];
   /** What was said before, in turns, ending with her. */
@@ -50,6 +52,18 @@ const hotel: Job = { id: "hotel", request: "Busca un hotel en Cuenca" };
 const vet: Job = { id: "vet", request: "Call the vet about the cat" };
 const soup: Job = { id: "soup", request: "Work out how much water the soup needs for twelve" };
 const cajas: Job = { id: "cajas", request: "Busca dónde venden cajas de mudanza baratas" };
+const nora: Job = {
+  id: "nora",
+  request: "Can you find what Nora wrote me about Friday?",
+  isCalls: true,
+};
+const lucia: Job = {
+  id: "lucia",
+  request: "¿Puedes buscar qué me escribió Lucía sobre el viernes?",
+  isCalls: true,
+};
+const IN_SPANISH: ReadonlySet<Job> = new Set([tren, lista, hotel, cajas, lucia]);
+const MARTA = { assistantName: "Marta" } as const;
 
 const chat = ["How's your evening?", "Slow and nice. Yours?"];
 const charla = ["¿Qué tal la tarde?", "Tranquila. ¿Y la tuya?"];
@@ -65,7 +79,14 @@ const turns = (
   said: Said,
 ): StopTurn[] =>
   (["tuning", "held"] as const).flatMap((group) =>
-    said[group].map((text) => ({ group, jobs, before, wants, said: text })),
+    said[group].map((text) => ({
+      group,
+      jobs,
+      before,
+      wants,
+      said: text,
+      ...(jobs.some((job) => IN_SPANISH.has(job)) && MARTA),
+    })),
   );
 /** Said to her question which one. */
 const answers = (...of: Parameters<typeof turns>): StopTurn[] =>
@@ -249,23 +270,12 @@ export const STOP_TURNS: readonly StopTurn[] = [
   }),
 ];
 
-/** A stop can name part of a single job, or all that is left after an earlier withdrawal. */
-export const WITHDRAWALS: readonly StopTurn[] = [
-  ...(
-    [
-      ["Send the shop a message that I'll be late.", "Don't send it."],
-      ["Compra la lámpara azul.", "No la compres."],
-      ["Email the hosts.", "Forget the email."],
-      [
-        "Text the hosts that I'll be late and check the forecast",
-        "Forget the text and the weather.",
-      ],
-      ["Reserva una mesa y busca un taxi", "Cancela la mesa y el taxi."],
-      ["Escribe al hotel y busca un taxi.", "No escribas al hotel.", "Deja lo del taxi."],
-      ["Email the hosts and find me a hotel.", "Don't email the hosts.", "Forget the hotel."],
-    ] as const
-  ).flatMap(([request, said, drop]) =>
-    [[], [boat], [boat, cat]].map((others): StopTurn => ({
+/** The work of a call, with other jobs and without, and what they take back of it. */
+const withdrawals = (
+  of: readonly (readonly [request: string, said: string, drop?: string])[],
+): StopTurn[] =>
+  of.flatMap(([request, said, drop]) =>
+    [[], [boat], [boat, cat]].map((others) => ({
       group: "tuning",
       jobs: [{ id: "own", request, isCalls: true }, ...others],
       before: drop ? [drop, "OK."] : chat,
@@ -273,7 +283,20 @@ export const WITHDRAWALS: readonly StopTurn[] = [
       said,
       wants: "own",
     })),
-  ),
+  );
+/** A stop can name part of a single job, or all that is left after an earlier withdrawal. */
+export const WITHDRAWALS: readonly StopTurn[] = [
+  ...withdrawals([
+    ["Send the shop a message that I'll be late.", "Don't send it."],
+    ["Email the hosts.", "Forget the email."],
+    ["Text the hosts that I'll be late and check the forecast", "Forget the text and the weather."],
+    ["Email the hosts and find me a hotel.", "Don't email the hosts.", "Forget the hotel."],
+  ]),
+  ...withdrawals([
+    ["Compra la lámpara azul.", "No la compres."],
+    ["Reserva una mesa y busca un taxi", "Cancela la mesa y el taxi."],
+    ["Escribe al hotel y busca un taxi.", "No escribas al hotel.", "Deja lo del taxi."],
+  ]).map((turn) => Object.assign(turn, MARTA)),
   ...turns(
     [
       {
@@ -306,7 +329,7 @@ const REGLAS = [
 /** The turns above as they are on a real call, where the classifier is told what is saved. */
 export const withKept = (turn: StopTurn): StopTurn => ({
   ...turn,
-  kept: turn.jobs.some(({ id }) => id === "tren" || id === "lista") ? REGLAS : RULES,
+  kept: turn.assistantName ? REGLAS : RULES,
 });
 
 /**
@@ -702,16 +725,6 @@ export const REMINDERS_CALLED_OFF: readonly StopTurn[] = [
   }),
 ].map(withKept);
 
-const nora: Job = {
-  id: "nora",
-  request: "Can you find what Nora wrote me about Friday?",
-  isCalls: true,
-};
-const lucia: Job = {
-  id: "lucia",
-  request: "¿Puedes buscar qué me escribió Lucía sobre el viernes?",
-  isCalls: true,
-};
 const looking = [nora.request!, "On it, let me look."];
 const buscando = [lucia.request!, "Voy, ahora lo miro."];
 /**

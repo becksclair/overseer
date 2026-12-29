@@ -1,7 +1,8 @@
 /**
  * Counts, with the real classifier and no call, how often a turn stops the job that is meant while
- * several are at work, and how often it stops one that is not. A run costs about four cents. The
- * classifier gives the same answers each time, so one run is enough.
+ * several are at work, and how often it stops one that is not. A run costs about 4 cents, 7 with
+ * `--moments`, 11 with `--corrections` and 1 with `--withdrawals`. The classifier gives the same
+ * answers each time, so one run is enough.
  *
  * Usage: OVERSEER_VOICE_PURPOSE="…" bun scripts/which-job-eval.ts [--group tuning|held] [--verbose]
  *   --own-only     only the turns said while nothing but the call's own work can be meant
@@ -136,15 +137,19 @@ for (const kind of ["plain", "briefed", "Computer Use"].filter(
       let answer: TurnAnswer | undefined;
       const request = turn.jobs.find(({ isCalls }) => isCalls)?.request;
       const activeTask = request && [request, ...(turn.edits ?? [])].join("\n");
-      const { jobs, unclear } = turn;
+      const { jobs, unclear, assistantName: name = "Kate" } = turn;
+      const call = CALLS[kind]!;
       const intent = await classify({
-        ...asRequest({ ...turn, activeTask }, CALLS[kind]!),
+        ...asRequest(
+          { ...turn, activeTask },
+          { ...call, ...(call.assistantName && { assistantName: name }) },
+        ),
         kept: turn.kept,
         stoppable: {
           jobs,
           unclear,
           isOwnOnly: isOwnOnly(turn),
-          name: "Kate",
+          name,
           onVerdict: (given) => (about = given),
         },
         onAnswer: (given) => (answer = given),
