@@ -6,7 +6,11 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
  */
 export type ObjectiveToolEffect = "read" | "write-to-owner" | "purchase" | "grant" | "other";
 
-type Permission = { id: string; allows: (name: string) => boolean };
+type Permission = {
+  id: string;
+  allows: (name: string) => boolean;
+  denialReason?: (name: string) => string | undefined;
+};
 
 export type ObjectiveToolOffer = {
   binding: OperatorToolBinding;
@@ -46,9 +50,10 @@ export function chooseObjectiveTools(
           : {
               kind: "denied",
               reason:
-                effect === "grant"
+                permission?.denialReason?.(name) ??
+                (effect === "grant"
                   ? "This goal or its permission has changed. Check the latest evidence before continuing."
-                  : `The ${effect} permission no longer holds.`,
+                  : `The ${effect} permission no longer holds.`),
             },
       );
       tools.push(tool);

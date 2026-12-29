@@ -72,7 +72,7 @@ function fixture(
     ) {
       return work(async (name, args) => {
         actions.push(name);
-        if (name === "click" || name === "snapshot") targets.push(args.tab);
+        if (name === "click" || name === "snapshot" || name === "select") targets.push(args.tab);
         if (name === "status") {
           bridge.whenReady();
           return {
@@ -1244,7 +1244,7 @@ test("a correction before invoking the tool calls for reconsidering the goal", a
   );
   expect(await use("book_on_page", free)).toMatchObject({
     kind: "denied",
-    reason: expect.stringContaining("changed"),
+    reason: expect.stringContaining("owner changed"),
   });
   expect(f.clickCount()).toBe(0);
 });
@@ -1535,4 +1535,80 @@ test("a popup still navigating keeps its name but does not count as a read of th
   await use("browser_page", { tab });
   expect(await use("booking_outcome", result)).toEqual({ recorded: "booked" });
   expect(f.clickCount()).toBe(1);
+});
+
+test("a purchase can still use a checkout with no reported address, a booking cannot", async () => {
+  const f = fixture();
+  const use = f.run(await f.allow());
+  await use("browser_page", checkout);
+  delete f.tabs[0]!.url;
+  expect(await use(PURCHASE_CARD_TOOL, buy)).toMatchObject({ kind: "denied" });
+  await use("browser_page", { tab: "checkout" });
+  expect(await use(PURCHASE_CARD_TOOL, buy)).toMatchObject({ state: "checking" });
+  expect(await use(PURCHASE_CARD_TOOL, buy)).toMatchObject({
+    kind: "denied",
+    reason: expect.stringContaining("outstanding payment"),
+  });
+  expect(
+    f.purchases.settle(f.initial.id, f.purchases.attempt(f.initial.id)!.attempt, "bought"),
+  ).toBe(true);
+  expect(await use(PURCHASE_CARD_TOOL, buy)).toMatchObject({
+    kind: "denied",
+    reason: expect.stringContaining("already been confirmed"),
+  });
+  expect(f.actions.filter((a) => a === "click")).toHaveLength(1);
+  const g = reservation();
+  const book = g.run();
+  await book("browser_page", checkout);
+  delete g.tabs[0]!.url;
+  await book("browser_page", { tab: "checkout" });
+  expect(await book("book_on_page", free)).toMatchObject({ kind: "denied" });
+  expect(g.clickCount()).toBe(0);
+});
+
+test("reading elsewhere retires checkout refs and select targets only the named window", async () => {
+  const f = fixture();
+  const use = f.run(await f.allow());
+  await use("browser_page", checkout);
+  f.tabs.push({ group: f.tabs[0]!.group, tab: 84, url, browser: "chosen" });
+  const tab = "checkout-84";
+  const choose = { tab, ref: "a2", option: "Two seats" };
+  await use("browser_page", { tab });
+  await use("browser_page", { tab: "history", url });
+  expect(await use("prepare_purchase", choose)).toMatchObject({ kind: "denied" });
+  await use("browser_page", { tab });
+  expect(await use("prepare_purchase", { ...choose, tab: "checkout-85" })).toMatchObject({
+    kind: "denied",
+    reason: expect.stringContaining("open tab"),
+  });
+  const before = f.targets.length;
+  expect(await use("prepare_purchase", choose)).toMatchObject({ kind: "untrusted" });
+  expect(f.targets[before]).toBe(84);
+  expect(f.actions.filter((a) => a === "select")).toHaveLength(1);
+});
+
+test("a chat stop leaves the unverified paid table and payment to one goal report", async () => {
+  const f = reservation("deposit");
+  const use = f.run();
+  await use("browser_page", checkout);
+  await use("book_on_page", charge("charged", 20));
+  const tool = new ObjectiveTool(
+    f.ledger,
+    { sessionId: f.turn.sessionId, lane: "work" },
+    () => f.turn,
+    () => false,
+  );
+  expect(
+    await tool.invoke(
+      { request: { action: "pause", id: f.initial.id, expectedRevision: f.read().revision } },
+      [],
+      false,
+    ),
+  ).toMatchObject({
+    data: {
+      ok: true,
+      notice: expect.stringContaining("without repeating"),
+      reservationNotice: expect.stringContaining("without repeating"),
+    },
+  });
 });

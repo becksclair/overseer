@@ -868,6 +868,9 @@ export class ObjectiveStore {
         updatedAt: now,
         updatedBy: "overseer",
       };
+      // Retire only warnings in a deliverable message before deciding whether another receipt is due.
+      if (check.reportedBookings?.length && !isRemoved && !isDiscarded)
+        this.bookings.reported(id, check.reportedBookings);
       if (check.toOwner && !isRemoved && !isDiscarded) {
         const sent = newEvidence(
           { text: "Sent to the owner: " + check.toOwner, sources: [] },
@@ -1133,6 +1136,7 @@ export type CheckRecord = {
   paymentAttempt?: string;
   revisitAt?: string;
   reported?: boolean;
+  reportedBookings?: BookingReports;
   unfinished?: Objective["unfinished"];
   /** It was cut off rather than tried, so the first time it is made up for at once. */
   isInterrupted?: boolean;

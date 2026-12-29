@@ -2602,3 +2602,38 @@ test("reminding after deletion never reactivates a notice containing site detail
   bookings.remind(id, false);
   expect(w.store.nextReceipt(id)?.evidenceId).toBe(receipt.evidenceId);
 });
+
+test("reporting the interrupted checkout in this check keeps the next planned date", async () => {
+  const { w, id, run, messages, attempt } = await submittedTable();
+  w.store.bookings.interrupted(attempt);
+  const message = "The table might already be booked. I’ll check the confirmation.";
+  await run.finish({
+    ...saw("Lost the reply"),
+    decision: {
+      revision: w.read(id).revision,
+      message,
+      reportedBookings: [{ attempt, state: "checking" }],
+      progress: { next: { kind: "wake", at: iso(60) } },
+    },
+  });
+  await w.restart(2);
+  expect(messages).toEqual([message]);
+  expect(w.runs).toHaveLength(1);
+  expect(w.read(id).nextWakeAt).toBe(iso(60));
+  expect(w.store.nextReceipt(id)).toBeNull();
+  expect(w.errors).toEqual([]);
+});
+
+test("an interrupted deposit and table get one stop notice without a writing model", async () => {
+  const { w, id, run, messages, offer } = await submittedTable(true);
+  w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+  await settle();
+  await run.finish(failed("Stopped"));
+  await w.restart(2);
+  expect(messages).toHaveLength(1);
+  expect(messages[0]).toContain("EUR 20");
+  expect(messages[0]).toContain(offer);
+  expect(w.store.purchases.updates(id)).toEqual([]);
+  expect(w.store.purchases.pending(id)).toHaveLength(1);
+  expect(w.errors).toEqual([]);
+});

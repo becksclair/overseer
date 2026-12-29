@@ -300,6 +300,7 @@ export class ObjectiveTool {
         if (request.action === "start") this.#seenOpen.push(result.objective.id);
       } else if (result.reason === "unseen") this.#seenOpen = result.open.map(({ id }) => id);
       if (result.ok) {
+        const stopping = request.action === "pause" || request.action === "end";
         const pendingOrders = this.ledger.objectives.purchases.pending(result.objective.id);
         const pendingReservations = this.ledger.objectives.bookings.pendingPages(
           result.objective.id,
@@ -310,15 +311,15 @@ export class ObjectiveTool {
           ...(!result.objective.isUnconfirmed &&
             pendingReservations.length && {
               pendingReservations,
-              reservationNotice:
-                request.action === "pause" || request.action === "end"
-                  ? "Stopping does not undo a booking. The goal reports any unverified reservation separately. Acknowledge the stop without repeating that report. / Parar no anula la reserva. El objetivo avisa aparte de las reservas sin verificar. Confirma la pausa o el fin sin repetir el aviso."
-                  : "A reservation may exist. Check for confirmation before trying again.",
+              reservationNotice: stopping
+                ? "Stopping does not undo a booking. The goal reports any unverified reservation separately. Acknowledge the stop without repeating that report. / Parar no anula la reserva. El objetivo avisa aparte de las reservas sin verificar. Confirma la pausa o el fin sin repetir el aviso."
+                : "A reservation may exist. Check for confirmation before trying again.",
             }),
           ...(pendingOrders.length && {
             pendingOrders,
-            notice:
-              "An order may have gone through. Checking it continues even after pausing or ending. Tell the owner.",
+            notice: stopping
+              ? "An order may have gone through. Checking it continues after a stop. The goal reports the outstanding payment separately. Acknowledge the stop without repeating the report. / El objetivo informa aparte del pago pendiente y sigue comprobándolo. Confirma la pausa o el fin sin repetir el aviso."
+              : "An order may have gone through. Checking it continues even after pausing or ending. Tell the owner.",
           }),
         };
       }

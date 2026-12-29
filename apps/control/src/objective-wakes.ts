@@ -144,6 +144,22 @@ type OpenRun = {
 };
 type RunTimes = Pick<CheckRecord, "runId" | "dueAt" | "claimedAt">;
 
+function paymentNotice(
+  payment: ReturnType<ObjectiveStore["purchases"]["updates"]>[number],
+  pending: boolean,
+) {
+  const amount = `${payment.currency} ${payment.total}`;
+  if (!pending) return `Your booking and the ${amount} payment are confirmed.`;
+  switch (payment.state) {
+    case "checking":
+      return `The ${amount} payment or guarantee may have gone through. Check for a bank prompt now. Payment verification continues.`;
+    case "bought":
+      return `The ${amount} payment is confirmed. The reservation is still unverified.`;
+    case "failed":
+      return `No ${amount} charge was made. The reservation is still unverified.`;
+  }
+}
+
 /** What a run writes can repeat anything that it was given, so all of that stands behind it. */
 function authorOf(
   { claim, seen, reply }: OpenRun,
@@ -471,22 +487,25 @@ export class ObjectiveWakes {
           ? { text: notice, at: this.#isoNow(), sources: [] }
           : undefined
         : current.evidence.find((item) => item.id === evidenceId);
-      const paid =
+      const payment =
         original && !current.isUnconfirmed && explain
           ? this.#store.purchases
               .updates(id)
               .find(
                 (order) =>
-                  order.state === "bought" &&
-                  this.#store.bookings.confirmation(current, order.attempt)?.notice ===
+                  (order.state === "bought" &&
+                    this.#store.bookings.confirmation(current, order.attempt)?.notice ===
+                      receipt.receiptId) ||
+                  this.#store.bookings.pendingPayment(id, order.attempt)?.notice ===
                     receipt.receiptId,
               )
           : undefined;
-      const payment = paid?.attempt;
-      const confirmed =
-        paid && `Your booking and the ${paid.currency} ${paid.total} payment are confirmed.`;
+      const pending = payment && this.#store.bookings.pendingPayment(id, payment.attempt);
+      const paymentText = payment && paymentNotice(payment, !!pending);
       const fact =
-        original && confirmed ? { ...original, text: `${original.text}\n${confirmed}` } : original;
+        original && paymentText
+          ? { ...original, text: `${original.text}\n${paymentText}` }
+          : original;
       // Deletion or payment confirmation can change what may be said while Kate is writing.
       const ready = report?.evidenceId === evidenceId && report.text === fact?.text;
       if (fact && explain && explainStop && !ready) {
@@ -528,13 +547,14 @@ export class ObjectiveWakes {
               outcome: "completed",
               author: { by: "overseer", sources },
             },
-            message: (ready ? report.message : undefined) ?? confirmed ?? text,
+            message:
+              (ready ? report.message : undefined) ?? (pending ? text : (paymentText ?? text)),
             eventId: `own-post:objective:${id}:${runId}`,
           });
         })
         .immediate();
       publish?.();
-      if (paid) this.#saveOrderReport(current)?.();
+      if (payment) this.#saveOrderReport(current)?.();
     }
   }
 
@@ -566,8 +586,9 @@ export class ObjectiveWakes {
           (!isObjectiveOpen(objective) || isHeld(objective)) &&
           updates.some(
             (order) =>
-              order.state === "bought" &&
-              this.#store.bookings.confirmation(objective, order.attempt),
+              (order.state === "bought" &&
+                this.#store.bookings.confirmation(objective, order.attempt)) ||
+              (!objective.isUnconfirmed && this.#store.bookings.pendingPayment(id, order.attempt)),
           )
         )
           return;
@@ -934,15 +955,12 @@ export class ObjectiveWakes {
           if (receipt?.evidenceId === record.receipt) this.#runner.passReply?.(current, receipt);
         }
         if (record.outcome === "completed" && !record.unfinished) this.#store.bookings.reviewed(id);
+        // A failed lookup can still produce a real message about this reservation.
+        if (message && this.#runner.deliver) record.reportedBookings = decision.reportedBookings;
         this.#store.recordCheck(id, record);
         const objective = this.#store.readable(id);
         if (!objective || objective.lastCheck?.isRemoved) return;
-        // A failed lookup can still produce a real message about this reservation.
-        if (message && this.#runner.deliver) {
-          if (decision.reportedBookings?.length)
-            this.#store.bookings.reported(id, decision.reportedBookings);
-          this.#store.purchases.reported(id);
-        }
+        if (message && this.#runner.deliver) this.#store.purchases.reported(id);
         if (message || record.reported)
           return this.#runner.deliver?.({
             objective,

@@ -169,14 +169,25 @@ export class ObjectiveBookings {
     if (fact) return { notice: row.notice, fact };
   }
 
-  delivered(id: string, receiptId: string, payment?: string) {
+  /** A stopped web checkout may owe one message even before it has saved the interruption. */
+  pendingPayment(id: string, payment: string) {
+    return this.pendingPages(id).find(
+      (row) => row.payment === payment && row.reported !== row.state,
+    );
+  }
+
+  delivered(
+    id: string,
+    receiptId: string,
+    payment?: ReturnType<ObjectiveStore["purchases"]["updates"]>[number],
+  ) {
     this.db
       .query("UPDATE objective_bookings SET reported=state WHERE objective=? AND notice=?")
       .run(id, receiptId);
     if (payment)
       this.db
-        .query("UPDATE objective_order_totals SET reported='bought' WHERE attempt=?")
-        .run(payment);
+        .query("UPDATE objective_order_totals SET reported=? WHERE attempt=?")
+        .run(payment.state, payment.attempt);
   }
 
   /** A completed check consumed these outcomes. A stop still owes any the owner hasn't heard. */

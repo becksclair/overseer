@@ -1602,3 +1602,100 @@ test.each(["reported", "deleted", "different payment"])(
     expect(notices.explained).not.toContainEqual(expect.stringContaining("EUR 55"));
   },
 );
+
+test.each([
+  ["during a check", "checking", "bank prompt"],
+  ["between checks", "checking", "bank prompt"],
+  ["after restart", "checking", "bank prompt"],
+  ["after restart", "bought", "payment is confirmed"],
+  ["after restart", "failed", "No EUR 55 charge was made"],
+] as const)(
+  "stopping an uncertain paid checkout %s with payment %s reports both once",
+  async (phase, state, notice) => {
+    const w = await paidDinner();
+    const orders = w.ledger.objectives.purchases;
+    const stop = () => {
+      expect(
+        w.messages.bookings.claim(
+          w.current(),
+          {
+            attempt: "table",
+            contact: 1,
+            booking: true,
+            destination: { kind: "site", origin: "https://lime.example" },
+            order: {
+              shop: "Lime House",
+              items: [{ name: "Dinner", quantity: 1 }],
+              currency: "EUR",
+              total: 55,
+            },
+            offer: "Friday table for two",
+          },
+          new AbortController().signal,
+        ),
+      ).toMatchObject({ kind: "claimed" });
+      if (state !== "checking") {
+        const payment = w.messages.bookings.get("table")!.payment!;
+        expect(orders.settle(w.id, payment, state)).toBe(true);
+      }
+      w.pause();
+    };
+    if (phase === "after restart") stop();
+    const notices = reports(w, async () => {
+      stop();
+      return { outcome: "failed", reason: "Interrupted", sources: [] };
+    });
+    if (phase === "between checks") stop();
+    if (phase === "during a check") await notices.check();
+    await notices.flush();
+    expect(notices.messages).toHaveLength(1);
+    expect(notices.messages[0]).toContain("Friday table for two");
+    expect(notices.messages[0]).toContain("EUR 55");
+    expect(notices.messages[0]).toContain(notice);
+    expect(w.messages.bookings.history(w.id)[0]?.reported).toBe("checking");
+    expect(orders.updates(w.id)).toEqual([]);
+    expect(orders.pending(w.id)).toHaveLength(state === "checking" ? 1 : 0);
+    expect(w.ledger.objectives.nextReceipt(w.id)).toBeNull();
+  },
+);
+
+test("a stop reports a separate completed purchase before the unverified table", async () => {
+  const w = await paidDinner();
+  const { purchases, bookings } = w.ledger.objectives;
+  const signal = new AbortController().signal;
+  const order = purchases.claim(
+    w.current(),
+    {
+      shop: "Lime House",
+      items: [{ name: "Dinner voucher", quantity: 1 }],
+      currency: "EUR",
+      total: 39,
+    },
+    signal,
+    { independent: true },
+  );
+  if (order.kind !== "claimed") throw Error("Expected an order");
+  expect(purchases.settle(w.id, order.attempt, "bought")).toBe(true);
+  expect(
+    bookings.claim(
+      w.current(),
+      {
+        attempt: "separate-table",
+        contact: 1,
+        booking: true,
+        destination: { kind: "site", origin: "https://lime.example" },
+        offer: "Friday table for two",
+      },
+      signal,
+    ),
+  ).toMatchObject({ kind: "claimed" });
+  w.pause();
+  const notices = reports(w);
+  await notices.flush();
+  expect(notices.messages).toHaveLength(2);
+  expect(notices.messages[0]).toContain("EUR 39");
+  expect(notices.messages[0]).not.toContain("Friday table");
+  expect(notices.messages[1]).toContain("Friday table for two");
+  expect(notices.messages[1]).not.toContain("EUR 39");
+  expect(purchases.updates(w.id)).toEqual([]);
+});

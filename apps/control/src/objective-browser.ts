@@ -169,7 +169,7 @@ export function objectiveBrowser(
   const reservations = () => bookings?.history(id) ?? [];
   const pendingPage = () => !!bookings?.pendingPages(id).length;
   const bookGrant = () => bookings?.store.grants.permission({ ...objective, revision }, "book");
-  let lastRead: { tab: string | number; origin: string } | undefined;
+  let lastRead: { tab: string | number; origin?: string } | undefined;
   const allows = (name: string) =>
     name === CHECK
       ? !!grant() || purchases.history(id).some((row) => row.state !== "bought")
@@ -222,8 +222,24 @@ export function objectiveBrowser(
     ),
   ];
   return {
-    purchase: { id, allows },
-    grant: { id, allows: () => !!bookGrant() },
+    purchase: {
+      id,
+      allows,
+      denialReason: () => {
+        const order = attempt();
+        if (order?.state === "checking") return "Check the outstanding payment first.";
+        if (order?.state === "bought") return "This purchase has already been confirmed.";
+        return;
+      },
+    },
+    grant: {
+      id,
+      allows: () => !!bookGrant(),
+      denialReason: () =>
+        bookings && bookings.store.ownerRevision(id) > revision
+          ? "The owner changed the goal. Read the updated terms before continuing."
+          : undefined,
+    },
     effectOf: (name, run) => {
       if (run?.id !== id) return;
       if (name === READ) return "read";
@@ -347,8 +363,8 @@ export function objectiveBrowser(
               const isCheckout = target === tab || typeof target === "number";
               // Refs are local to a single page. A response showing two windows is ambiguous.
               lastRead =
-                isCheckout && !pages && url && URL.canParse(url)
-                  ? { tab: target, origin: new URL(url).origin }
+                isCheckout && !pages && (!url || URL.canParse(url))
+                  ? { tab: target, origin: url ? new URL(url).origin : undefined }
                   : undefined;
               const history = purchases.history(id);
               observed = history.map((row) => row.attempt);
@@ -441,9 +457,9 @@ export function objectiveBrowser(
             if (
               !lastRead ||
               lastRead.tab !== target ||
-              !url ||
-              !URL.canParse(url) ||
-              new URL(url).origin !== lastRead.origin ||
+              (url
+                ? !URL.canParse(url) || new URL(url).origin !== lastRead.origin
+                : !!lastRead.origin) ||
               ("origin" in parsed && lastRead.origin !== parsed.origin)
             )
               return denied(
@@ -465,7 +481,7 @@ export function objectiveBrowser(
             };
             if ("origin" in parsed) {
               if (!bookings) return denied("No current permission.");
-              const destination = { kind: "site" as const, origin: lastRead.origin };
+              const destination = { kind: "site" as const, origin: parsed.origin };
               if (!("cost" in parsed)) {
                 if (!bookings.store.grants.bind(goal, "book", parsed.contact, destination, signal))
                   return denied("Check the site and current permission.");
