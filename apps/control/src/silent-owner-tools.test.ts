@@ -126,7 +126,7 @@ async function everything(from: From) {
         }),
         ...(from === "voice call" && { askOwner: () => true }),
         ...(from === "computer" && {
-          previousTask: { learn: noted("learn"), isCorrectable: noted("correct", true) },
+          previousTask: { isCorrectable: noted("correct", true) },
         }),
         ...((from === "computer" || line) && {
           objectives: new ObjectiveTool(
@@ -314,6 +314,25 @@ test("the job that survives hang-up can still invoke its tools", async () => {
   expect(await invoke("get_daemon_health")).toMatchObject({ kind: "denied" });
 });
 
+test.each(["computer", "phone app", "voice call", "unlocked", "handed over"] as const)(
+  "a way to do something that is learned by %s is found by a later request",
+  async (from) => {
+    const at = await everything(from);
+    at.progress.isOwnerSilent = false;
+    const invoke = (name: string, args: object) =>
+      at.bind().invoke(name, args, { toolCallId: crypto.randomUUID() });
+    const name = "book-the-court";
+    const description = "Book the tennis court on the club's page.";
+    const procedure = "Open the page of the week first. The day page shows no free hours.";
+    expect(await invoke("save_procedure", { name, description, procedure })).toMatchObject({
+      status: "saved",
+    });
+    expect(await invoke("find_procedures", { task: "tennis court" })).toMatchObject({
+      data: { procedures: [{ name, description }] },
+    });
+  },
+);
+
 test("an unlocked owner can reach the tools of chat and its selected lookups", async () => {
   const line = await names("unlocked");
   const handedOver = await names("handed over");
@@ -328,7 +347,6 @@ test("an unlocked owner can reach the tools of chat and its selected lookups", a
   ]);
   expect([...chat].filter((name) => !line.includes(name)).toSorted()).toEqual([
     // The line has no preceding typed dispatch in the owner's desktop session.
-    "learn_from_previous_task",
     "mark_owner_correction",
   ]);
   expect(line.length).toBe(new Set(line).size);

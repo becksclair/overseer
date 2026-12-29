@@ -528,12 +528,7 @@ import {
 } from "./coordinator-worker-report.ts";
 
 import type { PreviousTask } from "./learning/brain-learning-tools.ts";
-import {
-  type BrainReviewResult,
-  canCorrect,
-  reviewBrainTask,
-  type NativeReviewPaths,
-} from "./learning/native-review.ts";
+import { canCorrect, reviewBrainTask, type NativeReviewPaths } from "./learning/native-review.ts";
 import { endedSince, STOPPED_BY_ITSELF } from "./ended-work.ts";
 import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
 import {
@@ -7456,6 +7451,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       : undefined;
   const goalCalendarBinding = (id: string, current: () => boolean) =>
     options.phoneCalendar?.(id, ledger.phoneLineSettings(), current);
+  const operatorAvailabilitySnapshot = () => options.operators.availabilitySnapshot?.();
+  /** What she can look up in work that nobody waits for. */
+  const unattendedReads = (sessionId: string, signal: AbortSignal) =>
+    ownerReads({ ...options, operatorAvailabilitySnapshot, watchRules, t3Watcher }, ledger, {
+      sessionId,
+      signal,
+    });
   const objectiveRunner =
     options.objectiveRunner ??
     (options.objectiveBrain &&
@@ -7478,7 +7480,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           messages: objectiveMessages,
           timeZone: () => options.ownerClock?.timeZone,
           calendar: goalCalendarBinding,
-          reads: (sessionId, signal) => ownerReads(options, ledger, { sessionId, signal }),
+          reads: unattendedReads,
         }),
         rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
         postsInChat: () => ledger.ownWriting().enabled,
@@ -7534,7 +7536,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           runId,
           signal,
           messages,
-          reads: (id, bound) => ownerReads(options, ledger, { sessionId: id, signal: bound }),
+          reads: unattendedReads,
           conversation() {
             const conversation = readConversation(ledger.database, sessionId);
             const checks = service.checkingNow();
@@ -8128,8 +8130,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       claimed.ingestionPolicy === "eligible" &&
       service.mayLearnFrom(owner)
     ) {
-      // Only this typed, eligible owner dispatch gets the learning tools. The Brain decides
-      // whether her words ask to learn the previous task or correct it.
+      // Only this typed, eligible owner dispatch can correct the previous task's record. The Brain
+      // decides whether the owner's words do.
       claimed.learningOwner = owner;
     }
     if (!result) {
@@ -11408,7 +11410,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       retryDeletion,
       launchProblemReport: options.operators.launchProblemReport?.bind(options.operators),
       operatorAvailability: () => options.operators.availability?.(),
-      operatorAvailabilitySnapshot: () => options.operators.availabilitySnapshot?.(),
+      operatorAvailabilitySnapshot,
       reportDefaultModel: options.operators.reportDefaultModel?.bind(options.operators),
       followSettings,
       threadModel: async (sessionId, choice) => {
@@ -13493,45 +13495,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     void ask();
   }
 
-  // Only an explicit review waits for the previous background publication. Otherwise both
-  // reviews can contend for the same source and the second one reports a failed write.
-  let lastRecovery: Promise<void> | undefined;
-
-  // The Brain's learning tool reviews only the task immediately before this dispatch, and only
-  // while this dispatch still holds the slot and its owner still has the Brain.
-  async function learnFromPrevious(task: ActiveTask): Promise<BrainReviewResult["status"]> {
-    const native = options.nativeLearning;
-    const owner = task.learningOwner;
-    if (!native || !owner) return "invalidated";
-    const current = () =>
-      !closing &&
-      !native.signal.aborted &&
-      isActive(task) &&
-      !task.cancelledBy &&
-      service.mayLearnFrom(owner);
-    const { sessionId, threadGeneration, ownerId } = owner;
-    await lastRecovery;
-    if (!current()) return "invalidated";
-    const { status } = await reviewBrainTask(
-      native.paths,
-      {
-        kind: "explicit",
-        sessionId,
-        threadGeneration,
-        ownerId,
-        beforeDispatchId: task.commandId,
-      },
-      current,
-    );
-    return current() ? status : "invalidated";
-  }
-
   function previousTaskOf(task: ActiveTask): PreviousTask | undefined {
     const { nativeLearning } = options;
     const { learningOwner } = task;
     if (!nativeLearning || !learningOwner) return;
     return {
-      learn: () => learnFromPrevious(task),
       isCorrectable: (read) => canCorrect(nativeLearning.paths, learningOwner, read),
     };
   }
@@ -13563,7 +13531,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       );
       if (status === "failed") failed();
     };
-    lastRecovery = new Promise<void>((resolve) => setImmediate(resolve)).then(review).catch(failed);
+    void new Promise<void>((resolve) => setImmediate(resolve)).then(review).catch(failed);
   }
 
   /** Whether the result has to say that something added was not taken up. */
