@@ -4718,6 +4718,181 @@ describe("after they have said goodbye", () => {
     expect(cue).toContain("hum");
     expect(more).toEqual([]);
   });
+
+  /** Nothing is open and nothing runs. They say goodbye and she says it back. */
+  describe("a quiet call", () => {
+    const DONE = "The new cover is finished in T3 Code.";
+    async function quiet(options: Parameters<typeof call>[1] = {}) {
+      const c = await call(() => "awaited", { isLeaving, ...options });
+      const happened: string[] = [];
+      let isNews = true;
+      /** A watched thread has finished. */
+      const newsComes = () =>
+        c.gateway.enqueueIdleNudge({
+          ...CALL,
+          key: "t3:cover",
+          content: () => (isNews ? DONE : ""),
+          sources: [],
+          onSent: () => void happened.push("sent"),
+          onDropped: () => void happened.push("dropped"),
+        });
+      const leaves = async () => {
+        await exchange(c, 2, "How is the drawing?", "It has nerve.");
+        await exchange(c, 6, BYE, "Bye, take care!");
+      };
+      const said = () =>
+        [...c.contents("commentary"), ...c.contents("thinking")].filter((text) =>
+          text.includes(DONE),
+        ).length;
+      return { ...c, newsComes, leaves, said, happened, isOld: () => void (isNews = false) };
+    }
+
+    test("news that comes after the goodbye is left to the app", async () => {
+      const c = await quiet();
+      await c.leaves();
+      expect(c.newsComes()).toBe(false);
+      await longSilence();
+      await longSilence();
+      expect([c.said(), c.happened]).toEqual([0, []]);
+    });
+
+    test("also if they are in too much of a hurry to hear anything more", async () => {
+      const c = await quiet({ mayAdd: () => false });
+      await c.leaves();
+      expect(c.newsComes()).toBe(false);
+    });
+
+    test("so is news that waited for a pause when they said it", async () => {
+      const c = await quiet();
+      await exchange(c, 2, "How is the drawing?", "It has nerve.");
+      c.owner(6_000, 6_300, "I have to ");
+      expect(c.newsComes()).toBe(true);
+      c.owner(6_300, 6_900, "run. Bye!");
+      await turnEnds();
+      c.she(8_000, 8_400, "Bye, take care!");
+      await longSilence();
+      await longSilence();
+      expect([c.said(), c.happened]).toEqual([0, ["dropped"]]);
+    });
+
+    test.each([
+      ["is still news", 1, ["dropped", "sent"]],
+      ["the app has told by then", 0, ["dropped"]],
+    ] as const)("if they stay, she says what %s", async (what, said, happened) => {
+      const c = await quiet();
+      await exchange(c, 2, "How is the drawing?", "It has nerve.");
+      c.owner(6_000, 6_900, BYE);
+      c.newsComes();
+      await longSilence();
+      if (what !== "is still news") c.isOld();
+      await exchange(c, 30, "Oh, is it cold out?", "Bitterly.");
+      await longSilence();
+      expect([c.said(), c.happened]).toEqual([said, [...happened]]);
+    });
+
+    test("news waits for as long as it takes to read whether they said goodbye", async () => {
+      for (const isGoodbye of [true, false]) {
+        const judged = Promise.withResolvers<void>();
+        const c = await quiet({
+          judgeHeard: async () => {
+            await judged.promise;
+            return { verdicts: [], mayBegin: false, mayAdd: true, isLeaving: isGoodbye };
+          },
+        });
+        c.owner(2_000, 2_900, BYE);
+        c.newsComes();
+        await longSilence();
+        expect(c.said()).toBe(0);
+        judged.resolve();
+        await longSilence();
+        expect([c.said(), c.happened]).toEqual(isGoodbye ? [0, ["dropped"]] : [1, ["sent"]]);
+      }
+    });
+
+    test("news is hers to say as ever if nobody can read it", async () => {
+      const c = await quiet({ judgeHeard: async () => Promise.reject(new Error("Broken")) });
+      await c.leaves();
+      expect(c.newsComes()).toBe(true);
+      await longSilence();
+      expect([c.said(), c.happened]).toEqual([1, ["sent"]]);
+    });
+
+    test.each([
+      ["a silent update", {}],
+      ["one that she is to say", { toSay: () => `Tell them now. ${DONE}` }],
+    ] as const)("%s waits until they go on", async (_, more) => {
+      const c = await quiet();
+      await c.leaves();
+      const note = { ...CALL, key: "cover", brief: DONE, sources: [], bare: true, ...more };
+      expect(c.gateway.noteWatch(note)).toBe(true);
+      await longSilence();
+      expect(c.said()).toBe(0);
+      expect(c.gateway.reachOf("session", "cover")).toMatchObject({ state: "waiting" });
+      c.owner(40_000, 40_600, "Oh, is it cold out?");
+      expect(c.contents("thinking").at(-1)).toContain(DONE);
+      await turnEnds();
+      expect(c.contents("commentary").filter((text) => text.includes(DONE))).toHaveLength(
+        "toSay" in more ? 1 : 0,
+      );
+    });
+
+    test("the goodbye holds over a new connection", async () => {
+      const c = await quiet();
+      await c.leaves();
+      await c.reconnect(snapshot(BYE, "Bye, take care!"));
+      expect(c.newsComes()).toBe(false);
+      await longSilence();
+      expect(c.said()).toBe(0);
+    });
+
+    test("it is read with the camera on as well", async () => {
+      const c = await quiet({ cameraOn: () => true });
+      await c.leaves();
+      expect(c.newsComes()).toBe(false);
+    });
+
+    test("so are the first words after Analysis Mode", async () => {
+      const c = await quiet({ classify: async () => "none" });
+      await c.analysis(true);
+      await c.analysis(false);
+      await c.leaves();
+      expect(c.newsComes()).toBe(false);
+    });
+
+    test("but not what may be dictated, where hanging up is the router's to judge", async () => {
+      const dictated: string[] = [];
+      const c = await quiet({
+        desktopMode: () => "on",
+        onDesktopRequest: () => {},
+        isLeaving: ({ dialogue }) => (dictated.push(dialogue.at(-1)!.text), true),
+      });
+      await exchange(c, 2, BYE);
+      expect(dictated).toEqual([]);
+    });
+
+    test("what the end of the call waits for comes first, and then nothing else is told", async () => {
+      const c = await leftEarly();
+      const happened: string[] = [];
+      c.gateway.requestCallEnd(CALL, { waitForResult: true, onEnd: () => {} });
+      c.gateway.enqueueIdleNudge({
+        ...CALL,
+        content: DONE,
+        sources: [],
+        onSent: () => void happened.push("sent"),
+        onDropped: () => void happened.push("dropped"),
+      });
+      await c.arrives();
+      await Bun.sleep(4_000);
+      expect(c.contents("commentary").at(-1)).toContain(NORA);
+      expect(happened).toEqual(["dropped"]);
+    });
+
+    test("no reply of hers waits for the reading", async () => {
+      const c = await leftEarly({ judgeHeard: () => new Promise(() => {}) }, "How are you?");
+      await c.arrives();
+      expect(c.contents("commentary").at(-1)).toContain(NORA);
+    });
+  });
 });
 
 /** They ask for something more, and an answer that they were not told is there already. */
@@ -5564,7 +5739,8 @@ test("the log says where a result was settled and when it was closed", async () 
   await exchange(c, 6, "Thanks, I know.");
   await exchange(c, 11, "And now?");
   const { append } = noted.find(({ type }) => type === "unheard.settled")!;
-  const judged = noted.findLast(({ type }) => type === "unheard")!;
+  // Whether they take their leave is read when nothing is open as well.
+  const judged = noted.findLast(({ type, moment }) => type === "unheard" && moment !== "leaving")!;
   expect(judged.results).toMatchObject([
     { append, settledIn: 1, settledAtMs: 6_000, correctsTurn: 0, correctsAtMs: 500 },
   ]);
