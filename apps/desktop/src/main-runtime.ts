@@ -8,16 +8,25 @@ import {
   globalShortcut,
   ipcMain,
   nativeTheme,
+  net,
   Notification,
   powerMonitor,
   protocol,
   screen,
   session,
+  ShareMenu,
   shell,
   systemPreferences,
   type IpcMainInvokeEvent,
 } from "electron";
 import { registerChatAssets } from "./chat-assets.ts";
+import {
+  copyForSharing,
+  isChatMedia,
+  openChatMedia,
+  saveChatMedia,
+  type ChatMedia,
+} from "./chat-media.ts";
 import { createConversationIpc, takenCommand } from "./conversation-ipc.ts";
 import { connectorEventSubscriptionPath } from "./plugin-events-ipc.ts";
 import { handleMediapipeAssetRequest, resolveMediapipeWasmDirs } from "./mediapipe-assets.ts";
@@ -260,6 +269,9 @@ let quitting = false;
 // Pass shell credentials only to the daemon. Chromium and renderer subprocesses inherit the scrubbed environment.
 const launchOpenAiKey = process.env.OPENAI_API_KEY;
 delete process.env.OPENAI_API_KEY;
+
+/** The default session also serves the chat's own files, with the control token. */
+const readMedia = (url: string) => (url.startsWith("data:") ? fetch(url) : net.fetch(url));
 
 protocol.registerSchemesAsPrivileged([
   { scheme: "overseer-asset", privileges: { standard: true, secure: true, stream: true } },
@@ -866,6 +878,33 @@ function createWindow() {
   window.webContents.ipc.handle("github-preview", (event, href) => {
     if (!fromDesktopPage(event)) return null;
     return githubPreview(href);
+  });
+  const handleMedia = (
+    channel: string,
+    failure: string,
+    use: (media: ChatMedia) => Promise<unknown>,
+  ) =>
+    window.webContents.ipc.handle(channel, async (event, media: unknown) => {
+      if (!fromDesktopPage(event) || !isChatMedia(media)) return { failed: failure };
+      try {
+        return { value: await use(media) };
+      } catch (error) {
+        return { failed: `${failure} ${error instanceof Error ? error.message : ""}`.trim() };
+      }
+    });
+  handleMedia("chat-media-save", "Not saved.", async (media) => {
+    await saveChatMedia(readMedia, media, app.getPath("downloads"));
+    return "Saved to Downloads";
+  });
+  handleMedia("chat-media-share", "Not shared.", async (media) => {
+    const file = await copyForSharing(readMedia, media, app.getPath("temp"));
+    new ShareMenu({ filePaths: [file] }).popup({ window });
+    return undefined;
+  });
+  handleMedia("chat-media-read", "Not copied.", async (media) => {
+    const { mime = "", body } = await openChatMedia(readMedia, media);
+    if (!mime.startsWith("image/")) throw new Error("This is not a picture.");
+    return { bytes: await new Response(body).arrayBuffer(), mime };
   });
   window.webContents.ipc.handle("learning-status", (event) =>
     fromDesktopPage(event)
