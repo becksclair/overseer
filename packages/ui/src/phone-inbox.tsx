@@ -106,6 +106,8 @@ export type PhoneInboxItemCardProps = {
   openLink?: (url: string) => void;
   onDraftReply?: DraftWhatsAppReply;
   onLoadAudio?: LoadWhatsAppClip;
+  /** It ran out while it was on the screen. */
+  onExpired?: (() => void) | undefined;
 };
 
 export type PhoneInboxProps = {
@@ -202,6 +204,10 @@ function incomingWhatsApp(item: PhoneInboxItem) {
 
 const canReview = ({ reviewedAt, state }: PhoneInboxItem) =>
   !reviewedAt && (state === "unread" || state === "read");
+
+/** Nothing can be answered in such an entry, also if its question still waits. */
+const isOver = (item: PhoneInboxItem) =>
+  item.state === "expired" || item.state === "dismissed" || isPast(item.expiresAt);
 
 function unreadWhatsAppUpdate(item: PhoneInboxItem) {
   return item.kind === "whatsapp" && item.state === "unread" && !isPast(item.expiresAt);
@@ -346,6 +352,7 @@ export function PhoneInboxItemCard({
   openLink,
   onDraftReply,
   onLoadAudio,
+  onExpired,
 }: PhoneInboxItemCardProps) {
   const isClosedCard = item.state === "acted" && alertedCard(item) !== undefined;
   /** She or a worker of hers wrote it, also if it does not say how a job stands. */
@@ -369,7 +376,13 @@ export function PhoneInboxItemCard({
       setExpired(true);
       return;
     }
-    const timer = setTimeout(() => setExpired(true), Math.max(0, expiresAtMs - Date.now()));
+    const timer = setTimeout(
+      () => {
+        setExpired(true);
+        onExpired?.();
+      },
+      Math.max(0, expiresAtMs - Date.now()),
+    );
     return () => clearTimeout(timer);
   }, [item.expiresAt, item.state]);
 
@@ -897,6 +910,8 @@ export type PhoneInboxDrawerProps = {
   questionOf?: (cardId: string) => InboxQuestion | undefined;
   /** Goes to what waits in the conversation and is not answered here. */
   onShowWaiting?: (() => void) | undefined;
+  /** An entry ran out while it was on the screen. */
+  onExpired?: () => void;
 };
 
 function describeDrawerFailure(failure: unknown, fallback: string): string {
@@ -928,6 +943,7 @@ export function PhoneInboxDrawer({
   onLoadAudio,
   questionOf,
   onShowWaiting,
+  onExpired,
 }: PhoneInboxDrawerProps) {
   const headingId = useId();
   const panelId = useId();
@@ -1266,6 +1282,7 @@ export function PhoneInboxDrawer({
                               onOpenDecisionCard={linked ? onOpenDecisionCard : undefined}
                               onOpenConversation={onOpenConversation}
                               openLink={openLink}
+                              onExpired={onExpired}
                               onAction={async (_, action) => {
                                 const kind = action.kind === "cancel" ? "no" : "other";
                                 const option = linked?.options.find(
@@ -1449,6 +1466,7 @@ export function mountPhoneInbox(
         onDraftReply={chat ? handleDraftReply : undefined}
         onLoadAudio={clips.load}
         questionOf={questionOf}
+        onExpired={render}
         onShowWaiting={
           elsewhere === undefined
             ? undefined
@@ -1618,8 +1636,10 @@ export function mountPhoneInbox(
       await asked.waiting.answer(answers);
     } catch (failure) {
       if (disposed) return;
-      changeForm(cardId, { isBusy: false, error: whyNotSent(failure) });
-      if (!shownQuestions().has(cardId)) chat?.onUntold?.(failure);
+      // Asked again meanwhile, it has nothing to do with what was refused.
+      const isSame = questions.get(cardId)?.waiting.key === asked.waiting.key;
+      if (isSame) changeForm(cardId, { isBusy: false, error: whyNotSent(failure) });
+      if (!isSame || !shownQuestions().has(cardId)) chat?.onUntold?.(failure);
       return;
     }
     await refresh();
@@ -1627,7 +1647,9 @@ export function mountPhoneInbox(
   /** The cards that can be answered in the entries on the screen, or say what was decided. */
   function shownQuestions(): Set<string> {
     if (!state.open || !state.historyOpen || chat?.isOpen() === false) return new Set();
-    const cards = (state.snapshot?.items ?? []).flatMap((item) => alertedCard(item) ?? []);
+    const cards = (state.snapshot?.items ?? []).flatMap((item) =>
+      isOver(item) ? [] : (alertedCard(item) ?? []),
+    );
     return new Set(cards.filter((cardId) => questionOf(cardId)));
   }
   function waitingElsewhere(): string | undefined {

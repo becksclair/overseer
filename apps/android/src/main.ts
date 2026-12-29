@@ -168,6 +168,7 @@ import {
   mountDraftCard,
   mountHistoryPanel,
   mountObjectives,
+  createOwnCards,
   mountOwnerCards,
   mountPhoneCallPanel,
   mountPhoneInbox,
@@ -182,7 +183,6 @@ import {
   parseBtwCommand,
   type HistoryChange,
   type HistoryScope,
-  type OwnCard,
   type PhoneInboxController,
   type PlanChecklistPanelApi,
   type VoiceOrbActivity,
@@ -658,7 +658,7 @@ phoneInboxHost = createAndroidPhoneInboxHost({
         const own = pendingQuestion;
         if (own?.payload.questionId !== cardId) return ownerCards.question(cardId);
         return {
-          key: cardId,
+          key: `own ${cardId} ${ownPrompt.opening()}`,
           question: own.payload,
           notice: ownerCards.notice(),
           answer: (answers) => respondToQuestion(own, answers),
@@ -1738,7 +1738,7 @@ mountProblemReporter({
 
 /** Goes to a card that waits for the owner, of any part of the conversation. */
 function showWaitingCard(cardId: string): boolean {
-  if (!ownCards().includes(cardId) && !ownerCards.focus(cardId)) return false;
+  if (!ownCards.has(cardId) && !ownerCards.focus(cardId)) return false;
   closePanel();
   chatDrawerController.open();
   return true;
@@ -1781,13 +1781,21 @@ function clearTask(taskId?: string) {
     pendingQuestion = undefined;
     question.hidden = true;
   }
-  phoneInbox?.questionsChanged();
+  notePrompt();
   updateComposer();
+}
+
+/** Every change of the question or approval that waits here ends with this. */
+function notePrompt() {
+  ownPrompt.show(
+    pendingQuestion?.payload.questionId ?? pendingApproval?.approvalId,
+    true,
+    pendingQuestion?.eventId,
+  );
 }
 
 function renderQuestion(event: PendingQuestion) {
   chatDrawerController.reveal();
-  pendingQuestion = event;
   ownerCards.own({
     cardId: event.payload.questionId,
     kind: "question",
@@ -1854,15 +1862,17 @@ function showPendingPrompt(
   pendingApproval = undefined;
   approval.hidden = true;
   question.hidden = true;
-  if (event?.type === "TaskQuestion") renderQuestion(event);
-  else if (event?.type === "TaskApprovalRequired" && event.taskId) {
+  if (event?.type === "TaskQuestion") {
+    pendingQuestion = event;
+    renderQuestion(event);
+  } else if (event?.type === "TaskApprovalRequired" && event.taskId) {
     pendingApproval = { approvalId: event.payload.approvalId, taskId: event.taskId };
     ownerCards.own({ cardId: event.payload.approvalId, kind: "approval", card: event.payload });
     approvalPrompt.textContent = event.payload.prompt;
     approval.hidden = false;
     chatDrawerController.reveal();
   }
-  phoneInbox?.questionsChanged();
+  notePrompt();
   updateComposer();
 }
 
@@ -1950,8 +1960,16 @@ const approvalFiles = createApprovalFiles({
   send: sendControl,
   sessionId: () => thread.identity?.sessionId,
 });
+/** What this device's own leg shows, and so what of it waits for the owner. */
+const ownCards = createOwnCards(() => {
+  phoneInbox?.questionsChanged();
+  attention.check();
+});
+/** The question or approval of a job, which has one place in the app. */
+const ownPrompt = ownCards.place(() => showPendingPrompt(null));
 const actionApprovalCard = mountActionApprovalCard(
   $("#action-approval-root"),
+  ownCards,
   async (pending, decision, stillUp) => {
     if (!thread.ready) throw new Error("Not connected right now. Try again in a moment.");
     try {
@@ -1980,16 +1998,14 @@ function receiveActionApproval(raw: unknown) {
     thread.identity.connectionEpoch !== connectionEpoch
   )
     return;
-  if (card?.state === "pending") showsOwn({ cardId: card.approvalId, kind: "action", card });
+  if (card?.state === "pending") ownerCards.own({ cardId: card.approvalId, kind: "action", card });
   // It is told with the device it was decided on.
   const isTold = card?.state === "resolved" && ownerCards.tells(card.approvalId);
   actionApprovalCard.show(isTold ? null : card);
-  attention.check();
-  phoneInbox?.questionsChanged();
   if (card && !isTold) chatDrawerController.reveal();
 }
 
-const draftCard = mountDraftCard($("#draft-card-root"), {
+const draftCard = mountDraftCard($("#draft-card-root"), ownCards, {
   async respond(pending, action, stillUp) {
     if (!thread.ready) throw new Error("Not connected right now. Try again in a moment.");
     try {
@@ -2035,29 +2051,15 @@ function receiveDraftCard(raw: unknown) {
     thread.identity.connectionEpoch !== connectionEpoch
   )
     return;
-  if (draft?.state === "pending") showsOwn({ cardId: draft.draftId, kind: "draft", card: draft });
+  if (draft?.state === "pending")
+    ownerCards.own({ cardId: draft.draftId, kind: "draft", card: draft });
   const isTold = draft?.state === "resolved" && ownerCards.tells(draft.draftId);
   draftCard.show(isTold ? null : draft);
-  attention.check();
-  phoneInbox?.questionsChanged();
   if (draft && !isTold) chatDrawerController.reveal();
 }
 
-/** The last card of this device's own leg in each place. */
-const ownWaiting: { action?: string; draft?: string } = {};
-const ownCards = () =>
-  [
-    $("#action-approval-root").hidden ? undefined : ownWaiting.action,
-    $("#draft-card-root").hidden ? undefined : ownWaiting.draft,
-    pendingQuestion?.payload.questionId,
-    pendingApproval?.approvalId,
-  ].filter((cardId) => cardId !== undefined);
 /** All that waits for the owner on this screen. */
-const waitingCards = () => [...ownCards(), ...ownerCards.shown().cards];
-function showsOwn(card: OwnCard & { kind: keyof typeof ownWaiting }) {
-  ownWaiting[card.kind] = card.cardId;
-  ownerCards.own(card);
-}
+const waitingCards = () => [...ownCards.waiting(), ...ownerCards.shown().cards];
 /** The cards of the owner's other devices, and what they decided there about one of this one. */
 const ownerCards = mountOwnerCards($("#owner-cards-root"), {
   objectives,
@@ -2065,12 +2067,7 @@ const ownerCards = mountOwnerCards($("#owner-cards-root"), {
   files: approvalFiles,
   send: sendControl,
   onNew: () => chatDrawerController.reveal(),
-  onDecidedElsewhere(cardId) {
-    if (ownWaiting.action === cardId) actionApprovalCard.show(null);
-    if (ownWaiting.draft === cardId) draftCard.show(null);
-    if ([pendingQuestion?.payload.questionId, pendingApproval?.approvalId].includes(cardId))
-      showPendingPrompt(null);
-  },
+  onDecidedElsewhere: ownCards.remove,
   onLateAnswer: (commandId) => void commands.accept(commandId, false, undefined),
   onUntold: showError,
   onChange() {

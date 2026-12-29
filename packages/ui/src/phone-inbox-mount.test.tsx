@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, mock, test } from "bun:test";
+import { afterAll, describe, expect, jest, mock, test } from "bun:test";
 import {
   cardItemKey,
   inboxQuestionLink,
@@ -10,7 +10,7 @@ import {
   type PhoneInboxSnapshot,
 } from "@overseer/protocol";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { PhoneInboxDrawerProps } from "./phone-inbox.tsx";
+import type { PhoneInboxDrawerProps, PhoneInboxItemCardProps } from "./phone-inbox.tsx";
 import type { WaitingQuestion } from "./prompt-cards.tsx";
 import {
   elementTree,
@@ -26,7 +26,7 @@ const mountScreen = () =>
   mountComponent(PhoneInboxDrawer, lastDrawerProps(), { nested: true, whole: [ChatMarkdown] });
 
 // Imported after the mock is registered so mountPhoneInbox picks up the fake root.
-const { PhoneInboxDrawer, mountPhoneInbox } = await import("./phone-inbox.tsx");
+const { PhoneInboxDrawer, PhoneInboxItemCard, mountPhoneInbox } = await import("./phone-inbox.tsx");
 const { ChatMarkdown } = await import("./chat/timeline.tsx");
 
 afterAll(() => {
@@ -805,6 +805,78 @@ describe("mountPhoneInbox controller", () => {
     expect(it.look()).toContain(waits);
     lastDrawerProps().onToggleHistory();
     expect(it.look()).not.toContain(waits);
+    controller.dispose();
+  });
+
+  test.each([
+    ["was dismissed", { state: "dismissed" }],
+    ["ran out", { state: "expired" }],
+    ["is past its time", { expiresAt: "2020-01-01T00:00:00Z" }],
+  ] as const)("a question still waits behind the inbox if its entry %s", async (_, over) => {
+    const { app, controller, item, harness, sends, ...it } = await questionInbox();
+    it.type("Black, matt");
+    it.send();
+    harness.setSnapshot(makeSnapshot({ items: [{ ...item, ...over }], pendingDecisions: [] }));
+    await controller.refresh();
+    expect(it.look()).toContain("The question still waits in your conversation.");
+    expect(it.look()).toContain("Something waits for your answer in the conversation.");
+    lastDrawerProps().onShowWaiting!();
+    expect(app.showCard.mock.calls).toEqual([["finish"]]);
+
+    // An entry that is over has no place for the refusal either.
+    await it.reopens();
+    const refusal = new Error("The answer was refused.");
+    sends[0]!.reply.reject(refusal);
+    await settle();
+    expect(it.look()).not.toContain("The answer was refused.");
+    expect(app.onUntold.mock.calls).toEqual([[refusal]]);
+    controller.dispose();
+  });
+
+  test("the open inbox hears that an entry ran out", async () => {
+    const { controller, item, harness, ...it } = await questionInbox();
+    const waits = "Something waits for your answer in the conversation.";
+    const hour = 60 * 60_000;
+    const expiresAt = new Date(Date.now() + hour).toISOString();
+    harness.setSnapshot(makeSnapshot({ items: [{ ...item, expiresAt }], pendingDecisions: [] }));
+    await controller.refresh();
+    expect(it.look()).not.toContain(waits);
+    const drawer = mountComponent(PhoneInboxDrawer, lastDrawerProps()).tree();
+    const { props } = [...elementTree(drawer)].find(({ type }) => type === PhoneInboxItemCard)!;
+    jest.useFakeTimers({ now: Date.now() });
+    try {
+      mountComponent(PhoneInboxItemCard, props as PhoneInboxItemCardProps, {
+        effects: true,
+      });
+      jest.advanceTimersByTime(hour);
+      expect(it.look()).toContain(waits);
+    } finally {
+      jest.useRealTimers();
+      controller.dispose();
+    }
+  });
+
+  test("a late refusal belongs to the question as it was asked then", async () => {
+    const { ask, app, controller, sends, ...it } = await questionInbox();
+    it.type("Black, matt");
+    it.send();
+    app.waiting = { ...ask, key: "finish 1" };
+    controller.questionsChanged();
+    it.send();
+    expect(sends).toHaveLength(2);
+    const refusal = new Error("That question was over.");
+    sends[0]!.reply.reject(refusal);
+    await settle();
+    // The answer to the new one is still on its way.
+    expect(it.find(({ props }) => props.type === "submit").props.disabled).toBe(true);
+    expect(it.look()).not.toContain("That question was over.");
+    expect(app.onUntold.mock.calls).toEqual([[refusal]]);
+    it.send();
+    expect(sends).toHaveLength(2);
+    sends[1]!.reply.reject(new Error("This one was refused."));
+    await settle();
+    expect(it.look()).toContain("This one was refused.");
+    expect(app.onUntold).toHaveBeenCalledTimes(1);
     controller.dispose();
   });
 

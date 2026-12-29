@@ -114,6 +114,7 @@ import {
   mountDraftCard,
   type StillUp,
   mountObjectives,
+  createOwnCards,
   mountOwnerCards,
   type OwnCard,
   mountHistoryPanel,
@@ -280,15 +281,21 @@ const approvalFiles = createApprovalFiles({
   send: (message) => window.overseer.control.send(message),
   sessionId: () => identity?.sessionId,
 });
+/** What this computer's own leg shows, and so what of it waits for the owner. */
+const ownCards = createOwnCards(() => {
+  phoneInbox.questionsChanged();
+  attention.check();
+});
 const actionApprovalCard = mountActionApprovalCard(
   actionApprovalRoot,
+  ownCards,
   respondToApproval,
   approvalFiles,
 );
 const reminderPauseRoot = element<HTMLElement>("#reminder-pause-root");
-const reminderPauseCard = mountReminderPauseCard(reminderPauseRoot, respondToApproval);
+const reminderPauseCard = mountReminderPauseCard(reminderPauseRoot, ownCards, respondToApproval);
 const reminderCreateRoot = element<HTMLElement>("#reminder-create-root");
-const reminderCreateCard = mountReminderCreateCard(reminderCreateRoot, respondToApproval);
+const reminderCreateCard = mountReminderCreateCard(reminderCreateRoot, ownCards, respondToApproval);
 /** A daemon approval's receipt subject, by ID prefix, and what to say when it can't be verified. */
 const DAEMON_LOOKUP_COPY = [
   [
@@ -308,38 +315,31 @@ const DAEMON_LOOKUP_COPY = [
   ],
 ] as const;
 const reminderMoveRoot = element<HTMLElement>("#reminder-move-root");
-const reminderMoveCard = mountReminderMoveCard(reminderMoveRoot, respondToApproval);
+const reminderMoveCard = mountReminderMoveCard(reminderMoveRoot, ownCards, respondToApproval);
 /** The cards of the owner's other devices, and what they decided there about one of this one. */
 const ownerCardsRoot = element<HTMLElement>("#owner-cards-root");
-/** The last card of this computer's own leg in each place. */
-const ownCards = new Map<HTMLElement, { cardId: string; hide(): void }>();
-/** Shows one, unless it is on the screen already what another device decided about it. */
+/**
+ * Shows a card of this computer's own leg, unless it is on the screen already what another device
+ * decided about it. `own` is what the other cards have to know of it.
+ */
 function showOwnCard<Card extends { state: string }>(
-  root: HTMLElement,
   place: { show(card: Card | null): void },
   card: Card | null,
   own: OwnCard | null,
 ) {
-  if (own && card?.state === "pending") {
-    ownCards.set(root, { cardId: own.cardId, hide: () => place.show(null) });
-    ownerCards.own(own);
-  }
+  if (own && card?.state === "pending") ownerCards.own(own);
   const isTold = !!own && card?.state === "resolved" && ownerCards.tells(own.cardId);
   place.show(isTold ? null : card);
-  attention.check();
-  phoneInbox.questionsChanged();
   if (card && !isTold) setChatDrawer(true);
   reportDesktopIdleState();
 }
-/** The cards that wait on this screen, as far as the owner can see them. */
-const cardsInView = () => [
-  ...Array.from(ownCards).flatMap(([root, { cardId }]) => (root.hidden ? [] : cardId)),
-  ...[pendingQuestion?.questionId, pendingApproval?.approvalId].filter((id) => id !== undefined),
-  ...ownerCards.shown().cards,
-];
+/** The question or approval of a job, which has one place in the app. */
+const ownPrompt = ownCards.place(() => showPrompt(undefined));
+/** All that waits for the owner on this screen. */
+const waitingCards = () => [...ownCards.waiting(), ...ownerCards.shown().cards];
 /** Goes to a card that waits for the owner, of any part of the conversation. */
 function showWaitingCard(cardId: string): boolean {
-  if (!ownerCards.focus(cardId) && !cardsInView().includes(cardId)) return false;
+  if (!ownerCards.focus(cardId) && !ownCards.has(cardId)) return false;
   setChatDrawer(true);
   return true;
 }
@@ -357,11 +357,7 @@ const ownerCards = mountOwnerCards(ownerCardsRoot, {
   files: approvalFiles,
   send: (message) => window.overseer.control.send(message),
   onNew: () => setChatDrawer(true),
-  onDecidedElsewhere(cardId) {
-    for (const own of ownCards.values()) if (own.cardId === cardId) own.hide();
-    if ([pendingQuestion?.questionId, pendingApproval?.approvalId].includes(cardId))
-      showPrompt(undefined);
-  },
+  onDecidedElsewhere: ownCards.remove,
   onUntold: showError,
   onChange() {
     conversation.cards(ownerCards.shown());
@@ -371,7 +367,7 @@ const ownerCards = mountOwnerCards(ownerCardsRoot, {
   },
 });
 const draftCardRoot = element<HTMLElement>("#draft-card-root");
-const draftCard = mountDraftCard(draftCardRoot, {
+const draftCard = mountDraftCard(draftCardRoot, ownCards, {
   async respond(pending, action, stillUp) {
     try {
       await sendCommand(
@@ -685,14 +681,14 @@ const phoneInbox = mountPhoneInbox(element("#phone-inbox-root"), desktopPhoneInb
     const own = pendingQuestion;
     if (own?.questionId !== cardId) return ownerCards.question(cardId);
     return {
-      key: cardId,
+      key: `own ${cardId} ${ownPrompt.opening()}`,
       question: own,
       notice: ownerCards.notice(),
       answer: (answers) => respondToQuestion(own, answers),
     };
   },
   decisionOf: ownerCards.decisionOf,
-  waitingCards: cardsInView,
+  waitingCards,
   showCard: showWaitingCard,
   onUntold: showError,
   onSnapshot: showOutsideCalls(
@@ -1658,7 +1654,7 @@ const seenReporter = createSeenReporter({
 });
 const attention = createAttentionReporter({
   isHere: isAtComputer,
-  cards: () => (isChatInView() ? cardsInView() : []),
+  cards: () => (isChatInView() ? waitingCards() : []),
   send: (message) => window.overseer.control.send(message),
 });
 function checkView() {
@@ -2974,7 +2970,6 @@ function showPrompt(event: OpenPrompt | undefined) {
     ownerCards.own(own);
     setChatDrawer(true);
   }
-  attention.check();
   if (pendingApproval && event) approvalPrompt.textContent = event.payload.prompt;
   approval.dataset.visible = String(!!pendingApproval);
   renderQuestion();
@@ -2983,7 +2978,7 @@ function showPrompt(event: OpenPrompt | undefined) {
 function renderQuestion() {
   questionFields.replaceChildren();
   questionSubmit.disabled = questionSubmitting;
-  phoneInbox.questionsChanged();
+  ownPrompt.show(pendingQuestion?.questionId ?? pendingApproval?.approvalId, true);
   if (!pendingQuestion) {
     questionForm.dataset.visible = "false";
     return;
@@ -3243,7 +3238,7 @@ function receiveActionApproval(message: ActionApprovalControlMessage) {
   const { sessionId, connectionEpoch, approval: card } = message;
   if (identity?.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
   const own = card && { cardId: card.approvalId, kind: "action" as const, card };
-  showOwnCard(actionApprovalRoot, actionApprovalCard, card, own);
+  showOwnCard(actionApprovalCard, card, own);
 }
 
 function receiveDraftCard(message: DraftCardControlMessage) {
@@ -3255,7 +3250,7 @@ function receiveDraftCard(message: DraftCardControlMessage) {
   const { sessionId, connectionEpoch, draft } = message;
   if (identity.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
   const own = draft && { cardId: draft.draftId, kind: "draft" as const, card: draft };
-  showOwnCard(draftCardRoot, draftCard, draft, own);
+  showOwnCard(draftCard, draft, own);
 }
 
 function receiveReminderCreate(message: ReminderCreateControlMessage) {
@@ -3271,7 +3266,7 @@ function receiveReminderCreate(message: ReminderCreateControlMessage) {
     kind: "reminder.create" as const,
     card: create,
   };
-  showOwnCard(reminderCreateRoot, reminderCreateCard, create, own);
+  showOwnCard(reminderCreateCard, create, own);
 }
 
 function receiveReminderMove(message: ReminderMoveControlMessage) {
@@ -3282,9 +3277,7 @@ function receiveReminderMove(message: ReminderMoveControlMessage) {
   }
   const { sessionId, connectionEpoch, move } = message;
   if (identity.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
-  reminderMoveCard.show(move);
-  if (move) setChatDrawer(true);
-  reportDesktopIdleState();
+  showOwnCard(reminderMoveCard, move, null);
 }
 
 function receiveReminderPause(message: ReminderPauseControlMessage) {
@@ -3295,9 +3288,7 @@ function receiveReminderPause(message: ReminderPauseControlMessage) {
   }
   const { sessionId, connectionEpoch, pause } = message;
   if (identity.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
-  reminderPauseCard.show(pause);
-  if (pause) setChatDrawer(true);
-  reportDesktopIdleState();
+  showOwnCard(reminderPauseCard, pause, null);
 }
 
 window.overseer.control.onMessage((raw) => {

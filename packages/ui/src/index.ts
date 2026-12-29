@@ -71,7 +71,7 @@ export { mountProblemReporter } from "./problem-reporter";
 
 export { mountReminderStrip } from "./reminder-strip";
 export { mountActionApprovalCard } from "./action-approval-card";
-export type { StillUp } from "./answered-card";
+export { createOwnCards, type OwnCards, type StillUp } from "./own-cards";
 export { createApprovalFiles } from "./approval-files";
 export { mountOwnerCards, type OwnCard } from "./owner-cards";
 export { mountDraftCard, type DraftCardActions } from "./draft-card";
