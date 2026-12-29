@@ -22,6 +22,8 @@ import {
 
 const roots = recordRoots();
 const lastDrawerProps = () => roots.lastElement().props as PhoneInboxDrawerProps;
+const mountScreen = () =>
+  mountComponent(PhoneInboxDrawer, lastDrawerProps(), { nested: true, whole: [ChatMarkdown] });
 
 // Imported after the mock is registered so mountPhoneInbox picks up the fake root.
 const { PhoneInboxDrawer, mountPhoneInbox } = await import("./phone-inbox.tsx");
@@ -260,6 +262,105 @@ describe("PhoneInboxDrawer rendering", () => {
     expect(html).toContain('aria-label="Phone inbox, 120 unread, 1 pending decision"');
   });
 });
+
+/** An inbox with one question, as an app has it. */
+async function questionInbox() {
+  roots.reset();
+  const item = makeItem({
+    kind: "job_result",
+    sessionId: "s1",
+    title: "Order the desk lamp",
+    summary: "Which finish?\n• Brass\n• Steel",
+    job: { status: "needs_decision" },
+    dedupeKey: cardItemKey({ taskId: "task", cardId: "finish" }),
+  });
+  const harness = createMountHarness(makeSnapshot({ items: [item], pendingDecisions: [] }));
+  const sends: { answers: string[][]; reply: ReturnType<typeof Promise.withResolvers<void>> }[] =
+    [];
+  const ask: WaitingQuestion = {
+    key: "finish 0",
+    question: {
+      questionId: "finish",
+      prompt: "Which finish?",
+      questions: [
+        {
+          header: "Finish",
+          question: "Which finish?",
+          options: [
+            { label: "Brass", description: "Warm" },
+            { label: "Steel", description: "" },
+          ],
+        },
+      ],
+    },
+    answer(answers) {
+      const reply = Promise.withResolvers<void>();
+      sends.push({ answers, reply });
+      return reply.promise;
+    },
+  };
+  /** What the app knows of it. */
+  const app = {
+    waiting: ask as WaitingQuestion | undefined,
+    decision: undefined as string | undefined,
+    cards: ["finish"],
+    onUntold: mock<(error: unknown) => void>(() => {}),
+    showCard: mock<(cardId: string) => void>(() => {}),
+  };
+  const controller = mountPhoneInbox({} as HTMLElement, harness.api, {
+    isOpen: () => true,
+    open() {},
+    input: {} as HTMLTextAreaElement,
+    hasAttachments: () => false,
+    openConversation() {},
+    waitingQuestion: (cardId) => (cardId === "finish" ? app.waiting : undefined),
+    decisionOf: () => app.decision,
+    waitingCards: () => app.cards,
+    showCard: app.showCard,
+    onUntold: app.onUntold,
+  });
+  await settle();
+  controller.open({ itemId: "item-1" });
+  await settle();
+  let screen = mountScreen();
+  const look = () => {
+    screen.setProps(lastDrawerProps());
+    return screen.markup();
+  };
+  const find = (matches: (element: RenderedElement) => boolean) => {
+    look();
+    return [...elementTree(screen.tree())].find(matches)!;
+  };
+  return {
+    item,
+    harness,
+    ask,
+    app,
+    controller,
+    sends,
+    look,
+    find,
+    type: (value: string) =>
+      screen.fire(
+        find(({ props }) => props["aria-label"] === "Other answer"),
+        "onChange",
+        { target: { value } },
+      ),
+    send: () =>
+      screen.fire(
+        find(({ type }) => type === "form"),
+        "onSubmit",
+        { preventDefault() {} },
+      ),
+    /** The entry goes away with the inbox, and all that React kept of it. */
+    async reopens() {
+      controller.close();
+      screen = mountScreen();
+      controller.open({ itemId: "item-1" });
+      await settle();
+    },
+  };
+}
 
 describe("mountPhoneInbox controller", () => {
   test("arrivals survive closing chat and Reply only prefills an empty, local composer", async () => {
@@ -553,107 +654,6 @@ describe("mountPhoneInbox controller", () => {
     expect(harness.review.mock.calls.at(-1)).toEqual(shown[0]!);
     controller.dispose();
   });
-
-  /** An inbox with one question, as an app has it. */
-  async function questionInbox() {
-    roots.reset();
-    const item = makeItem({
-      kind: "job_result",
-      sessionId: "s1",
-      title: "Order the desk lamp",
-      summary: "Which finish?\n• Brass\n• Steel",
-      job: { status: "needs_decision" },
-      dedupeKey: cardItemKey({ taskId: "task", cardId: "finish" }),
-    });
-    const harness = createMountHarness(makeSnapshot({ items: [item], pendingDecisions: [] }));
-    const sends: { answers: string[][]; reply: ReturnType<typeof Promise.withResolvers<void>> }[] =
-      [];
-    const ask: WaitingQuestion = {
-      key: "finish 0",
-      question: {
-        questionId: "finish",
-        prompt: "Which finish?",
-        questions: [
-          {
-            header: "Finish",
-            question: "Which finish?",
-            options: [
-              { label: "Brass", description: "Warm" },
-              { label: "Steel", description: "" },
-            ],
-          },
-        ],
-      },
-      answer(answers) {
-        const reply = Promise.withResolvers<void>();
-        sends.push({ answers, reply });
-        return reply.promise;
-      },
-    };
-    /** What the app knows of it. */
-    const app = {
-      waiting: ask as WaitingQuestion | undefined,
-      decision: undefined as string | undefined,
-      cards: ["finish"],
-      onUntold: mock((_: unknown) => {}),
-      showCard: mock((_: string) => {}),
-    };
-    const controller = mountPhoneInbox({} as HTMLElement, harness.api, {
-      isOpen: () => true,
-      open() {},
-      input: {} as HTMLTextAreaElement,
-      hasAttachments: () => false,
-      openConversation() {},
-      waitingQuestion: (cardId) => (cardId === "finish" ? app.waiting : undefined),
-      decisionOf: () => app.decision,
-      waitingCards: () => app.cards,
-      showCard: app.showCard,
-      onUntold: app.onUntold,
-    });
-    await settle();
-    controller.open({ itemId: "item-1" });
-    await settle();
-    const mountScreen = () =>
-      mountComponent(PhoneInboxDrawer, lastDrawerProps(), { nested: true, whole: [ChatMarkdown] });
-    let screen = mountScreen();
-    const look = () => {
-      screen.setProps(lastDrawerProps());
-      return screen.markup();
-    };
-    const find = (matches: (element: RenderedElement) => boolean) => {
-      look();
-      return [...elementTree(screen.tree())].find(matches)!;
-    };
-    return {
-      item,
-      harness,
-      ask,
-      app,
-      controller,
-      sends,
-      look,
-      find,
-      type: (value: string) =>
-        screen.fire(
-          find(({ props }) => props["aria-label"] === "Other answer"),
-          "onChange",
-          { target: { value } },
-        ),
-      send: () =>
-        screen.fire(
-          find(({ type }) => type === "form"),
-          "onSubmit",
-          { preventDefault() {} },
-        ),
-      /** The entry goes away with the inbox, and all that React kept of it. */
-      async reopens() {
-        controller.close();
-        screen = mountScreen();
-        controller.open({ itemId: "item-1" });
-        await settle();
-      },
-    };
-  }
 
   test("an open question is answered in its entry", async () => {
     const { item, harness, ask, app, controller, sends, ...it } = await questionInbox();
