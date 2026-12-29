@@ -21,10 +21,13 @@ export function italianConstraints(
   const nameRule = officialBusiness
     ? 'Solo se serve ed è autorizzato, la cliente è "Rebecca Clari" (pratica ufficiale). Mai soprannomi privati con altri.'
     : 'Solo se serve ed è autorizzato, la cliente è "Rebecca" o "Rebecca Clair" ("Rebecca Clari" unicamente per uffici pubblici, sanità, atti legali o contratti formali). Mai soprannomi privati con altri.';
+  const contactRule =
+    "Se per questa prenotazione o questo ordine ti chiedono un telefono o un'email, dai quelli della cliente. Sono nella nota che legge `read_personal_reference`: falli cercare invece di negarli o inventarli. Ci vuole un attimo, e ti aspettano.";
   if (options.checkStatusFirst || options.mandate?.action === "status")
     return [
       "PRIMA CHIEDI A CHE PUNTO È: NIENTE ORDINI DOPPI. Solo informazioni sullo stato. Non fare né cambiare ordini, prenotazioni o impegni, nemmeno se non trovano quello di prima.",
       nameRule,
+      contactRule,
       enquiryLimits,
       justNoted,
     ];
@@ -37,6 +40,7 @@ export function italianConstraints(
         ]
       : []),
     nameRule,
+    contactRule,
     // Limits that the owner set are checked against every charge, the ordinary ones too.
     ...(limits.length
       ? limits
