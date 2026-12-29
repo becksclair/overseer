@@ -1830,13 +1830,21 @@ const labelled = (label: string, value: string | undefined) => value && `${label
 const openPoints = ({ openQuestion, remark, unsureCodes }: OutboundCallOutcome) =>
   [openQuestion, remark, unsureCodes].filter((point) => point !== undefined);
 
+/** The same beside the notes. Notes that quote the call have its codes already. */
+const openBesideNotes = (outcome: OutboundCallOutcome) =>
+  openPoints(outcome.isWritten ? outcome : { ...outcome, unsureCodes: undefined });
+
+/** What a call that only asked something came to. */
+export const formatAnswer = (outcome: OutboundCallOutcome) =>
+  [`${outcome.venueName} — ${outcome.notes}`, ...openBesideNotes(outcome)].join("\n");
+
 function formatOwnerSummaryMessage(
   outcome: OutboundCallOutcome,
   locale: VoiceLocale | undefined,
   options?: { isCallback?: boolean },
 ): string {
   if (!options?.isCallback && outcome.status === "confirmed" && outcome.informationOnly) {
-    return withUnsaid(`${outcome.venueName} — ${outcome.notes}`, outcome);
+    return withUnsaid(formatAnswer(outcome), outcome);
   }
   const text = errandTexts(locale).report;
   const heading = options?.isCallback ? text.callback : text.summary;
@@ -1855,10 +1863,7 @@ function formatOwnerSummaryMessage(
     options?.isCallback && labelled(text.details, summary),
     labelled(text.callbackWindow, outcome.callbackWindowText),
     calendarNews(outcome, locale),
-    // Notes that quote the call have its codes already.
-    ...openPoints(outcome.isWritten ? outcome : { ...outcome, unsureCodes: undefined }).map(
-      (point) => labelled(text.open, point),
-    ),
+    ...openBesideNotes(outcome).map((point) => labelled(text.open, point)),
     labelled(text.notes, outcome.notes),
   ];
   return withUnsaid(

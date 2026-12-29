@@ -102,6 +102,7 @@ import {
   type ActivePhoneCallRuntimeRecord,
 } from "./phone-line-live-routes.ts";
 import {
+  formatAnswer,
   inferLanguageFromPhoneNumber,
   OutboundErrandOrchestrator,
   type OutboundErrandOrchestratorOptions,
@@ -14069,7 +14070,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ) {
             nudgeOwner(id, conn, {
               key: "phone-errand:" + errandId,
-              content: outcome.venueName + " — " + outcome.notes,
+              content: formatAnswer(outcome),
               sources: from("phone"),
             });
           }

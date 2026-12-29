@@ -657,35 +657,42 @@ test("whoever sums a call up has what the review, the calendar and an earlier ca
   expect(report.split(outcome.codesToCheck)).toHaveLength(2);
 });
 
-test("codes that cannot be relied on are told, whether or not the summary has them", async () => {
-  const { language, lines } = calls[0];
-  const said = "The code is K7M2. No, sorry, not Z4910, forget that one.";
-  const call = await bookingCall({
-    language,
-    ownerLocale: "en",
-    lines: [...lines.slice(0, 2), `${lines[2]} ${said}`],
-    review: {
-      ...confirmed,
-      evidence: 2,
-      codes: [
-        { code: "K7M2", sure: false },
-        { code: "Z4910", sure: false, corrected: true },
-      ],
-    },
-    mandate: eyeTest,
-    reading: atFive,
-    summary: "Your eye test is booked.",
-  });
-  const report = await call.hangUp();
-  const { codesToCheck, codesTakenBack } = errandTexts("en").outcome;
-  const codes = `${codesToCheck}: K7M2. ${codesTakenBack}: Z4910.`;
-  const [item] = call.ledger.phoneErrands.listInboxItems({ nowIso: now });
-  for (const text of [report, item!.summary]) {
-    expect(text).toContain("Your eye test is booked.");
-    expect(text.split(codes)).toHaveLength(2);
-  }
-  expect(item!.openItems).toEqual([codes]);
-});
+test.each([
+  { mandate: eyeTest, verdict: "agreed", commitment: "made" },
+  // A call that only asked something is reported in another form.
+  { mandate: { action: "information" }, verdict: "answered", commitment: "none" },
+] as const)(
+  "codes that cannot be relied on are told beside the summary: $verdict",
+  async ({ mandate, ...review }) => {
+    const { language, lines } = calls[0];
+    const said = "The code is K7M2. No, sorry, not Z4910, forget that one.";
+    const call = await bookingCall({
+      language,
+      ownerLocale: "en",
+      lines: [...lines.slice(0, 2), `${lines[2]} ${said}`],
+      review: {
+        ...review,
+        evidence: 2,
+        codes: [
+          { code: "K7M2", sure: false },
+          { code: "Z4910", sure: false, corrected: true },
+        ],
+      },
+      mandate,
+      reading: atFive,
+      summary: "The eye test is on Thursday.",
+    });
+    const report = await call.hangUp();
+    const { codesToCheck, codesTakenBack } = errandTexts("en").outcome;
+    const codes = `${codesToCheck}: K7M2. ${codesTakenBack}: Z4910.`;
+    const [item] = call.ledger.phoneErrands.listInboxItems({ nowIso: now });
+    for (const text of [report, item!.summary]) {
+      expect(text).toContain("The eye test is on Thursday.");
+      expect(text.split(codes)).toHaveLength(2);
+    }
+    expect(item!.openItems).toEqual([codes]);
+  },
+);
 
 test("whoever sums a call up knows whether somebody is still to look at the calendar", async () => {
   const { looking, unseen } = errandTexts("en").calendar;
