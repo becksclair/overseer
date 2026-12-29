@@ -12,6 +12,7 @@ import {
   PersonaRegistry,
   applyPublicPersonaSurname,
   isPublicPersona,
+  kateOnCallPrompt,
   kateTextPrompt,
   loadBundledPersonas,
   loadPersonaPackage,
@@ -124,6 +125,23 @@ describe("persona packages", () => {
     expect(shared.length).toBeGreaterThan(10);
     expect(text).toStartWith(live.slice(0, live.indexOf("\n")));
     expect(text).not.toMatch(/\{\{|How you sound|hands are full|on the call\b|hum a few notes/u);
+  });
+
+  test("Kate at work on a call is the same person too, in the language of the call", () => {
+    const { live } = loadBundledPersonas().get("sky").raw;
+    for (const language of ["en", "es-ES"] as const) {
+      const text = kateOnCallPrompt(language);
+      const inChat = kateTextPrompt().split("\n\n");
+      const [ofHers, ofTheCall] = [true, false].map((shared) =>
+        text.split("\n\n").filter((part) => inChat.includes(part) === shared),
+      );
+      expect(text).toStartWith(live.slice(0, live.indexOf("\n")));
+      expect(ofHers!.length).toBeGreaterThan(10);
+      // The place, the way to write for it, and the language.
+      expect(ofTheCall).toHaveLength(3);
+      expect(text).not.toMatch(/\{\{|Markdown included|hum a few notes/u);
+      expect(text.includes("write in Spanish")).toBe(language === "es-ES");
+    }
   });
 
   test("loads the selectable Base, Kate, Marta, and public phone packages with distinct hashes", () => {
