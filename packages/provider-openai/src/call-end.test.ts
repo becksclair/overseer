@@ -302,3 +302,23 @@ test.each([
     expect(isTold).toBe(isHeard);
   },
 );
+
+test.each([
+  ["of other work does not end", true, 10_500],
+  ["of the work that they wait for ends", false, undefined],
+])("a question %s the wait for the result", async (_, isElsewhere, closesAt) => {
+  const call = await leaving({ waitForResult: true });
+  call.arm();
+  await call.until(1_000);
+  await call.gateway.sendFunctionOutput({
+    ...call.target,
+    providerCallId: "work",
+    output: { status: "question", prompt: "Which colour?", isParked: true },
+    isElsewhere,
+  });
+  await call.until(9_000);
+  expect(call.closedAt() !== undefined).toBe(!isElsewhere);
+  if (closesAt === undefined) return;
+  await call.until(20_000);
+  expect(call.closedAt()).toBeGreaterThanOrEqual(closesAt);
+});

@@ -41,6 +41,7 @@ type Other =
   | "isCallActive"
   | "isPrivateHandoff"
   | "lastHiddenReply"
+  | "leaveWork"
   | "noteVideoTransmitting"
   | "offerAndroidScreen"
   | "ownerSpeech"
