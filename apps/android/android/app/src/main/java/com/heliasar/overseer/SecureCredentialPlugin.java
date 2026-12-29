@@ -1293,7 +1293,7 @@ public class SecureCredentialPlugin extends Plugin {
                 call.getData().put("photos", lacks).put("files", lacks);
                 requestPhotos(call);
             } else if (call.getBoolean("offer", false) && !activity.phoneActions.permissionDialog
-                    && PhoneMedia.offer(activity)) {
+                    && (lacksPhotos() || lacksFiles()) && PhoneMedia.offer(activity)) {
                 offerFiles(activity, call);
             } else resolveFiles(call);
         });

@@ -3,6 +3,9 @@ package com.heliasar.overseer;
 import static org.junit.Assert.*;
 
 import android.provider.MediaStore.Files.FileColumns;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import org.junit.Test;
@@ -84,5 +87,33 @@ public class PhoneMediaTest {
         assertTrue(PhoneMedia.isText("Hola, Inés".getBytes(StandardCharsets.UTF_8)));
         assertTrue(PhoneMedia.isText(new byte[] {(byte) 0xff, (byte) 0xfe, 'a', 0}));
         assertFalse(PhoneMedia.isText(new byte[] {'P', 'K', 3, 4, 0, 0}));
+    }
+
+    @Test
+    public void aTimeThatNoCalendarHasIsUnknown() {
+        long photo = 1_770_000_000_000L;
+        assertEquals((Long) photo, PhoneMedia.taken(photo));
+        assertEquals("a scan from before 1970", (Long) (-photo / 10), PhoneMedia.taken(-photo / 10));
+        for (long none : new long[] {0, Long.MIN_VALUE, Long.MAX_VALUE, photo * 1_000}) assertNull(PhoneMedia.taken(none));
+        assertEquals((Long) photo, PhoneMedia.added(photo / 1_000));
+        assertEquals("written in milliseconds", (Long) photo, PhoneMedia.added(photo));
+        for (long none : new long[] {0, -5, Long.MIN_VALUE, Long.MAX_VALUE}) assertNull(PhoneMedia.added(none));
+
+        assertEquals(photo, PhoneMedia.at(false, photo, 5));
+        assertEquals("added stands in", 5_000, PhoneMedia.at(false, Long.MAX_VALUE, 5));
+        assertEquals(5_000, PhoneMedia.at(true, photo, 5));
+        assertEquals("last", 0, PhoneMedia.at(true, photo, -5));
+    }
+
+    @Test
+    public void onlyAsManyBytesAsWereSentAreTheFile() throws IOException {
+        byte[] sent = {1, 2, 3};
+        assertArrayEquals(sent, new PhoneMedia.Exactly(new ByteArrayInputStream(sent), 3).readAllBytes());
+        for (int other : new int[] {0, 2, 4}) {
+            var bytes = new PhoneMedia.Exactly(new ByteArrayInputStream(sent), other);
+            assertThrows(IOException.class, () -> bytes.transferTo(OutputStream.nullOutputStream()));
+        }
+        var single = new PhoneMedia.Exactly(new ByteArrayInputStream(sent), 4);
+        assertThrows(IOException.class, () -> { while (single.read() >= 0); });
     }
 }

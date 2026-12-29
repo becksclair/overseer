@@ -141,6 +141,7 @@ import {
   type PhoneFiles,
   type SaveToPhone,
 } from "./phone-files.ts";
+import { MAX_FILE_BYTES } from "./worker-files.ts";
 import {
   phoneAccess,
   phoneTextsTool,
@@ -1254,6 +1255,8 @@ const errorCode = (error: unknown) =>
 
 const OPENAI_CALL_BODY_MAX_BYTES = 1_100_000;
 const CALL_LATENCY_BODY_MAX_BYTES = 16 * 1024;
+/** A page of files is some 16,000 characters, or one file with a long name. */
+const PHONE_FILES_ANSWER_MAX_BYTES = 256 * 1024;
 /** A 640 by 360 JPEG is about 60 KB. The grayscale copy is a quarter of that size each way. */
 const MAX_CAMERA_FRAME_BYTES = 2 * 1024 * 1024;
 const MAX_LUMA_BYTES = 256 * 1024;
@@ -4953,7 +4956,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const { phoneFiles } = options;
         const part = filesMatch[1];
         if (!part && request.method === "PUT") {
-          const update = filesUpdate.safeParse(await request.json().catch(() => undefined));
+          const update = filesUpdate.safeParse(
+            await readBoundedRequestBody(request, 1024)
+              .then(JSON.parse)
+              .catch(() => undefined),
+          );
           if (!update.success) return errorResponse("invalid_request", "Invalid access", 400);
           const asked = phoneFiles.accept(deviceId, update.data);
           return asked
@@ -4961,8 +4968,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
             : errorResponse("forbidden", "Active Android device authorization required", 403);
         }
         if (part === "answer" && request.method === "POST") {
-          const answer = filesAnswer.safeParse(await request.json().catch(() => undefined));
-          if (!answer.success) return errorResponse("invalid_request", "Invalid files", 400);
+          const body: unknown = await readBoundedRequestBody(request, PHONE_FILES_ANSWER_MAX_BYTES)
+            .then(JSON.parse)
+            .catch(() => undefined);
+          const answer = filesAnswer.safeParse(body);
+          if (!answer.success) {
+            phoneFiles.fail(deviceId, body);
+            return errorResponse("invalid_request", "Invalid files", 400);
+          }
           phoneFiles.answer(deviceId, answer.data);
           return new Response(null, { status: 204 });
         }
@@ -4986,9 +4999,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
               JSON.parse(decodeURIComponent(request.headers.get("x-file-encoded") ?? "")),
             );
           } catch {
+            phoneFiles.fail(deviceId, { id: part });
             return errorResponse("invalid_request", "Invalid file", 400);
           }
-          const bytes = await request.bytes();
+          let bytes;
+          try {
+            bytes = await readBoundedRequestBytes(request, MAX_FILE_BYTES);
+          } catch (error) {
+            if (!(error instanceof RequestBodyTooLarge)) throw error;
+            phoneFiles.fail(deviceId, { id: part }, "tooLarge");
+            return errorResponse("invalid_request", "This file is too large", 413);
+          }
           return phoneFiles.deliver(deviceId, part, about, bytes)
             ? new Response(null, { status: 204 })
             : isOver();

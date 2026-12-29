@@ -177,6 +177,34 @@ try {
   check("Four more", after.size === before.size + 4, [...after.keys()]);
   for (const [path, hash] of before) check(`${path} is unchanged`, after.get(path) === hash, path);
 
+  // A connection that cuts a file short, and says so nowhere.
+  const { contentFor } = phoneFiles;
+  phoneFiles.contentFor = (...asked) => contentFor.apply(phoneFiles, asked)?.slice(0, 100);
+  const cut = (await phoneFiles.save([{ ...given[1]!, name: "Cut.pdf" }], {})).files as Data[];
+  phoneFiles.contentFor = contentFor;
+  check("Half a file is not saved", cut[0]!.saved === false, cut);
+  check("It left nothing", (await phone.everything()).size === after.size, cut);
+
+  const plan = await find("a file that is about to change", { name: "Once" });
+  const large = "Download/Large.bin";
+  await phone.shell(
+    `echo more >> /sdcard/Download/Once.pdf; dd if=/dev/zero of=/sdcard/${large} bs=1M count=33 2>/dev/null; content call --uri content://media --method scan_volume --arg external_primary`,
+  );
+  const changed = await look("open it by the old reference", plan.files[0].file);
+  check("Another file is not opened", String(changed.reason).includes("has changed"), changed);
+  const film = await find("a large file", { name: "Large" });
+  const refused = await phoneFiles.whole(film.files[0].file).catch((error: Error) => error.message);
+  check("Too large, and said so", String(refused).includes("too large"), refused);
+  await phone.shell(`rm /sdcard/${large}`);
+
+  await wakes;
+  await phone.allow("none", true);
+  await phone.wake();
+  const nowhere = await find("by place without the permission for it", {
+    near: { ...HARBOUR, km: 1 },
+  });
+  check("No picture is opened for it", nowhere.places && nowhere.files.length === 0, nowhere);
+
   await wakes;
   await phone.allow("all", false);
   await phone.wake();

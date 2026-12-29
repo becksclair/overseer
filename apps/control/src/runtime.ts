@@ -36,6 +36,7 @@ import {
   type ShowFilesResult,
 } from "./show-files.ts";
 import { NO_PHONE_SCREEN, PHONE_SCREEN_SHARED, type PhoneScreenAnswer } from "./phone-screen.ts";
+import { Refused } from "./closed-places.ts";
 import type { SaveToPhone } from "./phone-files.ts";
 import { handFiles } from "./worker-files.ts";
 import { chooseLeg } from "./conversation-leg.ts";
@@ -14092,7 +14093,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
     if (signal?.aborted || !runningTask(asked.sessionId, asked.taskId))
       return { kind: "denied", reason: "Nothing was saved. This request has ended." };
-    return phoneFiles.save(files, where, asked.sessionId, signal);
+    try {
+      return await phoneFiles.save(files, where, asked.sessionId, signal);
+    } catch (error) {
+      // No phone was chosen, so none was contacted.
+      if (!(error instanceof Refused)) throw error;
+      return { kind: "denied", reason: `Nothing was saved. ${error.message}` };
+    }
   }
 
   /** How many of the owner's requests another model answered in Claude's place since start. */

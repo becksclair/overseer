@@ -21,7 +21,7 @@ import {
   type PhoneFilesPush,
 } from "./phone-files.ts";
 import { decodesHeic, HEIC_PHOTO, lookOf } from "./photo-fixture.ts";
-import { handFiles, PAGE_CHARS } from "./worker-files.ts";
+import { handFiles, MAX_FILE_BYTES, PAGE_CHARS } from "./worker-files.ts";
 
 const call = { toolCallId: "lookup" };
 const FIND = findPhoneFilesTool.name;
@@ -167,7 +167,7 @@ test("she finds files by what the owner knows of them, and hears what else match
   const { id: _, latitude, longitude, ...about } = photo;
   expect(data).toMatchObject({ matching: 9, moreAfterThese: 7 });
   expect(data.files[0]).toEqual({
-    file: phoneFileReference(f.blue, 7),
+    file: phoneFileReference(f.blue, photo),
     ...about,
     place: { latitude, longitude },
   });
@@ -207,30 +207,26 @@ test("a search by place says how many pictures were not opened, and when Android
 
 test("she looks at a picture, a still, a page and a text, and each says what it is", async () => {
   const letter = "ñ".repeat(PAGE_CHARS + 10);
+  const video = file(2, "Trip.mp4", { type: "video/mp4" });
+  const scan = file(3, "Scan.pdf");
+  const notes = file(4, "Notes.txt", { type: "text/plain" });
   const f = phones((query) => {
     if (query.kind !== "open") return;
-    if (query.file === 1)
+    if (query.file === photo.id)
       return [{ file: photo, shown: "picture", mime: "image/jpeg" }, Buffer.from("jpeg")];
-    if (query.file === 2)
-      return [
-        { file: file(2, "Trip.mp4", { type: "video/mp4" }), shown: "still", mime: "image/jpeg" },
-        Buffer.from("still"),
-      ];
-    if (query.file === 3) {
-      const scan = file(3, "Scan.pdf");
+    if (query.file === video.id)
+      return [{ file: video, shown: "still", mime: "image/jpeg" }, Buffer.from("still")];
+    if (query.file === scan.id) {
       return query.page
         ? [{ file: scan, shown: "page", mime: "image/jpeg", pages: 3 }, Buffer.from("page")]
         : [{ file: scan, shown: "whole", mime: "application/pdf" }, Buffer.from("%PDF-1.4 broken")];
     }
-    return [
-      { file: file(4, "Notes.txt", { type: "text/plain" }), shown: "whole", mime: "text/plain" },
-      Buffer.from(letter),
-    ];
+    return [{ file: notes, shown: "whole", mime: "text/plain" }, Buffer.from(letter)];
   });
-  const open = (id: number, more: object = {}) =>
-    f.use(OPEN, { file: phoneFileReference(f.blue, id), ...more });
+  const open = (row: typeof scan, more: object = {}) =>
+    f.use(OPEN, { file: phoneFileReference(f.blue, row), ...more });
 
-  const picture = await open(1);
+  const picture = await open(photo);
   expect(picture).toMatchObject({
     kind: "untrusted",
     source: "phone_files",
@@ -241,16 +237,16 @@ test("she looks at a picture, a still, a page and a text, and each says what it 
       images: [{ mimeType: "image/jpeg", data: Buffer.from("jpeg").toString("base64") }],
     },
   });
-  expect(f.asked[0]!.query).toMatchObject({ kind: "open", file: 1, whole: false });
-  expect((await open(2)).data).toMatchObject({ seen: expect.stringContaining("one still") });
+  expect(f.asked[0]!.query).toMatchObject({ kind: "open", file: photo.id, whole: false });
+  expect((await open(video)).data).toMatchObject({ seen: expect.stringContaining("one still") });
 
   // A PDF without words is looked at instead.
-  expect((await open(3)).data).toMatchObject({ page: 1, pages: 3, images: [{}] });
-  expect((await open(3, { page: 2 })).data).toMatchObject({ page: 2, pages: 3, images: [{}] });
+  expect((await open(scan)).data).toMatchObject({ page: 1, pages: 3, images: [{}] });
+  expect((await open(scan, { page: 2 })).data).toMatchObject({ page: 2, pages: 3, images: [{}] });
 
-  const first = (await open(4)).data;
+  const first = (await open(notes)).data;
   expect(first).toMatchObject({ characters: letter.length, next: PAGE_CHARS });
-  const rest = (await open(4, { offset: first.next })).data;
+  const rest = (await open(notes, { offset: first.next })).data;
   expect(first.text + rest.text).toBe(letter);
   expect(rest).not.toHaveProperty("next");
 });
@@ -292,16 +288,16 @@ test("the reason why a phone has nothing is the real one", async () => {
   expect(await reason(noToken)).toContain("no way to wake");
 
   const failing = phones(({ id }) => ({ id, kind: "failed", why: "gone" }));
-  const gone = { file: phoneFileReference(failing.blue, 1) };
+  const gone = { file: phoneFileReference(failing.blue, photo) };
   expect(await reason(failing, OPEN, gone)).toContain("not on the phone any more");
-  const unpaired = { file: phoneFileReference(crypto.randomUUID(), 1) };
+  const unpaired = { file: phoneFileReference(crypto.randomUUID(), photo) };
   expect(await reason(failing, OPEN, unpaired)).toContain("no file of a paired phone");
 });
 
 test("what a phone does not share is said and never counts as missing", async () => {
   const f = phones(found());
   f.reader.ownersPhones = () => [f.blue];
-  f.reader.accept(f.blue, shares("off", "notAllowed"));
+  f.reader.accept(f.blue, shares("off", "off"));
   const off = (await f.use(FIND, {})).data;
   expect(off).toMatchObject({
     files: "unknown",
@@ -309,13 +305,27 @@ test("what a phone does not share is said and never counts as missing", async ()
       {
         asked: true,
         photosAndVideos: expect.stringContaining("is off"),
-        downloadsAndFiles: expect.stringContaining("Android has not allowed"),
+        downloadsAndFiles: expect.stringContaining("is off"),
       },
       { name: "Red phone" },
     ],
   });
-  // Nobody wakes a phone that shares nothing.
+  // Nobody wakes a phone whose owner turned it off.
   expect(f.asked).toEqual([]);
+
+  // Allowing it in Android is all it takes, also when the phone has not said so yet.
+  f.reader.accept(f.blue, shares("notAllowed", "notAllowed"));
+  expect((await f.use(FIND, {})).data).toMatchObject({
+    matching: 0,
+    phones: [{ photosAndVideos: "shared", downloadsAndFiles: "shared" }, {}],
+  });
+  const refused = phones(undefined, { push: noFirebase });
+  refused.reader.ownersPhones = () => [refused.blue];
+  refused.reader.accept(refused.blue, shares("notAllowed", "notAllowed"));
+  expect((await refused.use(FIND, {})).data).toMatchObject({
+    files: "unknown",
+    phones: [{ photosAndVideos: expect.stringContaining("Android has not allowed") }, {}],
+  });
 
   const some = phones(({ id }, phone) => {
     some.reader.accept(phone === "blue" ? some.blue : some.red, shares("selected"));
@@ -421,11 +431,74 @@ test("a phone that shares neither photos nor files can still be given one", asyn
   expect(await f.reader.save(one, {})).toMatchObject({ files: [{ saved: true }] });
 });
 
+test("one wake-up is enough for several files, and one that failed ends nothing that the phone took", async () => {
+  const mime = "image/png";
+  const files = ["one.png", "two.png"].map((name) => ({ name, mime, bytes: Buffer.from(name) }));
+  let pushes = 0;
+  const f = phones(undefined, {
+    push: async (device) => {
+      pushes += 1;
+      const open = f.reader.accept(device, shares())!;
+      expect(open).toHaveLength(2);
+      queueMicrotask(() => {
+        for (const { id } of open)
+          f.reader.answer(device, { id, kind: "saved", file: file(1, "saved.png") });
+      });
+      throw new Error("Firebase answered too late");
+    },
+  });
+  expect(await f.reader.save(files, {})).toMatchObject({
+    files: [{ saved: true }, { saved: true }],
+  });
+  expect(pushes).toBe(1);
+});
+
+test("what cannot be saved is said without waking the phone", async () => {
+  const f = phones();
+  const bytes = Buffer.from("x");
+  const files = [
+    { name: "a.pdf", mime: "application/pdf", bytes },
+    { name: "b.png", mime: "image/png", bytes: Buffer.alloc(0) },
+  ];
+  expect(await f.reader.save(files, { to: "gallery" })).toMatchObject({
+    files: [
+      { saved: false, why: expect.stringContaining("only pictures and videos") },
+      { saved: false, why: expect.stringContaining("empty") },
+    ],
+  });
+  expect(f.asked).toEqual([]);
+});
+
+test("a reference never opens a file that took the place of the one she found", async () => {
+  let now = file(3, "Ticket.pdf");
+  const f = phones(() => [
+    { file: now, shown: "whole", mime: "application/pdf" },
+    Buffer.from("whole"),
+  ]);
+  const named = phoneFileReference(f.blue, now);
+  const moved = { folder: "Documents" };
+  for (const more of [{}, moved]) {
+    now = file(3, "Ticket.pdf", more);
+    expect(await f.reader.handOver(named)).toMatchObject({ name: "Ticket.pdf" });
+  }
+  for (const other of [
+    file(3, "Payslip.pdf"),
+    file(3, "Ticket.pdf", { bytes: 1201 }),
+    file(3, "Ticket.pdf", { addedAt: undefined }),
+  ]) {
+    now = other;
+    expect((await f.use(OPEN, { file: named })).reason).toContain("Look for it again");
+    expect(await handFiles([named], {}, undefined, undefined, f.reader.handOver)).toMatchObject({
+      refused: expect.stringContaining("Look for it again"),
+    });
+  }
+});
+
 test("only the phone that was asked can answer", async () => {
   const pushed = Promise.withResolvers<void>();
   const f = phones(undefined, { push: async () => pushed.resolve() });
   f.reader.ownersPhones = () => [f.blue];
-  const pending = f.use(OPEN, { file: phoneFileReference(f.blue, 1) });
+  const pending = f.use(OPEN, { file: phoneFileReference(f.blue, photo) });
   await pushed.promise;
   expect(f.reader.accept(f.red, shares())).toEqual([]);
   const [asked] = f.reader.accept(f.blue, shares())!;
@@ -442,12 +515,13 @@ test("only the phone that was asked can answer", async () => {
 
 test("a file from the phone goes where any other file goes, whole", async () => {
   const bytes = Buffer.from("whole file");
+  const ticket = file(3, "Ticket.pdf");
   const f = phones((query) =>
     query.kind === "open" && query.whole
-      ? [{ file: file(3, "Ticket.pdf"), shown: "whole", mime: "application/pdf" }, bytes]
+      ? [{ file: ticket, shown: "whole", mime: "application/pdf" }, bytes]
       : undefined,
   );
-  const names = [phoneFileReference(f.blue, 3)];
+  const names = [phoneFileReference(f.blue, ticket)];
   const handed = await handFiles(names, {}, undefined, undefined, f.reader.handOver);
   expect(handed).toMatchObject({
     files: [
@@ -459,7 +533,7 @@ test("a file from the phone goes where any other file goes, whole", async () => 
     ],
   });
   const other = phones(({ id }) => ({ id, kind: "failed", why: "tooLarge" }));
-  const large = [phoneFileReference(other.blue, 3)];
+  const large = [phoneFileReference(other.blue, ticket)];
   expect(await handFiles(large, {}, undefined, undefined, other.reader.handOver)).toMatchObject({
     refused: expect.stringContaining("too large"),
   });
@@ -468,7 +542,7 @@ test("a file from the phone goes where any other file goes, whole", async () => 
 test.skipIf(!decodesHeic)("a HEIC photo is handed on as it is and shown as a JPEG", async () => {
   const heic = file(3, "IMG_3.heic", { type: "image/heic" });
   const f = phones(() => [{ file: heic, shown: "whole", mime: heic.type }, HEIC_PHOTO]);
-  const named = phoneFileReference(f.blue, 3);
+  const named = phoneFileReference(f.blue, heic);
   expect((await f.reader.handOver(named))!.bytes).toEqual(HEIC_PHOTO);
   const shown = (await f.reader.forTheScreen(named))!;
   expect(shown).toMatchObject({ name: "IMG_3.heic.jpg", mime: "image/jpeg" });
@@ -484,6 +558,7 @@ test("a read that ended or is malformed says nothing", async () => {
     [FIND, { limit: 3 }],
     [OPEN, { file: "/sdcard/Download/a.pdf" }],
     [OPEN, { file: "phone-file:../1" }],
+    [OPEN, { file: `phone-file:${f.blue}/7` }],
   ] as const)
     expect(await f.use(tool, args)).toMatchObject({ kind: "denied" });
   expect(await f.reader.bind(() => false).invoke(FIND, {}, call)).toMatchObject({ kind: "denied" });
@@ -602,21 +677,21 @@ test("a file goes both ways over the routes of the phone, under any name", async
   const s = await served();
   await s.report();
   const name = "Entrada – “Museo” ñ.jpg";
+  const entry = file(7, name, { type: "image/jpeg" });
   s.wakes(async () => {
     const [asked] = await s.report();
     const about = filesContent.parse({
-      file: file(7, name, { type: "image/jpeg" }),
+      file: entry,
       shown: "picture",
       mime: "image/jpeg",
     });
     const path = `/self/files/${asked!.id}`;
-    expect((await s.send(path, "PUT", "bytes", { "x-file-encoded": "%" })).status).toBe(400);
     const encoded = { "x-file-encoded": encodeURIComponent(JSON.stringify(about)) };
     expect((await s.send(path, "PUT", "picture", encoded)).status).toBe(204);
   });
   const seen = await s.phoneFiles
     .bind()
-    .invoke(OPEN, { file: phoneFileReference(s.device, 7) }, call);
+    .invoke(OPEN, { file: phoneFileReference(s.device, entry) }, call);
   expect(seen).toMatchObject({
     data: { name, images: [{ data: Buffer.from("picture").toString("base64") }] },
   });
@@ -633,6 +708,45 @@ test("a file goes both ways over the routes of the phone, under any name", async
     phone: "Fixture",
     files: [{ saved: true, name }],
   });
+});
+
+test("what the phone sends has a limit, and she hears at once why nothing came of it", async () => {
+  const s = await served();
+  await s.report();
+  const about = { file: file(7, "Film.jpg", { bytes: 100 }), shown: "whole", mime: "image/jpeg" };
+  const encoded = { "x-file-encoded": encodeURIComponent(JSON.stringify(about)) };
+  const read = async (sends: (id: string) => Promise<Response>, status: number) => {
+    s.wakes(async () => {
+      const [asked] = await s.report();
+      expect((await sends(asked!.id)).status).toBe(status);
+    });
+    const args = { file: phoneFileReference(s.device, about.file) };
+    return ((await s.phoneFiles.bind().invoke(OPEN, args, call)) as { reason: string }).reason;
+  };
+  const tooLarge = new Uint8Array(MAX_FILE_BYTES + 1);
+  const put = (body: BodyInit, headers: object) => (id: string) =>
+    s.send(`/self/files/${id}`, "PUT", body, headers);
+  expect(await read(put(tooLarge, encoded), 413)).toContain("too large");
+  // Without a length that says so beforehand.
+  const stream = () => new Blob([tooLarge]).stream();
+  expect(await read(put(stream(), encoded), 413)).toContain("too large");
+  expect(await read(put("bytes", { "x-file-encoded": "%" }), 400)).toContain("could not do this");
+
+  const answers = (answer: object) => (id: string) =>
+    s.send("/self/files/answer", "POST", JSON.stringify({ id, ...answer }));
+  expect(await read(answers({ kind: "nonsense" }), 400)).toContain("could not do this");
+
+  // It has the bytes, so it may have saved them.
+  s.wakes(async () => {
+    const [asked] = await s.report();
+    await (await s.send(`/self/files/${asked!.id}`, "GET")).bytes();
+    await answers({ kind: "saved" })(asked!.id);
+  });
+  const one = [{ name: "a.png", mime: "image/png", bytes: Buffer.from("x") }];
+  expect(await s.phoneFiles.save(one, {})).toMatchObject({ files: [{ saved: "unknown" }] });
+
+  const long = JSON.stringify({ ...shares(), more: "x".repeat(2_000) });
+  expect((await s.send("/self/files", "PUT", long)).status).toBe(400);
 });
 
 test.each(["typed", "call", "independent"])(
@@ -706,7 +820,7 @@ test("a public persona has none of it", async () => {
     messages.some((message) => message.type === "command" || message.type === "error"),
   );
   const bound = control.offered("public");
-  const reference = phoneFileReference(s.device, 1);
+  const reference = phoneFileReference(s.device, photo);
   for (const [name, args] of [
     [FIND, {}],
     [OPEN, { file: reference }],

@@ -70,16 +70,14 @@ export function filesPhone(device: string) {
         emulatorLoopback: true,
       });
     },
-    /** What the owner turned on in the app, and what they allowed in Android. */
-    async allow(photos: "all" | "picked" | "none", files: boolean, wanted = true) {
+    /** What the owner allowed in Android. In the app they chose nothing, because that is enough. */
+    async allow(photos: "all" | "picked" | "none", files: boolean) {
       for (const name of ["READ_MEDIA_IMAGES", "READ_MEDIA_VIDEO", "ACCESS_MEDIA_LOCATION"])
         await permission(photos === "all" ? "grant" : "revoke", name);
       await permission(photos === "none" ? "revoke" : "grant", "READ_MEDIA_VISUAL_USER_SELECTED");
       await shell(`appops set --uid ${APP} MANAGE_EXTERNAL_STORAGE ${files ? "allow" : "deny"}`);
       await shell(`am force-stop ${APP}`);
-      const choice = `<map>${["photos", "files", "offered"]
-        .map((name) => `<boolean name="${name}" value="${wanted}"/>`)
-        .join("")}</map>`;
+      const choice = '<map><boolean name="offered" value="true"/></map>';
       await shell(
         `run-as ${APP} sh -c 'mkdir -p shared_prefs; echo "${choice.replaceAll('"', '\\"')}" > shared_prefs/phone-files.xml'`,
       );

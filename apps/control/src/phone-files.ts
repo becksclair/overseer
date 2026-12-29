@@ -6,12 +6,13 @@ import {
   type PhonePhotosAccess,
 } from "@overseer/protocol";
 import type { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { Refused } from "./closed-places.ts";
 import { heicToJpeg, isHeic } from "./heic.ts";
 import { untilAborted } from "./live-context-briefing.ts";
 import { folded, hasWords, UNCHANGED } from "./phone-records.ts";
-import { PAGE_CHARS, textIn, type ReadPhoneFile } from "./worker-files.ts";
+import { MAX_FILE_BYTES, PAGE_CHARS, textIn, type ReadPhoneFile } from "./worker-files.ts";
 
 const time = z.iso.datetime();
 const count = z.int().nonnegative();
@@ -24,7 +25,8 @@ const row = z.strictObject({
   type: z.string(),
   bytes: count,
   takenAt: time.optional(),
-  addedAt: time,
+  /** Unknown if the media store holds no time that can be. */
+  addedAt: time.optional(),
   width: count.optional(),
   height: count.optional(),
   seconds: z.number().nonnegative().optional(),
@@ -47,6 +49,8 @@ const FAILURES = {
   noPage: "It has no such page.",
   noText:
     "It holds no text that can be read here, such as an archive or an Office document. It can still be handed on.",
+  changed:
+    "This reference is from an earlier list, and the file behind it is another one now or has changed since. Look for it again with find_phone_files.",
   notSaved:
     "The phone could not save it, so it is not there. The connection may have broken off, or its storage may be full.",
   failed: "The phone could not do this just now.",
@@ -113,7 +117,7 @@ type Asked = {
   isTaken: boolean;
   /** The phone has the bytes to save, so it may have saved them. */
   isFetched: boolean;
-  answer: (value: Answer | Content) => void;
+  answer: (value: Answer | Content | { why: string }) => void;
 };
 type Phone = {
   id: string;
@@ -128,17 +132,24 @@ export type PhoneFilesPush = (token: string) => Promise<void>;
 /** The paired devices from the one the owner is on now to the one they used last. */
 export type OwnersPhones = (sessionId?: string) => readonly string[];
 
-/** The same limit as for any file that is handed over. */
-const MAX_BYTES = 32 * 1024 * 1024;
 const SCHEME = "phone-file:";
-export const phoneFileReference = (device: string, id: number) => `${SCHEME}${device}/${id}`;
+/** Tells whether a row of the media store still is the file it was. A rebuilt store gives them anew. */
+const fingerprintOf = ({ name, bytes, addedAt }: Pick<Row, "name" | "bytes" | "addedAt">) =>
+  createHash("sha256")
+    .update(JSON.stringify([name, bytes, addedAt]))
+    .digest("base64url")
+    .slice(0, 12);
+export const phoneFileReference = (
+  device: string,
+  file: Pick<Row, "id" | "name" | "bytes" | "addedAt">,
+) => `${SCHEME}${device}/${file.id}/${fingerprintOf(file)}`;
 export const isPhoneFile = (value: string) => value.startsWith(SCHEME);
 const reference = z
   .string()
   .trim()
   .transform((value) => (isPhoneFile(value) ? value.slice(SCHEME.length) : "").split("/"))
-  .pipe(z.tuple([z.uuid(), z.string().regex(/^\d{1,16}$/u)]))
-  .transform(([device, id]) => ({ device, id: Number(id) }));
+  .pipe(z.tuple([z.uuid(), z.string().regex(/^\d{1,16}$/u), z.string().regex(/^[\w-]{12}$/u)]))
+  .transform(([device, id, fingerprint]) => ({ device, id: Number(id), fingerprint }));
 const place = z
   .string()
   .transform((value) => value.split("|"))
@@ -183,7 +194,7 @@ export const findPhoneFilesTool = {
     "It gives name, folder, type, size, times and, if the picture has one, the place where it was taken. It does not open them. " +
     "open_phone_file looks at one, and show_in_conversation shows it to the owner. A worker can be handed one by its reference to send it. " +
     "Downloads are in the folder Download, photos taken with the phone in DCIM/Camera, and what other apps received in folders named after them. " +
-    "other is any file that is no picture, video or sound, such as a PDF. Hidden folders are left out. Files can have names that say little, so also search by type, folder and time. " +
+    "other is any file that is no picture, video or sound, such as a PDF. Hidden folders are left out, and so are photos that are only in the cloud, such as those that Google Photos freed from the phone, so finding none does not mean that there is none. Files can have names that say little, so also search by type, folder and time. " +
     "by says which time counts for after, before and the order: taken, or added for when it came onto the phone, which is what matters for something just received. " +
     "Where the time it was taken is unknown, taken goes by added. " +
     "near finds what was taken around a point. That opens every picture, so an answer can stop before the oldest. " +
@@ -246,6 +257,9 @@ const NO_PLACES =
 const NO_WAKE =
   "Overseer has no way to wake this phone. Its notifications are off for Overseer there, or the app was not opened since it was paired.";
 const NO_PUSH = "This computer is not set up to wake phones.";
+const NO_GALLERY =
+  "The gallery takes only pictures and videos, so it was not sent to the phone. It can go to the downloads.";
+const EMPTY = "It is empty, so it was not sent to the phone.";
 const PUSH_FAILED = "The wake-up for the phone could not be sent, so it was not asked.";
 const NOT_REACHED =
   "The phone did not answer. It may be off, offline, or restarted and not unlocked since. A locked screen or a closed app is no hindrance.";
@@ -326,6 +340,13 @@ export class PhoneFiles {
     if (asked?.device === device) asked.answer(answer);
   }
 
+  /** What the phone sent for this cannot be used. Whoever waits for it hears that at once. */
+  fail(device: string, sent: unknown, why: keyof typeof FAILURES = "failed") {
+    const { success, data } = z.object(answerId).safeParse(sent);
+    const asked = success ? this.#asked.get(data.id) : undefined;
+    if (asked?.device === device) asked.answer({ why: FAILURES[why] });
+  }
+
   /** The bytes that a phone was asked for. False if nobody waits for them any more. */
   deliver(device: string, id: string, about: z.infer<typeof filesContent>, bytes: Uint8Array) {
     const asked = this.#open(device, id, "open");
@@ -367,14 +388,15 @@ export class PhoneFiles {
     const phones = this.#phones();
     const sharing = phones.filter(({ files }) => files !== null);
     const list = (some: Phone[]) => some.map(({ name }) => `"${name}"`).join(", ");
+    const paired = `The paired devices are ${list(phones)}.`;
     if (wanted) {
       const exact = phones.filter(({ name }) => folded(name) === folded(wanted));
       const named = exact.length ? exact : phones.filter(({ name }) => hasWords(wanted, [name]));
       if (named.length !== 1)
         throw new Refused(
-          `${named.length ? "More than one phone has" : "No paired phone has"} that name. The paired devices are ${list(phones)}.`,
+          `${named.length ? "More than one phone has" : "No paired phone has"} that name. ${paired}`,
         );
-      if (named[0]!.files === null) throw new Refused(NOT_SHARED);
+      if (named[0]!.files === null) throw new Refused(`${NOT_SHARED} ${paired}`);
       return named[0]!;
     }
     const byUse = this.ownersPhones(sessionId).flatMap(
@@ -385,7 +407,7 @@ export class PhoneFiles {
     throw new Refused(
       sharing.length
         ? `No phone that the owner uses can share or save files yet: ${NOT_SHARED} ${list(sharing)} can, but carries your own phone line. Name it to use that one.`
-        : NOT_SHARED,
+        : `${NOT_SHARED} ${paired}`,
     );
   }
 
@@ -411,11 +433,12 @@ export class PhoneFiles {
     query: Query,
     signal?: AbortSignal,
     content?: Uint8Array,
+    wake = (to: string) => this.push!(to),
   ) {
     if (!this.push) throw new NotReached(NO_PUSH);
     if (!token) throw new NotReached(NO_WAKE);
     const id = crypto.randomUUID();
-    const { promise, resolve } = Promise.withResolvers<Answer | Content | { why: string }>();
+    const { promise, resolve } = Promise.withResolvers<Parameters<Asked["answer"]>[0]>();
     const asked: Asked = {
       device,
       query: { ...query, id },
@@ -432,7 +455,8 @@ export class PhoneFiles {
     this.wakes().addEventListener("abort", () => isAwake() || over(NOT_REACHED)(), { once: true });
     this.works().addEventListener("abort", over(NOT_FINISHED), { once: true });
     try {
-      void this.push(token).catch(over(PUSH_FAILED));
+      // One that is awake already asks again for what is new, whatever became of this wake-up.
+      void wake(token).catch(() => isAwake() || over(PUSH_FAILED)());
       const answer = await (signal ? untilAborted(promise, signal) : promise);
       if ("why" in answer && !("kind" in answer)) {
         if (asked.isFetched) return { kind: "unconfirmed" } as const;
@@ -452,9 +476,15 @@ export class PhoneFiles {
       ? this.#phones().find(({ id }) => id === from.device)
       : this.#choose(input.phone, sessionId);
     if (!phone) throw new Refused(UNCHANGED);
-    if (isOff(phone.photos) && isOff(phone.files))
-      return { files: "unknown", phones: this.#describe(phone) };
+    const unknown = () => ({ files: "unknown", phones: this.#describe(phone) });
+    if (phone.photos === "off" && phone.files === "off") return unknown();
 
+    // Android may have allowed it since the phone last said so, which is all it takes.
+    const isClosed = () =>
+      this.#phones().some(
+        ({ id, photos, files }) => id === phone.id && isOff(photos) && isOff(files),
+      );
+    const wasClosed = isClosed();
     const answer = await this.#ask(
       phone,
       {
@@ -471,7 +501,11 @@ export class PhoneFiles {
         ...(from && { next: { at: from.at, id: from.id } }),
       },
       signal,
-    );
+    ).catch((error: unknown) => {
+      if (wasClosed && error instanceof NotReached) return undefined;
+      throw error;
+    });
+    if (!answer || isClosed()) return unknown();
     if (answer.kind !== "found") throw new Refused(FAILURES.failed);
     const { files, total, left, next, placesHidden } = answer;
     return {
@@ -485,7 +519,7 @@ export class PhoneFiles {
 
   #about({ id: device }: Phone, { id, latitude, longitude, ...file }: Row) {
     return {
-      file: phoneFileReference(device, id),
+      file: phoneFileReference(device, { id, ...file }),
       ...file,
       ...(latitude !== undefined && longitude !== undefined && { place: { latitude, longitude } }),
     };
@@ -496,9 +530,10 @@ export class PhoneFiles {
     const phone = success && this.#phones().find(({ id }) => id === data.device);
     if (!phone)
       throw new Refused("This is no file of a paired phone. Take it from find_phone_files.");
-    const open = { kind: "open", file: data.id, limit: MAX_BYTES, ...query } as const;
+    const open = { kind: "open", file: data.id, limit: MAX_FILE_BYTES, ...query } as const;
     const answer = await this.#ask(phone, open, signal);
     if (answer.kind !== "content") throw new Refused(FAILURES.failed);
+    if (fingerprintOf(answer.file) !== data.fingerprint) throw new Refused(FAILURES.changed);
     return { phone, content: answer };
   }
 
@@ -570,8 +605,14 @@ export class PhoneFiles {
     signal?: AbortSignal,
   ) {
     const phone = this.#choose(wanted, sessionId);
+    /** One is enough for all of them, and goes out once each of them is there to be asked for. */
+    let woken: Promise<void> | undefined;
+    const wake = (token: string) => (woken ??= Promise.resolve().then(() => this.push!(token)));
     const saved = await Promise.all(
       files.map(async ({ name, mime, bytes }) => {
+        if (bytes.length === 0) return { name, saved: false, why: EMPTY };
+        if (to === "gallery" && !/^(?:image|video)\//u.test(mime))
+          return { name, saved: false, why: NO_GALLERY };
         const save = { kind: "save", name, mime, bytes: bytes.length } as const;
         try {
           const answer = await this.#ask(
@@ -579,6 +620,7 @@ export class PhoneFiles {
             { ...save, ...(to && { place: to }) },
             signal,
             bytes,
+            wake,
           );
           if (answer.kind === "saved") return { saved: true, ...this.#about(phone, answer.file) };
           return {

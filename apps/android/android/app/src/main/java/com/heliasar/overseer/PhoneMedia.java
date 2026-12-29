@@ -22,6 +22,7 @@ import android.provider.MediaStore;
 import android.provider.MediaStore.Files.FileColumns;
 import android.util.Size;
 import java.io.ByteArrayOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.time.Instant;
@@ -37,6 +38,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import okhttp3.MediaType;
 import okhttp3.RequestBody;
+import okhttp3.Response;
 import okio.BufferedSink;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -54,7 +56,7 @@ final class PhoneMedia {
     interface Computer extends PhoneTexts.Transport {
         void upload(String path, JSONObject about, RequestBody file) throws Exception;
         /** The caller closes it. */
-        InputStream download(String path) throws Exception;
+        Response download(String path) throws Exception;
     }
 
     private static final String[] COLUMNS = {
@@ -105,9 +107,10 @@ final class PhoneMedia {
         return app.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
     }
 
-    static boolean wantsPhotos(Context app) { return preferences(app).getBoolean("photos", false); }
+    /** What Android allows is shared. The owner's switch only turns it off. */
+    static boolean wantsPhotos(Context app) { return preferences(app).getBoolean("photos", true); }
 
-    static boolean wantsFiles(Context app) { return preferences(app).getBoolean("files", false); }
+    static boolean wantsFiles(Context app) { return preferences(app).getBoolean("files", true); }
 
     static String photos(Context app) {
         return photos(wantsPhotos(app), Environment.isExternalStorageManager(),
@@ -141,9 +144,11 @@ final class PhoneMedia {
         return preferences(app).edit().putBoolean("offered", true).commit();
     }
 
-    /** Another computer has to be allowed anew. */
+    /** Another computer can be offered this anew. What the owner turned off stays off. */
     static void forget(Context app) {
-        preferences(app).edit().clear().commit();
+        SharedPreferences.Editor edit = preferences(app).edit().remove("offered");
+        for (String key : preferences(app).getAll().keySet()) if (key.startsWith(SAVED)) edit.remove(key);
+        edit.commit();
         synchronized (ANSWERED) { ANSWERED.clear(); }
     }
 
@@ -159,8 +164,15 @@ final class PhoneMedia {
                 .put("revision", PhoneReading.revision(app)).put("photos", photos(app))
                 .put("files", files(app))).optJSONArray("asked");
             forgetSaves(app, asked);
-            for (int i = 0; asked != null && i < asked.length() && current.getAsBoolean(); i++)
-                news |= handle(app, asked.getJSONObject(i), computer);
+            for (int i = 0; asked != null && i < asked.length() && current.getAsBoolean(); i++) {
+                try {
+                    news |= handle(app, asked.getJSONObject(i), computer);
+                } catch (SecureCredentialPlugin.HttpStatusException status) {
+                    // Nobody waits for this one any more, or the computer refused the answer and knows it.
+                    // The others still count. Anything else is for the next attempt.
+                    if (status.code != 400 && status.code != 404 && status.code != 413) throw status;
+                }
+            }
         }
     }
 
@@ -192,11 +204,7 @@ final class PhoneMedia {
                 };
             } catch (Failed failed) {
                 answer = new JSONObject().put("kind", "failed").put("why", failed.getMessage());
-            } catch (SecureCredentialPlugin.HttpStatusException status) {
-                // Nobody waits for this one any more. Anything else is for the next attempt.
-                if (status.code != 404) throw status;
-                return true;
-            } catch (RuntimeException broken) {
+            } catch (JSONException | RuntimeException broken) {
                 answer = new JSONObject().put("kind", "failed").put("why", "failed");
             }
             // A file that was sent is its own answer.
@@ -233,6 +241,28 @@ final class PhoneMedia {
             Comparator.comparingLong(Found::at).thenComparingLong(Found::id).reversed();
     }
 
+    private static final long FIRST_TIME = Instant.parse("0001-01-01T00:00:00Z").toEpochMilli();
+    private static final long LAST_TIME = Instant.parse("9999-12-31T23:59:59Z").toEpochMilli();
+    /** More seconds than any date has. In milliseconds it is 1973. */
+    private static final long MOST_SECONDS = 100_000_000_000L;
+
+    /** Nothing if the media store has none, or one that no calendar has. */
+    static Long taken(long millis) {
+        return millis == 0 || millis < FIRST_TIME || millis > LAST_TIME ? null : (Long) millis;
+    }
+
+    /** Android has seconds here, but some apps write milliseconds. */
+    static Long added(long seconds) {
+        return seconds <= 0 ? null : taken(seconds > MOST_SECONDS ? seconds : seconds * 1_000);
+    }
+
+    /** Where the time that counts is unknown, the other does. A file without either comes last. */
+    static long at(boolean byAdded, long takenMillis, long addedSeconds) {
+        Long taken = byAdded ? null : taken(takenMillis);
+        Long at = taken == null ? added(addedSeconds) : taken;
+        return at == null ? 0 : at;
+    }
+
     private static JSONObject find(Context app, JSONObject ask) throws Exception {
         String type = ask.optString("type");
         String[] name = words(ask.optString("name"));
@@ -248,7 +278,7 @@ final class PhoneMedia {
                 if (isHidden(path + text(rows, 1)) || !isOfType(type, rows.getInt(11), text(rows, 3), path)
                         || !hasWords(name, text(rows, 1)) || !hasWords(folder, path + " " + text(rows, 12)))
                     continue;
-                long at = added || rows.getLong(5) == 0 ? rows.getLong(6) * 1_000 : rows.getLong(5);
+                long at = at(added, rows.getLong(5), rows.getLong(6));
                 if (at >= after && at < before) all.add(new Found(at, rows.getLong(0)));
             }
         }
@@ -258,6 +288,10 @@ final class PhoneMedia {
 
         JSONObject near = ask.optJSONObject("near");
         boolean places = granted(app, Manifest.permission.ACCESS_MEDIA_LOCATION);
+        // No picture would show its place, so opening them all finds nothing.
+        if (near != null && !places)
+            return new JSONObject().put("kind", "found").put("files", new JSONArray())
+                .put("left", rest.size()).put("placesHidden", true);
         long until = System.nanoTime() + PLACES_MS * 1_000_000;
         var files = new JSONArray();
         boolean visual = false;
@@ -281,7 +315,7 @@ final class PhoneMedia {
         return new JSONObject().put("kind", "found").put("files", files)
             .put("total", near == null ? all.size() : null).put("left", rest.size() - seen)
             .put("next", last == null ? null : new JSONObject().put("at", last.at()).put("id", last.id()))
-            .put("placesHidden", !places && (visual || near != null));
+            .put("placesHidden", !places && visual);
     }
 
     static List<Found> after(List<Found> sorted, Found place) {
@@ -350,6 +384,8 @@ final class PhoneMedia {
         return file;
     }
 
+    private static String iso(Long millis) { return millis == null ? null : Instant.ofEpochMilli(millis).toString(); }
+
     private static JSONObject describe(Cursor row) throws JSONException {
         boolean turned = row.getInt(10) % 180 != 0;
         String folder = text(row, 2);
@@ -357,8 +393,7 @@ final class PhoneMedia {
             .put("folder", folder.endsWith("/") ? folder.substring(0, folder.length() - 1) : folder)
             .put("type", text(row, 3)).put("bytes", Math.max(0, row.getLong(4)))
             // Putting null adds nothing, which means unknown.
-            .put("takenAt", row.getLong(5) > 0 ? Instant.ofEpochMilli(row.getLong(5)).toString() : null)
-            .put("addedAt", Instant.ofEpochSecond(row.getLong(6)).toString())
+            .put("takenAt", iso(taken(row.getLong(5)))).put("addedAt", iso(added(row.getLong(6))))
             .put("width", positive(row.getInt(turned ? 8 : 7))).put("height", positive(row.getInt(turned ? 7 : 8)))
             .put("seconds", row.getLong(9) > 0 ? row.getLong(9) / 1_000.0 : null);
     }
@@ -371,7 +406,8 @@ final class PhoneMedia {
                 .openFileDescriptor(MediaStore.setRequireOriginal(uri(id)), "r")) {
             if (type.startsWith("image/")) {
                 float[] place = new float[2];
-                return new ExifInterface(file.getFileDescriptor()).getLatLong(place) ? place : null;
+                return new ExifInterface(file.getFileDescriptor()).getLatLong(place)
+                    && Float.isFinite(place[0]) && Float.isFinite(place[1]) ? place : null;
             }
             try (MediaMetadataRetriever video = new MediaMetadataRetriever()) {
                 video.setDataSource(file.getFileDescriptor());
@@ -410,16 +446,21 @@ final class PhoneMedia {
                 about.put("shown", "page");
             } else {
                 if (!whole && type.startsWith("audio/")) throw new Failed("sound");
-                if (file.getLong("bytes") > ask.getLong("limit")) throw new Failed("tooLarge");
+                body = content(app, id, ask.getLong("limit"));
                 if (!whole && !"application/pdf".equals(type) && !isText(app, id)) throw new Failed("noText");
-                body = content(app, id);
                 about.put("shown", "whole");
             }
         } catch (IOException | RuntimeException broken) {
             throw new Failed("unreadable");
         }
         MediaType sent = body.contentType();
-        computer.upload("/files/" + ask.getString("id"), about.put("mime", sent == null ? type : sent.toString()), body);
+        about.put("mime", sent == null ? type : sent.toString());
+        try {
+            computer.upload("/files/" + ask.getString("id"), about, body);
+        } catch (SecureCredentialPlugin.HttpStatusException status) {
+            if (status.code == 413) throw new Failed("tooLarge");
+            throw status;
+        }
         return null;
     }
 
@@ -474,12 +515,14 @@ final class PhoneMedia {
         return true;
     }
 
-    private static RequestBody content(Context app, long id) throws IOException {
+    /** Goes by the file itself. The size in the media store can be from before it changed. */
+    private static RequestBody content(Context app, long id, long limit) throws IOException, Failed {
         long length;
         try (AssetFileDescriptor file = app.getContentResolver().openAssetFileDescriptor(uri(id), "r")) {
             if (file == null) throw new IOException("The file did not open");
             length = file.getLength();
         }
+        if (length > limit) throw new Failed("tooLarge");
         return new RequestBody() {
             @Override public MediaType contentType() { return null; }
             @Override public long contentLength() { return length; }
@@ -507,12 +550,40 @@ final class PhoneMedia {
         }
     }
 
+    /** Ends only after this many bytes. Fewer or more are not the file that was sent. */
+    static final class Exactly extends FilterInputStream {
+        private long left;
+
+        Exactly(InputStream bytes, long length) {
+            super(bytes);
+            left = length;
+        }
+
+        @Override public int read() throws IOException {
+            int value = in.read();
+            count(value < 0 ? -1 : 1);
+            return value;
+        }
+
+        @Override public int read(byte[] block, int offset, int length) throws IOException {
+            int read = in.read(block, offset, length);
+            count(read);
+            return read;
+        }
+
+        private void count(int read) throws IOException {
+            if (read > 0) left -= read;
+            if (left < 0 || read < 0 && left > 0) throw new IOException("Not the whole file");
+        }
+    }
+
     private static Uri download(Context app, JSONObject ask, Computer computer) throws Exception {
-        String name = ask.getString("name");
         String mime = ask.getString("mime");
+        String name = ChatMediaPlugin.fileName(ask.getString("name"), mime);
         String place = ask.optString("place");
-        try (InputStream bytes = computer.download("/files/" + ask.getString("id"))) {
+        try (Response response = computer.download("/files/" + ask.getString("id"))) {
             try {
+                InputStream bytes = new Exactly(ChatMediaPlugin.file(response), ask.getLong("bytes"));
                 return place.isEmpty() ? PhoneFiles.save(app, name, mime, bytes)
                     : PhoneFiles.save(app, name, mime, bytes,
                         "gallery".equals(place) ? PhoneFiles.Place.GALLERY : PhoneFiles.Place.DOWNLOADS);

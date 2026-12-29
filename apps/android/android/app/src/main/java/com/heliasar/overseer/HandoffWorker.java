@@ -22,7 +22,6 @@ import com.google.android.gms.tasks.Tasks;
 import com.google.firebase.FirebaseApp;
 import com.google.firebase.messaging.FirebaseMessaging;
 import java.io.IOException;
-import java.io.InputStream;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -33,6 +32,7 @@ import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 import okhttp3.OkHttpClient;
 import okhttp3.RequestBody;
+import okhttp3.Response;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -283,9 +283,8 @@ public final class HandoffWorker extends Worker {
             SecureCredentialPlugin.executeBytes(Network.FILES, device, DEVICE + path, "PUT", file, about).close();
         }
 
-        @Override public InputStream download(String path) throws Exception {
-            return SecureCredentialPlugin.executeBytes(Network.FILES, device, DEVICE + path, "GET", null, null)
-                .body().byteStream();
+        @Override public Response download(String path) throws Exception {
+            return SecureCredentialPlugin.executeBytes(Network.FILES, device, DEVICE + path, "GET", null, null);
         }
     }
 

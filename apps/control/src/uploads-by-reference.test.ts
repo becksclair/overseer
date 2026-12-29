@@ -71,7 +71,7 @@ test.skipIf(!sharp)(
       return { phoneFiles };
     });
     const owner = await uploads.owner("phone");
-    const reference = phoneFileReference(PHONE, 7);
+    const reference = phoneFileReference(PHONE, file);
     const turn = owner.say("phone", "Send Ana my last photo", [], [send("Ana", reference)]);
     const card = await owner.card();
     expect(uploads.received).toEqual([]);
@@ -102,6 +102,11 @@ test.skipIf(!sharp)(
       payload: { throughSequence: display.sequence, seen: true },
     });
     expect((await shown).at(-1)!.text).toContain("PXL_7.jpg");
+
+    // Nothing was asked of any phone, and she knows that and which there are.
+    const save: Call = ["save_to_phone", { files: [reference], phone: "Tablet" }];
+    const refused = (await owner.say("save", "Save it to my tablet", [], [save])).at(-1)!.text;
+    expect(refused).toContain("Nothing was saved. No paired phone has that name.");
   },
 );
 
