@@ -911,7 +911,9 @@ export async function createPluginSubagentRuntime(
             }
 
             called.add(pkg.name);
-            let requested: { key: string; number: number } | undefined;
+            let requested: { key: string; draft: PendingDraft } | undefined;
+            /** Told once the call is over, since what the draft says is read within it. */
+            let hasSaved = false;
             const noteDraft = options.noteDraft?.();
             const noted = ({ id }: PluginDraft): NotedDraft => ({ plugin: pkg.name, id });
             function onDraft(
@@ -924,14 +926,17 @@ export async function createPluginSubagentRuntime(
               const known = drafts.get(key);
               if (state === "saved") {
                 // One that may have been sent is not reported as only saved.
-                if (!known && !draft.mayBeGone) drafts.set(key, { number: ++draftNumber, state });
+                // What it said before may no longer be so.
+                if (known) drafts.set(key, { number: known.number, state: known.state });
+                else if (!draft.mayBeGone) drafts.set(key, { number: ++draftNumber, state });
+                hasSaved = true;
                 saved.set(key, bindingForNs!.namespace);
                 savedHere.add(key);
               } else if (known) {
-                requested = { key, number: known.number };
+                requested = { key, draft: known };
                 drafts.delete(key);
-              } else return;
-              options.draftsChanged?.();
+                options.draftsChanged?.();
+              }
             }
             const noteUse = options.noteUse?.();
             const isStopped = options.noteStop?.();
@@ -981,7 +986,7 @@ export async function createPluginSubagentRuntime(
                     onCard(card) {
                       waits("waiting", card);
                       if (requested && invocation.message)
-                        drafts.set(requested.key, { number: requested.number, state: "open" });
+                        drafts.set(requested.key, { ...requested.draft, state: "open" });
                     },
                     isOneOfSeveral: pkg.components.mcpServers.length > 1,
                     ...(asks && {
@@ -1094,10 +1099,11 @@ export async function createPluginSubagentRuntime(
                     readOnlyOnly: true,
                   }),
                   onDraft,
-                  ...(noteDraft && {
-                    onDraftRead: (draft, message) =>
-                      noteDraft({ ...noted(draft), message }, "saved"),
-                  }),
+                  onDraftRead(draft, message) {
+                    noteDraft?.({ ...noted(draft), message }, "saved");
+                    const known = drafts.get(draft.key);
+                    if (known) drafts.set(draft.key, { ...known, message });
+                  },
                   onUnanswered() {
                     const made = {
                       tool: `${bindingForNs!.namespace}__${matched.name}`,
@@ -1133,7 +1139,8 @@ export async function createPluginSubagentRuntime(
             } finally {
               resumeClock?.();
               await cameTo;
-              if (requested && drafts.delete(requested.key)) options.draftsChanged?.();
+              if ((requested && drafts.delete(requested.key)) || hasSaved)
+                options.draftsChanged?.();
             }
             noteUse?.(pkg.name, !outcome.isError);
             if (matched.annotations?.readOnlyHint === true)

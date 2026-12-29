@@ -89,6 +89,7 @@ import { isTaskStopped } from "./stopped-tasks.ts";
 import { askedRule, ownerAskedSchema, type OwnerAsked } from "./owner-asked.ts";
 import {
   answerId,
+  draftLeft,
   draftText,
   forLaterReader,
   messageOutcome,
@@ -1540,7 +1541,7 @@ export class BrainSubagentCoordinator {
           // What came of a card since is not in what the job was told of that turn.
           const hasNews = turn && messages.some(({ settledAt }) => settledAt > (toldAt ?? ""));
           const text = [
-            ...(result.drafts ?? []).map(draftText),
+            ...(result.drafts ?? []).map((draft) => draftLeft(draft, locale)),
             result.decision ?? (result.outcome === "unfiled" ? summary : undefined),
             stillToDo(result, locale),
             result.uncertain,

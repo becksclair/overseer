@@ -47,14 +47,16 @@ it asked for is in the notes folder. A search that starts above that folder coun
 names its records instead.
 
 A worker cannot see the owner's screen. A plugin can mark a saved draft as pending without
-showing anyone a message. Only a send request can open the message card. The daemon recognises a saved
-draft when a write returns `awaiting_confirmation` and the fields the connector's message review
-uses to identify it. It numbers those drafts within the live worker. For each one still pending,
-the worker, Brain and voice can distinguish a saved draft from an open send card. A failed
-review, such as a stale digest or a message too long to display, leaves the draft saved.
-Declining a request to cancel a draft also leaves it saved.
-Once the send or cancellation proceeds, the saved status goes away, even with full access or
-if the outcome is unknown.
+showing anyone a message. Only a send request can open the message card. The daemon recognises a
+saved draft when a write returns `awaiting_confirmation` and the fields the connector's message
+review uses to identify it. It numbers those drafts within the live worker. For each one still
+pending, the worker, Brain and voice can distinguish a saved draft from an open send card. Of a
+saved one they are told where it is, for whom, what it says and that it has not been sent. With
+only the word that it was saved she described it from memory, and wrongly. The app shows the
+owner where it is saved, in the language of the call. A failed review, such as a stale digest or
+a message too long to display, leaves the draft saved. Declining a request to cancel a draft also
+leaves it saved. Once the send or cancellation proceeds, the saved status goes away, even with
+full access or if the outcome is unknown.
 
 A worker that gets further words for its job also gets what it has left in its apps. If its run was
 stopped right after a save, it never read the plugin's answer, and it would leave a second draft

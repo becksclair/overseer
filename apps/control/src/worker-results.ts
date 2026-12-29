@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import {
   joinSources,
+  type OutgoingMessage,
   PURCHASE_CARD_TOOL,
   type Sources,
   type VoiceLocale,
@@ -23,6 +24,7 @@ import {
 } from "./brain-subagent-store.ts";
 import { scrubOwnerPointerText } from "./context-pointers.ts";
 import { RUNS_NOW } from "./ended-work.ts";
+import { recipients } from "./plugin-approvals.ts";
 import { quotedLabel } from "./prompts/en.ts";
 import { HAND_OVER_FIELD } from "./purchase-order.ts";
 import { helperWorkSources, parseSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
@@ -126,7 +128,12 @@ export const WORKER_REPORT_RULE = `Your sources stay with you. The main Brain se
 
 /** What a finished run says. Only code sets `failed` and `cancelled`. */
 export type WorkerOutcome = WorkerReport["outcome"] | "unfiled" | "failed" | "cancelled";
-export type PendingDraft = { number: number; state: "saved" | "open" };
+export type PendingDraft = {
+  number: number;
+  state: "saved" | "open";
+  /** As the app has it, once that has been read. */
+  message?: OutgoingMessage;
+};
 type WorkerAction = { plugin: string; tool: string };
 
 export type WorkerResult = {
@@ -1375,12 +1382,28 @@ const minute = (at: string) => `${at.slice(0, 16).replace("T", " ")} UTC`;
 export const MESSAGE_ANSWERED =
   "The plugin answered the call. If it says that the message was sent, that means accepted for sending. That answer does not say whether it arrived or was read";
 
+/** What a draft holds, for saying it. An email names no app, since the plugin is not part of it. */
+function draftFacts(message: OutgoingMessage | undefined) {
+  if (!message) return {};
+  const isChat = "kind" in message;
+  return {
+    app: isChat ? message.service : undefined,
+    to: recipients(message),
+    subject: isChat ? undefined : message.subject,
+    text: message.text,
+    files: message.attachments.map(({ name }) => quotedLabel(name)).join(", "),
+  };
+}
+
 const words = {
   en: {
-    draft: ({ number, state }: PendingDraft) =>
-      state === "saved"
-        ? `Draft ${number} is saved. No send card is open for it.`
-        : `The send card for draft ${number} is open.`,
+    draft: ({ number, state, message }: PendingDraft) => {
+      if (state === "open") return `The send card for draft ${number} is open.`;
+      const { app, to, subject, text, files } = draftFacts(message);
+      const where = `${app ? ` in ${quotedLabel(app)}` : ""}${to ? ` for ${quotedLabel(to)}` : ""}${subject ? `, with the subject “${subject}”` : ""}`;
+      const says = `${text ? ` It says: ${sentence(`“${text}`, "”")}` : ""}${files ? ` Attached: ${files}.` : ""}`;
+      return `Draft ${number} is saved${where}.${says} It has not been sent, and goes out only when the owner sends it or asks for that.`;
+    },
     card: (card: WorkerCard) => {
       const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
       const what = sendsMessage
@@ -1462,10 +1485,13 @@ const words = {
         .join("; ")}.`,
   },
   "es-ES": {
-    draft: ({ number, state }: PendingDraft) =>
-      state === "saved"
-        ? `El borrador ${number} está guardado. No hay ninguna tarjeta de envío abierta para él.`
-        : `La tarjeta de envío del borrador ${number} está abierta.`,
+    draft: ({ number, state, message }: PendingDraft) => {
+      if (state === "open") return `La tarjeta de envío del borrador ${number} está abierta.`;
+      const { app, to, subject, text, files } = draftFacts(message);
+      const where = `${app ? ` en ${quotedLabel(app)}` : ""}${to ? ` para ${quotedLabel(to)}` : ""}${subject ? `, con el asunto «${subject}»` : ""}`;
+      const says = `${text ? ` Dice: ${sentence(`«${text}`, "»")}` : ""}${files ? ` Adjuntos: ${files}.` : ""}`;
+      return `El borrador ${number} está guardado${where}.${says} No se ha enviado, y solo sale cuando ella lo envíe o lo pida.`;
+    },
     card: (card: WorkerCard) => {
       const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
       const what = sendsMessage
@@ -1554,7 +1580,8 @@ export const draftText = words.en.draft;
 /** What became of a card, in the words that the result of its worker has for it. */
 export const workerCardText = (card: WorkerCard): string => words.en.card(card);
 
-const sentence = (text: string) => (/[.!?…]$/u.test(text) ? text : text + ".");
+/** Ends it with a stop, unless it has one. In quotes that stands before `close`. */
+const sentence = (text: string, close = "") => text + close + (/[.!?…]$/u.test(text) ? "" : ".");
 
 /** The one line Kate gets for a worker. The same text reaches her by every path. */
 export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en"): string {
@@ -1627,6 +1654,13 @@ const forOwner = {
     uncertain: "Still open: ",
     superseded: (revision: string) =>
       `The project has moved on to ${revision} since, so this may no longer be right.`,
+    draft: ({ state, message }: PendingDraft) => {
+      const { app, to } = draftFacts(message);
+      const draft = `draft${to ? ` to ${to}` : ""}`;
+      return state === "open"
+        ? `The ${draft} is on a card that waits for you.`
+        : `A ${draft} is saved${app ? ` in ${app}` : ""}. It has not been sent.`;
+    },
     message: (to = "", isAsked = false) => {
       const allowed = isAsked ? "asked for" : "approved";
       const message = `message${to && ` to ${to}`}`;
@@ -1649,6 +1683,13 @@ const forOwner = {
     uncertain: "Queda abierto: ",
     superseded: (revision: string) =>
       `El proyecto va ya por ${revision}, así que puede que esto haya cambiado.`,
+    draft: ({ state, message }: PendingDraft) => {
+      const { app, to } = draftFacts(message);
+      const draft = `borrador${to ? ` para ${to}` : ""}`;
+      return state === "open"
+        ? `El ${draft} está en una tarjeta que te espera.`
+        : `Hay un ${draft} guardado${app ? ` en ${app}` : ""}. No se ha enviado.`;
+    },
     message: (to = "", isAsked = false) => {
       const allowed = isAsked ? "pedido" : "aprobado";
       const message = `mensaje${to && ` para ${to}`}`;
@@ -1684,6 +1725,10 @@ export function messageOutcome(card: WorkerCard, locale: VoiceLocale = "en"): st
       return w.unapproved;
   }
 }
+
+/** A draft that the job left, for the owner. The app shows what it says. */
+export const draftLeft = (draft: PendingDraft, locale: VoiceLocale = "en") =>
+  forOwner[locale].draft(draft);
 
 /** What the job was to do and did not, for the owner. */
 export const stillToDo = ({ undone }: WorkerResult, locale: VoiceLocale = "en") =>

@@ -1,7 +1,7 @@
 import { jest, afterEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import type { OperatorDispatchContext, OperatorToolBinding } from "@overseer/operator-contract";
 import { OWNER_NAME } from "@overseer/personas";
-import type { Sources } from "@overseer/protocol";
+import type { OutgoingMessage, Sources } from "@overseer/protocol";
 import {
   type EntryJudges,
   type HeardState,
@@ -52,6 +52,7 @@ import {
 } from "./source-labels.ts";
 import {
   answerId,
+  draftLeft,
   messageOutcome,
   REPORT_RESULT_TOOL_NAME,
   workerReportSchema,
@@ -4923,3 +4924,67 @@ test.each([
     expect(messageOutcome(asked, locale)).toContain(askedFor);
   },
 );
+
+describe("a draft that a worker has saved", () => {
+  const chat = {
+    kind: "chat",
+    service: "Messenger",
+    recipient: { kind: "person", name: "Nora", number: "+12025550101" },
+    text: "I'll listen for the bell at six",
+    attachments: [],
+    hiddenCharacters: false,
+  } as const satisfies OutgoingMessage;
+  const mail = {
+    from: [],
+    replyTo: [],
+    to: [{ name: "Nora", email: "nora@example.com" }],
+    cc: [],
+    bcc: [],
+    subject: "Samples",
+    text: "Thank you!",
+    attachments: [{ name: "kiln.jpg" }],
+    hiddenCharacters: false,
+    mayAlreadyBeSent: false,
+  } satisfies OutgoingMessage;
+
+  test.each([
+    [
+      "en",
+      'Draft 1 is saved in "Messenger" for "Nora". It says: “I\'ll listen for the bell at six”. It has not been sent, and goes out only when the owner sends it or asks for that.',
+      'Draft 2 is saved for "Nora", with the subject “Samples”. It says: “Thank you!” Attached: "kiln.jpg". It has not been sent',
+      "Draft 3 is saved. It has not been sent",
+    ],
+    [
+      "es-ES",
+      'El borrador 1 está guardado en "Messenger" para "Nora". Dice: «I\'ll listen for the bell at six». No se ha enviado, y solo sale cuando ella lo envíe o lo pida.',
+      'El borrador 2 está guardado para "Nora", con el asunto «Samples». Dice: «Thank you!» Adjuntos: "kiln.jpg". No se ha enviado',
+      "El borrador 3 está guardado. No se ha enviado",
+    ],
+  ] as const)("is told with where it is and what it says (%s)", (locale, chatted, mailed, bare) => {
+    const result: WorkerResult = {
+      handle: "brain_1",
+      taskName: "Write to Nora",
+      plugins: [],
+      number: 1,
+      sources: [],
+      outcome: "answered",
+      decision: "It is written.",
+      drafts: [
+        { number: 1, state: "saved", message: chat },
+        { number: 2, state: "saved", message: mail },
+        { number: 3, state: "saved" },
+      ],
+    };
+    const text = workerResultText(result, locale);
+    for (const words of [chatted, mailed, bare]) expect(text).toContain(words);
+    expect(text).not.toMatch(/card|tarjeta/);
+  });
+
+  test.each([
+    ["en", "A draft to Nora is saved in Messenger. It has not been sent.", "waits for you"],
+    ["es-ES", "Hay un borrador para Nora guardado en Messenger. No se ha enviado.", "te espera"],
+  ] as const)("is shown to the owner in the language of the call (%s)", (locale, saved, open) => {
+    expect(draftLeft({ number: 1, state: "saved", message: chat }, locale)).toBe(saved);
+    expect(draftLeft({ number: 1, state: "open", message: chat }, locale)).toContain(open);
+  });
+});
