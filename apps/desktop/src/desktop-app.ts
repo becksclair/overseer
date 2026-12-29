@@ -164,6 +164,7 @@ import {
 } from "@overseer/provider-openai";
 import { hasInboundAudioStarted, untilCallEnds, waitForMicrophoneAccess } from "./call-media.ts";
 import { createCommandDelivery, type SendResult } from "./command-delivery.ts";
+import { copyImage } from "./copy-image.ts";
 import { readAnswer } from "./conversation-answer.ts";
 import { createOtherComputer, HAS_CONVERSATION, IS_IN_CALL } from "./other-computer.ts";
 import { commandChooser } from "./command-chooser.ts";
@@ -1670,6 +1671,19 @@ const chatTimeline = mountChatTimeline(timeline, {
   composer: element(".composer"),
   searchButton: element("#search-chat"),
   resolveAssetUrl: assetUrl,
+  mediaActions(media) {
+    const { hasShareMenu, save, share, read } = window.overseer.media;
+    const copy = async (picture: typeof media) => copyImage(await read(picture));
+    return [
+      { label: "Save", icon: "save", run: save },
+      ...(hasShareMenu
+        ? [{ label: "Share", icon: "share", run: share } as const]
+        : // No system clipboard takes a video.
+          media.kind === "video"
+          ? []
+          : [{ label: "Copy image", icon: "copy", run: copy } as const]),
+    ];
+  },
   githubPreview: (href) => window.overseer.githubPreview(href),
   assistantName: "Kate",
   onPinnedChange: (pinned) => {

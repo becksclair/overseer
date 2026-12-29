@@ -72,8 +72,10 @@ export async function startCall(options: {
   controlToken: string;
   sessionId: string;
   direction: "inbound" | "outbound";
+  /** What she places the call for. */
+  brief?: string | undefined;
 }) {
-  const { origin, controlToken, sessionId, direction: callDirection } = options;
+  const { origin, controlToken, sessionId, direction: callDirection, brief } = options;
   const authorization = `Bearer ${controlToken}`;
   const Socket = WebSocket as unknown as new (
     url: string,
@@ -85,7 +87,12 @@ export async function startCall(options: {
   });
   const epoch = Promise.withResolvers<number>();
   const voice = Promise.withResolvers<{ callId: string }>();
-  const phoneCall = { sessionId, sessionChannel: "phone_call", callDirection };
+  const phoneCall = {
+    sessionId,
+    sessionChannel: "phone_call",
+    callDirection,
+    ...(brief && { outboundBrief: brief }),
+  };
   socket.addEventListener("open", () =>
     socket.send(
       JSON.stringify({ type: "start", provider: "openai", owner: "desktop", ...phoneCall }),

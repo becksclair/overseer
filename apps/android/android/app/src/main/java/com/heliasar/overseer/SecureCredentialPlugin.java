@@ -741,6 +741,11 @@ public class SecureCredentialPlugin extends Plugin {
         });
     }
 
+    /** The whole file. The caller closes the response. */
+    Response openChatAsset(String sessionId, String assetId) throws Exception {
+        return openChatAsset(config(), sessionId, assetId, java.util.Map.of());
+    }
+
     android.webkit.WebResourceResponse chatAsset(String sessionId, String assetId,
             java.util.Map<String, String> headers, boolean isolated) throws Exception {
         Response response = openChatAsset(config(), sessionId, assetId, headers);
