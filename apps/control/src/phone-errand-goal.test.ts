@@ -1,19 +1,24 @@
 import { afterEach, expect, test } from "bun:test";
 import type { EventEnvelope, ObjectiveGrant, ObjectiveResult } from "@overseer/protocol";
-import { callState } from "@overseer/test-support";
+import { callState, until } from "@overseer/test-support";
 import type { ErrandReview } from "@overseer/provider-openai";
 import { phoneLineCallCommandSchema } from "@overseer/protocol";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { ControlSocket, FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { createOperatorRuntime } from "./runtime.ts";
+import { FakeOperator, managerFor, operatorReply, operatorFinish } from "./runtime-fixture.ts";
 import { PhoneLineControlBridge, PhoneLineControlError } from "./phone-line-control.ts";
 import { Ledger } from "./ledger.ts";
 import { BRAIN_PROVIDER } from "@overseer/brain-operator";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
 import { reviewProvider } from "./learning-executor-fixture.ts";
 import { brainObjectiveRunner } from "./objective-runner.ts";
-import { brainFromEnvironment } from "./operator-drivers.ts";
+import { BRAIN_PROJECT_ID, brainFromEnvironment } from "./operator-drivers.ts";
 import { ObjectiveWakes } from "./objective-wakes.ts";
 import { currentOwner } from "./routine-transcripts.ts";
 import { beginDeletion, exchange, startSession } from "./main-conversation-fixture.ts";
 import { chooseObjectiveTools } from "./objective-authority.ts";
+import { PART_NOT_SHOWN } from "./objective-changes.ts";
 import { BOOKING_RESULT } from "./objective-bookings.ts";
 import {
   OutboundErrandOrchestrator,
@@ -740,6 +745,16 @@ test.each(["active", "reviewing"] as const)(
       ...callback,
       events: [
         {
+          eventId: "draft",
+          type: "AssistantTurnFinal",
+          payload: { turnId: "operator", text: "An unheard alternative on Saturday." },
+        } as EventEnvelope,
+        {
+          eventId: "voice:leg:assistant:1",
+          type: "AssistantTurnFinal",
+          payload: { text: "What time did you hold?" },
+        } as EventEnvelope,
+        {
           eventId: "confirmation",
           type: "UserTurnFinal",
           payload: { text: "It's Copper Plum. Your table for two on Friday at 20:30 is booked." },
@@ -749,6 +764,10 @@ test.each(["active", "reviewing"] as const)(
     expect(f.read().isPaused).toBe(true);
     expect(f.bookings.get(attempt)?.state).toBe("booked");
     expect(f.read().evidence.at(-1)?.text).toContain("A booking was agreed");
+    const evidence = f.read().evidence.at(-1)!.text;
+    expect(evidence).toContain("What time did you hold?");
+    expect(evidence).toContain("Your table for two on Friday at 20:30 is booked.");
+    expect(evidence).not.toContain("An unheard alternative");
     expect(f.sim.retained).toBe(0);
     expect(f.sim.calendar).toBe(0);
   },
@@ -1485,3 +1504,232 @@ test.each(["natural", "unavailable", "deleted"])(
     expect(f.store.purchases.updates(f.read().id)).toEqual([]);
   },
 );
+
+test("the venue's updated brief leaves kept-out news behind", async () => {
+  const f = setup();
+  await f.dial();
+  f.connect();
+  const goal = f.read();
+  const latest = ok(
+    f.store.update(
+      goal.id,
+      { expectedRevision: goal.revision, latest: { text: "Private camera detail." } },
+      { by: "kate", sources: "kept-out" },
+    ),
+  );
+  ok(
+    f.store.update(
+      goal.id,
+      { expectedRevision: latest.revision, limits: [{ op: "add", text: "Only the terrace." }] },
+      { by: "user" },
+    ),
+  );
+  await Promise.resolve();
+  expect(f.updates).toEqual([expect.stringContaining("Only the terrace.")]);
+  expect(f.updates[0]).not.toContain("Private camera detail.");
+  expect(f.updates[0]).toContain(PART_NOT_SHOWN);
+});
+
+function replaceGrant(f: ReturnType<typeof setup>, terms: ObjectiveGrant) {
+  const goal = f.read();
+  const turn = { sessionId: "owner", id: exchange(f.ledger, "owner", terms.what, "Understood.") };
+  return ok(
+    f.store.allowGrant(
+      goal.id,
+      { grant: terms, expectedRevision: goal.revision },
+      { ...f.author, turn },
+    ),
+  );
+}
+
+test.each(["ringing", "connected"])(
+  "a replacement grant while %s updates this call and a later stop still ends it",
+  async (phase) => {
+    const f = setup();
+    await f.dial();
+    if (phase === "connected") f.connect();
+    const changed = replaceGrant(f, {
+      ...grant,
+      what: "Up to 75 euros now.",
+      spend: { currency: "EUR", max: 75 },
+    });
+    await Promise.resolve();
+    expect(f.hungUp).toEqual([]);
+    expect(f.closed).toEqual([]);
+    if (phase === "ringing") {
+      f.connect();
+      f.calls.refreshGoalCall(phoneSessionId);
+    }
+    expect(f.updates).toEqual([expect.stringContaining('"max":75')]);
+    const revision = changed.revision;
+    expect(await f.proposal(fits, 54)).toMatchObject(refused);
+    expect(await f.proposal({ ...fits, revision }, 76)).toMatchObject(refused);
+    expect(await f.proposal({ ...fits, revision }, 72)).toMatchObject(accepted);
+    f.stop();
+    await Promise.resolve();
+    expect(f.hungUp).toEqual(["line-1"]);
+    expect(f.closed).toEqual([phoneSessionId]);
+  },
+);
+
+test("the owner can keep a call open for information while taking back permission to book", async () => {
+  const f = setup();
+  await f.dial();
+  f.connect();
+  const { revision } = replaceGrant(f, {
+    ...grant,
+    what: "Just ask about the menu.",
+    actions: ["call"],
+  });
+  await Promise.resolve();
+  expect(f.hungUp).toEqual([]);
+  expect(f.updates).toEqual([expect.stringContaining("Information or status only")]);
+  expect(await f.proposal({ ...fits, revision }, 38)).toMatchObject(refused);
+  replaceGrant(f, {
+    ...grant,
+    what: "Only call the other venue.",
+    contacts: [{ name: "Other venue", destination: { kind: "phone", number: "+12025550174" } }],
+  });
+  await Promise.resolve();
+  expect(f.hungUp).toEqual(["line-1"]);
+});
+
+test.each(["booked", "declined", "explained"])(
+  "a stopped call reports %s without forwarding the transcript",
+  async (mode) => {
+    const f = setup();
+    await f.dial();
+    f.connect();
+    if (mode !== "booked") f.sim.review = { verdict: "declined", commitment: "none", evidence: 0 };
+    await f.end(mode === "booked" ? "Confirmed for two on Friday." : "We're fully booked.");
+    f.stop();
+    const posts: string[] = [];
+    const asked: string[] = [];
+    const wakes = new ObjectiveWakes(
+      f.ledger.database,
+      f.store,
+      {
+        offers: () => [],
+        run: async () => {
+          throw Error("unexpected wake");
+        },
+        explainStop: async (_goal, _origin, text) => {
+          asked.push(text);
+          if (mode === "explained") return "Copper Plum is full.";
+          throw Error("offline");
+        },
+        deliver:
+          ({ message }) =>
+          () => {
+            posts.push(message!);
+          },
+      },
+      { owner: currentOwner(), onArmed: () => {} },
+    );
+    cleanup.push(() => wakes.stop());
+    wakes.start();
+    await until(() => posts.length > 0, "call report");
+    expect(asked).toEqual([expect.stringContaining("Spoken exchange")]);
+    expect(posts).toEqual([
+      mode === "explained"
+        ? "Copper Plum is full."
+        : mode === "booked"
+          ? expect.stringContaining("booking was agreed")
+          : expect.stringContaining("declined"),
+    ]);
+    expect(posts[0]).not.toContain("Spoken exchange");
+    expect(posts[0]).not.toContain('"speaker"');
+  },
+);
+
+test("the runtime refreshes the call on connect and drops obsolete partial and final replies", async () => {
+  const f = setup();
+  f.ledger.operatorDriver = "brain";
+  const operator = new FakeOperator();
+  operator.target.projectId = BRAIN_PROJECT_ID;
+  const voice = new FakePhoneRealtime();
+  const runtime = await createOperatorRuntime({
+    ledger: f.ledger,
+    operators: managerFor(operator),
+    openAiRealtime: voice,
+    outboundErrands: f.calls,
+    authenticate: () => ({ kind: "admin", ownedDesktop: true }),
+    partialReplyDelayMs: 20,
+    phoneCallControl: { endCall: async () => {}, sendDtmf: async () => {} },
+  });
+  const socket = await ControlSocket.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+  try {
+    await f.dial();
+    const update = (text: string) =>
+      ok(
+        f.store.update(
+          f.read().id,
+          { expectedRevision: f.read().revision, limits: [{ op: "add", text }] },
+          { by: "user" },
+        ),
+      );
+    update("Only the terrace.");
+    await Promise.resolve();
+    expect(f.updates).toEqual([]);
+    const line = {
+      sessionChannel: "phone_call",
+      callerNumber: number,
+      callDirection: "outbound",
+    } as const;
+    const epoch = await socket.start(phoneSessionId, line);
+    await openCall(runtime, phoneSessionId, epoch, line);
+    expect(voice.created.at(-1)?.persona.effectiveLiveInstructions).toContain("Only the terrace.");
+    expect(f.updates).toEqual([expect.stringContaining("Only the terrace.")]);
+
+    const delegate = async (providerCallId: string) => {
+      const before = operator.actions.length;
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: phoneSessionId,
+        providerSessionId: "rtc_" + phoneSessionId,
+        providerCallId,
+        name: "delegate_to_operator",
+        instruction: "Check the price for two.",
+      });
+      expect(voice.outputs.some((result) => result.providerCallId === providerCallId)).toBe(false);
+      await until(() => operator.actions.length > before, "operator to take the offer");
+    };
+    const results = () => voice.outputs.map(({ output }) => output);
+    await delegate("first");
+    update("Forty euros at most.");
+    {
+      using clock = stoppedClock();
+      operatorReply(operator, "old-part", "Accept the 54 euro offer.");
+      await clock.pass(40);
+      expect(results()).toEqual([]);
+    }
+    operatorReply(operator, "old-final", "I approved 54.");
+    operatorFinish(operator, "first:completed");
+    await until(() => voice.outputs.length > 0, "outdated result");
+    expect(results()).toEqual([{ status: "cancelled" }]);
+    await delegate("second");
+    {
+      using clock = stoppedClock();
+      operatorReply(operator, "new-part", "Thirty-eight euros is within budget.");
+      await clock.pass(40);
+      expect(results()[1]).toMatchObject({
+        status: "partial",
+        summary: expect.stringContaining("Thirty-eight"),
+      });
+    }
+    operatorReply(operator, "new-final", "The terrace is available.");
+    operatorFinish(operator, "second:completed");
+    await until(() => voice.outputs.length > 2, "revised result");
+    expect(results()[2]).toMatchObject({
+      status: "completed",
+      summary: expect.stringContaining("terrace"),
+    });
+    // The gateway can hold both replies until after a further change.
+    const queued = () => voice.outputs.slice(1).map((reply) => reply.isPending?.());
+    expect(queued()).toEqual([true, true]);
+    update("Only after nine.");
+    expect(queued()).toEqual([false, false]);
+  } finally {
+    socket.close();
+    await runtime.close();
+  }
+});

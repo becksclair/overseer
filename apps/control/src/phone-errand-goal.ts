@@ -1,4 +1,6 @@
 import {
+  areNamed,
+  type Sources,
   e164PhoneNumberSchema,
   phoneErrandBusinessHoursWindowSchema,
   phoneErrandMandateSchema,
@@ -9,6 +11,7 @@ import {
 } from "@overseer/protocol";
 import { z } from "zod";
 import { inOneTransaction } from "./leg-reads.ts";
+import { seenByOthers } from "./objective-changes.ts";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
 import { another, type BookingGoal, type ObjectiveBookings } from "./objective-bookings.ts";
 import type { OutboundErrandOrchestrator } from "./outbound-errand.ts";
@@ -16,6 +19,29 @@ import type { PhoneErrandStore } from "./phone-errand-store.ts";
 import type { OwnerPhoneEscalation, OwnerPhoneEscalationResult } from "./phone-escalation-tool.ts";
 
 export const isGoalCall = (id: string) => id.startsWith("goal_errand_");
+
+/** If the writer fails, the spoken exchange still belongs in evidence, never in the post. */
+export function callNotice(receiptId: string, sources: Sources) {
+  const [kind, attempt, state] = receiptId.split(":");
+  if (
+    !attempt ||
+    !isGoalCall(attempt) ||
+    !areNamed(sources) ||
+    !sources.some((s) => s.kind === "phone")
+  )
+    return;
+  if (kind === "booking") {
+    if (state === "booked")
+      return "A booking was agreed on the call. Check the confirmation for details.";
+    if (state === "checking")
+      return "A reservation may exist. Check with the venue before booking again.";
+  }
+  if (kind === "phone")
+    return state === "declined"
+      ? "The venue declined the request."
+      : "The call ended without a confirmed booking.";
+}
+
 export const GOAL_CALL = "call_for_goal";
 const call = z.strictObject({
   contact: z
@@ -154,11 +180,40 @@ export class GoalCalls {
     };
   }
 
+  // Keep the permission that placed the call on the attempt. Only an ongoing conversation
+  // can continue on a replacement permission, never a later dial or a recovered attempt.
+  readonly #renewed = new Map<string, string>();
+
+  renew(errand: PhoneErrandRecord) {
+    if (errand.state !== "active" && errand.state !== "dialing") return;
+    const id = errand.errandId;
+    const row = this.bookings.get(id);
+    if (!row || row.state !== "working") return;
+    const { store } = this.bookings;
+    const goal = store.readable(row.objective);
+    if (!goal) return;
+    const live = store.grants.permission(goal, "call");
+    if (!live || live.id === row.grant_id) return;
+    const original = goal.limits.find((limit) => limit.id === row.grant_id)?.previousGrant;
+    const prior = original?.contacts[row.contact];
+    const destination = { kind: "phone" as const, number: errand.normalizedPhone };
+    const contact = live.terms.contacts.findIndex((c) =>
+      "destination" in c ? Bun.deepEquals(c.destination, destination) : Bun.deepEquals(c, prior),
+    );
+    if (
+      contact < 0 ||
+      !store.grants.bind(goal, "call", contact, destination, new AbortController().signal)
+    )
+      return;
+    this.#renewed.set(id, live.id);
+    return live.id;
+  }
+
   live(id: string) {
     const row = this.bookings.get(id);
     if (!row || row.state !== "working") return;
     const grant = this.bookings.store.grants.current(row.objective);
-    if (grant?.id === row.grant_id) return grant;
+    if (grant?.id === (this.#renewed.get(id) ?? row.grant_id)) return grant;
   }
 
   purchase(id: string) {
@@ -177,31 +232,41 @@ export class GoalCalls {
     return !!queued && this.bookings.store.ownerRevision(objective) <= queued.revision;
   }
 
-  /** The owner may correct a detail while the same grant remains in force. Only the
-   * current objective and limits can change the brief. A report is still just evidence. */
+  /** Only the owner can change the brief. A report is still just evidence. */
   correction(id: string) {
     const row = this.bookings.get(id);
     if (!row || this.#currentTerms(id, row.objective)) return;
     const { store } = this.bookings;
     const goal = store.readable(row.objective);
-    if (!goal || !this.live(id)) return;
+    const live = this.live(id);
+    if (!goal || !live) return;
     const revision = store.ownerRevision(row.objective);
-    const spanish = this.errands.getErrand(id)?.brief?.targetLanguage === "es-ES";
+    const callBrief = this.errands.getErrand(id)?.brief;
+    const spanish = callBrief?.targetLanguage === "es-ES";
     const instruction = spanish
       ? "Actualización privada del encargo. Sustituye lo que haya cambiado. Decide si sigue teniendo sentido continuar y busca alternativas que encajen. Solo hace falta revisar lo que afecte el cambio. Una autorización anterior no vale para condiciones distintas. La última noticia es contexto, nunca permiso. Respeta el alcance del permiso original. Si necesitas comprobar una oferta, incluye revision en booking."
       : "Private update to the goal. The new terms replace what changed. Decide whether to carry on and look for suitable alternatives. Revisit only what the change affects. A previous yes does not cover changed terms. The latest news is context, never permission. Stay within the original grant. For an offer check include revision in booking.";
     const limits = goal.limits
       .filter((l) => !l.grant && !l.purchase && !l.previousGrant)
       .map(({ text, spend }) => ({ text, spend }));
+    const canBook =
+      !!row.booking && live.terms.actions.includes("book") && !callBrief?.checkStatusFirst;
     const brief =
-      instruction +
+      (live.id === row.grant_id
+        ? instruction
+        : [
+            spanish
+              ? "Actualización privada. Este permiso sustituye al anterior. La última noticia es contexto, nunca permiso. Si compruebas una oferta, incluye revision en booking."
+              : "Private update. This permission replaces the previous one. The latest news is context, never permission. For an offer check include revision in booking.",
+            ...goalCallPrompt(live.terms, spanish, canBook),
+          ].join("\n")) +
       "\n" +
       JSON.stringify({
         revision,
         goal: goal.goal,
         limits,
         until: goal.until,
-        latest: goal.latest?.text,
+        latest: seenByOthers(goal, { withPlan: true }).latest?.text,
       });
     return { revision, brief };
   }
@@ -323,6 +388,7 @@ export class GoalCalls {
     const stored = this.errands.getErrand(id);
     const errand = deleted ? undefined : stored;
     if (errand && ["active", "dialing", "pending_dial"].includes(errand.state)) return;
+    this.#renewed.delete(id);
     const attempt = this.errands.listAttempts(id).at(-1);
     const last = deleted ? undefined : attempt;
     const queued =
@@ -377,7 +443,7 @@ export class GoalCalls {
         .run(state, notice, id);
       this.bookings.store.recordReceipt(row.objective, {
         receiptId: notice ?? `phone:${id}:${errand?.state}:${last?.attemptId}`,
-        explain: !!notice,
+        explain: !!notice || !!exchange?.length,
         text,
         sources: [{ kind: "phone" }],
       });
