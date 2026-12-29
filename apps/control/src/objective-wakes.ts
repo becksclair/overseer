@@ -588,10 +588,9 @@ export class ObjectiveWakes {
             this.#explaining.delete(id);
             if (this.#isStopped) return;
             this.#behind.add(id);
-            this.#attempt(() => {
-              this.#reportLateReceipts(id, { evidenceId, text: fact.text, message });
-              this.#behind.delete(id);
-            });
+            this.#attempt(() =>
+              this.#reportLateReceipts(id, { evidenceId, text: fact.text, message }),
+            );
           });
         return;
       }
@@ -650,7 +649,10 @@ export class ObjectiveWakes {
           return;
         const next = decision?.progress?.next;
         const question = next?.kind === "waiting" && next.for === "owner";
-        const runId = result?.check.runId ?? `${last!.attempt}:${last!.state}`;
+        // The bank alert may already be in the ledger when the owner removes the request.
+        const noticeState =
+          objective.isUnconfirmed && last?.state === "checking" ? "stopped" : last?.state;
+        const runId = result?.check.runId ?? `${last!.attempt}:${noticeState}`;
         const eventId = `own-post:objective:${id}:${runId}`;
         let recipient = shown;
         const revisit =

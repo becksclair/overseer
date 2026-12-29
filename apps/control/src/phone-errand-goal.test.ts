@@ -2067,3 +2067,17 @@ test("the stop fallback identifies the venue and keeps a failed deposit distinct
   expect(f.store.purchases.updates(f.read().id)).toEqual([]);
   expect(f.store.nextReceipt(f.read().id)).toBeNull();
 });
+
+test("an active goal names the venue when the order report is the first news of a paid call", async () => {
+  const f = setup(grant, true);
+  await f.dial();
+  const id = f.connect()!.errandId;
+  expect(await f.proposal({ ...fits, payment: "charge", quantity: 1 }, 20)).toMatchObject(accepted);
+  await f.end("Your table is booked for Friday at 20:30.");
+  const payment = f.bookings.get(id)!.payment!;
+  expect(f.store.purchases.settle(f.read().id, payment, "bought")).toBe(true);
+  const { messages } = watchDeletion(f);
+  expect(messages).toEqual([expect.stringContaining("Copper Plum")]);
+  expect(messages[0]).toContain("EUR 20 payment");
+  expect(f.bookings.get(id)?.reported).toBe("booked");
+});
