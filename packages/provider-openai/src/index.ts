@@ -13105,13 +13105,13 @@ export class OpenAiLiveGateway {
     let answered: "heard" | "told" | false = false;
     if (asked || work?.judging || (mayWait && this.wantsQuiet(call) !== false)) {
       const verdict = asked ? this.hasAnsweredHerself(call, asked, reply) : false;
-      // They can ask for a moment or come back until the last of it is judged.
-      const judging = Promise.all([work?.judging, verdict]).then(
-        () => mayWait && this.knowsQuiet(call),
-      );
+      const judging = Promise.all([work?.judging, verdict]);
+      // A question comes after a part before it, but it does not wait for how that is read on.
       if (work) work.judging = judging;
-      const isHeld = await judging;
+      await judging;
       answered = await verdict;
+      // They can ask for a moment or come back until the last of it is judged.
+      const isHeld = mayWait && (await this.knowsQuiet(call));
       // Much can have changed meanwhile that would have kept the report from being handed over.
       if (this.resets.get(call.voiceSessionId) !== resets) {
         if (isEnd) this.endWork(call, id, "dropped");

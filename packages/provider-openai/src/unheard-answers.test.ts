@@ -6818,6 +6818,20 @@ describe("a result that comes while they have asked for a moment", () => {
     });
   });
 
+  test("nor does a question behind a part for which that is still read", async () => {
+    const quiet = Promise.withResolvers<boolean>();
+    const c = await call(() => "awaited", { judgeQuiet: () => quiet.promise });
+    c.owner(0, 500, MOMENT);
+    await turnEnds();
+    const part = give(c, { status: "partial" });
+    await verdict();
+    expect(await give(c, { status: "question", prompt: "Red or white?" })).toBeUndefined();
+    expect(c.contents("commentary")).toEqual([expect.stringContaining("Red or white?")]);
+    quiet.resolve(false);
+    expect(await part).toBeUndefined();
+    expect(c.contents("commentary").at(-1)).toContain(TULIPS);
+  });
+
   test("a question that work cannot go on without does not wait", async () => {
     const c = await call(() => "awaited", { judgeQuiet: async () => true });
     c.owner(0, 500, MOMENT);
