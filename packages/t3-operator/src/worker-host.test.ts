@@ -537,3 +537,34 @@ test("only a settled read with explicitly no active run counts as stopped", asyn
     expect((await host.read(threadId)).running).toBe(running);
   }
 });
+
+test("waiting reads structured questions and answers only a still pending question", async () => {
+  const waiting = {
+    thread: { ...thread, status: "waiting", activeRunId: "run", latestRunId: "run" },
+  };
+  const requestId = "pending";
+  const request = {
+    requestId,
+    questions: [{ id: "color", question: "Which color?", options: [{ label: "Blue" }] }],
+  };
+  const { host, calls } = fakeT3([
+    waiting,
+    { requests: [{ requestId }] },
+    request,
+    waiting,
+    { requestIds: [requestId] },
+    request,
+    {},
+    waiting,
+    { requestIds: [] },
+  ]);
+  expect(await host.read(threadId)).toMatchObject({ running: true, questions: [request] });
+  const answers = { color: "Blue" };
+  expect(await host.answer!(threadId, requestId, answers, () => true)).toBe(true);
+  expect(calls.at(-1)).toEqual({
+    tool: "t3_pending_request",
+    args: { action: "respond", threadId, requestId, answers },
+  });
+  expect(await host.answer!(threadId, requestId, answers, () => true)).toBe(false);
+  expect(calls.filter(({ args }) => args.action === "respond")).toHaveLength(1);
+});

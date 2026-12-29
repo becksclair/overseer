@@ -301,11 +301,6 @@ const DAEMON_LOOKUP_COPY = [
     "Reminder move",
     "Could not verify whether the reminder was moved. Check your reminders before asking again.",
   ],
-  [
-    "daemon:coding:",
-    "Coding approval",
-    "Could not verify the coding approval decision. Check your coding jobs before trying again.",
-  ],
 ] as const;
 const reminderMoveRoot = element<HTMLElement>("#reminder-move-root");
 const reminderMoveCard = mountReminderMoveCard(reminderMoveRoot, respondToApproval);

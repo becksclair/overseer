@@ -26,7 +26,7 @@ import { googleContactsRead } from "./google-contacts-read.ts";
 import { googleDriveRead } from "./google-drive-read.ts";
 import { HindsightIntegration } from "./hindsight-capture.ts";
 import { procedureDiscovery } from "./learning/discovery.ts";
-import { NodeReplWorkerPool } from "./node-repl-worker.ts";
+import { nodeReplToolNames, NodeReplWorkerPool } from "./node-repl-worker.ts";
 import { ObjectiveTool } from "./objective-tool.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
@@ -41,7 +41,6 @@ import { createCodingWorkerLane } from "./worker-lane.ts";
 const CARDS = {
   actionApprovalCards: 1,
   pluginApprovalCards: 1,
-  codingApprovalCards: 1,
   draftCards: 1,
   reminderCreateCards: 1,
 };
@@ -413,6 +412,17 @@ test.each(SOURCES)("each tool of a request by %s keeps its rule", async (from) =
   expect(kept).toEqual(expected);
 });
 
+test.each(["voice call", "phone app", "unlocked", "handed over"] as const)(
+  "a silent follow-up can start coding without a card (%s)",
+  async (from) => {
+    const at = await everything(from);
+    const { isAsked, result } = await call(at, "delegate_coding", { task: "Check the formatter." });
+    expect(isAsked).toBe(false);
+    expect(result).toMatchObject({ status: "started" });
+    expect(at.reached).toContain("send");
+  },
+);
+
 test("a tool that nobody has judged asks, and binding it is an error", async () => {
   const at = await everything("computer");
   expect(await call(at, "brand_new_tool", {})).toMatchObject({ isAsked: true });
@@ -430,6 +440,27 @@ const names = async (from: From) => {
   at.progress.isOwnerSilent = false;
   return at.bind().tools.map(({ name }) => name);
 };
+
+test.each([...SOURCES, "unlocked", "handed over"] as From[])(
+  "she has her JavaScript session in a request by %s, also after she read something from outside",
+  async (from) => {
+    const at = await everything(from);
+    for (const isOwnerSilent of [true, false]) {
+      at.progress.isOwnerSilent = isOwnerSilent;
+      for (const name of nodeReplToolNames)
+        expect(
+          await at
+            .bind()
+            .invoke(
+              name,
+              {},
+              { toolCallId: crypto.randomUUID(), untrustedSources: ["fastmail", "portable-mcp"] },
+            ),
+        ).toMatchObject({ kind: "result" });
+    }
+    expect(at.reached).toEqual([...nodeReplToolNames, ...nodeReplToolNames]);
+  },
+);
 
 test("the job that survives hang-up can still invoke its tools", async () => {
   const at = await everything("handed over");

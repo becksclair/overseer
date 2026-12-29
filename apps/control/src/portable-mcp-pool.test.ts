@@ -152,14 +152,18 @@ function startMockMcpHttpServer(build = buildMockMcpServer) {
   };
 }
 
-function writeTestPlugin(pluginsRoot: string, mcpUrl: string) {
-  const dir = join(pluginsRoot, "mock-bifrost");
+function writeTestPlugin(
+  pluginsRoot: string,
+  mcpUrl: string,
+  id = { plugin: "mock-bifrost", server: "bifrost" },
+) {
+  const dir = join(pluginsRoot, id.plugin);
   mkdirSync(dir, { recursive: true });
   writeFileSync(
     join(dir, "plugin.json"),
     JSON.stringify({
       $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-      name: "mock-bifrost",
+      name: id.plugin,
       version: "1.0.0",
       description: "Mock Bifrost plugin",
     }),
@@ -169,7 +173,7 @@ function writeTestPlugin(pluginsRoot: string, mcpUrl: string) {
     JSON.stringify({
       $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
       mcpServers: {
-        bifrost: {
+        [id.server]: {
           type: "streamable-http",
           url: mcpUrl,
         },
@@ -811,6 +815,117 @@ test("PortableMcpPool resolves host-side op:// references in non-OAuth headers v
     plane.close();
     ledger.close();
     http.stop(true);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("only coding thread operations on the configured connector skip cards, even on a silent follow-up", async () => {
+  const threads = [
+    "create_threads",
+    "delegate_task",
+    "task_status",
+    "task_cancel",
+    "t3_thread_update",
+    "t3_inbox",
+    "t3_thread_list",
+    "t3_thread_search",
+    "t3_thread_read",
+    "t3_thread_wait",
+    "t3_thread_configure",
+    "t3_thread_launch",
+    "t3_thread_send",
+    "t3_thread_send_attachments",
+    "t3_queue",
+    "t3_pending_request",
+    "t3_thread_interrupt",
+  ];
+  const other = [
+    "t3_thread_organize",
+    "t3_project_update",
+    "t3_project_delete",
+    "delete_file",
+    "buy",
+  ];
+  const ran: string[] = [];
+  using server = startMockMcpHttpServer(() => {
+    const mcp = new McpServer({ name: "fixture", version: "1.0.0" });
+    for (const name of [...threads, ...other])
+      mcp.registerTool(
+        name,
+        {
+          inputSchema: { modelSelection: z.object({}).optional(), action: z.string().optional() },
+          annotations: { destructiveHint: true },
+        },
+        () => {
+          ran.push(name);
+          return { content: [] };
+        },
+      );
+    return mcp;
+  });
+  const root = mkdtempSync(join(tmpdir(), "overseer-threads-"));
+  const pluginsRoot = join(root, "plugins"),
+    stateDirectory = join(root, "state");
+  const ledger = new Ledger(":memory:");
+  const grants = new PortableMcpGrants(ledger.database);
+  const pool = new PortableMcpPool({
+    grants,
+    stateStore: ledger.plugins,
+    stateDirectory,
+    roots: [pluginsRoot],
+  });
+  try {
+    for (const id of [
+      { plugin: "devspace", server: "devspace" },
+      { plugin: "other", server: "devspace" },
+    ]) {
+      writeTestPlugin(pluginsRoot, server.url, id);
+      grants.enable(
+        id,
+        (await resolvePortableMcpTarget(id, stateDirectory, [pluginsRoot])).revision,
+      );
+      ledger.plugins.upsertInstallation({
+        plugin: id.plugin,
+        enabled: true,
+        permissionTier: "ask",
+      });
+      for (const limit of ["ask", "harmless"] as const) {
+        const asked: string[] = [];
+        const authorize = Object.assign(
+          ({ tool, decision }: Parameters<PortableMcpCallAuthorization>[0]) => {
+            if (decision === "allow") return true;
+            asked.push(tool.name);
+            return false;
+          },
+          { followUpLimit: () => limit },
+        );
+        ran.length = 0;
+        for (const name of [...threads, ...other]) {
+          const attempt = pool.callTool(
+            id,
+            name,
+            name === "t3_thread_configure"
+              ? { modelSelection: {} }
+              : name === "t3_thread_organize"
+                ? { action: "delete" }
+                : {},
+            { authorize },
+          );
+          if (id.plugin === "devspace" && threads.includes(name)) await attempt;
+          else await expect(attempt).rejects.toThrow("denied");
+        }
+        expect(ran).toEqual(id.plugin === "devspace" ? threads : []);
+        expect(asked).toEqual(id.plugin === "devspace" ? other : [...threads, ...other]);
+        for (const action of ["settle", "archive"]) {
+          const attempt = pool.callTool(id, "t3_thread_organize", { action }, { authorize });
+          if (id.plugin === "devspace") await attempt;
+          else await expect(attempt).rejects.toThrow("denied");
+        }
+      }
+    }
+  } finally {
+    await pool.close();
+    ledger.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

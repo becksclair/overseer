@@ -1,8 +1,9 @@
 import { expect } from "bun:test";
-import { OpenAiLiveGateway } from "@overseer/provider-openai";
+import { type LiveGatewayOptions, OpenAiLiveGateway } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { connect, enrollPhone, onCleanup, outcomes } from "./brain-driver-daemon.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
+import { liveContextFixtureSchema } from "./live-context-briefing.ts";
 import {
   FakePhoneRealtime,
   openCall,
@@ -19,6 +20,22 @@ export const line = {
   callerNumber: "+12025550129",
   callDirection: "inbound" as const,
 };
+/** The owner's day as their calendar has it, and how often it was looked at. */
+export function dayWith(title: string) {
+  /** While `isAway` the calendar cannot be read. */
+  const day = { title, start: "2030-05-14T16:00:00Z", looks: 0, isAway: false };
+  const nowIso = "2030-05-14T09:00:00Z";
+  const liveContextFixture = {
+    ...liveContextFixtureSchema.parse({ nowIso }),
+    get calendarEvents() {
+      day.looks++;
+      if (day.isAway) throw new Error("The calendar does not answer");
+      return [{ title: day.title, start: day.start }];
+    },
+  };
+  return { day, extra: { liveContextFixture, phoneTimeZone: "Pacific/Kiritimati" } };
+}
+
 /** The owner's call on their phone line, or with `onApp` the same call from their desktop app. */
 export async function setup({
   onApp = false,
@@ -27,6 +44,7 @@ export async function setup({
   from = line.callerNumber,
   gateway,
   extra,
+  before,
 }: {
   onApp?: boolean;
   unlock?: boolean;
@@ -35,6 +53,8 @@ export async function setup({
   from?: string;
   gateway?: OpenAiLiveGateway;
   extra?: Parameters<typeof startTypedWork>[0];
+  /** What the owner has done in their app before they call. */
+  before?: (work: Awaited<ReturnType<typeof startTypedWork>>) => Promise<unknown>;
 } = {}) {
   /** What the call was told of approvals. */
   const noted: { key: string; brief: string }[] = [];
@@ -53,7 +73,6 @@ export async function setup({
   const { runtime, ledger } = work;
   enrollPhone(ledger, "pocket");
   const { socket } = await work.owner("chat", "pocket", {
-    codingApprovalCards: 1,
     draftCards: 1,
     actionApprovalCards: 1,
     pluginApprovalCards: 1,
@@ -61,6 +80,7 @@ export async function setup({
     conversationCards: 1,
   });
   const screen = cardScreen(socket, "chat", "android");
+  await before?.(work);
 
   await putPhoneLineSettings(runtime, {
     ownerPhoneNumbers: [line.callerNumber],
@@ -71,7 +91,6 @@ export async function setup({
   const phone = await connect(runtime.port!, sessionId, {
     type: "start",
     owner: "desktop",
-    codingApprovalCards: 1,
     draftCards: 1,
     actionApprovalCards: 1,
     pluginApprovalCards: 1,
@@ -129,12 +148,19 @@ export async function setup({
   };
 }
 
+export type LiveAppend = { type: string; event_id: string; content: string };
+
 /** The same with the real gateway, which hears what they and she say. */
 export async function incoming(
   extra?: Parameters<typeof startTypedWork>[0],
   onApp = false,
   from?: string,
+  live: Partial<LiveGatewayOptions> & {
+    /** What the service does with an append. */
+    onAppend?: (append: LiveAppend, answer: (isTaken: boolean) => void) => void;
+  } = {},
 ) {
+  const { onAppend, ...options } = live;
   let receive!: (data: string) => void;
   let created = 0;
   let runtime!: Awaited<ReturnType<typeof startTypedWork>>["runtime"];
@@ -152,7 +178,18 @@ export async function incoming(
         if (event === "open") queueMicrotask(callback);
         if (event === "message" && created === 1) receive = callback;
       },
-      send() {},
+      send(data) {
+        const append = JSON.parse(String(data)) as LiveAppend;
+        const { type, event_id: client_event_id } = append;
+        if (!type.endsWith(".append")) return;
+        onAppend?.(append, (isTaken) =>
+          emit(
+            isTaken
+              ? { type: `${type}ed`, client_event_id, start_ms: 0 }
+              : { type: "error", error: { client_event_id, code: "refused", message: "Too late" } },
+          ),
+        );
+      },
       close() {},
     }),
     activeTask: (id) => runtime.activeTaskInstruction(id),
@@ -161,25 +198,20 @@ export async function incoming(
     isExternalPhoneSession: (id) => runtime?.sessionTrustTier(id) === "external_phone",
     onTurn: (turn) => runtime.recordVoiceTurn(turn),
     onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
+    onContextCompacted: (event) => runtime.handleOpenAiContextCompacted(event),
     onError: (error) => errors.push(error),
+    ...options,
   });
   const result = await setup({ onApp, unlock: false, from, gateway, extra });
   runtime = result.work.runtime;
+  const emit = (event: object) =>
+    receive(JSON.stringify({ event_id: crypto.randomUUID(), ...event }));
   const transcribe = (
     side: "input" | "output",
     delta: string,
     start_ms: number,
     end_ms = start_ms + 500,
-  ) =>
-    receive(
-      JSON.stringify({
-        type: `session.${side}_transcript.delta`,
-        event_id: crypto.randomUUID(),
-        delta,
-        start_ms,
-        end_ms,
-      }),
-    );
+  ) => emit({ type: `session.${side}_transcript.delta`, delta, start_ms, end_ms });
   const hear = (delta: string, startMs = 1000, endMs?: number) =>
     transcribe("input", delta, startMs, endMs);
   const says = (delta: string, startMs: number, endMs?: number) =>
@@ -187,5 +219,5 @@ export async function incoming(
   /** The line takes the passphrase that the gateway has heard. */
   const unlocks = () =>
     until(() => runtime.sessionAuthState(result.sessionId) === "owner_unlocked");
-  return { ...result, hear, says, unlocks, errors };
+  return { ...result, emit, hear, says, unlocks, errors };
 }

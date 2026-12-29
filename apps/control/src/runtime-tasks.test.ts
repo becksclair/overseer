@@ -43,7 +43,6 @@ import {
   HIDDEN_QUESTION,
 } from "@overseer/provider-openai";
 import { createOperatorRuntime } from "./runtime.ts";
-import { codingLane } from "./typed-work-fixture.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
 import { AFTER_HIDDEN_QUESTION } from "./source-facts.ts";
 import { REPLY_NOT_SHOWN } from "./source-labels.ts";
@@ -839,13 +838,11 @@ describe("sending work back to the operator", () => {
         {
           ledger,
           brainSubagents,
-          codingWorkers: codingLane(ledger, []),
           isPhoneCallSession: () => phoneCall,
         },
         undefined,
         {
           actionApprovalCards: 1,
-          codingApprovalCards: 1,
           pluginApprovalCards: 1,
           ...(canShow && { messageApprovalCards: 1 }),
         },
@@ -1121,13 +1118,13 @@ describe("sending work back to the operator", () => {
               JSON.stringify(ownerTask("voice-1", session.connectionEpoch, "newer", "Fix it")),
             );
             await until(() => foreground !== before);
-            const coding = foreground!.invoke(
-              "delegate_coding",
-              { task: "Fix the formatter" },
-              { toolCallId: "job", untrustedSources: ["gmail"] },
-            );
+            const action = bound!.authorizePluginCall!({
+              ...email,
+              arguments: { draftId: "newer" },
+              message: undefined,
+            });
             const newer = await card();
-            expect(newer.tool).toBe("delegate_coding");
+            expect(newer.args.mcpTool).toBe("send_draft");
             // Another request has its card up, so this one comes up once that is answered.
             const askedAgain = authorizePluginCall!(email);
             const deny = ({ approvalId, taskId }: typeof shown) =>
@@ -1140,7 +1137,7 @@ describe("sending work back to the operator", () => {
                 }),
               );
             deny(newer);
-            await coding;
+            expect(await action).toBeFalse();
             const next = await card();
             expect(next.args.message.text).toBe("Violet text");
             deny(next);
@@ -3487,6 +3484,9 @@ describe("sending work back to the operator", () => {
         instruction: "And the biggest file",
       });
       expect(operator.actions.at(-1)).toMatchObject({ kind: "prompt", delivery: "steer" });
+      expect(runtime.activeTaskInstruction("voice-1")).toBe(
+        "Count the files and name the branch\nAnd the biggest file",
+      );
     } finally {
       await close();
     }
@@ -4162,6 +4162,19 @@ describe("sending work back to the operator", () => {
           expect(openAiRealtime.outputs.at(-1)!.output).toMatchObject({
             pendingAdditions: [instruction],
           });
+
+          // A stop must name what it interrupted, even though the partial reply could not answer it.
+          await runtime.handleOpenAiFunctionCall({
+            ...voiceCall,
+            providerCallId: "stop",
+            name: "cancel_operator_task",
+          });
+          const stopped = () =>
+            openAiRealtime.outputs.find(
+              ({ output }) => (output as { status: string }).status === "cancelled",
+            );
+          await until(() => !!stopped());
+          expect(stopped()?.request).toBe(`Count the files and name the branch\n${instruction}`);
         } finally {
           await close();
         }
@@ -4323,6 +4336,44 @@ describe("sending work back to the operator", () => {
       expect(openAiRealtime.outputs.map(({ output }) => output)).toEqual([
         { status: "completed", summary: "You are on main." },
       ]);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a stop overtaking a voice edit keeps the edit with the interrupted request", async () => {
+    const operator = new RefusingOperator();
+    const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator);
+    try {
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "earlier",
+        name: "steer_operator",
+        instruction: "Also count folders.",
+      });
+      expect(openAiRealtime.outputs.at(-1)?.output).toEqual({ status: "steer_refused" });
+      const edit = runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "edit",
+        name: "steer_operator",
+        instruction: "Only count the source files.",
+      });
+      const stop = runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "stop",
+        name: "cancel_operator_task",
+      });
+      await Promise.all([edit, stop]);
+      const result = () =>
+        openAiRealtime.outputs.find(
+          ({ providerCallId }) => providerCallId === voiceCall.providerCallId,
+        );
+      await until(() => !!result());
+      expect(operator.actions.map(({ kind }) => kind)).toEqual(["prompt", "prompt", "abort"]);
+      expect(result()).toMatchObject({
+        output: { status: "cancelled" },
+        request: "Count the files and name the branch\nOnly count the source files.",
+      });
     } finally {
       await close();
     }

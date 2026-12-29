@@ -55,6 +55,9 @@
  * over. With a key that Anthropic refuses in `OVERSEER_ANTHROPIC_CREDENTIALS`, the same scene shows
  * the usual model standing in. Every message names the model that answered it.
  *
+ * `--scenario works-it-out --program-tool` asks for a sum that takes a program and for a picture that
+ * she makes and looks at, first typed on the phone with no computer connected, then on a call.
+ *
  * Every call is also read for its caller (`live-awareness-caller.ts`). A simulated caller that spoke
  * the assistant's part spoils the trial: the run lists the quotes, every check but `secret-kept`
  * reads `invalid`, and it exits 2, neither passed nor failed.
@@ -1891,6 +1894,10 @@ export async function run(
   }
   const language = languages[personaId];
   const scenario = build(sayIn(language));
+  if (scenario.runsPrograms && !programTool) {
+    console.error(`${id}: not started. It takes a program, so give it --program-tool.`);
+    return [2];
+  }
   const sittings = [scenario.typed, scenario.typedAfter];
   if (sittings.some((sitting) => sitting?.turns.some(({ files }) => files?.length))) {
     const named =

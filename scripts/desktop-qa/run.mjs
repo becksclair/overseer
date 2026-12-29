@@ -275,7 +275,7 @@ async function assertExposed(target) {
   assert(exposed, `${target} obstructed`);
 }
 
-// Real renderer, control socket and permission gate. Only the worker and delivery sink are local doubles.
+// Real renderer, control socket and permission gate. Delivery goes to a local sink.
 async function proveApprovals(page) {
   const result = once(lines, "line");
   const review = (name) => page.getByRole("region", { name, exact: true });
@@ -283,50 +283,12 @@ async function proveApprovals(page) {
     for (const theme of ["light", "dark"]) {
       await useTheme(page, theme);
       assert(await region.evaluate((node) => node.scrollWidth <= node.clientWidth + 1));
-      if (label.startsWith("coding-")) {
-        assert(
-          await region.evaluate((node) => {
-            const rect = node.getBoundingClientRect();
-            return (
-              rect.top >= 0 &&
-              rect.bottom <= innerHeight &&
-              node.scrollHeight <= node.clientHeight + 1
-            );
-          }),
-          `${label} must keep the heading, target and both decisions in view`,
-        );
-      }
       await page.screenshot({ path: `test-results/${label}-${theme}.png` });
     }
   }
   const input = page.locator("#task-input");
   await input.fill("Review the synthetic changes.");
   await input.press("Enter");
-  const start = review("Start coding job");
-  await start.waitFor();
-  assert.match(await start.innerText(), /synthetic-editor/);
-  assert.match(await start.innerText(), /claude-haiku-5-5/);
-  assert.match(await start.innerText(), /full access/);
-  const instruction = "Fix the date formatter.\nKeep the existing timezone.";
-  assert.equal(await start.locator("pre").textContent(), instruction);
-  await shot(start, "coding-start");
-  await press(start, "Allow once");
-  const followup = review("Send coding follow-up");
-  await press(followup, "Expand");
-  const message = followup.locator("pre");
-  await message.focus();
-  await message.press("End");
-  await message.evaluate((node) => {
-    node.scrollTop = node.scrollHeight;
-  });
-  assert((await message.innerText()).endsWith("End of follow-up."));
-  await shot(followup, "coding-followup");
-  await press(followup, "Deny");
-  const cancel = review("Cancel coding job");
-  await cancel.waitFor();
-  assert.match(await cancel.innerText(), /Job ID/);
-  await shot(cancel, "coding-cancel");
-  await press(cancel, "Allow once");
   const draft = review("Review message");
   await draft.waitFor();
   assert.match(await draft.innerText(), /editor@example.invalid/);
@@ -349,7 +311,7 @@ async function proveApprovals(page) {
       throw new Error("Missing local delivery receipt");
     }),
   ]);
-  assert.deepEqual(JSON.parse(line).effects, [instruction, "stopped", body]);
+  assert.deepEqual(JSON.parse(line).effects, [body]);
   await writeFile("test-results/permissions.json", line);
 }
 

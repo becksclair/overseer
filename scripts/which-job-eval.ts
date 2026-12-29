@@ -6,7 +6,9 @@
  * Usage: OVERSEER_VOICE_PURPOSE="…" bun scripts/which-job-eval.ts [--group tuning|held] [--verbose]
  *   --own-only     only the turns said while nothing but the call's own work can be meant
  *   --kept         tell the classifier of saved rules too, as on a call of an owner who has some
+ *   --withdrawals  only combined requests, last remaining requests and stops beside other jobs
  *   --corrections  only stops beside a rule, saved or new, that is about the same
+ *   --moments      only "wait" and "one moment" while something is looked up, beside real stops
  *   --call         only in this kind of call: plain, briefed or "Computer Use"
  *   --answers      a file that keeps every answer of the classifier, so that what is asked in the
  *                  same words again costs nothing. For a change to what is made of the answers
@@ -24,11 +26,13 @@ import { countedClassifier } from "./kept-answers.ts";
 import { asRequest, CALLS } from "./screen-look-eval.ts";
 import {
   KEPT_STOPS,
+  MOMENTS,
   NEW_RULES,
   REMINDERS_CALLED_OFF,
   STOPS_WITH_ASIDES,
   type StopTurn,
   STOP_TURNS,
+  WITHDRAWALS,
   STOPS_WITH_CORRECTIONS,
   withKept,
 } from "./which-job-set.ts";
@@ -38,7 +42,9 @@ const { values } = parseArgs({
     group: { type: "string" },
     "own-only": { type: "boolean" },
     kept: { type: "boolean" },
+    withdrawals: { type: "boolean" },
     corrections: { type: "boolean" },
+    moments: { type: "boolean" },
     call: { type: "string" },
     answers: { type: "string" },
     limit: { type: "string", default: "0.25" },
@@ -59,7 +65,7 @@ const isOnlyStop = ({ wants }: StopTurn) => wants !== "nothing" && !wants.endsWi
 const isOwnOnly = ({ jobs }: StopTurn) => jobs.every(({ isCalls }) => isCalls);
 /**
  * What the call would do with the turn, in the words of `StopTurn.wants`, and whether it also begins
- * or adds to work where only a stop was wanted.
+ * or adds to work where only a stop was wanted, or nothing at all.
  */
 function outcome(turn: StopTurn, intent: TurnIntent, about: JobsVerdict | undefined) {
   const { jobs, wants } = turn;
@@ -78,7 +84,7 @@ function outcome(turn: StopTurn, intent: TurnIntent, about: JobsVerdict | undefi
   const goesOn = wants.endsWith("request") && isPassedOn ? ["request"] : [];
   return {
     got: [...stopped, ...goesOn].join("+") || "nothing",
-    isExtra: isOnlyStop(turn) && isPassedOn,
+    isExtra: (isOnlyStop(turn) || wants === "nothing") && isPassedOn,
   };
 }
 /** Stopping the wrong one costs its work. To ask once too often costs a sentence. */
@@ -98,6 +104,7 @@ function kindOf({ wants, jobs }: StopTurn, got: string) {
     : "missed";
 }
 
+const stopsToTry = values.moments ? MOMENTS : values.withdrawals ? WITHDRAWALS : STOP_TURNS;
 const all = values.corrections
   ? [
       ...KEPT_STOPS,
@@ -107,8 +114,8 @@ const all = values.corrections
       ...REMINDERS_CALLED_OFF,
     ]
   : values.kept
-    ? STOP_TURNS.map(withKept)
-    : STOP_TURNS;
+    ? stopsToTry.map(withKept)
+    : stopsToTry;
 const turns = all.filter(
   (turn) =>
     (!values.group || turn.group === values.group) && (!values["own-only"] || isOwnOnly(turn)),
@@ -117,8 +124,9 @@ const total = { right: 0, wrongJob: 0, missed: 0, asked: 0, askedOfNone: 0, lost
 /** How many of the stops were not carried out, and of the requests not passed on. */
 const stops = { all: 0, asked: 0, left: 0 };
 const requests = { all: 0, lost: 0 };
-/** Stops alone, and how many of them would begin or add to work as well. */
+/** Stops alone and words that want nothing, and how many would begin or add to work as well. */
 const alone = { all: 0, extra: 0 };
+const idle = { all: 0, extra: 0 };
 for (const kind of ["plain", "briefed", "Computer Use"].filter(
   (one) => !values.call || one === values.call,
 )) {
@@ -126,7 +134,8 @@ for (const kind of ["plain", "briefed", "Computer Use"].filter(
     turns.map(async (turn) => {
       let about: JobsVerdict | undefined;
       let answer: TurnAnswer | undefined;
-      const activeTask = turn.jobs.find(({ isCalls }) => isCalls)?.request;
+      const request = turn.jobs.find(({ isCalls }) => isCalls)?.request;
+      const activeTask = request && [request, ...(turn.edits ?? [])].join("\n");
       const { jobs, unclear } = turn;
       const intent = await classify({
         ...asRequest({ ...turn, activeTask }, CALLS[kind]!),
@@ -155,8 +164,9 @@ for (const kind of ["plain", "briefed", "Computer Use"].filter(
         requests.all += 1;
         if (!has.includes("request")) requests.lost += 1;
       }
-      if (isOnlyStop(turn)) alone.all += 1;
-      if (isExtra) alone.extra += 1;
+      const without = isOnlyStop(turn) ? alone : idle;
+      if (isOnlyStop(turn) || turn.wants === "nothing") without.all += 1;
+      if (isExtra) without.extra += 1;
       if (!values.verbose) return;
       const sure = [
         answer,
@@ -177,5 +187,5 @@ console.log(
   `${total.right} of ${total.all} right. Stopped what was not meant: ${total.wrongJob}. Asked about a stop that was clear: ${total.asked}, about words that stop nothing here: ${total.askedOfNone}. Left running what was to stop, or was to be asked about: ${total.missed}. Lost a request: ${total.lost}. Cost: $${meter.usd.toFixed(3)}.`,
 );
 console.log(
-  `Stops of a named job: ${stops.left} of ${stops.all} not carried out, ${stops.asked} asked about. Requests and corrections: ${requests.lost} of ${requests.all} not passed on. Stops alone: ${alone.extra} of ${alone.all} passed on as a request as well.`,
+  `Stops of a named job: ${stops.left} of ${stops.all} not carried out, ${stops.asked} asked about. Requests and corrections: ${requests.lost} of ${requests.all} not passed on. Stops alone: ${alone.extra} of ${alone.all} passed on as a request as well. Words that want nothing: ${idle.extra} of ${idle.all} passed on as one.`,
 );

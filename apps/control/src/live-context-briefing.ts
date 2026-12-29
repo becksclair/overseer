@@ -29,6 +29,7 @@ import {
   isKnownOf,
   isOwners,
   isWhole,
+  openInNow,
   statedBy,
   type AmbientItem,
   type AmbientOutcome,
@@ -56,7 +57,7 @@ import type { SessionPlan } from "@overseer/protocol";
 import type { WorkGraphSnapshot } from "./work-graph.ts";
 
 /** UTF-8 budget for ambient context, independent of the standing owner card. */
-export const MAX_OWNER_BRIEFING_BYTES = 9_800;
+export const MAX_OWNER_BRIEFING_BYTES = 9_920;
 export const DEFAULT_PRECONNECT_BUDGET_MS = 750;
 /** Nothing waits for a slow source, so this only stops a read that will never finish. */
 export const READ_TIMEOUT_MS = 20_000;
@@ -565,6 +566,8 @@ export type BriefingCall = {
   personaId?: string;
   timeZone?: string;
   locale?: VoiceLocale;
+  /** What this call is told of. Without it, everything. */
+  sources?: readonly BriefingSource[];
 };
 
 function clean(value: string, maxChars: number): string {
@@ -662,7 +665,8 @@ function takeEntriesWithinBytes(
     kept.push({ ...entry, text: trimmed });
     bytes += cost;
   }
-  return kept;
+  // A heading says nothing without what it stands over.
+  return kept.slice(0, kept.findLastIndex(({ source }) => source) + 1);
 }
 
 /**
@@ -1417,7 +1421,6 @@ export class LiveContextBriefingBuilder {
   read(
     call: BriefingCall & {
       signal?: AbortSignal;
-      sources?: readonly BriefingSource[];
       fresh?: boolean;
     },
     report: (state: AmbientState) => void,
@@ -1612,8 +1615,8 @@ export class LiveContextBriefingBuilder {
           ...group(isEs ? "Trabajo activo en marcha:" : "Active work in flight:", [
             ...lines("threads", false),
             ...lines("work"),
-            ...lines("now", false),
           ]),
+          ...group(`${openInNow[locale]}:`, lines("now", false)),
           ...group(
             isEs
               ? "Recordatorios posteriores / recados menores:"
@@ -1621,7 +1624,7 @@ export class LiveContextBriefingBuilder {
             lines("reminders", false),
           ),
         ],
-        2_600,
+        2_720,
       ),
     ].filter((entries) => entries !== undefined);
     const body: BriefingLine[] = sections.length
@@ -2049,9 +2052,6 @@ function wrapOwnerBriefing(
     text: entry.text.replaceAll(/>{3,}/gu, ">").replaceAll(/<{3,}/gu, "<"),
   }));
   const keptEntries = takeEntriesWithinBytes(sanitized, room, { preserveBlankLines: true });
-  while (keptEntries.length > 0 && keptEntries[keptEntries.length - 1]!.text === "") {
-    keptEntries.pop();
-  }
   return {
     instructionsBlock: `${lead}${keptEntries.map((entry) => entry.text).join("\n")}${footer}`,
     keptEntries,

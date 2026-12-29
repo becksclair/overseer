@@ -1,3 +1,4 @@
+import { finishGoalCodingCheck, stopGoalCoding } from "./coding-starts.ts";
 import type { Database } from "bun:sqlite";
 import {
   areNamed,
@@ -31,7 +32,7 @@ import {
   type TurnRef,
 } from "@overseer/protocol";
 import { z } from "zod";
-import { ObjectiveBookings, type BookingReports } from "./objective-bookings.ts";
+import { ObjectiveBookings, forgetPageOffers, type BookingReports } from "./objective-bookings.ts";
 import { ObjectiveGrants, checkWithdrawals } from "./objective-grants.ts";
 import {
   ObjectivePurchases,
@@ -811,6 +812,7 @@ export class ObjectiveStore {
         updatedAt: now,
         updatedBy: author.by,
       });
+      stopGoalCoding(this.#database, id);
       return { objective };
     });
   }
@@ -882,6 +884,7 @@ export class ObjectiveStore {
       if (check.isInterrupted && !isObjectiveOpen(current)) return;
       const now = this.#now().toISOString();
       const { runId, outcome } = check;
+      if (outcome === "completed" && !check.unfinished) finishGoalCodingCheck(this.#database, id);
       const isRemoved =
         check.isRemoved ||
         authorTurns(check.author).some((turn) => !availableSource(this.#database, turn));
@@ -920,6 +923,9 @@ export class ObjectiveStore {
         updatedAt: now,
         updatedBy: "overseer",
       };
+      // Retire only warnings in a deliverable message before deciding whether another receipt is due.
+      if (check.reportedBookings?.length && !isRemoved && !isDiscarded)
+        this.bookings.reported(id, check.reportedBookings);
       if (check.toOwner && !isRemoved && !isDiscarded) {
         const sent = newEvidence(
           { text: "Sent to the owner: " + check.toOwner, sources: [] },
@@ -1186,6 +1192,7 @@ export type CheckRecord = {
   paymentAttempt?: string;
   revisitAt?: string;
   reported?: boolean;
+  reportedBookings?: BookingReports;
   unfinished?: Objective["unfinished"];
   /** It was cut off rather than tried, so the first time it is made up for at once. */
   isInterrupted?: boolean;
@@ -1355,6 +1362,12 @@ function saveObjective(database: Database, changed: Objective): Objective {
     revision: changed.revision + 1,
   });
   const { id, state, nextWakeAt, updatedAt } = objective;
+  if (
+    state === "stopped" &&
+    !objective.mergedInto &&
+    readObjective(database, id)?.state !== "stopped"
+  )
+    stopGoalCoding(database, id);
   database
     .query(`
       INSERT INTO objectives (objective_id, state, next_wake_at, updated_at, body)
@@ -1363,6 +1376,12 @@ function saveObjective(database: Database, changed: Objective): Objective {
         updated_at = excluded.updated_at, body = excluded.body
     `)
     .run(id, state, nextWakeAt ?? null, updatedAt, JSON.stringify(objective));
+
+  if (objective.mergedInto && tableExists(database, "coding_job_starts"))
+    database.run("UPDATE coding_job_starts SET goal_id=? WHERE goal_id=?", [
+      objective.mergedInto,
+      id,
+    ]);
 
   // With those that a text no longer names itself.
   linkTurns(database, changed);
@@ -1509,13 +1528,10 @@ function forget(
   const canStillBeRead = (turn: TurnRef) => availableSource(database, turn);
   const kept = withoutTurns(objective, (turn) => gone.has(turnKey(turn)), now, canStillBeRead);
   const hidden = new Set(context.map(turnKey));
-  const cleaned = withoutTurns(
-    kept,
-    (turn) => hidden.has(turnKey(turn)),
-    now,
-    canStillBeRead,
-    true,
-  );
+  let cleaned = withoutTurns(kept, (turn) => hidden.has(turnKey(turn)), now, canStillBeRead, true);
+  // A checkout offer can repeat the owner's words. Keep the attempt to prevent a second click.
+  if (context.length || (cleaned.isUnconfirmed && !objective.isUnconfirmed))
+    cleaned = forgetPageOffers(database, cleaned);
   if (context.length && !cleaned.isUnconfirmed) {
     // Match a quoted reply or an uncertain send without retaining the original words.
     const remember = database.query(

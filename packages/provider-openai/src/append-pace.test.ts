@@ -20,6 +20,8 @@ ownClock();
 const READ_MS = 600;
 const REFUSED_AFTER_MS = 5_400;
 const ANSWER_MS = 6_000;
+/** After that long without a word from anybody, the time is hers. */
+const SILENT_MS = 10_000;
 /** Words that she did not hand over herself are acted on about this long after them. */
 const SETTLES_MS = 4_300;
 const PROMPTS = openAiPrompts("en");
@@ -29,9 +31,12 @@ type Answer = "takes" | "refuses" | "is silent";
 
 /** `answers` says what the service does with an append once it is its turn. */
 async function call(
-  options: Partial<LiveGatewayOptions> & { answers?: (append: Append) => Answer } = {},
+  options: Partial<LiveGatewayOptions> & {
+    answers?: (append: Append) => Answer;
+    sessionChannel?: "phone_call";
+  } = {},
 ) {
-  const { answers = () => "takes", ...rest } = options;
+  const { answers = () => "takes", sessionChannel, ...rest } = options;
   /** In the order in which they were sent, with when that was. */
   const sent: (Append & { atMs: number })[] = [];
   /** What has reached her, in its order. */
@@ -40,6 +45,7 @@ async function call(
   const diagnostics: LiveDiagnostic[] = [];
   const errors: string[] = [];
   let socket!: FakeSocket;
+  let opensAfterMs = 0;
   let queue = Promise.resolve();
   /** While Live sleeps, its time stands still. */
   let awake = Promise.resolve();
@@ -91,7 +97,7 @@ async function call(
         if (does !== "is silent") answer(does === "takes");
       });
     };
-    setTimeout(() => own.onopen?.(), 0);
+    setTimeout(() => own.onopen?.(), opensAfterMs);
     return own;
   };
   const gateway = new OpenAiLiveGateway({
@@ -108,6 +114,7 @@ async function call(
   await gateway.createCall({
     voiceSessionId: "session",
     sdp: "v=0\r\n",
+    sessionChannel,
     persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
   });
   await gateway.waitUntilConnected({ voiceSessionId: "session", providerSessionId: "provider" });
@@ -138,7 +145,11 @@ async function call(
       }),
     handsOver: (id: string) =>
       push("session.delegation.created", { delegation: { id }, delegation_id: id }),
-    disconnects: () => socket.close(),
+    /** The next connection opens after that long. */
+    disconnects: (forMs = 0) => {
+      opensAfterMs = forMs;
+      socket.close();
+    },
     sleeps: () => {
       ({ promise: awake, resolve: wake } = Promise.withResolvers<void>());
       push("session.paused");
@@ -347,6 +358,116 @@ test("while they speak only the first part goes, and the rest once they have fin
   expect(textOf(c.taken)).toBe(PERSONA);
 });
 
+/** What she can be read before they are likely to speak, and as she begins to answer them. */
+const IN_A_PAUSE = 5;
+const A_TURN = 2;
+const ruleCount = (c: Call) => c.sent.filter(isRule).length;
+test("what is more than she can be read before they speak waits until they have finished", async () => {
+  const c = await call();
+  c.says("Copper lantern.");
+  c.handsOver("passphrase");
+  give(c);
+  await Bun.sleep(ANSWER_MS);
+  // Their words are known only a while after they are said, so nothing else may be on its way. That
+  // what they said before has settled since does not bring more.
+  expect(ruleCount(c)).toBe(IN_A_PAUSE);
+  expect(c.taken.filter(isRule)).toHaveLength(IN_A_PAUSE);
+  c.says("Hey, remind me of the ferry.");
+  await Bun.sleep(1_000);
+  expect(ruleCount(c)).toBe(IN_A_PAUSE);
+  // That she took it for complete is known before their turn has settled.
+  c.handsOver("ferry");
+  await Bun.sleep(100);
+  expect(ruleCount(c)).toBe(IN_A_PAUSE + A_TURN);
+  await Bun.sleep(ANSWER_MS);
+  expect(ruleCount(c)).toBe(IN_A_PAUSE + A_TURN);
+  await allIn(c);
+  expect(textOf(c.taken)).toBe(PERSONA);
+});
+
+test.each([
+  { what: "a few rules", heldTo: "Rule 3:", open: [], goes: A_TURN },
+  { what: "many rules", heldTo: "Rule 130:", open: [], goes: 4 },
+  { what: "many rules beside open work", heldTo: "Rule 90:", open: [OPEN], goes: 3 },
+  { what: "as many rules as there can be", heldTo: "Rule 299:", open: [], goes: 8 },
+])("$what: $goes parts of her instructions go before they ask for anything", async (at) => {
+  const c = await call({ openWork: () => at.open });
+  const options = { sources: [], withOpenWork: true, heldTo: at.heldTo };
+  c.gateway.updateSessionInstructions("session", PERSONA, options);
+  await Bun.sleep(ANSWER_MS);
+  expect(ruleCount(c)).toBe(at.goes);
+  expect(textOf(c.taken)).toContain(at.heldTo);
+  c.says("Hey, remind me of the ferry.");
+  c.handsOver("ferry");
+  await allIn(c);
+  expect(textOf(c.taken)).toBe(PERSONA);
+});
+
+test("a second handover of the same words brings no further part", async () => {
+  const c = await call();
+  give(c);
+  await Bun.sleep(ANSWER_MS);
+  c.says("Hey, remind me of the ferry and the tide.");
+  c.handsOver("ferry");
+  await Bun.sleep(100);
+  c.handsOver("tide");
+  await Bun.sleep(ANSWER_MS);
+  expect(ruleCount(c)).toBe(IN_A_PAUSE + A_TURN);
+  await allIn(c);
+  expect(textOf(c.taken)).toBe(PERSONA);
+});
+
+test("if they go on after she took it for complete, no further part goes until their next turn", async () => {
+  const c = await call();
+  give(c);
+  await Bun.sleep(ANSWER_MS);
+  c.says("Hey, remind me of the ferry");
+  c.handsOver("ferry");
+  c.says(" and of the tide");
+  expect(ruleCount(c)).toBe(IN_A_PAUSE + A_TURN);
+  const words = setInterval(() => c.says(" and the wind"), 500);
+  await Bun.sleep(3_000);
+  clearInterval(words);
+  expect(ruleCount(c)).toBe(IN_A_PAUSE + A_TURN);
+  await Bun.sleep(2_000);
+  expect(ruleCount(c)).toBe(IN_A_PAUSE + A_TURN);
+  c.says("And the wind?");
+  c.handsOver("wind");
+  await Bun.sleep(ANSWER_MS);
+  expect(ruleCount(c)).toBeGreaterThan(IN_A_PAUSE + A_TURN);
+  await allIn(c);
+  expect(textOf(c.taken)).toBe(PERSONA);
+});
+
+test("how things stand on this connection waits until she knows who she is", async () => {
+  const c = await call();
+  const note = (key: string, thisConnectionOnly: boolean) =>
+    c.gateway.noteWatch({
+      voiceSessionId: "session",
+      providerSessionId: "provider",
+      key,
+      brief: `News of ${key}.`,
+      sources: [],
+      thisConnectionOnly,
+    });
+  give(c);
+  note("cards", true);
+  note("tides", false);
+  await Bun.sleep(ANSWER_MS);
+  expect([got(c, "News of tides."), got(c, "News of cards.")]).toEqual([1, 0]);
+  await until(() => got(c, "News of cards."), "the other note");
+  expect(textOf(c.taken)).toBe(PERSONA);
+});
+
+test("the rest comes also if nobody says a word", async () => {
+  const c = await call();
+  give(c);
+  await Bun.sleep(2 * READ_MS + SILENT_MS);
+  expect(ruleCount(c)).toBe(IN_A_PAUSE);
+  await allIn(c);
+  expect(textOf(c.taken)).toBe(PERSONA);
+});
+
 const NEWER = `${PERSONA.replaceAll("Rule", "Habit")} And one more.`;
 /** Longer than any sound of theirs goes on without a word of it. */
 const WORDLESS_MS = 10_000;
@@ -407,6 +528,17 @@ test("refused parts are given again in their place", async () => {
   expect(c.diagnostics.filter(({ type }) => type === "append.refused")).toEqual(
     c.refused.map(() => expect.objectContaining({ code: "refused", isGivenAgain: true })),
   );
+});
+
+test("a refused part goes again without waiting for the next pause", async () => {
+  const c = await call();
+  give(c);
+  await until(() => ruleCount(c) === IN_A_PAUSE, "the last part before they speak");
+  const last = c.sent.findLast(isRule)!;
+  c.refusesLate(last);
+  await Bun.sleep(ANSWER_MS / 2);
+  expect(ruleCount(c)).toBe(IN_A_PAUSE + 1);
+  expect(c.sent.findLast(isRule)!.content).toBe(last.content);
 });
 
 test("a part that Live will not have does not hold up the rest", async () => {
@@ -577,4 +709,230 @@ test("of two changes of tone only the last is given again", async () => {
   expect(c.refused.length).toBeGreaterThan(0);
   const lines = c.taken.filter(isRule).map(({ content }) => content);
   expect(lines).toEqual([expect.stringContaining(PROMPTS.registerLines.task)]);
+});
+
+const ownersLine = { sessionChannel: "phone_call", isExternalPhoneSession: () => false } as const;
+const DAY = "The ferry is at six.";
+/** What is on that day, as the daemon tells it. She has it once `onSent` says so. */
+function tellDay(c: Call, isCurrent = () => true) {
+  const told = { times: 0 };
+  c.gateway.addBackground({
+    voiceSessionId: "session",
+    providerSessionId: "provider",
+    volatile: true,
+    isDay: true,
+    brief: DAY,
+    sources: [],
+    isCurrent,
+    onSent: () => {
+      told.times++;
+      const on = { voiceSessionId: "session", providerSessionId: "provider" };
+      c.gateway.setOwnerBriefingCoverage(on, ["calendar"]);
+    },
+  });
+  return told;
+}
+const giveLine = (c: Call) =>
+  c.gateway.updateSessionInstructions("session", PERSONA, { sources: [], heldTo: "Rule 20:" });
+const sentDay = (c: Call) => c.sent.findIndex(({ content }) => content.includes(DAY));
+
+test("on an unlocked line their day comes right behind the rules, and the rest of who she is after it", async () => {
+  const c = await call(ownersLine);
+  giveLine(c);
+  await Bun.sleep(400);
+  const told = tellDay(c);
+  await until(() => got(c, DAY), "their day");
+  expect(sentDay(c)).toBe(A_TURN);
+  expect(told.times).toBe(1);
+  await Bun.sleep(ANSWER_MS);
+  expect(ruleCount(c)).toBe(A_TURN);
+  await allIn(c);
+  expect(textOf(c.taken)).toBe(PERSONA);
+  expect(got(c, DAY)).toBe(1);
+});
+
+test("a day that is late still comes ahead of the rest of who she is", async () => {
+  const c = await call(ownersLine);
+  giveLine(c);
+  await Bun.sleep(7_500);
+  tellDay(c);
+  await Bun.sleep(READ_MS + 100);
+  expect(got(c, DAY)).toBe(1);
+  expect(ruleCount(c)).toBe(A_TURN);
+});
+
+test.each([[], [OPEN]])(
+  "rules of any length go without a pause, and their day right behind them",
+  async (...work) => {
+    const c = await call({ ...ownersLine, openWork: () => work });
+    c.gateway.updateSessionInstructions("session", PERSONA, {
+      sources: [],
+      withOpenWork: true,
+      heldTo: PERSONA.slice(0, PERSONA.lastIndexOf("Rule ")),
+    });
+    const startedAt = Date.now();
+    tellDay(c);
+    await until(() => got(c, DAY), "their day");
+    const before = c.sent.slice(0, sentDay(c)).filter(isRule);
+    expect(before.length).toBeGreaterThan(IN_A_PAUSE);
+    expect(textOf(before)).toBe(PERSONA);
+    // Nothing but the reading of it takes time.
+    expect(c.sent[sentDay(c)]!.atMs - startedAt).toBeLessThanOrEqual(sentDay(c) * READ_MS);
+  },
+);
+
+test("a line that opens while word of a failed attempt still waits begins with that, the rules and their day", async () => {
+  const c = await call(ownersLine);
+  c.disconnects(2_000);
+  c.gateway.updateSessionInstructions("session", STAY_LOCKED);
+  c.gateway.updateSessionInstructions("session", PERSONA, { sources: [], heldTo: "Rule 90:" });
+  tellDay(c);
+  await until(() => got(c, DAY), "their day");
+  const before = c.sent.slice(0, sentDay(c));
+  expect(before[0]!.content).toBe(STAY_LOCKED);
+  expect(textOf(before)).toContain("Rule 90:");
+  // Nothing but the reading of it takes time.
+  const tookMs = c.sent[sentDay(c)]!.atMs - before[0]!.atMs;
+  expect(tookMs).toBeLessThanOrEqual(before.length * READ_MS);
+  await allIn(c);
+  expect(textOf(c.taken)).toBe(STAY_LOCKED + PERSONA);
+});
+
+test("a day that Live refuses comes again, and counts only once she has been read it", async () => {
+  let isRefused = false;
+  const c = await call({
+    ...ownersLine,
+    answers: ({ content }) => {
+      if (!content.includes(DAY) || isRefused) return "takes";
+      isRefused = true;
+      return "refuses";
+    },
+  });
+  giveLine(c);
+  const told = tellDay(c);
+  await until(() => c.refused.length, "the refusal");
+  expect(told.times).toBe(0);
+  await until(() => got(c, DAY), "their day");
+  expect(told.times).toBe(1);
+});
+
+test("a day that is outdated by the time it is refused does not come again", async () => {
+  let isCurrent = true;
+  const c = await call({
+    ...ownersLine,
+    answers: ({ content }) => (content.includes(DAY) ? "refuses" : "takes"),
+  });
+  giveLine(c);
+  const told = tellDay(c, () => isCurrent);
+  await until(() => sentDay(c) >= 0, "their day");
+  isCurrent = false;
+  await allIn(c);
+  expect(c.sent.filter(({ content }) => content.includes(DAY))).toHaveLength(1);
+  expect(told.times).toBe(0);
+});
+
+test("a day that was on its way as the connection dropped comes on the next one", async () => {
+  const c = await call(ownersLine);
+  giveLine(c);
+  await until(() => c.taken.length === A_TURN, "the rules");
+  const told = tellDay(c);
+  await Bun.sleep(READ_MS / 2);
+  expect(sentDay(c)).toBe(A_TURN);
+  c.disconnects(2_000);
+  await until(() => told.times, "their day");
+  expect(got(c, DAY)).toBe(1);
+});
+
+test("a day told of while there is no connection comes first on the next one, without a word from them", async () => {
+  const c = await call(ownersLine);
+  giveLine(c);
+  await Bun.sleep(9_300);
+  c.disconnects(2_000);
+  const told = tellDay(c);
+  await until(() => told.times, "their day");
+  expect(got(c, DAY)).toBe(1);
+  expect(sentDay(c)).toBe(A_TURN);
+});
+
+test("while they speak their day waits, and it goes first once they have finished", async () => {
+  const c = await call(ownersLine);
+  giveLine(c);
+  await allIn(c);
+  c.says("Hey, when is");
+  tellDay(c);
+  // A rule that they change meanwhile makes no difference to it.
+  c.gateway.updateSessionInstructions("session", NEWER);
+  await Bun.sleep(500);
+  c.says(" my ferry?");
+  await Bun.sleep(100);
+  expect(sentDay(c)).toBe(-1);
+  const before = c.sent.length;
+  c.handsOver("ferry");
+  await until(() => sentDay(c) >= 0, "their day");
+  expect(sentDay(c)).toBe(before);
+});
+
+/** What the judge of a turn is told that she has, at each look. */
+function judged() {
+  const looks: (readonly string[])[] = [];
+  const classify: LiveGatewayOptions["classify"] = async ({
+    ownerBriefingCovers,
+    onKnownPlans,
+  }) => {
+    looks.push(ownerBriefingCovers ?? []);
+    return onKnownPlans?.() ? "none" : "delegate";
+  };
+  const started: string[] = [];
+  const onFunctionCall: LiveGatewayOptions["onFunctionCall"] = async ({ name }) =>
+    void started.push(name);
+  return { looks, started, options: { ...ownersLine, classify, onFunctionCall } };
+}
+
+test("a question that she hands over while she is read their day is hers to answer", async () => {
+  const { looks, started, options } = judged();
+  const c = await call(options);
+  giveLine(c);
+  tellDay(c);
+  await Bun.sleep(READ_MS + 100);
+  c.says("What do I have today?");
+  c.handsOver("today");
+  await until(() => got(c, PROMPTS.knownPlans), "word that she has it");
+  expect(looks).toEqual([["calendar"]]);
+  expect(started).toEqual([]);
+});
+
+test.each([
+  { knew: false, title: "an answer from before she had their day is looked up after all" },
+  { knew: true, title: "an answer from their day is left at that" },
+])("$title", async ({ knew }) => {
+  const { looks, started, options } = judged();
+  const c = await call(options);
+  giveLine(c);
+  if (knew) tellDay(c);
+  await Bun.sleep(ANSWER_MS);
+  c.says("What do I have today?");
+  await Bun.sleep(500);
+  c.replies("Nothing at all today.");
+  await Bun.sleep(100);
+  if (!knew) tellDay(c);
+  await until(() => got(c, DAY), "their day");
+  // Their reminders come by themselves, right after it.
+  const on = { voiceSessionId: "session", providerSessionId: "provider" };
+  await Bun.sleep(READ_MS);
+  c.gateway.setOwnerBriefingCoverage(on, ["calendar", "reminders"]);
+  await Bun.sleep(ANSWER_MS);
+  expect(got(c, DAY)).toBe(1);
+  expect(looks).toEqual([knew ? ["calendar"] : []]);
+  expect(started).toEqual(knew ? [] : ["delegate_to_operator"]);
+});
+
+test("words that trail in after a handover bring no further part into her answer", async () => {
+  const c = await call(ownersLine);
+  giveLine(c);
+  await Bun.sleep(ANSWER_MS);
+  c.says("What do I have");
+  c.handsOver("today");
+  c.says(" today?");
+  await Bun.sleep(ANSWER_MS);
+  expect(ruleCount(c)).toBe(2 * A_TURN);
 });

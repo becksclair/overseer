@@ -850,13 +850,6 @@ describe("external phone runtime integration", () => {
           expect(fixture.counters.visionInspections).toBe(0);
 
           expect(fixture.runtime.desktopMode(sessionId, session.providerSessionId)).toBeUndefined();
-          expect(
-            fixture.runtime.allowDesktopPhrase({
-              voiceSessionId: sessionId,
-              providerSessionId: session.providerSessionId,
-              phrase: { kind: "again" },
-            }),
-          ).toBe(false);
 
           // A locked line takes no request, so there the work is from before it was locked.
           fixture.runtime.registerPhoneTrustGate(
@@ -1467,7 +1460,8 @@ describe("external phone runtime integration", () => {
 
     test("production phone_call session auto-attaches PhoneTrustGate without manual registerPhoneTrustGate and blocks owner tools and paths", async () => {
       let portableInvocations = 0;
-      let nodeReplInvocations = 0;
+      const ranIn: string[] = [];
+      const closed: string[] = [];
       const endedCalls: Array<{ sessionId: string; reason: string }> = [];
       const dtmfCalls: Array<{ sessionId: string; digits: string; pauseMs: number }> = [];
       const publicWeb = toolBinding(["public_web_search", "public_web_fetch"]);
@@ -1489,10 +1483,10 @@ describe("external phone runtime integration", () => {
         },
         nodeRepl: inBothLanes({
           available: true,
-          bind: () => ({
-            tools: [toolDefinition("node_repl")],
+          bind: ({ sessionId }) => ({
+            tools: [toolDefinition("js")],
             async invoke() {
-              nodeReplInvocations += 1;
+              ranIn.push(sessionId);
               return { kind: "result" };
             },
           }),
@@ -1502,7 +1496,7 @@ describe("external phone runtime integration", () => {
             turnCount: 0,
           })) as unknown as NonNullable<OperatorRuntimeOptions["nodeRepl"]>["work"]["getStatus"],
           endTurn: async () => false,
-          closeSession: async () => {},
+          closeSession: async (key) => void closed.push(key),
           close: async () => {},
         }),
         publicWebVerify: publicWeb.binding,
@@ -1599,14 +1593,17 @@ describe("external phone runtime integration", () => {
         expect(toolNames(tools)).toEqual([
           "end_phone_call",
           "send_dtmf",
+          "js",
           "public_web_search",
           "public_web_fetch",
         ]);
+        expect(
+          await tools.invoke("js", { code: "6 * 7" }, { toolCallId: "her-session" }),
+        ).toMatchObject({ kind: "result" });
         for (const blocked of [
           "onepassword_get_secret",
           "sky_cua_click",
           "whatsapp_send_message",
-          "node_repl",
           "list_plugins",
           "spawn_agent",
         ]) {
@@ -1615,7 +1612,8 @@ describe("external phone runtime integration", () => {
           });
         }
         expect(portableInvocations).toBe(0);
-        expect(nodeReplInvocations).toBe(0);
+        // The caller does not get the session of the chat.
+        expect(ranIn).toEqual([expect.not.stringMatching(new RegExp(`^${sessionId}$`, "u"))]);
 
         // Transcript turns are scrubbed and excluded from Hindsight automatically.
         await fixture.runtime.recordPhoneTurn({
@@ -1657,6 +1655,7 @@ describe("external phone runtime integration", () => {
         expect(delRes.ok).toBe(true);
         expect(fixture.runtime.phoneTrustGate(sessionId)).toBeUndefined();
         expect(fixture.runtime.sessionTrustTier(sessionId)).toBe("owner");
+        await until(() => closed.includes(ranIn[0]!));
         await openCall(fixture.runtime, sessionId, epoch);
         expect(fixture.runtime.sessionTrustTier(sessionId)).toBe("owner");
         // Others were on the calls of this session.

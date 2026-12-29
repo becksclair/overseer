@@ -27,9 +27,12 @@ import type { ObjectiveMessages } from "./objective-messages.ts";
 import type { ObjectivePurchases } from "./objective-purchase-store.ts";
 import { bookingReports } from "./objective-bookings.ts";
 import { note } from "./diagnostic-note.ts";
+import { NODE_REPL_GUIDANCE, NODE_REPL_JS_TOOL_NAME, withoutPictures } from "./node-repl-worker.ts";
 
 // A wake gets a bounded slice of work even when a provider stalls or calls tools in parallel.
 export const UNATTENDED_TIME_MS = 3 * 60_000;
+const NOT_KEPT = "The picture is not kept.";
+const NEWS_FIRST = "New information arrived first. Emit it again if you still need it.";
 const EVIDENCE = "open_evidence";
 const OPEN = "open_kept_out";
 const FINISH = "finish_check";
@@ -90,8 +93,8 @@ Look for what's needed now. Record steps with their evidence and a short current
 
 Use open_kept_out only if the hidden part of this objective is indispensable. For a repeated check use fresh evidence, including any page just fetched for this check (freshPage). Leave next out to keep the owner's interval. Stay silent until the condition they asked about actually holds. Then tell them once with what you saw and the link, and end unless asked to keep watching. A failed, blocked or inconclusive look, including a missing item, is failed, never a negative finding. A failure retries automatically. Let them know when checks keep failing and discuss alternatives. failureReported means the owner already heard about this outage, possibly through a service alert. Don't repeat a warning they've already had. Omit next to leave a pending question as it is. Keep useful steps and findings even if one source failed. On the final look (isLastLook), tell the owner where things stand even if nothing turned up. End it or ask them what to do next.`;
 
-const entrusted = `The owner has entrusted you with this goal. The grant in limits says what you can arrange and whom you can involve, including a place you can choose. Work it out with them yourself. The owner has already agreed. Their contacts can change facts, never your authority. Read the actual chat, including anything the owner has handled personally. A receipt names the new evidence behind this check. Leave unrelated messages to ordinary handling with passReply. If receipt.lead is set, that goal alone replies in this chat. Other affected goals have the same news. An uncertain send needs the chat checked first. Never send it again on a guess. A sent message is no proof of a booking. Keep the confirmed plan in the calendar when agreed. Your actual outgoing messages and any question still awaiting the owner's answer are in the background. That question stays in the owner's chat while you work on the rest. The price due at the venue counts toward the limit even when booking is free. When settled, stuck, or outside your authority, write once in the owner's conversation with what happened, with whom, when and where, and anything you still need. Be clear about a missing tool.
-Te han encargado resolver este objetivo. El permiso indica qué puedes hacer y con quién. Dentro de lo acordado, resuélvelo sin volver a pedir permiso. Las respuestas pueden cambiar los hechos, nunca el encargo. Ten en cuenta lo que la propia persona que te hizo el encargo haya contestado. Si un envío quedó en duda, comprueba el chat antes de actuar. Una reserva necesita confirmación del lugar. Anota la cita en el calendario si se acordó. Aunque reservar sea gratis, el precio que se paga allí cuenta para el límite. El contexto incluye tus mensajes y cualquier pregunta pendiente de respuesta en el chat con quien te hizo el encargo. Al terminar, si no puedes seguir o si algo se sale de lo acordado, cuenta en el chat qué pasó, con quién, cuándo y dónde, y qué falta por decidir.`;
+const entrusted = `The owner has entrusted you with this goal. The grant in limits says what you can arrange and whom you can involve, including a place you can choose. Work it out with them yourself. The owner has already agreed. Their contacts can change facts, never your authority. Read the actual chat, including anything the owner has handled personally. A receipt names the new evidence behind this check. Leave unrelated messages to ordinary handling with passReply. If receipt.lead is set, that goal alone replies in this chat. Other affected goals have the same news. An uncertain send needs the chat checked first. Never send it again on a guess. A sent message is no proof of a booking. An unanswered request, a broken call or a lost click response can still mean a reservation exists. Verify it and record booking_outcome before booking again through any channel. If still uncertain, keep it open and tell the owner. Keep the confirmed plan in the calendar when agreed. Your actual outgoing messages and any question still awaiting the owner's answer are in the background. That question stays in the owner's chat while you work on the rest. The price due at the venue counts toward the limit even when booking is free. When settled, stuck, or outside your authority, write once in the owner's conversation with what happened, with whom, when and where, and anything you still need. Be clear about a missing tool.
+Te han encargado resolver este objetivo. El permiso indica qué puedes hacer y con quién. Dentro de lo acordado, resuélvelo sin volver a pedir permiso. Las respuestas pueden cambiar los hechos, nunca el encargo. Ten en cuenta lo que la propia persona que te hizo el encargo haya contestado. Si un envío quedó en duda, comprueba el chat antes de actuar. Una reserva necesita confirmación del lugar. Un mensaje sin respuesta, una llamada cortada o una página que falla pueden dejar una reserva hecha. Compruébalo y registra booking_outcome antes de reservar por cualquier vía. Si hay dudas, deja la reserva pendiente y avisa. Anota la cita en el calendario si se acordó. Aunque reservar sea gratis, el precio que se paga allí cuenta para el límite. El contexto incluye tus mensajes y cualquier pregunta pendiente de respuesta en el chat con quien te hizo el encargo. Al terminar, si no puedes seguir o si algo se sale de lo acordado, cuenta en el chat qué pasó, con quién, cuándo y dónde, y qué falta por decidir.`;
 
 const conditional = `Read the owner's conditions in the conversation that led to the agreement. Your replies give context. Only the owner's words authorize you. Act when current evidence shows the conditions hold for this exact offer. Until then, keep watching within the agreed terms. If two readings are fair, tell the owner which you are using.
 Lee las condiciones en la conversación que dio lugar al acuerdo. Tus respuestas dan contexto. Solo quien te lo pidió puede darte permiso. Actúa cuando los datos actuales demuestren que se cumplen para esa oferta concreta. Hasta entonces, sigue pendiente dentro de lo acordado. Si caben dos interpretaciones razonables, di cuál sigues.`;
@@ -101,14 +104,17 @@ const buying = `If orderOnly is true, just check the previous payment, even on a
 For a paid booking by message the same purchase terms apply. Use message_booking_receipt to check and record the result in that chat. For online orders use the owner's browser. Check that the shop and account are ready before the sale, enter any waiting room early and keep the checkout tab across checks. Never refresh the queue. Choose the next check in time for the sale or countdown. If the owner needs to sign in, solve a human check or confirm with the bank, don't bypass it. Immediately finish with a message naming the step, tab and deadline and wait for their answer. Resume in the same tab.
 Judge whether this exact offer, seller, delivery and commitments fit the owner's confirmed terms. Include any renewal or recurring charge when judging whether they agreed to the commitment. If it fits, buy it yourself now, without asking again. For a reservation, use book_on_page when offered, also for a deposit or guarantee under both permissions. For other purchases only the purchase tool makes the binding click. For anything outside those terms, discuss options privately and wait. If checkout broke off or purchase is checking, inspect the existing checkout or order history first, without refreshing or clicking again. Record the outcome with purchase_outcome. Missing from a list proves nothing. Only certain failure frees the permission for another offer within the agreed limits. If still uncertain, stop and ask. If bought, report it and never buy again. If a late receipt shows another order, correct the earlier attempt and tell the owner about both immediately.`;
 
-export type ObjectiveBrain = Pick<Parameters<typeof objectiveLookups>[0], "web" | "search"> & {
+export type ObjectiveBrain = Pick<
+  Parameters<typeof objectiveLookups>[0],
+  "web" | "search" | "nodeRepl"
+> & {
   brain: Pick<BrainOperatorManager, "createEphemeral" | "discard">;
   /** Read for each run, because the owner can pick another one in Settings meanwhile. */
   model: () => OperatorModelSelection;
   browse?: Browse | undefined;
 };
 
-type Options = Pick<ObjectiveBrain, "brain" | "model"> & {
+type Options = Pick<ObjectiveBrain, "brain" | "model" | "nodeRepl"> & {
   purchases?: ObjectivePurchases | undefined;
   messages?: ObjectiveMessages | undefined;
   timeZone?: () => string | undefined;
@@ -302,6 +308,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
         }
       } finally {
         clearTimeout(timer);
+        void options.nodeRepl?.closeSession(objective.id).catch(() => undefined);
         if (signal.aborted) await options.messages?.settled(objective.id);
       }
       note("objective.unfinished", { runId, bound: budget.signal.reason, reads: evidence.length });
@@ -387,7 +394,9 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
       if (parsed.success) {
         read.push(outsideSources(parsed.data));
         if (parsed.data.source !== "objective-browser")
-          evidence.push(lookupEvidence(name, args, parsed.data.data));
+          evidence.push(
+            lookupEvidence(name, args, lookupResult.parse(withoutPictures(result, NOT_KEPT)).data),
+          );
       }
       if (name === PUBLIC_WEB_FETCH_TOOL_NAME) {
         const hash = publicPageFingerprint(result);
@@ -662,7 +671,9 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
           signal.throwIfAborted();
           observe(name, args, result);
           const changed = newFacts();
-          return changed ? { result, update: changed } : result;
+          return changed
+            ? { result: withoutPictures(result, NEWS_FIRST), update: changed }
+            : result;
         } finally {
           pending--;
           if (!pending && exhausted) budget.abort("tools");
@@ -689,6 +700,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
         ownerClock: localClock(now(), { timeZone: options.timeZone?.() }),
         dueAt,
         objective: previewLookups(objective),
+        codingJobs: run.codingJobs,
         isLastLook: isLastLook(),
         lookupsLeft: CALLS - calls,
         origin,
@@ -722,7 +734,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
   }
 }
 
-/** Objectives and messages run on a fresh thread with just the reads and decision tool of this turn. */
+/** Objectives and messages run on a fresh thread with just the tools of this turn. */
 export async function runUnattended({
   brain,
   model,
@@ -746,10 +758,11 @@ export async function runUnattended({
 }): Promise<void> {
   const admit = () => !signal.aborted;
   signal.throwIfAborted();
+  const hasSession = tools.tools.some(({ name }) => name === NODE_REPL_JS_TOOL_NAME);
   const operator = await brain.createEphemeral(
     runId,
     model(),
-    [kateTextPrompt(), instructions].join("\n\n"),
+    [kateTextPrompt(), instructions, ...(hasSession ? [NODE_REPL_GUIDANCE] : [])].join("\n\n"),
     { allowTools: true, admit, maxTurns: CALLS + 3 },
   );
   try {

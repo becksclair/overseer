@@ -149,6 +149,7 @@ import {
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
 import { LANES } from "./operator-lanes.ts";
+import { conversationOf } from "./script-sessions.ts";
 import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
 import { PhoneReadings } from "./phone-readings.ts";
 import {
@@ -802,8 +803,11 @@ async function startDaemon(
     },
     listNodeRepls: (sessionId) =>
       LANES.flatMap((lane) => {
-        const status = nodeRepl?.[lane].getStatus(sessionId);
-        if (!status?.running) return [];
+        // The tree has room for one in each lane. The newest is that of the call that is up.
+        const status = nodeRepl?.[lane]
+          .listStatuses()
+          .findLast((one) => one.running && conversationOf(one.sessionId) === sessionId);
+        if (!status) return [];
         const thread = ledger.operatorGeneration(sessionId, lane)?.threadGeneration;
         return {
           running: true,
@@ -817,9 +821,11 @@ async function startDaemon(
   });
   const newNodeRepl = () =>
     new NodeReplWorkerPool({
-      onStatusChange: (status) => workGraph.markDirty(status.sessionId),
+      onStatusChange: (status) => workGraph.markDirty(conversationOf(status.sessionId)),
     });
   const nodeRepls = { work: newNodeRepl(), chat: newNodeRepl() };
+  /** For her workers, and for the runs that she starts by herself. */
+  const helperRepl = new NodeReplWorkerPool();
   nodeRepl = nodeRepls;
   let allowPointerIndex: ((sessionId: string) => boolean) | undefined;
   let resolveSessionTrustTier: ((sessionId: string) => "owner" | "external_phone") | undefined;
@@ -949,6 +955,7 @@ async function startDaemon(
       .unavailable(instanceId, model, AbortSignal.timeout(10_000))
       .catch(() => "unreachable" as const);
   const brainSubagents = new BrainSubagentCoordinator({
+    ...(helperRepl.available && { nodeRepl: helperRepl }),
     brain: brain.manager,
     store: ledger.subagents,
     stateStore: ledger.plugins,
@@ -1112,7 +1119,6 @@ async function startDaemon(
         | "sceneSpeechStarted"
         | "phoneSceneCommand"
         | "desktopJudging"
-        | "allowDesktopPhrase"
         | "handleDesktopRequest"
         | "hasDesktopSnapshotCapability"
         | "activeTaskInstruction"
@@ -1188,12 +1194,6 @@ async function startDaemon(
       console.error("Spellings of the phone line passphrase", errorMessage(error)),
     ),
   });
-  const judgeToolIntent =
-    process.env.OVERSEER_TOOL_INTENT_DECISIONS === "1" ? toolIntentJudge : undefined;
-  if (judgeToolIntent)
-    console.log(
-      "Intent checks send eligible owner requests and action metadata to the metered OpenAI Decisions API",
-    );
   // On unless OVERSEER_MESSAGE_CHECK=0. Without it, a clearly stated message shows a card as soon as
   // the request has read anything by somebody else, and goes unchecked before that.
   const judgeAskedMessage =
@@ -1289,11 +1289,6 @@ async function startDaemon(
     onDesktopRequest: (question) => voice?.handleDesktopRequest(question),
     desktopWaiting: (sessionId) => voice?.desktopWaiting(sessionId),
     onDesktopStatus: desktopStatusEvidence,
-    // Off unless OVERSEER_DESKTOP_PHRASES=1: runs a few exact spoken commands without the Brain.
-    allowDesktopPhrase:
-      process.env.OVERSEER_DESKTOP_PHRASES === "1"
-        ? (request) => voice?.allowDesktopPhrase(request) ?? false
-        : undefined,
     async onVisualQuestion(question) {
       if (!voice) return;
       await voice.handleVisualQuestion(question);
@@ -1540,6 +1535,7 @@ async function startDaemon(
     brain: brain.manager,
     model: () => operators.chatModel() ?? defaultGeneralSubagentModel,
     web: (addresses, limit) => ownerWeb(undefined, addresses, limit),
+    nodeRepl: helperRepl,
     ...(!phoneToolsFixture && {
       search: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
         ? googlePlaceSearch(process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
@@ -1940,7 +1936,6 @@ async function startDaemon(
       isWithheldFromMemory(ledger, { sessionId, threadGeneration }),
     isSessionExcludedFromHindsight: (sessionId, threadGeneration) =>
       isWithheldFromMemory(ledger, { sessionId, threadGeneration }),
-    judgeToolIntent,
     judgePurchase: createPurchaseJudge(decisions),
     judgeRuleChange: createRuleChangeJudge(decisions),
     judgeAskedMessage,
@@ -2161,7 +2156,9 @@ async function startDaemon(
             phoneLineControl.close();
             onePassword.close();
             await pluginMcpPool.close();
-            await Promise.all(LANES.map((lane) => nodeRepls[lane].close()));
+            await Promise.all(
+              [...LANES.map((lane) => nodeRepls[lane]), helperRepl].map((pool) => pool.close()),
+            );
             workGraph.close();
             // The quiet lane only starts discarding its child; wait for it to settle.
             await closeQuietPrepRoutes();

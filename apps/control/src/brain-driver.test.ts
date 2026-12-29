@@ -4309,7 +4309,7 @@ describe("brain driver", () => {
     }
   });
 
-  test("authenticated uploads are named to the native Brain, and their content leaves its run no tools", async () => {
+  test("authenticated uploads are named to the native Brain, and it keeps its tools once they are open", async () => {
     const { directory, openLedger, start } = await daemonParts();
     const keyFile = join(directory, "fireworks.key");
     writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
@@ -4352,7 +4352,9 @@ describe("brain driver", () => {
     const record = (...[messages, tools]: Parameters<Parameters<typeof fireworks.inspect>[0]>) => {
       wire.push(JSON.stringify(messages));
       const offered = tools.some((tool) => tool.function.name === "open_attachments");
-      const opens = offered && messages.at(-1)?.role === "user";
+      // What she opened comes right after her call.
+      const asked = messages.at(-1)?.role === "user" && messages.at(-2)?.role !== "tool";
+      const opens = offered && asked;
       fireworks.end(opens ? { toolCall: "open_attachments" } : {});
     };
     fireworks.inspect(record);
@@ -4400,7 +4402,7 @@ describe("brain driver", () => {
       expect(wire[0]).not.toContain("unique file contents");
       expect(wire[1]).toContain("unique file contents");
       if (files.length === 2) expect(wire[1]).toContain("data:image/png;base64,");
-      expect(fireworks.requests[1]?.tools).toBe(0);
+      expect(fireworks.requests[1]?.tools).toBe(fireworks.requests[0]?.tools);
       const kept = captured(ledger, sessionId);
       expect(kept.map(({ role, text }) => [role, text])).toEqual([
         ["user", "Compare these files"],
@@ -4949,46 +4951,58 @@ describe("brain driver", () => {
     }
   });
 
-  test("a task claimed at a crash that the Brain never admitted ends unsent, and the next one runs", async () => {
-    const { directory, fixture, openLedger, start } = await daemonParts();
-    const ledger = openLedger("brain");
-    const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
-    ledger.commitCommand(task("voice-1", epoch, "first", "What day is it?"));
-    const crashed = join(directory, "crashed.sqlite");
-    const { runtime } = await start(ledger);
-    try {
-      await until(() => ledger.taskDispatchForCommand("first")?.state === "completed");
-      // The daemon dies after claiming the next task but before Brain records admission.
-      ledger.commitCommand(task("voice-1", epoch, "second", "Report readiness"));
-      expect(ledger.claimTaskDispatch("second")?.state).toBe("dispatching");
-      ledger.database.exec(`VACUUM INTO '${crashed}'`);
-    } finally {
-      await runtime.close();
-      ledger.close();
-    }
+  test.each([false, true])(
+    "a task claimed at a crash that the Brain never admitted ends unsent, and the next one runs (desktop: %s)",
+    async (desktop) => {
+      const { directory, fixture, openLedger, start } = await daemonParts();
+      const ledger = openLedger("brain");
+      const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
+      ledger.commitCommand(task("voice-1", epoch, "first", "What day is it?"));
+      const crashed = join(directory, "crashed.sqlite");
+      const { runtime } = await start(ledger);
+      try {
+        await until(() => ledger.taskDispatchForCommand("first")?.state === "completed");
+        // The daemon dies after claiming the next task but before Brain records admission.
+        ledger.commitCommand(
+          task("voice-1", epoch, "second", "Report readiness"),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { desktop },
+        );
+        const claimed = ledger.claimTaskDispatch("second");
+        expect(claimed?.state).toBe("dispatching");
+        expect(claimed?.requiredLookup).toBe(desktop ? "desktop" : undefined);
+        ledger.database.exec(`VACUUM INTO '${crashed}'`);
+      } finally {
+        await runtime.close();
+        ledger.close();
+      }
 
-    const recovered = openLedger("t3", crashed);
-    const { runtime: next, t3 } = await start(recovered);
-    const control = await connect(next.port!, "voice-1");
-    try {
-      await until(() => recovered.taskDispatchForCommand("second")?.state === "failed");
-      expect(outcomes(recovered, "voice-1")[1]).toMatchObject({
-        type: "TaskFailed",
-        payload: { message: "Overseer stopped before the task was sent", retryable: true },
-      });
-      control.send(task("voice-1", control.epoch, "third", "And now?"));
-      await until(() => recovered.taskDispatchForCommand("third")?.state === "completed");
-      expect(fixture.requests.map(({ lastUserText }) => lastUserText)).toEqual([
-        "What day is it?",
-        "And now?",
-      ]);
-      expect(t3.actions).toEqual([]);
-    } finally {
-      control.close();
-      await next.close();
-      recovered.close();
-    }
-  });
+      const recovered = openLedger("t3", crashed);
+      const { runtime: next, t3 } = await start(recovered);
+      const control = await connect(next.port!, "voice-1");
+      try {
+        await until(() => recovered.taskDispatchForCommand("second")?.state === "failed");
+        expect(outcomes(recovered, "voice-1")[1]).toMatchObject({
+          type: "TaskFailed",
+          payload: { message: "Overseer stopped before the task was sent", retryable: true },
+        });
+        control.send(task("voice-1", control.epoch, "third", "And now?"));
+        await until(() => recovered.taskDispatchForCommand("third")?.state === "completed");
+        expect(fixture.requests.map(({ lastUserText }) => lastUserText)).toEqual([
+          "What day is it?",
+          "And now?",
+        ]);
+        expect(t3.actions).toEqual([]);
+      } finally {
+        control.close();
+        await next.close();
+        recovered.close();
+      }
+    },
+  );
 
   test("a Cancel outstanding at a crash settles the task, not the replayed retry", async () => {
     const { directory, fixture, openLedger, start } = await daemonParts();

@@ -10,6 +10,7 @@ import { Ledger } from "./ledger.ts";
 import { exchange, startSession } from "./main-conversation-fixture.ts";
 import { considerMessages } from "./message-runner.ts";
 import { MessageWakes } from "./message-wakes.ts";
+import { fakeSessions, PICTURE } from "./node-repl-fixture.ts";
 import { OBJECTIVE_BROWSER_TOOLS } from "./objective-browser.ts";
 import type { ObjectiveBrain } from "./objective-runner.ts";
 import { OperatorSlot } from "./operator-slot.ts";
@@ -186,6 +187,32 @@ for (const end of ["failed event", "stream error", "end of stream", "owner inter
     expect(f.discarded).toEqual(["wake"]);
   });
 }
+
+test("a wake for messages has a JavaScript session of its own, which ends with it", async () => {
+  const { sessions, ran, closed } = fakeSessions();
+  const f = fixture();
+  const result = considerMessages({
+    brain: { ...f.options.messageBrain, nodeRepl: sessions },
+    runId: "wake",
+    signal: new AbortController().signal,
+    messages: [{ key: "one", title: "Friend", summary: "Split the bill?", time: now() }],
+    conversation: () => ({ lines: [], sources: [] }),
+    rules: () => undefined,
+    reads: () => ({ tools: [], async invoke() {} }),
+  });
+  await until(() => f.turns[0]);
+  const { tools } = f.turns[0]!;
+  const call = { toolCallId: "split", untrustedSources: ["whatsapp"] };
+  expect(await tools.invoke("js", { code: "84 / 2" }, call)).toMatchObject({
+    kind: "untrusted",
+    data: { text: "42 from wake", images: [PICTURE] },
+  });
+  expect(closed).toEqual([]);
+  await f.finish(0, "Your half is €42.");
+  expect(await result).toMatchObject({ message: "Your half is €42." });
+  expect(ran).toEqual(["wake"]);
+  expect(closed).toEqual(["wake"]);
+});
 
 async function setup(path = ":memory:", driver: "brain" | "t3" = "brain") {
   const f = fixture();

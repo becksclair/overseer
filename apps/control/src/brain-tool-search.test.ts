@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
+import { NodeReplWorkerPool } from "./node-repl-worker.ts";
 import {
   DEFAULT_CORE_BRAIN_TOOLS,
   DeferredToolRegistry,
@@ -284,7 +285,7 @@ function estimateTokens(tools: OperatorToolBinding["tools"]): number {
   return Math.ceil(serialized.length / 4);
 }
 
-test("wrapping a 34-tool registry defers schemas and cuts upfront tokens by over 60%", () => {
+test("wrapping a 34-tool registry defers schemas and cuts upfront tokens in half", () => {
   const { binding } = makeRegistryBinding();
   const registry = new DeferredToolRegistry();
   expect(binding.tools).toHaveLength(34);
@@ -314,7 +315,7 @@ test("wrapping a 34-tool registry defers schemas and cuts upfront tokens by over
   expect(toolNames(wrapped)).not.toContain("get_call_weather");
   expect(toolNames(wrapped)).not.toContain("draft_message");
   expect(afterTokens).toBeLessThan(beforeTokens);
-  expect((beforeTokens - afterTokens) / beforeTokens).toBeGreaterThan(0.55);
+  expect((beforeTokens - afterTokens) / beforeTokens).toBeGreaterThan(0.5);
 });
 
 const describeSearch = (wrapped: OperatorToolBinding) =>
@@ -393,7 +394,6 @@ test("tool_search discovers deferred tools by natural language queries through B
     { query: "daemon health", expected: "daemon_health" },
     { query: "voice session", expected: "session_voice_status" },
     { query: "current model", expected: "get_current_model" },
-    { query: "node repl reset", expected: "js_reset" },
   ];
 
   for (const { query, expected } of queries) {
@@ -415,9 +415,55 @@ test("tool_search discovers deferred tools by natural language queries through B
     expect(match.description.length).toBeGreaterThan(0);
     expect(match.parameters).toMatchObject({ type: "object" });
     expect(match.parameters).not.toHaveProperty("$schema");
-    expect(result.totalDeferredRemaining).toBe(22 - result.loaded.length);
+    expect(result.totalDeferredRemaining).toBe(20 - result.loaded.length);
     expect(registry.loadedTools("session-q", 1)).toEqual(result.loaded.map((tool) => tool.name));
   }
+});
+
+test("a search for her JavaScript session says that she has it", async () => {
+  const pool = new NodeReplWorkerPool({
+    binaryPath: "node_repl",
+    spawnProcess: () => {
+      throw new Error("Nothing runs here");
+    },
+  });
+  const session = pool.bind({ sessionId: "session-js" })!.tools;
+  const { binding } = makeRegistryBinding();
+  const others = binding.tools.filter(({ name }) => !session.some((tool) => tool.name === name));
+  const wrapped = new DeferredToolRegistry().wrap(
+    { ...binding, tools: [...others, ...session] },
+    { sessionId: "session-js", threadGeneration: 1 },
+  );
+  expect(toolNames(wrapped)).toEqual(expect.arrayContaining(session.map(({ name }) => name)));
+
+  const search = async (query: string) =>
+    (await wrapped.invoke(TOOL_SEARCH_TOOL_NAME, { query }, { toolCallId: query })) as {
+      loaded: { name: string }[];
+      alreadyYours?: string[];
+    };
+  for (const query of [
+    "node_repl",
+    "node repl",
+    "js",
+    "javascript",
+    "JavaScript REPL",
+    "persistent javascript session",
+    "run code",
+    "execute a script",
+    "calculate",
+    "make a chart",
+    "edit an image",
+    "read a PDF",
+  ])
+    expect([query, (await search(query)).alreadyYours]).toEqual([
+      query,
+      expect.arrayContaining(["js"]),
+    ]);
+
+  // What it already has takes no place from what a search is to load.
+  const mail = await search("email draft");
+  expect(mail.loaded.map(({ name }) => name)).toContain("draft_message");
+  expect(mail.alreadyYours ?? []).not.toContain("draft_message");
 });
 
 test("loaded deferred tools persist per generation, reset on new generation, and call clear helpers", async () => {
