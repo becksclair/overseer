@@ -7282,6 +7282,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     leftForCall: (sessionId, unsaid) =>
       controlPrompts(sessionLocale(sessionId)).leftForCall(unsaid),
     nothingMoreComes: (sessionId) => controlPrompts(sessionLocale(sessionId)).nothingMoreComes,
+    endedSince: (sessionId) => controlPrompts(sessionLocale(sessionId)).endedSince,
     savedNews: (sessionId, saved) => {
       const { reminders, standingInstructions: rules } = ledger;
       if (!stillHolds({ reminders, rules, watcher: undefined }, saved)) return;

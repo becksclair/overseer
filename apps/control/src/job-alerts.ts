@@ -4,6 +4,7 @@ import {
   assistantMessageSequence,
   type EventEnvelope,
   joinSources,
+  PHONE_INBOX_SUMMARY_MAX,
   type PhoneErrandRecord,
   type PhoneInboxItem,
   type Sources,
@@ -166,21 +167,6 @@ const talkOf = (
     ...((isTheirsToo ? heard.length < said.length : said.length > 0) && { call }),
   };
 };
-/** Its sentences, each with the space after it, which can be an empty line. */
-const linesOf = (text: string) =>
-  sentencesOf(text).reduce<string[]>((lines, sentence) => {
-    if (sentence.trim() || !lines.length) lines.push(sentence);
-    else lines.push(lines.pop() + sentence);
-    return lines;
-  }, []);
-/** Which of these lines still say something to them. A courtesy alone does not. */
-const keptOf = (
-  lines: readonly number[],
-  { gone, polite }: Pick<Awaited<ReturnType<EntryJudges["lines"]>>, "gone" | "polite">,
-) => {
-  const holding = lines.filter((index) => !gone.includes(index));
-  return holding.every((index) => polite.includes(index)) ? [] : holding;
-};
 const joined = (texts: readonly (string | false | undefined)[]) =>
   texts.filter(Boolean).join("\n\n");
 
@@ -222,6 +208,8 @@ type JobAlertsOptions = {
   leftForCall: (sessionId: string, note: string) => string;
   /** Says of something that she was still at that the work on it has ended. */
   nothingMoreComes: (sessionId: string) => string;
+  /** Follows what was saved while a card or a look of the job was open, once the work has ended. */
+  endedSince: (sessionId: string) => string;
   /**
    * What became of a rule or a reminder, for the judge and for the owner. Nothing if it is no longer
    * so, as when they removed it since or the reminder has come up.
@@ -469,7 +457,7 @@ export class JobAlerts {
     try {
       while (check.again && !this.#closed) {
         check.again = false;
-        await Promise.all([this.#settleOvertaken(taskId), this.#check(taskId)]);
+        await this.#check(taskId);
       }
     } catch (error) {
       if (!this.#closed) this.options.onError?.(error);
@@ -478,15 +466,11 @@ export class JobAlerts {
     }
   }
 
-  #row(key: string) {
-    return this.#database
-      .query<JobRow, [string]>("SELECT * FROM job_alerts WHERE task_id = ?")
-      .get(key);
-  }
-
   async #check(key: string): Promise<void> {
     const { ledger, callActive } = this.options;
-    const row = this.#row(key);
+    const row = this.#database
+      .query<JobRow, [string]>("SELECT * FROM job_alerts WHERE task_id = ?")
+      .get(key);
     if (!row) return;
     if (key.startsWith(POST)) return this.#checkPost(row);
     if (key.startsWith(ITEM)) return this.#checkItem(row);
@@ -523,7 +507,10 @@ export class JobAlerts {
             checkedAt,
             key,
           ]);
-        else drop();
+        else {
+          this.#noteWorkEnded(row);
+          drop();
+        }
         item?.();
       })();
 
@@ -1011,11 +998,12 @@ export class JobAlerts {
       this.options.onError,
     );
     if (!read) return left;
-    const { unfinished } = read;
+    const { gone, unfinished, polite } = read;
     for (const part of open) {
       const own = [...lines.keys()].filter((index) => lines[index]!.part === part);
       if (!own.length) continue;
-      const kept = keptOf(own, read);
+      const holding = own.filter((index) => !gone.includes(index));
+      const kept = holding.every((index) => polite.includes(index)) ? [] : holding;
       if (part.of) {
         if (!kept.length) left.set(part, "");
         continue;
@@ -1033,66 +1021,23 @@ export class JobAlerts {
   }
 
   /**
-   * What was saved while a card waited can say that it does. Once its worker has gone on, their
-   * unread items keep only what is still so beside what came of that.
+   * What was saved while a card waited, or a look was still to come, can say so. Once the workers have
+   * ended, each such item says that too. No model reads any of it and nothing is taken out: what came
+   * of it is told by itself. This is saved together with that and before it, so it only finds what is
+   * older.
    */
-  async #settleOvertaken(key: string): Promise<void> {
-    const { ledger, entry, workers, callActive, onError } = this.options;
-    const row = this.#row(key);
-    if (!entry || !row?.told_at || callActive(row.session_id)) return;
-    const { session_id: sessionId, created_at: since, told_at: savedAt } = row;
-    const ofJob = `job:${key}:`;
-    const unread = () =>
-      this.#unread(sessionId).filter(
-        ({ dedupeKey }) => dedupeKey.startsWith(ofJob) && !dedupeKey.startsWith(`${ofJob}card:`),
-      );
-    const items = unread();
-    const newer = workers(sessionId, key).finished.filter(({ at }) => at >= savedAt);
-    const isReadable = () =>
-      !this.#isCleared(row) &&
-      !isHiddenTask(this.#database, sessionId, key) &&
-      newer.every(({ sources }) => sources !== "kept-out");
-    if (!items.length || !newer.length || !isReadable()) return;
-
-    const lines = [
-      ...items.flatMap(({ itemId, summary }) => linesOf(summary).map((text) => ({ itemId, text }))),
-      ...newer.flatMap((result) =>
-        linesOf(result.text).map((text) => ({ itemId: undefined, text })),
-      ),
-    ];
-    const cleared = readCleared(this.#database, sessionId);
-    const spoken = (turn: "AssistantTurnFinal" | "UserTurnFinal") =>
-      this.#saidSince(sessionId, since, turn, cleared);
-    const { commandId } =
-      ledger.delegationForTask(sessionId, key) ?? ledger.taskOutcome(sessionId, key) ?? {};
-    if (!commandId) return;
-    const read = await askWhile(
-      isReadable,
-      () =>
-        entry.lines(
-          {
-            request: this.#request(row),
-            lines: lines.map(({ text }) => text.trim()),
-            records: [],
-            call: this.#inOrder(sessionId, spoken("AssistantTurnFinal"), spoken("UserTurnFinal")),
-          },
-          commandId,
-        ),
-      onError,
-    );
-    if (!read || this.#closed) return;
-    // They can have opened one in the meantime.
-    for (const item of unread()) {
-      const own = [...lines.keys()].filter((index) => lines[index]!.itemId === item.itemId);
-      const kept = keptOf(own, read);
-      if (kept.length === own.length) continue;
-      const summary = kept
-        .map((index) => lines[index]!.text)
-        .join("")
-        .trim();
-      const store = ledger.phoneErrands;
-      if (summary) store.upsertInboxItem({ ...item, summary, updatedAt: new Date().toISOString() });
-      else store.markInboxItemReviewed(item.itemId, "acted");
+  #noteWorkEnded({ session_id: sessionId, task_id: key, told_at: savedAt }: JobRow) {
+    if (!savedAt) return;
+    const note = this.options.endedSince(sessionId);
+    for (const item of this.#unread(sessionId)) {
+      const { dedupeKey, summary } = item;
+      const isOfJob = dedupeKey.startsWith(`job:${key}:`);
+      // The card has an item of its own, which goes with it.
+      if (!isOfJob || dedupeKey.startsWith(`job:${key}:card:`) || summary.endsWith(note)) continue;
+      const noted = `${summary}\n\n${note}`;
+      if (noted.length <= PHONE_INBOX_SUMMARY_MAX)
+        // It keeps its time, so that it does not stand above what came of it.
+        this.options.ledger.phoneErrands.upsertInboxItem({ ...item, summary: noted });
     }
   }
 

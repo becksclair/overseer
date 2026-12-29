@@ -651,10 +651,10 @@ item, it goes on in the next, numbered in the title, and only the first one aler
 
 A worker that waits for the owner's answer to a card can wait for days. It holds back neither the
 answer to the job nor what the others found. What comes of it later is told by itself.
-The item saved until then can say that a message waits for approval. Once its worker has gone on, a judge
-reads the unread items of the job beside what came later (`#settleOvertaken`). A sentence that this
-overtook goes, and an item with nothing else in it is dealt with. If the judge fails or finds nothing
-overtaken, the item stays as it was.
+The item saved until then can say that a message waits for approval. Once all workers of the job have
+ended, a fixed note under each such unread item says so (`#noteWorkEnded`), also if the owner stopped
+them. It is saved together with what came of the work, so not while a call can still tell that. No model
+reads the item, and nothing is taken out of it.
 
 **Who decides that they heard it.** One place does, `readHeard` in `apps/control/src/heard-on-call.ts`,
 for the answer, what a worker found, a rule or a reminder, what came of a watched thread, and work that

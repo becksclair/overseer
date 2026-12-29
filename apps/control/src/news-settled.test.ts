@@ -103,12 +103,7 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
     what: "marks an inbox entry as read",
     pattern: /\.markInboxItemReviewed\(/g,
     sites: [
-      site(
-        "job-alerts",
-        2,
-        ["owner", "over"],
-        "the conversation was open in front of them; all that it said was overtaken by what came later",
-      ),
+      site("job-alerts", 1, "owner", "the conversation was open in front of them"),
       site("service", 2, "owner", "they marked it, in an app or by command"),
       site("card-alerts", 1, "over", "the card was answered or taken down"),
       site("t3-watch-news", 1, "over", "the request was answered"),
@@ -135,8 +130,8 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
         "job-alerts",
         7,
         ["read", "kept"],
-        "the answer, a post, a priority, and what is left of an item once some of it was overtaken; " +
-          "only what the reading set aside is saved as read",
+        "the answer, a post, a priority and a note that the work has ended; only what the reading " +
+          "set aside is saved as read",
       ),
       site("t3-watch-news", 1, ["read", "kept"], "unread, quiet only if the reading was unsure"),
       site("worker-jobs", 2, "kept", "how a coding job ended, and a question of it"),

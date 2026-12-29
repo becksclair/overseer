@@ -175,6 +175,8 @@ export interface ControlPrompts {
   readonly leftForCall: (note: string) => string;
   /** Follows something in a result that was still going on when it was written. */
   readonly nothingMoreComes: string;
+  /** Follows a result that was saved while a card or a look was open, once the work has ended. */
+  readonly endedSince: string;
   /** Tells the owner what became of a standing rule or a reminder, if nobody is known to have said it. */
   readonly savedForOwner: (saved: SavedThing) => string;
   /** Said with a request's result: something that was added to it got lost on the way. */
@@ -798,6 +800,8 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     "The part before your addition stopped because something it was using was removed. Some of it may already be done. You can ask for it again.",
   leftForCall: (note) => `This was left for your call, and you may not have heard it:\n\n${note}`,
   nothingMoreComes: "(This work has ended since, so no answer to that will follow by itself.)",
+  endedSince:
+    "(The work on this has ended since. If it speaks of a card or a check, that is no longer open.)",
   savedForOwner: (saved) => {
     if (saved.kind === "rule")
       return saved.did === "deleted"

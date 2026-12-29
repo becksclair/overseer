@@ -463,6 +463,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   leftForCall: (note) => `Esto era para tu llamada y puede que no lo hayas oído:\n\n${note}`,
   nothingMoreComes:
     "(Este trabajo ya ha terminado, así que la respuesta a eso no llegará por sí sola.)",
+  endedSince:
+    "(El trabajo en esto ya ha terminado. Si habla de una tarjeta o de una comprobación, ya no está pendiente.)",
   savedForOwner: (saved) => {
     if (saved.kind === "rule")
       return saved.did === "deleted"
