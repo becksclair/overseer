@@ -763,6 +763,7 @@ export function compareRecorded(ledger: Ledger): Found & { counts: string } {
       isOwnersTask: ({ commandId }) => !ledger.isAskedByCaller(commandId),
       isHelperAwaitingApproval: (agentId) => hasCard(database, agentId),
       canStopIn: () => true,
+      canAnswer: () => false,
       helpersJob: () => undefined,
       isToday: () => true,
     })

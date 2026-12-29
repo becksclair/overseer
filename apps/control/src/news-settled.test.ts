@@ -180,9 +180,9 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
       ),
       site(
         "job-alerts",
-        11,
+        12,
         ["read", "over", "kept"],
-        "`#check` after its reading, with the entry unless all was heard; `#checkItem` in the inbox",
+        "`#check` after its reading, also of the call where they answered its question, with the entry unless all was heard; `#checkItem` in the inbox",
       ),
       site("runtime", 1, "kept", "another `settle`, of how much effort a task takes"),
       site("live-context-briefing", 1, "kept", "another `settle`, of a source that loads"),
@@ -217,9 +217,10 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
       ),
       site(
         "runtime",
-        5,
+        6,
         "read",
-        "itself and `heardSince`; ended work for `OwnPosts`, updates of T3 and of other watches",
+        "itself and `heardSince`; ended work for `OwnPosts`, work whose question they answered on " +
+          "another call, updates of T3 and of other watches",
       ),
     ],
   },
