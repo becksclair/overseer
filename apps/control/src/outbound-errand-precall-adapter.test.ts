@@ -717,6 +717,32 @@ describe("createDaemonPreCallSources", () => {
     );
     expect(result.phoneNumber).toBeUndefined();
   });
+  test.each([
+    ["+39 055 1234567 09.00-18.00", "+390551234567"],
+    ["+39 055 1234567 24 ore su 24", "+390551234567"],
+    ["+39 333 1234567 12/01/2027", "+393331234567"],
+    ["+39 055 123456 50122 Firenze", undefined],
+  ])("hours beside an Italian number never reach the dialler: %s", async (listed, phoneNumber) => {
+    const sources = createDaemonPreCallSources({
+      publicWebBinding: () =>
+        makeToolBinding("public_web_search", async () => ({
+          kind: "untrusted",
+          source: "public_web",
+          data: {
+            results: ["one.test", "two.test"].map((host) => ({
+              url: "https://" + host + "/listing",
+              title: "Osteria della Civetta",
+              snippet: "Osteria della Civetta tel " + listed,
+            })),
+          },
+        })),
+    });
+    const result = await runFastPreCallResearch(
+      { venueName: "Osteria della Civetta", goal: "Chiedi gli orari" },
+      { sources },
+    );
+    expect(result.phoneNumber?.value).toBe(phoneNumber);
+  });
   test("independent web evidence conflicts with a different Places number", async () => {
     const sources = createDaemonPreCallSources({
       publicWebBinding: () =>

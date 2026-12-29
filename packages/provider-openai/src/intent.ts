@@ -4736,6 +4736,22 @@ const STATED = {
 };
 export type StatedField = keyof typeof STATED;
 
+/**
+ * How long until a promised call back, as ranges a reader can place without arithmetic. Each ends in
+ * the most minutes it can take, so that nobody is rung before the time the venue gave.
+ */
+const CALLBACK_WAITS = {
+  quarter: [15, "In a quarter of an hour or less, or in a moment"],
+  half: [30, "In more than a quarter of an hour, up to half an hour"],
+  hour: [60, "In more than half an hour, up to one hour"],
+  two_hours: [120, "In more than one hour, up to two hours"],
+  four_hours: [240, "In more than two hours, up to four hours"],
+  today: [720, "Later today, at a clock time or part of the day, or in more than four hours"],
+  tomorrow: [2_160, "Tomorrow, at any time"],
+  week: [10_080, "On a later day, within a week"],
+  later: [20_160, "More than a week from now"],
+} as const;
+
 export type ErrandReview = {
   /** Absent when the reviewer could not tell. That is not a sign of a commitment. */
   commitment?: ErrandCommitment;
@@ -4747,6 +4763,8 @@ export type ErrandReview = {
   acceptedReadback?: boolean;
   /** Where the venue gave each of the `statedFields`. One that it did not give is absent. */
   stated?: Partial<Record<StatedField, number>>;
+  /** Minutes after the call by which the venue should have rung back. Absent when it gave no time. */
+  callbackWithin?: number;
   price?: ErrandPrice | null;
   /**
    * Of the codes asked about, those the venue gave, in their final form. Without `sure`, in doubt.
@@ -4765,6 +4783,8 @@ export type ErrandJudge = (input: {
   noticeRequested?: boolean;
   /** Requested facts that no pattern looks for in the language of this call. */
   statedFields?: readonly StatedField[];
+  /** Ask when the venue will ring back, in a language no pattern reads. */
+  callbackAsked?: boolean;
   conditions?: readonly Condition[];
   /** Every code said on the call that the caller did not already have. */
   codes?: readonly string[];
@@ -4803,6 +4823,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
     codes = [],
     noticeRequested,
     statedFields = [],
+    callbackAsked,
     previousTerms,
     authority,
     mayAlreadyStand,
@@ -4924,7 +4945,10 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         {
           name: "evidence",
           instructions:
-            "Select the venue turn giving the information requested, confirming the agreement or stating changed terms. Prefer substantive details over a later courtesy acknowledgment. When the answer spans turns, choose the main quote as evidence and capture conditions separately. For possible commitments only, use the assistant acceptance if no venue response exists.",
+            "Select the venue turn giving the information requested, confirming the agreement or stating changed terms. Prefer substantive details over a later courtesy acknowledgment. When the answer spans turns, choose the main quote as evidence and capture conditions separately. For possible commitments only, use the assistant acceptance if no venue response exists." +
+            (callbackAsked
+              ? " If all the venue settled is that it will ring back, choose the turn where it promised that."
+              : ""),
           choices: [
             { value: "none", description: "No grounded evidence" },
             ...turns.map(({ speaker }, index) => ({
@@ -5069,6 +5093,25 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             })),
           ],
         })),
+        ...(callbackAsked
+          ? [
+              {
+                name: "callback_within",
+                instructions:
+                  "If the venue promised to ring back, when did it say it would? Go by its final words after every correction. For a range use its end.",
+                choices: [
+                  {
+                    value: "none",
+                    description: "No call back was promised, or the venue gave no idea when",
+                  },
+                  ...Object.entries(CALLBACK_WAITS).map(([value, [, description]]) => ({
+                    value,
+                    description,
+                  })),
+                ],
+              },
+            ]
+          : []),
         ...codes.map((code, index) => ({
           name: "code_" + index,
           instructions: `By the end of the call, is ${code} exactly a complete reference, order number or code that the venue gave the caller? It may have been dictated in pieces. The assistant's readback counts if the venue accepted it or let it stand.`,
@@ -5179,6 +5222,12 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         if (turn && turn.choice !== "none" && turn.confidence >= 0.5)
           stated[field] = Number(turn.choice.slice(5));
       }
+      const wait = callbackAsked ? extra.shift() : undefined;
+      const callbackWithin =
+        // Neighbouring ranges share the confidence, and either serves better than the usual wait.
+        wait && wait.confidence >= 0.4
+          ? CALLBACK_WAITS[wait.choice as keyof typeof CALLBACK_WAITS]?.[0]
+          : undefined;
       const settled = extra.splice(0, codes.length);
       const withdrawn = extra.splice(0, codes.length);
       const given = codes.flatMap((code, i) => {
@@ -5279,6 +5328,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         ...(kinds.length ? { conditions: selectedConditions } : {}),
         ...(noticeRequired ? { noticeRequired: true } : {}),
         ...(statedFields.length ? { stated } : {}),
+        ...(callbackWithin ? { callbackWithin } : {}),
         ...(supportingTurns.length ? { supportingTurns } : {}),
         evidence,
         ...(objective

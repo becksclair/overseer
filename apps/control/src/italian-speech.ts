@@ -46,35 +46,3 @@ export function italianAmounts(text: string): string {
       .replace(/(?<![€\d.,])(\d+(?:,\d{1,2})?)(?= per (?:person|kilo|100 g))/gu, "$1 euro")
   );
 }
-
-/** Parts of an hour. "Alle tre e mezza" is a time on the clock, so a bare half needs its hour. */
-const PARTS: [RegExp, number][] = [
-  [/(?:tre|3) quarti d['’]\s?ora|(?<=\d or[ae] e )(?:tre|3) quarti/giu, 45],
-  [/(?:un |1 )?quarto d['’]\s?ora|(?<=\d or[ae] e )(?:un|1) quarto/giu, 15],
-  [/mezz['’]\s?or(?:a|etta)|(?<=\d or[ae] e )mezz[ao](?!\p{L})/giu, 30],
-];
-
-/**
- * When an Italian venue says it will ring back, in the words `parseCallbackDeadline` knows. Of
- * several times, as in "ten minutes, no, twenty", the latest counts, and so does a number without a
- * unit. It can be too late that way, but nobody is rung before the time they gave.
- */
-export function italianWait(text: string): string {
-  let said = italianNumbers(text)
-    .replace(/(?:un|1) paio d['’]\s?ore/giu, "2 ore")
-    .replace(/(?:un['’]\s?|una )or(?:a|etta)/giu, "1 ora");
-  if (/(?<!\p{L})domani(?!\p{L})/iu.test(said)) return "tomorrow";
-  for (const [part, minutes] of PARTS) said = said.replace(part, `${minutes} minuti`);
-  const isInHours = /\d or[ae](?!\p{L})/iu.test(said);
-  if (!isInHours && !/\d minut/iu.test(said)) return "";
-  // "1 ora e 45 minuti", "2 ore e 10".
-  const waits = [...said.matchAll(/(\d+) or[ae](?!\p{L})(?: e (\d+))?/giu)].map(
-    ([, hours, rest]) => Number(hours) * 60 + Number(rest ?? 0),
-  );
-  for (const [, n, unit] of said.matchAll(/(\d+)( minut| or[ae](?!\p{L}))?/giu))
-    waits.push(Number(n) * (isInHours && !unit?.includes("minut") ? 60 : 1));
-  const latest = Math.max(...waits);
-  return latest % 60 && latest < 100
-    ? `in ${latest} minutes`
-    : `in ${Math.ceil(latest / 60)} hours`;
-}

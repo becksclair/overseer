@@ -566,3 +566,44 @@ test("a requested fact is found in a venue turn, and a price by weight has no ba
   expect(review).not.toHaveProperty("priceBasis");
   expect(review?.stated).not.toHaveProperty("partNumber");
 });
+
+const reviewOfCallback = async (callbackAsked: boolean, choice = "two_hours", confidence = 0.8) => {
+  let names: string[] = [];
+  const result = await createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_url, opts) => {
+      names = JSON.parse(String(opts?.body)).questions.map(({ name }: { name: string }) => name);
+      const answers: Record<string, { choice: string; confidence: number }> = {
+        outcome: { choice: "callback", confidence: 0.99 },
+        evidence: { choice: "turn_0", confidence: 1 },
+        callback_within: { choice, confidence },
+        code_0: { choice: "yes", confidence: 0.9 },
+      };
+      return Response.json({
+        answers: names.map((name) => answers[name] ?? { choice: "none", confidence: 1 }),
+      });
+    }) as typeof fetch,
+  })({
+    goal: "Chiedi se il pezzo è arrivato",
+    callbackAsked,
+    codes: ["4702"],
+    turns: [{ speaker: "venue", text: "Il codice è 4702. La richiamo tra un'ora e venti." }],
+  });
+  return { asked: names.includes("callback_within"), result };
+};
+
+test("the wait for a call back is chosen by the review, and only where it is asked for", async () => {
+  expect(await reviewOfCallback(true)).toMatchObject({
+    asked: true,
+    result: { callbackWithin: 120, codes: [{ code: "4702", sure: true }] },
+  });
+  for (const { result } of [
+    await reviewOfCallback(true, "none"),
+    await reviewOfCallback(true, "two_hours", 0.3),
+  ])
+    expect(result).not.toHaveProperty("callbackWithin");
+  const { asked, result } = await reviewOfCallback(false);
+  expect(asked).toBe(false);
+  expect(result).not.toHaveProperty("callbackWithin");
+  expect(result?.codes).toEqual([{ code: "4702", sure: true }]);
+});

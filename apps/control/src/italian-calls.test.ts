@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { applyPublicPersonaSurname, loadBundledPersonas } from "@overseer/personas";
 import { settingsCapabilitiesSchema } from "@overseer/protocol";
-import { italianAmounts, italianWait } from "./italian-speech.ts";
+import { italianAmounts } from "./italian-speech.ts";
 import {
   extractVenuePhoneNumber,
   inferLanguageFromPhoneNumber,
@@ -84,6 +84,30 @@ describe("Italian numbers", () => {
     expect(find("Chiusi dal 02/01/2027, riapriamo il 07.01.2027")).toBeUndefined();
   });
 
+  test("a number is only read when it is certain where it ends", () => {
+    for (const [text, number] of [
+      ["+39 055 1234567 09.00-18.00", "+390551234567"],
+      ["+39 055 123456 9-13 15-19", "+39055123456"],
+      ["+39 055 12345 10-13 15-19", "+3905512345"],
+      ["+39 055 123456 24 ore su 24", "+39055123456"],
+      ["+39 055 123456 24/7", "+39055123456"],
+      ["+39 055 1234567 12/01/2027", "+390551234567"],
+      ["+39 333 1234567 055 1234567", "+393331234567"],
+      ["055 1234567 333 1234567", "+390551234567"],
+      ["+39 (055) 1234567", "+390551234567"],
+      ["+39 055/1234567", "+390551234567"],
+      ["Numero verde 800 000 000", "+39800000000"],
+      ["+39 055 123456 3 piani", undefined],
+      ["+39 055 123456 50122 Firenze", undefined],
+      ["+39 055 1234567/8", undefined],
+      ["+39 333 1234", undefined],
+      ["Ordine 055-2026-12-29", undefined],
+    ] as const)
+      expect([text, find(text)]).toEqual([text, number]);
+    expect(extractVenuePhoneNumber("+39 055 1234567 09.00-18.00", [])).toBe("+390551234567");
+    expect(extractVenuePhoneNumber("+34 912 345 678", [], "it-IT")).toBe("+34912345678");
+  });
+
   test("premium lines are never taken for a venue's number", () => {
     for (const number of ["+39899000000", "+39892000000"])
       expect(isPremiumRatePhoneNumber(number)).toBe(true);
@@ -138,26 +162,6 @@ describe("what an Italian venue said", () => {
       ["quarantacinque euro e dieci minuti di attesa", "45 euro e 10 minuti"],
     ] as const)
       expect(italianAmounts(said)).toContain(amount);
-  });
-
-  test("a promised call back is not awaited too early", () => {
-    for (const [said, wait] of [
-      ["La richiamo tra mezz'ora", "in 30 minutes"],
-      ["Vi chiamiamo fra due ore", "in 2 hours"],
-      ["Tra un'ora e mezza", "in 90 minutes"],
-      ["Fra due ore e mezza", "in 3 hours"],
-      ["Fra dieci minuti, anzi fra venti minuti", "in 20 minutes"],
-      ["Un quarto d'ora", "in 15 minutes"],
-      ["Tra un'ora e tre quarti", "in 2 hours"],
-      ["Tra un'ora e un quarto", "in 75 minutes"],
-      ["Tra tre quarti d'ora", "in 45 minutes"],
-      ["Fra dieci minuti, anzi venti", "in 20 minutes"],
-      ["Fra due ore, anzi tre", "in 3 hours"],
-      ["La richiamo domani, tra le nove e le dieci", "tomorrow"],
-      ["Appena so qualcosa", ""],
-      ["La richiamo alle tre e mezza", ""],
-    ] as const)
-      expect(italianWait(said)).toBe(wait);
   });
 
   const context: PhoneOutcomeExtractionContext = {
@@ -283,6 +287,48 @@ describe("what an Italian venue said", () => {
     );
     expect(outcome.missingAnswers).toEqual([]);
     expect(outcome.notes).toContain("Giovedì alle cinque è pronto.");
+  });
+
+  test("what an Italian venue named reaches the owner, whatever came of the call", () => {
+    const room = "La camera costa centoventi euro, tassa di soggiorno esclusa.";
+    const agreed = outcomeOf(
+      [room, "Prenotazione confermata."],
+      { verdict: "agreed", commitment: "made", evidence: 1, supportingTurns: [0, 1] },
+      { action: "transaction", requested: ["price"] },
+    );
+    expect(agreed.notes).toContain(room);
+    const day = "Il pezzo arriva giovedì, codice CD456.";
+    const said = [day, "Un attimo.", "Eh.", "Sì, sì.", "Il prezzo non glielo so dire."];
+    for (const verdict of ["partial", "callback", "changed", "declined", "answered"] as const) {
+      const { notes } = outcomeOf(
+        said,
+        { verdict, evidence: 4, price: null, stated: { date: 0, partNumber: 0 } },
+        { action: "status", requested: ["date", "price", "partNumber"] },
+      );
+      expect(notes).toContain(day);
+      // Said once, not once for each fact it holds.
+      expect(notes.split(day)).toHaveLength(2);
+    }
+  });
+
+  const awaited = (callbackWithin?: number) =>
+    outcomeOf(["Il codice è 4702. La richiamo tra venti minuti."], {
+      verdict: "callback",
+      price: null,
+      ...(callbackWithin ? { callbackWithin } : {}),
+    });
+
+  test("a promised call back is awaited for as long as the review says", () => {
+    expect(awaited(20)).toMatchObject({
+      classification: "pending_callback",
+      callbackWindowText: "within 20 minutes",
+      callbackExpectedUntil: "2026-12-29T09:20:00.000Z",
+    });
+    expect(awaited(90).callbackExpectedUntil).toBe("2026-12-29T10:30:00.000Z");
+    expect(awaited(2_880).callbackWindowText).toBe("within 2 days");
+    // Without a time from the venue the usual wait applies, and no window is claimed.
+    expect(awaited().callbackExpectedUntil).toBe("2026-12-29T13:00:00.000Z");
+    expect(awaited().callbackWindowText).toBeUndefined();
   });
 
   test("a price by weight is never multiplied by the party", () => {

@@ -11,7 +11,7 @@ import type {
   SpeakerAttributedFactField,
 } from "@overseer/protocol";
 import { readableSigns, writtenCodes, type StatedField } from "@overseer/provider-openai";
-import { italianAmounts, italianWait } from "./italian-speech.ts";
+import { italianAmounts } from "./italian-speech.ts";
 import { parseLocalizedEurAmount } from "./phone-errand-policy.ts";
 import type { NowFollowupSection } from "./now-followup-tool.ts";
 
@@ -425,14 +425,34 @@ function normalizeUtcIso(iso: string | undefined): string | undefined {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
 }
 
+function waitText(minutes: number): string {
+  const [count, unit] =
+    minutes % 60
+      ? [minutes, "minute"]
+      : minutes % 1_440 || minutes === 1_440
+        ? [minutes / 60, "hour"]
+        : [minutes / 1_440, "day"];
+  return `within ${count} ${unit}${count === 1 ? "" : "s"}`;
+}
+
 function parseCallbackDeadline(
   text: string,
   observedAtIso: string,
   explicitDeadline?: string,
+  /** Minutes that the review worked out. Null when it found none, and then the text is not read. */
+  reviewed?: number | null,
 ): { windowText?: string; expectedUntil?: string } {
   const baseMs = Date.parse(observedAtIso);
   const nowMs = Number.isFinite(baseMs) ? baseMs : Date.now();
   const normalizedExplicit = normalizeUtcIso(explicitDeadline);
+
+  if (reviewed !== undefined) {
+    const until = nowMs + (reviewed ? reviewed * 60_000 : DEFAULT_CALLBACK_WINDOW_MS);
+    return {
+      ...(reviewed ? { windowText: waitText(reviewed) } : {}),
+      expectedUntil: normalizedExplicit ?? new Date(until).toISOString(),
+    };
+  }
 
   const dur = CALLBACK_DURATION_RE.exec(text);
   if (dur) {
@@ -867,6 +887,7 @@ export function extractSpeakerAttributedOutcome(
   const requested = fields.filter((key): key is AnswerKey => Object.hasOwn(answerLabels, key));
   const appointment = requested.includes("date");
   const transactional = context.mandate?.action === "transaction";
+  const isItalian = context.language === "it-IT";
   const groupEnquiry =
     !transactional &&
     (Boolean(context.mandate?.partySize && requested.includes("price")) ||
@@ -1220,11 +1241,10 @@ export function extractSpeakerAttributedOutcome(
   const callbackTiming =
     classification === "pending_callback"
       ? parseCallbackDeadline(
-          context.language === "it-IT"
-            ? italianWait(latestCallbackText ?? "")
-            : (latestCallbackText ?? ""),
+          latestCallbackText ?? "",
           observedAt,
           context.callbackDeadlineAt,
+          isItalian ? (review?.callbackWithin ?? null) : undefined,
         )
       : {};
 
@@ -1357,6 +1377,23 @@ export function extractSpeakerAttributedOutcome(
       .join(" · ");
   }
 
+  /** Everything the review relied on in an Italian call. Patterns read only the other languages. */
+  const reliedOn =
+    isItalian && classification !== "failed" && classification !== "unanswered"
+      ? [
+          ...new Set([
+            ...(evidence ? [evidence.turnIndex] : []),
+            ...(selectedPrice ? [selectedPrice.turn] : []),
+            ...(review?.supportingTurns ?? []),
+            ...selectedConditions.map((condition) => condition.turn),
+            ...statedTurns,
+          ]),
+        ]
+          .toSorted((a, b) => a - b)
+          .flatMap((i) =>
+            turns[i]?.speaker === "venue" ? [turns[i].text.replace(/^[\s.,;…]+/u, "")] : [],
+          )
+      : [];
   // The open question has its own line in every summary, so notes never repeat it.
   const notesParts: string[] = [];
   const venueQuotes = (label = "Venue") => {
@@ -1380,11 +1417,7 @@ export function extractSpeakerAttributedOutcome(
   ) {
     if (verdict === "agreed") notesParts.push("The venue confirmed the requested action.");
     if ((verdict === "answered" || incompleteQuote) && evidence) {
-      const included = new Set([
-        evidence.turnIndex,
-        ...(review?.supportingTurns ?? []),
-        ...statedTurns,
-      ]);
+      const included = new Set([evidence.turnIndex, ...(review?.supportingTurns ?? [])]);
       const statements = turns
         .filter((t) => t.speaker === "venue" && included.has(t.turnIndex))
         .map((t) => t.text);
@@ -1411,8 +1444,6 @@ export function extractSpeakerAttributedOutcome(
       const prior = turns[evidence.turnIndex - 1];
       if (prior?.speaker === "assistant") notesParts.push("Assistant: " + prior.text);
       notesParts.push((evidence.speaker === "venue" ? "Venue: " : "Assistant: ") + evidence.text);
-      for (const i of statedTurns)
-        if (i !== evidence.turnIndex && turns[i]) notesParts.push("Venue: " + turns[i].text);
     }
     if (groupEnquiry && priceFact)
       notesParts.push(groupPriceNotes(context, priceFact.value, perPerson, minimum, notice));
@@ -1422,21 +1453,16 @@ export function extractSpeakerAttributedOutcome(
     priceFact
   ) {
     notesParts.push(groupPriceNotes(context, priceFact.value, perPerson, minimum, notice));
-    const quoted = new Set([...(review?.supportingTurns ?? []), ...statedTurns]);
-    // What else an Italian venue attached to the price, such as a cover charge, is only in its words.
-    const isItalian = context.language === "it-IT";
-    if (isItalian && evidence) quoted.add(evidence.turnIndex);
-    if (isItalian && selectedOffer) quoted.add(selectedOffer.turn);
-    for (const i of [...quoted].toSorted((a, b) => a - b)) {
+    for (const i of review?.supportingTurns ?? []) {
       const statement = turns[i];
-      if (statement?.speaker === "venue" && (verdict === "answered" || isItalian))
+      if (statement?.speaker === "venue" && verdict === "answered")
         notesParts.push(
           inSpanish(context)
             ? "El local dijo: «" + statement.text + "»"
             : "Venue: “" + statement.text + "”",
         );
     }
-    if (notesParts.length > 1 && verdict === "answered")
+    if ((notesParts.length > 1 || reliedOn.length) && verdict === "answered")
       notesParts.push(
         inSpanish(context)
           ? "Solo consulté, sin compromiso."
@@ -1459,15 +1485,18 @@ export function extractSpeakerAttributedOutcome(
   } else if (classification === "declined" && latestDeclineText) {
     notesParts.push(venueQuotes("Venue declined")!);
     if (nothingAgreed) notesParts.push("Nothing was agreed, booked or ordered on this call.");
-  } else if (turns.length > 0) {
+  } else if (turns.length > 0 && !reliedOn.length) {
     const tail = turns
       .slice(-3)
       .map((t) => `${t.speaker === "venue" ? "Venue" : "Assistant"}: ${t.text}`)
       .join(" | ");
     notesParts.push(truncateChars(tail, 320));
-  } else {
+  } else if (!reliedOn.length) {
     notesParts.push("Call finished.");
   }
+  // Charges, limits and answers that no field holds are only in the venue's own words.
+  const unquoted = reliedOn.filter((text) => !notesParts.some((note) => note.includes(text)));
+  if (unquoted.length) notesParts.push(`Venue: “${unquoted.join("” · “")}”`);
 
   const spanish = context.language === "es-ES";
   const codeNotes = [
