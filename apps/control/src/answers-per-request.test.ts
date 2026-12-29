@@ -7,6 +7,7 @@ import type { EntryJudges } from "@overseer/provider-openai";
 import type { PhoneInboxItem, PhoneInboxSnapshot } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { controlPrompts } from "./prompts/index.ts";
 import { MAC, session } from "./chat-lane-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { changeRequestTool, stopRequestTool } from "./request-tools.ts";
@@ -121,8 +122,10 @@ test("what a helper found after her answer stays with that request once it does 
   await all.ask("Write to the vet.", [all.again("The draft is saved"), { says: "It is saved." }]);
   await all.hangUp();
 
+  // Nobody could tell which of her sentences no longer hold.
+  const { endedSince } = controlPrompts("en");
   expect(await all.inbox(2)).toEqual({
-    "When is the visit?": "The visit is at five\n\nI am still looking.",
+    "When is the visit?": `The visit is at five\n\nI am still looking.\n\n${endedSince}`,
     "Write to the vet.": "It is saved.",
   });
 });

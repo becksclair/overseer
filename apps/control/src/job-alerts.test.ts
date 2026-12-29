@@ -852,8 +852,8 @@ test("an open app has half a minute to report the result as seen", async () => {
 });
 
 /** An answer that waits for an open app, from a job whose last worker has just ended. */
-async function waitingForCard() {
-  const all = await handedOn(() => true);
+async function waitingForCard(tell?: (work: EndedWork) => void) {
+  const all = await handedOn(() => true, tell);
   // The answer is out while a worker still waits for a card.
   Object.assign(all.workers, { running: true, onCard: true });
   const clock = stoppedClock();
@@ -879,10 +879,30 @@ describe("an open app that has not reported the answer as seen", () => {
     alerts.changed("voice-1");
     await clock.pass(100);
     const told = `${found.text}\n\n${RESULT}`;
-    expect(jobs(ledger)).toMatchObject([{ summary: told }]);
+    // The answer is from before that, and nobody has read it for what no longer holds.
+    expect(jobs(ledger)).toMatchObject([{ summary: `${told}\n\n${WORK_ENDED}` }]);
     alerts.changed("voice-1");
     await clock.over(Bun.sleep(60_000));
     expect([said.flat(), jobs(ledger).length, open(ledger)]).toEqual([[told], 1, 0]);
+  });
+
+  test("leaves the result to be told once the answer is read", async () => {
+    const offered: EndedWork[] = [];
+    const { ledger, workers, alerts, clock } = await waitingForCard((work) => offered.push(work));
+    workers.finished = [
+      { at: later(1), text: "Hotel Luna has no rooms.", said: "no", sources: [] },
+    ];
+    alerts.changed("voice-1");
+    await clock.pass(100);
+    const [work] = offered;
+    expect(work!.forCall).toContain(RESULT);
+    alerts.seen("voice-1", 10_000);
+    // A call that has it would drop it otherwise.
+    expect(work!.isUntold()).toBeTrue();
+    expect(work!.forCall).toEndWith(": Hotel Luna has no rooms.");
+    expect(work!.ownAnswer).toBeUndefined();
+    work!.settle("alert");
+    expect(jobs(ledger)).toMatchObject([{ summary: "Hotel Luna has no rooms." }]);
   });
 
   test("still has the rest of its time after a change that brings nothing new", async () => {
@@ -1140,7 +1160,10 @@ describe("a job that left work to background workers", () => {
       ownAnswer: expect.stringContaining("your own answer"),
     });
     alerts.seen("voice-1", 10_000);
-    expect(offered[0]!.isUntold()).toBeFalse();
+    // What a worker found is news all the same, and she hears that the rest was read.
+    expect(offered[0]!.isUntold()).toBeTrue();
+    expect(offered[0]!.heardBefore).toEndWith('they know this: ["Mar is closed."]');
+    expect(offered[0]!.ownAnswer).toBeUndefined();
     alerts.changed("voice-1");
     await until(() => offered.length === 2);
     expect(offered[1]!.outcome).toBe("Mar is closed.");
@@ -1666,7 +1689,7 @@ describe("a job that left work to background workers", () => {
     ]);
     // The conversation has none of it.
     expect(items.map(({ summary }) => summary).join("")).toBe(
-      `${"🏨".repeat(30_000)}\n\n${RESULT}`,
+      `${"🏨".repeat(30_000)}\n\n${RESULT}\n\n${WORK_ENDED}`,
     );
   });
 

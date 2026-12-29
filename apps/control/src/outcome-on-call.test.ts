@@ -7,7 +7,7 @@ import { type HeardJudge, OpenAiLiveGateway } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
-import { task } from "./brain-driver-fixture.ts";
+import { command, task } from "./brain-driver-fixture.ts";
 import { MAC, session } from "./chat-lane-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
@@ -384,6 +384,24 @@ describe.each(OUTCOMES.map(([what, , fact]) => [what, fact] as const))(
       // The owner takes it for done, so she is to tell them if it is not.
       const toSay = c.reached("commentary", "owner approved it").length;
       expect(toSay).toBe(what === "sent" ? 0 : 1);
+    });
+
+    test("she is given it in time also if they read her answer in the chat there", async () => {
+      const c = await brisk(what, isOpen);
+      using clock = stoppedClock();
+      await atTheDoor(c, clock);
+      c.desk.socket.send({
+        ...command(MAC, c.desk.socket.epoch, "seen"),
+        type: "ClientAck",
+        payload: { throughSequence: c.work.ledger.sessionEventSequence(MAC), seen: true },
+      });
+      await clock.until(() => c.desk.socket.messages.some(({ type }) => type === "ack"));
+      await clock.pass(3 * USER_GAP_MS);
+      expect(c.news()).toBe("waiting");
+      await isBack(c, clock);
+      await clock.pass(2 * USER_GAP_MS);
+      expect(c.news()).toBe("given");
+      expect(c.reached("thinking", "It replaces what you were told")[0]!.text).toContain(fact);
     });
 
     test("the silence there is no pause for her to begin in", async () => {
