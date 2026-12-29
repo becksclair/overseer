@@ -50,4 +50,4 @@ export const bindAskOwner = (ask: (question: string) => boolean): OperatorToolBi
 
 /** What the work is told with the owner's answer, which has only their own words. */
 export const answerNote = (question: string, request: string) =>
-  `This is the owner's answer to the question that you asked with ${askOwnerTool.name}: ${JSON.stringify(question)}. Go on with the request that you asked it for: ${JSON.stringify(request)}`;
+  `This is the owner's answer to the question that you asked with ${askOwnerTool.name}: ${JSON.stringify(question)}. Go on with the request that you asked it for: ${JSON.stringify(request)}. Whatever else the owner asks for with the answer is yours to do as well.`;

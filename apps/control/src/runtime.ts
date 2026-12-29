@@ -15082,7 +15082,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     waiting: readonly ActiveTask[],
   ): Promise<boolean> => {
     const { voiceSessionId, providerSessionId, providerCallId } = call;
-    const { answered, asksMore } = await options.matchAnswer!(
+    const answered = await options.matchAnswer!(
       {
         questions: waiting.map(({ instruction, question }) => ({
           request: instruction,
@@ -15114,7 +15114,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       );
       if (outcome === "accepted") isGiven = true;
     }
-    if (!isGiven || asksMore) return false;
+    if (!isGiven) return false;
     await delivered("answered", () =>
       options.openAiRealtime!.sendFunctionOutput({
         voiceSessionId,

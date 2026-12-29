@@ -5659,13 +5659,11 @@ describe("Decisions judges", () => {
     ];
     const match = (fetcher: typeof fetch) =>
       createAnswerMatcher({ apiKey: "key", fetch: fetcher })({ questions, said: "Friday" });
-    const no = { choice: "no", confidence: 0.9 };
     const other = { choice: "other", confidence: 0.9 };
-    const day = answering([no, other, { choice: "answers", confidence: 0.9 }]);
-    expect(await match(day.fetcher)).toEqual({ answered: [1], asksMore: false });
-    expect(await match(answering([no, other, other]).fetcher)).toMatchObject({ answered: [] });
-    // Then the words are a request like any other.
-    expect(await match(answering([], 500).fetcher)).toEqual({ answered: [], asksMore: true });
+    const day = answering([other, { choice: "answers", confidence: 0.9 }]);
+    expect(await match(day.fetcher)).toEqual([1]);
+    expect(await match(answering([other, other]).fetcher)).toEqual([]);
+    expect(await match(answering([], 500).fetcher)).toEqual([]);
   });
 
   test("a tandem is picked from the excerpt and the candidates alone, or none without confidence", async () => {

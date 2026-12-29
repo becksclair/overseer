@@ -32,7 +32,7 @@ const passesOnTo =
       { work_id: (JSON.parse(line!) as { work_id: string }).work_id },
     ];
   };
-const never: AnswerMatcher = async () => ({ answered: [], asksMore: false });
+const never: AnswerMatcher = async () => [];
 
 async function onCall(options: Parameters<typeof session>[0] = {}) {
   const chat = await session({ matchAnswer: never, ...options });
@@ -108,10 +108,7 @@ async function onCall(options: Parameters<typeof session>[0] = {}) {
 
 test("its question keeps the request open, and the answer between other topics reaches it", async () => {
   const call = await onCall({
-    matchAnswer: async ({ said }) => ({
-      answered: said === "The dark green" ? [0] : [],
-      asksMore: false,
-    }),
+    matchAnswer: async ({ said }) => (said === "The dark green" ? [0] : []),
   });
   const paint = await call.asked("Order the paint for the shed", COLOUR, [["list_reminders"]]);
   expect(call.endOf(paint.taskId)).toBeUndefined();

@@ -2827,13 +2827,13 @@ export function createAnswerPicker(options: DecisionsOptions): AnswerPicker {
 export type AnswerMatcher = (
   input: { questions: ReadonlyArray<{ request: string; question: string }>; said: string },
   owner?: UsageOwner,
-) => Promise<{ answered: number[]; asksMore: boolean }>;
+) => Promise<number[]>;
 
 /** An answer matcher backed by the Decisions API. In doubt nothing is answered. */
 export function createAnswerMatcher(options: DecisionsOptions): AnswerMatcher {
   return async ({ questions, said }, owner) => {
     try {
-      const [more, ...picks] = await decide(
+      const picks = await decide(
         { ...options, owner },
         [
           {
@@ -2847,40 +2847,26 @@ export function createAnswerMatcher(options: DecisionsOptions): AnswerMatcher {
           },
           { role: "user", text: said },
         ],
-        [
-          {
-            name: "more",
-            instructions:
-              "Do these words also ask for something that is no part of these requests?",
-            choices: [
-              { value: "yes", description: "They also ask for something else to be done or found" },
-              { value: "no", description: "They ask for nothing beyond those requests" },
-            ],
-          },
-          ...questions.map((_, index) => ({
-            name: `q${index}`,
-            instructions: `Do these words answer question ${index + 1}?`,
-            choices: [
-              {
-                value: "answers",
-                description:
-                  "They tell the assistant what it asked there, or settle it in another way, such as leaving the choice to the assistant",
-              },
-              {
-                value: "other",
-                description: "They are about something else, or a new request of their own",
-              },
-            ],
-          })),
-        ],
+        questions.map((_, index) => ({
+          name: `q${index}`,
+          instructions: `Do these words answer question ${index + 1}?`,
+          choices: [
+            {
+              value: "answers",
+              description:
+                "They tell the assistant what it asked there, or settle it in another way, such as leaving the choice to the assistant",
+            },
+            {
+              value: "other",
+              description: "They are about something else, or a new request of their own",
+            },
+          ],
+        })),
       );
-      return {
-        answered: picks.flatMap((pick, index) => (pick === "answers" ? [index] : [])),
-        asksMore: more !== "no",
-      };
+      return picks.flatMap((pick, index) => (pick === "answers" ? [index] : []));
     } catch (error) {
       options.onError?.(error);
-      return { answered: [], asksMore: true };
+      return [];
     }
   };
 }
