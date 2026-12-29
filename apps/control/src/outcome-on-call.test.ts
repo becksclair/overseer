@@ -335,47 +335,47 @@ describe.each(OUTCOMES)("a call without a pause, and the message: %s", (what, _,
   });
 });
 
-describe.each([
-  ["refused", "The owner approved it and the plugin answered with an error"],
-  ["unknown", "Nobody knows whether it was sent, though the owner approved it"],
-] as const)("a message that came to nothing while they are at the door: %s", (what, cardWord) => {
-  type StoppedClock = ReturnType<typeof stoppedClock>;
-  /** What she was given of the card itself, silently and then to say. */
-  const ofCard = ({ reached }: Awaited<ReturnType<typeof brisk>>) => [
-    ...reached("thinking", cardWord),
-    ...reached("commentary", cardWord),
-  ];
-  async function atTheDoor(c: Awaited<ReturnType<typeof brisk>>, clock: StoppedClock) {
-    c.owner(DOOR);
-    c.desk.approve(c.card);
-    await clock.until(() => c.work.notes.length > 0);
-    // Longer than it takes to be tried again.
-    await clock.pass(3 * USER_GAP_MS);
-    expect(ofCard(c)).toEqual([]);
-  }
+describe.each(OUTCOMES.map(([what, , fact]) => [what, fact] as const))(
+  "a message approved while they are at the door: %s",
+  (what, fact) => {
+    type StoppedClock = ReturnType<typeof stoppedClock>;
+    async function atTheDoor(c: Awaited<ReturnType<typeof brisk>>, clock: StoppedClock) {
+      c.owner(DOOR);
+      c.desk.approve(c.card);
+      await clock.until(() => c.work.notes.length > 0);
+      // Longer than it takes to be tried again.
+      await clock.pass(3 * USER_GAP_MS);
+      // Neither what became of the card nor that the request has ended, however silent.
+      for (const words of [fact, "The owner approved"])
+        expect([...c.reached("thinking", words), ...c.reached("commentary", words)]).toEqual([]);
+    }
 
-  test("she is given it to say once they are back", async () => {
-    const c = await brisk(what);
-    using clock = stoppedClock();
-    await atTheDoor(c, clock);
-    c.owner("Here I am.");
-    await clock.pass(3 * USER_GAP_MS);
-    expect(ofCard(c).map(({ kind }) => kind)).toEqual(["thinking", "commentary"]);
-  });
+    test("she is given it once they are back", async () => {
+      const c = await brisk(what);
+      using clock = stoppedClock();
+      await atTheDoor(c, clock);
+      c.owner("Here I am.");
+      await clock.pass(3 * USER_GAP_MS);
+      expect(c.reached("thinking", fact)).not.toEqual([]);
+      // The owner takes it for done, so she is to tell them if it is not.
+      const toSay = c.reached("commentary", "owner approved it").length;
+      expect(toSay).toBe(what === "sent" ? 0 : 1);
+    });
 
-  test("it reaches them after the call if they hang up there", async () => {
-    const c = await brisk(what);
-    using clock = stoppedClock();
-    await atTheDoor(c, clock);
-    // Whoever approved something can seem to know the rest.
-    c.work.follow([takesForKnown, takesForKnown]);
-    c.desk.socket.close();
-    await c.hangUp();
-    await clock.until(() => c.alerts().length > 0);
-    expect(c.toWrite()[0]).toContain("Nothing shows that they heard of it there.");
-    expect(c.alerts()).toHaveLength(1);
-  });
-});
+    test("it reaches them after the call if they hang up there", async () => {
+      const c = await brisk(what);
+      using clock = stoppedClock();
+      await atTheDoor(c, clock);
+      // Whoever approved something can seem to know the rest.
+      c.work.follow([takesForKnown, takesForKnown]);
+      c.desk.socket.close();
+      await c.hangUp();
+      await clock.until(() => c.alerts().length > 0);
+      expect(c.toWrite()[0]).toContain("Nothing shows that they heard of it there.");
+      expect(c.alerts()).toHaveLength(1);
+    });
+  },
+);
 
 test.each([
   ["refused", "The messenger refused the message to Nora.", "came back with an error"],

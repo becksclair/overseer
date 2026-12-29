@@ -5563,7 +5563,9 @@ export class OpenAiLiveGateway {
         quiet.holdsResults ||= isWanted;
         // Results can have come to wait for this, whoever asked for it to be read.
         const now = this.calls.get(call.voiceSessionId);
-        if (!isWanted && now?.quiet === quiet) void this.releaseResults(now);
+        if (isWanted || now?.quiet !== quiet) return;
+        this.flushWatch(now);
+        void this.releaseResults(now);
       });
     }
     return isQuietKnown(quiet) ? quiet.wishes.length > 0 : undefined;
@@ -5624,19 +5626,11 @@ export class OpenAiLiveGateway {
     // If they have gone on, the end of that turn is read as well.
     if (!quiet.holdsResults || !this.mayJudgeHeard(call) || call.open.user) return;
     quiet.holdsResults = false;
-    this.flushWatch(call);
     try {
       await this.opts.onOwnerBack?.({ voiceSessionId, providerSessionId });
     } catch (error) {
       this.opts.onError?.(error);
     }
-  }
-
-  /** Whether what she is to say by herself waits, as they want quiet or that is still being read. */
-  private waitsForQuiet(call: ActiveCall): boolean {
-    const isHeld = this.wantsQuiet(call) !== false;
-    call.quiet.holdsResults ||= isHeld;
-    return isHeld;
   }
 
   /**
@@ -11201,7 +11195,7 @@ export class OpenAiLiveGateway {
     if (call.watchFacts.get(key) !== fact) return;
     const isAway = call.analysis || call.privateExit || call.standby || this.isLeaving(call);
     const isAckDue = Date.now() < (call.ackDueUntil ?? 0);
-    if (!isAway && !isAckDue && !this.isOwnerSpeaking(call) && !this.waitsForQuiet(call)) {
+    if (!isAway && !isAckDue && !this.isOwnerSpeaking(call) && this.wantsQuiet(call) === false) {
       const { toSay } = fact;
       const content = fact.isCurrent?.() === false ? undefined : toSay();
       const isSent = content && this.append(call, "commentary", undefined, content, fact.sources);
@@ -11228,8 +11222,8 @@ export class OpenAiLiveGateway {
    * outside data, and it stays through a compaction. `bare` is for a fact Overseer itself states
    * about what is happening: it goes as it is, with no word on what to do with it. `toSay` is for
    * one she should not keep to herself: she has it silently at once, and is given this once they
-   * are not speaking. While they want quiet, both wait. `isMinor` ones have a limit of their own, so
-   * that they push out nothing else.
+   * are not speaking. While they want quiet, only a rule goes out: a silent note can make her speak
+   * too. `isMinor` ones have a limit of their own, so that they push out nothing else.
    * One that waits, as in Analysis Mode, is dropped if it is not `isCurrent` once it could go out.
    * `onDropped` is told if newer ones or a Reset take one away that was never sent to her.
    * One that is `onlyWhole` is refused if it is too long to go out uncut.
@@ -12549,8 +12543,7 @@ export class OpenAiLiveGateway {
         const fact = call.watchFacts.get(key);
         // What she reads after their goodbye she can say as well.
         if (!fact?.standing && this.isLeaving(call)) continue;
-        // A silent note makes her speak too, so one that she is to say waits as a whole.
-        if (fact?.toSay && this.waitsForQuiet(call)) continue;
+        if (!fact?.standing && this.wantsQuiet(call) !== false) continue;
         // An instruction can cut her short, so it waits while she is speaking.
         if (fact?.standing && (call.open.assistant || call.standby)) continue;
         // How things stand on this connection can wait for who she is and what the owner wants.

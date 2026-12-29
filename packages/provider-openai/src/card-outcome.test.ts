@@ -18,6 +18,7 @@ afterEach(() => {
 
 const FAILED = "The message did not go out.";
 const TELL = `${FAILED} Tell them.`;
+const RULE = "The camera stays off.";
 
 async function call(sources: Sources = [], options: Partial<LiveGatewayOptions> = {}) {
   const socket = new FakeSocket();
@@ -106,6 +107,14 @@ async function call(sources: Sources = [], options: Partial<LiveGatewayOptions> 
         key: "approval-card:1",
         brief: "A card is open.",
         bare: true,
+      }),
+    rules: () =>
+      gateway.noteWatch({
+        voiceSessionId: "session",
+        providerSessionId: "live_1",
+        key: "rule",
+        brief: RULE,
+        standing: {},
       }),
     reach: () => gateway.reachOf("session", "approval-card:1"),
     hearsIt: () => void (verdict = "told"),
@@ -280,7 +289,7 @@ test("what she has silently is not hers to say any more once they want quiet", a
   const said = c.says("Well, ");
   c.fails();
   // What they have said so far is read first.
-  await Bun.sleep(1_000);
+  await Bun.sleep(10);
   expect(c.given("thinking")).toEqual([FAILED]);
   await c.says(DOOR);
   await said;
@@ -303,9 +312,23 @@ test("one that waits for the end of a quiet goes over a new connection, and is s
   expect(c.given("commentary")).toEqual([TELL]);
 });
 
-test("a card that waits is known to her at once, also while they want quiet", async () => {
+test("a silent note waits as well, but no rule does", async () => {
   const c = await call([], { judgeQuiet: wantsQuiet });
   await c.says(DOOR);
   c.waits();
-  expect(c.given("thinking")).toHaveLength(1);
+  c.rules();
+  await Bun.sleep(60_000);
+  expect(c.given("thinking")).toEqual([]);
+  expect(c.given("instructions")).toEqual([expect.stringContaining(RULE)]);
+  await c.says("Here I am.");
+  expect(c.given("thinking")).toEqual(["A card is open."]);
+});
+
+test("she has it before they have finished if what they say asks for no quiet", async () => {
+  const c = await call([], { judgeQuiet: wantsQuiet });
+  setTimeout(c.fails, 3_000);
+  void c.talks("input", 6_000);
+  await Bun.sleep(3_500);
+  expect(c.given("thinking")).toEqual([FAILED]);
+  expect(c.given("commentary")).toEqual([]);
 });
