@@ -172,13 +172,13 @@ export type WorkerResult = {
   /** What the owner was asked about its calls and answered, as Overseer itself saw it. */
   cards?: readonly WorkerCard[];
   /**
-   * Actions that its latest run had begun without a card when it was stopped or the daemon ended,
-   * whatever it filed.
+   * Actions that its latest run had begun without a card when it was stopped or the daemon ended. Not
+   * those that were over when it filed its result.
    */
   cutOff?: readonly WorkerAction[];
   /** Since when that is known. */
   cutOffAt?: string;
-  /** Those that had been answered by the time the daemon ended. */
+  /** Those that had been answered by the time the daemon ended, unless its result covers them. */
   doneBefore?: readonly WorkerAction[];
   /** How the latest run ended that filed nothing new, and how many there were since the result. */
   followUp?: { state: "unfiled" | "failed" | "cancelled"; number: number };
@@ -1277,6 +1277,7 @@ export class WorkerResultStore {
   /**
    * What a worker had begun without a card since its last instruction, if it was cut off: what has
    * no answer, and if the daemon ended, also what was answered by then, as nobody else tells that.
+   * A result that it filed speaks for all that was over by then, so only what came after that counts.
    */
   #actions(agentId: string, isCancelled: boolean, turn?: Span) {
     const actions = this.#db()
@@ -1289,7 +1290,9 @@ export class WorkerResultStore {
              THEN detail_json ->> 'isOfEarlierTurn' IS NULL
                AND seq > coalesce((SELECT max(seq) FROM brain_subagent_events
                  WHERE agent_id = ?1 AND event_type = 'input'), 0)
-             ELSE created_at >= ?3 AND created_at < ?4 END)
+             ELSE created_at >= ?3 AND created_at < ?4 END
+             AND created_at > coalesce((SELECT max(finished_at) FROM brain_worker_runs
+               WHERE agent_id = ?1 AND ${FILED} AND (?4 IS NULL OR started_at < ?4)), ''))
          SELECT DISTINCT detail_json ->> 'plugin' AS plugin, detail_json ->> 'tool' AS tool,
            detail_json ->> 'isUnsettled' IS NOT NULL AS isUnsettled,
            (SELECT max(created_at) FROM turn WHERE detail_json ->> 'isUnsettled'
@@ -1375,7 +1378,8 @@ export class WorkerResultStore {
         ...(asked.length > 0 && { cards: asked }),
         ...(drafts?.length && { drafts }),
         ...(cutOff.length && { cutOff, cutOffAt: at }),
-        ...(doneBefore.length && { doneBefore }),
+        // Beside a result only what was cut off after it is news.
+        ...(doneBefore.length && (cutOff.length || !filed(last)) && { doneBefore }),
         ...(run.reference && { reference: run.reference }),
         ...(run.profile && { profile: run.profile }),
         ...(run.about && { about: run.about }),

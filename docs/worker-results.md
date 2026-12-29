@@ -115,6 +115,11 @@ anything. If the job was over for the owner, their inbox says that nobody knows 
 also if they had heard a result that the worker filed before. Nothing is blocked and nobody is asked
 again: a model can look whether the thing is there.
 
+A result covers everything that was over when the worker filed it, also a call that failed without an
+answer, since the worker could look into that. Only a call that ends or is cut off after the filing
+can add to it. If a stop in the rest of that turn cuts nothing off, the result stays as it was and is
+not told again.
+
 Whether a call can do more than read is taken from the tool as the plugin lists it at that moment. One
 that is made again under a new sign-in counts once. A beginning that a release without these entries
 left open counts to the request that it was begun for.

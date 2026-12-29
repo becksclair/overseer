@@ -285,31 +285,70 @@ describe("an action without a card that a stop cut off", () => {
   });
 });
 
+/** Lets the daemon end while `release` still holds something back, and returns it with the new one. */
+const thatEnds = (all: Owner, release: () => void) =>
+  // Not a copy, since the new daemon has another ledger.
+  Object.assign(all, {
+    /** Returns what the model is asked from then on. */
+    async ends(how: "kill" | "restart") {
+      const before = all.requests.length;
+      const ended = all[how]();
+      // A kill leaves the ledger as it is now. A stop does not wait for this answer.
+      if (how === "kill") release();
+      await ended;
+      release();
+      return () => all.requests.slice(before).map(({ text }) => text.replaceAll(/\\+"/gu, '"'));
+    },
+  });
+
+const isAlertedAtOnce = () => ({ jobAlertTiming: { startDelayMs: 0, seenWaitMs: 0 } });
+const ACTIONS = script(["messenger.post", "Open"], ["browser.click", "Publish"]);
+const FILED: Call = [
+  "report_result",
+  { outcome: "answered", decision: "The page is up", reference: "the page" },
+];
+
 /** Its worker has posted. It has clicked as well, and the plugin has not answered that. */
-async function acting(more?: object) {
-  const all = await owner(() => ({
-    jobAlertTiming: { startDelayMs: 0, seenWaitMs: 0 },
-  }));
+async function acting(more?: object, ...first: Call[]) {
+  const all = await owner(isAlertedAtOnce);
   const release = all.holdAnswers();
-  all.followInWorkers([script(["messenger.post", "Open"], ["browser.click", "Publish"])]);
+  all.followInWorkers([...first, ACTIONS]);
   await all.delegate("Post that we are open", spawn("Post", more));
   await until(() => all.notes.includes("click Publish"));
-  /** Returns what the model is asked from then on. */
-  async function ends(how: "kill" | "restart") {
-    const before = all.requests.length;
-    const ended = all[how]();
-    // A kill leaves the ledger as it is now. A stop does not wait for this answer.
-    if (how === "kill") release();
-    await ended;
-    release();
-    return () => all.requests.slice(before).map(({ text }) => text.replaceAll(/\\+"/gu, '"'));
-  }
-  // Not a copy, since the new daemon has another ledger.
-  return Object.assign(all, { ends });
+  return thatEnds(all, release);
 }
 
-const isDoneOnce = (all: Awaited<ReturnType<typeof acting>>) =>
-  expect(all.notes).toEqual(["post Open", "click Publish"]);
+/**
+ * Its worker has done the same, and the answer to the click was lost. It has filed what came of both,
+ * and its turn goes on with something that it reads. The request is over. `isAwaited`: it had the result.
+ */
+async function closing(isAwaited = false) {
+  const all = await owner(isAlertedAtOnce);
+  all.loseAnswers("click");
+  const release = all.holdShown();
+  const reads = 'await tools.messenger.show_message({ text: "Open", proof: "v1" });';
+  all.followInWorkers([ACTIONS, FILED, ["codemode", { code: reads }]]);
+  const asks = (request: string): Call | undefined => {
+    if (request.includes("The page is up")) return;
+    all.follow([asks]);
+    return ["list_agents", {}];
+  };
+  const start = spawn("Post", { wait: false });
+  await all.delegate("Post that we are open", start, ...(isAwaited ? [asks] : []));
+  await until(() => all.jobs()[0]!.state === "completed");
+  await until(() => all.requests.some(({ got }) => got.includes("show_message")));
+  expect(all.ledger.subagents.listForSession("mac")).toMatchObject([{ status: "running" }]);
+  return thatEnds(all, release);
+}
+
+const isDoneOnce = (all: Owner) => expect(all.notes).toEqual(["post Open", "click Publish"]);
+
+/** All that the owner was told of it once the call was over. */
+const inbox = ({ ledger }: Owner) =>
+  ledger.phoneErrands.listInboxItems({ kind: "job_result" }).map(({ summary }) => summary);
+/** Whether something of a job may still have to be told. */
+const isOpen = ({ ledger }: Owner) =>
+  ledger.database.query("SELECT 1 FROM job_alerts").get() !== null;
 
 describe("an action without a card when the daemon ends", () => {
   const POST = 'the "messenger" action "post"';
@@ -336,20 +375,41 @@ describe("an action without a card when the daemon ends", () => {
     isDoneOnce(all);
   });
 
-  test.each(["kill", "restart"] as const)(
-    "is told to the owner if the request was over: %s",
-    async (how) => {
-      const all = await acting({ wait: false });
+  describe.each(["kill", "restart"] as const)("with its request over: %s", (how) => {
+    test.each([false, true])("is told to the owner, also with a result: %s", async (hasFiled) => {
+      const all = await acting({ wait: false }, ...(hasFiled ? [FILED] : []));
       await until(() => all.jobs()[0]!.state === "completed");
       await all.ends(how);
-      const inbox = () => all.ledger.phoneErrands.listInboxItems({ kind: "job_result" });
-      const told = () => inbox().find(({ summary }) => summary.includes(CLICK))?.summary;
+      const told = () => inbox(all).find((summary) => summary.includes(CLICK));
       await until(() => told() !== undefined);
+      if (hasFiled) expect(told()).toContain("The page is up");
       expect(told()).toContain(`Done before that: ${POST}.`);
       expect(told()).toContain(`Nobody knows whether ${CLICK} was done.`);
       isDoneOnce(all);
-    },
-  );
+    });
+
+    test("is no news if the worker had filed what came of it", async () => {
+      const all = await closing();
+      expect(isOpen(all)).toBeTrue();
+      await all.ends(how);
+      await until(() => !isOpen(all));
+      const [told, ...others] = inbox(all);
+      expect(told).toContain("The page is up");
+      for (const known of [POST, CLICK]) expect(told).not.toContain(known);
+      expect(others).toEqual([]);
+      isDoneOnce(all);
+    });
+
+    test("does not tell a result again that the request had", async () => {
+      const all = await closing(true);
+      expect(isOpen(all)).toBeTrue();
+      await all.ends(how);
+      await until(() => !isOpen(all));
+      // The answer to the request, which was not said on the call.
+      expect(inbox(all)).toEqual(["Done"]);
+      isDoneOnce(all);
+    });
+  });
 });
 
 test("a job that is asked for after a stop is another one, and it begins", async () => {

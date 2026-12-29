@@ -607,17 +607,17 @@ export class BrainSubagentStore {
             agent_id: string;
             voice_session_id: string;
             detail_json: string;
-            /** Set if its worker was stopped then and has been given something else since. */
+            /** When its worker was stopped, if it has been given something else since. */
             earlier: string | null;
           },
           []
         >(
-          `SELECT agent_id, voice_session_id, detail_json, CASE WHEN EXISTS (
-               SELECT 1 FROM brain_subagent_events stop
+          `SELECT agent_id, voice_session_id, detail_json, (
+               SELECT stop.created_at FROM brain_subagent_events stop
                  JOIN brain_subagent_events next USING (agent_id)
                WHERE stop.agent_id = e.agent_id AND stop.seq > e.seq AND next.seq > stop.seq
-                 AND stop.event_type = 'interrupted' AND next.event_type = 'input')
-             THEN created_at END AS earlier
+                 AND stop.event_type = 'interrupted' AND next.event_type = 'input'
+               ORDER BY stop.seq LIMIT 1) AS earlier
            FROM brain_subagent_events e
            WHERE event_type = 'mcp_begun' AND detail_json ->> 'isOff' IS NULL
              AND NOT EXISTS (SELECT 1 FROM brain_subagent_events later
@@ -630,7 +630,7 @@ export class BrainSubagentStore {
         const action = JSON.parse(detail_json) as BegunAction;
         const ended = { mayChange: true, isUnsettled: true, isError: true };
         // A release that does not know these entries can have run in between. It belongs to the turn
-        // that it began in, and not to what the worker did last.
+        // that was stopped then, and not to what the worker did last.
         const detail = { ...action, ...ended, ...(earlier && { isOfEarlierTurn: true }) };
         this.appendEvent(agent_id, voice_session_id, "mcp_call", detail, earlier ?? now);
       }

@@ -22,7 +22,8 @@ function startMessenger() {
   /** Ends each hold of its answers that is still on. */
   const held = new Set<() => void>();
   /** Whether the answer to a message that arrived gets lost on its way back. */
-  let losesAnswers = false;
+  /** The tool that does its work and whose answer gets lost. */
+  let losesAnswers: string | undefined;
   const done = (name: string, text = "") => {
     calls.push(`${name} ${text}`.trim());
     return { content: [{ type: "text" as const, text: `${name} ${calls.length}` }] };
@@ -240,9 +241,9 @@ function startMessenger() {
       );
       const transport = new WebStandardStreamableHTTPServerTransport({});
       await server.connect(transport);
-      const isSending = losesAnswers && (await request.clone().text()).includes('"send_message"');
+      const isLost = losesAnswers && (await request.clone().text()).includes(`"${losesAnswers}"`);
       const answer = await transport.handleRequest(request);
-      if (!isSending) return answer;
+      if (!isLost) return answer;
       await answer.text();
       return new Response("No reply from the plugin", { status: 502 });
     },
@@ -273,7 +274,7 @@ function startMessenger() {
       mayShow = promise;
       return resolve;
     },
-    loseAnswers: () => void (losesAnswers = true),
+    loseAnswers: (tool = "send_message") => void (losesAnswers = tool),
     stop: () => http.stop(true),
   };
 }

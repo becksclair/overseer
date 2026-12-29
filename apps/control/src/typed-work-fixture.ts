@@ -488,6 +488,7 @@ export async function startTypedWork(
     /** The harmless plugin tools that a worker used. */
     notes: messenger.calls,
     holdAnswers: messenger.holdAnswers,
+    holdShown: messenger.holdShown,
     loseAnswers: messenger.loseAnswers,
     installBrowser: messenger.installBrowser,
     workers,
