@@ -1809,12 +1809,14 @@ async function startDaemon(
     // Only the self-test's fixture answers through this. A real call reads the sources themselves.
     personalLookup: (sessionId) => {
       if (!phoneToolsFixture) return;
+      const sources = createFixtureLookupSources(phoneToolsFixture);
+      if (!Object.keys(sources).length) return;
       const brainRunner = createBrainPersonalLookupRunner({
         brain: brain.manager,
         model: defaultGeneralSubagentModel,
       });
       const subagent = createPersonalLookupSubagent({
-        sources: createFixtureLookupSources(phoneToolsFixture),
+        sources,
         runner: createFixtureLookupRunner(phoneToolsFixture, brainRunner),
         asyncScrubber: phoneDataScrubber,
       });
