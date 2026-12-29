@@ -11,6 +11,7 @@ import {
   voiceTurnLeg,
 } from "@overseer/protocol";
 import {
+  type Arrival,
   type EntryJudges,
   type JobJudge,
   type LiveTurn,
@@ -188,8 +189,6 @@ const lateOf = (goodbyes: readonly Goodbye[]): Late =>
 const textsOf = (turns: readonly Turn[]) => turns.map(({ text }) => text);
 type TurnTimes = Pick<LiveTurn, "beganAt" | "heardFrom">;
 type CallTurn = Turn & { role: "assistant" | "user" };
-/** Where something reached a call: on which of its connections, and when on the clock of that. */
-type Arrival = { leg: string; startMs?: number | undefined };
 /** One call, and the place of the turn in which they took their leave. */
 type Goodbye = { turns: readonly CallTurn[]; place: Awaited<ReturnType<EntryJudges["farewell"]>> };
 /**

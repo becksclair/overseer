@@ -6,7 +6,6 @@ import {
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
-import { BrainOperatorManager } from "./index.ts";
 import {
   fixtureAnthropicCredentials,
   startAnthropicFixture,
@@ -14,6 +13,7 @@ import {
 } from "./testing/anthropic-fixture.ts";
 import { fixtureCredentials, startCodexSseFixture } from "./testing/codex-sse-fixture.ts";
 import { untilTerminal } from "./testing/operator-fixture.ts";
+import { OwnersManager } from "./testing/owners-manager.ts";
 
 type Call = { name: string; args: string };
 type Step = Call[] | string;
@@ -149,7 +149,7 @@ async function setup(
   } = {},
 ) {
   const { selection, options, ...wire } = await PROVIDERS[provider](steps);
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     systemPrompt: "Synthetic chat",
     ...options,
     ...(maxTurns && { maxTurns }),

@@ -9,12 +9,8 @@ import type {
 } from "@overseer/operator-contract";
 import { z } from "zod";
 import { CHATGPT_FAILURES, chatGptFetch } from "./chatgpt.ts";
-import {
-  BRAIN_FAILURES,
-  type BrainDiagnostic,
-  BrainOperatorManager,
-  type CompactionConfig,
-} from "./index.ts";
+import { BRAIN_FAILURES, type BrainDiagnostic, type CompactionConfig } from "./index.ts";
+import { OwnersManager } from "./testing/owners-manager.ts";
 import {
   fakeCodexToken,
   fixtureCredentials,
@@ -43,7 +39,7 @@ async function setup(compaction?: CompactionConfig) {
   const codex = startCodexSseFixture();
   const diagnostics: BrainDiagnostic[] = [];
   const refusedAt: number[] = [];
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     systemPrompt: "Synthetic chat",
     credentialsFile: await fixtureCredentials(),
     baseUrl: codex.baseUrl,
@@ -372,7 +368,7 @@ test.each<[string, object, [string, true | undefined]]>([
   ["another error", { code: "invalid_prompt" }, [BRAIN_FAILURES.provider, undefined]],
 ])("%s in an answer that began ends it, and nothing is sent again", async (_, error, end) => {
   const { requests, baseUrl } = answering(failing(error));
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     systemPrompt: "Synthetic chat",
     credentialsFile: await fixtureCredentials(),
     baseUrl,
@@ -515,7 +511,7 @@ async function setupClaude() {
   const codex = startCodexSseFixture();
   const ambient = process.env.ANTHROPIC_API_KEY;
   delete process.env.ANTHROPIC_API_KEY;
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     systemPrompt: "Synthetic chat",
     credentialsFile: await fixtureCredentials(),
     baseUrl: codex.baseUrl,

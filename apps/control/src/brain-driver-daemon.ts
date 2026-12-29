@@ -150,6 +150,8 @@ export async function daemonParts(
   chat?: OperatorModelSelection,
   /** What the owner can pick for that, and which of it has an account. */
   chatOffers?: ChatDriver["alternatives"],
+  /** What the owner has written for the Brain in their settings. */
+  ownerRule?: string,
 ) {
   const directory = mkdtempSync(join(tmpdir(), "brain-driver-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
@@ -179,8 +181,8 @@ export async function daemonParts(
       },
       ledger.brainTranscripts.transcripts,
       undefined,
-      undefined,
-      undefined,
+      (sessionId, personaId) => ledger.personaSnapshot(sessionId, personaId),
+      ownerRule,
       undefined,
       undefined,
       undefined,

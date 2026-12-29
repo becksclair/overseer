@@ -21,11 +21,11 @@ import { clockIn } from "../apps/control/src/owner-clock.ts";
 import { StandingInstructionStore } from "../apps/control/src/standing-instructions.ts";
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
 import {
-  BrainOperatorManager,
   FOREGROUND_MODEL,
   FOREGROUND_PROVIDER,
   type BrainUsageEvent,
 } from "../packages/brain-operator/src/index.ts";
+import { OwnersManager } from "../packages/brain-operator/src/testing/owners-manager.ts";
 import { isBrainSpeed, type BrainSpeed } from "../packages/operator-contract/src/index.ts";
 import { drawPaper, type Paper } from "./live-awareness-papers.ts";
 import { judgeClaims, type ClaimsVerdict } from "./paper-claims.ts";
@@ -89,7 +89,7 @@ function chatBrain({
   StandingInstructionStore.migrate(rules);
   const store = new StandingInstructionStore(rules);
   const usage: BrainUsageEvent[] = [];
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     projectId: BRAIN_PROJECT_ID,
     systemPrompt: "Unused: every question here is typed in the chat.",
     chatSystemPrompt: () => brainChatPrompt(undefined, true, true, false),

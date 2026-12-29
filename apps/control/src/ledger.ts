@@ -2333,7 +2333,14 @@ export class Ledger {
     return saved;
   }
 
-  personaSnapshot(sessionId: string): PersonaSnapshot {
+  /** The persona frozen with a session, or the one with this ID, as a phone line can have another. */
+  personaSnapshot(sessionId: string, personaId?: string): PersonaSnapshot {
+    if (personaId)
+      try {
+        return this.personaPackage(personaId);
+      } catch {
+        // It is gone since, so the session's own has to do.
+      }
     const row = this.database
       .query<{ snapshot_json: string }, [string]>(
         "SELECT snapshot_json FROM session_persona_snapshots WHERE session_id = ?",
@@ -3831,7 +3838,11 @@ export class Ledger {
           SELECT 1 FROM operator_thread_bindings b
           JOIN task_dispatches request ON request.session_id = b.voice_session_id
             AND request.lane = b.lane AND request.updated_at >= b.created_at
-            AND request.state <> 'queued'
+            AND (request.state <> 'queued' OR EXISTS (
+              SELECT 1 FROM session_events asked WHERE asked.session_id = request.session_id
+                AND asked.event_type = 'TaskQuestion'
+                AND json_extract(asked.envelope_json, '$.taskId') = request.task_id
+            ))
           JOIN delegations d ON d.session_id = request.session_id AND d.task_id = request.task_id
           WHERE b.voice_session_id = ? AND b.thread_generation = ? AND b.lane = 'chat' LIMIT 1
         `)

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
+import { BRAIN_PROVIDER } from "@overseer/brain-operator";
+import { OwnersManager } from "@overseer/brain-operator/testing/owners-manager";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
 import type { OperatorDispatchContext, OperatorModelSelection } from "@overseer/operator-contract";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -879,7 +880,7 @@ test("plugin subagent applies single-skill and mid-turn load_plugin_skill model/
     { text: "Light answer." },
   ]);
 
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     credentialsFile: await fixtureCredentials(),
     systemPrompt: "Main test brain.",
     baseUrl: provider.baseUrl.replace(/\/codex$/, ""),
@@ -964,7 +965,7 @@ test("skill override respects model thinkingLevelMap when effort: off is unsuppo
     // Turn 2: thread default is off on gpt-6.1-terra, skill overrides model only to gpt-6.2-sol -> clamp inherited off to supported effort
     { text: "Sol turn 2." },
   ]);
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     credentialsFile: await fixtureCredentials(),
     systemPrompt: "Test brain.",
     baseUrl: provider.baseUrl.replace(/\/codex$/, ""),
@@ -1050,7 +1051,7 @@ test("skill override restores defaults after failed turn and evaluates compactio
     return { text: "Compacted for astra." };
   });
   const compactions: number[] = [];
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     credentialsFile: await fixtureCredentials(),
     systemPrompt: "Test brain.",
     baseUrl: provider.baseUrl.replace(/\/codex$/, ""),

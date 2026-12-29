@@ -81,6 +81,7 @@ import {
   type VoiceRecall,
   type OperatorUnavailableReason,
   type TrustTier,
+  type AskedBy,
   CLAUDE_BRAIN_MODELS,
 } from "@overseer/operator-contract";
 import { abortable, ObservationRun, COMPUTER_SOURCE, OBSERVE } from "./computer-use.ts";
@@ -344,11 +345,11 @@ export type BrainOperatorOptions = {
   credentialsFile?: string;
   systemPrompt: string;
   /**
-   * The system prompt of a new session thread, by thread ID, in place of `systemPrompt`. Read only
-   * when the thread has no recorded messages; a resumed thread keeps its recorded system message.
-   * If it throws, the thread does not open and nothing is recorded.
+   * The system prompt of a new session thread, by thread ID and who asked for it, in place of
+   * `systemPrompt`. Read only when the thread has no recorded messages; a resumed thread keeps its
+   * recorded system message. If it throws, the thread does not open and nothing is recorded.
    */
-  foregroundSystemPrompt?: (threadId: string) => string;
+  foregroundSystemPrompt?: (threadId: string, askedBy: AskedBy) => string;
   /**
    * The system prompt of a run that answers the owner in the chat (`isChat`), in place of the one
    * its thread recorded. Read for each request and never recorded, so a change reaches every thread.
@@ -391,8 +392,6 @@ export type BrainOperatorOptions = {
   onUsage?: (event: BrainUsageEvent) => void;
   /** Optional provider session ID resolver for prompt-cache affinity across daemon restarts. */
   resolveProviderSessionId?: (threadId: string) => string | undefined;
-  /** Optional trust-tier resolver for new or resumed session threads (defaults to `owner`). */
-  resolveTrustTier?: (threadId: string) => TrustTier | undefined;
   /** Maximum assistant turns per run (defaults to `DEFAULT_BRAIN_MAX_TURNS`). */
   maxTurns?: number;
   /** Context compaction configuration (enabled by default). */
@@ -562,15 +561,17 @@ export class BrainOperatorManager implements OperatorManagerContract {
     threadGeneration: number,
     model: OperatorModelSelection,
     // Tool access is scoped per dispatch by the host.
-    _runtimeMode?: OperatorThreadMode,
-    options?: { trustTier?: TrustTier },
+    _runtimeMode: OperatorThreadMode,
+    askedBy: AskedBy,
   ): Promise<OperatorContract> {
     const threadId = `${voiceSessionId}/${threadGeneration}`;
-    const trustTier = options?.trustTier ?? this.#options.resolveTrustTier?.(threadId);
-    return this.#open(threadId, model, this.#options.transcripts, this.#sessionPrompt(threadId), {
-      gracefulTurnWrapUp: true,
-      ...(trustTier && { trustTier }),
-    });
+    return this.#open(
+      threadId,
+      model,
+      this.#options.transcripts,
+      this.#sessionPrompt(threadId, askedBy),
+      { gracefulTurnWrapUp: true, trustTier: askedBy.trustTier },
+    );
   }
 
   /**
@@ -668,7 +669,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
     );
   }
 
-  async bind(target: OperatorTarget): Promise<OperatorContract> {
+  async bind(target: OperatorTarget, askedBy: AskedBy): Promise<OperatorContract> {
     this.#assertOpen();
     // Before the live cache: resuming a routine run here would be a second live agent for it.
     if (ROUTINE_THREAD.test(target.threadId))
@@ -686,28 +687,27 @@ export class BrainOperatorManager implements OperatorManagerContract {
     if (target.projectId !== this.projectId || !this.#options.transcripts) {
       throw new OperatorBackendError(`brain thread ${target.threadId} is not active`);
     }
-    const trustTier = this.#options.resolveTrustTier?.(target.threadId);
     return this.#open(
       target.threadId,
       target.model,
       this.#options.transcripts,
-      this.#sessionPrompt(target.threadId),
-      { gracefulTurnWrapUp: true, ...(trustTier && { trustTier }) },
+      this.#sessionPrompt(target.threadId, askedBy),
+      { gracefulTurnWrapUp: true, trustTier: askedBy.trustTier },
     );
   }
 
   /** A session thread's system prompt, read only if the thread has no recorded messages. */
-  #sessionPrompt(threadId: string): () => string {
+  #sessionPrompt(threadId: string, askedBy: AskedBy): () => string {
     const foreground = this.#options.foregroundSystemPrompt;
-    return foreground ? () => foreground(threadId) : () => this.#options.systemPrompt;
+    return foreground ? () => foreground(threadId, askedBy) : () => this.#options.systemPrompt;
   }
 
   /**
    * What the thread `threadId` begins with to go on from the one that these records are of. See
-   * `continuedRecords`.
+   * `continuedRecords`. That of a caller cannot go on.
    */
-  continuedRecords(records: readonly BrainTranscriptRecord[], threadId: string) {
-    return continuedRecords(records, this.#sessionPrompt(threadId)());
+  continuedRecords(records: readonly BrainTranscriptRecord[], threadId: string, askedBy: AskedBy) {
+    return continuedRecords(records, this.#sessionPrompt(threadId, askedBy)());
   }
 
   /** The live operator for `threadId`, or a new one resumed from its committed transcript. */

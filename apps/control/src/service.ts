@@ -202,6 +202,7 @@ import {
   isPhoneLineLiveWsMessage,
   type PhoneLineLiveEndpoint,
 } from "./phone-line-live-routes.ts";
+import { PhoneLineWatch } from "./phone-line-watch.ts";
 import {
   actionToJudge,
   judgedDispatch,
@@ -238,7 +239,9 @@ import { isTaskStopped } from "./stopped-tasks.ts";
 import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
 import { bindT3WatchTools, t3WatchTools } from "./t3-watch-tools.ts";
 import {
+  ASKED_IN_APP,
   operatorAvailabilitySchema,
+  type AskedBy,
   type OperatorAvailability,
   type OperatorLane,
   type OperatorToolBinding,
@@ -1021,9 +1024,13 @@ export type ControlServiceOptions = {
   operatorAvailabilitySnapshot?: () => OperatorAvailability | undefined;
   reportDefaultModel?: () => Promise<OperatorModelChoice>;
   threadModel?: (sessionId: string, choice?: OperatorModelChoice) => Promise<SessionModel>;
-  /** Has the owner's threads in this session take over the models that Settings has now, if they can. */
+  /**
+   * Has the owner's threads in this session take over the models that Settings has now, if they can.
+   * `askedBy` is who asks for what they do next.
+   */
   followSettings?: (
     sessionId: string,
+    askedBy: AskedBy,
     lanes: readonly OperatorLane[],
     isFromCall?: boolean,
   ) => void;
@@ -2055,6 +2062,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const deviceHttp = new Map<string, { pending: number; lastHttpAtMs: number }>();
   function trackDeviceHttp(auth: AuthPrincipal, method: string, path: string) {
     if (auth.kind !== "device") return;
+    phoneLineControl.heardFrom?.(auth.deviceId);
+
+    // The phone line answers the daemon's own question whether it is there every 40 seconds. What a
+    // command changes in a call comes as call state.
+    if (method === "POST" && path === "/v1/phone-line/commands/ack") return;
 
     // The reminder strip, the iPad's alerts, the usage panel, the post-call receipt and a chat that
     // catches up refresh without user input.
@@ -2133,6 +2145,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
     takeDownDelayMs: options.phoneInboxTakeDownDelayMs,
     onError: options.onError,
   });
+  // Isolated test doubles have no phone to watch.
+  const phoneLineWatch =
+    phoneLineControl instanceof PhoneLineControlBridge
+      ? new PhoneLineWatch(ledger.database, phoneLineControl, ledger.phoneErrands)
+      : undefined;
   const routineOwner =
     options.routineOwner ?? (options.objectiveRunner ? currentOwner() : undefined);
   const objectiveWakes =
@@ -2510,6 +2527,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   /** Before what the owner asks for begins there, so that it runs on the model that they have picked. */
   function followSettings(
     sessionId: string,
+    askedBy: AskedBy,
     lanes: readonly OperatorLane[] = LANES,
     isFromCall?: boolean,
   ): void {
@@ -2517,7 +2535,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     const before = lanes.map(
       (lane) => [lane, ledger.operatorGeneration(sessionId, lane)?.threadGeneration] as const,
     );
-    options.followSettings(sessionId, lanes, isFromCall);
+    options.followSettings(sessionId, askedBy, lanes, isFromCall);
     const moved = before.filter(([lane, from]) => goOnFrom(sessionId, from, lane));
     if (moved.length) notifySettingsChanged([sessionId]);
   }
@@ -3429,6 +3447,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const disconnectAndroidDevice = async (deviceId: string, movedSessions?: readonly string[]) => {
     deviceHttp.delete(deviceId);
     phoneLineControl.disconnectDevice(deviceId);
+    phoneLineWatch?.forget(deviceId);
     for (const [socket, data] of clients)
       if (data.principal.kind === "device" && data.principal.deviceId === deviceId)
         try {
@@ -5580,7 +5599,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           notifySettingsChanged();
           // An app that is open sees at once what the model can do.
           for (const { sessionId, isVisit } of clients.values())
-            if (sessionId && !isVisit) followSettings(sessionId);
+            if (sessionId && !isVisit) followSettings(sessionId, ASKED_IN_APP);
           return json(defaultsFor(updated));
         } catch (error) {
           if (busy(error)) return ledgerBusy();
@@ -6499,7 +6518,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             callerNumber !== undefined ||
             callDirection !== undefined ||
             outboundBrief !== undefined;
-          if (!requestsPhoneCall) followSettings(body.sessionId);
+          if (!requestsPhoneCall) followSettings(body.sessionId, ASKED_IN_APP);
           const toolContext = daemonToolContext(body.sessionId, undefined, authenticated);
           if (requestsPhoneCall && authenticated.kind === "device") {
             const role = phoneLineControl.deviceRole(authenticated.deviceId);
@@ -6708,6 +6727,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       },
       async message(socket, raw) {
         if (closed) return;
+        if (socket.data.principal.kind === "device")
+          phoneLineControl.heardFrom?.(socket.data.principal.deviceId);
         const messageStartedAt = performance.now();
         const mark = (stage: string) => trace(stage, performance.now() - messageStartedAt);
         mark("message-received");
@@ -7911,7 +7932,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               epoch: command.connectionEpoch,
             }));
           if (command.type === "TaskSteer") {
-            if (data.epoch === command.connectionEpoch) followSettings(command.sessionId);
+            if (data.epoch === command.connectionEpoch)
+              followSettings(command.sessionId, ASKED_IN_APP);
             if (data.epoch !== command.connectionEpoch) {
               // An exact replay can receive its durable receipt across reconnects.
               if (!ledger.commandResult(command))
@@ -10662,6 +10684,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       closed = true;
       liveVideoTelemetry.clear();
       const lastReadings = readings?.close();
+      phoneLineWatch?.close();
       if (ownsPhoneLineControl) phoneLineControl.close();
       stopSessionPlanBroadcast();
       conversationFeed?.close();

@@ -2,11 +2,11 @@ import { afterEach, expect, test } from "bun:test";
 import type { OperatorContract, OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import {
-  BrainOperatorManager,
   type BrainOperatorOptions,
   type BrainTranscriptRecord,
   type BrainTranscripts,
 } from "./index.ts";
+import { OwnersManager } from "./testing/owners-manager.ts";
 import { fixtureAnthropicCredentials, startAnthropicFixture } from "./testing/anthropic-fixture.ts";
 import { fixtureCredentials, startCodexSseFixture } from "./testing/codex-sse-fixture.ts";
 import { untilTerminal } from "./testing/operator-fixture.ts";
@@ -50,7 +50,7 @@ const ask = async (operator: OperatorContract, text: string, tools: OperatorTool
 const times = (sent: string, text: string) => sent.split(text).length - 1;
 
 const manage = (options: Partial<BrainOperatorOptions>) => {
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     systemPrompt: "You are a test brain.",
     ...options,
   });

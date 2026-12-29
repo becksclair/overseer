@@ -3813,6 +3813,32 @@ describe("mobile update activity", () => {
     }
   });
 
+  test("the answers of the phone line to the daemon's own question are no activity", async () => {
+    const { ledger, service, base, deviceId, headers, activity } = mobileActivityFixture();
+    const start = Date.now();
+    using clock = spyOn(Date, "now").mockReturnValue(start);
+    try {
+      service.phoneLineControl.setAuthorizedDeviceId(deviceId);
+      const stream = await fetch(`${base}/v1/phone-line/commands/stream`, { headers });
+      expect((await activity()).devices[0]?.lastHttpAtMs).toBe(start);
+
+      clock.mockReturnValue(start + 90_000);
+      const answer = { commandId: "ping", ok: true, timestamp: new Date(start).toISOString() };
+      const ack = await fetch(`${base}/v1/phone-line/commands/ack`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(answer),
+      });
+      expect(ack.status).toBe(200);
+      const { devices } = await activity();
+      expect(devices[0]?.lastHttpAtMs).toBe(start);
+      await stream.body?.cancel();
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
   test("mobile work stays recent through overlapping requests and after completion", async () => {
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<[]>();

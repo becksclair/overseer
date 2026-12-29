@@ -8,12 +8,12 @@ import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { crc32, deflateSync } from "node:zlib";
 import {
-  BrainOperatorManager,
   brainRunReceipt,
   FIREWORKS_BRAIN_MODEL,
   FIREWORKS_PROVIDER,
   type BrainTranscriptRecord,
 } from "../packages/brain-operator/src/index.ts";
+import { OwnersManager } from "../packages/brain-operator/src/testing/owners-manager.ts";
 import {
   computerObservation,
   fireworksServedModel,
@@ -621,7 +621,7 @@ export async function runVisionTrial(options: {
     options: [{ id: "reasoningEffort", value: "high" }],
   };
 
-  const seedManager = new BrainOperatorManager(managerOptions);
+  const seedManager = new OwnersManager(managerOptions);
   const target = await seedManager
     .create("vision", 1, selection)
     .then((op) => op.target)
@@ -667,7 +667,7 @@ export async function runVisionTrial(options: {
   );
 
   async function runBound(resume: boolean, limitMs: number) {
-    const manager = new BrainOperatorManager(managerOptions);
+    const manager = new OwnersManager(managerOptions);
     try {
       const operator = await manager.bind(target);
       const events = await operator.events(

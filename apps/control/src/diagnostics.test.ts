@@ -14,7 +14,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GIVE_UP_MS, until } from "@overseer/test-support";
-import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { OwnersManager } from "@overseer/brain-operator/testing/owners-manager";
 import {
   FIREWORKS_BRAIN_MODEL,
   type OperatorToolBinding,
@@ -86,7 +87,7 @@ test("the error behind a generic provider failure is kept", async () => {
     fetch: () => Response.json({ error: { message: "model is overloaded" } }, { status: 429 }),
   });
   cleanups.push(() => server.stop(true));
-  const brain = new BrainOperatorManager({
+  const brain = new OwnersManager({
     systemPrompt: "Fixture",
     fireworksKeyFile: keyFile,
     fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,

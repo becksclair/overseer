@@ -5,7 +5,8 @@
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
+import { BRAIN_PROVIDER } from "@overseer/brain-operator";
+import { OwnersManager } from "@overseer/brain-operator/testing/owners-manager";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
 import { z } from "zod";
 import { task } from "./brain-driver-fixture.ts";
@@ -379,7 +380,7 @@ test("Brain reuses a found procedure for the diagnostic, which then counts as un
     { calls: [{ name: "coding_start" }] },
     { text: "Still healthy." },
   ]);
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     credentialsFile: await fixtureCredentials(),
     systemPrompt: "You are a test brain.",
     baseUrl: provider.baseUrl.replace(/\/codex$/, ""),

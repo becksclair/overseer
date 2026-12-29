@@ -10,7 +10,10 @@ import { REPLY_IS_FOR_VOICE, splitVoiceNote, voiceNoteTag } from "./voice-note.t
 import { WorkerResultStore } from "./worker-results.ts";
 
 /** What a thread begins with to go on from these records of another one. */
-export type ContinueRecords = BrainOperatorManager["continuedRecords"];
+export type ContinueRecords = (
+  records: readonly BrainTranscriptRecord[],
+  threadId: string,
+) => ReturnType<BrainOperatorManager["continuedRecords"]>;
 
 type Generations = { sessionId: string; from: number; to: number };
 
