@@ -21,6 +21,7 @@ import {
   voiceTurnLeg,
   callQuestionTurnId,
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
+  PHONE_INBOX_SUMMARY_MAX,
   REDACTED_PASSPHRASE_MARKER,
   resolveCallLanguage,
   phoneErrandPolicySchema,
@@ -1624,6 +1625,15 @@ const resultPriority = ({ state }: PhoneErrandRecord) =>
 /** Splits at spaces, because the inbox bounds each entry but not what a venue can ask. */
 const inboxEntries = (texts: string[]) =>
   texts.flatMap((text) => text.match(/\S(?:[\s\S]{0,298}\S)?(?=\s|$)|\S{1,300}/g) ?? []);
+
+/**
+ * Notes for a place that holds only so much. An Italian call is quoted in the order it was said, so
+ * a cut at the end could leave an old price without its correction.
+ */
+const notesWithin = (notes: string, maxChars: number, language: CallLanguage) =>
+  language === "it-IT" && notes.length > maxChars
+    ? "What was said is too long to repeat here. The phone inbox has all of it."
+    : notes;
 
 /** The inbox shows one text, so what is still open and what was saved belong in it. */
 function inboxDetail(outcome: OutboundCallOutcome): string {
@@ -5502,7 +5512,10 @@ export class OutboundErrandOrchestrator {
         connected,
         outcomeClassification: extraction.classification,
         extractedFacts: extraction.facts,
-        scrubbedSummary: truncateChars(scrubbedNotes, 900),
+        scrubbedSummary: truncateChars(
+          notesWithin(scrubbedNotes, 900, active.brief.targetLanguage),
+          900,
+        ),
         createdAt: nowIso,
       };
 
@@ -5661,10 +5674,7 @@ export class OutboundErrandOrchestrator {
         isHers: chat.isHers,
         callSessionId: active.phoneSessionId,
         title: truncateChars(`${outcome.venueName} — ${outcome.classification}`, 160),
-        summary: truncateChars(
-          agreed ? `${agreed} (${inboxDetail(outcome)})` : inboxDetail(outcome),
-          1_100,
-        ),
+        summary: agreed ? `${agreed} (${inboxDetail(outcome)})` : inboxDetail(outcome),
         lockScreenSummary:
           outcome.classification === "pending_callback"
             ? "Waiting for venue callback"
@@ -5741,7 +5751,10 @@ export class OutboundErrandOrchestrator {
         originatingSessionId,
         originatingGeneration,
         createdAt,
-        summary: formatOwnerSummaryMessage(outcome),
+        summary: formatOwnerSummaryMessage({
+          ...outcome,
+          notes: notesWithin(outcome.notes, 1_500, active.brief.targetLanguage),
+        }),
       });
       this.#tryDrainQueuedOwnerCallback();
       return wrapUp;
@@ -6349,7 +6362,7 @@ export class OutboundErrandOrchestrator {
       const escalated = this.#store.updateErrand(errand.errandId, {
         state: "uncertain",
         outcomeClassification: "uncertain",
-        pendingQuestion: `No answer from ${errand.venueName} could be confirmed before the expected deadline (${errand.callbackWindowText ?? "missed deadline"}).`,
+        pendingQuestion: `No answer from ${errand.venueName} could be confirmed before the expected deadline.`,
         callbackExpectedUntil: null,
         updatedAt: nowIso,
       })!;
@@ -6983,7 +6996,7 @@ export class OutboundErrandOrchestrator {
         ...(input.callSessionId ? { callSessionId: input.callSessionId } : {}),
         sessionId: errand.originatingSessionId,
         title: truncateChars(input.title, 160),
-        summary: truncateChars(input.summary, 1_200),
+        summary: truncateChars(input.summary, PHONE_INBOX_SUMMARY_MAX),
         lockScreenSummary: truncateChars(collapseWhitespace(input.lockScreenSummary), 160),
         ...(input.agreements ? { agreements: inboxEntries(input.agreements) } : {}),
         ...(input.openItems ? { openItems: inboxEntries(input.openItems) } : {}),
@@ -7407,6 +7420,12 @@ export class OutboundErrandOrchestrator {
     if (!nextAlt || !nextAlt.phoneNumber) return undefined;
 
     const altPhone = normalizeE164PhoneNumber(nextAlt.phoneNumber)!;
+    // Italian belongs to a venue in Italy, so it is neither kept for one abroad nor missed there. A
+    // language that was not the first venue's own is one somebody chose, and it stays.
+    const spoken = errand.brief?.targetLanguage;
+    const followsVenue =
+      spoken === inferLanguageFromPhoneNumber(errand.normalizedPhone) &&
+      (spoken === "it-IT" || inferLanguageFromPhoneNumber(altPhone) === "it-IT");
     const nowIso = nowDate.toISOString();
     const updatedErrand = this.#store.updateErrand(errand.errandId, {
       venueName: nextAlt.venueName,
@@ -7427,6 +7446,14 @@ export class OutboundErrandOrchestrator {
             ownerInstructions: undefined,
             orderOrDetails: errand.brief.orderOrDetails,
             phoneNumber: altPhone,
+            ...(followsVenue &&
+              resolveOutboundTargetPersona({
+                targetLanguage: "auto",
+                phoneNumber: altPhone,
+                venueName: nextAlt.venueName,
+                goal: errand.goal,
+                phoneLineSettings: this.#options.getPhoneLineSettings(),
+              })),
             checkStatusFirst: false,
             earlierCommitment: undefined,
             pendingDialReason: "alternate_venue",

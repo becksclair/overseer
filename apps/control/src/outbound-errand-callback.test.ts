@@ -2363,6 +2363,130 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     expect(told).not.toMatch(/did not call back|missed (?:venue )?callback/iu);
   });
 
+  test("a deadline of the owner's is not reported as the venue's own estimate", async () => {
+    let now = new Date("2026-12-19T11:00:00.000Z");
+    const orch = new OutboundErrandOrchestrator({
+      judgeErrand: async () => ({ verdict: "callback", evidence: 0, callbackWithin: 2_880 }),
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: new FakePhoneLineControl(),
+      schedulerIntervalMs: 0,
+      now: () => now,
+    });
+    cleanups.push(() => orch.close());
+    const placed = await orch.executeOutboundErrand("owner", {
+      goal: "Ask whether they have a room.",
+      venueName: "Locanda del Girasole Blu",
+      phoneNumber: "+390550000000",
+      policy: { maxRetryAttempts: 0, callbackDeadlineAt: "2026-12-19T11:30:00.000Z" },
+    });
+    if (placed.status !== "dialing") throw new Error("not dialing");
+    orch.claimPendingOutboundCall({
+      phoneSessionId: "locanda",
+      dialedNumber: "+390550000000",
+      callDirection: "outbound",
+    });
+    await orch.handlePhoneCallEnded({
+      phoneSessionId: "locanda",
+      connected: true,
+      events: [makeTurnEvent("UserTurnFinal", "La richiamiamo domani dopo le dieci.")],
+    });
+    now = new Date("2026-12-19T11:31:00.000Z");
+    expect((await orch.processScheduledWork(now)).escalatedErrandIds).toEqual([placed.errandId]);
+    expect(orch.getErrand(placed.errandId)?.pendingQuestion).toBe(
+      "No answer from Locanda del Girasole Blu could be confirmed before the expected deadline.",
+    );
+  });
+
+  test.each([
+    ["Italy to Spain", "+390550000000", undefined, "+34960000001", "es-ES", "marta-public"],
+    ["Italy to England", "+390550000000", undefined, "+441632960000", "en", "kate-public"],
+    ["Spain to Italy", "+34960000001", undefined, "+390550000000", "it-IT", "renata-public"],
+    ["a chosen language", "+390550000000", "en", "+34960000001", "en", "kate-public"],
+  ] as const)(
+    "the next venue is called in its language: %s",
+    async (_, first, chosen, next, language, personaId) => {
+      const orch = new OutboundErrandOrchestrator({
+        judgeErrand: async () => ({ verdict: "declined", evidence: 0 }),
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: new FakePhoneLineControl(),
+        schedulerIntervalMs: 0,
+        now: () => new Date("2026-12-19T11:00:00.000Z"),
+      });
+      cleanups.push(() => orch.close());
+      const placed = await orch.executeOutboundErrand("owner", {
+        goal: "Ask for a spare part.",
+        venueName: "Ricambi Aurora",
+        phoneNumber: first,
+        ...(chosen && { targetLanguage: chosen }),
+        policy: {
+          allowAlternateVenues: true,
+          alternateVenues: [{ venueName: "Casa Norte", phoneNumber: next, priority: 1 }],
+        },
+      });
+      if (placed.status !== "dialing") throw new Error("not dialing");
+      orch.claimPendingOutboundCall({
+        phoneSessionId: "ricambi",
+        dialedNumber: first,
+        callDirection: "outbound",
+      });
+      await orch.handlePhoneCallEnded({
+        phoneSessionId: "ricambi",
+        connected: true,
+        events: [makeTurnEvent("UserTurnFinal", "Mi spiace, non spediamo quel ricambio.")],
+      });
+      expect(orch.pendingCalls().map(({ brief }) => brief)).toMatchObject([
+        { phoneNumber: next, targetLanguage: language, personaId },
+      ]);
+      expect(orch.getErrand(placed.errandId)?.brief?.targetLanguage).toBe(language);
+    },
+  );
+
+  test("a correction late in a long Italian call is never cut off after the old price", async () => {
+    const summaries: string[] = [];
+    const orch = new OutboundErrandOrchestrator({
+      judgeErrand: async () => ({
+        verdict: "agreed",
+        evidence: 4,
+        commitment: "made",
+        supportingTurns: [0, 1, 2, 3, 4],
+      }),
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: new FakePhoneLineControl(),
+      schedulerIntervalMs: 0,
+      onWrapUpComplete: (_, { summary }) => summaries.push(summary),
+    });
+    cleanups.push(() => orch.close());
+    const placed = await orch.executeOutboundErrand("owner", {
+      goal: "Book a room for Saturday.",
+      venueName: "Locanda del Girasole Blu",
+      phoneNumber: "+390550000000",
+    });
+    if (placed.status !== "dialing") throw new Error("not dialing");
+    orch.claimPendingOutboundCall({
+      phoneSessionId: "locanda",
+      dialedNumber: "+390550000000",
+      callDirection: "outbound",
+    });
+    const aside = "Il parcheggio è dietro la chiesa e la cena si serve fino alle dieci. ".repeat(9);
+    const correction = "Mi correggo sul prezzo, sono centoquaranta euro, non centoventi.";
+    await orch.handlePhoneCallEnded({
+      phoneSessionId: "locanda",
+      connected: true,
+      events: ["Sono centoventi euro in tutto.", aside, aside, aside, correction].map((text) =>
+        makeTurnEvent("UserTurnFinal", text),
+      ),
+    });
+    const [item] = orch.store.listInboxItems({ nowIso: new Date().toISOString() });
+    expect(item?.summary).toContain("centoventi euro in tutto");
+    expect(item?.summary).toContain(correction);
+    const stored = orch.store.listAttempts(placed.errandId)[0]?.scrubbedSummary;
+    expect(summaries).toHaveLength(1);
+    for (const short of [stored, summaries[0]]) {
+      expect(short).toContain("The phone inbox has all of it.");
+      expect(short).not.toContain("centoventi");
+    }
+  });
+
   test("a delayed outbound delivery cannot reopen a resolved callback", async () => {
     const vault = await createIsolatedVault("# Now\n\n## Waiting\n");
     const waiting = Promise.withResolvers<void>();
