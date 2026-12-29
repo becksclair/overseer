@@ -1821,8 +1821,10 @@ type ActiveCall = {
     };
     startedAt: number;
     timer?: Timer;
-    /** The question behind it, if the voice model did not hand it off and may have answered it. */
+    /** The words behind it, unless more was added. She may have told the answer to them already. */
     asked?: DialogueTurn;
+    /** The voice model handed it off itself, and waits until that is closed. */
+    isHandedOff?: true;
     /**
      * The last result of it, while that is judged. No later report overtakes it, but a question
      * does not wait until it is known whether they want quiet, only for the `verdicts`.
@@ -6365,8 +6367,19 @@ export class OpenAiLiveGateway {
   }
 
   /** In wall-clock time. */
-  private beganAt(call: ActiveCall, { beganAt, startMs }: DialogueTurn) {
+  private beganAt(
+    call: ActiveCall,
+    { beganAt, startMs }: Pick<DialogueTurn, "beganAt" | "startMs">,
+  ) {
     return beganAt ?? this.wallClock(call, startMs);
+  }
+
+  /** Whether either of them has begun to say something after that time. */
+  private hasSpokenSince(call: ActiveCall, at: number): boolean {
+    const { user, assistant } = call.open;
+    return [...call.dialogue, user, assistant].some(
+      (turn) => !!turn && (this.beganAt(call, turn) ?? -Infinity) > at,
+    );
   }
 
   private timesOf(call: ActiveCall, turn: DialogueTurn): Pick<LiveTurn, "beganAt" | "heardFrom"> {
@@ -10725,7 +10738,8 @@ export class OpenAiLiveGateway {
         ),
         nudges: 0,
         startedAt: Date.now(),
-        ...(delegationId === undefined && { asked: source }),
+        asked: source,
+        ...(delegationId !== undefined && { isHandedOff: true }),
       };
       this.scheduleNudge(call, call.work);
     } else if (name === "steer_operator" && call.work) {
@@ -13340,6 +13354,8 @@ export class OpenAiLiveGateway {
     changedSince?: (() => string | undefined) | undefined;
     /** Since when it was known what came of something that they approved, if it tells them that. */
     outcomeKnownAt?: number | undefined;
+    /** When the result came in, in wall-clock time. It can have been held back since. */
+    readyAt?: number;
     /** Gives what has to come right before it, once nothing holds it back any more. */
     beforeTold?: () => void;
     /**
@@ -13593,6 +13609,9 @@ export class OpenAiLiveGateway {
       call.unheard.sent(appendId("thinking", call.appends), answer);
       told(summary);
       if (answered === "heard") call.unheard.saidBefore(answer);
+      // One that she handed off herself stays open until it is closed.
+      if (output.status === "completed" && work?.isHandedOff)
+        deliver("conclude", outputPrompts.completedAlreadyGiven);
     } else if (output.status === "completed" && output.earlierPartsTold) {
       endWork("completed");
       if (summary) {
@@ -13601,7 +13620,12 @@ export class OpenAiLiveGateway {
       } else deliver("conclude", outputPrompts.completedAlreadyGiven);
     } else if (output.status === "completed") {
       endWork("completed");
-      if (summary && !isKeptBack) deliver("thinking", outputPrompts.completedWrapUpThinking);
+      if (summary && !isKeptBack) {
+        const { readyAt } = input;
+        if (readyAt !== undefined && this.hasSpokenSince(call, readyAt))
+          deliver("thinking", named(outputPrompts.cameInBefore(secondsSince(readyAt))));
+        deliver("thinking", outputPrompts.completedWrapUpThinking);
+      }
       deliverResult(spoken(summary) || outputPrompts.completedDefault);
       if (summary) told(summary);
     } else if (output.status === "failed") {

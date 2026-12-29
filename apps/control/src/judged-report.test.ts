@@ -757,9 +757,16 @@ describe("while they have asked for a moment", () => {
     c.finish();
     await until(() => c.callback() === "eligible");
     expect(JSON.stringify(c.sinceThen())).not.toContain(RESULT);
+    // Their words took half a second, and began after it came in.
+    await Bun.sleep(600);
     c.says(BACK, 90_000);
     await until(() => c.callback() === "sent");
     expect(c.told()).toBe(1);
+    // By then it is no longer new.
+    const notes = c.sinceThen().filter(({ type }) => type === "session.thinking.append");
+    expect(notes.map(({ content }) => content)).toContainEqual(
+      expect.stringMatching(/What follows came in \d+ seconds ago/),
+    );
     expect(c.errors).toEqual([]);
   });
 

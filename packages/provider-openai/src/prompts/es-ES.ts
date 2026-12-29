@@ -512,6 +512,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
       const of = requests.length > 1 ? "que era para una o más de sus peticiones" : "parte de";
       return `Sobre «${task}»${requests.length ? `, ${of} ${each(requests)}` : ""}: `;
     },
+    cameInBefore: (seconds) =>
+      `Lo que sigue llegó hace ${seconds} segundos, y la conversación ha seguido desde entonces. Lo que ya le hayas contado de ello no es una novedad.`,
     answeredMeanwhile: (about) =>
       `Ya has hablado de esto en la llamada. Esto es lo que ha llegado sobre ello: «${about}»`,
     completedAlreadyGiven:

@@ -135,6 +135,8 @@ export type FunctionOutputPrompts = {
   readonly forRequest: (requests: readonly string[]) => string;
   /** Goes ahead of what one helper came back with. */
   readonly forTask: (task: string, requests?: readonly string[]) => string;
+  /** Goes ahead of a result that waited while they went on talking. */
+  readonly cameInBefore: (seconds: number) => string;
   /** What came back on a question that she had spoken about herself by then. */
   readonly answeredMeanwhile: (about: string) => string;
   readonly completedAlreadyGiven: string;
@@ -939,6 +941,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       const of = requests.length > 1 ? "for one or more of their requests" : "part of";
       return `About “${task}”${requests.length ? `, which was ${of} ${each(requests)}` : ""}: `;
     },
+    cameInBefore: (seconds) =>
+      `What follows came in ${seconds} seconds ago, and the conversation has gone on since. What they already have from you of it is no news to them.`,
     answeredMeanwhile: (about) =>
       `You have already spoken about this on the call. This came back on it: “${about}”`,
     completedAlreadyGiven:

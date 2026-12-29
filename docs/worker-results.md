@@ -452,10 +452,14 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     they let it go, or that it asked for nothing, such as a sentence that broke off, it does not come
     back. It is not followed after a reply that is kept back, about the camera or the Mac's screen, in
     Analysis Mode, for a caller who is not the owner, or over a restart of the daemon.
-  - A result that says what she had already told them by herself is given to her silently. If she had
-    finished and they had not talked over her, it is closed with that, and no later reading opens it
-    again. One in several parts stays open until each part is found told, and one text that answers
-    several requests until she has given each answer in it.
+  - A result that says what she had already told them by herself is given to her silently, also if
+    the voice model had handed the request over. A hand-off of its own is then closed without a
+    reply. If she had finished and they had not talked over her, it is closed with that, and no
+    later reading opens it again. One in several parts stays open until each part is found told, and
+    one text that answers several requests until she has given each answer in it.
+  - A result can wait while they want quiet. If somebody has begun to speak since it came in, a
+    silent note right before it says how long ago that was, on which words of theirs it is, and that
+    what they already have of it from her is no news.
   - Silent notes come before her replies. If she has read two and somebody waits for it, the third is
     given to her to say as the owner finishes. The judge first reads the words that they are
     finishing, in the pause that ends the turn. If these settle it, it is closed as they end, unless

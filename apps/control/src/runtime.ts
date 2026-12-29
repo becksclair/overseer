@@ -1309,6 +1309,7 @@ export type OperatorRuntimeOptions = Omit<
         isPending?: () => boolean;
         goesOnAs?: () => string | undefined;
         changedSince?: (() => string | undefined) | undefined;
+        readyAt?: number;
         beforeTold?: () => void;
         onHeard?: (states: readonly HeardState[]) => void;
         onTold?: () => void;
@@ -6009,6 +6010,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         providerCallId: claimed.providerCallId,
         beforeTold: noteBeforeResult,
         changedSince,
+        readyAt: Date.parse(event.createdAt),
         outcomeKnownAt: outcomeKnownAt(claimed.sessionId, claimed.taskId, event.createdAt),
         onHeard,
         onTold: () => noteAnswerSaid(claimed.sessionId, claimed.taskId),
