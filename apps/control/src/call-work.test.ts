@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { loadBundledPersonas } from "@overseer/personas";
 import { phoneHandoff } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
@@ -641,6 +641,8 @@ function writer(write: (work: CallFindings) => ReturnType<CallWorkWriter>) {
   return { given, writeCallWork };
 }
 const LIFTED = "remember The boat is lifted at nine";
+/** Nobody on the call was given it, and nothing says how it ended but its words. */
+const OWN_ANSWER = { outcome: "unrecorded", text: FOUND } as const;
 
 for (const [language, locale, part, late, title, heading] of [
   [
@@ -677,9 +679,9 @@ for (const [language, locale, part, late, title, heading] of [
   ],
 ] as const)
   test(`the owner reads of a call in ${language} in the language of their conversation, ${locale}`, async () => {
-    const { given, writeCallWork } = writer(async ({ isPartOfReport }) => ({
-      report: isPartOfReport ? part : late,
-    }));
+    const { given, writeCallWork } = writer(async ({ isPartOfReport }) =>
+      isPartOfReport ? part : late,
+    );
     const { work, places, rings, reports, told, inbox } = await setup({ writeCallWork, locale });
     await places(language);
     const call = await rings("outbound");
@@ -697,10 +699,12 @@ for (const [language, locale, part, late, title, heading] of [
     expect(inbox()).toMatchObject([{ title: `${title} Harbour yard` }]);
 
     expect(given).toMatchObject([
-      { locale, isPartOfReport: true, place: "Harbour yard", findings: FOUND, hasFailed: false },
+      { locale, isPartOfReport: true, place: "Harbour yard", findings: [OWN_ANSWER] },
       { locale, isPlaced: true, place: "Harbour yard", goal: "Ask when the boat can be lifted." },
     ]);
-    expect(given[1]!.findings).toContain("The boat is lifted at nine");
+    expect(given[1]!.findings).toEqual([
+      { outcome: "unrecorded", text: "Done: The boat is lifted at nine" },
+    ]);
     // They have read the report, so what it has is not told as new.
     expect(given[0]!.toldAlready).toContain("Harbour yard");
     expect(given[1]!.toldAlready).toContain(part);
@@ -708,7 +712,7 @@ for (const [language, locale, part, late, title, heading] of [
 
 test("the report of a call without an errand is written from what was said on it", async () => {
   const report = "The Harbour yard lifts the boat at nine.";
-  const { given, writeCallWork } = writer(async () => ({ report }));
+  const { given, writeCallWork } = writer(async () => report);
   const { rings, told, inbox } = await setup({ writeCallWork, locale: "es-ES" });
   const call = await rings("outbound");
   const said = ["Caller: Harbour yard, hello.", "Caller: We can lift it at nine."];
@@ -717,12 +721,12 @@ test("the report of a call without an errand is written from what was said on it
   await until(() => told().length > 0);
   expect(told()).toEqual([report]);
   expect(inbox()).toMatchObject([{ title: "Una llamada que me encargaste" }]);
-  expect(given).toMatchObject([{ findings: FOUND, dialogue: said.join("\n") }]);
+  expect(given).toMatchObject([{ findings: [OWN_ANSWER], dialogue: said.join("\n") }]);
   expect(given[0]!.toldAlready).toBeUndefined();
 });
 
 test("what a caller said goes to nobody who writes of the work for their call", async () => {
-  const { given, writeCallWork } = writer(async () => ({ report: "The sluice is open." }));
+  const { given, writeCallWork } = writer(async () => "The sluice is open.");
   const { rings, told } = await setup({ writeCallWork });
   const call = await rings("inbound");
   await call.ask(phoneHandoff(["Caller: The word is lantern."]), [has("remember It is open")]);
@@ -732,21 +736,107 @@ test("what a caller said goes to nobody who writes of the work for their call", 
   expect(given[0]!.dialogue).toBeUndefined();
 });
 
-test("work that adds nothing to what the owner has read is not told again", async () => {
-  const { given, writeCallWork } = writer(async () => ({ report: null }));
-  const { work, places, rings, reports, told, inbox } = await setup({ writeCallWork });
+test("what comes late of one call has nothing of another call in the same session", async () => {
+  const { given, writeCallWork } = writer(async ({ findings }) => findings[0]!.text);
+  const { work, places, rings, reports, told } = await setup({ writeCallWork });
+  const first = await rings("outbound");
+  const release = work.holdWorkers();
+  await first.ask("The tide is high at six.", [has("remember The tide is high at six")]);
+  await first.hangUp();
+  await places();
+  const second = await rings("outbound");
+  await second.ask("They can lift it at nine.", [HANG_UP, { says: FOUND }]);
+  await until(() => reports().length > 0);
+  await second.hangUp();
+  release();
+  await until(() => told().length > 0);
+  expect(told()).toEqual(["Done: The tide is high at six"]);
+  const late = given.at(-1)!;
+  expect([late.place, late.goal, late.toldAlready]).toEqual([undefined, undefined, undefined]);
+});
+
+test("the report still counts as sent when much else has come to the inbox since", async () => {
+  const { given, writeCallWork } = writer(async () => "The boat is lifted at nine.");
+  const { work, places, rings, reports, told } = await setup({ writeCallWork });
   await places();
   const call = await rings("outbound");
   const release = work.holdWorkers();
-  await call.ask("They can lift it at nine.", [has(LIFTED), HANG_UP, { says: FOUND }]);
+  await call.ask("They can lift it at nine.", [has(LIFTED), HANG_UP]);
   await until(() => reports().length > 0);
   await call.hangUp();
+  const { phoneErrands } = work.ledger;
+  const [report] = phoneErrands.listInboxItems({ kind: "call_summary" });
+  const { callSessionId: _c, errandId: _e, ...item } = report!;
+  for (let at = 0; at < 201; at++) {
+    const other = { itemId: `other-${at}`, dedupeKey: `other-${at}`, title: "Something else" };
+    phoneErrands.upsertInboxItem({ ...item, ...other, kind: "job_result" });
+  }
   release();
-  const tracked = work.ledger.database.query("SELECT 1 FROM job_alerts WHERE session_id = 'line'");
-  await until(() => tracked.get() === null);
-  expect(given).toHaveLength(2);
-  expect(reports()).toEqual([expect.not.stringContaining("Not said on the call")]);
-  expect([told(), inbox()]).toEqual([[], []]);
+  await until(() => told().length > 0);
+  expect(given.at(-1)!.toldAlready).toContain(report!.summary);
+});
+
+test("what comes late waits until the report has reached the inbox, and goes by it", async () => {
+  const { given, writeCallWork } = writer(async () => "The boat is lifted at nine.");
+  const { work, places, rings, told } = await setup({ writeCallWork });
+  const { phoneErrands } = work.ledger;
+  const late = () => given.filter(({ isPartOfReport }) => !isPartOfReport);
+  await places();
+  const call = await rings("outbound");
+  const release = work.holdWorkers();
+  const saving = spyOn(phoneErrands, "upsertInboxItem").mockImplementationOnce(() => {
+    throw new Error("The disk is full");
+  });
+  await call.ask("They can lift it at nine.", [has(LIFTED), HANG_UP]);
+  await call.hangUp();
+  await until(() => saving.mock.calls.length > 0);
+  release();
+  await until(() => areDone(work));
+  await Bun.sleep(100);
+  expect([late(), told()]).toEqual([[], []]);
+  await work.runtime.outboundErrands.processScheduledWork();
+  await until(() => told().length > 0);
+  const [report] = phoneErrands.listInboxItems({ kind: "call_summary" });
+  expect(late()).toHaveLength(1);
+  expect(late()[0]!.toldAlready).toContain(report!.summary);
+});
+
+test.each([
+  // The helper filed nothing about it, so its own words are all there is.
+  ["went out", "unrecorded"],
+  ["may have gone out", "uncertain"],
+  ["was refused", "not_done"],
+] as const)(
+  "whoever writes of it is given what is on record of a message that %s",
+  async (how, outcome) => {
+    const { given, writeCallWork } = writer(async () => "About the proofs.");
+    const { work, rings, told, screen } = await setup({ writeCallWork });
+    if (how === "may have gone out") work.loseAnswers();
+    const text = how === "was refused" ? "Refused, the proofs" : "The proofs come on Thursday";
+    const call = await rings("inbound");
+    await call.ask("They ask for the proofs.", [has(`send_message ${text}`)]);
+    await call.hangUp();
+    screen.elsewhere(screen.approval(await screen.sees()));
+    await until(() => told().length > 0);
+    expect(given.at(-1)!.findings).toMatchObject([{ outcome }]);
+  },
+);
+
+test("only what the inbox says of a call counts as sent for its report", async () => {
+  const { given, writeCallWork } = writer(async () => "The dinghy has to go first.");
+  const { work, places, rings, reports } = await setup({ writeCallWork });
+  // The chat gets no report then, as she writes to them of it herself.
+  work.ledger.setOwnWriting(2, true);
+  await places();
+  const call = await rings("outbound");
+  await call.ask("They can lift it at nine.", [HANG_UP, { says: FOUND }]);
+  const report = () => work.ledger.phoneErrands.listInboxItems({ kind: "call_summary" })[0];
+  await until(() => report() !== undefined);
+  await call.hangUp();
+  expect(reports()).toEqual([]);
+  const { title, summary, openItems = [] } = report()!;
+  const inbox = [title, summary, ...openItems].join("\n");
+  for (const line of given[0]!.toldAlready!.split("\n")) expect(inbox).toContain(line);
 });
 
 for (const [locale, lead, heading] of [
@@ -775,7 +865,7 @@ test("what comes of a call while its message is written is in that message", asy
   const mayWrite = Promise.withResolvers<void>();
   const { given, writeCallWork } = writer(async ({ findings }) => {
     await mayWrite.promise;
-    return { report: `Written from: ${findings}` };
+    return `Written from: ${findings.map(({ text }) => text).join(" ")}`;
   });
   const { work, rings, told, screen } = await setup({ writeCallWork });
   const call = await rings("inbound");
@@ -801,7 +891,7 @@ test("a restart while its message is written loses nothing and tells it once", a
   let isFirst = true;
   const { given, writeCallWork } = writer(async () => {
     if (isFirst) await new Promise(() => {});
-    return { report: "The lamp is lit." };
+    return "The lamp is lit.";
   });
   const { work, rings, told, inbox } = await setup({ writeCallWork });
   const call = await rings("inbound");
@@ -819,7 +909,7 @@ test("a restart while the report of a call is written leaves one report with all
   let isFirst = true;
   const { given, writeCallWork } = writer(async () => {
     if (isFirst) await new Promise(() => {});
-    return { report: "The dinghy has to go first." };
+    return "The dinghy has to go first.";
   });
   const { work, places, rings, reports, told } = await setup({ writeCallWork });
   await places();
@@ -834,23 +924,28 @@ test("a restart while the report of a call is written leaves one report with all
   expect(told()).toEqual([]);
 });
 
-test("the writer leaves out nothing that failed or that the owner has not read", async () => {
+test("the writer has how each finding ended, and always has something to say", async () => {
   const asked: string[] = [];
-  const answers = [" Lista. ", "\u0000", undefined];
+  const answers = [
+    ...[" Lista. ", null, ""].map((report) => JSON.stringify({ report })),
+    "NOTHING_NEW",
+    undefined,
+  ];
   const write = createCallWorkWriter({
     ask: async (system, prompt) => {
       asked.push(system, prompt);
-      return answers.length ? answers.shift() : "NOTHING_NEW";
+      return answers.shift();
     },
   });
-  const work = { isPlaced: true, findings: FOUND, hasFailed: false, toldAlready: "It is agreed." };
-  expect(await write(work, "es-ES", "phone")).toEqual({ report: "Lista." });
+  const work = {
+    isPlaced: true,
+    findings: [{ outcome: "uncertain", text: FOUND }],
+    toldAlready: "It is agreed.",
+  } as const;
+  expect(await write(work, "es-ES", "phone")).toBe("Lista.");
   expect(asked[0]).toContain("Spanish");
   expect(JSON.parse(asked[1]!)).toEqual(work);
-  await expect(write(work, "en", "phone")).rejects.toThrow();
+  // The findings are told as they are then.
+  for (let at = 0; at < 3; at++) await expect(write(work, "en", "phone")).rejects.toThrow();
   expect(await write(work, "en", "phone")).toBeUndefined();
-
-  expect(await write(work, "en", "phone")).toEqual({ report: null });
-  expect(await write({ ...work, hasFailed: true }, "en", "phone")).toBeUndefined();
-  expect(await write({ ...work, toldAlready: undefined }, "en", "phone")).toBeUndefined();
 });
