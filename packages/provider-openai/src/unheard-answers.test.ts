@@ -6637,6 +6637,16 @@ describe("a result that comes while they have asked for a moment", () => {
     expect(c.sent()).toHaveLength(before);
   });
 
+  test("waits as well if it is a question of work that has left the operator", async () => {
+    const c = await call(() => "awaited", { judgeQuiet: isMoment });
+    c.owner(0, 500, MOMENT);
+    await turnEnds();
+    const before = c.sent().length;
+    const question = { status: "question", prompt: "Which colour?", isParked: true };
+    expect(await give(c, question)).toBe("held_back");
+    expect(c.sent()).toHaveLength(before);
+  });
+
   test("can be given once they have finished their next words, and is asked for once", async () => {
     const c = await held();
     expect(c.outcome).toBe("held_back");

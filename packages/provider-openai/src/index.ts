@@ -13114,7 +13114,10 @@ export class OpenAiLiveGateway {
     // One that comes while they want quiet waits as a whole, since a silent note makes her speak too.
     // So does word that work stopped by itself, but not that it stopped as they asked.
     const mayWait =
-      output.status === "completed" || output.status === "partial" || failed !== undefined;
+      isParked ||
+      output.status === "completed" ||
+      output.status === "partial" ||
+      failed !== undefined;
     let answered: "heard" | "told" | false = false;
     if (asked || work?.judging || (mayWait && this.wantsQuiet(call) !== false)) {
       const verdict = asked ? this.hasAnsweredHerself(call, asked, reply) : false;

@@ -44,6 +44,7 @@ import {
   type BrainTranscriptRecord,
   type BrainTranscripts,
   type BrainUsageEvent,
+  BRAIN_FAILURES,
 } from "./index.ts";
 import { fixtureOllamaCredentials } from "./testing/completions-fixture.ts";
 import { FileCredentialStore } from "./credential-store.ts";
@@ -2915,6 +2916,31 @@ describe("brain tools", () => {
     }
     // The addition reaches the model right after the call that was let through.
     expect(fixture.requests[1]!.lastUserText).toContain("leave it");
+  });
+
+  test("a tool that ends the run is the last of it, unless it was denied", async () => {
+    const { fixture, operator } = await setup();
+    let isOver = true;
+    const tools: OperatorToolBinding = {
+      tools: [
+        { name: "ask", description: "Asks.", inputSchema: z.strictObject({}), endsRun: true },
+      ],
+      invoke: async () => (isOver ? { status: "asked" } : { kind: "denied", reason: "Not now" }),
+    };
+    fixture.callToolFor("one", "ask", {});
+    const events = await subscribe(operator);
+    await operator.dispatch(modelPrompt("one", "one"), { tools });
+    // Whoever bound the tool knows why there is no reply.
+    expect((await untilTerminal(events)).at(-1)).toMatchObject({
+      message: BRAIN_FAILURES.noReply,
+    });
+    expect(fixture.requests).toHaveLength(1);
+
+    isOver = false;
+    fixture.callToolFor("two", "ask", {});
+    await operator.dispatch(modelPrompt("two", "two"), { tools });
+    await untilTerminal(events);
+    expect(fixture.requests).toHaveLength(3);
   });
 
   test("all that the owner added meanwhile reaches the model together and in order", async () => {

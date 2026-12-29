@@ -10,6 +10,7 @@ import {
   AcknowledgementFailed,
   HeldByApproval,
   HeldByWork,
+  createAnswerMatcher,
   createAnswerPicker,
   formatLiveDialogueHistory,
   createTandemPicker,
@@ -1502,6 +1503,7 @@ describe("OpenAiLiveGateway", () => {
     ["failed", { status: "failed", error: "The network is down." }],
     ["cancelled", { status: "cancelled" }],
     ["not_started", { status: "unavailable" }],
+    ["asked", { status: "question", prompt: "In which chat?", isParked: true }],
   ] as const)(
     "a handoff of the same words learns that the work is over: %s",
     async (end, output) => {
@@ -5648,6 +5650,22 @@ describe("Decisions judges", () => {
         said: "brave",
       }),
     ).toEqual([undefined, undefined, undefined]);
+  });
+
+  test("the words of a call are matched to the questions that wait, or to none in doubt", async () => {
+    const questions = [
+      { request: "Order the paint", question: "Which colour?" },
+      { request: "Book the hall", question: "For which day?" },
+    ];
+    const match = (fetcher: typeof fetch) =>
+      createAnswerMatcher({ apiKey: "key", fetch: fetcher })({ questions, said: "Friday" });
+    const no = { choice: "no", confidence: 0.9 };
+    const other = { choice: "other", confidence: 0.9 };
+    const day = answering([no, other, { choice: "answers", confidence: 0.9 }]);
+    expect(await match(day.fetcher)).toEqual({ answered: [1], asksMore: false });
+    expect(await match(answering([no, other, other]).fetcher)).toMatchObject({ answered: [] });
+    // Then the words are a request like any other.
+    expect(await match(answering([], 500).fetcher)).toEqual({ answered: [], asksMore: true });
   });
 
   test("a tandem is picked from the excerpt and the candidates alone, or none without confidence", async () => {
