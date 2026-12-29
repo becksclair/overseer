@@ -1607,11 +1607,11 @@ public class SecureCredentialPlugin extends Plugin {
             query.append(query.length() == 0 ? "?" : "&").append("includeFavorites=1");
         }
         if (includeBrain) {
-            query.append(query.length() == 0 ? "?" : "&").append("includeBrain=1&brainChoices=1");
+            query.append(query.length() == 0 ? "?" : "&").append("includeBrain=1&brainChoices=1&chatChoices=1");
         }
         runHttp(call, "/v1/settings/capabilities" + query, "GET", null);
     }
-    @PluginMethod public void getDefaultSettings(PluginCall call) { runHttp(call, "/v1/settings/defaults", "GET", null); }
+    @PluginMethod public void getDefaultSettings(PluginCall call) { runHttp(call, "/v1/settings/defaults?chatChoices=1", "GET", null); }
     @PluginMethod public void getWorkerProfiles(PluginCall call) {
         runHttp(call, "/v1/settings/worker-profiles", "GET", null);
     }
@@ -1671,7 +1671,7 @@ public class SecureCredentialPlugin extends Plugin {
             JSONObject body = new JSONObject();
             body.put("expectedRevision", expectedRevision);
             body.put("settings", new JSONObject(settings.toString()));
-            runHttp(call, "/v1/settings/defaults", "PATCH", body);
+            runHttp(call, "/v1/settings/defaults?chatChoices=1", "PATCH", body);
         } catch (Exception error) {
             call.reject("Settings update failed", "INVALID_ARGUMENT", error);
         }

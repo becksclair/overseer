@@ -159,6 +159,8 @@ export interface ControlPrompts {
     Record<"claudeRateLimit" | "claudeBusy" | "chatGptUsedUp" | "chatGptBusy", string>
   >;
   readonly tryAgainIn: (seconds: number) => string;
+  /** Which effort of which model was refused, and the field in Settings that has it. */
+  readonly refusedEffort: (model: string, effort: string, field: string) => string;
   /** The same as a date and time, for a wait of hours or days. */
   readonly usableFrom: (time: string) => string;
   /** A request stopped by itself, because it had read something that its session then took back. */
@@ -825,7 +827,10 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       "The ChatGPT plan does not include this kind of use, so this was not finished",
     chatGptBusy:
       "ChatGPT turned the request down for now, so this was not finished. You can ask again shortly",
+    chatGptEffort: "ChatGPT refused the effort chosen for this model, so this was not finished",
   },
+  refusedEffort: (model, effort, field) =>
+    `It was ${effort} for ${model}. You can change it in Settings, under ${field}`,
   passingFailures: {
     claudeRateLimit: "Claude's rate limit was reached",
     claudeBusy: "Claude is overloaded",

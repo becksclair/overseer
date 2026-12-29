@@ -3,10 +3,17 @@ import type {
   SettingsCapabilities,
   VoiceSettings,
 } from "@overseer/protocol";
-import { brainSelection, withBrainSelection, type BrainSelection } from "./operator-picker.ts";
+import {
+  brainSelection,
+  chatSelection,
+  withBrainSelection,
+  withChatSelection,
+  type BrainSelection,
+  type ChatSelection,
+} from "./operator-picker.ts";
 
 /** Each part of the defaults that saves, fails and conflicts on its own. */
-export const DEFAULTS_FIELDS = ["persona", "model", "pacing", "brain"] as const;
+export const DEFAULTS_FIELDS = ["persona", "model", "pacing", "brain", "chat"] as const;
 export type DefaultsField = (typeof DEFAULTS_FIELDS)[number];
 
 type Realtime = VoiceSettings["realtime"];
@@ -16,6 +23,7 @@ export type DefaultsValues = {
   model: Realtime["model"];
   pacing: NonNullable<Realtime["speech_eagerness"]>;
   brain: BrainSelection;
+  chat: ChatSelection;
 };
 
 type Lens<Value> = {
@@ -61,6 +69,13 @@ function lenses(capabilities: () => SettingsCapabilities): {
         operator: withBrainSelection(settings.operator, selection, capabilities()),
       }),
     },
+    chat: {
+      read: ({ operator }) => chatSelection(operator, capabilities()),
+      write: (settings, selection) => ({
+        ...settings,
+        operator: withChatSelection(settings.operator, selection, capabilities()),
+      }),
+    },
   };
 }
 
@@ -87,8 +102,9 @@ export type DefaultsView = {
   /** `saved` with every pick that is still saving or needs attention. Only controls show this. */
   picked: VoiceSettings;
   fields: Partial<Record<DefaultsField, DefaultsFieldState>>;
-  /** Whether a pick has been saved since the last refresh. */
+  /** Whether a pick has been saved since the last refresh, and which one was the last. */
   justSaved: boolean;
+  lastSaved?: DefaultsField;
 };
 
 type Edit = {
@@ -120,7 +136,7 @@ export function createVoiceDefaults(io: {
   const edits = new Map<DefaultsField, Edit>();
   const listeners = new Set<() => void>();
   let saved: DefaultSettingsRecord | undefined;
-  let justSaved = false;
+  let lastSaved: DefaultsField | undefined;
   let flushing = false;
   let queue: Promise<unknown> = Promise.resolve();
 
@@ -145,7 +161,7 @@ export function createVoiceDefaults(io: {
       // At the same revision, a request with no answer could still land after this read.
       if (now === wanted && (advanced || !edit.sent.size)) {
         edits.delete(field);
-        justSaved = true;
+        lastSaved = field;
         continue;
       }
       if (edit.sent.has(now)) edit.base = now;
@@ -174,7 +190,7 @@ export function createVoiceDefaults(io: {
         edit.sent.clear();
         edit.base = valueOf(field, result.record.settings);
         if (!edit.values.length) edits.delete(field);
-        justSaved = true;
+        lastSaved = field;
         adopt(result.record);
         return;
       }
@@ -229,7 +245,7 @@ export function createVoiceDefaults(io: {
   const refresh = (): Promise<DefaultSettingsRecord> =>
     serial(async () => {
       const record = await io.read();
-      justSaved = false;
+      lastSaved = undefined;
       adopt(record);
       notify();
       return record;
@@ -245,7 +261,8 @@ export function createVoiceDefaults(io: {
           saved.settings,
         ),
         fields: Object.fromEntries([...edits].map(([field, { status }]) => [field, status])),
-        justSaved,
+        justSaved: lastSaved !== undefined,
+        lastSaved,
       };
     },
     subscribe(listener: () => void) {
@@ -321,6 +338,8 @@ export type SettingsScope = {
     brain?: string;
     brainSpeed?: string;
     effort?: string;
+    chat?: string;
+    chatEffort?: string;
   };
   unsaved: DefaultsField[];
 };
@@ -345,6 +364,7 @@ export function settingsScope(
   const { persona_id, realtime, operator } = view.saved.settings;
   const persona = personaOf(persona_id);
   const { model, speed, effort } = brainSelection(operator, capabilities);
+  const chat = chatSelection(operator, capabilities);
   const pacing = realtime.speech_eagerness ?? capabilities.realtime.speech_eagerness.default;
   return {
     session,
@@ -362,6 +382,8 @@ export function settingsScope(
         ?.model_label,
       brainSpeed: speed,
       effort,
+      chat: capabilities.chat?.choices.find((choice) => choice.model === chat.model)?.model_label,
+      chatEffort: chat.effort,
     },
     unsaved: DEFAULTS_FIELDS.filter((field) => view.fields[field]),
   };
