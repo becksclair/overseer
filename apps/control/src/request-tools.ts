@@ -98,6 +98,8 @@ export const asksFirst = ({
 }): string =>
   `It waits for the owner to answer this: ${JSON.stringify(questions.map(({ question }) => question).join(" "))}. To give it the message, pass question_id ${JSON.stringify(requestId)} too.`;
 export const IS_OVER = "The work on it has ended meanwhile.";
+export const IS_OF_CALL =
+  "It belongs to a call with somebody else and takes no messages from here. What the owner wants done or changed about it is a new request of theirs, which you see to yourself. You can still stop this one.";
 
 /** Why these pieces of work can neither be told nor ended with the tools here. */
 export const goesOnAlone = ({ kind, id }: Work): string => {
@@ -250,6 +252,8 @@ export type ListedRequest = Pick<OpenWork, "what" | "sources" | "question"> & {
   /** The call that it was asked for on, if any. */
   call?: "up" | "over" | undefined;
   askedOn?: AskedOn | undefined;
+  /** The call with somebody else that it is for. The owner did not ask for it themselves. */
+  onCall?: string | undefined;
   takesChanges: boolean;
 };
 
@@ -262,10 +266,12 @@ export function describeRequests(requests: readonly ListedRequest[]): LateBackgr
     ),
   );
   const lines = requests.map((listed) => {
-    const { id, what, by, state, question, questionId, call, askedOn, takesChanges } = listed;
+    const { id, what, by, state, question, questionId, call, askedOn, onCall, takesChanges } =
+      listed;
     return JSON.stringify({
       request_id: id,
       request: what ?? "not shown here",
+      ...(onCall && { for_a_call_with_somebody_else: onCall }),
       ...(call && { asked_for: call === "up" ? "on the call that is up now" : "on a call" }),
       ...(askedOn && { on_device: askedOn.name ?? askedOn.kind ?? "another one" }),
       state: state === "held" ? "not_begun" : state,

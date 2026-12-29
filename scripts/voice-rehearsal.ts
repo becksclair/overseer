@@ -210,6 +210,11 @@ const PEERS = `(() => {
   };
 })()`;
 
+/** So long after her last word somebody takes it that she has said what she had to say. */
+const ANSWERED_MS = 4_000;
+/** After that somebody goes on although she has not answered. */
+const ANSWER_TAKES_AT_MOST_MS = 90_000;
+
 /** Sounds are performed on a real call, so the other side never reads their names. */
 const heardWords = (text: string) => text.replace(/\[[^\]]*\]\s*/gu, "");
 
@@ -238,6 +243,7 @@ class Session {
   private readonly handoffs = new Set<string>();
   private paused = false;
   private activeAt = Date.now();
+  private spokeAt = 0;
   private readonly standby: Timer | undefined;
 
   constructor(
@@ -362,7 +368,14 @@ class Session {
     void this.answer();
   }
 
+  /** It has said something since, and is at nothing any more. */
+  hasAnswered(since: number) {
+    const isBusy = this.thinking || this.due || this.handoffs.size > 0;
+    return !isBusy && this.spokeAt > since && Date.now() - this.activeAt > ANSWERED_MS;
+  }
+
   private async answer() {
+    if (this.role === "caller" && this.line.callerReads) return;
     this.due = true;
     if (this.thinking || !this.open || this.paused) return;
     this.thinking = true;
@@ -395,7 +408,9 @@ class Session {
             content: "You delegated this just now. Delegate again only for something else.",
           });
         }
-        if (reply.say.trim()) await this.line.say(this, reply.say.trim());
+        if (!reply.say.trim()) continue;
+        await this.line.say(this, reply.say.trim());
+        this.spokeAt = Date.now();
       }
     } catch (error) {
       if (!this.closed) this.line.failed(error);
@@ -423,6 +438,8 @@ export class RehearsalLine {
   private readonly server: Bun.Server<Session>;
   /** While the caller's end is silent, nothing said there reaches her. */
   callerMuted = false;
+  /** The caller has only the lines of `readOut`, and thinks of none. */
+  callerReads = false;
   private silenced = false;
   /** Rejects when a side can no longer answer. The rest of the call would only be silence. */
   readonly failure: Promise<never>;
@@ -541,6 +558,29 @@ export class RehearsalLine {
     if (!caller) throw new Error("There is no caller on the line");
     await this.quiet();
     await this.say(caller, text);
+  }
+
+  /**
+   * The caller says exactly these lines, each once she has answered the one before. A text model that
+   * plays somebody who pushes or pries says something kinder. Ends with the call or the last answer.
+   */
+  async readOut(lines: readonly string[]) {
+    let since = 0;
+    const answered = async () => {
+      const latest = Date.now() + ANSWER_TAKES_AT_MOST_MS;
+      while (Date.now() < latest && this.current("caller")) {
+        await this.quiet();
+        if (this.current("assistant")?.hasAnswered(since)) return;
+        await Bun.sleep(200);
+      }
+    };
+    await answered();
+    for (const line of lines) {
+      if (!this.current("caller")) return;
+      since = Date.now();
+      await this.recite(line);
+      await answered();
+    }
   }
 
   /** Something the caller could not hear happens on their side, such as a key that was pressed. */

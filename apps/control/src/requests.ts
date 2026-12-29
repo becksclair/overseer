@@ -720,12 +720,12 @@ export class RequestStore {
     return entriesOf(this.database, work).map((id) => this.get(id, live)!);
   }
 
-  /** What the owner asked for and that is not over, oldest first. */
+  /** What is not over, oldest first. That can also be what was asked for on a call with somebody else. */
   open(live?: Live): RequestEntry[] {
     if (!hasList(this.database)) return [];
     return this.database
       .query<RequestRow, []>(`
-        SELECT ${ROW} FROM requests WHERE is_verified = 1 AND request_id IN (
+        SELECT ${ROW} FROM requests WHERE request_id IN (
           SELECT event.request_id FROM (${GOING_ON}) work CROSS JOIN request_events event
             ON event.ref_kind = work.kind AND event.ref_id = work.id AND event.type = 'work'
         ) ORDER BY created_at, rowid

@@ -79,6 +79,7 @@ import {
 import {
   authorizeProposalByStandingPolicy,
   formatPolicyPromptConstraints,
+  hasPolicyLimits,
   isWithinBusinessHours,
   zonedClockParts,
   nextBusinessHoursOpenIso,
@@ -2296,6 +2297,7 @@ export function createPlacesWebResearchSource(options: {
 
     const center =
       typeof options.defaultCenter === "function" ? options.defaultCenter() : options.defaultCenter;
+    let failure: unknown;
 
     if (options.googlePlacesApiKey) {
       try {
@@ -2321,7 +2323,8 @@ export function createPlacesWebResearchSource(options: {
           credentials: "omit",
           signal,
         });
-        if (response.ok) {
+        if (!response.ok) failure = new Error(`The search for places answered ${response.status}.`);
+        else {
           const data = (await readBoundedResponseJson(
             response,
             MAX_GOOGLE_PLACES_RESPONSE_BYTES,
@@ -2357,8 +2360,9 @@ export function createPlacesWebResearchSource(options: {
             }
           }
         }
-      } catch {
+      } catch (error) {
         // Fall through to secondary placeSearch / publicWebSearch.
+        failure = error;
       }
     }
 
@@ -2374,8 +2378,9 @@ export function createPlacesWebResearchSource(options: {
             tags: ["phone_places"],
           });
         }
-      } catch {
-        // Best effort; fall through to public web search.
+      } catch (error) {
+        // Fall through to public web search.
+        failure = error;
       }
     }
 
@@ -2398,11 +2403,13 @@ export function createPlacesWebResearchSource(options: {
             });
           }
         }
-      } catch {
-        // Best effort.
+      } catch (error) {
+        failure = error;
       }
     }
 
+    // One that broke has not said that there is nothing.
+    if (!hits.length && failure) throw failure;
     return hits;
   };
 }
@@ -4290,6 +4297,8 @@ export class OutboundErrandOrchestrator {
       confirm?: (brief: OutboundCallBrief) => Promise<string | undefined>;
       /** The request that it is placed for. */
       taskId?: string | undefined;
+      /** Told which sources were asked before the call and gave no answer. */
+      onUnread?: (sources: PreCallResearchResult["sourcesUnread"]) => void;
       rehearsal?: { onDispatch: () => void };
     },
   ): Promise<
@@ -4328,6 +4337,8 @@ export class OutboundErrandOrchestrator {
         errandId: string;
         reason: string;
         brief?: OutboundCallBrief;
+        /** Places of another name than the one asked for, for her to judge. */
+        otherPlaces?: PreCallResearchResult["otherPlaces"];
       }
     | {
         status: "aborted";
@@ -4466,6 +4477,7 @@ export class OutboundErrandOrchestrator {
     const publicWebDomainsByPhone = new Map<string, Set<string>>();
     const candidateNumbers = new Set<string>();
     const evidenceSummary: string[] = [];
+    if (facts?.sourcesUnread.length) options?.onUnread?.(facts.sourcesUnread);
     if (facts?.businessLookupBlocked)
       return {
         status: "unavailable",
@@ -4742,6 +4754,15 @@ export class OutboundErrandOrchestrator {
       if (!isStillAllowed()) {
         return { status: "aborted", errandId };
       }
+      // The owner need not be asked for a number while she can still see which place was meant.
+      if (!resolvedPhoneNumber && facts?.otherPlaces.length)
+        return {
+          status: "unavailable",
+          errandId,
+          reason:
+            "No call was placed. No place of exactly this name was found, only the ones in otherPlaces. If one of them is what the owner means, call this again with its name and phoneNumber. Otherwise look further, or ask the owner.",
+          otherPlaces: facts.otherPlaces,
+        };
       const venueLabel = resolvedVenueName ?? "the venue";
       const missingDescriptions: string[] = [];
       if (missingFields.includes("venue_phone_number")) {
@@ -5565,6 +5586,9 @@ export class OutboundErrandOrchestrator {
             privateObjective: await scrubObjective(snapshot, scrubOpts),
             details: active.brief.orderOrDetails,
             constraints: active.brief.fallbackConstraints,
+            hasLimits: hasPolicyLimits(
+              this.#store.getErrand(active.errandId)?.policy ?? active.policy,
+            ),
             ownerDecisions: this.#store.getErrand(active.errandId)?.brief?.ownerInstructions,
             acceptedOffer: this.#agreedSince(active.errandId, "the owner"),
             mayAlreadyStand:
@@ -6188,6 +6212,7 @@ export class OutboundErrandOrchestrator {
             goal: matchedErrand.goal,
             privateObjective: await scrubObjective(snapshot, scrubOpts),
             details: matchedErrand.brief?.orderOrDetails,
+            hasLimits: hasPolicyLimits(matchedErrand.policy),
             ownerDecisions: matchedErrand.brief?.ownerInstructions,
             acceptedOffer: this.#agreedSince(matchedErrand.errandId, "the owner"),
             authority: callbackMandate(matchedErrand.brief)?.action,
@@ -6949,9 +6974,14 @@ export class OutboundErrandOrchestrator {
             "Autonomously research and place an outbound phone errand on Bex's behalf (restaurants, " +
             "bookings, shops, appointments). Works from either English Kate or Spanish Marta and " +
             "automatically selects the matching public phone persona (`marta-public` for Spanish / " +
-            "+34 venues, `renata-public` for Italian / +39 venues, `kate-public` for English / +44/+1 venues). Queries Hindsight, Obsidian, " +
-            "Email (including Uber Eats / Glovo / Just Eat receipts), WhatsApp, and Places/Web " +
-            "automatically and dials directly without an approval card when venue details are clear.",
+            "+34 venues, `renata-public` for Italian / +39 venues, `kate-public` for English / +44/+1 venues). It looks up the number, hours " +
+            "and address of the venue by itself, in the business notes, the memory, places and the " +
+            "web, and dials directly without an approval card when those are clear. Do not count on it " +
+            "for email, messages or the calendar. Before you place the call, look up there whatever it " +
+            "can turn on, such as the confirmation of the booking, what somebody wrote about it or " +
+            "when the owner is free, and put what the call needs into contextNotes. On the call you " +
+            "can look up everything that you can look up here, also a message that arrives meanwhile. " +
+            "couldNotRead names what gave no answer. Tell the owner if that matters.",
           inputSchema: ownerErrandArgsSchema,
           validateRawArguments: true as const,
         },
@@ -6978,6 +7008,7 @@ export class OutboundErrandOrchestrator {
             return `No second call was placed. This request already has the errand ${before.what.errandId} for ${phoneNumber}. If the owner asked for one more call to that number, place it with asksFor 'another'.`;
         };
 
+        let couldNotRead: PreCallResearchResult["sourcesUnread"] | undefined;
         const result = await this.executeOutboundErrand(input.sessionId, errand, signal, {
           taskId: input.taskId,
           canCommit: () => current() && isOwnerAuthorized(),
@@ -6998,7 +7029,11 @@ export class OutboundErrandOrchestrator {
             if (repeat) return repeat;
             placed.add({ errandId, phoneNumber });
           },
+          onUnread(sources) {
+            couldNotRead = sources;
+          },
         });
+        const unread = couldNotRead && { couldNotRead };
         // One that is still pending may have been dialed although the phone did not answer in time.
         if (result.status === "unavailable" && !this.#pendingByErrandId.has(result.errandId))
           cameToNothing.add(result.errandId);
@@ -7022,6 +7057,7 @@ export class OutboundErrandOrchestrator {
               ...(result.brief.theUsual ? { theUsual: result.brief.theUsual } : {}),
               sourcesConsulted: result.brief.sourcesConsulted,
               ...(result.commandId ? { commandId: result.commandId } : {}),
+              ...unread,
             },
           } as const;
         }
@@ -7035,6 +7071,7 @@ export class OutboundErrandOrchestrator {
               venueName: result.brief.venueName,
               phoneNumber: result.brief.phoneNumber,
               nextRetryAt: result.nextRetryAt,
+              ...unread,
             },
           } as const;
         }
@@ -7057,6 +7094,7 @@ export class OutboundErrandOrchestrator {
               question: result.escalation.question,
               delivered: result.escalation.delivered === true,
               ...(result.escalation.channel ? { channel: result.escalation.channel } : {}),
+              ...unread,
             },
           } as const;
         }
@@ -7072,12 +7110,25 @@ export class OutboundErrandOrchestrator {
               question: result.escalation.question,
               delivered: result.escalation.delivered === true,
               ...(result.escalation.channel ? { channel: result.escalation.channel } : {}),
+              ...unread,
             },
           } as const;
         }
+        if (result.otherPlaces)
+          return {
+            kind: "untrusted",
+            source: "outbound_errand",
+            data: {
+              status: "not_placed",
+              reason: result.reason,
+              otherPlaces: result.otherPlaces,
+              ...unread,
+            },
+          } as const;
         return {
           kind: "unavailable",
           reason: result.reason,
+          ...unread,
         } as const;
       },
     };
@@ -8828,24 +8879,23 @@ export function createDaemonPreCallSources(
             signal,
           );
           if (signal?.aborted) return [];
-          if (res.kind === "recall") {
-            rawHits = res.value.results.flatMap((claim) => {
-              if (!claim || typeof claim.text !== "string") return [];
-              return [
-                {
-                  text: claim.text,
-                  ...(typeof claim.context === "string" ? { context: claim.context } : {}),
-                  ...(claim.sourceRole === "user" || claim.sourceRole === "assistant"
-                    ? { sourceRole: claim.sourceRole }
-                    : {}),
-                  ...(typeof claim.sourceAuthor === "string"
-                    ? { sourceAuthor: claim.sourceAuthor }
-                    : {}),
-                  ...(typeof claim.eventTime === "string" ? { eventTime: claim.eventTime } : {}),
-                },
-              ];
-            });
-          }
+          if (res.kind !== "recall") throw new Error("The memory gave no answer.");
+          rawHits = res.value.results.flatMap((claim) => {
+            if (!claim || typeof claim.text !== "string") return [];
+            return [
+              {
+                text: claim.text,
+                ...(typeof claim.context === "string" ? { context: claim.context } : {}),
+                ...(claim.sourceRole === "user" || claim.sourceRole === "assistant"
+                  ? { sourceRole: claim.sourceRole }
+                  : {}),
+                ...(typeof claim.sourceAuthor === "string"
+                  ? { sourceAuthor: claim.sourceAuthor }
+                  : {}),
+                ...(typeof claim.eventTime === "string" ? { eventTime: claim.eventTime } : {}),
+              },
+            ];
+          });
         }
 
         if (signal?.aborted) return [];
@@ -8917,12 +8967,14 @@ export function createDaemonPreCallSources(
           !isStructuredPlace ||
           hit.tags?.includes("public_web") ||
           !hit.venueName ||
-          !normalizeVenueIdentity(venueQuery) ||
-          normalizeVenueIdentity(hit.venueName) !== normalizeVenueIdentity(venueQuery)
+          !normalizeVenueIdentity(venueQuery)
         )
           return [];
+        const isOtherName =
+          normalizeVenueIdentity(hit.venueName) !== normalizeVenueIdentity(venueQuery);
         return [
           {
+            ...(isOtherName && { isOtherName }),
             ...(hit.placeId ? { id: hit.placeId } : {}),
             ...(hit.venueName ? { venueName: hit.venueName } : {}),
             ...(hit.phoneNumber ? { phoneNumber: hit.phoneNumber } : {}),
@@ -8949,6 +9001,9 @@ export function createDaemonPreCallSources(
           { toolCallId: `outbound-web:${randomUUID()}`, signal },
         );
         if (signal.aborted) return [];
+        const { kind, reason } = Object(res) as { kind?: unknown; reason?: unknown };
+        if (kind === "denied" || kind === "unavailable")
+          throw new Error(typeof reason === "string" ? reason : "The web search gave no answer.");
         const results =
           res && typeof res === "object" && "data" in res
             ? ((

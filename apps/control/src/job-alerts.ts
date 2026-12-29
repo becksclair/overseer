@@ -19,6 +19,7 @@ import {
   sentencesOf,
 } from "@overseer/provider-openai";
 import { readCleared, type Cleared } from "./call-limits.ts";
+import { isCallToOthers } from "./caller-messages.ts";
 import { inSpokenOrder, startOf } from "./spoken-order.ts";
 import { readRepliesSince } from "./said-elsewhere.ts";
 import { idOf, type SavedThing } from "./done-so-far.ts";
@@ -31,8 +32,9 @@ import {
   type Standing,
   type Turn,
 } from "./heard-on-call.ts";
-import { saveJobItem, saveJobPages } from "./job-items.ts";
+import { type JobStatus, saveJobItem, saveJobPages } from "./job-items.ts";
 import {
+  callOf,
   isHiddenReply,
   isHiddenTask,
   lentSources,
@@ -121,6 +123,17 @@ export type JobWorkers = {
     report?: ResultItem;
     sources: Sources;
   }>;
+};
+
+/** What came of the requests on one call with somebody else, for the owner to read. */
+export type CallWork = {
+  sessionId: string;
+  /** The requests that it is from, by their commands. */
+  commandIds: readonly string[];
+  at: string;
+  status: JobStatus;
+  text: string;
+  sources: Sources;
 };
 
 /** A message that she wrote to the owner unasked, which they may not have seen yet. */
@@ -227,9 +240,15 @@ type JobAlertsOptions = {
   localTime: (at: string) => string;
   /** Whether a call of this conversation is up, starting or reconnecting, or a caller has it. */
   callActive: (sessionId: string) => boolean;
+  /**
+   * How it stands with the call with somebody else that had this connection. "unread": the line waits
+   * for the owner's phrase, and until then nobody reads what the workers of an earlier call found.
+   */
+  otherCall?: (sessionId: string, providerSessionId: string) => "up" | "over" | "unread";
   /** Whether an open app shows this conversation, so that it can still report it as seen. */
   mayBeSeen: (sessionId: string) => boolean;
-  workers: (sessionId: string, taskId: string) => JobWorkers;
+  /** `ofCall`: the job is of a call with somebody else, whose thread the next call replaces. */
+  workers: (sessionId: string, taskId: string, ofCall?: true) => JobWorkers;
   /** Since when it was known what came of what the owner approved for this task, if anything. */
   outcomeKnownAt: (sessionId: string, taskId: string) => number | undefined;
   /** What a call was not given of work that ended without a result, from the event of its end. */
@@ -269,6 +288,8 @@ type JobAlertsOptions = {
     | undefined;
   /** Where the owner's chat gets how this job ended, if the session of the job is no part of it. */
   chatFor?: (sessionId: string, taskId: string) => string | undefined;
+  /** Saves what no call took in any more. The returned function tells the devices, once it is committed. */
+  tellOfCall?: (work: CallWork) => () => void;
   /** Whether the owner is on a call that cannot be told of this. They are not written to then. */
   isOutOfReach?: (work: EndedWork) => boolean;
   /** Where an inbox item has its outcome from. Left out if no model may read it. */
@@ -562,6 +583,7 @@ export class JobAlerts {
     const job = ledger.delegationForTask(sessionId, key) ?? ledger.taskOutcome(sessionId, key);
     if (!job) return;
     const { terminalEventSequence: terminalSequence, commandId } = job;
+    if (ledger.isAskedByCaller(commandId)) return this.#checkCall(row);
     if (!terminalSequence || callActive(sessionId)) return;
     const terminal = this.#event(sessionId, terminalSequence);
     const task = ledger.taskDispatchForCommand(commandId);
@@ -1022,6 +1044,116 @@ export class JobAlerts {
       settle: (as) =>
         settle(as === "told" ? undefined : () => save(as === "inbox" ? "normal" : undefined)),
     });
+  }
+
+  /** Whether requests of a call with somebody else are open here, or what their workers find. */
+  hasCallWork(sessionId: string): boolean {
+    return this.#database
+      .query<{ commandId: string }, [string]>(`
+        SELECT command_id AS commandId FROM job_alerts JOIN task_dispatches USING (task_id, session_id)
+        WHERE session_id = ?
+      `)
+      .all(sessionId)
+      .some(({ commandId }) => this.options.ledger.isAskedByCaller(commandId));
+  }
+
+  /**
+   * What the workers of a call with somebody else found, unless the request that started them had it
+   * for its answer. What they did not get done is told also then, as that answer went to the call. It
+   * goes to the owner once the call is over and nothing of it is at work any more, all in one. That
+   * something was said on the call would not show that they know it.
+   */
+  async #checkCall({ session_id: sessionId, task_id: key }: JobRow): Promise<void> {
+    const { ledger, otherCall, tellOfCall } = this.options;
+    const legOf = (taskId: string) =>
+      ledger.delegationForTask(sessionId, taskId)!.providerSessionId;
+    const call = callOf(this.#database, sessionId, legOf(key));
+    const standing = otherCall?.(sessionId, legOf(key));
+    if (standing === "unread") return;
+
+    const drop = (taskId: string) =>
+      this.#database.run("DELETE FROM job_alerts WHERE task_id = ?", [taskId]);
+    const requests = this.#database
+      .query<{ taskId: string; toldAt: string | null }, [string]>(`
+        SELECT task_id AS taskId, told_at AS toldAt
+        FROM job_alerts JOIN delegations USING (task_id, session_id)
+        WHERE session_id = ? ORDER BY delegations.created_at, delegations.rowid
+      `)
+      .all(sessionId)
+      .flatMap(({ taskId, toldAt }) => {
+        if (callOf(this.#database, sessionId, legOf(taskId)) !== call) return [];
+        const job = ledger.delegationForTask(sessionId, taskId)!;
+        const { commandId, callbackState, terminalEventSequence: end } = job;
+        const terminal = end === undefined ? undefined : this.#event(sessionId, end);
+        const workers = this.options.workers(sessionId, taskId, true);
+        // Without a worker its answer was all, and that was the call's or is passed on by itself.
+        if (terminal && !workers.running && !workers.finished.length) {
+          drop(taskId);
+          return [];
+        }
+        const isHeard = callbackState === "sent";
+        return { taskId, commandId, terminal, workers, isHeard, toldThrough: toldAt };
+      });
+    const isAtWork = requests.some(
+      ({ terminal, workers }) =>
+        !terminal || (workers.running && !workers.onCard && !workers.onlyLooks),
+    );
+    if (!requests.length || isAtWork || standing === "up") return;
+    const checkedAt = new Date().toISOString();
+    const all = requests.map(({ workers }) => workers);
+    // What finished in this very millisecond could not be told from what follows it.
+    if (
+      all.some(({ running }) => running) &&
+      all.some(({ finished }) => finished.some(({ at }) => at === checkedAt))
+    ) {
+      await Bun.sleep(1);
+      return this.#check(key);
+    }
+
+    const news = requests.flatMap(({ terminal, workers, toldThrough }) => {
+      const isCalledOff = terminal?.type === "TaskCancelled" && !terminal.payload.reason;
+      const answeredAt = terminal?.type === "TaskCompleted" ? terminal.createdAt : "";
+      return workers.finished.filter(
+        ({ at, toldAt, isOwed, isUndone, wentOn }) =>
+          (!isCalledOff || isOwed) &&
+          (!toldThrough || at >= toldThrough) &&
+          (!toldAt || toldAt > answeredAt || (isUndone && !wentOn)),
+      );
+    });
+    const ends = requests.flatMap(({ terminal, isHeard, commandId, toldThrough }) => {
+      // The end of a caller's own request is passed on by itself.
+      if (isHeard || toldThrough || !isCallToOthers(this.#database, commandId)) return [];
+      if (terminal?.type === "TaskFailed") return { text: terminal.payload.message, failed: true };
+      return terminal?.type === "TaskCompleted"
+        ? { text: wholeReply(terminal.payload.summary, terminal.payload.forVoice), failed: false }
+        : [];
+    });
+
+    const told = [...ends, ...news];
+    const publish = this.#database.transaction(() => {
+      for (const { taskId, workers } of requests)
+        if (workers.running)
+          this.#database.run("UPDATE job_alerts SET told_at = ? WHERE task_id = ?", [
+            checkedAt,
+            taskId,
+          ]);
+        else drop(taskId);
+      if (!told.length) return;
+      return tellOfCall?.({
+        sessionId,
+        commandIds: requests.map(({ commandId }) => commandId),
+        at: checkedAt,
+        status: told.some(({ failed }) => failed) ? "failed" : "finished",
+        text: joined(told.map(({ text }) => text)) || "The job finished without a written result.",
+        sources: joinSources([
+          ...news.map(({ sources }) => sources),
+          ...(ends.length
+            ? requests.map(({ taskId }) => recordedSources(this.#database, sessionId, taskId))
+            : []),
+        ]),
+      });
+    })();
+    publish?.();
   }
 
   /** Each call since then on which she said something, and where they took their leave on it. */

@@ -766,14 +766,14 @@ test("a reminder from a call before v16.5.2 is on the request that saved it", ()
   expect(requests.of(reminder)).toMatchObject([{ work: [task, reminder] }]);
 });
 
-test("the open ones are the owner's, oldest first, until they are over", () => {
+test("the open ones are listed oldest first until they are over, and whose they are is known", () => {
   const { ask, database, requests } = world();
   const [first, callers, second] = [ask(), ask({ heard: [], isCallers: true }), ask()];
   const open = () => requests.open().flatMap(({ work }) => work);
-  expect(open()).toEqual([first, second]);
+  expect(open()).toEqual([first, callers, second]);
   expect(requests.of(callers)).toMatchObject([{ isVerified: false }]);
   database.run("UPDATE task_dispatches SET state = 'completed' WHERE task_id = ?", [first.id]);
-  expect(open()).toEqual([second]);
+  expect(open()).toEqual([callers, second]);
 });
 
 const says = (text: string): OutgoingMessage => ({

@@ -91,7 +91,7 @@ import {
 import type { OperatorDriver } from "./operator-drivers.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
 import { ownerReads } from "./owner-reads.ts";
-import { followAddresses, readsOnCall } from "./other-party-reads.ts";
+import { followAddresses, toolsOnCall } from "./other-party-reads.ts";
 import { holdsPrivate, mayOpenUngiven, OWNERS_READING, sourcesRead } from "./private-reads.ts";
 import { openMatters } from "./open-matters.ts";
 import { places } from "./objective-lookups.ts";
@@ -2632,7 +2632,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       : pluginApprovals.ownerOnLine(sessionId, cardId);
   }
   const cardOwner = (sessionId: string) =>
-    daemonToolOwner(sessionId) ?? ownerOnLine(sessionId) ?? awayContext(sessionId, "work");
+    // The card of a call is still its own while the next one has the line.
+    ownerOnLine(sessionId) ?? daemonToolOwner(sessionId) ?? awayContext(sessionId, "work");
   /** The request that has a card up, also through a helper. Only one card is up at a time. */
   const requestWithCard = (sessionId: string): string | undefined => {
     const [plugin] = pluginApprovals.waitingIn(new Set([sessionId]));
@@ -8276,8 +8277,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         isSandboxedPhoneContext(initialPhoneContext)
       ) {
         // Hard external-phone tool sandbox: never construct or advertise desktop, daemon,
-        // 1Password, coding or subagent tools. What she reads in the typed chat she reads here too, and
-        // only reads it. Her JavaScript session is hers on these calls too, by the owner's decision.
+        // 1Password or coding tools. What she reads in the typed chat she reads here too, and she has
+        // the same subagents, which ask on the same cards. Her JavaScript session is hers on these
+        // calls too, by the owner's decision.
         const denied = { kind: "denied", reason: "Tool binding is no longer active" } as const;
         const explicitBindings = effectivePhoneTrust.phoneBindings ?? [];
         const hasExplicitTool = (...names: string[]) =>
@@ -8344,6 +8346,52 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 asyncScrubber: options.phoneDataScrubber,
               })
             : undefined;
+        /** Nothing has replaced the thread of the call. */
+        const isSameThread = () => {
+          const { threadGeneration, contextEpoch } = heldScope(expected);
+          const now = ledger.operatorGeneration(sessionId, ledger.laneOf(dispatchId));
+          return now?.threadGeneration === threadGeneration && now.contextEpoch === contextEpoch;
+        };
+        /** The call can be over before the work for it is. What needs the line itself ends with it. */
+        const goesOn = () => isCurrent() || (jobRuns() && isSameThread());
+        /**
+         * What a subagent does for the call goes on after it, and its card stays up, until the owner
+         * answers, stops that work or starts over. The next call on the line changes nothing of it.
+         */
+        const workGoesOn = () =>
+          bindOptions?.afterCall?.ownerHolds() === true &&
+          !isTaskStopped(ledger.database, sessionId, expected.taskId) &&
+          ledger.actionSession(sessionId) !== null;
+        const workers =
+          isExternalPublic && !lookup && !ephemeralReplay
+            ? options.brainSubagents?.bind({
+                sessionId,
+                threadGeneration: expected.threadGeneration,
+                taskId: expected.taskId,
+                isCurrent: goesOn,
+                isPhoneCallSession: true,
+                sessionChannel: "phone_call",
+                briefedOnCall: true,
+                authorizePluginCall: pluginApprovals.bind(
+                  expected,
+                  goesOn,
+                  // Whoever is on this line sees nothing. The owner's own devices show the card.
+                  (shown) => (anyShowsCards(isLongSummary(shown)) ? "ready" : "no_screen"),
+                  () => cardsChanged(sessionId),
+                  {
+                    fromOwnerLine: true,
+                    ownerStays: workGoesOn,
+                    ownerReturns: () => !!ownerCards && !!ledger.conversation.id,
+                    goesOn: workGoesOn,
+                    turn: (signal, onQueued) => turnForCard(expected, signal, onQueued),
+                    progress,
+                    onDecision({ mayChange, approved }) {
+                      if (approved && mayChange) webAddresses.hasPluginWritten = true;
+                    },
+                  },
+                ),
+              })
+            : undefined;
         const phoneTools = combineOperatorToolBindings([
           ...explicitBindings,
           ...(configuredPhoneCall ? [configuredPhoneCall] : []),
@@ -8354,12 +8402,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(configuredPersonalLookup ? [configuredPersonalLookup] : []),
           ...(configuredOwnerEscalation ? [configuredOwnerEscalation] : []),
         ]);
-        const callReads = isExternalPublic
-          ? readsOnCall({
+        const ownTools = isExternalPublic
+          ? toolsOnCall({
               own: combineOperatorToolBindings([
                 openMatters(ledger, { sessionId, lane: ledger.laneOf(dispatchId) }),
                 options.placeSearch && places(options.placeSearch),
-                ownerReads(options, ledger, { sessionId, isCurrent }),
+                ownerReads(options, ledger, { sessionId, isCurrent: goesOn }),
+                workers,
               ]),
               web: configuredPublicWeb,
               scrub: options.phoneDataScrubber,
@@ -8367,7 +8416,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             })
           : undefined;
         const combined = followAddresses(
-          combineOperatorToolBindings([phoneTools, callReads]),
+          combineOperatorToolBindings([phoneTools, ownTools]),
           webAddresses,
         );
         const gated: OperatorToolBinding = {
@@ -8377,15 +8426,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
           async invoke(name, args, call) {
             const saves = name === paCalendarCreateEventToolName;
             const over = saves ? callEndedBeforeSave : denied;
-            if (call.signal?.aborted || !isCurrentRun() || !sameOwner()) return over;
-            if (!(await admissionAccepted) || call.signal?.aborted || !isCurrentRun()) {
-              return over;
-            }
-            if (!isCurrent()) return over;
+            const isOwn = ownTools?.tools.some((tool) => tool.name === name) === true;
+            const lives = isOwn ? goesOn : isCurrent;
+            if (call.signal?.aborted || !lives()) return over;
+            if (!(await admissionAccepted) || call.signal?.aborted || !lives()) return over;
             const result = await combined.invoke(name, args, call);
             // What became of an event that was sent stays true when the call ends.
             if (saves && !isDeniedToolResult(result)) return result;
-            if (call.signal?.aborted || !sameOwner()) return over;
+            if (call.signal?.aborted || !(isOwn || sameOwner())) return over;
             // `end_phone_call` closes the live provider call synchronously, so `isCallActive()`
             // inside `isCurrent()` is legitimately false after a successful hangup.
             if (
@@ -8397,13 +8445,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ) {
               return result;
             }
-            return !isCurrent() ? denied : result;
+            return lives() ? result : denied;
           },
         };
         // Latch restricted ceiling so an in-flight pre-auth turn cannot widen mid-run on unlock.
         const policyWrapped = externalPhoneToolPolicy.wrapBinding(gated, readPhoneContext, {
           latchRestricted: true,
-          ownerReads: callReads && new Set(callReads.tools.map((tool) => tool.name)),
+          asInChat: ownTools && new Set(ownTools.tools.map((tool) => tool.name)),
         });
         const configuredCallbackMatch =
           isExternalPublic &&

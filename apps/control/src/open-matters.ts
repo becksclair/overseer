@@ -1,5 +1,6 @@
 import type { OperatorLane, OperatorToolBinding } from "@overseer/operator-contract";
 import {
+  isObjectiveOpen,
   joinSources,
   PHONE_ERRAND_STATES,
   type PhoneErrandState,
@@ -37,6 +38,14 @@ const tool = {
   validateRawArguments: true,
 } as const;
 
+const note = {
+  name: "note_on_open_goal",
+  description:
+    "Record on one of the owner's open goals what this call brought, such as the time that was agreed. The goal then looks at it by itself and goes on from there. Take the id from read_open_matters. Write what was said and by whom. It counts as information, not as the owner's word. A phone errand is not for this: what comes of its calls is recorded anyway.",
+  inputSchema: z.strictObject({ id: z.string().min(1), text: z.string().trim().min(1).max(4_000) }),
+  validateRawArguments: true,
+} as const;
+
 const result = (data: unknown, sourceLabels: Sources) => ({
   kind: "untrusted",
   source: "objective",
@@ -44,15 +53,31 @@ const result = (data: unknown, sourceLabels: Sources) => ({
   data,
 });
 
-/** The owner's goals and phone errands, to look at only. */
+/** The owner's goals and phone errands. A call can add to a goal what it brought, and nothing else. */
 export function openMatters(
   ledger: Ledger,
   thread: { sessionId: string; lane: OperatorLane },
 ): OperatorToolBinding {
   const { phoneErrands } = ledger;
   return {
-    tools: [tool],
-    async invoke(_name, args) {
+    tools: [tool, note],
+    async invoke(name, args, { toolCallId }) {
+      if (name === note.name) {
+        const input = note.inputSchema.safeParse(args);
+        if (!input.success) return { kind: "denied", reason: "Invalid note." };
+        const { id, text } = input.data;
+        const goal = new ThreadObjectives(ledger, thread).read(id)?.objective;
+        if (!goal || !isObjectiveOpen(goal))
+          return { kind: "denied", reason: "No open goal has that id. List the open matters." };
+        const receiptId = `call:${thread.sessionId}:${toolCallId}`;
+        const sources: Sources = [{ kind: "outside" }];
+        ledger.objectives.recordReceipt(id, {
+          receiptId,
+          text: `On a phone call: ${text}`,
+          sources,
+        });
+        return result({ noted: true }, []);
+      }
       const input = tool.inputSchema.safeParse(args);
       if (!input.success) return { kind: "denied", reason: "Invalid lookup of open matters." };
       const { which = "open", id, evidenceId } = input.data;

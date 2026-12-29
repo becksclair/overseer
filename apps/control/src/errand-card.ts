@@ -5,7 +5,7 @@ import type {
 } from "@overseer/protocol";
 import type { ActionDetails } from "./action-review.ts";
 import type { OutboundCallBrief } from "./outbound-errand.ts";
-import { formatPolicyPromptConstraints } from "./phone-errand-policy.ts";
+import { hasPolicyLimits } from "./phone-errand-policy.ts";
 
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const ASKED: Record<NonNullable<PhoneErrandMandate["requested"]>[number], string> = {
@@ -74,7 +74,7 @@ function terms(policy: PhoneErrandPolicy, action?: PhoneErrandMandate["action"])
   return {
     "May agree to": decides
       ? `What the goal says, and ${accepted} within the limits below, without asking you again. Anything else comes back to you first.`
-      : formatPolicyPromptConstraints(policy, "en").length
+      : hasPolicyLimits(policy)
         ? "What the goal says. Every price, fee and replacement comes back to you first."
         : "What the goal says. An unexpected fee or a replacement comes back to you first.",
     "Spend at most": limit(policy.maxBudgetEur),

@@ -218,9 +218,11 @@ import {
   createCallerRequests,
   describeCallerMessages,
   endUnsent,
+  nameOfCall,
   recordCallerRequest,
   recordCallersTold,
   tellOwnerOfCaller,
+  tellOwnerOfCallWork,
 } from "./caller-messages.ts";
 import { createIncomingCalls, IncomingCallReports, saidOnCall } from "./incoming-call-reports.ts";
 import { scrubPersonalData } from "./personal-data-scrubber.ts";
@@ -497,6 +499,7 @@ import {
   describeRequests,
   ENDED,
   goesOnAlone,
+  IS_OF_CALL,
   HAS_STOPPED,
   helperHasIt,
   IS_OVER,
@@ -511,7 +514,7 @@ import {
   type UseTool,
   whatStands,
 } from "./request-tools.ts";
-import { isOpenRequest, isSameWork, type Work, workOfTask } from "./request-work.ts";
+import { isOpenRequest, isSameWork, taskRow, type Work, workOfTask } from "./request-work.ts";
 import { notePassing, noteReceipt, type RequestEntry, settlePassing } from "./requests.ts";
 import { OperatorSlot } from "./operator-slot.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
@@ -7644,15 +7647,30 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // found: without that the outcome would be recorded short of it.
     callActive: (sessionId) =>
       isCallUp(sessionId) || !isOwnersSession(sessionId) || isSavingLine(sessionId),
+    otherCall(sessionId, providerSessionId) {
+      if (sessionAuthState(sessionId) === "owner_locked") return "unread";
+      const call = callOf(ledger.database, sessionId, providerSessionId);
+      return call === liveCallId(sessionId) ? "up" : "over";
+    },
     mayBeSeen: (sessionId) => service.mayBeSeen(sessionId),
-    workers: (sessionId, jobId) =>
+    workers: (sessionId, jobId, ofCall) =>
       options.brainSubagents?.jobWorkers(
         sessionId,
-        ledger.currentGenerations(sessionId),
+        ofCall
+          ? options.brainSubagents.results.threadsOf(sessionId, jobId)
+          : ledger.currentGenerations(sessionId),
         jobId,
         sessionLocale(sessionId),
         ledger.requests.jobOf(sessionId, jobId),
       ) ?? { running: false, onCard: false, onlyLooks: false, finished: [] },
+    tellOfCall: (work) => {
+      const { chat, about, text, event } = tellOwnerOfCallWork(ledger, work);
+      const alert = jobAlerts.posted(chat, event, text, [{ about, status: work.status }]);
+      return () => {
+        service.publish(event);
+        alert();
+      };
+    },
     tell: (work) => {
       // The public line never joins the conversation. Only the verified owner's coding job can
       // return a question here, and only an owner session can receive it.
@@ -8322,7 +8340,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const resultsForOperator = ({ sessionId, lane }: ThreadOf) => {
     const generation = ledger.operatorGeneration(sessionId, lane)?.threadGeneration;
     if (!generation) return;
-    const other = ledger.otherGeneration(sessionId, generation);
+    // What the owner's chat had done here before is no news for somebody else's call.
+    const other = ledger.isCallersThread(sessionId)
+      ? undefined
+      : ledger.otherGeneration(sessionId, generation);
     return options.brainSubagents?.nextResults(sessionId, generation, other);
   };
 
@@ -8694,12 +8715,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   )
                 : undefined;
             claimed.objectives = objectives;
-            const runs = () =>
+            const isUnderWay = () =>
               !closing &&
               slot.task === claimed &&
               !claimed.cancelledBy &&
-              !claimed.foregroundToolsClosed &&
-              sessionTrustTier(claimed.sessionId) === currentTrustTier;
+              !claimed.foregroundToolsClosed;
+            const runs = () =>
+              isUnderWay() && sessionTrustTier(claimed.sessionId) === currentTrustTier;
+            const isWithOthers = currentPhoneTrust?.authState === "external_public";
             noteGiven(claimed, attachments.length ? from("files") : [], background?.sources ?? []);
             // The tools stay the same from request to request, or the thread would be read in anew.
             const fromOwnerLine = !!phoneRequest;
@@ -8763,6 +8786,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                             jobRuns: () => runs() && foregroundTools.ownerHolds!(),
                           },
                         }),
+                      // Whoever was on the line has gone, but not what the owner needs of it.
+                      ...(isWithOthers && {
+                        afterCall: { ownerHolds: () => !closing, jobRuns: isUnderWay },
+                      }),
                       previousTask: previousTaskOf(claimed),
                       ...(canReachRequests && {
                         requestChanges: requestChangesOf(claimed, fromOwnerLine),
@@ -12075,9 +12102,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               expectedContextEpoch: binding.contextEpoch,
             };
             // One of the owner's own is kept: a caller's words are passed on and never go into it.
+            // The one of an earlier call can still be in the making, and nothing says then whose it is.
+            const isBeingMadeForCaller = () =>
+              !ledger.operatorBinding(sessionId) &&
+              !ledger.operatorGeneration(sessionId, "chat") &&
+              runningIn(sessionId).some(({ commandId }) => ledger.isAskedByCaller(commandId));
             const earlierThread = recoveringMediaConnection
               ? recoveringMediaConnection.earlierThread
-              : resolvedSessionChannel === "phone_call" && ledger.isCallersThread(sessionId)
+              : resolvedSessionChannel === "phone_call" &&
+                  (ledger.isCallersThread(sessionId) || isBeingMadeForCaller())
                 ? binding.threadGeneration
                 : undefined;
             // A call that goes on keeps what it said from a camera or screen. A new one does not get
@@ -16146,6 +16179,26 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
         const task = goingOn.find(({ kind }) => kind === "task");
         const helper = goingOn.find(({ kind }) => kind === "helper");
+        const state = stateOf(entry, first);
+        const by = task ? undefined : doneBy[first.kind];
+        if (!entry.isVerified) {
+          const names = goingOn.flatMap(({ kind, id }) =>
+            kind === "helper" ? (ledger.subagents.get(id)?.taskName ?? []) : [],
+          );
+          const command = entry.work.flatMap((work) =>
+            work.kind === "task" ? (taskRow(database, work)?.commandId ?? []) : [],
+          )[0];
+          return {
+            id: entry.id,
+            what: names.join(", ") || undefined,
+            // Kate named it after what somebody on the phone had said.
+            sources: [{ kind: "outside" }],
+            state,
+            by,
+            onCall: command && nameOfCall(ledger, entry.sessionId, command),
+            takesChanges: false,
+          };
+        }
         const now = works.get(
           task?.id ?? (helper && options.brainSubagents?.jobOf(helper.id)?.id) ?? "",
         );
@@ -16193,8 +16246,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ]),
           question: now?.question,
           questionId: now?.questionId,
-          state: now?.state ?? stateOf(entry, first),
-          by: task ? undefined : doneBy[first.kind],
+          state: now?.state ?? state,
+          by,
           askedOn: now?.job?.askedOn,
           call: askedOn === undefined ? undefined : isUp ? ("up" as const) : ("over" as const),
           takesChanges: typeof takerOf(request, entry, fromOwnerLine) !== "string",
@@ -16231,8 +16284,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   function isReached(request: TaskDispatch, entry: RequestEntry, fromOwnerLine: boolean): boolean {
     const { sessionId } = request;
     const mayReach = (id: string) => (fromOwnerLine ? isOwnersPart(id) : canStopIn(sessionId, id));
+    // It is the owner's to see and to stop, whoever was on the line.
+    if (!entry.isVerified) return fromOwnerLine || isOwnersPart(sessionId);
     return (
-      entry.isVerified &&
       !entry.work.some((work) => isSameWork(work, workOfTask(request))) &&
       (entry.sessionId === undefined ||
         entry.sessionId === sessionId ||
@@ -16248,6 +16302,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     fromOwnerLine: boolean,
   ): { task: ActiveTask } | { worker: Work } | string {
     const { sessionId, lane } = request;
+    if (!entry.isVerified) return IS_OF_CALL;
     if (
       entry.sessionId !== undefined &&
       !mayTellIn(sessionId, entry.sessionId, fromOwnerLine) &&
@@ -19339,7 +19394,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }),
       );
     // The caller can have hung up by now, and the session then no longer says that it was theirs.
-    if (!externalPhoneSession && (ownerLine || isPrivateConversation(voiceSessionId)))
+    if (externalPhoneSession || ownerLine || isPrivateConversation(voiceSessionId))
       jobAlerts.track(voiceSessionId, delegatedTaskId);
     moveCards(voiceSessionId);
     turnLedger?.linkRequest(call, delegatedTaskId, commandId);
@@ -20670,7 +20725,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return voice?.state === "ready" ? voice.providerSessionId : undefined;
     },
     /** Whether this session may hold what its background workers found, as an unlocked line may. */
-    canHoldWorkerResults: (sessionId: string) => canPeekContext(sessionId, true),
+    canHoldWorkerResults: (sessionId: string) =>
+      canPeekContext(sessionId, true) ||
+      // While a line waits for the passphrase, the work of an earlier call does not open it.
+      (sessionAuthState(sessionId) !== "owner_locked" && jobAlerts.hasCallWork(sessionId)),
     /** Whether the owner alone is in this session, also on a line that they have unlocked. */
     isOwnerIn: (sessionId: string) => isOwnerThere(sessionId) || !!unlockedLine(sessionId),
     readUpload: (sessionId: string, id: string) =>
