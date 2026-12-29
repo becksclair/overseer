@@ -3816,11 +3816,9 @@ export class OutboundErrandOrchestrator {
     dialedNumber?: string | null;
     callDirection?: PhoneCallDirection;
   }): ActiveOutboundErrandSession | undefined {
-    if (input.callDirection === "inbound") return undefined;
+    if (input.callDirection !== "outbound") return undefined;
     const existing = this.#activeByPhoneSessionId.get(input.phoneSessionId);
     if (existing) return existing;
-
-    if (input.callDirection !== "outbound") return undefined;
 
     this.#pruneExpiredPending();
     if (this.#pendingByErrandId.size === 0) return undefined;

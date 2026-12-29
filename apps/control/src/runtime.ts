@@ -2381,6 +2381,32 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (operator) void options.operators.discard(operator).catch(() => undefined);
     }
   };
+  /** Gives the session a new thread. Nothing may be running in the present one. */
+  const startOtherThread = (sessionId: string, origin: "unlock" | "session") => {
+    if (!ledger.rotateOperatorThread(sessionId, origin)) return;
+    discardOperators(sessionId);
+    const connection = openAiConnections.get(sessionId);
+    const generation = ledger.operatorGeneration(sessionId);
+    if (!connection?.toolContext || !generation) return;
+    const { threadGeneration, contextEpoch } = generation;
+    connection.toolContext = { ...connection.toolContext, threadGeneration, contextEpoch };
+  };
+  /**
+   * The thread of an earlier phone call was told of that call: its direction, what may be said on it,
+   * and every word. What whoever is on the line now asks for begins in a new one. The old one stays
+   * until then, and for as long as it works on something, as the owner still gets that. Tells
+   * whether the call has the old one still.
+   */
+  const hasEarlierThread = (sessionId: string, { earlierThread }: OpenAiConnection): boolean => {
+    if (
+      earlierThread === undefined ||
+      ledger.operatorGeneration(sessionId)?.threadGeneration !== earlierThread
+    )
+      return false;
+    if (allLines.some(({ slot }) => slot.holder === sessionId)) return true;
+    startOtherThread(sessionId, "session");
+    return false;
+  };
   /** Whether the task under `commandId` was claimed for sending, so T3 may hold its receipt. */
   const taskClaimed = (commandId: string) => {
     const state = ledger.taskDispatchForCommand(commandId)?.state;
@@ -2718,6 +2744,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     pointerSnapshot?: PointerIndexSnapshot;
     ambient?: CallAmbient;
     pointerBinding?: Pick<ContextSnapshot, "threadGeneration" | "contextEpoch">;
+    /** The generation of the thread that an earlier phone call on the session was given. */
+    earlierThread?: number;
     episodeSaved?: boolean;
     privateStartup?: boolean;
     /** The jobs that it stopped and has yet to be told of as stopped, by ID. */
@@ -4213,18 +4241,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     // If a pre-unlock `external_phone` operator thread was already created while `owner_locked`,
     // rotate to a fresh unbound generation so post-unlock dispatches get a true `"owner"` thread.
-    if (ledger.rotateOperatorThread(sessionId, "unlock")) {
-      discardOperators(sessionId);
-      const connection = openAiConnections.get(sessionId);
-      const nextGeneration = ledger.operatorGeneration(sessionId);
-      if (connection?.toolContext && nextGeneration) {
-        connection.toolContext = {
-          ...connection.toolContext,
-          threadGeneration: nextGeneration.threadGeneration,
-          contextEpoch: nextGeneration.contextEpoch,
-        };
-      }
-    }
+    startOtherThread(sessionId, "unlock");
     const unlocked = openAiConnections.get(sessionId);
     if (unlocked)
       setLimit(() => liftLimitAtUnlock(ledger.database, sessionId, callIdForUsage(unlocked)));
@@ -11510,18 +11527,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 resolvedSessionChannel !== "phone_call");
             if (!analysisSwap && continued && isAbandoned && !recoveringMediaConnection)
               closeOpenAiConnection(sessionId, continued, false);
-            // The thread of an earlier phone call was told of that call: its direction, what may be
-            // said on it, and every word. Whoever is on the line now gets none of it. The thread stays
-            // until here, as what it still works on after a call goes to the owner.
-            // One of the owner's own is kept: a caller's words are passed on and never go into it.
-            if (
-              !analysisSwap &&
-              resolvedSessionChannel === "phone_call" &&
-              !recoveringMediaConnection &&
-              ledger.isCallersThread(sessionId) &&
-              ledger.rotateOperatorThread(sessionId, "session")
-            )
-              discardOperators(sessionId);
             const binding = ledger.operatorGeneration(sessionId);
             if (!binding)
               throw new Error(`Voice session ${sessionId} has no active operator binding`);
@@ -11532,6 +11537,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               expectedThreadGeneration: binding.threadGeneration,
               expectedContextEpoch: binding.contextEpoch,
             };
+            // One of the owner's own is kept: a caller's words are passed on and never go into it.
+            const earlierThread = recoveringMediaConnection
+              ? recoveringMediaConnection.earlierThread
+              : resolvedSessionChannel === "phone_call" && ledger.isCallersThread(sessionId)
+                ? binding.threadGeneration
+                : undefined;
             // A call that goes on keeps what it said from a camera or screen. A new one does not get
             // it from earlier calls.
             const later: LaterCall = {
@@ -11664,7 +11675,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   });
                   // A call that Kate places runs on the model it was placed with. A simulated call
                   // brings only a brief, so its model is read here. A call whose thread was already
-                  // created stays on that thread's model.
+                  // created stays on that thread's model, unless that was made for an earlier call.
                   const { businessCalls } = options;
                   const toBusiness =
                     !claimedErrand &&
@@ -11678,7 +11689,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     businessCalls &&
                     (claimedErrand?.kind === "errand" || dialed || (toBusiness && outboundBrief)) &&
                     !businessCalls.model(sessionId) &&
-                    !ledger.operatorBinding(sessionId)
+                    (earlierThread !== undefined || !ledger.operatorBinding(sessionId))
                   ) {
                     const model = claimedErrand?.callModel ?? dialed?.model;
                     const chosen = model ? { model } : await businessCalls.resolve();
@@ -12237,6 +12248,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   : {
                       callDevice,
                       pointerBinding: binding,
+                      earlierThread,
                       connectionEpoch: owner.connectionEpoch,
                       desktopAttemptId,
                       providerSessionId: call.providerSessionId,
@@ -17774,6 +17786,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     await preparing.finally(() => callerRequests.delete(preparing));
     // A new request replaces whatever was offered to be held, or is still being offered.
     endOffer(connection);
+    const isBehindEarlierCall =
+      openAiConnections.get(voiceSessionId) === connection &&
+      hasEarlierThread(voiceSessionId, connection);
     const toolContext = connection.toolContext;
     const isCurrentCall = () =>
       openAiConnections.get(voiceSessionId) === connection &&
@@ -17840,7 +17855,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !comesAfter &&
       !isEndingStopped &&
       service.isActingOnCard(line.slot.task!.sessionId, line.slot.task!.taskId);
-    const isHeld = !line.slot.free && (comesAfter || isEndingStopped || isAfterCard);
+    // What waits its turn behind the work of an earlier call would begin in the thread of that.
+    const isHeld =
+      !line.slot.free && !isBehindEarlierCall && (comesAfter || isEndingStopped || isAfterCard);
     const runningNow = comesAfter && !holder && !isEndingStopped ? line.slot.task : undefined;
     const isCardElsewhere =
       holder !== undefined &&

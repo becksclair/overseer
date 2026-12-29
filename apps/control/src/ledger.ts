@@ -3641,8 +3641,8 @@ export class Ledger {
    * operator thread bound, so post-unlock turns get a clean `"owner"` Brain thread instead of
    * staying pinned to the pre-unlock `external_phone` thread.
    *
-   * Also when a new phone call begins on a session that has a thread already. Its system prompt and
-   * its words are those of the call before, which may have been with somebody else.
+   * Also when a new phone call asks for something on a session that has a thread already. Its system
+   * prompt and its words are those of the call before, which may have been with somebody else.
    */
   rotateOperatorThread(voiceSessionId: string, origin: "unlock" | "session"): boolean {
     return this.transaction(() => {

@@ -3,7 +3,7 @@ import { BrainOperatorManager } from "@overseer/brain-operator";
 import type { ReplyJudge } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { connect, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
-import { openCall } from "./phone-runtime-fixture.ts";
+import { FakePhoneLines, openCall } from "./phone-runtime-fixture.ts";
 import { PhoneTrustGate } from "./phone-trust-gate.ts";
 import { AFTER_HIDDEN_QUESTION } from "./source-facts.ts";
 import { openAiCall } from "./runtime-fixture.ts";
@@ -217,5 +217,77 @@ test.each([false, true])(
     expect(second).not.toContain("Call direction: outbound");
     expect(second).toContain("whether she is at home");
     expect(second).not.toContain("They want the code");
+  },
+);
+
+test.each(["inbound", "outbound"] as const)(
+  "work of one call ends for the owner while the next call is up (%s)",
+  async (callDirection) => {
+    const realtime = new FakePhoneLines();
+    const work = await startTypedWork({ openAiRealtime: realtime });
+    const { runtime, ledger, requests, follow, keepBusy } = work;
+    const line = { sessionChannel: "phone_call" as const, callerNumber: "+34600111222" };
+    const rings = async (type: "start" | "resume", direction: "inbound" | "outbound") => {
+      const init = { type, owner: "desktop", ...line, callDirection: direction };
+      const socket = await connect(runtime.port!, "caller", init);
+      onCleanup(() => socket.close());
+      await openCall(runtime, "caller", socket.epoch, { ...line, callDirection: direction });
+      const providerSessionId = `line-${realtime.created.length}`;
+      return {
+        asks: (instruction: string, more: { promised?: [] } = {}) =>
+          runtime.handleOpenAiFunctionCall({
+            voiceSessionId: "caller",
+            providerSessionId,
+            providerCallId: instruction,
+            name: "delegate_to_operator",
+            instruction,
+            ...more,
+          }),
+        hangUp: () =>
+          openAiCall(runtime, "DELETE", { sessionId: "caller", connectionEpoch: socket.epoch }),
+      };
+    };
+    /** How the request of the first or second call ended, if it has. */
+    const ended = (which: 1 | 2, instruction: string) => {
+      const asked = ledger.delegationForProviderCall("caller", `line-${which}`, instruction);
+      return outcomes(ledger, "caller").find(({ taskId }) => taskId === asked?.taskId)?.type;
+    };
+    let release: (() => void) | undefined;
+    follow([
+      () => {
+        release = keepBusy();
+        return ["list_reminders"];
+      },
+      { says: "The code is found." },
+    ]);
+
+    const WANTED = "They want the code that they sent.";
+    const first = await rings("start", "outbound");
+    await first.asks(WANTED);
+    await until(() => release !== undefined);
+    await first.hangUp();
+
+    const second = await rings("resume", callDirection);
+    // The thread still works for the first call, and only for that.
+    const early = second.asks("They ask whether she is at home.", { promised: [] });
+    if (callDirection === "inbound") await early;
+    else await expect(early).rejects.toThrow("already handling task");
+    expect(ended(1, WANTED)).toBeUndefined();
+    release!();
+    await until(() => ended(1, WANTED) !== undefined);
+    expect(ended(1, WANTED)).toBe("TaskCompleted");
+    expect(requests.every(({ text }) => !text.includes("at home"))).toBe(true);
+
+    const LATER = "They ask for a time on Thursday.";
+    follow([{ says: "Thursday at five." }]);
+    await second.asks(LATER);
+    await until(() => ended(2, LATER) !== undefined);
+    expect(ended(2, LATER)).toBe("TaskCompleted");
+    const { text, tools } = requests.at(-1)!;
+    expect(text).toContain("a time on Thursday");
+    expect(text).toContain(`Call direction: ${callDirection}`);
+    expect(text).not.toContain("They want the code");
+    expect(text).not.toContain("The code is found");
+    expect(tools).toContain("list_reminders");
   },
 );
