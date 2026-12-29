@@ -9,6 +9,7 @@ import { phoneLine } from "./outbound-errand-fixture.ts";
 import { AFTER_CALL_WITH_OTHERS, AFTER_CALL_WITHOUT_SUMMARY } from "./phone-call-tools.ts";
 import { FakePhoneLines, openCall, putPhoneLineSettings } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { type Call, CARDS, openRequestsIn, startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -21,14 +22,12 @@ type Direction = "inbound" | "outbound";
 /** The daemon with the owner at their desktop app, and a line on which others can be. */
 async function setup({
   callWorkWaitMs,
-  writeCallWork,
   locale = "en",
+  ...more
 }: {
-  callWorkWaitMs?: number;
-  writeCallWork?: CallWorkWriter;
   /** What the owner has their conversation in. */
   locale?: "en" | "es-ES";
-} = {}) {
+} & Partial<OperatorRuntimeOptions> = {}) {
   const realtime = new FakePhoneLines();
   const work = await startTypedWork({
     openAiRealtime: realtime,
@@ -37,7 +36,7 @@ async function setup({
     phoneCallControl: { endCall: async () => realtime.closeCall("line"), async sendDtmf() {} },
     outboundResearchSources: {},
     callWorkWaitMs,
-    writeCallWork,
+    ...more,
   });
   // The report of a call is then posted as it is.
   work.ledger.setOwnWriting(1, false);
@@ -69,8 +68,9 @@ async function setup({
   return {
     work,
     /** Has her call a place for the owner, up to where it rings there. */
-    async places(targetLanguage: "en" | "es-ES" | "it-IT" = "en") {
+    async places(targetLanguage: "en" | "es-ES" | "it-IT" = "en", brief = {}) {
       const errand = await work.runtime.outboundErrands.executeOutboundErrand("mac", {
+        ...brief,
         goal: "Ask when the boat can be lifted.",
         venueName: "Harbour yard",
         phoneNumber: NUMBER,
@@ -107,6 +107,15 @@ async function setup({
             instruction,
           });
           await until(() => outcomes(work.ledger, "line").length > before);
+        },
+        says(role: "user" | "assistant", text: string, startMs: number) {
+          runtime.recordVoiceTurn({
+            voiceSessionId: "line",
+            providerSessionId,
+            role,
+            text,
+            startMs,
+          });
         },
         hangUp: async () => {
           const ended = { sessionId: "line", connectionEpoch: socket.epoch };
@@ -980,4 +989,177 @@ test("the writer has how each finding ended, and always has something to say", a
   // The findings are told as they are then.
   for (let at = 0; at < 3; at++) await expect(write(work, "en", "phone")).rejects.toThrow();
   expect(await write(work, "en", "phone")).toBeUndefined();
+});
+
+/** A call on which the yard agrees to a slot, with an app at hand that could save it. */
+async function books(options: Partial<OperatorRuntimeOptions> = {}) {
+  const line = await setup({
+    ...options,
+    judgeErrand: async () => ({ verdict: "agreed", commitment: "made", evidence: 0 }),
+    readBooking: async () => ({
+      appointment: "settled",
+      event: { title: "Lift", start: "2099-06-05T17:00:00Z", end: "2099-06-05T18:00:00Z" },
+    }),
+  });
+  await line.places("en", { mandate: { action: "transaction" } });
+  const call = await line.rings("outbound");
+  call.says("user", "Friday at five is booked for you.", 1_000);
+  call.says("assistant", "Lovely, thank you.", 2_000);
+  return { ...line, call };
+}
+const SAVED = "I saved the lift for Friday at five.";
+const LIFT = { task_name: "Calendar", message: "remember Lift on Friday", plugins: ["messenger"] };
+const SAVES: Call = ["spawn_agent", { ...LIFT, wait: true }];
+
+for (const who of ["she", "the yard"])
+  test(`when ${who} hangs up after a booking, the work sees to the calendar and the report says so`, async () => {
+    const { work, call, reports, told, inbox } = await books();
+    if (who === "she") await call.ask("They have booked it.", [HANG_UP, { says: "" }]);
+    work.follow([SAVES, ["end_phone_call", { reason: "Over" }], ["computer", {}], { says: SAVED }]);
+    await call.hangUp();
+    await until(() => reports().length > 0);
+    expect(reports()).toEqual([
+      expect.stringMatching(new RegExp(`Not said on.*> ${SAVED}$`, "su")),
+    ]);
+    expect(reports()[0]).not.toContain("- Calendar:");
+    expect(reports()[0]!.split(SAVED)).toHaveLength(2);
+    expect(work.notes).toEqual(["remember Lift on Friday"]);
+    expect([told(), inbox()]).toEqual([[], []]);
+
+    const exchange = work.exchange().join("\n");
+    expect(exchange).toContain("nobody is on the line any more");
+    expect(exchange).toContain("Venue: Friday at five is booked for you.");
+    // It has what the work of the call had, and neither the line nor the owner's computer.
+    expect(exchange.split("There is no such tool here")).toHaveLength(3);
+  });
+
+test("whoever writes the report knows which finding is the last look at the calendar", async () => {
+  const { given, writeCallWork } = writer(async () => "It is in your calendar.");
+  const { work, call, reports } = await books({ writeCallWork });
+  await call.ask("They have booked it.", [HANG_UP, { says: FOUND }]);
+  work.follow([{ says: SAVED }]);
+  await call.hangUp();
+  await until(() => reports().length > 0);
+  expect(given[0]!.findings).toEqual([
+    OWN_ANSWER,
+    { outcome: "unrecorded", text: SAVED, isLastLook: true },
+  ]);
+  // The report around it claims nothing else about the calendar.
+  expect(given[0]!.toldAlready).not.toContain("alendar");
+});
+
+test("a slow look at the calendar does not hold the report up, and is told of after it", async () => {
+  const { work, call, reports, told } = await books({ callWorkWaitMs: 1 });
+  let release: (() => void) | undefined;
+  work.follow([
+    () => {
+      release = work.keepBusy();
+      return ["list_reminders"];
+    },
+    { says: SAVED },
+  ]);
+  await call.hangUp();
+  await until(() => reports().length > 0 && release !== undefined);
+  expect(reports()).toEqual([expect.stringContaining("I can't tell yet")]);
+  expect(told()).toEqual([]);
+  release!();
+  await until(() => told().length > 0);
+  expect(told()).toEqual([expect.stringContaining(SAVED)]);
+  expect(reports()).toHaveLength(1);
+});
+
+test("a look at the calendar that fails leaves the report without a claim", async () => {
+  const { work, call, reports } = await books();
+  work.follow(["fails", "fails"]);
+  await call.hangUp();
+  await until(() => reports().length > 0);
+  expect(reports()).toEqual([expect.stringContaining("I can't tell yet")]);
+});
+
+test("the look at the calendar waits for other work of the owner", async () => {
+  const { work, call, owner, reports } = await books();
+  let release: (() => void) | undefined;
+  const typed = owner.say(
+    "tidy",
+    "Tidy the list.",
+    [],
+    [
+      () => {
+        release = work.keepBusy();
+        return ["list_reminders"];
+      },
+      { says: "Done." },
+      { says: SAVED },
+    ],
+  );
+  await until(() => release !== undefined);
+  await call.hangUp();
+  await until(() => work.ledger.queuedTaskDispatches().length > 0);
+  expect(reports()).toEqual([]);
+  release!();
+  await typed;
+  await until(() => reports().length > 0);
+  expect(reports()).toEqual([expect.stringContaining(`> ${SAVED}`)]);
+});
+
+test("a restart during the look at the calendar leaves one report without a claim", async () => {
+  const { work, call, reports } = await books();
+  let isLooking = false;
+  work.follow([
+    () => {
+      work.keepBusy();
+      isLooking = true;
+      return ["list_reminders"];
+    },
+  ]);
+  await call.hangUp();
+  await until(() => isLooking);
+  await until(() => work.ledger.phoneErrands.pendingOutcome("line") !== undefined);
+  await work.kill();
+  await work.runtime.outboundErrands.processScheduledWork();
+  expect(reports()).toEqual([expect.stringContaining("I can't tell yet")]);
+});
+
+test("a call back that calls the booking off has the calendar brought up to date", async () => {
+  const { work, rings, told, inbox } = await setup({
+    judgeCallback: async () => ({ verdict: "declined", commitment: "none", evidence: 0 }),
+    readBooking: async () => ({ appointment: "none" }),
+  });
+  const errand = {
+    goal: "Ask when the boat, ticket Q-7731, can be lifted.",
+    venueName: "Harbour yard",
+    phoneNumber: NUMBER,
+    targetLanguage: "en" as const,
+  };
+  work.ledger.phoneErrands.createErrand({
+    ...errand,
+    errandId: "lift",
+    originatingSessionId: "mac",
+    normalizedPhone: NUMBER,
+    state: "awaiting_venue_callback",
+    brief: {
+      ...errand,
+      personaId: "kate-public",
+      personaDisplayName: "Kate Vance",
+      orderOrDetails: errand.goal,
+      officialBusiness: false,
+      clientNameForExternalParty: "Nora",
+      mandate: { action: "transaction" },
+      earlierCommitment: "made",
+    },
+    createdAt: new Date().toISOString(),
+  });
+  const back = await rings("inbound");
+  back.says(
+    "user",
+    "Harbour yard, about ticket Q-7731. The boat cannot be lifted on Friday.",
+    1_000,
+  );
+  work.follow([{ says: "I took the lift on Friday out of your calendar." }]);
+  await back.hangUp();
+  await until(() => told().length > 0);
+  expect(told()).toEqual([expect.stringContaining("out of your calendar")]);
+  expect(told()[0]).toStartWith("Call to Harbour yard");
+  expect(work.exchange().at(-1)).toContain("The boat cannot be lifted on Friday.");
+  expect(inbox()).toHaveLength(1);
 });

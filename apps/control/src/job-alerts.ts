@@ -1265,6 +1265,7 @@ export class JobAlerts {
     sessionId: string,
     requests: readonly CallRequest[],
     checkedAt: string,
+    lastLook?: string,
   ): CallWork | undefined {
     const news = requests.flatMap(({ terminal, workers, toldThrough }) => {
       const isCalledOff = terminal?.type === "TaskCancelled" && !terminal.payload.reason;
@@ -1276,14 +1277,18 @@ export class JobAlerts {
           (!toldAt || toldAt > answeredAt || (isUndone && !wentOn)),
       );
     });
-    const ends = requests.flatMap(({ terminal, isUnheard, answer }) => {
+    const ends = requests.flatMap(({ commandId, terminal, isUnheard, answer }) => {
       if (isUnheard && terminal?.type === "TaskFailed")
-        return { text: terminal.payload.message, failed: true };
-      return answer ? { text: answer, failed: false } : [];
+        return { text: terminal.payload.message, failed: true, isLastLook: undefined };
+      return answer
+        ? { text: answer, failed: false, isLastLook: commandId === lastLook || undefined }
+        : [];
     });
-    const told: readonly Pick<JobWorkers["finished"][number], "text" | "failed" | "outcome">[] = [
-      ...ends,
+    const told: readonly (Pick<JobWorkers["finished"][number], "text" | "failed" | "outcome"> &
+      Pick<CallFinding, "isLastLook">)[] = [
+      ...ends.filter(({ isLastLook }) => !isLastLook),
       ...news,
+      ...ends.filter(({ isLastLook }) => isLastLook),
     ];
     if (!told.length) return undefined;
     const noWords = "The job finished without a written result.";
@@ -1293,10 +1298,13 @@ export class JobAlerts {
       at: checkedAt,
       status: told.some(({ failed }) => failed) ? "failed" : "finished",
       text: joined(told.map(({ text }) => text)) || noWords,
-      findings: told.map(({ text, failed, outcome = failed ? "failed" : "unrecorded" }) => ({
-        outcome,
-        text: text || noWords,
-      })),
+      findings: told.map(
+        ({ text, failed, outcome = failed ? "failed" : "unrecorded", isLastLook }) => ({
+          outcome,
+          text: text || noWords,
+          isLastLook,
+        }),
+      ),
       sources: joinSources([
         ...news.map(({ sources }) => sources),
         ...(ends.length
@@ -1391,12 +1399,14 @@ export class JobAlerts {
   /**
    * Gives the report of a placed call that is over what came of its requests and no answer on it had.
    * `save` runs in the step that settles that here, so it is told once. Waits this long for a request
-   * that is still being answered. What comes after that is a message of its own.
+   * that is still being answered. What comes after that is a message of its own. `lastLook` is the
+   * request that looked at the calendar after all the rest.
    */
   async intoReport(
     sessionId: string,
     waitMs: number,
     save: (work: CallWork | undefined) => void,
+    lastLook?: string,
   ): Promise<void> {
     const call = this.options.ledger.phoneErrands.errandCall(sessionId)?.callId;
     if (call === undefined) return save(undefined);
@@ -1415,7 +1425,7 @@ export class JobAlerts {
         }
         const checkedAt = this.#settleTime(answered);
         if (checkedAt) {
-          const work = this.#workOf(sessionId, answered, checkedAt);
+          const work = this.#workOf(sessionId, answered, checkedAt, lastLook);
           return this.#settleCall(answered, checkedAt, () => save(work));
         }
         await Bun.sleep(1);

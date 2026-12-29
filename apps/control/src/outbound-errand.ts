@@ -110,6 +110,7 @@ import {
   statedFields,
   type PhoneOutcomeExtraction,
 } from "./phone-outcome-extractor.ts";
+import { type AfterCallTurn, calendarTurn } from "./after-call-turn.ts";
 import type { BookingCall, BookingReader } from "./booking-reader.ts";
 import { quoted } from "./caller-messages.ts";
 import type {
@@ -412,8 +413,12 @@ export type OutboundCallOutcome = Readonly<{
   unsaid?: UnsaidWork | null;
   /** What reached the calendar. Absent when the call settled nothing that belongs there. */
   calendar?: SavedCalendarEvent & {
-    /** With `unseen`, nobody looked: a helper on the call may have saved it with another app. */
-    status: "saved" | "earlier" | "failed" | "unknown" | "missing" | "unseen";
+    /**
+     * With `unseen`, a helper on the call may have saved it with another app. The work of the call
+     * gets a last turn to look, as `commandId`. With `told` the work for the call has its answer.
+     */
+    status: "saved" | "earlier" | "failed" | "unknown" | "missing" | "unseen" | "told";
+    commandId?: string;
   };
   price?: string;
   terms?: string;
@@ -536,12 +541,18 @@ export type OutboundErrandOrchestratorOptions = {
   calendarSaveWaitMs?: number;
   /** What came of the requests of a call and no answer on it had. */
   callWork?: {
-    /** Waits this long for a request that is still being answered. `save` settles what it is given. */
+    /**
+     * Waits this long for a request that is still being answered. `save` settles what it is given.
+     * `lastLook` is the request that looked at the calendar after all the rest.
+     */
     intoReport: (
       phoneSessionId: string,
       waitMs: number,
       save: (work: UnsaidWork | undefined) => void,
+      lastLook?: string,
     ) => Promise<void>;
+    /** Gives the work of a call that is over one more turn. Undefined if no app is connected. */
+    askAfter: (phoneSessionId: string, turn: AfterCallTurn) => { commandId?: string } | undefined;
     /** The report is no longer due, so what it does not have can be told by itself. */
     reported: (phoneSessionId: string) => void;
   };
@@ -1621,9 +1632,12 @@ function formatCalendarLine({
   calendar,
   classification,
   agreement,
+  unsaid,
 }: OutboundCallOutcome): string | undefined {
   if (!calendar) return undefined;
   if (calendar.status === "failed") return "- Calendar: The event could not be saved.";
+  // The work for the call says it, or may have saved it before that look.
+  if (calendar.status === "told" || (calendar.status === "unseen" && unsaid)) return undefined;
   if (calendar.status === "unseen")
     return "- Calendar: I can't tell yet whether this is in your calendar.";
   if (calendar.status === "missing")
@@ -1716,12 +1730,23 @@ function inboxReport(outcome: OutboundCallOutcome, language: string | undefined)
 const REST_IN_CHAT = "\n\nThe rest is in the chat, in the report of this call.";
 
 /** Nobody on the call heard it, so it must not read like something that was said or agreed there. */
-const UNSAID: Record<VoiceLocale, string> = {
-  en: "Not said on the call, from the assistant's work on it:",
-  "es-ES": "No se dijo en la llamada, viene del trabajo que se hizo para ella:",
-};
-const withUnsaid = (report: string, { unsaid }: OutboundCallOutcome): string =>
-  unsaid ? `${report}\n\n${UNSAID[unsaid.locale ?? "en"]}\n\n${quoted(unsaid.text)}` : report;
+const UNSAID = {
+  en: {
+    heading: "Not said on the call, from the assistant's work on it:",
+    unseen: "The calendar has not been looked at again since.",
+  },
+  "es-ES": {
+    heading: "No se dijo en la llamada, viene del trabajo que se hizo para ella:",
+    unseen: "Desde entonces no se ha vuelto a mirar el calendario.",
+  },
+} as const satisfies Record<VoiceLocale, unknown>;
+function withUnsaid(report: string, { unsaid, calendar }: OutboundCallOutcome): string {
+  if (!unsaid) return report;
+  const { heading, unseen } = UNSAID[unsaid.locale ?? "en"];
+  return [report, heading, quoted(unsaid.text), calendar?.status === "unseen" && unseen]
+    .filter(Boolean)
+    .join("\n\n");
+}
 
 function outcomeLabel(outcome: OutboundCallOutcome): string {
   const statusLabel: Record<OutboundCallOutcomeStatus, string> = {
@@ -3184,7 +3209,9 @@ export class OutboundErrandOrchestrator {
     session?: ActiveOutboundErrandSession | InboundCallbackSessionState;
     review: import("@overseer/provider-openai").ErrandReview | null | undefined;
     turns: BookingCall["turns"];
-    /** A caller who rang us, or a status check, only gets the gap reported. */
+    /** What the report leaves for the owner to check or decide. */
+    leftOpen?: string | undefined;
+    /** The daemon itself saves nothing after a call back or a status check. */
     maySave: boolean;
   }): Promise<OutboundCallOutcome["calendar"]> {
     const { errand, phoneSessionId, session, review } = call;
@@ -3205,7 +3232,20 @@ export class OutboundErrandOrchestrator {
       (review.commitment
         ? review.commitment !== "none"
         : review.verdict === "agreed" || review.verdict === "unverified");
-    if (brief?.mandate?.action !== "transaction" || !call.turns.length || !mayStand) return known;
+    if (brief?.mandate?.action !== "transaction" || !call.turns.length) return known;
+    const mayStill = () => {
+      const latest = this.#store.getErrand(errandId);
+      return (
+        !this.#closed &&
+        latest?.state !== "cancelled" &&
+        !this.#store.refusedSince(errandId, call.connectedAt) &&
+        latest?.brief?.mandate?.action === "transaction"
+      );
+    };
+    const binding = this.#options.bookingCalendar?.(phoneSessionId, mayStill);
+    // This call can have moved or cancelled what an earlier one had put there.
+    const mayChange = !binding && (errand.commitmentLocked || !!brief.earlierCommitment);
+    if (!mayStand && !mayChange) return known;
     const reading = await this.#options
       .readBooking(
         {
@@ -3223,19 +3263,16 @@ export class OutboundErrandOrchestrator {
         this.#options.onError?.(error);
         return undefined;
       });
-    if (reading?.appointment === "none") return known;
-
-    const mayStill = () => {
-      const latest = this.#store.getErrand(errandId);
-      return (
-        !this.#closed &&
-        latest?.state !== "cancelled" &&
-        !this.#store.refusedSince(errandId, call.connectedAt) &&
-        latest?.brief?.mandate?.action === "transaction"
-      );
-    };
-    const binding = this.#options.bookingCalendar?.(phoneSessionId, mayStill);
-    const unsaved = known ?? { status: binding ? ("missing" as const) : ("unseen" as const) };
+    if (reading?.appointment === "none" && !mayChange) return known;
+    if (!known && !binding) {
+      if (!mayStill()) return { status: "unseen" };
+      const { leftOpen, turns } = call;
+      const locale = this.#options.ownerLocale?.(errand.originatingSessionId) ?? "en";
+      const turn = calendarTurn({ turns, leftOpen, locale });
+      const asked = this.#options.callWork?.askAfter(phoneSessionId, turn);
+      return asked ? { status: "unseen", ...asked } : { status: "missing" };
+    }
+    const unsaved = known ?? { status: "missing" as const };
     if (
       review?.verdict !== "agreed" ||
       !call.maySave ||
@@ -5755,6 +5792,7 @@ export class OutboundErrandOrchestrator {
               session: active,
               review,
               turns,
+              leftOpen: scrubbedOpenQuestion,
               maySave: !active.checkStatusFirst,
             })
           : undefined;
@@ -6087,16 +6125,22 @@ export class OutboundErrandOrchestrator {
   ): Promise<OutboundCallOutcome | undefined> {
     const { callWork, writeCallWork, ownerLocale } = this.#options;
     let { unsaid } = outcome;
+    let reported = outcome;
     const save = (work: UnsaidWork | null) => {
       unsaid = work;
-      const whole = { ...outcome, unsaid };
-      this.#store.updatePendingOutcome(phoneSessionId, whole);
-      return whole;
+      const hasLook = work?.findings?.some(({ isLastLook }) => isLastLook);
+      reported = { ...reported, unsaid, ...(hasLook && { calendar: { status: "told" } }) };
+      this.#store.updatePendingOutcome(phoneSessionId, reported);
+      return reported;
     };
     if (callWork && unsaid === undefined)
-      await callWork.intoReport(phoneSessionId, waitMs, (work) => void save(work ?? null));
-    if (!unsaid?.findings)
-      return callWork && unsaid === undefined ? undefined : { ...outcome, unsaid };
+      await callWork.intoReport(
+        phoneSessionId,
+        waitMs,
+        (work) => void save(work ?? null),
+        outcome.calendar?.commandId,
+      );
+    if (!unsaid?.findings) return callWork && unsaid === undefined ? undefined : reported;
 
     // It is on record by now, so a restart starts over from here and loses nothing.
     const { findings, ...found } = unsaid;
@@ -6109,7 +6153,7 @@ export class OutboundErrandOrchestrator {
         // Not all of it goes to the chat, and all of them get this.
         toldAlready: [
           outcome.venueName,
-          inboxReport(outcome, brief.targetLanguage),
+          inboxReport(reported, brief.targetLanguage),
           outcome.openQuestion,
         ]
           .filter(Boolean)
@@ -6464,6 +6508,7 @@ export class OutboundErrandOrchestrator {
             session: inboundState,
             review,
             turns,
+            leftOpen: scrubbedOpenQuestion,
             maySave: false,
           });
       if (hasEnded()) return undefined;

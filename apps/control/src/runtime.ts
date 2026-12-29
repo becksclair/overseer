@@ -1,3 +1,4 @@
+import type { AfterCallTurn } from "./after-call-turn.ts";
 import {
   deviceCalendarItems,
   eventVersion,
@@ -2009,6 +2010,8 @@ type DispatchStart = {
   lacksCallTools?: boolean;
   /** What the call with somebody else that asked for it went by then. */
   externalPhone?: AskedBy["externalPhone"];
+  /** That call is over, and this is what its work gets one more turn for. */
+  afterCall?: string;
   /** What the call shared of the calendar when the request began, for one that goes on later. */
   callCalendar?: CallCalendarRead | undefined;
   foregroundTools?: {
@@ -2091,6 +2094,11 @@ function operatorUnreachable(error: unknown): boolean {
   return operatorUnavailableReason(error) !== undefined;
 }
 
+/** How a call with somebody else is trusted, also once it is over. */
+const PUBLIC_CALL: ExternalPhoneBindOptions = {
+  trustTier: "external_phone",
+  authState: "external_public",
+};
 /** The result for a dispatch whose operator could not be resolved, so nothing was sent. */
 const NOT_SENT = { kind: "rejected", reason: "The operator could not be reached" } as const;
 const CALL_TOOLS_GONE =
@@ -2937,6 +2945,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     callers?: CallerNews | undefined;
     /** What an answer after the call is for, as it was when that ended. */
     afterCall?: { note: string | undefined };
+    /** What its work goes by, if it was one with somebody else. Kept as it ends. */
+    externalPhone?: AskedBy["externalPhone"];
     /** The provider ended this phone call, and the line has not hung up yet. */
     isLineDead?: boolean;
     /** Direct live/bridge phone-call tool binding, shared with runtime.invokePhoneCallTool. */
@@ -4261,6 +4271,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (event.name === endPhoneCallToolName && event.outcome === "completed") {
       // Ending the phone call immediately retires phone-call mode for this session. The existing
       // per-connection binding still answers a repeated end_phone_call idempotently.
+      const over = openAiConnections.get(event.sessionId);
+      if (over) keepCallContext(event.sessionId, over);
       phoneCallSessions.delete(event.sessionId);
       activePhoneCalls.delete(event.sessionId);
       lineEnded(event.sessionId);
@@ -8245,6 +8257,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       record();
       options.hindsight?.spoke(sessionId);
     }
+    if (!recovering) keepCallContext(sessionId, connection);
     const endedPhoneErrandSession =
       !recovering && outboundErrands?.activeCallForSession(sessionId) ? sessionId : undefined;
     const pendingTurns = endedPhoneErrandSession ? phoneTurnQueues.get(sessionId) : undefined;
@@ -8530,6 +8543,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       foregroundTools,
       lacksCallTools,
       externalPhone,
+      afterCall,
       callCalendar = calendarForRequest(pending.sessionId),
     }: DispatchStart = {},
   ) => {
@@ -8723,7 +8737,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         else {
           // Re-sample trust tier after async prep (effort choice / attachment fit) to eliminate TOCTOU.
           const currentTrustTier = taskTrustTier(claimed);
-          const currentPhoneTrust = externalPhoneBindOptions(claimed.sessionId);
+          // The session is no phone call any more, or already another one.
+          const currentPhoneTrust = afterCall
+            ? PUBLIC_CALL
+            : externalPhoneBindOptions(claimed.sessionId);
           // From here on a Cancel waits for T3's answer, then interrupts the thread.
           answered = slot.beginSend(claimed);
           const isTyped = ledger.isTyped(claimed.commandId);
@@ -9018,6 +9035,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       facts?.text,
                       heard,
                       stoppedMac && STOPPED_MAC,
+                      afterCall,
                       keptForWishes.has(claimed.taskId) && HEARD_LASTING,
                       promised &&
                         describePromise(ledger.database, claimed.sessionId, promised, {
@@ -13900,13 +13918,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       bookingCalendar: (phoneSessionId, isAuthorized) =>
         options.phoneCalendar?.(phoneSessionId, ledger.phoneLineSettings(), isAuthorized),
       callWork: {
-        intoReport: (sessionId, waitMs, save) =>
-          jobAlerts.intoReport(sessionId, waitMs, (work) => {
-            if (!work) return save(undefined);
-            const sources = toldSources(work.sources);
-            recordSources(ledger.database, sessionId, CALL_REPORT, sources);
-            save({ text: work.text, sources, findings: work.findings });
-          }),
+        intoReport: (sessionId, waitMs, save, lastLook) =>
+          jobAlerts.intoReport(
+            sessionId,
+            waitMs,
+            (work) => {
+              if (!work) return save(undefined);
+              const sources = toldSources(work.sources);
+              recordSources(ledger.database, sessionId, CALL_REPORT, sources);
+              save({ text: work.text, sources, findings: work.findings });
+            },
+            lastLook,
+          ),
+        askAfter: (sessionId, turn) => askAfterCall(sessionId, turn),
         reported: (sessionId) => jobChanged(sessionId),
       },
       callWorkWaitMs: options.callWorkWaitMs,
@@ -19803,6 +19827,83 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         restsOn: NOTHING,
       }),
     );
+  };
+
+  /** What the work of this call goes by, before the line forgets what it was. */
+  const keepCallContext = (sessionId: string, connection: OpenAiConnection) => {
+    connection.externalPhone ??= externalPhoneOperatorContext(sessionId);
+  };
+  /**
+   * Gives the work of a call with somebody else that is over one more turn, in the thread it had and
+   * with the same rights. Undefined if no app is connected that it could use, and without a command
+   * if the line has gone on to another call.
+   */
+  const askAfterCall = (
+    sessionId: string,
+    { instruction, note: afterCall }: AfterCallTurn,
+  ): { commandId?: string } | undefined => {
+    const apps = options.brainSubagents?.connectedApps();
+    if (!apps || !appsOnCall(apps)) return;
+    const connection = openAiConnections.get(sessionId);
+    const { externalPhone, toolContext } = connection ?? {};
+    if (closing || !connection || !externalPhone || !toolContext) return {};
+    const jobId = crypto.randomUUID();
+    const commandId = crypto.randomUUID();
+    const command: Extract<CommandEnvelope, { type: "TaskSteer" }> = {
+      protocolVersion: 1,
+      sessionId,
+      provider: "openai",
+      connectionEpoch: connection.connectionEpoch,
+      eventId: crypto.randomUUID(),
+      commandId,
+      taskId: jobId,
+      source: "openai",
+      ingestionPolicy: "exclude",
+      createdAt: new Date().toISOString(),
+      type: "TaskSteer",
+      payload: { instruction, includeTranscriptTail: false },
+    };
+    const line = lineOf.work;
+    const queued = !line.slot.free;
+    ledger.commitCommand(
+      command,
+      queued ? () => itsTurnLater(command, line) : decide,
+      service.publish,
+      {
+        delegationId: crypto.randomUUID(),
+        sessionId,
+        taskId: jobId,
+        commandId,
+        providerSessionId: connection.providerSessionId,
+        providerCallId: commandId,
+      },
+      undefined,
+      { queued },
+    );
+    recordCallerRequest(ledger.database, commandId, {
+      number: connection.callerNumber ?? null,
+      // What comes of it is the owner's to know, whoever rang whom.
+      isOutbound: true,
+    });
+    jobAlerts.track(sessionId, jobId);
+    moveCards(sessionId);
+    const start: DispatchStart = {
+      externalPhone,
+      afterCall,
+      foregroundTools: {
+        scope: { ...toolContext, taskId: jobId, dispatchId: commandId },
+        trigger: "read-only",
+        isCurrent: () => false,
+      },
+    };
+    if (queued) {
+      startsLater.set(commandId, () => start);
+      drainSoon();
+    } else
+      dispatchPending(ledger.taskDispatchForCommand(commandId)!, start).catch((error: unknown) =>
+        options.onError?.(error),
+      );
+    return { commandId };
   };
 
   const commitVoiceTurn = (

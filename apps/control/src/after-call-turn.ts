@@ -1,0 +1,37 @@
+import type { VoiceLocale } from "@overseer/protocol";
+import type { BookingCall } from "./booking-reader.ts";
+
+const LANGUAGES: Record<VoiceLocale, string> = { en: "English", "es-ES": "Spanish" };
+
+export type AfterCallTurn = Readonly<{
+  /** What was said on the call and is known of it, which holds the words of others. */
+  instruction: string;
+  /** What this turn is for, in the daemon's own words. */
+  note: string;
+}>;
+
+/** What the work of a call is asked once that is over: how the owner's calendar stands. */
+export const calendarTurn = ({
+  turns,
+  leftOpen,
+  locale,
+}: {
+  turns: BookingCall["turns"];
+  /** What the report leaves for the owner to check or decide. */
+  leftOpen?: string | undefined;
+  locale: VoiceLocale;
+}): AfterCallTurn => ({
+  instruction: [
+    "The call is over. All that was said on it:",
+    turns
+      .map(({ speaker, text }) => `${speaker === "assistant" ? "Assistant" : "Venue"}: ${text}`)
+      .join("\n"),
+    leftOpen && `Left open in the report: ${leftOpen}`,
+  ]
+    .filter(Boolean)
+    .join("\n\n"),
+  note: [
+    "The call is over and nobody is on the line any more. This last turn is for the owner's calendar. Look at the day in their connected calendar app. An appointment from this call that is missing there gets saved, and an entry that the call moved or cancelled is brought up to date, as you would have done on the call. If something about it is left open, the owner reads that in the report, and whether it goes into the calendar is up to you. Change nothing if the calendar cannot be read.",
+    `Then tell the owner in one sentence, in ${LANGUAGES[locale]}, how it stands in their calendar: it was there already, you saved it, with day and time, it could not be saved, or you could not find out.`,
+  ].join("\n\n"),
+});

@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import type { ErrandReview } from "@overseer/provider-openai";
 import { voiceTurnId, type EventEnvelope, type PhoneErrandMandate } from "@overseer/protocol";
+import type { AfterCallTurn } from "./after-call-turn.ts";
 import type { BookingCall, BookingReading } from "./booking-reader.ts";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
@@ -38,8 +39,13 @@ async function bookingCall(
     google?: (attempt: number) => Response | Promise<Response>;
     mandate?: PhoneErrandMandate;
     calendarSaveWaitMs?: number;
-    /** The phone line has no calendar of its own, so only a helper with another app could save. */
-    withoutCalendar?: true;
+    /**
+     * The phone line has no calendar of its own. This takes the last turn of the work, and tells
+     * whether it could begin.
+     */
+    lastTurn?: (turn: AfterCallTurn) => { commandId?: string } | undefined;
+    /** What the work of the call has said that nobody on it heard. */
+    said?: string;
   } = {},
 ) {
   const ledger = new Ledger(":memory:");
@@ -83,7 +89,22 @@ async function bookingCall(
       return options.reading ?? settled;
     },
     bookingCalendar: (_session, isAuthorized) =>
-      options.withoutCalendar ? undefined : calendar.bind(isAuthorized),
+      options.lastTurn ? undefined : calendar.bind(isAuthorized),
+    ...(options.lastTurn && {
+      callWork: {
+        askAfter: (_session, turn) => options.lastTurn!(turn),
+        intoReport: async (_session, _waitMs, save, lastLook) => {
+          const outcome = "unrecorded" as const;
+          const findings = [
+            ...(options.said ? [{ outcome, text: options.said }] : []),
+            ...(lastLook ? [{ outcome, text: `Told by ${lastLook}.`, isLastLook: true }] : []),
+          ];
+          const text = findings.map((finding) => finding.text).join("\n\n");
+          save(findings.length ? { text, findings, sources: [] } : undefined);
+        },
+        reported() {},
+      },
+    }),
     deliverOwnerChat: async ({ text }) => {
       messages.push(text);
       return { delivered: true, persisted: true, liveClients: 1, pushSent: false };
@@ -206,16 +227,53 @@ test("a booking is saved once when the call ends before the save", async () => {
   expect(call.sent).toHaveLength(1);
 });
 
-test("without a calendar of the line's own, the report says that it cannot tell", async () => {
-  const unseen = "- Calendar: I can't tell yet whether this is in your calendar.";
-  const call = await bookingCall({ withoutCalendar: true });
-  const message = await call.hangUp();
-  expect(message).toContain(unseen);
-  expect(message).not.toContain("No event was saved");
-  expect(call.sent).toHaveLength(0);
+test("without a calendar of the line's own, the work of the call gets a last turn for it", async () => {
+  const turns: AfterCallTurn[] = [];
+  const lastTurn = (turn: AfterCallTurn) => ({ commandId: `turn-${turns.push(turn)}` });
+  const call = await bookingCall({ lastTurn });
+  expect(await call.hangUp()).toEndWith("> Told by turn-1.");
+  expect(turns).toHaveLength(1);
+  expect(turns[0]!.instruction).toContain("Venue: Perfecto, queda reservada");
+  expect(turns[0]!.instruction).not.toContain("Left open");
 
-  const nothing = await bookingCall({ withoutCalendar: true, reading: { appointment: "none" } });
-  expect(await nothing.hangUp()).not.toContain("- Calendar:");
+  // She hears what may go beyond the owner's word, and decides about the entry herself.
+  const doubted = await bookingCall({ lastTurn, review: { ...confirmed, doubts: ["cost"] } });
+  expect(await doubted.hangUp()).toEndWith("> Told by turn-2.");
+  expect(turns[1]!.instruction).toContain("Left open in the report: Please check: a price");
+
+  // An earlier call had booked it, and now it is off.
+  const off = await bookingCall({
+    lastTurn,
+    review: { verdict: "declined", commitment: "none", evidence: 0 },
+    reading: { appointment: "none" },
+  });
+  off.ledger.phoneErrands.updateErrand(off.errandId, { commitmentLocked: true, updatedAt: now });
+  expect(await off.hangUp()).toEndWith("> Told by turn-3.");
+
+  // What the work said before that look may be out of date, so the look comes after it.
+  const earlier = await bookingCall({ lastTurn, said: "It is not in the calendar." });
+  const report = await earlier.hangUp();
+  expect(report).toEndWith("Told by turn-4.");
+  expect(report.split("Told by turn-4.")).toHaveLength(2);
+  expect(report).not.toContain("- Calendar:");
+});
+
+test("there is no last turn where nothing was booked, and the report claims nothing without one", async () => {
+  let asked = 0;
+  const none = await bookingCall({
+    lastTurn: () => void asked++,
+    reading: { appointment: "none" },
+  });
+  expect(await none.hangUp()).not.toContain("- Calendar:");
+  const cancelled = await bookingCall({ lastTurn: () => void asked++ });
+  cancelled.cancel();
+  expect(await cancelled.hangUp()).toContain("I can't tell yet");
+  expect(asked).toBe(0);
+
+  const taken = await bookingCall({ lastTurn: () => ({}) });
+  expect(await taken.hangUp()).toContain("I can't tell yet");
+  const withoutApp = await bookingCall({ lastTurn: () => undefined });
+  expect(await withoutApp.hangUp()).toContain(missing);
 });
 
 test("a save the hang-up interrupts is finished, not repeated", async () => {
