@@ -6,6 +6,8 @@ import { fastmailReadToolName } from "./fastmail-read.ts";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import { errandNotes } from "./live-context-briefing.ts";
 import { obsidianFindNotesToolName } from "./obsidian-read.ts";
+import { phoneContactsTool } from "./phone-contacts.ts";
+import { phoneTextsTool, WHAT_TEXTS_ARE } from "./phone-texts.ts";
 import { ambientKinds, pluginSources } from "./source-labels.ts";
 
 /** The tool that looks through each source. One that only counts or opens a known path does not. */
@@ -25,6 +27,8 @@ const OTHER_READERS: Readonly<Record<string, string>> = {
   [callCalendarTool.name]: "calendar shared with the call",
   read_phone_calendar: "calendar shared by phone",
   read_phone_location: "phone location",
+  [phoneTextsTool.name]: "text messages",
+  [phoneContactsTool.name]: "contacts",
   read_errand_lists: "errand lists",
   find_files: "files",
   find_vault_notes: "notes",
@@ -234,6 +238,8 @@ function withinReach({ tools, workerReads, usablePlugins, listsInNotes }: TurnSo
   return { ways, seen, hasUnknown };
 }
 
+export const NO_SMS =
+  "No paired phone shares its SMS yet, so what is there is unknown. The owner can allow it in the phone app’s settings.";
 const and = new Intl.ListFormat("en", { type: "conjunction" });
 const or = new Intl.ListFormat("en", { type: "disjunction" });
 
@@ -280,5 +286,7 @@ export function sourceFacts(turn: TurnSources): string | undefined {
     facts.push(
       `The request has no active connection to resume its tools for the ${and.format(elsewhere)}.`,
     );
+  if (tools.size) facts.push(WHAT_TEXTS_ARE);
+  if (tools.size && !tools.has(phoneTextsTool.name)) facts.push(NO_SMS);
   return facts.length ? facts.join(" ") : undefined;
 }
