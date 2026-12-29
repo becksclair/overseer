@@ -1644,3 +1644,37 @@ test("a failed reconnect cannot erase the earlier send of a goal call", async ()
   expect((await second.sse.nextEvent())?.event).toBe("connected");
   expect(await second.sse.nextEvent()).toBeNull();
 });
+
+async function unanswered(wakeDevice: PhoneLineControlBridgeOptions["wakeDevice"]) {
+  const { bridge } = makeBridge({ createCommandId: () => "cmd-again", wakeDevice });
+  const { sse } = await openStream(bridge);
+  expect((await sse.nextEvent())?.event).toBe("connected");
+  const placing = bridge.placeCall(PHONE_NUMBER);
+  expect(await readCommandEvent(sse)).toMatchObject({ type: "place_call" });
+  return { bridge, placing };
+}
+
+describe("a call the phone never answered", () => {
+  test("is tried again on a stream that came back before the wait for the answer ended", async () => {
+    const { bridge, placing } = await unanswered(() => new Promise(() => {}));
+    const { sse } = await openStream(bridge);
+    expect((await sse.nextEvent())?.event).toBe("connected");
+    expect(await readCommandEvent(sse)).toMatchObject({ commandId: "cmd-again" });
+    await callRoute(bridge, "/v1/phone-line/commands/ack", { body: ackBody("cmd-again") });
+    expect((await placing).ok).toBe(true);
+  });
+
+  test("is not tried again over a call that came in, and may have gone out", async () => {
+    const back = Promise.withResolvers<Awaited<ReturnType<typeof openStream>>>();
+    const { bridge, placing } = await unanswered(async () => {
+      bridge.recordCallState(callState({ state: "active", direction: "inbound" }), DEVICE_ID);
+      back.resolve(await openStream(bridge));
+    });
+    const rejected = expect(placing).rejects.toMatchObject({ code: "command_timeout", sent: true });
+    const { sse } = await back.promise;
+    await rejected;
+    bridge.close();
+    expect((await sse.nextEvent())?.event).toBe("connected");
+    expect(await sse.nextEvent()).toBeNull();
+  });
+});

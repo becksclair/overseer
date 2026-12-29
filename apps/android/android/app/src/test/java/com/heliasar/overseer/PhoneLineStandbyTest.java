@@ -2,12 +2,14 @@ package com.heliasar.overseer;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import java.io.File;
 import java.util.HashSet;
 import java.util.Set;
 import javax.xml.parsers.DocumentBuilderFactory;
+import org.json.JSONObject;
 import org.junit.Test;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
@@ -92,5 +94,20 @@ public class PhoneLineStandbyTest {
         assertFalse(PhoneLineRetry.isRefusal(403, ""));
         assertFalse(PhoneLineRetry.isRefusal(401, "{\"error\":\"unauthorized\"}"));
         assertFalse(PhoneLineRetry.isRefusal(503, REFUSAL));
+    }
+
+    @Test
+    public void aRingingPhoneTellsTheDaemonThatItIsBusy() {
+        PhoneLineCallController.CommandOutcome refusal =
+            PhoneLineCallController.refuseWhileRinging(PhoneLineCallState.STATE_RINGING);
+        JSONObject ack = PhoneLineDaemonTransport.buildControlAck("dial", "place_call", refusal);
+        assertFalse(ack.optBoolean("ok", true));
+        assertEquals("line_busy", ack.optString("code"));
+
+        assertNull(PhoneLineCallController.refuseWhileRinging(PhoneLineCallState.STATE_IDLE));
+        JSONObject other = PhoneLineDaemonTransport.buildControlAck(
+            "dial", "place_call", PhoneLineCallController.CommandOutcome.failure("No permission")
+        );
+        assertFalse(other.has("code"));
     }
 }

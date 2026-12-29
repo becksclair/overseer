@@ -1,5 +1,7 @@
 package com.heliasar.overseer;
 
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
@@ -48,6 +50,20 @@ public class PhoneLineStandbyServiceTest {
 
         line.applyRemoteDeviceRole(PhoneLineCallController.DEVICE_ROLE_DISABLED);
         until(() -> !standsBy());
+    }
+
+    /** Start it with {@code -e phoneLineRinging 1}, then {@code adb emu gsm call 5550100}. */
+    @Test
+    public void aRingingPhoneRefusesACallOfTheDaemonAsBusy() throws Exception {
+        assumeTrue("1".equals(InstrumentationRegistry.getArguments().getString("phoneLineRinging")));
+        shell("cmd role add-role-holder android.app.role.DIALER " + context.getPackageName());
+        PhoneLineCallController line = PhoneLineCallController.getInstance(context);
+        until(() -> PhoneLineCallState.STATE_RINGING.equals(line.currentCallState().state()));
+
+        PhoneLineCallController.CommandOutcome outcome = line.placeCall("+34960000000", false);
+        assertFalse(outcome.ok());
+        assertEquals(PhoneLineCallController.CommandOutcome.LINE_BUSY, outcome.code());
+        assertEquals(PhoneLineCallState.STATE_RINGING, line.currentCallState().state());
     }
 
     private boolean standsBy() {

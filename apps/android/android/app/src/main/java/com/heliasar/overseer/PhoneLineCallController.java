@@ -282,13 +282,20 @@ final class PhoneLineCallController {
         );
     }
 
-    record CommandOutcome(boolean ok, String callId, String error) {
+    record CommandOutcome(boolean ok, String callId, String error, String code) {
+        /** Another call has the phone. Nothing was dialed, and the daemon can ask again later. */
+        static final String LINE_BUSY = "line_busy";
+
         static CommandOutcome success(String callId) {
-            return new CommandOutcome(true, callId, null);
+            return new CommandOutcome(true, callId, null, null);
         }
 
         static CommandOutcome failure(String error) {
-            return new CommandOutcome(false, null, error);
+            return new CommandOutcome(false, null, error, null);
+        }
+
+        static CommandOutcome busy(String error) {
+            return new CommandOutcome(false, null, error, LINE_BUSY);
         }
     }
 
@@ -2287,6 +2294,13 @@ final class PhoneLineCallController {
         );
     }
 
+    /** An incoming call can be what brought the phone back to a daemon with a call to place. */
+    static CommandOutcome refuseWhileRinging(String lineState) {
+        return PhoneLineCallState.STATE_RINGING.equals(lineState)
+            ? CommandOutcome.busy("The phone is taking an incoming call")
+            : null;
+    }
+
     @SuppressLint("MissingPermission")
     CommandOutcome placeCall(String rawPhoneNumber, boolean manual) {
         boolean roleHeld = isDialerRoleHeld(appContext);
@@ -2316,9 +2330,9 @@ final class PhoneLineCallController {
             return placeCompanionOutboundCall(normalized);
         }
 
-        // An incoming call can be what brought the phone back to a daemon with a call to place.
-        if (!manual && PhoneLineCallState.STATE_RINGING.equals(stateTracker.snapshot().state())) {
-            return CommandOutcome.failure("The phone is taking an incoming call");
+        if (!manual) {
+            CommandOutcome refusal = refuseWhileRinging(stateTracker.snapshot().state());
+            if (refusal != null) return refusal;
         }
 
         // S9: Enforce outboundDialReady() on remote (non-manual) full_line dials while keeping
@@ -2401,10 +2415,10 @@ final class PhoneLineCallController {
             return CommandOutcome.failure(health.primaryFailureSummary());
         }
         if (companionGuard.hasActiveOrTakenOverCall()) {
-            return CommandOutcome.failure("An Overseer companion outbound call is already active or taken over");
+            return CommandOutcome.busy("An Overseer companion outbound call is already active or taken over");
         }
         if (isCellularCallLive()) {
-            return CommandOutcome.failure("Cannot place companion outbound call while another cellular call is active");
+            return CommandOutcome.busy("Cannot place companion outbound call while another cellular call is active");
         }
         String pairing = SecureCredentialPlugin.pairing(appContext);
         String observerError = ensureCompanionPreciseCallObserver(pairing);
@@ -2432,7 +2446,7 @@ final class PhoneLineCallController {
         String callId = "companion-" + companionCallSeq.incrementAndGet();
         long now = System.currentTimeMillis();
         if (!companionGuard.armOutboundCall(callId, normalizedE164, now)) {
-            return CommandOutcome.failure("Cannot place companion outbound call while a cellular call is active or taken over");
+            return CommandOutcome.busy("Cannot place companion outbound call while a cellular call is active or taken over");
         }
 
         boolean dialed = false;

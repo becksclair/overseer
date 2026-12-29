@@ -1279,20 +1279,26 @@ test("the caller can take a revised offer without starting a second call or inhe
   expect(f.hungUp).toEqual([]);
 });
 
-test("a queued call never sent to an offline phone leaves no possible booking", async () => {
+test("a queued call never sent to an offline phone stays due and leaves no possible booking", async () => {
   const f = setup();
   await f.dial(closed);
   const id = f.goals.waiting()[0]!;
   f.line.snapshot = () => ({ connected: false, deviceId: null, callState: null, updatedAt: null });
+  const place = f.line.placeCall;
   f.line.placeCall = async () => {
     throw new PhoneLineControlError("device_offline", "Disconnected", 503);
   };
   f.sim.now = new Date("2027-01-08T12:15:00Z");
+  const before = f.calls.getErrand(id)!;
   await f.calls.processScheduledWork();
-  expect(f.calls.getErrand(id)?.state).toBe("failed");
+  expect(f.calls.getErrand(id)).toEqual({ ...before, updatedAt: f.sim.now.toISOString() });
   expect(f.calls.pendingCalls()).toHaveLength(0);
-  expect(f.bookings.get(id)?.state).toBe("absent");
-  expect(f.read().evidence.at(-1)?.text).not.toContain("reservation may exist");
+  expect(f.bookings.get(id)?.state).toBe("working");
+  expect(f.read().evidence.at(-1)?.text ?? "").not.toContain("reservation may exist");
+
+  f.line.placeCall = place;
+  await f.calls.processScheduledWork();
+  expect(f.dials).toEqual([number]);
 });
 
 test("the phone bridge identifies and ends the withdrawn call when the dial ack omitted its id", async () => {

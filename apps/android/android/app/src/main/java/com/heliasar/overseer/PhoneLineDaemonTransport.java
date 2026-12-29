@@ -734,12 +734,13 @@ final class PhoneLineDaemonTransport {
 
     static JSONObject buildControlAck(String commandId, String type, PhoneLineCallController.CommandOutcome outcome) {
         JSONObject ack = buildAckJson(commandId, outcome.ok(), outcome.error(), null);
-        if ("place_call".equals(type) && outcome.ok() && outcome.callId() != null) {
-            try {
+        try {
+            if ("place_call".equals(type) && outcome.ok() && outcome.callId() != null) {
                 ack.put("callId", outcome.callId());
-            } catch (JSONException impossible) {
-                throw new IllegalStateException(impossible);
             }
+            if (outcome.code() != null) ack.put("code", outcome.code());
+        } catch (JSONException impossible) {
+            throw new IllegalStateException(impossible);
         }
         return ack;
     }

@@ -861,12 +861,19 @@ export class PhoneLineControlBridge {
     });
     const timeoutMs = options.timeoutMs ?? this.#defaultTimeoutFor(command);
 
-    if (options.beforeSend && !options.beforeSend())
-      throw new PhoneLineControlError("withdrawn", "Command no longer authorized.", 409);
-    // A call that rings is often what brought the phone back.
-    const call = waited ? this.currentCallState(subscriber.deviceId) : null;
-    if (call?.direction === "inbound" && this.isCellularCallInProgress(subscriber.deviceId))
-      throw new PhoneLineControlError("line_busy", "The phone is taking an incoming call.", 409);
+    // A call that rings is often what brought the phone back, and it goes first.
+    const assertLineFree = ({ deviceId }: Subscriber) => {
+      const isInbound = this.currentCallState(deviceId)?.direction === "inbound";
+      if (isInbound && this.isCellularCallInProgress(deviceId))
+        throw new PhoneLineControlError("line_busy", "The phone is taking an incoming call.", 409);
+    };
+    // The last question before a send. Once it is answered with yes, the command goes out.
+    const assertWanted = () => {
+      if (options.beforeSend && !options.beforeSend())
+        throw new PhoneLineControlError("withdrawn", "Command no longer authorized.", 409);
+    };
+    if (waited) assertLineFree(subscriber);
+    assertWanted();
     try {
       return await this.#sendAndAwaitAck(subscriber, command, timeoutMs);
     } catch (error) {
@@ -897,8 +904,10 @@ export class PhoneLineControlBridge {
           ? this.#subscribers.get(staleDeviceId)
           : undefined,
       );
-      if (!refreshed || (options.beforeSend && !options.beforeSend())) throw error;
+      if (!refreshed) throw error;
       try {
+        assertLineFree(refreshed);
+        assertWanted();
         return await this.#sendAndAwaitAck(refreshed, command, timeoutMs);
       } catch (retryError) {
         // A failed retry cannot undo a first send whose acknowledgment was lost.
@@ -1340,6 +1349,8 @@ export class PhoneLineControlBridge {
     find: () => Subscriber | undefined,
   ): Promise<Subscriber | undefined> {
     if (this.#closed || phones.length === 0) return Promise.resolve(undefined);
+    const connected = find();
+    if (connected) return Promise.resolve(connected);
     const waking = new Set([...this.#wakeWaiters].flatMap((waiter) => waiter.woken));
     const { promise, resolve } = Promise.withResolvers<Subscriber | undefined>();
     const waiter: WakeWaiter = {

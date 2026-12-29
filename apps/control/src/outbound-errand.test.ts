@@ -108,6 +108,13 @@ function registerCleanup(cleanup: Cleanup): void {
   cleanups.push(cleanup);
 }
 
+/** Waits until the phone behind this stream is told to place a call. */
+async function callPlaced(stream: Response) {
+  for await (const chunk of stream.body!)
+    if (new TextDecoder().decode(chunk).includes("place_call")) return;
+  throw new Error("No call went out.");
+}
+
 function makeSettings(overrides: Partial<PhoneLineSettingsRecord> = {}): PhoneLineSettingsRecord {
   return {
     revision: 1,
@@ -1536,13 +1543,55 @@ describe("missing-info escalation before and during calls", () => {
       }
       const stream = line.openCommandStream("companion");
       if (!answered) {
-        for await (const chunk of stream.body!)
-          if (new TextDecoder().decode(chunk).includes("place_call")) return;
-        throw new Error("The open question was not asked.");
+        await callPlaced(stream);
+        return;
       }
       await until(() => !waiting(), "the callback to be dropped");
       line.close();
       expect(await stream.text()).not.toContain("place_call");
+    },
+  );
+
+  test.each([false, true])(
+    "a callback kept back by an incoming call goes out after it, only the phone knew: %s",
+    async (onlyThePhoneKnew) => {
+      const line = new PhoneLineControlBridge({
+        fullLineDeviceId: "line",
+        outboundCompanionDeviceId: "companion",
+        keepaliveIntervalMs: 0,
+        createCommandId: () => "dial",
+      });
+      registerCleanup(() => line.close());
+      const orch = createOrchestrator({
+        getPhoneLineSettings: () => makeSettings({ defaultOutboundDeviceRole: "full_line" }),
+        phoneLineControl: line,
+      });
+      activateErrandForEscalation(orch, "venue");
+      line.openCommandStream("companion");
+      line.recordCallState(callState({ state: "active", direction: "outbound" }), "line");
+      await orch.handleOwnerEscalation(makeEscalation({ sessionId: "venue" }));
+      line.recordCallState(callState({ state: "ended", direction: "outbound" }), "line");
+      const waiting = () => orch.pendingCalls().some(({ kind }) => kind === "owner_callback");
+      await until(waiting, "the callback to wait for the line");
+
+      const incoming = callState({ callId: "in", state: "ringing", direction: "inbound" });
+      if (onlyThePhoneKnew) {
+        await callPlaced(line.openCommandStream("line"));
+        line.recordCommandAck(
+          { commandId: "dial", ok: false, code: "line_busy", timestamp: incoming.timestamp },
+          { kind: "admin" },
+        );
+      } else {
+        line.recordCallState(incoming, "line");
+        line.openCommandStream("line");
+      }
+      await until(() => !waiting(), "the incoming call to go first");
+      expect(orch.queuedOwnerCallbacks()).toHaveLength(1);
+
+      const again = line.openCommandStream("line");
+      line.recordCallState({ ...incoming, state: "ended" }, "line");
+      await callPlaced(again);
+      expect(orch.queuedOwnerCallbacks()).toHaveLength(0);
     },
   );
 
