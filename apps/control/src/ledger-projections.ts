@@ -93,6 +93,26 @@ export function pendingTaskRequest(
   return null;
 }
 
+/** The answer to a request of the operator. One that it refused is none. */
+export const answerTo = (
+  database: Database,
+  sessionId: string,
+  taskId: string,
+  requestId: string,
+) =>
+  database
+    .query<{ command_id: string }, [string, string, string]>(`
+      SELECT command_id FROM operator_actions
+      WHERE session_id = ? AND task_id = ? AND request_id = ? AND state != 'failed' LIMIT 1
+    `)
+    .get(sessionId, taskId, requestId);
+
+/** The question or approval a task still waits on. */
+export function openTaskRequest(database: Database, sessionId: string, taskId: string) {
+  const request = pendingTaskRequest(database, sessionId, taskId);
+  return request && !answerTo(database, sessionId, taskId, request.requestId) ? request : null;
+}
+
 const CHAT_MESSAGE_EVENT_TYPES = [
   "UserTurnFinal",
   "AssistantTurnFinal",

@@ -270,6 +270,7 @@ export type OutboundCallBrief = Readonly<{
   mandate?: PhoneErrandMandate;
   planDigest?: string;
   originatingGeneration?: number;
+  originatingTaskId?: string;
   rehearsal?: true;
   errandId: string;
   goal: string;
@@ -1614,6 +1615,7 @@ function briefToSnapshot(
   return {
     ...(brief.rehearsal && { rehearsal: true }),
     originatingGeneration: brief.originatingGeneration,
+    originatingTaskId: brief.originatingTaskId,
     mandate: brief.mandate,
     planDigest: brief.planDigest,
     goal: truncateChars(brief.goal, 600),
@@ -3962,6 +3964,8 @@ export class OutboundErrandOrchestrator {
       claim?: (call: { errandId: string; phoneNumber: string }) => string | undefined;
       /** Told whom the call goes to before that, and may wait for the owner. Returns the same. */
       confirm?: (brief: OutboundCallBrief) => Promise<string | undefined>;
+      /** The request that it is placed for. */
+      taskId?: string | undefined;
       rehearsal?: { onDispatch: () => void };
     },
   ): Promise<
@@ -4472,6 +4476,7 @@ export class OutboundErrandOrchestrator {
     const briefBase: Omit<OutboundCallBrief, "renderedPrompt"> = {
       errandId,
       originatingGeneration,
+      ...(options?.taskId && { originatingTaskId: options.taskId }),
       mandate,
       planDigest: scope.digest,
       ...(options?.rehearsal && { rehearsal: true }),
@@ -6333,6 +6338,7 @@ export class OutboundErrandOrchestrator {
    */
   bindOwnerTool(input: {
     sessionId: string;
+    taskId?: string;
     isCurrent: () => boolean;
     getPolicyContext: () => ExternalPhonePolicyContext;
     /** How far the request has come. A follow-up of Overseer's own may repeat a call it placed. */
@@ -6398,6 +6404,7 @@ export class OutboundErrandOrchestrator {
         };
 
         const result = await this.executeOutboundErrand(input.sessionId, errand, signal, {
+          taskId: input.taskId,
           canCommit: () => current() && isOwnerAuthorized(),
           async confirm(brief) {
             if (!isOwnerSilent) return;
@@ -8452,6 +8459,7 @@ export function isOwnerOnlyOutboundErrandTool(toolName: string): boolean {
 
 export type OutboundErrandToolBindingFactory = (input: {
   sessionId: string;
+  taskId?: string;
   isCurrent: () => boolean;
   getPolicyContext: () => ExternalPhonePolicyContext;
   progress?: () => RequestProgress;

@@ -20,6 +20,7 @@ import { addDiagnosticSink } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall, resetCommand } from "./runtime-fixture.ts";
+import type { Heard } from "./heard-on-call.ts";
 import { type EndedWork, type MayWrite, OwnPosts } from "./own-posts.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { everyCommit } from "./test-support.ts";
@@ -57,6 +58,9 @@ const writes =
   (message: string, more: object = {}): Step =>
   (request) => ["write_to_owner", { message, covers: given(request), ...more }];
 
+/** What she says on a call that tells them what came of it, whatever the call itself makes of it. */
+const TELLS = "So, there it is, and now you know all of it.";
+
 /** The owner asked for something on the Mac, whose worker is still at it when they leave. */
 async function asked(
   options:
@@ -68,7 +72,7 @@ async function asked(
   const work = await startTypedWork(
     (ledger) => ({
       openAiRealtime: new FakePhoneRealtime(),
-      judgeJob: async () => ({ told: false, stands: "done" }),
+      judgeJob: async ({ said }) => ({ told: said.includes(TELLS), stands: "done" }),
       jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0 },
       ...(typeof options === "function" ? options(ledger) : options),
     }),
@@ -913,7 +917,7 @@ async function codingJob(
         (reply) => {
           answers.push(reply);
           if (loseReply) {
-            state = { status: "running", running: true, runId: "run" };
+            state = { status: "running", running: true, runId: "run", questions: [] };
             throw new T3McpError("Reply lost", "ambiguous");
           }
         },
@@ -1140,6 +1144,19 @@ class Speaking extends FakePhoneRealtime {
   }
 }
 
+/** Said on the call on the phone, one after the other. */
+const saysOnPhone =
+  ({ runtime }: Awaited<ReturnType<typeof asked>>["work"], startMs = 0) =>
+  (text: string, role: "assistant" | "user" = "assistant") =>
+    runtime.recordVoiceTurn({
+      voiceSessionId: "pocket",
+      providerSessionId: "rtc_pocket",
+      role,
+      text,
+      startMs: (startMs += 1_000),
+      sources: [],
+    });
+
 /** A worker of the Mac finishes while the owner is on a call on the phone. */
 async function calling(patience = 60_000) {
   const line = new Speaking();
@@ -1152,6 +1169,7 @@ async function calling(patience = 60_000) {
   return {
     ...at,
     line,
+    says: saysOnPhone(work),
     ends: () => at.finish(),
     isGiven: () => until(() => line.nudges.length > 0),
     hangUp: () =>
@@ -1206,7 +1224,7 @@ describe("during a call on another device", () => {
   });
 
   test("she tells them there, and nothing more comes once they have heard it", async () => {
-    const { line, ends, isGiven, hangUp, posts, items, open, turns } = await calling();
+    const { line, says, ends, isGiven, hangUp, posts, items, open, turns } = await calling();
     ends();
     await isGiven();
     expect(line.nudges).toMatchObject([
@@ -1219,12 +1237,34 @@ describe("during a call on another device", () => {
     expect(line.followed[0]!.isPending!()).toBeTrue();
     // That she was given it does not say that they heard it.
     expect(open()).toHaveLength(1);
+    says(TELLS);
     line.followed[0]!.onTold!();
-    expect(open()).toEqual([]);
+    // She does not tell it again, and nothing is settled before the call is over.
     expect(line.followed[0]!.isPending!()).toBeFalse();
+    await quiet();
+    expect(open()).toHaveLength(1);
     await hangUp();
+    await until(() => open().length === 0);
     await quiet();
     expect([posts(), items(), turns(), line.nudges.length]).toEqual([[], [], [], 1]);
+  });
+
+  test.each([
+    ["hung up right after it", undefined],
+    ["said goodbye after it", "I have to go. Bye"],
+  ])("it is not let go if the call only took it for told, and they %s", async (_, goodbye) => {
+    const { line, says, ends, isGiven, hangUp, items, open, turns } = await calling();
+    ends();
+    await isGiven();
+    line.pause();
+    says("The bakery, right. One sec.");
+    line.followed[0]!.onTold!();
+    if (goodbye) says(goodbye, "user");
+    await hangUp();
+    await until(() => open().length === 0);
+    // The call can have been right, so it waits for them there and alerts nobody.
+    expect(items()).toMatchObject([{ state: "unread", priority: "normal" }]);
+    expect(turns()).toEqual([]);
   });
 
   test("she writes after it if they did not hear it, and knows that she had it to say", async () => {
@@ -1354,13 +1394,18 @@ describe("during a call on another device", () => {
       const { work, ends, item, open, turns, posts } = await codingJob({ openAiRealtime: line });
       if (!enabled) await turnOff(work);
       const pocket = await work.owner("pocket", "phone");
-      await openCall(work.runtime, "pocket", pocket.socket.epoch);
+      const connectionEpoch = pocket.socket.epoch;
+      await openCall(work.runtime, "pocket", connectionEpoch);
       await ends();
       await until(() => line.nudges.length > 0 || item()?.priority === "high");
       expect(line.nudges).toHaveLength(1);
       expect(line.pause()).toMatch(/^Have the parser fixed: .*Two tests were wrong\./su);
       expect(item()).toMatchObject({ state: "unread", priority: "normal" });
+      saysOnPhone(work)(TELLS);
       line.followed[0]!.onTold!();
+      expect(item()).toMatchObject({ state: "unread", priority: "normal" });
+      await openAiCall(work.runtime, "DELETE", { sessionId: "pocket", connectionEpoch });
+      await until(() => item()?.state === "read" || item()?.priority === "high");
       expect(item()).toMatchObject({ state: "read" });
       expect(open().filter(({ task_id: id }) => id.startsWith("item:"))).toEqual([]);
       expect([turns(), posts()]).toEqual([[], []]);
@@ -2125,7 +2170,13 @@ function alone(isHeld = false, opens = true) {
   const posted: string[] = [];
   let may: MayWrite = "yes";
   /** Whether a call takes what it is asked to tell, and how it says that they heard it. */
-  const onCall = { isGiven: false, heard: () => {} };
+  const onCall = {
+    isGiven: false,
+    heard: () => {},
+    /** What is read of it once that call is over, and whether it still goes on. */
+    read: { standing: "heard", asksThem: false } as Heard,
+    isUp: false,
+  };
   let turn: { commandId: string; context: OperatorDispatchContext } | undefined;
   const aborted: string[] = [];
   const operator = {
@@ -2161,11 +2212,12 @@ function alone(isHeld = false, opens = true) {
       return () => {};
     },
     recheck() {},
-    tellCall(_work, hasIt, heard) {
-      onCall.heard = heard;
+    tellCall(_work, hasIt, found) {
+      onCall.heard = () => found("phone");
       if (onCall.isGiven) hasIt();
       return onCall.isGiven;
     },
+    readHeard: () => (onCall.isUp ? undefined : Promise.resolve(onCall.read)),
     whenFree,
     onAbort() {},
     stopWaitMs: 0,
@@ -2391,8 +2443,12 @@ describe("one turn, without a daemon", () => {
     // She has it to say there, however long that takes.
     await clock.pass(3 * TWO_MINUTES);
     expect(settled).toEqual([]);
+    onCall.isUp = true;
     onCall.heard();
-    expect(settled).toEqual(["told"]);
+    // Their goodbye can have come before it, so it is read once the call is over.
+    await clock.pass(3 * TWO_MINUTES);
+    expect(settled).toEqual([]);
+    onCall.isUp = false;
     mayWrite("yes");
     hold(false);
     await clock.pass(TWO_MINUTES);
@@ -2416,9 +2472,25 @@ describe("one turn, without a daemon", () => {
     expect(read([]).text).toContain("Whether they heard it there is not known");
     // The verdict on her last words can come this late, and then she is not to repeat it.
     onCall.heard();
+    await clock.until(() => settled.length > 0);
     expect(settled).toEqual(["told"]);
     expect(read([])).toBeUndefined();
     posts.close();
+  });
+
+  test("is not told again if it was offered once more during the call that found it told", async () => {
+    using clock = stoppedClock();
+    const { ends, mayWrite, hold, onCall, settled, turn } = alone();
+    mayWrite("wait");
+    Object.assign(onCall, { isGiven: true, isUp: true });
+    ends();
+    onCall.heard();
+    ends();
+    onCall.isUp = false;
+    mayWrite("yes");
+    hold(false);
+    await clock.until(() => settled.length > 0);
+    expect([settled, turn()]).toEqual([["told"], undefined]);
   });
 
   test("stays untold if they heard on a call what has changed since", async () => {
@@ -2433,8 +2505,38 @@ describe("one turn, without a daemon", () => {
     await clock.pass(1);
     expect(settled).toEqual([]);
     onCall.heard();
+    await clock.until(() => settled.length > 0);
     expect(settled).toEqual(["told"]);
   });
+
+  test.each([
+    ["is left quietly if they may have heard it", {}, {}, ["inbox"]],
+    ["is hers to write if it asks them something", { asksThem: true }, {}, []],
+    [
+      "is hers to write if they had approved it",
+      {},
+      { approved: { isDone: true, mayHaveRead: () => false } },
+      [],
+    ],
+    ["is hers to write if they have not heard it", { standing: "open" }, {}, []],
+  ] as [string, Partial<Heard>, Partial<EndedWork>, string[]][])(
+    "what a call found told %s",
+    async (_, read, work, expected) => {
+      using clock = stoppedClock();
+      const { posts, ends, mayWrite, hold, onCall, settled, turn } = alone();
+      mayWrite("wait");
+      onCall.isGiven = true;
+      onCall.read = { standing: "unsure", asksThem: false, ...read };
+      ends("mac", "At nine.", work);
+      onCall.heard();
+      mayWrite("yes");
+      await clock.pass(1);
+      hold(false);
+      await clock.pass(1);
+      expect([settled, turn() !== undefined]).toEqual([expected, expected.length === 0]);
+      posts.close();
+    },
+  );
 
   test("stays hers to say on a call while a card waits, but not without a call", async () => {
     const { posts, ends, mayWrite, onCall, settled } = alone();

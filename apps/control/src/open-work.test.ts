@@ -344,6 +344,17 @@ describe("what is open for the owner", () => {
       expect(c.works()).toMatchObject([{ what: REQUEST, state: "stopping" }]);
       resolve();
       await cancelled;
+      // Until the call is told so, as no result of it will come.
+      await until(() => c.works().length === 0);
+      c.ledger.database.run("UPDATE delegations SET callback_state = 'eligible'");
+      expect(c.works()).toMatchObject([{ what: REQUEST, state: "cancelled" }]);
+      // Broken off by Overseer, it still gives a reason, and what was finished.
+      c.ledger.database.run(
+        `UPDATE session_events
+         SET envelope_json = json_set(envelope_json, '$.payload.reason', 'The Brain went away.')
+         WHERE event_type = 'TaskCancelled'`,
+      );
+      expect(c.works()).toMatchObject([{ what: REQUEST, state: "ended" }]);
     } finally {
       resolve();
       await c.close();

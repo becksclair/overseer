@@ -49,7 +49,9 @@ async function call(
     timing: { missedDelegationMs: 5, answeredHerselfMs: 2 ** 30, ...timing },
     workingNudges: "off",
     classify: async ({ dialogue }) => (dialogue.at(-1)!.text === QUESTION ? "delegate" : "none"),
-    judgeHeard: async () => {
+    judgeHeard: async ({ isReplyDue }) => {
+      // Whether they are leaving is read at every turn, and here they never are.
+      if (isReplyDue) return { verdicts: [], mayBegin: false };
       const { promise, resolve } = Promise.withResolvers<"awaited">();
       if (isDecided) resolve("awaited");
       else waiting.push(resolve);

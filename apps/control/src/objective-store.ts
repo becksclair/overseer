@@ -58,6 +58,7 @@ import {
   tableExists,
 } from "./main-conversation.ts";
 import { fingerprint } from "./portable-mcp-target.ts";
+import { noteWork } from "./requests.ts";
 import { recordedSources } from "./source-labels.ts";
 import { upcomingSlots } from "./reminders.ts";
 import {
@@ -528,8 +529,11 @@ export class ObjectiveStore {
         updatedAt: now,
         updatedBy: author.by,
       };
-      const objective = this.#apply(blank, { until, ...changes }, author, now);
-      return { objective: this.#save(withoutTellingIds(objective)) };
+      const objective = this.#save(
+        withoutTellingIds(this.#apply(blank, { until, ...changes }, author, now)),
+      );
+      noteWork(this.#database, { kind: "objective", id });
+      return { objective };
     });
   }
 

@@ -335,7 +335,7 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   its connection. What became of a standing rule or a reminder is also kept with the job until
   they have heard it, and is told [after the call](#after-the-call) if nobody did. Once Kate has
   probably said it, neither that nor the part of her answer that says the same comes back to her during
-  the call. If it is still open as they leave, it is hers to say then.
+  the call.
 - **Asked for on another device.** If such a request ends during a call, typed or said on a call that
   is over, Kate gets it silently and once: the request, the device, and its answer or why it failed.
   It is only for her to know, and corrects what the call had as still open. Of something private she
@@ -379,7 +379,7 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   - A turn is offered again if the reading failed, came too late or was unsure of it. So are the
     words that they were only finishing, and on a new connection every turn that it still shows. A
     doubt about a turn lasts until a later reading clears it. While there is one, she reads once that
-    they may have heard it, and no cue follows until they leave. A turn of hers that they spoke over
+    they may have heard it, and no cue follows until it is cleared. A turn of hers that they spoke over
     leaves such a doubt and does not close the part. That is kept with the turn, so it holds on a new connection
     too. Less than half a second over hers does not count, since it is a sound of listening or the
     edge of a turn.
@@ -391,7 +391,7 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     `intent.ts`), however small it looks beside a message or an order. It is asked about in a request
     of its own, like a waiting card: whether she has told them, in whatever words, that it holds from
     now on or no longer does. That she ordered what fits the rule, or promised to see to it, does not
-    tell them. Until she has said it, it counts as open news, also as they leave.
+    tell them. Until she has said it, it counts as open news.
   - Each part has a note of its own, with what was asked for.
   - She reads whether they asked for it and still want to know. She also reads that it came after her
     last words, as long as she has not spoken since. Until then nothing counts as perhaps told, and
@@ -435,18 +435,39 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     three times each, she passed on a friend's message in 14 of 33 when only the last result was the
     cue or the cue pointed to the notes, and in 27 of 33 with this one. What they may have heard, or
     what only says that something was done, is in the cue only if nothing else is open.
-  - If they end the call with these words, there is no later reply. So all that is open is given to
-    her to say then, however few notes she has read of it, with one cue. To hear something twice costs
-    them less than never to hear it. So that goes also for what she has perhaps or probably told, if
-    they would miss it (`missed` of at least a half) and it was not brought up before. She reads that
-    they may not have heard it, ahead of other results that are surely open. What is surely open is hers to say then
-    also if she passed it over when it was brought up, except word that something was done. It is hers
-    to say at a goodbye once. Whether they leave is also asked in the
-    pause that ends each of their turns while such a part is open, and changes nothing if they stay.
-    Thanks and a goodbye sound as if they needed nothing more. So these words either surely settle a
-    result or count for nothing. The cue goes out with the verdict, since her goodbye follows at once,
-    or as soon as their voice has stopped if the verdict was faster. If she has begun her goodbye by
-    then, she is not interrupted, and what is open is left to the chat.
+  - If they end the call with these words, a result is no longer hers to say. It waits in the app, and
+    read out at the door it keeps them on the line. She reads no note of it at their goodbye either,
+    and the pause after it is not filled with one. Two things are still given to her to say then,
+    with one cue: that a card waits for their tap (`needsTap`), since nothing moves before that, and
+    what they asked her and she took on herself, since nothing else brings it back. To hear of these
+    twice costs them less than never to hear of them. So that goes also for one that she has perhaps
+    or probably told, if they would miss it (`missed` of at least a half) and it was not brought up
+    before. She reads that they may not have heard it, ahead of others that are surely open. One that
+    is surely open is hers to say then also if she passed it over when it was brought up. It is hers
+    to say at a goodbye once. Whether they leave is asked in the pause that ends each of their turns,
+    also if nothing is open, since news can come at any time after it. It changes nothing if they
+    stay: what was held back is hers to add to her next reply. Her replies never wait for the answer.
+    Words that may be dictated while Computer Use is on are not read for it: the router judges there
+    whether they want to hang up. Somebody who asks for
+    something and wants to go once they have heard it is not leaving yet. Thanks and a goodbye sound as if they needed nothing more. So these words
+    either surely settle a result or count for nothing. The cue goes out with the verdict, since her
+    goodbye follows at once, or as soon as their voice has stopped if the verdict was faster. If she
+    has begun her goodbye by then, she is not interrupted.
+  - Until they speak again, the same holds for what comes after the goodbye (`isLeaving`), and once the
+    end of the call is due, however it was asked for. A result that comes then closes its hand-off with
+    a line that asks for no reply. She is not given its words, and it stays open: if they go on after
+    all, she reads it before she answers, and otherwise it waits in the app. No silence is broken for
+    an older one, and she says nothing of how running work stands, though she may still hum. A
+    question that holds up the work, a card that waits for their tap and what she took on herself are
+    still told. So is the result that the end of the call itself waits for.
+  - News that nobody asked for on the call is held back in the same way. An update that she is to say
+    in a pause (`enqueueIdleNudge`) is refused, as in standby, so it is the app's from the start. One
+    that waited for a pause already is reported with `onDropped`, not `onSent`, once the call has been
+    quiet, and she says it only if they stay and its `content` still has words. It also waits for a
+    reading that is still under way. A silent update (`noteWatch`) stays `waiting` for `reachOf`,
+    and goes out as they speak again. What Overseer enforces (`standing`) goes out as ever. If nobody
+    can read their words, all of this is as if they had said no goodbye. A goodbye outlasts a dropped
+    connection.
   - While other work runs, she gets a cue after a pause: a sound first, and later how the work stands.
     That names the workers that still run for the request, because she can have read that another one
     found nothing. One that filed its result or waits on a card is left out. Names she may not have,
@@ -586,7 +607,8 @@ the quote is found in what was said. It first names what the quote by itself lea
 a promise to look does not count for what was found. It reads all of it twice. A part closes only if both
 readings agree that it was told. If they differ on all that is open, that waits in the inbox and alerts
 no device. A failure, a question that needs an answer, what came of an approval, and a standing rule or
-a reminder that the job saved, changed or removed always alert.
+a reminder that the job saved, changed or removed always alert, unless the only words that told it
+came after the owner's goodbye.
 One that asks them something is settled once they have answered it, and what else that part says only
 if they heard it. Whatever is unknown, unsure or missing from the verdict stays open, as an alert too many costs
 less than lost news. If a part cannot be understood by itself, the one before it comes with it. What is open is kept in one place, and all
@@ -594,10 +616,20 @@ that tells the owner of it reads that: the alert, Kate as she writes, a later ca
 what they were told in the chat since, which can settle more of it. What was left for the voice counts
 as a part of its own. So does each standing rule and each reminder that the job saved, changed or
 removed, from the records and not from the answer: it is told unless she said so on a call, or the answer
-that they have read or are about to get says it. Words of hers that they talked over do not count for it. Seeing the chat alone does not settle it, and it is let
+that they have read or are about to get says it. What is left out of that answer does not count, so a
+reminder and the sentence that confirms it cannot both go. Words of hers that they talked over count only if
+what they said next shows that they took them in, such as thanks for it. The judge has to quote both. That
+holds as well if she said another part of it clearly.
+If nothing shows it, but her words tell the news in full, they have perhaps heard it, so it stays unread
+without an alert. That holds for all news alike, also for the answer itself and what a worker found, as
+every reading of a call gets its words from one place (`#judgeTalk`). A second question finds that out, with nothing in it about who talked over whom. The judge also gets the local
+time at which they asked. So "at half past six" tells of a reminder if it is the same moment as the one
+that was saved, and not if that is on another day. Seeing the chat alone does not settle it, and it is let
 go once it no longer stands like that, as when a reminder has come up. The records are read again right
 before it is told. Only what Overseer keeps itself is told like this. What a plugin saved, such as a
-calendar entry or a note, is told by the answer. The judge also says whether the result asks the owner something. It is not asked about a
+calendar entry or a note, is told by the answer. On a call, a laugh, a "hmm" or a remark can be taken for a job. If the result only answers in kind, such
+as "😊", it is no news and settled. A short answer to something that they asked, such as "Yes, at eight",
+is news like any other. The judge also says whether the result asks the owner something. It is not asked about a
 job that the owner cancelled or saw, or about a failure if nothing was said on a call since. Whatever they were not told becomes one `job_result` item in
 the phone inbox. `CardAlerts` brings it to the device they are at, as it does with a card: the Mac
 or iPad in use at once, and the companion phone if the item is still unread 20 seconds later, or if
@@ -611,8 +643,71 @@ seconds after the start, when the devices have said whether the owner is at them
 already shown. The phone is woken once for all of them. "Delivered" is recorded for
 each device, and only when it confirms that it posted the notification. If the judge fails, the owner is alerted.
 
+After a Reset no model reads the job or the call. That is checked before each question and after each
+answer. The result then goes to the inbox as it was written.
+
+What the conversation does not show, such as a worker's report, is kept whole. If it is too long for one
+item, it goes on in the next, numbered in the title, and only the first one alerts.
+
 A worker that waits for the owner's answer to a card can wait for days. It holds back neither the
 answer to the job nor what the others found. What comes of it later is told by itself.
+
+**Who decides that they heard it.** One place does, `readHeard` in `apps/control/src/heard-on-call.ts`,
+for the answer, what a worker found, a rule or a reminder, what came of a watched thread, and work that
+a call on another device was told of. What the call finds about it while it goes on is only a hint: it
+keeps her from saying it twice, and never settles anything. The words are read after the call all the
+same, also if nobody spoke after the call found it told. It lets news go only if a whole reading that
+still holds finds in her words that she told them before they took their leave.
+What came of an approval can only have been told since it was known. What a worker found can only have
+been told in turns that began after it came in, also if they approved something in that job. She can have
+said the same words earlier, about what another worker found.
+Whatever else happens, the news stays as it was written. If something speaks for it that they heard it,
+it stays unread and alerts no device: only one of two readings found it told, the call itself found it
+told and the reading after the call cannot confirm that, she told it after their goodbye, or nobody
+could read whether there was one. A failure, a question and what came of an approval alert them all the
+same. News that nothing shows them to have heard alerts them as described
+above, also if the judge failed or broke off. If a Reset comes in between, everything found out until
+then is dropped and the check starts over without a model.
+
+What the news asks them is read as well, also where the call itself found it told. If they approved
+something for the work, she is still asked to write to them about it. A new source of news has to go through the
+same place, and a row in the table "news from any source" in `job-alerts.test.ts` puts it through every
+such ending. `news-settled.test.ts` lists every place that settles or removes what is owed, or marks it as
+read, with why it may. It fails when another is added.
+
+**What the entry keeps.** A job answers each thing as soon as it has it, and its result holds all of
+these answers in the order in which they came. So "I'm still looking for Nora's message" stands there
+next to that message, and "you have no reminders" next to the one that was set since. Once the call is
+over, a judge reads what is open sentence by sentence (`EntryJudges.lines`), with the records of the
+rules and reminders as they stand now and what both of them said since the owner asked, in order. A sentence goes if
+
+- a later sentence or a record says what came of the same thing. It has to name which, and one that
+  was written before it does not count.
+- they took that request back, or answered what the sentence asks them. It has to name the turn that
+  says so, and only turns of the owner can be named. The answer to a question that they dropped goes with it. News
+  that they never heard of does not, such as that somebody waits for their decision: "never mind" can be
+  said before anybody told them.
+
+A courtesy goes if nothing else is left beside it. The records hold the reminders that were set since
+the job began as well, because work that came later can have moved one.
+
+It reads three times. Two readings have to agree, and on the same reason. If one of them finds that the
+owner cannot have known of it, they cannot have taken it back either, and the sentence stays. Any other doubt or an error keeps the sentence. If the job
+ended while she was still at something, that sentence stays, with a note that nothing more comes of it
+by itself. The conversation keeps every reply as it was written, and "Show in conversation" on the
+entry leads there. What a background worker found is not in the conversation, so it loses no sentence.
+If none of it holds, as when they dropped that request, it is left out as a whole and stays in the
+inbox as an entry that is already read and alerts nobody.
+
+**What she says after their goodbye.** A second question (`EntryJudges.farewell`) finds the turn in
+which the owner took their leave. What only her words after that turn tell stays in the inbox and alerts
+no device, because they may not have waited for it. That includes a rule or a reminder, and a background
+worker's result that the call itself found told. The goodbye is looked for in the whole call, over all
+its connections, also if the news came in only after it. Each call is read by itself, so a later one
+that ends without a goodbye takes nothing from an earlier one. If nobody can say when they left a
+call, nothing that was said on it counts. The turns are read in the order in which they were spoken,
+because the record can have a goodbye only after what she said to it. What came of an approval always alerts. In 16 recorded and made-up endings,
+read 6 times each, the turn was found every time.
 
 What the owner asks as they hang up is still judged and acted on, also if the provider ends the call
 before the app reports the hang-up. If it may not have worked, or if it needed the screen, they get
@@ -641,7 +736,11 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   Her only tool is `write_to_owner`. A waiting coding question has its own receipt. She can
   answer it directly through this tool from what she knows or ask the owner in chat with an
   alert. A question that leaves the thread’s pending list closes even if the answer’s receipt
-  was lost. The job still reports how it ends. For other outcomes she writes a message and names
+  was lost. That its run ended closes nothing: the thread is read until T3 no longer lists the
+  question or the owner has the job stopped. A question of the same run that T3 lists only in the
+  meantime is saved as well. If T3 does not say which are pending, what is open stays open, and the
+  thread is read again, also after a restart, until T3 gives a whole list. The end of the run does not
+  wait for that and is told once. The job still reports how it ends. For other outcomes she writes a message and names
   the work it covers, says that the owner knows something already, or leaves it in the inbox. If she thinks they already know, the
   result still stays unread in the inbox without an alert, just as when she decides it needs no
   message. Only ordinary news can wait there like that because she finds it not worth a message. A

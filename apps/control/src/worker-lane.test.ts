@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +15,7 @@ import {
 import { z } from "zod";
 import { refreshScopedPointers } from "./context-pointer-sources.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
+import { itemAlert } from "./job-alerts.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 import {
@@ -36,6 +37,7 @@ import { finishGoalCodingCheck } from "./coding-starts.ts";
 import { codingThreadOf, codingEnd, dropPendingSend } from "./worker-jobs.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
 import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
+import { listMissing } from "./requests.ts";
 import { codingTask } from "./purchase.ts";
 
 const operatorBinding = (threadGeneration: number) =>
@@ -147,6 +149,7 @@ function fixture() {
         status: state.running ? "running" : state.endedAs,
         running: state.running,
         latest: "Working on it",
+        questions: [],
         ...(state.run > 0 && { runId: `run-${state.run}` }),
       };
     }),
@@ -382,6 +385,7 @@ test("a job runs under its own ids and a stale generation cannot reach it", asyn
       status: "running",
       running: true,
       latest: "Working on it",
+      questions: [],
       job: "open",
     },
   });
@@ -559,10 +563,11 @@ test.each(["elsewhere", "lost reply", "already gone"])(
     let pending = [question, next];
     let replies = 0;
     const lane = await local.lane(local.ledger, {
-      read: async () =>
-        pending.length
-          ? { status: "waiting", running: true, questions: pending }
-          : { status: "running", running: true },
+      read: async () => ({
+        status: pending.length ? "waiting" : "running",
+        running: true,
+        questions: pending,
+      }),
       answer: async () => {
         replies++;
         pending = [next];
@@ -591,6 +596,129 @@ test.each(["elsewhere", "lost reply", "already gone"])(
     pending = [];
     await lane.start();
     expect(items().map((i) => i.state)).toEqual(["read", "read"]);
+  },
+);
+
+describe.each(["completed", "failed", "interrupted"])(
+  "a question of a run that is %s",
+  (status) => {
+    const color = { requestId: "req", prompt: "Which color?" };
+    const size = { requestId: "next", prompt: "Which size?" };
+    /** Without questions T3 does not say which are pending. */
+    type Questions = CodingWorkerState["questions"];
+    async function asked({ before = [], atEnd }: { before?: Questions; atEnd?: Questions }) {
+      const local = fixture();
+      const { database, phoneErrands } = local.ledger;
+      let state: CodingWorkerState;
+      let reads = 0;
+      const open = () =>
+        local.lane(local.ledger, {
+          read: async () => {
+            reads++;
+            return state;
+          },
+        });
+      const lists = (questions: Questions, runId = "run-1") =>
+        (state = { status, running: false, runId, ...(questions && { questions }) });
+      state = { status: "waiting", running: true, runId: "run-1", questions: before };
+      let lane = await open();
+      const tools = lane.bind(local.scope(), () => true)!;
+      const { jobId } = (await tools.invoke(
+        "delegate_coding",
+        { task: "Check colors" },
+        call("start"),
+      )) as Started;
+      await lane.start();
+      lists(atEnd);
+      await lane.start();
+      const items = () => phoneErrands.listInboxItems();
+      const isOwed = database.query("SELECT 1 FROM job_alerts WHERE task_id = ?");
+      return {
+        [Symbol.dispose]: () => local[Symbol.dispose](),
+        lists: async (...of: Parameters<typeof lists>) => {
+          lists(...of);
+          await lane.start();
+        },
+        restart: async () => {
+          lane[Symbol.dispose]();
+          lane = await open();
+        },
+        cancel: () => tools.invoke("coding_cancel", { jobId }, call("cancel")),
+        /** The questions that the owner still sees and is told of. */
+        open: () =>
+          items()
+            .filter(({ summary, state: seen, dedupeKey }) => {
+              const isUnread = seen === "unread";
+              const isQuestion = [color.prompt, size.prompt].includes(summary);
+              if (isQuestion) expect(isOwed.get(itemAlert(dedupeKey)) !== null).toBe(isUnread);
+              return isQuestion && isUnread;
+            })
+            .map(({ summary }) => summary)
+            .toSorted(),
+        ends: () => items().filter(({ job }) => job?.status !== "needs_decision").length,
+        reads: () => reads,
+      };
+    }
+
+    test.each([
+      ["before the end", [color]],
+      ["only with the end", []],
+    ])("stays open until T3 no longer lists it, first seen %s", async (_, before) => {
+      using at = await asked({ before, atEnd: [color] });
+      expect(at.open()).toEqual([color.prompt]);
+      for (const questions of [[color], undefined]) {
+        await at.lists(questions);
+        expect(at.open()).toEqual([color.prompt]);
+      }
+      await at.lists([]);
+      expect(at.open()).toEqual([]);
+      // How the run ended is told by itself, and once.
+      expect(at.ends()).toBe(1);
+    });
+
+    test("is there too if T3 lists it only later, beside another or in its place", async () => {
+      for (const later of [[color, size], [size]]) {
+        using at = await asked({ atEnd: [color] });
+        await at.lists(later);
+        await at.lists(later);
+        expect(at.open()).toEqual(later.map(({ prompt }) => prompt));
+        await at.lists([]);
+        expect([at.open(), at.ends()]).toEqual([[], 1]);
+      }
+    });
+
+    test("is found once T3 says which are pending, also after a restart", async () => {
+      for (const isRestarted of [false, true]) {
+        using at = await asked({});
+        expect([at.open(), at.ends()]).toEqual([[], 1]);
+        await at.lists(undefined);
+        if (isRestarted) await at.restart();
+        await at.lists([color]);
+        expect([at.open(), at.ends()]).toEqual([[color.prompt], 1]);
+      }
+    });
+
+    test("is not looked for any more once T3 said that there is none", async () => {
+      for (const atEnd of [[], undefined]) {
+        using at = await asked({ atEnd });
+        await at.lists([]);
+        const before = at.reads();
+        await at.lists([color]);
+        expect([at.reads(), at.open(), at.ends()]).toEqual([before, [], 1]);
+      }
+    });
+
+    test("is none of the owner's if another run of the thread asks it", async () => {
+      using at = await asked({ atEnd: [color] });
+      await at.lists([color, size], "run-2");
+      expect([at.open(), at.ends()]).toEqual([[color.prompt], 1]);
+    });
+
+    test("goes with the job if that is called off", async () => {
+      using at = await asked({ before: [color], atEnd: [color] });
+      await at.cancel();
+      expect(at.open()).toEqual([]);
+    });
   },
 );
 
@@ -2207,6 +2335,135 @@ test.each(["first instruction", "follow-up"])(
     for (const reopened of opened) reopened.close();
   },
 );
+
+test("a coding job is listed with the request that started it, once it has its task", async () => {
+  using local = fixture();
+  runningRequest(local);
+  const lane = await local.lane();
+  const tools = lane.bind(local.scope(), () => true)!;
+  const listed = () => local.ledger.requests.open().map(({ work }) => work.map(({ kind }) => kind));
+  expect(listed()).toEqual([["task"]]);
+  await tools.invoke("delegate_coding", { task: "Fix it" }, call("start"));
+  expect(listed()).toEqual([["task", "coding"]]);
+});
+
+const entryOf = ({ ledger }: ReturnType<typeof fixture>) =>
+  ledger.requests.of({ kind: "coding", id: jobOf(ledger) })[0]!;
+const jobOf = ({ database }: Ledger) =>
+  database.query<{ id: string }, []>("SELECT job_id AS id FROM coding_worker_jobs").get()!.id;
+/** The request says that it handed the job over, and is answered with that. */
+const answered = ({ ledger }: ReturnType<typeof fixture>) =>
+  ledger.appendTaskEvent(
+    "dispatch-1",
+    {
+      eventId: "answered",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskCompleted",
+      payload: { summary: "I handed it over" },
+    },
+    "completed",
+  );
+const resultsOf = (local: ReturnType<typeof fixture>) =>
+  local.ledger.requests.results(entryOf(local).id).map(({ text }) => text);
+
+describe("how a coding job ended is on the list of requests", () => {
+  test.each([
+    ["completed", "done"],
+    ["failed", "failed"],
+    ["cancelled", "stopped"],
+  ] as const)("when its thread says %s", async (endedAs, state) => {
+    using local = fixture();
+    runningRequest(local);
+    const { lane } = await startedFor(local);
+    answered(local);
+    expect(entryOf(local).state).toBe("working");
+    Object.assign(local.state, { running: false, endedAs });
+    await lane.start();
+    expect(entryOf(local).state).toBe(state);
+    expect(resultsOf(local)).toEqual([
+      "I handed it over",
+      expect.stringMatching(/^The coding job .+\n\nWorking on it$/su),
+    ]);
+  });
+
+  test.each(["stopped", "failed"] as const)(
+    "when it can no longer go on here (%s)",
+    async (state) => {
+      using local = fixture();
+      runningRequest(local);
+      const { lane, tools, jobId } = await startedFor(local);
+      answered(local);
+      // Somebody works on it in T3 Code, so it is left to them.
+      if (state === "failed")
+        local.during.interrupt = () => {
+          throw new CodingThreadChanged();
+        };
+      await tools(local.scope()).invoke("coding_cancel", { jobId }, call("stop"));
+      await lane.start();
+      expect(entryOf(local).state).toBe(state);
+    },
+  );
+
+  test.each([
+    ["cancelled", undefined],
+    ["left to T3 Code", new CodingThreadChanged()],
+  ])("when its work was finished before it was %s", async (_, refusal) => {
+    using local = fixture();
+    runningRequest(local);
+    const { lane, tools, jobId } = await startedFor(local);
+    answered(local);
+    Object.assign(local.state, { running: false, endedAs: "completed" });
+    await lane.start();
+    const before = [entryOf(local).state, resultsOf(local)];
+    expect(before[0]).toBe("done");
+    if (refusal)
+      local.during.interrupt = () => {
+        throw refusal;
+      };
+    await tools(local.scope()).invoke("coding_cancel", { jobId }, call("stop"));
+    await lane.start();
+    expect(local.ledger.database.query("SELECT state FROM coding_worker_jobs").get()).toEqual({
+      state: refusal ? "manual" : "stopped",
+    });
+    expect([entryOf(local).state, resultsOf(local)]).toEqual(before);
+  });
+
+  test("when it was stopped and another one did the work", async () => {
+    using local = fixture();
+    runningRequest(local);
+    const { lane, tools, jobId } = await startedFor(local);
+    answered(local);
+    await tools(local.scope()).invoke("coding_cancel", { jobId }, call("stop"));
+    await lane.start();
+    Object.assign(local.state, { launched: "second-thread", running: true });
+    await tools(local.scope()).invoke("delegate_coding", { task: "Fix it" }, call("again"));
+    expect(entryOf(local).state).toBe("working");
+    Object.assign(local.state, { running: false, endedAs: "completed" });
+    await lane.start();
+    expect(entryOf(local)).toMatchObject({ state: "done", work: [{}, {}, {}] });
+  });
+
+  test("when it could not be noted, which neither loses the end nor the job", async () => {
+    using local = fixture();
+    runningRequest(local);
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    local.ledger.database.run(`CREATE TRIGGER refuses BEFORE INSERT ON request_events
+      BEGIN SELECT RAISE(ABORT, 'the disk is full'); END`);
+    const { lane } = await startedFor(local);
+    answered(local);
+    Object.assign(local.state, { running: false, endedAs: "completed" });
+    await lane.start();
+    expect(errors).toHaveBeenCalled();
+    errors.mockRestore();
+    expect(local.names()).toEqual(["launch", "send", "read"]);
+    expect(savedEnds(local.ledger)).toHaveLength(1);
+    expect(local.ledger.requests.of({ kind: "coding", id: jobOf(local.ledger) })).toEqual([]);
+    local.ledger.database.run("DROP TRIGGER refuses");
+    listMissing(local.ledger.database);
+    expect(entryOf(local)).toMatchObject({ work: [{ kind: "task" }, { kind: "coding" }] });
+  });
+});
 
 test("a Cancel leaves an instruction of another request to be sent again", async () => {
   using local = fixture();

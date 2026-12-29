@@ -276,6 +276,7 @@ export class LazyT3OperatorManager {
       listThreads: async (input) => (await inspector()).listThreads(input),
       readThreadActivity: async (threadId, limit) =>
         (await inspector()).readThreadActivity(threadId, limit),
+      readItemText: async (threadId, itemId) => (await inspector()).readItemText!(threadId, itemId),
       listPendingQuestions: async (threadId) => (await inspector()).listPendingQuestions(threadId),
       readPendingQuestion: async (threadId, requestId) =>
         (await inspector()).readPendingQuestion(threadId, requestId),

@@ -21,6 +21,7 @@ import {
   canSendMessage,
   describeSendReviews,
   cancelledDraft,
+  cancelSavedDraft,
   draftSubject,
   hintsWithoutSending,
   MessageReviewError,
@@ -93,6 +94,9 @@ import {
 import type { Reopening } from "./purchase-look.ts";
 import type { PurchaseOrder } from "./purchase-order.ts";
 import { Refused, withHandedFiles, withoutHandedBytes, type HandedFile } from "./worker-files.ts";
+
+/** How a connector answers when it has saved a draft that nobody has sent. */
+const pendingDraft = z.looseObject({ status: z.literal("awaiting_confirmation") });
 
 const DEFAULT_IDLE_TTL_MS = 5 * 60_000;
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
@@ -577,6 +581,19 @@ export type PurchaseLook = PortableMcpCallAuthorization & {
    */
   joins: () => void;
 };
+
+/** A draft in an app, by the fields with which its connector recognises it. */
+export type PluginDraft = { key: string; id: string };
+/** The call that takes a saved draft back. What is in it works like a key to that draft. */
+export type DraftWithdrawal = { server: string; tool: string; arguments: Record<string, unknown> };
+/** A draft as its connector has just saved it. */
+export type SavedDraft = PluginDraft & { withdrawal?: DraftWithdrawal };
+
+function draftOf({ plugin, server }: PortableMcpServerId, subject: string[]): PluginDraft {
+  const [, ...fields] = subject;
+  const id = fields.length === 1 ? fields[0]! : JSON.stringify(fields);
+  return { key: fingerprint([plugin, server, ...subject]), id };
+}
 
 export type PortableMcpCallOutcome = {
   trust: "untrusted";
@@ -1299,8 +1316,10 @@ export class PortableMcpPool {
       /** Return an embedded file. Off by default so its bytes never reach a model. */
       includeFile?: boolean;
       includeResources?: boolean;
-      /** A connector identified a pending draft, or its send/cancel tool took it up. */
-      onDraft?: (key: string, state: "saved" | "requested") => void;
+      /** A connector identified a pending draft, or its send/cancel tool took it up or ended it. */
+      onDraft?: (draft: SavedDraft, state: "saved" | "requested" | "gone") => void;
+      /** What it says, as a card would show it. Follows "saved" if it could be read. */
+      onDraftRead?: (draft: SavedDraft, message: OutgoingMessage) => void;
       /** Files an argument may name by reference. Only the server receives their bytes. */
       files?: readonly HandedFile[];
       /** Whether the job that this call belongs to was stopped, so that it may begin nothing more. */
@@ -1337,6 +1356,20 @@ export class PortableMcpPool {
       ...outgoingMessage(shown["_meta"], args[review.digest]),
       subject: subjectOf(id.server, review, args),
     };
+  }
+
+  /** What a draft says, without its files. */
+  async #savedMessage(
+    id: PortableMcpServerId,
+    conn: PooledConnection,
+    send: Tool,
+    saved: Record<string, unknown>,
+    limits: CallLimits,
+  ): Promise<OutgoingMessage | undefined> {
+    const review = sendReviewOf(send["_meta"]);
+    if (!review || "instead" in review) return;
+    const shown = await this.#readReview(id, conn, review, saved, limits);
+    return outgoingMessage(shown["_meta"], saved[review.digest]).message;
   }
 
   /** Reads what a card is about, through the read-only tool its plugin names for that. */
@@ -1446,10 +1479,10 @@ export class PortableMcpPool {
 
     // A send card takes over from the saved label once review succeeds. A cancellation
     // can need approval too, but the draft stays saved until the cancellation goes out.
-    const takeDraft = () => {
+    const noteDraft = (state: "requested" | "gone") => {
       if (!options.onDraft) return;
       const subject = draftSubject(rawTool["_meta"], args.sent);
-      if (subject) options.onDraft(fingerprint([id.plugin, id.server, ...subject]), "requested");
+      if (subject) options.onDraft(draftOf(id, subject), state);
     };
     const otherHints = hintsWithoutSending(rawTool["_meta"], args.sent);
     const tool = otherHints
@@ -1505,7 +1538,7 @@ export class PortableMcpPool {
         // The owner may take minutes to answer, and the approved call needs this connection.
         allowed = await this.#use(conn, "cards", async () => {
           card = await readCard(conn);
-          if (asksToSend) takeDraft();
+          if (asksToSend) noteDraft("requested");
           const cleanup =
             card.reviewed && !options.readOnlyOnly ? cancelledDraft(rawTool, args.sent) : undefined;
           let withdrawn = false;
@@ -1561,6 +1594,7 @@ export class PortableMcpPool {
                 limitMs,
                 {},
               );
+              if (!cancelled.isError) noteDraft("gone");
               draftStatus = cancelled.isError
                 ? "Overseer could not cancel the draft in the app."
                 : "Overseer automatically cancelled the draft when the card was withdrawn, without an owner decision.";
@@ -1698,7 +1732,36 @@ export class PortableMcpPool {
     const signal = card.reviewed ? undefined : options.signal;
     const timeoutMs = card.reviewed ? MAX_CALL_TIMEOUT_MS : limitMs;
     const started = performance.now();
-    if (!asksToSend) takeDraft();
+    if (!asksToSend) noteDraft("requested");
+    /** What an answer says of a draft: that it was saved, or that it is no longer there. */
+    const noteAnswer = async ({
+      isError,
+      structuredContent,
+    }: Awaited<ReturnType<Client["callTool"]>>) => {
+      if (isError) return;
+      noteDraft("gone");
+      // A write alone (archive, label, etc.) says nothing about a draft. The connector must
+      // return a pending status and the same fields its message review takes.
+      const saved = pendingDraft.safeParse(structuredContent).data;
+      if (!options.onDraft || !mayChangeDrafts || !saved) return;
+      const senders = [...conn.rawTools.values()];
+      for (const send of senders) {
+        const subject = draftSubject(send["_meta"], saved);
+        if (!subject) continue;
+        const [withdrawal] = senders.flatMap((sender): DraftWithdrawal[] => {
+          const cancel = cancelSavedDraft(sender, saved);
+          return cancel ? [{ server: id.server, tool: sender.name, arguments: cancel }] : [];
+        });
+        const draft = { ...draftOf(id, subject), ...(withdrawal && { withdrawal }) };
+        options.onDraft(draft, "saved");
+        // It is saved all the same if it cannot be read, and stays there if the job is stopped.
+        const read =
+          options.onDraftRead &&
+          (await this.#savedMessage(id, conn, send, saved, {}).catch(() => undefined));
+        if (read) options.onDraftRead?.(draft, read);
+        return;
+      }
+    };
     cameTo = "unknown";
     const owner = isAsked ? "The owner asked for this message" : "The owner approved this message";
     const noRetry = "Do not retry on your own.";
@@ -1706,6 +1769,10 @@ export class PortableMcpPool {
     const anotherSend =
       "If the owner knows it may have arrived and asks again, send it without waiting for proof.";
     const sendsMessage = tool.sendsMessage && !otherHints;
+    const mayChangeDrafts =
+      !tool.annotations?.readOnlyHint &&
+      !sendsMessage &&
+      [...conn.rawTools.values()].some((other) => canSendMessage(other["_meta"]));
     const onFailure = sendsMessage
       ? ` It may or may not have been sent. The owner needs to know that before asking again. ${oneAttempt} ${anotherSend}`
       : "";
@@ -1718,12 +1785,17 @@ export class PortableMcpPool {
     const unreadable = (reason: string) =>
       `The plugin answered the call "${toolName}", but Overseer cannot use the answer. ${reason}${maySend}`;
     try {
-      const result = await this.#callOnServer(
-        conn,
-        { name: rawTool.name, arguments: args.sent },
-        timeoutMs,
-        { signal, isStopped: options.isStopped },
-      );
+      const params = { name: rawTool.name, arguments: args.sent };
+      const limits = { signal, isStopped: options.isStopped };
+      const result =
+        options.onDraft && mayChangeDrafts
+          ? await this.#untilStopped(
+              (rest) => this.#callOnServer(conn, params, timeoutMs, rest),
+              limits,
+              // Nobody waits for the answer any more, and the draft is there or gone all the same.
+              noteAnswer,
+            )
+          : await this.#callOnServer(conn, params, timeoutMs, limits);
       const durationMs = Math.round(performance.now() - started);
       if (
         rawTool.outputSchema &&
@@ -1735,6 +1807,7 @@ export class PortableMcpPool {
         throw new PortableMcpError(unreadable("It did not match the declared output schema."));
       }
       cameTo = result.isError ? "refused" : "done";
+      await awaitWithAbort(noteAnswer(result), signal).catch(() => undefined);
       const said = extractToolText(result as { content?: unknown[]; structuredContent?: unknown });
       // The review tool's own answer says that the owner is looking at the message.
       const unseen =
@@ -1747,26 +1820,6 @@ export class PortableMcpPool {
         : result.structuredContent !== undefined
           ? result.structuredContent
           : text;
-      // A write alone (archive, label, etc.) says nothing about a draft. The connector must
-      // return a pending status and the same fields its message review takes.
-      const saved = result.structuredContent;
-      if (
-        options.onDraft &&
-        !result.isError &&
-        !tool.sendsMessage &&
-        !tool.annotations?.readOnlyHint &&
-        saved &&
-        typeof saved === "object" &&
-        "status" in saved &&
-        saved.status === "awaiting_confirmation"
-      ) {
-        for (const send of conn.rawTools.values()) {
-          const subject = draftSubject(send["_meta"], saved);
-          if (!subject) continue;
-          options.onDraft(fingerprint([id.plugin, id.server, ...subject]), "saved");
-          break;
-        }
-      }
       const file = options.includeFile ? extractToolFile(result.content) : undefined;
       return {
         trust: "untrusted",
@@ -1826,6 +1879,25 @@ export class PortableMcpPool {
       throw new PortableMcpError(
         `Plugin MCP call "${toolName}" failed: ${reason}${stop}${onFailure}`,
       );
+    }
+  }
+
+  /**
+   * Makes a call whose answer still counts once its caller has stopped waiting. The server is not told
+   * of that, because it may have done by then what it was asked. A call that is not sent yet is not
+   * sent any more.
+   */
+  async #untilStopped<T>(
+    call: (limits: CallLimits) => Promise<T>,
+    { signal, isStopped }: CallLimits,
+    onLate: (answer: T) => Promise<void>,
+  ): Promise<T> {
+    const answer = call({ isStopped: () => signal?.aborted === true || isStopped?.() === true });
+    try {
+      return await awaitWithAbort(answer, signal);
+    } catch (error) {
+      if (signal?.aborted) answer.then(onLate).catch(() => undefined);
+      throw error;
     }
   }
 

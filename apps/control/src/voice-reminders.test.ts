@@ -306,9 +306,12 @@ test.each(["desktop", "android"] as const)(
     for (const tools of refused)
       expect(await tryIt(tools)).toMatchObject({ offered: false, result: { kind: "denied" } });
     expect(ledger.reminders.scheduled()).toEqual([]);
-    // Nothing about reminders reaches a wake, an outside caller or a phone line.
-    for (const tools of refused)
-      expect(tools.tools.filter(({ name }) => name.includes("reminder"))).toEqual([]);
+    // A wake has nothing about reminders. On a call with somebody else she can look at them alone.
+    const [wake, ...calls] = refused.map(({ tools }) =>
+      tools.map(({ name }) => name).filter((name) => name.includes("reminder")),
+    );
+    expect(wake).toEqual([]);
+    expect(calls).toEqual([["list_reminders"], ["list_reminders"]]);
 
     for (const [trigger, voice] of [
       ["user", false],

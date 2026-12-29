@@ -16,17 +16,20 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { refreshOpenPointers } from "./context-pointer-sources.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { Ledger } from "./ledger.ts";
+import { awaitCodingEnd, awaitsCodingEnd, isCodingAsking } from "./coding-ends.ts";
 import { ledgerHint } from "./ledger-hint.ts";
 import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
 import { isPrivateWork, linkWork, settleDelivery } from "./main-conversation.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
+import type { WorkEnd } from "./request-work.ts";
+import { noteEnd, noteWork } from "./requests.ts";
 import { codingTask } from "./purchase.ts";
 import {
-  awaitCodingEnd,
-  awaitsCodingEnd,
+  awaitQuestionList,
   dropPendingSend,
   forgetCodingEnd,
   closeCodingQuestions,
+  hasOpenQuestions,
   handOffCodingJobs,
   isCodingEndSaved,
   isStoppedWithRequest,
@@ -132,11 +135,16 @@ const stopOfRun = (job: JobRow, runId: string) =>
   stopIdOf(job, new Bun.CryptoHasher("sha256").update(runId).digest("hex"));
 const boundTo = (job: JobRow, current: CodingWorkerBinding) =>
   job.stock_full_access === 1 && sameTarget(job, current);
-function pendingQuestions(worker: CodingWorkerState) {
-  if (!worker.questions && (worker.status === "waiting" || worker.status === "unknown")) return;
-  return new Set(worker.questions?.map(({ requestId }) => requestId));
-}
+/** Nothing if T3 did not say. */
+const pendingQuestions = ({ questions }: CodingWorkerState) =>
+  questions && new Set(questions.map(({ requestId }) => requestId));
 
+/** How a job that is no longer worked on from here ended for its requests. */
+const ENDS: Partial<Record<JobRow["state"], WorkEnd["state"]>> = {
+  cancelling: "stopped",
+  stopped: "stopped",
+  manual: "failed",
+};
 const isOutstanding = ({ state }: JobRow) => state === "open" || state === "cancelling";
 /** One that was stopped takes up its work again with that. */
 const maySteer = (job: JobRow) =>
@@ -237,11 +245,21 @@ export function createCodingWorkerLane(options: {
   const update = (jobId: string, fields: Partial<JobRow>) => {
     const keys = Object.keys(fields) as (keyof JobRow)[];
     hasChanged ||= fields.state !== undefined || fields.thread_id !== undefined;
-    database
-      .query(
-        `UPDATE coding_worker_jobs SET ${keys.map((key) => `${key} = ?`).join(", ")} WHERE job_id = ?`,
-      )
-      .run(...keys.map((key) => fields[key] ?? null), jobId);
+    const end = fields.state && ENDS[fields.state];
+    inOneTransaction(database, () => {
+      const before = row(jobId)?.state;
+      const isNews = end !== undefined && before !== fields.state;
+      database
+        .query(
+          `UPDATE coding_worker_jobs SET ${keys.map((key) => `${key} = ?`).join(", ")} WHERE job_id = ?`,
+        )
+        .run(...keys.map((key) => fields[key] ?? null), jobId);
+      if (!isNews) return;
+      // The row does not say when that was.
+      const isAtWork = awaitsCodingEnd(database, jobId) || isCodingAsking(database, jobId);
+      const after = isAtWork ? "work" : before === "cancelling" ? "a stop" : "nothing";
+      noteEnd(database, { kind: "coding", id: jobId }, { state: end }, after);
+    });
   };
   const isCurrent = (job: JobRow) =>
     ledger.isCurrentGeneration(job.session_id, job.thread_generation);
@@ -402,6 +420,7 @@ export function createCodingWorkerLane(options: {
                 // An earlier stop is not about this.
                 stop_id: null,
               });
+              noteWork(database, { kind: "coding", id: job.job_id });
             });
         }),
       );
@@ -564,19 +583,24 @@ export function createCodingWorkerLane(options: {
   ): Promise<void> {
     const job = row(jobId)!;
     const isAwaited = awaitsCodingEnd(database, jobId);
-    if (!isAwaited && !isStopped) return;
+    // A question can outlast the run that asked it, and another can follow. Reading the thread closes
+    // each once T3 does.
+    if (!isAwaited && !isStopped && !hasOpenQuestions(database, jobId)) return;
     const worker = read ?? (await readBound(job));
-    if (worker?.questions && !isStopped && !origin(job.job_id)?.stopping) {
+    const isCalledOff = isStopped || !!origin(job.job_id)?.stopping;
+    const runId = worker?.runId;
+    const isSettled =
+      runId !== undefined &&
+      (settledRuns.get(jobId) === runId || isCodingEndSaved(database, jobId, runId));
+    // What another run of the thread asks is between the owner and T3.
+    if (worker?.questions && (isAwaited || isSettled) && !isCalledOff) {
       for (const question of worker.questions)
         if (saveCodingQuestion(ledger, { ...job, thread_id: job.thread_id! }, question))
           options.onEnded?.(job.session_id);
     }
     if (!worker || worker.running || worker.status === "idle") return;
-    const { runId } = worker;
+    if (!isAwaited && !isStopped) return;
     // Without a run since then, an instruction that T3 never confirmed did not arrive.
-    const isSettled =
-      runId !== undefined &&
-      (settledRuns.get(jobId) === runId || isCodingEndSaved(database, jobId, runId));
     const isOwed = isAwaited && !isSettled;
     const wasCutOff =
       worker.status === "interrupted" &&
@@ -584,7 +608,8 @@ export function createCodingWorkerLane(options: {
       job.stop_id === stopOfRun(job, runId);
     const end = wasCutOff ? { ...worker, status: STOPPED_WITH_REQUEST } : worker;
     inOneTransaction(database, () => {
-      closeCodingQuestions(ledger, jobId);
+      if (isCalledOff) closeCodingQuestions(ledger, jobId);
+      else if (!worker.questions) awaitQuestionList(database, jobId);
       if (isStopped) update(jobId, { state: "stopped" });
       if (isOwed) saveCodingEnd(ledger, { ...job, thread_id: job.thread_id! }, end);
       else forgetCodingEnd(database, jobId);
@@ -829,6 +854,7 @@ export function createCodingWorkerLane(options: {
                 [expected.taskId],
               );
               update(jobId, { thread_id: threadId });
+              noteWork(database, { kind: "coding", id: jobId });
             });
             const delivered = await deliver(row(jobId)!, {
               id: `${launchId}:task`,

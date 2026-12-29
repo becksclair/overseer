@@ -11,6 +11,7 @@ import { recordTaskSources } from "./conversation-archive.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { type Call, send, startTypedWork, type Step } from "./typed-work-fixture.ts";
+import { NO_GOODBYE } from "./spoken-conversation-fixture.ts";
 
 useBrainDaemon();
 afterEach(() => void setSystemTime());
@@ -50,6 +51,7 @@ async function mac() {
   const work = await startTypedWork({
     openAiRealtime: realtime,
     judgeJob: async ({ said }) => ({ told: said.length > 0, stands: "done" }),
+    judgeEntry: NO_GOODBYE,
     jobAlertTiming: { seenWaitMs: 0, startDelayMs: 0 },
   });
   let desk = await work.owner("mac");

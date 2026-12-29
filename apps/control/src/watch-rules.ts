@@ -31,6 +31,8 @@ export interface WatchEventInput {
   kind: string;
   title: string;
   summary: string;
+  /** What came of it, whole. The summary is one line. */
+  outcome?: string;
   observedAt?: string;
   /** Where in T3 Code it happened, whole, to compare it with other work on record there. */
   thread?: { threadId: string; runId: string };
@@ -45,6 +47,7 @@ export interface WatchEventRecord {
   kind: string;
   title: string;
   summary: string;
+  outcome?: string;
   observedAt: string;
   thread?: { threadId: string; runId: string };
   matchedRuleId?: string;
@@ -205,6 +208,7 @@ export class WatchRulesBroker {
     const kind = cleanText(input.kind, 80).toLowerCase();
     const title = cleanText(input.title, 160);
     const summary = cleanText(input.summary, 400);
+    const outcome = input.outcome?.trim();
     if (!kind || !summary) throw new Error("Watch event kind and summary are required");
 
     const stableId = input.eventId?.trim();
@@ -218,6 +222,7 @@ export class WatchRulesBroker {
       kind,
       title,
       summary,
+      ...(outcome && { outcome }),
       observedAt,
       ...(input.thread && { thread: input.thread }),
     };
@@ -230,6 +235,7 @@ export class WatchRulesBroker {
       summary,
       input.observedAt ?? null,
       ...(input.preferredDelivery !== undefined ? [input.preferredDelivery] : []),
+      ...(outcome ? [{ outcome }] : []),
     ];
     const digest = stableId
       ? new Bun.CryptoHasher("sha256").update(JSON.stringify(fields)).digest("hex")
@@ -294,7 +300,7 @@ export class WatchRulesBroker {
     const matched = this.matchDeterministic(
       event.source,
       event.kind,
-      `${event.title} ${event.summary}`,
+      [event.title, event.summary, event.outcome].join(" "),
     );
     let delivery: WatchDeliveryAction = matched?.action ?? "silent";
     let token: string | undefined;

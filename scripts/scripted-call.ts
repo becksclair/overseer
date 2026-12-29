@@ -1,0 +1,150 @@
+/**
+ * A phone call in a real daemon in which the test, or a check of the live settings, decides what the
+ * thinking part does next. Nobody speaks, and no model is asked.
+ */
+import type { startCodexSseFixture } from "../packages/brain-operator/src/testing/codex-sse-fixture.ts";
+import { arrival, until } from "../packages/test-support/src/index.ts";
+
+/**
+ * GPT-Live as far as a call needs it to hand work over: `voice-rehearsal-preload.ts` has the daemon
+ * open its sessions here. The other person says a line, and the voice delegates.
+ */
+export function startLine() {
+  const sockets = new Map<string, Bun.ServerWebSocket<string>>();
+  const attached = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
+  const attachmentOf = (id: string) => {
+    const waiting = attached.get(id) ?? Promise.withResolvers<void>();
+    attached.set(id, waiting);
+    return waiting;
+  };
+  let sessions = 0;
+  const server = Bun.serve<string>({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request, bun) {
+      const { pathname } = new URL(request.url);
+      const id = /\/sessions\/([^/]+)\/attach$/u.exec(pathname)?.[1];
+      if (id)
+        return bun.upgrade(request, { data: id }) ? undefined : new Response(null, { status: 426 });
+      if (request.method !== "POST" || !pathname.endsWith("/sessions"))
+        return new Response(null, { status: 404 });
+      return Response.json({
+        session: { id: `live_fixture_${++sessions}` },
+        transport: { type: "webrtc", sdp: "v=0\r\n" },
+      });
+    },
+    websocket: {
+      open(socket) {
+        sockets.set(socket.data, socket);
+        socket.send(
+          JSON.stringify({
+            type: "session.started",
+            session: { id: socket.data, status: "active" },
+          }),
+        );
+        attachmentOf(socket.data).resolve();
+      },
+      message() {},
+    },
+  });
+  let at = 0;
+  return {
+    url: `http://127.0.0.1:${server.port}`,
+    async handOver(id: string, said: string) {
+      await arrival(attachmentOf(id).promise, `the sideband of ${id}`);
+      const send = (event: object) =>
+        sockets.get(id)!.send(JSON.stringify({ event_id: crypto.randomUUID(), ...event }));
+      at += 5_000;
+      send({ type: "session.input_transcript.delta", delta: said, start_ms: at, end_ms: at + 900 });
+      send({
+        type: "session.delegation.created",
+        offset_ms: at + 1_000,
+        delegation: { id: `item_${crypto.randomUUID()}`, type: "delegation", target: "client" },
+      });
+    },
+    stop: () => server.stop(true),
+  };
+}
+
+/** Puts a phone call in a daemon, and returns the id of its voice. */
+export async function startCall(options: {
+  origin: string;
+  controlToken: string;
+  sessionId: string;
+  direction: "inbound" | "outbound";
+}) {
+  const { origin, controlToken, sessionId, direction: callDirection } = options;
+  const authorization = `Bearer ${controlToken}`;
+  const Socket = WebSocket as unknown as new (
+    url: string,
+    options: Bun.WebSocketOptions,
+  ) => WebSocket;
+  // It closes with the daemon.
+  const socket = new Socket(`${origin.replace("http", "ws")}/v1/control`, {
+    headers: { authorization },
+  });
+  const epoch = Promise.withResolvers<number>();
+  const voice = Promise.withResolvers<{ callId: string }>();
+  const phoneCall = { sessionId, sessionChannel: "phone_call", callDirection };
+  socket.addEventListener("open", () =>
+    socket.send(
+      JSON.stringify({ type: "start", provider: "openai", owner: "desktop", ...phoneCall }),
+    ),
+  );
+  socket.addEventListener("message", ({ data }) => {
+    const message = JSON.parse(String(data));
+    if (message.type === "session") epoch.resolve(message.connectionEpoch);
+    if (message.type === "session.call") voice.resolve(message.call);
+    if (message.type === "error") epoch.reject(new Error(JSON.stringify(message)));
+  });
+  const connectionEpoch = await arrival(epoch.promise, "the call session");
+  const calls = (method: string, body: object) =>
+    fetch(`${origin}/v1/openai/calls`, {
+      method,
+      headers: { authorization, "content-type": "application/json" },
+      body: JSON.stringify({ sessionId, connectionEpoch, ...body }),
+    });
+  const started = await calls("POST", { ...phoneCall, sdp: "v=0\r\n" });
+  if (!started.ok) throw new Error(`The call did not start: ${started.status}`);
+  const { callId } = await arrival(voice.promise, "the voice of the call");
+  return {
+    callId,
+    async hangUp() {
+      await calls("DELETE", {});
+      socket.close();
+    },
+  };
+}
+
+/** Starts a call and returns what has its thinking part use one tool, and gives back the result. */
+export async function scriptedCall(options: {
+  origin: string;
+  controlToken: string;
+  line: ReturnType<typeof startLine>;
+  model: ReturnType<typeof startCodexSseFixture>;
+  direction: "inbound" | "outbound";
+}) {
+  const { line, model, direction } = options;
+  const { callId } = await startCall({ ...options, sessionId: `fixture-${direction}` });
+
+  // Each request has the earlier results of the call in front of it too.
+  let results = 0;
+  return async (tool: string, args: Record<string, unknown> = {}) => {
+    const before = model.requests.length;
+    model.callNext(tool, args);
+    await line.handOver(callId, `Could you look at ${tool} for me?`);
+    await until(() => model.requests.length > before, `the request for ${tool}`);
+    const asked = performance.now();
+    const answered = await until(
+      () =>
+        model.requests.slice(before).findLast(({ toolOutputs }) => toolOutputs.length > results),
+      `${tool} on the ${direction} call`,
+    );
+    results = answered.toolOutputs.length;
+    return {
+      tools: answered.tools,
+      output: answered.toolOutputs.at(-1)!,
+      ms: performance.now() - asked,
+    };
+  };
+}

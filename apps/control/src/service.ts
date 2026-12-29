@@ -7,7 +7,6 @@ import {
   standingInstructionChangeSchema,
   workerProfileSettingsSchema,
 } from "@overseer/protocol";
-import { outsideSources } from "@overseer/brain-operator";
 import { bindStandingTools, type RuleWord, standingTools } from "./standing-instructions.ts";
 import {
   PUBLIC_WEB_FETCH_TOOL_NAME,
@@ -18,6 +17,7 @@ import {
 import { isCoordinates } from "./phone-places.ts";
 import { voicePlaces, resolveArea, voicePlaceChoices } from "./voice-places.ts";
 import { showInConversation, type ShowFilesResult } from "./show-files.ts";
+import { lookAtPhoneScreen, type PhoneScreenAnswer } from "./phone-screen.ts";
 import {
   assistantSceneRequest,
   sceneHostTool,
@@ -87,6 +87,11 @@ import {
 import type { OperatorDriver } from "./operator-drivers.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
 import { ownerReads } from "./owner-reads.ts";
+import { followAddresses, readsOnCall } from "./other-party-reads.ts";
+import { holdsPrivate, mayOpenUngiven, OWNERS_READING, sourcesRead } from "./private-reads.ts";
+import { openMatters } from "./open-matters.ts";
+import { places } from "./objective-lookups.ts";
+import type { PlaceSearch } from "./phone-places.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import { fastmailReadToolName, type FastmailReadBinding } from "./fastmail-read.ts";
 import {
@@ -431,6 +436,7 @@ import { handleConversationRoute, matchConversationRoute } from "./conversation-
 import { isPhoneLineSession } from "./conversation-move.ts";
 import { readableConversation } from "./main-conversation.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
+import { noteMade } from "./requests.ts";
 import { type LiveCall, restartEndsWork } from "./restart-loss.ts";
 import {
   parseOptionalCallerNumber,
@@ -439,13 +445,7 @@ import {
   parseSessionChannel,
   type SessionChannel,
 } from "./session-channel.ts";
-import {
-  areOnly,
-  KEPT_BY_OWNER,
-  OWNERS_OWN,
-  pluginSources,
-  PUBLIC_KINDS,
-} from "./source-labels.ts";
+import { areOnly, OWNERS_OWN, pluginSources } from "./source-labels.ts";
 import {
   bindPhoneCallTools,
   type PhoneCallControlAdapter,
@@ -458,7 +458,7 @@ import {
   type VoiceCallEndRequest,
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
-import { stillHolds, type WorkDone, watchForDone } from "./done-so-far.ts";
+import { idOf, stillHolds, type WorkDone, watchForDone } from "./done-so-far.ts";
 import { changeReminder, deleteReminderTool, reminderChangeTools } from "./reminder-changes.ts";
 import type { OwnCallOutcome, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 import {
@@ -629,19 +629,6 @@ const COMES_WITH_REQUEST: ReadonlySet<string> = new Set([
 const OPENS_ADDRESS: ReadonlySet<string> = new Set([PUBLIC_WEB_FETCH_TOOL_NAME, "open_link"]);
 /** Tools that only tell of the owner's own setup, or that they did their job. */
 const RECEIPTS: ReadonlySet<string> = new Set([LIST_PLUGINS_TOOL_NAME, "open_link", "open_map"]);
-/**
- * What these give back is as somebody wrote it, so she did not put together an address in it. A
- * script or a worker, also one that read a mail or a chat, writes its answer itself.
- */
-const OWNERS_READING: ReadonlySet<string> = new Set([
-  "call-calendar",
-  "fastmail",
-  "google-calendar",
-  "obsidian",
-]);
-/** What the owner keeps with Overseer itself. No label tells of it, because it is not from outside. */
-const KEPT_HERE: ReadonlySet<string> = new Set(["reminders", "routines", "now_followup"]);
-const OWN: Sources = [{ kind: "session" }];
 /** `later` is what other requests get of it. */
 const notTheirRule = (later: string) =>
   `Nothing was changed. Standing instructions change only by the owner's own words, and a check of the conversation did not find this change in them. It may be what others say, or what the owner has taken back since. The check can be wrong. Until a change is saved, every later request, also on a call or another device, is given the ${later} Save exactly what the owner's words ask for, or ask them.`;
@@ -882,8 +869,12 @@ export type ControlServiceOptions = {
    * that the public web gave for the requests after it.
    */
   ownerWeb?: (voiceSessionId: string | undefined, addresses: WebAddresses) => OperatorToolBinding;
-  /** Optional unprivileged public-web verification tools for `external_phone` calls. */
-  publicWebVerify?: OperatorToolBinding | ((sessionId: string) => OperatorToolBinding | undefined);
+  /** Finds places and businesses on a call with somebody else, near a point that she names. */
+  placeSearch?: PlaceSearch;
+  /** The public web on a call with somebody else. It keeps the addresses that it gave. */
+  publicWebVerify?:
+    | OperatorToolBinding
+    | ((sessionId: string, addresses: WebAddresses) => OperatorToolBinding | undefined);
   /** Safe scrubbed Personal Reference reader (Track 1D) for `external_public` phone calls. */
   personalReference?: (sessionId?: string) => PersonalReferenceReadBinding | undefined;
   /** Safe append-only `00 System/Now.md` writer (Track 1D) for `external_public` phone calls. */
@@ -966,6 +957,12 @@ export type ControlServiceOptions = {
     files: readonly string[],
     signal?: AbortSignal,
   ) => Promise<ShowFilesResult>;
+  /** Asks about the phone screen that the owner shares, on this call or on another one of theirs. */
+  lookAtPhoneScreen?: (
+    sessionId: string,
+    question: string,
+    signal?: AbortSignal,
+  ) => Promise<PhoneScreenAnswer>;
   /** Leaves the owner a message from her in their chat. False if there is no chat of theirs. */
   writeInChat?: (sessionId: string, text: string, sources: Sources) => boolean;
   afterCommit?: (
@@ -3156,12 +3153,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
    */
   const holders = new Map<string, string>();
   /** What the public web gave in the current thread of each session. Unknown after a restart. */
-  const webAddressesBySession = new Map<string, { generation: number; addresses: WebAddresses }>();
-  function webAddressesOf(sessionId: string, generation: number): WebAddresses {
+  const webAddressesBySession = new Map<
+    string,
+    { generation: number; addresses: WebAddresses; onPhone: boolean }
+  >();
+  function webAddressesOf(sessionId: string, generation: number, onPhone = false): WebAddresses {
     const known = webAddressesBySession.get(sessionId);
-    if (known?.generation === generation) return known.addresses;
+    if (known?.generation === generation) {
+      known.onPhone ||= onPhone;
+      return known.addresses;
+    }
     const addresses = new WebAddresses();
-    webAddressesBySession.set(sessionId, { generation, addresses });
+    webAddressesBySession.set(sessionId, { generation, addresses, onPhone });
     return addresses;
   }
   /** Refuses a connection that would take a session from an app that is still using it. */
@@ -7631,6 +7634,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 void options.brainSubagents?.closeForSession(command.sessionId);
                 void scripts.close(command.sessionId);
                 options.deferredTools?.clearSession(command.sessionId);
+                webAddressesBySession.delete(command.sessionId);
                 options.desktopAccess?.close(command.sessionId);
                 notifyDecisionWaiters();
                 attachDesktop(socket);
@@ -7662,6 +7666,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               data.clientId,
               data.principal.kind === "device" ? data.principal.deviceId : undefined,
             );
+            if (command.type === "HistoryDeleteAll") webAddressesBySession.clear();
+            else webAddressesBySession.delete(command.sessionId);
             notifyDecisionWaiters();
             socket.send(
               JSON.stringify({
@@ -8031,8 +8037,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         isSandboxedPhoneContext(initialPhoneContext)
       ) {
         // Hard external-phone tool sandbox: never construct or advertise desktop, daemon,
-        // 1Password, coding, memory, subagent, or portable MCP tools. Her JavaScript session is
-        // hers on these calls too, by the owner's decision.
+        // 1Password, coding or subagent tools. What she reads in the typed chat she reads here too, and
+        // only reads it. Her JavaScript session is hers on these calls too, by the owner's decision.
         const denied = { kind: "denied", reason: "Tool binding is no longer active" } as const;
         const explicitBindings = effectivePhoneTrust.phoneBindings ?? [];
         const hasExplicitTool = (...names: string[]) =>
@@ -8080,10 +8086,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
           isExternalPublic && !hasExplicitTool("lookup_personal_context")
             ? options.personalLookup?.(sessionId)?.bind(isCurrent)
             : undefined;
+        const webAddresses = webAddressesOf(sessionId, expected.threadGeneration, true);
         const configuredPublicWeb =
           isExternalPublic && !hasExplicitTool("public_web_search", "public_web_fetch")
             ? typeof options.publicWebVerify === "function"
-              ? options.publicWebVerify(sessionId)
+              ? options.publicWebVerify(sessionId, webAddresses)
               : options.publicWebVerify
             : undefined;
         const configuredOwnerEscalation =
@@ -8098,7 +8105,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 asyncScrubber: options.phoneDataScrubber,
               })
             : undefined;
-        const combined = combineOperatorToolBindings([
+        const phoneTools = combineOperatorToolBindings([
           ...explicitBindings,
           ...(configuredPhoneCall ? [configuredPhoneCall] : []),
           ...(isExternalPublic && nodeReplBinding ? [nodeReplBinding] : []),
@@ -8106,9 +8113,24 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(configuredPhoneCalendar ? [configuredPhoneCalendar] : []),
           ...(configuredNowFollowup ? [configuredNowFollowup] : []),
           ...(configuredPersonalLookup ? [configuredPersonalLookup] : []),
-          ...(configuredPublicWeb ? [configuredPublicWeb] : []),
           ...(configuredOwnerEscalation ? [configuredOwnerEscalation] : []),
         ]);
+        const callReads = isExternalPublic
+          ? readsOnCall({
+              own: combineOperatorToolBindings([
+                openMatters(ledger, { sessionId, lane: ledger.laneOf(dispatchId) }),
+                options.placeSearch && places(options.placeSearch),
+                ownerReads(options, ledger, { sessionId, isCurrent }),
+              ]),
+              web: configuredPublicWeb,
+              scrub: options.phoneDataScrubber,
+              taken: new Set(phoneTools.tools.map((tool) => tool.name)),
+            })
+          : undefined;
+        const combined = followAddresses(
+          combineOperatorToolBindings([phoneTools, callReads]),
+          webAddresses,
+        );
         const gated: OperatorToolBinding = {
           get tools() {
             return combined.tools;
@@ -8142,6 +8164,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         // Latch restricted ceiling so an in-flight pre-auth turn cannot widen mid-run on unlock.
         const policyWrapped = externalPhoneToolPolicy.wrapBinding(gated, readPhoneContext, {
           latchRestricted: true,
+          ownerReads: callReads && new Set(callReads.tools.map((tool) => tool.name)),
         });
         const configuredCallbackMatch =
           isExternalPublic &&
@@ -8163,7 +8186,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return denied;
             }
             if (!isCurrent() || readPhoneContext().authState !== "external_public") return denied;
-            const result = await configuredCallbackMatch.invoke(name, args, call);
+            const result = await followAddresses(configuredCallbackMatch, webAddresses).invoke(
+              name,
+              args,
+              call,
+            );
             if (call.signal?.aborted || !sameOwner()) return denied;
             return !isCurrent() ? denied : result;
           },
@@ -8217,7 +8244,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
        * Whether the request has read something private of the owner's, such as their mail, notes,
        * calendar, files or memories. Its follow-ups keep these tools.
        */
-      const hasReadPrivate = () => !areOnly(drawnOn(), PUBLIC_KINDS);
+      const hasReadPrivate = () => holdsPrivate(drawnOn());
       const webAddresses = webAddressesOf(sessionId, expected.threadGeneration);
       /** The request as the owner typed it. A call passes on their words in its own. */
       const typedWords = () =>
@@ -8243,10 +8270,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return isGiven && (webAddresses.isOffered(url) || isTypedIn(words, url))
             ? undefined
             : LINK_IN_OWN_CHECK;
-        if (isGiven || webAddresses.isRead(url) || !hasReadPrivate()) return;
-        // The evening that is free goes into the booking page, unless she read what strangers write.
-        if (areOnly(drawnOn(), KEPT_BY_OWNER) && webAddresses.addsToPage(url, words)) return;
-        return HER_ADDRESS;
+        return isGiven || mayOpenUngiven(url, drawnOn(), webAddresses, words)
+          ? undefined
+          : HER_ADDRESS;
       };
       const readOutside = ({
         untrustedSources = [],
@@ -8672,6 +8698,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           PUBLIC_WEB_TOOL_NAMES.some((webName) => webName === name) ||
           name === draftMessageToolName ||
           name === askToBuyTool.name ||
+          name === lookAtPhoneScreen.name ||
           name === saveReminderTool.name ||
           reminderChangeTools.some((tool) => tool.name === name) ||
           t3WatchTools.some((tool) => tool.name === name) ||
@@ -8762,6 +8789,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         !phoneCallSession &&
         initialTrustTier === "owner";
       const showFiles = ownerRequest ? options.showFiles : undefined;
+      const lookAtScreen = ownerRequest && isPrivate ? options.lookAtPhoneScreen : undefined;
       const sceneHost = ownerVisuals
         ? options.voiceScenes?.(sessionId, expected.connectionEpoch, "android")
         : undefined;
@@ -9053,6 +9081,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         options.outboundErrandTool
           ? options.outboundErrandTool({
               sessionId,
+              taskId: expected.taskId,
               isCurrent: stillBound,
               progress,
               refusedOnCard: (details, signal) =>
@@ -9168,6 +9197,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(ownerWeb?.tools ?? []),
           ...(placesTool ? [placesTool] : []),
           ...(showFiles ? [showInConversation] : []),
+          ...(lookAtScreen ? [lookAtPhoneScreen] : []),
           ...(memory?.tools ?? []),
           ...ownerTools.flatMap((group) => group?.tools ?? []),
           ...(subagentBinding?.tools ?? []),
@@ -9273,6 +9303,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const { taskId } = expected;
             const asked = { sessionId, taskId, onLine: unlocked };
             return showFiles(asked, input.data.files, call.signal);
+          }
+          if (lookAtScreen && name === lookAtPhoneScreen.name) {
+            const input = lookAtPhoneScreen.inputSchema.safeParse(args);
+            if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
+            if (!jobContinues()) return denied;
+            const result = await lookAtScreen(sessionId, input.data.question, call.signal);
+            if (call.signal?.aborted || !jobContinues()) return denied;
+            if (isUntrustedToolResult(result)) turnTainted = true;
+            return result;
           }
           if (name === placesTool?.name) {
             const input = placesTool.inputSchema.safeParse(args);
@@ -9539,19 +9578,25 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const told = result.catch((error: unknown) => {
           throw isPortable(name) ? error : brokenOff(name, error);
         });
-        if (!whatWasDone || !options.onWorkDone) return told;
+        if (!whatWasDone) return told;
         return told.then((outcome) => {
           try {
             const what = whatWasDone(outcome);
             const { taskId } = expected;
-            if (what)
-              options.onWorkDone!({
-                sessionId,
-                taskId,
-                commandId: dispatchId,
-                what,
-                stillHolds: () => stillHolds(records, what),
-              });
+            if (!what) return outcome;
+            options.onWorkDone?.({
+              sessionId,
+              taskId,
+              commandId: dispatchId,
+              what,
+              stillHolds: () => stillHolds(records, what),
+            });
+            if (what.kind !== "thread" && what.did !== "refused" && what.did !== "deleted")
+              noteMade(
+                ledger.database,
+                { kind: "task", id: taskId, sessionId },
+                { kind: what.kind, id: idOf(what) },
+              );
           } catch (error) {
             // It is done all the same, and the request still gets its outcome.
             options.onError?.(error);
@@ -9645,10 +9690,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const result = await wrappedBinding.invoke(name, args, call);
           if (isUntrustedToolResult(result)) {
             noteRead(name);
-            const { source } = result;
-            const sources = KEPT_HERE.has(source) ? OWN : outsideSources(result);
-            // A forecast has the labels of a public page, but nobody's words.
-            if (source !== "weather") readSources = joinSources([readSources, sources]);
+            readSources = joinSources([readSources, sourcesRead(result)]);
           }
           return result;
         },
@@ -9832,7 +9874,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       cardsChanged(sessionId);
     },
     /** Now a card can alert them, or a question that she could have asked on the call. */
-    callEnded: (sessionId: string) => cardAlerts.changed(sessionId),
+    callEnded(sessionId: string) {
+      // What a phone call read, and the addresses in it, is for nobody after it. By now the session
+      // no longer counts as one of a phone call.
+      if (webAddressesBySession.get(sessionId)?.onPhone) webAddressesBySession.delete(sessionId);
+      cardAlerts.changed(sessionId);
+    },
     cardsSeen: (sessionId: string, throughSequence: number) =>
       cardAlerts.seen(sessionId, throughSequence),
     /** The result of a job, which nobody is known to have seen, was saved just now. */
