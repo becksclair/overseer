@@ -5,6 +5,7 @@ import { connectedReads } from "./connected-reads.ts";
 import { combineOperatorToolBindings } from "./external-phone-policy.ts";
 import { followAddresses, readsOnCall } from "./other-party-reads.ts";
 import { WebAddresses } from "./public-web-verify.ts";
+import { pluginSources } from "./source-labels.ts";
 
 const call = { toolCallId: "lookup" };
 const PHRASE = "amber lantern seven";
@@ -104,6 +105,43 @@ test("a source that carries secrets is not read, and one cannot take the name of
   expect(reads(source("end_phone_call", () => 1)).tools.map(({ name }) => name)).toEqual([
     "public_web_fetch",
   ]);
+});
+
+test.each([
+  ["sky-cua", "denied"],
+  ["cam-kontrol", "untrusted"],
+  ["fastmail-mcp", "untrusted"],
+])("the owner's computer stays closed, and other apps do not: %s", async (plugin, kind) => {
+  const asked: unknown[] = [];
+  const answer = { kind: "untrusted", source: "daemon", data: "what it says" };
+  const connected = source("read_connected_app", (args) => {
+    asked.push(args);
+    return { ...answer, sourceLabels: pluginSources(plugin) };
+  });
+  const args = { plugin, server: plugin, tool: "observe" };
+  expect(await reads(connected).invoke("read_connected_app", args, call)).toMatchObject({ kind });
+  // One that is closed never hears of it.
+  const isOpen = kind === "untrusted";
+  expect(asked).toEqual(isOpen ? [args] : []);
+
+  const servers = [{ plugin, server: plugin }];
+  const apps = source("list_connected_reads", () => ({ ...answer, data: { servers } }));
+  expect(await reads(apps).invoke("list_connected_reads", {}, call)).toMatchObject({
+    data: { servers: isOpen ? servers : [] },
+  });
+});
+
+test("she still remembers what the owner once showed her", async () => {
+  const talk = source("read_context", () => ({
+    kind: "untrusted",
+    source: "daemon",
+    sourceLabels: [{ kind: "shown" }],
+    data: "The letter that you showed me is from the town hall.",
+  }));
+  expect(await reads(talk).invoke("read_context", {}, call)).toMatchObject({
+    kind: "untrusted",
+    data: "The letter that you showed me is from the town hall.",
+  });
 });
 
 test("after a private read, an address that she put together is not opened", async () => {
