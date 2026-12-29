@@ -69,7 +69,7 @@ describe("persona packages", () => {
       "base:7": "73bca91ae7624d8ef6316f01f3d0fb0a31585aa3f649fe216dab1184e4fff17d",
       "kate-public:9": "5018845ac76fd5455e9eac2ee40f13499d3ac2aed8b7b491957d605125167ba2",
       "marta:10": "537ad5de6fca118dc23ff8a64de54668c9713ddc5cee1f208e51590a4b91d058",
-      "marta-public:15": "2a140fcd9cb0fc9c1023d59930bd19a20a4c743153607978e55b24e22000b1ed",
+      "marta-public:15": "ad2799c4feb6efba9c4324c600a8490e424cc95af587159dc2649843c718d71a",
       "sky:21": "60e4f24265f92efe31ce682ea51445d322ec1609b9ea0573a6816d65d78553c4",
     };
     for (const persona of loadBundledPersonas().all()) {
@@ -101,7 +101,7 @@ describe("persona packages", () => {
       "base:7": "14bf633e0f4303f40aabc9bd91918527e37e30d554e7b4ea70095731a8c87b70",
       "kate-public:9": "6126bc1e9f5148d695916788e21fdf1ef5c087c16c9f2cd94cfe6d57506f7644",
       "marta:10": "00c1b07f3a3bf40271e69af5010a593a69a145f94e0824401438e7fc51a93a77",
-      "marta-public:15": "7c0eff0f8b6f87013f547fc9cac330c4f111d3afe2726629bfc4b1865942f0e3",
+      "marta-public:15": "651deadd57bded54e28746d22d1e07d09f149a6ecf1495a64a44d5552bf17e48",
       "sky:21": "3a6e81aa03735af27321446f16e79d7ab4cf4498463ac1902daf3909be0f7146",
     };
     const now = loadBundledPersonas()
