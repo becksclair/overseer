@@ -3487,6 +3487,9 @@ describe("sending work back to the operator", () => {
         instruction: "And the biggest file",
       });
       expect(operator.actions.at(-1)).toMatchObject({ kind: "prompt", delivery: "steer" });
+      expect(runtime.activeTaskInstruction("voice-1")).toBe(
+        "Count the files and name the branch\nAnd the biggest file",
+      );
     } finally {
       await close();
     }

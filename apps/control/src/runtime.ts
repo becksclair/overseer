@@ -17874,13 +17874,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     activeTaskInstruction(sessionId: string): string | undefined {
       const task = workKnownToCall(sessionId);
       if (!task) return undefined;
+      const request = task.additions?.length
+        ? [task.instruction, ...addedWords(task)].join("\n")
+        : task.instruction;
       // Named so that her answer is recognised as being about the work, not small talk.
       const waiting = openQuestion(task);
       return waiting
-        ? `${task.instruction}\n(It is waiting for her answer to: ${waiting.questions
+        ? `${request}\n(It is waiting for her answer to: ${waiting.questions
             .map((question) => question.question)
             .join(" ")})`
-        : task.instruction;
+        : request;
     },
     /** What the operator is at for a session, or has held for it, in each lane. */
     foregroundTasks: (sessionId: string): WorkGraphForegroundTaskInput[] =>

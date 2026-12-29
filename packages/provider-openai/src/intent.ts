@@ -93,6 +93,8 @@ export type JobsVerdict = {
   isLikelyOwn?: boolean;
   /** Something else is to be done as well, which a mere stop would lose. */
   asksMore: boolean;
+  /** Only part of the call's own job was withdrawn. */
+  isPartial?: boolean;
   /** The turn also gives or corrects what is kept for the owner, and goes on for that. */
   isCorrection?: boolean;
   /** She is clearly only to be quiet, or it is said to somebody else. Asked with `isOwnOnly`. */
@@ -113,6 +115,8 @@ export type TurnIntentRequest = {
   dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>;
   /** The instruction of the task running for this call, if one is. */
   activeTask?: string;
+  /** A handoff after a stop. The assistant may still be speaking. */
+  interrupted?: { request: string; stop: string; reply: string };
   /** With no task running, the request that could not start and is offered or waiting to run. */
   waitingTask?: WaitingTask;
   /**
@@ -473,16 +477,31 @@ const STOPS = (isAsked: boolean): Question => ({
     },
   ],
 });
-const WHICH_JOB = (jobs: readonly Job[], isAsked: boolean): Question => ({
+const WHICH_JOB = (jobs: readonly Job[], isAsked: boolean, running: number): Question => ({
   name: "which_job",
   instructions: isAsked
     ? "The user's last turn can tell what was to stop. Which of the listed jobs is it? If it rules one out, it is the other."
-    : "If the user's last turn is to stop or give up work, which of the listed jobs is it about?",
+    : running >= 0
+      ? "Does the last turn drop just part of a job or the whole job? A job may combine unrelated requests. Compare the scope of the last turn to ALL the requests in each job."
+      : "If the user's last turn is to stop or give up work, which of the listed jobs is it about?",
   choices: [
     ...jobs.map((job, index) => ({
       value: `job_${index + 1}`,
-      description: `Only job ${index + 1}: ${jobText(job)}`,
+      description:
+        jobs.length === 1 && running === index
+          ? "Everything. The user stops work in general, or the job has only one request and the user stops that."
+          : job.by && job.request && jobs.length === 1
+            ? `The user drops the subject of the work in progress: ${JSON.stringify(job.request)}. They can do so without mentioning the helper.`
+            : `Only job ${index + 1}: ${jobText(job)}`,
     })),
+    ...(running >= 0
+      ? [
+          {
+            value: "part",
+            description: `Part of job ${running + 1}. The user names a particular subject to drop and there are also requests about other subjects. Those stand even if the user does not repeat them.`,
+          },
+        ]
+      : []),
     ...(jobs.length > 1
       ? [{ value: "all", description: "All of them, or everything that the assistant is doing" }]
       : []),
@@ -551,6 +570,7 @@ function jobsVerdict(
   const isPlain = jobs.length === 1 && jobs[0]!.isCalls === true;
   return {
     chance: stopChance(stops),
+    isPartial: which?.choice === "part",
     which: isPlain
       ? jobs
       : isNamed
@@ -587,6 +607,14 @@ export function settleStop(
     isOwnOnly: boolean;
   },
 ): { intent: TurnIntent; stops?: Stops } {
+  if (
+    isNow.isWorking &&
+    !isNow.isForMac &&
+    about?.isPartial &&
+    !about.isAboutTalk &&
+    (intent === "cancel" || intent === "steer" || (isAside(intent) && about.chance >= SURE_STOP))
+  )
+    return { intent: "steer", stops: "nothing" };
   if (isNow.isOwnOnly && !about?.isCorrection) {
     const isDoubtful = intent === "cancel" && !!about && about.chance < LIKELY_STOP;
     if (!isDoubtful || isNow.isForMac) return { intent };
@@ -862,7 +890,10 @@ const OPERATES_SCREEN: Question = {
 };
 
 const ACTIVE_CHOICES = [
-  { value: "cancel", description: "Stop, abandon, or forget the work that is running" },
+  {
+    value: "cancel",
+    description: "Stop, abandon, or forget the work that is running, all of it or any part of it",
+  },
   {
     value: "steer",
     description:
@@ -941,8 +972,9 @@ const CLEAR_REQUESTS = new Set([
   "resume",
   "queue",
 ]);
-const isGoAhead = (reply: TurnAnswer | undefined) =>
-  reply?.choice === "goes_ahead" && reply.confidence >= GOES_AHEAD_MIN_CONFIDENCE;
+export const isGoAhead = (reply: TurnAnswer["reply"]) =>
+  (reply?.choice === "goes_ahead" || reply?.choice === "retry") &&
+  reply.confidence >= GOES_AHEAD_MIN_CONFIDENCE;
 
 /**
  * The words wait for the judge, and there is no second try. Of 4,901 recorded turns, 20 had no answer
@@ -1290,24 +1322,48 @@ export async function decide(
 }
 
 /**
- * What the last turn does with what she said right before it. Not asked when anything of the
- * caller's came in between, so that one answer is not taken up twice.
+ * What the last turn does with what she said right before it. After an interruption the handoff
+ * can be for a promise still being made, even if the caller got a word in between.
  */
 async function judgeReply(
   options: DecisionsOptions,
-  dialogue: TurnIntentRequest["dialogue"],
-  signal?: AbortSignal,
+  { dialogue, signal, interrupted, kept }: TurnIntentRequest,
 ): Promise<TurnAnswer | undefined> {
   const before = dialogue.slice(0, -1);
   const hers = before.slice(before.findLastIndex(({ role }) => role !== "assistant") + 1);
-  if (!hers.length) return;
+  if (!hers.length && !interrupted) return;
+  const input: Message[] = interrupted
+    ? [
+        {
+          role: "developer",
+          text: [
+            "A voice call. A job that may contain several requests stopped. The assistant just handed work over again.",
+            `Requests and edits from the user: ${JSON.stringify(interrupted.request)}`,
+            `What the user called off: ${JSON.stringify(interrupted.stop)}`,
+            `Currently saved: ${JSON.stringify(kept)}`,
+            ...dialogue.map(({ role, text }) => `${role}: ${JSON.stringify(text)}`),
+            ...(interrupted.reply ? [`assistant: ${JSON.stringify(interrupted.reply)}`] : []),
+          ].join("\n"),
+        },
+      ]
+    : [{ role: "developer", text: REPLY_CONTEXT }, ...hers, ...dialogue.slice(-1)];
+  const question = interrupted
+    ? {
+        name: "reply",
+        instructions:
+          "What do the last words of the assistant and the user settle about work left to do? Choose other for news of something already done, or work the user withdrew.",
+        choices: [
+          {
+            value: "retry",
+            description:
+              "The assistant is taking care of a specific unfinished request that the user still wants. This includes putting right an edit the stopped job did not save, even across a brief acknowledgement.",
+          },
+          ...REPLY.choices,
+        ],
+      }
+    : REPLY;
   try {
-    const [answer] = await decideWithConfidence(
-      options,
-      [{ role: "developer", text: REPLY_CONTEXT }, ...hers, ...dialogue.slice(-1)],
-      [REPLY],
-      signal,
-    );
+    const [answer] = await decideWithConfidence(options, input, [question], signal);
     return answer;
   } catch (error) {
     if (!signal?.aborted) options.onError?.(error);
@@ -1346,6 +1402,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     {
       dialogue,
       activeTask,
+      interrupted,
       waitingTask,
       stoppable,
       allowVisual,
@@ -1515,6 +1572,16 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     const beside = cameraOn ? "camera" : desktopMode || computerShared ? "computer" : undefined;
     const askShown = allowVisual && screenOffered ? beside : undefined;
     const heard: Message[] = [...dialogue];
+    if (interrupted)
+      heard.splice(-1, 0, {
+        role: "developer",
+        text: `The previous job stopped at the user's request: ${JSON.stringify(interrupted.stop)}. What does the user ask for now? Acknowledging a promise or chatting does not itself ask for work. Judge the user's last turn separately from earlier edits.`,
+      });
+    if (activeTask && stoppable?.isOwnOnly && !desktopMode && !askShown)
+      heard.splice(-1, 0, {
+        role: "developer",
+        text: "Judge only what the user asks now. Earlier edits are already with the running job. Stopping work in progress leaves saved arrangements alone unless the user asks to change them too. Acknowledging an edit does not ask for it again.",
+      });
     // Said where it happened, because what she points at is often what she has just shared.
     if (askShown)
       heard.splice(-saidSinceOffer, 0, {
@@ -1667,8 +1734,17 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     }
     const judgeJobs = async (knowsKept = false): Promise<Array<TurnAnswer | undefined>> => {
       if (!stoppable) return [];
-      const { jobs, unclear, name, isOwnOnly } = stoppable;
+      const { unclear, name, isOwnOnly } = stoppable;
+      const jobs = [...stoppable.jobs];
+      const running = activeTask ? jobs.findIndex((job) => isGivenWords(job) && !job.isHeld) : -1;
+      if (running >= 0) jobs[running] = { ...jobs[running]!, request: activeTask };
       const isAsked = unclear !== undefined;
+      const context: Message[] = [...dialogue];
+      if (jobs.length === 1 && jobs[0]?.by && jobs[0].request)
+        context.splice(-1, 0, {
+          role: "developer",
+          text: `This request is still running for the user through a helper: ${JSON.stringify(jobs[0].request)}. Does the user tell the assistant to give that up in the following turn, even amid other talk?`,
+        });
       try {
         return await decideWithConfidence(
           { ...options, owner },
@@ -1685,9 +1761,14 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                   : ""
               }`,
             },
-            ...dialogue,
+            ...context,
           ],
-          [STOPS(isAsked), WHICH_JOB(jobs, isAsked), ASKS_MORE, ...(isOwnOnly ? [ABOUT_TALK] : [])],
+          [
+            STOPS(isAsked),
+            WHICH_JOB(jobs, isAsked, running),
+            ASKS_MORE,
+            ...(isOwnOnly ? [ABOUT_TALK] : []),
+          ],
           signal,
         );
       } catch (error) {
@@ -1714,7 +1795,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     // each has a reading of its own.
     const judgedReply =
       askIfAsked && !desktopMode && !hiddenReply && !waitingTask
-        ? judgeReply(turnOptions, dialogue, signal)
+        ? judgeReply(turnOptions, { dialogue, signal, interrupted, kept })
         : undefined;
     const saved: Message[] = kept?.length
       ? [
@@ -2187,7 +2268,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         instant.confidence >= DESKTOP_PHRASE_MIN_CONFIDENCE
       )
         onDesktopPhrase?.(DESKTOP_PHRASES[instant.choice].phrase);
-      if (reply?.choice === "goes_ahead") {
+      if (reply?.choice === "goes_ahead" || reply?.choice === "retry") {
         onThreshold?.("GOES_AHEAD_MIN_CONFIDENCE", GOES_AHEAD_MIN_CONFIDENCE);
         if (isGoAhead(reply)) return activeTask ? "steer" : "delegate";
       }

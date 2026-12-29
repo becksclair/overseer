@@ -61,6 +61,7 @@ const FAR: OpenWork = { ...FERRY, job: { ...FERRY.job!, isOutOfReach: true } };
 type Verdict = [choice: string, confidence?: number];
 type Verdicts = {
   intent: Verdict;
+  reply?: Verdict;
   /** A job, "all", "unclear" for a stop of nobody knows what, or "nothing". */
   stops?: Verdict;
   /** How likely the words are to stop anything, if not for certain. */
@@ -271,6 +272,137 @@ test.each([
   },
 );
 
+describe("several requests in one job", () => {
+  const request = "Check the ferry times, set a reminder and find a hotel";
+  const combined = { ...FERNS, what: request, job: { ...FERNS.job!, request } };
+  const partial = { intent: ["cancel"], stops: ["part"] } satisfies Verdicts;
+
+  test.each([
+    "Skip the ferry.",
+    "Olvida lo del aviso.",
+    "I'll find a hotel myself.",
+    "Deja el hotel y el barco.",
+  ])("passes on a withdrawal in the owner's words: %s", async (words) => {
+    const c = await call([combined]);
+    await c.hears(words, partial);
+    expect(c.askedOfJobs()[0]?.stops).toContain("part");
+    expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: words }]);
+  });
+
+  test.each([
+    [FERNS, "Forget the ferns."],
+    [combined, "Para todo."],
+  ] as const)("a whole stop still interrupts immediately: %s", async (job, words) => {
+    const c = await call([job]);
+    await c.hears(words, { intent: ["cancel"], stops: ["job_1"] });
+    expect(c.calls).toMatchObject([{ name: "cancel_operator_task" }]);
+  });
+
+  test.each(["Forget the boat, I've got a ride.", "Lo del barco déjalo, que me llevan."])(
+    "the remaining helper is named beside a withdrawal amid chat: %s",
+    async (words) => {
+      const c = await call([HELPER]);
+      c.sheSays("Ha!");
+      await c.hears(words, { intent: ["none"], stops: ["job_1"] }, "withdraw");
+      const { input, stops } = c.askedOfJobs().at(-1)!;
+      expect(input.lastIndexOf("Boat")).toBeGreaterThan(input.indexOf("Ha!"));
+      expect(stops).not.toContain("part");
+      expect(c.calls).toMatchObject([{ name: "cancel_operator_task", taskId: "agent-1" }]);
+    },
+  );
+
+  test.each(["pending", "saved"])(
+    "a withdrawal with a %s edit leaves the result with the original job",
+    async (state) => {
+      const open: OpenWork[] = [];
+      const edit = "Move the reminder to 15:30.";
+      const c = await call(open, {
+        activeTask: () => (open.length ? [request, edit].join("\n") : undefined),
+        kept: () => [state === "saved" ? "Reminder: boarding, 15:30" : "Reminder: boarding, 15:00"],
+      });
+      await c.hears(request, { intent: ["delegate"] }, "first");
+      open.push(combined, CAT);
+      const report = (status: string, summary: string) =>
+        c.gateway.sendFunctionOutput({
+          voiceSessionId: "session",
+          providerSessionId: "provider",
+          providerCallId: "first",
+          request,
+          output: { status, summary },
+          sources: [],
+        });
+      if (state === "saved") await report("partial", "Saved for 15:30.");
+      await c.hears("Leave the ferry out.", partial, "change");
+      expect(c.calls.map(({ name }) => name)).toEqual(["delegate_to_operator", "steer_operator"]);
+      expect(c.askedOfJobs().at(-1)?.input).toContain(edit);
+      await report("completed", "Hotel found. The reminder stands at 15:30.");
+      expect(c.given("first").join()).toContain("Hotel found.");
+    },
+  );
+
+  // Replays of the two failed handoffs, with invented details. The first job was interrupted
+  // before the edit landed. Her reply can still be in progress when she hands it over again.
+  test.each([
+    [
+      "en",
+      "Find the tide table and remind me at two to clean the boat.",
+      "Make that two thirty.",
+      "Leave the tides.",
+      "Fine.",
+      "I'm fixing that time.",
+    ],
+    [
+      "es-ES",
+      "Busca la tabla de mareas y avísame a las dos de que limpie el barco.",
+      "Mejor a las dos y media.",
+      "Deja lo de las mareas.",
+      "Ah.",
+      "Cambio la hora ahora.",
+    ],
+  ] as const)(
+    "a handoff for an unfinished edit in %s",
+    async (language, ask, change, stop, aside, reply) => {
+      const open: OpenWork[] = [];
+      const c = await call(open, {
+        language,
+        kept: () => ["Reminder: boat, 14:00"],
+        onFunctionCall: async ({ providerCallId }) => {
+          if (providerCallId === "again") throw new Error("Worker unavailable");
+        },
+      });
+      await c.hears(ask, { intent: ["delegate"] }, "first");
+      open.push({ ...combined, job: { ...combined.job, request: ask } });
+      await c.hears(change, { intent: ["steer"] }, "edit");
+      await c.hears(stop, { intent: ["cancel"], stops: ["job_1"] });
+      open.pop();
+      await c.gateway.sendFunctionOutput({
+        voiceSessionId: "session",
+        providerSessionId: "provider",
+        providerCallId: "first",
+        request: [ask, change].join("\n"),
+        output: { status: "cancelled" },
+        sources: [],
+      });
+      c.say(aside, { intent: ["none"], reply: ["retry"] });
+      c.sheSays(reply);
+      await c.handsOver("again");
+      const judged = c.asked.findLast(({ names }) => names.includes("reply"))!;
+      for (const words of [ask, change, stop, reply, "14:00"])
+        expect(judged.input).toContain(words);
+      expect(c.calls.at(-1)).toMatchObject({
+        name: "delegate_to_operator",
+        providerCallId: "again",
+      });
+      expect(c.calls.at(-1)?.instruction).toContain(change);
+      expect(c.calls.at(-1)?.instruction).toContain(stop);
+      expect(c.calls.at(-1)?.promised).toMatchObject([{ reply }]);
+      expect(c.given("again").join()).toContain(openAiPrompts(language).delegateFailed(false));
+      await c.hears("Mm.", { intent: ["none"] }, "talk");
+      expect(c.calls.at(-1)?.providerCallId).toBe("again");
+    },
+  );
+});
+
 describe("with two at work, a stop", () => {
   test.each([
     ["the call's own", "job_1", ["ferns"]],
@@ -283,7 +415,7 @@ describe("with two at work, a stop", () => {
     expect(c.calls).toHaveLength(ids.length);
     // She hears of it once for what she handed over.
     expect(c.calls.filter(({ providerCallId }) => providerCallId === "item")).toHaveLength(1);
-    expect(c.askedOfJobs()[0]!.stops).toEqual(["job_1", "job_2", "all", "open"]);
+    expect(c.askedOfJobs()[0]!.stops).toEqual(["job_1", "job_2", "part", "all", "open"]);
   });
 
   test.each([
@@ -1120,7 +1252,7 @@ describe("her question which one is to stop", () => {
     c.say("All right, that one.", { intent: ["none"], stops: ["nothing"], chance: 0 });
     await ends(c);
     const { input, stops } = c.askedOfJobs().at(-1)!;
-    expect(stops).toEqual(["job_1", "job_2", "job_3", "all", "open"]);
+    expect(stops).toEqual(["job_1", "job_2", "job_3", "part", "all", "open"]);
     expect(input).not.toContain("nothing was stopped");
     expect(c.calls).toMatchObject([{ promised: [{}] }]);
   });
@@ -1436,7 +1568,7 @@ describe("while only the work of the call can be meant", () => {
 test("what is being stopped already is not among them", async () => {
   const c = await call([FERNS, { ...CAT, state: "stopping" }]);
   await c.hears(STOP, { intent: ["cancel"], stops: ["job_1"] }, "item");
-  expect(c.askedOfJobs()[0]!.stops).toEqual(["job_1", "open"]);
+  expect(c.askedOfJobs()[0]!.stops).toEqual(["job_1", "part", "open"]);
 });
 
 /** What she is given once the job has stopped. */
