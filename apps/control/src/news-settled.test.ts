@@ -49,7 +49,13 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
           "once seen or alerted; `seen` on a screen; `told_at` once everything was read and its " +
           "workers go on; `rules` as saved",
       ),
-      site("worker-jobs", 1, "over", "the job was stopped, or its end is saved in the inbox"),
+      site(
+        "worker-jobs",
+        2,
+        "over",
+        "the job was stopped, or its end is saved in the inbox; `closeCodingQuestions` once T3 no " +
+          "longer lists the question, or its run ended",
+      ),
     ],
   },
   {
@@ -101,6 +107,12 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
       site("service", 2, "owner", "they marked it, in an app or by command"),
       site("card-alerts", 1, "over", "the card was answered or taken down"),
       site("t3-watch-news", 1, "over", "the request was answered"),
+      site(
+        "worker-jobs",
+        1,
+        "over",
+        "`closeCodingQuestions`: T3 no longer lists the question, or its run ended",
+      ),
     ],
   },
   {
@@ -121,7 +133,7 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
         "the answer, a post and a priority; only what the reading set aside is saved as read",
       ),
       site("t3-watch-news", 1, ["read", "kept"], "unread, quiet only if the reading was unsure"),
-      site("worker-jobs", 1, "kept", "how a coding job ended"),
+      site("worker-jobs", 2, "kept", "how a coding job ended, and a question of it"),
       site("card-alerts", 1, "kept", "a card that waits"),
       site("outbound-errand", 1, "kept", "how an errand ended"),
       site("whatsapp-awareness", 1, "kept", "a message"),
@@ -138,7 +150,12 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
     pattern: /\bforgetCodingEnd\(/g,
     sites: [
       site("worker-jobs", 3, "over", "itself, after a Reset, and once the entry is saved"),
-      site("worker-lane", 3, "over", "never sent, or stopped by request, so nobody waits for it"),
+      site(
+        "worker-lane",
+        4,
+        "over",
+        "never sent, or stopped by request or with its goal before it ran, so nobody waits for it",
+      ),
     ],
   },
   {
@@ -148,10 +165,11 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
     sites: [
       site(
         "own-posts",
-        6,
-        ["read", "owner", "kept"],
-        "the type; read in chat; `#isBeingRead` as `readHeard` found; posted, or in the inbox " +
-          "instead; in the inbox with an alert when she cannot write",
+        7,
+        ["read", "owner", "over", "kept"],
+        "the type; read in chat; `#isBeingRead` as `readHeard` found; a coding question that she " +
+          "answered or that T3 no longer lists; posted, or in the inbox instead; in the inbox with " +
+          "an alert when she cannot write",
       ),
       site(
         "job-alerts",

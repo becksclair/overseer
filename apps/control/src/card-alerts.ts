@@ -10,7 +10,6 @@ import {
 } from "@overseer/protocol";
 import {
   cardLanguage,
-  CODING_WAITS,
   HOW_TO_ANSWER,
   messageWaits,
   ownTitle,
@@ -594,7 +593,6 @@ const isAskedInWords = ({ kind }: ConversationCard) => kind === "question" || ki
 /** The heading that the app gives the card. The reason alone does not say it in the inbox. */
 function whatWaits(card: ActionApproval, language: VoiceLocale): string | undefined {
   if (card.tool === "remove_watch_rule") return;
-  if (card.tool !== "plugin_mcp_call") return CODING_WAITS[card.tool][language];
   const { message } = card.args;
   return message
     ? messageWaits(shownLine(addressees(message) ?? "", ""))[language]

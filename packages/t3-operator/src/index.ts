@@ -22,7 +22,12 @@ import {
 } from "./problem-report.ts";
 import { readThreadModelSelection } from "./model-selection.ts";
 import { uploadAttachments } from "./upload.ts";
-import { codingWorkerHost, type CodingWorkerHost, type CodingWorkerTarget } from "./worker-host.ts";
+import {
+  codingWorkerHost,
+  pendingQuestionIds,
+  type CodingWorkerHost,
+  type CodingWorkerTarget,
+} from "./worker-host.ts";
 
 export * from "./credential.ts";
 export * from "./mcp-client.ts";
@@ -268,19 +273,9 @@ export class T3OperatorManager {
           textOffset = next;
         }
       },
-      listPendingQuestions: async (threadId) => {
-        const res = await this.#client.call<{
-          requestIds?: string[];
-          requests?: Array<{ requestId?: string }>;
-        }>("t3_pending_request", {
-          action: "list",
-          threadId,
-        });
-        const ids = Array.isArray(res.requestIds)
-          ? res.requestIds
-          : (res.requests ?? []).map((r) => r.requestId).filter((id): id is string => Boolean(id));
-        return { requestIds: ids };
-      },
+      listPendingQuestions: async (threadId) => ({
+        requestIds: await pendingQuestionIds(this.#client, threadId),
+      }),
       readPendingQuestion: (threadId, requestId) =>
         this.#client.call("t3_pending_request", {
           action: "read",

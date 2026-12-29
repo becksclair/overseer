@@ -14,7 +14,6 @@ import {
   notOnePerson,
   orderWaits,
   ownToolWaits,
-  readOutside,
   type Reason,
   YOUR_REQUEST,
 } from "./card-reasons.ts";
@@ -535,20 +534,6 @@ describe("the note of a card", () => {
         lockScreenSummary: LOCK_SCREEN,
       },
     ]);
-  });
-
-  test.each([
-    ["en", "A coding job is ready to start."],
-    ["es-ES", "Hay un trabajo de programación listo para empezar."],
-  ] as const)("for a coding job says that it is ready to start (%s)", async (language, waits) => {
-    const { raise, items, ledger } = setup();
-    if (language === "es-ES") speaksSpanish(ledger);
-    const reason = readOutside[language];
-    raise("mac", {
-      card: { state: "pending", tool: "delegate_coding", reason },
-    } as Partial<ConversationCard>);
-    await Bun.sleep(SEEN);
-    expect(items()[0]!.summary).toBe(`${waits} ${reason}\n\n${HOW_TO_ANSWER[language]}`);
   });
 
   test("keeps a name on its one line, whatever is in it", async () => {

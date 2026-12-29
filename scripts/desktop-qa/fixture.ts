@@ -21,7 +21,6 @@ import { clockIn } from "../../apps/control/src/owner-clock";
 import { controlPrompts } from "../../apps/control/src/prompts/index";
 import { createControlService } from "../../apps/control/src/service";
 import type { DaemonToolScope } from "../../apps/control/src/daemon-tool-approvals";
-import { createCodingWorkerLane } from "../../apps/control/src/worker-lane";
 import type { BrainSubagentCoordinator } from "../../apps/control/src/brain-subagents";
 import { WorkerProfileSettingsStore } from "../../apps/control/src/worker-profiles";
 import { WhatsAppAudioReader } from "../../apps/control/src/whatsapp-audio";
@@ -62,30 +61,6 @@ const event = (command: CommandEnvelope, type: string, payload: object) =>
 
 let active: DaemonToolScope | undefined;
 const effects: string[] = [];
-const codingWorkers = permissions
-  ? createCodingWorkerLane({
-      ledger,
-      host: {
-        binding: async () => ({
-          canSend: true,
-          namespace: "fixture",
-          projectId: "synthetic-editor",
-          instanceId: "claudeAgent",
-          model: "claude-haiku-5-5",
-        }),
-        launch: async () => "synthetic-thread",
-        send: async (_, text, __, commit) => {
-          commit?.();
-          effects.push(text);
-        },
-        read: async () => ({ status: "idle", running: false }),
-        interrupt: async () => {
-          effects.push("stopped");
-        },
-      },
-    })
-  : undefined;
-if (codingWorkers) await codingWorkers.start();
 /** One conversation of a phone and this computer. The daemon can be stopped and started again. */
 const conversation = process.argv.includes("--conversation");
 const isRestart = ledger.database.query("SELECT 1 FROM sessions WHERE session_id = ?").get(marker);
@@ -416,7 +391,6 @@ const service = createControlService({
           },
         } as Partial<BrainSubagentCoordinator> as BrainSubagentCoordinator)
       : undefined,
-  codingWorkers,
   apparition: apparition
     ? {
         async callReadOnlyTool(_, name, input) {
@@ -549,17 +523,6 @@ const service = createControlService({
     )!;
     const invoke = (name: string, args: unknown) =>
       tools.invoke(name, args, { toolCallId: crypto.randomUUID(), untrustedSources: ["fastmail"] });
-    const { jobId } = (await invoke("delegate_coding", {
-      task: "Fix the date formatter.\nKeep the existing timezone.",
-    })) as { jobId: string };
-    await invoke("coding_steer", {
-      jobId,
-      message:
-        "Review changes to the following files.\n" +
-        "fixture.ts\n".repeat(90) +
-        "End of follow-up.",
-    });
-    await invoke("coding_cancel", { jobId });
     await invoke("draft_message", {
       recipient: { name: "Élise Tan", address: "editor@example.invalid" },
       subject: "Release notes",
@@ -622,7 +585,6 @@ if (hasPhoneCard) {
   console.log(JSON.stringify({ booked: allowed }));
 }
 process.once("SIGTERM", async () => {
-  codingWorkers?.[Symbol.dispose]();
   jobAlerts.close();
   await service.close();
   ledger.close();

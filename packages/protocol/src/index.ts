@@ -154,7 +154,6 @@ export type {
   ActionApprovalControlMessage,
   ApprovalFileRequest,
   ApprovalFileResponse,
-  CodingApproval,
   OutgoingChat,
   OutgoingEmail,
   OutgoingMessage,

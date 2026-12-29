@@ -13,11 +13,30 @@ export type CodingWorkerTarget = {
 /** Provider availability can change without changing the owner of an existing thread. */
 export type CodingWorkerBinding = CodingWorkerTarget & { namespace: string; canSend: boolean };
 
+export type CodingQuestion = {
+  requestId: string;
+  prompt?: string;
+  questions?: Array<{
+    id?: string;
+    question?: string;
+    options?: Array<{ label: string; description?: string }>;
+  }>;
+};
+
+export async function pendingQuestionIds(client: Pick<T3McpClient, "call">, threadId: string) {
+  const res = await client.call<{
+    requestIds?: string[];
+    requests?: Array<{ requestId?: string }>;
+  }>("t3_pending_request", { action: "list", threadId });
+  return (res.requestIds ?? res.requests?.map((r) => r.requestId) ?? []).filter(isId);
+}
+
 /** Running until T3 reports a settled thread with no active run. */
 export type CodingWorkerState = {
   status: string;
   running: boolean;
   latest?: string;
+  questions?: CodingQuestion[];
   /** The last run of the thread, if it had one. */
   runId?: string;
 };
@@ -44,6 +63,12 @@ export interface CodingWorkerHost {
     commit?: () => void,
   ): Promise<void>;
   read(threadId: string): Promise<CodingWorkerState>;
+  answer?(
+    threadId: string,
+    requestId: string,
+    answers: Record<string, string>,
+    authorized: () => boolean,
+  ): Promise<boolean>;
   /**
    * Asks T3 to stop the thread. Only a later read showing it settled proves it stopped. With
    * `only`, nothing is asked if that run is over or the owner has written to the thread themselves,
@@ -211,6 +236,17 @@ export function codingWorkerHost(
     return { thread, items };
   }
 
+  async function question(threadId: string, requestId: string) {
+    const reply = await client.call<CodingQuestion>("t3_pending_request", {
+      action: "read",
+      threadId,
+      requestId,
+    });
+    if (reply.requestId !== undefined && reply.requestId !== requestId)
+      throw new CodingThreadChanged();
+    return { ...reply, requestId };
+  }
+
   /** Whether the owner has written to a thread themselves. What Overseer sends is from an agent. */
   async function readMessages(threadId: string, isNewestOnly = false) {
     let beforePosition: number | undefined;
@@ -315,6 +351,11 @@ export function codingWorkerHost(
       const status = typeof thread.status === "string" ? thread.status : "unknown";
       return {
         status,
+        ...(status === "waiting" && {
+          questions: await Promise.all(
+            (await pendingQuestionIds(client, threadId)).map((id) => question(threadId, id)),
+          ),
+        }),
         running:
           (status !== "idle" && !TERMINAL_STATUSES.has(status)) || thread.activeRunId !== null,
         ...(latest && {
@@ -325,6 +366,24 @@ export function codingWorkerHost(
         }),
         ...(isId(thread.latestRunId) && { runId: thread.latestRunId }),
       };
+    },
+    async answer(threadId, requestId, answers, authorized) {
+      const { thread } = await readThread(threadId);
+      if (
+        thread.status !== "waiting" ||
+        !(await pendingQuestionIds(client, threadId)).includes(requestId)
+      )
+        return false;
+      const { questions } = await question(threadId, requestId);
+      if (
+        !questions?.length ||
+        questions.length !== Object.keys(answers).length ||
+        !questions.every(({ id }) => isId(id) && Object.hasOwn(answers, id)) ||
+        !authorized()
+      )
+        return false;
+      await client.call("t3_pending_request", { action: "respond", threadId, requestId, answers });
+      return true;
     },
     async interrupt(threadId, clientRequestId, only) {
       if (only && (await readMessages(threadId)).hasOwner) return;

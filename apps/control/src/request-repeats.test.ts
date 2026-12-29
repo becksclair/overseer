@@ -97,6 +97,7 @@ async function request(permissionTier: (typeof TIERS)[number]) {
       worker,
     );
   return {
+    authorize,
     /** What reached the plugin. */
     calls: messenger.calls,
     received: messenger.received,
@@ -1160,4 +1161,29 @@ describe("an approval of a purchase that the owner has answered a later question
     expect((await at.asksToBuy(12, { from: after })).kind).toBe("approved");
     expect(at.cards()).toBe(3);
   });
+});
+
+test("an earlier decline does not turn a thread answer into another card or allow duplicate delivery", async () => {
+  const at = await request("allow_low_risk");
+  const answer = {
+    plugin: "devspace",
+    server: "devspace",
+    tool: { name: "t3_pending_request", inputSchema: {} },
+    arguments: {
+      action: "respond",
+      threadId: "fixture",
+      requestId: "question",
+      answers: { format: "plain" },
+    },
+    permissionTier: "ask" as const,
+  };
+  // An old version asked on the first run.
+  at.declines();
+  expect(await at.authorize({ ...answer, decision: "require_approval" })).toBeFalse();
+  expect(at.cards()).toBe(1);
+  at.goesOnAlone();
+  expect(await at.authorize({ ...answer, decision: "allow" })).toBeTrue();
+  at.sentBack();
+  expect(await at.authorize({ ...answer, decision: "allow" })).toBeFalse();
+  expect(at.cards()).toBe(1);
 });

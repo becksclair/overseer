@@ -1,3 +1,4 @@
+import { codingQuestion } from "./coding-starts.ts";
 import type { Database } from "bun:sqlite";
 import {
   assistantMessageSequence,
@@ -1067,7 +1068,8 @@ export class JobAlerts {
     const errandOf = ({ errandId }: PhoneInboxItem) =>
       errandId ? store.getErrand(errandId) : undefined;
     const errand = errandOf(item);
-    const about = errand?.goal ?? title;
+    const question = codingQuestion(this.#database, dedupeKey);
+    const about = question?.task ?? errand?.goal ?? title;
     const status = item.job?.status ?? statusOf(errand);
     const sources = this.options.itemSources?.(item);
     const outcome = [
@@ -1085,10 +1087,15 @@ export class JobAlerts {
       ...(status === "finished" && {
         toldInChat: this.#chatCheck(row, about, () => [{ text: outcome }], item.updatedAt, 0, key),
       }),
-      outcome,
+      outcome: question?.content ?? outcome,
+      ...(question && { codingQuestion: dedupeKey, alertsAnyway: () => true }),
       endedAt: item.updatedAt,
       // Nobody recorded what the goal of an errand was written from.
-      forCall: errand ? outcome : `${title}: ${outcome}`,
+      forCall: question
+        ? `Coding job ${question.jobId} asks about ${about}: ${question.content}`
+        : errand
+          ? outcome
+          : `${title}: ${outcome}`,
       ...(sources && sources !== "kept-out" && { sources }),
       isUntold: () => {
         const current = store.unreadInboxItem(dedupeKey);
