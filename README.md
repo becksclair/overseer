@@ -350,7 +350,7 @@ Whether a ChatGPT account may use Astra, and at which efforts, [depends on its p
 
 **Some work of her own follows this choice too:** the checks on your goals, and deciding whether an incoming message is worth telling you about. What she writes to you by herself follows the Brain model.
 
-If Anthropic cannot be used for a message, the Brain model answers in its place, and **Now** says so. A message that ChatGPT refuses fails with the reason. If a saved model's account is no longer connected, typed chat goes on with the model it began with, or the Brain's if that has no account either. With `OVERSEER_CHAT_LANE=0` there is no choice for the chat, and the Brain model answers everything.
+If Anthropic cannot be used for a message, the Brain model answers in its place unless it is a Claude model too, and **Now** says so. A message that ChatGPT refuses fails with the reason. If a saved model's account is no longer connected, typed chat goes on with the model that the environment names, or the default. Where that one had no account when Overseer started, the Brain model answers. With `OVERSEER_CHAT_LANE=0` there is no choice for the chat, and the Brain model answers everything.
 
 #### Speeds and prices
 

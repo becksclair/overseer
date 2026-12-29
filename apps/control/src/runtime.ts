@@ -6164,6 +6164,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (!(lane === "chat" ? pickedChat() : pickedBrain())) return present;
       if (isThreadHeld({ sessionId: thread.sessionId, lane }, thread.threadGeneration))
         return { ...present, instead_of: { model_label, because: "busy" } };
+      // A Claude model never stands in for Claude, so the provider tells whether another one answered.
     } else if (thread?.answeredByModel && thread.answeredByProvider !== thread.provider)
       return {
         ...namedModel(thread.answeredByProvider!, thread.answeredByModel),
