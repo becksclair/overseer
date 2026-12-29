@@ -893,7 +893,7 @@ describe("Inbound callback edge cases: ambiguous switchboard, unrelated caller, 
       nowText.slice(nowText.indexOf("## Needs review"), nowText.indexOf("## Waiting")),
     ).toContain("Óptica Sur");
     expect(chats).toHaveLength(1);
-    expect(chats[0]!.text).toContain("Missed callback — Óptica Sur");
+    expect(chats[0]!.text).toContain("No confirmed answer — Óptica Sur");
 
     // Second watchdog tick is strictly idempotent (zero duplicate dials or chats).
     const tick2 = await orch.processScheduledWork(now);
@@ -2314,10 +2314,11 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       expect(orch.getErrand(errandId)?.state).toBe("awaiting_venue_callback");
   });
 
-  test("the owner is not told that an Italian venue never rang", async () => {
+  test("the owner is not told that a venue which rang never did", async () => {
     const chats: OwnerChatDeliveryInput[] = [];
-    const now = new Date("2026-12-19T14:00:00.000Z");
+    let now = new Date("2026-12-19T11:00:00.000Z");
     const orch = new OutboundErrandOrchestrator({
+      judgeCallback: reviewUpdate,
       getPhoneLineSettings: () => makeSettings(),
       deliverOwnerChat: async (input) => {
         chats.push(input);
@@ -2331,7 +2332,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       errandId: "civetta",
       originatingSessionId: "owner",
       venueName: "Osteria della Civetta",
-      normalizedPhone: "+390550000001",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
       goal: "Ask what dinner costs per person.",
       state: "awaiting_venue_callback",
       callbackExpectedUntil: "2026-12-19T12:00:00.000Z",
@@ -2339,6 +2340,21 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       policy: { maxRetryAttempts: 1 },
       createdAt: "2026-12-19T10:00:00.000Z",
     });
+    // It was called on its Spanish number and rings back from an Italian mobile.
+    const call = { phoneSessionId: "mobile", callerNumber: "+393330000000" };
+    orch.matchInboundCallbackContext(call);
+    expect(
+      await orch.handleInboundCallEnded({
+        ...call,
+        events: [
+          makeTurnEvent(
+            "UserTurnFinal",
+            "Hola, soy de la Osteria della Civetta, por la mesa para la cena: 35 euros por persona.",
+          ),
+        ],
+      }),
+    ).toBeUndefined();
+    now = new Date("2026-12-19T14:00:00.000Z");
     expect((await orch.processScheduledWork(now)).escalatedErrandIds).toEqual(["civetta"]);
     const inbox = orch.store.listInboxItems({ nowIso: now.toISOString() });
     expect(inbox).toHaveLength(1);

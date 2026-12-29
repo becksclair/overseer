@@ -707,7 +707,7 @@ describe("an errand that ends while the owner is away", () => {
       { title: GOAL, priority: "high", state: "unread", job: { status: "needs_decision" } },
     ]);
     expect(item()).toMatchObject({ priority: "normal", state: "read" });
-    expect(lastBlock(turns()[0]!.text)).toContain("did not call back");
+    expect(lastBlock(turns()[0]!.text)).toContain("could be confirmed");
     // The writing turn asks the model once more, to say that the message went out.
     await until(() => turns().length === 2);
     await ends();
@@ -842,7 +842,7 @@ describe("an errand that ends while the owner is away", () => {
     const pocket = await work.owner("pocket", "phone");
     await openCall(work.runtime, "pocket", pocket.socket.epoch);
     await ends();
-    expect(raw()).toEqual([expect.stringContaining("Missed callback — Corner Optics")]);
+    expect(raw()).toEqual([expect.stringContaining("No confirmed answer — Corner Optics")]);
     expect(item()).toMatchObject({ priority: "high", state: "unread" });
     expect([posts(), open()]).toEqual([[], []]);
   });
@@ -854,7 +854,7 @@ describe("an errand that ends while the owner is away", () => {
     desk.socket.send(task("mac", desk.socket.epoch, "write", "Write to Nora"));
     await desk.card();
     await ends();
-    expect(raw()).toEqual([expect.stringContaining("Missed callback — Corner Optics")]);
+    expect(raw()).toEqual([expect.stringContaining("No confirmed answer — Corner Optics")]);
     expect(item()).toMatchObject({ priority: "high", state: "unread" });
     expect(open().filter(({ task_id: id }) => id.startsWith("item:"))).toEqual([]);
     expect([posts(), turns()]).toEqual([[], []]);

@@ -6336,28 +6336,11 @@ export class OutboundErrandOrchestrator {
 
       // Retries exhausted, phone control unconfigured, or dial rejected -> escalate cleanly ONCE.
       const dialReported = this.#store.getErrand(errand.errandId)?.state === "failed";
-      // A venue whose call back is only taken as a message may well have rung.
-      const late = maySettle(errand)
-        ? {
-            title: "Missed callback",
-            followup: "Missed callback deadline",
-            what: "did not call back",
-            note: "Venue did not call back within the expected window.",
-            lockScreen: "Venue missed callback deadline",
-            open: "Missed venue callback deadline — review or retry",
-          }
-        : {
-            title: "No confirmed answer",
-            followup: "No confirmed answer by the deadline",
-            what: "has not given an answer I could confirm",
-            note: "No answer could be confirmed within the expected window. If the venue rang back, what it said is in that call.",
-            lockScreen: "No confirmed answer from the venue",
-            open: "No confirmed answer from the venue — check its call back or ask again",
-          };
+      // A call back that settled nothing leaves no trace here, so the venue may well have rung.
       const escalated = this.#store.updateErrand(errand.errandId, {
         state: "uncertain",
         outcomeClassification: "uncertain",
-        pendingQuestion: `${errand.venueName} ${late.what} before the expected deadline (${errand.callbackWindowText ?? "missed deadline"}).`,
+        pendingQuestion: `No answer from ${errand.venueName} could be confirmed before the expected deadline (${errand.callbackWindowText ?? "missed deadline"}).`,
         callbackExpectedUntil: null,
         updatedAt: nowIso,
       })!;
@@ -6365,14 +6348,14 @@ export class OutboundErrandOrchestrator {
         escalated,
         `missed-callback:${errand.errandId}`,
         "Needs review",
-        `${errand.venueName}: ${late.followup} — goal: ${errand.goal}`,
+        `${errand.venueName}: No confirmed answer by the deadline — goal: ${errand.goal}`,
       );
       const { isHers } = await this.#tellInChat(escalated, `missed-callback:${errand.errandId}`, {
         text: [
-          `${late.title} — ${errand.venueName} (Needs review)`,
+          `No confirmed answer — ${errand.venueName} (Needs review)`,
           `- Goal: ${errand.goal}`,
           `- Number: ${errand.normalizedPhone}`,
-          `- Notes: ${late.note}`,
+          "- Notes: No answer could be confirmed within the expected window. If the venue rang back, what it said is in that call.",
         ].join("\n"),
         turnId: `errand-missed-callback:${errand.errandId}`,
         urgency: "high",
@@ -6382,11 +6365,11 @@ export class OutboundErrandOrchestrator {
         kind: "errand_update",
         priority: dialReported ? "normal" : "high",
         isHers,
-        title: `${errand.venueName} — ${late.title}`,
-        summary: `${errand.venueName} ${late.what} within the expected window for "${errand.goal}". Needs review.`,
-        lockScreenSummary: late.lockScreen,
+        title: `${errand.venueName} — No confirmed answer`,
+        summary: `No answer from ${errand.venueName} could be confirmed within the expected window for "${errand.goal}". Needs review.`,
+        lockScreenSummary: "No confirmed answer from the venue",
         agreements: [],
-        openItems: [late.open],
+        openItems: ["No confirmed answer from the venue — check its call back or ask again"],
       });
       escalatedErrandIds.push(errand.errandId);
     }
