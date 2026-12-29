@@ -305,7 +305,10 @@ function callerMessage(
 }
 
 /** Where a message to the owner belongs: the part of their conversation that was used last. */
-export const newestOwnerSession = (database: Database): string | undefined =>
+export const newestOwnerSession = (
+  database: Database,
+  fits: (sessionId: string) => boolean = () => true,
+): string | undefined =>
   hasLegs(database)
     ? database
         .query<{ id: string }, []>(`
@@ -313,9 +316,10 @@ export const newestOwnerSession = (database: Database): string | undefined =>
           JOIN sessions s ON s.session_id = leg.session_id
           LEFT JOIN session_events e
             ON e.session_id = s.session_id AND e.sequence = s.last_event_sequence
-          WHERE ${isShownLeg("leg")} ORDER BY e.created_at DESC LIMIT 1
+          WHERE ${isShownLeg("leg")} ORDER BY e.created_at DESC
         `)
-        .get()?.id
+        .all()
+        .find(({ id }) => fits(id))?.id
     : undefined;
 
 /**

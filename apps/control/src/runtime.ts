@@ -218,7 +218,7 @@ import {
   recordCallersTold,
   tellOwnerOfCaller,
 } from "./caller-messages.ts";
-import { createIncomingCalls, IncomingCallReports } from "./incoming-call-reports.ts";
+import { createIncomingCalls, IncomingCallReports, saidOnCall } from "./incoming-call-reports.ts";
 import { scrubPersonalData } from "./personal-data-scrubber.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
@@ -2705,6 +2705,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     cardsNoted: Map<string, NotedCard>;
     /** The call was given at its start what had ended by this event. Analysis Mode keeps it. */
     givenThrough?: number;
+    /** The call came in, and the owner gets a report of it. */
+    incomingCallId?: string;
     state: "ready" | "provider-ended" | "closed";
     startedAtIso?: string;
     lastTurnAtMs?: number;
@@ -3917,17 +3919,44 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.onError?.(error);
     }
   };
+  /** The line shows a number of the owner's, so what is said there can be attempts at the passphrase. */
+  const canHoldPassphrase = (sessionId: string) => {
+    const gate = phoneTrustSessions.get(sessionId)?.gate;
+    return (
+      gate !== undefined &&
+      gate.authState !== "owner_unlocked" &&
+      (gate.routeReason === "owner_passphrase_required" ||
+        gate.routeReason === "owner_auth_cooldown")
+    );
+  };
   /** Lets an errand take what a call back answered, once for each call. */
   const callbackWrapUps = new Map<string, Promise<unknown>>();
   const wrapUpCallback = (phoneSessionId: string) => {
-    if (callbackWrapUps.has(phoneSessionId)) return;
+    if (!outboundErrands?.hasInboundCallbackSession(phoneSessionId)) return;
+    const connection = openAiConnections.get(phoneSessionId);
+    const callId = connection && callIdForUsage(connection);
+    const key = callId ?? phoneSessionId;
+    if (callbackWrapUps.has(key)) return;
     const callerNumber = phoneCallMeta.get(phoneSessionId)?.callerNumber;
+    const isWithheld = canHoldPassphrase(phoneSessionId);
     const done = Promise.resolve(phoneTurnQueues.get(phoneSessionId))
       .catch(() => undefined)
-      .then(() => outboundErrands?.handleInboundCallEnded({ phoneSessionId, callerNumber }))
+      .then(() =>
+        outboundErrands?.handleInboundCallEnded({
+          phoneSessionId,
+          callerNumber,
+          ...((isWithheld || callId) && {
+            events: isWithheld ? [] : saidOnCall(ledger, phoneSessionId, callId!),
+          }),
+        }),
+      )
+      .then((settled) => {
+        if (settled && connection?.incomingCallId)
+          incomingCalls.settled(connection.incomingCallId, "errand");
+      })
       .catch((error: unknown) => options.onError?.(error))
-      .finally(() => callbackWrapUps.delete(phoneSessionId));
-    callbackWrapUps.set(phoneSessionId, done);
+      .finally(() => callbackWrapUps.delete(key));
+    callbackWrapUps.set(key, done);
   };
   const incomingCalls = new IncomingCallReports({
     ledger,
@@ -3936,13 +3965,23 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     scrub: (text) => scrubPersonalData(text, { stripForbiddenSections: true }),
     timeZone: options.phoneTimeZone,
     publish: (event) => service.publish(event),
+    isOnLine: (sessionId) => service.onFullLinePhone(sessionId),
     onError: options.onError,
     isClosing: () => closing,
   });
-  const reportIncomingCall = (sessionId: string) =>
+  /** A phone call will not go on. An errand takes what it answered, or the owner gets a report. */
+  const phoneCallOver = (sessionId: string, connection: OpenAiConnection) => {
+    if (!outboundErrands?.activeCallForSession(sessionId)) wrapUpCallback(sessionId);
+    if (!connection.incomingCallId) return;
+    const wrapUp = callbackWrapUps.get(callIdForUsage(connection));
     void incomingCalls
-      .ended(sessionId, Promise.all([allSaved(sessionId), callbackWrapUps.get(sessionId)]))
+      .ended(connection.incomingCallId, Promise.all([allSaved(sessionId), wrapUp]))
       .catch((error: unknown) => options.onError?.(error));
+  };
+  const isOwnersCall = (sessionId: string) => {
+    const id = openAiConnections.get(sessionId)?.incomingCallId;
+    if (id) incomingCalls.settled(id, "owner");
+  };
   const emitPhoneCallToolEvent = (event: PhoneCallToolEvent) => {
     if (event.name === endPhoneCallToolName && event.outcome === "completed") {
       // Ending the phone call immediately retires phone-call mode for this session. The existing
@@ -3966,7 +4005,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             }),
           )
           .catch((error: unknown) => options.onError?.(error));
-      } else if (outboundErrands?.hasInboundCallbackSession(event.sessionId)) {
+      } else {
         wrapUpCallback(event.sessionId);
       }
     }
@@ -4223,7 +4262,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   ): void => {
     if (entry.unlockNotified) return;
     entry.unlockNotified = true;
-    incomingCalls.isOwners(sessionId);
+    isOwnersCall(sessionId);
     const locale = resolveSessionLocale(sessionId);
     const ownerPersona = resolveOwnerPersonaForLocale(locale);
     entry.unlockedPersonaId = ownerPersona.id;
@@ -7685,7 +7724,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         connection.pendingMediaReplacement = false;
         lostCallOver(sessionId, connection);
         giveWaitingReentries(sessionId);
-        reportIncomingCall(sessionId);
+        phoneCallOver(sessionId, connection);
         const isOwnerCall =
           sessionTrustTier(sessionId) === "owner" && !isPhoneCallSessionId(sessionId);
         endCallCard(sessionId, connection, isOwnerCall);
@@ -7752,12 +7791,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !recovering && outboundErrands?.activeCallForSession(sessionId) ? sessionId : undefined;
     const pendingTurns = endedPhoneErrandSession ? phoneTurnQueues.get(sessionId) : undefined;
     // Before the number and the queue of its words are forgotten below.
-    if (
-      !recovering &&
-      !endedPhoneErrandSession &&
-      outboundErrands?.hasInboundCallbackSession(sessionId)
-    )
-      wrapUpCallback(sessionId);
+    if (!recovering) phoneCallOver(sessionId, connection);
     if (!recovering) {
       phoneCallSessions.delete(sessionId);
       (options.phoneLineControl ?? service?.phoneLineControl)?.unbindSessionDevice(sessionId);
@@ -7777,7 +7811,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         )
         .catch((error: unknown) => options.onError?.(error));
     }
-    if (!recovering) reportIncomingCall(sessionId);
     // Buffered words flushed by closeCall still belong to the peer being replaced.
     // Recording finalization can arrive after the next leg has already ended.
     if (recovering) {
@@ -11333,7 +11366,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             };
           }
           finishPhoneObservation(conn, "transferred");
-          incomingCalls.isOwners(sessionId);
+          isOwnersCall(sessionId);
           // Drop Marta's Realtime session while keeping the cellular call alive on the phone.
           closeOpenAiConnection(sessionId, conn, false);
           activePhoneCalls.delete(sessionId);
@@ -12172,6 +12205,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       canSaveToCalendar: canSaveToCalendar(sessionId),
                       outboundBrief: effectiveOutboundBrief,
                       goalCall: isGoalCall(currentPhoneMeta?.errandId ?? ""),
+                      isWithheld: canHoldPassphrase(sessionId),
                       ...(currentPhoneMeta?.inboundCallbackHint
                         ? { inboundCallbackHint: currentPhoneMeta.inboundCallbackHint }
                         : {}),
@@ -12405,19 +12439,23 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         : new PhoneCallObservation(effectiveCallDirection);
                   }
                   const startedAt = existingRecord?.startedAt ?? new Date().toISOString();
-                  if (
+                  if (recoveringMediaConnection)
+                    connection.incomingCallId = recoveringMediaConnection.incomingCallId;
+                  else if (
                     !currentPhoneMeta?.rehearsal &&
                     effectiveCallDirection === "inbound" &&
-                    currentAuthState !== "owner_unlocked"
+                    // The owner can have unlocked the line while the call was being connected.
+                    sessionAuthState(sessionId) !== "owner_unlocked"
                   )
-                    incomingCalls.started({
+                    connection.incomingCallId = incomingCalls.started({
                       sessionId,
+                      voiceCall: callIdForUsage(connection),
                       number: callerNumber ?? currentPhoneMeta?.callerNumber ?? null,
                       assistant: applyPhonePersonaSurname(
                         effectivePhonePersona(sessionId, ledger.personaSnapshot(sessionId)),
                         ledger.phoneLineSettings(),
                       ).displayName,
-                      isLocked: currentAuthState === "owner_locked",
+                      isLocked: canHoldPassphrase(sessionId),
                       startedAt,
                     });
                   activePhoneCalls.set(sessionId, {
@@ -12620,6 +12658,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   connection.pendingMediaReplacement = false;
                   lostCallOver(sessionId, connection);
                   giveWaitingReentries(sessionId);
+                  phoneCallOver(sessionId, connection);
                   const isOwnerCall =
                     connection.state === "closed" &&
                     !wasSwap &&
@@ -18831,6 +18870,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         canSaveToCalendar: canSaveToCalendar(sessionId),
         outboundBrief: currentPhoneBrief(meta),
         goalCall: isGoalCall(meta?.errandId ?? ""),
+        isWithheld: canHoldPassphrase(sessionId),
         ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
         locale,
         allowOwnerEscalation,
@@ -18893,6 +18933,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         canSaveToCalendar: canSaveToCalendar(sessionId),
         outboundBrief: currentPhoneBrief(meta),
         goalCall: isGoalCall(meta?.errandId ?? ""),
+        isWithheld: canHoldPassphrase(sessionId),
         ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
         locale,
         allowOwnerEscalation,

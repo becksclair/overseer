@@ -147,6 +147,19 @@ test("only a message that names the call tells its outcome", () => {
   expect(told(calls(item({ errandId: undefined }))[0]!, "summary:errand-1:phone-1")).toBe(false);
 });
 
+test("the report of a call without an errand is not repeated on its card", () => {
+  const dedupeKey = "caller-message:call:1";
+  const report = item({ errandId: undefined, dedupeKey });
+  const [call] = calls(report);
+  const shown = withCallCards([row(`owner-msg:turn:${dedupeKey}`, 25)], [], [call!]);
+  expect(shown.flatMap((entry) => ("told" in entry ? entry.told : []))).toEqual([true]);
+  expect(card(call!, true)).not.toContain(report.summary);
+  // A conversation that does not have the message still says what came of the call.
+  const [alone] = withCallCards([], [], [call!]);
+  expect(alone).toMatchObject({ told: false });
+  expect(card(call!)).toContain(report.summary);
+});
+
 test("a call that nobody answered stands right before the message about it", () => {
   const known = calls(
     item({ itemId: "silent", scrubbedTranscript: [], createdAt: at(16) }),

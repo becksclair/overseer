@@ -1,4 +1,4 @@
-import type { VoiceLocale } from "@overseer/protocol";
+import { phoneInboxItemSchema, type VoiceLocale } from "@overseer/protocol";
 import { z } from "zod";
 import { type CallReader, readCall, replyJson } from "./brain-reply.ts";
 
@@ -76,7 +76,11 @@ const incomingPrompt = (assistant: string, locale: VoiceLocale) =>
     'Return strict JSON only: {"isSpam":false,"report":"..."}',
     "isSpam is true only for a call that was plainly unwanted advertising, a scam or a recording. Its report is one short sentence. If in doubt, it is false.",
   ].join("\n");
-const incomingSchema = z.object({ isSpam: z.boolean(), report: z.string().trim().min(1) });
+const incomingSchema = z.object({
+  isSpam: z.boolean(),
+  // Whatever the inbox would refuse is no report.
+  report: phoneInboxItemSchema.shape.summary,
+});
 
 export const createIncomingCallReader =
   (reader: CallReader): IncomingCallReader =>
