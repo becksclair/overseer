@@ -1,3 +1,4 @@
+import { type AnswerMarks, answeredId, isInWords, type SaidWhen } from "./ask-owner.ts";
 import { createCodingStarts } from "./coding-starts.ts";
 import { pairPhone } from "./phone-pairing.ts";
 import { clockIn } from "./owner-clock.ts";
@@ -128,6 +129,7 @@ import {
   type AndroidEnrollmentTicketRequest,
   type AttachmentMetadata,
   attachmentMimeSchema,
+  isParkedQuestionId,
   resolveVoiceLocale,
   type EnrolledAndroidDevice,
   type OwnWriting,
@@ -136,6 +138,7 @@ import {
   answerTo,
   latestSessionOwner,
   openTaskRequest,
+  pendingTaskRequest,
   projectSessionChatMessages,
 } from "./ledger-projections.ts";
 import {
@@ -843,6 +846,9 @@ export const typedAdditionId = (commandId: string, taskId: string) =>
   `typed:${commandId}:${taskId}`;
 export const isTypedAddition = ({ providerCallId }: Pick<DelegationSteerInput, "providerCallId">) =>
   providerCallId.startsWith("typed:");
+/** Whether words correct an answer that this work was given before. */
+export const isCorrection = ({ providerCallId }: Pick<DelegationSteerInput, "providerCallId">) =>
+  isInWords(providerCallId);
 /** The command of the message that a typed addition is. */
 export const typedCommandOf = ({
   providerCallId,
@@ -3112,6 +3118,12 @@ export class Ledger {
     this.database.query("DELETE FROM operator_followup_sends WHERE command_id = ?").run(commandId);
   }
 
+  private clearFollowupSends(taskCommandId: string): void {
+    this.database
+      .query("DELETE FROM operator_followup_sends WHERE task_command_id = ?")
+      .run(taskCommandId);
+  }
+
   recordInterrupt(
     taskCommandId: string,
     commandId: string,
@@ -3696,8 +3708,12 @@ export class Ledger {
     threadGeneration: number,
     lane: OperatorLane = "work",
   ): string | undefined {
+    // The answer can go to another thread as well, and may never come.
+    const waiting = this.waitingForAnswer(sessionId).map(({ taskId }) => taskId);
     return (
-      (lane === "chat" ? this.openChatInside(sessionId) : this.openWorkInside(sessionId)) ??
+      (lane === "chat"
+        ? this.openChatInside(sessionId)
+        : this.openWorkInside(sessionId, waiting)) ??
       this.settlingInside(sessionId, lane === "chat" ? lane : undefined) ??
       whatHoldsThread(this.database, sessionId, threadGeneration, lane)
     );
@@ -4201,7 +4217,10 @@ export class Ledger {
   }
 
   resumePrompt(sessionId: string) {
-    return this.androidThreadStates([sessionId]).get(sessionId)?.prompt ?? null;
+    const { prompt } = this.androidThreadStates([sessionId]).get(sessionId) ?? {};
+    if (prompt) return prompt;
+    // Other requests can have come and gone since one asked something.
+    return this.waitingForAnswer(sessionId).at(-1)?.asked.event ?? null;
   }
 
   private decorateSessionCatalogRows(
@@ -4679,6 +4698,7 @@ export class Ledger {
     desktop = false,
     needsOwner = false,
     snapshotDiagnosis?: string,
+    answer?: AnswerMarks,
   ): void {
     const generation = this.database
       .query<{ history_generation: number }, []>(
@@ -4706,7 +4726,7 @@ export class Ledger {
           }
         : needsOwner
           ? { ...command, needsOwnerConnection: true }
-          : command;
+          : { ...command, ...answer };
     this.database
       .query(`
         INSERT INTO command_receipts (
@@ -5116,6 +5136,7 @@ export class Ledger {
       lane = "work",
       copies,
       heard,
+      answer,
     }: {
       queued?: boolean;
       /** The command whose transcript this one takes along. */
@@ -5132,6 +5153,8 @@ export class Ledger {
       copies?: readonly string[];
       /** Kept with the request itself, so that a restart loses neither without the other. */
       heard?: HeardOnCall;
+      /** For an answer in the owner's words. */
+      answer?: AnswerMarks;
     } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
@@ -5275,6 +5298,7 @@ export class Ledger {
         desktop,
         needsOwner,
         snapshotDiagnosis,
+        answer,
       );
       if (command.type === "TaskSteer") {
         const taskId = command.taskId ?? command.commandId;
@@ -5592,7 +5616,8 @@ export class Ledger {
           dispatch.sessionId,
           session.connection_epoch,
           {
-            eventId: `dispatch-recovery:${dispatch.commandId}`,
+            // A request that asks the owner something is sent more than once.
+            eventId: `dispatch-recovery:${dispatch.commandId}:${dispatch.updatedAt}`,
             source: "operator",
             ingestionPolicy: "eligible",
             taskId: dispatch.taskId,
@@ -5832,7 +5857,12 @@ export class Ledger {
           ) RETURNING *
         `)
         .get(now, commandId);
-      return row ? this.mapDispatch(row) : null;
+      if (!row) return null;
+      const dispatch = this.mapDispatch(row);
+      // Its request has a receipt already, so only this tells a restart what is on its way now.
+      const answer = this.askedOwner(dispatch)?.answer;
+      if (answer) this.recordFollowupSend(commandId, answeredId(answer));
+      return dispatch;
     });
   }
 
@@ -5847,8 +5877,173 @@ export class Ledger {
         `)
         .get(new Date().toISOString(), commandId);
       if (!row) throw new Error(`Task dispatch ${commandId} is not a claimed queued task`);
+      this.clearFollowupSends(commandId);
       return this.mapDispatch(row);
     });
+  }
+
+  /**
+   * The task asked the owner something and waits in the queue, where it takes the operator from
+   * nobody. Its question and the wait are both saved, or neither.
+   */
+  parkTaskDispatch(
+    commandId: string,
+    question: EventDraft,
+    publish: (event: EventEnvelope) => void,
+  ): void {
+    const event = this.transaction(() => {
+      const appended = this.appendTaskEvent(commandId, question);
+      this.queueAgainInside(commandId, "active");
+      return appended;
+    });
+    publish(event);
+  }
+
+  /** The owner's answer never reached the thread, so the task waits to be given it again. */
+  requeueAnsweredTask(commandId: string): void {
+    this.transaction(() => {
+      this.queueAgainInside(commandId, "indeterminate");
+      this.clearFollowupSends(commandId);
+    });
+  }
+
+  private queueAgainInside(commandId: string, from: TaskDispatchState): void {
+    const now = new Date().toISOString();
+    const { changes } = this.database
+      .query(`
+        UPDATE task_dispatches SET state = 'queued', queued_at = COALESCE(queued_at, ?), updated_at = ?
+        WHERE command_id = ? AND state = ?
+      `)
+      .run(now, now, commandId, from);
+    if (!changes) throw new Error(`Task dispatch ${commandId} is not ${from}`);
+  }
+
+  /** What a task asked the owner last by itself, and their answer if there is one. */
+  askedOwner({ sessionId, taskId }: Pick<TaskDispatch, "sessionId" | "taskId">) {
+    const request = pendingTaskRequest(this.database, sessionId, taskId);
+    if (request?.event.type !== "TaskQuestion" || !isParkedQuestionId(request.requestId)) return;
+    const given = answerTo(this.database, sessionId, taskId, request.requestId);
+    const { questionId, prompt, questions } = request.event.payload;
+    return {
+      questionId,
+      prompt,
+      questions,
+      event: request.event,
+      answer: given ? this.operatorAction(given.command_id) : null,
+      leavesRest: given !== null && this.leavesRest(given.command_id),
+    };
+  }
+
+  /** What work once asked the owner by itself, by the ID of the question, whatever became of it. */
+  questionAsked(questionId: string) {
+    const row = this.database
+      .query<{ command_id: string; envelope_json: string }, [string]>(
+        `SELECT task.command_id, asked.envelope_json
+         FROM sessions CROSS JOIN session_events asked INDEXED BY session_events_type
+           ON asked.session_id = sessions.session_id AND asked.event_type = 'TaskQuestion'
+         JOIN task_dispatches task ON task.session_id = asked.session_id
+           AND task.task_id = asked.envelope_json ->> '$.taskId'
+         WHERE asked.envelope_json ->> '$.payload.questionId' = ?`,
+      )
+      .get(questionId);
+    const event = row && parseEventEnvelope(readEvent(this.database, row.envelope_json));
+    if (event?.type !== "TaskQuestion") return;
+    const { questions } = event.payload;
+    return { task: this.taskDispatch(row!.command_id)!, questions };
+  }
+
+  /** Whether what else the owner asked for with an answer went to other work. */
+  private leavesRest(commandId: string): boolean {
+    return (
+      this.database
+        .query<{ command_id: string }, [string]>(
+          `SELECT command_id FROM command_receipts
+           WHERE command_id = ? AND envelope_json ->> '$.leavesRest' = 1`,
+        )
+        .get(commandId) !== null
+    );
+  }
+
+  /** What these words of the owner were for, also if it had its answer before them. */
+  answersIn(words: string) {
+    return this.database
+      .query<{ taskId: string; leavesRest: 0 | 1; question: string | null }, [string, string]>(
+        `SELECT envelope_json ->> '$.taskId' AS taskId,
+         ifnull(envelope_json ->> '$.leavesRest', 0) AS leavesRest, (
+           SELECT asked.envelope_json ->> '$.payload.prompt'
+           FROM session_events asked INDEXED BY session_events_type
+           WHERE asked.session_id = answer.session_id AND asked.event_type = 'TaskQuestion'
+             AND asked.envelope_json ->> '$.payload.questionId' =
+               answer.envelope_json ->> '$.payload.questionId'
+         ) AS question
+         FROM command_receipts answer
+         WHERE command_id > ? AND command_id < ? ORDER BY rowid`,
+      )
+      .all(`${words}:`, `${words};`);
+  }
+
+  /** Notes that this came after the answer, so that the same words never count for anything again. */
+  recordLaterAnswer(input: CommandEnvelope, answer: AnswerMarks): void {
+    const command = parseCommandEnvelope(input);
+    const outcome: CommandOutcome = { status: "failed", eventRefs: [] };
+    const now = new Date().toISOString();
+    const hash = commandHash(command);
+    this.insertCommandReceipt(command, hash, outcome, now, false, false, undefined, answer);
+  }
+
+  /**
+   * What counts as the answer to a question of work now: what it was given first, or the last words
+   * that corrected it. Those that did not reach the work do not count.
+   */
+  standingAnswer(questionId: string) {
+    const row = this.database
+      .query<
+        { commandId: string; answers: string | null; saidWhen: string | null },
+        [string, string]
+      >(
+        `WITH given AS (
+           SELECT receipt.rowid AS place, receipt.*, envelope_json ->> '$.taskId' AS task_id,
+             substr(command_id, 1, length(command_id) - length(?2)) AS words
+           FROM command_receipts receipt
+           WHERE session_id = ?1 AND command_type = 'QuestionRespond'
+             AND envelope_json ->> '$.payload.questionId' = ?2
+         )
+         SELECT command_id AS commandId, envelope_json ->> '$.payload.answers' AS answers,
+           envelope_json ->> '$.saidWhen' AS saidWhen
+         FROM given
+         WHERE state = 'succeeded' OR EXISTS (
+           SELECT 1 FROM delegation_steers steer
+           WHERE steer.session_id = given.session_id AND steer.task_id = given.task_id
+             AND steer.provider_call_id = given.words || given.task_id AND steer.state <> 'failed'
+         ) OR EXISTS (
+           -- The same words were the answer to another question of this work.
+           SELECT 1 FROM command_receipts other
+           WHERE other.session_id = given.session_id AND other.state = 'succeeded'
+             AND other.command_type = 'QuestionRespond'
+             AND other.envelope_json ->> '$.taskId' = given.task_id
+             AND given.words <> '' AND substr(other.command_id, 1, length(given.words)) = given.words
+         )
+         ORDER BY place DESC LIMIT 1`,
+      )
+      .get(this.questionAsked(questionId)?.task.sessionId ?? "", questionId);
+    return (
+      row && {
+        commandId: row.commandId,
+        answers: JSON.parse(row.answers ?? "[]") as string[][],
+        saidWhen: row.saidWhen === null ? undefined : (JSON.parse(row.saidWhen) as SaidWhen),
+      }
+    );
+  }
+
+  /** The requests that wait for the owner's answer, for as long as that takes. The last asked is last. */
+  waitingForAnswer(sessionId?: string) {
+    return this.queuedTaskDispatches()
+      .flatMap((task) => {
+        if (sessionId !== undefined && task.sessionId !== sessionId) return [];
+        const asked = this.askedOwner(task);
+        return asked && !asked.answer ? Object.assign(task, { asked }) : [];
+      })
+      .toSorted((a, b) => a.asked.event.sequence - b.asked.event.sequence);
   }
 
   /** The queued tasks, oldest first: the order they are sent in. */
@@ -5949,10 +6144,9 @@ export class Ledger {
           ["completed", "failed", "cancelled"].includes(state) ? now : null,
           commandId,
         );
-      if (current.state === "indeterminate" && state === "active")
-        this.database
-          .query("DELETE FROM operator_followup_sends WHERE task_command_id = ?")
-          .run(commandId);
+      // What was sent is known now.
+      if (["dispatching", "indeterminate"].includes(current.state) && state !== "indeterminate")
+        this.clearFollowupSends(commandId);
       if (current.state === "dispatching")
         this.settleGivenInside(
           current.sessionId,
@@ -7446,7 +7640,8 @@ export class Ledger {
 
   /**
    * Atomically accepts one additional prompt for an already-running delegation. What the owner typed
-   * is also kept for one that has not begun, which gets it with its first prompt.
+   * and what corrects an answer is also kept for one that has not begun, or not gone on, and which
+   * gets it with its next prompt.
    * This deliberately does not create a command receipt, task dispatch, event,
    * or delegation: the existing task remains the sole lifecycle owner.
    */
@@ -7474,8 +7669,9 @@ export class Ledger {
 
       this.assertSessionNotFrozenInside(input.sessionId);
       const session = this.session(input.sessionId);
-      // What was typed came with a request of its own, whose connection was checked.
-      if (!isTypedAddition(input) && session.connection_epoch !== input.connectionEpoch)
+      // These came with a request or a call of their own, whose connection was checked.
+      const isFromBeside = isTypedAddition(input) || isCorrection(input);
+      if (!isFromBeside && session.connection_epoch !== input.connectionEpoch)
         throw new Error(
           `Stale connection epoch ${input.connectionEpoch}; current epoch is ${session.connection_epoch}`,
         );
@@ -7498,7 +7694,7 @@ export class Ledger {
         .get(input.sessionId, input.taskId);
       if (!task || task.connection_epoch !== input.connectionEpoch)
         throw new Error("Steering task identity mismatch");
-      if (task.state !== "active" && !(isTypedAddition(input) && isBeforeStart(task.state)))
+      if (task.state !== "active" && !(isFromBeside && isBeforeStart(task.state)))
         throw new Error(`Task ${input.taskId} is not active`);
 
       const now = new Date().toISOString();

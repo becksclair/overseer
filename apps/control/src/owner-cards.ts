@@ -248,7 +248,7 @@ export class OwnerCards {
 
   /**
    * The first answer to a card, which the ledger keeps, so this also holds after a restart. One that
-   * the operator refused is none: its question or approval waits again.
+   * the operator refused is none: its question or approval waits again. Nor is one that came too late.
    */
   #receipt(sessionId: string, cardId: string): Receipt | null {
     return this.options.ledger.database
@@ -260,6 +260,7 @@ export class OwnerCards {
           AND command_type IN ('ApprovalRespond', 'DraftRespond', 'QuestionRespond')
           AND ?2 IN (envelope_json ->> '$.payload.approvalId', envelope_json ->> '$.payload.draftId',
             envelope_json ->> '$.payload.questionId')
+          AND NOT (command_type = 'QuestionRespond' AND state = 'failed')
           AND NOT EXISTS (
             SELECT 1 FROM operator_actions action
             WHERE action.command_id = command_receipts.command_id AND action.state = 'failed')

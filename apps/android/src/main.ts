@@ -2220,6 +2220,11 @@ async function onControlMessage(raw: string) {
           showPendingPrompt(prompt);
         }
       }
+      // Another question had the only place for one until now.
+      if (message.openQuestion && !pendingQuestion && !pendingApproval) {
+        const next = parseEventEnvelope(message.openQuestion);
+        if (next.type === "TaskQuestion") showPendingPrompt(next);
+      }
       if (!replay && event.type === "SessionReady" && thread.identity) {
         if (voiceCall.phase === "active" && openAiMedia?.sessionStarted) {
           liveVideoStatsPublisher.sync();
