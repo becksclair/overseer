@@ -214,23 +214,21 @@ export class ObjectiveTool {
     const currentCall = line && (await line.callId());
     const words = changing && !silent ? this.turn() : undefined;
     const turn = Array.isArray(words) ? words.at(-1) : words;
+    // The answer to a question can come from another session, in the app or on the phone.
     const phoneCall =
-      !line && turn && turn.sessionId !== this.task.sessionId
+      turn && turn.sessionId !== this.task.sessionId
         ? phoneCallForTurn(this.ledger.database, turn)
         : currentCall;
-    if (
-      line &&
-      (!phoneCall ||
-        signal.aborted ||
-        !turn ||
-        !phonePurchaseSource(this.ledger.database, turn, phoneCall))
-    )
-      return missingPhoneTurn(line);
+    const isSaved = () =>
+      turn !== undefined &&
+      (phoneCall
+        ? phonePurchaseSource(this.ledger.database, turn, phoneCall)
+        : this.ledger.objectives.origin({ origin: turn }) !== null);
+    if (line && (signal.aborted || !isSaved())) return missingPhoneTurn(line);
     if (request.action === "remove_appointment") {
       const { id, expectedRevision, occasion: key } = request;
       const current = () => {
-        if (signal.aborted || !turn || (!line && !this.ledger.objectives.origin({ origin: turn })))
-          return false;
+        if (signal.aborted || !isSaved()) return false;
         const objective = this.ledger.objectives.readable(id);
         return (
           !!objective &&

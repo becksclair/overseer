@@ -11,6 +11,7 @@ import { withoutCredentials } from "./context-pointers.ts";
 import type { Ledger } from "./ledger.ts";
 import type { ThreadObjectives } from "./objective-access.ts";
 import { browserReady, type Browse } from "./objective-browse.ts";
+import { phoneCallForTurn } from "./objective-purchase-store.ts";
 import { fingerprint } from "./portable-mcp-target.ts";
 import { ownerTurnsAfter, readConversation } from "./said-elsewhere.ts";
 
@@ -63,6 +64,32 @@ export const missingPhoneTurn = (line: ObjectiveLine) =>
       ? "The call ended without a saved owner turn for this change. Tell the owner in chat that it was not made."
       : "There is no saved owner turn on this unlocked call. Retry when the transcript arrives.",
   }) as const;
+
+/**
+ * The owner's words for a request, and all that was said around them. Those in the app are in their
+ * one conversation, and each phone call stays apart. An answer can come from any of these.
+ */
+function saidAround({ database, objectives }: Ledger, turns: readonly TurnRef[]) {
+  const said = turns.map((turn) => ({ turn, call: phoneCallForTurn(database, turn) }));
+  const onCall = ({ turn, call }: (typeof said)[number]) =>
+    call === undefined ? undefined : objectives.purchases.phoneDialogue(turn.sessionId, call);
+  const places = [...new Map(said.map((one) => [one.call, one])).values()];
+  return {
+    words: said.flatMap((one) => {
+      const line = onCall(one)?.find(({ id, role }) => id === one.turn.id && role === "user");
+      if (line) return { text: line.text, at: line.at, isSpoken: true };
+      return objectives.origin({ origin: one.turn }) ?? [];
+    }),
+    dialogue: places.flatMap(
+      (place) =>
+        onCall(place)?.map(({ id, role, text: words }) => {
+          const text = withoutCredentials(words);
+          const inRequest = role === "user" && turns.some((turn) => turn.id === id);
+          return inRequest ? { role, text, inRequest } : { role, text };
+        }) ?? readConversation(database, place.turn.sessionId, [], turns).lines,
+    ),
+  };
+}
 
 export async function allowPurchase(
   ledger: Ledger,
@@ -130,16 +157,8 @@ export async function allowPurchase(
       if (signal.aborted) return unavailable;
       if (!last) return phone ? missingPhoneTurn(phone) : refused;
       from = last;
-      const onLine = () =>
-        phoneCall ? purchases.phoneDialogue(last.sessionId, phoneCall) : undefined;
-      const spoken = onLine();
-      const words = spoken
-        ? turns.flatMap((origin) =>
-            origin.sessionId === last.sessionId
-              ? spoken.filter((line) => line.role === "user" && line.id === origin.id)
-              : [],
-          )
-        : turns.flatMap((origin) => ledger.objectives.origin({ origin }) ?? []);
+      const said = saidAround(ledger, turns);
+      const { words } = said;
       if (words.length !== turns.length) return phone ? missingPhoneTurn(phone) : refused;
       // In chat Kate has the conversation. A call delegates only part of it, so the
       // spoken request still needs to be checked against the recorded dialogue.
@@ -151,7 +170,7 @@ export async function allowPurchase(
           kind: "denied" as const,
           reason: "The owner paused this goal after that request. Leave it paused.",
         };
-      if (!phone && words.every((word) => "isSpoken" in word && !word.isSpoken)) {
+      if (!phone && words.every((word) => !word.isSpoken)) {
         const newer = ownerTurnsAfter(ledger.database, last);
         if (newer.length) {
           const readThrough = fingerprint([
@@ -184,16 +203,8 @@ export async function allowPurchase(
           ready = value;
         });
       }
-      const conversation = (lines = onLine()) =>
-        lines?.map(({ id: eventId, role, text }) => ({
-          role,
-          text: withoutCredentials(text),
-          ...(role === "user" &&
-            turns.some((origin) => origin.id === eventId) && { inRequest: true as const }),
-        })) ?? readConversation(ledger.database, last.sessionId, [], turns).lines;
-      const byOwner = (lines: ReturnType<typeof conversation>) =>
-        lines.filter((line) => line.role !== "assistant");
-      const dialogue = conversation(spoken);
+      const byOwner = (lines: typeof dialogue) => lines.filter((line) => line.role !== "assistant");
+      const { dialogue } = said;
       if (dialogue.filter((line) => line.inRequest).length !== turns.length) return unavailable;
       const yes = await judge(
         {
@@ -222,7 +233,7 @@ export async function allowPurchase(
       if (signal.aborted) return unavailable;
       if (
         !Bun.deepEquals(turns, requestTurns()) ||
-        !Bun.deepEquals(byOwner(dialogue), byOwner(conversation()))
+        !Bun.deepEquals(byOwner(dialogue), byOwner(saidAround(ledger, turns).dialogue))
       )
         continue;
       if (yes === true) break;
@@ -235,7 +246,13 @@ export async function allowPurchase(
   }
   if (terms && bought().some((row) => !orders.some((order) => order.attempt === row.attempt)))
     return alreadyBought();
-  const by = { turn: from, earlier: turns.slice(0, -1), sources, ...(phoneCall && { phoneCall }) };
+  const saidOn = phoneCallForTurn(ledger.database, from);
+  const by = {
+    turn: from,
+    earlier: turns.slice(0, -1),
+    sources,
+    ...(saidOn && { phoneCall: saidOn }),
+  };
   if (request.action === "allow_grant") {
     const { sources: sourceLabels, ...data } = thread.change("allowGrant", by, id, {
       expectedRevision,

@@ -181,7 +181,7 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
       ),
       site(
         "job-alerts",
-        12,
+        11,
         ["read", "over", "kept"],
         "`#check` after its reading, also of the call where they answered its question, with the entry unless all was heard; `#checkItem` in the inbox",
       ),

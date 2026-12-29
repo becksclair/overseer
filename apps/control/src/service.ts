@@ -2693,8 +2693,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
   /** The cards that wait in a session now, whether or not the device that holds it is connected. */
   function openCards(sessionId: string): ConversationCard[] {
     const onLine = ownerOnLine(sessionId);
-    const owner = onLine || isOwnersSession(sessionId) ? cardOwner(sessionId) : undefined;
-    if (!owner) return [];
+    const isTheirs = !onLine && isOwnersSession(sessionId);
+    const asked = questionsIn(sessionId, options.tasksAwaitingAnswer?.(sessionId) ?? []);
+    // Whoever is on the line now, what the owner asked for there waits for their answer.
+    const onlyAsked = () =>
+      asked.filter(({ cardId }) => options.isAskedOnLine?.(sessionId, cardId));
+    const owner = onLine || isTheirs ? cardOwner(sessionId) : undefined;
+    if (!owner) return onlyAsked();
     const { connectionEpoch } = owner;
     const lineCard = lineCards.get(sessionId);
     const scopes = lineCard ? [lineCard.scope] : daemonToolScopes(sessionId);
@@ -2715,19 +2720,27 @@ export function createControlService(options: ControlServiceOptions = {}) {
         card,
       } as ConversationCard;
     });
-    if (onLine) return daemonCards.filter(({ cardId }) => ownerOnLine(sessionId, cardId));
-    const asking = [
-      ...scopes.map(({ taskId }) => taskId),
-      ...(options.tasksAwaitingAnswer?.(sessionId) ?? []),
-    ];
-    const requests = asking.flatMap((taskId) => {
+    if (onLine)
+      return [
+        ...daemonCards.filter(({ cardId }) => ownerOnLine(sessionId, cardId)),
+        ...onlyAsked(),
+      ];
+    const running = questionsIn(
+      sessionId,
+      scopes.map(({ taskId }) => taskId),
+    );
+    return [...daemonCards, ...running, ...asked];
+  }
+  /** What the operator has asked for these requests, and no answer has settled yet. */
+  function questionsIn(sessionId: string, taskIds: readonly string[]): ConversationCard[] {
+    const connectionEpoch = ledger.actionSession(sessionId)?.epoch;
+    return taskIds.flatMap((taskId) => {
       const request = ledger.projectedTaskRequest(sessionId, taskId);
-      if (!request) return [];
+      if (!request || connectionEpoch === undefined) return [];
       const { kind, requestId: cardId, event } = request;
       const { payload: card } = event;
       return { sessionId, connectionEpoch, cardId, taskId, kind, card } as ConversationCard;
     });
-    return [...daemonCards, ...requests];
   }
   const ownerCards =
     options.conversation &&
@@ -8656,10 +8669,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           passedOn = [],
         } = bindOptions?.said?.() ?? { isTyped: true, turns: [] };
         return [
-          ...(isTyped ? [`accepted:${dispatchId}`] : []).concat(turns).map((eventId) => ({
-            sessionId,
-            eventId,
-          })),
+          ...(isTyped ? [{ sessionId, eventId: `accepted:${dispatchId}` }] : []),
+          ...turns,
           ...passedOn,
         ];
       };

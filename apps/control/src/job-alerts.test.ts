@@ -681,7 +681,7 @@ function withWorkers(
     localTime: clockIn("Europe/Madrid").full,
     ...(answeredOn && {
       answeringCall: () => ({
-        isUp: false,
+        canTell: false,
         readHeard: (at, news) => alerts.heardSince(answeredOn, at, news),
       }),
     }),

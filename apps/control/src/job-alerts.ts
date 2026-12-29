@@ -278,11 +278,11 @@ type JobAlertsOptions = {
   tell?: (work: EndedWork) => void;
   /**
    * The call of another session on which the owner answered what this job had asked them. It tells
-   * them what came of it, and its end brings the job back here.
+   * them what came of it. The job is back here once it can no longer do so.
    */
   answeringCall?: (taskId: string) =>
     | {
-        isUp: boolean;
+        canTell: boolean;
         readHeard: (at: string, news: { request: string; result: string }) => Promise<Heard>;
       }
     | undefined;
@@ -452,6 +452,11 @@ export class JobAlerts {
       .all(sessionId);
     for (const { task_id: key } of rows)
       if ((!taskId || key === taskId) && !this.#held.has(key)) void this.#run(key);
+  }
+
+  /** Whether how this job ended is still to be told, also while it is at work. */
+  isOpen(taskId: string): boolean {
+    return this.#database.query("SELECT 1 FROM job_alerts WHERE task_id = ?").get(taskId) !== null;
   }
 
   /**
@@ -767,21 +772,30 @@ export class JobAlerts {
     const isFound = ({ of }: Part) => of !== undefined && isHeardOnCall(of);
     const fresh = parts.filter((part) => !isFound(part));
     const elsewhere = fresh.length && !later.length ? this.options.answeringCall?.(key) : undefined;
-    if (elsewhere?.isUp) return;
-    if (elsewhere && !savedParts.length && isTaskReadable()) {
-      const { standing } = await elsewhere.readHeard(terminal.createdAt, {
-        request: this.#request(row),
-        result: joined(fresh.map(({ text }) => text)),
-      });
-      if (isOutdated()) return this.#check(key);
-      if (standing === "heard") return settle();
-    }
+    if (elsewhere?.canTell) return;
+    /** Whether they have heard this on that call, of what was known by then. */
+    const hasHeardElsewhere = async (texts: readonly string[], at: string) =>
+      elsewhere !== undefined &&
+      isTaskReadable() &&
+      (await elsewhere.readHeard(at, { request: this.#request(row), result: joined(texts) }))
+        .standing === "heard";
+    const [isHeardElsewhere, ...savedHeard] = await Promise.all([
+      hasHeardElsewhere(
+        fresh.map(({ text }) => text),
+        terminal.createdAt,
+      ),
+      // She can tell of these as soon as they are saved.
+      ...savedParts.map(({ text }) => hasHeardElsewhere([text], since)),
+    ]);
+    if (isOutdated()) return this.#check(key);
+    const savedOpen = savedParts.filter((_, index) => !savedHeard[index]);
     // The chat shows her answer, and not what became of a rule or a reminder.
     const isSettled =
       !fresh.length ||
+      isHeardElsewhere ||
       (fresh.every(({ of }) => !of) && (await this.#wasSeen(row, terminalSequence)));
     if (isOutdated()) return this.#check(key);
-    if (isSettled && !later.length && !savedParts.length) return settle();
+    if (isSettled && !later.length && !savedOpen.length) return settle();
     // Whether something was said about the outcome, or whether it asks the owner something, only a
     // model can tell. Without words on a call, a failure leaves nothing to decide.
     const isOpen = said.length > 0 || asked.length > 0 || later.length > 0 || !hasFailed;
@@ -799,7 +813,7 @@ export class JobAlerts {
     if (isTooEarly()) return;
     // That it did not work out is no news to them then, but why is.
     const isReasonOwed = hasFailed && ledger.wasToldWithoutReason(terminal);
-    const wasRead = () => this.#seenThrough(key) >= terminalSequence;
+    const wasRead = () => isHeardElsewhere || this.#seenThrough(key) >= terminalSequence;
     const standingOf = (part: Part): Standing =>
       isFound(part) ? "unsure" : (standings.get(part) ?? "open");
     /**
@@ -827,7 +841,7 @@ export class JobAlerts {
       isJudged && terminal.type === "TaskCompleted" && isReadable()
         ? this.#stillStanding(
             row,
-            { parts, open, saved: savedParts, isRunning: workers.running },
+            { parts, open, saved: savedOpen, isRunning: workers.running },
             call,
             commandId,
           )
@@ -854,7 +868,7 @@ export class JobAlerts {
 
     const openSaved = await this.#openSaved(
       row,
-      savedParts,
+      savedOpen,
       // What they have read of the answer, or are about to be told, can say it as well. What only
       // waits in the inbox tells them nothing yet, and neither does a sentence that is left out.
       joined([wasRead() && answer, ...(isDoubtful() ? [] : open.map(wordsOf))]),

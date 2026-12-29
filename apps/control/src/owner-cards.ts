@@ -175,9 +175,6 @@ export class OwnerCards {
   #reread(sessionId: string) {
     const before = this.#open.get(sessionId) ?? [];
     const now = this.options.read(sessionId).map(({ cardId }) => cardId);
-    const shared = now.filter((id) => this.options.onOwnerLine?.(sessionId, id));
-    if (shared.length) this.#onLine.set(sessionId, shared);
-    else if (now.length) this.#onLine.delete(sessionId);
     if (now.length) this.#open.set(sessionId, now);
     else this.#open.delete(sessionId);
     if (now.some((cardId) => !before.includes(cardId))) this.#last.delete(sessionId);
@@ -185,6 +182,12 @@ export class OwnerCards {
       const closed = before.findLast((cardId) => !now.includes(cardId));
       if (closed) this.#last.set(sessionId, closed);
     }
+    // What became of one that was shared is shared as well, also while another is still open.
+    const last = this.#last.get(sessionId);
+    const shared = now.filter((id) => this.options.onOwnerLine?.(sessionId, id));
+    if (last !== undefined && this.#isOnLine(sessionId, last)) shared.push(last);
+    if (shared.length) this.#onLine.set(sessionId, shared);
+    else if (now.length) this.#onLine.delete(sessionId);
   }
 
   #snapshot(listener: CardListener): Snapshot {
