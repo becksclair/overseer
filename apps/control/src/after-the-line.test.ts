@@ -335,7 +335,7 @@ async function over(
   report: object,
   { workers = 0 } = {},
 ) {
-  expect(at.work.runtime.canHoldWorkerResults(at.sessionId)).toBe(workers > 0);
+  expect(at.work.runtime.canHoldWorkerResults(at.sessionId)).toBe(false);
   at.hear("The proofs come on Thursday.", 3_000);
   at.says("I'll note that.", 6_000);
   await at.hang();
