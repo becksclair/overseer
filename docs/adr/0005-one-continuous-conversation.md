@@ -45,12 +45,21 @@ Pointers connect the legs. Their kinds, states, fading and search stay. Their sc
 ### 2. One Kate at two speeds
 
 - **In text and when woken,** the main Brain thread is Kate. She thinks and writes there herself. Latency matters less, so it runs on a stronger model.
-- **On a call,** the GPT-Live voice is Kate. Today's fast Brain does the legwork and has no personality or separate memory. The tuned call path stays as it is.
+- **On a call,** the GPT-Live voice is Kate. The fast Brain does the legwork, since 29 December also as Kate (below). The tuned call path stays as it is.
 - **While a call is open, only the voice speaks.** New messages reach her through the existing in-call path. The main thread catches up after hangup.
 
 A shared identity core feeds the voice and the text prompt. Instructions that only make sense for audio stay in the voice prompt. Identity, standing rules and current time are supplied fresh with each request, as standing instructions already are.
 
 Kate and Marta are one person with one memory. Marta is a Spanish voice with its language rules, chosen per call or turn. `kate-public` and `marta-public` stay separate and learn nothing private. They speak only on phone calls with other people. The owner cannot choose them for a chat or call of their own.
+
+#### Amended on 29 December 2026: on the owner's calls Kate does the work herself
+
+Until now the Brain behind a call was told that it had no personality and must not speak as Kate, and her voice then turned its report into her words. On the owner's own calls it is now Kate herself: the character, guidance, limits and honesty of the chat, with instructions of its own on writing for her voice. It had memory and standing wishes before and has them as before.
+
+- **What it is for:** less is lost between who works and who talks. She writes what her voice can say as it stands.
+- **What stays:** the voice, the judges, the hand-offs, the model and its effort.
+- **Who keeps the operator's prompt:** Base, the public personas, and every call with somebody else.
+- **From when:** a thread keeps the prompt that it began with, so this reaches a conversation with its next thread.
 
 ### 3. A call is one card in the chat
 

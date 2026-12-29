@@ -52,7 +52,13 @@ import {
   type ProblemReportLaunch,
   type TrustTier,
 } from "@overseer/operator-contract";
-import { kateTextPrompt, type PersonaSnapshot } from "@overseer/personas";
+import {
+  isPrivatePersona,
+  kateOnCallPrompt,
+  kateTextPrompt,
+  personaLanguage,
+  type PersonaSnapshot,
+} from "@overseer/personas";
 import { parseThreadId } from "./brain-transcript-store.ts";
 import type { OwnerClock } from "./owner-clock.ts";
 import { describeSaid } from "./said-elsewhere.ts";
@@ -99,8 +105,8 @@ const BRAIN_OPERATOR_CONTRACT = [
   EDITABLE_TABLES,
 ].join(" ");
 
-/** The same limits and honesty for a request that Kate answers herself, in the chat. */
-const CHAT_CONTRACT = [
+/** The same limits and honesty where Kate herself does the work: in the chat and on her own calls. */
+const KATE_CONTRACT = [
   "You do the work yourself, with your own tools and the helpers you send. Act only within the",
   "authority that her request and the host's approval boundaries grant. Look at what you can reach",
   "before you ask her, and ask when a missing decision really blocks the work. Preserve her exact",
@@ -132,10 +138,12 @@ function nodeReplPromptBlock(): string {
 }
 
 /**
- * A session generation's system prompt: the brain's own, the operator projection frozen with the
- * session, and the brain's contract. Never the effective operator prompt, which ends in another
- * operator's contract. A snapshot whose projection is missing or does not match its recorded hash
- * is refused; the hash sits in the same row, so this catches damage, not deliberate rewrites.
+ * A session generation's system prompt. On the owner's calls with Kate, in either of her voices, it
+ * is Kate herself who works, so that nothing is lost between her and her voice. For Base, and on
+ * calls with other people, it is the brain's own, the operator projection frozen with the session,
+ * and the brain's contract. Never the effective operator prompt, which ends in another operator's
+ * contract. A snapshot whose projection is missing or does not match its recorded hash is refused;
+ * the hash sits in the same row, so this catches damage, not deliberate rewrites.
  */
 export function brainForegroundPrompt(
   persona: PersonaSnapshot,
@@ -175,16 +183,19 @@ export function brainForegroundPrompt(
       BRAIN_OPERATOR_CONTRACT,
     ].join("\n\n");
   }
+  const guidance = [
+    rule,
+    offersProcedures,
+    offersPlugins,
+    offersNodeRepl,
+    options?.hasMemory === true,
+  ] as const;
+  if (isPrivatePersona(persona.id))
+    return kateWith(kateOnCallPrompt(personaLanguage(persona)), ...guidance);
   return [
     BRAIN_SYSTEM_PROMPT,
     operator,
-    ...ownerGuidance(
-      rule,
-      offersProcedures,
-      offersPlugins,
-      offersNodeRepl,
-      options?.hasMemory === true,
-    ),
+    ...ownerGuidance(...guidance),
     BRAIN_OPERATOR_CONTRACT,
   ].join("\n\n");
 }
@@ -202,6 +213,9 @@ const ownerGuidance = (
   ...(offersNodeRepl ? [nodeReplPromptBlock()] : []),
 ];
 
+const kateWith = (who: string, ...guidance: Parameters<typeof ownerGuidance>) =>
+  [who, ...ownerGuidance(...guidance), KATE_CONTRACT].join("\n\n");
+
 /**
  * The system prompt of a request that the owner typed in the chat: Kate herself, whichever of her
  * voices the session has. It is not frozen with the session, so a later edit reaches every thread.
@@ -213,11 +227,7 @@ export const brainChatPrompt = (
   offersNodeRepl = false,
   hasMemory = false,
 ): string =>
-  [
-    kateTextPrompt(),
-    ...ownerGuidance(rule, offersProcedures, offersPlugins, offersNodeRepl, hasMemory),
-    CHAT_CONTRACT,
-  ].join("\n\n");
+  kateWith(kateTextPrompt(), rule, offersProcedures, offersPlugins, offersNodeRepl, hasMemory);
 
 /**
  * Resolves the active Brain provider/model and its supported reasoning efforts from Pi's provider

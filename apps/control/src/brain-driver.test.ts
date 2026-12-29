@@ -4,7 +4,7 @@
  */
 import { describe, expect, spyOn, test } from "bun:test";
 import type { FixtureRequest } from "@overseer/brain-operator/testing";
-import { kateTextPrompt } from "@overseer/personas";
+import { kateOnCallPrompt, kateTextPrompt } from "@overseer/personas";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
@@ -81,12 +81,12 @@ const standsFor = (output: string) =>
     new RegExp(`\\n${output.slice(0, output.indexOf("{"))}\\{"pointerId":"ptr_tool_`),
   );
 
-/** Whose prompt each request went out with, oldest first. */
+/** Whether each request went out with her prompt for the chat or for a call, oldest first. */
 const answeredBy = ({ requests }: { requests: FixtureRequest[] }) =>
   requests.map(({ instructions }) => {
     const prompt = instructions.join("\n");
-    if (prompt.startsWith(kateTextPrompt())) return "kate";
-    return prompt.startsWith("You are Overseer's operator brain.") ? "legwork" : prompt;
+    if (prompt.startsWith(kateTextPrompt())) return "in the chat";
+    return prompt.startsWith(kateOnCallPrompt("en")) ? "for the call" : prompt;
   });
 
 /** A thread that works on the owner's rules, also after a restart. */
@@ -2909,7 +2909,7 @@ describe("brain driver", () => {
   });
 
   test.each(["sky", "marta", "base"])(
-    "she answers what is typed outside a call herself, and works for her voice otherwise (%s)",
+    "she writes for the chat outside a call, and for her voice otherwise (%s)",
     async (persona_id) => {
       const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
       fixture.answer(() => "Done.");
@@ -2948,13 +2948,15 @@ describe("brain driver", () => {
       };
       const typed = (id: string) =>
         promptOf(() => owner.send(task(sessionId, owner.epoch, id, "Say done")));
-      const legwork = "You are Overseer's operator brain.";
-      // Base is a neutral voice with no one behind it, so its chat stays as it was.
-      const kate = persona_id === "base" ? legwork : kateTextPrompt();
+      // Base is a neutral voice with no one behind it, so it has the brain's own prompt everywhere.
+      const operator = "You are Overseer's operator brain.";
+      const isKate = persona_id !== "base";
+      const inChat = isKate ? kateTextPrompt() : operator;
+      const forCall = isKate ? kateOnCallPrompt(persona_id === "marta" ? "es-ES" : "en") : operator;
       try {
-        expect(await typed("before")).toStartWith(kate);
+        expect(await typed("before")).toStartWith(inChat);
         await signal("POST");
-        expect(await typed("during")).toStartWith(legwork);
+        expect(await typed("during")).toStartWith(forCall);
         const spoken = await promptOf(() =>
           runtime.handleOpenAiFunctionCall({
             voiceSessionId: sessionId,
@@ -2964,10 +2966,10 @@ describe("brain driver", () => {
             instruction: "Say done aloud",
           }),
         );
-        expect(spoken).toStartWith(legwork);
-        expect(spoken).not.toContain("You are Kate");
+        expect(spoken).toStartWith(forCall);
+        expect(spoken.includes("You are Kate")).toBe(isKate);
         await signal("DELETE");
-        expect(await typed("after")).toStartWith(kate);
+        expect(await typed("after")).toStartWith(inChat);
       } finally {
         owner.close();
         await runtime.close();
@@ -2980,7 +2982,7 @@ describe("brain driver", () => {
         await until(() =>
           outcomes(ledger, sessionId).some(({ commandId }) => commandId === "left"),
         );
-        expect(fixture.requests.at(-1)!.instructions.join("\n")).toStartWith(kate);
+        expect(fixture.requests.at(-1)!.instructions.join("\n")).toStartWith(inChat);
       } finally {
         await next.runtime.close();
         ledger.close();
@@ -3078,7 +3080,7 @@ describe("brain driver", () => {
         await until(() => outcomes(ledger, sessionId).length === 1);
         expect(outcomes(ledger, sessionId)[0]!.type).toBe("TaskCompleted");
         expect(answeredBy(fixture)).toEqual(
-          Array.from({ length: scenario === "at once" ? 2 : 3 }, () => "kate"),
+          Array.from({ length: scenario === "at once" ? 2 : 3 }, () => "in the chat"),
         );
         // What was read is still there in full when its request goes on.
         for (const { toolOutputs } of fixture.requests.slice(1))
@@ -3152,7 +3154,7 @@ describe("brain driver", () => {
       const startCall = () =>
         openCall(runtime, sessionId, owner.epoch, { sessionChannel: "standard" });
       const isHeld = then !== "rest" && then !== "retry";
-      const who = origin === "typed" ? "kate" : "legwork";
+      const who = origin === "typed" ? "in the chat" : "for the call";
       try {
         if (isHeld) fixture.pause({ count: 1 });
         // An empty answer fails the first attempt, which is then sent back.

@@ -179,7 +179,7 @@ export async function daemonParts(
       },
       ledger.brainTranscripts.transcripts,
       undefined,
-      undefined,
+      (sessionId) => ledger.personaSnapshot(sessionId),
       undefined,
       undefined,
       undefined,
