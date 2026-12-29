@@ -616,6 +616,7 @@ describe.each(["completed", "failed", "interrupted"])(
             reads++;
             return state;
           },
+          answer: async () => true,
         });
       const lists = (questions: Questions, runId = "run-1") =>
         (state = { status, running: false, runId, ...(questions && { questions }) });
@@ -643,6 +644,20 @@ describe.each(["completed", "failed", "interrupted"])(
           lane = await open();
         },
         cancel: () => tools.invoke("coding_cancel", { jobId }, call("cancel")),
+        /** The assistant looks at the job before the next sweep does. */
+        isLookedAt: async (questions: Questions) => {
+          lists(questions);
+          await tools.invoke("coding_status", { jobId }, call("status"));
+        },
+        answers: async ({ prompt }: typeof color) => {
+          const item = items().find(({ summary }) => summary === prompt)!;
+          expect(await lane.answerQuestion(item.dedupeKey, { it: "Blue" }, () => true)).toBeTrue();
+        },
+        /** The owner removes how it ended from their inbox. */
+        removesEnd: () => {
+          const end = items().find(({ job }) => job?.status !== "needs_decision")!;
+          phoneErrands.removeInboxItem(end.itemId);
+        },
         /** The questions that the owner still sees and is told of. */
         open: () =>
           items()
@@ -694,6 +709,40 @@ describe.each(["completed", "failed", "interrupted"])(
         if (isRestarted) await at.restart();
         await at.lists([color]);
         expect([at.open(), at.ends()]).toEqual([[color.prompt], 1]);
+      }
+    });
+
+    test("is there if T3 lists it with another that is answered first", async () => {
+      using at = await asked({ atEnd: [color] });
+      await at.answers(color);
+      expect(at.open()).toEqual([]);
+      await at.lists(undefined);
+      await at.lists([size]);
+      expect([at.open(), at.ends()]).toEqual([[size.prompt], 1]);
+      await at.lists([]);
+      expect(at.open()).toEqual([]);
+    });
+
+    test("is there if it is the assistant who first sees it", async () => {
+      for (const atEnd of [[color], undefined]) {
+        using at = await asked({ atEnd });
+        await at.isLookedAt([size]);
+        expect(at.open()).toEqual([size.prompt]);
+        // More can follow, for as long as one is open.
+        await at.lists([size, color]);
+        expect(at.open()).toContain(size.prompt);
+        await at.lists([]);
+        expect([at.open(), at.ends()]).toEqual([[], 1]);
+      }
+    });
+
+    test("is found after a restart if they have removed how the run ended", async () => {
+      for (const atEnd of [[color], undefined]) {
+        using at = await asked({ atEnd });
+        at.removesEnd();
+        await at.restart();
+        await at.lists([size]);
+        expect([at.open(), at.ends()]).toEqual([[size.prompt], 0]);
       }
     });
 

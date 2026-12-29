@@ -559,6 +559,8 @@ test("nothing shows that a question is gone unless T3 gives a count or a whole l
     { requestIds: [null] },
     { requests: [{}] },
     { requests: [null] },
+    { requests: {} },
+    { requests: "pending" },
   ]) {
     const { host: unclear } = fakeT3([{ thread: { ...running, pendingRequestCount: 1 } }, list]);
     const read = await unclear.read(threadId);

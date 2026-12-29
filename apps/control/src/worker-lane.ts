@@ -23,9 +23,10 @@ import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 import { codingTask } from "./purchase.ts";
 import {
   awaitCodingEnd,
-  awaitQuestionList,
   awaitsCodingEnd,
   dropPendingSend,
+  followQuestions,
+  followsQuestions,
   forgetCodingEnd,
   closeCodingQuestions,
   hasOpenQuestions,
@@ -134,9 +135,8 @@ const stopOfRun = (job: JobRow, runId: string) =>
   stopIdOf(job, new Bun.CryptoHasher("sha256").update(runId).digest("hex"));
 const boundTo = (job: JobRow, current: CodingWorkerBinding) =>
   job.stock_full_access === 1 && sameTarget(job, current);
-/** Nothing if T3 did not say. */
-const pendingQuestions = ({ questions }: CodingWorkerState) =>
-  questions && new Set(questions.map(({ requestId }) => requestId));
+/** T3 does not always name the run. */
+const runOf = ({ runId = "unknown" }: CodingWorkerState) => runId;
 
 const isOutstanding = ({ state }: JobRow) => state === "open" || state === "cancelling";
 /** One that was stopped takes up its work again with that. */
@@ -287,6 +287,29 @@ export function createCodingWorkerLane(options: {
     }
     return offered;
   }
+  const isCalledOff = (job: JobRow) =>
+    job.state !== "open" || isStoppedNow(job) || !!origin(job.job_id)?.stopping;
+  /**
+   * Whoever reads the thread takes over all of T3's list: a question that is not on it is closed, and
+   * a new one is saved. It can have been answered in the thread. Without a whole list nothing changes.
+   */
+  function takeQuestions(jobId: string, worker: CodingWorkerState) {
+    const { questions } = worker;
+    if (!questions) return;
+    const job = row(jobId)!;
+    // What another run of the thread asks is between the owner and T3.
+    const isOurs =
+      awaitsCodingEnd(database, jobId) || followsQuestions(database, jobId, runOf(worker));
+    const isListed = (id: string) => questions.some(({ requestId }) => requestId === id);
+    const isAnyNew = inOneTransaction(database, () => {
+      closeCodingQuestions(ledger, jobId, (id) => (id ? !isListed(id) : !questions.length));
+      if (!isOurs || isCalledOff(job)) return false;
+      const started = { ...job, thread_id: job.thread_id! };
+      return questions.filter((one) => saveCodingQuestion(ledger, started, one)).length > 0;
+    });
+    if (isAnyNew) options.onEnded?.(job.session_id);
+  }
+
   /**
    * Reads the job's thread only if T3 still offers the binding it was made with, checked again
    * now: a sign-in during an earlier call can change it.
@@ -297,9 +320,7 @@ export function createCodingWorkerLane(options: {
     if (current !== "rejected" && boundTo(job, current)) {
       try {
         const worker = await settle(host.read(job.thread_id!));
-        // A question can be answered in the thread while its run continues.
-        const pending = pendingQuestions(worker);
-        if (pending) closeCodingQuestions(ledger, job.job_id, (id) => !pending.has(id));
+        takeQuestions(job.job_id, worker);
         return worker;
       } catch (error) {
         if (!(error instanceof CodingThreadChanged)) throw error;
@@ -553,8 +574,8 @@ export function createCodingWorkerLane(options: {
     }
     // A response may have reached the thread even if its acknowledgement never came back.
     const worker = await readBound(job, authorized);
-    const pending = worker && pendingQuestions(worker);
-    return pending && !pending.has(requestId) ? "closed" : false;
+    const isPending = worker?.questions?.some((one) => one.requestId === requestId);
+    return isPending === false ? "closed" : false;
   }
 
   /** Saves how the job's run ended, if it has, for an owner who still has to hear of it. */
@@ -565,24 +586,16 @@ export function createCodingWorkerLane(options: {
   ): Promise<void> {
     const job = row(jobId)!;
     const isAwaited = awaitsCodingEnd(database, jobId);
-    // A question can outlast the run that asked it, and another can follow. Reading the thread closes
-    // each once T3 does.
+    // A question can outlast the run that asked it, and another can follow, so the thread is read on.
     if (!isAwaited && !isStopped && !hasOpenQuestions(database, jobId)) return;
     const worker = read ?? (await readBound(job));
-    const isCalledOff = isStopped || !!origin(job.job_id)?.stopping;
-    const runId = worker?.runId;
+    if (!worker || worker.running || worker.status === "idle") return;
+    if (!isAwaited && !isStopped) return;
+    const { runId } = worker;
+    // Without a run since then, an instruction that T3 never confirmed did not arrive.
     const isSettled =
       runId !== undefined &&
       (settledRuns.get(jobId) === runId || isCodingEndSaved(database, jobId, runId));
-    // What another run of the thread asks is between the owner and T3.
-    if (worker?.questions && (isAwaited || isSettled) && !isCalledOff) {
-      for (const question of worker.questions)
-        if (saveCodingQuestion(ledger, { ...job, thread_id: job.thread_id! }, question))
-          options.onEnded?.(job.session_id);
-    }
-    if (!worker || worker.running || worker.status === "idle") return;
-    if (!isAwaited && !isStopped) return;
-    // Without a run since then, an instruction that T3 never confirmed did not arrive.
     const isOwed = isAwaited && !isSettled;
     const wasCutOff =
       worker.status === "interrupted" &&
@@ -590,8 +603,8 @@ export function createCodingWorkerLane(options: {
       job.stop_id === stopOfRun(job, runId);
     const end = wasCutOff ? { ...worker, status: STOPPED_WITH_REQUEST } : worker;
     inOneTransaction(database, () => {
-      if (isCalledOff) closeCodingQuestions(ledger, jobId);
-      else if (!worker.questions) awaitQuestionList(database, jobId);
+      if (isCalledOff(job)) closeCodingQuestions(ledger, jobId);
+      else if (worker.questions?.length !== 0) followQuestions(database, jobId, runOf(worker));
       if (isStopped) update(jobId, { state: "stopped" });
       if (isOwed) saveCodingEnd(ledger, { ...job, thread_id: job.thread_id! }, end);
       else forgetCodingEnd(database, jobId);
