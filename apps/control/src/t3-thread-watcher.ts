@@ -368,6 +368,8 @@ export class T3ThreadWatcher {
   private async look(entry: T3WatchEntry, isActive: () => boolean): Promise<T3WatchEvent[]> {
     const told: T3WatchEvent[] = [];
     const tell = async (eventId: string, draft: EventDraft) => {
+      // They can have stopped the watch while something was still being read.
+      if (!isActive()) return;
       const event = await this.recordIfNew(entry, eventId, draft);
       if (event) told.push(event);
       if (WATCH_ENDS.has(draft.kind) || (entry.once && RUN_ENDS.has(draft.kind)))

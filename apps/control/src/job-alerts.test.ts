@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
-import { DEFAULT_VOICE_SETTINGS, type PhoneInboxItem } from "@overseer/protocol";
+import {
+  DEFAULT_VOICE_SETTINGS,
+  PHONE_INBOX_SUMMARY_MAX,
+  type PhoneInboxItem,
+} from "@overseer/protocol";
 import type { EntryJudges, JobJudge } from "@overseer/provider-openai";
 import { JobAlerts, type JobWorkers } from "./job-alerts.ts";
 import type { SavedThing } from "./done-so-far.ts";
@@ -20,6 +24,9 @@ import { type EndedWork, OwnPosts } from "./own-posts.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import type { ResultItem, SaidOnCall } from "./worker-results.ts";
 import { reset } from "./main-conversation-fixture.ts";
+import { NO_GOODBYE } from "./spoken-conversation-fixture.ts";
+import { T3WatchNews } from "./t3-watch-news.ts";
+import type { WatchEventRecord } from "./watch-rules.ts";
 import {
   cancelTask,
   createT3OperatorRuntime,
@@ -65,6 +72,7 @@ async function delegated(
       judged.push(input);
       return { told: false, stands: "done", ...verdict(input) };
     },
+    judgeEntry: NO_GOODBYE,
     jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0 },
     ...options,
   });
@@ -617,6 +625,7 @@ function withWorkers(
     judge: JobJudge;
     entry: EntryJudges;
     remindersNow: () => { id: string; text: string }[];
+    onError?: (error: unknown) => void;
   },
 ) {
   const { ledger } = runtime;
@@ -672,9 +681,11 @@ function withWorkers(
       known.set(report.key, report);
       received.push(report.key);
     },
-    onError: (error) => {
-      throw error;
-    },
+    onError:
+      judges?.onError ??
+      ((error) => {
+        throw error;
+      }),
   });
   cleanups.push(() => alerts.close());
   alerts.track("voice-1", taskId);
@@ -1540,7 +1551,10 @@ async function afterCall({
   leave,
   heard = () => false,
   isSavedHeard = false,
-  whileJudged,
+  during,
+  onError,
+  watched,
+  isWatchedLate = false,
   isRunning = false,
   found = [],
 }: {
@@ -1558,8 +1572,13 @@ async function afterCall({
   heard?: (part: string, said: string) => boolean;
   /** Whether the call found that they heard of what was saved. */
   isSavedHeard?: boolean;
-  /** What happens while the first model reads. */
-  whileJudged?: (ledger: Ledger) => void;
+  /** What happens while a model reads. It can throw. */
+  during?: (what: "judge" | "lines" | "farewell", ledger: Ledger) => void;
+  onError?: (error: unknown) => void;
+  /** What a thread that they watched came to, which she was given on the call. */
+  watched?: string;
+  /** It came to that only once they had said the last of theirs. */
+  isWatchedLate?: boolean;
   isRunning?: boolean;
   /** What a worker brought after the answer, and whether the call found that they heard it. */
   found?: { text: string; said: SaidOnCall }[];
@@ -1576,11 +1595,16 @@ async function afterCall({
   const read: Parameters<EntryJudges["lines"]>[0][] = [];
   /** Which models read something, in that order. */
   const asked: string[] = [];
+  // Of a watched thread it is only read once the job is settled, and that is what this is about then.
+  const happens = (what: Parameters<NonNullable<typeof during>>[0]) => {
+    if (!watched || open(job.runtime.ledger) === 0) during?.(what, job.runtime.ledger);
+  };
   const { ledger, workers, alerts, taskId } = withWorkers(job, () => false, undefined, {
     remindersNow: () => reminders,
+    ...(onError && { onError }),
     judge: async ({ result, parts = [result], said }) => {
       asked.push("judge");
-      if (asked.length === 1) whileJudged?.(ledger);
+      happens("judge");
       const untold = [...parts.keys()].filter((index) => !heard(parts[index]!, said.join(" ")));
       return { told: !untold.length, open: untold, stands: "done" };
     },
@@ -1588,6 +1612,7 @@ async function afterCall({
       lines: async (input) => {
         read.push(input);
         asked.push("lines");
+        happens("lines");
         return {
           gone: placed(input.lines, gone),
           unfinished: placed(input.lines, unfinished),
@@ -1596,9 +1621,10 @@ async function afterCall({
       },
       farewell: async (said) => {
         asked.push("farewell");
+        happens("farewell");
         if (leave === "unknown") return leave;
         const at = said.findIndex(({ text }) => text === leave);
-        return at < 0 ? undefined : at;
+        return at < 0 ? "none" : at;
       },
     },
   });
@@ -1610,7 +1636,40 @@ async function afterCall({
   Object.assign(workers, { running: isRunning, onCard: isRunning, finished });
   alerts.changed("voice-1");
   await until(() => (isRunning ? jobs(ledger).length > 0 : open(ledger) === 0));
+  if (isWatchedLate)
+    ledger.database.run(
+      "UPDATE session_events SET created_at = '2025' WHERE event_type = 'UserTurnFinal'",
+    );
+  if (watched) await watchEnds(ledger, alerts, watched);
   return { items: jobs(ledger), read, asked };
+}
+
+/** The news of a watched thread that she was given on the call which is over. */
+async function watchEnds(ledger: Ledger, alerts: JobAlerts, outcome: string) {
+  let unread: WatchEventRecord[] = [
+    {
+      eventId: "thread:run:completed:1",
+      source: "t3",
+      kind: "completed",
+      title: "Harbour map",
+      summary: "Harbour map finished.",
+      outcome,
+      observedAt: "2026",
+      delivery: "nudge",
+    },
+  ];
+  const news = new T3WatchNews({
+    ledger,
+    rules: { unheardOfThreads: () => unread, acknowledgeUnread: () => void (unread = []) },
+    openRequests: () => [],
+    isOnCall: () => false,
+    readHeard: (event, sessionId) =>
+      alerts.heardSince(sessionId, event.observedAt, { request: "Watch it", result: outcome }),
+    onSaved() {},
+  });
+  news.given(unread[0]!.eventId, "voice-1");
+  news.update();
+  await until(() => !unread.length);
 }
 
 const isNoraHeard = (part: string, said: string) => part === NORA && said.includes("Nora says");
@@ -1686,7 +1745,7 @@ describe("what the inbox keeps of a job after the call", () => {
       saved: FRAMER,
       leave: "Bye",
       gone: [looking],
-      whileJudged: (ledger) => reset(ledger, "voice-1"),
+      during: (_, ledger) => reset(ledger, "voice-1"),
     });
     expect(asked).toEqual(["judge"]);
     expect(items).toMatchObject([
@@ -1801,7 +1860,8 @@ describe("what the inbox keeps of a job after the call", () => {
           heard: (part) => part === "On it.",
           found: [{ text: NORA, said: "yes" }],
         });
-        expect(items).toMatchObject([{ summary: NORA, state: "unread", priority: "normal" }]);
+        expect(items).toMatchObject([{ state: "unread", priority: "normal" }]);
+        expect(items[0]!.summary).toStartWith(NORA);
       },
     );
 
@@ -1842,4 +1902,140 @@ describe("what the inbox keeps of a job after the call", () => {
       expect(items).toEqual([]);
     });
   });
+});
+
+const fails = (which: string) => (what: string) => {
+  if (what === which) throw new Error("No whole answer (max_output_tokens)");
+};
+const resetsAt = (which: string) => {
+  let isDone = false;
+  return (what: string, ledger: Ledger) => {
+    if (what !== which || isDone) return;
+    isDone = true;
+    reset(ledger, "voice-1");
+  };
+};
+/**
+ * She says all of it in every case, so the judge finds it told whenever it is asked. Only a whole
+ * reading of what she said before their goodbye may let it go.
+ */
+describe("news from any source", () => {
+  const TOLD = "Here it comes: Friday at six, with the ladder.";
+  const BYE = "I’ve got to go. Bye";
+  const NEWS = "Friday at six, with the long ladder.";
+  const VOICE = voiceNoteTag("voice-1");
+  const RULE_NEWS = { kind: "rule", did: "saved", id: "ladder", text: NEWS } as const;
+  const REMINDER_NEWS = {
+    kind: "reminder",
+    did: "saved",
+    reminder: { title: NEWS },
+  } as unknown as SavedThing;
+  type Call = Parameters<typeof afterCall>[0];
+  const sources: [string, Partial<Call>][] = [
+    ["an answer", { replies: ["On it.", NEWS] }],
+    ["what was left for the voice", { replies: [`On it.<${VOICE}>${NEWS}</${VOICE}>`] }],
+    ["what a worker found", { found: [{ text: NEWS, said: "no" }] }],
+    ["what a worker found, perhaps told", { found: [{ text: NEWS, said: "partly" }] }],
+    ["what a worker found, told by the call", { found: [{ text: NEWS, said: "yes" }] }],
+    ["a rule", { saved: RULE_NEWS }],
+    ["a rule, told by the call", { saved: RULE_NEWS, isSavedHeard: true }],
+    ["a reminder", { saved: REMINDER_NEWS }],
+    ["a reminder, told by the call", { saved: REMINDER_NEWS, isSavedHeard: true }],
+    ["a watched thread", { watched: NEWS }],
+  ];
+
+  const toldLate: Call["turns"] = [
+    ["user", BYE],
+    ["assistant", TOLD],
+  ];
+  const toldInTime = toldLate.toReversed();
+  /** Which call has a goodbye, what is said of it, and what happens to the models. */
+  const endings: [string, () => Partial<Call>][] = [
+    ["she told it only after their goodbye", () => ({ turns: toldLate, leave: BYE })],
+    ["nobody can say when they left", () => ({ turns: toldLate, leave: "unknown" })],
+    ["the goodbye cannot be read", () => ({ turns: toldInTime, during: fails("farewell") })],
+    ["the judge breaks off", () => ({ turns: toldLate, leave: BYE, during: fails("judge") })],
+    ["the judge has no answer", () => ({ turns: toldLate, leave: BYE, heard: () => false })],
+    [
+      "she was cut off in it",
+      () => ({
+        turns: [
+          ["user", BYE],
+          ["assistant", "Here it comes: Fri—"],
+        ],
+        leave: BYE,
+      }),
+    ],
+    [
+      "a Reset comes while the judge reads",
+      () => ({ turns: toldLate, leave: BYE, during: resetsAt("judge") }),
+    ],
+    [
+      "a Reset comes while the goodbye is read",
+      () => ({ turns: toldInTime, during: resetsAt("farewell") }),
+    ],
+    [
+      "a Reset comes while the sentences are read",
+      () => ({ turns: toldLate, leave: BYE, gone: [NEWS], during: resetsAt("lines") }),
+    ],
+    [
+      "the sentences cannot be read",
+      () => ({ turns: toldLate, leave: BYE, gone: [NEWS], during: fails("lines") }),
+    ],
+  ];
+  /** Of a job, more can still be read once this was found told. Of a watched thread nothing is. */
+  const ofJobs: typeof endings = [
+    ...endings,
+    [
+      "a Reset comes once it was found told",
+      () => ({
+        turns: toldInTime,
+        leave: BYE,
+        // Something else is still open, so the sentences are read.
+        heard: (part, said) => part !== "On it." && said.includes(TOLD),
+        during: resetsAt("lines"),
+      }),
+    ],
+  ];
+  const left = async (source: Partial<Call>, ending: Partial<Call>) => {
+    const { items } = await afterCall({
+      replies: ["On it."],
+      turns: [],
+      heard: (part, said) => part === "On it." || said.includes(TOLD),
+      onError() {},
+      ...source,
+      ...ending,
+    });
+    return items.filter(({ state, summary }) => state === "unread" && summary.includes(NEWS));
+  };
+
+  test("a watched thread that ends after their goodbye stays, though she told it", async () => {
+    const source = { watched: NEWS, isWatchedLate: true };
+    expect(await left(source, { turns: toldLate, leave: BYE })).toHaveLength(1);
+  });
+
+  test("a text of two whole items with a line between them leaves no item empty", async () => {
+    const whole = "x".repeat(PHONE_INBOX_SUMMARY_MAX);
+    const text = `${whole}\n${whole}`;
+    const { items } = await afterCall({
+      replies: ["On it."],
+      turns: [],
+      heard: (part) => part === "On it.",
+      found: [{ text, said: "no" }],
+      watched: text,
+    });
+    // Two pages of the worker, and those of the thread, which starts with how it ended.
+    const pages = items.map(({ title }) => title.slice(0, 5)).toSorted();
+    expect(pages).toEqual(["(1/2)", "(1/3)", "(2/2)", "(2/3)", "(3/3)"]);
+  });
+
+  for (const [what, source] of sources) {
+    test.each(source.watched ? endings : ofJobs)(`${what} stays if %s`, async (_, ending) => {
+      expect(await left(source, ending())).toHaveLength(1);
+    });
+
+    test(`${what} is let go if she told it before their goodbye`, async () => {
+      expect(await left(source, { turns: toldInTime, leave: BYE })).toEqual([]);
+    });
+  }
 });

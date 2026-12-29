@@ -9715,22 +9715,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           !options.openAiRealtime?.isAnalysisMode?.(id)
         );
       }),
-    async judge(event, sessionIds) {
-      await Promise.all(sessionIds.map(allSaved));
-      const talks = sessionIds.map((id) => jobAlerts.talkSince(id, event.observedAt));
-      const call = talks.flatMap((talk) => talk.call ?? []);
-      if (!call.some(({ role }) => role === "assistant")) return;
+    async readHeard(event, sessionId) {
+      await allSaved(sessionId);
       const isQuestion = event.kind.startsWith("waiting");
-      return options.judgeJob?.({
+      return jobAlerts.heardSince(sessionId, event.observedAt, {
         request: isQuestion
           ? `Tell me when “${event.title}” in T3 Code needs something from me, and what.`
           : `Watch “${event.title}” in T3 Code and tell me what comes of it.`,
-        askedAt: clockIn(options.ownerClock?.timeZone).full(event.observedAt),
         result: wholeUpdate(event),
-        said: talks.flatMap((talk) => talk.said),
-        asked: [],
-        call,
-        callPlaced: false,
       });
     },
     onSaved: (sessionId, dedupeKey) => service.resultSaved(sessionId, dedupeKey),

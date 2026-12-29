@@ -1,5 +1,6 @@
 import {
   createWatchTriage,
+  type EntryJudges,
   type JobJudge,
   OpenAiLiveGateway,
   type LiveGatewayOptions,
@@ -17,6 +18,12 @@ import { type FakeOperator, managerFor, resetCommand } from "./runtime-fixture.t
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
 
 const ADMIN_TOKEN = "admin-token";
+
+/** Reads no goodbye in a call, and finds nothing to leave out of what a job wrote. */
+export const NO_GOODBYE: EntryJudges = {
+  lines: async () => ({ gone: [], unfinished: [], polite: [] }),
+  farewell: async () => "none",
+};
 
 /** A call through the real gateway, runtime and ledger, with made-up verdicts. */
 export async function conversation({
@@ -118,7 +125,7 @@ export async function conversation({
     liveContextEnabled: isBriefed,
     ...(onError && { onError }),
     ...(phoneLinePassphrase && { phoneLinePassphrase }),
-    ...(judgeJob && { judgeJob }),
+    ...(judgeJob && { judgeJob, judgeEntry: NO_GOODBYE }),
     ...(liveContext && { liveContextFixture: liveContext }),
     ...(t3Inspector && {
       t3Inspector,

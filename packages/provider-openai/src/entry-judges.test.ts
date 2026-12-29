@@ -130,9 +130,9 @@ test("the goodbye is a turn of theirs, by its place in the whole call", async ()
     return { found: await judges.farewell(turns), first: sent().turns[0] };
   };
   expect(await at(39)).toEqual({ found: 58, first: { turn: 1, role: "user", text: "Turn 20" } });
-  // Hers is none, and 0 says that there is none.
-  expect((await at(40)).found).toBeUndefined();
-  expect((await at(0)).found).toBeUndefined();
+  // Hers cannot be it, so that reading says nothing. 0 says that there is none.
+  expect((await at(40)).found).toBe("unknown");
+  expect((await at(0)).found).toBe("none");
 });
 
 test("the sentences of a part are the part again", () => {

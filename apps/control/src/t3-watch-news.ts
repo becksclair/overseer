@@ -1,6 +1,7 @@
 import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS } from "@overseer/protocol";
 import type { JobJudge } from "@overseer/provider-openai";
 import { newestOwnerSession } from "./caller-messages.ts";
+import type { Standing } from "./heard-on-call.ts";
 import { type JobStatus, saveJobPages } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
 import { recordSources } from "./source-labels.ts";
@@ -32,19 +33,19 @@ type T3WatchNewsOptions = {
   openRequests: () => string[];
   /** Whether a call that the owner is on was given this event, and can still tell them. */
   isOnCall: (eventId: string) => boolean;
-  /** Reads whether she told it on the calls of these sessions. Nothing if nobody can say. */
-  judge: (
-    event: WatchEventRecord,
-    sessionIds: readonly string[],
-  ) => Promise<Awaited<ReturnType<JobJudge>> | undefined>;
+  /** Reads whether they heard it on the calls of this session. */
+  readHeard: (event: WatchEventRecord, sessionId: string) => Promise<Heard>;
   /** Decides which devices a saved update alerts. */
   onSaved: (sessionId: string, dedupeKey: string) => void;
   onError?: ((error: unknown) => void) | undefined;
 };
 
-type Verdict = Partial<Awaited<ReturnType<JobJudge>>>;
-/** They are rather told twice than not at all. */
-const UNTOLD: Verdict = {};
+/** Whether it reached them, and whether it asks them something as far as that was read. */
+type Heard = {
+  standing: Standing;
+  stands?: Awaited<ReturnType<JobJudge>>["stands"] | undefined;
+};
+const UNHEARD: Heard = { standing: "open" };
 
 /**
  * Puts what a watched T3 thread had to tell into the owner's inbox, from where it alerts their
@@ -58,7 +59,7 @@ export class T3WatchNews {
   /** The sessions whose calls gave her an event to say. */
   readonly #given = new Map<string, Set<string>>();
   /** What was read of it there. Missing while that is still being read. */
-  readonly #verdicts = new Map<string, Verdict | undefined>();
+  readonly #heard = new Map<string, Heard | undefined>();
   #isClosed = false;
 
   constructor(private readonly options: T3WatchNewsOptions) {
@@ -82,20 +83,23 @@ export class T3WatchNews {
     this.#isClosed = true;
   }
 
-  #verdictOn(event: WatchEventRecord): Verdict | undefined {
+  #heardOf(event: WatchEventRecord): Heard | undefined {
     const { eventId } = event;
     const sessions = this.#given.get(eventId);
-    if (!sessions) return UNTOLD;
-    if (this.#verdicts.has(eventId)) return this.#verdicts.get(eventId);
-    this.#verdicts.set(eventId, undefined);
-    void this.options
-      .judge(event, [...sessions])
-      .catch((error: unknown) => void this.options.onError?.(error))
-      .then((verdict) => {
-        this.#verdicts.set(eventId, verdict ?? UNTOLD);
+    if (!sessions) return UNHEARD;
+    if (this.#heard.has(eventId)) return this.#heard.get(eventId);
+    this.#heard.set(eventId, undefined);
+    const { readHeard, onError } = this.options;
+    void Promise.all([...sessions].map((sessionId) => readHeard(event, sessionId)))
+      .catch((error: unknown) => void onError?.(error))
+      .then((all = []) => {
+        const by = (standing: Standing) => all.find((heard) => heard.standing === standing);
+        this.#heard.set(eventId, by("heard") ?? by("unsure") ?? all[0] ?? UNHEARD);
         if (!this.#isClosed) this.update();
       })
-      .catch((error: unknown) => this.options.onError?.(error));
+      .catch((error: unknown) => onError?.(error))
+      // It holds for now. If a new call has the news, that one has to be read as well.
+      .finally(() => this.#heard.delete(eventId));
   }
 
   /** Called after each look at the watched threads. */
@@ -124,14 +128,21 @@ export class T3WatchNews {
       const end = codingEnd(ledger.database, event);
       if (end === "awaited") continue;
       if (isNews && isOnCall(event.eventId)) continue;
-      if (isNews && !end) {
-        const verdict = this.#verdictOn(event);
-        if (!verdict) continue;
-        if (!verdict.told) this.#save(sessionId, event, isRequest, verdict);
+      const heard = isNews && !end ? this.#heardOf(event) : UNHEARD;
+      if (!heard) continue;
+      try {
+        ledger.database.transaction(() => {
+          if (isNews && !end && heard.standing !== "heard")
+            this.#save(sessionId, event, isRequest, heard);
+          rules.acknowledgeUnread(event.eventId);
+        })();
+      } catch (error) {
+        // It stays unread, and keeps no other news from them.
+        this.options.onError?.(error);
+        continue;
       }
-      rules.acknowledgeUnread(event.eventId);
       this.#given.delete(event.eventId);
-      this.#verdicts.delete(event.eventId);
+      this.#heard.delete(event.eventId);
     }
   }
 
@@ -139,12 +150,12 @@ export class T3WatchNews {
     sessionId: string,
     event: WatchEventRecord,
     isRequest: boolean,
-    { doubtful, stands }: Verdict,
+    { standing, stands }: Heard,
   ) {
     const { ledger } = this.options;
     const dedupeKey = keyOf(event.eventId);
-    // One of two readings took it for told, so it is there to read and alerts nobody.
-    const isDoubtful = !!doubtful?.length && event.kind === "completed";
+    // They have perhaps heard it, so it is there to read and alerts nobody.
+    const isUnsure = standing === "unsure" && event.kind === "completed";
     const items = saveJobPages(ledger.phoneErrands, {
       sessionId,
       dedupeKey,
@@ -152,11 +163,11 @@ export class T3WatchNews {
       text: wholeUpdate(event),
       status:
         event.kind === "completed" && stands === "needs_decision" ? stands : STATUSES[event.kind],
-      ...(isDoubtful && { priority: "normal" }),
+      ...(isUnsure && { priority: "normal" }),
     });
     for (const item of items)
       recordSources(ledger.database, sessionId, item.dedupeKey, [{ kind: "coding" }]);
     if (isRequest && isFromWatch(event)) this.#asking.set(dedupeKey, items[0]!.itemId);
-    if (!isDoubtful) this.options.onSaved(sessionId, dedupeKey);
+    if (!isUnsure) this.options.onSaved(sessionId, dedupeKey);
   }
 }

@@ -627,14 +627,26 @@ seconds after the start, when the devices have said whether the owner is at them
 already shown. The phone is woken once for all of them. "Delivered" is recorded for
 each device, and only when it confirms that it posted the notification. If the judge fails, the owner is alerted.
 
-After a Reset no model reads the job or the call. That is checked again before each question, because a
-Reset can come while a model still reads. The result then goes to the inbox as it was written.
+After a Reset no model reads the job or the call. That is checked before each question and after each
+answer. The result then goes to the inbox as it was written.
 
 What the conversation does not show, such as a worker's report, is kept whole. If it is too long for one
 item, it goes on in the next, numbered in the title, and only the first one alerts.
 
 A worker that waits for the owner's answer to a card can wait for days. It holds back neither the
 answer to the job nor what the others found. What comes of it later is told by itself.
+
+**Who decides that they heard it.** One place does, `readHeard` in `apps/control/src/heard-on-call.ts`,
+for the answer, what a worker found, a rule or a reminder, and what came of a watched thread. It lets
+news go only if a whole reading that still holds shows that she told them before they took their leave.
+Whatever else happens, the news stays as it was written. If something speaks for it that they heard it,
+it stays unread and alerts no device: only one of two readings found it told, the call itself found it
+told and the reading after the call cannot confirm that, she told it after their goodbye, or nobody
+could read whether there was one. News that nothing shows them to have heard alerts them as described
+above, also if the judge failed or broke off. If a Reset comes in between, everything found out until
+then is dropped and the check starts over without a model. A new source of news has to go through the
+same place, and a row in the table "news from any source" in `job-alerts.test.ts` puts it through every
+such ending.
 
 **What the entry keeps.** A job answers each thing as soon as it has it, and its result holds all of
 these answers in the order in which they came. So "I'm still looking for Nora's message" stands there
@@ -663,9 +675,8 @@ inbox as an entry that is already read and alerts nobody.
 **What she says after their goodbye.** A second question (`EntryJudges.farewell`) finds the turn in
 which the owner took their leave. What only her words after that turn tell stays in the inbox and alerts
 no device, because they may not have waited for it. That includes a rule or a reminder, and a background
-worker's result that the call itself found told. If she said more after the goodbye, or nobody could
-find out whether there was one, both are read again with everything that was said. What that leaves open
-stays in the inbox and alerts no device. What came of an approval always alerts. In 16 recorded and made-up endings,
+worker's result that the call itself found told. The goodbye is looked for in the whole call,
+also if the news came in only after it. What came of an approval always alerts. In 16 recorded and made-up endings,
 read 6 times each, the turn was found every time.
 
 What the owner asks as they hang up is still judged and acted on, also if the provider ends the call

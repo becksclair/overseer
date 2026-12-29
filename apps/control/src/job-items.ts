@@ -106,7 +106,9 @@ function pagesOf(text: string, max: number): string[] {
     pages.push(rest.slice(0, at));
     rest = rest.slice(at);
   }
-  return [...pages, rest];
+  // An item cannot be empty, and space alone tells nothing.
+  const written = [...pages, rest].filter((page) => page.trim());
+  return written.length ? written : [text];
 }
 
 /** Cuts at a whole character and says that it did. */
