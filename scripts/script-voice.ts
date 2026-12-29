@@ -32,16 +32,21 @@ const TIMEOUT_MS = 30_000;
 /** Quieter than this on average, about -50 dBFS, is no speech. */
 const SILENCE_RMS = 100;
 
+/** Raised when the check gets stricter, so that no clip is used that only passed an older one. */
+const CHECK = 2;
+
 /**
  * The line without what nobody hears: ordinary capitals, quotation marks, and the marks that end a
  * phrase. All else can change what is said, such as the signs in "-5" and "20 €", the colon in
- * "10:30" and the capitals of "US". So it has to be the same.
+ * "10:30" and the capitals of "US" and "aB12". So it has to be the same.
  */
 const spoken = (text: string) =>
   text
     .normalize("NFC")
-    .replace(/\p{L}+/gu, (word) =>
-      word.length > 1 && word === word.toUpperCase() ? word : word.toLowerCase(),
+    .replace(/[\p{L}\p{N}]+/gu, (word) =>
+      /\p{N}/u.test(word) || (word.length > 1 && word === word.toUpperCase())
+        ? word
+        : word.toLowerCase(),
     )
     .replace(/[‘’]/gu, "'")
     .replace(/[−–—]/gu, "-")
@@ -150,7 +155,8 @@ export async function readAloud(
         input: [{ type: "message", role: "user", content: [{ type: "input_text", text: input }] }],
       };
   const body = JSON.stringify(asked);
-  const path = join(cache, `${createHash("sha256").update(body).digest("hex")}.wav`);
+  const name = createHash("sha256").update(pocket ? body : `${CHECK}:${body}`);
+  const path = join(cache, `${name.digest("hex")}.wav`);
   const kept = await readFile(path).catch(() => undefined);
   if (kept) return kept;
 

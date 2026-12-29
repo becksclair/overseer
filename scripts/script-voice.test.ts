@@ -124,6 +124,7 @@ test.each([
   ["C++", "C"],
   ["Q&A", "Q A"],
   ["The US office", "The us office"],
+  ["The code is aB12", "The code is ab12"],
   ['A 5" pipe', "A 5 pipe"],
   ["Five - three", "Five three"],
   // Right, but only whoever wrote the line can know that.
