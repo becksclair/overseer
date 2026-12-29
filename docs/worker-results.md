@@ -652,6 +652,8 @@ a call on another device was told of. What the call finds about it while it goes
 keeps her from saying it twice, and never settles anything. The words are read after the call all the
 same, also if nobody spoke after the call found it told. It lets news go only if a whole reading that
 still holds finds in her words that she told them before they took their leave.
+What came of an approval can only have been told since it was known. What a worker found before that is
+read against all that was said since it came in.
 Whatever else happens, the news stays as it was written. If something speaks for it that they heard it,
 it stays unread and alerts no device: only one of two readings found it told, the call itself found it
 told and the reading after the call cannot confirm that, she told it after their goodbye, or nobody

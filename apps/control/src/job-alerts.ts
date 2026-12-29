@@ -493,10 +493,12 @@ export class JobAlerts {
     const cleared = readCleared(this.#database, sessionId);
     const knownAt = this.options.outcomeKnownAt(sessionId, key);
     const isOutcome = knownAt !== undefined;
-    const readSaid = () =>
-      this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared, { knownAt });
+    const readSaid = (from = knownAt) =>
+      this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared, { knownAt: from });
+    const readAsked = (from = knownAt) =>
+      this.#saidSince(sessionId, since, "UserTurnFinal", cleared, { knownAt: from });
     const said = readSaid();
-    const asked = this.#saidSince(sessionId, since, "UserTurnFinal", cleared, { knownAt });
+    const asked = readAsked();
     // After a Reset no model reads the job or the words around it. The owner is rather told twice.
     const isTaskReadable = () =>
       !this.#isCleared(row) && !isHiddenTask(this.#database, sessionId, key);
@@ -536,19 +538,32 @@ export class JobAlerts {
     );
     // The chat shows nothing of what a worker found, so what the call found told is looked at again.
     const found = received.filter(isHeardOnCall);
-    const { standings: ofFound, asksThem: isAskedByFound } = await readHeard({
-      ...reading,
-      count: found.length,
-      isFound: () => true,
-      said,
-      asked,
-      read: (...turns) =>
-        found.some(({ sources }) => sources === "kept-out")
-          ? undefined
-          : judge(found.map(({ text }) => text))(...turns),
-      isReadable: isTaskReadable,
-    });
-    const later = received.filter((result) => ofFound[found.indexOf(result)] !== "heard");
+    // One that came in before the outcome was known does not tell it, and could be told ever since.
+    const isEarly = ({ at }: { at: string }) => knownAt !== undefined && Date.parse(at) < knownAt;
+    const early = found.filter(isEarly);
+    const ofFound = await Promise.all(
+      [found.filter((result) => !isEarly(result)), ...early.map((result) => [result])].map(
+        async (results) => {
+          const from = results.some(isEarly) ? Date.parse(results[0]!.at) : knownAt;
+          const { standings, asksThem } = await readHeard({
+            ...reading,
+            count: results.length,
+            isFound: () => true,
+            said: readSaid(from),
+            asked: readAsked(from),
+            read: (...turns) =>
+              results.some(({ sources }) => sources === "kept-out")
+                ? undefined
+                : judge(results.map(({ text }) => text))(...turns),
+            isReadable: isTaskReadable,
+          });
+          return { heard: results.filter((_, index) => standings[index] === "heard"), asksThem };
+        },
+      ),
+    );
+    const isAskedByFound = ofFound.some(({ asksThem }) => asksThem);
+    const wasHeard = new Set(ofFound.flatMap(({ heard }) => heard));
+    const later = received.filter((result) => !wasHeard.has(result));
     const savedParts = Object.values(savedOf(row)).flatMap((saved): Part[] => {
       const news = this.options.savedNews?.(sessionId, saved);
       return news ? [{ ...news, saved }] : [];
