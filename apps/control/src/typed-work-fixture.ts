@@ -30,6 +30,7 @@ import type { Ledger } from "./ledger.ts";
 import { installMessenger } from "./messenger-plugin-fixture.ts";
 import { changeRequestTool } from "./request-tools.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { parseThreadId } from "./brain-transcript-store.ts";
 import { clockIn } from "./owner-clock.ts";
 import { describeSaves } from "./standing-instructions.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
@@ -204,6 +205,11 @@ export async function startTypedWork(
     const manager = new BrainOperatorManager({
       projectId: BRAIN_PROJECT_ID,
       systemPrompt: "Fixture prompt",
+      foregroundSystemPrompt: (threadId) => {
+        const { voiceSessionId } = parseThreadId(threadId);
+        const { extraGuidance } = runtime!.externalPhoneOperatorContext(voiceSessionId) ?? {};
+        return ["Fixture prompt", extraGuidance].filter(Boolean).join("\n\n");
+      },
       transcripts: ledger.brainTranscripts.transcripts,
       ...(chatLane.goalsAcrossProviders && {
         credentialsFile: await fixtureCredentials(),

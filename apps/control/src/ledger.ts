@@ -3642,8 +3642,11 @@ export class Ledger {
    * unlocks (`owner_locked` -> `owner_unlocked`) and already had a pre-unlock `external_phone`
    * operator thread bound, so post-unlock turns get a clean `"owner"` Brain thread instead of
    * staying pinned to the pre-unlock `external_phone` thread.
+   *
+   * Also when a new phone call asks for something on a session that has a thread already. Its system
+   * prompt and its words are those of the call before, which may have been with somebody else.
    */
-  rotateOperatorThreadOnOwnerUnlock(voiceSessionId: string): boolean {
+  rotateOperatorThread(voiceSessionId: string, origin: "unlock" | "session"): boolean {
     return this.transaction(() => {
       this.assertSessionNotFrozenInside(voiceSessionId);
       const current = this.database
@@ -3657,7 +3660,7 @@ export class Ledger {
         )
         .get(voiceSessionId);
       if (!current || current.opencode_session_id === null) return false;
-      this.startOverInside(voiceSessionId, current.thread_generation, "unlock");
+      this.startOverInside(voiceSessionId, current.thread_generation, origin);
       return true;
     });
   }

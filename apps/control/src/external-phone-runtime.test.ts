@@ -1903,6 +1903,8 @@ describe("external phone runtime integration", () => {
         expect(dial).toHaveBeenCalledWith(destination, {
           targetDeviceRole: "outbound_companion",
           singleAttempt: true,
+          beforeSend: expect.any(Function),
+          onSent: expect.any(Function),
         });
         report("companion", "out-1", "outbound", destination);
         if (scenario !== "delayed") report("full-line", "in-1", "inbound", OWNER_NUMBER);

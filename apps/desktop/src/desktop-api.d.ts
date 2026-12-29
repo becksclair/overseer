@@ -33,6 +33,18 @@ interface Window {
         report: import("@overseer/protocol").ProblemReportRequest,
       ): Promise<import("@overseer/protocol").ProblemReportResult>;
     };
+    /** Each fails with a sentence for the owner. */
+    media: {
+      /** Only macOS has a share menu that an app can open. */
+      hasShareMenu: boolean;
+      /** Ends with what to say. */
+      save(media: import("./chat-media.ts").ChatMedia): Promise<string>;
+      share(media: import("./chat-media.ts").ChatMedia): Promise<undefined>;
+      /** Only pictures. */
+      read(
+        media: import("./chat-media.ts").ChatMedia,
+      ): Promise<{ bytes: ArrayBuffer; mime: string }>;
+    };
     githubPreview(href: string): Promise<import("@overseer/ui/chat").GithubPreview | null>;
     createCall(
       sdp: string,

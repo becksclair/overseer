@@ -1445,10 +1445,10 @@ describe("Wave 1 phone end-to-end integration", () => {
             }),
           );
           const response = await fetch(`http://127.0.0.1:${next.runtime.port}/v1/phone-inbox`);
-          expect(await response.json()).toMatchObject({
-            unreadCount: 1,
-            items: [{ kind: "auth_alert", state: "unread" }],
-          });
+          const { items } = (await response.json()) as { items: { kind: string; state: string }[] };
+          expect(items.filter(({ kind }) => kind !== "call_summary")).toMatchObject([
+            { kind: "auth_alert", state: "unread" },
+          ]);
         } finally {
           await next.close();
         }

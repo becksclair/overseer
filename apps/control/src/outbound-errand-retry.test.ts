@@ -1,13 +1,15 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { callState, until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ErrandJudge, ErrandReview } from "@overseer/provider-openai";
-import type { EventEnvelope } from "@overseer/protocol";
+import type { EventEnvelope, PhoneErrandPolicy } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
+import { PhoneLineControlBridge, PhoneLineControlError } from "./phone-line-control.ts";
 
 ownClock();
 
@@ -26,6 +28,13 @@ function savedLedger() {
   return join(dir, "ledger.sqlite");
 }
 
+/** Waits until the phone behind this stream is told to place a call. */
+async function callPlaced(stream: Response) {
+  for await (const chunk of stream.body!)
+    if (new TextDecoder().decode(chunk).includes("place_call")) return;
+  throw new Error("No call went out.");
+}
+
 /** One run of the daemon. Starting it again on the same file is a restart. */
 function start(
   options: {
@@ -33,6 +42,7 @@ function start(
     review?: () => ErrandReview | undefined;
     placeCall?: () => Promise<{ ok: true; commandId: string; timestamp: string }>;
     prepare?: () => Promise<never>;
+    line?: PhoneLineControlBridge;
   } = {},
 ) {
   const ledger = new Ledger(options.file ?? ":memory:");
@@ -59,7 +69,7 @@ function start(
       if (!turnId?.startsWith("escalation:")) chats.push(text);
       return { delivered: true, persisted: true, liveClients: 1, pushSent: false };
     },
-    phoneLineControl: {
+    phoneLineControl: options.line ?? {
       snapshot: () => ({ connected: true, deviceId: "line", callState: null, updatedAt: null }),
       isCellularCallInProgress: () => false,
       onCallStateChange: () => () => {},
@@ -638,4 +648,270 @@ describe("an errand cut off by a restart", () => {
     expect(reports(second)).toEqual([]);
     expect(second.chats).toEqual([]);
   });
+});
+
+test("a call that is due wakes the phone that should place it and goes out as it connects", async () => {
+  const woken: string[] = [];
+  const line = new PhoneLineControlBridge({
+    fullLineDeviceId: "line",
+    keepaliveIntervalMs: 0,
+    wakeDevice: (deviceId) => void woken.push(deviceId),
+  });
+  cleanups.push(() => line.close());
+  const { errands, ledger, clock } = start({ line });
+  ledger.phoneErrands.createErrand({
+    errandId: "due",
+    originatingSessionId: "owner",
+    venueName: "Taberna del Mar",
+    normalizedPhone: phoneNumber,
+    goal: "Pregunta a qué hora cierran.",
+    state: "scheduled_retry",
+    nextRetryAt: clock.now,
+    createdAt: clock.now,
+    updatedAt: clock.now,
+  });
+
+  await errands.processScheduledWork();
+  expect(woken).toEqual(["line"]);
+  expect(errands.getErrand("due")?.state).toBe("scheduled_retry");
+
+  const reader = line.openCommandStream("line").body!.getReader();
+  line.recordCallState(callState({ state: "idle", callId: null, direction: null }), "line");
+  let sent = "";
+  while (!sent.includes("place_call"))
+    sent += new TextDecoder().decode((await reader.read()).value);
+  expect(sent).toContain(phoneNumber);
+  await reader.cancel();
+});
+
+test.each(["nothing", "cancelled", "session deleted", "errand cancelled", "daemon closed"])(
+  "a call that waited for the phone goes out only if it is still wanted: %s",
+  async (change) => {
+    const line = new PhoneLineControlBridge({ fullLineDeviceId: "line", keepaliveIntervalMs: 0 });
+    cleanups.push(() => line.close());
+    const { errands, ledger } = start({ line });
+    const request = new AbortController();
+    const placing = errands.executeOutboundErrand(
+      "owner",
+      {
+        goal: "Pregunta a qué hora cierran.",
+        venueName: "Taberna del Mar",
+        phoneNumber,
+        mandate: { action: "information" },
+        targetLanguage: "es-ES",
+      },
+      request.signal,
+    );
+    await until(() => errands.pendingCalls().length > 0, "the call to wait for the phone");
+    const { errandId } = errands.pendingCalls()[0]!;
+
+    if (change === "cancelled") request.abort();
+    if (change === "session deleted") errands.forgetSession("owner");
+    if (change === "errand cancelled")
+      ledger.phoneErrands.updateErrand(errandId, { state: "cancelled" });
+    if (change === "daemon closed") errands.close();
+    const stream = line.openCommandStream("line");
+    if (change === "nothing") {
+      for await (const chunk of stream.body!)
+        if (new TextDecoder().decode(chunk).includes("place_call")) break;
+      line.close();
+      expect(await placing).toMatchObject({ errandId, status: "unavailable" });
+      return;
+    }
+    expect(await placing).toEqual({ status: "aborted", errandId });
+    if (change !== "daemon closed")
+      expect(ledger.phoneErrands.getErrand(errandId)?.state).toBe("cancelled");
+    line.close();
+    expect(await stream.text()).not.toContain("place_call");
+  },
+);
+
+describe("a due call that certainly did not go out", () => {
+  const dueAt = "2026-12-23T18:00:00.000Z";
+
+  /** The other phone keeps the bridge connected, so the call gets as far as waiting for the line. */
+  function dueCall(file?: string, policy?: PhoneErrandPolicy) {
+    const line = new PhoneLineControlBridge({
+      fullLineDeviceId: "line",
+      outboundCompanionDeviceId: "companion",
+      keepaliveIntervalMs: 0,
+      createCommandId: () => "dial",
+    });
+    cleanups.push(() => line.close());
+    line.openCommandStream("companion");
+    const daemon = start({ line, ...(file && { file }) });
+    const settings = daemon.ledger.phoneLineSettings();
+    daemon.ledger.setPhoneLineSettings(settings.revision, {
+      ...settings,
+      defaultOutboundDeviceRole: "full_line",
+    });
+    const before = daemon.ledger.phoneErrands.createErrand({
+      errandId: "due",
+      originatingSessionId: "owner",
+      venueName: "Taberna del Mar",
+      normalizedPhone: phoneNumber,
+      goal: "Pregunta a qué hora cierran.",
+      state: "scheduled_retry",
+      nextRetryAt: dueAt,
+      createdAt: dueAt,
+      updatedAt: dueAt,
+      policy,
+    });
+    const waiting = () => daemon.errands.pendingCalls().length > 0;
+    return { ...daemon, line, before, waiting };
+  }
+
+  const incoming = callState({ state: "ringing", direction: "inbound" });
+
+  async function goesOut({ line, errands }: ReturnType<typeof dueCall>, stream: Response) {
+    const working = errands.processScheduledWork();
+    await callPlaced(stream);
+    line.recordCommandAck({ commandId: "dial", ok: true, timestamp: dueAt }, { kind: "admin" });
+    expect((await working).retriedErrandIds).toEqual(["due"]);
+  }
+
+  test.each(["phone rings, daemon knows", "phone rings, only the phone knows", "phone stays away"])(
+    "stays as it was and goes out later: %s",
+    async (obstacle) => {
+      const { line, errands, before, waiting } = dueCall();
+      const working = errands.processScheduledWork();
+      await until(waiting, "the call to wait for the phone");
+      if (obstacle === "phone rings, daemon knows") {
+        line.recordCallState(incoming, "line");
+        line.openCommandStream("line");
+      }
+      if (obstacle === "phone rings, only the phone knows") {
+        await callPlaced(line.openCommandStream("line"));
+        const refusal = { commandId: "dial", ok: false, error: "Ringing", code: "line_busy" };
+        line.recordCommandAck({ ...refusal, timestamp: dueAt }, { kind: "admin" });
+      }
+      await working;
+      expect(errands.getErrand("due")).toEqual(before);
+      expect(errands.pendingCalls()).toEqual([]);
+
+      const again = line.openCommandStream("line");
+      line.recordCallState(callState({ state: "ended", direction: "inbound" }), "line");
+      await callPlaced(again);
+    },
+  );
+
+  const untilEight = {
+    businessHoursWindow: { openMinuteOfDay: 600, closeMinuteOfDay: 1200, timezone: "UTC" },
+  };
+  const tomorrow = "2026-12-24T10:00:00.000Z";
+
+  test("waits for the next day when the venue closes before the phone is there", async () => {
+    const due = dueCall(undefined, untilEight);
+    const { clock, line, errands, waiting } = due;
+    const working = errands.processScheduledWork();
+    await until(waiting, "the call to wait for the phone");
+    clock.now = "2026-12-23T20:00:00.000Z";
+    const stream = line.openCommandStream("line");
+    await working;
+    expect(errands.getErrand("due")).toMatchObject({
+      state: "scheduled_retry",
+      nextRetryAt: tomorrow,
+      retryCount: 0,
+    });
+
+    clock.now = tomorrow;
+    await goesOut(due, stream);
+  });
+
+  test("is told to the owner once, however many days it waits, and still goes out", async () => {
+    const due = dueCall(undefined, untilEight);
+    const { clock, line, errands, ledger } = due;
+    for (const day of [23, 24, 25]) {
+      clock.now = `2026-12-${day}T20:00:00.000Z`;
+      await errands.processScheduledWork();
+    }
+    expect(ledger.phoneErrands.listInboxItems({ nowIso: clock.now })).toMatchObject([
+      {
+        title: "Taberna del Mar — Not called yet",
+        summary: expect.stringContaining("The phone line has been away since"),
+      },
+    ]);
+
+    clock.now = "2026-12-26T10:00:00.000Z";
+    const stream = line.openCommandStream("line");
+    await goesOut(due, stream);
+  });
+
+  test("lets another due call go first after a failed try", async () => {
+    const { line, errands, ledger, waiting } = dueCall();
+    const second = "+34960000001";
+    ledger.phoneErrands.createErrand({
+      ...errands.getErrand("due")!,
+      errandId: "second",
+      normalizedPhone: second,
+    });
+    const tried: string[] = [];
+    spyOn(line, "placeCall").mockImplementation(async (number) => {
+      tried.push(number);
+      throw new PhoneLineControlError("device_offline", "Disconnected", 503);
+    });
+    for (let run = 0; run < 3; run++) await errands.processScheduledWork();
+    expect(tried).toEqual([phoneNumber, second, phoneNumber]);
+    expect(waiting()).toBe(false);
+  });
+
+  test("is still due after Overseer stopped between a failed send and the second try", async () => {
+    const { line, errands, ledger, stop, before } = dueCall(savedLedger());
+    const asked = Promise.withResolvers<void>();
+    spyOn(line, "placeCall").mockImplementation((_, options) => {
+      expect(options?.beforeSend?.()).toBe(true);
+      asked.resolve();
+      return new Promise(() => {});
+    });
+    void errands.processScheduledWork();
+    await asked.promise;
+    errands.close();
+    expect(ledger.phoneErrands.getErrand("due")).toEqual(before);
+    stop();
+  });
+
+  test("is still due after Overseer stopped while it waited, and nothing is reported", async () => {
+    const file = savedLedger();
+    const { errands, stop, before, waiting } = dueCall(file);
+    void errands.processScheduledWork();
+    await until(waiting, "the call to wait for the phone");
+    stop();
+
+    const restarted = start({ file });
+    expect(restarted.errands.getErrand("due")).toEqual(before);
+    expect(restarted.ledger.phoneErrands.listInboxItems({ nowIso: restarted.clock.now })).toEqual(
+      [],
+    );
+    await restarted.errands.processScheduledWork();
+    expect(restarted.dialed).toEqual([phoneNumber]);
+  });
+});
+
+test("a new call that Overseer stopped before it went out counts as not called, not as unknown", async () => {
+  const file = savedLedger();
+  const line = new PhoneLineControlBridge({ fullLineDeviceId: "line", keepaliveIntervalMs: 0 });
+  cleanups.push(() => line.close());
+  const { errands, place, stop } = start({ line, file });
+  void place().catch(() => {});
+  await until(() => errands.pendingCalls().length > 0, "the call to wait for the phone");
+  const { errandId } = errands.pendingCalls()[0]!;
+  stop();
+
+  const restarted = start({ file });
+  expect(restarted.errands.getErrand(errandId)?.state).toBe("failed");
+  expect(
+    restarted.ledger.phoneErrands.listInboxItems({ nowIso: restarted.clock.now }),
+  ).toMatchObject([{ errandId, title: "Taberna del Mar — Not called" }]);
+});
+
+test("a new call the phone never answered is unknown, because it may have gone out", async () => {
+  const { errands, place } = start({
+    placeCall: () =>
+      Promise.reject(
+        new PhoneLineControlError("command_timeout", "No answer from the phone.", 504, true),
+      ),
+  });
+  await expect(place()).rejects.toThrow("No answer from the phone.");
+  expect(errands.listErrands()).toMatchObject([{ state: "uncertain" }]);
+  expect(errands.pendingCalls()).toHaveLength(1);
 });
