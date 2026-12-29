@@ -54,8 +54,10 @@ const TIMING = {
   recordingPollMs: 5,
 };
 
-const firstBusyCue =
-  "While you wait for this result, try a little hum or another soft thinking sound, then go quiet.";
+/** How the work stands, and nothing on what she should do. */
+const stillWorkingCue = expect.stringMatching(
+  /^This was started \d+ seconds ago and there is no result yet\. Nobody has said anything for a while\.$/u,
+);
 
 function harness(
   options: {
@@ -3493,7 +3495,7 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("commentary")).toMatchObject([
       {
         delegation_id: null,
-        content: firstBusyCue,
+        content: stillWorkingCue,
       },
     ]);
   });
@@ -4038,7 +4040,7 @@ describe("OpenAiLiveGateway", () => {
       ["steer_operator", "item_2"],
     ]);
     // The first work keeps its updates.
-    expect(live.appends("commentary").map((frame) => frame.content)).toEqual([firstBusyCue]);
+    expect(live.appends("commentary").map((frame) => frame.content)).toEqual([stillWorkingCue]);
   });
 
   test("a hand-off raised before she has the note is closed the same way", async () => {
@@ -4306,7 +4308,7 @@ describe("OpenAiLiveGateway", () => {
     }
   });
 
-  test("talk during a lookup postpones the working sound without restarting the wait", async () => {
+  test("talk during a lookup postpones the cue on the work without restarting the wait", async () => {
     const live = harness({ intent: "steer", timing: { workingNudgeMs: [300] } });
     await live.start();
     try {
@@ -4321,7 +4323,7 @@ describe("OpenAiLiveGateway", () => {
       await Bun.sleep(260);
       expect(live.appends("commentary")).toBeEmpty();
       while (!live.appends("commentary").length && Date.now() - said < 1_000) await Bun.sleep(5);
-      expect(live.appends("commentary")).toMatchObject([{ content: firstBusyCue }]);
+      expect(live.appends("commentary")).toMatchObject([{ content: stillWorkingCue }]);
       expect(Date.now() - said).toBeLessThan(450);
     } finally {
       live.gateway.closeAll();
@@ -4332,7 +4334,7 @@ describe("OpenAiLiveGateway", () => {
     test("she hears how long it has run and what is being done", async () => {
       const call = await waitingCall();
       try {
-        expect(await call.cueSaid()).toBe(firstBusyCue);
+        expect(await call.cueSaid()).toEqual(stillWorkingCue);
         call.state.activeWork = atStep('Opening "lighthouse"');
         const second = await call.cueSaid();
         expect(second).toMatch(/started 9 seconds ago .*started 7 seconds ago: "Opening/);
@@ -4371,9 +4373,8 @@ describe("OpenAiLiveGateway", () => {
     test("so is a wait in which no step was reported", async () => {
       const call = await waitingCall();
       try {
-        await call.cueSaid();
         expect(await call.cueSaid()).not.toContain("already given");
-        expect(await call.cueSaid()).toContain("already given this 6 seconds ago");
+        expect(await call.cueSaid()).toContain("already given this 7 seconds ago");
       } finally {
         call.gateway.closeAll();
       }
@@ -4567,7 +4568,7 @@ describe("OpenAiLiveGateway", () => {
           const named = quoted.filter((name) => cue.includes(name));
           expect(named.length).toBeGreaterThan(0);
           expect(cue).toContain(`, ${7 - named.length} ${more}.\nwork>>>\n`);
-          expect(cue).toMatch(/(?:that is up to you|tú decides)\.$/);
+          expect(cue).toMatch(/(?:for a while|nadie dice nada)\.$/);
           expect(Buffer.byteLength(named.join(""))).toBeLessThanOrEqual(
             roomWithin(named.reduce((rest, name) => rest.replace(name, ""), cue)),
           );
@@ -4599,7 +4600,7 @@ describe("OpenAiLiveGateway", () => {
         await call.cueSaid();
         const cue = await call.cueSaid();
         expect(cue).toMatch(/: (?:3 other|3 otros)\. /);
-        expect(cue).toMatch(/(?:that is up to you|tú decides)\.$/);
+        expect(cue).toMatch(/(?:for a while|nadie dice nada)\.$/);
         const [sent] = /"(?:[^"\\]|\\.)*"/u.exec(cue)!;
         const [told, mark] = (JSON.parse(sent) as string).split("…");
         expect(step).toStartWith(told!);
@@ -5256,7 +5257,7 @@ describe("OpenAiLiveGateway", () => {
     ]);
     expect(live.appends("commentary")).toEqual([]);
     await Bun.sleep(70);
-    expect(live.appends("commentary").map((frame) => frame.content)).toEqual([firstBusyCue]);
+    expect(live.appends("commentary").map((frame) => frame.content)).toEqual([stillWorkingCue]);
   });
 
   test("a turn judged while work ends is not lost", async () => {
@@ -6497,7 +6498,9 @@ test.each(["inbound", "outbound"] as const)(
       live.delegate("external-task");
       await Bun.sleep(210);
       expect(live.calls).toHaveLength(1);
-      expect(live.appends("commentary").map((frame) => frame.content)).not.toContain(firstBusyCue);
+      expect(live.appends("commentary").map((frame) => frame.content)).not.toContainEqual(
+        stillWorkingCue,
+      );
       await live.gateway.sendFunctionOutput({
         voiceSessionId: "voice-1",
         providerSessionId,

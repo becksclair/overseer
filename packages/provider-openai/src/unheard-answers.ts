@@ -850,7 +850,7 @@ export class UnheardAnswers {
    * one that is kept out: nobody should hear a password read out into a quiet room. What was left
    * for her to deal with is not theirs to hear either. While they `wait` for something else the
    * silence is broken anyway, so there it is no matter if one was brought up before. But what may
-   * be no question does not take the place of a sound over the work.
+   * be no question does not take the place of how the work stands.
    */
   before(ms: number, visible: number, at: "turn" | "silence" | "wait"): UnheardAnswer[] {
     return [...this.#answers].filter(

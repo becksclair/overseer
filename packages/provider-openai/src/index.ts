@@ -659,7 +659,7 @@ export const DEFAULT_TIMING = {
   missedDelegationMs: 2_500,
   /** How long a delegation waits for speech before checking recent speech. */
   orphanDelegationMs: 3_000,
-  /** Quiet on the line before each "still working" sound while work runs; none after the last. */
+  /** Quiet on the line before each cue on how the work stands; none after the last. */
   workingNudgeMs: [6_000, 20_000, 30_000] as readonly number[],
   /** How long a result may wait for the verdict on whether she has already told it herself. */
   answeredHerselfMs: 1_500,
@@ -10643,11 +10643,10 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * While work runs, let her make a sound once the line has been quiet for a while. The quiet is
-   * counted from the last word either of them said, so talk during a lookup postpones the sound
-   * without starting the whole wait again. An answer that they have not heard goes before it: they
-   * wait for both, and a sound followed by quiet would only hide it. So does a part of the work that
-   * is done already, which says more than a sound.
+   * While work runs, tell her how it stands once the line has been quiet for a while. The quiet is
+   * counted from the last word either of them said, so talk during a lookup postpones it without
+   * starting the whole wait again. An answer that they have not heard goes before it, since they
+   * wait for both. So does a part of the work that is done already.
    */
   private scheduleNudge(
     call: ActiveCall,
@@ -10720,8 +10719,8 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * A sound at first, and then how the work stands. That comes after what is open besides it. Once
-   * they have said goodbye she says nothing of how it stands.
+   * How the work stands, and what is open besides it before that. Once they have said goodbye she
+   * says nothing of how it stands.
    */
   private cueWait(
     call: ActiveCall,
@@ -10729,10 +10728,9 @@ export class OpenAiLiveGateway {
     kind: "thinking" | "commentary",
     alsoOpen: readonly UnheardAnswer[] = [],
   ): void {
-    const { busySound, stillWorking, cutShort } = openAiPrompts(call.locale);
-    const isSound = !work.nudges && !alsoOpen.length;
-    if (!isSound && this.isLeaving(call)) return;
-    const active = isSound ? undefined : this.opts.activeWork?.(call.voiceSessionId, work.callId);
+    const { stillWorking, cutShort } = openAiPrompts(call.locale);
+    if (this.isLeaving(call)) return;
+    const active = this.opts.activeWork?.(call.voiceSessionId, work.callId);
     const { step, waitsFor, helpers } = active ?? {};
     const { cued } = work;
     const about = JSON.stringify([waitsFor, step?.at, helpers?.running, helpers?.unnamed]);
@@ -10774,11 +10772,11 @@ export class OpenAiLiveGateway {
     }
     let named = running.length;
     while (named && excess(named, text) > 0) named -= 1;
-    const cue = isSound ? busySound : worded(named, text);
+    const cue = worded(named, text);
     this.noteOpen(call, "thinking", alsoOpen, noop);
     const sources = active ? joinSources([active.sources, helpers?.sources ?? []]) : [];
     const isSent = this.append(call, kind, work.callId, cue, sources);
-    if (isSent && !isSound)
+    if (isSent)
       work.cued = {
         append: call.lastAppend!,
         at: Date.now(),

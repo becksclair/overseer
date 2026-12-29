@@ -457,7 +457,7 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     end of the call is due, however it was asked for. A result that comes then closes its hand-off with
     a line that asks for no reply. She is not given its words, and it stays open: if they go on after
     all, she reads it before she answers, and otherwise it waits in the app. No silence is broken for
-    an older one, and she says nothing of how running work stands, though she may still hum. A
+    an older one, and nothing tells her how running work stands. A
     question that holds up the work, a card that waits for their tap and what she took on herself are
     still told. So is the result that the end of the call itself waits for.
   - News that nobody asked for on the call is held back in the same way. An update that she is to say

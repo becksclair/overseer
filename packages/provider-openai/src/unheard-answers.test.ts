@@ -4151,7 +4151,7 @@ describe("a question that she took on herself", () => {
       expect(about(c, "commentary")).toHaveLength(1);
     });
 
-    test(`${isSure ? "goes before" : "leaves her"} the sound over work`, async () => {
+    test(`${isSure ? "goes before" : "leaves her"} the cue on the work`, async () => {
       const ASK = "And what did Nora write?";
       const c = await call(() => "awaited", {
         classify: async (input) =>
@@ -4166,7 +4166,7 @@ describe("a question that she took on herself", () => {
       await turnEnds();
       await Bun.sleep(5_000);
       const [first, ...more] = c.contents("commentary");
-      expect(first).toContain(isSure ? STIFF : "try a little hum");
+      expect(first).toContain(isSure ? STIFF : "there is no result yet");
       expect(more).toEqual([]);
     });
   });
@@ -4897,12 +4897,10 @@ describe("after they have said goodbye", () => {
     expect(c.cues()).toHaveLength(1);
   });
 
-  test("she may still hum over the work, but does not say how it stands", async () => {
+  test("she is not told how the work stands", async () => {
     const c = await leftEarly({ timing: { workingNudgeMs: [6_000, 8_000] } });
     await Bun.sleep(60_000);
-    const [cue, ...more] = c.contents("commentary");
-    expect(cue).toContain("hum");
-    expect(more).toEqual([]);
+    expect(c.contents("commentary")).toEqual([]);
   });
 
   /** Nothing is open and nothing runs. They say goodbye and she says it back. */
@@ -5132,13 +5130,12 @@ async function waiting(
 }
 
 describe("while they wait for other work", () => {
-  const HUM = "try a little hum";
   const WAIT = "there is no result yet";
-  test("the answer that they have not heard goes before a sound", async () => {
+  test("the answer that they have not heard goes before how the work stands", async () => {
     const c = await waiting();
     const { cues } = await c.next(12_000);
     expect(cues).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
-    expect(cues.join()).not.toContain(HUM);
+    expect(cues.join()).not.toContain(WAIT);
   });
 
   test("she reads of it again with each word on the work, until she has told it", async () => {
@@ -5153,30 +5150,30 @@ describe("while they wait for other work", () => {
     c.she(40_000, 41_000, "The tulips are four euros.");
     const told = await c.next(34_000);
     expect(told.cues).toEqual([expect.stringContaining(WAIT)]);
-    expect(told.cues[0]).toContain("Another little sound");
+    expect(told.cues[0]).toEndWith("Nobody has said anything for a while.");
     expect(told.notes).toEqual([]);
   });
 
-  test("she is not asked for quiet by the next work either, if she passed it over", async () => {
+  test("the next work does not bring it up again, if she passed it over", async () => {
     const c = await call(() => "awaited", { classify: async () => "delegate" });
     await c.result(TULIPS, 1_000);
     await longSilence();
     expect(c.cues()).toHaveLength(1);
     await exchange(c, 25, "And which paper did Teo want?", "I'll find out.");
     await Bun.sleep(8_000);
+    expect(c.cues()).toHaveLength(1);
     expect(c.contents("commentary").at(-1)).toContain(WAIT);
-    expect(c.contents("commentary").join()).not.toContain(HUM);
   });
 
   test.each([
-    ["they want quiet", (): HeardVerdict => "awaited", { mayBegin: () => false }],
+    ["this is no moment to begin", (): HeardVerdict => "awaited", { mayBegin: () => false }],
     ["nobody would miss it", (): HeardVerdict => "minor", {}],
     ["she has probably told it", (): HeardVerdict => "likely_told", {}],
     ["the judge does not answer", (): undefined => undefined, {}],
-  ] as const)("it is a sound as ever if %s", async (_, heard, options) => {
+  ] as const)("she is told how the work stands as ever if %s", async (_, heard, options) => {
     const c = await waiting(heard as Parameters<typeof call>[0], options);
     const { cues } = await c.next(12_000);
-    expect(cues).toEqual([expect.stringContaining(HUM)]);
+    expect(cues).toEqual([expect.stringContaining(WAIT)]);
     expect((await c.next(24_000)).cues).toEqual([expect.stringContaining(WAIT)]);
   });
 
@@ -5186,13 +5183,16 @@ describe("while they wait for other work", () => {
       "turns out to say",
       (_: string, { isSilent }: Asked): HeardVerdict => (isSilent ? "done" : "awaited"),
     ],
-  ] as const)("one that only %s that something was done goes before a sound", async (_, heard) => {
-    const c = await waiting(heard as Parameters<typeof call>[0]);
-    const { cues } = await c.next(12_000);
-    expect(cues).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
-    // Once is enough, and then it is how the work stands.
-    expect((await c.next(20_000)).cues).toEqual([expect.stringContaining(WAIT)]);
-  });
+  ] as const)(
+    "one that only %s that something was done goes before how the work stands",
+    async (_, heard) => {
+      const c = await waiting(heard as Parameters<typeof call>[0]);
+      const { cues } = await c.next(12_000);
+      expect(cues).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
+      // Once is enough, and then it is how the work stands.
+      expect((await c.next(20_000)).cues).toEqual([expect.stringContaining(WAIT)]);
+    },
+  );
 
   test("one that they may have heard is brought up once, and not with every word", async () => {
     const c = await waiting(() => "unclear");
@@ -5269,9 +5269,9 @@ describe("while they wait for other work", () => {
     await verdict();
     reading.resolve("awaited");
     await verdict();
-    expect(c.contents("commentary").join()).not.toContain(HUM);
+    expect(c.contents("commentary").join()).not.toContain(WAIT);
     await Bun.sleep(8_000);
-    expect(c.contents("commentary").at(-1)).toContain(HUM);
+    expect(c.contents("commentary").at(-1)).toContain(WAIT);
   });
 
   test("nothing is said of work that has ended while the judge reads", async () => {
@@ -5286,7 +5286,7 @@ describe("while they wait for other work", () => {
     reading.resolve("awaited");
     const { cues } = await c.next(40_000);
     expect(cues.length).toBeGreaterThan(1);
-    expect(cues.join()).not.toMatch(new RegExp(`${HUM}|${WAIT}`, "u"));
+    expect(cues.join()).not.toContain(WAIT);
   });
 
   test("what she passed over is not repeated along with what is brought up first", async () => {
@@ -7554,7 +7554,7 @@ describe("a result that comes while they have asked for a moment", () => {
   });
 
   describe("so does a cue while work runs", () => {
-    const CUE = "try a little hum";
+    const CUE = "there is no result yet";
     test("which comes once they are back", async () => {
       const c = await working(isMoment);
       await Bun.sleep(60_000);

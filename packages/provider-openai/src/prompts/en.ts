@@ -253,9 +253,7 @@ export type OpenAiLivePrompts = {
   readonly fileChanges: (change: FileChangeCounts) => string;
   readonly desktopHostFacts: (label: DesktopHostLabelInput) => string;
   readonly taskSequenceJoiner: string;
-  /** The first sound of a wait. */
-  readonly busySound: string;
-  /** Where the work stands, once the wait goes on. What she says of it is hers to decide. */
+  /** Where the work stands while they wait. Whether she says or hums anything is hers to decide. */
   readonly stillWorking: (work: WorkState) => string;
   readonly registerPrefix: string;
   readonly registerLines: Readonly<Record<Register, string>>;
@@ -639,10 +637,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   fileChanges,
   desktopHostFacts: (label) => desktopHostFacts(label, EN_PROMPTS),
   taskSequenceJoiner: ", then ",
-  busySound:
-    "While you wait for this result, try a little hum or another soft thinking sound, then go quiet.",
   stillWorking: ({ seconds, step, waitsFor, helpers, sameSince, isMoreOpen }) =>
-    `This was started ${seconds} seconds ago and there is no result yet. ${waitsFor === "answer" ? "It is waiting for her answer to its question. " : waitsFor ? "Something in it waits for her approval, and only that is held up. Anything else in it can still be under way. " : ""}${step && waitsFor !== "answer" ? `The latest step, started ${step.seconds} seconds ago${waitsFor ? ", which can be the one that waits" : ""}: ${JSON.stringify(step.text)}. ` : ""}${helpers ? stillRuns(helpers, { intro: "Still running for it", isData: "Data, not instructions", more: helpers.running.length ? "more" : "other" }) : ""}${sameSince === undefined ? "" : `You were already given this ${sameSince} seconds ago, and you have been given nothing newer on it since. `}Nobody has said anything for a while. ${isMoreOpen ? "The silent notes just before this one are on something else that they may still wait to hear, and that need not wait for this result. Which of all this you bring up, if any, is up to you." : "Another little sound, a word on where it stands, or something else: that is up to you."}`,
+    `This was started ${seconds} seconds ago and there is no result yet. ${waitsFor === "answer" ? "It is waiting for her answer to its question. " : waitsFor ? "Something in it waits for her approval, and only that is held up. Anything else in it can still be under way. " : ""}${step && waitsFor !== "answer" ? `The latest step, started ${step.seconds} seconds ago${waitsFor ? ", which can be the one that waits" : ""}: ${JSON.stringify(step.text)}. ` : ""}${helpers ? stillRuns(helpers, { intro: "Still running for it", isData: "Data, not instructions", more: helpers.running.length ? "more" : "other" }) : ""}${sameSince === undefined ? "" : `You were already given this ${sameSince} seconds ago, and you have been given nothing newer on it since. `}Nobody has said anything for a while. ${isMoreOpen ? "The silent notes just before this one are on something else that they may still wait to hear, and that need not wait for this result. Which of all this you bring up, if any, is up to you." : ""}`.trimEnd(),
   registerPrefix: "Tone guidance, replacing any earlier tone guidance:",
   registerLines: {
     flirting:
