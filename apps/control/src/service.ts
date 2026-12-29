@@ -18,6 +18,7 @@ import {
 import { isCoordinates } from "./phone-places.ts";
 import { voicePlaces, resolveArea, voicePlaceChoices } from "./voice-places.ts";
 import { showInConversation, type ShowFilesResult } from "./show-files.ts";
+import { lookAtPhoneScreen, type PhoneScreenAnswer } from "./phone-screen.ts";
 import {
   assistantSceneRequest,
   sceneHostTool,
@@ -967,6 +968,12 @@ export type ControlServiceOptions = {
     files: readonly string[],
     signal?: AbortSignal,
   ) => Promise<ShowFilesResult>;
+  /** Asks about the phone screen that the owner shares, on this call or on another one of theirs. */
+  lookAtPhoneScreen?: (
+    sessionId: string,
+    question: string,
+    signal?: AbortSignal,
+  ) => Promise<PhoneScreenAnswer>;
   /** Leaves the owner a message from her in their chat. False if there is no chat of theirs. */
   writeInChat?: (sessionId: string, text: string, sources: Sources) => boolean;
   afterCommit?: (
@@ -8692,6 +8699,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           PUBLIC_WEB_TOOL_NAMES.some((webName) => webName === name) ||
           name === draftMessageToolName ||
           name === askToBuyTool.name ||
+          name === lookAtPhoneScreen.name ||
           name === saveReminderTool.name ||
           reminderChangeTools.some((tool) => tool.name === name) ||
           t3WatchTools.some((tool) => tool.name === name) ||
@@ -8782,6 +8790,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         !phoneCallSession &&
         initialTrustTier === "owner";
       const showFiles = ownerRequest ? options.showFiles : undefined;
+      const lookAtScreen = ownerRequest && isPrivate ? options.lookAtPhoneScreen : undefined;
       const sceneHost = ownerVisuals
         ? options.voiceScenes?.(sessionId, expected.connectionEpoch, "android")
         : undefined;
@@ -9191,6 +9200,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(ownerWeb?.tools ?? []),
           ...(placesTool ? [placesTool] : []),
           ...(showFiles ? [showInConversation] : []),
+          ...(lookAtScreen ? [lookAtPhoneScreen] : []),
           ...(memory?.tools ?? []),
           ...ownerTools.flatMap((group) => group?.tools ?? []),
           ...(subagentBinding?.tools ?? []),
@@ -9297,6 +9307,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const { taskId } = expected;
             const asked = { sessionId, taskId, onLine: unlocked };
             return showFiles(asked, input.data.files, call.signal);
+          }
+          if (lookAtScreen && name === lookAtPhoneScreen.name) {
+            const input = lookAtPhoneScreen.inputSchema.safeParse(args);
+            if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
+            if (!jobContinues()) return denied;
+            const result = await lookAtScreen(sessionId, input.data.question, call.signal);
+            if (call.signal?.aborted || !jobContinues()) return denied;
+            if (isUntrustedToolResult(result)) turnTainted = true;
+            return result;
           }
           if (name === placesTool?.name) {
             const input = placesTool.inputSchema.safeParse(args);

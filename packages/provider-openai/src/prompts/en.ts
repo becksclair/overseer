@@ -135,7 +135,7 @@ export type FunctionOutputPrompts = {
   readonly forTask: (task: string, requests?: readonly string[]) => string;
   /** What came back on a question that she had spoken about herself by then. */
   readonly answeredMeanwhile: (about: string) => string;
-  readonly completedAlreadyHeard: string;
+  readonly completedAlreadyGiven: string;
   /** Closes the hand-off of something that came in once they had said goodbye. */
   readonly afterGoodbye: string;
   readonly completedWrapUpThinking: string;
@@ -521,7 +521,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   visualArmedNote:
     "A screen capture is armed for her next question. Acknowledge briefly and wait for the visual result; do not answer blind or claim you cannot see her screen.",
   androidScreenOfferNote:
-    "She offered her phone screen. It stays on offer until she asks about it or clears it. When she asks about it, wait for the screen reader's result before answering. Handle unrelated requests normally.",
+    "She offered her phone screen. It stays on offer until she asks about it or clears it. You can't see it yourself, and nobody has looked at it yet. When she asks about it, wait for the screen reader's result before answering. What she asks can be about it without her saying so. If she asks for something that you don't know, don't tell her that you don't have it and don't ask what she means. Hand it over like any other request, and the screen can be looked at for it. Handle unrelated requests normally.",
   cameraOnNote:
     "Her live camera video is now on. You can see what her camera shows directly in real time. Don't announce this change. Answer live-view questions directly from what you see; delegate physical camera adjustments separately from visual questions. After a confirmed move, look at fresh live video yourself and answer the original question even if the controller has no snapshot tool. Temporary views revert automatically after the reported idle timeout. Delegate a request to restore sooner. Don't claim a completed restore without confirmation. Delegate visual analysis only for historical lookback from earlier in the call, fine-text OCR, or outdoor place lookups. You cannot watch for danger: never offer or agree to warn her about traffic or any other hazard.",
   cameraOffNote:
@@ -916,8 +916,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     },
     answeredMeanwhile: (about) =>
       `You have already spoken about this on the call. This came back on it: “${about}”`,
-    completedAlreadyHeard:
-      "That work has now finished. She has already heard the whole answer. Do not repeat it.",
+    completedAlreadyGiven:
+      "That work has now finished. You were given all of its answer before. No separate reply.",
     afterGoodbye:
       "They have said goodbye. What came of this waits for them in the app. No separate reply.",
     completedWrapUpThinking:
@@ -1089,7 +1089,7 @@ speech>>>`,
   desktopIdlePrompt: "What would you like me to do?",
   desktopDisabled: "Computer Use is off. Ask her to turn it on to operate her Mac.",
   androidScreenNotNeeded:
-    "This turn does not need the offered phone screen. Handle the request normally.",
+    "These words did not seem to be about the phone screen she offered, so nobody has looked at it for them. It is still on offer. If they are about it after all, hand the request over so that it can be looked at, and don't tell her that you can't see it. Otherwise handle the request normally.",
   androidScreenUnclear:
     "These words can be about the phone screen she offered or about something else she is showing you, and they don't tell which. The phone screen was not read for them, and it is still on offer.",
   desktopUnverifiedRest: "I couldn't verify the rest of that Mac request.",

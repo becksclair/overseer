@@ -35,6 +35,7 @@ import {
   type SeenListeners,
   type ShowFilesResult,
 } from "./show-files.ts";
+import { NO_PHONE_SCREEN, PHONE_SCREEN_SHARED, type PhoneScreenAnswer } from "./phone-screen.ts";
 import { handFiles } from "./worker-files.ts";
 import { chooseLeg } from "./conversation-leg.ts";
 import { ConversationReader } from "./conversation-reader.ts";
@@ -4854,11 +4855,71 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (scene) noteGiven(task, from("shown"));
     const calendar = callCalendarContext(voice?.ambient?.slots);
     const reader = driver === "brain" && ledger.isFromCall(task) && REPLY_IS_FOR_VOICE;
+    const screen =
+      driver === "brain" &&
+      options.visionLane &&
+      taskTrustTier(task) === "owner" &&
+      mayUsePrivateMemory(ledger, sessionId) &&
+      callWithScreen(sessionId) !== undefined &&
+      PHONE_SCREEN_SHARED;
     return {
-      deviceContext: [local, calendar, reader, scene].filter(Boolean).join("\n\n"),
+      deviceContext: [local, calendar, reader, screen, scene].filter(Boolean).join("\n\n"),
       ...(scene && { deviceSources: from("shown") }),
     };
   };
+
+  /** Whether the phone of this call shares its screen, which it can take back at any time. */
+  const sharesScreen = (sessionId: string, voice: OpenAiConnection) =>
+    !!voice.screen &&
+    !voice.screen.signal.aborted &&
+    voice.state === "ready" &&
+    openAiConnections.get(sessionId) === voice &&
+    voice.connectionEpoch === voice.screen.connectionEpoch &&
+    ledger.currentSessionConnection(sessionId)?.connectionEpoch === voice.connectionEpoch;
+  /** The private call on which the owner shares their phone screen: this one, or else another. */
+  const callWithScreen = (sessionId: string) =>
+    [sessionId, ...openAiConnections.keys()].find((id) => {
+      const voice = isPrivateConversation(id) && openAiConnections.get(id);
+      return voice && sharesScreen(id, voice);
+    });
+  /**
+   * What the reader makes of the phone screen that this call shares. It has no tools, and nobody
+   * else is given the text of the screen. Nothing comes back once the phone has taken it back.
+   */
+  async function readPhoneScreen(sessionId: string, question: string, stop?: AbortSignal) {
+    const { visionLane } = options;
+    const voice = openAiConnections.get(sessionId);
+    const screen = voice?.screen;
+    if (!visionLane || !voice || !screen) return;
+    const isShared = () => voice.screen === screen && sharesScreen(sessionId, voice);
+    if (!isShared()) return;
+    const locale = sessionLocale(sessionId);
+    const screenText = await screen.read();
+    if (!isShared()) return;
+    if (!screenText) return { ok: false, text: controlPrompts(locale).visualNoScreenText };
+    const result = await visionLane.inspect({
+      usageOwner: { voiceSessionId: sessionId, providerSessionId: voice.providerSessionId },
+      question,
+      snapshots: [],
+      screenText,
+      locale,
+      signal: stop ? AbortSignal.any([screen.signal, stop]) : screen.signal,
+    });
+    if (isShared()) return { ok: result.ok, text: result.ok ? result.summary : result.message };
+  }
+  /** The same for work that finds that it needs the screen, whatever was made of the words before. */
+  async function lookAtPhoneScreen(
+    sessionId: string,
+    question: string,
+    signal?: AbortSignal,
+  ): Promise<PhoneScreenAnswer> {
+    const call = callWithScreen(sessionId);
+    const answer = call !== undefined && (await readPhoneScreen(call, question, signal));
+    if (!answer) return NO_PHONE_SCREEN;
+    return answer.ok
+      ? { kind: "untrusted", source: "phone-screen", data: { answer: answer.text } }
+      : { kind: "denied", reason: answer.text };
+  }
 
   /** By session, whether the last turn of its Brain thread had no tools. Lost with the daemon. */
   const lastTools = new Map<string, { generation: number; hadNone: boolean }>();
@@ -10716,6 +10777,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // Work that has ended does not wait with a card, whichever of them came first.
       onCardsChanged: () => drainSoon(),
       showFiles,
+      ...(options.visionLane && { lookAtPhoneScreen }),
       writeInChat(askedIn, text, sources) {
         const sessionId = ownerSession(askedIn);
         if (sessionId) postToOwner(sessionId, text, sources, undefined)();
@@ -17383,6 +17445,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       {
         queued: true,
         transcriptTailOf: offeredCommandId,
+        heard: ledger.heardOnCall(offeredCommandId),
       },
     );
     if (isPrivateConversation(call.voiceSessionId))
@@ -19198,31 +19261,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (voice?.state !== "ready" || voice.providerSessionId !== question.providerSessionId)
           return;
         if (question.androidScreen) {
-          const screen = question.androidScreen;
-          const valid = () =>
-            voice.screen === screen &&
-            !screen.signal.aborted &&
-            voice.state === "ready" &&
-            openAiConnections.get(question.voiceSessionId) === voice &&
-            voice.connectionEpoch === screen.connectionEpoch &&
-            ledger.currentSessionConnection(question.voiceSessionId)?.connectionEpoch ===
-              screen.connectionEpoch;
-          if (!valid()) return;
-          const text = await screen.read();
-          if (!valid()) return;
-          if (!text) {
-            deliver(visualCopy.visualNoScreenText);
-            return;
-          }
-          const result = await options.visionLane.inspect({
-            usageOwner,
-            question: question.question,
-            snapshots: [],
-            screenText: text,
-            locale,
-            signal: screen.signal,
-          });
-          if (valid()) deliver(result.ok ? result.summary : result.message);
+          if (voice.screen !== question.androidScreen) return;
+          const answer = await readPhoneScreen(question.voiceSessionId, question.question);
+          if (answer) deliver(answer.text);
           return;
         }
         if (voice.owner === "desktop" && options.desktop) {

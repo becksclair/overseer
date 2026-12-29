@@ -1066,6 +1066,8 @@ type DialogueTurn = {
   mayBeWork?: boolean;
   /** They ask for something, and the judge found no work in it, so she has to answer it herself. */
   isHersToAnswer?: boolean;
+  /** They ask for something, and the judge was not sure at first or at all whether it is work. */
+  mayBeHersToAnswer?: boolean;
   /** Whether they have had her answer is looked for. */
   isFollowed?: true;
   /** She was told that these words were held, and handed them over once more. */
@@ -2200,13 +2202,13 @@ const isPerhapsTold = (answer: UnheardAnswer) => isProbablyTold(answer) || isDou
 /**
  * Whether it is hers to say as they leave. A result waits in the app, so a goodbye is no reason to
  * read it out. That leaves what stands still until they know of it: a card that waits for their tap,
- * and a question of theirs that nothing else brings back. To hear of these twice costs them less
- * than never to hear of them. So one that she has perhaps told counts as well if they would miss it,
- * unless she did so after it had been brought up. One that she then passed over counts, except word
- * that something was done.
+ * and a question of theirs that nothing else brings back, if it surely was one. To hear of these
+ * twice costs them less than never to hear of them. So one that she has perhaps told counts as well
+ * if they would miss it, unless she did so after it had been brought up. One that she then passed
+ * over counts, except word that something was done.
  */
 const mayBeLast = (answer: UnheardAnswer) =>
-  (answer.needsTap || answer.isAsked) &&
+  (answer.needsTap || (answer.isAsked && !answer.isUnsure)) &&
   !answer.isForHer &&
   !answer.wasLast &&
   answer.sources !== "kept-out" &&
@@ -5728,7 +5730,7 @@ export class OpenAiLiveGateway {
     if (turn.analysis || turn.hiddenReplies || this.isForgotten(call, turn)) return;
     if (!this.opts.judgeHeard || !this.isOwnersCall(call) || !text.trim()) return;
     turn.isFollowed = true;
-    call.unheard.asked(turn, endMs, isOpen);
+    call.unheard.asked(turn, endMs, isOpen, turn.mayBeHersToAnswer === true);
     this.awaitSilence(call);
   }
 
@@ -7336,12 +7338,15 @@ export class OpenAiLiveGateway {
     // Whether it takes her computer is not for the judge to overrule: she says so by handing it over.
     // Held back is what asked for nothing, and what she can answer from what she has. With the Mac's
     // screen or the camera, and for a caller, it was not asked.
-    turn.isHersToAnswer =
-      (intent === "none" || intent === "offer") &&
-      answer?.choice === intent &&
-      answer.asked?.choice === "yes" &&
+    const isAsked =
+      answer?.asked?.choice === "yes" &&
       // What calls something off is not taken for a request on that answer alone.
       answer.calledOff?.choice !== "other";
+    const isLeaning = answer?.choice !== intent;
+    // It can lean to work and then find that she has been told all of what they ask for.
+    turn.isHersToAnswer =
+      isAsked && (intent === "offer" || intent === "none") && (!isLeaning || !!heard.knownPlans);
+    turn.mayBeHersToAnswer = isAsked && isLeaning;
     turn.mayBeWork =
       turn.isHersToAnswer &&
       !turn.knownPlans &&
@@ -8944,6 +8949,9 @@ export class OpenAiLiveGateway {
         else this.recordRoute(request.turn, "no_handoff", "conversation");
         const note = this.answerYourself(call, request.turn, request, intent === "offer");
         if (delegationId) for (const id of [delegationId, ...folded]) this.tell(call, id, note);
+        // Nothing was started for them, and she did not hand them over either.
+        else if (intent === "unsure" && request.turn.mayBeHersToAnswer)
+          request.turn.isHersToAnswer = true;
         return;
       }
       if (hasStop(request.turn))
@@ -13349,7 +13357,7 @@ export class OpenAiLiveGateway {
       if (summary) {
         deliverResult(outputPrompts.completedRest(spoken(summary)));
         told(summary);
-      } else deliver("conclude", outputPrompts.completedAlreadyHeard);
+      } else deliver("conclude", outputPrompts.completedAlreadyGiven);
     } else if (output.status === "completed") {
       endWork("completed");
       if (summary && !isKeptBack) deliver("thinking", outputPrompts.completedWrapUpThinking);

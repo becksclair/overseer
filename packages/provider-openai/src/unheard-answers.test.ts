@@ -4032,13 +4032,16 @@ describe("what may no longer hold", () => {
 /** The judge of what they say hears a request in these words alone. */
 const asksIn = (
   text: string,
-  intent: "none" | "delegate" = "none",
+  intent: "none" | "delegate" | "unsure" = "none",
 ): Partial<LiveGatewayOptions> => ({
   classify: async ({ dialogue, onAnswer }) => {
     const isIt = dialogue.at(-1)!.text === text;
     const choice = isIt ? intent : "none";
     const asked = { choice: isIt ? "yes" : "no", confidence: 0.8 };
-    onAnswer?.({ choice, confidence: 0.9, probabilities: {}, asked });
+    // Of an unsure one it says what it leaned to.
+    const leaning =
+      choice === "unsure" ? { choice: "delegate", confidence: 0.4 } : { choice, confidence: 0.9 };
+    onAnswer?.({ ...leaning, probabilities: {}, asked });
     return choice;
   },
 });
@@ -4079,6 +4082,151 @@ describe("a question that she took on herself", () => {
     await longSilence();
     expect(all(c)).toHaveLength(2);
     expect(c.asked).toHaveLength(length);
+  });
+
+  test("is with her too if the judge was unsure whether it is work", async () => {
+    const c = await call(() => "awaited", asksIn(STIFF, "unsure"));
+    await asksHer(c, 0);
+    await exchange(c, 10, "Anyway, the ink is dry.", "Lovely.");
+    expect(c.asked[0]).toMatchObject({ results: [{ text: STIFF, askedByUser: true }] });
+    expect(about(c)).toEqual([expect.stringContaining(`“${STIFF}”`)]);
+  });
+
+  test("stays apart from what the judge is unsure of right after it, and none is pressed on her", async () => {
+    const NEXT = "And how long does the fixative need?";
+    const words = [STIFF, "Mm.", NEXT];
+    // It never finds an answer, not even to the sound that asked for nothing.
+    const c = await call(() => "awaited", {
+      classify: async ({ dialogue, onAnswer }) => {
+        const isIt = words.includes(dialogue.at(-1)!.text);
+        const asked = { choice: isIt ? "yes" : "no", confidence: 0.9 };
+        onAnswer?.({ choice: "delegate", confidence: 0.4, probabilities: {}, asked });
+        return isIt ? "unsure" : "none";
+      },
+    });
+    for (const [index, text] of words.entries()) {
+      c.owner(index * 4_000, index * 4_000 + 900, text);
+      await turnEnds();
+    }
+    await Bun.sleep(4_000);
+    await exchange(c, 16, "Anyway, the ink is dry.", "Lovely.");
+    const times = () =>
+      words.map((text) => all(c).filter((note) => note.includes(`“${text}”`)).length);
+    expect(times()).toEqual([1, 1, 1]);
+
+    // Once more in a silence, and that is all.
+    await longSilence();
+    expect(times()).toEqual([2, 2, 2]);
+    for (const at of [80, 86, 92]) await exchange(c, at, "And so on.", "I see.");
+    await longSilence();
+    await longSilence();
+    expect(times()).toEqual([2, 2, 2]);
+  });
+
+  describe.each([
+    ["surely asked", "none"],
+    ["perhaps asked", "unsure"],
+  ] as const)("that they %s", (_, intent) => {
+    const BYE = "That's all I need. Bye!";
+    const isSure = intent === "none";
+    const asks = { ...asksIn(STIFF, intent), isLeaving: (asked: Asked) => finishes(asked, BYE) };
+
+    test(`is ${isSure ? "hers" : "not hers"} to say at a goodbye without a silence before it`, async () => {
+      const c = await call(() => "awaited", asks);
+      await asksHer(c, 0);
+      c.owner(6_000, 6_900, BYE);
+      await turnEnds();
+      await longSilence();
+      expect(about(c, "commentary")).toHaveLength(isSure ? 1 : 0);
+    });
+
+    test("is not brought up again at the goodbye after a silence", async () => {
+      const c = await call(() => "awaited", asks);
+      await asksHer(c, 0);
+      await longSilence();
+      expect(about(c, "commentary")).toHaveLength(1);
+      c.owner(30_000, 30_900, BYE);
+      await turnEnds();
+      await longSilence();
+      expect(about(c, "commentary")).toHaveLength(1);
+    });
+
+    test(`${isSure ? "goes before" : "leaves her"} the sound over work`, async () => {
+      const ASK = "And what did Nora write?";
+      const c = await call(() => "awaited", {
+        classify: async (input) =>
+          input.dialogue.at(-1)!.text === ASK ? "delegate" : asks.classify!(input),
+        onFunctionCall: async () => {},
+        workingNudges: "commentary",
+        timing: { workingNudgeMs: [6_000] },
+      });
+      await asksHer(c, 0);
+      c.owner(6_000, 6_900, ASK);
+      c.push("session.delegation.created", { delegation: { id: "item_1" } });
+      await turnEnds();
+      await Bun.sleep(5_000);
+      const [first, ...more] = c.contents("commentary");
+      expect(first).toContain(isSure ? STIFF : "try a little hum");
+      expect(more).toEqual([]);
+    });
+  });
+
+  test.each([
+    ["is hers if the judge leaned to work and then found it in what she was told", true, 1],
+    ["is not hers if the judge leaned to work and something else spoke against it", false, 0],
+  ])("%s", async (_, isKnown, cues) => {
+    const TODAY = "What have I still got on today?";
+    const BYE = "That's all I need. Bye!";
+    const c = await call(() => "awaited", {
+      classify: async ({ dialogue, onAnswer, onKnownPlans }) => {
+        const isIt = dialogue.at(-1)!.text === TODAY;
+        if (isIt && isKnown) onKnownPlans?.();
+        const asked = { choice: isIt ? "yes" : "no", confidence: 0.9 };
+        onAnswer?.({ choice: "delegate", confidence: 0.4, probabilities: {}, asked });
+        return "none";
+      },
+      isLeaving: (asked) => finishes(asked, BYE),
+    });
+    c.gateway.setOwnerBriefingCoverage(
+      { voiceSessionId: "session", providerSessionId: "provider" },
+      ["calendar"],
+    );
+    await asksHer(c, 0, TODAY, "Pottery at seven, and then—");
+    await longSilence();
+    expect(about(c, "commentary")).toHaveLength(cues);
+    // The judge was not sure of it, so it is not hers to say as they leave.
+    await asksHer(c, 30, TODAY, "Pottery at seven, and then—");
+    c.owner(36_000, 36_900, BYE);
+    await turnEnds();
+    await longSilence();
+    expect(about(c, "commentary")).toHaveLength(cues);
+  });
+
+  test("is work if she hands it over after it was followed", async () => {
+    const onFunctionCall = jest.fn(async () => {});
+    const c = await call(() => "awaited", { ...asksIn(STIFF, "unsure"), onFunctionCall });
+    c.owner(0, 900, STIFF);
+    // She had two and a half seconds to hand it over, and then it was taken for hers.
+    await Bun.sleep(4_600);
+    c.push("session.delegation.created", { delegation: { id: "item_1" } });
+    // It waits for words of its own first.
+    await Bun.sleep(4_000);
+    await exchange(c, 10, "Anyway, the ink is dry.", "Lovely.");
+    await longSilence();
+    expect(onFunctionCall).toHaveBeenCalledTimes(1);
+    expect(all(c)).toEqual([]);
+  });
+
+  test("is work if the judge was unsure and she hands it over", async () => {
+    const onFunctionCall = jest.fn(async () => {});
+    const c = await call(() => "awaited", { ...asksIn(STIFF, "unsure"), onFunctionCall });
+    c.owner(0, 900, STIFF);
+    await Bun.sleep(500);
+    c.push("session.delegation.created", { delegation: { id: "item_1" } });
+    await Bun.sleep(4_000);
+    await exchange(c, 10, "Anyway, the ink is dry.", "Lovely.");
+    expect(onFunctionCall).toHaveBeenCalledTimes(1);
+    expect(all(c)).toEqual([]);
   });
 
   test.each([
