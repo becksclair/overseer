@@ -19,6 +19,8 @@ function startMessenger() {
   let mayAnswer: Promise<void> | undefined;
   /** The same for what it shows of a message. */
   let mayShow: Promise<void> | undefined;
+  /** Ends each hold of its answers that is still on. */
+  const held = new Set<() => void>();
   /** Whether the answer to a message that arrived gets lost on its way back. */
   let losesAnswers = false;
   const done = (name: string, text = "") => {
@@ -253,10 +255,17 @@ function startMessenger() {
     holdAnswers() {
       const { promise, resolve } = Promise.withResolvers<void>();
       mayAnswer = promise;
-      return () => {
+      const release = () => {
         mayAnswer = undefined;
+        held.delete(release);
         resolve();
       };
+      held.add(release);
+      return release;
+    },
+    /** Lets it answer all that a test has left open. Work that ends waits for these answers. */
+    answerHeld() {
+      for (const release of held) release();
     },
     /** The same for what it shows of a message. */
     holdShown() {
@@ -312,6 +321,7 @@ export async function installMessenger(dir: string, ledger: Ledger) {
     /** The other tools that reached it, in order. */
     calls: messenger.calls,
     holdAnswers: messenger.holdAnswers,
+    answerHeld: messenger.answerHeld,
     holdShown: messenger.holdShown,
     loseAnswers: messenger.loseAnswers,
     /** The same tools once more, as another plugin that the owner gives full access. */

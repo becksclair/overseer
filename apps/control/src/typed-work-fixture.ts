@@ -318,6 +318,7 @@ export async function startTypedWork(
   }
   await startDaemon();
   onCleanup(async () => {
+    messenger.answerHeld();
     await runtime!.close();
     await messenger.close();
     ledger.close();

@@ -1191,8 +1191,7 @@ test("new words after a stop are not told to wait for the card that was answered
     write("See you at eight"),
     waitsAgain,
   ]);
-  const answer = c.work.holdAnswers();
-  onTestFinished(answer);
+  c.work.holdAnswers();
   const desk = await c.owner();
   const card = await desk.card();
   // It waits again by now, so it asks the model for nothing more that is meant for the new words.
