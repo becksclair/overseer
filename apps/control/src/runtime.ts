@@ -382,6 +382,7 @@ import {
   type VoiceCallEndOutcome,
   type VoiceCallEndRequest,
 } from "./voice-call-tools.ts";
+import { ComputerTurns, type OwnComputer } from "./use-computer.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { obsidianFindNotesToolName } from "./obsidian-read.ts";
 import {
@@ -1071,6 +1072,8 @@ export type OperatorRuntimeOptions = Omit<
     /** Starts noting which files are written, for as long as one request runs. */
     written?: () => WrittenFiles;
     preview: DesktopAccess["options"]["preview"];
+    /** Has the model use it for a request that comes from anywhere. */
+    brain?: OwnComputer["brain"];
   };
   ledger?: Ledger;
   nativeLearning?: { paths: NativeReviewPaths; signal: AbortSignal };
@@ -9474,12 +9477,30 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const unboundBrainModel = (sessionId: string) =>
     options.businessCalls?.model(sessionId) ??
     options.operators.brainSelection?.(askedModel(sessionId));
+  const brainModel = (sessionId: string, lane?: OperatorLane) => {
+    const binding = ledger.operatorBinding(sessionId, lane);
+    return binding ? targetFromBinding(binding).model : unboundBrainModel(sessionId);
+  };
   /** The desktop for this chat, in pictures that its model sees whole. */
-  const openDesktop = (sessionId: string) => {
+  const openDesktop = (sessionId: string, model = brainModel(sessionId)) => {
     const native = options.desktop?.open();
-    const binding = ledger.operatorBinding(sessionId);
-    const model = binding ? targetFromBinding(binding).model : unboundBrainModel(sessionId);
     return native && fittedDesktop(native, model);
+  };
+  const computerTurns = new ComputerTurns();
+  /** The computer of the daemon for a tool of her own, whatever device the owner asks from. */
+  const ownComputer = (sessionId: string, lane: OperatorLane): OwnComputer | undefined => {
+    const { desktop } = options;
+    const model = brainModel(sessionId, lane);
+    if (closing || !desktop?.brain || !desktop.installed() || !model) return;
+    return {
+      brain: desktop.brain,
+      model,
+      locale: sessionLocale(sessionId),
+      turns: computerTurns,
+      open: () => openDesktop(sessionId, model),
+      files: desktop.files,
+      written: desktop.written,
+    };
   };
   const desktopAccess = options.desktop
     ? new DesktopAccess({
@@ -9727,6 +9748,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       callCurrent() && deliver(summary, partial, silent);
     try {
       if (waitForDesktopStop) await waitForDesktopStop;
+      // Work for another request can have the mouse now.
+      if (!readOnly) {
+        const endTurn = await computerTurns.take(run.signal);
+        if (endTurn) run.signal.addEventListener("abort", endTurn, { once: true });
+      }
       if (!callCurrent() || !(await run.ready())) {
         run.finish();
         return;
@@ -10804,6 +10830,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       sessionPlans: sharedSessionPlans,
       desktopAccess,
+      ownComputer,
       ...(outboundErrandToolEnabled
         ? {
             outboundErrandTool: (input) =>

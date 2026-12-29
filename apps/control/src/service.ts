@@ -463,6 +463,7 @@ import {
   type VoiceCallEndRequest,
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
+import { bindUseComputer, useComputerTool, type OwnComputer } from "./use-computer.ts";
 import { idOf, stillHolds, type WorkDone, watchForDone } from "./done-so-far.ts";
 import { changeReminder, deleteReminderTool, reminderChangeTools } from "./reminder-changes.ts";
 import type { OwnCallOutcome, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
@@ -932,6 +933,8 @@ export type ControlServiceOptions = {
    * Without it no procedure is offered, and no task is recorded as evidence to learn from.
    */
   procedureDiscovery?: ReturnType<typeof procedureDiscovery>;
+  /** The computer that the daemon runs on, where its desktop can be used. */
+  ownComputer?: (sessionId: string, lane: OperatorLane) => OwnComputer | undefined;
   /** Whether the owner's own words call for a change to a standing rule. */
   judgeRuleChange?: RuleChangeJudge;
   judgePurchase?: PurchaseJudge;
@@ -8643,6 +8646,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
               callCalendar: bindOptions?.callCalendar,
             })
           : undefined;
+      const theComputer = () => options.ownComputer?.(sessionId, ledger.laneOf(dispatchId));
+      // What others say on a call never gets here, and a public persona has it only in the app that
+      // runs on that computer.
+      const computer =
+        ownerBrain &&
+        !lookup &&
+        !ephemeralReplay &&
+        (isPrivate || hasDesktopHere(sessionId)) &&
+        theComputer()
+          ? bindUseComputer(theComputer, {
+              isCurrent: () => ownerBrainCurrent() && (isPrivate || hasDesktopHere(sessionId)),
+              admitted: admissionAccepted,
+              said: () => wordsToJudge()?.said.map(({ text }) => text) ?? [],
+              authorize: bindApprovals(),
+            })
+          : undefined;
       const ownerStatus = ownerBrain
         ? [
             daemonTools.bindRoutineRead(),
@@ -8697,6 +8716,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ]
               : []),
             coding,
+            computer,
           ]
         : [personal, coding];
       const offered = options.portableRead?.bind({
@@ -8717,6 +8737,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === draftMessageToolName ||
           name === askToBuyTool.name ||
           name === lookAtPhoneScreen.name ||
+          name === useComputerTool.name ||
           name === saveReminderTool.name ||
           reminderChangeTools.some((tool) => tool.name === name) ||
           t3WatchTools.some((tool) => tool.name === name) ||
@@ -9129,7 +9150,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         approve &&
         !lookup &&
         (trigger === "user" || allowVoicePlugins) &&
-        (nodeReplBinding || subagentBinding?.tools.length)
+        (nodeReplBinding || computer || subagentBinding?.tools.length)
           ? askToBuyTool
           : undefined;
       /** What a card says in place of arguments that only have an ID, or that read badly as data. */

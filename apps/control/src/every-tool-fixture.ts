@@ -26,6 +26,9 @@ import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import type { ControlServiceOptions } from "./service.ts";
 import { T3ThreadWatcher } from "./t3-thread-watcher.ts";
 import { inBothLanes } from "./test-support.ts";
+import { fakeMac } from "./desktop-fixture.ts";
+import { skyDesktop } from "./sky-desktop.ts";
+import { ComputerTurns } from "./use-computer.ts";
 import { createCodingWorkerLane } from "./worker-lane.ts";
 
 export const never = async () => {
@@ -171,6 +174,13 @@ export async function everyTool(onCleanup: (cleanup: () => unknown) => void) {
       } as never,
       apparition: { callReadOnlyTool: never, callTool: never } as never,
       voiceScenes: () => ({ phoneActive: () => true, control: noted("scene") }) as never,
+      ownComputer: () => ({
+        brain: makeFakeBrainFactory(() => "Nothing is open."),
+        model: { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] },
+        locale: "en",
+        turns: new ComputerTurns(),
+        open: () => (reached.push("computer"), skyDesktop(fakeMac().native)),
+      }),
       showFiles: noted("files"),
       lookAtPhoneScreen: noted("screen"),
       ownerWeb: () => recorded(createPublicWebVerifyBinding({ ownerResearch: true }).tools),

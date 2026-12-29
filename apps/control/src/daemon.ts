@@ -1576,6 +1576,7 @@ async function startDaemon(
           files: (run) => openFinderFiles(process.env, run),
           written: process.platform === "darwin" ? () => watchWrittenFiles() : undefined,
           preview: createDesktopPreview(),
+          brain: brain.manager,
         }
       : undefined,
     resolveWindowCapture: () =>
