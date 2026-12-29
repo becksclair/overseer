@@ -101,7 +101,8 @@ Judge whether this exact offer, seller, delivery and commitments fit the owner's
 
 export type ObjectiveBrain = Pick<Parameters<typeof objectiveLookups>[0], "web" | "search"> & {
   brain: Pick<BrainOperatorManager, "createEphemeral" | "discard">;
-  model: OperatorModelSelection;
+  /** Read for each run, because the owner can pick another one in Settings meanwhile. */
+  model: () => OperatorModelSelection;
   browse?: Browse | undefined;
 };
 
@@ -743,7 +744,7 @@ export async function runUnattended({
   signal.throwIfAborted();
   const operator = await brain.createEphemeral(
     runId,
-    model,
+    model(),
     [kateTextPrompt(), instructions].join("\n\n"),
     { allowTools: true, admit, maxTurns: CALLS + 3 },
   );

@@ -48,6 +48,13 @@ const USED_UP =
 /** A limit that says nothing of its end. */
 const FULL = { status: 429, error: { type: "usage_limit_reached" } };
 
+/** A model of the chat's own, on the same plan as the Brain. */
+const ASTRA: OperatorModelSelection = {
+  instanceId: "openai-codex",
+  model: "gpt-6.3-astra",
+  options: [{ id: "reasoningEffort", value: "xhigh" }],
+};
+
 type Clock = ReturnType<typeof stoppedClock>;
 /** Waits as the clock's own `until` does, in larger steps, but none as long as a wait of the route. */
 const after = (clock: Clock, read: () => unknown) =>
@@ -111,6 +118,37 @@ test.each([
   expect(daemon.watered()).toBe(1);
   // The request with the tool's result is the one refused, and no second attempt follows it.
   expect(daemon.fixture.requests).toHaveLength(2);
+});
+
+test.each<[string, string, OperatorModelSelection | undefined, string]>([
+  [
+    "a request of the Brain",
+    "sky",
+    undefined,
+    "ChatGPT refused the effort chosen for this model, so this was not finished. It was Low for GPT-6.1 Terra. You can change it in Settings, under Operator effort",
+  ],
+  [
+    "typed chat",
+    "sky",
+    ASTRA,
+    "ChatGPT refused the effort chosen for this model, so this was not finished. It was Extra High for GPT-6.3 Astra. You can change it in Settings, under Chat effort",
+  ],
+  [
+    "typed chat in Spanish",
+    "marta",
+    ASTRA,
+    "ChatGPT ha rechazado el esfuerzo elegido para este modelo, así que esto no se ha terminado. Era Extra High para GPT-6.3 Astra. Puedes cambiarlo en los ajustes, en Chat effort",
+  ],
+])("a refused effort is told to %s with where to change it", async (_, persona, chat, message) => {
+  await using daemon = await setup(persona, chat);
+  daemon.fixture.refuseNext({
+    status: 400,
+    error: { code: "unsupported_value", param: "reasoning.effort" },
+  });
+  daemon.ask("hello");
+  await until(() => daemon.ended().length);
+  expect(daemon.ended()).toMatchObject([{ type: "TaskFailed", payload: { message } }]);
+  expect(daemon.fixture.requests).toHaveLength(1);
 });
 
 test("a long wait that ChatGPT asks for is told, without a second attempt", async () => {

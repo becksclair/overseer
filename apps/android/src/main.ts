@@ -2984,6 +2984,7 @@ const voiceDefaults = createVoiceDefaults({
     showDefaultAssistantName();
     // The daemon can go on in another leg for another persona or Brain.
     void legConnection.check();
+    refreshOffers();
   },
 });
 voiceDefaults.subscribe(publishSettingsScope);
@@ -3012,9 +3013,20 @@ function createVoiceDefaultsForm() {
   const speechEagerness = settingsSelect("settings-speech-eagerness");
   const brainModelSelect = settingsSelect("settings-brain-model");
   const effort = settingsSelect("settings-effort");
+  const chatModel = settingsSelect("settings-chat-model");
+  const chatEffort = settingsSelect("settings-chat-effort");
   const note = document.createElement("small");
+  const chatNote = document.createElement("small");
+  const [brainNow, chatNow] = ["brain", "chat"].map((of) =>
+    Object.assign(document.createElement("output"), {
+      id: `settings-${of}-now`,
+      className: "settings-now",
+    }),
+  ) as [HTMLOutputElement, HTMLOutputElement];
   const voiceField = labelled("Voice", voiceSelect);
   const brainModelField = labelled("Brain model", brainModelSelect);
+  const chatModelField = labelled("Chat model", chatModel);
+  const chatEffortField = labelled("Chat effort", chatEffort);
 
   const form = document.createElement("form");
   form.className = "settings-form";
@@ -3025,7 +3037,12 @@ function createVoiceDefaultsForm() {
     labelled("Reply pacing", speechEagerness),
     brainModelField,
     labelled("Operator effort", effort),
+    brainNow,
     note,
+    chatModelField,
+    chatEffortField,
+    chatNow,
+    chatNote,
   );
   $("#settings").replaceChildren(form);
   enhanceNativeSelects(form);
@@ -3041,6 +3058,13 @@ function createVoiceDefaultsForm() {
       brainModel: brainModelSelect,
       effort,
       note,
+      brainNow,
+      chatModelField,
+      chatModel,
+      chatEffortField,
+      chatEffort,
+      chatNote,
+      chatNow,
     },
     status: (text) => {
       $("#settings-result").textContent = text;
@@ -3050,15 +3074,22 @@ function createVoiceDefaultsForm() {
 }
 new MutationObserver(() => {
   if (enrolled && voiceDefaultsForm && document.documentElement.dataset.panel === "settings")
-    void voiceDefaults.refresh().catch(() => {
-      $("#settings-result").textContent = "Could not check for newer settings.";
-    });
+    void voiceDefaults.refresh().then(refreshOffers).catch(showStaleSettings);
 }).observe(document.documentElement, { attributeFilter: ["data-panel"] });
+function showStaleSettings() {
+  $("#settings-result").textContent = "Could not check for newer settings.";
+}
+const readCapabilities = async () =>
+  settingsCapabilitiesSchema.parse(await Native.getSettingsCapabilities({ includeBrain: true }));
+/** Which models answer now changes with every pick, and with what happened since Settings was open. */
+function refreshOffers() {
+  void voiceDefaultsForm
+    ?.refresh(readCapabilities, (next) => (settingsCapabilities = next))
+    .catch(showStaleSettings);
+}
 
 async function loadSettings() {
-  const capabilities = settingsCapabilitiesSchema.parse(
-    await Native.getSettingsCapabilities({ includeBrain: true }),
-  );
+  const capabilities = await readCapabilities();
   settingsCapabilities = capabilities;
   await voiceDefaults.refresh();
   voiceDefaultsForm ??= createVoiceDefaultsForm();

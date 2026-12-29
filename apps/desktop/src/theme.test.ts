@@ -49,7 +49,7 @@ describe("desktop T3 Chat theme", () => {
     const selectSource = await Bun.file(
       new URL("../../../packages/ui/src/select.tsx", import.meta.url),
     ).text();
-    expect(html.match(/<select\s+id="settings-/g)).toHaveLength(14);
+    expect(html.match(/<select\s+id="settings-/g)).toHaveLength(16);
     expect(source).toContain('from "@overseer/ui/select-enhancer"');
     expect(source).toContain("enhanceNativeSelects(document)");
     expect(source).toContain("refreshEnhancedSelect(select)");
