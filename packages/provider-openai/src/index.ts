@@ -2380,6 +2380,8 @@ function splitBrief(brief: string, maxBytes: number): string[] {
 function nudgeAppends(update: string, prompts: OpenAiLivePrompts) {
   const { watchIdleNudgeHeader: header, watchFooter } = prompts;
   const whole = update.replace(/>{3,}/gu, ">");
+  const alone = `${header(1, 1)}${whole}${watchFooter}`;
+  if (byteLength(alone) <= MAX_APPEND_CHARS) return [alone];
   const split = (missing = 0) => {
     const wrapping = Math.max(byteLength(header(1, 999)), byteLength(header(999, 999, missing)));
     return splitBrief(whole, MAX_APPEND_CHARS - wrapping - byteLength(watchFooter));

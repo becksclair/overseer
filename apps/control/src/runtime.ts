@@ -409,7 +409,7 @@ import {
 } from "./source-labels.ts";
 import { readSharedTurns } from "./conversation-history.ts";
 import { turnsAfterHidden } from "./spoken-order.ts";
-import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
+import { T3ThreadWatcher, type T3ThreadWatcherOptions, wholeUpdate } from "./t3-thread-watcher.ts";
 import { T3WatchNews } from "./t3-watch-news.ts";
 import { createT3Watches, T3WatchStore } from "./t3-watch-store.ts";
 import {
@@ -7048,6 +7048,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       lines: (input, commandId) => options.judgeEntry!.lines(input, usageOf(commandId)),
       farewell: (turns, commandId) => options.judgeEntry!.farewell(turns, usageOf(commandId)),
     },
+    localTime: (at) => clockIn(options.ownerClock?.timeZone).full(at),
     outcomeKnownAt,
     // Nor while somebody else's phone call has the session, when nobody may read what its workers
     // found: without that the outcome would be recorded short of it.
@@ -9639,7 +9640,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       triageAmbiguous: options.triageWatchEvent,
       onError: (error) => options.onError?.(error),
       deliverNudge: (event, heard) => {
-        const content = event.title ? `${event.title}: ${event.summary}` : event.summary;
+        const update = wholeUpdate(event);
+        const content = event.title ? `${event.title}: ${update}` : update;
         // Requests of one thread wait side by side. One that was answered is no longer told.
         const isRequest = event.source === "t3" && t3Watcher?.isOpen(event.eventId);
         const key = isRequest
@@ -9651,7 +9653,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             (!isRequest || t3Watcher?.isOpen(event.eventId) === true) &&
             // The end of the owner's own job is told with what came of it.
             !codingEnd(ledger.database, event));
-        const onSent = () => void succeeds(heard);
         for (const [voiceSessionId, conn] of openAiConnections) {
           if (conn.state !== "ready" || !mayHearOfWatches(voiceSessionId)) continue;
           const isQueued = nudgeOwner(voiceSessionId, conn, {
@@ -9659,7 +9660,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             content: () => (mayHearOfWatches(voiceSessionId) && isNews() ? content : ""),
             key,
             sources: watchSources(event),
-            onSent,
+            onSent() {
+              // That she has it to say does not tell the owner.
+              if (event.source === "t3") t3WatchNews.given(event.eventId, voiceSessionId);
+              else void succeeds(heard);
+            },
             // It is still unread, and this call no longer keeps it from the inbox.
             onDropped: () => conn.watchNews.delete(event.eventId),
           });
@@ -9710,7 +9715,26 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           !options.openAiRealtime?.isAnalysisMode?.(id)
         );
       }),
+    async judge(event, sessionIds) {
+      await Promise.all(sessionIds.map(allSaved));
+      const talks = sessionIds.map((id) => jobAlerts.talkSince(id, event.observedAt));
+      const call = talks.flatMap((talk) => talk.call ?? []);
+      if (!call.some(({ role }) => role === "assistant")) return;
+      const isQuestion = event.kind.startsWith("waiting");
+      return options.judgeJob?.({
+        request: isQuestion
+          ? `Tell me when “${event.title}” in T3 Code needs something from me, and what.`
+          : `Watch “${event.title}” in T3 Code and tell me what comes of it.`,
+        askedAt: clockIn(options.ownerClock?.timeZone).full(event.observedAt),
+        result: wholeUpdate(event),
+        said: talks.flatMap((talk) => talk.said),
+        asked: [],
+        call,
+        callPlaced: false,
+      });
+    },
     onSaved: (sessionId, dedupeKey) => service.resultSaved(sessionId, dedupeKey),
+    onError: options.onError,
   });
   createT3Watches(ledger.database);
   const t3Watcher: T3ThreadWatcher | undefined =
@@ -9728,6 +9752,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               kind: event.kind,
               title: event.title,
               summary: event.summary,
+              outcome: event.outcome,
               observedAt: event.observedAt,
               thread: { threadId: event.threadId, runId: event.runId },
             }),
@@ -18970,6 +18995,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     async close() {
       closing = true;
       jobAlerts.close();
+      t3WatchNews.close();
       messageWakes?.close();
       ownPosts.close();
       clearTimeout(cutShortTimer);

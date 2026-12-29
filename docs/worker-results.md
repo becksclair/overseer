@@ -587,7 +587,8 @@ the quote is found in what was said. It first names what the quote by itself lea
 a promise to look does not count for what was found. It reads all of it twice. A part closes only if both
 readings agree that it was told. If they differ on all that is open, that waits in the inbox and alerts
 no device. A failure, a question that needs an answer, what came of an approval, and a standing rule or
-a reminder that the job saved, changed or removed always alert.
+a reminder that the job saved, changed or removed always alert, unless the only words that told it
+came after the owner's goodbye.
 One that asks them something is settled once they have answered it, and what else that part says only
 if they heard it. Whatever is unknown, unsure or missing from the verdict stays open, as an alert too many costs
 less than lost news. If a part cannot be understood by itself, the one before it comes with it. What is open is kept in one place, and all
@@ -595,11 +596,16 @@ that tells the owner of it reads that: the alert, Kate as she writes, a later ca
 what they were told in the chat since, which can settle more of it. What was left for the voice counts
 as a part of its own. So does each standing rule and each reminder that the job saved, changed or
 removed, from the records and not from the answer: it is told unless she said so on a call, or the answer
-that they have read or are about to get says it. Words of hers that they talked over count only if
-what they said next shows that they took them in, such as thanks for it. Seeing the chat alone does not settle it, and it is let
+that they have read or are about to get says it. What is left out of that answer does not count, so a
+reminder and the sentence that confirms it cannot both go. Words of hers that they talked over count only if
+what they said next shows that they took them in, such as thanks for it. The judge has to quote both. The judge also gets the local
+time at which they asked. So "at half past six" tells of a reminder if it is the same moment as the one
+that was saved, and not if that is on another day. Seeing the chat alone does not settle it, and it is let
 go once it no longer stands like that, as when a reminder has come up. The records are read again right
 before it is told. Only what Overseer keeps itself is told like this. What a plugin saved, such as a
-calendar entry or a note, is told by the answer. The judge also says whether the result asks the owner something. It is not asked about a
+calendar entry or a note, is told by the answer. On a call, a laugh, a "hmm" or a remark can be taken for a job. If the result only answers in kind, such
+as "😊", it is no news and settled. A short answer to something that they asked, such as "Yes, at eight",
+is news like any other. The judge also says whether the result asks the owner something. It is not asked about a
 job that the owner cancelled or saw, or about a failure if nothing was said on a call since. Whatever they were not told becomes one `job_result` item in
 the phone inbox. `CardAlerts` brings it to the device they are at, as it does with a card: the Mac
 or iPad in use at once, and the companion phone if the item is still unread 20 seconds later, or if
@@ -613,6 +619,12 @@ seconds after the start, when the devices have said whether the owner is at them
 already shown. The phone is woken once for all of them. "Delivered" is recorded for
 each device, and only when it confirms that it posted the notification. If the judge fails, the owner is alerted.
 
+After a Reset no model reads the job or the call. That is checked again before each question, because a
+Reset can come while a model still reads. The result then goes to the inbox as it was written.
+
+What the conversation does not show, such as a worker's report, is kept whole. If it is too long for one
+item, it goes on in the next, numbered in the title, and only the first one alerts.
+
 A worker that waits for the owner's answer to a card can wait for days. It holds back neither the
 answer to the job nor what the others found. What comes of it later is told by itself.
 
@@ -620,17 +632,20 @@ answer to the job nor what the others found. What comes of it later is told by i
 these answers in the order in which they came. So "I'm still looking for Nora's message" stands there
 next to that message, and "you have no reminders" next to the one that was set since. Once the call is
 over, a judge reads what is open sentence by sentence (`EntryJudges.lines`), with the records of the
-rules and reminders as they stand now and what the owner said since they asked. A sentence goes if
+rules and reminders as they stand now and what both of them said since the owner asked, in order. A sentence goes if
 
 - a later sentence or a record says what came of the same thing. It has to name which, and one that
   was written before it does not count.
 - they took that request back, or answered what the sentence asks them. It has to quote the words that
-  say so, and they have to be the owner's.
+  say so, and they have to be the owner's. The answer to a question that they dropped goes with it. News
+  that they never heard of does not, such as that somebody waits for their decision: "never mind" can be
+  said before anybody told them.
 
 A courtesy goes if nothing else is left beside it. The records hold the reminders that were set since
 the job began as well, because work that came later can have moved one.
 
-It reads three times, and two readings have to agree. Any other doubt or an error keeps the sentence. If the job
+It reads three times. Two readings have to agree, and on the same reason. That the owner took something
+back all three have to find. Any other doubt or an error keeps the sentence. If the job
 ended while she was still at something, that sentence stays, with a note that nothing more comes of it
 by itself. The conversation keeps every reply as it was written, and "Show in conversation" on the
 entry leads there. What a background worker found is not in the conversation, so it loses no sentence.
@@ -639,8 +654,10 @@ inbox as an entry that is already read and alerts nobody.
 
 **What she says after their goodbye.** A second question (`EntryJudges.farewell`) finds the turn in
 which the owner took their leave. What only her words after that turn tell stays in the inbox and alerts
-no device, because they may not have waited for it. That includes a background worker's result that the
-call itself found told. What came of an approval always alerts. In 16 recorded and made-up endings,
+no device, because they may not have waited for it. That includes a rule or a reminder, and a background
+worker's result that the call itself found told. If she said more after the goodbye, or nobody could
+find out whether there was one, both are read again with everything that was said. What that leaves open
+stays in the inbox and alerts no device. What came of an approval always alerts. In 16 recorded and made-up endings,
 read 6 times each, the turn was found every time.
 
 What the owner asks as they hang up is still judged and acted on, also if the provider ends the call

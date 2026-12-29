@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import type { JobJudge } from "@overseer/provider-openai";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { T3McpError } from "@overseer/t3-operator";
 import { conversation } from "./spoken-conversation-fixture.ts";
@@ -21,9 +22,17 @@ type Look = {
   moved?: boolean;
   archived?: boolean;
   deleted?: boolean;
+  /** The last that its run wrote. */
+  wrote?: string;
+  /** T3 Code gives only this many characters of it at first. */
+  shownChars?: number;
+  /** What its run failed with. */
+  error?: string;
   /** T3 Code takes this long to show the question about the colour. */
   colour?: Promise<void>;
 };
+
+const heardAll: () => ReturnType<JobJudge> = async () => ({ told: true, stands: "done" });
 
 type Conversation = Awaited<ReturnType<typeof conversation>>;
 /**
@@ -33,12 +42,19 @@ type Conversation = Awaited<ReturnType<typeof conversation>>;
 async function watchedCall(before?: Pick<Conversation, "ledger" | "created">, shown: Look = {}) {
   const timers = stoppedClock();
   let look = shown;
+  /** What the judge was given to read, and what it finds. */
+  const judged: Parameters<JobJudge>[0][] = [];
+  let verdict = heardAll;
   let answer: Promise<void> | undefined;
   const talk = await timers.through(
     conversation({
       judgeScreen: async () => "ordinary",
       isBriefed: false,
       answer: () => answer,
+      judgeJob(input) {
+        judged.push(input);
+        return verdict();
+      },
       ...(before && { goesOn: before }),
       t3Inspector: {
         listThreads: async () => ({ threads: [] }),
@@ -58,13 +74,31 @@ async function watchedCall(before?: Pick<Conversation, "ledger" | "created">, sh
                 movedTo: { environmentId: "asgard", label: "Asgard", threadId: "continued" },
               }),
             },
-            items: approvals.map((itemId) => ({
-              itemId,
-              type: "approval_request",
-              status: "waiting",
-            })),
+            items: [
+              ...approvals.map((itemId) => ({
+                itemId,
+                type: "approval_request",
+                status: "waiting",
+              })),
+              { itemId: "earlier", type: "assistant_message", runId: "earlier", text: "Hello." },
+              ...(look.wrote
+                ? [
+                    {
+                      itemId: "last",
+                      type: "assistant_message",
+                      runId: run,
+                      text: look.wrote.slice(0, look.shownChars),
+                      textTruncated: look.shownChars !== undefined,
+                    },
+                  ]
+                : []),
+              ...(look.error
+                ? [{ itemId: "error", type: "error", runId: run, text: look.error }]
+                : []),
+            ],
           };
         },
+        readItemText: async (_, itemId) => (itemId === "last" && look.wrote) || "",
         listPendingQuestions: async () => ({ requestIds: look.questions ?? [] }),
         readPendingQuestion: async (_, id) => {
           if (id === "colour") await look.colour;
@@ -84,6 +118,19 @@ async function watchedCall(before?: Pick<Conversation, "ledger" | "created">, sh
   return {
     ...talk,
     timers,
+    judged,
+    finds: (next: typeof verdict) => void (verdict = next),
+    /** She says this. The owner hears it, unless they speak at the same time. */
+    async she(words: string, { over }: { over?: string } = {}) {
+      talk.say("output", words, 1_000 * ++spoken, 900);
+      if (over) talk.say("input", over, 1_000 * spoken, 900);
+      await timers.pass(1_000);
+    },
+    /** What she was given to say of the thread, whole. */
+    async given() {
+      await timers.pass(4 * LOOK_MS);
+      return talk.sent.slice(start).filter((message) => message.includes("<<<watch"));
+    },
     /** What T3 Code shows next, while the owner goes on talking or is quiet. */
     async shows(next: Look, { talking = false } = {}) {
       look = next;
@@ -208,14 +255,152 @@ test.each<[string, Look]>([
   expect(item!.job).toBeUndefined();
 });
 
-const FINISHED = ["finished", "unread", "finished its run in T3 Code."];
+const FINISHED = [
+  "finished",
+  "unread",
+  "finished its run in T3 Code, but nobody knows whether it worked: it left no word of what came of it.",
+];
 
 test("what the owner heard on a call is not in the inbox afterwards", async () => {
   await using call = await watchedCall();
   await call.shows({ status: "completed" });
   expect(await call.heard()).toEqual(["finished"]);
+  await call.she("The map is done, but nothing says what came of it.");
   await call.hangUp();
   expect(call.inbox()).toEqual([]);
+});
+
+const DRAWN = "The harbour map is drawn. The lighthouse is on the north quay now.";
+const CAME = `finished its run in T3 Code.\n\n${DRAWN}`;
+
+describe("what came of it", () => {
+  test("is what she is given to say, however long it is", async () => {
+    await using call = await watchedCall();
+    const wrote = `${DRAWN}\n\n${"The east pier has its depths. ".repeat(60)}\n\nThe ferry is left to do.`;
+    await call.shows({ status: "completed", wrote, shownChars: 40 });
+    const given = (await call.given()).join(" ");
+    expect(given).toContain("The lighthouse is on the north quay now.");
+    expect(given).toContain("The ferry is left to do.");
+    expect(given).not.toContain("Hello.");
+  });
+
+  test("is in the inbox if she said only that it has ended", async () => {
+    await using call = await watchedCall();
+    call.finds(async () => ({ told: false, stands: "done", open: [0] }));
+    await call.shows({ status: "completed", wrote: DRAWN });
+    expect(await call.heard()).toEqual(["finished"]);
+    await call.she("Harbour map has finished running.");
+    expect(call.inbox()).toEqual([]);
+    await call.hangUp();
+    expect(call.inbox()).toEqual([["finished", "unread", CAME]]);
+    expect(call.judged).toMatchObject([
+      {
+        result: `Harbour map ${CAME}`,
+        said: ["Harbour map has finished running."],
+        call: [{ role: "assistant", text: "Harbour map has finished running." }],
+      },
+    ]);
+  });
+
+  test("is not in the inbox once she has told it", async () => {
+    await using call = await watchedCall();
+    await call.shows({ status: "completed", wrote: DRAWN });
+    await call.given();
+    await call.she("Your map is ready, with the lighthouse on the north quay.");
+    await call.hangUp();
+    expect(call.inbox()).toEqual([]);
+    expect(call.judged).toHaveLength(1);
+    await call.shows({ status: "completed", wrote: DRAWN });
+    expect(call.judged).toHaveLength(1);
+  });
+
+  test("is read from the whole call, with what the owner talked over", async () => {
+    await using call = await watchedCall();
+    call.finds(async () => ({ told: false, stands: "done", open: [0] }));
+    await call.shows({ status: "completed", wrote: DRAWN });
+    await call.given();
+    await call.she("Your map is ready, with the lighthouse on the north quay.", { over: "Wait." });
+    await call.she("Never mind, it's done.");
+    await call.hangUp();
+    const [judged] = call.judged;
+    expect(judged?.said).toEqual(["Never mind, it's done."]);
+    expect(judged?.call?.filter(({ role }) => role === "assistant")).toMatchObject([
+      { text: "Your map is ready, with the lighthouse on the north quay.", isTalkedOver: true },
+      { text: "Never mind, it's done.", isTalkedOver: false },
+    ]);
+    expect(call.inbox()).toEqual([["finished", "unread", CAME]]);
+  });
+
+  test("is in the inbox if she said nothing after she was given it", async () => {
+    await using call = await watchedCall();
+    await call.shows({ status: "completed", wrote: DRAWN });
+    await call.given();
+    await call.hangUp();
+    expect(call.judged).toEqual([]);
+    expect(call.inbox()).toEqual([["finished", "unread", CAME]]);
+  });
+
+  test("waits for the judge, and is in the inbox if that fails", async () => {
+    await using call = await watchedCall();
+    const reading = Promise.withResolvers<never>();
+    call.finds(() => reading.promise);
+    await call.shows({ status: "completed", wrote: DRAWN });
+    await call.given();
+    await call.she("Your map is ready.");
+    await call.hangUp();
+    await call.shows({ status: "completed", wrote: DRAWN });
+    expect(call.inbox()).toEqual([]);
+    reading.reject(new Error("The judge is away"));
+    await call.shows({ status: "completed", wrote: DRAWN });
+    expect(call.inbox()).toEqual([["finished", "unread", CAME]]);
+  });
+
+  test("alerts nobody if she has perhaps told it", async () => {
+    await using call = await watchedCall();
+    call.finds(async () => ({ told: false, stands: "done", open: [0], doubtful: [0] }));
+    await call.shows({ status: "completed", wrote: DRAWN });
+    await call.given();
+    await call.she("Your map is ready.");
+    await call.hangUp();
+    const [item] = call.ledger.phoneErrands.listInboxItems({ kind: "job_result" });
+    expect(item).toMatchObject({ state: "unread", priority: "normal" });
+  });
+
+  test.each<[string, Look, string, string]>([
+    [
+      "failed",
+      { status: "failed", error: "The chart server refused the key.", wrote: DRAWN },
+      "failed",
+      `failed in T3 Code: The chart server refused the key.\n\nBefore that, it wrote:\n\n${DRAWN}`,
+    ],
+    [
+      "was stopped",
+      { status: "interrupted", wrote: "The piers are drawn." },
+      "failed",
+      "was interrupted in T3 Code before it finished.\n\nBefore that, it wrote:\n\nThe piers are drawn.",
+    ],
+    [
+      "waits for an answer",
+      { questions: [`${"long ".repeat(50)}colour`] },
+      "needs_decision",
+      `is waiting on your answer in T3 Code.\n\nWhich ${"long ".repeat(50)}colour?`,
+    ],
+  ])("is told whole of a thread that %s", async (_, look, status, text) => {
+    await using call = await watchedCall();
+    await call.hangUp();
+    await call.shows(look);
+    expect(call.inbox()).toEqual([[status, "unread", text]]);
+  });
+
+  test("asks for a decision if its last words do", async () => {
+    await using call = await watchedCall();
+    call.finds(async () => ({ told: false, stands: "needs_decision", open: [0] }));
+    await call.shows({ status: "completed", wrote: "Shall the ferry go on the map as well?" });
+    await call.given();
+    await call.she("The map has ended.");
+    await call.hangUp();
+    expect(call.inbox().map(([status]) => status)).toEqual(["needs_decision"]);
+  });
 });
 
 test.each(["heard on a call", "saved in the inbox"])(
@@ -224,7 +409,11 @@ test.each(["heard on a call", "saved in the inbox"])(
     await using call = await watchedCall();
     if (how !== "heard on a call") await call.hangUp();
     await call.shows({ status: "completed" });
-    if (how === "heard on a call") expect(await call.heard()).toEqual(["finished"]);
+    if (how === "heard on a call") {
+      expect(await call.heard()).toEqual(["finished"]);
+      await call.she("Your map is done.");
+      await call.hangUp();
+    }
     const recorded = call.ledger.database
       .query("SELECT event_json ->> '$.thread' AS thread, unread FROM watch_events")
       .all();
@@ -307,6 +496,7 @@ test.each(["comes up", "wakes up"])(
     ];
     expect(call.inbox()).toEqual(missed);
     expect(await call.heard()).toEqual(["Which colour"]);
+    await call.she("Which colour do you want?");
     await call.hangUp();
     expect(call.inbox()).toEqual(missed);
   },
@@ -324,6 +514,7 @@ test("what waits for a pause is still told on the call after it was connected an
   await call.shows({ questions }, { talking: true });
   expect(call.inbox()).toEqual([]);
   expect(await call.heard()).toEqual(["Which branch", "Which colour"]);
+  await call.she("Which branch, and which colour?");
   await call.hangUp();
   expect(call.inbox()).toEqual([]);
 });
@@ -344,7 +535,10 @@ test.each([
   await call.shows({ status: "completed" }, { talking: true });
   await call.shows({ run: "second" }, { talking: true });
   await call.shows({ run: "second", status: "interrupted" }, { talking: true });
-  if (when === "on a call") expect(await call.heard()).toEqual(["interrupted"]);
+  if (when === "on a call") {
+    expect(await call.heard()).toEqual(["interrupted"]);
+    await call.she("The map was stopped before it was done.");
+  }
   await call.hangUp();
   expect(call.inbox()).toEqual(inbox);
 });
@@ -475,6 +669,7 @@ test("a request that an admin client reports is in the inbox, however many badge
     rules,
     openRequests: () => [],
     isOnCall: () => false,
+    judge: async () => undefined,
     onSaved: (_, key) => saved.push(key),
   });
   news.update();

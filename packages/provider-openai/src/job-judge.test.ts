@@ -54,6 +54,8 @@ test.each([
   ["her words", "It's set for nine… Lovely, thanks", true],
   ["only their own", "Remind me at nine … Lovely, thanks", false],
   ["words that nobody said", "It's set for ten", false],
+  ["her words alone", "It's set for nine", false],
+  ["her words and what they said before", "Remind me at nine … It's set for nine", false],
 ])("a reminder that they talked over counts as told by %s", async (_, evidence, isTold) => {
   const { judge, asked } = reading({ evidence, heard: "yes" });
   const { told } = await judge({
@@ -75,6 +77,31 @@ test.each([
       { user: "Lovely, thanks" },
     ],
   });
+});
+
+test("gets the time when they asked, so that it can tell which day an hour is on", async () => {
+  const { judge, asked } = reading(TOLD, {});
+  await judge({ ...job, askedAt: "Tue 29 Dec 2026, 17:00 (Europe/Madrid)" });
+  expect(JSON.parse(asked[0]!.input[0]!.content[0]!.text)).toMatchObject({
+    asked_at: "Tue 29 Dec 2026, 17:00 (Europe/Madrid)",
+  });
+});
+
+/** A laugh can be taken for a job. What answers it is no news, unless it asks them something. */
+test.each([
+  ["only answers a remark", { heard: "talk" }, []],
+  ["asks them something as well", { heard: "talk", asks: "open" }, [0]],
+  ["perhaps asks them something", { heard: "talk", asks: "unsure" }, [0]],
+] as const)("a part that %s", async (_, read, open) => {
+  const { judge, asked } = reading(read, TOLD);
+  expect((await judge({ ...job, isSpoken: true })).open).toEqual([...open]);
+  expect(JSON.stringify(asked[0]!.text.format)).toContain("talk");
+});
+
+test("what they typed is never taken for only talk", async () => {
+  const { judge, asked } = reading(TOLD, TOLD);
+  await judge(job);
+  expect(JSON.stringify(asked[0]!.text.format)).not.toContain("talk");
 });
 
 /** A part is settled only if something shows it, so whatever is unknown reaches the owner. */

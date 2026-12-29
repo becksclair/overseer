@@ -1,7 +1,10 @@
 import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS } from "@overseer/protocol";
+import type { JobJudge } from "@overseer/provider-openai";
 import { newestOwnerSession } from "./caller-messages.ts";
-import { type JobStatus, saveJobItem } from "./job-items.ts";
+import { type JobStatus, saveJobPages } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
+import { recordSources } from "./source-labels.ts";
+import { wholeUpdate } from "./t3-thread-watcher.ts";
 import type { WatchEventRecord, WatchRulesBroker } from "./watch-rules.ts";
 import { codingEnd } from "./worker-jobs.ts";
 
@@ -29,18 +32,34 @@ type T3WatchNewsOptions = {
   openRequests: () => string[];
   /** Whether a call that the owner is on was given this event, and can still tell them. */
   isOnCall: (eventId: string) => boolean;
+  /** Reads whether she told it on the calls of these sessions. Nothing if nobody can say. */
+  judge: (
+    event: WatchEventRecord,
+    sessionIds: readonly string[],
+  ) => Promise<Awaited<ReturnType<JobJudge>> | undefined>;
   /** Decides which devices a saved update alerts. */
   onSaved: (sessionId: string, dedupeKey: string) => void;
+  onError?: ((error: unknown) => void) | undefined;
 };
+
+type Verdict = Partial<Awaited<ReturnType<JobJudge>>>;
+/** They are rather told twice than not at all. */
+const UNTOLD: Verdict = {};
 
 /**
  * Puts what a watched T3 thread had to tell into the owner's inbox, from where it alerts their
  * devices, unless they heard it on a call. Until a call that was given it is over, it can still be
- * told there.
+ * told there. After it, what she said is read for it: that a run has ended does not tell them what
+ * came of it.
  */
 export class T3WatchNews {
   /** The items that ask for something in T3, by their keys. */
   readonly #asking: Map<string, string>;
+  /** The sessions whose calls gave her an event to say. */
+  readonly #given = new Map<string, Set<string>>();
+  /** What was read of it there. Missing while that is still being read. */
+  readonly #verdicts = new Map<string, Verdict | undefined>();
+  #isClosed = false;
 
   constructor(private readonly options: T3WatchNewsOptions) {
     this.#asking = new Map(
@@ -52,6 +71,31 @@ export class T3WatchNews {
         )
         .map(({ dedupeKey, itemId }) => [dedupeKey, itemId]),
     );
+  }
+
+  /** She has it to say on the call of this session. */
+  given(eventId: string, sessionId: string): void {
+    this.#given.set(eventId, (this.#given.get(eventId) ?? new Set()).add(sessionId));
+  }
+
+  close(): void {
+    this.#isClosed = true;
+  }
+
+  #verdictOn(event: WatchEventRecord): Verdict | undefined {
+    const { eventId } = event;
+    const sessions = this.#given.get(eventId);
+    if (!sessions) return UNTOLD;
+    if (this.#verdicts.has(eventId)) return this.#verdicts.get(eventId);
+    this.#verdicts.set(eventId, undefined);
+    void this.options
+      .judge(event, [...sessions])
+      .catch((error: unknown) => void this.options.onError?.(error))
+      .then((verdict) => {
+        this.#verdicts.set(eventId, verdict ?? UNTOLD);
+        if (!this.#isClosed) this.update();
+      })
+      .catch((error: unknown) => this.options.onError?.(error));
   }
 
   /** Called after each look at the watched threads. */
@@ -80,21 +124,39 @@ export class T3WatchNews {
       const end = codingEnd(ledger.database, event);
       if (end === "awaited") continue;
       if (isNews && isOnCall(event.eventId)) continue;
-      if (isNews && !end) this.#save(sessionId, event, isRequest);
+      if (isNews && !end) {
+        const verdict = this.#verdictOn(event);
+        if (!verdict) continue;
+        if (!verdict.told) this.#save(sessionId, event, isRequest, verdict);
+      }
       rules.acknowledgeUnread(event.eventId);
+      this.#given.delete(event.eventId);
+      this.#verdicts.delete(event.eventId);
     }
   }
 
-  #save(sessionId: string, event: WatchEventRecord, isRequest: boolean) {
+  #save(
+    sessionId: string,
+    event: WatchEventRecord,
+    isRequest: boolean,
+    { doubtful, stands }: Verdict,
+  ) {
+    const { ledger } = this.options;
     const dedupeKey = keyOf(event.eventId);
-    const { itemId } = saveJobItem(this.options.ledger.phoneErrands, {
+    // One of two readings took it for told, so it is there to read and alerts nobody.
+    const isDoubtful = !!doubtful?.length && event.kind === "completed";
+    const items = saveJobPages(ledger.phoneErrands, {
       sessionId,
       dedupeKey,
       title: event.title || "A thread in T3 Code",
-      text: event.summary,
-      status: STATUSES[event.kind],
+      text: wholeUpdate(event),
+      status:
+        event.kind === "completed" && stands === "needs_decision" ? stands : STATUSES[event.kind],
+      ...(isDoubtful && { priority: "normal" }),
     });
-    if (isRequest && isFromWatch(event)) this.#asking.set(dedupeKey, itemId);
-    this.options.onSaved(sessionId, dedupeKey);
+    for (const item of items)
+      recordSources(ledger.database, sessionId, item.dedupeKey, [{ kind: "coding" }]);
+    if (isRequest && isFromWatch(event)) this.#asking.set(dedupeKey, items[0]!.itemId);
+    if (!isDoubtful) this.options.onSaved(sessionId, dedupeKey);
   }
 }

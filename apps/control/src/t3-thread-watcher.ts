@@ -39,9 +39,16 @@ export interface T3WatchEvent {
   title: string;
   runId: string;
   kind: T3WatchEventKind;
+  /** How the thread stands, in one line. */
   summary: string;
+  /** What came of it or what it asks, whole, unless the summary has that already. */
+  outcome?: string;
   observedAt: string;
 }
+
+/** All that an update has to tell. */
+export const wholeUpdate = ({ summary, outcome }: Pick<T3WatchEvent, "summary" | "outcome">) =>
+  outcome ? `${summary}\n\n${outcome}` : summary;
 
 /** What a look at a thread found when the owner asked to have it watched. */
 export type T3WatchStart = {
@@ -119,6 +126,24 @@ const openRequests = (pending?: PendingRequests): string[] =>
     : [];
 
 type EventDraft = Omit<T3WatchEvent, "eventId" | "threadId" | "subjectId">;
+
+/** What fits into the line that says how the thread stands goes there. */
+const withDetail = (line: string, detail = ""): Pick<T3WatchEvent, "summary" | "outcome"> =>
+  detail && detail.length <= 160 && !detail.includes("\n")
+    ? { summary: `${line}: ${detail}` }
+    : { summary: `${line}.`, ...(detail && { outcome: detail }) };
+
+type Question = Awaited<ReturnType<T3ReadOnlyInspector["readPendingQuestion"]>>;
+/** All that it asks, with what there is to choose from. */
+function asksOf({ prompt, questions = [] }: Question): string {
+  const asked = questions.flatMap(({ question, options = [] }) => {
+    const choices = options.flatMap(({ label }) => label?.trim() || []);
+    return question?.trim()
+      ? [question.trim() + (choices.length ? ` (${choices.join(" / ")})` : "")]
+      : [];
+  });
+  return asked.join("\n") || prompt?.trim() || "a structured question";
+}
 
 /**
  * Read-only opt-in watcher for user-selected T3 Code threads.
@@ -497,15 +522,14 @@ export class T3ThreadWatcher {
           });
         if (!isActive()) break;
         if (!detail && question.failedLooks < UNREADABLE_LOOKS) continue;
-        const prompt =
-          detail?.prompt?.trim() ||
-          detail?.questions?.[0]?.question?.trim() ||
-          "a structured question";
         await tell(eventId, {
           title: displayTitle,
           runId,
           kind: "waiting_question",
-          summary: `${displayTitle} is waiting on your answer in T3 Code: ${prompt.slice(0, 180)}`,
+          ...withDetail(
+            `${displayTitle} is waiting on your answer in T3 Code`,
+            asksOf(detail ?? {}),
+          ),
           observedAt,
         });
       }
@@ -531,23 +555,47 @@ export class T3ThreadWatcher {
       !busy &&
       ((thread.status === "completed" && (terminalChanged || prevBusy === true)) ||
         (thread.status === "idle" && (runChanged || prevBusy === true)));
+    /** What the run wrote last, which is what came of it if it finished. */
+    const lastWords = async () => {
+      const last = (read.items ?? []).findLast(
+        ({ type, runId: itemRun, text }) =>
+          type === "assistant_message" &&
+          !!text?.trim() &&
+          (itemRun == null || runId === "none" || itemRun === runId),
+      );
+      if (!last?.textTruncated) return last?.text?.trim();
+      const whole = await this.inspector
+        .readItemText?.(entry.threadId, last.itemId)
+        .catch((error: unknown) => void this.onError?.(error));
+      return (
+        whole?.trim() || `${last.text}…\n\nThis is only the beginning. The rest is in T3 Code.`
+      );
+    };
+    const before = async () => {
+      const words = await lastWords();
+      return words && `Before that, it wrote:\n\n${words}`;
+    };
     if (finished) {
+      const outcome = await lastWords();
       await tell(`${entry.threadId}:${runId}:completed:${entry.addedAt}`, {
         title: displayTitle,
         runId,
         kind: "completed",
-        summary: `${displayTitle} finished its run in T3 Code.`,
+        summary: `${displayTitle} finished its run in T3 Code${outcome ? "" : ", but nobody knows whether it worked: it left no word of what came of it"}.`,
+        ...(outcome && { outcome }),
         observedAt,
       });
     } else if (
       terminalChanged &&
       (thread.status === "interrupted" || thread.status === "cancelled")
     ) {
+      const outcome = await before();
       await tell(`${entry.threadId}:${runId}:stopped:${entry.addedAt}`, {
         title: displayTitle,
         runId,
         kind: "stopped",
         summary: `${displayTitle} was ${thread.status} in T3 Code before it finished.`,
+        ...(outcome && { outcome }),
         observedAt,
       });
     } else if (
@@ -559,14 +607,14 @@ export class T3ThreadWatcher {
         (item) =>
           item.type === "error" && (item.runId == null || runId === "none" || item.runId === runId),
       );
-      const detail = errorItem?.text?.trim().slice(0, 160);
+      const failed = withDetail(`${displayTitle} failed in T3 Code`, errorItem?.text?.trim());
+      const outcome = [failed.outcome, await before()].filter(Boolean).join("\n\n");
       await tell(`${entry.threadId}:${runId}:failed:${entry.addedAt}`, {
         title: displayTitle,
         runId,
         kind: "failed",
-        summary: detail
-          ? `${displayTitle} failed in T3 Code: ${detail}`
-          : `${displayTitle} failed in T3 Code.`,
+        summary: failed.summary,
+        ...(outcome && { outcome }),
         observedAt,
       });
     }
