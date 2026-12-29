@@ -14,6 +14,22 @@ export interface ChatAsset {
   height?: number;
 }
 
+/** The picture or video that a reader has in front of them. */
+export interface OpenMedia {
+  kind: "image" | "video";
+  /** An address of the chat's own files, `https:`, or `data:` for what the chat drew itself. */
+  url: string;
+  title: string;
+  mime?: string;
+}
+
+export interface MediaAction {
+  label: string;
+  icon: "save" | "share" | "copy";
+  /** Ends when it is done, with what to say then. Fails with a sentence for the reader. */
+  run: (media: OpenMedia) => Promise<string | undefined>;
+}
+
 export interface ChatTimelineRow {
   objectives?: readonly ObjectiveRef[];
   id?: string;
@@ -87,6 +103,8 @@ export interface ChatTimelineOptions {
   githubPreview?: (href: string) => Promise<GithubPreview | null>;
   resolveAssetUrl?: (id: string, sessionId?: string) => string;
   downloadAsset?: (asset: ChatAsset, sessionId?: string) => void;
+  /** What this device can do with a picture or video. */
+  mediaActions?: (media: OpenMedia) => MediaAction[];
   openLink?: (url: string) => void;
   composer?: HTMLElement;
   /** Opens the search. It is hidden while there is nothing to find. */

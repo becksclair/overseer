@@ -1,25 +1,27 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ChevronLeft, ChevronRight, Download, Expand, File, RefreshCw, X } from "lucide-react";
 import { useDark } from "../halo-shell.tsx";
 import { AudioChip } from "./audio-chip.tsx";
-import type { ChatAsset, ChatTimelineOptions } from "./model.ts";
-
-type PreviewImage = { url: string; title: string };
+import { useMediaActions } from "./media-actions.tsx";
+import type { ChatAsset, ChatTimelineOptions, OpenMedia } from "./model.ts";
 
 function Viewer({
   title,
   close,
+  actions,
   children,
   onKey,
 }: {
   title: string;
+  actions?: ReactNode;
   close: () => void;
   children: ReactNode;
   onKey?: (key: string) => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
+  // It closes while it is still on the page. Only then does the focus go back to what opened it.
+  useLayoutEffect(() => {
     const modal = ref.current!;
     modal.showModal();
     return () => modal.close();
@@ -43,9 +45,12 @@ function Viewer({
     >
       <header>
         <span>{title}</span>
-        <button type="button" aria-label="Close preview" onClick={close}>
-          <X />
-        </button>
+        <span className="chat-viewer-actions">
+          {actions}
+          <button type="button" aria-label="Close preview" onClick={close}>
+            <X />
+          </button>
+        </span>
       </header>
       {children}
     </dialog>,
@@ -53,10 +58,17 @@ function Viewer({
   );
 }
 
-export function PreviewableImage({ url, title, onError }: PreviewImage & { onError?: () => void }) {
-  const [gallery, setGallery] = useState<PreviewImage[]>([]);
+export function PreviewableImage({
+  url,
+  title,
+  mime,
+  options,
+  onError,
+}: Omit<OpenMedia, "kind"> & { options: ChatTimelineOptions; onError?: () => void }) {
+  const [gallery, setGallery] = useState<OpenMedia[]>([]);
   const [index, setIndex] = useState(0);
   const selected = gallery[index];
+  const { buttons, note } = useMediaActions(selected, options);
   function step(delta: number) {
     setIndex((i) => (i + delta + gallery.length) % gallery.length);
   }
@@ -78,17 +90,25 @@ export function PreviewableImage({ url, title, onError }: PreviewImage & { onErr
           const position = images.indexOf(button.querySelector("img")!);
           setGallery(
             position < 0
-              ? [{ url, title }]
-              : images.map((img) => ({ url: img.src, title: img.alt })),
+              ? [{ kind: "image", url, title, mime }]
+              : images.map((img) => ({
+                  kind: "image",
+                  url: img.src,
+                  title: img.alt,
+                  mime: img.dataset.mime,
+                })),
           );
           setIndex(Math.max(0, position));
         }}
       >
-        <img src={url} alt={title} onError={onError} />
+        <img src={url} alt={title} data-mime={mime} onError={onError} />
       </button>
+      {/* It can still fail after the reader closed the picture. */}
+      {!selected && note}
       {selected && (
         <Viewer
           title={selected.title}
+          actions={buttons}
           close={() => setGallery([])}
           onKey={(key) => {
             if (key === "ArrowRight") step(1);
@@ -96,6 +116,7 @@ export function PreviewableImage({ url, title, onError }: PreviewImage & { onErr
           }}
         >
           <img className="chat-viewer-image" src={selected.url} alt={selected.title} />
+          {note}
           {gallery.length > 1 && (
             <footer>
               <button type="button" aria-label="Previous image" onClick={() => step(-1)}>
@@ -112,6 +133,33 @@ export function PreviewableImage({ url, title, onError }: PreviewImage & { onErr
         </Viewer>
       )}
     </>
+  );
+}
+
+function Video({
+  url,
+  title,
+  mime,
+  options,
+  onError,
+}: Omit<OpenMedia, "kind"> & { options: ChatTimelineOptions; onError: () => void }) {
+  const { buttons, note } = useMediaActions({ kind: "video", url, title, mime }, options);
+  return (
+    <span className="chat-player">
+      <span className="chat-media-title">
+        <span>{title}</span>
+        {buttons}
+      </span>
+      <video
+        src={url}
+        controls
+        playsInline
+        preload="metadata"
+        aria-label={title}
+        onError={onError}
+      />
+      {note}
+    </span>
   );
 }
 
@@ -252,20 +300,24 @@ export function Media({
     );
   else if (kind === "html" && asset) content = <HtmlCard url={resource} asset={asset} />;
   else if (kind === "image")
-    content = <PreviewableImage url={resource} title={title} onError={unavailable} />;
+    content = (
+      <PreviewableImage
+        url={resource}
+        title={title}
+        mime={asset?.mime}
+        options={options}
+        onError={unavailable}
+      />
+    );
   else if (kind === "video")
     content = (
-      <span className="chat-player">
-        <span className="chat-media-title">{title}</span>
-        <video
-          src={resource}
-          controls
-          playsInline
-          preload="metadata"
-          aria-label={title}
-          onError={unavailable}
-        />
-      </span>
+      <Video
+        url={resource}
+        title={title}
+        mime={asset?.mime}
+        options={options}
+        onError={unavailable}
+      />
     );
   else
     content = (
