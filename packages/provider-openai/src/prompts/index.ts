@@ -5,6 +5,7 @@ import { ES_ES_OPENAI_LIVE_PROMPTS } from "./es-ES.ts";
 export type {
   AcknowledgedStatus,
   AnalysisModePrompts,
+  CallWorkFailure,
   CapabilitiesParts,
   DesktopAppendsInput,
   DesktopHostLabelInput,

@@ -683,8 +683,19 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     "Eso no ha llegado al trabajo en curso y no se ha iniciado nada nuevo. Díselo en pocas palabras y que puede volver a pedirlo cuando acabe.",
   delegateFailed: (isBusy) =>
     `Esto se ha tomado por una petición nueva y no se ha iniciado nada para ello${isBusy ? ", porque aún había otro trabajo en marcha" : ". No consta el motivo"}. No queda guardado ni se intentará más tarde.`,
-  callHandoffFailed: (isBusy) =>
-    `No se ha hecho nada con lo que acabas de pasar${isBusy ? ", y aún hay otro trabajo de esta llamada en marcha" : ""}. Esto es solo para ti: no se lo menciones a quien está al teléfono, que no sabe nada del trabajo que hay detrás de la llamada. Sigue con la llamada y no des por hecho nada que dependiera de ello. ${isBusy ? "Si están esperando algo, pide solo un momento" : "Si te lo están esperando, di solo que ahora mismo no puedes hacerlo"}. Si la llamada aún lo necesita, puedes volver a pasarlo un poco más tarde.`,
+  callWorkFailed: ({ outcome, reason }) =>
+    `${
+      {
+        not_started:
+          "No se ha hecho nada con lo que has pasado. Si la llamada aún lo necesita, puedes volver a pasarlo un poco más tarde.",
+        unconfirmed:
+          "Puede que lo que has pasado no haya llegado al trabajo en curso. No vuelvas a pasarlo.",
+        failed:
+          "El trabajo con lo que has pasado ha fallado, y puede que una parte esté hecha. Si la llamada aún lo necesita, puedes volver a pasarlo y pedir que se compruebe antes qué está hecho.",
+      }[outcome]
+    }${reason ? ` El motivo que consta: ${reason}` : ""}`,
+  keepOffLine: ({ isBusy, hasReason }) =>
+    `Esto es solo para ti. Quien está al teléfono no sabe nada del trabajo que hay detrás de esta llamada, así que no le hables de él ni de que ha fallado. Sigue con la llamada y no digas que está hecho nada que dependiera de ello. ${isBusy ? "Aún hay otro trabajo de esta llamada en marcha, así que, si están esperando algo, pide un momento." : "Si lo están esperando, di solo que ahora mismo no puedes hacerlo."}${hasReason ? " Si el motivo dice que la persona titular tiene su mensaje, puedes decírselo." : ""}`,
   notStartedYet: "De momento no se ha iniciado nada para esto.",
   delegateHeldByApproval: (isElsewhere) =>
     `Esa petición no se ha podido iniciar, porque un trabajo anterior espera su aprobación en una tarjeta. ${isElsewhere ? "Por un secreto, la tarjeta solo se abre en el dispositivo desde el que lo pidió, no en este" : "La tarjeta está también en la conversación del dispositivo que está usando"}. Díselo en pocas palabras y que puede volver a pedirlo cuando la haya respondido.`,

@@ -208,6 +208,11 @@ export type WorkState = {
   isMoreOpen?: true;
 };
 
+export type CallWorkFailure = {
+  outcome: "not_started" | "unconfirmed" | "failed";
+  reason?: string | undefined;
+};
+
 export type OpenAiLivePrompts = {
   /** For a handoff that started nothing, and is no part of work that ends now. */
   readonly folded: string;
@@ -349,13 +354,12 @@ export type OpenAiLivePrompts = {
   readonly steerFailed: string;
   /** Nothing was started, and nothing keeps the request. `isBusy`: other work was in the way. */
   readonly delegateFailed: (isBusy: boolean) => string;
-  /**
-   * On a call with somebody else, who knows nothing of the work behind it. `isBusy`: other work of
-   * the call still runs, and may yet bring what they wait for.
-   */
-  readonly callHandoffFailed: (isBusy: boolean) => string;
   /** The same while an offer to hold the request may still be taken. */
   readonly notStartedYet: string;
+  /** What became of work behind a call with somebody else. `keepOffLine` goes after it. */
+  readonly callWorkFailed: (failure: CallWorkFailure) => string;
+  /** `isBusy`: other work of the call still runs, and may yet bring what they wait for. */
+  readonly keepOffLine: (state: { isBusy: boolean; hasReason: boolean }) => string;
   readonly delegateHeldByApproval: (isElsewhere: boolean) => string;
   readonly workStarted: string;
 };
@@ -1103,8 +1107,19 @@ speech>>>`,
     "That did not reach the work that is running, and nothing new was started. Tell her so in a few words, and that she can ask again once it is done.",
   delegateFailed: (isBusy) =>
     `This was taken for a new request, and nothing was started for it${isBusy ? ", because other work was still going on" : ". No reason was given"}. It is not kept and will not be tried later.`,
-  callHandoffFailed: (isBusy) =>
-    `Nothing was done with what you just handed over${isBusy ? ", and other work of this call is still going on" : ""}. This is only for you: say nothing of it to the person on the line, who doesn't know of the work behind the call. Go on with the call, and don't say that anything is done that depended on it. ${isBusy ? "If they are waiting for something, only ask them for a moment" : "If they are waiting for it, say only that you can't do it right now"}. If the call still needs it, you can hand it over again a little later.`,
+  callWorkFailed: ({ outcome, reason }) =>
+    `${
+      {
+        not_started:
+          "Nothing was done with what you handed over. If the call still needs it, you can hand it over again a little later.",
+        unconfirmed:
+          "What you handed over may not have reached the work that is running. Don't hand it over again.",
+        failed:
+          "The work on what you handed over failed, and part of it may be done. If the call still needs it, you can hand it over again and have it checked first what is done.",
+      }[outcome]
+    }${reason ? ` The reason given: ${reason}` : ""}`,
+  keepOffLine: ({ isBusy, hasReason }) =>
+    `This is only for you. The person on the line knows nothing of the work behind this call, so tell them nothing of it or of its failure. Go on with the call, and don't call anything done that depended on it. ${isBusy ? "Other work of this call is still going on, so if they are waiting for something, ask them for a moment." : "If they are waiting for it, say only that you can't do it right now."}${hasReason ? " If the reason says that the owner has their message, you can tell them that." : ""}`,
   notStartedYet: "Nothing has been started for this so far.",
   delegateHeldByApproval: (isElsewhere) =>
     `That request could not be started, because earlier work is waiting for her approval on a card. ${isElsewhere ? "Because of a secret, the card opens only on the device she asked from, not on this one" : "The card is in the conversation on the device she is using, too"}. Tell her so in a few words, and that she can ask again once she has answered it.`,
