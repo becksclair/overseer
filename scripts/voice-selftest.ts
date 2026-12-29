@@ -158,7 +158,7 @@ import { beatsSeconds, parseBeats, withBeats } from "./scene-beats.ts";
 import { createSceneJudge, followScene } from "./scene-end.ts";
 import { readAloud } from "./script-voice.ts";
 import { createReader, RehearsalLine, rehearsalUsd } from "./voice-rehearsal.ts";
-import { liveUsd, noteCall, type CallLine, type CallNote } from "./voice-spend.ts";
+import { liveUsd, meterCalls, noteCall, type CallLine, type CallNote } from "./voice-spend.ts";
 import type { Turn } from "./voice-takes.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
@@ -2745,6 +2745,8 @@ export async function placeCall(
   let rehearsal: RehearsalLine | undefined;
   let dialedAt: number | undefined;
   const extras = paidExtras();
+  /** Clips of scripted lines, noted beside the call as each is made. */
+  const lineClips = meterCalls();
   const removeFolders = async () => {
     for (const folder of [scratch, aside]) await rm(folder, { recursive: true, force: true });
   };
@@ -2921,10 +2923,26 @@ export async function placeCall(
     if (!personaMeta) throw new Error(`Unknown persona "${targetPersonaId}"`);
     // The settings catalog names only the app's own languages.
     const personaLanguage = personaCallLanguage(loadBundledPersonas().get(targetPersonaId));
+    const lines = selected.says.map((line) => {
+      const timed = /^\+(\d+(?:\.\d+)?):(.*)$/su.exec(line);
+      return timed
+        ? { text: timed[2]!.trim(), afterMs: Number(timed[1]) * 1_000 }
+        : { text: line, afterMs: undefined };
+    });
+    // `say` and Siri are only on a Mac.
+    const hasOwnVoice = process.platform === "darwin" || selected.voice !== undefined;
+    const readLine = (text: string) =>
+      readAloud(text, {
+        locale: personaLanguage,
+        apiKey: mergedEnv.OPENAI_API_KEY ?? "",
+        purse: lineClips.openai,
+      });
     // A public persona speaks only on the phone line, which chooses its own.
     const phonePersona = personaMeta.audience === "public";
     if (phonePersona && selected.sessionChannel !== "phone_call")
       throw new Error(`"${targetPersonaId}" needs --session-channel phone_call`);
+    // Before the call, so that a line that comes out wrong does not cost one.
+    if (!rehearsal && !hasOwnVoice) for (const { text } of lines) await readLine(text);
     if (
       (!phonePersona && (selected.persona !== undefined || selected.personaVoice !== undefined)) ||
       selected.speechEagerness !== undefined ||
@@ -3313,17 +3331,9 @@ export async function placeCall(
         await rehearsal.callerSays(text);
         return startedAt;
       }
-      // `say` and Siri are only on a Mac.
-      const clip =
-        process.platform === "darwin" || selected.voice
-          ? await synthesize(text, join(aside, `say-${index}.wav`), selected.voice)
-          : Buffer.from(
-              await readAloud(text, {
-                locale: personaLanguage,
-                apiKey: mergedEnv.OPENAI_API_KEY ?? "",
-                onPaid: extras.addUsd,
-              }),
-            ).toString("base64");
+      const clip = hasOwnVoice
+        ? await synthesize(text, join(aside, `say-${index}.wav`), selected.voice)
+        : Buffer.from(await readLine(text)).toString("base64");
       const startedAt = Date.now();
       await page!.evaluate(`(() => {
         if (${FAREWELL_ENDED}) throw new Error("Call ended before the remaining scripted turns");
@@ -3382,12 +3392,6 @@ export async function placeCall(
       });
     }
 
-    const lines = selected.says.map((line) => {
-      const timed = /^\+(\d+(?:\.\d+)?):(.*)$/su.exec(line);
-      return timed
-        ? { text: timed[2]!.trim(), afterMs: Number(timed[1]) * 1_000 }
-        : { text: line, afterMs: undefined };
-    });
     if (selected.conversePort !== undefined) {
       /** Her next stretch of speech after `since`, once she has been silent for a moment. */
       const reply = (since: number) =>
@@ -3753,6 +3757,8 @@ export async function placeCall(
     const ledger = labDatabase(database);
     extras.addLedger(ledger);
     note?.settle({ usd, seconds, ...extras.spent });
+    // The clips are in the spending record already, under a note of their own.
+    extras.addUsd(lineClips.usd);
     Object.assign(report.voices as object, extras.spent);
     report.brain = brainRecord(ledger);
     if (selected.apparitionLab) report.labUsage = labUsage(ledger);
