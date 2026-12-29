@@ -55,7 +55,6 @@ import type { ActionDetails } from "./action-review.ts";
 import { errandCard } from "./errand-card.ts";
 import type { FastmailReadBinding } from "./fastmail-read.ts";
 import { italianCallbackHint, italianConstraints } from "./italian-calls.ts";
-import { italianPhones, type FoundPhone } from "./italian-phones.ts";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
 import type { HindsightRecallBackend, HindsightRecallHitRaw } from "./hindsight-phone-recall.ts";
 import {
@@ -189,7 +188,11 @@ export const placeOutboundPhoneErrandArgsSchema = z.strictObject({
   goal: boundedText(600),
   mandate: phoneErrandMandateSchema.optional(),
   venueName: boundedText(200).optional(),
-  phoneNumber: boundedText(40).optional(),
+  phoneNumber: boundedText(40)
+    .optional()
+    .describe(
+      "With the country code. For a place in Italy look the number up first and give it here, because this tool does not read Italian numbers from web listings.",
+    ),
   targetLanguage: z
     .enum([...CALL_LANGUAGES, "auto"])
     .optional()
@@ -1085,20 +1088,12 @@ export function resolveOutboundTargetPersona(input: {
   return { targetLanguage, personaId, personaDisplayName, voice };
 }
 
-/** Every number written with its country code. One without a `number` cannot be read for certain. */
-function internationalPhones(text: string): FoundPhone[] {
-  const italian = italianPhones(text);
-  return [...text.matchAll(PHONE_CANDIDATE_RE)].map(({ 0: written, index }) => ({
-    index,
-    number: written.startsWith("+39")
-      ? italian.find((phone) => phone.index === index)?.number
-      : normalizeE164PhoneNumber(written),
-  }));
-}
-
 /**
  * Extracts a candidate venue E.164 phone number from free text while strictly excluding any
  * enrolled owner phone numbers and blocked premium-rate numbers.
+ *
+ * It reads no Italian numbers. They have six to eleven digits, so nothing tells their last digits
+ * from the opening hours or the rating that a listing prints next.
  */
 export function extractVenuePhoneNumber(
   text: string,
@@ -1112,11 +1107,14 @@ export function extractVenuePhoneNumber(
       !isPremiumRatePhoneNumber(normalized),
     );
 
-  const international = internationalPhones(text).find(({ number }) => isAcceptable(number));
-  if (international) return international.number;
-  if (defaultCountryHint === "it-IT")
-    return italianPhones(text).find(({ number }) => isAcceptable(number))?.number;
+  PHONE_CANDIDATE_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
+  while ((match = PHONE_CANDIDATE_RE.exec(text)) !== null) {
+    if (match[0].startsWith("+39")) continue;
+    const normalized = normalizeE164PhoneNumber(match[0]);
+    if (isAcceptable(normalized)) return normalized;
+  }
+  if (defaultCountryHint === "it-IT") return undefined;
   if (defaultCountryHint === "es-ES" || SPANISH_LOCATION_CUES_RE.test(text)) {
     SPANISH_LOCAL_PHONE_RE.lastIndex = 0;
     while ((match = SPANISH_LOCAL_PHONE_RE.exec(text)) !== null) {
@@ -5354,7 +5352,7 @@ export class OutboundErrandOrchestrator {
             conditions: active.brief.mandate?.requested?.some(
               (key) => key === "minimum" || key === "notice" || key === "price",
             )
-              ? conditionCandidates(turns, true, true)
+              ? conditionCandidates(turns, true, true, active.brief.targetLanguage)
               : [],
             previousTerms: this.#store.getErrand(active.errandId)?.acceptedTerms?.summary,
           }).catch(() => undefined)) ?? null;
@@ -5870,7 +5868,7 @@ export class OutboundErrandOrchestrator {
             conditions: matchedErrand.brief?.mandate?.requested?.some(
               (key) => key === "minimum" || key === "notice" || key === "price",
             )
-              ? conditionCandidates(turns, true, true)
+              ? conditionCandidates(turns, true, true, matchedErrand.brief?.targetLanguage)
               : [],
           }).catch(() => undefined);
         if (this.#closed || this.#store.getErrand(id)?.state !== matchedErrand.state)
@@ -8534,18 +8532,18 @@ export function createDaemonPreCallSources(
         if (!hit.tags?.includes("public_web")) return [];
         const snippet = scrubPersonalData(hit.snippet, { stripForbiddenSections: true });
         const venue = normalizeVenueIdentity(venueQuery);
-        const numbers = internationalPhones(snippet);
+        const numbers = [...snippet.matchAll(new RegExp(PHONE_CANDIDATE_RE))];
         const number = numbers.length === 1 ? numbers[0] : undefined;
         const label = number
           ? normalizeVenueIdentity(snippet.slice(0, number.index).split(" — ").at(-1) ?? "")
           : "";
         const phoneNumber =
-          number?.number &&
+          number &&
           venue &&
           ["", " phone", " telephone", " tel", " telefono", " call"].some(
             (suffix) => label === venue + suffix,
           )
-            ? extractVenuePhoneNumber(number.number, ownerPhoneNumbers())
+            ? extractVenuePhoneNumber(number[0], ownerPhoneNumbers())
             : undefined;
         return [
           {

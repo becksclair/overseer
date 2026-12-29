@@ -717,6 +717,8 @@ export function conditionCandidates(
   turns: readonly Pick<TranscriptTurn, "speaker" | "text">[],
   includeClauses = true,
   forReview = false,
+  /** The patterns know no Italian. There the review chooses among the venue's own clauses. */
+  language?: CallLanguage,
 ) {
   const conditions: {
     kind: (typeof conditionKinds)[number];
@@ -738,6 +740,7 @@ export function conditionCandidates(
         // Keep distinct candidate terms when the same turn has multiple offers.
         const single =
           forReview &&
+          language !== "it-IT" &&
           [...spans].every((v) => v.length <= 360) &&
           [...text.matchAll(new RegExp(conditionPattern[kind].source, "giu"))].length <= 1;
         for (const value of spans) {
@@ -747,6 +750,7 @@ export function conditionCandidates(
         }
         if (single) continue;
       }
+      if (language === "it-IT") continue;
       for (const match of text.matchAll(new RegExp(conditionPattern[kind].source, "giu"))) {
         conditions.push({ kind, turn, value: match[0] });
       }
@@ -912,7 +916,7 @@ export function extractSpeakerAttributedOutcome(
   const review = context.review;
   const availableConditions =
     groupEnquiry || fields.includes("notice") || fields.includes("minimum")
-      ? conditionCandidates(turns, !!review?.conditions)
+      ? conditionCandidates(turns, !!review?.conditions, false, context.language)
       : [];
   const selectedConditions = conditionKinds.flatMap((kind) => {
     const choices = availableConditions.filter((c) => c.kind === kind);

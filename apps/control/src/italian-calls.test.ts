@@ -9,6 +9,7 @@ import {
 } from "./outbound-errand.ts";
 import { buildExternalPublicPhoneInstructions } from "./phone-call-prompt.ts";
 import {
+  conditionCandidates,
   extractSpeakerAttributedOutcome,
   mergeAcceptedTerms,
   quoteCandidates,
@@ -65,59 +66,22 @@ describe("who rings an Italian number", () => {
   });
 });
 
-const find = (text: string) => extractVenuePhoneNumber(text, [], "it-IT");
-
 describe("Italian numbers", () => {
-  test("a landline keeps the zero it is dialled with, a mobile has none", () => {
-    expect(find("Prenotazioni allo 055 000 0000")).toBe("+390550000000");
-    expect(find("Cell. 333 000 0000")).toBe("+393330000000");
-    expect(find("Tel. +39 055 0000000")).toBe("+390550000000");
-    expect(find("055/0000000")).toBe("+390550000000");
-    expect(find("06 0000 0000")).toBe("+390600000000");
-  });
-
-  test("what stands beside a number is not taken for part of it", () => {
-    expect(find("333 0000000 24 ore su 24")).toBe("+393330000000");
-    expect(find("055 000000 24 ore su 24")).toBe("+39055000000");
-    expect(find("Aperto 09.00-18.00, tel. 333 0000000")).toBe("+393330000000");
-    expect(find("Aperto 09.00 18.00")).toBeUndefined();
-    expect(find("Chiusi dal 02/01/2027, riapriamo il 07.01.2027")).toBeUndefined();
-  });
-
-  test("a number is only read when it is certain where it ends", () => {
-    for (const [text, number] of [
-      ["+39 055 1234567 09.00-18.00", "+390551234567"],
-      ["+39 055 1234567 24 ore su 24", "+390551234567"],
-      ["+39 055 1234567 12/01/2027", "+390551234567"],
-      ["+39 055 123 4567 ore 9-18", "+390551234567"],
-      ["Tel. 055 123456 (chiuso il lunedì, 4 sale)", "+39055123456"],
-      ["Tel. 055 123456\n4 sale", "+39055123456"],
-      ["+39 055 123456 24/7", "+39055123456"],
-      ["+39 055 123456 50122 Firenze", "+39055123456"],
-      ["+39 333 1234567 055 1234567", "+393331234567"],
-      ["+39 333 123 45 67 ore 9-18", "+393331234567"],
-      ["055 1234567 333 1234567", "+390551234567"],
-      ["+39 (055) 1234567", "+390551234567"],
-      ["+39 055/1234567", "+390551234567"],
-      ["Numero verde 800 000 000", "+39800000000"],
-      // Hours, counts and extensions that could be the end of the number.
-      ["+39 055 123 45 67 ore 9-18", undefined],
-      ["+39 055 123456 4,7 (325 recensioni)", undefined],
-      ["+39 055 123456, 4,7 stelle", undefined],
-      ["+39 055 12345 09 –  18", undefined],
-      ["+39 055 12345  67", undefined],
-      ["+39 055 12345 09 — 18", undefined],
-      ["+39 055 12345 24 camere", undefined],
-      ["+39 055 12345 10-13 15-19", undefined],
-      ["+39 055 12 34 56 78", undefined],
-      ["+39 055 123456 3 piani", undefined],
-      ["+39 333 1234", undefined],
-      ["0034 91 2345 678", undefined],
-      ["Ordine 055-2026-12-29", undefined],
-    ] as const)
-      expect([text, find(text)]).toEqual([text, number]);
-    expect(extractVenuePhoneNumber("+39 055 1234567 09.00-18.00", [])).toBe("+390551234567");
-    expect(extractVenuePhoneNumber("+34 912 345 678", [], "it-IT")).toBe("+34912345678");
+  test("none is read from text, where hours and ratings look like its last digits", () => {
+    for (const text of [
+      "+39 055 1234567",
+      "+390551234567 24 ore su 24",
+      "+39 335 121 212 4,7 (325 recensioni)",
+      "+39 055 123 45 67 ore 9-18",
+      "+39 803 123 325 recensioni",
+      "Prenotazioni allo 055 1234567",
+      "Cell. 333 1234567",
+    ])
+      for (const language of ["it-IT", "en", "es-ES", undefined] as const)
+        expect([text, extractVenuePhoneNumber(text, [], language)]).toEqual([text, undefined]);
+    expect(extractVenuePhoneNumber("+39 055 1234567, +34 912 345 678", [], "it-IT")).toBe(
+      "+34912345678",
+    );
   });
 
   test("premium lines are never taken for a venue's number", () => {
@@ -226,6 +190,32 @@ describe("what an Italian venue said", () => {
       expect(mergeAcceptedTerms(null, outcome).summary).toBeUndefined();
       expect(outcome.notes).toContain(said);
     }
+  });
+
+  test("a minimum is only one that the review chose, in the venue's words", () => {
+    const mandate = {
+      action: "information",
+      partySize: 2,
+      requested: ["price", "minimum"],
+    } satisfies PhoneOutcomeExtractionContext["mandate"];
+    for (const said of [
+      "Ordine minimo 20,50 euro, consegna inclusa.",
+      "Per la degustazione minimo 2, anzi no, scusi, minimo quattro persone. Sono 45 euro a testa.",
+    ]) {
+      const { acceptedTerms, notes } = outcomeOf([said], { verdict: "unverified" }, mandate);
+      expect(acceptedTerms).toEqual({});
+      expect(notes).toContain(said);
+      const values = conditionCandidates([{ speaker: "venue", text: said }], true, true, "it-IT");
+      expect(values.map(({ value }) => value)).not.toContain("minimo 20");
+      expect(values.every((condition) => !condition.excerpt)).toBe(true);
+    }
+    const chosen = { turn: 0, value: "minimo quattro persone." };
+    const reviewed = outcomeOf(
+      ["Per la degustazione minimo 2, anzi no, scusi, minimo quattro persone. Sono 45 euro."],
+      { verdict: "answered", stated: { price: 0 }, conditions: { minimum: chosen } },
+      mandate,
+    );
+    expect(reviewed.acceptedTerms.minimum).toBe(chosen.value);
   });
 
   test("a price reaches the owner in the venue's words, and never as a figure of ours", () => {

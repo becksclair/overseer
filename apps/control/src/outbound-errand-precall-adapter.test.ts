@@ -718,14 +718,10 @@ describe("createDaemonPreCallSources", () => {
     expect(result.phoneNumber).toBeUndefined();
   });
   test.each([
-    ["+39 055 1234567 09.00-18.00", "+390551234567"],
-    ["+39 055 1234567 24 ore su 24", "+390551234567"],
-    ["+39 333 1234567 12/01/2027", "+393331234567"],
-    ["+39 055 123 45 67 ore 9-18", undefined],
-    ["+39 055 12345 09 — 18", undefined],
-    ["+39 055 12345 24 camere", undefined],
-    ["+39 055 123456 4,7 (325 recensioni)", undefined],
-  ])("hours beside an Italian number never reach the dialler: %s", async (listed, phoneNumber) => {
+    "+39 055 1234567",
+    "+39 335 121 212 4,7 (325 recensioni)",
+    "+39 055 123 45 67 ore 9-18",
+  ])("no Italian number is read from a listing: %s", async (listed) => {
     const sources = createDaemonPreCallSources({
       publicWebBinding: () =>
         makeToolBinding("public_web_search", async () => ({
@@ -744,7 +740,7 @@ describe("createDaemonPreCallSources", () => {
       { venueName: "Osteria della Civetta", goal: "Chiedi gli orari" },
       { sources },
     );
-    expect(result.phoneNumber?.value).toBe(phoneNumber);
+    expect(result.phoneNumber).toBeUndefined();
   });
   test("independent web evidence conflicts with a different Places number", async () => {
     const sources = createDaemonPreCallSources({
