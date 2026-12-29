@@ -373,7 +373,7 @@ describe("what an Italian venue said", () => {
     }
   });
 
-  test("the owner reads the latest words first, so no cut leaves an old term without its correction", () => {
+  test("the owner reads the call in the order it was spoken, each thing once", () => {
     for (const [first, asked, last, stated] of [
       [
         "No, aspetti, per venerdì alle nove non ho posto, solo alle otto.",
@@ -411,13 +411,13 @@ describe("what an Italian venue said", () => {
             review: { evidence: 2, supportingTurns: [2, 0], stated, ...review } as Review,
           },
         );
-        expect(notes.indexOf(last)).toBeGreaterThanOrEqual(0);
-        expect(notes.indexOf(first)).toBeGreaterThan(notes.indexOf(last));
+        expect(notes.indexOf(first)).toBeGreaterThanOrEqual(0);
+        expect(notes.indexOf(last)).toBeGreaterThan(notes.indexOf(first));
         expect(notes.split(first)).toHaveLength(2);
         expect(notes.split(last)).toHaveLength(2);
         if (review.verdict === "agreed")
           expect(notes).toEndWith(
-            `Venue: “${last}” Before that, Assistant: “${asked}” Before that, Venue: “${first}”`,
+            `Venue: “${first}” Later, Assistant: “${asked}” Later, Venue: “${last}”`,
           );
       }
     }
@@ -470,6 +470,8 @@ describe("what an Italian venue said", () => {
     for (const [first, reply, rest] of [
       ["La caparra non", "Sì.", "È rimborsabile."],
       ["La prenotazione non…", "Mhm.", "È confermata."],
+      ["La caparra di 50 euro non…", "50, sì.", "È rimborsabile."],
+      ["Il tavolo per le 20 non", "Alle 20, sì.", "È disponibile."],
       ["La prenotazione non...", undefined, "È confermata."],
     ] as const)
       expect(
@@ -479,6 +481,27 @@ describe("what an Italian venue said", () => {
           ? `Venue: “${first}” Assistant: “${reply}” Venue: “${rest}”`
           : `Venue: “${first} ${rest}”`,
       );
+    // Whatever was said in between, and even after a full stop that nobody spoke.
+    for (const first of ["La prenotazione non", "La prenotazione non."]) {
+      const { notes } = extractSpeakerAttributedOutcome(
+        [
+          ["UserTurnFinal", first],
+          ["AssistantTurnFinal", "Mi scusi, la linea è disturbata, può ripetere?"],
+          ["UserTurnFinal", "È confermata."],
+        ].map(
+          ([type, text], i) =>
+            ({ type, payload: { turnId: `voice:${i}`, text } }) as Parameters<
+              typeof extractSpeakerAttributedOutcome
+            >[0][number],
+        ),
+        true,
+        {
+          ...context,
+          review: { verdict: "answered", commitment: "none", evidence: 2, supportingTurns: [0, 2] },
+        },
+      );
+      expect(notes.indexOf(first)).toBeLessThan(notes.indexOf("È confermata."));
+    }
     // Live transcription often leaves out the full stop, and an answer to a question is its own.
     expect(
       quoted(
@@ -508,14 +531,14 @@ describe("what an Italian venue said", () => {
     });
     expect(outcome.classification).toBe("confirmed");
     expect(outcome.missingAnswers).toEqual([]);
-    expect(outcome.notes).toContain(`Venue: “${corrected}” Before that, Venue: “${old}”`);
+    expect(outcome.notes).toContain(`Venue: “${old}” Later, Venue: “${corrected}”`);
     expect(outcome.acceptedTermsSummary).toBeUndefined();
     const partial = outcomeOf([old, corrected], {
       verdict: "partial",
       evidence: 0,
       supportingTurns: [0, 1],
     });
-    expect(partial.notes).toContain(`Venue: “${corrected}” Before that, Venue: “${old}”`);
+    expect(partial.notes).toContain(`Venue: “${old}” Later, Venue: “${corrected}”`);
     const alone = [
       outcome.facts,
       mergeAcceptedTerms(null, outcome, "it-IT"),

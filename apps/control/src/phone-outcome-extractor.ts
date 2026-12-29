@@ -756,46 +756,55 @@ export function conditionCandidates(
 /** Live transcription can start a turn with the punctuation of the previous one. */
 const wordsOf = ({ text }: TranscriptTurn) => text.replace(/^[\s.,;…]+/u, "");
 
-/** An "uh-huh" while the other side speaks. */
-const isAside = (text: string) => text.split(" ").length <= 3 && !/\d/u.test(text);
+/** Stands in the notes of an Italian call where both sides had finished, so a cut may go there. */
+export const LATER = " Later, ";
 
-/** Comes before each older statement in the notes of an Italian call. A cut belongs right before it. */
-export const EARLIER_STATEMENT = " Before that, ";
+const isFinished = (turn?: TranscriptTurn) =>
+  // Dots trail off.
+  !turn || /(?<![.…])[.!?]["”»\s]*$/u.test(turn.text);
 
 /**
- * The turns of a call, with the pieces of one sentence together. Live transcription splits "La
- * prenotazione non è confermata" anywhere, also around a "sì" from the other side, and either piece
- * alone can say the opposite.
+ * The picked turns of a call as quotes, in the order they were said. Live transcription splits "La
+ * prenotazione non è confermata" anywhere, also around a "sì" from the other side, and a piece alone
+ * can say the opposite. So a picked piece brings the rest of its sentence.
  */
-function wholeStatements(turns: readonly TranscriptTurn[]): TranscriptTurn[][] {
+function quotesOf(turns: readonly TranscriptTurn[], picked: ReadonlySet<number>): string {
+  const lastOf = (speaker: TranscriptTurn["speaker"], before: number) =>
+    turns.findLast((turn) => turn.turnIndex < before && turn.speaker === speaker);
   const statements: TranscriptTurn[][] = [];
   for (const turn of turns) {
-    const own = statements.findLastIndex((parts) =>
-      parts.some(({ speaker }) => speaker === turn.speaker),
-    );
-    const before = statements[own]?.findLast(({ speaker }) => speaker === turn.speaker);
-    // It goes on without a capital letter, or after words that no full stop closed. Dots trail off.
-    // A "mhm" in between ends no sentence, and a real reply does.
+    const before = lastOf(turn.speaker, turn.turnIndex);
     const goesOn =
       before &&
       (!/^["“«¿¡\s]*\p{Lu}/u.test(turn.text) ||
-        (!/(?<![.…])[.!?]["”»\s]*$/u.test(before.text) &&
-          turns.slice(before.turnIndex + 1, turn.turnIndex).every(({ text }) => isAside(text))));
-    if (goesOn) statements.push([...statements.splice(own).flat(), turn]);
-    else statements.push([turn]);
+        (!isFinished(before) &&
+          turns
+            .slice(before.turnIndex + 1, turn.turnIndex)
+            .every(({ text }) => text.trim().split(/\s+/u).length <= 3)));
+    if (!goesOn) statements.push([turn]);
+    else {
+      const own = statements.findIndex((parts) => parts.includes(before));
+      statements.push([...statements.splice(own).flat(), turn]);
+    }
   }
-  return statements;
-}
 
-function quoteStatement(parts: readonly TranscriptTurn[]): string {
-  let quote = "";
-  for (const [i, { speaker, text }] of parts.entries()) {
-    if (speaker !== parts[i - 1]?.speaker)
-      quote += `${i ? "” " : ""}${speaker === "venue" ? "Venue" : "Assistant"}: “${i ? text.trim() : wordsOf(parts[0]!)}`;
-    // "2" and ",50 euro" are one price.
-    else quote += (/^\s*[.,;:…]/u.test(text) ? "" : " ") + text.trim();
+  let quotes = "";
+  let previous: TranscriptTurn | undefined;
+  for (const turn of statements
+    .filter((parts) => parts.some(({ turnIndex }) => picked.has(turnIndex)))
+    .flat()) {
+    const { speaker, text, turnIndex } = turn;
+    const who = speaker === "venue" ? "Venue" : "Assistant";
+    const mayCut =
+      isFinished(lastOf("venue", turnIndex)) && isFinished(lastOf("assistant", turnIndex));
+    if (!previous) quotes = `${who}: “${wordsOf(turn)}`;
+    else if (!mayCut && previous.speaker === speaker && previous.turnIndex === turnIndex - 1)
+      // "2" and ",50 euro" are one price.
+      quotes += (/^\s*[.,;:…]/u.test(text) ? "" : " ") + text.trim();
+    else quotes += `”${mayCut ? LATER : " "}${who}: “${text.trim()}`;
+    previous = turn;
   }
-  return quote + "”";
+  return quotes + "”";
 }
 
 const plainCode = (text = "") => text.toUpperCase().replaceAll(/[^A-Z0-9]/gu, "");
@@ -827,7 +836,7 @@ function spokenCodes(
       const heard = writtenCodes(dictated, 1).at(-1);
       const group = writtenCodes(text, 1);
       const echo = group.length > 0 && group.every((code) => heard?.endsWith(code));
-      aside &&= echo || isAside(text);
+      aside &&= echo || (text.split(" ").length <= 3 && !/\d/u.test(text));
     } else {
       // A code can be dictated over several turns, with only an "uh-huh" in between.
       dictated = aside ? `${dictated.replace(/[.,;]\s*$/u, "")} ${text}` : text;
@@ -1421,8 +1430,8 @@ export function extractSpeakerAttributedOutcome(
 
   /**
    * Everything the review relied on in an Italian call, where no pattern reads a price, a time or a
-   * code. The latest statement comes first, so wherever this is cut, an earlier price or time never
-   * stands without its correction. Without a review it is the last thing the venue said.
+   * code. Without a review it is the last thing the venue said. Whatever holds only a part of the
+   * notes keeps the end, because an earlier price or time must not stand without its correction.
    */
   const relied = new Set<number>();
   if (isItalian && classification !== "failed" && classification !== "unanswered") {
@@ -1457,10 +1466,7 @@ export function extractSpeakerAttributedOutcome(
   };
   if (relied.size) {
     if (verdict === "agreed") notesParts.push("The venue confirmed the requested action.");
-    const quotes = wholeStatements(turns)
-      .filter((parts) => parts.some((turn) => relied.has(turn.turnIndex)))
-      .map(quoteStatement);
-    notesParts.push(quotes.toReversed().join(EARLIER_STATEMENT));
+    notesParts.push(quotesOf(turns, relied));
     if (verdict === "answered" && classification !== "uncertain")
       notesParts.push("Information only. No new commitment.");
     if (classification === "declined" && nothingAgreed)

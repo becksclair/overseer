@@ -96,7 +96,7 @@ import {
   conditionCandidates,
   extractTranscriptTurns,
   confirmedInterval,
-  EARLIER_STATEMENT,
+  LATER,
   jobTickets,
   mergeAcceptedTerms,
   statedFields,
@@ -1636,15 +1636,20 @@ function inboxDetail(outcome: OutboundCallOutcome): string {
     .join(" ");
 }
 
-/** The same for an Italian call, which is cut only between the statements it quotes. */
+/**
+ * The same for an Italian call. What does not fit is left out from the start of the quotes, so that no
+ * price or time stands there without its correction, and only where both sides had finished.
+ */
 function italianInboxDetail(outcome: OutboundCallOutcome, maxChars: number): string {
   const detail = inboxDetail(outcome);
   if (detail.length <= maxChars) return detail;
-  const rest = " The rest is in the transcript.";
-  const cut = detail.lastIndexOf(EARLIER_STATEMENT, maxChars - rest.length);
-  return cut > 0
-    ? detail.slice(0, cut) + rest
-    : `${outcomeLabel(outcome)}. What was said is in the transcript.`;
+  const [first = "", ...later] = detail.split(LATER);
+  const lead = first.slice(0, first.search(/(?:Venue|Assistant): “/u));
+  for (let from = 0; from < later.length; from += 1) {
+    const kept = `${lead}Earlier words are in the transcript. ${later.slice(from).join(LATER)}`;
+    if (kept.length <= maxChars) return kept;
+  }
+  return `${outcomeLabel(outcome)}. What was said is in the transcript.`;
 }
 
 function outcomeLabel(outcome: OutboundCallOutcome): string {
