@@ -3,7 +3,6 @@ import {
   type ObjectiveGrant,
   type PurchaseTerms,
 } from "@overseer/protocol";
-import { DESKTOP_PHRASES, isDesktopPhraseName, type DesktopPhrase } from "./desktop-phrases.ts";
 import { LiveCreditsExhausted } from "./live-session-rate-limit.ts";
 import type { AskedOn } from "./prompts/open-work.ts";
 import { readMeteredResponse, type UsageObserver, type UsageOwner } from "./request-usage.ts";
@@ -173,11 +172,7 @@ export type TurnIntentRequest = {
   ownerBriefingCovers?: readonly OwnerBriefingArea[];
   /** Today's plans settle the whole turn. Returns whether the call holds them as they are now. */
   onKnownPlans?: () => boolean;
-  /** The host can run a simple front-window command itself, so the judge also names one. */
-  desktopPhrases?: boolean;
-  /** Receives the simple command a `desktop` turn asks for, when the judge is confident. */
   onLookupMode?: (mode: "ordinary" | "fresh" | "poll") => void;
-  onDesktopPhrase?: (phrase: DesktopPhrase) => void;
   /** Something stops messages from going out now. Called when this turn asks for one to be sent. */
   onSendsMessage?: () => void;
   /**
@@ -1004,7 +999,6 @@ export const isGoAhead = (reply: TurnAnswer["reply"]) =>
 const TURN_TIMEOUT_MS = 8_000;
 const HANGUP_MIN_CONFIDENCE = 0.7;
 const ANALYSIS_MIN_CONFIDENCE = 0.7;
-const DESKTOP_PHRASE_MIN_CONFIDENCE = 0.75;
 const BRIEFED_DELEGATE_MIN_CONFIDENCE = 0.75;
 
 const HANGUP_CHOICE: Choice = {
@@ -1445,8 +1439,6 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       ownerBriefingCovers,
       onKnownPlans,
       analysis,
-      desktopPhrases,
-      onDesktopPhrase,
       onSendsMessage,
       hiddenReply,
       onAsksNoState,
@@ -1997,25 +1989,6 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                 : "What does the user's last turn ask for?",
             choices,
           },
-          ...(desktopMode === "on" && desktopPhrases
-            ? [
-                {
-                  name: "instant",
-                  instructions:
-                    "Does the final utterance ask only for one of these simple actions on the front window, with nothing else to decide? A request that names a target, needs reading the screen, asks for several steps, or answers a question the assistant asked about which way to go is none.",
-                  choices: [
-                    {
-                      value: "none",
-                      description: "Anything else, including a question or an unclear request.",
-                    },
-                    ...Object.entries(DESKTOP_PHRASES).map(([value, { description }]) => ({
-                      value,
-                      description,
-                    })),
-                  ],
-                },
-              ]
-            : []),
           ...(desktopMode && onLookupMode
             ? [
                 {
@@ -2189,7 +2162,6 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         );
       if (sends?.choice === "yes" && sends.confidence >= SENDS_MESSAGE_MIN_CONFIDENCE)
         onSendsMessage?.();
-      const instant = desktopMode === "on" && desktopPhrases ? additional.shift() : undefined;
       const lookup = additional[0];
       if (
         desktopMode &&
@@ -2288,13 +2260,6 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       }
       if (desktopMode === "read" && !ordinaryContext && answer.choice === "unsure")
         return "desktop_unclear";
-      if (
-        choice === "desktop" &&
-        instant &&
-        isDesktopPhraseName(instant.choice) &&
-        instant.confidence >= DESKTOP_PHRASE_MIN_CONFIDENCE
-      )
-        onDesktopPhrase?.(DESKTOP_PHRASES[instant.choice].phrase);
       if (reply?.choice === "goes_ahead" || reply?.choice === "retry") {
         onThreshold?.("GOES_AHEAD_MIN_CONFIDENCE", GOES_AHEAD_MIN_CONFIDENCE);
         if (isGoAhead(reply)) return activeTask ? "steer" : "delegate";
