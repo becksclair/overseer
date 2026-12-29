@@ -203,6 +203,23 @@ test("an answer in the app after the call reaches it, also once the daemon has s
   expect(call.questions()).toHaveLength(1);
 });
 
+test("an answer that is with the work when the daemon is killed is not lost, and nothing is asked again", async () => {
+  const call = await onCall();
+  const paint = await call.asked("Order the paint for the shed", COLOUR);
+  const release = call.work.keepBusy();
+  const before = call.requests.length;
+  call.answer(paint.taskId, "Dark green");
+  await until(() => call.requests.length > before, "the answer at the work");
+  const copy = call.ledger.database.serialize();
+  release();
+  call.work.follow([{ says: "Two tins of dark green are on their way." }]);
+  await call.work.kill(copy);
+  await until(() => call.endOf(paint.taskId), "the result");
+  expect(call.endOf(paint.taskId)?.type).toBe("TaskCompleted");
+  expect(call.requests.at(-1)!.text).toContain("Dark green");
+  expect(call.questions()).toHaveLength(1);
+});
+
 test("what they type after the call can be the answer", async () => {
   const call = await onCall();
   const paint = await call.asked("Order the paint for the shed", COLOUR);
