@@ -102,6 +102,44 @@ test("what the owner adds is read before anything else is sent", async () => {
   expect(at.discarded).toHaveLength(1);
 });
 
+test.each([
+  ["reaches the computer when they add nothing", false],
+  ["is held back by what they add, and the work ends there", true],
+])("a click %s", async (_what, adds) => {
+  const at = await request([
+    look,
+    () => {
+      at.state.hasAdded = adds;
+      const seen = JSON.stringify(at.server.requests).match(/id\W+([\da-f]{8}-\d+)/u)?.[1];
+      const click = { observation: seen, x: 10, y: 10, button: "left", clicks: 1 };
+      return [{ name: "desktop_click", args: JSON.stringify(click) }];
+    },
+    "[observed] I clicked it.",
+  ]);
+  const { data } = await at.ask();
+  expect(at.mac.inputs).toHaveLength(adds ? 0 : 1);
+  if (!adds) return;
+  expect(data).toMatchObject({
+    status: "stopped",
+    report: expect.stringContaining("The owner added something"),
+  });
+  // It does not think on either.
+  expect(at.server.requests).toHaveLength(2);
+});
+
+test("work that was finished when the owner added something is reported as done", async () => {
+  const at = await request([
+    look,
+    () => {
+      at.state.hasAdded = true;
+      return "[observed] The order is on its way.";
+    },
+  ]);
+  expect(await at.ask()).toMatchObject({
+    data: { status: "done", report: "The order is on its way." },
+  });
+});
+
 test("the owner's stop ends the work on the computer and frees it", async () => {
   const at = await request([look, "[observed] Too late."]);
   const reached = Promise.withResolvers<void>();
