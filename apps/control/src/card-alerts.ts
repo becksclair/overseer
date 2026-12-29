@@ -111,6 +111,8 @@ export class CardAlerts {
       resultPhones: () => readonly string[];
       /** The parts of the conversation with a call that is up, starting or reconnecting. */
       callsUp: () => readonly string[];
+      /** Whether a call that is up in another session can ask it. `changed` tells of its end. */
+      isAskedElsewhere: (card: ConversationCard) => boolean;
       /** Who gets an alert has changed. */
       onChange: () => void;
       /** The devices that have reported that they showed the notification of this item. */
@@ -434,8 +436,11 @@ export class CardAlerts {
     const { card, told } = alert;
     if (!this.#isFollowed(alert) || (card && this.#isInFront(card))) return false;
     // She can still ask it on the call. Its end brings this back here.
+    const { callsUp, isAskedElsewhere } = this.options;
     alert.isOnCall =
-      !!card && isAskedInWords(card) && this.options.callsUp().includes(card.sessionId);
+      !!card &&
+      isAskedInWords(card) &&
+      (callsUp().includes(card.sessionId) || isAskedElsewhere(card));
     if (alert.isOnCall) return false;
 
     const untold = this.#targets(alert)

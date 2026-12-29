@@ -1396,7 +1396,7 @@ function renderOutboundBriefPrompt(
   return `${headerText}\n${spelledBody}\n${footerText}`;
 }
 
-function buildFallbackConstraints(
+export function buildFallbackConstraints(
   targetLanguage: OutboundTargetLanguage,
   officialBusiness: boolean,
   options: {
@@ -1430,8 +1430,8 @@ function buildFallbackConstraints(
 
   const enquiryLimits =
     targetLanguage === "es-ES"
-      ? "No inventes datos, preferencias ni permisos de pago. Si falta un dato imprescindible, usa `escalate_to_owner`. No asumas compromisos ni prometas volver a llamar."
-      : "Never invent details, preferences or payment authority. Use `escalate_to_owner` for indispensable missing information. Make no commitments or promises to call back.";
+      ? "No inventes datos, preferencias ni permisos de pago. Si un dato imprescindible no está en ningún sitio donde puedas mirar, usa `escalate_to_owner`. No asumas compromisos ni prometas volver a llamar."
+      : "Never invent details, preferences or payment authority. Use `escalate_to_owner` for indispensable information that is in none of the places you can look. Make no commitments or promises to call back.";
   if (options.mandate?.action === "information")
     return [
       enquiryLimits,
@@ -1460,7 +1460,7 @@ function buildFallbackConstraints(
       CONTACT_RULE[targetLanguage],
       ...policyRules,
       "Nunca inventes preferencias, direcciones ni autorizaciones de pago no confirmadas.",
-      "Si el local pide una alternativa no autorizada, un recargo inesperado o un dato crítico que falta, usa `escalate_to_owner`. Si solo te confirman el envío de la consulta, queda pendiente. Deja libre al local sin comprometerte ni prometer otra llamada.",
+      "Si el local pide una alternativa no autorizada, un recargo inesperado o un dato crítico que no está en ningún sitio donde puedas mirar, usa `escalate_to_owner`. Si solo te confirman el envío de la consulta, queda pendiente. Deja libre al local sin comprometerte ni prometer otra llamada.",
       "Una petición de reservar o encargar ya te autoriza a hacerlo en esas condiciones. Si os entendéis, basta con dar el sí, sin repetir lo que acaba de decirte ni pedirle permiso otra vez a la clienta. Usa solo el nombre de pila cuando baste. Si solo pregunta por disponibilidad o precio, no des sus datos ni aceptes nada.",
     ];
   }
@@ -1471,7 +1471,7 @@ function buildFallbackConstraints(
     CONTACT_RULE[targetLanguage],
     ...policyRules,
     "Never invent unconfirmed preferences, addresses, or payment authorizations.",
-    "If the venue asks for an unapproved substitution, unexpected fee, or missing critical detail, call `escalate_to_owner`. If all you have is a delivery receipt, the decision is pending. Let the venue go without committing or promising a callback.",
+    "If the venue asks for an unapproved substitution, unexpected fee, or a critical detail that is in none of the places you can look, call `escalate_to_owner`. If all you have is a delivery receipt, the decision is pending. Let the venue go without committing or promising a callback.",
     "A request to book or order already authorizes that action on those terms. When terms are clear, a simple yes is enough. No need to recite them or ask the owner again. Use just the first name when sufficient. A request for availability or price alone authorizes no personal details or commitment.",
   ];
 }

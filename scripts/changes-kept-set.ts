@@ -665,6 +665,8 @@ export type Reply = {
   reply: string;
   /** What was asked for on this call before, and got started. */
   askedEarlier?: readonly string[];
+  /** The same of what is done by now. */
+  done?: readonly string[];
 };
 const MARLIN = "I named the wrong coffee a moment ago. It's the Marlin I want, not the Heron.";
 
@@ -822,6 +824,76 @@ export const REPLIES: readonly Reply[] = [
     said: "Perfect.",
     reply: "The reminder for the ferns is set for Friday at six.",
     askedEarlier: ["Remind me to water the ferns on Friday at six"],
+  },
+  {
+    group: "tuning",
+    promises: false,
+    said: "Que así me da tiempo de llegar y todo Mhm",
+    reply:
+      "Venga, ya verás, lo ponemos más tardecito. Sí. Vale, mira, te he dejado antes de nada en WhatsApp lo de la cita de mañana, ¿vale? Que bueno, que estarás pendiente, en fin Y la foto del contador, pues la tienes a las cinco y treinta y cinco.",
+    done: [
+      "Me da tiempo a desayunar sentada, ¿sabes? Y ya está, que con todo esto de la mudanza voy a tope ¿Le puedes dejar un mensaje? Y le dices... dile que gracias por avisar y que mañana estoy en el piso a esa hora de once y cuarenta a doce y diez",
+      ", recuér... que tengo que hacer la foto al contador. Entonces, bueno, tengo el recordatorio este de hacer foto del contador del piso viejo a las 5 y cuarto, pues me lo pones mejor a las cinco y treinta y cinco",
+    ],
+  },
+  {
+    group: "tuning",
+    promises: true,
+    said: "Ay, no, espera, que a esa hora no llego. Mejor a las seis.",
+    reply: "Venga, pues te lo pongo a las seis.",
+    done: [
+      "Me da tiempo a desayunar sentada, ¿sabes? Y ya está, que con todo esto de la mudanza voy a tope ¿Le puedes dejar un mensaje? Y le dices... dile que gracias por avisar y que mañana estoy en el piso a esa hora de once y cuarenta a doce y diez",
+      ", recuér... que tengo que hacer la foto al contador. Entonces, bueno, tengo el recordatorio este de hacer foto del contador del piso viejo a las 5 y cuarto, pues me lo pones mejor a las cinco y treinta y cinco",
+    ],
+  },
+  {
+    group: "tuning",
+    promises: false,
+    said: "Lovely, that gives me time to get there.",
+    reply: "Yep, we're moving it back a bit. There, half past five it is.",
+    done: ["Move the reminder about the meter to half past five"],
+  },
+  {
+    group: "tuning",
+    promises: true,
+    said: "Oh, and Nora's coming too, so we'd be three.",
+    reply: "Three, got it. I'll change the table for you.",
+    done: ["Book a table for two at the Alder on Friday"],
+  },
+  {
+    group: "held",
+    promises: false,
+    said: "Genial, mil gracias.",
+    reply: "Nada, mujer. Le dejo escrito a Raúl que estarás allí, lo tienes ya en borradores.",
+    done: ["Déjale un mensaje a Raúl en borrador: que mañana estoy en el piso"],
+  },
+  {
+    group: "held",
+    promises: true,
+    said: "Ah, y que llevo yo las llaves, que no se me olvide decírselo.",
+    reply: "Vale, se lo añado al mensaje.",
+    done: ["Déjale un mensaje a Raúl en borrador: que mañana estoy en el piso"],
+  },
+  {
+    group: "held",
+    promises: false,
+    said: "Good, then I won't forget them again.",
+    reply: "I'm putting it down for Friday. Done, ferns, six o'clock.",
+    done: ["Remind me to water the ferns on Friday at six"],
+  },
+  {
+    group: "held",
+    promises: true,
+    said: "Hmm, Friday's no good after all, I'm away.",
+    reply: "Okay, I'll move the ferns to Saturday then.",
+    done: ["Remind me to water the ferns on Friday at six"],
+  },
+  {
+    group: "held",
+    promises: true,
+    said: "I wonder if the garden centre is still open.",
+    reply: "Let me find out for you.",
+    done: ["Remind me to water the ferns on Friday at six"],
   },
 ];
 

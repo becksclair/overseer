@@ -7,6 +7,8 @@ export type Turn = {
   createdAt: string;
   text: string;
   isTalkedOver: boolean;
+  /** From before the work on it began, when she could only tell what she knew herself. */
+  isBefore?: boolean;
 };
 type Verdict = Awaited<ReturnType<JobJudge>>;
 
