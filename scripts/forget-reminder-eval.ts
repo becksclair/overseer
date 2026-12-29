@@ -31,7 +31,7 @@ const classify = createDecisionsClassifier({
 });
 const turns = FORGET_TURNS.filter(({ group }) => !values.group || group === values.group);
 let [reminders, others] = [0, 0];
-const kinds = ["Mac", "Mac, briefed", "Computer Use", "Computer Use, briefed", "plain", "briefed"];
+const kinds = ["Mac", "Mac, briefed", "Mac in use", "Mac in use, briefed", "plain", "briefed"];
 for (const kind of kinds)
   for (const working of [true, false]) {
     const said = turns.filter(({ onlyRunning }) => working || !onlyRunning);

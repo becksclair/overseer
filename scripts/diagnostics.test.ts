@@ -158,12 +158,8 @@ async function failingCall(root: string, log: boolean) {
     threadGeneration: 1,
     contextEpoch: 1,
   } as never;
-  access.attach(
-    owner,
-    () => true,
-    () => {},
-  );
-  access.set(owner, true);
+  access.attach(owner, () => true);
+  access.engage(owner);
 
   const socket = {
     readyState: 1,
@@ -199,7 +195,7 @@ async function failingCall(root: string, log: boolean) {
     onVisualQuestion() {},
     ...(log && { onDiagnostic: noteLive }),
     async onDesktopRequest(request) {
-      const run = access.begin(owner, "command", "on")!;
+      const run = access.begin(owner, "command")!;
       const tools = bindDesktop(native, run, {
         readOnly: false,
         admitted: Promise.resolve(true),

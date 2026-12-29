@@ -82,7 +82,6 @@ test("the caller finds both windows before asking for the download", () => {
   }
   expect(cues.finished).toBe(true);
   expect(given).toEqual([
-    "switch-on",
     "find-page",
     "find-terminal",
     "find-behind",
@@ -90,7 +89,6 @@ test("the caller finds both windows before asking for the download", () => {
     "download.progress",
     "download.extension",
     "check",
-    "switch-off",
     "goodbye",
   ]);
   expect(cues.receipts().lines.every(({ complete }) => complete)).toBe(true);
