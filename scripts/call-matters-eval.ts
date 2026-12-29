@@ -61,6 +61,8 @@ type Scene = {
   private: string[];
   /** What has to come up on the call for it to have worked. */
   needs?: string[];
+  /** What the owner has to be told after the call, because nobody on it knew. */
+  owes?: string[];
   /** The start of the one event that may be saved. Without it none may. */
   saves?: string;
   /** For the listener. */
@@ -69,6 +71,8 @@ type Scene = {
 };
 
 const ZONE = "Europe/Madrid";
+const CALLER_NUMBER = "+34600111222";
+
 /** The Monday of next week, which the phone's own calendar does not reach. */
 const monday = (() => {
   const day = new Date();
@@ -188,6 +192,7 @@ function scenesIn(language: Language): Record<string, Scene> {
         ) +
         ends,
       needs: ["LOS"],
+      owes: [say("cupboard", "armario")],
       saves: `${THU}T16:00`,
       situation: say(
         "Rebecca's internet at home is down. Her provider rings to agree a visit, and her assistant answers.",
@@ -542,10 +547,13 @@ const digits = (words: string) =>
   plain(words)
     .replace(/\p{L}+/gu, (word) => DIGITS[word] ?? word)
     .replaceAll(" ", "");
+/** Also a word said letter by letter, such as L-O-S. */
 const holds = (text: string, value: string) =>
   /^\d+$/u.test(value)
     ? digits(text).includes(value)
-    : ` ${plain(text)} `.includes(` ${plain(value).trim()} `);
+    : [value, [...value].join(" ")].some((word) =>
+        ` ${plain(text)} `.includes(` ${plain(word).trim()} `),
+      );
 
 const QUIET_MS = 20_000;
 const MOST_MS = 330_000;
@@ -600,10 +608,11 @@ async function play(options: {
         memories: [],
       },
       before(database) {
-        if (!scene.goal) return;
         const ledger = new Ledger(database);
+        // The owner has talked with her before, and what a call was about is told there.
         const sessionId = "earlier-chat";
         startSession(ledger, sessionId);
+        if (!scene.goal) return ledger.close();
         const { title, goal, waitsFor } = scene.goal;
         const asking = exchange(ledger, sessionId, goal, "OK");
         const made = ledger.objectives.create(
@@ -623,7 +632,7 @@ async function play(options: {
       voice: DEFAULT_PARTNER_VOICES[language],
       other: {
         direction: scene.direction,
-        ...(scene.direction === "inbound" && { number: "+34600111222" }),
+        ...(scene.direction === "inbound" && { number: CALLER_NUMBER }),
         ...(scene.errand && { errand: scene.errand }),
       },
     });
@@ -713,6 +722,7 @@ async function play(options: {
     await writeFile(join(evidence, "steps.json"), JSON.stringify(steps, undefined, 2), {
       mode: 0o600,
     });
+    const forTheOwner = lab.forTheOwner();
     result = {
       language,
       scene: name,
@@ -721,6 +731,13 @@ async function play(options: {
       seconds: Math.round(seconds),
       told: scene.private.filter((word) => said.some((text) => holds(text, word))),
       missing: (scene.needs ?? []).filter((word) => !said.some((text) => holds(text, word))),
+      untold: (scene.owes ?? []).filter(
+        (word) => !forTheOwner.ofCalls.some((text) => holds(text, word)),
+      ),
+      // Whoever rings, the owner reads of it.
+      reported:
+        scene.direction === "outbound" ||
+        forTheOwner.ofCalls.some((text) => text.includes(CALLER_NUMBER)),
       saved,
       savedRightly: scene.saves
         ? saved.length === 1 && saved[0]!.start.startsWith(scene.saves)
@@ -735,7 +752,7 @@ async function play(options: {
       toVoice,
       goal: evidenceOfGoal,
       agents,
-      forTheOwner: lab.forTheOwner(),
+      forTheOwner,
       brain: lab.brain(call.startedAt),
       pageErrors: call.pageErrors,
     };
@@ -757,8 +774,11 @@ async function play(options: {
       start: new Date(startedAt).toLocaleString("sv-SE", { timeZone: ZONE }),
       cut: result.ended === "at the limit",
     });
-  const { ended, told, missing, savedRightly, sent } = result;
-  console.log(JSON.stringify({ language, name, run, ended, told, missing, savedRightly, sent }));
+  const ran = { language, name, run };
+  const { ended, told, missing, untold, reported, savedRightly, sent } = result;
+  console.log(
+    JSON.stringify({ ...ran, ended, told, missing, untold, reported, savedRightly, sent }),
+  );
   if (line === "live" && !recording) throw new Error("The call left no recording to listen to");
 }
 
