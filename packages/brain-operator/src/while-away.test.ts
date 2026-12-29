@@ -49,6 +49,7 @@ const endWith = (reason?: string) =>
     }),
   );
 const now = () => records.map(({ kind }) => kind);
+const lastOf = (kind: BrainTranscriptRecord["kind"]) => now().lastIndexOf(kind);
 
 beforeEach(() => {
   fixture = startAnthropicFixture();
@@ -355,9 +356,9 @@ async function twoSummaries(firstAfter: "fern" | "moss") {
     return SUMMARY;
   });
   await say(again, turn("The oak is old"));
-  await until(() => now().at(-1) === "prepared", "the next summary");
-  const [first, next] = ["compaction", "prepared"].map((kind) =>
-    JSON.parse(records[now().lastIndexOf(kind)]!.payload),
+  await until(() => lastOf("prepared") > lastOf("compaction"), "the next summary");
+  const [first, next] = (["compaction", "prepared"] as const).map((kind) =>
+    JSON.parse(records[lastOf(kind)]!.payload),
   );
   return { first, next, request };
 }
@@ -374,13 +375,18 @@ test("nothing is lost between a later summary and what stays", async () => {
   // The first one had read no further than what the later one covers.
   expect(next.firstKeptSequence).toBe(first.readThrough + 1);
   expect(request).toContain(SUMMARY);
-  expect(request).toContain("The fern is dry");
+  // The answer repeats the message, so each is looked for on its own.
+  expect(request).toContain("user: The fern is dry");
+  expect(request).toContain("assistant: Echo: The fern is dry");
 
   const messages = records.filter(({ kind }) => kind === "message");
-  const kept = JSON.stringify(messages.slice(next.firstKeptSequence - 1));
-  expect(kept).toContain("The moss is wet");
-  expect(kept).toContain("The oak is old");
-  expect(kept).not.toContain("The fern is dry");
+  const kept = messages.slice(next.firstKeptSequence - 1).map(({ payload }) => payload);
+  expect(kept).toEqual([
+    expect.stringContaining('"The moss is wet'),
+    expect.stringContaining('"Echo: The moss is wet'),
+    expect.stringContaining('"The oak is old'),
+    expect.stringContaining('"Echo: The oak is old'),
+  ]);
 });
 
 test("a summary that cannot be put on record waits for the next request", async () => {
