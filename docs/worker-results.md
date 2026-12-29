@@ -662,7 +662,8 @@ then is dropped and the check starts over without a model.
 What the news asks them is read as well, also where the call itself found it told. If they approved
 something for the work, she is still asked to write to them about it. A new source of news has to go through the
 same place, and a row in the table "news from any source" in `job-alerts.test.ts` puts it through every
-such ending.
+such ending. `news-settled.test.ts` lists every place that settles or removes what is owed, or marks it as
+read, with why it may. It fails when another is added.
 
 **What the entry keeps.** A job answers each thing as soon as it has it, and its result holds all of
 these answers in the order in which they came. So "I'm still looking for Nora's message" stands there
