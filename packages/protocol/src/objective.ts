@@ -232,6 +232,7 @@ export const objectiveSchema = z
     latest: learnedSchema.optional(),
     waitingFor: waitingForSchema.optional(),
     isPaused: z.literal(true).optional(),
+    pausedAt: z.string().optional(),
     nextWakeAt: z.string().optional(),
     /** One promised look after a decline, in addition to the owner's interval. */
     revisitAt: z.string().optional(),

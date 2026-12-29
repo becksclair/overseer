@@ -163,6 +163,7 @@ export class ObjectiveMessages {
           if (
             row.from_me &&
             row.origin === "connector" &&
+            typeof row.text === "string" &&
             (redacted ? fingerprint(row.text) === redacted.digest : row.text === attempt.text) &&
             row.send_outcome === "accepted"
           ) {
@@ -239,7 +240,9 @@ export class ObjectiveMessages {
       if (!objectives.readable(row.id)?.isUnconfirmed)
         objectives.recordReceipt(row.id, {
           receiptId: "send-failed-" + proposal,
-          text: `WhatsApp could not deliver the message to ${row.recipient}.`,
+          text: row.recipient
+            ? `WhatsApp could not deliver the message to ${row.recipient}.`
+            : "WhatsApp could not deliver the message.",
           sources: [{ kind: "whatsapp", ref: row.chatId }],
           explain: true,
         });

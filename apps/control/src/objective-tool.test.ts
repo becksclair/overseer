@@ -14,7 +14,7 @@ import {
 } from "./brain-driver-daemon.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { readConversation } from "./said-elsewhere.ts";
-import { beginDeletion, reset } from "./main-conversation-fixture.ts";
+import { beginDeletion, reset, excludeTask } from "./main-conversation-fixture.ts";
 import { task } from "./brain-driver-fixture.ts";
 import {
   FakePhoneRealtime,
@@ -123,6 +123,78 @@ async function owner(
   };
   return { ledger, ask, sessionId, calls, chat, runtime, fixture };
 }
+
+test.each([true, false])(
+  "losing incidental context through an earlier goal preserves the second agreement (first ended: %s)",
+  async (endFirst) => {
+    const { ledger, ask, sessionId } = await owner(
+      true,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        offers: () => [],
+        run: async () => ({ outcome: "completed", saw: "Asked Ana about the wind.", sources: [] }),
+      },
+    );
+    const store = ledger.objectives;
+    await ask("How windy is it at the coast?");
+    const wind = outcomes(ledger, sessionId).at(-1)!.taskId!;
+    const later = "2099-01-01T10:00:00.000Z";
+    async function arrange(work: string, name: string, next: object) {
+      await ask(work, {
+        action: "start",
+        title: work,
+        goal: work,
+        next: { kind: "waiting", for: "owner", text: "Shall I?" },
+      });
+      const goal = store.list().find((o) => o.title === work)!;
+      await ask(`Yes, message ${name} and book it.`, {
+        action: "allow_grant",
+        id: goal.id,
+        expectedRevision: store.read(goal.id)!.revision,
+        grant: {
+          what: work,
+          actions: ["message", "book"],
+          contacts: [{ name, destination: { kind: "whatsapp", chatId: name } }],
+        },
+        next,
+      });
+      expect(store.grants.current(goal.id)).toBeDefined();
+      return goal.id;
+    }
+    const dinner = await arrange("Dinner with Ana", "Ana", { kind: "wake" });
+    await until(() => !!store.read(dinner)?.lastCheck);
+    const car = await arrange("Car service at Lind", "Lind", {
+      kind: "waiting",
+      for: "person",
+      text: "Lind to answer",
+      at: later,
+    });
+    expect(store.read(car)?.plan.from).toContainEqual({ sessionId: dinner, id: "*" });
+    if (endFirst)
+      expect(
+        store.end(
+          dinner,
+          {
+            expectedRevision: store.read(dinner)!.revision,
+            state: "done",
+            result: { text: "Settled" },
+          },
+          { by: "user" },
+        ).ok,
+      ).toBe(true);
+    excludeTask(ledger, sessionId, wind);
+    expect(store.read(dinner)?.lastCheck?.isRemoved).toBe(true);
+    expect(store.grants.current(car)).toBeDefined();
+    expect(store.read(car)).toMatchObject({
+      nextWakeAt: later,
+      waitingFor: { kind: "person", text: PART_NOT_SHOWN },
+    });
+    expect(store.read(car)?.isUnconfirmed).toBeUndefined();
+  },
+);
 
 test("the owner sees one continuing errand through chat, a call and a change of plans", async () => {
   const { ledger, ask, sessionId, calls, chat, runtime } = await owner();

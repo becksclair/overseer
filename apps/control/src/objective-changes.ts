@@ -100,7 +100,7 @@ export const everythingBehind = (objectiveId: string): TurnRef => ({
 });
 
 /** Reads around a permission explain what a run wrote, never what the owner authorized. */
-export const DIALOGUE = "*dialogue";
+const DIALOGUE = "*dialogue";
 export const dialogueBehind = (sessionId: string): TurnRef => ({ sessionId, id: DIALOGUE });
 
 type Behind = { from: readonly TurnRef[]; sources: Sources };
@@ -546,9 +546,8 @@ export function withoutTurns(
   };
 
   const { origin, plan, limits, steps, latest, lastCheck, waitingFor, result } = objective;
-  const isStartGone = !!origin && isGone(origin);
-  const isPlanLost =
-    isStartGone || [plan, ...limits].some(isLost) || (!contextOnly && steps.some(isLost));
+  const isStartGone = !contextOnly && !!origin && isGone(origin);
+  const isPlanLost = isStartGone || (!contextOnly && [plan, ...limits, ...steps].some(isLost));
   const cleaned = withIds(
     {
       ...objective,
@@ -666,7 +665,7 @@ export function seenByOthers(objective: Objective, { withPlan = false } = {}): O
     steps: [],
     evidence: [],
     ...(state === "waiting" && { waitingFor }),
-    ...(isPaused && { isPaused }),
+    ...(isPaused && { isPaused, pausedAt: objective.pausedAt }),
     createdAt,
     updatedAt,
     updatedBy,

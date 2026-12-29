@@ -66,7 +66,6 @@ import {
   applyStepOps,
   askToGoOn,
   authorTurns,
-  DIALOGUE,
   dialogueBehind,
   everythingBehind,
   failedText,
@@ -767,6 +766,7 @@ export class ObjectiveStore {
         state: "waiting",
         waitingFor: current.waitingFor ?? askToGoOn("It was active when it was paused", now),
         isPaused: true,
+        pausedAt: now,
         updatedAt: now,
         updatedBy: author.by,
       });
@@ -1065,6 +1065,7 @@ export class ObjectiveStore {
     const {
       waitingFor,
       isPaused: _,
+      pausedAt: _pause,
       isUnconfirmed: __,
       nextWakeAt: ___,
       revisitAt: ____,
@@ -1281,7 +1282,7 @@ function ended(
   { by }: ObjectiveAuthor,
   now: string,
 ): Objective {
-  const { nextWakeAt: _, waitingFor: __, isPaused: ___, ...rest } = current;
+  const { nextWakeAt: _, waitingFor: __, isPaused: ___, pausedAt: _pause, ...rest } = current;
   return { ...rest, state, endedAt: now, updatedAt: now, updatedBy: by };
 }
 
@@ -1413,15 +1414,26 @@ export function forgetInObjectives(database: Database, sessionId: string, turnId
     unlink.run(sessionId, turn.id);
     contextLost.add(turn.objectiveId);
   }
-  for (const objectiveId of contextLost) gone.push({ objectiveId, ...dialogueBehind(objectiveId) });
-  const lost = lostWith(database, gone);
-  for (const [id, turns] of lost) forget(database, id, turns, why);
+  // Keep the two kinds of loss distinct across the whole graph. Seeing an
+  // open goal in chat can put its '*' behind another goal's plan.
+  const contextTurns = Array.from(contextLost, (objectiveId) => ({
+    objectiveId,
+    ...dialogueBehind(objectiveId),
+  }));
+  const basis = lostWith(database, gone, false);
+  const dialogue = lostWith(database, contextTurns, true);
+  for (const id of new Set([...basis.keys(), ...dialogue.keys()]))
+    forget(database, id, basis.get(id) ?? [], dialogue.get(id) ?? [], why);
 }
 
 type TurnRow = TurnRef & { objectiveId: string };
 
 /** What each objective loses with these turns, also through another one that it learned from. */
-function lostWith(database: Database, gone: readonly TurnRow[]): Map<string, TurnRef[]> {
+function lostWith(
+  database: Database,
+  gone: readonly TurnRow[],
+  contextOnly: boolean,
+): Map<string, TurnRef[]> {
   const lost = new Map<string, TurnRef[]>();
   const learnedFrom = database.query<TurnRow, [string]>(`
     SELECT session_id AS sessionId, turn_id AS id, objective_id AS objectiveId
@@ -1430,15 +1442,11 @@ function lostWith(database: Database, gone: readonly TurnRow[]): Map<string, Tur
   const open = [...gone];
   for (const { objectiveId, sessionId, id } of open) {
     const known = lost.get(objectiveId);
-    if (known) {
-      if (id !== DIALOGUE && known.every((t) => t.id === DIALOGUE))
-        known.push(everythingBehind(objectiveId));
-      known.push({ sessionId, id });
-    } else {
-      lost.set(
-        objectiveId,
-        id === DIALOGUE ? [{ sessionId, id }] : [everythingBehind(objectiveId), { sessionId, id }],
-      );
+    if (known) known.push({ sessionId, id });
+    else {
+      const turns = contextOnly ? [] : [everythingBehind(objectiveId)];
+      turns.push({ sessionId, id });
+      lost.set(objectiveId, turns);
       // Nothing says which part of it the others have. What it worked out in its own leg says itself
       // what it rests on.
       open.push(...learnedFrom.all(objectiveId));
@@ -1447,21 +1455,27 @@ function lostWith(database: Database, gone: readonly TurnRow[]): Map<string, Tur
   return lost;
 }
 
-function forget(database: Database, id: string, turns: readonly TurnRef[], why: Withdrawal): void {
+function forget(
+  database: Database,
+  id: string,
+  turns: readonly TurnRef[],
+  context: readonly TurnRef[],
+  why: Withdrawal,
+): void {
   const now = new Date().toISOString();
   const gone = new Set(turns.map(turnKey));
   const objective = readObjective(database, id)!;
   const canStillBeRead = (turn: TurnRef) => availableSource(database, turn);
-  const isGone = (turn: TurnRef) => gone.has(turnKey(turn));
-  const contextLost = turns.some((t) => t.id === DIALOGUE);
+  const kept = withoutTurns(objective, (turn) => gone.has(turnKey(turn)), now, canStillBeRead);
+  const hidden = new Set(context.map(turnKey));
   const cleaned = withoutTurns(
-    objective,
-    isGone,
+    kept,
+    (turn) => hidden.has(turnKey(turn)),
     now,
     canStillBeRead,
-    turns.every((t) => t.id === DIALOGUE),
+    true,
   );
-  if (contextLost) {
+  if (context.length && !cleaned.isUnconfirmed) {
     // Match a quoted reply or an uncertain send without retaining the original words.
     const remember = database.query(
       "INSERT OR IGNORE INTO objective_redacted_messages VALUES (?,?)",

@@ -143,7 +143,10 @@ export async function allowPurchase(
       if (words.length !== turns.length) return phone ? missingPhoneTurn(phone) : refused;
       // In chat Kate has the conversation. A call delegates only part of it, so the
       // spoken request still needs to be checked against the recorded dialogue.
-      if (opened.objective.isPaused && words.at(-1)!.at <= opened.objective.updatedAt)
+      if (
+        opened.objective.isPaused &&
+        words.at(-1)!.at <= (opened.objective.pausedAt ?? opened.objective.updatedAt)
+      )
         return {
           kind: "denied" as const,
           reason: "The owner paused this goal after that request. Leave it paused.",

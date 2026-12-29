@@ -84,6 +84,7 @@ test("forgetting an unrelated turn leaves a pending send verifiable without its 
   excludeTask(w.ledger, sessionId, id);
   expect(w.messages.history(w.id)).toMatchObject([{ state: "checking", text: "" }]);
   w.add("ana", text, "connector");
+  Object.assign(w.add("ana", "", "connector"), { kind: "image", text: undefined });
   const restart = w.reconnect();
   try {
     expect(await restart.messages.reconcile(w.id, new AbortController().signal)).toMatchObject({
@@ -97,6 +98,22 @@ test("forgetting an unrelated turn leaves a pending send verifiable without its 
   } finally {
     restart.close();
   }
+});
+
+test("a late failure after forgetting context reports the failure without a missing name", async () => {
+  const w = await ready();
+  const sessionId = w.current().origin!.sessionId;
+  const id = exchange(w.ledger, sessionId, "Wind on the coast?", "Yes.");
+  w.ledger.objectives.readDialogue(w.id, [{ sessionId, id }]);
+  const chat = w.open();
+  await chat("ana");
+  await chat("ana", "How about dinner?");
+  const { proposal } = w.ledger.database
+    .query<{ proposal: string }, []>("SELECT proposal FROM objective_messages")
+    .get()!;
+  excludeTask(w.ledger, sessionId, id);
+  expect(w.messages.failed(proposal)).toBe(true);
+  expect(w.current().evidence.at(-1)?.text).toBe("WhatsApp could not deliver the message.");
 });
 
 test("unknown delivery stays claimed across a restart and an actual receipt resolves it", async () => {

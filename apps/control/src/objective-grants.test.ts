@@ -430,6 +430,67 @@ test("an approval typed before an app pause cannot resume the goal even with a r
   }
 });
 
+test.each(["edit", "reply"])(
+  "a fresh instruction after a pause survives an intervening %s",
+  async (change) => {
+    const { ledger, id, store, revision, expire } = setup();
+    const paused = ok(store.pause(id, { expectedRevision: revision }, { by: "user" }));
+    const sessionId = "owner";
+    const at = new Date(Date.parse(paused.updatedAt) + 1).toISOString();
+    const turn = {
+      sessionId,
+      id: exchange(ledger, sessionId, "Go on after all. Friday, at most €50. Book it.", "Okay.", {
+        at,
+      }),
+    };
+    expire();
+    if (change === "edit")
+      ok(
+        store.update(
+          id,
+          { expectedRevision: paused.revision, goal: "Dinner on Friday", title: "Friday" },
+          { by: "kate", turn, sources: [] },
+        ),
+      );
+    else
+      store.recordReceipt(id, {
+        receiptId: "r1",
+        text: "Friday works",
+        sources: [{ kind: "whatsapp" }],
+      });
+    const current = store.read(id)!;
+    expect(current.isPaused).toBe(true);
+    expect(current.updatedAt > at).toBe(true);
+    const tool = new ObjectiveTool(
+      ledger,
+      { sessionId, lane: "work" },
+      () => turn,
+      () => false,
+    );
+    const friday = {
+      ...grant,
+      what: "Friday dinner with Ana",
+      spend: { max: 50, currency: "EUR" },
+    };
+    const result = await tool.invoke(
+      {
+        request: {
+          action: "allow_grant",
+          id,
+          expectedRevision: current.revision,
+          grant: friday,
+          next: { kind: "wake" },
+        },
+      },
+      [],
+      false,
+    );
+    expect(result).toMatchObject({ data: { ok: true } });
+    expect(store.grants.current(id)?.terms).toEqual(friday);
+    expect(store.read(id)?.pausedAt).toBeUndefined();
+  },
+);
+
 for (const mode of ["phone", "app", "mixed"] as const)
   test.each([2, 3])("withdrawal after %i owner turns stays last on " + mode, async (count) => {
     const { ledger, id, store, revision } = setup();
