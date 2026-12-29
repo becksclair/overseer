@@ -1117,7 +1117,7 @@ const STOP_CHOICE = {
   description: "Stop, abandon, or forget one or more of the listed jobs",
 };
 
-type DecisionsOptions = {
+export type DecisionsOptions = {
   owner?: UsageOwner;
   onUsage?: UsageObserver;
   apiKey: string;
@@ -1204,17 +1204,17 @@ async function decideWithConfidence(
   });
 }
 
-const objectOf = (properties: Record<string, unknown>) => ({
+export const objectOf = (properties: Record<string, unknown>) => ({
   type: "object",
   additionalProperties: false,
   required: Object.keys(properties),
   properties,
 });
 
-const oneOf = (values: readonly string[]) => ({ type: "string", enum: values });
+export const oneOf = (values: readonly string[]) => ({ type: "string", enum: values });
 
 /** What a model that reasons first answers about `input`. Throws unless the answer is whole. */
-async function answerInJson(
+export async function answerInJson(
   options: DecisionsOptions,
   {
     model,

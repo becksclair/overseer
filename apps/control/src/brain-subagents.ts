@@ -971,13 +971,12 @@ export class BrainSubagentCoordinator {
   #retryLookup(run: LookupRun) {
     if (this.#closed || !this.results.pendingLookups(run.agentId).length) return;
     const now = Date.now();
-    let delay = run.delayMs;
-    // A missed check can have less time left than the original wait. Split that time
-    // between recovery and the read. Only the first outage can shorten it below a second.
-    if (run.final && now + delay >= run.final) {
-      const first = run.due < run.deadline;
-      delay = Math.max(first ? 1 : 1000, Math.ceil((run.final - now) / 2));
-    }
+    const remaining = (run.final ?? run.deadline) - now;
+    const firstAfterWake = run.final && run.due < run.deadline;
+    const delay =
+      run.delayMs < remaining
+        ? run.delayMs
+        : Math.max(firstAfterWake ? 1 : 1000, Math.ceil(remaining / 2));
     this.results.defer(run.seq, { ...run, due: now + delay });
   }
 

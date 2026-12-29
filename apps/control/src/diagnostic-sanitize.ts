@@ -1,4 +1,5 @@
 import { CAMERA_LOG_HEADER } from "./camera-sessions.ts";
+import { type PassphraseFinder, replaceSpans, spokenWords } from "./passphrase-spellings.ts";
 
 /** Longest text kept from one field. A longer one is cut and its full length recorded. */
 export const FIELD_CHARS = 256 * 1024;
@@ -71,6 +72,10 @@ const runtimeSecrets = new Set<string>();
 /** Bounded, case-insensitive patterns for spoken passphrases so casing variants are also scrubbed. */
 const runtimePassphrases = new Map<string, RegExp>();
 const MAX_RUNTIME_PASSPHRASES = 32;
+/** By saved passphrase that was said, what finds it as the phone line does, in every spelling. */
+const passphraseFinders = new Map<string, PassphraseFinder>();
+/** The saved one, and the one it replaced. */
+const MAX_PASSPHRASE_FINDERS = 2;
 
 /** Register a resolved runtime secret so every subsequent `sanitize(...)` call scrubs it. */
 export function registerRuntimeSecret(secret: string): void {
@@ -93,10 +98,21 @@ export function registerRuntimePassphrase(secret: string): void {
   runtimePassphrases.set(key, new RegExp(escapeRegExp(trimmed), "giu"));
 }
 
+/** Scrubs a saved passphrase that was said with `find`, in place of what found it until now. */
+export function registerPassphraseFinder(passphrase: string, find: PassphraseFinder): void {
+  passphraseFinders.delete(passphrase);
+  passphraseFinders.set(passphrase, find);
+  if (passphraseFinders.size > MAX_PASSPHRASE_FINDERS)
+    passphraseFinders.delete(passphraseFinders.keys().next().value!);
+}
+
+export const hasPassphraseFinder = (passphrase: string) => passphraseFinders.has(passphrase);
+
 /** Clear registered runtime secrets (for tests and daemon shutdown). */
 export function clearRuntimeSecrets(): void {
   runtimeSecrets.clear();
   runtimePassphrases.clear();
+  passphraseFinders.clear();
 }
 
 /** The values of environment variables that hold a credential, which no shape can recognize. */
@@ -157,6 +173,11 @@ export function sanitize(
         .replace(encodedBytes, (found) => `[omitted data, ${found.length} characters]`)
         .replace(cameraSceneLog(), "[omitted camera log]");
     const uncut = safe;
+    let words: ReturnType<typeof spokenWords> | undefined;
+    const said = [...passphraseFinders.values()].flatMap((find) =>
+      find(uncut, () => (words ??= spokenWords(uncut))),
+    );
+    safe = replaceSpans(uncut, said, "[redacted]");
     for (const [shape, label] of credentialShapes) safe = safe.replace(shape, label);
     hides ||= safe !== uncut;
     if (hides) options.onHidden?.(path, false);

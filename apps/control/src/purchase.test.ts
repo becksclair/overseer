@@ -11,6 +11,7 @@ import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { askToBuy, askToBuyTool, CLICK_HANDED, codingTask, purchaseRule } from "./purchase.ts";
 import { controlPrompts } from "./prompts/index.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { type Call, type Card, codingLane, startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -385,6 +386,48 @@ describe("a helper with full access at the last page of a shop", () => {
     await isDone(work);
     expect(shop.orders).toBe(1);
     expect(answers.map(({ kind }) => kind)).toEqual(["approved", "approved"]);
+  });
+
+  test("is told of on a call as a possible repeat, and not that an earlier one still goes on", async () => {
+    const noted: string[] = [];
+    class Voice extends FakePhoneRealtime {
+      noteWatch({ brief }: { brief: string }) {
+        return !!noted.push(brief);
+      }
+    }
+    const { shop, work, mac, answers, askWith, start } = await shopping({
+      openAiRealtime: new Voice(),
+    });
+    const hasEnded = Promise.withResolvers<void>();
+    work.helpWith(async (tools, given) => {
+      if (given === "Alpha") await askWith(tools).finally(hasEnded.resolve);
+      else await hasEnded.promise.then(() => askWith(tools, { shop: "Els Tres Peixos" }));
+      return "Not bought";
+    });
+    const desk = await mac();
+    await openCall(work.runtime, "mac", desk.socket.epoch);
+    start(desk);
+    work.follow(
+      ["Alpha", "Beta"].map((message) => [
+        "spawn_agent",
+        { task_name: message, message, plugins: ["messenger"] },
+      ]),
+    );
+    const first = await desk.card();
+    desk.approve(first);
+    desk.approve(await desk.card(first), "deny");
+    await isDone(work);
+    expect(shop.orders).toBe(0);
+    expect(answers.map(({ kind }) => kind)).toEqual(["approved", "denied"]);
+    const waiting = noted.filter((brief) => brief.startsWith("Waiting"));
+    expect(waiting.map((brief) => brief.includes("Els Tres Peixos"))).toEqual([false, true]);
+    expect(waiting[1]).toContain(
+      "Nothing was ordered through this card. Only its buttons approve it, not a spoken yes.",
+    );
+    expect(waiting[1]).toContain(
+      "Earlier in this request they approved another purchase, so let them know that this one can be a repeat.",
+    );
+    expect(waiting[1]).not.toMatch(/under ?way|answered|went away/u);
   });
 
   test("gets no second approval for the same order when the page hangs", async () => {

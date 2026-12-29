@@ -27,6 +27,7 @@ import {
   createPromiseJudge,
   createDecisionsClassifier,
   createOpenTurnJudge,
+  createPassphraseSpeller,
   createScreenJudge,
   createJobJudge,
   createNarrationJudge,
@@ -1180,6 +1181,13 @@ async function startDaemon(
   const toolIntentJudge = createToolIntentJudge(decisions);
   const liveDecisions = { ...decisions, fetch: checks.wrap() };
   const classifier = createDecisionsClassifier(liveDecisions);
+  // Outside the diagnostics, as it is given the passphrase.
+  void phoneLinePassphrase.keepSpellings(createPassphraseSpeller(liveDecisions), {
+    signal: shutdown.signal,
+    onError: checks.report((error) =>
+      console.error("Spellings of the phone line passphrase", errorMessage(error)),
+    ),
+  });
   const judgeToolIntent =
     process.env.OVERSEER_TOOL_INTENT_DECISIONS === "1" ? toolIntentJudge : undefined;
   if (judgeToolIntent)

@@ -323,14 +323,23 @@ describe("once the request has its answer", () => {
   });
 });
 
-test("filing again after a message card does not repeat a read already answered", async () => {
+test.each([
+  { outcome: "answered", decision: "Ana comes on Friday", reference: "Ana's note" },
+  {
+    outcome: "unknown",
+    decision: "The note does not say when Ana comes",
+    uncertain: "Arrival day",
+  },
+  { outcome: "empty", decision: "There is no note from Ana" },
+  { outcome: "cancelled", decision: "No answer was requested" },
+])("a message card does not repeat a read that ended as $outcome", async (result) => {
   const c = await at({ jobAlertTiming: { seenWaitMs: 0, startDelayMs: 0 } });
   const { coordinator, ledger } = c.work;
   ledger.setOwnWriting(ledger.ownWriting().revision, false);
   onTestFinished(() => void setSystemTime());
   setSystemTime(Date.now());
   let reads = 0;
-  const answer = "Ana comes on Friday";
+  const cancelled = result.outcome === "cancelled";
   const progress = {
     outcome: "unknown",
     decision: "The notes are still loading",
@@ -345,11 +354,7 @@ test("filing again after a message card does not repeat a read already answered"
   c.work.helpWith(async (tools, given) => {
     if (!given.startsWith("Write ")) {
       reads++;
-      await tools.invoke(
-        "report_result",
-        { outcome: "answered", decision: answer, reference: "Ana's note" },
-        { toolCallId: "found", sources: [] },
-      );
+      await tools.invoke("report_result", result, { toolCallId: "found", sources: [] });
       return "Filed.";
     }
     await tools.invoke("report_result", progress, { toolCallId: "waiting", sources: [] });
@@ -377,15 +382,18 @@ test("filing again after a message card does not repeat a read already answered"
     await until(() => pending().length === 0);
     setSystemTime(Date.now() + 1);
   };
-  await wake();
-  const told = () => c.inbox().filter((item) => item.includes(answer));
-  await until(() => told().length > 0);
+  const told = () => c.inbox().filter((item) => item.includes(result.decision));
+  if (cancelled) await coordinator.stop(first!.agentId, (id) => id === MAC)!.done;
+  else {
+    await wake();
+    await until(() => told().length > 0);
+  }
   c.desk.approve(card);
   await until(() => ledger.subagents.get(first!.parent)?.status === "completed");
   if (pending().length) await wake();
   expect(c.sent()).toEqual(["send_message See you at eight"]);
-  expect(reads).toBe(1);
-  expect(told()).toHaveLength(1);
+  expect(reads).toBe(cancelled ? 0 : 1);
+  expect(told()).toHaveLength(cancelled ? 0 : 1);
   expect(
     coordinator.results
       .list(MAC, ledger.currentGenerations(MAC))
