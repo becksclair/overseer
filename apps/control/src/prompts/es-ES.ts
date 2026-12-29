@@ -463,6 +463,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   leftForCall: (note) => `Esto era para tu llamada y puede que no lo hayas oído:\n\n${note}`,
   toldWrong: (text) => `Esto te lo dije mal en la llamada. Es así:\n\n${text}`,
   earlierInWork: (text) => `Antes, en este mismo trabajo: ${text}`,
+  afterMessage: (words) => `Después de tu mensaje «${words}»:`,
   nothingMoreComes:
     "(Este trabajo ya ha terminado, así que la respuesta a eso no llegará por sí sola.)",
   endedSince:

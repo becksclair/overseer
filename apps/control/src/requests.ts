@@ -816,20 +816,24 @@ export class RequestStore {
   }
 
   /**
-   * What the workers of a task did for it: in its own `tasks`, which are itself and each message that
-   * was passed on to one of them since. What a worker in `lent` finds is told with the request that
-   * this task passed a message on to.
+   * What the workers of a task did for it: in its own `tasks`, which are itself and then each message
+   * that was passed on to one of them since, in that order. What a worker in `lent` finds is told
+   * with the request that this task passed a message on to.
    */
   jobOf(sessionId: string, taskId: string): { tasks: string[]; lent: string[] } {
     if (!hasList(this.database)) return { tasks: [taskId], lent: [] };
     const ids = entriesOf(this.database, { kind: "task", id: taskId, sessionId });
-    const messages = this.database.query<{ id: string }, [string]>(MESSAGES_OF("?1"));
+    const messages = this.database.query<{ id: string }, [string]>(
+      `${MESSAGES_OF("?1")} ORDER BY request_events.seq`,
+    );
     const lent = this.database.query<{ id: string }, [string]>(`
       SELECT DISTINCT ref_id AS id FROM request_events event
       WHERE request_id = ? AND type = 'work' AND ref_kind = 'helper' AND ${IS_ANOTHERS}
     `);
+    // A message can have several receipts: it steered the task as well, or went to two workers.
+    const given = ids.flatMap((id) => messages.all(id).map((message) => message.id));
     return {
-      tasks: [taskId, ...ids.flatMap((id) => messages.all(id).map((message) => message.id))],
+      tasks: [...new Set([taskId, ...given])],
       lent: ids.flatMap((id) => lent.all(id).map((worker) => worker.id)),
     };
   }

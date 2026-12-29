@@ -688,6 +688,12 @@ answer. The result then goes to the inbox as it was written.
 What the conversation does not show, such as a worker's report, is kept whole. If it is too long for one
 item, it goes on in the next, numbered in the title, and only the first one alerts.
 
+If the owner changed a request in the chat and a worker was given that message, what came of it stands
+below its words ("After your message “Only look at next week”:"), and what was there before stands above
+them. Whoever reads the end of the job gets these words too, with the lines that were written for each
+message. Only that reading finds out whether an earlier answer still holds. One that does not is kept in the inbox
+as read.
+
 The inbox shows all items about one request as one row (`InboxRows` in `inbox-rows.ts`), and the ledger
 keeps each of them. The newest one that is unread is on top, and it alone alerts a device. If the request
 left a reminder, a rule or a draft, the row begins with how that is now. What waits for the owner's answer

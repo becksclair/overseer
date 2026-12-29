@@ -1541,6 +1541,7 @@ export class BrainSubagentCoordinator {
             report.turn = turn.seq;
           return {
             id: answerId(result),
+            message: task === taskId ? undefined : task,
             // Closing a worker changes its record, but not what it had found.
             at: [filedAt, ...messages.map(({ settledAt }) => settledAt)].toSorted().at(-1)!,
             failed:

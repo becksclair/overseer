@@ -102,6 +102,8 @@ export type JobWorkers = {
   finished: ReadonlyArray<{
     /** Its `answerId`. */
     id: string;
+    /** The task of the message that changed the request, if the worker did this for that. */
+    message?: string;
     at: string;
     /** The parent can finish successfully even when this worker failed. */
     failed?: boolean;
@@ -154,6 +156,13 @@ type OneCall = { legs: ReadonlySet<string | undefined>; from: number };
 /** What a job saved. The call can have found that they heard it. */
 type Saved = SavedThing & { isHeard?: true };
 const isAnswer = ({ of, saved }: Part) => !of && !saved;
+/** What the owner wrote since to change a request or add to it, and the task of that message. */
+type Message = {
+  task: string;
+  words: string;
+  /** The same for a model, which some words are kept from. */
+  told: string;
+};
 /** As they came: what a worker brings after the answer is news to it, which was written without it. */
 const inOrder = (parts: readonly Part[]) => [
   ...parts.filter(({ isEarlier }) => isEarlier),
@@ -201,6 +210,30 @@ const talkOf = (
 const joined = (texts: readonly (string | false | undefined)[]) =>
   texts.filter(Boolean).join("\n\n");
 
+/**
+ * What came of a request, and then what came of each message that changed it, below the words of that
+ * message. An answer from before can be out of date by them.
+ */
+function byMessage(
+  parts: readonly Part[],
+  messages: readonly Message[],
+  textOf: (part: Part) => string,
+  above: (message: Message) => string,
+): string {
+  const known = new Set<string | undefined>(messages.map(({ task }) => task));
+  return joined([
+    ...parts.filter(({ of }) => !known.has(of?.message)).map(textOf),
+    ...messages.flatMap((message) => {
+      const own = parts.filter(({ of }) => of?.message === message.task);
+      return own.length ? [above(message), ...own.map(textOf)] : [];
+    }),
+  ]);
+}
+/** The same words for whoever writes to the owner. */
+const afterTheyWrote = ({ told }: Message) => `After they wrote ${JSON.stringify(told)}:`;
+const afterwards = ({ told }: Message) =>
+  `Afterwards they wrote about this, to change it or to add to it: ${JSON.stringify(told)}`;
+
 /** The words, their sources and what the owner heard can change before delivery.
  * Accepting the report changes toldAt without changing any of those facts. */
 const stateOf = (finished: JobWorkers["finished"]) =>
@@ -241,6 +274,8 @@ type JobAlertsOptions = {
   toldWrong: (sessionId: string, text: string) => string;
   /** Shows the owner what was not done before the job went on, beside its answer. */
   earlierInWork: (sessionId: string, text: string) => string;
+  /** Stands above what came of a message with which the owner changed the request. */
+  afterMessage: (sessionId: string, words: string) => string;
   /** Says of something that she was still at that the work on it has ended. */
   nothingMoreComes: (sessionId: string) => string;
   /** Follows what was saved while a card or a look of the job was open, once the work has ended. */
@@ -616,6 +651,12 @@ export class JobAlerts {
       readLate: async () => lateOf(await readGoodbyes()),
       onError: this.options.onError,
     };
+    const messages = this.#messagesTo(row);
+    /** What the words of these messages draw on, which stand with what came of them. */
+    const sourcesOfMessages = (results: readonly JobWorkers["finished"][number][]) =>
+      messages
+        .filter((message) => results.some((result) => result.message === message.task))
+        .map((message) => recordedSources(this.#database, sessionId, message.task));
     const callPlaced = ledger.phoneErrands
       .listErrands({ sessionId })
       .some(({ createdAt }) => createdAt >= since);
@@ -784,7 +825,7 @@ export class JobAlerts {
       isJudged && terminal.type === "TaskCompleted" && isReadable()
         ? this.#stillStanding(
             row,
-            { parts, open, saved: savedParts, isRunning: workers.running },
+            { parts, open, messages, saved: savedParts, isRunning: workers.running },
             call,
             commandId,
           )
@@ -804,6 +845,7 @@ export class JobAlerts {
         : new Set<Part>(),
     ]);
     if (isTooEarly()) return;
+    const afterMessage = ({ words }: Message) => this.options.afterMessage(sessionId, words);
     // The chat does not show these, so they stay in the inbox, among what was read.
     const setAside = open.filter((part) => part.of && standing.get(part) === "");
     open = open.filter((part) => standing.get(part) !== "");
@@ -825,11 +867,14 @@ export class JobAlerts {
       this.#save(
         this.#subject(row),
         "finished",
-        joined(setAside.map(({ text }) => text)),
+        byMessage(setAside, messages, ({ text }) => text, afterMessage),
         undefined,
         "read",
         toldThrough,
-        joinSources(setAside.map(({ of }) => of!.sources)),
+        joinSources([
+          ...setAside.map(({ of }) => of!.sources),
+          ...sourcesOfMessages(setAside.map(({ of }) => of!)),
+        ]),
       );
     const saved = openSaved.filter(holds);
     open = [
@@ -851,6 +896,7 @@ export class JobAlerts {
     const sources = joinSources([
       ...news.map((result) => result.sources),
       ...(isAnswerOpen || hasSaved ? [recordedSources(this.#database, sessionId, key)] : []),
+      ...sourcesOfMessages(news),
     ]);
     // What they believe by mistake comes first.
     const textOf = () => {
@@ -859,13 +905,15 @@ export class JobAlerts {
         ...shown
           .filter((part) => wrong.has(part))
           .map((part) => this.options.toldWrong(sessionId, wordsOf(part))),
-        ...shown
-          .filter((part) => !wrong.has(part))
-          .map((part) =>
+        byMessage(
+          shown.filter((part) => !wrong.has(part)),
+          messages,
+          (part) =>
             part.isEarlier
               ? this.options.earlierInWork(sessionId, wordsOf(part))
               : (part.shown ?? wordsOf(part)),
-          ),
+          afterMessage,
+        ),
       ]);
     };
     const save = (as?: "normal" | "read") => {
@@ -928,7 +976,12 @@ export class JobAlerts {
       about,
       status,
       outcome: joined([
-        ...news.map(({ text, report }) => report?.text ?? text),
+        byMessage(
+          news.map((of) => ({ text: of.report?.text ?? of.text, of })),
+          messages,
+          ({ text }) => text,
+          afterTheyWrote,
+        ),
         ...open.flatMap((part) => (part.saved ? [part.text] : [])),
         isAnswerOpen && wholeReply(joined([finished, answer]), forVoice),
       ]),
@@ -936,7 +989,8 @@ export class JobAlerts {
       ...(isOutcome && { approved: { isDone, mayHaveRead } }),
       // Read when it is told, because an answer in the chat can have settled some of it by then.
       get forCall() {
-        return joined([`${about}: ${joined(open.map(wordsOf))}`, stillOpen]);
+        const found = byMessage(open, messages, wordsOf, afterTheyWrote);
+        return joined([`${about}: ${found}`, stillOpen]);
       },
       ...(stillOpen && { stillOpen }),
       get heardBefore() {
@@ -974,12 +1028,20 @@ export class JobAlerts {
           open.some((part) => judged.has(part) && !isUnsure(part))),
       // Hearing a result leaves open a decision or the reason for a failure.
       ...(isDone && {
-        toldInChat: this.#chatCheck(row, about, () => open, last.at, terminalSequence, commandId, {
-          isOutcome,
-          onRead: (left) => {
-            open = open.filter((part) => left.includes(part));
+        toldInChat: this.#chatCheck(
+          row,
+          this.#requested(row).request,
+          () => open,
+          last.at,
+          terminalSequence,
+          commandId,
+          {
+            isOutcome,
+            onRead: (left) => {
+              open = open.filter((part) => left.includes(part));
+            },
           },
-        }),
+        ),
       }),
       forThread: () => {
         const known = this.options.knownReports?.(sessionId);
@@ -1078,11 +1140,13 @@ export class JobAlerts {
     {
       parts,
       open,
+      messages,
       saved,
       isRunning,
     }: {
       parts: readonly Part[];
       open: readonly Part[];
+      messages: readonly Message[];
       /** What the job did to their rules and reminders. */
       saved: readonly Part[];
       isRunning: boolean;
@@ -1099,6 +1163,13 @@ export class JobAlerts {
       .remindersNow?.(row.session_id, row.created_at, Object.keys(savedOf(row)))
       .filter(({ id }) => !saved.some((part) => part.saved && idOf(part.saved) === id));
     const records = [...saved, ...(others ?? [])].map(({ text }) => text);
+    // Where nothing came of any of them, no answer from before is out of date yet.
+    const changes = lines.some(({ part }) => part.of?.message !== undefined)
+      ? messages.map(({ task, told }) => ({
+          words: told,
+          lines: [...lines.keys()].filter((index) => lines[index]!.part.of?.message === task),
+        }))
+      : [];
     const isAnyOpen = lines.some(({ part }) => open.includes(part));
     if (!isAnyOpen || lines.length + records.length + call.length < 2) return left;
     const request = this.#request(row);
@@ -1106,7 +1177,13 @@ export class JobAlerts {
       () => !this.#isCleared(row),
       () =>
         this.options.entry?.lines(
-          { request, lines: lines.map(({ text }) => text.trim()), records, call },
+          {
+            request,
+            lines: lines.map(({ text }) => text.trim()),
+            ...(changes.length > 0 && { changes }),
+            records,
+            call,
+          },
           commandId,
         ),
       this.options.onError,
@@ -1157,7 +1234,7 @@ export class JobAlerts {
       async () =>
         this.options.entry?.toldWrong(
           {
-            request: this.#request(row),
+            request: this.#requested(row).request,
             parts: written.map(({ text }) => text),
             ...this.#courseOf(row, call, ids, await readGoodbyes()),
           },
@@ -1572,17 +1649,33 @@ export class JobAlerts {
   }
 
   /** The job in the owner's own words. */
-  #request({ session_id, task_id: taskId }: JobRow): string {
-    const { ledger } = this.options;
-    const job =
-      ledger.delegationForTask(session_id, taskId) ?? ledger.taskOutcome(session_id, taskId);
-    const dispatch = job && ledger.taskDispatchForCommand(job.commandId);
-    return dispatch?.instruction.trim() || "Your request";
+  #request({ session_id, task_id }: JobRow): string {
+    return this.#instruction(session_id, task_id) || "Your request";
   }
 
-  /** The same with the time when they asked, for a judge. */
+  #instruction(sessionId: string, taskId: string): string | undefined {
+    const { ledger } = this.options;
+    const job =
+      ledger.delegationForTask(sessionId, taskId) ?? ledger.taskOutcome(sessionId, taskId);
+    return job ? ledger.taskDispatchForCommand(job.commandId)?.instruction.trim() : undefined;
+  }
+
+  /** What they wrote about it since, oldest first. */
+  #messagesTo({ session_id: sessionId, task_id: key }: JobRow): Message[] {
+    return this.options.ledger.requests.jobOf(sessionId, key).tasks.flatMap((task) => {
+      const words = task !== key && this.#instruction(sessionId, task);
+      if (!words) return [];
+      const isHidden = isHiddenTask(this.#database, sessionId, task);
+      return [{ task, words, told: isHidden ? "(words that are kept from you)" : words }];
+    });
+  }
+
+  /** The same with these messages and the time when they asked, for a judge. */
   #requested(row: JobRow) {
-    return { request: this.#request(row), askedAt: this.options.localTime(row.created_at) };
+    return {
+      request: joined([this.#request(row), ...this.#messagesTo(row).map(afterwards)]),
+      askedAt: this.options.localTime(row.created_at),
+    };
   }
 
   /**

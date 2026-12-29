@@ -3,6 +3,7 @@
  * request, also when one helper was at both. On the real daemon runtime with scripted models.
  */
 import { expect, test } from "bun:test";
+import type { EntryJudges } from "@overseer/provider-openai";
 import type { PhoneInboxItem, PhoneInboxSnapshot } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
@@ -13,14 +14,16 @@ import { openAiCall } from "./runtime-fixture.ts";
 import type { ReminderDefinition } from "./reminders.ts";
 import { saveReminderTool } from "./voice-reminders.ts";
 import { PASSED_ON } from "./source-facts.ts";
+import { NO_GOODBYE } from "./spoken-conversation-fixture.ts";
 import { openRequestsIn, type Step } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
 /** A call on which every helper files the words that it is given. */
-async function onCall() {
+async function onCall(options: Parameters<typeof session>[0] = {}) {
   const all = await session({
     jobAlertTiming: { seenWaitMs: 1, reconnectWaitMs: 1, startDelayMs: 0 },
+    ...options,
   });
   // What nobody has told them goes to the inbox, and not into a message that she writes herself.
   all.ledger.setOwnWriting(all.ledger.ownWriting().revision, false);
@@ -132,28 +135,38 @@ const passesOn = (tool: { name: string } = changeRequestTool): Step => {
   };
 };
 
+/** A helper that files this and stays at work, so that its request is still open. */
+const filing = (decision: string, sources?: []) => {
+  const filed = Promise.withResolvers<void>();
+  const work: Parameters<Awaited<ReturnType<typeof session>>["work"]["helpWith"]>[0] = async (
+    tools,
+  ) => {
+    await tools.invoke(
+      "report_result",
+      { outcome: "answered", decision, reference: "The notes" },
+      { toolCallId: crypto.randomUUID(), sources },
+    );
+    filed.resolve();
+    return Promise.withResolvers<string>().promise;
+  };
+  return { work, filed: filed.promise };
+};
+
+const AFTER_CHANGE = "After your message “Only look at next week”:";
+
 test.each([
   ["breaks off", "The calendar is down", "A part of it failed. The calendar is down"],
   ["files nothing", "Next week is not in it", "Next week is not in it"],
 ])("a change that %s is told under its request, whose answer was known", async (how, end, told) => {
   const all = await onCall();
   await all.hangUp();
-  // It goes on after it filed that, so the request is still open when its answer has been written.
-  const filed = Promise.withResolvers<void>();
-  all.work.helpWith(async (tools) => {
-    await tools.invoke(
-      "report_result",
-      { outcome: "answered", decision: "Wednesday is free", reference: "The notes" },
-      { toolCallId: crypto.randomUUID() },
-    );
-    filed.resolve();
-    return Promise.withResolvers<string>().promise;
-  });
+  const { work, filed } = filing("Wednesday is free");
+  all.work.helpWith(work);
   await all.type("Which day is free?", [
     starts("Look for a day", 1_000),
     { says: "Wednesday is free, and I am still at the rest." },
   ]);
-  await filed.promise;
+  await filed;
   all.work.helpWith(async () => {
     if (how === "breaks off") throw new Error(end);
     return end;
@@ -165,7 +178,10 @@ test.each([
   });
   const about = items.filter(({ summary }) => summary.includes(end));
   expect(about.map(({ title }) => title)).toEqual(["Which day is free?"]);
-  expect(about[0]!.summary).toStartWith(told);
+  // Her answer from before it comes first.
+  expect(about[0]!.summary).toBe(
+    `Wednesday is free, and I am still at the rest.\n\n${AFTER_CHANGE}\n\n${told}`,
+  );
 });
 
 test("what it found for a change stands under the request that was changed", async () => {
@@ -183,30 +199,66 @@ test("what it found for a change stands under the request that was changed", asy
 
   const inbox = await all.inbox(3);
   expect(inbox).toEqual({
-    "Which day is free?": "Only look at next week\n\nI am still looking.",
+    "Which day is free?": `I am still looking.\n\n${AFTER_CHANGE}\n\nOnly look at next week`,
     "Only look at next week": "Passed on.",
     "Write to the vet.": "It is saved.",
   });
 });
 
+test.each([
+  ["both answers, in order and with the change between them", false],
+  ["only the new answer once somebody reads that the change left the old one behind", true],
+])("a request that was changed shows %s", async (_, isRead) => {
+  const [before, after] = ["Wednesday this week is free", "Tuesday next week is free"];
+  const given: Parameters<EntryJudges["lines"]>[0][] = [];
+  const all = await onCall({
+    judgeEntry: {
+      ...NO_GOODBYE,
+      lines: async (input) => {
+        given.push(input);
+        const old = isRead && input.changes ? input.lines.indexOf(before) : -1;
+        return { gone: old < 0 ? [] : [old], unfinished: [], polite: [] };
+      },
+    },
+  });
+  await all.hangUp();
+  const release = all.work.holdWorkers();
+  const [first, second] = [filing(before, []), filing(after, [])];
+  all.work.helpWith(first.work);
+  await all.type("Which day is free?", [starts("Look for a day", 1_000), { says: "I look." }]);
+  release();
+  await first.filed;
+  all.work.helpWith(async (tools, words, turn) => {
+    void second.work(tools, words, turn);
+    await second.filed;
+    return "filed";
+  });
+  await all.type("Only look at next week", [passesOn(), { says: "Passed on." }]);
+  await until(() => all.helpers()[0]!.status === "completed");
+
+  const row = await until(async () =>
+    (await all.rows()).find(({ summary }) => summary.includes(after)),
+  );
+  expect(row.title).toBe("Which day is free?");
+  const [shown, earlier] = row.summary.split("\n\n**");
+  if (isRead) {
+    expect(shown).toBe(["I look.", AFTER_CHANGE, after].join("\n\n"));
+    expect(earlier).toContain(before);
+  } else expect(shown).toBe([before, "I look.", AFTER_CHANGE, after].join("\n\n"));
+  const { lines, changes } = given.findLast((input) => input.changes)!;
+  expect(changes).toEqual([{ words: "Only look at next week", lines: [lines.indexOf(after)] }]);
+});
+
 test("what a request found before it was dropped alerts nobody and can still be looked up", async () => {
   const all = await onCall();
   await all.hangUp();
-  const filed = Promise.withResolvers<void>();
-  all.work.helpWith(async (tools) => {
-    await tools.invoke(
-      "report_result",
-      { outcome: "answered", decision: "Wednesday is free", reference: "The notes" },
-      { toolCallId: crypto.randomUUID() },
-    );
-    filed.resolve();
-    return Promise.withResolvers<string>().promise;
-  });
+  const { work, filed } = filing("Wednesday is free");
+  all.work.helpWith(work);
   await all.type("Which day is free?", [
     starts("Look for a day", 1_000),
     { says: "Wednesday is free, and I am still at the rest." },
   ]);
-  await filed.promise;
+  await filed;
   await all.type("Leave it", [passesOn(stopRequestTool), { says: "It is off." }]);
 
   await all.inbox(2);

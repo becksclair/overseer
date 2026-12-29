@@ -177,6 +177,8 @@ export interface ControlPrompts {
   readonly toldWrong: (text: string) => string;
   /** Shows the owner what a helper did not get done, beside the answer, which came later. */
   readonly earlierInWork: (text: string) => string;
+  /** Above what came of a message with which the owner changed a request. */
+  readonly afterMessage: (words: string) => string;
   /** Follows something in a result that was still going on when it was written. */
   readonly nothingMoreComes: string;
   /** Follows a result that was saved while a card or a look was open, once the work has ended. */
@@ -815,6 +817,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   leftForCall: (note) => `This was left for your call, and you may not have heard it:\n\n${note}`,
   toldWrong: (text) => `I got this wrong on the call. This is how it is:\n\n${text}`,
   earlierInWork: (text) => `Earlier in this work: ${text}`,
+  afterMessage: (words) => `After your message “${words}”:`,
   nothingMoreComes: "(This work has ended since, so no answer to that will follow by itself.)",
   endedSince:
     "(The work on this has ended since. If it speaks of a card or a check, that is no longer open.)",

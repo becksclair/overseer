@@ -1322,6 +1322,23 @@ describe("the list lasts", () => {
     },
   );
 
+  test("a job has each message once, in the order in which they were written", () => {
+    const { ask, help, requests, database } = world();
+    const task = ask({ id: "first" });
+    const { id } = requests.of(task)[0]!;
+    const [one, two] = [help("one", task), help("two", task)];
+    for (const message of ["zinnia", "aster"]) {
+      ask({ id: message });
+      // It steered the task, which still ran, and went to both of its helpers.
+      for (const to of [task, one, two])
+        noteReceipt(database, id, "change", { to, turn: `accepted:${message}` });
+    }
+    expect(requests.jobOf(SESSION, "task-first")).toEqual({
+      tasks: ["task-first", "task-zinnia", "task-aster"],
+      lent: [],
+    });
+  });
+
   test("a ledger that has no list yet still says which task a helper worked for", () => {
     const database = new Database(":memory:");
     const requests = new RequestStore(database);

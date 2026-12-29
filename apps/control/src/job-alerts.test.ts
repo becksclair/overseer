@@ -17,7 +17,7 @@ import { noteReceipt } from "./requests.ts";
 import type { SavedThing } from "./done-so-far.ts";
 import { Ledger } from "./ledger.ts";
 import { clockIn } from "./owner-clock.ts";
-import { recordSources } from "./source-labels.ts";
+import { recordedSources, recordSources } from "./source-labels.ts";
 import type {
   OperatorAction,
   OperatorContract,
@@ -27,6 +27,7 @@ import { type EndedWork, OwnPosts } from "./own-posts.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import type { ResultItem, SaidOnCall } from "./worker-results.ts";
 import { reset } from "./main-conversation-fixture.ts";
+import { on } from "./requests-fixture.ts";
 import { NO_GOODBYE } from "./spoken-conversation-fixture.ts";
 import { T3WatchNews } from "./t3-watch-news.ts";
 import type { WatchEventRecord } from "./watch-rules.ts";
@@ -700,6 +701,7 @@ function withWorkers(
     leftForCall: (_sessionId, note) => note,
     toldWrong: (_sessionId, text) => `Put right: ${text}`,
     earlierInWork: (_sessionId, text) => `Earlier: ${text}`,
+    afterMessage: (_sessionId, words) => `After ${words}:`,
     nothingMoreComes: () => "(Nothing more comes.)",
     endedSince: () => WORK_ENDED,
     savedNews: (_sessionId, saved) => {
@@ -1742,6 +1744,8 @@ async function afterCall({
   isRestarted = false,
   over,
   isCalledOff = false,
+  written = [],
+  isPrivate = false,
 }: {
   replies: string[];
   /** Said in this order, on the first call unless they name another connection. */
@@ -1792,6 +1796,8 @@ async function afterCall({
     wentOn?: boolean;
     wasAtHand?: boolean;
     isOwed?: boolean;
+    /** Which of the messages that they wrote since it was found for. */
+    for?: number;
   }[];
   /** After how many turns it was known what came of something that they had approved. */
   knownAfter?: number;
@@ -1801,6 +1807,10 @@ async function afterCall({
   isRestarted?: boolean;
   /** They dropped what they had asked for before all of it was there. */
   isCalledOff?: boolean;
+  /** What they typed since, which was passed on to a worker as a change. */
+  written?: string[];
+  /** The first of these messages drew on something that no model may read later. */
+  isPrivate?: boolean;
 }) {
   // None of the replies is only narration, so the result holds all of them.
   const job = await delegated(undefined, { judgeNarration: async () => false });
@@ -1909,18 +1919,24 @@ async function afterCall({
     .get()!;
   cameIn(answer.event_id, answeredAfter);
   for (const [index, { givenAfter }] of found.entries()) cameIn(`found-${index}`, givenAfter);
-  const finished = found.map(({ cameAfter = 0, wasAtHand, ...one }) => ({
+  const to = { kind: "task", id: taskId, sessionId: "voice-1" } as const;
+  const [request] = ledger.requests.of(to);
+  const messages = written.map((instruction, index) => {
+    const { id } = on(ledger, "voice-1").ask({ id: `message-${index}`, instruction });
+    const turn = `accepted:message-${index}`;
+    noteReceipt(ledger.database, request!.id, "change", { to: { kind: "helper", id: "h" }, turn });
+    return id;
+  });
+  if (isPrivate) recordSources(ledger.database, "voice-1", messages[0]!, "kept-out");
+  const finished = found.map(({ cameAfter = 0, wasAtHand, for: place, ...one }) => ({
     ...one,
     ...(wasAtHand && { toldAt: "2026" }),
+    ...(place !== undefined && { message: messages[place]! }),
     at: new Date(start + cameAfter * 1_000 + 500).toISOString(),
     sources: [],
   }));
   Object.assign(workers, { running: isRunning, onCard: isRunning, finished });
-  if (isCalledOff) {
-    const to = { kind: "task", id: taskId, sessionId: "voice-1" } as const;
-    const [request] = ledger.requests.of(to);
-    noteReceipt(ledger.database, request!.id, "stop", { to, turn: "" });
-  }
+  if (isCalledOff) noteReceipt(ledger.database, request!.id, "stop", { to, turn: "" });
   alerts.changed("voice-1");
   await until(() => (isRunning ? jobs(ledger).length > 0 : open(ledger) === 0));
   if (isWatchedLate)
@@ -1928,7 +1944,7 @@ async function afterCall({
       "UPDATE session_events SET created_at = '2025' WHERE event_type = 'UserTurnFinal'",
     );
   if (watched) await watchEnds(ledger, alerts, watched);
-  return { items: jobs(ledger), read, judged, asked };
+  return { items: jobs(ledger), read, judged, asked, ledger };
 }
 
 /** The news of a watched thread that she was given on the call which is over. */
@@ -1958,6 +1974,118 @@ async function watchEnds(ledger: Ledger, alerts: JobAlerts, outcome: string) {
   news.update();
   await until(() => !unread.length);
 }
+
+/** They typed something that changes the request, and a worker was given that. */
+describe("what came of a request that they changed in writing", () => {
+  const LOOKING = "I am still looking.";
+  const [THIS_WEEK, NEXT_WEEK] = ["Wednesday this week is free.", "Tuesday next week is free."];
+  const CHANGE = "Only look at next week";
+  const ADDED = "And who else comes?";
+  const changed = {
+    replies: [LOOKING],
+    turns: [],
+    written: [CHANGE, ADDED],
+    found: [
+      { text: THIS_WEEK, said: "no", cameAfter: 1 },
+      { text: "Nora comes.", said: "no", cameAfter: 2, for: 1 },
+      { text: NEXT_WEEK, said: "no", cameAfter: 3, for: 0 },
+    ],
+  } satisfies Parameters<typeof afterCall>[0];
+
+  test("stands below the words of each message, and what was there before comes first", async () => {
+    const { items, read } = await afterCall(changed);
+    expect(items).toMatchObject([
+      {
+        state: "unread",
+        summary: [
+          THIS_WEEK,
+          LOOKING,
+          `After ${CHANGE}:`,
+          NEXT_WEEK,
+          `After ${ADDED}:`,
+          "Nora comes.",
+        ].join("\n\n"),
+      },
+    ]);
+    // Whoever finds out what no longer holds is given these words, and what was written for them.
+    const { request, lines, changes } = read[0]!;
+    expect(request).not.toContain(CHANGE);
+    expect(
+      changes!.map(({ words, lines: places }) => [words, places.map((at) => lines[at])]),
+    ).toEqual([
+      [CHANGE, [NEXT_WEEK]],
+      [ADDED, ["Nora comes."]],
+    ]);
+  });
+
+  test("an answer that no longer holds is there to look up, and the new one alerts them", async () => {
+    const { items } = await afterCall({ ...changed, gone: [THIS_WEEK, LOOKING] });
+    expect(items).toHaveLength(2);
+    expect(items.find(({ state }) => state === "read")).toMatchObject({ summary: THIS_WEEK });
+    const left = items.find(({ state }) => state === "unread")!;
+    expect(left.summary).toStartWith(`After ${CHANGE}:\n\n${NEXT_WEEK}`);
+    expect(left.priority).toBe("high");
+
+    // One that a later message replaced keeps the words that it was the answer to.
+    const replaced = await afterCall({ ...changed, gone: [NEXT_WEEK] });
+    expect(replaced.items.find(({ state }) => state === "read")).toMatchObject({
+      summary: `After ${CHANGE}:\n\n${NEXT_WEEK}`,
+    });
+  });
+
+  test("no answer is measured by a message that nothing came of", async () => {
+    const { items, read } = await afterCall({ ...changed, found: changed.found.slice(0, 1) });
+    expect(items).toMatchObject([{ summary: `${THIS_WEEK}\n\n${LOOKING}` }]);
+    expect(read[0]).not.toHaveProperty("changes");
+  });
+
+  test("she is told which of it came of which message, and so is whoever reads the call", async () => {
+    const told: EndedWork[] = [];
+    const { judged } = await afterCall({
+      ...changed,
+      turns: [["assistant", "Wednesday is free."]],
+      tell: (work) => {
+        told.push(work);
+        work.settle("told");
+      },
+    });
+    const said = [
+      THIS_WEEK,
+      `After they wrote "${CHANGE}":`,
+      NEXT_WEEK,
+      `After they wrote "${ADDED}":`,
+      "Nora comes.",
+    ];
+    expect(told[0]!.outcome).toStartWith(said.join("\n\n"));
+    expect(told[0]!.forCall).toContain(said.slice(1).join("\n\n"));
+    expect(judged[0]!.request).toEndWith(
+      [CHANGE, ADDED]
+        .map(
+          (words) => `Afterwards they wrote about this, to change it or to add to it: "${words}"`,
+        )
+        .join("\n\n"),
+    );
+  });
+
+  test("they see their own words above it, also those that are kept from her", async () => {
+    const told: EndedWork[] = [];
+    const { items, read, ledger } = await afterCall({
+      ...changed,
+      isPrivate: true,
+      tell: (work) => {
+        told.push(work);
+        work.settle("alert");
+      },
+    });
+    expect(items[0]!.summary).toContain(`After ${CHANGE}:\n\n${NEXT_WEEK}`);
+    // So no device gets it that may not have them.
+    expect(recordedSources(ledger.database, "voice-1", items[0]!.dedupeKey)).toBe("kept-out");
+    expect(told[0]!.outcome).toContain(
+      `After they wrote "(words that are kept from you)":\n\n${NEXT_WEEK}`,
+    );
+    expect(JSON.stringify([read, told[0]!.outcome, told[0]!.forCall])).not.toContain(CHANGE);
+  });
+});
 
 const isNoraHeard = (part: string, said: string) => part === NORA && said.includes("Nora says");
 

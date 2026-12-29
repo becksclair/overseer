@@ -59,6 +59,7 @@ export function on(ledger: Ledger, session = SESSION) {
     queued = true,
     sessionId = session,
     taskId = `task-${id}`,
+    instruction = "Look it up",
   }: {
     id?: string;
     taskId?: string;
@@ -67,6 +68,7 @@ export function on(ledger: Ledger, session = SESSION) {
     repeats?: string;
     queued?: boolean;
     sessionId?: string;
+    instruction?: string;
   } = {}): Work {
     const isSpoken = heard !== undefined;
     ledger.commitCommand(
@@ -83,7 +85,7 @@ export function on(ledger: Ledger, session = SESSION) {
         createdAt: new Date().toISOString(),
         type: "TaskSteer",
         payload: {
-          instruction: "Look it up",
+          instruction,
           ...(isCallers && { includeTranscriptTail: false }),
           ...(repeats && { repeats }),
         },
