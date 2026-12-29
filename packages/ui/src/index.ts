@@ -157,6 +157,7 @@ export {
   type PhoneInboxProps,
   type PhoneInboxTarget,
 } from "./phone-inbox.tsx";
+export { ON_ITS_WAY } from "./prompt-cards.tsx";
 export { showOutsideCalls } from "./outside-calls.ts";
 export {
   describePhoneDecisionUrgency,

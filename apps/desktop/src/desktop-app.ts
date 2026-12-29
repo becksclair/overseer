@@ -94,6 +94,7 @@ import type {
   OwningClientSession,
 } from "@overseer/protocol";
 import {
+  ON_ITS_WAY,
   ArrowDown,
   ArrowUp,
   Square,
@@ -326,6 +327,7 @@ function showOwnCard<Card extends { state: string }>(
   const isTold = !!own && card?.state === "resolved" && ownerCards.tells(own.cardId);
   place.show(isTold ? null : card);
   attention.check();
+  phoneInbox.questionsChanged();
   if (card && !isTold) setChatDrawer(true);
   reportDesktopIdleState();
 }
@@ -682,8 +684,17 @@ const phoneInbox = mountPhoneInbox(element("#phone-inbox-root"), desktopPhoneInb
   waitingQuestion(cardId) {
     const own = pendingQuestion;
     if (own?.questionId !== cardId) return ownerCards.question(cardId);
-    return { key: cardId, question: own, answer: (answers) => respondToQuestion(own, answers) };
+    return {
+      key: cardId,
+      question: own,
+      notice: ownerCards.notice(),
+      answer: (answers) => respondToQuestion(own, answers),
+    };
   },
+  decisionOf: ownerCards.decisionOf,
+  waitingCards: cardsInView,
+  showCard: showWaitingCard,
+  onUntold: showError,
   onSnapshot: showOutsideCalls(
     // Every device's part of the conversation is in this chat.
     () => true,
@@ -744,6 +755,7 @@ let lastUserActivityPokeAt = 0;
 const isQuestionKept = () =>
   !!pendingQuestion &&
   isParkedQuestionId(pendingQuestion.questionId) &&
+  !phoneInbox.hasBegun(pendingQuestion.questionId) &&
   [...new FormData(questionForm).values()].every((value) => value === "");
 function currentDesktopIdleSnapshot(): DesktopIdleSnapshot {
   const panelOpen = Boolean(document.documentElement.dataset.panel);
@@ -5125,6 +5137,7 @@ async function answerQuestion() {
 }
 
 async function respondToQuestion(pending: PendingQuestion, answers: string[][]) {
+  if (questionSubmitting) throw new Error(ON_ITS_WAY);
   questionSubmitting = true;
   questionSubmit.disabled = true;
   reportDesktopIdleState();
@@ -5139,10 +5152,12 @@ async function respondToQuestion(pending: PendingQuestion, answers: string[][]) 
       pendingQuestion.taskId === pending.taskId
     ) {
       pendingQuestion = undefined;
+      renderQuestion();
     }
   } finally {
     questionSubmitting = false;
-    renderQuestion();
+    // What they entered stays if it was not taken.
+    questionSubmit.disabled = false;
     reportDesktopIdleState();
   }
 }

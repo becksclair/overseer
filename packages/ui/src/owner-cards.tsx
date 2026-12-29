@@ -16,7 +16,12 @@ import { placeOf } from "./chat/conversation.ts";
 import { DraftCard } from "./draft-card.tsx";
 import type { ObjectiveLinksSource } from "./objectives-api.ts";
 import { ObjectiveLinks } from "./objectives.tsx";
-import { PromptApprovalCard, QuestionCard, type WaitingQuestion } from "./prompt-cards.tsx";
+import {
+  ON_ITS_WAY,
+  PromptApprovalCard,
+  QuestionCard,
+  type WaitingQuestion,
+} from "./prompt-cards.tsx";
 import { ReminderCreateCard } from "./reminder-create-card.tsx";
 
 type AnswerType = "ApprovalRespond" | "DraftRespond" | "DraftEdit" | "QuestionRespond";
@@ -223,6 +228,11 @@ export function mountOwnerCards(
   const answer: AnswerCard = async (card, type, payload) => {
     // The card says so above, until there is a connection.
     if (isAway) throw new Error("");
+    // The question can be on the screen in the inbox as well.
+    const isAnswering = ({ message }: { message: ConversationAnswer }) =>
+      message.command.type === "QuestionRespond" &&
+      message.command.payload.questionId === card.cardId;
+    if ([...awaited.values()].some(isAnswering)) throw new Error(ON_ITS_WAY);
     const commandId = crypto.randomUUID();
     const command = parseCommandEnvelope({
       protocolVersion: 1,
@@ -415,8 +425,16 @@ export function mountOwnerCards(
         key: `${cardId} ${opening}`,
         question: card.card,
         notice: isAway ? AWAY : undefined,
-        answer: (answers) => answerQuestion(answerIn(cardId, opening), card, answers),
+        // The inbox says itself what went wrong.
+        answer: (answers) => answerQuestion(answer, card, answers),
       };
+    },
+    /** Why nothing can be answered right now. */
+    notice: () => (isAway ? AWAY : undefined),
+    /** What was decided about a card that was on the screen, and where. */
+    decisionOf(cardId: string): string | undefined {
+      const decision = closed.get(cardId)?.decision;
+      return decision && decisionText(decision, isHere(decision));
     },
     /** Puts a card first, also once it comes. Returns whether it is on the screen. */
     focus(cardId: string): boolean {

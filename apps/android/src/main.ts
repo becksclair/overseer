@@ -154,6 +154,7 @@ import {
   type NativeMediaStats,
 } from "./native-openai-media.ts";
 import {
+  ON_ITS_WAY,
   callCostReceipt,
   dismissCallReceipt,
   publishUsageCall,
@@ -659,9 +660,14 @@ phoneInboxHost = createAndroidPhoneInboxHost({
         return {
           key: cardId,
           question: own.payload,
+          notice: ownerCards.notice(),
           answer: (answers) => respondToQuestion(own, answers),
         };
       },
+      decisionOf: (cardId) => ownerCards.decisionOf(cardId),
+      waitingCards,
+      showCard: showWaitingCard,
+      onUntold: showError,
       onSnapshot: showOutsideCalls(
         // Every device's part of the conversation is in this chat.
         () => true,
@@ -1323,7 +1329,7 @@ const seenReporter = createSeenReporter({
 });
 const attention = createAttentionReporter({
   isHere: () => document.visibilityState === "visible",
-  cards: () => (isChatInView() ? [...ownCards(), ...ownerCards.shown().cards] : []),
+  cards: () => (isChatInView() ? waitingCards() : []),
   send: sendControl,
 });
 const sceneActivity = deviceSceneActivity(() => ({
@@ -1979,6 +1985,7 @@ function receiveActionApproval(raw: unknown) {
   const isTold = card?.state === "resolved" && ownerCards.tells(card.approvalId);
   actionApprovalCard.show(isTold ? null : card);
   attention.check();
+  phoneInbox?.questionsChanged();
   if (card && !isTold) chatDrawerController.reveal();
 }
 
@@ -2032,6 +2039,7 @@ function receiveDraftCard(raw: unknown) {
   const isTold = draft?.state === "resolved" && ownerCards.tells(draft.draftId);
   draftCard.show(isTold ? null : draft);
   attention.check();
+  phoneInbox?.questionsChanged();
   if (draft && !isTold) chatDrawerController.reveal();
 }
 
@@ -2044,6 +2052,8 @@ const ownCards = () =>
     pendingQuestion?.payload.questionId,
     pendingApproval?.approvalId,
   ].filter((cardId) => cardId !== undefined);
+/** All that waits for the owner on this screen. */
+const waitingCards = () => [...ownCards(), ...ownerCards.shown().cards];
 function showsOwn(card: OwnCard & { kind: keyof typeof ownWaiting }) {
   ownWaiting[card.kind] = card.cardId;
   ownerCards.own(card);
@@ -4069,9 +4079,16 @@ questionForm.addEventListener("submit", (event) => {
   }
   void respondToQuestion(pending, answers).catch(showError);
 });
+let isAnswering = false;
 async function respondToQuestion(pending: PendingQuestion, answers: string[][]) {
+  if (isAnswering) throw new Error(ON_ITS_WAY);
+  isAnswering = true;
   const { questionId } = pending.payload;
-  await sendCommand("QuestionRespond", { questionId, answers }, pending.taskId);
+  try {
+    await sendCommand("QuestionRespond", { questionId, answers }, pending.taskId);
+  } finally {
+    isAnswering = false;
+  }
   if (pendingQuestion === pending) showPendingPrompt(null);
 }
 function confirmForget() {

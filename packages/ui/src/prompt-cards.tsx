@@ -11,6 +11,19 @@ export type WaitingQuestion = {
   notice?: string | undefined;
   answer: (answers: string[][]) => Promise<void>;
 };
+/** What the owner has entered in a question, and how sending it goes. */
+export type QuestionForm = {
+  picked: readonly (readonly string[])[];
+  typed: readonly string[];
+  isBusy: boolean;
+  error: string;
+};
+export const EMPTY_FORM: QuestionForm = { picked: [], typed: [], isBusy: false, error: "" };
+/** The same question may be on the screen twice. */
+export const ON_ITS_WAY = "An answer to this is on its way already.";
+const NOT_SENT = "The answer could not be sent.";
+export const whyNotSent = (failure: unknown) =>
+  failure instanceof Error ? failure.message : NOT_SENT;
 
 type CardOf<K extends ConversationCard["kind"]> = Extract<ConversationCard, { kind: K }>["card"];
 
@@ -86,22 +99,30 @@ export function QuestionCard({
   question: { prompt, questions },
   answer,
   decided,
-  inEntry = false,
+  kept,
 }: Pick<WaitingQuestion, "question" | "answer"> & {
-  /** It is a part of an inbox entry, which has a heading and a frame of its own. */
-  inEntry?: boolean;
+  /**
+   * It is a part of an inbox entry, which has a heading and a frame of its own. The inbox keeps the
+   * form, as the entry can go away and come back.
+   */
+  kept?: { form: QuestionForm; change: (next: Partial<QuestionForm>) => void } | undefined;
   /** What was decided elsewhere. It takes the place of the button. */
-  decided?: string;
+  decided?: string | undefined;
 }) {
-  const [picked, setPicked] = useState<readonly (readonly string[])[]>([]);
-  const [typed, setTyped] = useState<readonly string[]>([]);
-  const { busy, error, run } = useAnswer("The answer could not be sent.");
+  const [ownForm, setOwnForm] = useState(EMPTY_FORM);
+  const own = useAnswer(NOT_SENT);
+  const inEntry = kept !== undefined;
+  const { picked, typed } = kept?.form ?? ownForm;
+  const { isBusy: busy, error } = kept?.form ?? { isBusy: own.busy, error: own.error };
+  const change =
+    kept?.change ??
+    ((next: Partial<QuestionForm>) => setOwnForm((before) => ({ ...before, ...next })));
   const Heading = inEntry ? "h4" : "h2";
   const name = useId();
 
   const answers = questions.map((_, index) => {
-    const own = typed[index]?.trim();
-    return [...(picked[index] ?? []), ...(own ? [own] : [])];
+    const words = typed[index]?.trim();
+    return [...(picked[index] ?? []), ...(words ? [words] : [])];
   });
   const isComplete = answers.every((given) => given.length);
   const replace = <T,>(all: readonly T[], index: number, value: T) =>
@@ -117,11 +138,13 @@ export function QuestionCard({
       <form
         onSubmit={(event) => {
           event.preventDefault();
-          if (isComplete) void run(() => answer(answers));
+          if (!isComplete) return;
+          if (kept) void answer(answers);
+          else void own.run(() => answer(answers));
         }}
       >
         {questions.map(({ header, question, options, multiple, custom }, index) => {
-          const own = picked[index] ?? [];
+          const chosen = picked[index] ?? [];
           return (
             <fieldset key={index} aria-label={question} disabled={busy || decided !== undefined}>
               {/* A single question often is the prompt. */}
@@ -134,14 +157,18 @@ export function QuestionCard({
                   <input
                     type={multiple ? "checkbox" : "radio"}
                     name={`${name}-${index}`}
-                    checked={own.includes(label)}
+                    checked={chosen.includes(label)}
                     onChange={({ target }) => {
-                      const others = multiple ? own.filter((other) => other !== label) : [];
-                      setPicked(
-                        replace(picked, index, target.checked ? [...others, label] : others),
-                      );
-                      // One answer is wanted, so an option takes the place of the words.
-                      if (!multiple) setTyped(replace(typed, index, ""));
+                      const others = multiple ? chosen.filter((other) => other !== label) : [];
+                      change({
+                        picked: replace(
+                          picked,
+                          index,
+                          target.checked ? [...others, label] : others,
+                        ),
+                        // One answer is wanted, so an option takes the place of the words.
+                        ...(!multiple && { typed: replace(typed, index, "") }),
+                      });
                     }}
                   />
                   <span dir="auto">
@@ -159,8 +186,10 @@ export function QuestionCard({
                   placeholder={options.length ? "Other answer" : "Your answer"}
                   value={typed[index] ?? ""}
                   onChange={({ target }) => {
-                    setTyped(replace(typed, index, target.value));
-                    if (!multiple && target.value) setPicked(replace(picked, index, []));
+                    change({
+                      typed: replace(typed, index, target.value),
+                      ...(!multiple && target.value && { picked: replace(picked, index, []) }),
+                    });
                   }}
                 />
               )}

@@ -438,7 +438,13 @@ test("a question can be answered in the inbox, by what the card itself does", as
   const asked = it.cards.question("which-lamp")!;
   expect(asked).toMatchObject({ question: question.card, notice: undefined });
 
+  expect(it.cards.decisionOf("which-lamp")).toBeUndefined();
+
   const answered = asked.answer([["Steel"]]);
+  // The card in the chat has the same question.
+  const again = it.cards.question("which-lamp")!.answer([["Brass"]]);
+  expect(again).rejects.toThrow("on its way");
+  expect(it.sent).toHaveLength(1);
   const { command } = it.sent[0]!;
   expect(command).toMatchObject({
     type: "QuestionRespond",
@@ -452,6 +458,7 @@ test("a question can be answered in the inbox, by what the card itself does", as
   it.snapshot([], [decision(question, "answered", mac)]);
   expect(it.cards.question("which-lamp")).toBeUndefined();
   expect(it.html()).toContain("Answered.");
+  expect(it.cards.decisionOf("which-lamp")).toBe("Answered.");
 
   // It was not taken after all, so there is a new form for it.
   it.snapshot([question]);

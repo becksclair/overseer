@@ -134,8 +134,8 @@
 }
 
 /* A tall card reaches the plan and inbox buttons above it, which must not cover what is approved. It
-   must not cover the inbox either while they can answer a question there. */
-.chat-drawer:has(.action-approval-card):not(:has(.phone-inbox-drawer .question-card))
+   must not cover the open inbox either, which says itself that something waits behind it. */
+.chat-drawer:has(.action-approval-card):not(:has(.phone-inbox-drawer))
   .chat-drawer__content
   > :is(.composer, .task-form) {
   z-index: 27;
