@@ -444,9 +444,11 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     or probably told, if they would miss it (`missed` of at least a half) and it was not brought up
     before. She reads that they may not have heard it, ahead of others that are surely open. One that
     is surely open is hers to say then also if she passed it over when it was brought up. It is hers
-    to say at a goodbye once. Whether they leave is also asked in the pause that ends each of their
-    turns while anything is open or can still come, such as the result of running work, and changes
-    nothing if they stay: what was held back is hers to add to her next reply. Somebody who asks for
+    to say at a goodbye once. Whether they leave is asked in the pause that ends each of their turns,
+    also if nothing is open, since news can come at any time after it. It changes nothing if they
+    stay: what was held back is hers to add to her next reply. Her replies never wait for the answer.
+    Words that may be dictated while Computer Use is on are not read for it: the router judges there
+    whether they want to hang up. Somebody who asks for
     something and wants to go once they have heard it is not leaving yet. Thanks and a goodbye sound as if they needed nothing more. So these words
     either surely settle a result or count for nothing. The cue goes out with the verdict, since her
     goodbye follows at once, or as soon as their voice has stopped if the verdict was faster. If she
@@ -458,6 +460,14 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     an older one, and she says nothing of how running work stands, though she may still hum. A
     question that holds up the work, a card that waits for their tap and what she took on herself are
     still told. So is the result that the end of the call itself waits for.
+  - News that nobody asked for on the call is held back in the same way. An update that she is to say
+    in a pause (`enqueueIdleNudge`) is refused, as in standby, so it is the app's from the start. One
+    that waited for a pause already is reported with `onDropped`, not `onSent`, once the call has been
+    quiet, and she says it only if they stay and its `content` still has words. It also waits for a
+    reading that is still under way. A silent update (`noteWatch`) stays `waiting` for `reachOf`,
+    and goes out as they speak again. What Overseer enforces (`standing`) goes out as ever. If nobody
+    can read their words, all of this is as if they had said no goodbye. A goodbye outlasts a dropped
+    connection.
   - While other work runs, she gets a cue after a pause: a sound first, and later how the work stands.
     That names the workers that still run for the request, because she can have read that another one
     found nothing. One that filed its result or waits on a card is left out. Names she may not have,
