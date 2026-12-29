@@ -2129,7 +2129,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   // Isolated test doubles have no phone to watch.
   const phoneLineWatch =
     phoneLineControl instanceof PhoneLineControlBridge
-      ? new PhoneLineWatch(phoneLineControl, ledger.phoneErrands)
+      ? new PhoneLineWatch(ledger.database, phoneLineControl, ledger.phoneErrands)
       : undefined;
   const routineOwner =
     options.routineOwner ?? (options.objectiveRunner ? currentOwner() : undefined);

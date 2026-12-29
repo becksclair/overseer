@@ -18,14 +18,26 @@ afterEach(async () => {
   clock[Symbol.dispose]();
 });
 
+/** What the phone says of itself each time it connects. */
+const state = (hasDialerRole = true) => ({
+  callId: null,
+  state: "idle",
+  direction: null,
+  callerNumber: null,
+  hasDialerRole,
+  usbHeadsetConnected: false,
+  timestamp: new Date().toISOString(),
+});
+
 function start(ledger = new Ledger(":memory:")) {
   const bridge = new PhoneLineControlBridge({ authorizedDeviceId: LINE, keepaliveIntervalMs: 0 });
-  const watch = new PhoneLineWatch(bridge, ledger.phoneErrands);
+  const watch = new PhoneLineWatch(ledger.database, bridge, ledger.phoneErrands);
   cleanups.push(() => (watch.close(), bridge.close()));
   /** Connects the phone. What it returns takes it away again. */
-  const connect = () => {
+  const connect = (hasDialerRole = true) => {
     const phone = new AbortController();
     bridge.openCommandStream(LINE, phone.signal);
+    bridge.recordCallState(state(hasDialerRole), LINE);
     return () => phone.abort();
   };
   const items = () => ledger.phoneErrands.getInboxSnapshot().items;
@@ -70,6 +82,7 @@ describe("the owner and the phone line", () => {
 
   test("hear that it is back also after a restart and after removing the message", () => {
     const before = start();
+    before.connect()();
     pass(STAYS_DOWN_MS + 1_000);
     expect(before.titles()).toEqual(["Phone line down"]);
     before.watch.close();
@@ -84,29 +97,54 @@ describe("the owner and the phone line", () => {
     expect(after.titles()).toEqual(["Phone line back"]);
   });
 
-  test("hear nothing of a phone that is not the line, or that takes no calls", () => {
-    const { bridge, connect, titles } = start();
-    connect()();
-    bridge.recordCallState(
-      {
-        callId: null,
-        state: "idle",
-        direction: null,
-        callerNumber: null,
-        hasDialerRole: false,
-        usbHeadsetConnected: false,
-        timestamp: new Date().toISOString(),
-      },
-      LINE,
-    );
-    pass(STAYS_DOWN_MS + 1_000);
-    expect(titles()).toEqual([]);
-
+  test("hear nothing of a phone that is not the line", () => {
+    const { bridge, titles } = start();
     bridge.setAuthorizedDeviceId(null);
     bridge.configureDevices({ outboundCompanionDeviceId: "companion" });
+    bridge.recordCallState(state(), "companion");
     bridge.openCommandStream("companion").body?.cancel();
     pass(STAYS_DOWN_MS + 1_000);
     expect(titles()).toEqual([]);
+  });
+
+  test("hear nothing of a line without the phone app, also after a restart", () => {
+    const before = start();
+    before.connect(false)();
+    pass(STAYS_DOWN_MS + 1_000);
+    expect(before.titles()).toEqual([]);
+    before.watch.close();
+
+    // The phone does not come back by itself, so this daemon has heard nothing of it.
+    const after = start(before.ledger);
+    pass(STAYS_DOWN_MS + 1_000);
+    expect(after.titles()).toEqual([]);
+
+    // The owner has made Overseer the phone app since.
+    after.connect()();
+    after.watch.close();
+    const last = start(before.ledger);
+    pass(STAYS_DOWN_MS + 1_000);
+    expect(last.titles()).toEqual(["Phone line down"]);
+  });
+
+  test("hear only of the phone that is away while another one places the calls", async () => {
+    const { bridge, connect, items } = start();
+    bridge.configureDevices({ outboundCompanionDeviceId: "companion" });
+    connect()();
+    pass(STAYS_DOWN_MS + 1_000);
+
+    bridge.openCommandStream("companion");
+    let isSent = false;
+    const call = bridge.placeCall("+34900111222", { onSent: () => (isSent = true) });
+    expect(isSent).toBe(true);
+    bridge.disconnectDevice("companion");
+    await expect(call).rejects.toThrow();
+    expect(items()).toMatchObject([
+      {
+        title: "Phone line down",
+        summary: expect.stringContaining("can neither take nor place calls on it."),
+      },
+    ]);
   });
 
   test("notice a phone that keeps its connection open and says nothing", async () => {
@@ -120,9 +158,10 @@ describe("the owner and the phone line", () => {
     cleanups.push(async () => (await service.close(), bridge.close(), ledger.close()));
     const phone = await fetch(`http://127.0.0.1:${service.port}/v1/phone-line/commands/stream`);
     cleanups.push(() => phone.body?.cancel().catch(() => {}));
+    bridge.recordCallState(state(), LINE);
     const connected = async () => {
-      const state = await fetch(`http://127.0.0.1:${service.port}/v1/phone-line/call-state`);
-      return ((await state.json()) as { connected: boolean }).connected;
+      const response = await fetch(`http://127.0.0.1:${service.port}/v1/phone-line/call-state`);
+      return ((await response.json()) as { connected: boolean }).connected;
     };
 
     pass(39_000);

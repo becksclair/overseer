@@ -1,3 +1,4 @@
+import type { Database } from "bun:sqlite";
 import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS } from "@overseer/protocol";
 import type { PhoneErrandStore } from "./phone-errand-store.ts";
 import type { PhoneLineControlBridge } from "./phone-line-control.ts";
@@ -13,19 +14,29 @@ export class PhoneLineWatch {
   /** The owner knows that the line is down, also after they removed the message. */
   #isTold = false;
   #timer?: ReturnType<typeof setTimeout>;
-  readonly #stop: () => void;
+  readonly #stops: ReadonlyArray<() => void>;
 
   constructor(
+    private readonly database: Database,
     private readonly bridge: PhoneLineControlBridge,
     private readonly store: PhoneErrandStore,
   ) {
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS phone_line_phones (
+        device_id TEXT PRIMARY KEY,
+        has_dialer_role INTEGER NOT NULL CHECK (has_dialer_role IN (0, 1))
+      ) STRICT;
+    `);
     this.#line = bridge.fullLineDeviceId();
-    this.#stop = bridge.onReachChange(() => this.#look());
+    this.#stops = [
+      bridge.onReachChange(() => this.#look()),
+      bridge.onCallStateChange(() => this.#rememberRole()),
+    ];
     this.#look();
   }
 
   close(): void {
-    this.#stop();
+    for (const stop of this.#stops) stop();
     clearTimeout(this.#timer);
   }
 
@@ -42,7 +53,7 @@ export class PhoneLineWatch {
         this.#say(
           BACK,
           "Phone line back",
-          "The phone can be reached again. Your assistant takes and places calls as before.",
+          "The phone with your phone line can be reached again.",
           "The phone line is back.",
         );
       return;
@@ -54,15 +65,34 @@ export class PhoneLineWatch {
 
   #tell(line: string) {
     this.#timer = undefined;
-    // Overseer is not the phone app there, so the phone does not stay connected and takes no calls.
-    if (this.bridge.currentCallState(line)?.hasDialerRole === false) return;
+    // Only a phone with Overseer as its phone app stays connected and takes calls.
+    if (!this.#hadRole(line)) return;
     this.#isTold = true;
     this.store.reportDeviceHealth({ key: BACK, alert: null });
     this.#say(
       DOWN,
       "Phone line down",
-      "The phone cannot be reached, so your assistant takes and places no calls. Check that the phone is on and online, and open Overseer on it.",
+      "The phone with your phone line cannot be reached, so your assistant can neither take nor place calls on it. Check that it is on and online, and open Overseer on it.",
     );
+  }
+
+  /** What the phone last said, also to the daemon before a restart. Unknown until it says it. */
+  #hadRole(line: string): boolean | undefined {
+    const row = this.database
+      .query<{ role: number }, [string]>(
+        "SELECT has_dialer_role AS role FROM phone_line_phones WHERE device_id = ?",
+      )
+      .get(line);
+    return row ? row.role === 1 : undefined;
+  }
+
+  #rememberRole() {
+    const line = this.bridge.fullLineDeviceId();
+    const hasRole = line ? this.bridge.currentCallState(line)?.hasDialerRole : undefined;
+    if (!line || hasRole === undefined || hasRole === this.#hadRole(line)) return;
+    this.database
+      .query("INSERT OR REPLACE INTO phone_line_phones(device_id, has_dialer_role) VALUES (?, ?)")
+      .run(line, hasRole ? 1 : 0);
   }
 
   /** Ends an outage. Returns whether the owner had been told, also by the daemon before a restart. */
