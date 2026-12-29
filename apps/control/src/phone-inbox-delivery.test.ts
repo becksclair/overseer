@@ -8,6 +8,7 @@ import { assistantMessageLink, inboxRowLink, type PhoneInboxItem } from "@overse
 import { GoogleAuth } from "google-auth-library";
 import { fcmPhoneInboxPush, fcmPhoneRefresh, fcmPhoneTexts } from "./handoff-push.ts";
 import { Ledger } from "./ledger.ts";
+import { WITHOUT_VOICE } from "./main-conversation-fixture.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import {
   PhoneInboxDelivery,
@@ -913,6 +914,22 @@ describe("a device that needs the owner", () => {
     expect((await report({ alert: null })).status).toBe(200);
     expect(items()).toEqual([]);
     expect((await json(call("admin", desktop))).current).toEqual([]);
+  });
+
+  test.each(WITHOUT_VOICE)("a report comes and goes with %s", async (_, without) => {
+    const { ledger, call } = start();
+    ledger.database.run(without);
+    const report = (alert: object | null) =>
+      call("admin", REPORT, "POST", { key: "ipad-renewal:account", alert });
+    const items = () => ledger.phoneErrands.getInboxSnapshot().items;
+
+    const alert = { title: "Not renewed", summary: "Sign in.", expiresAt: inHours(48) };
+    expect((await report(alert)).status).toBe(200);
+    expect(items()).toMatchObject([
+      { ...alert, lockScreenSummary: "A device needs your attention." },
+    ]);
+    expect((await report(null)).status).toBe(200);
+    expect(items()).toEqual([]);
   });
 });
 

@@ -1,5 +1,6 @@
-import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS } from "@overseer/protocol";
+import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS, type VoiceLocale } from "@overseer/protocol";
 import { newestOwnerSession } from "./caller-messages.ts";
+import { cardLanguage } from "./card-language.ts";
 import type { Heard, Standing } from "./heard-on-call.ts";
 import { type JobStatus, saveJobPages } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
@@ -17,6 +18,10 @@ const STATUSES: Readonly<Record<string, JobStatus>> = {
   completed: "finished",
   failed: "failed",
   stopped: "failed",
+};
+const UNNAMED_THREAD: Record<VoiceLocale, string> = {
+  en: "A thread in T3 Code",
+  "es-ES": "Un hilo de T3 Code",
 };
 const KEY = "t3:";
 /** The ID of an event holds that of its thread, which can be longer than a key may be. */
@@ -161,7 +166,7 @@ export class T3WatchNews {
     const items = saveJobPages(ledger, {
       sessionId,
       dedupeKey,
-      title: event.title || "A thread in T3 Code",
+      title: event.title || UNNAMED_THREAD[cardLanguage(ledger, sessionId)],
       text: wholeUpdate(event),
       status: isQuestion ? "needs_decision" : STATUSES[event.kind],
       ...(isUnsure && { priority: "normal" }),
