@@ -147,6 +147,12 @@ export function procedureWriting(workspace: string) {
         if (saved.content !== null && saved.learned) {
           if (isSwitchedOff(saved.content)) return setAside("switched off");
           if (known.get(saved.name) !== saved.sha256) {
+            const size = Buffer.byteLength(saved.content);
+            if (size > MAX_PROCEDURE_BYTES)
+              return denied(
+                `One with this name exists and is too large to show, with ${size} bytes where ` +
+                  `${MAX_PROCEDURE_BYTES} can be read. Nothing was saved. Use another name.`,
+              );
             const readable = readableProcedure(saved.name, saved.content);
             if (!readable)
               return denied("One with this name exists and cannot be read. Use another name.");
@@ -216,6 +222,8 @@ export function procedureWriting(workspace: string) {
             if (tool !== change.name) return denied("Unknown procedure tool");
             const { data, error } = change.inputSchema.safeParse(args);
             if (!data) return denied(z.prettifyError(error));
+            // Before the first save there is no folder, and so none with this name.
+            await mkdir(workspace, { recursive: true, mode: 0o700 });
             if (data.action === "bring_back") return await bringBack(data.name, onValidated);
             await archiveSkill(workspace, data.name);
             return { kind: "result", status: "forgotten", name: data.name };
