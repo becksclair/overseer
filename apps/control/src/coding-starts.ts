@@ -37,13 +37,13 @@ export const goalCodingJobs = (database: Database, goalId: string, retryTask?: s
           [string, string | null]
         >(`
     SELECT job_id AS jobId, task,
-      CASE WHEN state='open' AND a.task_id IS NULL AND send_id IS NULL AND NOT delivery_unknown
+      CASE WHEN state='open' AND a.task_id IS NULL AND send_id IS NULL
         THEN 'ended' ELSE state END AS job,
       (send_id IS NOT NULL OR delivery_unknown) AS unconfirmed
     FROM coding_job_starts JOIN coding_worker_jobs j USING(job_id)
     LEFT JOIN job_alerts a ON a.task_id='coding:' || j.job_id
     WHERE goal_id=?1 AND (?2 IS NULL OR (task=?2 AND
-      (NOT check_finished OR unconfirmed OR job IN ('open','cancelling'))))
+      (NOT check_finished OR job IN ('open','cancelling') OR (job='manual' AND unconfirmed))))
     ORDER BY j.created_at DESC
   `)
         .all(goalId, retryTask ?? null);
