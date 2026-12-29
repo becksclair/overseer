@@ -57,7 +57,28 @@ export function toolParameters(schema: Schema): Node {
       return { ...full, ...said };
     });
   const parameters = settled(root);
-  return kept.size ? { ...parameters, $defs: Object.fromEntries(kept) } : parameters;
+  const sent = kept.size ? { ...parameters, $defs: Object.fromEntries(kept) } : parameters;
+  if (isComplete(sent)) return sent;
+  // It refers to a place that is no longer there, such as a field inside a definition.
+  const { $schema: _schema, ...whole } = schema.toJSONSchema({ io: "input" });
+  return whole;
+}
+
+/** Whether everything that a schema refers to is in it. */
+function isComplete(schema: Node): boolean {
+  let complete = true;
+  mapped(schema, (part) => {
+    if (typeof part.$ref === "string") {
+      const [start, ...path] = part.$ref.split("/").map(unescaped);
+      const target = path.reduce<unknown>(
+        (node, key) => (Object.hasOwn(Object(node), key) ? (node as Node)[key] : undefined),
+        schema,
+      );
+      complete &&= start === "#" && target !== undefined;
+    }
+    return part;
+  });
+  return complete;
 }
 
 /**
@@ -72,8 +93,10 @@ export const sentAs = (parameters: Node, sent: Node): Node =>
 /** The name of the definition that a schema refers to, or nothing. A plugin can use any name. */
 const referred = ({ $ref }: Node) =>
   typeof $ref === "string" && $ref.startsWith(DEFINITIONS)
-    ? $ref.slice(DEFINITIONS.length).replaceAll("~1", "/").replaceAll("~0", "~")
+    ? unescaped($ref.slice(DEFINITIONS.length))
     : "";
+
+const unescaped = (name: string) => name.replaceAll("~1", "/").replaceAll("~0", "~");
 
 function withoutNoise(node: Node): Node {
   const { pattern, minimum, maximum, propertyNames, ...rest } = node;
@@ -100,7 +123,11 @@ function mapped(node: Node, change: (node: Node) => Node): Node {
     Object.entries(change(node)).map(([key, part]) => {
       if (["enum", "const", "default", "examples"].includes(key)) return [key, part];
       // The names below these are the tool's own, or Zod's, whatever they mean in a schema.
-      if (key === "properties" || key === "$defs")
+      if (
+        ["properties", "patternProperties", "dependentSchemas", "$defs", "definitions"].includes(
+          key,
+        )
+      )
         return [key, Object.fromEntries(Object.entries(part as Node).map(([n, p]) => [n, of(p)]))];
       return [key, of(part)];
     }),

@@ -78,11 +78,44 @@ test.each(["shop/terms~2", "constructor", "toString"])(
   },
 );
 
+test("the whole schema can have a name like a web address", () => {
+  const sent = toolParameters(
+    z.fromJSONSchema({
+      id: "https://plugin.example/read.json",
+      type: "object",
+      properties: { from: { type: "string" } },
+      required: ["from"],
+    }),
+  );
+  expect(sent).toMatchObject({ type: "object", properties: { from: { type: "string" } } });
+  expect(sent).not.toHaveProperty("$defs");
+});
+
+test("a tool is sent with its whole schema if a reference would lead nowhere", () => {
+  const person = { type: "object", properties: { mail: { type: "string", format: "email" } } };
+  const own = (to: string) => ({
+    type: "object",
+    properties: { person: { $ref: "#/$defs/Person" }, to: { $ref: to } },
+    $defs: { Person: person },
+  });
+  const sent = (to: string) =>
+    toolParameters({ toJSONSchema: () => own(to) } as unknown as Parameters<
+      typeof toolParameters
+    >[0]);
+  // The definition is short and comes once, so it would have been written where it is used.
+  expect(sent("#/$defs/Person/properties/mail")).toEqual(own("#/$defs/Person/properties/mail"));
+  expect(sent("#/properties/person")).toEqual({
+    type: "object",
+    properties: { person, to: { $ref: "#/properties/person" } },
+  });
+});
+
 test("a part that contains itself is kept, and so is a pattern that says something", () => {
   const sent = toolParameters(
     z.strictObject({ value: z.json(), currency: z.string().regex(/^[A-Z]{3}$/u) }),
   );
   expect(sent.properties).toMatchObject({ currency: { pattern: "^[A-Z]{3}$" } });
+  expect(Object.keys(sent.$defs as object)).toHaveLength(1);
   expect(accepts(sent, { value: { a: [1, { b: null }] }, currency: "EUR" })).toBe(true);
 });
 

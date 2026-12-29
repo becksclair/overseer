@@ -16042,7 +16042,10 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     expect(calls).toHaveLength(1);
   });
 
-  test("dynamically activates tools added mid-run via tool_search without tainting untrustedSources", async () => {
+  test.each([
+    ["names", {}],
+    ["definitions, as in older records", { description: "Ping", parameters: {} }],
+  ])("tools that a search adds work and taint nothing (it gave %s)", async (_, definition) => {
     const keyFile = join(await freshTestDirectory("fw-dyn-tools-"), "key");
     await writeFile(keyFile, "fw_synthetic\n", { mode: 0o600 });
     let requestIndex = 0;
@@ -16168,7 +16171,7 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
           activeTools.push(deferredPing);
           return {
             kind: "result",
-            loaded: [{ name: deferredPing.name }],
+            loaded: [{ name: deferredPing.name, ...definition }],
             alreadyYours: ["tool_search"],
             totalDeferredRemaining: 0,
           };
