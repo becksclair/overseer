@@ -459,6 +459,7 @@ describe("runPhoneLineBridgeCli", () => {
 
   it("allocates unique sessionIds across reused Android callIds and fails fast on control error frames", async () => {
     const startedSessionIds: string[] = [];
+    const reports: unknown[] = [];
     let rejectNextStart = false;
     const server = Bun.serve({
       port: 0,
@@ -470,6 +471,7 @@ describe("runPhoneLineBridgeCli", () => {
       websocket: {
         message(ws, message) {
           const parsed = JSON.parse(String(message)) as { type?: string; sessionId?: string };
+          if (parsed.type === "client.owner-speech") reports.push(parsed);
           if (parsed.type === "start" && parsed.sessionId) {
             if (rejectNextStart) {
               ws.send(
@@ -486,6 +488,7 @@ describe("runPhoneLineBridgeCli", () => {
                 type: "session",
                 sessionId: parsed.sessionId,
                 connectionEpoch: startedSessionIds.length,
+                ...(startedSessionIds.length === 1 && { ownerSpeech: 1 }),
               }),
             );
           }
@@ -516,6 +519,18 @@ describe("runPhoneLineBridgeCli", () => {
     expect(first.sessionId).not.toBe(second.sessionId);
     expect(first.sessionId.length).toBeLessThanOrEqual(160);
     expect(second.sessionId.length).toBeLessThanOrEqual(160);
+    const report = {
+      type: "client.owner-speech",
+      sessionId: first.sessionId,
+      connectionEpoch: first.connectionEpoch,
+      phase: "start",
+      atMs: 480,
+      detectedAtMs: 500,
+    } as const;
+    expect(second.reportSpeech).toBeUndefined(); // Older daemon did not opt in.
+    first.reportSpeech!(report);
+    await until(() => reports.length > 0, "speech report on the allocated socket");
+    expect(reports).toEqual([report]);
     first.release();
     second.release();
 

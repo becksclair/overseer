@@ -40,6 +40,8 @@ import {
   CONTROL_TAKEN_OVER,
   computerUseControlSchema,
   desktopSpeechSchema,
+  ownerSpeechSchema,
+  type OwnerSpeech,
   ownerMessageEventId,
   type CallConnectLatencySample,
   type CallConnectLatencySummary,
@@ -743,6 +745,7 @@ export type ControlServiceOptions = {
   }) => void;
   /** Whether a voice call is up on this session for a camera owned by `owner` to join. */
   canStartCamera?: (sessionId: string, owner: "desktop" | "android") => boolean;
+  onOwnerSpeech?: (report: OwnerSpeech) => void;
   onDesktopEdge?: (owner: DesktopOwner, phase: "start" | "end") => void;
   port?: number;
   hostname?: string;
@@ -2311,8 +2314,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
     );
   }
   function ownsCompanion(data: SocketData): boolean {
-    if (!data.sessionId || !data.epoch || data.sessionChannel === "phone_call" || closed)
-      return false;
+    return data.sessionChannel !== "phone_call" && ownsControlSession(data);
+  }
+
+  function ownsControlSession(data: SocketData): boolean {
+    if (!data.sessionId || !data.epoch || closed) return false;
     const principalOwnsSession =
       data.principal.kind === "device"
         ? data.owner === "android"
@@ -6633,6 +6639,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 type: "session",
                 sessionId: init.sessionId,
                 connectionEpoch: epoch,
+                // Older clients strictly validate this frame. Only acknowledge advertised capabilities.
+                ...(value.ownerSpeech === 1 && { ownerSpeech: 1 }),
                 ...(data.callCalendar && {
                   callCalendar: 1,
                   // Only then does the device send the owner's answers and what they declined.
@@ -6732,6 +6740,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
             attachDesktop(socket);
             cardsChanged(init.sessionId);
             options.onApprovalScreen?.();
+            return;
+          }
+          if (value?.type === "client.owner-speech") {
+            const report = ownerSpeechSchema.safeParse(value);
+            if (
+              report.success &&
+              report.data.sessionId === data.sessionId &&
+              report.data.connectionEpoch === data.epoch &&
+              ownsControlSession(data)
+            )
+              options.onOwnerSpeech?.(report.data);
             return;
           }
           if (value?.type === "client.computer-use" || value?.type === "client.desktop-speech") {

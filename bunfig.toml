@@ -15,4 +15,4 @@ minimumReleaseAgeExcludes = [
 ]
 
 [test]
-preload = ["./scripts/test-preload.ts"]
+preload = ["./scripts/test-preload.ts", "./scripts/test-folder.ts"]

@@ -187,7 +187,11 @@ async function call({
   const state = { intent: "desktop" as TurnIntent | Promise<TurnIntent> };
   const judged: string[] = [];
   const sent: { type: string; content?: string }[] = [];
+  const observations: unknown[] = [];
   const gateway = new OpenAiLiveGateway({
+    onDiagnostic(event) {
+      if (event.type === "owner.speech") observations.push(event);
+    },
     apiKey: "fixture",
     fetch: async () =>
       Response.json({ session: { id: "live" }, transport: { sdp: "v=0\r\nanswer" } }),
@@ -317,6 +321,8 @@ async function call({
     brain,
     ledger,
     identity,
+    post,
+    observations,
     mac,
     state,
     judged,
@@ -635,5 +641,33 @@ test("nothing is read early with Computer Use off", async () => {
   c.hear("What a private day this was.");
   await until(() => c.judged.length > 0, "the verdict");
   expect(ahead(c)).toEqual([]);
+  expect(c.mac.captures).toBe(0);
+});
+
+test("speech from the control socket reaches only diagnostics with Computer Use off", async () => {
+  const c = await call({ on: false });
+  const before = c.sent.length;
+  const events = c.events().length;
+  c.post({
+    ...c.identity,
+    type: "client.owner-speech",
+    phase: "start",
+    atMs: 200,
+    detectedAtMs: 260,
+  });
+  c.post({
+    ...c.identity,
+    type: "client.owner-speech",
+    phase: "end",
+    atMs: 900,
+    detectedAtMs: 1200,
+  });
+  await until(() => c.observations.length === 2, "both speech diagnostics");
+  expect(c.observations).toMatchObject([
+    { phase: "start", atMs: 200, starts: 1, ends: 0 },
+    { phase: "end", atMs: 900, starts: 1, ends: 1 },
+  ]);
+  expect(c.sent).toHaveLength(before);
+  expect(c.events()).toHaveLength(events);
   expect(c.mac.captures).toBe(0);
 });

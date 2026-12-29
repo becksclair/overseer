@@ -19,6 +19,7 @@ final class ControlResume {
     private boolean calendarRequested;
     /** The server reads the owner's answers to invitations. An older one refuses a calendar with them. */
     boolean calendarAnswers;
+    boolean ownerSpeech;
     private int attempts;
 
     ControlResume(String sessionId, String provider, String voiceCallId, int afterSequence) {
@@ -38,6 +39,7 @@ final class ControlResume {
         hasSessionFrame = false;
         calendarRequested = false;
         calendarAnswers = false;
+        ownerSpeech = false;
     }
 
     JSONObject bootstrap(String mode, String phoneName, WearCallBinding wrist) throws JSONException {
@@ -49,6 +51,7 @@ final class ControlResume {
             .put("messageApprovalReasons", 1)
             .put("longApprovalCards", 1).put("approvalFilePreviews", 2).put("draftCards", 1).put("conversationCards", 1)
             .put("phoneActions", 1).put("intentActions", 1).put("callLocality", 1);
+        message.put("ownerSpeech", 1);
         if (visit) message.put("visit", true);
         // The phone can join for text and actions while the same call still uses wrist audio.
         if (voiceCallId == null && wrist != null && wrist.session().equals(sessionId))
@@ -69,6 +72,7 @@ final class ControlResume {
     boolean session(JSONObject frame, String recipient) {
         if (!session(frame.optString("sessionId"), frame.optString("owner"),
                 frame.optString("provider"), frame.optInt("connectionEpoch"))) return false;
+        ownerSpeech = Integer.valueOf(1).equals(frame.opt("ownerSpeech"));
         calendarRequested = recipient != null && recipient.equals(frame.optString("recipientId")) &&
             Integer.valueOf(1).equals(frame.opt("callCalendar")) &&
             "openai".equals(provider) && voiceCallId != null && !voiceCallId.isBlank();

@@ -1,4 +1,6 @@
 import {
+  OWNER_SPEECH_INTERVAL_MS,
+  type OwnerSpeech,
   PHONE_LINE_MAX_LATENCY_SAMPLES,
   type PhoneLineCallLatencyMetrics,
   type PhoneLineDuplexFailureReason,
@@ -238,6 +240,7 @@ export type MediaGateSnapshot = {
  * constructs the local peer, gathers local SDP offer/ICE, and builds resamplers.
  */
 type PrewarmedLocalPeer = {
+  reportSpeech: BridgeSession["reportSpeech"];
   callId: string;
   sessionId: string;
   connectionEpoch: number;
@@ -254,6 +257,8 @@ type PrewarmedLocalPeer = {
 };
 
 type CallTelemetryState = {
+  reportSpeech: BridgeSession["reportSpeech"];
+  lastReportMs?: number;
   callId: string;
   sessionId: string;
   ringToPrewarmReadyMs: number | null;
@@ -275,6 +280,12 @@ type CallTelemetryState = {
   bargeInStartedAtMs: number | null;
 };
 
+type BridgeSession = OverseerCallEndRequest & {
+  outputGainDb?: number;
+  release?: () => void;
+  reportSpeech?: (report: OwnerSpeech) => void;
+};
+
 export type PhoneLineBridgeOptions = {
   vocalis: {
     deviceId: string;
@@ -291,19 +302,7 @@ export type PhoneLineBridgeOptions = {
   signaling: OverseerCallSignalingClient;
   peerFactory: WebRtcAudioPeerFactory;
   /** Resolves the Overseer sessionId & connectionEpoch for each newly active cellular call. */
-  allocateSession: (event: CellularCallStateEvent) =>
-    | Promise<{
-        sessionId: string;
-        connectionEpoch: number;
-        outputGainDb?: number;
-        release?: () => void;
-      }>
-    | {
-        sessionId: string;
-        connectionEpoch: number;
-        outputGainDb?: number;
-        release?: () => void;
-      };
+  allocateSession: (event: CellularCallStateEvent) => Promise<BridgeSession> | BridgeSession;
   /**
    * Enables local-only WebRTC peer + SDP/ICE prewarm during cellular `ringing` / `dialing` while
    * deferring `POST /v1/openai/calls` and keeping the strict `cellularState === "active"` media
@@ -709,6 +708,7 @@ export class PhoneLineBridge {
         : null;
 
       this.callTelemetry = {
+        reportSpeech: prepared.reportSpeech,
         callId: prepared.callId,
         sessionId: prepared.sessionId,
         ringToPrewarmReadyMs,
@@ -789,6 +789,7 @@ export class PhoneLineBridge {
         callDirection,
         peer,
         offerSdp,
+        reportSpeech: allocated.reportSpeech,
         release: allocated.release ?? null,
         unsubscribeModelAudio,
         captureToModelResampler,
@@ -927,6 +928,7 @@ export class PhoneLineBridge {
     const telemetry = this.callTelemetry;
     if (!telemetry) return;
     const now = this.nowMs();
+    const wasSpeaking = telemetry.callerSpeaking;
     telemetry.lastCaptureAtMs = now;
     const rms = computePcm16Rms(framePcm16);
     if (rms >= this.speechRmsThreshold) {
@@ -945,6 +947,36 @@ export class PhoneLineBridge {
     ) {
       telemetry.callerSpeaking = false;
       telemetry.callerSpeechEndedAtMs = telemetry.callerLastSpeechAtMs;
+    }
+
+    const call = this.activeCall;
+    if (!call || !telemetry.reportSpeech) return;
+    const edge = wasSpeaking !== telemetry.callerSpeaking;
+    if (
+      !edge &&
+      telemetry.lastReportMs !== undefined &&
+      now - telemetry.lastReportMs < OWNER_SPEECH_INTERVAL_MS
+    )
+      return;
+    telemetry.lastReportMs = now;
+    const phase = edge ? (wasSpeaking ? "end" : "start") : wasSpeaking ? "speaking" : "quiet";
+    const frameMs = Math.round((framePcm16.byteLength * 500) / this.vocalisSampleRate);
+    try {
+      telemetry.reportSpeech({
+        type: "client.owner-speech",
+        sessionId: call.sessionId,
+        connectionEpoch: call.connectionEpoch,
+        phase,
+        atMs:
+          phase === "end"
+            ? telemetry.callerLastSpeechAtMs!
+            : phase === "start"
+              ? Math.max(0, now - frameMs)
+              : now,
+        detectedAtMs: now,
+      });
+    } catch {
+      // A broken control socket must never interrupt the audio path.
     }
   }
 
