@@ -84,8 +84,8 @@ type Verdicts = {
   about_talk?: Verdict;
   /** It is not there before this. */
   after?: Promise<unknown>;
-  /** What is made of a second try by a judge who knows what was handed over since the stop. */
-  since?: Verdict;
+  /** Whether the work handed over since a stop does the same as what was stopped. */
+  handed_over?: Verdict;
   /** What the judge of the jobs makes of it once told what is saved, if not the same. */
   told?: Pick<Verdicts, "stops" | "chance" | "asks_more">;
 };
@@ -110,8 +110,6 @@ const aboutJobs = ({ stops = ["nothing"], chance = 0.9 }: Verdicts) => ({
 
 /** Said to the judge of the jobs only for a turn that changes what is saved. */
 const TOLD = "none of the jobs: [";
-/** Said to the judge of a second try if there is any. */
-const SINCE_STOP = "Work handed over since that stop";
 
 async function call(
   open: OpenWork[],
@@ -152,12 +150,7 @@ async function call(
         const words = input.findLast(({ role }) => role === "user")?.content[0];
         const heard = (typeof words === "object" && byWords.get(words.text.trim())) || latest;
         const isTold = JSON.stringify(input).includes(TOLD);
-        const knowsWork = JSON.stringify(input).includes(SINCE_STOP);
-        const verdicts = {
-          ...heard,
-          ...(isTold && heard.told),
-          ...(knowsWork && heard.since && { reply: heard.since }),
-        };
+        const verdicts = isTold ? { ...heard, ...heard.told } : heard;
         asked.push({
           names: questions.map(({ name }) => name),
           input: JSON.stringify(input),
@@ -602,11 +595,11 @@ describe("several requests in one job", () => {
     });
 
     test.each([
-      ["runs", "running", wanted],
-      ["is over already", "completed", wanted],
-      ["runs", "running", withdrawn],
-      ["is over already", "completed", withdrawn],
-    ])("what they ask for again by themselves starts once, if it %s", async (_, state, verdict) => {
+      ["runs", wanted],
+      ["is over already", wanted],
+      ["runs", withdrawn],
+      ["is over already", withdrawn],
+    ])("what they ask for again by themselves starts once, if it %s", async (state, verdict) => {
       const c = await handedOver(
         {
           onFunctionCall: async ({ providerCallId }) => {
@@ -615,8 +608,12 @@ describe("several requests in one job", () => {
         },
         verdict,
       );
-      await c.hears(request, { intent: ["delegate"], reply: ["retry"], since: ["other"] }, "asked");
-      if (state === "completed") {
+      await c.hears(
+        request,
+        { intent: ["delegate"], reply: ["retry"], handed_over: ["yes"] },
+        "asked",
+      );
+      if (state === "is over already") {
         c.open.pop();
         await c.gateway.sendFunctionOutput({
           voiceSessionId: "session",
@@ -632,10 +629,9 @@ describe("several requests in one job", () => {
       expect(c.started()).toMatchObject([
         { name: "delegate_to_operator", providerCallId: "asked", instruction: request },
       ]);
-      // The judge goes by what became of it.
-      const [told] = JSON.parse(lastRead(c)) as { content: string }[];
-      const handed = JSON.stringify([{ request, state }]);
-      expect(told!.content).toContain(`${SINCE_STOP}, and what became of it: ${handed}`);
+      const { input } = c.asked.findLast(({ names }) => names.includes("handed_over"))!;
+      const [told] = JSON.parse(input) as { content: string }[];
+      expect(told!.content).toContain(`Jobs since then: ${JSON.stringify([request])}`);
       expect(c.given("again")).toHaveLength(1);
     });
 
@@ -659,7 +655,6 @@ describe("several requests in one job", () => {
       c.isRead();
       await Bun.sleep(4_000);
       expect(c.started().map(({ name }) => name)).toEqual(["steer_operator", "steer_operator"]);
-      expect(lastRead(c)).toContain("refused");
       for (const { instruction } of c.started()) expect(instruction).toContain(request);
     });
 

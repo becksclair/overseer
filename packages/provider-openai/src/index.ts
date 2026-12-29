@@ -1096,13 +1096,14 @@ type DialogueTurn = {
   resets?: number;
 };
 type Dialogue = DialogueTurn[];
-/** Work that a call started or added to, and what became of it. */
+/** Work that a call started or added to. */
 type HandedWork = {
   callId: string;
   /** The call id of the work that it went into, if not into work of its own. */
   into: string;
   request: string;
-  state: "starting" | "running" | "refused" | "unconfirmed" | WorkEnd;
+  /** One that may not have arrived counts as taken on, or it could be done twice. */
+  state: "starting" | "takenOn" | "refused";
   /** It is no longer starting. */
   settled: Promise<void>;
   /** It is that job once more. */
@@ -7874,9 +7875,11 @@ export class OpenAiLiveGateway {
     }
   }
 
-  /** What the call has handed over since a stop, that job once more or other work, as a judge reads it. */
+  /** The work that the call has handed over since a stop, that job once more or other work. */
   private handedSince(call: ActiveCall, { before }: InterruptedJob) {
-    return call.handedWork.slice(before).map(({ request, state }) => ({ request, state }));
+    return call.handedWork
+      .slice(before)
+      .flatMap(({ request, state }) => (state === "refused" ? [] : [request]));
   }
 
   /** What they have said after a handoff, and what was handed over since the stop. */
@@ -7887,9 +7890,7 @@ export class OpenAiLiveGateway {
   }
 
   private isStartedAgain(call: ActiveCall, job: InterruptedJob): boolean {
-    return call.handedWork.some(
-      ({ again, state }) => again === job && state !== "refused" && state !== "not_started",
-    );
+    return call.handedWork.some(({ again, state }) => again === job && state !== "refused");
   }
 
   /** Nothing is left to find out that could still change whether this turn starts it. */
@@ -10632,7 +10633,7 @@ export class OpenAiLiveGateway {
     if (name === "delegate_to_operator") call.starting = sent.then(noop, noop);
     const accepted = () => {
       // Its receipt can have come first, and can say that it was refused.
-      if (handed.state === "starting") handed.state = "running";
+      if (handed.state === "starting") handed.state = "takenOn";
       if (handed.state === "refused" || call.interrupted !== interrupted) return;
       if (isRequest || handed.again) call.interrupted = undefined;
     };
@@ -10672,7 +10673,7 @@ export class OpenAiLiveGateway {
           mayTouchRest: true,
         });
       if (name !== "delegate_to_operator" && name !== "steer_operator") return;
-      handed.state = "not_started";
+      handed.state = "refused";
       // Nothing started or reached the work, so nothing will report back: say so instead of
       // leaving her waiting.
       if (isRequest) this.endWork(call, providerCallId, "not_started");
@@ -12603,11 +12604,14 @@ export class OpenAiLiveGateway {
     return true;
   }
 
+  private noteRefused(call: ActiveCall, id: string): void {
+    const handed = call.handedWork.find(({ callId }) => callId === id);
+    if (handed) handed.state = "refused";
+  }
+
   /** Now it is known whether the work in progress got an addition. If not, that is told by itself. */
   private settleAddition(call: ActiveCall, id: string, status: unknown): void {
-    const handed = call.handedWork.find(({ callId }) => callId === id);
-    if (handed && status === "steer_refused") handed.state = "refused";
-    else if (handed && status === "steer_unconfirmed") handed.state = "unconfirmed";
+    if (status === "steer_refused") this.noteRefused(call, id);
     const took = call.work?.took;
     const words = call.handedOver?.get(id) ?? id;
     if (took?.get(words) !== "unconfirmed") return;
@@ -12616,9 +12620,7 @@ export class OpenAiLiveGateway {
   }
 
   private endWork(call: ActiveCall, callId: string, end: WorkEnd): void {
-    for (const handed of call.handedWork)
-      if (handed.into === callId && (handed.state === "running" || handed.callId === callId))
-        handed.state = end;
+    if (end === "not_started") this.noteRefused(call, callId);
     const work = call.work;
     if (work?.callId !== callId) return;
     if (work.timer) clearTimeout(work.timer);

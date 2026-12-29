@@ -123,8 +123,8 @@ export type TurnIntentRequest = {
     request: string;
     stop: string;
     reply: string;
-    /** What was handed over since that stop, and what became of it. */
-    since?: readonly { request: string; state: string }[];
+    /** The work that was handed over since that stop. */
+    since?: readonly string[];
   };
   /** Only whether that is still wanted, whatever else the last words ask for: "delegate" or "none". */
   onlyInterrupted?: true;
@@ -1371,11 +1371,6 @@ async function judgeReply(
             `Requests and edits from the user: ${JSON.stringify(interrupted.request)}`,
             `The words on which the job was stopped: ${JSON.stringify(interrupted.stop)}. They can have been misread. Someone who only asks for a moment or for quiet still wants everything. Someone who gives up a part still wants the rest. Work that they no longer want, however softly they said so, stays off even if the assistant takes it up again.`,
             `Currently saved: ${JSON.stringify(kept)}`,
-            ...(interrupted.since?.length
-              ? [
-                  `Work handed over since that stop, and what became of it: ${JSON.stringify(interrupted.since)}. If the user asked for the same again and it is running or done, nothing of it is left to do. Other work changes nothing about it.`,
-                ]
-              : []),
             ...dialogue.map(({ role, text }) => `${role}: ${JSON.stringify(text)}`),
             ...(interrupted.reply ? [`assistant: ${JSON.stringify(interrupted.reply)}`] : []),
           ].join("\n"),
@@ -1398,11 +1393,60 @@ async function judgeReply(
       }
     : REPLY;
   try {
-    const [answer] = await decideWithConfidence(options, input, [question], signal);
-    return answer;
+    const [[answer], isHandedOver] = await Promise.all([
+      decideWithConfidence(options, input, [question], signal),
+      interrupted?.since?.length && isHandedOverSince(options, interrupted, signal),
+    ]);
+    return answer && isHandedOver ? { ...answer, choice: "other" } : answer;
   } catch (error) {
     if (!signal?.aborted) options.onError?.(error);
   }
+}
+
+/**
+ * Whether a stopped request is among the work handed over since, as when the user asked for it again.
+ * A question of its own: beside the talk, the judge took work that runs for work that is still to do.
+ */
+async function isHandedOverSince(
+  options: DecisionsOptions,
+  { request, stop, since }: NonNullable<TurnIntentRequest["interrupted"]>,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const [answer] = await decideWithConfidence(
+    options,
+    [
+      {
+        role: "developer",
+        text: [
+          "The user of an assistant asked for something, and the job was stopped.",
+          `The stopped request, with later edits: ${JSON.stringify(request)}`,
+          `The words on which it was stopped: ${JSON.stringify(stop)}`,
+          `Jobs since then: ${JSON.stringify(since)}`,
+        ].join("\n"),
+      },
+    ],
+    [
+      {
+        name: "handed_over",
+        instructions:
+          "Do the jobs since then do what the stopped request asked for, so that starting it as well would do the same work twice?",
+        choices: [
+          {
+            value: "yes",
+            description:
+              "One of them asks for the same thing or finds out the same, in whatever words, or together they do",
+          },
+          {
+            value: "no",
+            description:
+              "They are about something else, or do only a part of it. What the stop itself gave up is no missing part",
+          },
+        ],
+      },
+    ],
+    signal,
+  );
+  return answer?.choice === "yes";
 }
 
 /**
