@@ -2900,8 +2900,9 @@ describe("OpenAiLiveGateway", () => {
     const ask = async (id: string, sends: boolean) => {
       live.state.sendsMessage = sends;
       live.say("Tell Nora I'm late.");
+      const before = live.calls.length;
       live.delegate(id);
-      await Bun.sleep(400);
+      await until(() => live.calls.length > before);
       return told();
     };
     expect(await ask("item_1", true)).toBe(1);
