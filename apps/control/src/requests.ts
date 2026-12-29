@@ -377,8 +377,7 @@ export function noteMade(database: Database, by: Work, made: Made): void {
         (request_id, type, ref_kind, ref_id, place, content, created_at)
       VALUES (?, 'made', ?, ?, ?, ?, ?)
     `);
-    const message = made.kind === "draft" && made.message;
-    const words = message ? JSON.stringify(message) : null;
+    const words = wordsOf(made);
     const now = new Date().toISOString();
     for (const id of stillWanted(database, entriesOf(database, by)))
       save.run(id, made.kind, made.id, placeOf(made), words, now);
@@ -397,6 +396,28 @@ export function noteGone(database: Database, made: Made): void {
       .run(made.kind, made.id, placeOf(made), new Date().toISOString());
   });
 }
+
+/**
+ * Notes that a draft that still stands says something else now, or that nobody could read what. This
+ * goes to the request that it was last saved for, since only that one keeps what it says.
+ */
+export function noteChanged(database: Database, draft: Made & { kind: "draft" }): void {
+  add(database, nameOf(draft), () => {
+    database
+      .query(`
+        INSERT INTO request_events
+          (request_id, type, ref_kind, ref_id, place, content, created_at)
+        SELECT request_id, type, ref_kind, ref_id, place, ?3, ?4 FROM (
+          SELECT * FROM request_events WHERE ref_kind = 'draft' AND ref_id = ?1 AND place = ?2
+          ORDER BY seq DESC LIMIT 1
+        ) WHERE type = 'made'
+      `)
+      .run(draft.id, draft.plugin, wordsOf(draft), new Date().toISOString());
+  });
+}
+
+const wordsOf = (made: Made) =>
+  made.kind === "draft" && made.message ? JSON.stringify(made.message) : null;
 
 /** The owner's words of a turn, and what they went to: a change to a request, or its end. */
 type PassedOn = {

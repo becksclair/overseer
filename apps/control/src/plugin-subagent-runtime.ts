@@ -28,8 +28,8 @@ import { isCodingConnector } from "./portable-mcp-pool.ts";
 import type {
   AllowedCallOutcome,
   CardToAnswer,
+  DraftState,
   OwnerAnswer,
-  PluginDraft,
   PortableMcpCallAuthorization,
   PortableMcpPool,
   StandingDraft,
@@ -321,7 +321,7 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   /** Asked as a call to a plugin starts, for who is to hear whether it brought an answer. */
   noteUse?: () => (plugin: string, worked: boolean) => void;
   /** The same, for whose request a draft in an app was saved, or is no longer there. */
-  noteDraft?: () => (draft: NotedDraft, state: "saved" | "gone") => void;
+  noteDraft?: () => (draft: NotedDraft, state: "saved" | "changed" | "gone") => void;
   draftsChanged?: () => void;
   timeoutMs?: number;
   maxConcurrentWorkers?: number;
@@ -390,7 +390,16 @@ export async function createPluginSubagentRuntime(
   const restarting = Symbol("restarting");
   // Only a pending draft needs extra context. After a decision the card record speaks for
   // itself. Even an uncertain send must never turn back into a suggestion to send.
-  const drafts = new Map<string, PendingDraft>();
+  const drafts = new Map<string, Pick<PendingDraft, "number" | "state">>();
+  /** As they are now. Another job can have sent one meanwhile, tried to, or found it changed. */
+  const pendingDrafts = (keys: Iterable<string>) =>
+    [...keys].flatMap((key): PendingDraft[] => {
+      const draft = drafts.get(key);
+      const standing = options.pool.standingDraft(key);
+      if (!draft || (!standing && draft.state === "saved")) return [];
+      const { message, mayBeGone } = standing ?? {};
+      return [{ ...draft, ...(message && { message }), ...(mayBeGone && { mayBeGone }) }];
+    });
   /** Every draft that it saved, with the namespace of the app. The pool knows which still stand. */
   const saved = new Map<string, string>();
   /** Its calls that may have saved a draft and have no answer yet. */
@@ -912,27 +921,41 @@ export async function createPluginSubagentRuntime(
 
             called.add(pkg.name);
             let requested: { key: string; draft: PendingDraft } | undefined;
-            /** Told once the call is over, since what the draft says is read within it. */
-            let hasSaved = false;
+            /**
+             * News of a draft is told once the call is over, since what it says is read within the
+             * call. If the worker was stopped, the call is over before the plugin answers.
+             */
+            let hasNews = false;
+            let isOver = false;
+            const draftHasNews = () => {
+              if (isOver) options.draftsChanged?.();
+              else hasNews = true;
+            };
             const noteDraft = options.noteDraft?.();
-            const noted = ({ id }: PluginDraft): NotedDraft => ({ plugin: pkg.name, id });
-            function onDraft(
-              draft: StandingDraft,
-              state: "saved" | "requested" | "gone" | "ended",
-            ) {
+            const noted = ({ id, message }: StandingDraft): NotedDraft => ({
+              plugin: pkg.name,
+              id,
+              ...(message && { message }),
+            });
+            function onDraft(draft: StandingDraft, state: DraftState, isToldOf: boolean) {
+              // Another job can be the one that tells of it.
+              if (isToldOf) draftHasNews();
               const { key } = draft;
-              if (state === "saved" || state === "ended") noteDraft?.(noted(draft), "saved");
-              if (state === "gone" || state === "ended") return noteDraft?.(noted(draft), "gone");
+              if (state === "saved" || state === "read" || state === "ended")
+                noteDraft?.(noted(draft), "saved");
+              if (state === "changed") noteDraft?.(noted(draft), state);
+              if (state === "gone" || state === "ended") {
+                noteDraft?.(noted(draft), "gone");
+                drafts.delete(key);
+                return;
+              }
               const known = drafts.get(key);
               if (state === "saved") {
                 // One that may have been sent is not reported as only saved.
-                // What it said before may no longer be so.
-                if (known) drafts.set(key, { number: known.number, state: known.state });
-                else if (!draft.mayBeGone) drafts.set(key, { number: ++draftNumber, state });
-                hasSaved = true;
+                if (!known && !draft.mayBeGone) drafts.set(key, { number: ++draftNumber, state });
                 saved.set(key, bindingForNs!.namespace);
                 savedHere.add(key);
-              } else if (known) {
+              } else if (state === "requested" && known) {
                 requested = { key, draft: known };
                 drafts.delete(key);
                 options.draftsChanged?.();
@@ -1099,11 +1122,6 @@ export async function createPluginSubagentRuntime(
                     readOnlyOnly: true,
                   }),
                   onDraft,
-                  onDraftRead(draft, message) {
-                    noteDraft?.({ ...noted(draft), message }, "saved");
-                    const known = drafts.get(draft.key);
-                    if (known) drafts.set(draft.key, { ...known, message });
-                  },
                   onUnanswered() {
                     const made = {
                       tool: `${bindingForNs!.namespace}__${matched.name}`,
@@ -1139,8 +1157,9 @@ export async function createPluginSubagentRuntime(
             } finally {
               resumeClock?.();
               await cameTo;
-              if ((requested && drafts.delete(requested.key)) || hasSaved)
-                options.draftsChanged?.();
+              isOver = true;
+              if (requested) drafts.delete(requested.key);
+              if (hasNews) options.draftsChanged?.();
             }
             noteUse?.(pkg.name, !outcome.isError);
             if (matched.annotations?.readOnlyHint === true)
@@ -1229,10 +1248,9 @@ export async function createPluginSubagentRuntime(
         store.appendEvent(agentId, voiceSessionId, "codemode_run", runDetail);
         note("plugin.codemode_run", { session: voiceSessionId, agentId, ...runDetail });
 
-        const pending = [...savedHere].flatMap((key) => {
-          const draft = drafts.get(key);
-          return draft?.state === "saved" ? [draftText(draft)] : [];
-        });
+        const pending = pendingDrafts(savedHere)
+          .filter(({ state }) => state === "saved")
+          .map(draftText);
         return {
           kind: "untrusted",
           source: "portable-mcp",
@@ -1263,7 +1281,7 @@ export async function createPluginSubagentRuntime(
     binding,
     namespaces: pendingNamespaces,
     loadedSkills: () => [...loadedSkillKeys],
-    pendingDrafts: () => [...drafts.values()],
+    pendingDrafts: () => pendingDrafts(drafts.keys()),
     leftInApps: () => ({
       drafts: [...saved].flatMap(([key, namespace]) => {
         const draft = options.pool.standingDraft(key);

@@ -223,8 +223,10 @@ test.each([
   );
   await using c = await call({}, delayMs);
   const given: (() => string | undefined)[] = [];
+  const askedBefore: number[] = [];
   const give = c.gateway.sendFunctionOutput.bind(c.gateway);
   c.gateway.sendFunctionOutput = async (input) => {
+    askedBefore.push(changed.mock.calls.length);
     given.push(input.changedSince!);
     return give(input);
   };
@@ -236,7 +238,7 @@ test.each([
   if (delayMs) operatorFinish(c.operator, "done");
   await until(() => given.length === 1);
   // Only once somebody wants to know, since it can change as long as the text is open.
-  expect(changed).not.toHaveBeenCalled();
+  expect(askedBefore).toEqual([0]);
   expect(given[0]!()).toContain("the owner said no to it");
   expect(askedOf[0]).toBeWithin(from, writtenBy + 1);
   c.decide();

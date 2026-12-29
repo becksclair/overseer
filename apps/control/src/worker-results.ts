@@ -131,8 +131,10 @@ export type WorkerOutcome = WorkerReport["outcome"] | "unfiled" | "failed" | "ca
 export type PendingDraft = {
   number: number;
   state: "saved" | "open";
-  /** As the app has it, once that has been read. */
+  /** As the app had it when it was last read. The owner can change or send it there meanwhile. */
   message?: OutgoingMessage;
+  /** Nobody knows whether it still stands, such as after a call that was to send it had no answer. */
+  mayBeGone?: true;
 };
 type WorkerAction = { plugin: string; tool: string };
 
@@ -1382,27 +1384,32 @@ const minute = (at: string) => `${at.slice(0, 16).replace("T", " ")} UTC`;
 export const MESSAGE_ANSWERED =
   "The plugin answered the call. If it says that the message was sent, that means accepted for sending. That answer does not say whether it arrived or was read";
 
-/** What a draft holds, for saying it. An email names no app, since the plugin is not part of it. */
-function draftFacts(message: OutgoingMessage | undefined) {
-  if (!message) return {};
+/**
+ * What a draft holds, for saying it. An email names no app, since the plugin is not part of it. The
+ * words in it are whoever's they are, so a model gets all of them as quoted data.
+ */
+function draftFacts({ message, mayBeGone }: PendingDraft) {
+  if (!message) return { mayBeSent: mayBeGone };
   const isChat = "kind" in message;
   return {
     app: isChat ? message.service : undefined,
     to: recipients(message),
     subject: isChat ? undefined : message.subject,
-    text: message.text,
+    text: message.text.trim() && message.text,
     files: message.attachments.map(({ name }) => quotedLabel(name)).join(", "),
+    mayBeSent: mayBeGone || message.mayAlreadyBeSent,
   };
 }
 
 const words = {
   en: {
-    draft: ({ number, state, message }: PendingDraft) => {
+    draft: (draft: PendingDraft) => {
+      const { number, state } = draft;
       if (state === "open") return `The send card for draft ${number} is open.`;
-      const { app, to, subject, text, files } = draftFacts(message);
-      const where = `${app ? ` in ${quotedLabel(app)}` : ""}${to ? ` for ${quotedLabel(to)}` : ""}${subject ? `, with the subject “${subject}”` : ""}`;
-      const says = `${text ? ` It says: ${sentence(`“${text}`, "”")}` : ""}${files ? ` Attached: ${files}.` : ""}`;
-      return `Draft ${number} is saved${where}.${says} It has not been sent, and goes out only when the owner sends it or asks for that.`;
+      const { app, to, subject, text, files, mayBeSent } = draftFacts(draft);
+      const where = `${app ? ` in ${quotedLabel(app)}` : ""}${to ? ` for ${quotedLabel(to)}` : ""}${subject ? `, with the subject ${quotedLabel(subject)}` : ""}`;
+      const says = `${text ? ` Its text, as saved: ${quotedLabel(text)}.` : ""}${files ? ` Attached: ${files}.` : ""}`;
+      return `Draft ${number} ${mayBeSent ? "was" : "is"} saved${where}.${says} ${mayBeSent ? "Nobody knows whether it still stands. It may have been sent already." : "It has not been sent from here, and goes out only when the owner sends it or asks for that."}`;
     },
     card: (card: WorkerCard) => {
       const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
@@ -1485,12 +1492,13 @@ const words = {
         .join("; ")}.`,
   },
   "es-ES": {
-    draft: ({ number, state, message }: PendingDraft) => {
+    draft: (draft: PendingDraft) => {
+      const { number, state } = draft;
       if (state === "open") return `La tarjeta de envío del borrador ${number} está abierta.`;
-      const { app, to, subject, text, files } = draftFacts(message);
-      const where = `${app ? ` en ${quotedLabel(app)}` : ""}${to ? ` para ${quotedLabel(to)}` : ""}${subject ? `, con el asunto «${subject}»` : ""}`;
-      const says = `${text ? ` Dice: ${sentence(`«${text}`, "»")}` : ""}${files ? ` Adjuntos: ${files}.` : ""}`;
-      return `El borrador ${number} está guardado${where}.${says} No se ha enviado, y solo sale cuando ella lo envíe o lo pida.`;
+      const { app, to, subject, text, files, mayBeSent } = draftFacts(draft);
+      const where = `${app ? ` en ${quotedLabel(app)}` : ""}${to ? ` para ${quotedLabel(to)}` : ""}${subject ? `, con el asunto ${quotedLabel(subject)}` : ""}`;
+      const says = `${text ? ` Su texto, tal como se guardó: ${quotedLabel(text)}.` : ""}${files ? ` Adjuntos: ${files}.` : ""}`;
+      return `El borrador ${number} ${mayBeSent ? "se guardó" : "está guardado"}${where}.${says} ${mayBeSent ? "No se sabe si sigue ahí. Puede que ya se haya enviado." : "Desde aquí no se ha enviado, y solo sale cuando ella lo envíe o lo pida."}`;
     },
     card: (card: WorkerCard) => {
       const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
@@ -1580,8 +1588,7 @@ export const draftText = words.en.draft;
 /** What became of a card, in the words that the result of its worker has for it. */
 export const workerCardText = (card: WorkerCard): string => words.en.card(card);
 
-/** Ends it with a stop, unless it has one. In quotes that stands before `close`. */
-const sentence = (text: string, close = "") => text + close + (/[.!?…]$/u.test(text) ? "" : ".");
+const sentence = (text: string) => (/[.!?…]$/u.test(text) ? text : text + ".");
 
 /** The one line Kate gets for a worker. The same text reaches her by every path. */
 export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en"): string {
@@ -1654,12 +1661,14 @@ const forOwner = {
     uncertain: "Still open: ",
     superseded: (revision: string) =>
       `The project has moved on to ${revision} since, so this may no longer be right.`,
-    draft: ({ state, message }: PendingDraft) => {
-      const { app, to } = draftFacts(message);
+    draft: (pending: PendingDraft) => {
+      const { app, to, mayBeSent } = draftFacts(pending);
       const draft = `draft${to ? ` to ${to}` : ""}`;
-      return state === "open"
-        ? `The ${draft} is on a card that waits for you.`
-        : `A ${draft} is saved${app ? ` in ${app}` : ""}. It has not been sent.`;
+      if (pending.state === "open") return `The ${draft} is on a card that waits for you.`;
+      const saved = `A ${draft} was saved${app ? ` in ${app}` : ""}`;
+      return mayBeSent
+        ? `${saved}. Nobody knows whether it is still there. It may have been sent already.`
+        : `${saved} and left unsent.`;
     },
     message: (to = "", isAsked = false) => {
       const allowed = isAsked ? "asked for" : "approved";
@@ -1683,12 +1692,14 @@ const forOwner = {
     uncertain: "Queda abierto: ",
     superseded: (revision: string) =>
       `El proyecto va ya por ${revision}, así que puede que esto haya cambiado.`,
-    draft: ({ state, message }: PendingDraft) => {
-      const { app, to } = draftFacts(message);
+    draft: (pending: PendingDraft) => {
+      const { app, to, mayBeSent } = draftFacts(pending);
       const draft = `borrador${to ? ` para ${to}` : ""}`;
-      return state === "open"
-        ? `El ${draft} está en una tarjeta que te espera.`
-        : `Hay un ${draft} guardado${app ? ` en ${app}` : ""}. No se ha enviado.`;
+      if (pending.state === "open") return `El ${draft} está en una tarjeta que te espera.`;
+      const saved = `Se ha guardado un ${draft}${app ? ` en ${app}` : ""}`;
+      return mayBeSent
+        ? `${saved}. No se sabe si sigue ahí. Puede que ya se haya enviado.`
+        : `${saved} y se ha dejado sin enviar.`;
     },
     message: (to = "", isAsked = false) => {
       const allowed = isAsked ? "pedido" : "aprobado";

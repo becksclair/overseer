@@ -15,7 +15,8 @@ const cards = { ...CARDS, chatApprovalCards: 1, conversationCards: 1 };
 const offered = "Thanks so much for the samples!";
 const saved = "Hi Nora, thank you for the samples. I'll look through them tonight.";
 const question = "Shall I send it as it stands?";
-const unsent = "It has not been sent, and goes out only when the owner sends it or asks for that.";
+const unsent =
+  "It has not been sent from here, and goes out only when the owner sends it or asks for that.";
 
 async function onCall() {
   const updates: string[] = [];
@@ -94,7 +95,7 @@ test("a worker calls a saved draft pending, but the voice gets the real state an
   expect(updates).toEqual([]);
   expect(note()).toContain(saved);
   expect(note()).toContain(question);
-  const standing = `Draft 1 is saved in "Messenger" for "Nora". It says: “${saved}” ${unsent}`;
+  const standing = `Draft 1 is saved in "Messenger" for "Nora". Its text, as saved: "${saved}". ${unsent}`;
   expect(note()).toContain(standing);
   expect(toolResult).toMatchObject({
     data: { messageApproval: expect.stringContaining(standing) },
@@ -229,7 +230,7 @@ for (const mode of ["approved", "direct", "full", "archive", "two"] as const) {
       const words = text.replaceAll(/\\+"/g, '"');
       if (mode === "two")
         expect(words).toContain(
-          `Draft 2 is saved in "Messenger" for "Nora". It says: “${offered}” ${unsent}`,
+          `Draft 2 is saved in "Messenger" for "Nora". Its text, as saved: "${offered}". ${unsent}`,
         );
       else expect(words).not.toContain(unsent);
     }

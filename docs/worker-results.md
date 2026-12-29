@@ -51,12 +51,20 @@ showing anyone a message. Only a send request can open the message card. The dae
 saved draft when a write returns `awaiting_confirmation` and the fields the connector's message
 review uses to identify it. It numbers those drafts within the live worker. For each one still
 pending, the worker, Brain and voice can distinguish a saved draft from an open send card. Of a
-saved one they are told where it is, for whom, what it says and that it has not been sent. With
-only the word that it was saved she described it from memory, and wrongly. The app shows the
-owner where it is saved, in the language of the call. A failed review, such as a stale digest or
-a message too long to display, leaves the draft saved. Declining a request to cancel a draft also
+saved one they are told where it is, for whom, what it says and that it has not been sent from
+here. With only the word that it was saved she described it from memory, and wrongly. Its subject
+and text can be anyone's words, so they stand as JSON strings, whole. The app shows the owner
+where it is saved, in the language of the call. A failed review, such as a stale digest or a
+message too long to display, leaves the draft saved. Declining a request to cancel a draft also
 leaves it saved. Once the send or cancellation proceeds, the saved status goes away, even with
 full access or if the outcome is unknown.
+
+The owner can send or change a draft in its app, and Overseer hears of that only when it reads the
+draft again, which every send does first. If the app says that it was sent, the draft is no longer
+told of. If it has another version, its text is told from then on, or none if it cannot be shown. If
+the app is still sending it, no longer shows it or does not know what came of an earlier try, it is
+told that nobody knows whether the draft still stands and that it may have been sent. The plugin
+pool keeps the text, so this also holds for the worker that saved it when another one asks.
 
 A worker that gets further words for its job also gets what it has left in its apps. If its run was
 stopped right after a save, it never read the plugin's answer, and it would leave a second draft
