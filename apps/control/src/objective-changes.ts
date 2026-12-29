@@ -52,17 +52,18 @@ function unique(turns: readonly TurnRef[]): TurnRef[] {
 
 /**
  * An older version stops at a kind that it does not know, and would not start with such an objective.
- * So a memory with a name stands for `outside` in a stamp, and a reserved connector for `shown`.
- * Both are outside text even for that reader. Pointers use the actual labels.
+ * So a memory with a name stands for `outside` in a stamp, and a reserved connector for `shown` and
+ * `script`. All are outside text even for that reader. Pointers use the actual labels.
  */
-const SHOWN_CONNECTOR = "overseer:shown:";
+const RESERVED = ["shown", "script"] as const;
+const reservedRef = (kind: (typeof RESERVED)[number]) => `overseer:${kind}:`;
 const asStored = (sources: Sources): Sources =>
   areNamed(sources)
     ? sources.map((label) =>
         label.kind === "outside"
           ? { name: "someone else", ...label, kind: "memory" }
-          : label.kind === "shown"
-            ? { ...label, kind: "connector", ref: SHOWN_CONNECTOR + (label.ref ?? "") }
+          : label.kind === "shown" || label.kind === "script"
+            ? { ...label, kind: "connector", ref: reservedRef(label.kind) + (label.ref ?? "") }
             : label,
       )
     : sources;
@@ -70,10 +71,12 @@ const sourcesOf = ({ sources }: ObjectiveStamp): Sources => {
   const known = fromStored(sources);
   if (!areNamed(known)) return known;
   return known.map((label) => {
-    if (label.kind !== "connector" || !label.ref?.startsWith(SHOWN_CONNECTOR)) return label;
     const { ref, ...rest } = label;
-    const id = ref.slice(SHOWN_CONNECTOR.length);
-    return Object.assign(rest, { kind: "shown" as const }, id ? { ref: id } : {});
+    const kind =
+      label.kind === "connector" && RESERVED.find((one) => ref?.startsWith(reservedRef(one)));
+    if (!kind) return label;
+    const id = ref!.slice(reservedRef(kind).length);
+    return Object.assign(rest, { kind }, id ? { ref: id } : {});
   });
 };
 const isKeptOut = ({ sources }: ObjectiveStamp) => sources === "kept-out";

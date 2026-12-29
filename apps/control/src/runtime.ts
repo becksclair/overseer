@@ -3836,7 +3836,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   /** Sessions explicitly marked as SkyPhone phone-call sessions (by call request or options). */
   const phoneCallSessions = new Set<string>();
+  /** Whoever is on the line next finds nothing of what a script left. */
+  const lineEnded = (sessionId: string) =>
+    void service.scripts.lineEnded(sessionId).catch(() => undefined);
   const markPhoneCall = (sessionId: string) => {
+    if (!phoneCallSessions.has(sessionId)) lineEnded(sessionId);
     phoneCallSessions.add(sessionId);
     ledger.conversation.leave(sessionId);
     service.leftConversation(sessionId);
@@ -3878,6 +3882,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // per-connection binding still answers a repeated end_phone_call idempotently.
       phoneCallSessions.delete(event.sessionId);
       activePhoneCalls.delete(event.sessionId);
+      lineEnded(event.sessionId);
       (options.phoneLineControl ?? service?.phoneLineControl)?.unbindSessionDevice(event.sessionId);
       const connection = openAiConnections.get(event.sessionId);
       if (connection?.sessionChannel === "phone_call") connection.sessionChannel = "standard";
@@ -5802,8 +5807,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       } catch (error) {
         options.onError?.(error);
       }
-      void options.nodeRepl?.[task.lane]
-        .endTurn(task.sessionId, task.commandId)
+      void service.scripts
+        .requestEnded(task.sessionId, task.commandId, task.lane)
         .catch(() => undefined);
       options.workGraph?.markDirty(task.sessionId);
       // The operator is free once the caller has let go of the task.
@@ -6083,11 +6088,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // Close live subagents and node_repl kernels before cascade-deleting session rows so in-flight writes never fail FK constraints.
     for (const sessionId of sessionIds) {
       await options.brainSubagents?.closeForSession(sessionId).catch(() => undefined);
-      await Promise.all(
-        LANES.map((lane) =>
-          options.nodeRepl?.[lane].closeSession(sessionId).catch(() => undefined),
-        ),
-      );
+      await service.scripts.close(sessionId).catch(() => undefined);
       options.deferredTools?.clearSession(sessionId);
       phoneCallSessions.delete(sessionId);
       activePhoneCalls.delete(sessionId);
@@ -7387,6 +7388,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // A call that is only replacing its media keeps its camera, but pauses video metering until
     // the replacement provider leg is ready so disconnected seconds are never billed to the old leg.
     if (!recovering) {
+      lineEnded(sessionId);
       rememberDay(sessionId, connection);
       connection.ambient?.slots.close();
       finishPhoneObservation(connection, "disconnected");
@@ -11352,8 +11354,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               continued?.isLineDead &&
               phoneTrustSessions.get(sessionId)?.autoAttached &&
               sessionAuthState(sessionId) === "owner_unlocked"
-            )
+            ) {
               phoneTrustSessions.delete(sessionId);
+              lineEnded(sessionId);
+            }
             const hadPhoneCallBefore = phoneCallSessions.has(sessionId);
             const previousGateEntry = phoneTrustSessions.get(sessionId);
             const existingConn = openAiConnections.get(sessionId);
@@ -12527,6 +12531,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           const connection = openAiConnections.get(session.sessionId);
           phoneCallSessions.delete(session.sessionId);
           activePhoneCalls.delete(session.sessionId);
+          lineEnded(session.sessionId);
           (options.phoneLineControl ?? service?.phoneLineControl)?.unbindSessionDevice(
             session.sessionId,
           );

@@ -149,6 +149,7 @@ import {
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
 import { LANES } from "./operator-lanes.ts";
+import { conversationOf } from "./script-sessions.ts";
 import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
 import { PhoneReadings } from "./phone-readings.ts";
 import {
@@ -802,8 +803,11 @@ async function startDaemon(
     },
     listNodeRepls: (sessionId) =>
       LANES.flatMap((lane) => {
-        const status = nodeRepl?.[lane].getStatus(sessionId);
-        if (!status?.running) return [];
+        // The tree has room for one in each lane. The newest is that of the call that is up.
+        const status = nodeRepl?.[lane]
+          .listStatuses()
+          .findLast((one) => one.running && conversationOf(one.sessionId) === sessionId);
+        if (!status) return [];
         const thread = ledger.operatorGeneration(sessionId, lane)?.threadGeneration;
         return {
           running: true,
@@ -817,7 +821,7 @@ async function startDaemon(
   });
   const newNodeRepl = () =>
     new NodeReplWorkerPool({
-      onStatusChange: (status) => workGraph.markDirty(status.sessionId),
+      onStatusChange: (status) => workGraph.markDirty(conversationOf(status.sessionId)),
     });
   const nodeRepls = { work: newNodeRepl(), chat: newNodeRepl() };
   /** For her workers, and for the runs that she starts by herself. */

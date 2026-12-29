@@ -227,7 +227,8 @@ import {
 } from "./brain-subagents.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { TOOL_SEARCH_TOOL_NAME, type DeferredToolRegistry } from "./brain-tool-search.ts";
-import { nodeReplToolNames, type NodeReplWorkerPool } from "./node-repl-worker.ts";
+import { nodeReplToolNames } from "./node-repl-worker.ts";
+import { type NodeRepls, ScriptSessions } from "./script-sessions.ts";
 import type { WorkGraphApprovalInput, WorkGraphProjector } from "./work-graph.ts";
 import { PluginManagerError, type PluginManager } from "./plugin-manager.ts";
 import {
@@ -700,17 +701,6 @@ export type LiveVideoStatsReport = {
   activeSource: LiveVideoSourceKind;
   outboundWebRtc: LiveVideoOutboundWebRtcStats | null;
 };
-
-/** Each lane has a kernel of its own, so that neither finds in it what the other has read. */
-export type NodeRepls = Readonly<
-  Record<
-    OperatorLane,
-    Pick<
-      NodeReplWorkerPool,
-      "available" | "bind" | "getStatus" | "endTurn" | "closeSession" | "close"
-    >
-  >
->;
 
 export type ControlServiceOptions = {
   desktopAccess?: DesktopAccess;
@@ -1779,6 +1769,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   };
   const ownsLedger = options.ledger === undefined;
   const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
+  const scripts = new ScriptSessions(options.nodeRepl);
   const previewVoice =
     options.generateVoicePreview && createVoicePreviewer(options.generateVoicePreview);
   const callUsage = (sessionId: string, logicalCallId?: string) => {
@@ -7482,8 +7473,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               try {
                 void options.codingWorkers?.afterReset(command.sessionId);
                 void options.brainSubagents?.closeForSession(command.sessionId);
-                for (const lane of LANES)
-                  void options.nodeRepl?.[lane].closeSession(command.sessionId);
+                void scripts.close(command.sessionId);
                 options.deferredTools?.clearSession(command.sessionId);
                 options.desktopAccess?.close(command.sessionId);
                 notifyDecisionWaiters();
@@ -7870,10 +7860,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const stillBound = () => isCurrent() || jobRuns();
       const nodeReplBinding = ephemeralReplay
         ? undefined
-        : options.nodeRepl?.[ledger.laneOf(dispatchId)].bind({
+        : scripts.bind({
             sessionId,
+            dispatchId,
+            lane: ledger.laneOf(dispatchId),
+            party:
+              initialPhoneContext?.authState ??
+              (initialPhoneContext?.trustTier === "external_phone" ? "external_public" : undefined),
             isCurrent: stillBound,
-            turnId: () => dispatchId,
           });
       if (
         effectivePhoneTrust &&
@@ -9690,6 +9684,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     daemonToolScopeForDispatch,
     keptRequestEpoch,
     cardsMoved,
+    scripts,
     /** This session became a phone call, so what waits on its cards ends. */
     leftConversation(sessionId: string) {
       notifyDecisionWaiters();

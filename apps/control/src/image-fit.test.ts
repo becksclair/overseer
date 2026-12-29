@@ -349,3 +349,12 @@ test("a picture for a model is made to fit where sharp is not installed too", as
   const broken = png(64, 64).subarray(0, 100);
   expect(fitPicture(broken, "image/png", "/nonexistent/sharp")).rejects.toThrow();
 });
+
+test("an animated picture is refused without sharp too, not shown as a still one", async () => {
+  const still = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
+  expect(await fitPicture(still, "image/gif", "/nonexistent/sharp")).toMatchObject({ width: 1 });
+
+  // The same picture again, before the byte that ends the file.
+  const animated = Buffer.concat([still.subarray(0, -1), still.subarray(19)]);
+  expect(fitPicture(animated, "image/gif", "/nonexistent/sharp")).rejects.toThrow("animated");
+});

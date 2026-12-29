@@ -4518,6 +4518,9 @@ function receiptCode(value: unknown) {
   return typeof value === "string" && /^[a-zA-Z0-9_:-]{1,64}$/.test(value);
 }
 
+const isToolName = (value: unknown) =>
+  typeof value === "string" && /^[a-z][a-z0-9_]*$/u.test(value);
+
 /** A job lookup or progress poll can be metadata alone. Any worker reply stays untrusted. */
 function workerStatus(data: unknown) {
   if (!isRecord(data)) return false;
@@ -4569,14 +4572,15 @@ function localReceipt(data: unknown) {
       if (onlyFields(data, "kind", "jobId", "status"))
         return receiptCode(data.status) && (data.jobId === undefined || receiptCode(data.jobId));
       if (
-        onlyFields(data, "kind", "loaded", "totalDeferredRemaining") &&
+        onlyFields(data, "kind", "loaded", "alreadyYours", "totalDeferredRemaining") &&
+        (data.alreadyYours === undefined ||
+          (Array.isArray(data.alreadyYours) && data.alreadyYours.every(isToolName))) &&
         Array.isArray(data.loaded) &&
         data.loaded.every(
           (item) =>
             isRecord(item) &&
             onlyFields(item, "name", "description", "parameters") &&
-            typeof item.name === "string" &&
-            /^[a-z][a-z0-9_]*$/u.test(item.name) &&
+            isToolName(item.name) &&
             typeof item.description === "string" &&
             isRecord(item.parameters),
         ) &&
@@ -5136,6 +5140,8 @@ function toolResult(result: unknown, nonce: string): AgentToolResult | Promise<A
         )
           return image;
         const { data, ...about } = image;
+        // A provider refuses the whole request for an empty one.
+        if (!data) return { ...about, notShown: "The picture is empty." };
         pictures.push({ type: "image", mimeType: image.mimeType, data });
         return { picture: pictures.length, ...about };
       });

@@ -23,6 +23,7 @@ const SOURCE_NAMES: Record<SourceKind, string> = {
   web: "Web",
   files: "Files",
   coding: "Coding work",
+  script: "Script",
   memory: "Memory",
   session: "Another conversation",
   phone: "Phone call",

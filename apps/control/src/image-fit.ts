@@ -408,7 +408,10 @@ export async function fitPicture(
     purpose: "brain_attachment",
     ...(sharpModulePath !== undefined && { sharpModulePath }),
   });
-  if (fitted.skippedReason === "sharp_unavailable") return fitWithoutSharp(bytes);
+  if (fitted.skippedReason === "sharp_unavailable") {
+    const picture = await fitWithoutSharp(bytes);
+    return picture.bytes.byteLength > PICTURE_MAX_BYTES ? undefined : picture;
+  }
   const { width, height, originalWidth = width, originalHeight = height, oriented } = fitted;
   if (fitted.skippedReason || !width || !height || fitted.fittedBytes > PICTURE_MAX_BYTES) return;
   const isTurned = oriented && width > height !== originalWidth! > originalHeight!;
@@ -423,7 +426,30 @@ export async function fitPicture(
   };
 }
 
+/** The bytes of a GIF's color table, by the field that says how large it is. */
+const colorTable = (packed = 0) => (packed & 0x80 ? 3 * 2 ** ((packed & 7) + 1) : 0);
+
+/** Whether a GIF has a second picture. Bun shows the first one without a word. */
+function isAnimatedGif(bytes: Uint8Array): boolean {
+  if (Buffer.from(bytes.subarray(0, 4)).toString("latin1") !== "GIF8") return false;
+  let pictures = 0;
+  let at = 13 + colorTable(bytes[10]);
+  while (at < bytes.length) {
+    const block = bytes[at];
+    if (block === 0x2c) {
+      if (++pictures > 1) return true;
+      at += 11 + colorTable(bytes[at + 9]);
+    } else if (block === 0x21) at += 2;
+    else return false;
+    // The data comes in pieces, each after its length. An empty one ends it.
+    while (bytes[at]) at += bytes[at]! + 1;
+    at++;
+  }
+  return false;
+}
+
 async function fitWithoutSharp(bytes: Uint8Array): Promise<Picture> {
+  if (isAnimatedGif(bytes)) throw new Error("An animated picture cannot be shown.");
   const open = () => new Bun.Image(bytes, { maxPixels: PICTURE_MAX_PIXELS });
   const original = await open().metadata();
   const scale = Math.min(

@@ -1826,11 +1826,12 @@ long as her context holds it. On a call that is until you hang up, in Brain chat
 - screen, window and camera observations
 - calls with other people, and public personas
 - turns and sessions you excluded
-- anything whose source is unknown, such as results of `node_repl`
+- anything whose source is unknown
 
 The raw text of messages, mail, notes and tool results is never saved either, but it does not stop
 the capture. A denied or unavailable read changes nothing. Files you attach are treated the same
-way: replies about them are saved with the label `files`, and the files are not.
+way: replies about them are saved with the label `files`, and the files are not. Replies about the
+output of a script that Kate ran in `node_repl` have the label `script`.
 
 **In the conversation itself.** What a tool read from outside stays in the Brain's context in full
 only for that request, or until you hang up. After that the context has a pointer to it with its

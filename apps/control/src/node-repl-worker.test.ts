@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { until } from "@overseer/test-support";
@@ -22,6 +22,12 @@ import {
 const realBinary = resolveNodeReplBinary();
 const openPools: NodeReplWorkerPool[] = [];
 const tempDirs: string[] = [];
+
+function restoreEnv(values: Record<string, string | undefined>) {
+  for (const [name, value] of Object.entries(values))
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+}
 
 function trackPool(pool: NodeReplWorkerPool): NodeReplWorkerPool {
   openPools.push(pool);
@@ -59,6 +65,22 @@ describe("node-repl-worker guidance", () => {
     expect(loaded).toContain("nodeRepl.write");
     expect(loaded).toContain("nodeRepl.emitImage");
     expect(loaded).toContain("nodeRepl.loaders");
+  });
+
+  test("the program is found where the installation of its tools is set", () => {
+    const root = mkdtempSync(join(tmpdir(), "overseer-sky-cua-"));
+    tempDirs.push(root);
+    const program = join(root, "bin", "node_repl");
+    mkdirSync(join(root, "bin"));
+    writeFileSync(program, "#!/bin/sh\n", { mode: 0o755 });
+    const { OVERSEER_NODE_REPL_BIN, SKY_CUA_ROOT } = process.env;
+    delete process.env.OVERSEER_NODE_REPL_BIN;
+    process.env.SKY_CUA_ROOT = root;
+    try {
+      expect(resolveNodeReplBinary()).toBe(program);
+    } finally {
+      restoreEnv({ OVERSEER_NODE_REPL_BIN, SKY_CUA_ROOT });
+    }
   });
 
   test("gracefully reports available: false and returns undefined binding when binary is missing", () => {
@@ -170,7 +192,8 @@ describe("node-repl-worker mocked transport, crash recovery and validation", () 
   });
 
   test("aborts in-flight call cleanly via AbortSignal", async () => {
-    const pool = createMockReplPool();
+    const titles: (string | null)[] = [];
+    const pool = createMockReplPool((status) => titles.push(status.activeCallTitle));
     const controller = new AbortController();
     const callPromise = pool.evalJs(
       "sess-abort",
@@ -178,7 +201,8 @@ describe("node-repl-worker mocked transport, crash recovery and validation", () 
       { signal: controller.signal },
     );
 
-    setTimeout(() => controller.abort(), 50);
+    await until(() => titles.includes("Slow call"));
+    controller.abort();
     await expect(callPromise).rejects.toMatchObject({ name: "AbortError" });
   });
 
@@ -220,7 +244,7 @@ describe("node-repl-worker mocked transport, crash recovery and validation", () 
     expect(pool.getStatus("sess-guard").pid).toBeNull();
   });
 
-  test("a stopped call frees its session, and no other one waits for it or loses its state", async () => {
+  test("a stopped call frees its session, and no other one waits for it", async () => {
     const pool = createMockReplPool();
     const text = async (session: string, code: string) =>
       (await pool.evalJs(session, { code })).text;
@@ -238,6 +262,30 @@ describe("node-repl-worker mocked transport, crash recovery and validation", () 
 
     expect(await text("one", "again")).toEndWith(":again");
     expect(await text("other", "c")).toBe("mock:3:c");
+  });
+
+  test("the pool is closed only once every process is gone, also one that was closing", async () => {
+    const pool = createMockReplPool();
+    await pool.evalJs("closing", { code: "a" });
+    const { pid } = pool.getStatus("closing");
+    void pool.closeSession("closing");
+    await pool.close();
+    expect(() => process.kill(pid!, 0)).toThrow("ESRCH");
+  });
+
+  test("a very long output says where it was cut, and an unbroken one is not left out", async () => {
+    const pool = createMockReplPool();
+    const said = async (text: string) => {
+      const code = `__CONTENT__${JSON.stringify([{ type: "text", text }])}`;
+      return (await pool.evalJs("long", { code })).text;
+    };
+    const digits = "7".repeat(10_000);
+    expect(await said(digits)).toBe(digits);
+
+    const lines = "hello world\n".repeat(30_000);
+    const [shown, note] = (await said(lines)).split("\n[Cut here: ");
+    expect(lines).toStartWith(shown!);
+    expect(note).toStartWith(`these are the first ${shown!.length} of ${lines.length} characters.`);
   });
 
   test("a session works again after a restart, and begins empty", async () => {
@@ -407,6 +455,27 @@ describe.skipIf(!realBinary)("node-repl-worker live integration with sky-cua nod
     expect(await text("live-slow", "await new Promise(() => {});", 1_000)).toMatch(/timed out/iu);
     expect(await text("live-slow", "nodeRepl.write(typeof kept);")).toBe("undefined");
     expect(await text("live-other", "nodeRepl.write(kept);")).toBe("42");
+  });
+
+  test("a stopped call ends even an endless loop and empties its session alone", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "overseer-node-repl-loop-"));
+    tempDirs.push(directory);
+    const started = join(directory, "started");
+    const pool = trackPool(new NodeReplWorkerPool({ binaryPath: realBinary }));
+    const run = async (session: string, code: string, signal?: AbortSignal) =>
+      (await pool.evalJs(session, { code }, { signal })).text.trim();
+    for (const session of ["live-loop", "live-other"])
+      expect(await run(session, "var kept = 42; nodeRepl.write(kept);")).toBe("42");
+
+    const stop = new AbortController();
+    const loop = `(await import("node:fs")).writeFileSync(${JSON.stringify(started)}, ""); while (true) {}`;
+    const stuck = run("live-loop", loop, stop.signal).catch((error: unknown) => error);
+    await until(() => existsSync(started));
+    stop.abort();
+    expect(await stuck).toMatchObject({ name: "AbortError" });
+
+    expect(await run("live-loop", "nodeRepl.write(typeof kept);")).toBe("undefined");
+    expect(await run("live-other", "nodeRepl.write(kept);")).toBe("42");
   });
 
   test("delivers turn_ended hook without error on a running session and no-ops when idle", async () => {
