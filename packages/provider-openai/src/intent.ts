@@ -85,6 +85,8 @@ export type Job = {
   isOutOfReach?: true;
   /** What it needs to know from the user before it goes on. */
   asks?: string;
+  /** The ID of that question. */
+  questionId?: string | undefined;
 };
 /** The jobs that a turn stops. `unclear` is one that stops something, but not which. */
 export type Stops = readonly Job[] | "unclear" | "nothing";
@@ -2831,8 +2833,6 @@ export type AnswerMatch = {
   answered: readonly number[];
   /** Whether they surely ask for something beyond that as well. */
   asksMore?: boolean;
-  /** The question whose request that belongs to most. */
-  restWith?: number;
 };
 export type AnswerMatcher = (
   input: { questions: ReadonlyArray<{ request: string; question: string }>; said: string },
@@ -2875,19 +2875,6 @@ export function createAnswerMatcher(options: DecisionsOptions): AnswerMatcher {
               },
             ],
           },
-          ...(questions.length > 1
-            ? [
-                {
-                  name: "with",
-                  instructions:
-                    "If these words ask for something beyond the answers, which request does that belong to most?",
-                  choices: questions.map((_, index) => ({
-                    value: String(index),
-                    description: `Request ${index + 1}`,
-                  })),
-                },
-              ]
-            : []),
           ...questions.map((_, index) => ({
             name: `q${index}`,
             instructions: `Do these words answer question ${index + 1}?`,
@@ -2905,12 +2892,10 @@ export function createAnswerMatcher(options: DecisionsOptions): AnswerMatcher {
           })),
         ],
       );
-      const answers = picks.slice(-questions.length);
-      const rest = questions.length > 1 ? picks[1] : undefined;
+      const [more, ...answers] = picks;
       return {
         answered: answers.flatMap((pick, index) => (pick === "answers" ? [index] : [])),
-        asksMore: picks[0] === "yes",
-        ...(rest !== undefined && { restWith: Number(rest) }),
+        asksMore: more === "yes",
       };
     } catch (error) {
       options.onError?.(error);

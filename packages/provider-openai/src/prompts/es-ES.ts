@@ -313,6 +313,12 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     "Parece que quiere que se pare algo y no está claro a cuál de las cosas de abajo se refiere, ni si se refiere a ellas. No se ha parado nada y todo sigue en marcha. Pregúntale brevemente cuál, o si es todo. Si solo hay una, pregúntale si hay que pararla.",
   stopElsewhere: (canCancelThere) =>
     `Al menos una de las cosas que quiere parar la pidió en otro dispositivo, como muestra la lista de abajo. Esta llamada no puede pararla, así que sigue en marcha. Díselo${canCancelThere ? ", y dile que puede pararla con Cancelar en la aplicación de Overseer de ese dispositivo" : ""}. Nunca digas que se ha parado.`,
+  answeredAndMore: {
+    answered:
+      "Su respuesta se ha pasado y ese trabajo sigue adelante. Lo demás que ha pedido con las mismas palabras es ahora una petición propia, y su resultado llega solo.",
+    answered_already:
+      "Lo que contesta una parte de estas palabras ya estaba resuelto, en la aplicación o porque el trabajo se paró, así que esa parte no ha llegado a nadie ni ha cambiado nada. Díselo brevemente. Lo demás que ha pedido con ellas es ahora una petición propia, y su resultado llega solo.",
+  },
   acknowledged: {
     steered: "Su añadido se ha pasado al trabajo en curso.",
     steer_refused:

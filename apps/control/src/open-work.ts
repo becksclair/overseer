@@ -42,6 +42,7 @@ type Running = Request &
     cancelledBy?: unknown;
     /** What it asks them now. */
     question?: string | undefined;
+    questionId?: string | undefined;
     /** The call whose words are added to it, or null if none is. */
     takesWordsOf?: string | null | undefined;
   };
@@ -259,11 +260,11 @@ function workOf(
       work.what,
       running.lane === "work" && !isElsewhere && !isParked ? { isCalls: true } : {},
     );
-    const { question, takesWordsOf } = running;
+    const { question, questionId, takesWordsOf } = running;
     if (work.job.isCalls && takesWordsOf !== undefined) work.takesWordsOf = takesWordsOf;
     if (work.what !== undefined && sources && areNamed(sources) && (question || step)) {
       work.sources = sources;
-      if (waitsFor) work.question = question;
+      if (waitsFor) Object.assign(work, { question, questionId });
       else work.step = step;
     }
     works.push(work);

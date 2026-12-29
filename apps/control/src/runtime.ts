@@ -312,6 +312,7 @@ import {
   type SessionModel,
   type UnconnectedModel,
   OPENAI_OUT_OF_CREDITS,
+  isParkedQuestionId,
   newParkedQuestionId,
 } from "@overseer/protocol";
 import type {
@@ -463,6 +464,7 @@ import {
   answerCommandId,
   answeredId,
   answerNote,
+  isInWords,
   askOwnerTool,
   settledNote,
   spokenWordsId,
@@ -2739,6 +2741,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     privateStartup?: boolean;
     /** The jobs that it stopped and has yet to be told of as stopped, by ID. */
     awaitedStops?: Set<string>;
+    /** Until it is known whether the words before are an answer to work that waits for one. */
+    matching?: Promise<void> | undefined;
     /** Until it hung up it was told what is in another session, which that session can take back. */
     heardOthers?: boolean;
     /** What her turns until now drew on. */
@@ -8271,7 +8275,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           const wait = isTold ? waitOf(claimed) : undefined;
           const hostNote = [
             asked && answerNote(asked.prompt, claimed.instruction, asked.leavesRest),
-            settledBefore(claimed),
+            settledWith(claimed),
             pluginDeltaCue,
             wait?.text,
           ]
@@ -15159,17 +15163,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   recoverCutShort();
   service.resumeCardAlerts();
   // A question outlives a restart, also on the devices that did not ask it.
-  const asking = [
+  const withQuestions = [
     ...allLines.flatMap(({ slot }) => slot.task ?? []),
     ...ledger.waitingForAnswer(),
   ].map(({ sessionId }) => sessionId);
-  for (const sessionId of new Set(asking)) service.cardsMoved(sessionId);
+  for (const sessionId of new Set(withQuestions)) service.cardsMoved(sessionId);
 
   const asRunning = (task: ActiveTask) => {
-    const question = openQuestion(task)
-      ?.questions.map((one) => one.question)
-      .join(" ");
-    return Object.assign({}, task, { question, takesWordsOf: takesWordsOf(task) });
+    const asked = openQuestion(task);
+    const question = asked?.questions.map((one) => one.question).join(" ");
+    const questionId = asked?.requestId;
+    return Object.assign({}, task, { question, questionId, takesWordsOf: takesWordsOf(task) });
   };
 
   /**
@@ -15233,9 +15237,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     task: ActiveTask,
     control: VoiceControl,
   ) =>
-    commitControl(task, control, {
-      connectionEpoch: task.sessionId === call.voiceSessionId ? connectionEpoch : undefined,
-    });
+    commitControl(
+      task,
+      control,
+      task.sessionId === call.voiceSessionId ? connectionEpoch : undefined,
+    );
   /**
    * The same without `connectionEpoch` for one that the owner gave on another device or in the chat.
    * The task takes it as it takes an answer from there, whatever has connected to its session since.
@@ -15243,16 +15249,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const commitControl = async (
     task: ActiveTask,
     control: VoiceControl,
-    {
-      connectionEpoch,
-      commandId = crypto.randomUUID(),
-      leavesRest,
-    }: { connectionEpoch?: number | undefined; commandId?: string; leavesRest?: boolean } = {},
+    connectionEpoch?: number,
   ): Promise<OperatorResult["kind"] | undefined> => {
+    const commandId = crypto.randomUUID();
     const command = controlOf(task, control, commandId, connectionEpoch);
     ledger.commitCommand(command, (asked) => decide(asked), service.publish, undefined, undefined, {
       isElsewhere: connectionEpoch === undefined,
-      leavesRest,
     });
     const pending = ledger.pendingOperatorAction(commandId);
     if (!pending) throw new Error(`Missing operator action ${commandId}`);
@@ -15278,20 +15280,155 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ...control,
     }) as CommandEnvelope;
 
-  const answerTo = ({ question }: ActiveTask, said: string): VoiceControl => ({
-    type: "QuestionRespond",
-    payload: { questionId: question!.requestId, answers: question!.questions.map(() => [said]) },
-  });
+  /** The work that asked this, whether it still waits for the answer or not. */
+  const askerOf = (questionId: string): ActiveTask | undefined => {
+    const asked = isParkedQuestionId(questionId) ? ledger.questionAsked(questionId) : undefined;
+    if (!asked) return;
+    const waits = parked(asked.task);
+    return waits?.question?.requestId === questionId
+      ? waits
+      : { ...asked.task, question: { requestId: questionId, questions: asked.questions } };
+  };
 
-  /** The work whose question the words of a call may answer. */
-  const answerableOn = ({ voiceSessionId, isUnclear }: FunctionCall): ActiveTask[] =>
-    options.matchAnswer && !isUnclear
-      ? parkedTasks().filter(
-          ({ sessionId }) =>
-            sessionId === voiceSessionId ||
-            (canStopIn(voiceSessionId, sessionId) && mayTellIn(voiceSessionId, sessionId, false)),
-        )
+  /**
+   * The work whose question the words of a call may answer: what asked as they were said, also if a
+   * card or a stop has settled that by now, and what asks now. If earlier words have, these can
+   * correct them, and are not for the question any more. Undefined if the words come a second time
+   * and have been acted on. It is known at once, so nothing is waited for unless there is something
+   * to match.
+   */
+  const mayAnswer = (call: FunctionCall): ActiveTask[] | undefined => {
+    const { voiceSessionId, providerSessionId, providerCallId, isUnclear, askedThen = [] } = call;
+    if (ledger.answersIn(spokenWordsId(voiceSessionId, call)).length) return;
+    if (!options.matchAnswer || (isUnclear && !call.answers)) return [];
+    const now = parkedTasks().filter(
+      ({ sessionId }) =>
+        sessionId === voiceSessionId ||
+        (canStopIn(voiceSessionId, sessionId) && mayTellIn(voiceSessionId, sessionId, false)),
+    );
+    const then = askedThen.flatMap((id) => {
+      const settledBy = ledger.questionAsked(id)?.answerId;
+      return (settledBy && isInWords(settledBy) ? undefined : askerOf(id)) ?? [];
+    });
+    const asking = [...then, ...now];
+    return asking.length &&
+      !ledger.delegationForProviderCall(voiceSessionId, providerSessionId, providerCallId)
+      ? [...new Map(asking.map((task) => [task.question!.requestId, task])).values()]
       : [];
+  };
+
+  /** Words of the owner that answer what this work asked, and whether they ask for more. */
+  type Answers = { words: string; said: string; asked: ActiveTask[]; asksMore: boolean };
+
+  /** What the words answer, if anything. In doubt they are a request like any other. */
+  const matchWords = async (
+    call: FunctionCall,
+    asking: readonly ActiveTask[],
+    /** Without what may not be kept of them. */
+    read: () => string | Promise<string>,
+  ): Promise<Answers | undefined> => {
+    const { voiceSessionId, providerSessionId, answers } = call;
+    const said = await read();
+    const { answered, asksMore = false } = answers
+      ? {
+          answered: asking.flatMap(({ question }, index) =>
+            answers.questionIds.includes(question!.requestId) ? [index] : [],
+          ),
+          asksMore: answers.asksMore,
+        }
+      : await options.matchAnswer!(
+          {
+            questions: asking.map(({ instruction, question }) => ({
+              request: instruction,
+              question: question!.questions.map((one) => one.question).join("\n"),
+            })),
+            said,
+          },
+          usageForLeg(voiceSessionId, providerSessionId),
+        );
+    const asked = answered.flatMap((index) => asking[index] ?? []);
+    const words = spokenWordsId(voiceSessionId, call);
+    return asked.length ? { words, said, asked, asksMore } : undefined;
+  };
+  /** Keeps a stop that comes meanwhile behind the words that are matched, as it was said after them. */
+  const answersOf = (connection: OpenAiConnection, ...asked: Parameters<typeof matchWords>) => {
+    const matching = matchWords(...asked);
+    const settled = Promise.allSettled([connection.matching, matching]).then(() => {
+      if (connection.matching === settled) connection.matching = undefined;
+    });
+    connection.matching = settled;
+    return matching;
+  };
+
+  /**
+   * The one place that settles a question with the owner's words. Work that still waits gets them.
+   * What was settled meanwhile, on a screen or by a stop, only has it noted that they were for that,
+   * so they never become anything else. `rest` saves what else they ask for as a request of its own.
+   * Either all of it is saved or nothing. Returns the work that has its answer.
+   */
+  const settle = (
+    { words, said, asked, asksMore }: Answers,
+    rest?: (publish: (event: EventEnvelope) => void) => void,
+  ): ActiveTask[] => {
+    const events: EventEnvelope[] = [];
+    const publish = (event: EventEnvelope) => void events.push(event);
+    const taken = inOneTransaction(ledger.database, () => {
+      const waiting = asked.filter(stillAsks);
+      for (const task of asked) {
+        const { requestId: questionId, questions } = task.question!;
+        const answer = { questionId, answers: questions.map(() => [said]) };
+        const command = controlOf(
+          task,
+          { type: "QuestionRespond", payload: answer },
+          answerCommandId(words, questionId),
+        );
+        if (waiting.includes(task))
+          ledger.commitCommand(command, (one) => decide(one), publish, undefined, undefined, {
+            isElsewhere: true,
+            leavesRest: asksMore || task !== waiting[0],
+          });
+        else ledger.recordUnusedAnswer(command);
+      }
+      rest?.(publish);
+      return waiting;
+    });
+    for (const event of events) service.publish(event);
+    return taken;
+  };
+  const passAnswer = (words: string, { question }: ActiveTask) =>
+    dispatchControl(ledger.pendingOperatorAction(answerCommandId(words, question!.requestId))!);
+
+  /** Has the work go on that got its answer on a call, and tells the call what became of the words. */
+  const tellSettled = async (
+    call: FunctionCall,
+    { words, asked }: Answers,
+    taken: readonly ActiveTask[],
+    /** What the call waits for from here on. */
+    goesOnAs: () => string | undefined,
+  ) => {
+    const { turns, promisedAt } = heardOn(call);
+    for (const task of taken) {
+      const { heard } = task.question!;
+      const since = heard?.promisedAt ?? promisedAt;
+      task.question!.heard = {
+        turns: [...(heard?.turns ?? ledger.heardOnCall(task.commandId)?.turns ?? []), ...turns],
+        ...(since !== undefined && { promisedAt: since }),
+      };
+      await passAnswer(words, task);
+    }
+    const isLate = asked.some((task) => !taken.some((one) => one.taskId === task.taskId));
+    const status = isLate ? "answered_already" : "answered";
+    await delivered(status, () =>
+      options.openAiRealtime!.sendFunctionOutput({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        providerCallId: call.providerCallId,
+        output: { status },
+        restsOn: NOTHING,
+        goesOnAs,
+      }),
+    );
+  };
 
   /** What the call waits for once these have their answer: the request of one that it asked for. */
   const requestGoingOn = (tasks: readonly ActiveTask[], providerSessionId: string) =>
@@ -15303,93 +15440,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           request.providerSessionId === providerSessionId,
       )?.providerCallId;
 
-  /** For work that began with words which also answered something that was settled by then. */
-  const settledBefore = (task: ActiveTask) => {
-    const request = ledger.delegationForTask(task.sessionId, task.taskId);
-    const late = request
-      ? ledger.answersIn(spokenWordsId(task.sessionId, request)).filter(({ isUsed }) => !isUsed)
-      : [];
-    return late.length ? settledNote(late.map(({ question }) => question ?? "")) : undefined;
+  /** For words that ask for nothing else. They can have come again while they were matched. */
+  const answerOnCall = async (call: FunctionCall, answers: Answers) => {
+    if (ledger.answersIn(answers.words).length) return;
+    const taken = settle(answers);
+    await tellSettled(call, answers, taken, () => requestGoingOn(taken, call.providerSessionId));
   };
 
-  /**
-   * Gives what was said on a call to the work that had asked for it and waits without the operator.
-   * Tells whether the words are settled with that. If a judge cannot tell, they are a request like
-   * any other, and whoever works on it sees what is still open.
-   */
-  const isAnswer = async (
-    call: FunctionCall,
-    /** Without what may not be kept of them. */
-    read: () => string | Promise<string>,
-  ): Promise<boolean> => {
-    const { voiceSessionId, providerSessionId, providerCallId } = call;
-    const words = spokenWordsId(voiceSessionId, call);
-    // They come a second time, and have been acted on.
-    if (ledger.answersIn(words).length) return true;
-    const waiting = answerableOn(call);
-    if (
-      !waiting.length ||
-      ledger.delegationForProviderCall(voiceSessionId, providerSessionId, providerCallId)
-    )
-      return false;
-    const said = await read();
-    const { answered, asksMore, restWith } = await options.matchAnswer!(
-      {
-        questions: waiting.map(({ instruction, question }) => ({
-          request: instruction,
-          question: question!.questions.map((one) => one.question).join("\n"),
-        })),
-        said,
-      },
-      usageForLeg(voiceSessionId, providerSessionId),
-    );
-    const { turns, promisedAt } = heardOn(call);
-    /** What else they ask for belongs to one of them alone: to the first that takes its answer. */
-    const matched = answered
-      .toSorted((a, b) => Number(b === restWith) - Number(a === restWith))
-      .flatMap((index) => waiting[index] ?? []);
-    const taken: ActiveTask[] = [];
-    let isLate = false;
-    for (const task of matched) {
-      const commandId = answerCommandId(words, task.taskId);
-      // The same words can come again while they are matched.
-      const earlier = ledger.answersIn(words).find((one) => one.commandId === commandId);
-      if (earlier) {
-        if (earlier.isUsed) taken.push(task);
-        else isLate = true;
-        continue;
-      }
-      const answer = answerTo(task, said);
-      // Meanwhile it can have been answered on a screen, or called off.
-      if (!stillAsks(task)) {
-        ledger.recordUnusedAnswer(controlOf(task, answer, commandId));
-        isLate = true;
-        continue;
-      }
-      const { heard } = task.question!;
-      const since = heard?.promisedAt ?? promisedAt;
-      task.question!.heard = {
-        turns: [...(heard?.turns ?? ledger.heardOnCall(task.commandId)?.turns ?? []), ...turns],
-        ...(since !== undefined && { promisedAt: since }),
-      };
-      const leavesRest = taken.length > 0;
-      taken.push(task);
-      await commitControl(task, answer, { commandId, leavesRest });
-    }
-    // Nobody has what else they asked for, so it is a request of its own.
-    if (!taken.length && (!isLate || asksMore)) return false;
-    const status = isLate ? "answered_already" : "answered";
-    await delivered(status, () =>
-      options.openAiRealtime!.sendFunctionOutput({
-        voiceSessionId,
-        providerSessionId,
-        providerCallId,
-        output: { status },
-        restsOn: NOTHING,
-        goesOnAs: () => requestGoingOn(taken, providerSessionId),
-      }),
-    );
-    return true;
+  /** For work that began with words which also answered what other work had asked. */
+  const settledWith = (task: ActiveTask) => {
+    const request = ledger.delegationForTask(task.sessionId, task.taskId);
+    const answered = request ? ledger.answersIn(spokenWordsId(task.sessionId, request)) : [];
+    return answered.length
+      ? settledNote(answered.map(({ question }) => question ?? ""))
+      : undefined;
   };
 
   /** Whether work takes what the owner adds to it, as it is the work of a call and not over. */
@@ -15419,7 +15483,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const pieces: Opened[] = [];
     const text = describeOtherWork(
       (workFor(sessionId, lane, fromOwnerLine) ?? []).flatMap(
-        ({ job, what, sources, by, state, question }) => {
+        ({ job, what, sources, by, state, question, questionId }) => {
           if (!job || job.isOutOfReach) return [];
           const { id, askedOn } = job;
           const task = taskAt(id);
@@ -15443,7 +15507,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             openAiConnections.get(at!)?.providerSessionIds?.has(askedIn) === true &&
             liveCallId(at!) !== undefined;
           return {
-            id,
+            // An answer names the question, as the work can go on or ask another before it comes.
+            id: isParked && isShown && question !== undefined ? (questionId ?? id) : id,
             what: isShown ? what : undefined,
             sources,
             by,
@@ -15492,15 +15557,30 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const mayStop = (id: string) =>
       fromOwnerLine ? isOwnersPart(id) : canStopIn(request.sessionId, id);
     return {
-      async add(workId) {
+      async add(id) {
         const words = typedWordsId(request.commandId);
-        const commandId = answerCommandId(words, workId);
+        const asker = askerOf(id);
+        const workId = asker?.taskId ?? id;
         const asAnswer = {
           status: "added" as const,
           note: "It has the message as the owner's answer and goes on with it by itself. What comes of the work is told where it was asked for. Whatever else the message asks for is yours to do.",
         };
+        const tooLate = nothingDone(
+          "What it had asked was settled before this message came, on a card or because it was stopped, and that stands. So the message does not go to it, neither as an answer nor as an addition. Whatever else the message asks for is yours to do.",
+        );
         // Also if the work is over by now.
-        if (ledger.answersIn(words).some((one) => one.commandId === commandId)) return asAnswer;
+        const settled = ledger.answersIn(words).filter((one) => one.taskId === workId);
+        if (settled.length) return settled.some(({ isUsed }) => isUsed) ? asAnswer : tooLate;
+        const answers = asker && {
+          words,
+          said: request.instruction,
+          asked: [asker],
+          asksMore: true,
+        };
+        if (answers && !stillAsks(asker)) {
+          settle(answers);
+          return tooLate;
+        }
         const task = workOutside(request, workId, mayStop);
         if (!task) return nothingDone(isOver);
         const isElsewhere = task.sessionId !== request.sessionId;
@@ -15518,12 +15598,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           providerSessionId,
           providerCallId,
         );
-        const waiting = earlier ? undefined : parked(task);
-        if (waiting) {
-          const answer = answerTo(waiting, request.instruction);
-          const outcome = await commitControl(waiting, answer, { commandId, leavesRest: true });
+        if (answers) {
+          settle(answers);
+          const outcome = await passAnswer(words, asker);
           return outcome === "accepted" ? asAnswer : nothingDone("The work did not take it.");
         }
+        const waiting = earlier ? undefined : parked(task)?.question;
+        if (waiting)
+          return nothingDone(
+            `It has asked the owner something since, and waits for that: ${JSON.stringify(waiting.questions.map(({ question }) => question))}. To give it the message all the same, add that to ${waiting.requestId}.`,
+          );
         if (!earlier && openQuestion(task))
           return nothingDone(
             "It waits for the owner's answer to a question of its own, on its card or on the call.",
@@ -15567,11 +15651,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             }
           : { status: "unconfirmed", note: "Nobody knows whether the work has the message." };
       },
-      async stop(workId) {
+      async stop(id) {
         const { sessionId } = request;
+        const workId = askerOf(id)?.taskId ?? id;
         const task = workOutside(request, workId, mayStop);
         const helper =
-          !task && options.brainSubagents?.stop(workId, (id) => id === sessionId || mayStop(id));
+          !task && options.brainSubagents?.stop(workId, (at) => at === sessionId || mayStop(at));
         if (!task && !helper) return nothingDone(isOver);
         if (task) {
           const outcome = await commitControl(task, {
@@ -17828,7 +17913,22 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         call.providerCallId,
       );
       if (duplicate) return;
-      if (!externalPhoneSession && (await isAnswer(call, () => sanitizedInstruction))) return;
+      const asking = externalPhoneSession ? [] : mayAnswer(call);
+      if (!asking) return;
+      const found = asking.length
+        ? await answersOf(connection, call, asking, () => sanitizedInstruction)
+        : undefined;
+      if (found && !found.asksMore) return answerOnCall(call, found);
+      if (found) {
+        // What else they ask for is for neither that work nor the one that runs now.
+        const askedThen = found.asked.map(({ question }) => question!.requestId);
+        return handleOpenAiFunctionCall({
+          ...call,
+          name: "delegate_to_operator",
+          askedThen,
+          answers: { questionIds: askedThen, asksMore: true },
+        });
+      }
       const task = meantTask(call.voiceSessionId, call.taskId, ({ state }) => state === "active");
       if (!task) throw new Error("No matching active task to steer");
       // What she says while the operator waits on a question is her answer to it.
@@ -17996,6 +18096,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         );
         return;
       }
+      if (connection.matching) await connection.matching;
       // A cancel of the held request names it: it may have started, or another held one may run.
       const here = [call.voiceSessionId, call.taskId] as const;
       const task =
@@ -18106,7 +18207,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             )
           : instruction;
     const { voiceSessionId, providerSessionId, instruction: words } = call;
-    if (!externalPhoneSession && (await isAnswer(call, () => sanitized(words)))) return;
+    const asking = externalPhoneSession ? [] : mayAnswer(call);
+    if (!asking) return;
+    const answers = asking.length
+      ? await answersOf(connection, call, asking, () => sanitized(words))
+      : undefined;
+    if (answers && !answers.asksMore) return answerOnCall(call, answers);
     // There is one operator for everybody. A caller does not wait for other work, which may need the
     // owner first, and hears nothing of it: their request goes to the owner as a message.
     const isCaller = externalPhoneSession && connection.callerNumber !== undefined;
@@ -18129,6 +18235,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const preparing = prepare();
     if (isCaller) callerRequests.add(preparing);
     await preparing.finally(() => callerRequests.delete(preparing));
+    // The same words can have come again meanwhile.
+    if (answers && ledger.answersIn(answers.words).length) return;
     // A new request replaces whatever was offered to be held, or is still being offered.
     endOffer(connection);
     const toolContext = connection.toolContext;
@@ -18197,7 +18305,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !comesAfter &&
       !isEndingStopped &&
       service.isActingOnCard(line.slot.task!.sessionId, line.slot.task!.taskId);
-    const isHeld = !line.slot.free && (comesAfter || isEndingStopped || isAfterCard);
+    // What is asked for along with an answer takes its turn after the work that gets the answer.
+    const isHeld =
+      answers !== undefined || (!line.slot.free && (comesAfter || isEndingStopped || isAfterCard));
     const runningNow = comesAfter && !holder && !isEndingStopped ? line.slot.task : undefined;
     const isCardElsewhere =
       holder !== undefined &&
@@ -18209,30 +18319,33 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       goodbye?.hasEnded || (isCaller && (!line.slot.free || (goodbye && !isCurrentCall())));
     // The operator helps them now, so a later goodbye gives them its own time.
     if (isCaller && !isPassedOn) connection.leaveBy = undefined;
-    ledger.commitCommand(
-      command,
-      isPassedOn
-        ? () => [taskAccepted(command)]
-        : isHeld
-          ? () => itsTurnLater(command, line)
-          : (asked) => decide(asked, lane),
-      service.publish,
-      {
-        delegationId,
-        sessionId: call.voiceSessionId,
-        taskId: delegatedTaskId,
-        commandId,
-        providerSessionId: call.providerSessionId,
-        providerCallId: call.providerCallId,
-      },
-      undefined,
-      {
-        lane,
-        queued: isPassedOn || isHeld,
-        afterHiddenQuestion: call.afterHiddenQuestion,
-        heard: heardOn(call),
-      },
-    );
+    const commit = (publish: (event: EventEnvelope) => void) =>
+      ledger.commitCommand(
+        command,
+        isPassedOn
+          ? () => [taskAccepted(command)]
+          : isHeld
+            ? () => itsTurnLater(command, line)
+            : (asked) => decide(asked, lane),
+        publish,
+        {
+          delegationId,
+          sessionId: call.voiceSessionId,
+          taskId: delegatedTaskId,
+          commandId,
+          providerSessionId: call.providerSessionId,
+          providerCallId: call.providerCallId,
+        },
+        undefined,
+        {
+          lane,
+          queued: isPassedOn || isHeld,
+          afterHiddenQuestion: call.afterHiddenQuestion,
+          heard: heardOn(call),
+        },
+      );
+    const taken = answers ? settle(answers, commit) : [];
+    if (!answers) commit(service.publish);
     if (externalPhoneSession)
       succeeds(() =>
         recordCallerRequest(ledger.database, commandId, {
@@ -18307,6 +18420,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!isHeld) return dispatchPending(pending, start());
     startsLater.set(commandId, start);
     drainSoon();
+    if (answers) return tellSettled(call, answers, taken, () => call.providerCallId);
     // Without the reason she makes one up, and without the work she takes it for word of another.
     const status = isAfterCard
       ? "queued_after_card"

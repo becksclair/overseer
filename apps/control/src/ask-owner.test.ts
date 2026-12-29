@@ -1,7 +1,7 @@
 /** Work of a call that asks the owner something waits for the answer, and is not over until then. */
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
-import type { AnswerMatcher } from "@overseer/provider-openai";
+import type { AnswerMatcher, FunctionCall } from "@overseer/provider-openai";
 import { askOwnerTool } from "./ask-owner.ts";
 import { enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command } from "./brain-driver-fixture.ts";
@@ -56,6 +56,7 @@ async function onCall(options: Parameters<typeof session>[0] = {}) {
     steps: Step[],
     /** Words that come again have the one they had before. */
     providerCallId: string = crypto.randomUUID(),
+    more: Partial<FunctionCall> = {},
   ) => {
     const before = new Set(events().map(({ taskId }) => taskId));
     work.follow(steps);
@@ -65,6 +66,7 @@ async function onCall(options: Parameters<typeof session>[0] = {}) {
       providerCallId,
       name: "delegate_to_operator",
       instruction,
+      ...more,
     });
     const taskId = events().find(
       (event) => event.type === "TaskAccepted" && !before.has(event.taskId),
@@ -102,13 +104,16 @@ async function onCall(options: Parameters<typeof session>[0] = {}) {
       realtime.outputs
         .filter((output) => output.providerCallId === providerCallId)
         .map(({ output }) => output),
+    /** The answer that it got to what it asked last. */
+    answered: (taskId: string) =>
+      work.ledger.askedOwner({ sessionId: MAC, taskId })?.answer?.answers,
     /** Answers on the card in the app. */
-    answer(taskId: string, words: string) {
+    answer(taskId: string, words: string, screen = socket) {
       const question = questions().findLast((event) => event.taskId === taskId)!;
       if (question.type !== "TaskQuestion") throw new Error("Not a question");
       const { questionId } = question.payload;
-      socket.send({
-        ...command(MAC, socket.epoch, `answer-${questionId}`),
+      screen.send({
+        ...command(MAC, screen.epoch, `answer-${questionId}`),
         type: "QuestionRespond",
         taskId,
         payload: { questionId, answers: [[words]] },
@@ -379,43 +384,121 @@ test("a restart between the claim and the send neither loses the answer nor hold
   await call.done("What is the weather?", "Rain.");
 });
 
-test.each([
-  ["and they ask for nothing else", false],
-  ["and what else they ask for is a request of its own", true],
-])("a card answers first while the words are matched, %s", async (_, asksMore) => {
-  const entered = Promise.withResolvers<void>();
-  const matched = Promise.withResolvers<void>();
+const CARD = "Light green";
+/** The words of the call and the card in the app are both for one question, and only one gets there. */
+describe.each([
+  ["while nothing else runs", "delegate_to_operator"],
+  ["while other work runs", "steer_operator"],
+] as const)("an answer on a call and one on the card, %s", (_, name) => {
+  test.each([
+    ["before the words are matched", "before", "Dark green"],
+    ["before the words are matched, which ask for more", "before", "Dark green, and text Bob"],
+    ["while the words are matched", "during", "Dark green"],
+    ["while the words are matched, which ask for more", "during", "Dark green, and text Bob"],
+    ["after the words", "after", "Dark green"],
+    ["after the words, which ask for more", "after", "Dark green, and text Bob"],
+  ])("the card comes %s", async (_when, when, said) => {
+    const entered = Promise.withResolvers<void>();
+    const matched = Promise.withResolvers<void>();
+    const asksMore = said.includes("Bob");
+    const call = await onCall({
+      async matchAnswer(input) {
+        if (input.said !== said) return { answered: [] };
+        entered.resolve();
+        await matched.promise;
+        return { answered: [0], asksMore };
+      },
+    });
+    const paint = await call.asked("Order the paint for the shed", COLOUR);
+    const { questionId } = call.questions()[0]!.payload as { questionId: string };
+    const isBeside = name === "steer_operator";
+    const releaseBus = isBeside ? call.work.holdWorkers() : undefined;
+    const bus = isBeside ? await call.say("Find a bus", [working("bus")]) : undefined;
+    if (isBeside) await until(() => call.helpers().length > 0, "the other work");
+    // Whoever gets the answer is still at it as the rest of the words is looked at.
+    const release = call.work.keepBusy();
+    const cardWins = async () => {
+      call.answer(paint.taskId, CARD);
+      await until(() => call.answered(paint.taskId), "the card");
+    };
+    if (when === "before") await cardWins();
+    const speaking = call.say(said, [], undefined, { name, askedThen: [questionId] });
+    await entered.promise;
+    if (when === "during") await cardWins();
+    matched.resolve();
+    const { taskId, providerCallId } = await speaking;
+    if (when === "after") call.answer(paint.taskId, CARD);
+
+    // It never becomes a change to either work, nor a job for the answer alone.
+    for (const work of [paint, ...(bus ? [bus] : [])]) {
+      const { delegationId } = call.ledger.delegationForTask(MAC, work.taskId)!;
+      expect(call.ledger.delegationSteers(delegationId)).toEqual([]);
+    }
+    expect(taskId !== undefined).toBe(asksMore);
+    const status = when === "after" ? "answered" : "answered_already";
+    expect(call.given(providerCallId)).toEqual([{ status }]);
+    const accepted = () => call.events().filter(({ type }) => type === "TaskAccepted").length;
+    const before = accepted();
+    await call.say(said, [], providerCallId, { name, askedThen: [questionId] });
+    expect(accepted()).toBe(before);
+
+    if (bus) await call.say("Never mind the bus", [], undefined, { name: "cancel_operator_task" });
+    call.work.follow([{ says: "Paint ordered." }, { says: "Bob has it." }]);
+    release();
+    releaseBus?.();
+    await until(() => call.endOf(paint.taskId), "the paint");
+    expect(call.answered(paint.taskId)).toEqual([[when === "after" ? said : CARD]]);
+    expect(call.endOf(paint.taskId)).toMatchObject({ payload: { summary: "Paint ordered." } });
+    if (!asksMore) return;
+    await until(() => call.endOf(taskId), "the rest");
+    expect(call.endOf(taskId)).toMatchObject({ payload: { summary: "Bob has it." } });
+    const { text } = call.requests.at(-1)!;
+    const note = text.slice(text.lastIndexOf("A part of this message answers"));
+    expect(note).toContain(COLOUR);
+    expect(note).toContain("do only what else the message asks for");
+  });
+});
+
+test("words that the call has matched already are not matched again, and are no job", async () => {
+  // As the call hands them over, once the work is over that the card has answered.
   const call = await onCall({
-    async matchAnswer() {
-      entered.resolve();
-      await matched.promise;
-      return { answered: [0], asksMore };
+    matchAnswer: async () => {
+      throw new Error("Matched twice");
     },
   });
   const paint = await call.asked("Order the paint for the shed", COLOUR);
-  const said = asksMore ? "Dark green, and text Bob" : "Dark green";
-  const speaking = call.say(said, [{ says: "Green ordered." }]);
-  await entered.promise;
-  call.answer(paint.taskId, "Light green");
+  const { questionId } = call.questions()[0]!.payload as { questionId: string };
+  call.work.follow([{ says: "Light green ordered." }]);
+  call.answer(paint.taskId, CARD);
   await until(() => call.endOf(paint.taskId), "the paint");
-  call.work.follow([{ says: "Bob has it." }]);
-  matched.resolve();
-  const answer = await speaking;
-  if (asksMore) {
-    await until(() => call.endOf(answer.taskId), "the text");
-    const { text } = call.requests.at(-1)!;
-    expect(text).toContain("That was settled before the message came");
-    expect(text).toContain(COLOUR);
-  } else {
-    expect(answer.taskId).toBeUndefined();
-    expect(call.given(answer.providerCallId)).toEqual([{ status: "answered_already" }]);
-  }
-  // The answer that won stands, on every screen and for the work.
-  const { sessionId, taskId } = { sessionId: MAC, taskId: paint.taskId };
-  expect(call.ledger.askedOwner({ sessionId, taskId })?.answer?.answers).toEqual([["Light green"]]);
-  const accepted = call.events().filter(({ type }) => type === "TaskAccepted").length;
-  await call.say(said, [], answer.providerCallId);
-  expect(call.events().filter(({ type }) => type === "TaskAccepted")).toHaveLength(accepted);
+  const { taskId, providerCallId } = await call.say("Dark green", [], undefined, {
+    askedThen: [questionId],
+    answers: { questionIds: [questionId], asksMore: false },
+  });
+  expect(taskId).toBeUndefined();
+  expect(call.given(providerCallId)).toEqual([{ status: "answered_already" }]);
+});
+
+test("words that correct an answer on the call reach the work, also if it still asked as they were said", async () => {
+  const call = await onCall({ matchAnswer: async () => ({ answered: [0] }) });
+  const paint = await call.asked("Order the paint for the shed", COLOUR);
+  const askedThen = [(call.questions()[0]!.payload as { questionId: string }).questionId];
+  const release = call.work.keepBusy();
+  const before = call.requests.length;
+  await call.say("Dark green", [], undefined, { askedThen });
+  await until(() => call.requests.length > before, "the answer");
+  await call.say("No, light green", [], undefined, { askedThen, name: "steer_operator" });
+  const { delegationId } = call.ledger.delegationForTask(MAC, paint.taskId)!;
+  expect(call.ledger.delegationSteers(delegationId)).toMatchObject([
+    { instruction: "No, light green" },
+  ]);
+  release();
+});
+
+test("words are matched to nothing, and wait for nothing, while no question is open", async () => {
+  const call = await onCall({ matchAnswer: () => new Promise(() => {}) });
+  const { taskId } = await call.done("What is the weather?", "Rain.");
+  expect(taskId).toBeDefined();
 });
 
 test("words that answered a question do nothing if they come again", async () => {
@@ -434,28 +517,110 @@ test("words that answered a question do nothing if they come again", async () =>
   expect(call.requests).toHaveLength(asked);
 });
 
-test("words with two answers and something more leave that to one of the two", async () => {
+test("a stop stays behind an addition that is still matched to an open question", async () => {
+  const entered = Promise.withResolvers<void>();
+  const matched = Promise.withResolvers<void>();
+  const call = await onCall({
+    async matchAnswer({ said }) {
+      if (said !== "Only the late ones") return { answered: [] };
+      entered.resolve();
+      await matched.promise;
+      return { answered: [] };
+    },
+  });
+  await call.asked("Order the paint for the shed", COLOUR);
+  const release = call.work.holdWorkers();
+  const bus = await call.say("Find the buses", [working("bus")]);
+  await until(() => call.helpers().length > 0);
+  const hears = (name: "steer_operator" | "cancel_operator_task", instruction?: string) =>
+    call.work.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: MAC,
+      providerSessionId: `rtc_${MAC}`,
+      providerCallId: name,
+      name,
+      ...(instruction && { instruction }),
+    });
+  const both = [hears("steer_operator", "Only the late ones"), hears("cancel_operator_task")];
+  await entered.promise;
+  expect(call.ledger.cancelRequestOf(MAC, bus.taskId)).toBeUndefined();
+  matched.resolve();
+  await Promise.all(both);
+  await until(() => call.endOf(bus.taskId), "the end");
+  expect(call.endOf(bus.taskId)?.type).toBe("TaskCancelled");
+  // So the request that was stopped has the addition with it.
+  const { delegationId } = call.ledger.delegationForTask(MAC, bus.taskId)!;
+  expect(call.ledger.delegationSteers(delegationId)).toMatchObject([
+    { instruction: "Only the late ones" },
+  ]);
+  release();
+});
+
+test("words with two answers and something more go to both, and the rest is a request of its own", async () => {
   const call = await onCall({
     matchAnswer: async ({ said }) =>
-      said.startsWith("Four")
-        ? { answered: [0, 1], asksMore: true, restWith: 1 }
-        : { answered: [] },
+      said.startsWith("Four") ? { answered: [0, 1], asksMore: true } : { answered: [] },
   });
   const paint = await call.asked("Order the paint for the shed", COLOUR);
   const table = await call.asked("Book a table", "For how many?");
   const before = call.requests.length;
-  await call.say("Four people, green, and also text Bob", [{ says: "Done." }, { says: "Done." }]);
-  await until(() => call.endOf(paint.taskId) && call.endOf(table.taskId), "both results");
+  const done = { says: "Done." };
+  const rest = await call.say("Four people, green, and also text Bob", [done, done, done]);
+  await until(() => [paint, table, rest].every(({ taskId }) => call.endOf(taskId)), "all results");
   const told = call.requests.slice(before).map(({ text }) => toldLast(text));
-  expect(told).toHaveLength(2);
-  const has = (question: string, owns: boolean) =>
-    told.filter(
-      (text) =>
-        text.includes(question) &&
-        text.includes("is yours to do as well") === owns &&
-        text.includes("Leave that part alone") !== owns,
-    ).length;
-  expect([has("For how many?", true), has(COLOUR, false)]).toEqual([1, 1]);
+  expect(told).toHaveLength(3);
+  for (const [index, question] of [COLOUR, "For how many?"].entries()) {
+    expect(told[index]).toContain(question);
+    expect(told[index]).toContain("Leave that part alone");
+  }
+  const { text } = call.requests.at(-1)!;
+  expect(text.slice(text.lastIndexOf("A part of this message"))).toContain(
+    JSON.stringify(JSON.stringify([COLOUR, "For how many?"])).slice(1, -1),
+  );
+});
+
+test("a typed answer that comes after the card goes to the work in no way", async () => {
+  const call = await onCall();
+  const paint = await call.asked("Order the paint for the shed", COLOUR);
+  const release = call.work.holdWorkers();
+  await call.say("Find a bus", [working("bus")]);
+  await until(() => call.helpers().length > 0);
+  const owner = await call.owner();
+  const before = call.requests.length;
+  const goOn = call.work.keepBusy();
+  const { delegationId } = call.ledger.delegationForTask(MAC, paint.taskId)!;
+  let heard = "";
+  const again: Step = (text) => {
+    heard = text;
+    return [addToOtherWorkTool.name, { work_id: paint.taskId }];
+  };
+  call.work.followInChat([passesOnTo(COLOUR), again, { says: "It has light green." }]);
+  const typing = owner.say("colour", "Dark green", [], []);
+  await until(() => call.requests.length > before, "the message");
+  // The chat has read the question by now, and the work waits for its turn with the answer.
+  call.answer(paint.taskId, CARD, owner.socket);
+  await until(() => call.answered(paint.taskId), "the card");
+  goOn();
+  await typing;
+  expect(call.answered(paint.taskId)).toEqual([[CARD]]);
+  expect(call.ledger.delegationSteers(delegationId)).toEqual([]);
+  expect(heard).toContain("was settled before this message came");
+  release();
+});
+
+test("an addition to work that asks something meanwhile is not taken for the answer", async () => {
+  const call = await onCall();
+  const paint = await call.asked("Order the paint for the shed", COLOUR);
+  const owner = await call.owner();
+  const { questionId } = call.questions()[0]!.payload as { questionId: string };
+  call.work.followInChat([
+    // As it was listed before it asked.
+    [addToOtherWorkTool.name, { work_id: paint.taskId }],
+    { says: "It asks for the colour." },
+  ]);
+  await owner.say("tins", "Make it two tins", [], []);
+  expect(call.answered(paint.taskId)).toBeUndefined();
+  expect(call.requests.at(-1)!.text).toContain(`waits for that`);
+  expect(call.requests.at(-1)!.text).toContain(questionId);
 });
 
 test("a typed message that is passed on twice reaches the work once, also while the call has other work", async () => {

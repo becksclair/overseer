@@ -758,7 +758,12 @@ describe("words that are taken for talk while work waits for an answer", () => {
   const asks = { request: "Order the paint", question: "Which colour?" };
   const waiting = {
     openWork: (): OpenWork[] => [
-      { ...asking, question: asks.question, job: { id: "paint", request: asks.request } },
+      {
+        ...asking,
+        question: asks.question,
+        questionId: "colour",
+        job: { id: "paint", request: asks.request },
+      },
     ],
   };
   const words = "I meant the one like the door.";
@@ -790,8 +795,29 @@ describe("words that are taken for talk while work waits for an answer", () => {
     ["not handed over", { isHandedOver: false }, "delegate_to_operator"],
   ])("reach it if they answer it, %s", async (_, options, name) => {
     const { calls, matched } = await said([0], { ...waiting, ...options });
-    expect(calls).toMatchObject([{ name, instruction: words }]);
+    expect(calls).toMatchObject([
+      { name, instruction: words, askedThen: ["colour"], answers: { questionIds: ["colour"] } },
+    ]);
     expect(matched).toEqual([{ questions: [asks], said: words }]);
+  });
+
+  test("still name the question if it is settled while they are matched", async () => {
+    let isOpen = true;
+    const c = await call(TALK, {
+      asked: NO,
+      openWork: () => (isOpen ? waiting.openWork() : []),
+      async matchAnswer() {
+        isOpen = false;
+        return { answered: [0], asksMore: true };
+      },
+    });
+    c.says(words);
+    c.sheHandsOver();
+    await Bun.sleep(10_000);
+    expect(c.errors).toEqual([]);
+    expect(c.calls).toMatchObject([
+      { askedThen: ["colour"], answers: { questionIds: ["colour"], asksMore: true } },
+    ]);
   });
 
   test("stay talk if they do not", async () => {
@@ -802,6 +828,30 @@ describe("words that are taken for talk while work waits for an answer", () => {
     const { calls, matched } = await said([0], { openWork: listed("running") });
     expect([calls, matched]).toEqual([[], []]);
   });
+});
+
+test("a request names what waiting work asked as it was judged", async () => {
+  const asking = listed("running")()[0]!;
+  const openWork = (): OpenWork[] => [
+    {
+      ...asking,
+      state: "waits_for_answer",
+      question: "Which colour?",
+      questionId: "colour",
+      job: { id: "paint", request: "Order the paint" },
+    },
+  ];
+  // Only what is no request is matched here.
+  const c = await call(verdict("delegate", 0.9), {
+    openWork,
+    matchAnswer: () => Promise.reject(new Error("Matched")),
+  });
+  c.says("Text Bob.");
+  c.sheHandsOver();
+  await Bun.sleep(3_000);
+  expect(c.errors).toEqual([]);
+  expect(c.calls).toMatchObject([{ name: "delegate_to_operator", askedThen: ["colour"] }]);
+  expect(c.calls[0]).not.toHaveProperty("answers");
 });
 
 /** As rehearsed: she said that she would change it, and did not know that nothing had started. */

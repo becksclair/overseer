@@ -47,17 +47,17 @@ export const bindAskOwner = (ask: (question: string) => boolean): OperatorToolBi
 export const answerNote = (question: string, request: string, leavesRest: boolean) =>
   `This is the owner's answer to the question that you asked with ${askOwnerTool.name}: ${JSON.stringify(question)}. Go on with the request that you asked it for: ${JSON.stringify(request)}. ${
     leavesRest
-      ? "The same message went to other work too, and that does whatever else the owner asks for in it. Leave that part alone."
+      ? "Whatever else the owner asks for in the same message is done elsewhere. Leave that part alone."
       : "Whatever else the owner asks for with the answer is yours to do as well."
   }`;
 
-/** What a request is told whose words also answer something that was settled before they came. */
+/** What a request is told whose words also answer what other work had asked. */
 export const settledNote = (questions: readonly string[]) =>
-  `A part of this message answers what other work had asked: ${JSON.stringify(questions)}. That was settled before the message came, so leave that part alone and do the rest.`;
+  `A part of this message answers what other work had asked: ${JSON.stringify(questions)}. That is settled there, so leave that part alone and do only what else the message asks for.`;
 
 /**
  * An answer is known by the owner's words that gave it, a request on a call or a typed message, and
- * by the work that it is for. So the same words never answer twice, and never become new work.
+ * by the question that it is for. So the same words never answer twice, and never become new work.
  */
 const wordsId = (...words: readonly string[]) =>
   `answer:${new Bun.CryptoHasher("sha256").update(JSON.stringify(words)).digest("hex")}`;
@@ -66,6 +66,8 @@ export const spokenWordsId = (
   call: { providerSessionId: string; providerCallId: string },
 ) => wordsId(sessionId, call.providerSessionId, call.providerCallId);
 export const typedWordsId = (commandId: string) => wordsId("typed", commandId);
-export const answerCommandId = (words: string, taskId: string) => `${words}:${taskId}`;
+export const answerCommandId = (words: string, questionId: string) => `${words}:${questionId}`;
+/** Whether the owner gave it in words, and not on a card. */
+export const isInWords = (commandId: string) => commandId.startsWith("answer:");
 /** The prompt that brings an answer to its work. The operator has a receipt for the request itself. */
 export const answeredId = (answer: { commandId: string }) => `answered:${answer.commandId}`;

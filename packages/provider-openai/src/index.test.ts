@@ -5718,25 +5718,18 @@ describe("Decisions judges", () => {
         said: "Friday, and text Bob",
       });
     const other = sure("other");
-    const day = answering([sure("yes"), sure("1"), other, sure("answers")]);
-    expect(await match(day.fetcher)).toEqual({ answered: [1], asksMore: true, restWith: 1 });
+    const day = answering([sure("yes"), other, sure("answers")]);
+    expect(await match(day.fetcher)).toEqual({ answered: [1], asksMore: true });
     expect(day.bodies[0].questions.map(({ name }: { name: string }) => name)).toEqual([
       "more",
-      "with",
       "q0",
       "q1",
     ]);
-    // With one question there is nothing to tell apart.
-    const only = answering([sure("no"), sure("answers")]);
-    expect(await match(only.fetcher, questions.slice(1))).toEqual({
-      answered: [0],
+    const unsure = { choice: "yes", confidence: 0.5 };
+    expect(await match(answering([unsure, other, other]).fetcher)).toEqual({
+      answered: [],
       asksMore: false,
     });
-    expect(only.bodies[0].questions).toHaveLength(2);
-    const unsure = { choice: "yes", confidence: 0.5 };
-    expect(
-      await match(answering([unsure, { ...unsure, choice: "1" }, other, other]).fetcher),
-    ).toEqual({ answered: [], asksMore: false });
     expect(await match(answering([], 500).fetcher)).toEqual({ answered: [] });
   });
 

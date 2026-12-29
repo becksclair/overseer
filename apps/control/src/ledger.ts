@@ -5909,6 +5909,25 @@ export class Ledger {
     };
   }
 
+  /** What work once asked the owner by itself, by the ID of the question, whatever became of it. */
+  questionAsked(questionId: string) {
+    const row = this.database
+      .query<{ command_id: string; envelope_json: string }, [string]>(
+        `SELECT task.command_id, asked.envelope_json
+         FROM sessions CROSS JOIN session_events asked INDEXED BY session_events_type
+           ON asked.session_id = sessions.session_id AND asked.event_type = 'TaskQuestion'
+         JOIN task_dispatches task ON task.session_id = asked.session_id
+           AND task.task_id = asked.envelope_json ->> '$.taskId'
+         WHERE asked.envelope_json ->> '$.payload.questionId' = ?`,
+      )
+      .get(questionId);
+    const event = row && parseEventEnvelope(readEvent(this.database, row.envelope_json));
+    if (event?.type !== "TaskQuestion") return;
+    const { questions } = event.payload;
+    const answer = answerTo(this.database, event.sessionId, event.taskId!, questionId);
+    return { task: this.taskDispatch(row!.command_id)!, questions, answerId: answer?.command_id };
+  }
+
   /** Whether what else the owner asked for with an answer went to other work. */
   private leavesRest(commandId: string): boolean {
     return (
@@ -5924,8 +5943,8 @@ export class Ledger {
   /** What these words of the owner answered. One that came too late was not used. */
   answersIn(words: string) {
     return this.database
-      .query<{ commandId: string; isUsed: 0 | 1; question: string | null }, [string, string]>(
-        `SELECT command_id AS commandId, state = 'succeeded' AS isUsed, (
+      .query<{ taskId: string; isUsed: 0 | 1; question: string | null }, [string, string]>(
+        `SELECT envelope_json ->> '$.taskId' AS taskId, state = 'succeeded' AS isUsed, (
            SELECT asked.envelope_json ->> '$.payload.prompt'
            FROM session_events asked INDEXED BY session_events_type
            WHERE asked.session_id = answer.session_id AND asked.event_type = 'TaskQuestion'

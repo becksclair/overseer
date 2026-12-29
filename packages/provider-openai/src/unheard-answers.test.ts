@@ -7764,6 +7764,26 @@ describe("words that answer what earlier work had asked", () => {
     expect(await cues()).toEqual([]);
   });
 
+  test.each([
+    ["answered", false],
+    ["answered_already", true],
+  ])("go on as a request of their own for what else they ask, %s", async (status, isTold) => {
+    const { c, send, cues } = await answersWork();
+    const before = c.contents("commentary").length;
+    await send("item_2", { status }, { goesOnAs: () => "item_2" });
+    expect(c.contents("commentary").length > before).toBe(isTold);
+    expect(c.contents(isTold ? "commentary" : "thinking").at(-1)).toContain(
+      "is a request of its own now",
+    );
+    // The earlier work ends first, and she still waits for the other.
+    await send("item_1", { status: "completed", summary: PAINT });
+    expect(c.released()).not.toContain("item_2");
+    expect(await cues()).not.toEqual([]);
+    await send("item_2", { status: "completed", summary: "Bob has it." });
+    expect(c.contents("commentary").at(-1)).toContain("Bob has it.");
+    expect(await cues()).toEqual([]);
+  });
+
   test.each(["answered", "answered_already"])(
     "wait for nothing if none goes on, %s",
     async (status) => {

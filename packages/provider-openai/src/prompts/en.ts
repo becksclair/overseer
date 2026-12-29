@@ -291,6 +291,8 @@ export type OpenAiLivePrompts = {
   /** What she wants stopped is not in reach of the call. Followed by what is open. */
   readonly stopElsewhere: (canCancelThere: boolean) => string;
   readonly acknowledged: Readonly<Record<AcknowledgedStatus, string>>;
+  /** The same for words that ask for something else as well. */
+  readonly answeredAndMore: Readonly<Record<"answered" | "answered_already", string>>;
   readonly notWork: string;
   /** Stands for `notWork` where nothing was asked for, so it claims nothing about any work. */
   readonly answerHer: string;
@@ -730,6 +732,12 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     "She seems to want something stopped, and it is not clear which of the things below she means, or whether she means them at all. Nothing was stopped, and all of it goes on. Ask her briefly which one, or all of it. If there is only one, ask whether to stop it.",
   stopElsewhere: (canCancelThere) =>
     `At least one thing she wants stopped was asked for on another device, as the list below shows. This call cannot stop it, so it goes on. Tell her that${canCancelThere ? ", and that Cancel in the Overseer app on that device stops it" : ""}. Never say that it was stopped.`,
+  answeredAndMore: {
+    answered:
+      "Her answer was passed on and that work is going on. What else she asked for in the same words is a request of its own now, and its result comes by itself.",
+    answered_already:
+      "What a part of these words answers had been settled already, in the app or because the work was stopped, so that part went to nobody and changed nothing. Tell her that briefly. What else she asked for in them is a request of its own now, and its result comes by itself.",
+  },
   acknowledged: {
     steered: "Her addition was passed on to the running work.",
     steer_refused:
