@@ -3,12 +3,14 @@ import { existsSync, readFileSync, realpathSync, readdirSync, statSync } from "n
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  CALL_LANGUAGES,
   MAX_PERSONA_VOICE_OUTPUT_GAIN_DB,
-  SUPPORTED_VOICE_LOCALES,
   VOICE_PROVIDERS,
   isVoiceProvider,
+  resolveCallLanguage,
   resolveVoiceLocale,
   resolveVoiceOptionOutputGainDb,
+  type CallLanguage,
   type PersonaAudience,
   type PersonaVoiceOption,
   type VoiceLocale,
@@ -16,6 +18,7 @@ import {
 } from "@overseer/protocol";
 import {
   PERSONA_CONTRACTS_BY_LOCALE,
+  callSpokenCodeRule,
   personaContracts,
   type PersonaContracts,
 } from "./contracts/index.ts";
@@ -25,6 +28,7 @@ export {
   OWNER_FULL_NAME,
   OWNER_NAME,
   PERSONA_CONTRACTS_BY_LOCALE,
+  callSpokenCodeRule,
   personaContracts,
   type PersonaContracts,
 };
@@ -61,7 +65,7 @@ type PersonaManifest = {
   revision: number;
   displayName: string;
   description: string;
-  language?: VoiceLocale;
+  language?: CallLanguage;
   audience?: PersonaAudience;
   memoryNamespace: string;
   voices: PersonaVoices;
@@ -75,7 +79,7 @@ export type PersonaSnapshot = {
   revision: number;
   displayName: string;
   description: string;
-  language?: VoiceLocale;
+  language?: CallLanguage;
   audience?: PersonaAudience;
   memoryNamespace: string;
   voices: PersonaVoices;
@@ -94,19 +98,22 @@ export type PersonaSnapshot = {
 
 export type PersonaCatalogItem = Pick<
   PersonaSnapshot,
-  "id" | "revision" | "displayName" | "description" | "language" | "audience"
+  "id" | "revision" | "displayName" | "description" | "audience"
 > & {
+  language?: VoiceLocale;
   voices?: readonly PersonaVoiceOption[];
 };
 
 export const DEFAULT_PUBLIC_SURNAMES = Object.freeze({
   "marta-public": "Serrano",
   "kate-public": "Vance",
+  "renata-public": "Valli",
 } as const);
 
 const PUBLIC_FIRST_NAMES = Object.freeze({
   "marta-public": "Marta",
   "kate-public": "Kate",
+  "renata-public": "Renata",
 } as const);
 
 export function isPublicPersona(persona?: Pick<PersonaSnapshot, "audience">): boolean {
@@ -150,6 +157,11 @@ export function applyPublicPersonaSurname(
 
 export function personaLanguage(persona?: Pick<PersonaSnapshot, "language">): VoiceLocale {
   return resolveVoiceLocale(persona?.language);
+}
+
+/** What a public persona speaks to other people. `personaLanguage` is what the owner reads. */
+export function personaCallLanguage(persona?: Pick<PersonaSnapshot, "language">): CallLanguage {
+  return resolveCallLanguage(persona?.language);
 }
 
 /**
@@ -278,14 +290,14 @@ const parseManifest = (value: unknown): PersonaManifest => {
     throw new Error("Unsupported persona schemaVersion");
   if (!Number.isInteger(root.revision) || (root.revision as number) < 1)
     throw new Error("Invalid persona revision");
-  let language: VoiceLocale | undefined;
+  let language: CallLanguage | undefined;
   if (root.language !== undefined) {
     if (
       typeof root.language !== "string" ||
-      !(SUPPORTED_VOICE_LOCALES as readonly string[]).includes(root.language)
+      !(CALL_LANGUAGES as readonly string[]).includes(root.language)
     )
       throw new Error("Invalid persona language");
-    language = root.language as VoiceLocale;
+    language = root.language as CallLanguage;
   }
   let audience: PersonaAudience | undefined;
   if (root.audience !== undefined) {
@@ -426,7 +438,9 @@ export class PersonaRegistry {
     return [...this.#byId.values()].map(
       ({ id, revision, displayName, description, language, audience, voiceOptions }) => {
         const item: PersonaCatalogItem = { id, revision, displayName, description };
-        if (language !== undefined) item.language = language;
+        // Apps read a `VoiceLocale` here and refuse a catalog with any other language in it.
+        if (language !== undefined && language === resolveVoiceLocale(language))
+          item.language = language;
         if (audience !== undefined) item.audience = audience;
         if (voiceOptions?.openai) item.voices = voiceOptions.openai;
         return item;

@@ -70,6 +70,7 @@ describe("persona packages", () => {
       "kate-public:9": "5018845ac76fd5455e9eac2ee40f13499d3ac2aed8b7b491957d605125167ba2",
       "marta:10": "537ad5de6fca118dc23ff8a64de54668c9713ddc5cee1f208e51590a4b91d058",
       "marta-public:15": "ad2799c4feb6efba9c4324c600a8490e424cc95af587159dc2649843c718d71a",
+      "renata-public:1": "a9cefb012cf327234db431caed6ac4b0f7a77940861f95f277a465e5ef8de1bf",
       "sky:21": "60e4f24265f92efe31ce682ea51445d322ec1609b9ea0573a6816d65d78553c4",
     };
     for (const persona of loadBundledPersonas().all()) {
@@ -81,7 +82,7 @@ describe("persona packages", () => {
     }
   });
 
-  test("the owner has a persona of their own in the language of every public one", () => {
+  test("the owner has a persona of their own for every public one", () => {
     const registry = loadBundledPersonas();
     const publicOnes = registry.all().filter(isPublicPersona);
     expect(publicOnes.map(({ id }) => id).toSorted()).toEqual(
@@ -91,6 +92,7 @@ describe("persona packages", () => {
       const { id, name } = OWNER_PERSONA_FOR[persona.id]!;
       const own = registry.get(id);
       expect(isPublicPersona(own)).toBe(false);
+      // There is no private Renata, so Kate reports in the owner's own language.
       expect(personaLanguage(own)).toBe(personaLanguage(persona));
       expect(own.displayName).toBe(name);
     }
@@ -102,6 +104,7 @@ describe("persona packages", () => {
       "kate-public:9": "6126bc1e9f5148d695916788e21fdf1ef5c087c16c9f2cd94cfe6d57506f7644",
       "marta:10": "00c1b07f3a3bf40271e69af5010a593a69a145f94e0824401438e7fc51a93a77",
       "marta-public:15": "651deadd57bded54e28746d22d1e07d09f149a6ecf1495a64a44d5552bf17e48",
+      "renata-public:1": "22a36a1c7b99384cf4079f9150f583d085af3543243f2ab169e17c2e2f56c851",
       "sky:21": "3a6e81aa03735af27321446f16e79d7ab4cf4498463ac1902daf3909be0f7146",
     };
     const now = loadBundledPersonas()
@@ -137,6 +140,7 @@ describe("persona packages", () => {
       { id: "kate-public", revision: 9, audience: "public" },
       { id: "marta", revision: 10 },
       { id: "marta-public", revision: 15, audience: "public" },
+      { id: "renata-public", revision: 1, audience: "public" },
       { id: "sky", revision: 21 },
     ]);
     const base = registry.get("base");
@@ -340,6 +344,7 @@ describe("persona packages", () => {
     expect(DEFAULT_PUBLIC_SURNAMES).toEqual({
       "marta-public": "Serrano",
       "kate-public": "Vance",
+      "renata-public": "Valli",
     });
     const customMarta = applyPublicPersonaSurname(martaPublic.raw.live, "marta-public", "Navarro");
     expect(customMarta).toContain("Marta Navarro");

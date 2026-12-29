@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { CALL_LANGUAGES } from "./locale.ts";
 import { e164PhoneNumberSchema } from "./phone-line.ts";
 import { provenanceRecordSchema } from "./provenance.ts";
 
@@ -214,8 +215,8 @@ export const phoneErrandBriefSnapshotSchema = z
     goal: boundedSafeString(600),
     venueName: boundedSafeString(200),
     phoneNumber: e164PhoneNumberSchema,
-    targetLanguage: z.enum(["es-ES", "en"]),
-    personaId: z.enum(["marta-public", "kate-public"]),
+    targetLanguage: z.enum(CALL_LANGUAGES),
+    personaId: z.enum(["marta-public", "kate-public", "renata-public"]),
     personaDisplayName: boundedSafeString(128),
     voice: boundedSafeString(64).nullable().optional(),
     orderOrDetails: boundedSafeString(1_000),

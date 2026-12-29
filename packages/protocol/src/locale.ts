@@ -14,6 +14,21 @@ export function resolveVoiceLocale(locale?: string | null): VoiceLocale {
   return DEFAULT_VOICE_LOCALE;
 }
 
+/**
+ * What an assistant can speak on a call. Italian is for calls to other people only: the owner's own
+ * conversations and the apps stay in a `VoiceLocale`, and so does everything written for her.
+ */
+export const CALL_LANGUAGES = [...SUPPORTED_VOICE_LOCALES, "it-IT"] as const;
+export type CallLanguage = (typeof CALL_LANGUAGES)[number];
+
+export function resolveCallLanguage(language?: string | null): CallLanguage {
+  const normalized = language?.trim().toLowerCase().replaceAll("_", "-");
+  return normalized === "it-it" || normalized === "it" ? "it-IT" : resolveVoiceLocale(language);
+}
+
+/** Only the public personas and the lines of a call they make need an entry in every language. */
+export type CallLanguageCatalog<T> = Readonly<Record<CallLanguage, T>>;
+
 export type LocaleCatalog<T> = Readonly<Record<VoiceLocale, T>>;
 
 /**
