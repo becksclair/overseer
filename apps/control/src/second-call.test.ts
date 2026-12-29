@@ -10,13 +10,16 @@ import { line, lineSession, passphrase, setup } from "./owner-line-fixture.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { openCall, settledTurn } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
-import { asks, passesOnTo, phoneClient, type Step } from "./typed-work-fixture.ts";
+import { asks, passesOnTo, phoneClient, type Step, writes } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
 const PAINT = "Order the paint for the shed";
 const COLOUR = "Which colour is it to be?";
 const NEXT = "phone-line-next";
+const ORDERED = "Your green paint is ordered.";
+/** The work ends, and she then writes of it in the chat. */
+const ordered = (): Step[] => [{ says: "Green is ordered." }, writes(ORDERED)];
 
 type Options = NonNullable<Parameters<typeof setup>[0]>;
 
@@ -142,6 +145,19 @@ async function asked({
     isAlertOpen: () =>
       ledger.database.query("SELECT 1 FROM job_alerts WHERE session_id = ?").all(lineSession)
         .length > 0,
+    /** What she has written in their conversation by herself. */
+    posts: () =>
+      ledger.database
+        .query<{ text: string }, []>(
+          `SELECT envelope_json ->> '$.payload.text' AS text FROM session_events
+           JOIN conversation_legs USING (session_id) WHERE event_id GLOB 'own-post:*'`,
+        )
+        .all()
+        .map(({ text }) => text),
+    unread: () =>
+      ledger.phoneErrands
+        .listInboxItems({ limit: 9 })
+        .flatMap(({ summary, state }) => (state === "unread" ? summary : [])),
     inbox: () =>
       ledger.phoneErrands
         .listInboxItems({ limit: 9 })
@@ -188,37 +204,31 @@ test("it also has its tools once the daemon has started again between the calls"
   expect(at.told).toEqual([{ on: NEXT, words: expect.stringContaining("Green is ordered.") }]);
 });
 
-test("a result that comes after that call is in their inbox", async () => {
+test("a result that comes after that call is in their chat", async () => {
   const at = await asked();
   const next = await at.ring();
   const release = at.work.keepBusy();
-  await next.asks("The dark green", [{ says: "Green is ordered." }]);
+  await next.asks("The dark green", ordered());
   await next.hang();
   release();
   await at.ended();
   await until(() => !at.isAlertOpen(), "the alert");
   expect(at.told).toEqual([]);
-  expect(at.inbox()).toContainEqual({
-    title: PAINT,
-    summary: "Green is ordered.",
-    state: "unread",
-  });
+  expect(at.posts()).toEqual([ORDERED]);
+  expect(at.unread()).toEqual([ORDERED]);
 });
 
-test("a result that they did not hear on that call is in their inbox after it", async () => {
+test("a result that they did not hear on that call is in their chat after it", async () => {
   const at = await asked();
   const next = await at.ring();
-  await next.asks("The dark green", [{ says: "Green is ordered." }]);
+  await next.asks("The dark green", ordered());
   await at.ended();
   await until(() => at.told.length === 1);
   expect(at.isAlertOpen()).toBe(true);
   await next.hang();
   await until(() => !at.isAlertOpen(), "the alert");
-  expect(at.inbox()).toContainEqual({
-    title: PAINT,
-    summary: "Green is ordered.",
-    state: "unread",
-  });
+  expect(at.posts()).toEqual([ORDERED]);
+  expect(at.unread()).toEqual([ORDERED]);
 });
 
 test("nothing waits, starts or is told while the line is locked", async () => {
@@ -269,10 +279,16 @@ test.each(["after the call", "during the next call"])(
   "an answer typed in their chat %s reaches it",
   async (when) => {
     const at = await asked();
-    if (when === "during the next call") await at.ring();
+    const next = when === "during the next call" ? await at.ring() : undefined;
     const mac = await at.work.owner("mac");
-    await mac.say("typed", "Dark green please", [], [passesOnTo(COLOUR), { says: "Passed on." }]);
+    at.work.followInChat([passesOnTo(COLOUR), { says: "Passed on." }]);
+    await mac.say("typed", "Dark green please", [], ordered());
     await at.ended();
+    if (next) await next.hang();
+    await until(() => !at.isAlertOpen(), "the alert");
+    expect(at.posts()).toEqual([ORDERED]);
+    // Her own reply in the chat is another message.
+    expect(at.unread().filter((text) => text !== "Passed on.")).toEqual([ORDERED]);
     expect(at.waiting()).toBe(0);
     expect(outcomes(at.ledger, lineSession)).toHaveLength(1);
   },
@@ -312,6 +328,7 @@ test("their other device shows the question, and can answer it", async () => {
   expect(card.card).toMatchObject({ prompt: COLOUR });
   await until(() => at.inbox().length > 0, "the question in the inbox");
   expect(at.inbox()).toEqual([{ title: PAINT, summary: COLOUR, state: "unread" }]);
+  at.work.follow(ordered());
   at.screen.elsewhere(
     at.screen.respond(
       card,
@@ -322,6 +339,9 @@ test("their other device shows the question, and can answer it", async () => {
   );
   await at.ended();
   expect(at.inbox()).toContainEqual({ title: PAINT, summary: COLOUR, state: "acted" });
+  await until(() => !at.isAlertOpen(), "the alert");
+  expect(at.posts()).toEqual([ORDERED]);
+  expect(at.unread()).toEqual([ORDERED]);
 });
 
 test("the words that name two questions reach both, each once", async () => {

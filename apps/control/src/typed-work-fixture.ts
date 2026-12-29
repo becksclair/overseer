@@ -640,6 +640,17 @@ export const passesOnTo =
     return [changeRequestTool.name, { request_id, question_id }];
   };
 
+/** The last ended work that a prompt lists. */
+export const lastBlock = (request: string) =>
+  request.slice(request.lastIndexOf("BEGIN ENDED WORK"));
+/** The IDs of the work that she was given in the last block. */
+export const given = (request: string) =>
+  [...lastBlock(request).matchAll(/\\"id\\":\\"([^\\]+)\\"/gu)].map(([, id]) => id!);
+/** Writes to the owner about all of it. */
+export const writes =
+  (message: string, more: object = {}): Step =>
+  (request) => ["write_to_owner", { message, covers: given(request), ...more }];
+
 export const send = (to: string, reference: string): Call => [
   "spawn_agent",
   { task_name: "Send a file", message: to, plugins: ["messenger"], files: [reference] },

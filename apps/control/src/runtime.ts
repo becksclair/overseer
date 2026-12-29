@@ -7663,6 +7663,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ownerSession();
       ownPosts.offer(sessionId ? { ...work, sessionId } : work);
     },
+    chatFor: (sessionId, jobId) =>
+      isJobAskedOnLine(sessionId, jobId) ? ownerSession() : undefined,
     answeringCall(jobId) {
       const answered = answeredOn.get(jobId);
       if (!answered) return;
@@ -10775,6 +10777,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     task.ingestionPolicy === "eligible" &&
     ledger.hasAskedOwner(task) &&
     areNamed(recordedSources(ledger.database, task.sessionId, task.taskId));
+  function isJobAskedOnLine(sessionId: string, jobId: string) {
+    const request = ledger.delegationForTask(sessionId, jobId);
+    const task = request && ledger.taskDispatchForCommand(request.commandId);
+    return !!task && hasAskedOnLine(task);
+  }
   /**
    * Whether the owner, in this session or on the phone line of it, can be told there of what this
    * work of another one asks them, and answer it.
@@ -11565,11 +11572,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         parkedTasks(sessionId).some(
           (task) => task.question?.requestId === cardId && hasAskedOnLine(task),
         ),
-      hasAskedOnLine(sessionId, jobId) {
-        const request = ledger.delegationForTask(sessionId, jobId);
-        const task = request && ledger.taskDispatchForCommand(request.commandId);
-        return !!task && hasAskedOnLine(task);
-      },
+      hasAskedOnLine: isJobAskedOnLine,
       tasksAwaitingAnswer: (sessionId) =>
         closing ? [] : parkedTasks(sessionId).map((task) => task.taskId),
       ...(t3Watcher ? { t3Watcher } : {}),

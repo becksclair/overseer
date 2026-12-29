@@ -35,6 +35,7 @@ import { saveJobItem, saveJobPages } from "./job-items.ts";
 import {
   isHiddenReply,
   isHiddenTask,
+  lentSources,
   recordedSources,
   recordSources,
   REPLY_NOT_SHOWN,
@@ -266,6 +267,8 @@ type JobAlertsOptions = {
         readHeard: (at: string, news: { request: string; result: string }) => Promise<Heard>;
       }
     | undefined;
+  /** Where the owner's chat gets how this job ended, if the session of the job is no part of it. */
+  chatFor?: (sessionId: string, taskId: string) => string | undefined;
   /** Whether the owner is on a call that cannot be told of this. They are not written to then. */
   isOutOfReach?: (work: EndedWork) => boolean;
   /** Where an inbox item has its outcome from. Left out if no model may read it. */
@@ -904,7 +907,9 @@ export class JobAlerts {
     if (isDoubtful() && status === "finished") return settle(() => save("normal"));
     // The chat does not show what came in after her answer. After a Reset no model may read it.
     const last = news.at(-1);
-    if (!last || !this.options.tell || this.#isCleared(row)) return settle(save);
+    const chat = this.options.chatFor?.(sessionId, key);
+    if (!(last || chat) || !this.options.tell || this.#isCleared(row)) return settle(save);
+    const endedAt = last?.at ?? terminal.createdAt;
     const about = this.#request(row);
     const stillOpen = workers.onCard
       ? "Another part of it waits for the owner to answer a card."
@@ -930,13 +935,14 @@ export class JobAlerts {
     // Only for what is done does a judge read the answers that they were given in the chat since.
     const mayHaveRead = () =>
       !(isDone && this.options.judge) &&
-      this.#repliesSince(sessionId, last.at, terminalSequence).length > 0;
+      this.#repliesSince(sessionId, endedAt, terminalSequence).length > 0;
     const readable = isReadable();
     const offered = stateOf(workers.finished);
     this.options.tell({
       // What follows once the card is answered is told as work of its own.
       id: toldThrough ? `${key}:${toldThrough}` : key,
-      sessionId,
+      sessionId: chat ?? sessionId,
+      ...(chat && { endedIn: sessionId }),
       taskId: key,
       about,
       status,
@@ -945,7 +951,7 @@ export class JobAlerts {
         ...open.flatMap((part) => (part.saved ? [part.text] : [])),
         isAnswerOpen && wholeReply(joined([finished, answer]), forVoice),
       ]),
-      endedAt: last.at,
+      endedAt,
       ...(isOutcome && { approved: { isDone, mayHaveRead } }),
       // Read when it is told, because an answer in the chat can have settled some of it by then.
       get forCall() {
@@ -956,10 +962,10 @@ export class JobAlerts {
         return readHeardBefore();
       },
       get ownAnswer() {
-        if (open.some(isAnswer))
+        if (open.some(isAnswer) && !chat)
           return "What stands last is your own answer, which the chat shows them. Nothing shows that they have read it.";
       },
-      ...(readable && { sources }),
+      ...(readable && { sources: chat ? lentSources(sources) : sources }),
       isUntold: () => {
         const now = readWorkers();
         return (
@@ -987,7 +993,7 @@ export class JobAlerts {
           open.some((part) => judged.has(part) && !isUnsure(part))),
       // Hearing a result leaves open a decision or the reason for a failure.
       ...(isDone && {
-        toldInChat: this.#chatCheck(row, about, () => open, last.at, terminalSequence, commandId, {
+        toldInChat: this.#chatCheck(row, about, () => open, endedAt, terminalSequence, commandId, {
           isOutcome,
           onRead: (left) => {
             open = open.filter((part) => left.includes(part));
