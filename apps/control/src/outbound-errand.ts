@@ -1744,18 +1744,20 @@ const UNSAID = {
   en: {
     heading: "Not said on the call, from the assistant's work on it:",
     unseen: "The calendar has not been looked at again since.",
+    told: "What it says of the calendar comes from looking at it after the call.",
   },
   "es-ES": {
     heading: "No se dijo en la llamada, viene del trabajo que se hizo para ella:",
     unseen: "Desde entonces no se ha vuelto a mirar el calendario.",
+    told: "Lo que dice del calendario viene de haberlo mirado después de la llamada.",
   },
 } as const satisfies Record<VoiceLocale, unknown>;
 function withUnsaid(report: string, { unsaid, calendar }: OutboundCallOutcome): string {
   if (!unsaid) return report;
-  const { heading, unseen } = UNSAID[unsaid.locale ?? "en"];
-  return [report, heading, quoted(unsaid.text), calendar?.status === "unseen" && unseen]
-    .filter(Boolean)
-    .join("\n\n");
+  const { heading, ...looks } = UNSAID[unsaid.locale ?? "en"];
+  const status = calendar?.status;
+  const look = status === "unseen" || status === "told" ? looks[status] : undefined;
+  return [report, heading, quoted(unsaid.text), look].filter(Boolean).join("\n\n");
 }
 
 function outcomeLabel(outcome: OutboundCallOutcome): string {

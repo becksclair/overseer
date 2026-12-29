@@ -32,6 +32,6 @@ export const calendarTurn = ({
     .join("\n\n"),
   note: [
     "The call is over and nobody is on the line any more. This last turn is for the owner's calendar. Look at the day in their connected calendar app. An appointment from this call that is missing there gets saved, and an entry that the call moved or cancelled is brought up to date, as you would have done on the call. If something about it is left open, the owner reads that in the report, and whether it goes into the calendar is up to you. Change nothing if the calendar cannot be read.",
-    `Then tell the owner in one sentence, in ${LANGUAGES[locale]}, how it stands in their calendar: it was there already, you saved it, with day and time, it could not be saved, or you could not find out.`,
+    `Then tell the owner briefly, in ${LANGUAGES[locale]}, how it stands in their calendar: it was there already, you saved it, with day and time, it could not be saved, or you could not find out. An entry that is there stays certain even if a later change to it failed, so tell them both. If nobody on the call said when it ends, the end is an estimate, and they should know that.`,
   ].join("\n\n"),
 });

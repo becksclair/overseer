@@ -1019,7 +1019,7 @@ for (const who of ["she", "the yard"])
     await call.hangUp();
     await until(() => reports().length > 0);
     expect(reports()).toEqual([
-      expect.stringMatching(new RegExp(`Not said on.*> ${SAVED}$`, "su")),
+      expect.stringMatching(new RegExp(`Not said on.*> ${SAVED}\n\nWhat it says`, "su")),
     ]);
     expect(reports()[0]).not.toContain("- Calendar:");
     expect(reports()[0]!.split(SAVED)).toHaveLength(2);

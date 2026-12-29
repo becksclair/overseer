@@ -235,14 +235,14 @@ test("without a calendar of the line's own, the work of the call gets a last tur
   const turns: AfterCallTurn[] = [];
   const lastTurn = (turn: AfterCallTurn) => ({ commandId: `turn-${turns.push(turn)}` });
   const call = await bookingCall({ lastTurn });
-  expect(await call.hangUp()).toEndWith("> Told by turn-1.");
+  expect(await call.hangUp()).toContain("> Told by turn-1.");
   expect(turns).toHaveLength(1);
   expect(turns[0]!.instruction).toContain("Venue: Perfecto, queda reservada");
   expect(turns[0]!.instruction).not.toContain("Left open");
 
   // She hears what may go beyond the owner's word, and decides about the entry herself.
   const doubted = await bookingCall({ lastTurn, review: { ...confirmed, doubts: ["cost"] } });
-  expect(await doubted.hangUp()).toEndWith("> Told by turn-2.");
+  expect(await doubted.hangUp()).toContain("> Told by turn-2.");
   expect(turns[1]!.instruction).toContain("Left open in the report: Please check: a price");
 
   // An earlier call had booked it, and now it is off.
@@ -252,12 +252,15 @@ test("without a calendar of the line's own, the work of the call gets a last tur
     reading: { appointment: "none" },
   });
   off.ledger.phoneErrands.updateErrand(off.errandId, { commitmentLocked: true, updatedAt: now });
-  expect(await off.hangUp()).toEndWith("> Told by turn-3.");
+  expect(await off.hangUp()).toContain("> Told by turn-3.");
 
   // What the work said before that look may be out of date, so the look comes after it.
   const earlier = await bookingCall({ lastTurn, said: "It is not in the calendar." });
   const report = await earlier.hangUp();
-  expect(report).toEndWith("Told by turn-4.");
+  // Whoever writes of it, or reads it, can tell that this is no mere claim.
+  expect(report).toEndWith(
+    "Told by turn-4.\n\nWhat it says of the calendar comes from looking at it after the call.",
+  );
   expect(report.split("Told by turn-4.")).toHaveLength(2);
   expect(report).not.toContain("- Calendar:");
 });
@@ -276,6 +279,11 @@ test("there is no last turn where nothing was booked, and the report claims noth
 
   const taken = await bookingCall({ lastTurn: () => ({}) });
   expect(await taken.hangUp()).toContain("I can't tell yet");
+  // What the work has said of the calendar is not put in doubt.
+  const working = await bookingCall({ lastTurn: () => ({}), said: "It is in the calendar." });
+  const report = await working.hangUp();
+  expect(report).not.toContain("I can't tell yet");
+  expect(report).toMatch(/in the calendar\.[^]*not been looked at again since\.$/u);
   const withoutApp = await bookingCall({ lastTurn: () => undefined });
   expect(await withoutApp.hangUp()).toContain(missing);
 });
