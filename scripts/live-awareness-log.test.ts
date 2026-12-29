@@ -681,7 +681,9 @@ test("a live call shows how much quiet the line stayed awake through", () => {
 });
 
 test("a request that waits for the owner's answer is not under way until they give it", () => {
-  using ledger = ledgerOf({ dispatches: ["queued"] });
+  using ledger = ledgerOf({ dispatches: ["queued"], jobs: ["task-0"], cards: 1 });
+  const isSettled = () =>
+    waitsOnlyForOwner(ledger, [hungUpAt(0)], { sessionId: "this-call", cardsUp: 0 });
   const happens = (sequence: number, type: string) =>
     ledger.run("INSERT INTO session_events VALUES (?, 'call', ?, ?)", [
       sequence,
@@ -691,8 +693,10 @@ test("a request that waits for the owner's answer is not under way until they gi
   expect(isAtWork(ledger, [])).toBe(true);
   happens(1, "TaskQuestion");
   expect(isAtWork(ledger, [])).toBe(false);
+  expect(isSettled()).toBe(true);
   happens(2, "TaskProgress");
   expect(isAtWork(ledger, [])).toBe(true);
+  expect(isSettled()).toBe(false);
 });
 
 test("a look at a purchase counts as work, unless the reader leaves such looks out", () => {

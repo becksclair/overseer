@@ -382,16 +382,21 @@ const workingFor = (ledger: Database, besidesLooks = false) =>
         .map(({ task }) => task)
     : [];
 
+/** The jobs that the operator does not have: those that asked the owner something, or all others. */
+const queuedJobs = (ledger: Database, { asking }: { asking: boolean }) =>
+  tableExists(ledger, "task_dispatches")
+    ? ledger
+        .query<{ task: string }, []>(
+          `SELECT task_id AS task FROM task_dispatches d WHERE state = 'queued' AND 'TaskQuestion' IS ${asking ? "" : "NOT"} (
+             SELECT event_type FROM session_events e WHERE e.session_id = d.session_id
+               AND e.envelope_json ->> '$.taskId' = d.task_id ORDER BY e.sequence DESC LIMIT 1)`,
+        )
+        .all()
+        .map(({ task }) => task)
+    : [];
+
 /** Whether something is still to be begun once other work has ended, and not once they answer. */
-const isQueued = (ledger: Database) =>
-  tableExists(ledger, "task_dispatches") &&
-  ledger
-    .query(
-      `SELECT 1 FROM task_dispatches d WHERE state = 'queued' AND 'TaskQuestion' IS NOT (
-         SELECT event_type FROM session_events e WHERE e.session_id = d.session_id
-           AND e.envelope_json ->> '$.taskId' = d.task_id ORDER BY e.sequence DESC LIMIT 1) LIMIT 1`,
-    )
-    .get() !== null;
+const isQueued = (ledger: Database) => queuedJobs(ledger, { asking: false }).length > 0;
 
 /** The later looks at a purchase that she has started, and whether one of them still runs. */
 export const purchaseLooks = (ledger: Database) => ({
@@ -559,7 +564,7 @@ export function waitsOnlyForOwner(
   { sessionId, cardsUp }: { sessionId: string; cardsUp: number },
 ): boolean {
   if (decidesLastWords(log, sessionId) || isThinking(log) || isQueued(ledger)) return false;
-  const working = workingFor(ledger);
+  const working = [...workingFor(ledger), ...queuedJobs(ledger, { asking: true })];
   const cards = ledger
     .query<Pick<PhoneInboxItem, "kind" | "dedupeKey">, []>(
       "SELECT kind, dedupe_key AS dedupeKey FROM phone_inbox_items WHERE state = 'unread'",
