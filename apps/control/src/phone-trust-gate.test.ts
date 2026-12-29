@@ -41,6 +41,7 @@ import {
 } from "./phone-call-prompt.ts";
 import { Ledger } from "./ledger.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
+import { liveStandingGuidance } from "./standing-instructions.ts";
 
 const OWNER_NUMBER = "+34669910242";
 const OWNER_NUMBER_FORMATTED = "+34 669 910 242";
@@ -1593,7 +1594,7 @@ describe("phone trust gate", () => {
         timeZone: "Europe/Madrid",
       });
       const { openAiLiveCallRules, phoneFarewellRule } = personaContracts(locale);
-      for (const rules of [openAiLiveCallRules, phoneFarewellRule]) {
+      for (const rules of [openAiLiveCallRules, phoneFarewellRule, liveStandingGuidance]) {
         expect(locked).toContain(rules);
         expect(locked.indexOf(rules)).toBeLessThan(locked.indexOf("1. "));
         expect(update).not.toContain(rules);

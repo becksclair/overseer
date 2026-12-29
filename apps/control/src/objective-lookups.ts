@@ -108,7 +108,14 @@ export function objectiveLookups(options: {
     }
     if ("limits" in objective && options.browse && options.purchases)
       offers.push(
-        objectiveBrowser(options.browse, options.purchases, objective, undefined, onSeen),
+        objectiveBrowser(
+          options.browse,
+          options.purchases,
+          objective,
+          undefined,
+          onSeen,
+          options.bookings,
+        ),
       );
     if ("limits" in objective && options.messages) offers.push(options.messages.offer(objective));
     if ("limits" in objective && objective.limits.some((limit) => limit.grant)) {

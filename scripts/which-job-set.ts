@@ -5,6 +5,8 @@ export type StopTurn = {
   /** What the wording is tried on, and what is only counted once it is final. */
   group: "tuning" | "held";
   jobs: readonly Job[];
+  /** What the call's job has since been told, in order. */
+  edits?: readonly string[];
   /** What was said before, in turns, ending with her. */
   before: readonly string[];
   /** Words that were taken for a stop of nobody knows what, which her last turn asks about. */
@@ -245,6 +247,49 @@ export const STOP_TURNS: readonly StopTurn[] = [
     tuning: ["Para de hablar."],
     held: ["Cállate un momento, anda."],
   }),
+];
+
+/** A stop can name part of a single job, or all that is left after an earlier withdrawal. */
+export const WITHDRAWALS: readonly StopTurn[] = [
+  ...(
+    [
+      ["Send the shop a message that I'll be late.", "Don't send it."],
+      ["Compra la lámpara azul.", "No la compres."],
+      ["Email the hosts.", "Forget the email."],
+      [
+        "Text the hosts that I'll be late and check the forecast",
+        "Forget the text and the weather.",
+      ],
+      ["Reserva una mesa y busca un taxi", "Cancela la mesa y el taxi."],
+      ["Escribe al hotel y busca un taxi.", "No escribas al hotel.", "Deja lo del taxi."],
+      ["Email the hosts and find me a hotel.", "Don't email the hosts.", "Forget the hotel."],
+    ] as const
+  ).flatMap(([request, said, drop]) =>
+    [[], [boat], [boat, cat]].map((others): StopTurn => ({
+      group: "tuning",
+      jobs: [{ id: "own", request, isCalls: true }, ...others],
+      before: drop ? [drop, "OK."] : chat,
+      edits: drop ? [drop] : [],
+      said,
+      wants: "own",
+    })),
+  ),
+  ...turns(
+    [
+      {
+        id: "trip",
+        request: "Check the ferry times, set a reminder and find a hotel.",
+        isCalls: true,
+      },
+    ],
+    chat,
+    "request",
+    {
+      tuning: ["Skip the ferry.", "Leave the hotel and the ferry."],
+      held: [],
+    },
+  ),
+  ...turns([ferns, cat, boat], chat, "ask", { tuning: ["Stop the ferns and the cat."], held: [] }),
 ];
 
 /** Saved rules and reminders that are about the same things as the jobs. */

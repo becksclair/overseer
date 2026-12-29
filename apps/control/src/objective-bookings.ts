@@ -17,6 +17,7 @@ type Attempt = {
   payment: string | null;
   reported: string | null;
   notice: string | null;
+  offer: string | null;
 };
 
 export const bookingReports = z
@@ -72,8 +73,36 @@ export function deletedBookingReport(receiptId: string, warning?: string) {
   if (receiptId === warning) return deletedBookingNotice;
 }
 
+function pageWarning(destination: string, offer?: string | null) {
+  return `The booking on ${JSON.parse(destination).origin} may have gone through. ${offer ? offer + " " : ""}Check the existing page or a confirmation before trying again.`;
+}
+
+/** Keep the attempt and any warning, but neither copy of the owner's words. */
+export function forgetPageOffers(db: Database, objective: Objective): Objective {
+  db.query(
+    "DELETE FROM objective_page_offers WHERE attempt IN (SELECT attempt FROM objective_bookings WHERE objective=?)",
+  ).run(objective.id);
+  const warnings = db
+    .query<{ evidence_id: string; destination: string }, [string]>(`
+      SELECT r.evidence_id, b.destination FROM objective_bookings b
+      JOIN objective_receipts r ON r.objective_id=b.objective
+        AND r.receipt_id='booking-interrupted:' || b.attempt
+      WHERE b.objective=?`)
+    .all(objective.id);
+  if (!warnings.length) return objective;
+  const byId = new Map(warnings.map((row) => [row.evidence_id, pageWarning(row.destination)]));
+  const evidence = objective.evidence.map((fact) => {
+    const text = byId.get(fact.id);
+    return text ? { ...fact, text } : fact;
+  });
+  return { ...objective, evidence };
+}
+
 /** A single record across channels. A broken connection does not free the goal to book elsewhere. */
 export class ObjectiveBookings {
+  readonly #clicking = new Set<string>();
+  readonly #seen = new WeakMap<BookingGoal, Set<string>>();
+
   constructor(
     readonly db: Database,
     readonly store: ObjectiveStore,
@@ -83,7 +112,11 @@ export class ObjectiveBookings {
       grant_id TEXT NOT NULL, contact INTEGER NOT NULL, destination TEXT NOT NULL,
       booking INTEGER NOT NULL, state TEXT NOT NULL, payment TEXT, notice TEXT, reported TEXT
     ) STRICT;
-    CREATE INDEX IF NOT EXISTS bookings_by_objective ON objective_bookings(objective)`);
+    CREATE INDEX IF NOT EXISTS bookings_by_objective ON objective_bookings(objective);
+    CREATE TABLE IF NOT EXISTS objective_page_offers (
+      attempt TEXT PRIMARY KEY REFERENCES objective_bookings(attempt) ON DELETE CASCADE,
+      offer TEXT NOT NULL
+    ) STRICT`);
     store.onMerge((from, into) => {
       db.query("UPDATE objective_bookings SET objective=? WHERE objective=?").run(into, from);
     });
@@ -161,6 +194,13 @@ export class ObjectiveBookings {
     if (fact) return { notice: row.notice, fact };
   }
 
+  /** A stopped web checkout may owe one message even before it has saved the interruption. */
+  pendingPayment(id: string, payment: string) {
+    return this.pendingPages(id).find(
+      (row) => row.payment === payment && row.reported !== row.state,
+    );
+  }
+
   delivered(
     id: string,
     receiptId: string,
@@ -169,10 +209,21 @@ export class ObjectiveBookings {
     this.db
       .query("UPDATE objective_bookings SET reported=state WHERE objective=? AND notice=?")
       .run(id, receiptId);
-    if (payment)
-      this.db
-        .query("UPDATE objective_order_totals SET reported=? WHERE attempt=?")
-        .run(payment.state, payment.attempt);
+    if (payment) this.paymentReported(payment);
+  }
+
+  paymentReported(payment: ReturnType<ObjectiveStore["purchases"]["updates"]>[number]) {
+    this.db
+      .query("UPDATE objective_order_totals SET reported=? WHERE attempt=?")
+      .run(payment.state, payment.attempt);
+  }
+
+  /** A completed check consumed these outcomes. A stop still owes any the owner hasn't heard. */
+  reviewed(id: string) {
+    this.db
+      .query(`UPDATE objective_receipts SET pending=0 WHERE objective_id=?1 AND pending=1 AND
+      receipt_id IN (SELECT notice FROM objective_bookings WHERE objective=?1 AND state IN ('booked','cancelled'))`)
+      .run(id);
   }
 
   reported(id: string, reports: BookingReports) {
@@ -185,20 +236,70 @@ export class ObjectiveBookings {
     }
     this.db
       .query(`UPDATE objective_receipts SET pending=0 WHERE objective_id=?1 AND pending=1 AND
-      receipt_id IN (SELECT notice FROM objective_bookings WHERE objective=?1 AND (reported=state OR state IN ('booked','cancelled')))`)
+      receipt_id IN (SELECT notice FROM objective_bookings WHERE objective=?1 AND reported=state)`)
       .run(id);
+  }
+
+  async submitPage(attempt: string, click: () => Promise<unknown>) {
+    this.#clicking.add(attempt);
+    try {
+      return await click();
+    } finally {
+      this.#clicking.delete(attempt);
+    }
+  }
+
+  /** A read begun before the click returned cannot establish its outcome. */
+  pageRead(goal: BookingGoal) {
+    const attempts = this.history(goal.id).filter(
+      (r) => r.state === "checking" && !this.#clicking.has(r.attempt),
+    );
+    return () => this.#seen.set(goal, new Set(attempts.map((r) => r.attempt)));
+  }
+
+  pendingPages(id: string) {
+    return this.history(id).filter(
+      (row) => row.state === "checking" && JSON.parse(row.destination).kind === "site",
+    );
+  }
+
+  /** A crash can happen between the durable claim and handing the click to Browse. */
+  recoverPages() {
+    const rows = this.db
+      .query<{ attempt: string }, []>(
+        "SELECT attempt FROM objective_bookings WHERE state='checking' AND json_extract(destination,'$.kind')='site'",
+      )
+      .all();
+    for (const row of rows) this.interrupted(row.attempt);
+  }
+
+  interrupted(attempt: string) {
+    const row = this.get(attempt);
+    if (row?.state !== "checking" || row.reported === row.state) return;
+    if (this.store.readable(row.objective)?.isUnconfirmed)
+      return this.deletedReceipt(row.objective);
+    const receiptId = "booking-interrupted:" + attempt;
+    this.db.query("UPDATE objective_bookings SET notice=? WHERE attempt=?").run(receiptId, attempt);
+    this.store.recordReceipt(row.objective, {
+      receiptId,
+      explain: true,
+      text: pageWarning(row.destination, row.offer),
+      sources: [{ kind: "web" }],
+    });
   }
 
   get(attempt: string) {
     return this.db
-      .query<Attempt, [string]>("SELECT * FROM objective_bookings WHERE attempt=?")
+      .query<Attempt, [string]>(
+        "SELECT * FROM objective_bookings LEFT JOIN objective_page_offers USING(attempt) WHERE attempt=?",
+      )
       .get(attempt);
   }
 
   history(id: string, includeClosed = false) {
     return this.db
       .query<Attempt, [string, number]>(
-        "SELECT * FROM objective_bookings WHERE objective=? AND booking=1 AND (? OR state NOT IN ('absent','cancelled')) ORDER BY rowid DESC",
+        "SELECT * FROM objective_bookings LEFT JOIN objective_page_offers USING(attempt) WHERE objective=? AND booking=1 AND (? OR state NOT IN ('absent','cancelled')) ORDER BY objective_bookings.rowid DESC",
       )
       .all(id, Number(includeClosed));
   }
@@ -212,6 +313,7 @@ export class ObjectiveBookings {
       booking: boolean;
       additional?: string[] | undefined;
       order?: unknown;
+      offer?: string;
     },
     signal: AbortSignal,
   ) {
@@ -247,6 +349,8 @@ export class ObjectiveBookings {
           phone ? "working" : "checking",
           payment?.attempt ?? null,
         );
+      if (input.offer)
+        this.db.query("INSERT INTO objective_page_offers VALUES (?,?)").run(attempt, input.offer);
       return { kind: "claimed" as const, attempt, payment: payment?.attempt };
     });
   }
@@ -284,12 +388,15 @@ export class ObjectiveBookings {
 
   offer(goal: BookingGoal): ObjectiveToolOffer {
     const { id } = goal;
-    const attempts = this.history(id, true).map(({ attempt, state, payment, destination }) => ({
-      destination: JSON.parse(destination),
-      attempt,
-      state,
-      payment,
-    }));
+    const attempts = this.history(id, true).map(
+      ({ attempt, state, payment, destination, offer }) => ({
+        offer,
+        destination: JSON.parse(destination),
+        attempt,
+        state,
+        payment,
+      }),
+    );
     const allows = () =>
       !!this.store.grants.permission(goal, "book") ||
       this.history(id).some((row) => row.state === "checking" || row.state === "booked");
@@ -310,7 +417,13 @@ export class ObjectiveBookings {
         invoke: async (_, args, { signal }) => {
           const { attempt, outcome, evidence, verifiedBy, payment } = result.parse(args);
           const row = this.get(attempt);
-          if (signal?.aborted || !row?.booking || row.objective !== id || row.state === "working")
+          if (
+            signal?.aborted ||
+            !row?.booking ||
+            row.objective !== id ||
+            row.state === "working" ||
+            this.#clicking.has(attempt)
+          )
             return denied("Wait for this goal's booking attempt to finish.");
           if (payment) {
             if (
@@ -340,6 +453,14 @@ export class ObjectiveBookings {
           )
             return denied("Verify no payment or guarantee was accepted first.");
           if (payment && row.state === outcome) return { recorded: outcome, payment };
+          if (
+            JSON.parse(row.destination).kind === "site" &&
+            !verifiedBy &&
+            !this.#seen.get(goal)?.has(attempt)
+          )
+            return denied(
+              "Read the result on the page or identify the confirmation from the venue, mail or messages.",
+            );
           return this.settle(row, outcome, evidence)
             ? { recorded: outcome }
             : denied("Already recorded.");
