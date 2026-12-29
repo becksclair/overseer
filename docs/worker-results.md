@@ -47,14 +47,24 @@ it asked for is in the notes folder. A search that starts above that folder coun
 names its records instead.
 
 A worker cannot see the owner's screen. A plugin can mark a saved draft as pending without
-showing anyone a message. Only a send request can open the message card. The daemon recognises a saved
-draft when a write returns `awaiting_confirmation` and the fields the connector's message review
-uses to identify it. It numbers those drafts within the live worker. For each one still pending,
-the worker, Brain and voice can distinguish a saved draft from an open send card. A failed
-review, such as a stale digest or a message too long to display, leaves the draft saved.
-Declining a request to cancel a draft also leaves it saved.
-Once the send or cancellation proceeds, the saved status goes away, even with full access or
-if the outcome is unknown.
+showing anyone a message. Only a send request can open the message card. The daemon recognises a
+saved draft when a write returns `awaiting_confirmation` and the fields the connector's message
+review uses to identify it. It numbers those drafts within the live worker. For each one still
+pending, the worker, Brain and voice can distinguish a saved draft from an open send card. Of a
+saved one they are told where it is, for whom, what it says and that it has not been sent from
+here. With only the word that it was saved she described it from memory, and wrongly. Its subject
+and text can be anyone's words, so they stand as JSON strings, whole. The app shows the owner
+where it is saved, in the language of the call. A failed review, such as a stale digest or a
+message too long to display, leaves the draft saved. Declining a request to cancel a draft also
+leaves it saved. Once the send or cancellation proceeds, the saved status goes away, even with
+full access or if the outcome is unknown.
+
+The owner can send or change a draft in its app, and Overseer hears of that only when it reads the
+draft again, which every send does first. If the app says that it was sent, the draft is no longer
+told of. If it has another version, its text is told from then on, or none if it cannot be shown. If
+the app is still sending it, no longer shows it or does not know what came of an earlier try, it is
+told that nobody knows whether the draft still stands and that it may have been sent. The plugin
+pool keeps the text, so this also holds for the worker that saved it when another one asks.
 
 A worker that gets further words for its job also gets what it has left in its apps. If its run was
 stopped right after a save, it never read the plugin's answer, and it would leave a second draft
@@ -458,10 +468,15 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     they let it go, or that it asked for nothing, such as a sentence that broke off, it does not come
     back. It is not followed after a reply that is kept back, about the camera or the Mac's screen, in
     Analysis Mode, for a caller who is not the owner, or over a restart of the daemon.
-  - A result that says what she had already told them by herself is given to her silently. If she had
-    finished and they had not talked over her, it is closed with that, and no later reading opens it
-    again. One in several parts stays open until each part is found told, and one text that answers
-    several requests until she has given each answer in it.
+  - A result that says what she had already told them by herself is given to her silently, also if
+    the voice model had handed the request over, and also if they have asked for something else
+    since. A hand-off of its own is then closed without a reply. If she had finished and they had not
+    talked over her, it is closed with that, and no later reading opens it again. One in several parts
+    stays open until each part is found told, and one text that answers several requests until she has
+    given each answer in it.
+  - A result can wait while they want quiet. If somebody has begun to speak since it came in, a
+    silent note right before it says how long ago that was, on which words of theirs it is, and that
+    what they already have of it from her is no news.
   - Silent notes come before her replies. If she has read two and somebody waits for it, the third is
     given to her to say as the owner finishes. The judge first reads the words that they are
     finishing, in the pause that ends the turn. If these settle it, it is closed as they end, unless
@@ -499,9 +514,9 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     end of the call is due, however it was asked for. A result that comes then closes its hand-off with
     a line that asks for no reply. She is not given its words, and it stays open: if they go on after
     all, she reads it before she answers, and otherwise it waits in the app. No silence is broken for
-    an older one, and she says nothing of how running work stands, though she may still hum. A
-    question that holds up the work, a card that waits for their tap and what she took on herself are
-    still told. So is the result that the end of the call itself waits for.
+    an older one, and nothing tells her how running work stands. A question that holds up the work, a
+    card that waits for their tap and what she took on herself are still told. So is the result that
+    the end of the call itself waits for.
   - News that nobody asked for on the call is held back in the same way. An update that she is to say
     in a pause (`enqueueIdleNudge`) is refused, as in standby, so it is the app's from the start. One
     that waited for a pause already is reported with `onDropped`, not `onSent`, once the call has been
@@ -510,17 +525,27 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     and goes out as they speak again. What Overseer enforces (`standing`) goes out as ever. If nobody
     can read their words, all of this is as if they had said no goodbye. A goodbye outlasts a dropped
     connection.
-  - While other work runs, she gets a cue after a pause: a sound first, and later how the work stands.
-    That names the workers that still run for the request, because she can have read that another one
+  - While other work runs, she gets a cue after a pause: how the work stands, since when, how long
+    the line has been quiet and whether the last words were theirs. What she makes of it, a hum, a
+    word or something else, is up to her. In recorded waits she made one sound for each cue and was
+    quiet until the next, whatever the cue said, so there are more of them and they come closer
+    together (`workingNudgeMs`). Until a step of the work is known, the cue has the words that it is
+    for.
+  - It names the workers that still run for the request, because she can have read that another one
     found nothing. One that filed its result or waits on a card is left out. Names she may not have,
     those given after words of someone else were read, and those that do not fit into the cue are
-    counted. A name can still quote a shared invite or note, so names stand between marks as data, the
-    way they do in the list of open work. The latest step is cut short before the count is left out. While something else runs than
-    what she waits for, the cue says neither.
-    If a part is open then, the judge reads whether they still lack it and would mind hearing it. If
-    they would not, the part takes the place of that cue, once. If she passes it over and it is still
-    surely open, she reads of it again right before each later cue on the work, which says that it
-    need not wait for that. Where they want quiet the cues are as they would be without it.
+    counted. A name can still quote a shared invite or note, so names stand between marks as data,
+    the way they do in the list of open work. The latest step is cut short before the count is left
+    out. While something else runs than what she waits for, the cue says neither. If a part is open
+    then, the judge reads whether they still lack it and would mind hearing it. If they would not,
+    the part takes the place of that cue, once. If she passes it over and it is still surely open,
+    she reads of it again right before each later cue on the work, which says that it need not wait
+    for that. Where they want quiet the cues are as they would be without it.
+  - On a line with somebody else she gets the cue as well. The step and the names are left out
+    there, since they can say what is private to the owner. The words that the work is for stand
+    between the marks for data there, since they are not the owner's.
+  - While the owner's microphone is muted there is no cue, nor once the call is about to end. If the
+    end waits for a result, the cues go on until that is there.
   - A long result reaches her in several appends, and only the last one makes her speak. One that
     answers several requests comes silently as a whole, and what makes her speak names the requests.
     So no answer passes for all of it.

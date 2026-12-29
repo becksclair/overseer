@@ -223,9 +223,10 @@ describe("a delegated job", () => {
           name: "delegate_to_operator",
           instruction: "Order tulips",
         });
-      // A Reset gives the session a new thread.
+      // A Reset closes the thread of the session, which then gets a new one.
       const thread = () => [...job.operators.operators.values()].at(-1)!;
-      await until(() => thread() !== job.operator && thread().actions.length === 1);
+      await until(() => job.operators.operators.size > 0 && thread() !== job.operator);
+      await until(() => thread().actions.length === 1);
       // The call still knows what was cleared, and repeats it.
       job.says("I will order them. Hotel Sol costs 90 euros, by the way.");
       // A look in that call leaves no placeholder either: all of the call is left out first.

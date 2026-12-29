@@ -116,6 +116,16 @@ const IBAN_LENGTH_BY_COUNTRY: Readonly<Record<string, number>> = {
 // Strictly linear O(n) CommonMark heading and fence patterns (only up to 3 ASCII spaces, never tabs).
 const ATX_HEADING_RE = /^ {0,3}(#{1,6})[ \t\u00A0]+(.+)$/;
 export const SETEXT_UNDERLINE_RE = /^ {0,3}(={2,}|-{2,})[ \t]*$/;
+/** One character is enough to underline a heading. Only the search for private sections needs that. */
+const PRIVATE_UNDERLINE_RE = /^ {0,3}(=+|-+)[ \t]*$/;
+const FRONT_MATTER_LINE_RE = /^(?:\s*$|\s+[^\s#]|-\s|[^\s#][^:]*:(?:\s|$))/;
+const FRONT_MATTER_KEY_RE = /^[^\s-]/;
+/** Lines that open and close out of sight, which run to the end of the note when left open. */
+const HIDDEN_BLOCK_PATTERNS = [
+  /<!--[\s\S]*?(?:-->|$)/g,
+  /%%[\s\S]*?(?:%%|$)/g,
+  /<pre\b[\s\S]*?(?:<\/pre>|$)/gi,
+];
 const NON_SETEXT_CANDIDATE_RE = /^(?: {4}|\t| {0,3}(?:>|[-*+][ \t]|\d{1,9}[.)][ \t]))/;
 
 function isThematicBreakLine(line: string): boolean {
@@ -321,16 +331,10 @@ function matchForbiddenHeading(
 ): string | undefined {
   const exact = forbidden.get(normalized);
   if (exact !== undefined) return exact;
-  for (const [name, canonical] of forbidden) {
-    if (
-      normalized.startsWith(`${name} (`) ||
-      normalized.startsWith(`${name} -`) ||
-      normalized.startsWith(`${name} /`) ||
-      normalized.startsWith(`${name}:`)
-    ) {
+  // Any separator after the name leaves it private, as in "Banking — Spain" or "Documents & IDs".
+  for (const [name, canonical] of forbidden)
+    if (normalized.startsWith(name) && /^\s*[^\p{L}\p{N}\s]/u.test(normalized.slice(name.length)))
       return canonical;
-    }
-  }
   return undefined;
 }
 
@@ -475,10 +479,35 @@ export function findClosedFenceLineIndices(lines: readonly string[]): ReadonlySe
   return fenced;
 }
 
+/** How many lines the YAML front matter takes, with both of its rules. */
+export function countFrontMatterLines(lines: readonly string[]): number {
+  if (lines[0]?.trimEnd() !== "---") return 0;
+  const end = lines.findIndex((line, i) => i > 0 && line.trimEnd() === "---");
+  return lines.slice(1, Math.max(end, 1)).every((line) => FRONT_MATTER_LINE_RE.test(line))
+    ? end + 1
+    : 0;
+}
+
+/** Lines that begin inside a comment or preformatted text. A heading there is not one. */
+function findHiddenLines(lines: readonly string[]): ReadonlySet<number> {
+  const text = lines.join("\n");
+  const hidden = new Set<number>();
+  for (const pattern of HIDDEN_BLOCK_PATTERNS) {
+    let line = 0;
+    let start = 0;
+    for (const { index, 0: block } of text.matchAll(pattern))
+      while (line < lines.length && start < index + block.length) {
+        if (start > index) hidden.add(line);
+        start += lines[line++]!.length + 1;
+      }
+  }
+  return hidden;
+}
+
 /**
- * Physically strips forbidden Markdown sections (ATX and Setext headings + all nested subsections
- * until the next heading of equal or higher level, or EOF). Strips leading UTF-8 BOM and tracks
- * properly closed CommonMark fenced code blocks (failing closed on unclosed fences).
+ * Physically strips forbidden Markdown sections with everything under them. Whatever may be a private
+ * heading begins one. Only an unindented `#` heading of the same or a higher level ends it, outside
+ * comments and code, so that no table, list or rule can let the rest of a private section through.
  */
 export function stripForbiddenMarkdownSections(
   markdown: string,
@@ -496,74 +525,51 @@ export function stripForbiddenMarkdownSections(
 
   const lineEnding = cleaned.includes("\r\n") ? "\r\n" : "\n";
   const lines = cleaned.split(/\r?\n/);
-  const closedFences = findClosedFenceLineIndices(lines);
   const kept: string[] = [];
   const strippedSections: string[] = [];
 
+  const frontMatter = countFrontMatterLines(lines);
+  let isPrivateProperty = false;
+  for (const line of lines.slice(0, frontMatter)) {
+    if (FRONT_MATTER_KEY_RE.test(line) || line.trimEnd() === "---") {
+      const property = matchForbiddenHeading(normalizeMarkdownHeadingTitle(line), forbidden);
+      isPrivateProperty = property !== undefined;
+      if (property !== undefined) strippedSections.push(property);
+    }
+    if (!isPrivateProperty) kept.push(line);
+  }
+
+  const hidden = findHiddenLines(lines);
   let strippedLevel: number | undefined;
+  let fence: ReturnType<typeof matchOpeningFence>;
 
-  for (let i = 0; i < lines.length; i++) {
+  for (let i = frontMatter; i < lines.length; i++) {
     const line = lines[i]!;
-    const inFence = closedFences.has(i);
+    const heading = ATX_HEADING_RE.exec(line);
 
-    if (!inFence) {
-      // Check Setext heading: plain non-structural text line followed by `==+` or `--+`.
-      // Never treat lists, blockquotes, indented code, fences, or thematic breaks followed by `---` as headings.
-      const nextLine = i + 1 < lines.length && !closedFences.has(i + 1) ? lines[i + 1] : undefined;
-      const setext =
-        nextLine !== undefined && isPlainSetextHeadingCandidate(line)
-          ? SETEXT_UNDERLINE_RE.exec(nextLine)
-          : null;
-
-      if (setext && nextLine !== undefined) {
-        const level = setext[1]![0] === "=" ? 1 : 2;
-        const normalized = normalizeMarkdownHeadingTitle(line.trim());
-
-        if (strippedLevel !== undefined && level <= strippedLevel) {
-          strippedLevel = undefined;
-        }
-
-        const matchedCanonical =
-          strippedLevel === undefined ? matchForbiddenHeading(normalized, forbidden) : undefined;
-        if (matchedCanonical !== undefined) {
-          strippedLevel = level;
-          // Record ONLY the canonical configured section name, never untrusted raw heading text.
-          strippedSections.push(matchedCanonical);
-          i++; // Skip the underline line too.
-          continue;
-        }
-
-        if (strippedLevel === undefined) {
-          kept.push(line, nextLine);
-        }
-        i++;
+    if (strippedLevel !== undefined) {
+      if (fence) {
+        if (isMatchingCloseFence(line, fence)) fence = undefined;
         continue;
       }
-
-      const heading = ATX_HEADING_RE.exec(line);
-      if (heading) {
-        const level = heading[1]!.length;
-        const rawTitle = stripClosingAtxHashes(heading[2]!);
-        const normalized = normalizeMarkdownHeadingTitle(rawTitle);
-
-        if (strippedLevel !== undefined && level <= strippedLevel) {
-          strippedLevel = undefined;
-        }
-
-        const matchedCanonical =
-          strippedLevel === undefined ? matchForbiddenHeading(normalized, forbidden) : undefined;
-        if (matchedCanonical !== undefined) {
-          strippedLevel = level;
-          // Record ONLY the canonical configured section name, never untrusted raw heading text.
-          strippedSections.push(matchedCanonical);
-          continue;
-        }
-      }
+      if (hidden.has(i)) continue;
+      fence = matchOpeningFence(line);
+      if (!heading || !line.startsWith("#") || heading[1]!.length > strippedLevel) continue;
+      strippedLevel = undefined;
     }
 
-    if (strippedLevel === undefined) {
+    const underline = isPlainSetextHeadingCandidate(line)
+      ? PRIVATE_UNDERLINE_RE.exec(lines[i + 1] ?? "")
+      : null;
+    const title = heading ? stripClosingAtxHashes(heading[2]!) : underline ? line.trim() : "";
+    const section = matchForbiddenHeading(normalizeMarkdownHeadingTitle(title), forbidden);
+    if (section === undefined) {
       kept.push(line);
+      continue;
     }
+    strippedLevel = heading ? heading[1]!.length : underline![1]!.startsWith("=") ? 1 : 2;
+    // Record ONLY the canonical configured section name, never untrusted raw heading text.
+    strippedSections.push(section);
   }
 
   let text = kept.join(lineEnding);

@@ -676,8 +676,12 @@ export const DEFAULT_TIMING = {
   missedDelegationMs: 2_500,
   /** How long a delegation waits for speech before checking recent speech. */
   orphanDelegationMs: 3_000,
-  /** Quiet on the line before each "still working" sound while work runs; none after the last. */
-  workingNudgeMs: [6_000, 20_000, 30_000] as readonly number[],
+  /**
+   * Quiet on the line before each cue on how the work stands; none after the last. After a cue she
+   * mostly makes one sound or says one thing, and then nothing until the next, so these are also
+   * about how long a silence gets. A lookup often takes 20 to 40 seconds.
+   */
+  workingNudgeMs: [6_000, 8_000, 10_000, 12_000, 15_000, 20_000, 30_000] as readonly number[],
   /** How long a result may wait for the verdict on whether she has already told it herself. */
   answeredHerselfMs: 1_500,
   /**
@@ -1821,8 +1825,12 @@ type ActiveCall = {
     };
     startedAt: number;
     timer?: Timer;
-    /** The question behind it, if the voice model did not hand it off and may have answered it. */
+    /** The words behind it, unless more was added. She may have told the answer to them already. */
     asked?: DialogueTurn;
+    /** Those words as text, which is all there is of them on a line with other people. */
+    askedInWords?: string;
+    /** The voice model handed it off itself, and waits until that is closed. */
+    isHandedOff?: true;
     /**
      * The last result of it, while that is judged. No later report overtakes it, but a question
      * does not wait until it is known whether they want quiet, only for the `verdicts`.
@@ -1833,6 +1841,8 @@ type ActiveCall = {
     /** Its last result is there and waits for the owner. */
     isDone?: boolean;
   };
+  /** Work that a newer request took the place of, by its call id, until its last result is told. */
+  earlierWork?: Map<string, NonNullable<ActiveCall["work"]>>;
   workEndedAt?: number;
   appends: number;
   /** The id of the last one. */
@@ -1892,6 +1902,8 @@ type ActiveCall = {
   isWatchRestated?: true;
   /** Last time any transcript delta arrived, used to gate idle-beat nudges. */
   lastTranscriptAt: number;
+  /** As before, but what she is given to say does not count. */
+  lastWordsAt?: number;
   /** With their last words they took their leave, or since then the end of the call is due. */
   hasTakenLeave?: boolean;
   /** Their last words are being read for whether they take their leave. */
@@ -2816,6 +2828,8 @@ export class OpenAiLiveGateway {
     call.unsaved.wishes = undefined;
     call.quiet = newQuiet();
     call.asked = undefined;
+    if (call.work) call.work.askedInWords = undefined;
+    call.earlierWork = undefined;
     call.replies = [];
     call.unanswered = [];
     call.lateRequest = undefined;
@@ -4881,7 +4895,7 @@ export class OpenAiLiveGateway {
         providerSessionId: call.providerSessionId,
         basis: "first_words",
       });
-    call.lastTranscriptAt = Date.now();
+    call.lastTranscriptAt = call.lastWordsAt = Date.now();
     // A space of hers is no speech.
     if (call.connected && (role === "user" || event.delta.trim())) {
       // A caller's audio has already happened when its transcript arrives. Anchor the
@@ -6365,8 +6379,19 @@ export class OpenAiLiveGateway {
   }
 
   /** In wall-clock time. */
-  private beganAt(call: ActiveCall, { beganAt, startMs }: DialogueTurn) {
+  private beganAt(
+    call: ActiveCall,
+    { beganAt, startMs }: Pick<DialogueTurn, "beganAt" | "startMs">,
+  ) {
     return beganAt ?? this.wallClock(call, startMs);
+  }
+
+  /** Whether either of them has begun to say something after that time. */
+  private hasSpokenSince(call: ActiveCall, at: number): boolean {
+    const { user, assistant } = call.open;
+    return [...call.dialogue, user, assistant].some(
+      (turn) => !!turn && (this.beganAt(call, turn) ?? -Infinity) > at,
+    );
   }
 
   private timesOf(call: ActiveCall, turn: DialogueTurn): Pick<LiveTurn, "beganAt" | "heardFrom"> {
@@ -10681,6 +10706,8 @@ export class OpenAiLiveGateway {
       delegationId,
       phoneInstruction,
       folded,
+      {},
+      latestCallerText,
     );
   }
 
@@ -10692,6 +10719,7 @@ export class OpenAiLiveGateway {
     instruction?: string,
     folded: string[] = [],
     target: Pick<FunctionCall, "offerId" | "taskId" | "promised"> = {},
+    askedInWords = source?.text,
   ): Promise<void> {
     if (source && this.isForgotten(call, source)) {
       for (const id of [delegationId, ...folded])
@@ -10714,9 +10742,12 @@ export class OpenAiLiveGateway {
     const { interrupted } = call;
     if (name === "delegate_to_operator" || name === "steer_operator") call.interrupted = undefined;
     if (isRequest) {
-      if (call.work?.timer) clearTimeout(call.work.timer);
+      const { work: earlier } = call;
+      if (earlier?.timer) clearTimeout(earlier.timer);
+      if (earlier && earlier.callId !== providerCallId)
+        (call.earlierWork ??= new Map()).set(earlier.callId, earlier);
       // Those of an earlier one that still waits are closed along with this one.
-      const before = call.work?.folded.filter((id) => id !== providerCallId) ?? [];
+      const before = earlier?.folded.filter((id) => id !== providerCallId) ?? [];
       call.work = {
         callId: providerCallId,
         folded: [...before, ...folded],
@@ -10725,12 +10756,16 @@ export class OpenAiLiveGateway {
         ),
         nudges: 0,
         startedAt: Date.now(),
-        ...(delegationId === undefined && { asked: source }),
+        asked: source,
+        askedInWords,
+        ...(delegationId !== undefined && { isHandedOff: true }),
       };
       this.scheduleNudge(call, call.work);
     } else if (name === "steer_operator" && call.work) {
-      // The result answers more than that question from here on.
+      // The result answers more than that question from here on. It can be that of earlier work too.
+      for (const earlier of call.earlierWork?.values() ?? []) earlier.asked = undefined;
       call.work.asked = undefined;
+      call.work.askedInWords = undefined;
       call.work.took.set(words, "unconfirmed");
     }
     this.diagnose(call, "request", { name, providerCallId, instruction, ...target });
@@ -10860,11 +10895,10 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * While work runs, let her make a sound once the line has been quiet for a while. The quiet is
-   * counted from the last word either of them said, so talk during a lookup postpones the sound
-   * without starting the whole wait again. An answer that they have not heard goes before it: they
-   * wait for both, and a sound followed by quiet would only hide it. So does a part of the work that
-   * is done already, which says more than a sound.
+   * While work runs, tell her how it stands once the line has been quiet for a while. The quiet is
+   * counted from the last word either of them said, so talk during a lookup postpones it without
+   * starting the whole wait again. An answer that they have not heard goes before it, since they
+   * wait for both. So does a part of the work that is done already.
    */
   private scheduleNudge(
     call: ActiveCall,
@@ -10873,7 +10907,7 @@ export class OpenAiLiveGateway {
   ): void {
     // The work or the call can have ended while an answer was read.
     const isOver = () => call.work !== work || work.isDone || call.closed || call.standby;
-    if (this.isExternalPhone(call) || isOver()) return;
+    if (isOver()) return;
     const kind = this.opts.workingNudges ?? "commentary";
     const delay = this.timing.workingNudgeMs[work.nudges];
     if (delay === undefined || kind === "off") return;
@@ -10937,8 +10971,8 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * A sound at first, and then how the work stands. That comes after what is open besides it. Once
-   * they have said goodbye she says nothing of how it stands.
+   * How the work stands, and what is open besides it before that. Once they have said goodbye she
+   * says nothing of how it stands.
    */
   private cueWait(
     call: ActiveCall,
@@ -10946,11 +10980,21 @@ export class OpenAiLiveGateway {
     kind: "thinking" | "commentary",
     alsoOpen: readonly UnheardAnswer[] = [],
   ): void {
-    const { busySound, stillWorking, cutShort } = openAiPrompts(call.locale);
-    const isSound = !work.nudges && !alsoOpen.length;
-    if (!isSound && this.isLeaving(call)) return;
-    const active = isSound ? undefined : this.opts.activeWork?.(call.voiceSessionId, work.callId);
-    const { step, waitsFor, helpers } = active ?? {};
+    const { stillWorking, cutShort } = openAiPrompts(call.locale);
+    const quietSince = Math.max(
+      call.lastWordsAt ?? call.lastTranscriptAt,
+      call.outputPlayoutUntil ?? 0,
+    );
+    // Nor while they are muted, or once the call is about to end. One that only ends after the
+    // result goes on until then.
+    const { confirmedMuted, desiredMuted } = call.muteController;
+    const isEnding = call.pendingEnd?.waitingForResult === false;
+    if (this.isLeaving(call) || isEnding || confirmedMuted || desiredMuted) return;
+    const active = this.opts.activeWork?.(call.voiceSessionId, work.callId);
+    const { waitsFor } = active ?? {};
+    // A step and the name of a helper can say what is private, and are not worded for other people.
+    const isWithOthers = this.isExternalPhone(call);
+    const { step, helpers } = isWithOthers ? {} : (active ?? {});
     const { cued } = work;
     const about = JSON.stringify([waitsFor, step?.at, helpers?.running, helpers?.unnamed]);
     const isSame = cued?.said && cued.about === about;
@@ -10959,8 +11003,11 @@ export class OpenAiLiveGateway {
     const worded = (count: number, text = "") =>
       stillWorking({
         seconds: secondsSince(work.startedAt),
+        quietFor: secondsSince(quietSince),
+        isUnanswered: call.dialogue.at(-1)?.role === "user",
+        isWithOthers,
         ...(waitsFor && { waitsFor }),
-        ...(step && { step: { text, seconds: secondsSince(step.at) } }),
+        ...(step ? { step: { text, seconds: secondsSince(step.at) } } : text && { asked: text }),
         ...(helpers && {
           helpers: {
             running: running.slice(0, count),
@@ -10977,7 +11024,7 @@ export class OpenAiLiveGateway {
       return Math.ceil(byteLength(worded(count, text) + asSent.join("")) / 2) - APPEND_TOKENS;
     };
     // First the count, then the step, then as many names as still fit.
-    const whole = waitsFor === "answer" ? "" : (step?.text ?? "");
+    const whole = waitsFor === "answer" ? "" : (step?.text ?? work.askedInWords ?? "");
     let limit = Math.min(byteLength(whole), APPEND_TOKENS);
     const cut = () => {
       const [start = "", more] = splitText(whole, limit);
@@ -10991,11 +11038,11 @@ export class OpenAiLiveGateway {
     }
     let named = running.length;
     while (named && excess(named, text) > 0) named -= 1;
-    const cue = isSound ? busySound : worded(named, text);
+    const cue = worded(named, text);
     this.noteOpen(call, "thinking", alsoOpen, noop);
     const sources = active ? joinSources([active.sources, helpers?.sources ?? []]) : [];
     const isSent = this.append(call, kind, work.callId, cue, sources);
-    if (isSent && !isSound)
+    if (isSent)
       work.cued = {
         append: call.lastAppend!,
         at: Date.now(),
@@ -12819,6 +12866,7 @@ export class OpenAiLiveGateway {
   }
 
   private endWork(call: ActiveCall, callId: string, end: WorkEnd): void {
+    call.earlierWork?.delete(callId);
     const work = call.work;
     if (work?.callId !== callId) return;
     if (work.timer) clearTimeout(work.timer);
@@ -13340,6 +13388,8 @@ export class OpenAiLiveGateway {
     changedSince?: (() => string | undefined) | undefined;
     /** Since when it was known what came of something that they approved, if it tells them that. */
     outcomeKnownAt?: number | undefined;
+    /** When the result came in, in wall-clock time. It can have been held back since. */
+    readyAt?: number;
     /** Gives what has to come right before it, once nothing holds it back any more. */
     beforeTold?: () => void;
     /**
@@ -13389,6 +13439,8 @@ export class OpenAiLiveGateway {
       notesToHer,
       outcomeKnownAt,
       onGiven: input.onGiven,
+      isPending: input.isPending,
+      changedSince: input.changedSince,
       ...(addedAfter.length && { addedAfter }),
     };
     reply.requestedIn = turnsOf(call, reply, id);
@@ -13403,8 +13455,6 @@ export class OpenAiLiveGateway {
         answer = {
           ...reply,
           about: about || summary,
-          isPending: input.isPending,
-          changedSince: input.changedSince,
           atMs: inputClockOrigin === undefined ? -Infinity : Date.now() - inputClockOrigin,
           turns: 0,
           onHeard: input.onHeard,
@@ -13449,8 +13499,6 @@ export class OpenAiLiveGateway {
       answer = {
         ...reply,
         about: about || summary,
-        isPending: input.isPending,
-        changedSince: input.changedSince,
         isQuestion: output.status === "question",
         unread: unread.add(last),
         isPassing: !this.opts.judgeHeard || !this.isOwnersCall(call),
@@ -13504,7 +13552,9 @@ export class OpenAiLiveGateway {
       output.status === "failed" ||
       output.status === "cancelled" ||
       output.status === "unavailable";
-    const work = call.work?.callId === id ? call.work : undefined;
+    // A newer request can have taken its place before this one was told.
+    const current = call.work?.callId === id ? call.work : undefined;
+    const work = current ?? call.earlierWork?.get(id);
     const summary = trimmed(output.summary);
     const asked =
       summary && (output.status === "completed" || output.status === "partial")
@@ -13573,6 +13623,12 @@ export class OpenAiLiveGateway {
       this.endWork(call, id, end);
       appendsBefore = call.appends;
     };
+    const noteWhenItCame = () => {
+      const { readyAt } = input;
+      const seconds = readyAt === undefined ? 0 : secondsSince(readyAt);
+      if (seconds > 0 && !isKeptBack && this.hasSpokenSince(call, readyAt!))
+        deliver("thinking", named(outputPrompts.cameInBefore(seconds)));
+    };
     if (asked && answered) {
       if (output.status === "completed") endWork("completed");
       // Hers to add to what she said. It does not make her speak. It is followed like any other, from
@@ -13593,15 +13649,22 @@ export class OpenAiLiveGateway {
       call.unheard.sent(appendId("thinking", call.appends), answer);
       told(summary);
       if (answered === "heard") call.unheard.saidBefore(answer);
+      // One that she handed off herself stays open until it is closed.
+      if (output.status === "completed" && work?.isHandedOff)
+        deliver("conclude", outputPrompts.completedAlreadyGiven);
     } else if (output.status === "completed" && output.earlierPartsTold) {
       endWork("completed");
       if (summary) {
+        noteWhenItCame();
         deliverResult(outputPrompts.completedRest(spoken(summary)));
         told(summary);
       } else deliver("conclude", outputPrompts.completedAlreadyGiven);
     } else if (output.status === "completed") {
       endWork("completed");
-      if (summary && !isKeptBack) deliver("thinking", outputPrompts.completedWrapUpThinking);
+      if (summary && !isKeptBack) {
+        noteWhenItCame();
+        deliver("thinking", outputPrompts.completedWrapUpThinking);
+      }
       deliverResult(spoken(summary) || outputPrompts.completedDefault);
       if (summary) told(summary);
     } else if (output.status === "failed") {
@@ -13616,12 +13679,12 @@ export class OpenAiLiveGateway {
           const open = this.openWorkNote(call, APPEND_TOKENS);
           if (open) send("thinking", undefined, open.text, open.sources);
           if (
-            work?.stoppedBy &&
+            current?.stoppedBy &&
             request &&
             sources !== "kept-out" &&
-            !this.isForgotten(call, work.stoppedBy)
+            !this.isForgotten(call, current.stoppedBy)
           )
-            call.interrupted = { stop: work.stoppedBy, request };
+            call.interrupted = { stop: current.stoppedBy, request };
           if (request || input.stillSaved) {
             const facts = JSON.stringify({
               interruptedRequest: request,

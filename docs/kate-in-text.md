@@ -115,6 +115,27 @@ The `chat` thread of an existing session begins in the same way, from its presen
 
 **What only makes sense on a call does not come along.** Work that a call asked for is told how to leave a question about the calendar for the voice to answer. No voice reads what the chat answers, so its first thread begins without that paragraph (`withoutVoiceNotes`). A note that the work left for the voice is no part of its reply there, and the daemon says in its place what was left. The thread for work keeps both. A chat that began before this was built keeps its copy until a Reset or a summary.
 
+## While the owner is away
+
+A long chat costs a full cache write after every break, because Claude keeps what it has cached for five minutes. So the chat is condensed between two sessions, once the owner has really left it (`DEFAULT_AWAY_TIMES` in `compaction.ts`):
+
+| When                              | What happens                                                                                                        |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| 4 minutes after the last request  | A summary is written and saved as a `prepared` record. The thread still has every word.                             |
+| The owner is back within the hour | They go on with every word. The summary stays for later, until a newer one replaces it.                             |
+| 1 hour after the last message     | The summary takes the place of what it covers. The last 40,000 tokens or so stay as they are.                       |
+| The daemon restarts in between    | The record is read again. If the hour is over by the next request, the summary is put in place before that is sent. |
+
+- **The summary goes on from the cached chat.** It is asked for as one more message after the last answer, with the same instructions, tools and effort, so that nearly all of it is read from the cache. The owner never sees the message or its answer, and neither gets into the thread. Nothing is prepared after a request that another model took over from Claude, that brought files, or that did not end with an answer.
+- **Every summary for later is saved,** also one that was written because the chat came near its size limit. So a restart loses neither.
+- **Only at rest.** Nothing is prepared or put in place while a call is up or its last words are still being saved, or while something of the chat is under way or waits for the owner: a job, a helper, a question or a card (`isThreadAtRest` in `runtime.ts`). A coding job without a confirmed end does not count, because nobody would ever say that it is over.
+- **Only if it is worth it.** It has to save 50,000 tokens or more, with the summary as it was really written.
+- **Nothing is lost if it fails.** A new message ends the writing. So does a stop of the daemon. A summary that was cut off, is empty or calls a tool is not kept. The thread then stays as it was, and the usual limits still apply to it.
+- **A withdrawal** takes a summary with it if that was written with what is taken back. A summary from the owner's absence was written with the newest words too, which it does not cover. So its record says how far it had read (`readThrough`), also once it is in use, and a summary that goes on from it keeps that.
+- **A Reset** closes the threads, and only the thread that the owner types in now is ever condensed. So nothing of the old conversation is sent again.
+
+The words themselves stay on record. The handle beside the summary opens them ([source-labels.md](source-labels.md)).
+
 ## Order, each step shipping alone
 
 1. **Lanes in the data, one slot in use.** Built. Nothing visible changes. _Tests:_ migration with a row in every state, `verify:task-dispatch` with two lanes, all present tests unchanged.

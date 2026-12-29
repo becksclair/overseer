@@ -44,6 +44,7 @@ import { NOW_FOLLOWUP_NOTE_PATH, NOW_FOLLOWUP_SECTIONS } from "./now-followup-to
 import { obsidianReadNoteToolName, type ObsidianReadBinding } from "./obsidian-read.ts";
 import {
   DEFAULT_FORBIDDEN_MARKDOWN_SECTIONS,
+  countFrontMatterLines,
   findClosedFenceLineIndices,
   scrubPersonalData,
 } from "./personal-data-scrubber.ts";
@@ -689,7 +690,8 @@ export function summarizePersonalReference(rawMarkdown: string, maxBytes = 1_400
   });
   const lines: string[] = [];
   let heading = "";
-  for (const rawLine of scrubbed.split(/\r?\n/u)) {
+  const noteLines = scrubbed.split(/\r?\n/u);
+  for (const rawLine of noteLines.slice(countFrontMatterLines(noteLines))) {
     const line = rawLine.trim();
     if (!line || /^---+$/.test(line) || line.startsWith("<!--")) continue;
     const hMatch = /^#{1,4}\s+(.+)$/u.exec(line);

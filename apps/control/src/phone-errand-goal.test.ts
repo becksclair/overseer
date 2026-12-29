@@ -254,7 +254,7 @@ test.each([
 ] as const)(
   "the %s voice has one booking authority and leaves reporting and the calendar to the goal",
   (locale, accepts, asksFirst) => {
-    const brief = goalCallPrompt(grant, locale, true).join("\n");
+    const brief = goalCallPrompt(grant, locale, "transaction").join("\n");
     const context = buildPhoneCallContextBlock({
       callDirection: "outbound",
       allowOwnerEscalation: true,
@@ -267,6 +267,16 @@ test.each([
     expect(context).toContain(asksFirst);
     expect(context).not.toContain("pa_calendar_create_event");
     expect(context).not.toContain("PA Calendar");
+  },
+);
+test.each(["en", "es-ES", "it-IT"] as const)(
+  "the %s voice gives contact details for the goal's booking, never for a question",
+  (locale) => {
+    const rules = (action: "information" | "transaction" | "status") =>
+      goalCallPrompt(grant, locale, action).join("\n");
+    expect(rules("transaction")).toContain("read_personal_reference");
+    expect(rules("status")).toContain("read_personal_reference");
+    expect(rules("information")).not.toContain("read_personal_reference");
   },
 );
 test("a role binds the chosen number, the venue offers another time and the call drops after agreement", async () => {
