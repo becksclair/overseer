@@ -403,14 +403,18 @@ test("a likely agreement counts once the commitment and its terms bear it out", 
 
 test("a likely refusal or offer counts once the venue surely committed to nothing", async () => {
   const none = ["none", 0.99] as [string, number];
-  for (const verdict of ["declined", "changed"] as const)
-    expect(await reviewBooking([verdict, 0.51], none)).toMatchObject({
+  for (const [verdict, confidence] of [
+    ["declined", 0.5],
+    ["changed", 0.4],
+  ] as const)
+    expect(await reviewBooking([verdict, confidence], none)).toMatchObject({
       verdict,
       commitment: "none",
       evidence: 1,
     });
   for (const [outcome, commitment, source] of [
     [["declined", 0.49], none],
+    [["changed", 0.39], none],
     [
       ["declined", 0.7],
       ["none", 0.6],
@@ -451,7 +455,9 @@ test("an offer the owner accepted is judged as part of the goal", async () => {
   await judge({ ...call, authority: "transaction", acceptedOffer });
   // A status call arranges nothing, so the offer cannot become its goal.
   await judge({ ...call, authority: "status", acceptedOffer });
-  const [accepted, plain] = requests.map(({ input, questions }) => ({
+  // A limit applies to the ordinary charges too.
+  await judge({ ...call, authority: "transaction", hasLimits: true });
+  const [accepted, plain, limited] = requests.map(({ input, questions }) => ({
     goal: JSON.parse(input[1]!.content[0]!.text).goal,
     rules: JSON.stringify(input[0]),
     asksForTerms: questions.some(({ name }) => name === "terms"),
@@ -466,6 +472,7 @@ test("an offer the owner accepted is judged as part of the goal", async () => {
   // What is ordinary for a booking matters only where one may be made.
   expect(accepted!.rules).toContain("service charge");
   expect(plain!.rules).not.toContain("service charge");
+  expect(limited!.rules).not.toContain("service charge");
 });
 
 test("a call that may follow an earlier booking is asked what stands, not only what is new", async () => {
