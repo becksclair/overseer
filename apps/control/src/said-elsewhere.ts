@@ -1,6 +1,13 @@
 import type { Database } from "bun:sqlite";
 import type { LateBackground, OperatorLane } from "@overseer/operator-contract";
-import { areNamed, asCarried, joinSources, voiceTurnLeg, type Sources } from "@overseer/protocol";
+import {
+  areNamed,
+  asCarried,
+  joinSources,
+  voiceTurnLeg,
+  type Sources,
+  type TurnRef,
+} from "@overseer/protocol";
 import type { KeptPromise, RuleChangeLine } from "@overseer/provider-openai";
 import { z } from "zod";
 import { endedSentence } from "./call-episodes.ts";
@@ -1781,6 +1788,99 @@ export type RequestWords = {
   passedOn?: readonly RuleWord[];
 };
 
+function recentDialogue(
+  database: Database,
+  conversationId: string,
+  end?: { sessionId: string; at: string; sequence: number },
+) {
+  let newest: {
+    sessionId: string;
+    event: SharedTurn["event"];
+    role: "user" | "assistant";
+    hidden: boolean;
+    text: string;
+    at: string;
+  }[] = [];
+  const shown = new Set<string>();
+  let isFull = false;
+  const reader = new Newest(database, SAID_BYTES);
+  for (const leg of readLegs(database, conversationId)) {
+    if (isFull && leg.lastAt < newest[0]!.at) break;
+    let through = leg.last;
+    if (end) {
+      through =
+        leg.sessionId === end.sessionId
+          ? end.sequence
+          : (database
+              .query<{ last: number | null }, [string, string]>(
+                "SELECT max(sequence) AS last FROM session_events WHERE session_id=? AND created_at < ?",
+              )
+              .get(leg.sessionId, end.at)?.last ?? 0);
+    }
+    const turns = reader
+      .read(leg, [0, through], {})
+      .filter(
+        ({ message }) => !end || leg.sessionId === end.sessionId || message.createdAt < end.at,
+      );
+    for (const { event } of turns) shown.add(`${leg.sessionId}:${event.sequence}`);
+    const all = [
+      ...newest,
+      ...turns.map(({ event, message: { role, text, isHidden, createdAt: at } }) => ({
+        sessionId: leg.sessionId,
+        event,
+        role,
+        hidden: !!isHidden,
+        text: isHidden ? REPLY_NOT_SHOWN : withoutCredentials(text),
+        at,
+      })),
+    ].toSorted((a, b) => compare(a.at, b.at));
+    let room = SAID_BYTES;
+    let first = all.length;
+    while (first > 0 && (room -= bytes(all[first - 1]!.text)) >= 0) first -= 1;
+    isFull = first > 0;
+    // A last message that is too long alone still counts.
+    newest = all.slice(Math.min(first, all.length - 1));
+  }
+  return { newest, shown };
+}
+
+/** The same readable window as in chat, ending at the owner's approval even on later wakes. */
+export function dialogueThrough(database: Database, turn: TurnRef) {
+  const conversationId = conversationOf(database, turn.sessionId);
+  if (!conversationId) return;
+  const end = database
+    .query<{ sequence: number; at: string }, [string, string]>(`
+      SELECT e.sequence, e.created_at AS at FROM session_events e
+      WHERE e.session_id = ?1 AND ((e.event_type = 'TaskAccepted' AND ${EVENT_TASK("e")} = ?2)
+        OR (e.event_type = 'UserTurnFinal' AND e.event_id = ?2))
+    `)
+    .get(turn.sessionId, turn.id);
+  if (!end) return;
+  const { newest } = recentDialogue(database, conversationId, {
+    sessionId: turn.sessionId,
+    ...end,
+  });
+  if (
+    !newest.some(
+      (row) =>
+        row.sessionId === turn.sessionId &&
+        row.event.sequence === end.sequence &&
+        row.role === "user",
+    )
+  )
+    return;
+  return newest.flatMap(({ role, text, hidden, at, sessionId, event }) => {
+    if (hidden) return [];
+    const id =
+      event.type === "UserTurnFinal" || voiceTurnLeg(event.eventId) !== undefined
+        ? event.eventId
+        : (event.taskId ?? event.eventId);
+    const sources =
+      role === "assistant" ? lentSources(eventSources(database, sessionId, [event])) : [];
+    return [{ turn: { sessionId, id }, sources, line: { role, text, at } }];
+  });
+}
+
 /**
  * The conversation that a session is part of, oldest first, for a judge of what the owner wants. Of
  * more than `SAID_BYTES` it is the newest that fit. A Reset, and what is kept out of memory, hide here
@@ -1802,39 +1902,7 @@ export function readConversation(
   const nothing = { lines: [], sources: () => [], shows: () => false };
   const conversationId = conversationOf(database, readerId);
   if (conversationId === undefined) return nothing;
-  let newest: {
-    sessionId: string;
-    event: SharedTurn["event"];
-    role: "user" | "assistant";
-    hidden: boolean;
-    text: string;
-    at: string;
-  }[] = [];
-  const shown = new Set<string>();
-  let isFull = false;
-  const reader = new Newest(database, SAID_BYTES);
-  for (const leg of readLegs(database, conversationId)) {
-    if (isFull && leg.lastAt < newest[0]!.at) break;
-    const turns = reader.read(leg, [0, leg.last], {});
-    for (const { event } of turns) shown.add(`${leg.sessionId}:${event.sequence}`);
-    const all = [
-      ...newest,
-      ...turns.map(({ event, message: { role, text, isHidden, createdAt: at } }) => ({
-        sessionId: leg.sessionId,
-        event,
-        role,
-        hidden: !!isHidden,
-        text: isHidden ? REPLY_NOT_SHOWN : withoutCredentials(text),
-        at,
-      })),
-    ].toSorted((a, b) => compare(a.at, b.at));
-    let room = SAID_BYTES;
-    let first = all.length;
-    while (first > 0 && (room -= bytes(all[first - 1]!.text)) >= 0) first -= 1;
-    isFull = first > 0;
-    // A last message that is too long alone still counts.
-    newest = all.slice(Math.min(first, all.length - 1));
-  }
+  const { newest, shown } = recentDialogue(database, conversationId);
   const since = newest[0]?.at;
   if (since === undefined) return nothing;
   const notShown = ownersWordsSince(database, conversationId, since).filter(

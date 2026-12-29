@@ -514,6 +514,9 @@ export function withoutTurns(
         }
       : text;
 
+  // A run can draw on the conversation around an approval. Forgetting part of
+  // that context clears the step's words, without undoing an intact agreement.
+  const entrusted = objective.limits.some((limit) => limit.grant || limit.purchase);
   const withoutLost = (step: ObjectiveStep): ObjectiveStep => {
     const { notes, ...rest } = kept(step);
     const note = notes && !isLost(notes) ? notes : undefined;
@@ -521,6 +524,7 @@ export function withoutTurns(
     const hasLost = notes !== note || evidence.length < step.evidence.length;
     return {
       ...rest,
+      ...(entrusted && isLost(step) && { text: PART_NOT_SHOWN, isRemoved: true }),
       ...(note && { notes: note }),
       evidence,
       outputs: step.outputs.map((output) => {
@@ -534,7 +538,8 @@ export function withoutTurns(
 
   const { origin, plan, limits, steps, latest, lastCheck, waitingFor, result } = objective;
   const isStartGone = !!origin && isGone(origin);
-  const isPlanLost = isStartGone || [plan, ...limits, ...steps].some(isLost);
+  const isPlanLost =
+    isStartGone || [plan, ...limits].some(isLost) || (!entrusted && steps.some(isLost));
   const cleaned = withIds(
     {
       ...objective,

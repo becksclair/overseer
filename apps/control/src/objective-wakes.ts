@@ -38,6 +38,7 @@ import {
   type RoutineExecutor,
   type RoutineOutcome,
 } from "./routine-runs.ts";
+import { dialogueThrough } from "./said-elsewhere.ts";
 import { ownerLost, type RoutineOwner } from "./routine-transcripts.ts";
 
 /**
@@ -66,6 +67,7 @@ export type PreparedObjectiveRun = {
   objective: Objective;
   origin: ObjectiveOrigin | null;
   lastReply?: string;
+  agreementDialogue?: NonNullable<ReturnType<typeof dialogueThrough>>[number]["line"][];
   agreementChange?: ReturnType<ObjectiveStore["agreementChange"]>;
   claimedAt: string;
   refusal: (proposal: ObjectiveDecision, drawnOn: RunSources) => string | undefined;
@@ -135,6 +137,7 @@ type OpenRun = {
   abort: AbortController;
   /** The objective and any other that it read, in each version that it was given. */
   seen: Objective[];
+  dialogue?: ReturnType<typeof dialogueThrough>;
   reply?: ReturnType<ObjectiveStore["lastReply"]>;
   /** How it decided that the objective goes on, each time. */
   chosen: Going[];
@@ -146,15 +149,21 @@ type RunTimes = Pick<CheckRecord, "runId" | "dueAt" | "claimedAt">;
 
 /** What a run writes can repeat anything that it was given, so all of that stands behind it. */
 function authorOf(
-  { claim, seen, reply }: OpenRun,
+  { claim, seen, reply, dialogue = [] }: OpenRun,
   { sources, read = [] }: RunSources,
 ): ObjectiveAuthor {
   const own = objectiveIdOf(claim);
   return {
     by: "kate",
-    sources: joinSources([sources, reply?.sources ?? [], ...seen.map(objectiveSources)]),
+    sources: joinSources([
+      sources,
+      reply?.sources ?? [],
+      ...dialogue.map((row) => row.sources),
+      ...seen.map(objectiveSources),
+    ]),
     read: [
       ...(reply ? [reply.turn] : []),
+      ...dialogue.map((row) => row.turn),
       // Each check would add one that nobody can take back.
       ...read.filter(({ sessionId, id }) => sessionId !== own || id !== claim.runId),
       ...seen.flatMap((objective) =>
@@ -913,6 +922,8 @@ export class ObjectiveWakes {
     const { signal } = run.abort;
     const origin = this.#store.origin(objective);
     run.reply = this.#store.lastReply(id);
+    const agreement = objective.limits.findLast((limit) => limit.purchase || limit.grant)?.from[0];
+    if (agreement && !orderOnly) run.dialogue = dialogueThrough(this.#database, agreement);
     const tools = chooseObjectiveTools(
       this.#runner
         .offers(objective, signal, origin, (current) => run.seen.push(current))
@@ -944,6 +955,7 @@ export class ObjectiveWakes {
       origin,
       lastReply: run.reply?.text,
       agreementChange: this.#store.agreementChange(objective),
+      agreementDialogue: run.dialogue?.map((row) => row.line),
       claimedAt: run.claim.claimedAt,
       refusal: (proposal, drawnOn) => {
         const result = this.#store.decide(id, proposal, by(drawnOn), "check");

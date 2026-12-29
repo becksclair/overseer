@@ -870,6 +870,51 @@ test("an owner edit that reschedules a look keeps the observations and the new t
   expect(w.deliveries).toEqual([]);
 });
 
+test("each wake sees the conditions on the reservation and its payment", async () => {
+  const w = await shop([
+    ...finish({ observation: "Full price" }),
+    ...finish({ observation: "Only club members get the lower price" }),
+  ]);
+  const goal = w.read();
+  const arrange = "Solo si queda sitio para los dos";
+  const pay = "When the public sale opens";
+  const result = w.store.allowGrant(
+    w.id,
+    {
+      expectedRevision: goal.revision,
+      grant: {
+        what: "Reserve places at the Vale workshop",
+        actions: ["book"],
+        contacts: [
+          { name: "Vale", destination: { kind: "site", origin: "https://shop.example.org" } },
+        ],
+        condition: arrange,
+      },
+      purchase: {
+        what: "Workshop places",
+        quantity: 2,
+        sellers: ["Vale"],
+        currency: "EUR",
+        maxTotal: 70,
+        expires: at(6),
+        condition: pay,
+      },
+    },
+    { by: "kate", turn: goal.origin!, sources: [] },
+  );
+  expect(result.ok).toBe(true);
+  for (const hour of [0, 2]) {
+    const before = w.provider.requests.length;
+    await w.check(hour);
+    const input = JSON.stringify(w.provider.requests[before]);
+    expect(input).toContain(arrange);
+    expect(input).toContain(pay);
+    expect(input).toContain("current evidence");
+    expect(input).toContain("agreementDialogue");
+  }
+  expect(w.deliveries).toEqual([]);
+});
+
 test("an unsaved purchase question returns a failed submission and the same check can retry", async () => {
   const login = "Please sign in again.";
   const ask = finish({

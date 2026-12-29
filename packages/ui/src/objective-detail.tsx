@@ -324,9 +324,11 @@ export function ObjectiveView({
             {limits.map((limit) => {
               const terms = limit.grant ?? limit.previousGrant;
               const spend = limit.spend ?? terms?.spend;
+              const condition = terms?.condition ?? limit.purchase?.condition;
               return (
                 <li key={limit.id}>
                   {limit.text}
+                  {condition && <div className="objectives__quiet">{condition}</div>}
                   {terms && (
                     <div className="objectives__quiet">
                       {limit.previousGrant && <strong>Past agreement · </strong>}

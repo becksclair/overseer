@@ -2516,7 +2516,7 @@ The following user message contains the owner's ${after.length ? "proposed confi
       match(
         "actions",
         "the requested work including agreed arrangements and changes of date or time. A revision leaves every other agreed action in place",
-        { what, actions },
+        { what, actions, condition: grant.condition },
       );
       match(
         "place",
@@ -2560,7 +2560,7 @@ The following user message contains the owner's ${after.length ? "proposed confi
       match(
         "sellers",
         "purchase conditions. Check stock, delivery method and pickup location against the latest changes. Check the seller separately from its branch",
-        { what, sellers: terms.sellers },
+        { what, sellers: terms.sellers, condition: terms.condition },
       );
       match(
         grant ? "purchaseLimit" : "limit",

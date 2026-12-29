@@ -1648,6 +1648,74 @@ async function waitingAtBank(repeating = false) {
   return { w, id, messages, run, payment, ask };
 }
 
+test("forgetting context after buying hides the step, preserves the agreement and cannot pay twice", async () => {
+  const w = world();
+  const unrelated = w.asked("How windy is it at the coast?");
+  const id = await w.create({ next: { kind: "wake", at: iso(1) }, every: { minutes: 10 } });
+  const earlier = exchange(w.ledger, "today", "Wait for a discount.", "Public or members only?");
+  recordSources(w.ledger.database, "today", earlier, []);
+  const agreed = w.asked("Public, please. Buy a pair for up to 90.");
+  expect(
+    w.store.allowPurchase(
+      id,
+      {
+        expectedRevision: w.read(id).revision,
+        terms: {
+          what: "Shoes",
+          quantity: 1,
+          maxTotal: 90,
+          currency: "EUR",
+          sellers: ["Vale"],
+          expires: iso(60),
+          condition: "Public, please.",
+        },
+      },
+      agreed,
+    ).ok,
+  ).toBe(true);
+  w.asked("Anything interesting in the news?");
+  await w.at(1);
+  const run = w.runs[0]!;
+  expect(run.agreementDialogue?.slice(-3)).toMatchObject([
+    { role: "user", text: "Wait for a discount." },
+    { role: "assistant", text: "Public or members only?" },
+    { role: "user", text: "Public, please. Buy a pair for up to 90." },
+  ]);
+  expect(JSON.stringify(run.agreementDialogue)).toContain("windy");
+  expect(JSON.stringify(run.agreementDialogue)).not.toContain("news");
+  const order = {
+    shop: "Vale",
+    items: [{ name: "Shoes", quantity: 1 }],
+    total: 82,
+    currency: "EUR",
+  };
+  const paid = w.store.purchases.claim(run.objective, order, run.signal);
+  if (paid.kind !== "claimed") throw new Error(paid.reason);
+  expect(w.store.purchases.settle(id, paid.attempt, "bought")).toBe(true);
+  await run.finish({
+    ...saw("Ordered"),
+    decision: {
+      revision: w.read(id).revision,
+      progress: { steps: [{ op: "add", text: "Check shipping to the coast", status: "done" }] },
+    },
+  });
+  expect(w.read(id).steps[0]?.text).toContain("coast");
+  excludeTask(w.ledger, "today", unrelated.turn.id);
+  expect(w.read(id).steps[0]).toMatchObject({
+    text: PART_NOT_SHOWN,
+    status: "done",
+    isRemoved: true,
+  });
+  expect(w.read(id).isUnconfirmed).toBeFalsy();
+  expect(w.read(id).limits[0]?.purchase?.condition).toBe("Public, please.");
+  await w.restart(11);
+  const again = w.runs[1]!;
+  expect(JSON.stringify(again.agreementDialogue)).not.toContain("windy");
+  expect(w.store.purchases.claim(again.objective, order, again.signal).kind).toBe("denied");
+  expect(w.store.purchases.orders(id)).toHaveLength(1);
+  await again.finish(saw("Paid already"));
+});
+
 test("deleting the original session still alerts the owner without repeating the erased title", async () => {
   const { w, id, run, messages } = await waitingAtBank();
   beginDeletion(w.ledger, "other", "today")();

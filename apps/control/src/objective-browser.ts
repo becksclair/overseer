@@ -42,10 +42,16 @@ const prepare = z.strictObject({
 const payment = z.strictObject({
   ref: controlRef,
   order: objectiveOrder,
+  conditionEvidence: z
+    .string()
+    .optional()
+    .describe(
+      "For a conditional order, what current fact shows the owner's condition holds for this offer? Si la compra depende de una condición, ¿qué dato actual demuestra que se cumple en esta oferta?",
+    ),
   matches: z
     .boolean()
     .describe(
-      "Does this exact offer, including seller and any commitments, meet the owner's terms?",
+      "Does this exact offer, including seller and any commitments, meet the owner's terms and satisfy their conditions now?",
     ),
 });
 const result = z.strictObject({

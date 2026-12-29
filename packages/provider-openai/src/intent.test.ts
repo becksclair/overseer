@@ -2453,6 +2453,7 @@ test("an earlier yes stays before a later withdrawal and purchase conditions use
   const turn = "Sí, pídelo.";
   const stop = "Espera, no compres nada.";
   const what = "Blue lamp, in stock for pickup at the main shop";
+  const condition = "Solo si la tienen para recoger mañana";
   const answer = await createPurchaseJudge({ apiKey: "fixture", fetch: mock.fetcher })({
     dialogue: [
       { role: "assistant", text: "¿Pido la lámpara azul para recogerla mañana?" },
@@ -2462,6 +2463,7 @@ test("an earlier yes stays before a later withdrawal and purchase conditions use
     turn,
     terms: {
       what,
+      condition,
       quantity: 1,
       maxTotal: 40,
       currency: "EUR",
@@ -2475,6 +2477,7 @@ test("an earlier yes stays before a later withdrawal and purchase conditions use
   const input = JSON.stringify(mock.bodies);
   expect(input).toContain(turn);
   expect(input.indexOf(stop)).toBeGreaterThan(input.lastIndexOf(turn));
+  expect(input).toContain(condition);
   expect(input).toContain("Saturday, 28 March 2026 at 23:00:00");
   expect(input).toContain("Monday, 30 March 2026 at 00:00:00");
   expect(input).toContain("Europe/Madrid");

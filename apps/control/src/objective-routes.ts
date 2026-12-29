@@ -42,11 +42,18 @@ function forApp(value: object) {
   const key = "objective" in value ? "objective" : "current" in value ? "current" : undefined;
   if (!key) return value;
   const goal = (value as Record<string, Objective>)[key]!;
-  const agreements = goal.limits.filter((l) => l.grant || l.previousGrant);
+  const agreements = goal.limits.filter((l) => l.grant || l.previousGrant || l.purchase?.condition);
   if (!agreements.length) return value;
-  const limits = goal.limits.map(
-    ({ grant: _grant, previousGrant: _previous, purchaseGrantId: _linked, ...limit }) => limit,
-  );
+  const limits = goal.limits.map(({ grant, previousGrant, purchaseGrantId: _linked, ...limit }) => {
+    // Older clients parse the purchase strictly. Preserve the condition in the visible text.
+    const condition = grant?.condition ?? previousGrant?.condition ?? limit.purchase?.condition;
+    if (!condition) return limit;
+    const { purchase, ...rest } = limit;
+    const text = limit.text + " · " + condition;
+    if (!purchase) return { ...rest, text };
+    const { condition: _condition, ...order } = purchase;
+    return { ...rest, text, purchase: order };
+  });
   return { ...value, [key]: { ...goal, limits }, agreements };
 }
 
