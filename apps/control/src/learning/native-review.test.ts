@@ -15,14 +15,12 @@ import {
 } from "./brain-test-fixture.ts";
 import {
   bindBrainLearningTools,
-  learnFromPreviousToolName as learnTool,
   markCorrectionToolName as markTool,
 } from "./brain-learning-tools.ts";
 import { procedureDiscovery } from "./discovery.ts";
 import { acknowledge } from "./history.ts";
 import { archiveSkill, listSkillRevisions, rollbackSkill } from "./maintenance.ts";
 import {
-  type BrainReviewResult,
   type BrainReviewTrigger,
   canCorrect,
   type EvidenceTriage,
@@ -52,38 +50,23 @@ metadata:
 Retain this unrelated step.
 `;
 
-const reviewed = (status: BrainReviewResult["status"]) => ({
-  learn: async () => status,
-  isCorrectable: async () => false,
-});
-
-test("the learning tools act once per dispatch, only for the owner's own request", async () => {
+test("the correction tool acts once per dispatch, only for the owner's own request", async () => {
   let live = true;
-  const reviews: string[] = [];
   const tools = bindBrainLearningTools(() => live, {
-    learn: async () => {
-      reviews.push("review");
-      return "saved";
-    },
     isCorrectable: async (read) => read === voice,
   });
   const owner = { toolCallId: "call" };
-  expect(tools.tools.map((tool) => tool.name)).toEqual([learnTool, markTool]);
+  expect(tools.tools.map((tool) => tool.name)).toEqual([markTool]);
   for (const more of [
     { untrustedSources: ["background"] },
     { untrustedSources: ["operator-skill"] },
     { untrustedSources: ["transcript"] },
     { sources: "kept-out" as const },
   ])
-    for (const name of [learnTool, markTool])
-      expect(await tools.invoke(name, { previousRead: voice }, { ...owner, ...more })).toEqual({
-        kind: "denied",
-        reason: expect.stringContaining("Nothing was learned or recorded"),
-      });
-  expect(await tools.invoke(learnTool, { extra: 1 }, owner)).toMatchObject({ kind: "denied" });
-  expect(await tools.invoke(learnTool, {}, owner)).toEqual({ kind: "result", status: "saved" });
-  expect(await tools.invoke(learnTool, {}, owner)).toMatchObject({ kind: "denied" });
-  expect(reviews).toEqual(["review"]);
+    expect(await tools.invoke(markTool, { previousRead: voice }, { ...owner, ...more })).toEqual({
+      kind: "denied",
+      reason: expect.stringContaining("Nothing was recorded"),
+    });
   for (const previousRead of ["voice", "get_session_voice_extra", undefined])
     expect(await tools.invoke(markTool, { previousRead }, owner)).toMatchObject({
       kind: "denied",
@@ -91,7 +74,7 @@ test("the learning tools act once per dispatch, only for the owner's own request
   // One that was refused is not the one that counts.
   expect(await tools.invoke(markTool, { previousRead: model }, owner)).toMatchObject({
     kind: "denied",
-    reason: expect.stringContaining("Nothing was learned or recorded"),
+    reason: expect.stringContaining("Nothing was recorded"),
   });
   expect(await tools.invoke(markTool, { previousRead: voice }, owner)).toEqual({
     kind: "result",
@@ -101,17 +84,16 @@ test("the learning tools act once per dispatch, only for the owner's own request
     expect(await tools.invoke(markTool, { previousRead }, owner)).toMatchObject({
       kind: "denied",
     });
-  const others = bindBrainLearningTools(() => live, reviewed("saved"));
+  const others = bindBrainLearningTools(() => live, { isCorrectable: async () => false });
   expect(await others.invoke(markTool, { previousRead: model }, owner)).toEqual({
     kind: "denied",
-    reason: expect.stringContaining("Nothing was learned or recorded"),
+    reason: expect.stringContaining("Nothing was recorded"),
   });
   live = false;
-  const stale = bindBrainLearningTools(() => live, reviewed("saved"));
-  expect(await stale.invoke(learnTool, {}, owner)).toMatchObject({ kind: "denied" });
-  live = true;
-  const failed = bindBrainLearningTools(() => live, reviewed("invalidated"));
-  expect(await failed.invoke(learnTool, {}, owner)).toMatchObject({ kind: "unavailable" });
+  const stale = bindBrainLearningTools(() => live, { isCorrectable: async () => true });
+  expect(await stale.invoke(markTool, { previousRead: voice }, owner)).toMatchObject({
+    kind: "denied",
+  });
 });
 
 test("the admitted learn command can select its predecessor before the command completes", async () => {

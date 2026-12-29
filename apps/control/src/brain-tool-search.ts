@@ -1,7 +1,4 @@
-import {
-  learnFromPreviousToolName,
-  markCorrectionToolName,
-} from "./learning/brain-learning-tools.ts";
+import { markCorrectionToolName } from "./learning/brain-learning-tools.ts";
 import { callCalendarTool } from "./call-calendars.ts";
 import { standingTools } from "./standing-instructions.ts";
 import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
@@ -74,7 +71,7 @@ const CATEGORY_NAMESPACES: readonly CodeModeDiscoveryNamespace[] = [
   {
     name: "notes",
     description:
-      "Notes, memory, and procedures: Obsidian find and read notes, memory retain and forget, procedure lookup and reading.",
+      "Notes, memory, and procedures: Obsidian find and read notes, memory retain and forget, finding, reading and saving procedures.",
   },
   {
     name: "coding",
@@ -105,10 +102,7 @@ const toolSearchArgsSchema = z.strictObject({
 });
 
 /** Bound for some requests of a conversation and not for others, by how each one arrived. */
-const PER_REQUEST_TOOLS: ReadonlySet<string> = new Set([
-  learnFromPreviousToolName,
-  markCorrectionToolName,
-]);
+const PER_REQUEST_TOOLS: ReadonlySet<string> = new Set([markCorrectionToolName]);
 
 /**
  * Names the tools behind the search, so it never suggests one that this request did not get.

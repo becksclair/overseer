@@ -135,7 +135,7 @@ describe("finding procedures", () => {
     }
   });
 
-  test("bounds the list, each description and the number of searches", async () => {
+  test("bounds the list and each description, and searches as often as the task needs", async () => {
     const workspace = project();
     for (let i = 0; i < 14; i++) save(workspace, `task-${i}`, skill(`task-${i}`, "😀".repeat(600)));
     const tools = bound(workspace);
@@ -145,9 +145,7 @@ describe("finding procedures", () => {
     expect(data.procedures).toHaveLength(12);
     expect(data.incomplete).toBe(true);
     expect(data.procedures[0]!.description).toBe(`${"😀".repeat(500)}…`);
-    await tools.find();
-    await tools.find();
-    expect(await tools.find()).toMatchObject({ kind: "denied" });
+    for (let i = 0; i < 5; i++) expect(await tools.find()).toMatchObject({ kind: "untrusted" });
   });
 
   test("refuses shared skills directories and the home directory without naming them", async () => {
@@ -164,7 +162,7 @@ describe("finding procedures", () => {
 });
 
 describe("reading a procedure", () => {
-  test("returns only the body of one procedure found for this request", async () => {
+  test("returns only the body of the procedures found for this request", async () => {
     const workspace = project();
     save(
       workspace,
@@ -187,7 +185,11 @@ describe("reading a procedure", () => {
         source: "operator-skill",
         data: { name: "retry-playback", procedure: "1. Reselect.\n\n2. Play." },
       },
-      { kind: "denied", reason: "One procedure was already read for this request" },
+      {
+        kind: "untrusted",
+        source: "operator-skill",
+        data: { name: "dim-lights", procedure: expect.any(String) },
+      },
     ]);
     // A later request starts over.
     expect(await bound(workspace).read("retry-playback")).toMatchObject({ kind: "denied" });

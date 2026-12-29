@@ -300,8 +300,10 @@ import { bindBrainLearningTools, type PreviousTask } from "./learning/brain-lear
 import {
   findProceduresToolName,
   readProcedureToolName,
+  saveProcedureToolName,
   type procedureDiscovery,
 } from "./learning/discovery.ts";
+import { procedureWriting } from "./learning/save-procedure.ts";
 import { PlaceBookmarkStore, formatPlaceRecall } from "./place-bookmarks.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
 import { tmpdir } from "node:os";
@@ -8628,9 +8630,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ? options.googleContactsRead?.bind(expected, ownerBrainCurrent, lookup.prefix)
                 : undefined,
             procedures?.bind(ownerBrainCurrent),
+            procedures && !lookup && !ephemeralReplay && (isPrivate || bindOptions?.previousTask)
+              ? procedureWriting(procedures.workspace).bind(ownerBrainCurrent)
+              : undefined,
             procedures && !lookup && !ephemeralReplay && bindOptions?.previousTask
               ? onlyThere(
-                  "It learns from the record of typed requests, and nothing from a call is in it.",
+                  "It corrects the record of typed requests, and nothing from a call is in it.",
                   bindBrainLearningTools(ownerBrainCurrent, bindOptions.previousTask),
                 )
               : undefined,
@@ -8690,6 +8695,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === obsidianReadNoteToolName ||
           name === findProceduresToolName ||
           name === readProcedureToolName ||
+          name === saveProcedureToolName ||
           name === SESSION_PLAN_READ_TOOL_NAME ||
           name === SESSION_PLAN_UPDATE_TOOL_NAME ||
           name === "end_phone_call" ||

@@ -21,10 +21,7 @@ import {
   PROCEDURE_DISCOVERY_PROMPT,
   readProcedureToolName as read,
 } from "./discovery.ts";
-import {
-  learnFromPreviousToolName as learn,
-  markCorrectionToolName as mark,
-} from "./brain-learning-tools.ts";
+import { markCorrectionToolName as mark } from "./brain-learning-tools.ts";
 import { listSkillRevisions } from "./maintenance.ts";
 import type { NativeReviewPaths } from "./native-review.ts";
 import { listSkills, readSkill, withWriteLock } from "./skill.ts";
@@ -39,11 +36,9 @@ const recheck = "at most once";
 const voice = "get_session_voice";
 const model = "get_current_model";
 const health = "get_daemon_health";
-const tools = new Set([find, read, voice, model, health, learn, mark]);
+const tools = new Set([find, read, voice, model, health, mark]);
 const voiceQuestion = "What are you running on today?";
 const correction = `No, that is the voice. ${"I meant what does the thinking behind it, and how hard it thinks. ".repeat(5)}`;
-const learnRequest = "Kate, learn that";
-const nothingNew = "status:unchanged";
 const reply = "An operator is available.";
 // The daemon's passive snapshots while the operator connects, then once it is ready.
 const connecting = (): OperatorAvailability[] => [
@@ -77,7 +72,6 @@ function offlineModel(mode: "discover" | "direct") {
     const result = answered > asked ? input[answered] : undefined;
     if (!result) {
       // A stand-in for the Brain reading the owner's request; the runtime itself parses nothing.
-      if (request === learnRequest) return call(learn);
       if (request === healthQuestion) return call(health);
       if (request === voiceQuestion) return call(voice);
       if (request === correction) return call(mark, { previousRead: voice });
@@ -92,8 +86,6 @@ function offlineModel(mode: "discover" | "direct") {
     if (!match) return;
     const [, , source, json] = match;
     const data = JSON.parse(json!);
-    if (request === learnRequest)
-      return { text: typeof data.status === "string" ? `status:${data.status}` : "Not saved." };
     if (source === "operator-skill") {
       if (Array.isArray(data.procedures)) {
         const candidate = data.procedures.find((entry: { description: string }) =>
@@ -326,11 +318,7 @@ test("a verified readiness recheck teaches a fresh Brain session to recheck once
     checkpoint = recovered.checkpoint;
     await until(checkpoint, "automatic recovery checkpoint");
     await recovered.replay();
-    const repeat = await training.ask(learnRequest);
-    expect(repeat.actions).toEqual([learn]);
-    expect(repeat.summary).toBe(nothingNew);
-    expect(repeat.stamped).toEqual([]);
-    expect(training.requests.length).toBe(6);
+    expect(training.requests.length).toBe(4);
   }
 
   const skills = await listSkills(paths.workspace);
@@ -371,40 +359,12 @@ test("a verified readiness recheck teaches a fresh Brain session to recheck once
   expect((await listSkillRevisions(paths.workspace, skill.name)).length).toBe(1);
 });
 
-test("the Brain's learning tool saves the previous verified read and never reviews itself", async () => {
-  const paths = library();
-  await using local = await session(paths, "explicit", "direct");
-  const result = await local.ask(healthQuestion);
-  expect(result.actions).toEqual([health]);
-  expect(result.stamped).toEqual([health + ":ready"]);
-  expect(local.requests.length).toBe(2);
-  expect(result.checkpoint()).toBe(false);
-  const learned = await local.ask(learnRequest);
-  expect(learned.actions).toEqual([learn]);
-  expect(learned.summary).toBe("status:saved");
-  expect(learned.stamped).toEqual([]);
-  await learned.replay();
-  // The task before this one is the first learning request, which is never evidence.
-  const repeated = await local.ask(learnRequest);
-  expect(repeated.stamped).toEqual([]);
-  expect(repeated.summary).toBe("status:no-eligible");
-  expect(local.requests.length).toBe(6);
-  await until(result.checkpoint, "explicit checkpoint");
-  const skills = await listSkills(paths.workspace);
-  expect(skills.length).toBe(1);
-  const saved = await readSkill(paths.workspace, skills[0]!.name);
-  expect(saved.content?.includes(health)).toBe(true);
-  expect((await listSkillRevisions(paths.workspace, saved.name)).length).toBe(1);
-});
-
 test("words from a call that come along keep a typed request out of learning, and it is told so", async () => {
   const paths = library();
   await using local = await session(paths, "private", "direct", [], true);
   expect((await local.ask(healthQuestion)).stamped).toEqual([]);
-  const refused = await local.ask(learnRequest);
-  expect(refused.actions).toEqual([learn]);
-  expect(refused.summary).toBe("Not saved.");
-  expect(JSON.stringify(local.requests.at(-1))).toContain("Nothing was learned or recorded");
+  expect((await local.ask(correction)).actions).toEqual([mark]);
+  expect(JSON.stringify(local.requests.at(-1))).toContain("Nothing was recorded");
   expect(await listSkills(paths.workspace)).toEqual([]);
 });
 
@@ -415,8 +375,7 @@ test("a correction is learned from however long it is", async () => {
   await local.ask(voiceQuestion);
   const corrected = await local.ask(correction);
   expect(corrected.actions).toEqual([mark, model]);
-  // This waits for the review of the correction, which must have left nothing to save.
-  expect((await local.ask(learnRequest)).summary).toBe(nothingNew);
+  await until(corrected.checkpoint, "review of the correction");
   const [skill] = await listSkills(paths.workspace);
   const { content } = await readSkill(paths.workspace, skill!.name);
   expect(content).toContain("saved session voice cannot establish");
@@ -425,24 +384,6 @@ test("a correction is learned from however long it is", async () => {
 
 const version = (db: Database) =>
   db.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version;
-
-test("learn that while recovery is publishing reports one completed review", async () => {
-  const paths = library();
-  await using local = await session(paths, "immediate", "direct", connecting());
-  const pending = await withWriteLock(paths.workspace, 0, async () => {
-    const recovered = await local.ask(question);
-    await until(
-      () => existsSync(join(paths.workspace, ".agents", "skills", "check-daemon-health")),
-      "proactive review",
-    );
-    const followup = local.ask(learnRequest);
-    await until(() => local.accepted() === 2, "explicit review accepted");
-    return { followup, recovered };
-  });
-  expect((await pending.followup).summary).toBe(nothingNew);
-  expect(pending.recovered.checkpoint()).toBe(true);
-  expect(await listSkillRevisions(paths.workspace, "check-daemon-health")).toHaveLength(1);
-});
 
 test.each(["reset", "reconnect"] as const)(
   "a %s while proactive review waits for the write lock invalidates the original owner",

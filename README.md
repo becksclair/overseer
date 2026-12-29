@@ -109,13 +109,17 @@ For project work, the operator follows the caller’s explicit thread choice. Ot
 
 ### Workflow learning
 
-On the Mac that owns a Brain session, type **Kate, learn that** immediately after a
-verified task. The daemon checks the adjacent request and its results. It can also
-review a verified correction in the background. Neither path sends a review to a
-model. Both work with T3 offline. A successful write creates or patches a local
-procedure under `.agents/skills/<name>/SKILL.md` with `metadata.author: kate-learning`.
+Ask Kate to learn how something was done, typed or on a call, on any device and also
+later in the conversation. She writes the procedure herself with `save_procedure`, from
+what she did and what went wrong on the way. She can also save one unasked when she had
+to work out a way that will be needed again. It lands under
+`.agents/skills/<name>/SKILL.md` with `metadata.author: kate-learning`, and any later
+conversation can find it. To replace one she first gets its text, and every version is
+kept. She cannot change a procedure that a person wrote or one that is bundled. Work
+that draws on something kept out of memory, such as an opened password, saves nothing.
 
-The first native procedures cover checks of the requested model and effort, the
+The daemon also reviews its own record after a task and after a typed correction, without
+a model. These reviews cover checks of the requested model and effort, the
 saved session voice, and daemon health. A tool call must have a matching successful
 host result. The learner keeps the useful checks and their order, never the values
 they returned. An empty procedure search is harmless. Once a search returns

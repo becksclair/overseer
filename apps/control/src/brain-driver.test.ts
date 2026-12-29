@@ -42,7 +42,8 @@ import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { HindsightSpeech } from "./hindsight-live.ts";
 import { FakePhoneRealtime, openCall, toolDefinition } from "./phone-runtime-fixture.ts";
-import { learnFromPreviousToolName } from "./learning/brain-learning-tools.ts";
+import { markCorrectionToolName } from "./learning/brain-learning-tools.ts";
+import { procedureDiscovery } from "./learning/discovery.ts";
 import { Ledger } from "./ledger.ts";
 import { excludeTask } from "./main-conversation-fixture.ts";
 import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
@@ -4178,7 +4179,7 @@ describe("brain driver", () => {
     const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
       // Something private was said last.
       openAiRealtime: Object.assign(new FakePhoneRealtime(), { lastHiddenReply: () => ({}) }),
-      procedureDiscovery: () => undefined,
+      procedureDiscovery: procedureDiscovery(paths.workspace),
       nativeLearning: { paths, signal: new AbortController().signal },
       taskEffort: {
         selection: { static: low, candidates: [low, tandem("high")] },
@@ -4196,7 +4197,7 @@ describe("brain driver", () => {
       expect(ledger.taskDispatchForCommand("yes")!.transcriptTail).toBeDefined();
       expect(picked).toEqual(["Yes, please."]);
       expect(fixture.requests[0]!.reasoningEffort).toBe("high");
-      expect(fixture.requests[0]!.tools).toContain(learnFromPreviousToolName);
+      expect(fixture.requests[0]!.tools).toContain(markCorrectionToolName);
     } finally {
       socket.close();
       await runtime.close();

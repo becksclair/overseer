@@ -17,7 +17,7 @@ import {
   procedureDiscovery,
   readProcedureToolName,
 } from "./learning/discovery.ts";
-import { learnFromPreviousToolName } from "./learning/brain-learning-tools.ts";
+import { markCorrectionToolName } from "./learning/brain-learning-tools.ts";
 import { nextBrainEvidence } from "./learning/brain-test-fixture.ts";
 import { openHistory } from "./learning/history.ts";
 import { cleanup, databases, project } from "./learning/test-fixture.ts";
@@ -155,9 +155,7 @@ function setup(options: ControlServiceOptions = {}) {
         false,
         false,
         undefined,
-        learns
-          ? { previousTask: { learn: async () => "no-eligible", isCorrectable: async () => false } }
-          : undefined,
+        learns ? { previousTask: { isCorrectable: async () => false } } : undefined,
       )!;
       const base = {
         source: "operator",
@@ -245,20 +243,20 @@ test("offers saved procedures to the owner's own Brain turns on any computer", a
   expect(ledger.operatorGeneration("t3")?.driver).toBe("t3");
 });
 
-test("tool_search reads the same whether or not a request may teach a procedure", async () => {
+test("tool_search reads the same whether or not a request may correct the one before", async () => {
   const { connect } = setup({ deferredTools: new DeferredToolRegistry() });
   const local = await connect("local");
   const searchOf = ({ tools }: Awaited<ReturnType<typeof local.dispatch>>) =>
     tools.tools.find(({ name }) => name === TOOL_SEARCH_TOOL_NAME)!.description;
-  // Learning is offered only for a request that did not wait and has no attachment.
+  // A correction is offered only for a request that did not wait and has no attachment.
   const plain = await local.dispatch("plain");
   await plain.complete();
   const learning = await local.dispatch("learning", { learns: true });
   expect(searchOf(learning)).toBe(searchOf(plain));
-  expect(searchOf(plain)).not.toContain(learnFromPreviousToolName);
-  expect(await learning.call(TOOL_SEARCH_TOOL_NAME, { query: "learn procedure" })).toMatchObject({
+  expect(searchOf(plain)).not.toContain(markCorrectionToolName);
+  expect(await learning.call(TOOL_SEARCH_TOOL_NAME, { query: "record correction" })).toMatchObject({
     loaded: expect.arrayContaining([
-      expect.objectContaining({ name: learnFromPreviousToolName }),
+      expect.objectContaining({ name: markCorrectionToolName }),
     ]) as unknown,
   });
 });

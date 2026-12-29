@@ -355,6 +355,7 @@ const ARGUMENTS: Record<string, Arguments> = {
   contacts_find_name: { prefix: "Ana" },
   find_procedures: { task: "Look into it" },
   read_procedure: { name: "look-into-it" },
+  save_procedure: { name: "look-into-it", description: "Look into it.", procedure: "Look." },
   op_resolve_secret: { reference: "op://Vault/item/field" },
   search_pointers: { query: "Book" },
   peek_context: { pointerId: "none" },
@@ -478,8 +479,7 @@ test("every tool works on every surface of the owner, or says why where it is bo
     "apparition_host", // Pictures on the screen of a call.
     "end_phone_call",
     "end_voice_call",
-    "learn_from_previous_task", // Only a typed request is in the record that it learns from.
-    "mark_owner_correction",
+    "mark_owner_correction", // Only a typed request is in the record that it corrects.
     "read_call_calendar", // What the app shares of its calendar for its own call.
     "send_dtmf",
   ]);
