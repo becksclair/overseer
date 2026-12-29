@@ -398,17 +398,18 @@ test("what she found for a call that she placed and did not say there is in its 
   expect([told(), inbox()]).toEqual([[], []]);
 });
 
-for (const [kind, language, isAsked] of [
-  ["placed in English", "en", true],
-  ["placed in Spanish", "es-ES", true],
+for (const [kind, direction, language, isAsked] of [
+  ["placed in English", "outbound", "en", true],
+  ["placed in Spanish", "outbound", "es-ES", true],
+  ["placed without an errand", "outbound", undefined, true],
   // Somebody writes up these for the owner, with what is still open.
-  ["placed in Italian", "it-IT", false],
-  ["incoming", undefined, false],
+  ["placed in Italian", "outbound", "it-IT", false],
+  ["incoming", "inbound", undefined, false],
 ] as const)
   test(`after a call ${kind} she is ${isAsked ? "" : "not "}asked for what was left open on it`, async () => {
     const { work, places, rings } = await setup();
     if (language) await places(language);
-    const call = await rings(language ? "outbound" : "inbound");
+    const call = await rings(direction);
     await call.ask("That was all.", [HANG_UP, { says: FOUND }]);
     const read = work.exchange().join("\n");
     expect(read).toContain(AFTER_CALL_WITH_OTHERS);

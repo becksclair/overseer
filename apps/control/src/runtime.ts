@@ -4158,10 +4158,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** Given where nobody checked who is on the line, and the owner is told what comes of the call. */
   const afterCallNote = (sessionId: string) => {
     if (sessionAuthState(sessionId) !== "external_public" || canHoldPassphrase(sessionId)) return;
-    const placed = outboundErrands?.activeCallForSession(sessionId);
-    return placed && placed.brief.targetLanguage !== "it-IT"
-      ? AFTER_CALL_WITHOUT_SUMMARY
-      : AFTER_CALL_WITH_OTHERS;
+    const isWrittenUp =
+      phoneCallMeta.get(sessionId)?.callDirection !== "outbound" ||
+      outboundErrands?.activeCallForSession(sessionId)?.brief.targetLanguage === "it-IT";
+    return isWrittenUp ? AFTER_CALL_WITH_OTHERS : AFTER_CALL_WITHOUT_SUMMARY;
   };
   /** Lets an errand take what a call back answered, once for each call. */
   const callbackWrapUps = new Map<string, Promise<unknown>>();
