@@ -5347,7 +5347,7 @@ describe("a draft that a worker has saved", () => {
       "te espera",
     ],
   ] as const)("is shown to the owner in the language of the call (%s)", (locale, saved, open) => {
-    expect(draftLeft({ number: 1, state: "saved", message: chat }, locale)).toBe(saved);
-    expect(draftLeft({ number: 1, state: "open", message: chat }, locale)).toContain(open);
+    expect(draftLeft({ state: "saved", message: chat }, locale)).toBe(saved);
+    expect(draftLeft({ state: "open", message: chat }, locale)).toContain(open);
   });
 });

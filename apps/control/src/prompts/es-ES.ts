@@ -487,13 +487,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   leftBehind: (left) => {
     if (left.kind === "rule")
       return "Una instrucción permanente que salió de esto ya no está vigente.";
-    if (left.kind === "draft") {
-      const { app, stands } = left;
-      const to = left.to && ` para ${left.to}`;
-      return stands
-        ? `Hay un borrador${to} guardado en ${app}. No se ha enviado.`
-        : `El borrador${to} en ${app} ya no está.`;
-    }
+    if (left.kind === "draft")
+      return `El borrador${left.to && ` para ${left.to}`} en ${left.app} ya no está.`;
     const { title, wentOff } = left;
     const reminder = title ? `Tu recordatorio «${title}»` : "Un recordatorio que salió de esto";
     return wentOff

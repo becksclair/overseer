@@ -203,9 +203,9 @@ export interface ControlPrompts {
   readonly visualNoActiveCapture: string;
 }
 
-/** A draft in another app, or a rule or a reminder that is not set any more. */
+/** Something that is not there any more: a draft in another app, a rule or a reminder. */
 export type LeftBehind =
-  | { kind: "draft"; app: string; to: string; stands: boolean }
+  | { kind: "draft"; app: string; to: string }
   | { kind: "reminder"; title?: string | undefined; wentOff?: { at: string; timezone: string } }
   | { kind: "rule" };
 
@@ -841,13 +841,8 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   asItIsNow: "As it is now",
   leftBehind: (left) => {
     if (left.kind === "rule") return "A standing instruction that came of this no longer applies.";
-    if (left.kind === "draft") {
-      const { app, stands } = left;
-      const to = left.to && ` to ${left.to}`;
-      return stands
-        ? `A draft${to} is saved in ${app}. It has not been sent.`
-        : `The draft${to} in ${app} is no longer there.`;
-    }
+    if (left.kind === "draft")
+      return `The draft${left.to && ` to ${left.to}`} in ${left.app} is no longer there.`;
     const { title, wentOff } = left;
     const reminder = title ? `Your reminder “${title}”` : "A reminder that came of this";
     return wentOff

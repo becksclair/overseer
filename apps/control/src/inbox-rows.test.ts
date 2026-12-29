@@ -27,15 +27,17 @@ const NOW = "**As it is now**";
 const SET = "Your reminder “Water the basil” is set for Saturday, 3 January 2099 at 18:00 (UTC).";
 const NOON = "**Monday, 3 May 2027 at 14:00**";
 /** What a draft to Alex says. */
-const written = (text: string) =>
+const written = (text: string, more: object = {}) =>
   ({
     kind: "message",
     app: "WhatsApp",
+    service: "WhatsApp",
     sender: null,
     recipient: { name: "Alex", number: null },
     text,
     attachments: [],
     hiddenCharacters: false,
+    ...more,
   }) as never;
 const at = (minutes: number) =>
   new Date(Date.parse("2027-05-03T12:00:00.000Z") + minutes * 60_000).toISOString();
@@ -380,7 +382,7 @@ describe("the inbox", () => {
     };
     expect(now().slice(2)).toEqual([
       "Your standing instructions now say: “Use metric.”",
-      "A draft to Alex is saved in work mail. It has not been sent.",
+      "A draft to Alex was saved in work mail and left unsent.",
       "> See you at nine.\n> Bring the charger.",
     ]);
 
@@ -397,6 +399,51 @@ describe("the inbox", () => {
       "> See you at nine.\n> Bring the charger.",
     ]);
     expect(reminder.id).not.toBe(dropped.id);
+  });
+
+  describe("says how a draft is only once", () => {
+    const LEFT = "A draft to Alex was saved in WhatsApp and left unsent.";
+    const LEFT_NOW = [NOW, "A draft to Alex was saved in Work chat and left unsent.", "> See you."];
+    const draft = { kind: "draft", plugin: "chat", id: "1" } as const;
+    /** With a draft, and an answer that says by itself that it left one, as those of helpers do. */
+    const left = (answer: string, message = written("See you.")) => {
+      const made = inbox(() => "Work chat");
+      const task = made.ask();
+      noteMade(made.database, task, { ...draft, message });
+      made.save(task, "workers", answer);
+      const parts = () => made.shown()[0]!.summary.split("\n\n");
+      return { ...made, task, parts };
+    };
+
+    test("and leaves it to the answer once the draft is gone", () => {
+      const { parts, items, database } = left(`${LEFT}\nThe train leaves at 9:40.`);
+      expect(parts()).toEqual([...LEFT_NOW, NOON, "The train leaves at 9:40."]);
+      noteGone(database, draft);
+      expect(parts()).toEqual([
+        NOW,
+        "The draft to Alex in Work chat is no longer there.",
+        "> See you.",
+        NOON,
+        `${LEFT}\nThe train leaves at 9:40.`,
+      ]);
+      expect(items()).toMatchObject([{ summary: `${LEFT}\nThe train leaves at 9:40.` }]);
+    });
+
+    test("also below a later answer, and where an answer says nothing else", () => {
+      const { parts, task, save, all } = left(LEFT);
+      expect(parts()).toEqual(LEFT_NOW);
+      clock(20);
+      save(task, "18", "It is written.");
+      expect(parts()).toEqual([...LEFT_NOW, "**Monday, 3 May 2027 at 14:20**", "It is written."]);
+      expect(all()).toMatchObject([{ items: { length: 2 } }]);
+    });
+
+    test("and does not call it unsent when nobody knows that", () => {
+      const { parts } = left("Done.", written("See you.", { mayAlreadyBeSent: true }));
+      expect(parts()[1]).toBe(
+        "A draft to Alex was saved in Work chat. Nobody knows whether it is still there. It may have been sent already.",
+      );
+    });
   });
 
   test("puts a card that waits for the owner on top of its request until it is over", () => {
@@ -489,8 +536,8 @@ describe("the inbox", () => {
     noteMade(database, task, { kind: "draft", plugin: "work-mail", id: "2" });
     save(task, "17", "Done.");
     const [{ summary }] = shown() as [PhoneInboxItem];
-    expect(summary).toContain("A draft is saved in Gmail.");
-    expect(summary).toContain("A draft is saved in work mail.");
+    expect(summary).toContain("A draft was saved in Gmail and left unsent.");
+    expect(summary).toContain("A draft was saved in work mail and left unsent.");
   });
 
   test("still says how things are now beside a text that is as long as one can be", () => {
@@ -505,7 +552,7 @@ describe("the inbox", () => {
       [
         NOW,
         SET,
-        "A draft to Alex is saved in mail. It has not been sent.",
+        "A draft to Alex was saved in mail and left unsent.",
         NOON,
         "x".repeat(JOB_TEXT_MAX),
       ].join("\n\n"),

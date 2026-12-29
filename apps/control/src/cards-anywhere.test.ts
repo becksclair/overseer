@@ -1656,7 +1656,9 @@ describe("the inbox shows what came of a request as one", () => {
       return (await onPhone()).items.map(({ summary }) => summary);
     };
     const made = () => noteMade(database, { kind: "task", id, sessionId: "mac" }, draft);
-    expect(await change(made)).toEqual([expect.stringContaining("A draft is saved in mail.")]);
+    expect(await change(made)).toEqual([
+      expect.stringContaining("A draft was saved in mail and left unsent."),
+    ]);
     expect(await change(() => noteGone(database, draft))).toEqual([
       expect.stringContaining("The draft in mail is no longer there."),
     ]);

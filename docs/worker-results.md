@@ -747,7 +747,8 @@ show, what alerts a device, and what a review or a removal covers all go by it.
 - On top is what still asks the owner something in words. Otherwise it is what failed, if the request did,
   or else the newest. How urgent an item is only decides whether it alerts. One that was found out of date is
   never on top while there is another. The rest follows, newest first, each with its day and time.
-- If the request left a reminder, a rule or a draft, the row begins with how that is now.
+- If the request left a reminder, a rule or a draft, the row begins with how that is now. The line that an
+  answer has of its own about a draft is left out where the row says it above.
 - A card or a question of a coding job stays an item of its own while it waits, because it is answered and
   alerts by itself. Its link names the row of its request, and the app shows the two as one with the question
   first. Once it is over it belongs to the row.
