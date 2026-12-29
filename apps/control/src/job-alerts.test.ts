@@ -592,12 +592,16 @@ describe("a delegated job", () => {
 });
 
 /** A finished job in the ledger, without a call, and workers the test controls. */
-async function handedOn(mayBeSeen = () => false, tell?: (work: EndedWork) => void) {
+async function handedOn(
+  mayBeSeen = () => false,
+  tell?: (work: EndedWork) => void,
+  judges?: Parameters<typeof withWorkers>[3],
+) {
   const job = await delegated();
   await job.hangUp();
   await job.finish();
   await job.settled();
-  return withWorkers(job, mayBeSeen, tell);
+  return withWorkers(job, mayBeSeen, tell, judges);
 }
 
 /** The same for work that was typed after the call. */
@@ -1300,6 +1304,102 @@ describe("a job that left work to background workers", () => {
       RESULT,
       "The message to Nora is sent.",
     ]);
+  });
+
+  describe("an item that was saved while a card waited", () => {
+    const WAITS = "The message to Nora waits for your approval.";
+    const TULIPS = "The tulips are ordered.";
+    const SENT = "The message to Nora is sent.";
+    type Lines = Parameters<EntryJudges["lines"]>[0];
+
+    /** It holds these, and then the worker goes on, unless something else happens first. */
+    async function onCard(
+      saved: string[],
+      { gone = [WAITS], before }: { gone?: string[]; before?: (ledger: Ledger) => void } = {},
+    ) {
+      const read: Lines[] = [];
+      const c = await handedOn(undefined, undefined, {
+        judge: async ({ parts = [""] }) => ({
+          told: false,
+          stands: "done",
+          open: [...parts.keys()],
+        }),
+        entry: {
+          lines: async (input) => {
+            // Nothing says yet what came of it when it is saved.
+            const isLater = input.lines.includes(SENT);
+            if (isLater) read.push(input);
+            if (isLater) before?.(c.ledger);
+            const places = [...input.lines.keys()];
+            return {
+              gone: isLater ? places.filter((place) => gone.includes(input.lines[place]!)) : [],
+              unfinished: [],
+              polite: [],
+            };
+          },
+          farewell: async () => "none",
+        },
+        remindersNow: () => [],
+        onError: () => {},
+      });
+      const { ledger, workers, alerts } = c;
+      workers.onCard = true;
+      workers.finished = saved.map((text) => ({ at: later(-8), text, said: "no", sources: [] }));
+      alerts.changed("voice-1");
+      await until(() => jobs(ledger).length > 0);
+      workers.running = workers.onCard = false;
+      workers.finished = [
+        ...workers.finished,
+        { at: later(1), text: SENT, said: "no", sources: [] },
+      ];
+      alerts.changed("voice-1");
+      await until(() => open(ledger) === 0);
+      return {
+        read,
+        items: jobs(ledger).map(({ summary, state }) => [summary, state]),
+      };
+    }
+
+    test("no longer says so once the message has gone out, and keeps what else it told", async () => {
+      const { items, read } = await onCard([TULIPS, WAITS]);
+      expect(items).toEqual([
+        [`${TULIPS}\n\n${RESULT}`, "unread"],
+        [SENT, "unread"],
+      ]);
+      expect(read.map(({ lines }) => lines)).toEqual([[TULIPS, WAITS, RESULT, SENT]]);
+    });
+
+    test("is dealt with if it told nothing else", async () => {
+      const { items } = await onCard([WAITS], { gone: [WAITS, RESULT] });
+      expect(items).toEqual([
+        [`${WAITS}\n\n${RESULT}`, "acted"],
+        [SENT, "unread"],
+      ]);
+    });
+
+    test("stays as it is if what came later leaves it true", async () => {
+      const { items } = await onCard([WAITS], { gone: [] });
+      expect(items[0]).toEqual([`${WAITS}\n\n${RESULT}`, "unread"]);
+    });
+
+    test("stays as they read it, if they opened it in the meantime", async () => {
+      const { items } = await onCard([TULIPS, WAITS], {
+        before: (ledger) => {
+          for (const { itemId } of jobs(ledger))
+            ledger.phoneErrands.markInboxItemReviewed(itemId, "read");
+        },
+      });
+      expect(items[0]).toEqual([`${TULIPS}\n\n${WAITS}\n\n${RESULT}`, "read"]);
+    });
+
+    test("stays if no model could read it", async () => {
+      const { items } = await onCard([WAITS], {
+        before: () => {
+          throw new Error("The judge is down");
+        },
+      });
+      expect(items[0]).toEqual([`${WAITS}\n\n${RESULT}`, "unread"]);
+    });
   });
 
   test("tells no result again if the worker had nothing to add once the card was gone", async () => {

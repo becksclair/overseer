@@ -166,6 +166,21 @@ const talkOf = (
     ...((isTheirsToo ? heard.length < said.length : said.length > 0) && { call }),
   };
 };
+/** Its sentences, each with the space after it, which can be an empty line. */
+const linesOf = (text: string) =>
+  sentencesOf(text).reduce<string[]>((lines, sentence) => {
+    if (sentence.trim() || !lines.length) lines.push(sentence);
+    else lines.push(lines.pop() + sentence);
+    return lines;
+  }, []);
+/** Which of these lines still say something to them. A courtesy alone does not. */
+const keptOf = (
+  lines: readonly number[],
+  { gone, polite }: Pick<Awaited<ReturnType<EntryJudges["lines"]>>, "gone" | "polite">,
+) => {
+  const holding = lines.filter((index) => !gone.includes(index));
+  return holding.every((index) => polite.includes(index)) ? [] : holding;
+};
 const joined = (texts: readonly (string | false | undefined)[]) =>
   texts.filter(Boolean).join("\n\n");
 
@@ -454,7 +469,7 @@ export class JobAlerts {
     try {
       while (check.again && !this.#closed) {
         check.again = false;
-        await this.#check(taskId);
+        await Promise.all([this.#settleOvertaken(taskId), this.#check(taskId)]);
       }
     } catch (error) {
       if (!this.#closed) this.options.onError?.(error);
@@ -463,11 +478,15 @@ export class JobAlerts {
     }
   }
 
-  async #check(key: string): Promise<void> {
-    const { ledger, callActive } = this.options;
-    const row = this.#database
+  #row(key: string) {
+    return this.#database
       .query<JobRow, [string]>("SELECT * FROM job_alerts WHERE task_id = ?")
       .get(key);
+  }
+
+  async #check(key: string): Promise<void> {
+    const { ledger, callActive } = this.options;
+    const row = this.#row(key);
     if (!row) return;
     if (key.startsWith(POST)) return this.#checkPost(row);
     if (key.startsWith(ITEM)) return this.#checkItem(row);
@@ -992,12 +1011,11 @@ export class JobAlerts {
       this.options.onError,
     );
     if (!read) return left;
-    const { gone, unfinished, polite } = read;
+    const { unfinished } = read;
     for (const part of open) {
       const own = [...lines.keys()].filter((index) => lines[index]!.part === part);
       if (!own.length) continue;
-      const holding = own.filter((index) => !gone.includes(index));
-      const kept = holding.every((index) => polite.includes(index)) ? [] : holding;
+      const kept = keptOf(own, read);
       if (part.of) {
         if (!kept.length) left.set(part, "");
         continue;
@@ -1012,6 +1030,70 @@ export class JobAlerts {
       else if (kept.length < own.length) left.set(part, text);
     }
     return left;
+  }
+
+  /**
+   * What was saved while a card waited can say that it does. Once its worker has gone on, their
+   * unread items keep only what is still so beside what came of that.
+   */
+  async #settleOvertaken(key: string): Promise<void> {
+    const { ledger, entry, workers, callActive, onError } = this.options;
+    const row = this.#row(key);
+    if (!entry || !row?.told_at || callActive(row.session_id)) return;
+    const { session_id: sessionId, created_at: since, told_at: savedAt } = row;
+    const ofJob = `job:${key}:`;
+    const unread = () =>
+      this.#unread(sessionId).filter(
+        ({ dedupeKey }) => dedupeKey.startsWith(ofJob) && !dedupeKey.startsWith(`${ofJob}card:`),
+      );
+    const items = unread();
+    const newer = workers(sessionId, key).finished.filter(({ at }) => at >= savedAt);
+    const isReadable = () =>
+      !this.#isCleared(row) &&
+      !isHiddenTask(this.#database, sessionId, key) &&
+      newer.every(({ sources }) => sources !== "kept-out");
+    if (!items.length || !newer.length || !isReadable()) return;
+
+    const lines = [
+      ...items.flatMap(({ itemId, summary }) => linesOf(summary).map((text) => ({ itemId, text }))),
+      ...newer.flatMap((result) =>
+        linesOf(result.text).map((text) => ({ itemId: undefined, text })),
+      ),
+    ];
+    const cleared = readCleared(this.#database, sessionId);
+    const spoken = (turn: "AssistantTurnFinal" | "UserTurnFinal") =>
+      this.#saidSince(sessionId, since, turn, cleared);
+    const { commandId } =
+      ledger.delegationForTask(sessionId, key) ?? ledger.taskOutcome(sessionId, key) ?? {};
+    if (!commandId) return;
+    const read = await askWhile(
+      isReadable,
+      () =>
+        entry.lines(
+          {
+            request: this.#request(row),
+            lines: lines.map(({ text }) => text.trim()),
+            records: [],
+            call: this.#inOrder(sessionId, spoken("AssistantTurnFinal"), spoken("UserTurnFinal")),
+          },
+          commandId,
+        ),
+      onError,
+    );
+    if (!read || this.#closed) return;
+    // They can have opened one in the meantime.
+    for (const item of unread()) {
+      const own = [...lines.keys()].filter((index) => lines[index]!.itemId === item.itemId);
+      const kept = keptOf(own, read);
+      if (kept.length === own.length) continue;
+      const summary = kept
+        .map((index) => lines[index]!.text)
+        .join("")
+        .trim();
+      const store = ledger.phoneErrands;
+      if (summary) store.upsertInboxItem({ ...item, summary, updatedAt: new Date().toISOString() });
+      else store.markInboxItemReviewed(item.itemId, "acted");
+    }
   }
 
   /**
