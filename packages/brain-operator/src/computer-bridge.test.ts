@@ -5,6 +5,7 @@ import {
   type OperatorEvent,
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
+import { until } from "@overseer/test-support";
 import { BrainOperatorManager } from "./index.ts";
 import {
   fixtureAnthropicCredentials,
@@ -63,7 +64,8 @@ function claudeEvents(step: Step, whole: SseEvent[]): SseEvent[] {
 const PROVIDERS = {
   claude: async (steps: Step[]) => {
     const server = startAnthropicFixture();
-    server.editStream((whole) => claudeEvents(steps[server.requests.length - 1] ?? "Done.", whole));
+    let step = 0;
+    server.editStream((whole) => claudeEvents(steps[step++] ?? "Done.", whole));
     const ambient = process.env.ANTHROPIC_API_KEY;
     delete process.env.ANTHROPIC_API_KEY;
     cleanup.push(
@@ -85,6 +87,9 @@ const PROVIDERS = {
       sent: () => server.requests.map((request) => JSON.stringify(request)),
       efforts: () => server.requests.map(({ effort }) => effort),
       refuse: () => server.fail(500, "{}"),
+      refuseOnce: () => server.refuseOnce(529, "{}"),
+      /** What the model reads, in its order. */
+      order: () => [server.requests[0]!.system, server.requests[0]!.messages],
     };
   },
   plan: async (steps: Step[]) => {
@@ -102,6 +107,12 @@ const PROVIDERS = {
       sent: () => server.requests.map((request) => JSON.stringify(request)),
       efforts: () => server.requests.map(({ reasoningEffort }) => reasoningEffort),
       refuse: () => server.fail(400, "{}"),
+      refuseOnce: () => server.refuseNext({ status: 503 }),
+      // Codex, too, gives the tools at the head of the input.
+      order: () =>
+        (JSON.parse(server.requests[0]!.unspoken) as { type?: string }[]).filter(
+          ({ type }) => type !== "additional_tools",
+        ),
     };
   },
 };
@@ -127,7 +138,15 @@ const png = (size: number) =>
 async function setup(
   provider: keyof typeof PROVIDERS,
   steps: Step[],
-  { maxTurns, isCurrent = () => true }: { maxTurns?: number; isCurrent?: () => boolean } = {},
+  {
+    maxTurns,
+    isCurrent = () => true,
+    beforeSend = async () => true,
+  }: {
+    maxTurns?: number;
+    isCurrent?: () => boolean;
+    beforeSend?: () => Promise<boolean>;
+  } = {},
 ) {
   const { selection, options, ...wire } = await PROVIDERS[provider](steps);
   const manager = new BrainOperatorManager({
@@ -144,7 +163,7 @@ async function setup(
   const tools: OperatorToolBinding = {
     desktop: {
       isCurrent,
-      beforeSend: async () => true,
+      beforeSend,
       onRejected: (...args) => {
         rejected.push(args);
       },
@@ -263,6 +282,35 @@ for (const provider of ["claude", "plan"] as const) {
     expect(sent()).toHaveLength(1);
     expect(sent().join("")).not.toContain(shown[0]!);
   });
+
+  test(`${provider} reads its instructions before anything else`, async () => {
+    const { run, order } = await setup(provider, ["Nothing to do."]);
+    await run();
+    const [first, ...rest] = order();
+    expect(JSON.stringify(first)).toContain("Synthetic chat");
+    expect(JSON.stringify(rest)).not.toContain("Synthetic chat");
+    expect(JSON.stringify(rest)).toContain("Write Done in the title.");
+  });
+
+  test.each([true, false])(
+    `${provider} waits for the owner before it is asked again, who lets it go on: %p`,
+    async (goesOn) => {
+      const hold = Promise.withResolvers<boolean>();
+      let asked = 0;
+      const { run, sent, refuseOnce } = await setup(provider, [LOOK, "The title is there."], {
+        beforeSend: async () => ++asked !== 2 || hold.promise,
+      });
+      refuseOnce();
+      const done = run();
+
+      // The refusal came, and the owner speaks.
+      await until(() => asked === 2);
+      expect(sent()).toHaveLength(1);
+      hold.resolve(goesOn);
+      expect((await done).at(-1)?.kind).toBe(goesOn ? "completed" : "failed");
+      expect(sent()).toHaveLength(goesOn ? 3 : 1);
+    },
+  );
 
   test(`${provider} that refuses a request ends the work`, async () => {
     const { run, refuse, calls } = await setup(provider, [LOOK]);

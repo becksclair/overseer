@@ -483,6 +483,7 @@ export function claudeBrainRoute(
     input: Parameters<typeof fetch>[0],
     init?: RequestInit,
     admit?: () => boolean,
+    ready?: () => Promise<boolean>,
   ) => {
     const url = anthropicEndpointUrl(baseUrl, input);
     const given = new Headers(init?.headers);
@@ -536,6 +537,7 @@ export function claudeBrainRoute(
       if (wait === undefined) return withoutErrorBody(response);
       await response.body?.cancel();
       await waitForClaude(wait, signal);
+      if ((await ready?.()) === false) throw new Error("the child is no longer wanted");
     }
   };
 
@@ -543,9 +545,9 @@ export function claudeBrainRoute(
     models,
     model,
     fetch: ((input, init) => send(input, init)) as typeof fetch,
-    /** The same, asking `admit` before every send, including a resend. */
-    fetchWhile: (admit: () => boolean) =>
-      ((input, init) => send(input, init, admit)) as typeof fetch,
+    /** The same, asking `admit` right before every send, and `ready` before each resend. */
+    fetchWhile: (admit: () => boolean, ready?: () => Promise<boolean>) =>
+      ((input, init) => send(input, init, admit, ready)) as typeof fetch,
     streamOptions: { maxTokens: MAX_OUTPUT, maxRetries: 0 },
     efforts: new Set<string>(getSupportedThinkingLevels(model)),
   };

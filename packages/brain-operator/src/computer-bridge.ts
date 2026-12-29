@@ -50,10 +50,15 @@ const unexpected = () => new Error("Unexpected computer request");
 const textOf = (content: WireMessage["content"]) =>
   typeof content === "string" ? content : (content ?? []).map(({ text }) => text ?? "").join("");
 
-/** The checked request in Pi's words. */
+/**
+ * The checked request in Pi's words. The instructions go in as the prompt, not as a message, so
+ * that they come before everything else on each route.
+ */
 function contextOf(body: Body, tools: WireTool[], model: Model<any>): TranscriptContext {
+  const [prompt, ...rest] = body.messages;
+  if (prompt?.role !== "system") throw unexpected();
   const names = new Map<string, string>();
-  const messages = body.messages.map((message): Message => {
+  const messages = rest.map((message): Message => {
     const { role, content, tool_calls = [], tool_call_id = "" } = message;
     const timestamp = 0;
     if (role === "system" || role === "developer")
@@ -115,7 +120,7 @@ function contextOf(body: Body, tools: WireTool[], model: Model<any>): Transcript
     description,
     parameters,
   }));
-  return normalizeContext({ messages, tools: offered });
+  return normalizeContext({ systemPrompt: textOf(prompt.content), messages, tools: offered });
 }
 
 const FINISHED: Partial<Record<AssistantMessage["stopReason"], string>> = {
@@ -186,8 +191,11 @@ function chatApi(): ProviderStreams {
 export function bridgedComputerRoute(own: {
   models: MutableModels;
   model: Model<any>;
-  /** The model's own way out, which asks before every send, including a resend. */
-  fetchWhile: (admit: () => boolean) => typeof fetch;
+  /**
+   * The model's own way out. It asks `admit` right before every send, and awaits `ready` before
+   * each resend, as the owner can have begun to speak during the wait.
+   */
+  fetchWhile: (admit: () => boolean, ready: Transport["ready"]) => typeof fetch;
   options?: SimpleStreamOptions;
   /** Read for each request, as the owner can change the speed. */
   tier?: () => string | undefined;
@@ -268,7 +276,7 @@ export function bridgedComputerRoute(own: {
         ...(isReport && { toolChoice: "none" }),
         ...(sessionId && { sessionId }),
         transport: "sse",
-        fetch: own.fetchWhile(() => transport.admit(sends++ > 0)),
+        fetch: own.fetchWhile(() => transport.admit(sends++ > 0), transport.ready),
         onPayload: (payload) =>
           withWholePictures({ ...(payload as object), ...(tier && { service_tier: tier }) }),
       },

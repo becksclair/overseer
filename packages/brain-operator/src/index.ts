@@ -307,12 +307,22 @@ export type EphemeralOptions = {
 
 const CHILD_NOT_ADMITTED = "the child is no longer wanted";
 
-/** A fetch that refuses before any byte leaves once `admit` says the child is no longer wanted. */
-function admittedFetch(admit: () => boolean, base: typeof fetch | undefined): typeof fetch {
-  return ((input: Parameters<typeof fetch>[0], init?: RequestInit) =>
-    admit()
-      ? (base ?? globalThis.fetch)(input, init)
-      : Promise.reject(new OperatorBackendError(CHILD_NOT_ADMITTED))) as typeof fetch;
+/**
+ * A fetch that refuses before any byte leaves once `admit` says the child is no longer wanted.
+ * Before each send after the first it awaits `ready`, as the owner can have begun to speak.
+ */
+function admittedFetch(
+  admit: () => boolean,
+  base: typeof fetch | undefined,
+  ready?: () => Promise<boolean>,
+): typeof fetch {
+  let isResend = false;
+  return (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const isReady = !isResend || (await ready?.()) !== false;
+    isResend = true;
+    if (!isReady || !admit()) throw new OperatorBackendError(CHILD_NOT_ADMITTED);
+    return (base ?? globalThis.fetch)(input, init);
+  }) as typeof fetch;
 }
 
 export type BrainOperatorOptions = {
@@ -762,9 +772,9 @@ export class BrainOperatorManager implements OperatorManagerContract {
         ? bridgedComputerRoute({
             models,
             model: piModel,
-            fetchWhile: (send) => {
+            fetchWhile: (send, ready) => {
               const wanted = () => admit?.() !== false && send();
-              return claude?.fetchWhile(wanted) ?? this.#chatGptFetch(tap, wanted);
+              return claude?.fetchWhile(wanted, ready) ?? this.#chatGptFetch(tap, wanted, ready);
             },
             ...(claude ? { options: claude.streamOptions } : { tier: () => codexTier(speed()) }),
           })
@@ -898,10 +908,14 @@ export class BrainOperatorManager implements OperatorManagerContract {
   }
 
   /** Sends to ChatGPT, asking `admit` before every send, including a resend. */
-  #chatGptFetch(tap: BrainTap | undefined, admit?: () => boolean): typeof fetch {
+  #chatGptFetch(
+    tap: BrainTap | undefined,
+    admit?: () => boolean,
+    ready?: () => Promise<boolean>,
+  ): typeof fetch {
     // A loopback override must not be redirected elsewhere with the prompt and token.
     const pinned = this.#options.baseUrl ? noRedirectFetch : undefined;
-    return chatGptFetch(admit ? admittedFetch(admit, pinned) : pinned, (details) =>
+    return chatGptFetch(admit ? admittedFetch(admit, pinned, ready) : pinned, (details) =>
       tap?.note("model.refused", details),
     );
   }
