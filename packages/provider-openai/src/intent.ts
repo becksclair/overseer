@@ -5574,7 +5574,7 @@ export type ErrandReview = {
   objectiveResolved?: boolean;
   acceptedReadback?: boolean;
   /**
-   * With `agreed`: it went ahead, but may not be what the owner allowed. Names the points in doubt,
+   * With `agreed`: it may not be what the owner allowed, or may not stand. Names the points in doubt,
    * and none when only the outcome as a whole is.
    */
   doubts?: readonly ErrandBeyond[];
@@ -6154,8 +6154,10 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       // A needless question costs the owner a glance, and a booking beyond their word can cost money.
       // So any sign of one is passed on, however weak.
       const doubted =
-        booked &&
-        (verdict.choice !== "agreed" ||
+        authority === "transaction" &&
+        outcome === "agreed" &&
+        (!booked ||
+          verdict.choice !== "agreed" ||
           beyond.length > 0 ||
           (!certain && verdict.confidence < 0.75));
       // A refusal or an offer that awaits the owner leaves nothing standing. A sure "none" bears it out.

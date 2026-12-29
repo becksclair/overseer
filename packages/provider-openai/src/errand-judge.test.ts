@@ -441,6 +441,11 @@ test("any sign that a booking is not what the owner allowed is passed on with it
     [["agreed", 0.9], ["made", 0.5], {}, undefined],
     [["agreed", 0.9], made, { time: ["open", 0.9], cost: ["no", 0.6] }, undefined],
     [["agreed", 0.6], ["made", 0.5], {}, []],
+    // A sure agreement stands by itself, but not without a word when the booking is unclear.
+    [["agreed", 0.9], ["made", 0.49], {}, []],
+    [["agreed", 0.9], ["unclear", 0.6], {}, []],
+    [["agreed", 0.9], ["none", 0.6], {}, []],
+    [["agreed", 0.9], ["unclear", 0.6], { cost: ["yes", 0.95] }, ["cost"]],
     // The points do not cover everything, such as a table for the wrong number of people.
     [["outside", 0.4], made, {}, []],
     [["changed", 0.4], made, {}, []],
@@ -456,7 +461,7 @@ test("any sign that a booking is not what the owner allowed is passed on with it
     string[]?,
   ][]) {
     const review = await reviewBooking(outcome, commitment, "turn_1", points);
-    expect(review).toMatchObject({ verdict: "agreed", commitment: "made" });
+    expect(review?.verdict).toBe("agreed");
     expect(review?.doubts).toEqual(doubts as never);
   }
 });
