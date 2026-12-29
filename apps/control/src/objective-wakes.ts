@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { callNotice } from "./phone-errand-goal.ts";
 import { deletedBookingReport } from "./objective-bookings.ts";
 import {
   isObjectiveOpen,
@@ -548,7 +549,10 @@ export class ObjectiveWakes {
               author: { by: "overseer", sources },
             },
             message:
-              (ready ? report.message : undefined) ?? (pending ? text : (paymentText ?? text)),
+              (ready ? report.message : undefined) ??
+              (pending ? text : paymentText) ??
+              (explain ? callNotice(receipt.receiptId, sources) : undefined) ??
+              text,
             eventId: `own-post:objective:${id}:${runId}`,
           });
         })

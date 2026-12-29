@@ -2436,11 +2436,16 @@ export class OutboundErrandOrchestrator {
     if (this.#withdrawals.has(id)) return;
     const stop = goals.bookings.store.grants.onWithdrawal(
       row.objective,
-      row.grant_id,
+      goals.live(id)?.id ?? row.grant_id,
       () => {
         this.#withdrawals.delete(id);
         const current = this.#store.getErrand(id);
         if (!current) return;
+        if (goals.renew(current)) {
+          this.#observeGoalCall(id);
+          if (current.activePhoneSessionId) this.refreshGoalCall(current.activePhoneSessionId);
+          return;
+        }
         if (current.state === "awaiting_venue_callback") {
           // A callback that is already being reviewed can still confirm a reservation.
           if (this.#callbackQueues.has(id)) return;
