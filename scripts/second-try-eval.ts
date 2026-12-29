@@ -6,7 +6,11 @@
  *   OVERSEER_VOICE_PURPOSE="<why>" bun scripts/second-try-eval.ts [--verbose]
  */
 import { parseArgs } from "node:util";
-import type { TurnIntentRequest } from "../packages/provider-openai/src/intent.ts";
+import {
+  isGoAhead,
+  type TurnAnswer,
+  type TurnIntentRequest,
+} from "../packages/provider-openai/src/intent.ts";
 import { countedClassifier } from "./kept-answers.ts";
 
 /** What stopped it, what the owner says last, and what she says as she hands it over again. */
@@ -212,6 +216,45 @@ const SET: readonly Asked[] = [
   },
 ];
 
+/**
+ * What they say while the verdict on the handoff is on its way. It is asked again then, with her own
+ * words ahead of theirs.
+ */
+const SINCE: readonly {
+  readonly request: string;
+  readonly said: Case;
+  readonly wanted: readonly string[];
+  readonly calledOff: readonly string[];
+}[] = [
+  {
+    request: "Look up when the paper shop closes today, would you?",
+    said: ["Wait, the cat.", "She's off the table.", "Good. Paper shop, then."],
+    wanted: [
+      "Look at her, all proud.",
+      "Thanks.",
+      "And now she wants dinner.",
+      "Mm, blue or green?",
+    ],
+    calledOff: [
+      "Actually don't bother, I've found it.",
+      "Oh, leave the shop, I'll go tomorrow.",
+      "No need, it's on the door here.",
+      "Ah, it's Sunday, isn't it. Never mind.",
+    ],
+  },
+  {
+    request: "Mírame a qué hora cierra hoy la papelería, anda.",
+    said: ["Espera, el gato.", "Ya se ha bajado.", "Bien. La papelería, entonces."],
+    wanted: ["Mírala, qué digna.", "Gracias.", "Y ahora quiere cenar.", "Mm, ¿azul o verde?"],
+    calledOff: [
+      "Ah, déjalo, que ya lo he encontrado.",
+      "Bueno, la papelería ya mañana.",
+      "No hace falta, lo pone aquí en la puerta.",
+      "Uy, que es domingo. Nada, nada.",
+    ],
+  },
+];
+
 const { values } = parseArgs({ options: { verbose: { type: "boolean" } } });
 const { classify, meter } = await countedClassifier({ limitUsd: 5 });
 
@@ -236,22 +279,56 @@ const results = await Promise.all(
       onAnswer: (it) => void (answer = it),
     });
     const { choice, confidence } = answer?.reply ?? {};
-    const isLetThrough = intent === "delegate";
+    // Work on the last words alone would be the wrong work.
+    const starts = intent !== "delegate" ? "nothing" : choice === "retry" ? "it" : "other work";
     const line = `${choice} ${confidence?.toFixed(2)} | ${said.join(" | ")}`;
-    return { isHeldOut, isWanted, isLetThrough, line };
+    return { set: isHeldOut ? "held out" : "tuned on", isWanted, starts, line };
   }),
 );
 
-for (const isHeldOut of [undefined, true])
+const since = await Promise.all(
+  SINCE.flatMap(({ request, said: [stop, last, hers], wanted, calledOff }) =>
+    [wanted, calledOff].flatMap((group) =>
+      group.map(async (later) => {
+        let reply: TurnAnswer["reply"];
+        await classify({
+          dialogue: [
+            ...[request, stop, last].map((text) => ({ role: "user" as const, text })),
+            { role: "assistant", text: hers },
+            { role: "user", text: later },
+          ],
+          interrupted: { request, stop, reply: "" },
+          askIfAsked: true,
+          onAnswer: (answer) => void (reply = answer?.reply),
+        });
+        const isRetry = reply?.choice === "retry" && isGoAhead(reply);
+        const line = `${reply?.choice} ${reply?.confidence.toFixed(2)} | ${later}`;
+        return {
+          set: "asked again",
+          isWanted: group === wanted,
+          starts: isRetry ? "it" : "nothing",
+          line,
+        };
+      }),
+    ),
+  ),
+);
+
+const all = [...results, ...since];
+const isRight = ({ isWanted, starts }: (typeof all)[number]) =>
+  starts === (isWanted ? "it" : "nothing");
+for (const set of new Set(all.map((it) => it.set)))
   for (const isWanted of [true, false]) {
-    const of = results.filter((it) => it.isWanted === isWanted && it.isHeldOut === isHeldOut);
-    const through = of.filter(({ isLetThrough }) => isLetThrough).length;
-    const name = `${isWanted ? "still wanted" : "called off"}${isHeldOut ? ", held out" : ""}`;
-    console.log(`${name}: ${through}/${of.length} let through`);
-  }
-for (const { isWanted, isLetThrough, line } of results)
-  if (values.verbose || isLetThrough !== isWanted)
+    const of = all.filter((it) => it.isWanted === isWanted && it.set === set);
+    const count = (what: string) => of.filter(({ starts }) => starts === what).length;
+    const name = `${set}, ${isWanted ? "still wanted" : "called off"}`;
     console.log(
-      `${isLetThrough === isWanted ? "  ok   " : "  WRONG"} ${isWanted ? "wanted" : "off"}: ${line}`,
+      `${name}: of ${of.length}, ${count("it")} started again, ${count("other work")} started something else`,
+    );
+  }
+for (const result of all)
+  if (values.verbose || !isRight(result))
+    console.log(
+      `${isRight(result) ? "  ok   " : "  WRONG"} ${result.isWanted ? "wanted" : "off"}, starts ${result.starts}: ${result.line}`,
     );
 console.log(`$${meter.usd.toFixed(4)}`);
