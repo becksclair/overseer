@@ -15,6 +15,7 @@ import { cardScreen } from "./card-screen-fixture.ts";
 import { working } from "./chat-lane-fixture.ts";
 import { exchange } from "./main-conversation-fixture.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
+import type { PluginManager } from "./plugin-manager.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { openCall, settledTurn } from "./phone-runtime-fixture.ts";
@@ -730,4 +731,99 @@ test("only a currently unlocked phone line qualifies to read shared context", as
   await say(passphrase);
   expect(work.runtime.canPeekContext(sessionId, true)).toBe(true);
   expect(work.runtime.canPeekContext(sessionId)).toBe(false);
+});
+
+const RULE = "Read out ferry times by the hour of departure.";
+/** Changes the owner's standing rules in Settings, as the first of them if there is one. */
+async function saveRule(
+  { runtime, ledger }: Awaited<ReturnType<typeof startTypedWork>>,
+  text: string,
+) {
+  const [old] = ledger.standingInstructions.list();
+  const change = old
+    ? { action: "update", id: old.id, revision: old.revision, text }
+    : { action: "add", text };
+  const url = `http://127.0.0.1:${runtime.port}/v1/settings/standing-instructions`;
+  const saved = await fetch(url, { method: "PUT", body: JSON.stringify(change) });
+  expect(saved.ok).toBe(true);
+}
+/** All that a call was given so far, one after the other. */
+function listenTo({ calls }: Pick<Awaited<ReturnType<typeof setup>>, "calls">) {
+  const updates: { text: string; sources?: unknown }[] = [];
+  Object.assign(calls, {
+    updateSessionInstructions: (_id: string, text: string, given?: { sources?: unknown }) =>
+      updates.push({ text, sources: given?.sources }) > 0,
+  });
+  const given = () => JSON.stringify([calls.created, calls.backgrounds, updates]);
+  return { updates, given };
+}
+
+test.each([
+  ["in the app", true],
+  ["on the unlocked line", false],
+])(
+  "she goes by the owner's standing rules %s, and by each change of them",
+  async (_where, onApp) => {
+    const at = await setup({
+      onApp,
+      unlock: false,
+      before: (started) => saveRule(started, RULE),
+    });
+    const { calls, work, say, ask, finished, phone, sessionId: id } = at;
+    const { updates, given } = listenTo(at);
+    if (!onApp) {
+      expect(given()).not.toContain(RULE);
+      await say(passphrase);
+      expect(updates).toEqual([{ text: expect.stringContaining(RULE), sources: [] }]);
+    }
+    expect(given()).toContain(RULE);
+
+    await ask("When does the ferry leave?", []);
+    await until(() => finished() === 1);
+    expect(work.requests[0]!.text).toContain(RULE);
+
+    // A line that drops comes back with them.
+    await openCall(work.runtime, id, phone.epoch, onApp ? undefined : line);
+    expect(calls.created).toHaveLength(2);
+    expect(JSON.stringify(calls.created[1])).toContain(RULE);
+
+    const newer = RULE.replace("departure", "arrival");
+    await saveRule(work, newer);
+    expect(updates.at(-1)).toEqual({ text: expect.stringContaining(newer), sources: [] });
+  },
+);
+
+test.each([
+  ["a line that is still locked", line.callerNumber],
+  ["another caller", "+12025550177"],
+])("%s gets no standing rules", async (_who, from) => {
+  const { calls, work, say } = await setup({
+    unlock: false,
+    from,
+    before: (started) => saveRule(started, RULE),
+  });
+  const { given } = listenTo({ calls });
+  await say("What are the rules here?");
+  const newer = RULE.replace("departure", "arrival");
+  await saveRule(work, newer);
+  for (const text of [RULE, newer, "standing instructions. This complete"])
+    expect(given()).not.toContain(text);
+});
+
+test("as the line opens, she hears whether a screen can show the card of a message", async () => {
+  const { noted, say, work } = await setup({
+    unlock: false,
+    extra: {
+      plugins: {
+        approvedSenders: async () => [{ name: "WhatsApp", draftsFreely: false }],
+        enabledVoiceBrief: async () => ({ hasEnabled: true, brief: "WhatsApp is enabled" }),
+        onChange: () => () => {},
+      } as unknown as PluginManager,
+    },
+  });
+  expect(noted).toEqual([]);
+  await say(passphrase);
+  await until(() => noted.length > 0, "the note");
+  expect(noted).toMatchObject([{ brief: expect.stringContaining("WhatsApp") }]);
+  expect(work.runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
 });
