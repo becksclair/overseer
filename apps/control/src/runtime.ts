@@ -246,6 +246,7 @@ import type {
   LiveStandbyChange,
   TurnPlace,
   LookKind,
+  EntryJudges,
   JobJudge,
   NarrationJudge,
   ReplyJudge,
@@ -1373,6 +1374,8 @@ export type OperatorRuntimeOptions = Omit<
   judgeNarration?: NarrationJudge;
   /** Tells whether a finished job was already told on the call and whether it needs the owner. */
   judgeJob?: JobJudge;
+  /** What still holds of a finished job, and what was only said after a goodbye. */
+  judgeEntry?: EntryJudges;
   /** Timing of job alerts, shortened in tests. */
   /** How long work that she asked for as she hung up waits for earlier work to finish. */
   lastWordsWaitMs?: number;
@@ -6993,14 +6996,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return isKnown();
   }
 
+  const usageOf = (commandId: string) => {
+    const dispatch = ledger.taskDispatchForCommand(commandId);
+    return dispatch ? taskUsageCall(dispatch) : undefined;
+  };
   const jobAlerts = new JobAlerts({
     ledger,
     judge: options.judgeJob
-      ? (input, commandId) => {
-          const dispatch = ledger.taskDispatchForCommand(commandId);
-          return options.judgeJob!(input, dispatch ? taskUsageCall(dispatch) : undefined);
-        }
+      ? (input, commandId) => options.judgeJob!(input, usageOf(commandId))
       : undefined,
+    entry: options.judgeEntry && {
+      lines: (input, commandId) => options.judgeEntry!.lines(input, usageOf(commandId)),
+      farewell: (turns, commandId) => options.judgeEntry!.farewell(turns, usageOf(commandId)),
+    },
     outcomeKnownAt,
     // Nor while somebody else's phone call has the session, when nobody may read what its workers
     // found: without that the outcome would be recorded short of it.
@@ -7051,6 +7059,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     },
     leftForCall: (sessionId, unsaid) =>
       controlPrompts(sessionLocale(sessionId)).leftForCall(unsaid),
+    nothingMoreComes: (sessionId) => controlPrompts(sessionLocale(sessionId)).nothingMoreComes,
     savedNews: (sessionId, saved) => {
       const { reminders, standingInstructions: rules } = ledger;
       if (!stillHolds({ reminders, rules, watcher: undefined }, saved)) return;

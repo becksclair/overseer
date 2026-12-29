@@ -96,6 +96,7 @@ import {
   precedingOwner,
   type NoteToHer,
   partsOf,
+  sentencesOf,
   roomFor,
   type StoredAnswer,
   type UnheardAnswer,
@@ -128,7 +129,7 @@ import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 export { createCodeEar, writtenCodes } from "./code-ear.ts";
 export { createPassphraseSpeller } from "./passphrase-speller.ts";
 export { withMarkedCodes, withSpokenCodes };
-export { partsOf };
+export { partsOf, sentencesOf };
 export type { HeardState, LookKind, NoteToHer, StoredAnswer };
 export { LiveCreditsExhausted, LiveSessionRateLimit, liveSessionRefusal, isOutOfCredits };
 export {
@@ -170,7 +171,9 @@ export {
   createWatchTriage,
   createWhatsAppReplyJudge,
   createErrandJudge,
+  createEntryJudges,
   createJobJudge,
+  type EntryJudges,
   type JobJudge,
   type ErrandCommitment,
   type ErrandJudge,

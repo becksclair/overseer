@@ -458,6 +458,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   firstPartWithdrawn:
     "La parte anterior a lo que has añadido se ha detenido porque se ha eliminado algo que estaba usando. Puede que algo ya esté hecho. Puedes volver a pedirla.",
   leftForCall: (note) => `Esto era para tu llamada y puede que no lo hayas oído:\n\n${note}`,
+  nothingMoreComes:
+    "(Este trabajo ya ha terminado, así que la respuesta a eso no llegará por sí sola.)",
   savedForOwner: (saved) => {
     if (saved.kind === "rule")
       return saved.did === "deleted"

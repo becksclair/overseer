@@ -614,6 +614,27 @@ each device, and only when it confirms that it posted the notification. If the j
 A worker that waits for the owner's answer to a card can wait for days. It holds back neither the
 answer to the job nor what the others found. What comes of it later is told by itself.
 
+**What the entry keeps.** A job answers each thing as soon as it has it, and its result holds all of
+these answers in the order in which they came. So "I'm still looking for Nora's message" stands there
+next to that message, and "you have no reminders" next to the one that was set since. Once the call is
+over, a judge reads what is open sentence by sentence (`EntryJudges.lines`), with the records of the
+rules and reminders as they stand now and what the owner said since they asked. A sentence goes if
+
+- a later sentence or a record says what came of the same thing. It has to name which, and one that
+  was written before it does not count.
+- they took that request back. It has to quote the words that say so, and they have to be the owner's.
+
+It reads twice, and both readings have to agree. Any doubt or an error keeps the sentence. If the job
+ended while she was still at something, that sentence stays, with a note that nothing more comes of it
+by itself. The conversation keeps every reply as it was written, and "Show in conversation" on the
+entry leads there. What a background worker found is not in the conversation, so it loses no sentence.
+
+**What she says after their goodbye.** A second question (`EntryJudges.farewell`) finds the turn in
+which the owner took their leave. What only her words after that turn tell stays in the inbox and alerts
+no device, because they may not have waited for it. That includes a background worker's result that the
+call itself found told. What came of an approval always alerts. In 16 recorded and made-up endings,
+read 6 times each, the turn was found every time.
+
 What the owner asks as they hang up is still judged and acted on, also if the provider ends the call
 before the app reports the hang-up. If it may not have worked, or if it needed the screen, they get
 an item that says so. A call that is only lost starts nothing.

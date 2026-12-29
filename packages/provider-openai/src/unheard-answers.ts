@@ -316,6 +316,11 @@ function paragraphsOf(text: string): string[] {
   return paragraphs.map((paragraph) => paragraph.trim()).filter(Boolean);
 }
 
+const sentences = new Intl.Segmenter(undefined, { granularity: "sentence" });
+/** The sentences of a text, each with the space after it. Joined, they are that text again. */
+export const sentencesOf = (text: string): string[] =>
+  [...sentences.segment(text)].map(({ segment }) => segment);
+
 /**
  * The parts of a result by its own blank lines and the items of its lists. One text can answer
  * several requests, and they can hear one answer and not the next. However short, each is a part of
