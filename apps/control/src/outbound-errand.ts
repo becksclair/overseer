@@ -21,7 +21,6 @@ import {
   voiceTurnLeg,
   callQuestionTurnId,
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
-  PHONE_INBOX_SUMMARY_MAX,
   REDACTED_PASSPHRASE_MARKER,
   resolveCallLanguage,
   phoneErrandPolicySchema,
@@ -5683,7 +5682,10 @@ export class OutboundErrandOrchestrator {
         isHers: chat.isHers,
         callSessionId: active.phoneSessionId,
         title: truncateChars(`${outcome.venueName} — ${outcome.classification}`, 160),
-        summary: agreed ? `${agreed} (${inboxDetail(outcome)})` : inboxDetail(outcome),
+        summary: truncateChars(
+          agreed ? `${agreed} (${inboxDetail(outcome)})` : inboxDetail(outcome),
+          1_100,
+        ),
         lockScreenSummary:
           outcome.classification === "pending_callback"
             ? "Waiting for venue callback"
@@ -7007,7 +7009,7 @@ export class OutboundErrandOrchestrator {
         ...(input.callSessionId ? { callSessionId: input.callSessionId } : {}),
         sessionId: errand.originatingSessionId,
         title: truncateChars(input.title, 160),
-        summary: truncateChars(input.summary, PHONE_INBOX_SUMMARY_MAX),
+        summary: truncateChars(input.summary, 1_200),
         lockScreenSummary: truncateChars(collapseWhitespace(input.lockScreenSummary), 160),
         ...(input.agreements ? { agreements: inboxEntries(input.agreements) } : {}),
         ...(input.openItems ? { openItems: inboxEntries(input.openItems) } : {}),

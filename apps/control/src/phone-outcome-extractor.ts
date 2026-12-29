@@ -970,7 +970,9 @@ export function extractSpeakerAttributedOutcome(
   const isVoicemail = verdict === "voicemail";
   const latestCallbackText = verdict === "callback" && evidence ? evidence.text : undefined;
   const latestDeclineText = verdict === "declined" && evidence ? evidence.text : undefined;
-  const latestPartialText = verdict === "partial" && evidence ? evidence.text : undefined;
+  // On its own, a turn of an Italian call can hold a price that was corrected later.
+  const latestPartialText =
+    verdict === "partial" && evidence && !isItalian ? evidence.text : undefined;
   const lastPositiveVenueTurn =
     (verdict === "answered" || verdict === "agreed") && evidence ? evidence.turnIndex : -1;
   for (const turn of turns) {

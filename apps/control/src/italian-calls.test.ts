@@ -405,9 +405,19 @@ describe("what an Italian venue said", () => {
     expect(outcome.missingAnswers).toEqual([]);
     expect(outcome.notes).toContain(`Venue: “${corrected}” Before that, Venue: “${old}”`);
     expect(outcome.acceptedTermsSummary).toBeUndefined();
-    expect(
-      JSON.stringify([outcome.facts, mergeAcceptedTerms(null, outcome, "it-IT")]),
-    ).not.toContain("45");
+    const partial = outcomeOf([old, corrected], {
+      verdict: "partial",
+      evidence: 0,
+      supportingTurns: [0, 1],
+    });
+    expect(partial.notes).toContain(`Venue: “${corrected}” Before that, Venue: “${old}”`);
+    const alone = [
+      outcome.facts,
+      mergeAcceptedTerms(null, outcome, "it-IT"),
+      partial.openQuestion,
+      partial.followupEntry,
+    ];
+    expect(JSON.stringify(alone)).not.toContain("45");
   });
 
   const awaited = (callbackWithin?: number) =>
