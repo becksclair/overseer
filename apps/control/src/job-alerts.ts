@@ -631,7 +631,8 @@ export class JobAlerts {
     const running = this.#checks.get(taskId);
     if (running) {
       running.again = true;
-      return;
+      // It can be waiting for them to read an answer that is not all any more.
+      return this.#wake();
     }
     const check = { again: true };
     this.#checks.set(taskId, check);
@@ -696,6 +697,12 @@ export class JobAlerts {
         }
         item?.();
       })();
+
+    /** One can have finished, or have been corrected, since this began. */
+    const hasMore = () =>
+      readWorkers().finished.some(
+        ({ id, at }) => !workers.finished.some((known) => known.id === id && known.at === at),
+      );
 
     const isAnswerTold = isCalledOff || (toldThrough !== null && terminal.createdAt <= toldThrough);
     const cleared = readCleared(this.#database, sessionId);
@@ -873,8 +880,8 @@ export class JobAlerts {
     const isSettled =
       !fresh.length ||
       isHeardElsewhere ||
-      (fresh.every(({ of }) => !of) && (await this.#wasSeen(row, terminalSequence)));
-    if (isOutdated()) return this.#check(key);
+      (fresh.every(({ of }) => !of) && (await this.#wasSeen(row, terminalSequence, hasMore)));
+    if (isOutdated() || hasMore()) return this.#check(key);
     if (isSettled && !later.length && !savedOpen.length) return settle();
     // Whether something was said about the outcome, or whether it asks the owner something, only a
     // model can tell. Without words on a call, a failure leaves nothing to decide.
@@ -2081,11 +2088,18 @@ export class JobAlerts {
     );
   }
 
-  /** Whether the owner had this event in front of them. An open app gets a moment to say so. */
-  async #wasSeen({ task_id, session_id }: JobRow, sequence: number): Promise<boolean> {
+  /**
+   * Whether the owner had this event in front of them. An open app gets a moment to say so, unless
+   * `isOver` says that it no longer matters.
+   */
+  async #wasSeen(
+    { task_id, session_id }: JobRow,
+    sequence: number,
+    isOver = () => false,
+  ): Promise<boolean> {
     const seen = () => this.#seenThrough(task_id) >= sequence;
     const deadline = Date.now() + (this.options.seenWaitMs ?? SEEN_WAIT_MS);
-    while (!seen() && !this.#closed) {
+    while (!seen() && !this.#closed && !isOver()) {
       const until = this.options.mayBeSeen(session_id)
         ? deadline
         : Math.min(deadline, this.#leftAt + (this.options.reconnectWaitMs ?? RECONNECT_WAIT_MS));
@@ -2096,7 +2110,7 @@ export class JobAlerts {
     return seen();
   }
 
-  /** Ends early when the owner sees something, an app is closed or this closes. */
+  /** Ends early when the owner sees something, an app is closed, more came of a job or this closes. */
   async #pause(ms: number): Promise<void> {
     const { promise, resolve } = Promise.withResolvers<void>();
     const timer = setTimeout(resolve, ms);
