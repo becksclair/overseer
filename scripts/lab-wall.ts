@@ -124,6 +124,7 @@ const PASSED = new Set([
   "OVERSEER_HINDSIGHT_DEV_PEER_ID",
   "OVERSEER_HOST",
   "OVERSEER_LAB_CLOCK_OFFSET_MS",
+  "OVERSEER_LAB_PUSH_URL",
   "OVERSEER_LAB_REFUSES_CLAUDE",
   "OVERSEER_LAB_SPEND_URL",
   "OVERSEER_LIVE_CONTEXT_BRIEFING",
@@ -369,9 +370,9 @@ export async function labWrite(folder: string, path: string, data: string | Uint
 }
 
 /**
- * How long a database in use is waited for, unless the caller has less time. The daemon keeps it to
- * itself until what it writes is on the disk, which takes many seconds on a busy machine, and that
- * must not end a paid call.
+ * How long a database in use is waited for, unless the caller has less time. A daemon that keeps
+ * no write-ahead log has it to itself until what it writes is on the disk. That takes many seconds
+ * on a busy machine, and must not end a paid call.
  */
 const WRITES_FOR_MS = 60_000;
 

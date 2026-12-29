@@ -1,5 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
+import { inOneTransaction } from "./leg-reads.ts";
+import { WATCH_ID, type Work } from "./request-work.ts";
+import { noteWatchEnd, noteWork } from "./requests.ts";
 
 /** A thread that the owner has watched, as it is kept over a restart. */
 export type StoredT3Watch = {
@@ -11,6 +14,10 @@ export type StoredT3Watch = {
   /** What the last look saw, once everything that it had to tell was delivered or recorded. */
   state?: string;
 };
+
+/** All that an update has to tell. */
+export const wholeUpdate = ({ summary, outcome }: { summary: string; outcome?: string }) =>
+  outcome ? `${summary}\n\n${outcome}` : summary;
 
 const entries = <T>(value: z.ZodType<T>) =>
   z.array(z.tuple([z.string(), value])).transform((list) => new Map<string, T>(list));
@@ -48,6 +55,17 @@ export function createT3Watches(database: Database): void {
   `);
 }
 
+/** The watch of a thread now, as a request has it. */
+export function watchOfThread(database: Database, threadId: string) {
+  const watch = database
+    .query<{ id: string }, [string]>(`SELECT ${WATCH_ID} AS id FROM t3_watches WHERE thread_id = ?`)
+    .get(threadId);
+  return watch ? ({ kind: "watch", id: watch.id } as const) : undefined;
+}
+
+/** The other way round. The time that follows it has no such sign. */
+export const threadOfWatch = (id: string) => id.slice(0, id.lastIndexOf("@"));
+
 export class T3WatchStore {
   constructor(private readonly database: Database) {}
 
@@ -76,15 +94,22 @@ export class T3WatchStore {
       }));
   }
 
-  /** Keeps a new watch, or what the owner changed about one. What was seen of that one stays. */
-  save({ threadId, label, once, addedAt, state }: StoredT3Watch): void {
-    this.database
-      .query(`
-        INSERT INTO t3_watches (thread_id, label, once, added_at, state_json)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT DO UPDATE SET label = excluded.label, once = excluded.once
-      `)
-      .run(threadId, label ?? null, Number(once), addedAt, state ?? null);
+  /**
+   * Keeps a new watch, with the request that it was started for, or what the owner changed about one.
+   * What was seen of that one stays, and it stays with its request.
+   */
+  save({ threadId, label, once, addedAt, state }: StoredT3Watch, startedBy?: Work): void {
+    inOneTransaction(this.database, () => {
+      const known = watchOfThread(this.database, threadId);
+      this.database
+        .query(`
+          INSERT INTO t3_watches (thread_id, label, once, added_at, state_json)
+          VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT DO UPDATE SET label = excluded.label, once = excluded.once
+        `)
+        .run(threadId, label ?? null, Number(once), addedAt, state ?? null);
+      if (!known) noteWork(this.database, watchOfThread(this.database, threadId)!, startedBy);
+    });
   }
 
   /** A watch that ended meanwhile does not come back. */
@@ -94,7 +119,12 @@ export class T3WatchStore {
       .run(state, threadId);
   }
 
-  remove(threadId: string): void {
-    this.database.query("DELETE FROM t3_watches WHERE thread_id = ?").run(threadId);
+  /** `end`: "done" once all was seen that it was for, "stopped" if somebody called it off. */
+  remove(threadId: string, end: "done" | "stopped"): void {
+    inOneTransaction(this.database, () => {
+      const watch = watchOfThread(this.database, threadId);
+      if (watch) noteWatchEnd(this.database, watch, end);
+      this.database.query("DELETE FROM t3_watches WHERE thread_id = ?").run(threadId);
+    });
   }
 }
