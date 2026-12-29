@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import type { ErrandReview } from "@overseer/provider-openai";
-import type { EventEnvelope, PhoneErrandMandate } from "@overseer/protocol";
+import { voiceTurnId, type EventEnvelope, type PhoneErrandMandate } from "@overseer/protocol";
 import type { BookingCall, BookingReading } from "./booking-reader.ts";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
@@ -38,6 +38,8 @@ async function bookingCall(
     google?: (attempt: number) => Response | Promise<Response>;
     mandate?: PhoneErrandMandate;
     calendarSaveWaitMs?: number;
+    /** The phone line has no calendar of its own, so only a helper with another app could save. */
+    withoutCalendar?: true;
   } = {},
 ) {
   const ledger = new Ledger(":memory:");
@@ -80,7 +82,8 @@ async function bookingCall(
       if (options.reading instanceof Error) throw options.reading;
       return options.reading ?? settled;
     },
-    bookingCalendar: (_session, isAuthorized) => calendar.bind(isAuthorized),
+    bookingCalendar: (_session, isAuthorized) =>
+      options.withoutCalendar ? undefined : calendar.bind(isAuthorized),
     deliverOwnerChat: async ({ text }) => {
       messages.push(text);
       return { delivered: true, persisted: true, liveClients: 1, pushSent: false };
@@ -176,7 +179,7 @@ async function bookingCall(
           ({
             eventId: "event-" + sequence,
             type,
-            payload: { text, turnId: "voice:" + sequence },
+            payload: { text, turnId: voiceTurnId("line", "assistant", sequence) },
             createdAt: now,
           }) as unknown as EventEnvelope,
       );
@@ -201,6 +204,18 @@ test("a booking is saved once when the call ends before the save", async () => {
   // The operator's own late attempt finds the call over.
   expect(await call.save()).toMatchObject({ kind: "denied" });
   expect(call.sent).toHaveLength(1);
+});
+
+test("without a calendar of the line's own, the report says that it cannot tell", async () => {
+  const unseen = "- Calendar: I can't tell yet whether this is in your calendar.";
+  const call = await bookingCall({ withoutCalendar: true });
+  const message = await call.hangUp();
+  expect(message).toContain(unseen);
+  expect(message).not.toContain("No event was saved");
+  expect(call.sent).toHaveLength(0);
+
+  const nothing = await bookingCall({ withoutCalendar: true, reading: { appointment: "none" } });
+  expect(await nothing.hangUp()).not.toContain("- Calendar:");
 });
 
 test("a save the hang-up interrupts is finished, not repeated", async () => {
@@ -331,6 +346,13 @@ test("nothing is saved unless the venue confirmed a booking", async () => {
     expect(await call.hangUp()).toContain(missing);
     expect(call.sent).toEqual([]);
   }
+});
+
+test("a booking that may not be what the owner allowed is in the calendar all the same", async () => {
+  const review = { verdict: "agreed", commitment: "made", doubts: ["cost"], evidence: 0 } as const;
+  const call = await bookingCall({ review });
+  expect(await call.hangUp()).toContain(saved);
+  expect(call.sent).toHaveLength(1);
 });
 
 test("a booking whose slot nobody can vouch for is reported, not guessed", async () => {

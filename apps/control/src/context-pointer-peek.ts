@@ -29,6 +29,7 @@ import {
   foldPointerSearchText,
   isNamedRecap,
   isUntrustedPointerTrust,
+  pointerState,
   pointerSources,
   recapOrigin,
   scorePointerRelationshipBoost,
@@ -306,7 +307,7 @@ export type PeekContextOwnerResult = {
   pointerId: string;
   pointerKind: ContextPointer["kind"];
   refId: string;
-  state: ContextPointer["state"];
+  state: ReturnType<typeof pointerState>;
   trust: "owner_memory";
   title: string;
   summary: string;
@@ -325,7 +326,7 @@ export type PeekContextUntrustedPayload = {
   pointerId: string;
   pointerKind: ContextPointer["kind"];
   refId: string;
-  state: ContextPointer["state"];
+  state: ReturnType<typeof pointerState>;
   trust: "untrusted_external" | "fenced_phone_caller";
   title: string;
   summary: string;
@@ -690,7 +691,7 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
       pointer.openLoops.length > 0 ? ` Open loops: ${pointer.openLoops.join("; ")}.` : "";
     // First, and with room of its own: what follows can be cut and does not know of it.
     const ended = endedSentence(input.store.endedSince(pointer));
-    const rawExcerpt = `[${pointer.pointerId} · ${pointer.kind} · ${pointer.state}]${recapOrigin(pointer)}${ended} ${pointer.title} — ${pointer.summary}${loops}`;
+    const rawExcerpt = `[${pointer.pointerId} · ${pointer.kind} · ${pointerState(pointer)}]${recapOrigin(pointer)}${ended} ${pointer.title} — ${pointer.summary}${loops}`;
 
     let excerpt: string;
     let fenceNonce: string | undefined;
@@ -1072,7 +1073,7 @@ const composePhoneCall = (
 ): PeekText =>
   composePeek(
     [
-      `Phone call pointer: ${pointer.pointerId} (call=${pointer.refId}, state=${pointer.state})`,
+      `Phone call pointer: ${pointer.pointerId} (call=${pointer.refId}, state=${pointerState(pointer)})`,
       `Title: ${pointer.title}`,
       `Summary: ${pointer.summary}`,
       slice?.callerLabel && `Caller: ${slice.callerLabel}`,
@@ -2119,7 +2120,7 @@ export function createContextPointerToolBinding(
               pointerId: touched.pointerId,
               pointerKind: touched.kind,
               refId: touched.refId,
-              state: touched.state,
+              state: pointerState(touched),
               trust: effectiveTrust as "untrusted_external" | "fenced_phone_caller",
               title: safeTitle,
               summary: safeSummary,
@@ -2140,7 +2141,7 @@ export function createContextPointerToolBinding(
           pointerId: touched.pointerId,
           pointerKind: touched.kind,
           refId: touched.refId,
-          state: touched.state,
+          state: pointerState(touched),
           trust: "owner_memory",
           title: touched.title,
           summary: touched.summary,
@@ -2214,7 +2215,7 @@ export function createContextPointerToolBinding(
               pointerId: match.pointer.pointerId,
               kind: match.pointer.kind,
               refId: match.pointer.refId,
-              state: match.pointer.state,
+              state: pointerState(match.pointer),
               tier: match.tier,
               trust,
               score: match.score,
@@ -2241,7 +2242,7 @@ export function createContextPointerToolBinding(
             pointerId: match.pointer.pointerId,
             kind: match.pointer.kind,
             refId: match.pointer.refId,
-            state: match.pointer.state,
+            state: pointerState(match.pointer),
             tier: match.tier,
             trust: "owner_memory" as const,
             score: match.score,

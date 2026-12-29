@@ -10,7 +10,12 @@ import type {
   SpeakerAttributedFact,
   SpeakerAttributedFactField,
 } from "@overseer/protocol";
-import { writtenCodes, type StatedField } from "@overseer/provider-openai";
+import {
+  writtenCodes,
+  type ErrandBeyond,
+  type ErrandReview,
+  type StatedField,
+} from "@overseer/provider-openai";
 import { parseLocalizedEurAmount } from "./phone-errand-policy.ts";
 import type { NowFollowupSection } from "./now-followup-tool.ts";
 
@@ -29,7 +34,7 @@ export type PhoneOutcomeExtractionContext = Readonly<{
   mandate?: PhoneErrandMandate;
   language?: CallLanguage;
   /** null means the post-call review failed. Never infer success in that case. */
-  review?: import("@overseer/provider-openai").ErrandReview | null;
+  review?: ErrandReview | null;
   /** Previously accepted answers from this same errand, never from model tool arguments. */
   previousTerms?: PhoneErrandAcceptedTerms | null;
   isCallback?: boolean;
@@ -49,8 +54,11 @@ export type PhoneOutcomeExtraction = Readonly<{
   commitmentEvidence: boolean;
   /** What this call may have left standing at the venue. Absent when nobody answered. */
   standing?: PhoneErrandBriefSnapshot["earlierCommitment"];
-  /** Set when the review is confident either way, even if it could not verify the outcome. */
-  agreement?: "none" | "unchecked";
+  /**
+   * What the owner should know about the agreement, beyond the classification. `unchecked` went
+   * ahead without a verified outcome, and `doubted` may not be what the owner allowed.
+   */
+  agreement?: "none" | "unchecked" | "doubted";
   errandState: PhoneErrandState;
   facts: readonly SpeakerAttributedFact[];
   missingAnswers: readonly string[];
@@ -81,6 +89,13 @@ export type PhoneOutcomeExtraction = Readonly<{
   /** Nothing said what came of the call, or not by the venue's own words. */
   isUnverified: boolean;
 }>;
+
+/** What the owner should look at when something went ahead that may not be what they allowed. */
+const DOUBTS: Record<ErrandBeyond, string> = {
+  time: "the day or time may be one that you had ruled out",
+  cost: "a price, a deposit, a charge or a card guarantee may go beyond what you agreed to",
+  extra: "something else that you did not ask for may have been booked or ordered too",
+};
 
 // Only fixed field labels can cross the public callback boundary.
 const answerLabels = {
@@ -984,6 +999,10 @@ export function extractSpeakerAttributedOutcome(
     return authorized ? commitment : "outside";
   })();
   const nothingAgreed = commitment === "none" && !concern && verdict !== "agreed";
+  const doubts = verdict === "agreed" ? review?.doubts : undefined;
+  const wentAhead = doubts
+    ? "The venue says that it went ahead."
+    : "The venue confirmed the requested action.";
   const isVoicemail = verdict === "voicemail";
   const latestCallbackText = verdict === "callback" && evidence ? evidence.text : undefined;
   const latestDeclineText = verdict === "declined" && evidence ? evidence.text : undefined;
@@ -1221,7 +1240,8 @@ export function extractSpeakerAttributedOutcome(
       if (isVoicemail) {
         return "unanswered";
       }
-      if (verdict === "agreed") return missing.length || conflictingOffer ? "partial" : "confirmed";
+      if (verdict === "agreed")
+        return missing.length || conflictingOffer || doubts ? "partial" : "confirmed";
       if (verdict === "changed") return "escalated";
       if (verdict === "callback") return "pending_callback";
       if (verdict === "declined") return "declined";
@@ -1317,6 +1337,13 @@ export function extractSpeakerAttributedOutcome(
 
   if (verdict === "agreed" && missing.length)
     openQuestion = "Action agreed, still missing " + missing.join(" and ");
+  if (doubts)
+    openQuestion = [
+      `Please check: ${doubts.map((point) => DOUBTS[point]).join("; ") || "this may not be quite what you asked for"}.`,
+      missing.length && `Still missing: ${missing.join(" and ")}.`,
+    ]
+      .filter(Boolean)
+      .join(" ");
   if (concern || verdict === "changed")
     openQuestion =
       concern === "outside"
@@ -1330,7 +1357,7 @@ export function extractSpeakerAttributedOutcome(
               ? "The venue says this went ahead, but it could not be checked against your request. Compare the details before relying on it or repeating the errand."
               : "A commitment cannot be ruled out. Verify with the venue before repeating the errand.";
 
-  if (concern && context.escalated && context.lastEscalationQuestion)
+  if ((concern || doubts) && context.escalated && context.lastEscalationQuestion)
     openQuestion += ` The question from the call is still open: ${context.lastEscalationQuestion}`;
 
   // Follow-up routing for `00 System/Now.md`.
@@ -1370,7 +1397,7 @@ export function extractSpeakerAttributedOutcome(
         : classification === "escalated"
           ? `Escalated mid-call (${context.lastEscalationQuestion ?? "owner input needed"})`
           : classification === "partial"
-            ? `Partially confirmed (${acceptedTermsSummary ?? "review pending details"})`
+            ? `${doubts ? "Went ahead, please check" : "Partially confirmed"} (${acceptedTermsSummary ?? "review pending details"})`
             : classification === "declined"
               ? "Venue declined"
               : nothingAgreed
@@ -1413,7 +1440,7 @@ export function extractSpeakerAttributedOutcome(
     return quotes.length ? `${label}: “${quotes.join("” · “")}”` : undefined;
   };
   if (isQuotedWhole) {
-    if (verdict === "agreed") notesParts.push("The venue confirmed the requested action.");
+    if (verdict === "agreed") notesParts.push(wentAhead);
     notesParts.push(exchange(turns));
     if (verdict === "answered" && classification !== "uncertain")
       notesParts.push("Information only. No new commitment.");
@@ -1427,7 +1454,7 @@ export function extractSpeakerAttributedOutcome(
     incompleteQuote ||
     (verdict === "answered" && (!groupEnquiry || !context.mandate))
   ) {
-    if (verdict === "agreed") notesParts.push("The venue confirmed the requested action.");
+    if (verdict === "agreed") notesParts.push(wentAhead);
     if ((verdict === "answered" || incompleteQuote) && evidence) {
       const included = new Set([evidence.turnIndex, ...(review?.supportingTurns ?? [])]);
       const statements = turns
@@ -1585,7 +1612,9 @@ export function extractSpeakerAttributedOutcome(
       ? { agreement: "none" as const }
       : concern === "made"
         ? { agreement: "unchecked" as const }
-        : {}),
+        : doubts
+          ? { agreement: "doubted" as const }
+          : {}),
     errandState,
     missingAnswers: missing,
     facts,

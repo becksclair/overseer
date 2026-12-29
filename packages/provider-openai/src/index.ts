@@ -191,6 +191,7 @@ export {
   createJobJudge,
   type EntryJudges,
   type JobJudge,
+  type ErrandBeyond,
   type ErrandCommitment,
   type ErrandJudge,
   type StatedField,

@@ -11,6 +11,7 @@ import {
   type PhoneErrandState,
   type PhoneLineCallCommandAck,
   type PhoneLineCallStateEvent,
+  voiceTurnId,
 } from "@overseer/protocol";
 import type { ErrandJudge } from "@overseer/provider-openai";
 import type { CallBack } from "./callback-reader.ts";
@@ -71,7 +72,7 @@ function makeTurnEvent(
     createdAt,
     type,
     payload: {
-      turnId: `turn-cb-${eventSeq}`,
+      turnId: voiceTurnId("line", type === "UserTurnFinal" ? "user" : "assistant", eventSeq),
       text,
       ...(type === "AssistantTurnFinal" ? { displayed: true } : {}),
     },
@@ -2290,6 +2291,12 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         const [role, text] = line.split(": ", 2) as [string, string];
         return makeTurnEvent(role === "caller" ? "UserTurnFinal" : "AssistantTurnFinal", text);
       });
+      // What the work wrote for her to say. The venue never heard it, so nothing may be read from it.
+      const written = makeTurnEvent("AssistantTurnFinal", "Rebecca voleva le otto e mezza.");
+      events.splice(3, 0, {
+        ...written,
+        payload: { ...written.payload, turnId: "t3:work" },
+      } as EventEnvelope);
       const orch = new OutboundErrandOrchestrator({
         readSessionEvents: () => events,
         judgeCallback: reviewAgreed,
