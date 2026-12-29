@@ -334,7 +334,7 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   its connection. What became of a standing rule or a reminder is also kept with the job until
   they have heard it, and is told [after the call](#after-the-call) if nobody did. Once Kate has
   probably said it, neither that nor the part of her answer that says the same comes back to her during
-  the call. If it is still open as they leave, it is hers to say then.
+  the call.
 - **Asked for on another device.** If such a request ends during a call, typed or said on a call that
   is over, Kate gets it silently and once: the request, the device, and its answer or why it failed.
   It is only for her to know, and corrects what the call had as still open. Of something private she
@@ -378,7 +378,7 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   - A turn is offered again if the reading failed, came too late or was unsure of it. So are the
     words that they were only finishing, and on a new connection every turn that it still shows. A
     doubt about a turn lasts until a later reading clears it. While there is one, she reads once that
-    they may have heard it, and no cue follows until they leave. A turn of hers that they spoke over
+    they may have heard it, and no cue follows until it is cleared. A turn of hers that they spoke over
     leaves such a doubt and does not close the part. That is kept with the turn, so it holds on a new connection
     too. Less than half a second over hers does not count, since it is a sound of listening or the
     edge of a turn.
@@ -390,7 +390,7 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     `intent.ts`), however small it looks beside a message or an order. It is asked about in a request
     of its own, like a waiting card: whether she has told them, in whatever words, that it holds from
     now on or no longer does. That she ordered what fits the rule, or promised to see to it, does not
-    tell them. Until she has said it, it counts as open news, also as they leave.
+    tell them. Until she has said it, it counts as open news.
   - Each part has a note of its own, with what was asked for.
   - She reads whether they asked for it and still want to know. She also reads that it came after her
     last words, as long as she has not spoken since. Until then nothing counts as perhaps told, and
@@ -434,18 +434,21 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     three times each, she passed on a friend's message in 14 of 33 when only the last result was the
     cue or the cue pointed to the notes, and in 27 of 33 with this one. What they may have heard, or
     what only says that something was done, is in the cue only if nothing else is open.
-  - If they end the call with these words, there is no later reply. So all that is open is given to
-    her to say then, however few notes she has read of it, with one cue. To hear something twice costs
-    them less than never to hear it. So that goes also for what she has perhaps or probably told, if
-    they would miss it (`missed` of at least a half) and it was not brought up before. She reads that
-    they may not have heard it, ahead of other results that are surely open. What is surely open is hers to say then
-    also if she passed it over when it was brought up, except word that something was done. It is hers
-    to say at a goodbye once. Whether they leave is also asked in the
-    pause that ends each of their turns while such a part is open, and changes nothing if they stay.
-    Thanks and a goodbye sound as if they needed nothing more. So these words either surely settle a
-    result or count for nothing. The cue goes out with the verdict, since her goodbye follows at once,
-    or as soon as their voice has stopped if the verdict was faster. If she has begun her goodbye by
-    then, she is not interrupted, and what is open is left to the chat.
+  - If they end the call with these words, a result is no longer hers to say. It waits in the app, and
+    read out at the door it keeps them on the line. She reads no note of it at their goodbye either,
+    and the pause after it is not filled with one. Two things are still given to her to say then,
+    with one cue: that a card waits for their tap (`needsTap`), since nothing moves before that, and
+    what they asked her and she took on herself, since nothing else brings it back. To hear of these
+    twice costs them less than never to hear of them. So that goes also for one that she has perhaps
+    or probably told, if they would miss it (`missed` of at least a half) and it was not brought up
+    before. She reads that they may not have heard it, ahead of others that are surely open. One that
+    is surely open is hers to say then also if she passed it over when it was brought up. It is hers
+    to say at a goodbye once. Whether they leave is also asked in the pause that ends each of their
+    turns while such a part is open, and changes nothing if they stay: what was held back is hers to
+    add to her next reply. Thanks and a goodbye sound as if they needed nothing more. So these words
+    either surely settle a result or count for nothing. The cue goes out with the verdict, since her
+    goodbye follows at once, or as soon as their voice has stopped if the verdict was faster. If she
+    has begun her goodbye by then, she is not interrupted.
   - While other work runs, she gets a cue after a pause: a sound first, and later how the work stands.
     That names the workers that still run for the request, because she can have read that another one
     found nothing. One that filed its result or waits on a card is left out. Names she may not have,

@@ -10088,6 +10088,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         // As private as the note of the card, which names the same.
         sources: cardSources(change, voiceSessionId),
         request: requestOf(commandId),
+        needsTap: true,
         ...(change.sendsMessage && { waitsForUser: true }),
         states: heard,
         // Once they have tapped it, it is still open until the plugin has answered.

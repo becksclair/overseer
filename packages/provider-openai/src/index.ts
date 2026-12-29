@@ -1719,6 +1719,8 @@ type ActiveCall = {
   /** Last time any transcript delta arrived, used to gate idle-beat nudges. */
   lastTranscriptAt: number;
   /** Unsolicited watch nudges queued until the call is quiet and idle. */
+  /** With their last words they took their leave, so no pause after these is one to fill. */
+  hasTakenLeave?: boolean;
   idleNudges: Array<{
     key?: string;
     words: () => string;
@@ -2071,12 +2073,15 @@ const isSaid = (verdict?: HeardVerdict) => verdict === "told" || verdict === "li
 const isPerhapsTold = (answer: UnheardAnswer) => isProbablyTold(answer) || isDoubted(answer);
 
 /**
- * Whether it is hers to say as they leave: open and theirs to hear. To hear something twice costs
- * them less than never to hear it. So one that she has perhaps told counts as well if they would
- * miss it, unless she did so after it had been brought up. One that she then passed over counts,
- * except word that something was done.
+ * Whether it is hers to say as they leave. A result waits in the app, so a goodbye is no reason to
+ * read it out. That leaves what stands still until they know of it: a card that waits for their tap,
+ * and a question of theirs that nothing else brings back. To hear of these twice costs them less
+ * than never to hear of them. So one that she has perhaps told counts as well if they would miss it,
+ * unless she did so after it had been brought up. One that she then passed over counts, except word
+ * that something was done.
  */
 const mayBeLast = (answer: UnheardAnswer) =>
+  (answer.needsTap || answer.isAsked) &&
   !answer.isForHer &&
   !answer.wasLast &&
   answer.sources !== "kept-out" &&
@@ -4810,6 +4815,7 @@ export class OpenAiLiveGateway {
       }
       if (role === "user") {
         turn.answering = call.open.assistant;
+        call.hasTakenLeave = false;
         if (!call.analysis && call.exitSwapTakeaway) turn.recallEligible = true;
       }
       if (
@@ -5530,6 +5536,7 @@ export class OpenAiLiveGateway {
             return isNow ? [answer] : [];
           });
           read.isLeaving = judged.isLeaving;
+          if (call.open.user === turn || !call.open.user) call.hasTakenLeave = judged.isLeaving;
           this.addAtGoodbye(call, turn);
         });
       },
@@ -5577,8 +5584,9 @@ export class OpenAiLiveGateway {
   /**
    * They have finished or said goodbye, and she has not begun to reply. While they speak it could
    * get lost or make her talk over them. What their last words leave her free to say is given to her
-   * to say, and the rest she reads silently, also if the judge is not done. If she was faster, she
-   * reads it at their next words. What these words settle is left in case they go on.
+   * to say, and the rest she reads silently, also if the judge is not done. If they leave she does
+   * not read it either: it waits in the app, and she would read it out. If she was faster, she reads
+   * it at their next words. What these words settle is left in case they go on.
    */
   private addToReply(call: ActiveCall, turn: OpenTurn): void {
     const { toAdd = [], owed = [], startMs, text, cue } = turn;
@@ -5590,7 +5598,7 @@ export class OpenAiLiveGateway {
     const answers = [...toAdd, ...owed.filter((answer) => free.includes(answer))].filter(
       (answer) =>
         call.unheard.has(answer) &&
-        (!isProbablyTold(answer) || free.includes(answer)) &&
+        (free.includes(answer) || (!isProbablyTold(answer) && !read?.isLeaving)) &&
         !isSettled(answer),
     );
     for (const kind of ["thinking", "commentary"] as const) {
@@ -5603,6 +5611,9 @@ export class OpenAiLiveGateway {
         if (read?.isLeaving) answer.wasLast = true;
       });
     }
+    // If they stay after all, it is hers to add then.
+    if (read?.isLeaving)
+      for (const answer of toAdd) if (!answers.includes(answer)) delete answer.isPressed;
     turn.toAdd = toAdd.filter(isSettled);
     turn.owed = owed.filter(isSettled);
     call.unheard.report();
@@ -11943,6 +11954,7 @@ export class OpenAiLiveGateway {
       !call.connected ||
       (this.isOwnerSpeaking(call) && !isWordless) ||
       this.isSheSpeaking(call) ||
+      call.hasTakenLeave ||
       call.work ||
       this.isLooking(call) ||
       this.opts.activeTask?.(call.voiceSessionId) !== undefined,

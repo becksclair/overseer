@@ -46,6 +46,7 @@ export type StoredAnswer = Pick<
   | "request"
   | "task"
   | "waitsForUser"
+  | "needsTap"
   | "changesRule"
   | "notesToHer"
   | "isPending"
@@ -147,6 +148,8 @@ export type UnheardAnswer = {
   isAsked?: true;
   /** It says that something waits for their tap on a card, which is all that they have to know. */
   waitsForUser?: true;
+  /** Nothing moves before they tap its card, so it does not help that it also waits in the app. */
+  needsTap?: true;
   /** It says that a standing rule of theirs was saved, changed or removed. */
   changesRule?: true;
   /** What of it was not written for them, but left for her to deal with, such as a question. */

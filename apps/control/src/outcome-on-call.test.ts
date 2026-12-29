@@ -68,6 +68,7 @@ async function brisk(
     };
   };
   let receive!: (data: string) => void;
+  let at = 0;
   const push = (type: string, data: object) =>
     receive(JSON.stringify({ type, event_id: crypto.randomUUID(), ...data }));
   const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
@@ -89,9 +90,11 @@ async function brisk(
         if (event === "message") receive = callback;
       },
       send(data) {
-        const { type, content } = JSON.parse(String(data));
+        const { type, content, event_id: client_event_id } = JSON.parse(String(data));
         const kind = /^session\.(\w+)\.append$/u.exec(type)?.[1];
-        if (kind) reached.push({ kind, text: String(content) });
+        if (!kind) return;
+        reached.push({ kind, text: String(content) });
+        queueMicrotask(() => push(`${type}ed`, { client_event_id, start_ms: at }));
       },
       close() {},
     }),
@@ -121,11 +124,12 @@ async function brisk(
   const pocket = await work.owner(POCKET, "handset");
   const { epoch } = pocket.socket;
   await openCall(work.runtime, POCKET, epoch);
-  let at = 0;
-  const speaks = (side: "input" | "output") => (delta: string) => {
-    at += 1_000;
-    push(`session.${side}_transcript.delta`, { delta, start_ms: at, end_ms: at + 500 });
-  };
+  const speaks =
+    (side: "input" | "output") =>
+    (delta: string, afterMs = 1_000) => {
+      at += afterMs;
+      push(`session.${side}_transcript.delta`, { delta, start_ms: at, end_ms: at + 500 });
+    };
   const saidOnCall = () =>
     work.ledger.replay(POCKET, 0).events.map(({ payload }) => (payload as { text?: string }).text);
   return {
@@ -135,8 +139,8 @@ async function brisk(
     pocket,
     telling,
     owner: speaks("input"),
-    async she(delta: string) {
-      speaks("output")(delta);
+    async she(delta: string, afterMs?: number) {
+      speaks("output")(delta, afterMs);
       await until(() => saidOnCall().includes(delta));
     },
     /** What reached her in this way with these words. */
@@ -164,19 +168,18 @@ async function brisk(
 }
 
 describe.each(OUTCOMES)("a call without a pause, and the message: %s", (what, _, fact, told) => {
-  test("she knows at once, and has it to say as they leave", async () => {
+  test("she knows at once, and what she then tells them is not written once more", async () => {
     const c = await brisk(what);
     await c.she("So, the drawing has nerve.");
     c.desk.approve(c.card);
     await until(() => c.reached("thinking", fact).length > 0);
     expect(c.reached("thinking", fact)[0]!.text).toContain("It replaces what you were told");
     expect(c.reached("commentary", ASKED)).toEqual([]);
-    c.owner(BYE);
-    // What is long goes ahead silently, and the cue names what it is about.
-    await until(() => c.reached("commentary", ASKED).length > 0);
-    expect(c.reached("thinking", fact).length).toBeGreaterThan(1);
+    // Long after it was known by the clock of the call. Nobody speaks after it, so it is read as
+    // the call ends.
+    c.owner("Did it work?");
     c.telling.add(told);
-    await c.she(told);
+    await c.she(told, 3_600_000);
     c.desk.socket.close();
     await c.hangUp();
     await Bun.sleep(300);
@@ -186,23 +189,31 @@ describe.each(OUTCOMES)("a call without a pause, and the message: %s", (what, _,
   test.each([
     ["however long the call is", false],
     ["though other work waits for a card", true],
-  ])("she still has it to say as they leave, %s", async (_when, hasCard) => {
-    const PATIENCE_MS = 1_000;
-    const c = await brisk(what, { ownPostPatienceMs: PATIENCE_MS, isOn: !hasCard });
-    await c.she("So, the drawing has nerve.");
-    using clock = stoppedClock();
-    c.desk.approve(c.card);
-    await clock.until(() => c.reached("thinking", fact).length > 0);
-    if (hasCard) {
-      c.work.follow([write("The kitchen is open"), waitsAgain]);
-      c.desk.socket.send(task(MAC, c.desk.socket.epoch, "kitchen", "Tell Nora it is open"));
-      await c.desk.card(c.card);
-    }
-    await clock.pass(3 * PATIENCE_MS);
-    expect(c.alerts()).toEqual([]);
-    c.owner(BYE);
-    await clock.until(() => c.reached("commentary", ASKED).length > 0);
-  });
+  ])(
+    "she is not given it to say as they leave, and it reaches them after, %s",
+    async (_when, hasCard) => {
+      const PATIENCE_MS = 1_000;
+      const c = await brisk(what, { ownPostPatienceMs: PATIENCE_MS, isOn: !hasCard });
+      await c.she("So, the drawing has nerve.");
+      using clock = stoppedClock();
+      c.desk.approve(c.card);
+      await clock.until(() => c.reached("thinking", fact).length > 0);
+      if (hasCard) {
+        c.work.follow([write("The kitchen is open"), waitsAgain]);
+        c.desk.socket.send(task(MAC, c.desk.socket.epoch, "kitchen", "Tell Nora it is open"));
+        await c.desk.card(c.card);
+      }
+      await clock.pass(3 * PATIENCE_MS);
+      expect(c.alerts()).toEqual([]);
+      c.owner(BYE);
+      await clock.pass(3 * PATIENCE_MS);
+      expect(c.reached("commentary", ASKED)).toEqual([]);
+      c.work.follow([takesForKnown, takesForKnown]);
+      c.desk.socket.close();
+      await c.hangUp();
+      await clock.until(() => c.alerts().length > 0);
+    },
+  );
 
   test("she learns after the call that it ended on it, and that nothing shows they know", async () => {
     const c = await brisk(what);
