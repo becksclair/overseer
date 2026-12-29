@@ -179,17 +179,13 @@ function task() {
     invalidate() {},
     interrupt() {},
   });
-  access.attach(
-    caller,
-    () => true,
-    () => {},
-  );
-  access.set(caller, true);
-  const start = (id: string) => access.begin(caller, id, "on")!;
+  access.attach(caller, () => true);
+  access.engage(caller);
+  const start = (id: string) => access.begin(caller, id)!;
   const replace = (id: string, dependent = true) => {
     access.speech(caller, "start");
     access.speech(caller, "replace", id);
-    return access.begin(caller, "request-" + id, "on", dependent ? id : undefined)!;
+    return access.begin(caller, "request-" + id, dependent ? id : undefined)!;
   };
   return { access, start, replace };
 }
@@ -276,7 +272,7 @@ mac(
       kind: "cancelled",
     });
     access.speech(caller, "replace", "speech");
-    const next = access.begin(caller, "ready", "on", "speech")!;
+    const next = access.begin(caller, "ready", "speech")!;
     const reopened = await openFinderFiles(other.env, next, other.script);
     expect(await reopened!.invoke("desktop_list_folder", {}, grantFor(next))).toMatchObject({
       kind: "entries",
@@ -374,10 +370,10 @@ mac(
       access.speech(caller, "replace", "correction");
       if (event === "stop") access.speech(caller, "cancel");
       if (event === "revoke") {
-        access.set(caller, false);
-        access.set(caller, true);
+        access.attach(caller, () => true);
+        access.engage(caller);
       }
-      const next = access.begin(caller, "next", "on", event === "turn" ? "another" : "correction")!;
+      const next = access.begin(caller, "next", event === "turn" ? "another" : "correction")!;
       expect(await openFinderFiles(env, next, script)).toBeUndefined();
       next.finish();
     }
@@ -436,7 +432,6 @@ mac(
 
 mac("no file driver for an ungranted, stale, malformed or unavailable Finder anchor", async () => {
   const { owner, script, env, run, result, identity } = folder();
-  expect(await openFinderFiles(env, { ...run, mode: "read" }, script)).toBeUndefined();
   expect(await openFinderFiles(env, { ...run, dispatchable: () => false }, script)).toBeUndefined();
   for (const payload of [
     { ...identity, ino: "0" },

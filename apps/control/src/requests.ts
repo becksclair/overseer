@@ -617,16 +617,17 @@ type Piece = WorkRecord & { work: Work };
  * Whether the request went on after this piece of its work had failed or was stopped, so that it does
  * not say how the request ended. That is known in two ways. Other work began for the request after
  * the piece was over. Or the task or the goal that had started the piece ended after it, and so knew
- * of it. If nobody wrote down when the piece was over, nothing is known to have come after it.
+ * of it. If nobody wrote down when the piece was over, nothing is known to have come after it. Of one
+ * that says what it did not do, the task can have told the owner just that.
  */
 function wasReplaced(database: Database, piece: Piece, pieces: readonly Piece[]): boolean {
-  const { work, endedAt } = piece;
+  const { work, endedAt, isUndone } = piece;
   if (!endedAt) return false;
   return pieces.some(
     (other) =>
       other !== piece &&
       (other.at >= endedAt ||
-        ((other.endedAt ?? "") >= endedAt && comesFrom(database, work, other.work))),
+        (!isUndone && (other.endedAt ?? "") >= endedAt && comesFrom(database, work, other.work))),
   );
 }
 

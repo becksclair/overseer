@@ -450,6 +450,11 @@ export type OperatorToolBinding = {
       signal?: AbortSignal;
       /** Whether the owner has added something to the request that the model has not been given yet. */
       readonly ownerAdded?: () => boolean;
+      /**
+       * Set by a tool that calls another one to pass on what the owner said about a request. It keeps
+       * the result, so nothing in there has reached the model.
+       */
+      readonly passesOn?: "change" | "stop";
       /** Stable host-generated Google Calendar event ID for replayable phone errands. */
       readonly calendarEventId?: string;
       /** Host-owned goal entry. Its private marker must match before changing an existing event. */

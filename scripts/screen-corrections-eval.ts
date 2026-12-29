@@ -20,7 +20,7 @@ const { values } = parseArgs({
   options: {
     group: { type: "string" },
     others: { type: "boolean" },
-    call: { type: "string", default: "Computer Use" },
+    call: { type: "string", default: "Mac in use" },
     answers: { type: "string" },
     limit: { type: "string", default: "0.3" },
     classifier: { type: "string" },

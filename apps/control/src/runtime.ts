@@ -387,6 +387,7 @@ import {
   type VoiceCallEndOutcome,
   type VoiceCallEndRequest,
 } from "./voice-call-tools.ts";
+import { ComputerTurns, type OwnComputer } from "./use-computer.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { obsidianFindNotesToolName } from "./obsidian-read.ts";
 import {
@@ -459,6 +460,7 @@ import {
   type ResultItem,
   answerId,
   isYetToCome,
+  settlesJob,
   workerAnswer,
   type WorkerResult,
   workerResultState,
@@ -1131,11 +1133,13 @@ export type OperatorRuntimeOptions = Omit<
     installed: () => boolean;
     open: () => SkyDesktop | undefined;
     files?: (
-      run: Pick<DesktopRun, "mode" | "signal" | "dispatchable" | "ready" | "fileScope">,
+      run: Pick<DesktopRun, "signal" | "dispatchable" | "ready" | "fileScope">,
     ) => Promise<DesktopFiles | undefined>;
     /** Starts noting which files are written, for as long as one request runs. */
     written?: () => WrittenFiles;
     preview: DesktopAccess["options"]["preview"];
+    /** Has the model use it for a request that comes from anywhere. */
+    brain?: OwnComputer["brain"];
   };
   ledger?: Ledger;
   nativeLearning?: { paths: NativeReviewPaths; signal: AbortSignal };
@@ -1298,6 +1302,7 @@ export type OperatorRuntimeOptions = Omit<
         beforeTold?: () => void;
         onHeard?: (states: readonly HeardState[]) => void;
         onTold?: () => void;
+        onGiven?: (atMs?: number) => void;
       } & ({ sources?: undefined; outcomeKnownAt?: undefined } | ({ sources?: Sources } & Known)),
     ): Promise<"held_back" | "dropped" | void>;
     /** Whether results have to wait for the owner, also between two connections of a call. */
@@ -1359,6 +1364,7 @@ export type OperatorRuntimeOptions = Omit<
       isCurrent?: () => boolean;
       onPartial?: () => void;
       onSent?: () => void;
+      onPlaced?: (atMs: number) => void;
       voiceSessionId: string;
       providerSessionId: string;
       brief: string;
@@ -1424,7 +1430,6 @@ export type OperatorRuntimeOptions = Omit<
     ownerSpeech?(report: OwnerSpeech, providerSessionId: string): void;
     desktopSpeechStarted?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     desktopSpeechEnded?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
-    noteDesktopMode?(voiceSessionId: string): boolean;
     noteVideoTransmitting?(
       voiceSessionId: string,
       state: { active: boolean; source: "camera" | "screen" | "none" },
@@ -2205,6 +2210,8 @@ type CallAmbient = BriefingCall & {
   slots: AmbientSlots;
   /** The results of background workers as she last got them. */
   results?: readonly ResultItem[];
+  /** The `answerId` of each of them, by its worker. */
+  resultIds?: Map<string, string>;
   /** Those that no answer held, by `answerId`. That stays so once a later request has them. */
   leftOut?: Set<string>;
   /** Those that the owner still has to hear of by themselves. */
@@ -3053,7 +3060,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ledger.operatorGeneration(sessionId)?.driver === "brain" &&
       sessionTrustTier(sessionId) === "owner" &&
       isPrivateConversation(sessionId) &&
-      !desktopAccess?.isOn(sessionId) &&
+      !desktopAccess?.isEngaged(sessionId) &&
       !ledger.isCallersThread(sessionId)
       ? "chat"
       : "work";
@@ -5882,6 +5889,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         outcomeKnownAt: outcomeKnownAt(claimed.sessionId, claimed.taskId, event.createdAt),
         onHeard,
         onTold: () => noteAnswerSaid(claimed.sessionId, claimed.taskId),
+        onGiven: (startMs) =>
+          jobAlerts.cameIn(event.eventId, { leg: claimed.providerSessionId, startMs }),
         ...(current && !current()
           ? { output: { status: "cancelled" } }
           : {
@@ -5932,6 +5941,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ledger.completeDelegationCallback(...callback);
       if (
         offered !== undefined &&
+        // Somebody else on the line is offered nothing, so their next words answer no offer.
+        sessionTrustTier(event.sessionId) !== "external_phone" &&
         openAiConnections.get(event.sessionId) === openAi &&
         openAi.state === "ready" &&
         openAi.offerRevision === offerRevision
@@ -6129,7 +6140,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             wholeReply(committed.payload.summary, committed.payload.forVoice);
           if (result) pending = !deliver(result, hostLabel);
           else if (committed.type !== "TaskCancelled")
-            pending = !deliver(desktopFailure ?? "I couldn't confirm the result on your Mac.");
+            pending = !deliver(desktopFailure ?? "I couldn't confirm the result on your computer.");
         } finally {
           const verified = committed.type === "TaskCompleted" && hostLabel === "verified";
           run.finish({ verified, pending });
@@ -7436,6 +7447,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     entry: options.judgeEntry && {
       lines: (input, commandId) => options.judgeEntry!.lines(input, usageOf(commandId)),
       farewell: (turns, commandId) => options.judgeEntry!.farewell(turns, usageOf(commandId)),
+      toldWrong: (input, commandId) => options.judgeEntry!.toldWrong(input, usageOf(commandId)),
     },
     localTime: (at) => clockIn(options.ownerClock?.timeZone).full(at),
     outcomeKnownAt,
@@ -7499,6 +7511,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     },
     leftForCall: (sessionId, unsaid) =>
       controlPrompts(sessionLocale(sessionId)).leftForCall(unsaid),
+    toldWrong: (sessionId, text) => controlPrompts(sessionLocale(sessionId)).toldWrong(text),
+    earlierInWork: (sessionId, text) =>
+      controlPrompts(sessionLocale(sessionId)).earlierInWork(text),
     nothingMoreComes: (sessionId) => controlPrompts(sessionLocale(sessionId)).nothingMoreComes,
     endedSince: (sessionId) => controlPrompts(sessionLocale(sessionId)).endedSince,
     savedNews: (sessionId, saved) => {
@@ -9655,12 +9670,30 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const unboundBrainModel = (sessionId: string) =>
     options.businessCalls?.model(sessionId) ??
     options.operators.brainSelection?.(askedModel(sessionId));
+  const brainModel = (sessionId: string, lane?: OperatorLane) => {
+    const binding = ledger.operatorBinding(sessionId, lane);
+    return binding ? targetFromBinding(binding).model : unboundBrainModel(sessionId);
+  };
   /** The desktop for this chat, in pictures that its model sees whole. */
-  const openDesktop = (sessionId: string) => {
+  const openDesktop = (sessionId: string, model = brainModel(sessionId)) => {
     const native = options.desktop?.open();
-    const binding = ledger.operatorBinding(sessionId);
-    const model = binding ? targetFromBinding(binding).model : unboundBrainModel(sessionId);
     return native && fittedDesktop(native, model);
+  };
+  const computerTurns = new ComputerTurns();
+  /** The computer of the daemon for a tool of her own, whatever device the owner asks from. */
+  const ownComputer = (sessionId: string, lane: OperatorLane): OwnComputer | undefined => {
+    const { desktop } = options;
+    const model = brainModel(sessionId, lane);
+    if (closing || !desktop?.brain || !desktop.installed() || !model) return;
+    return {
+      brain: desktop.brain,
+      model,
+      locale: sessionLocale(sessionId),
+      turns: computerTurns,
+      open: () => openDesktop(sessionId, model),
+      files: desktop.files,
+      written: desktop.written,
+    };
   };
   const desktopAccess = options.desktop
     ? new DesktopAccess({
@@ -9675,9 +9708,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             voiceSessionId: sessionId,
             preserveArm: true,
           });
-        },
-        onState(sessionId) {
-          options.openAiRealtime?.noteDesktopMode?.(sessionId);
         },
         interrupt(sessionId, id) {
           const { task } = workSlot;
@@ -9752,6 +9782,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return desktopAccess?.mode(desktopOwner(sessionId, providerSessionId));
   }
 
+  /** She asked for something to be done on this computer, which engages it. */
+  function engageDesktop(e: { voiceSessionId: string; providerSessionId: string }): boolean {
+    const owner = desktopOwner(e.voiceSessionId, e.providerSessionId);
+    return !!owner && desktopAccess?.engage(owner) === true;
+  }
+
+  /** She talks about something else, and nothing is being done there. */
+  function releaseDesktop(e: { voiceSessionId: string; providerSessionId: string }) {
+    const owner = desktopOwner(e.voiceSessionId, e.providerSessionId);
+    if (owner) desktopAccess?.release(owner);
+  }
+
   function desktopSpeech(e: {
     voiceSessionId: string;
     providerSessionId: string;
@@ -9803,20 +9845,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
     const scope: FinderScope = {};
     const ready = async () => current();
-    const folder = desktop
-      .files?.({ mode: "on", signal, dispatchable: current, ready, fileScope: scope })
-      .then(
-        (files) => {
-          files?.dispose();
-          return scope.reopen ?? undefined;
-        },
-        () => undefined,
-      );
+    const folder = desktop.files?.({ signal, dispatchable: current, ready, fileScope: scope }).then(
+      (files) => {
+        files?.dispose();
+        return scope.reopen ?? undefined;
+      },
+      () => undefined,
+    );
     preparedDesktop = { turnId: turn.turnId, ahead, native, early, folder };
   }
 
   async function spokenDesktopRequest(q: VisualQuestion, readOnly: boolean) {
-    const { voiceSessionId: sessionId, providerSessionId, turnId, desktopMode: mode } = q;
+    const { voiceSessionId: sessionId, providerSessionId, turnId } = q;
     const owner = desktopOwner(sessionId, providerSessionId);
     const id = crypto.randomUUID();
     // Dispatch-local receipts survive later reads and a failed final step.
@@ -9860,22 +9900,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return sent === true;
     };
     if (
-      !mode ||
+      q.desktopMode !== "on" ||
       !owner ||
       !desktopAccess ||
       !options.desktop ||
-      (!readOnly && mode !== "on") ||
-      desktopAccess.mode(owner) !== mode ||
+      desktopAccess.mode(owner) !== "on" ||
       q.androidScreen ||
       !q.question.trim()
     ) {
-      deliver("I couldn't start a desktop request with the current Mac permissions.");
+      deliver("I can't reach that computer from this call just now, so I haven't started.");
       return;
     }
     const run = desktopAccess.begin(
       owner,
       id,
-      mode,
       !readOnly && q.desktopReferences?.length ? turnId : undefined,
       q.desktopPriorChange,
     );
@@ -9908,6 +9946,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       callCurrent() && deliver(summary, partial, silent);
     try {
       if (waitForDesktopStop) await waitForDesktopStop;
+      // Work for another request can have the mouse now.
+      const turn = readOnly ? undefined : await computerTurns.take(run.signal);
+      if (turn?.afterUnknown)
+        answer(
+          "I can't tell what came of the last step of an earlier request on this computer. I'm checking the screen first.",
+          true,
+        );
       if (!callCurrent() || !(await run.ready())) {
         run.finish();
         return;
@@ -10004,6 +10049,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 current,
                 authorize,
                 progress: (text, silent) => answer(text, true, silent),
+                track: turn?.step,
                 onStep: q.onDesktopStep,
                 workingIn: q.onDesktopPlace,
                 blockedInput(input) {
@@ -10032,9 +10078,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           },
         },
       });
+      if (hasClosed) return;
+      // Unless it runs or has ended, nothing would ever end it, and it would keep the computer.
+      if (spokenDesktop?.run === run && ledger.taskDispatchForCommand(id)?.state !== "active")
+        throw new Error("Nobody knows whether the desktop request was taken up");
     } catch {
       desktopTelemetry({ kind: "failure", id, status: "failed" });
-      answer("I couldn't verify the result on the Mac.");
+      answer("I couldn't confirm the result on your computer.");
       run.cancel();
     }
   }
@@ -10988,6 +11038,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       sessionPlans: sharedSessionPlans,
       desktopAccess,
+      ownComputer,
       ...(outboundErrandToolEnabled
         ? {
             outboundErrandTool: (input) =>
@@ -16096,8 +16147,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
       return sendWords(entry, others, work, type, async () => {
         const result = await (isHelper
-          ? use(SEND_INPUT_TOOL_NAME, { target: work.id, message, interrupt: true, wait: false })
-          : use("coding_steer", { jobId: work.id, message }));
+          ? use(
+              SEND_INPUT_TOOL_NAME,
+              { target: work.id, message, interrupt: true, wait: false },
+              type,
+            )
+          : use("coding_steer", { jobId: work.id, message }, type));
         if (isDenied(result)) return result;
         return isHelper
           ? helperHasIt(work.id)
@@ -16912,6 +16967,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const found = ambientSources(ledger.database, sessionId, source, about);
         // A recap that says it is unknown is told as at the start of a call.
         const isUnrecorded = !withdraws && source === "episodes" && found === "unknown";
+        const results = source === "results" && !withdraws ? items : [];
+        const cameIn = (startMs?: number) =>
+          noteResultsCameIn(ambient, results, { leg: providerSessionId, startMs });
         const sources = isUnrecorded ? [] : found;
         options.openAiRealtime?.addBackground?.({
           voiceSessionId: sessionId,
@@ -16954,7 +17012,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             return false;
           },
           onPartial: message.onPartial,
-          onSent: message.onSent,
+          onSent() {
+            message.onSent();
+            cameIn();
+          },
+          onPlaced: cameIn,
         });
       },
       onDelivered() {
@@ -17124,6 +17186,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (ambient) {
       pruneAmbient(ambient);
       noteWorkerResults(ambient);
+      const { providerSessionId: leg } = connection;
+      noteResultsCameIn(ambient, included.get("results") ?? [], { leg, startMs: 0 });
     }
     // The startup context has the time, but not how long is left until each plan.
     if (ambient && androidCallIntents.get(ambient.sessionId)?.calendar) ambient.clockAtMs = 0;
@@ -17192,8 +17256,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const found = workers.workerResults(sessionId, generations, {
       callId: call && callIdForUsage(call),
     });
+    // Of these she keeps what she was told before. A job that did not find or do what it was for is
+    // no answer while its request goes on: another attempt can still bring it.
+    const attempts = new Set<string>();
     const results = found?.map((each) => {
       const interim = workers.interimOf(each, sessionId, generations, known);
+      if (interim && !settlesJob(each)) {
+        attempts.add(each.handle);
+        return each;
+      }
       const result: WorkerResult = interim ? Object.assign({}, each, { interim }) : each;
       if (isYetToCome(result)) return result;
       const id = answerId(result);
@@ -17214,19 +17285,30 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           request:
             end.isCompleted && result.sources === "kept-out" ? undefined : requestOf(end.commandId),
         });
-      return Object.assign({}, result, leftOut.has(id) && { isLeftOut: true as const });
+      const isEarlier =
+        isAnswered && !settlesJob(result) && workers.results.wentOnAfter(result.handle);
+      return Object.assign(
+        {},
+        result,
+        leftOut.has(id) && { isLeftOut: true as const },
+        isEarlier && { isEarlier: true as const },
+      );
     });
     const onTheirWay = new Set<string>();
     for (const owed of owedTasks)
       if (!runningTask(sessionId, owed)?.slowToolCalls)
         for (const agentId of workers.awaited(owed)) onTheirWay.add(agentId);
+    const keptAsTold = new Set([...onTheirWay, ...attempts]);
     const state = workerResultState(results, {
       locale,
-      onTheirWay,
+      keptAsTold,
       told: ambient.results,
       ...(results && { isCurrent: () => canPeekContext(sessionId) }),
     });
     ambient.results = state.items;
+    const ids = (ambient.resultIds ??= new Map());
+    for (const result of results ?? [])
+      if (!keptAsTold.has(result.handle)) ids.set(result.handle, answerId(result));
     ambient.openResults = new Set(open.map(({ id }) => id));
     slots.update(state);
     if (call)
@@ -17235,6 +17317,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         call,
         open.filter(({ result }) => !onTheirWay.has(result.handle)),
       );
+  }
+
+  /** The call was given these results of workers. */
+  function noteResultsCameIn(
+    { resultIds }: CallAmbient,
+    results: readonly Pick<ResultItem, "key">[],
+    arrival: Parameters<typeof jobAlerts.cameIn>[1],
+  ) {
+    for (const { key } of results) {
+      const id = resultIds?.get(key);
+      if (id) jobAlerts.cameIn(id, arrival);
+    }
   }
 
   /** What no answer on this call holds is followed by itself until the owner has heard it. */
@@ -19992,6 +20086,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       commitVoiceTurn(turn);
     },
     desktopMode,
+    engageDesktop,
+    releaseDesktop,
     /** What the running Mac request is waiting for the caller to decide. */
     desktopWaiting(sessionId: string) {
       const { task } = workSlot;
@@ -20302,6 +20398,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     },
     /** Whether this session may hold what its background workers found, as an unlocked line may. */
     canHoldWorkerResults: (sessionId: string) => canPeekContext(sessionId, true),
+    /** Whether the owner alone is in this session, also on a line that they have unlocked. */
+    isOwnerIn: (sessionId: string) => isOwnerThere(sessionId) || !!unlockedLine(sessionId),
     readUpload: (sessionId: string, id: string) =>
       service.attachments.submitted(sessionId, id, true),
     codingJobEnded: (sessionId: string) => jobAlerts.changed(sessionId),

@@ -120,15 +120,13 @@ import {
 } from "./connection-preference.ts";
 import {
   CLIENT_ANALYSIS_SWAP_CANCELLED_TYPE,
-  CLIENT_COMPUTER_USE_TYPE,
   CLIENT_DESKTOP_SPEECH_TYPE,
   CLIENT_LIVE_VIDEO_STATS_TYPE,
-  resolveBubbleCompactFromControlMessage,
+  bubbleCompactFrom,
   validateClientAnalysisSwapCancelledMessage,
-  validateClientComputerUseMessage,
   validateClientDesktopSpeechMessage,
   validateClientLiveVideoStatsMessage,
-} from "./main-runtime-computer-use.ts";
+} from "./main-runtime-messages.ts";
 import { validateDesktopAnalysisSelectMessage } from "./analysis-mode-ui.ts";
 import {
   btwAskCommandSchema,
@@ -232,22 +230,27 @@ const packagedDesktop = isSupportedDesktop && app.isPackaged;
 const ownedDaemonExecutable = resolveOwnedDaemonExecutable();
 const primaryInstance = !packagedDesktop || app.requestSingleInstanceLock();
 const daemonDirectory = path.join(os.homedir(), ".overseer");
-let enrollmentWrite = Promise.resolve();
-function changeEnrollment(change: () => Promise<void>) {
+let enrollmentWrite: Promise<unknown> = Promise.resolve();
+/** One change of the face profile at a time, here and in the copy that the service keeps. */
+function changeEnrollment<T extends object>(change: () => Promise<T>) {
   const pending = enrollmentWrite.then(change);
   enrollmentWrite = pending.catch(() => {});
   return pending.then(
-    async () => {
-      if (!ownsDaemon) return { ok: true };
-      const result = await controlHttpRequest("/v1/camera/owner-profile/changed", {
-        method: "POST",
-        headers: daemon ? { "X-Overseer-Desktop-Instance": daemon.desktopInstance } : {},
-      });
-      return { ok: true, notificationFailed: !result.available };
-    },
+    (result) => ({ ok: true, ...result }),
     () => ({ ok: false }),
   );
 }
+/** The copy for the owner's phones is on the computer that the service runs on. */
+async function sharedFace(options?: ControlHttpInit) {
+  const answer = await controlHttpRequest("/v1/camera/owner-profile", options);
+  // A page of something in between is no answer of the service.
+  return (answer.available ? answer.body : undefined) as
+    | { ok?: true; shared?: boolean }
+    | undefined;
+}
+const unshareFace = async () => ({
+  copyRemains: (await sharedFace({ method: "DELETE" }))?.ok !== true,
+});
 // Chosen in settings and applied by relaunching. A source launch's OVERSEER_CONTROL_URL wins;
 // the packaged app ignores that variable, as it always has.
 const connectionPreference = readConnectionPreference(daemonDirectory);
@@ -854,7 +857,9 @@ function createWindow() {
     });
   }
   window.webContents.ipc.handle("desktop-eligible-windows", async (event) => {
-    if (!fromDesktopPage(event) || !isDaemonHere())
+    // The page asks `canLook`, by the same rule.
+    const canLook = isDaemonHere() && (ownsDaemon || process.platform !== "darwin");
+    if (!fromDesktopPage(event) || !canLook)
       return {
         status: "unavailable" as const,
         reason: "forbidden",
@@ -1494,19 +1499,31 @@ function createWindow() {
     return changeEnrollment(async () => {
       await saveOwnerEmbedding(ownerEmbeddingPath, validated);
       cameraFollow.enrolled();
+      return unshareFace();
     });
   });
-  window.webContents.ipc.handle("camera-owner-profile-share", (event, enrolledAt, enabled) => {
-    if (!fromDesktopPage(event) || !ownsDaemon || typeof enabled !== "boolean")
-      return { ok: false };
+  window.webContents.ipc.handle("camera-owner-profile-shared", async (event) => {
+    if (!fromDesktopPage(event)) return;
+    const shared = (await sharedFace())?.shared;
+    return typeof shared === "boolean" ? shared : undefined;
+  });
+  window.webContents.ipc.handle("camera-owner-profile-share", (event, enrolledAt) => {
+    if (!fromDesktopPage(event)) return { ok: false };
     return changeEnrollment(async () => {
       const profile = await loadOwnerEmbedding(ownerEmbeddingPath);
       if (!profile || profile.enrolledAt !== enrolledAt) throw new Error("Enrollment changed");
-      await saveOwnerEmbedding(ownerEmbeddingPath, profile, {
-        pairedRevision: enabled ? crypto.randomUUID() : undefined,
+      const answer = await sharedFace({
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(profile),
       });
+      if (answer?.ok !== true) throw new Error("The service did not take it");
+      return {};
     });
   });
+  window.webContents.ipc.handle("camera-owner-profile-unshare", (event) =>
+    fromDesktopPage(event) ? changeEnrollment(unshareFace) : { ok: false },
+  );
   window.webContents.ipc.handle("camera-owner-profile-clear", async (event) => {
     if (!fromDesktopPage(event)) return { ok: false };
     return changeEnrollment(async () => {
@@ -1514,6 +1531,7 @@ function createWindow() {
       await cameraFollow.forget();
       await cameraPlaceSaved;
       await rm(cameraPlacePath, { force: true });
+      return unshareFace();
     });
   });
   window.webContents.ipc.handle("camera-follow-sighting", (event, input) => {
@@ -2037,13 +2055,10 @@ ipcMain.handle("control-connect", async (event, request) => {
       bubbleByWindow.get(event.sender.id)?.setCompact(false);
     }
     if (message) conversationIpc.received(message);
-    if (message?.type === "computer-use.state") {
-      const compact = resolveBubbleCompactFromControlMessage(message, {
-        platform: process.platform,
-        ownedDesktop: record.ownedDesktop,
-        identity: record.identity,
-      });
-      if (compact !== undefined) bubbleByWindow.get(event.sender.id)?.setCompact(compact);
+    if (message?.type === "computer.in-use") {
+      const isCompact = bubbleCompactFrom(message, record.identity);
+      if (isCompact !== undefined) bubbleByWindow.get(event.sender.id)?.setCompact(isCompact);
+      return;
     }
     if (
       message?.type === "event" &&
@@ -2199,16 +2214,6 @@ ipcMain.handle("control-send", (event, message) => {
   }
   if (message?.type === CLIENT_DESKTOP_SPEECH_TYPE) {
     const validated = validateClientDesktopSpeechMessage(message, record.identity);
-    if (!validated.ok) return { sent: false, reason: validated.reason };
-    return sendControlFrame(record.socket, validated.payload);
-  }
-  if (message?.type === CLIENT_COMPUTER_USE_TYPE) {
-    const validated = validateClientComputerUseMessage(message, {
-      ownedDesktop: record.ownedDesktop,
-      isMainDesktopWindow:
-        event.senderFrame === event.sender.mainFrame && snapshotUiByWindow.has(event.sender.id),
-      identity: record.identity,
-    });
     if (!validated.ok) return { sent: false, reason: validated.reason };
     return sendControlFrame(record.socket, validated.payload);
   }
@@ -3049,7 +3054,7 @@ if (!primaryInstance) {
           directory: daemonDirectory,
           environment: {
             ...environment,
-            OVERSEER_OWNER_PROFILE_DIRECTORY: app.getPath("userData"),
+            OVERSEER_APP_MODELS: path.join(app.getPath("userData"), "models"),
           },
           onUnexpectedExit: daemonFailed,
         });

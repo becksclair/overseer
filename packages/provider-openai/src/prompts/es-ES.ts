@@ -248,12 +248,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     cameraOn:
       "La cámara está ENCENDIDA (ves el vídeo en directo; la revisión bajo demanda cubre momentos anteriores y texto fino).",
     cameraOff: "La cámara está APAGADA (no puedes ver vídeo en directo a través de su cámara).",
-    computerUseOn:
-      "El control del ordenador está ENCENDIDO (el operador del Mac puede ver y controlar su escritorio cuando se lo pidas).",
-    computerUseRead:
-      "El control del ordenador está APAGADO (solo puedes inspeccionar una ventana cuando te lo pidan, no controlar su Mac).",
-    computerUseOff:
-      "El control del ordenador está APAGADO (ahora mismo no puedes ver ni controlar su Mac).",
+    computer: "El ordenador desde el que llama: puedes verlo y usarlo siempre que te lo pida.",
     neverGuess: "Nunca adivines ni contradigas estos estados con lo dicho en turnos anteriores.",
   },
   greetingStyles: [
@@ -438,6 +433,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     `Resultado ${index + 1} que ya se le comunicó: ${result}`,
   compactionResultUnheard: (index, result) =>
     `Resultado ${index + 1} que quizá no ha oído: ${result}`,
+  compactionPrivateFailure: (index, failure) =>
+    `El resultado ${index + 1} es solo para ti; a quien está al teléfono no le digas nada de él: ${failure}`,
   compactionOthersUnheard: (count) =>
     count === 1
       ? "Falta aquí 1 resultado más que quizá no ha oído."
@@ -679,8 +676,6 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   desktopHeldChange:
     "La tarea del Mac está en pausa. Pregunta qué cambio quiere conservar quien llama.",
   desktopIdlePrompt: "¿Qué quieres que haga?",
-  desktopDisabled:
-    "El control del ordenador está apagado. Pídele que lo encienda para manejar su Mac.",
   androidScreenNotNeeded:
     "Estas palabras no parecían referirse a la pantalla del móvil que ha ofrecido, así que nadie la ha mirado para ellas. Sigue disponible. Si al final sí se refieren a ella, pasa la petición para que se pueda mirar y no le digas que no puedes verla. Si no, atiende la petición con normalidad.",
   androidScreenUnclear:
@@ -694,6 +689,19 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     "Eso no ha llegado al trabajo en curso y no se ha iniciado nada nuevo. Díselo en pocas palabras y que puede volver a pedirlo cuando acabe.",
   delegateFailed: (isBusy) =>
     `Esto se ha tomado por una petición nueva y no se ha iniciado nada para ello${isBusy ? ", porque aún había otro trabajo en marcha" : ". No consta el motivo"}. No queda guardado ni se intentará más tarde.`,
+  callWorkFailed: ({ outcome, reason }) =>
+    `${
+      {
+        not_started:
+          "No se ha hecho nada con lo que has pasado. Si la llamada aún lo necesita, puedes volver a pasarlo un poco más tarde.",
+        unconfirmed:
+          "Puede que lo que has pasado no haya llegado al trabajo en curso. No vuelvas a pasarlo.",
+        failed:
+          "El trabajo con lo que has pasado ha fallado, y puede que una parte esté hecha. Si la llamada aún lo necesita, puedes volver a pasarlo y pedir que se compruebe antes qué está hecho.",
+      }[outcome]
+    }${reason ? ` El motivo que consta: ${reason}` : ""}`,
+  keepOffLine: ({ isBusy, hasReason }) =>
+    `Esto es solo para ti: a quien está al teléfono no le hables de este trabajo ni de que ha fallado${hasReason ? ", salvo que su mensaje ya ha llegado, si el motivo lo dice" : ""}. Sigue con la llamada y no des por hecho nada que dependiera de ello. ${isBusy ? "Aún hay otro trabajo en marcha: si están esperando, pide un momento." : "Si lo están esperando, di solo que ahora mismo no puedes."}`,
   notStartedYet: "De momento no se ha iniciado nada para esto.",
   delegateHeldByApproval: (isElsewhere) =>
     `Esa petición no se ha podido iniciar, porque un trabajo anterior espera su aprobación en una tarjeta. ${isElsewhere ? "Por un secreto, la tarjeta solo se abre en el dispositivo desde el que lo pidió, no en este" : "La tarjeta está también en la conversación del dispositivo que está usando"}. Díselo en pocas palabras y que puede volver a pedirlo cuando la haya respondido.`,

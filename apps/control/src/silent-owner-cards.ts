@@ -72,6 +72,7 @@ import {
   stopWatchingT3ThreadTool,
   watchT3ThreadTool,
 } from "./t3-watch-tools.ts";
+import { useComputerTool } from "./use-computer.ts";
 import { endVoiceCallToolName } from "./voice-call-tools.ts";
 import { voicePlaces } from "./voice-places.ts";
 import { saveReminderTool } from "./voice-reminders.ts";
@@ -216,6 +217,8 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [NODE_REPL_JS_TOOL_NAME, "free"],
   [NODE_REPL_RESET_TOOL_NAME, "free"],
   [NODE_REPL_ADD_MODULE_DIR_TOOL_NAME, "free"],
+  // The same reach by hand. A purchase there asks by itself.
+  [useComputerTool.name, "free"],
   [endPhoneCallToolName, "free"],
   [endVoiceCallToolName, "free"],
 

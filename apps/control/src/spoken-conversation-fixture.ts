@@ -24,6 +24,7 @@ const ADMIN_TOKEN = "admin-token";
 export const NO_GOODBYE: EntryJudges = {
   lines: async () => ({ gone: [], unfinished: [], polite: [] }),
   farewell: async () => "none",
+  toldWrong: async () => [],
 };
 
 /** A call through the real gateway, runtime and ledger, with made-up verdicts. */
@@ -48,7 +49,7 @@ export async function conversation({
   judgeScreen: NonNullable<LiveGatewayOptions["judgeScreen"]>;
   classify?: LiveGatewayOptions["classify"];
   camera?: { on: boolean };
-  /** With Computer Use, words are recorded only once they are judged. */
+  /** With the computer in use, words are recorded only once they are judged. */
   mayUseComputer?: boolean;
   /** Called where the daemon starts to save what was said. */
   onSpoke?: () => void;

@@ -49,7 +49,11 @@ export const stopRequestTool = {
 export const requestTools = [changeRequestTool, stopRequestTool] as const;
 
 /** Runs another tool of the same request, with whatever that may do. */
-export type UseTool = (name: string, args: unknown) => Promise<unknown>;
+export type UseTool = (
+  name: string,
+  args: unknown,
+  passesOn: "change" | "stop",
+) => Promise<unknown>;
 /** What a message of the owner's can do with their other requests. */
 export type RequestChanges = {
   change(requestId: string, use: UseTool, questionId?: string): Promise<RequestToolResult>;
@@ -196,7 +200,7 @@ export function bindRequestTools(
         input.data;
       return (tool === changeRequestTool ? change : stop)(
         id,
-        async (other, given) => use(other, given, call),
+        async (other, given, passesOn) => use(other, given, { ...call, passesOn }),
         question_id,
       );
     },

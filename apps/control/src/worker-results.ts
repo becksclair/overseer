@@ -69,6 +69,14 @@ export const workerReportSchema = z
       .min(1)
       .optional()
       .describe("What is still open and could change the answer. Leave it out if nothing is."),
+    undone: z
+      .string()
+      .trim()
+      .min(1)
+      .optional()
+      .describe(
+        "Only if this job was to save, send or change something and that has not happened: what is still to be done. A job that only looks something up leaves it out, also when it finds that something was not done.",
+      ),
     source: workerSourceSchema.optional().describe("The material you actually worked from."),
     lookAgain: z
       .strictObject({
@@ -134,6 +142,8 @@ export type WorkerResult = {
   decision?: string;
   reference?: string;
   uncertain?: string;
+  /** What the job was to do and did not. That it did not can be the answer all the same. */
+  undone?: string;
   error?: string;
   source?: WorkerSource;
   /** What the worker drew on when it filed this, or until now if it filed nothing. */
@@ -162,6 +172,8 @@ export type WorkerResult = {
   interim?: Interim;
   /** It was told as interim, and the request has ended without an answer that could hold it. */
   isLeftOut?: true;
+  /** The answer to the request came after it, once something else of the request was done. */
+  isEarlier?: true;
 };
 export type Interim = {
   /** The request itself goes on, or only what it has started. */
@@ -202,6 +214,7 @@ type RunRow = {
   decision: string | null;
   reference: string | null;
   uncertain: string | null;
+  undone: string | null;
   error: string | null;
   sources: string | null;
   used: string | null;
@@ -299,12 +312,19 @@ export const answerId = ({
   outcome,
   decision,
   uncertain,
+  undone,
   error,
 }: Pick<
   WorkerResult,
-  "handle" | "number" | "outcome" | "decision" | "uncertain" | "error"
+  "handle" | "number" | "outcome" | "decision" | "uncertain" | "undone" | "error"
 >): string => {
-  const words = JSON.stringify([outcome, decision ?? "", uncertain ?? "", error ?? ""]);
+  const words = JSON.stringify([
+    outcome,
+    decision ?? "",
+    uncertain ?? "",
+    error ?? "",
+    ...(undone ? [undone] : []),
+  ]);
   return `${handle}/${number}/${createHash("sha256").update(words).digest("hex").slice(0, 16)}`;
 };
 
@@ -405,6 +425,8 @@ export class WorkerResultStore {
         "told_other_json",
         "lookup",
         "lookup_links",
+        // What the job was to do and did not, in the words of its worker.
+        "undone",
       ])
         if (!columns.has(column))
           this.database.exec(`ALTER TABLE brain_worker_runs ADD COLUMN ${column} TEXT`);
@@ -567,11 +589,11 @@ export class WorkerResultStore {
       .query<
         Pick<
           RunRow,
-          "state" | "project" | "asked_revision" | "decision" | "reference" | "uncertain"
+          "state" | "project" | "asked_revision" | "decision" | "reference" | "uncertain" | "undone"
         >,
         [number]
       >(
-        `SELECT state, project, asked_revision, decision, reference, uncertain
+        `SELECT state, project, asked_revision, decision, reference, uncertain, undone
          FROM brain_worker_runs WHERE seq = ?`,
       )
       .get(seq);
@@ -579,11 +601,13 @@ export class WorkerResultStore {
     const { source } = report;
     if (source && run.project && source.project !== run.project)
       return `This job is about project "${run.project}". Records of "${source.project}" cannot answer it.`;
-    const words = [clean(report.decision), clean(report.reference), clean(report.uncertain)];
+    const words = [report.decision, report.reference, report.uncertain, report.undone].map((text) =>
+      clean(text),
+    );
     const isOther =
       filed(run.state) &&
       !Bun.deepEquals(
-        [run.state, run.decision, run.reference, run.uncertain],
+        [run.state, run.decision, run.reference, run.uncertain, run.undone],
         [report.outcome, ...words],
       );
     // The answer that this one takes the place of was given too, and may have been told.
@@ -591,12 +615,12 @@ export class WorkerResultStore {
       this.#db().run(
         `UPDATE brain_worker_runs SET earlier = json_insert(coalesce(earlier, '[]'), '$[#]', json_object(
            'at', finished_at, 'outcome', state, 'decision', decision, 'reference', reference,
-           'uncertain', uncertain, 'sources', json(sources))) WHERE seq = ?`,
+           'uncertain', uncertain, 'undone', undone, 'sources', json(sources))) WHERE seq = ?`,
         [seq],
       );
     this.#db().run(
       `UPDATE brain_worker_runs SET state = ?, lookup = NULL, decision = ?, reference = ?, uncertain = ?,
-         sources = ?, used = coalesce(used, '[]'), project = ?, used_revision = ?, finished_at = ? WHERE seq = ?`,
+         undone = ?, sources = ?, used = coalesce(used, '[]'), project = ?, used_revision = ?, finished_at = ? WHERE seq = ?`,
       [
         report.outcome,
         ...words,
@@ -881,6 +905,29 @@ export class WorkerResultStore {
       .all(voiceSessionId, taskId, listed(generations));
   }
 
+  /**
+   * Whether the request went on once this worker was over, and had another job done. That can have been
+   * the same one or not, which only their words say.
+   */
+  wentOnAfter(agentId: string): boolean {
+    return !!this.#db()
+      .query(
+        `WITH run AS (SELECT seq, task_id, finished_at FROM brain_worker_runs WHERE agent_id = ?
+           ORDER BY state IN ('answered', 'empty', 'unknown') DESC, seq DESC LIMIT 1)
+         SELECT 1 FROM run JOIN brain_worker_runs later USING (task_id)
+         WHERE later.seq > run.seq AND later.started_at >= run.finished_at
+           AND later.state = 'answered' AND later.undone IS NULL LIMIT 1`,
+      )
+      .get(agentId);
+  }
+
+  /** Whether a worker was given more after its first job. It can be about something else by then. */
+  wasGivenMore(agentId: string): boolean {
+    return !!this.#db()
+      .query("SELECT 1 FROM brain_worker_runs WHERE agent_id = ? LIMIT 1 OFFSET 1")
+      .get(agentId);
+  }
+
   /** The request for which a worker filed its result, or if it filed none, took its last turn. */
   requestOf(agentId: string): string | undefined {
     return (
@@ -1082,6 +1129,7 @@ export class WorkerResultStore {
         ...(run.decision && { decision: run.decision }),
         ...(run.reference && { reference: run.reference }),
         ...(run.uncertain && { uncertain: run.uncertain }),
+        ...(run.undone && { undone: run.undone }),
         ...((outcome === "failed" || outcome === "cancelled") && error && { error }),
         ...(run.profile && { profile: run.profile }),
         ...(run.about && { about: run.about }),
@@ -1165,6 +1213,9 @@ const words = {
       return `Overseer's own record, not the worker's: on ${minute(at)} ${how}.${timing}`;
     },
     answered: "Answered: ",
+    earlier: "Older than the answer to its request, which counts where the two differ.",
+    notDone: "Not done: ",
+    undone: "Still to do: ",
     empty: "Looked and found nothing: ",
     unknown: "Not settled by the evidence: ",
     unfiled: "Finished, but filed no result. Read its answer through the handle.",
@@ -1202,19 +1253,6 @@ const words = {
         running.length > 0 && `still running: ${running.join(", ")}`,
         onCard.length > 0 && `waiting for the owner's answer on a card: ${onCard.join(", ")}`,
         unnamed > 0 && `${unnamed} ${running.length + onCard.length ? "more" : "other"}`,
-      ]
-        .filter(Boolean)
-        .join("; ")}.`,
-    interim: ({ isWorkedOn, running, unnamed }: Interim) =>
-      `Interim, not yet the answer to the request it is for: ${[
-        isWorkedOn && "that request is still being worked on",
-        running.length + unnamed > 0 &&
-          `still running for it: ${[
-            ...running,
-            unnamed > 0 && `${unnamed} ${running.length ? "more" : "other"}`,
-          ]
-            .filter(Boolean)
-            .join(", ")}`,
       ]
         .filter(Boolean)
         .join("; ")}.`,
@@ -1260,6 +1298,9 @@ const words = {
       return `Registro de Overseer, no del trabajo: el ${minute(at)} ${how}.${timing}`;
     },
     answered: "Resuelto: ",
+    earlier: "Anterior a la respuesta a su petición, que es la que vale si no coinciden.",
+    notDone: "Sin hacer: ",
+    undone: "Falta: ",
     empty: "Ha buscado y no hay nada: ",
     unknown: "Los datos no lo aclaran: ",
     unfiled: "Ha terminado sin entregar un resultado. Lee su respuesta con el identificador.",
@@ -1301,19 +1342,6 @@ const words = {
       ]
         .filter(Boolean)
         .join("; ")}.`,
-    interim: ({ isWorkedOn, running, unnamed }: Interim) =>
-      `Provisional, todavía no es la respuesta a la petición para la que se hizo: ${[
-        isWorkedOn && "se sigue trabajando en esa petición",
-        running.length + unnamed > 0 &&
-          `en marcha para ella: ${[
-            ...running,
-            unnamed > 0 && `${unnamed} ${running.length ? "más" : unnamed > 1 ? "otros" : "otro"}`,
-          ]
-            .filter(Boolean)
-            .join(", ")}`,
-      ]
-        .filter(Boolean)
-        .join("; ")}.`,
   },
 } satisfies Record<VoiceLocale, unknown>;
 
@@ -1327,14 +1355,19 @@ const sentence = (text: string) => (/[.!?…]$/u.test(text) ? text : text + ".")
 /** The one line Kate gets for a worker. The same text reaches her by every path. */
 export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en"): string {
   const w = words[locale];
-  const { outcome, decision, reference, uncertain, source, supersededBy } = result;
+  const { outcome, decision, reference, uncertain, undone, source, supersededBy } = result;
   // Ahead of the worker's account, which can only infer what the owner saw.
   const body = (result.cards ?? []).map(w.card);
   if (!result.isHidden && result.drafts) body.push(...result.drafts.map(w.draft));
-  if (result.interim)
-    body.push(outcome === "answered" ? w.stillOpen(result.interim) : w.interim(result.interim));
+  if (result.interim) body.push(w.stillOpen(result.interim));
+  if (result.isEarlier) body.push(w.earlier);
   // What may have gone through says that it was stopped, too.
-  const ended = outcome === "cancelled" && result.cutOff ? w.cutOff(result.cutOff) : w[outcome];
+  const ended =
+    outcome === "cancelled" && result.cutOff
+      ? w.cutOff(result.cutOff)
+      : undone === undefined
+        ? w[outcome]
+        : w.notDone;
   if (result.isHidden) body.push(`${ended.trim()} ${REPLY_NOT_SHOWN}`);
   else if (outcome === "cancelled" && result.error)
     body.push(sentence(result.error), ...(result.cutOff ? [ended] : []));
@@ -1345,10 +1378,11 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
     if (uncertain) body.push(sentence(uncertain));
   } else {
     if (supersededBy) body.push(w.superseded(supersededBy));
-    body.push(w[outcome] + sentence(decision ?? ""));
+    body.push(ended + sentence(decision ?? ""));
     if (reference) body.push(w.reference + sentence(reference));
+    if (undone) body.push(w.undone + sentence(undone));
     if (uncertain) body.push(w.uncertain + sentence(uncertain));
-    else if (outcome === "answered") body.push(w.certain);
+    else if (outcome === "answered" && !undone) body.push(w.certain);
     // An answer has its records. Without one, only this says where nothing was found.
     if (result.used && outcome !== "answered") {
       const { now, tried, before } = result.used;
@@ -1382,6 +1416,7 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
 const forOwner = {
   en: {
     answered: "",
+    undone: "Still to do: ",
     empty: "Nothing was found: ",
     unknown: "Not certain: ",
     failed: "This could not be finished",
@@ -1403,6 +1438,7 @@ const forOwner = {
   },
   "es-ES": {
     answered: "",
+    undone: "Falta: ",
     empty: "No se ha encontrado nada: ",
     unknown: "No es seguro: ",
     failed: "Esto no se ha podido terminar",
@@ -1445,10 +1481,14 @@ export function messageOutcome(card: WorkerCard, locale: VoiceLocale = "en"): st
   }
 }
 
+/** What the job was to do and did not, for the owner. */
+export const stillToDo = ({ undone }: WorkerResult, locale: VoiceLocale = "en") =>
+  undone && forOwner[locale].undone + sentence(undone);
+
 /** What a result says to the owner, without how it came about. Nothing if it has no answer. */
 export function workerAnswer(result: WorkerResult, locale: VoiceLocale = "en"): string | undefined {
   const w = forOwner[locale];
-  const { outcome, decision = "", uncertain, supersededBy, error, isHidden } = result;
+  const { outcome, decision = "", uncertain, undone, supersededBy, error, isHidden } = result;
   if (isHidden || outcome === "unfiled") return;
   if (outcome === "cancelled") return error && sentence(error);
   if (outcome === "failed")
@@ -1456,7 +1496,9 @@ export function workerAnswer(result: WorkerResult, locale: VoiceLocale = "en"): 
       .filter(Boolean)
       .join(" ");
   return [
-    w[outcome] + sentence(decision),
+    // What it did not do is said by the answer itself, and not as something that is unclear.
+    (undone ? "" : w[outcome]) + sentence(decision),
+    stillToDo(result, locale),
     uncertain && w.uncertain + sentence(uncertain),
     supersededBy && w.superseded(supersededBy),
   ]
@@ -1474,6 +1516,7 @@ export const withoutWords = ({
   plugins,
   number,
   outcome,
+  undone,
   cards,
 }: WorkerResult): WorkerResult => ({
   handle,
@@ -1481,6 +1524,7 @@ export const withoutWords = ({
   plugins,
   number,
   outcome,
+  ...(undone && { undone: "" }),
   ...(cards && { cards: cards.map((card) => ({ ...card, to: undefined })) }),
   sources: [],
   isHidden: true,
@@ -1523,9 +1567,12 @@ function factsOf(result: WorkerResult): string {
   return createHash("sha256").update(ordered).digest("hex");
 }
 
+/** Whether it found, settled or did what its job asked for. What did not can still be tried again. */
+export const settlesJob = ({ outcome, undone }: WorkerResult): boolean =>
+  outcome === "answered" && undone === undefined;
+
 /** Whether what is still open for its request may bring another answer than this one. */
-export const isYetToCome = ({ outcome, interim }: WorkerResult): boolean =>
-  interim !== undefined && (outcome !== "answered" || interim.isWorkedOn);
+export const isYetToCome = ({ interim }: WorkerResult): boolean => interim?.isWorkedOn === true;
 
 function reportFacts(result: WorkerResult) {
   const { drafts: _, ...report } = result;
@@ -1552,21 +1599,21 @@ export function workerResultItem(result: WorkerResult, locale: VoiceLocale = "en
 /**
  * What a private call or a Brain thread may hold. `undefined` means that access has ended.
  *
- * Of the workers in `onTheirWay`, whose results are about to be handed over to say, it keeps what
- * it was `told` before.
+ * Of the workers in `keptAsTold` it keeps what it was `told` before: of those whose results are about
+ * to be handed over to say, and of an attempt that is no answer.
  */
 export function workerResultState(
   results: readonly WorkerResult[] | undefined,
   options: {
     locale?: VoiceLocale;
     isCurrent?: () => boolean;
-    onTheirWay?: ReadonlySet<string>;
+    keptAsTold?: ReadonlySet<string>;
     told?: readonly ResultItem[];
   } = {},
 ): AmbientState & { items: readonly ResultItem[] } {
-  const { locale = "en", isCurrent, onTheirWay, told = [] } = options;
+  const { locale = "en", isCurrent, keptAsTold, told = [] } = options;
   const items = (results ?? []).flatMap((result) => {
-    if (onTheirWay?.has(result.handle)) return told.filter(({ key }) => key === result.handle);
+    if (keptAsTold?.has(result.handle)) return told.filter(({ key }) => key === result.handle);
     return [workerResultItem(result, locale)];
   });
   return {

@@ -47,7 +47,6 @@ const windows = "desktop_list_windows";
 const apple = ["desktop_activate_window", { pid: 45, window_id: 57 }] as [string, object];
 
 function fixture(
-  mode: "on" | "read" = "on",
   service?: DesktopFiles,
   onlyRead = false,
   context?: { fileContext: NonNullable<SkyDesktop["fileContext"]>; allowed?: boolean },
@@ -72,13 +71,9 @@ function fixture(
     invalidate() {},
     interrupt() {},
   });
-  access.attach(
-    owner,
-    () => true,
-    () => {},
-  );
-  if (mode === "on") access.set(owner, true);
-  const run = access.begin(owner, "synthetic", mode)!;
+  access.attach(owner, () => true);
+  access.engage(owner);
+  const run = access.begin(owner, "synthetic")!;
   cleanup.push(() => run.finish());
   let held = "before";
   const binding = bindDesktop(
@@ -167,7 +162,7 @@ test.each([
 ])(
   "a reused listing says how to open its subfolders (original folder: %s)",
   async (isRoot, advice) => {
-    const p = fixture("on", {
+    const p = fixture({
       tools: desktopFileTools,
       sourceKey: () => undefined,
       reuseListing: () => ({
@@ -191,7 +186,7 @@ test.each([
 test("an incidental folder check reuses only historical facts, never a tool argument or fresh report", async () => {
   const invoked: string[] = [];
   let valid = true;
-  const p = fixture("on", {
+  const p = fixture({
     tools: desktopFileTools,
     sourceKey: () => undefined,
     reuseListing() {
@@ -252,7 +247,7 @@ test.skipIf(process.platform !== "darwin")(
   "a final check reads the disk, reports unfinished names and stays blocked by an open refusal",
   async () => {
     const { files, path } = directory();
-    const p = fixture("on", files);
+    const p = fixture(files);
     p.hooks.allowPriorListing = true;
     const ready = p.binding.desktop!.canFinish!;
     const names = { finish_with: ["drawing.svg", "drawing.png"] };
@@ -294,7 +289,7 @@ test.skipIf(process.platform !== "darwin")(
   "two export sheets keep useful UI steps and skip repeated folder discovery until each Save",
   async () => {
     const { files, path } = directory();
-    const p = fixture("on", files);
+    const p = fixture(files);
     p.hooks.allowPriorListing = true;
     const root: [string, object] = [list, { folder: "root" }];
     const drawings: [string, object] = [list, { child: "Ready" }];
@@ -400,7 +395,7 @@ test.skipIf(process.platform !== "darwin")(
   "an earlier refusal requires a fresh mixed read before reporting verified work",
   async () => {
     const { files } = directory();
-    const p = fixture("on", files);
+    const p = fixture(files);
     const folder: [string, object] = [list, { child: "Control" }];
     const ui: [string, object] = [windows, {}];
     const [root] = await p.batch([list, {}]);
@@ -422,7 +417,7 @@ test.skipIf(process.platform !== "darwin")(
 
 test("a stopped task cannot answer a paired listing from history", async () => {
   let calls = 0;
-  const p = fixture("on", {
+  const p = fixture({
     tools: desktopFileTools,
     sourceKey: () => undefined,
     reuseListing() {
@@ -451,7 +446,7 @@ test("each step is declared before Mac or file work starts, and a skipped one ne
     },
     dispose() {},
   };
-  const p = fixture("on", service);
+  const p = fixture(service);
   p.hooks.step = (step) => void p.events.push(step);
   await p.batch([windows, {}]);
   await p.batch([list, {}]);
@@ -459,7 +454,7 @@ test("each step is declared before Mac or file work starts, and a skipped one ne
   await p.batch([move, { source: "file", folder: "folder" }], apple);
   expect(p.events).toEqual(["read", windows, "read", list, "action", move]);
 
-  p.access.set(owner, false);
+  p.access.close();
   await expect(p.batch(apple)).rejects.toThrow("live grant");
   expect(p.events.slice(6)).toEqual(["dispose"]);
 });
@@ -468,11 +463,11 @@ test.skipIf(process.platform !== "darwin")(
   "direct Save and Open are available without the Safari download route",
   () => {
     const { files } = directory();
-    const instructions = (mode: "on" | "read") =>
-      fixture(mode, files).binding.tools.find(({ name }) => name === "desktop_observe")!
+    const instructions = (onlyRead: boolean) =>
+      fixture(files, onlyRead).binding.tools.find(({ name }) => name === "desktop_observe")!
         .description;
-    expect(instructions("read")).not.toContain("Save As");
-    const text = instructions("on");
+    expect(instructions(true)).not.toContain("Save As");
+    const text = instructions(false);
     expect(text).toContain("Save As");
     expect(text).toContain("destination");
     expect(text).toContain("Open");
@@ -523,7 +518,7 @@ test.skipIf(process.platform !== "darwin")(
         if (id === "finder") return { kind: "finder" as const, windowId: 52, name: "sample.png" };
       },
     };
-    const p = fixture("on", files, false, context);
+    const p = fixture(files, false, context);
     const instructions = p.binding.tools.find(
       ({ name }) => name === "desktop_observe",
     )!.description;
@@ -574,7 +569,7 @@ test.skipIf(process.platform !== "darwin")(
   "a repeated root listing after a Finder check guides the next lookup without spending a move",
   async () => {
     const { files, path } = directory();
-    const p = fixture("on", files);
+    const p = fixture(files);
     const observe = (binding: typeof p.binding) =>
       binding.tools.find((t) => t.name === "desktop_observe")!.description;
     const [root] = await p.batch([list, { folder: "root" }]);
@@ -602,8 +597,8 @@ test.skipIf(process.platform !== "darwin")(
     expect(moved).toMatchObject({ effect: "verified" });
     expect(p.binding.tools[0]!.name).toBe(list);
     expect(observe(p.binding)).toContain("desktop_list_folder");
-    expect(observe(fixture("on").binding)).not.toContain("desktop_list_folder");
-    expect(observe(fixture("on", files, true).binding)).not.toContain("desktop_list_folder");
+    expect(observe(fixture().binding)).not.toContain("desktop_list_folder");
+    expect(observe(fixture(files, true).binding)).not.toContain("desktop_list_folder");
   },
 );
 
@@ -611,7 +606,7 @@ test.skipIf(process.platform !== "darwin")(
   "a named child and its handle return the same page without repeating the search elsewhere",
   async () => {
     const { files, path } = directory();
-    const p = fixture("on", files);
+    const p = fixture(files);
     const [initial] = await p.batch([list, { child: "Inbox" }]);
     const folder = (initial as { folder: string }).folder;
     expect(initial).not.toHaveProperty("repeatedPage");
@@ -639,7 +634,7 @@ test.skipIf(process.platform !== "darwin")(
   "a verified file move retires an earlier drag refusal while a simple read keeps it",
   async () => {
     const { files } = directory();
-    const p = fixture("on", files);
+    const p = fixture(files);
     p.next.push({ kind: "refused", code: "ActionRequiresPhysicalInput", reason: "Drag refused." });
     await p.batch([
       "desktop_drag",
@@ -658,7 +653,7 @@ test.skipIf(process.platform !== "darwin")(
   "a verified native move describes the immediate source and leaves earlier changes unclaimed",
   async () => {
     const { files, path } = directory();
-    const p = fixture("on", files);
+    const p = fixture(files);
     const [root] = await p.batch([list, {}]);
     const archive = entry(root, "Archive");
     const ready = entry(root, "Ready");
@@ -687,7 +682,7 @@ test.skipIf(process.platform !== "darwin")(
   "rotating folder checks remember each page and empty search independently, including parallel lookups",
   async () => {
     const { files, path } = directory();
-    const p = fixture("on", files);
+    const p = fixture(files);
     const [root] = await p.batch([list, { folder: "root" }]);
     const inbox = entry(root, "Inbox");
     const archive = entry(root, "Archive");
@@ -734,7 +729,7 @@ test.skipIf(process.platform !== "darwin")(
     const { files, path } = directory();
     writeFileSync(path("Inbox", "other.txt"), "second");
     writeFileSync(path("Ready", "other.txt"), "untouched");
-    const p = fixture("on", files);
+    const p = fixture(files);
     const [root] = await p.batch([list, {}]);
     const [source] = await p.batch([list, { folder: entry(root, "Inbox") }]);
     const folder = entry(root, "Ready");
@@ -768,7 +763,7 @@ test.skipIf(process.platform !== "darwin")(
   "a successful new read settles a stale file lookup without hiding a later verified change",
   async () => {
     const { files } = directory();
-    const p = fixture("on", files);
+    const p = fixture(files);
     const [denied] = await p.batch([list, { folder: crypto.randomUUID() }]);
     expect(denied).toMatchObject({ kind: "refused", code: "StaleEntry" });
     const [root] = await p.batch([list, {}]);
@@ -786,7 +781,7 @@ test.skipIf(process.platform !== "darwin")(
     writeFileSync(path("Inbox", "other.txt"), "second");
     writeFileSync(path("Inbox", "third.txt"), "third");
     writeFileSync(path("Ready", "other.txt"), "control");
-    const p = fixture("on", files);
+    const p = fixture(files);
     const [root] = await p.batch([list, {}]);
     const [inbox] = await p.batch([list, { folder: entry(root, "Inbox") }]);
     const folder = entry(root, "Ready");
@@ -823,7 +818,7 @@ test.skipIf(process.platform !== "darwin").each(["metadata", "replacement", "uni
   "a later verified move settles only a refusal for the same file or a missed lookup (%s)",
   async (change) => {
     const { files, path } = directory();
-    const p = fixture("on", files);
+    const p = fixture(files);
     const [root] = await p.batch([list, {}]);
     const parent = entry(root, "Inbox"),
       folder = entry(root, "Ready");
@@ -862,7 +857,7 @@ test.skipIf(process.platform !== "darwin")(
     writeFileSync(path("Inbox", "other.txt"), "second");
     writeFileSync(path("Ready", "other.txt"), "control");
     writeFileSync(path("Inbox", "third.txt"), "third");
-    const p = fixture("on", files);
+    const p = fixture(files);
     const [root] = await p.batch([list, {}]);
     const [input] = await p.batch([list, { folder: entry(root, "Inbox") }]);
     const folder = entry(root, "Ready");
@@ -894,7 +889,7 @@ test.skipIf(process.platform !== "darwin")(
   "a GUI refusal leaves file proof available for a partial report",
   async () => {
     const { files } = directory();
-    const p = fixture("on", files);
+    const p = fixture(files);
     const [root] = await p.batch([list, {}]);
     const [source] = await p.batch([list, { folder: entry(root, "Inbox") }]);
     p.next.push({ kind: "refused", code: "PermissionRequired", reason: "private" });
@@ -915,7 +910,7 @@ test.skipIf(process.platform !== "darwin")(
   "a refused file lookup and a fresh GUI check can support a partial answer",
   async () => {
     const { files } = directory();
-    const p = fixture("on", files);
+    const p = fixture(files);
     const [denied] = await p.batch([list, { folder: crypto.randomUUID() }]);
     expect(denied).toMatchObject({ kind: "refused" });
     expect(p.binding.desktop!.canReport!("observed")).toBe(false);
@@ -932,7 +927,7 @@ test
   "a verified file move after %s preserves the actual button outcome",
   async (code) => {
     const { files, path } = directory();
-    const p = fixture("on", files);
+    const p = fixture(files);
     const confirmed = code === "ButtonAlreadyPressed";
     p.next.push(
       {
@@ -987,7 +982,7 @@ test.skipIf(process.platform !== "darwin")(
   "file discovery cannot settle or mask an unconfirmed GUI input",
   async () => {
     const { files } = directory();
-    const p = fixture("on", files);
+    const p = fixture(files);
     p.next.push({
       kind: "action",
       action: "desktop_press_key",
@@ -1011,7 +1006,7 @@ test("a read or an unanchored action never acquires file tools", async () => {
     },
     dispose() {},
   };
-  for (const p of [fixture("read", files), fixture("on", files, true), fixture()]) {
+  for (const p of [fixture(files, true), fixture()]) {
     expect(p.binding.tools.some((tool) => tool.name === list)).toBe(false);
     await expect(p.batch([list, {}])).rejects.toThrow("outside the live grant");
   }
@@ -1021,7 +1016,7 @@ test.skipIf(process.platform !== "darwin")(
   "file tools prove the move into Ready, discard stale screen evidence and protect other folders",
   async () => {
     const { files, path } = directory();
-    const p = fixture("on", files);
+    const p = fixture(files);
     const [root] = await p.batch([list, {}]);
     const dest = entry(root, "Ready");
     const [inbox] = await p.batch([find, { folder: entry(root, "Inbox"), name: "sample" }]);
@@ -1072,7 +1067,7 @@ test.skipIf(process.platform !== "darwin")(
     const [found] = await p.batch([list, { folder: dest }]);
     expect(found).toHaveProperty("reviewVerifiedChange", true);
     expect(p.binding.desktop!.canReport!("effect")).toBe(true);
-    p.access.set(owner, false);
+    p.access.close();
     await expect(p.batch([list, {}])).rejects.toThrow();
   },
 );
@@ -1081,7 +1076,7 @@ test.skipIf(process.platform !== "darwin")(
   "a collision stops later siblings and cannot silently turn into a GUI move",
   async () => {
     const { files, path } = directory();
-    const p = fixture("on", files);
+    const p = fixture(files);
     const [root] = await p.batch([list, {}]);
     const [inbox] = await p.batch([list, { folder: entry(root, "Inbox") }]);
     const source = entry(inbox, "sample.txt");
@@ -1106,7 +1101,7 @@ test.skipIf(process.platform !== "darwin")(
     const { files, path } = directory();
     const started = Promise.withResolvers<void>();
     const gate = Promise.withResolvers<void>();
-    const p = fixture("on", {
+    const p = fixture({
       ...files,
       async invoke(name, args, grant) {
         if (name === find) {
@@ -1142,7 +1137,7 @@ test.skipIf(process.platform !== "darwin")(
   async () => {
     const { files } = directory();
     let attempts = 0;
-    const p = fixture("on", {
+    const p = fixture({
       ...files,
       async invoke() {
         attempts++;
@@ -1167,7 +1162,7 @@ test.skipIf(process.platform !== "darwin").each(["destination-first", "source-fi
     const key = path(".test-key");
     writeFileSync(key, "fw_synthetic\n", { mode: 0o600 });
     writeFileSync(path("Brief 350.txt"), "synthetic-only");
-    const p = fixture("on", files);
+    const p = fixture(files);
     const model = startCompletionsFixture();
     cleanup.push(() => model.stop());
     let source = "",
@@ -1241,7 +1236,7 @@ test.skipIf(process.platform !== "darwin").each(["report", "echo"] as const)(
     const { path, files } = directory();
     const key = path(".test-key");
     writeFileSync(key, "fw_synthetic\n", { mode: 0o600 });
-    const p = fixture("on", files);
+    const p = fixture(files);
     const model = startCompletionsFixture();
     cleanup.push(() => model.stop());
     let target = "",

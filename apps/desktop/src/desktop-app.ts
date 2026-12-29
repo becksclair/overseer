@@ -191,11 +191,6 @@ import {
   displayMediaSourceKindLabel,
   formatScreenShareBadge,
 } from "./display-media-picker.ts";
-import {
-  bindComputerUseButton,
-  createComputerUseController,
-  parseComputerUseStateMessage,
-} from "./desktop-app-computer-use.ts";
 import { windowKey, windowPicker } from "./window-picker.ts";
 import type { MacEligibleWindow } from "./mac-snapshot.ts";
 import { cameraSettingsForm } from "./camera-settings-form.ts";
@@ -2169,22 +2164,6 @@ const commandContent = element<HTMLElement>("#command-content");
 const commandInsert = element<HTMLButtonElement>("#command-insert");
 commandButton.hidden = !window.overseer.localCommands;
 
-const computerUseButton = bindComputerUseButton(
-  {
-    button: element<HTMLButtonElement>("#computer-use-toggle"),
-    description: element<HTMLElement>("#computer-use-description"),
-    live: element<HTMLElement>("#computer-use-live"),
-  },
-  () => computerUse.toggle(),
-);
-const computerUse = createComputerUseController({
-  supported: () => window.overseer.localComputerUse(),
-  ensureControl: () => ensureComposerControl(),
-  send: (message) => window.overseer.control.send(message),
-  onRender: (view) => computerUseButton.render(view),
-  onError: (message) => entry("error", message),
-});
-
 const cameraPanel = element<HTMLElement>("#camera-panel");
 const cameraPreview = element<HTMLVideoElement>("#camera-preview");
 const camera = bindCamera({
@@ -2836,7 +2815,6 @@ function updateComposerAvailability() {
   // Without a connection it is not known whether the work still goes on.
   cancelButton.disabled = !identity || stopTarget() === undefined;
   commandButton.disabled = !commandScope();
-  computerUse.setSessionBlocked(isConnectionBusy && !running);
   chooser.current();
   lookPicker.current();
   addAttachmentButton.disabled =
@@ -2927,7 +2905,6 @@ function leaveLeg(next: string) {
   ownWork.clear();
   showPrompt(undefined);
   bubbleProjection.clear();
-  computerUse.reset(true);
   clearWorkStatus();
 }
 
@@ -3048,7 +3025,6 @@ async function dropConnection() {
   isCaughtUp = false;
   dropCards();
   conversation.lost();
-  computerUse.reset(true);
   syncCamera();
   updateComposerAvailability();
 }
@@ -3190,7 +3166,6 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
   if (visiting || event.sessionId !== (identity ?? connecting)?.sessionId) return;
   if (event.type === "SessionOwnerChanged" && commandDialog.open) chooser.cancel();
   if (event.type === "SessionOwnerChanged" && lookDialog.open) lookPicker.cancel();
-  if (event.type === "SessionOwnerChanged") computerUse.reset(true);
   const isNew = event.sequence > (received.get(event.sessionId) ?? 0);
   if (isNew) received.set(event.sessionId, event.sequence);
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => {});
@@ -3338,7 +3313,6 @@ window.overseer.control.onMessage((raw) => {
       void outbox.flush();
       void phoneInbox.refresh();
       setActiveAssistantName(identity.persona.displayName, identity.persona.id);
-      computerUse.bindConnection(identity);
       syncCamera();
       planChecklist.setSession(identity.sessionId, null, String(identity.connectionEpoch));
       if (stagedActionApproval) {
@@ -3388,11 +3362,7 @@ window.overseer.control.onMessage((raw) => {
       receiveReminderCreate(reminderCreateControlMessageSchema.parse(message));
     else if (message.type === "reminder.move")
       receiveReminderMove(reminderMoveControlMessageSchema.parse(message));
-    else if (message.type === "computer-use.state") {
-      const state = parseComputerUseStateMessage(message);
-      if (!state) throw new Error("Invalid computer-use.state message");
-      computerUse.receiveState(state);
-    } else if (message.type === "standing_instructions.changed") {
+    else if (message.type === "standing_instructions.changed") {
       document.dispatchEvent(new Event("overseer-standing-instructions-changed"));
     } else if (message.type === "PluginsChanged") {
       const parsed = pluginsChangedControlMessageSchema.parse(message);
@@ -3507,7 +3477,6 @@ window.overseer.control.onStatus((raw) => {
   connecting?.reject(new Error("The connection was lost."));
   if (commandDialog.open) chooser.cancel();
   if (lookDialog.open) lookPicker.cancel();
-  computerUse.reset(true);
   void camera.stop("connection-changed");
   activeSwapGeneration = 0;
   liveVideoStats.stop();
@@ -3624,7 +3593,6 @@ async function connectOnce({ sessionId, provider, mode, afterSequence }: Convers
   identity = undefined;
   if (!visiting && workOf !== sessionId) leaveLeg(sessionId);
   syncCamera();
-  computerUse.prepareConnect();
   dropCards();
   const { promise: ready, resolve, reject } = Promise.withResolvers<OwningClientSession>();
   const timer = setTimeout(() => reject(new Error("Overseer did not answer.")), CONNECT_MS);
@@ -3872,7 +3840,7 @@ function watchDesktopSpeech(source: AudioNode, sink: AudioNode, sessionId: strin
   });
   desktopSpeech.ready.catch(() => {
     if (window.overseer.isDaemonHere())
-      entry("error", "Computer Use can't hear when you start talking");
+      entry("error", "Overseer can't pause its work here when you start talking");
   });
 }
 

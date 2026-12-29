@@ -336,8 +336,8 @@ test("a Reset while a later request is judged also stops the one before it", asy
 });
 
 test.each([
-  ["without Computer Use", undefined],
-  ["with Computer Use, where words are recorded only once they are judged", "read"],
+  ["away from the computer", undefined],
+  ["at the computer, where words are recorded only once they are judged", "read"],
 ] as const)("her answer from before a Reset stays out %s", async (_, desktopMode) => {
   const c = await call({ mayInspect: true, turnGapMs: 60_000, desktopMode });
   c.say("The kayak is");

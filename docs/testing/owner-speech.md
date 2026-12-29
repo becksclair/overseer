@@ -10,7 +10,7 @@ Each `client.owner-speech` reports a `start` or `end`, or a `speaking` or
 snapshots. The client estimates the first or last voiced frame (`atMs`) and
 the detector decision (`detectedAtMs`) in Unix milliseconds. The bridge uses
 frame arrival, which includes transport to the bridge. Desktop uses the audio
-clock and sends its Computer Use edges independently.
+clock and sends its speech edges for the desktop independently.
 
 The gateway logs edges, first contact, recovery and route or canceller changes
 as `owner.speech`. Routine updates count without individual log lines.

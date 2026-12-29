@@ -1,9 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import {
+  AcknowledgementFailed,
+  APPEND_TOKENS,
+  HeldByWork,
   openAiPrompts,
   OpenAiLiveGateway,
   phoneHandoffDialogue,
+  type CallWorkFailure,
   type FunctionCall,
   type LiveDiagnostic,
 } from "./index.ts";
@@ -54,6 +58,7 @@ type TestCallOptions = {
   classify?: GatewayOptions["classify"];
   judgeRegister?: GatewayOptions["judgeRegister"];
   judgeBackground?: GatewayOptions["judgeBackground"];
+  onHandoff?: () => void;
 };
 
 async function setupCall(options: TestCallOptions = {}) {
@@ -95,6 +100,7 @@ async function setupCall(options: TestCallOptions = {}) {
     },
     onFunctionCall: (call) => {
       functionCalls.push(call);
+      options.onHandoff?.();
     },
     onRecording: (recording) => {
       recordings.push(recording);
@@ -666,6 +672,38 @@ const until = async (done: () => boolean) => {
   while (!done() && Date.now() < deadline) await Bun.sleep(2);
 };
 
+/** What she is given on a call with somebody else when work behind it came to nothing. */
+const forHerOnly = (failure: CallWorkFailure, isBusy = false) => {
+  const { callWorkFailed, keepOffLine } = openAiPrompts("en");
+  const how = keepOffLine({ isBusy, hasReason: failure.reason !== undefined });
+  return { what: callWorkFailed(failure), how, whole: `${callWorkFailed(failure)} ${how}` };
+};
+const away = new Error("The Brain is away");
+const task = "Save the table";
+const handOver = async (options: TestCallOptions) => {
+  const ctx = await setupCall({
+    sessionChannel: "phone_call",
+    isPhoneAuthLocked: () => false,
+    ...options,
+  });
+  ctx.socket.emit({
+    type: "session.input_transcript.delta",
+    event_id: "ev-failed-1",
+    delta: "Perfetto, segnato. Arrivederci!",
+  });
+  ctx.socket.emit({
+    type: "session.delegation.created",
+    event_id: "ev-failed-2",
+    delegation: { id: "del-failed" },
+  });
+  await until(() => ctx.functionCalls.length > 0);
+  const told = () =>
+    ctx.socket.sent.flatMap(({ delegation_id, content }) =>
+      delegation_id === "del-failed" ? [String(content)] : [],
+    );
+  return { ...ctx, told };
+};
+
 describe("direct phone-call function events", () => {
   test("routes session.function_call end_phone_call and send_dtmf to onFunctionCall", async () => {
     const ctx = await setupCall({ sessionChannel: "phone_call" });
@@ -906,6 +944,155 @@ describe("direct phone-call function events", () => {
       expect(ctx.errors).toEqual([]);
     } finally {
       ctx.gateway.closeAll();
+    }
+  });
+
+  test.each<[string, Error, string | undefined, string | undefined, CallWorkFailure["outcome"]]>([
+    ["a new handoff", away, undefined, undefined, "not_started"],
+    [
+      "a new handoff while a different call holds the Brain",
+      new HeldByWork(),
+      undefined,
+      undefined,
+      "not_started",
+    ],
+    ["an addition to running work", away, task, task, "not_started"],
+    ["an addition to work that has just ended", away, task, undefined, "not_started"],
+    [
+      "an addition that was refused",
+      new AcknowledgementFailed("steer_refused"),
+      task,
+      task,
+      "not_started",
+    ],
+    [
+      "an addition that may have arrived",
+      new AcknowledgementFailed("steer_unconfirmed"),
+      task,
+      task,
+      "unconfirmed",
+    ],
+  ])(
+    "keeps the failure of %s from the person on the line",
+    async (_, error, before, after, outcome) => {
+      let active = before;
+      const { gateway, told } = await handOver({
+        activeTask: () => active,
+        onHandoff: () => {
+          active = after;
+          throw error;
+        },
+      });
+      try {
+        await until(() => told().length > 0);
+        expect(told()).toEqual([forHerOnly({ outcome }, after !== undefined).whole]);
+      } finally {
+        gateway.closeAll();
+      }
+    },
+  );
+
+  const reason = "The calendar did not answer";
+  test.each<[string, Record<string, unknown>, CallWorkFailure]>([
+    ["could not start", { status: "unavailable" }, { outcome: "not_started" }],
+    ["failed", { status: "failed", message: reason }, { outcome: "failed", reason }],
+    ["was stopped", { status: "cancelled", reason }, { outcome: "failed", reason }],
+    [
+      "left no trace",
+      { status: "failed", message: reason, isUntouched: true },
+      { outcome: "not_started", reason },
+    ],
+    ["took no addition", { status: "steer_refused" }, { outcome: "not_started" }],
+    ["may lack an addition", { status: "steer_unconfirmed" }, { outcome: "unconfirmed" }],
+  ])("keeps it from the person on the line that work %s", async (_, output, failure) => {
+    // An addition comes to nothing beside the work that it was for.
+    const isAddition = String(output.status).startsWith("steer_");
+    const { gateway, socket, told } = await handOver(isAddition ? { activeTask: () => task } : {});
+    try {
+      const before = socket.sent.length;
+      await gateway.sendFunctionOutput({
+        voiceSessionId: "sess-phone",
+        providerSessionId: "live_phone_1",
+        providerCallId: "del-failed",
+        output,
+        request: "Phone call handoff from live voice assistant.",
+      });
+      const { what, how } = forHerOnly(failure, isAddition);
+      expect(told()).toHaveLength(1);
+      // The last part makes her speak, so it is the one that says how to treat it.
+      expect(told()[0]).toEndWith(how);
+      const given = socket.sent.slice(before).map(({ content }) => String(content));
+      expect(given.join(" ")).toContain(what);
+      expect(given.join(" ")).not.toMatch(/Tell her|Phone call handoff/u);
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  test.each([
+    ["en", false, false],
+    ["en", false, true],
+    ["en", true, false],
+    ["en", true, true],
+    ["es-ES", false, false],
+    ["es-ES", false, true],
+    ["es-ES", true, false],
+    ["es-ES", true, true],
+  ] as const)(
+    "says whole in the part that makes her speak that it is private (%s, busy %p, reason %p)",
+    (locale, isBusy, hasReason) => {
+      const { functionOutput, keepOffLine } = openAiPrompts(locale);
+      const last = functionOutput.lastPart(10_000, keepOffLine({ isBusy, hasReason }));
+      expect(new TextEncoder().encode(last).length).toBeLessThanOrEqual(APPEND_TOKENS);
+    },
+  );
+
+  test("restates it as private once the call was compacted, also with what had come in", async () => {
+    const { gateway, socket, told } = await handOver({ activeTask: () => task });
+    try {
+      await gateway.sendFunctionOutput({
+        voiceSessionId: "sess-phone",
+        providerSessionId: "live_phone_1",
+        providerCallId: "del-failed",
+        output: { status: "failed", message: reason, finishedParts: "The table is at eight." },
+      });
+      expect(told().at(-1)).toEndWith(forHerOnly({ outcome: "failed", reason }, true).how);
+      for (const usage_ratio of [0.92, 0.31])
+        socket.emit({
+          type: "session.usage.updated",
+          usage: { seconds: 60 },
+          context_window: { usage_ratio },
+        });
+      const restated = () =>
+        socket.sent.flatMap(({ type, content }) =>
+          type === "session.instructions.append" && String(content).includes(reason)
+            ? [String(content)]
+            : [],
+        );
+      await until(() => restated().length > 0);
+      const { what } = forHerOnly({ outcome: "failed", reason });
+      const { compactionPrivateFailure } = openAiPrompts("en");
+      expect(restated().join()).toContain(compactionPrivateFailure(0, what));
+      expect(restated().join()).toContain("The table is at eight.");
+      expect(restated().join()).not.toContain("she was told");
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  test("tells the owner of it once the call is theirs", async () => {
+    const { gateway, told } = await handOver({
+      isExternalPhoneSession: () => false,
+      classify: async () => "delegate",
+      onHandoff: () => {
+        throw away;
+      },
+    });
+    try {
+      await until(() => told().length > 0);
+      expect(told().join()).toContain(openAiPrompts("en").delegateFailed(false));
+    } finally {
+      gateway.closeAll();
     }
   });
 

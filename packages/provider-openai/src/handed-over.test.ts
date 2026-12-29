@@ -1814,26 +1814,29 @@ describe("a wish in words about the screen of the Mac", () => {
     ["on", "visual", NO],
     ["read", "desktop", YES],
     ["read", "visual", NO],
-  ] as const)("goes nowhere else, with Computer Use %s, for %s", async (mode, intent, operates) => {
-    const come = async (lastingWish: Verdict) => {
-      const turns: unknown[] = [];
-      const c = await call(verdict(intent, 0.93), {
-        kept: () => [],
-        desktopMode: () => mode,
-        lastingWish,
-        aboutScreen: { needs_screen: YES, operates_screen: operates },
-        onTurn: ({ role, text, visual }) => void turns.push({ role, text, visual }),
-      });
-      c.saysAtMac(WORDS);
-      c.sheHandsOver();
-      await Bun.sleep(10_000);
-      expect(c.questions.flat()).toContain("lasting_wish");
-      expect(c.calls.filter(({ name }) => name === "delegate_to_operator")).toEqual([]);
-      expect(turns).not.toContainEqual(expect.objectContaining({ visual: false }));
-      return { calls: c.calls, turns, told: c.told() };
-    };
-    expect(await come(verdict("yes", 0.4))).toEqual(await come(NO));
-  });
+  ] as const)(
+    "goes nowhere else, with the computer in mode %s, for %s",
+    async (mode, intent, operates) => {
+      const come = async (lastingWish: Verdict) => {
+        const turns: unknown[] = [];
+        const c = await call(verdict(intent, 0.93), {
+          kept: () => [],
+          desktopMode: () => mode,
+          lastingWish,
+          aboutScreen: { needs_screen: YES, operates_screen: operates },
+          onTurn: ({ role, text, visual }) => void turns.push({ role, text, visual }),
+        });
+        c.saysAtMac(WORDS);
+        c.sheHandsOver();
+        await Bun.sleep(10_000);
+        expect(c.questions.flat()).toContain("lasting_wish");
+        expect(c.calls.filter(({ name }) => name === "delegate_to_operator")).toEqual([]);
+        expect(turns).not.toContainEqual(expect.objectContaining({ visual: false }));
+        return { calls: c.calls, turns, told: c.told() };
+      };
+      expect(await come(verdict("yes", 0.4))).toEqual(await come(NO));
+    },
+  );
 });
 
 describe("words that are judged again as they hang up", () => {

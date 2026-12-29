@@ -237,6 +237,18 @@ describe("phone inbox delivery to a closed app", () => {
     expect(items.slice(-2).map(({ itemId }) => itemId)).toEqual(["finished", "renewal"]);
   });
 
+  test("what is critical stands on top until it is read", () => {
+    const ledger = openLedger();
+    const store = errand(ledger);
+    store.upsertInboxItem(result("wrong", { priority: "critical", updatedAt: inHours(-2) }));
+    store.upsertInboxItem(result("newer", { updatedAt: inHours(-1) }));
+    const order = () => store.getInboxSnapshot().items.map(({ itemId }) => itemId);
+    expect(order()).toEqual(["wrong", "newer"]);
+    store.markInboxItemReviewed("wrong", "read");
+    store.upsertInboxItem(result("newest", { updatedAt: inHours(1) }));
+    expect(order()[0]).toBe("newest");
+  });
+
   test("lists what may stay on the phone, so a replaced or answered entry is taken down", () => {
     const ledger = openLedger();
     const mine = phone(ledger, "Phone");

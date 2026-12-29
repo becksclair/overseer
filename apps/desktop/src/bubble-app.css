@@ -200,7 +200,7 @@ body,
   top: 220px;
 }
 
-/* Compact corner bar while Mac Computer Use is confirmed on: keeps the window bounds clear of
+/* Compact corner bar while the assistant uses this computer: keeps the window bounds clear of
    centered macOS sheets and modals while preserving the orb, status, and all accessible actions. */
 :root[data-layout="compact"],
 :root[data-layout="compact"] body,

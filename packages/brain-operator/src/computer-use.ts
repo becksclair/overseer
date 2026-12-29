@@ -84,7 +84,7 @@ const matchedListingNote =
   " The marked folder listing shows the current window title as its sole file’s name. If asked for the listing and the visible content, answer now with that name, folder and the requested details. Neither requires relisting. Do not infer the window’s file path or skip a requested reopen.";
 
 const unsupportedNote =
-  "The Mac reported an input unsupported in that context. Scope the refusal to that attempt. Do not infer missing permissions, an app-wide limitation or success.";
+  "The computer reported an input unsupported in that context. Scope the refusal to that attempt. Do not infer missing permissions, an app-wide limitation or success.";
 
 const verifiedChangeNote =
   "\nA verified file operation was performed by this request. A later listing does not mean the file was already there. Report the verified change without inferring other outcomes.";
@@ -98,7 +98,7 @@ type WindowFailure = "permission" | "unavailable";
 function windowNote(failure: WindowFailure) {
   const reason =
     failure === "permission"
-      ? "The Mac refused an earlier window step. It reported a required permission for that step only. Do not guess which permission."
+      ? "The computer refused an earlier window step. It reported a required permission for that step only. Do not guess which permission."
       : "A missing view alone does not establish a permission problem or an access denial. Report either only if explicitly returned for that step.";
   return (
     reason +
@@ -2271,7 +2271,7 @@ class StepHistory {
     if (refusedDrag)
       return (
         change +
-        "\nThe Mac refused another drag in this window. Before trying different coordinates, check for an obstruction, including a dialog in another window. If still blocked, report the refusal and only causes you can verify."
+        "\nThe computer refused another drag in this window. Before trying different coordinates, check for an obstruction, including a dialog in another window. If still blocked, report the refusal and only causes you can verify."
       );
     // Not for a whole display, which has no elements to act on.
     const readOnlyView =
@@ -2517,7 +2517,7 @@ class StepHistory {
     if (emptyListing || repeatedPage) {
       const fact = emptyListing
         ? "A complete folder listing returned no visible entries. An empty destination is fine."
-        : "The Mac returned a page you already checked. An empty continuation, a name search, an incomplete listing or an unchecked subfolder does not establish absence.";
+        : "The computer returned a page you already checked. An empty continuation, a name search, an incomplete listing or an unchecked subfolder does not establish absence.";
       return notice(
         fact +
           " If a complete check rules out a required item at the requested location, answer now with [observed] and report what is missing there. Repeat a lookup only if you expect new evidence or the owner asked you to check again.",

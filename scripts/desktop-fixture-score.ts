@@ -1,5 +1,5 @@
 /**
- * Independent read-only scorer for the disposable Mac desktop Computer Use fixture.
+ * Independent read-only scorer for the disposable Mac desktop fixture.
  * Inspects final filesystem contents/identities, Excalidraw JSON geometry, PNG raster structure,
  * confirmed editable reopen transitions, side effects, and in-flight Stop criteria. Never mutates
  * the fixture.

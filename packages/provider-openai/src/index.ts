@@ -118,6 +118,7 @@ import {
   openAiPrompts,
   openWorkText,
   type DesktopHostLabelInput,
+  type CallWorkFailure,
   type OpenAiLivePrompts,
   type OpenWorkLine,
   type OpenWorkState,
@@ -138,7 +139,7 @@ export { createCodeEar, writtenCodes } from "./code-ear.ts";
 export { createPassphraseSpeller } from "./passphrase-speller.ts";
 export { withMarkedCodes, withSpokenCodes };
 export { partsOf, sentencesOf };
-export type { HeardState, LookKind, NoteToHer, StoredAnswer };
+export type { CallWorkFailure, HeardState, LookKind, NoteToHer, StoredAnswer };
 export { LiveCreditsExhausted, LiveSessionRateLimit, liveSessionRefusal, isOutOfCredits };
 export {
   evaluateForkEligibility,
@@ -593,7 +594,6 @@ export type DesktopRouteReason =
   | "stop"
   | "uncertain"
   | "missing_handoff"
-  | "disabled"
   | "stale"
   | "no_transcript"
   | "ordinary"
@@ -660,7 +660,7 @@ export const DEFAULT_TIMING = {
   /** The same, once the voice model has already raised a delegation for the turn. */
   delegatedTurnGapMs: 900,
   /**
-   * With Computer Use on, a request that was handed off ends after `delegatedTurnGapMs` without a
+   * With the computer in use, a request that was handed off ends after `delegatedTurnGapMs` without a
    * microphone edge, this long without new words and `handoffSettleMs` after the handoff. The
    * provider sends words about once a second, so the last ones can be that far behind.
    */
@@ -759,8 +759,15 @@ export type LiveGatewayOptions = {
   }) => void | Promise<void>;
   /** Exclusive tool-free visual inspection route for armed or deictic screen turns. */
   onVisualQuestion?: (question: VisualQuestion) => void | Promise<void>;
-  /** Only the foreground Brain on a local Mac call can opt in. */
+  /**
+   * Whether the call is on the computer of the daemon, on the Brain. `on` while it is in use for the
+   * caller, and `read` before and after.
+   */
   desktopMode?: (voiceSessionId: string, providerSessionId: string) => DesktopMode | undefined;
+  /** The caller asked for something there. False if the call has no such computer now. */
+  engageDesktop?: (call: SessionIds) => boolean;
+  /** The caller talks about something else, and nothing is being done there. */
+  releaseDesktop?: (call: SessionIds) => void;
   /**
    * The caller starts to speak. Live does not always announce her voice, so the first words of each
    * turn count too.
@@ -769,7 +776,7 @@ export type LiveGatewayOptions = {
   /** A local command claims its turn synchronously, then waits for a native receipt. */
   onPhoneSceneCommand?: (event: SessionIds & { text: string }) => Promise<string> | undefined;
   onDesktopSpeech?: (event: SessionIds & { phase: DesktopPhase; turnId?: string }) => void;
-  /** A finished turn with Computer Use on is about to be judged, and no Mac request is open. */
+  /** A finished turn with the computer in use is about to be judged, and no Mac request is open. */
   onDesktopJudging?: (event: SessionIds & { turnId: string }) => void;
   /** Private diagnostic classification only. No session identifiers or content. */
   onDesktopRoute?: (reason: DesktopRouteReason) => void;
@@ -1329,7 +1336,7 @@ type VisualTurnState = {
   question?: string;
   /** Where those words ended on the session clock. */
   askedUntilMs?: number;
-  /** What led to a look at the computer screen without Computer Use. */
+  /** What led to a look at a screen that was shared. */
   asked?: DialogueTurn;
   /** The judge reads whether she has answered that herself, before it is told what was seen. */
   settling?: "judged" | "open" | "answered";
@@ -1533,6 +1540,7 @@ type BackgroundPart = {
   isCurrent?: () => boolean;
   sources: Sources;
   onSent?: () => void;
+  onPlaced?: ((atMs: number) => void) | undefined;
 };
 
 /**
@@ -1627,7 +1635,13 @@ type ActiveCall = {
   /** What Live has not answered yet, by the name of the append. */
   unansweredAppends: Map<
     string,
-    { sentAt: number; again?: GivenAgain; part?: InstructionPart; isOverdue?: true }
+    {
+      sentAt: number;
+      again?: GivenAgain;
+      part?: InstructionPart;
+      isOverdue?: true;
+      onPlaced?: (atMs: number) => void;
+    }
   >;
   /** Refused, and waiting for what was ahead to be through. */
   toGiveAgain: GivenAgain[];
@@ -1909,7 +1923,7 @@ type ActiveCall = {
   pendingCameraSync?: "on" | "off";
   /** Deferred screen-only live video on/off sync to deliver silently on `session.resumed`. */
   pendingScreenVideoSync?: "on" | "off";
-  /** Authoritative live Camera / Computer Use state grounding. */
+  /** Authoritative live grounding of the camera and the computer. */
   capabilitiesTracked?: boolean;
   lastCapabilitiesNote?: string;
   pendingCapabilities?: { force: boolean };
@@ -2249,14 +2263,17 @@ const isPerhapsTold = (answer: UnheardAnswer) => isProbablyTold(answer) || isDou
 
 /**
  * Whether it is hers to say as they leave. A result waits in the app, so a goodbye is no reason to
- * read it out. That leaves what stands still until they know of it: a card that waits for their tap,
- * and a question of theirs that nothing else brings back, if it surely was one. To hear of these
- * twice costs them less than never to hear of them. So one that she has perhaps told counts as well
+ * read it out. That leaves what they would leave with a wrong idea of, because she had said it wrong,
+ * and what stands still until they know of it: a card that waits for their tap, and a question of
+ * theirs that nothing else brings back, if it surely was one. To hear of these twice costs them less
+ * than never to hear of them. So one that she has perhaps told counts as well
  * if they would miss it, unless she did so after it had been brought up. One that she then passed
  * over counts, except word that something was done.
  */
 const mayBeLast = (answer: UnheardAnswer) =>
-  (answer.needsTap || (answer.isAsked && !answer.isUnsure)) &&
+  (answer.needsTap === true ||
+    answer.corrects !== undefined ||
+    (answer.isAsked && !answer.isUnsure)) &&
   !answer.isForHer &&
   !answer.wasLast &&
   answer.sources !== "kept-out" &&
@@ -2373,6 +2390,16 @@ function failureOf(output: Record<string, unknown>, locale: VoiceLocale, request
     isUntouched: output.isUntouched === true,
     isLasting: output.isLasting === true,
   });
+}
+
+/** The same for a call with somebody else, with all else that can come to nothing behind it. */
+function callFailureOf(output: Record<string, unknown>): CallWorkFailure | undefined {
+  const { status } = output;
+  if (status === "unavailable" || status === "steer_refused") return { outcome: "not_started" };
+  if (failedAddition(status)) return { outcome: "unconfirmed" };
+  const reason = trimmed(output.message ?? output.reason);
+  if (status === "failed" || (status === "cancelled" && reason))
+    return { outcome: output.isUntouched === true ? "not_started" : "failed", reason };
 }
 
 /** How many results one judgement takes. Each adds two questions to it. */
@@ -4210,11 +4237,11 @@ export class OpenAiLiveGateway {
         }
       }
     } else if (event.type === "session.instructions.appended") {
-      this.appendTaken(call, event.client_event_id);
+      this.appendTaken(call, event.client_event_id, event.start_ms);
     } else if (event.type === "session.thinking.appended") {
       call.unheard.confirmed(event.client_event_id);
       this.updateGiven(call, event.client_event_id);
-      this.appendTaken(call, event.client_event_id);
+      this.appendTaken(call, event.client_event_id, event.start_ms);
     } else if (event.type === "session.commentary.appended") {
       if (call.heldAgain && event.client_event_id === call.heldAgain.noteId)
         call.heldAgain.since = Date.now();
@@ -4229,7 +4256,7 @@ export class OpenAiLiveGateway {
         if (call.lastUserTurn) this.noteResultsOverSpeech(call, call.lastUserTurn, placed);
         this.awaitSilence(call);
       }
-      this.appendTaken(call, event.client_event_id);
+      this.appendTaken(call, event.client_event_id, event.start_ms);
     } else if (event.type === "session.started") {
       if (typeof event.session?.speech_eagerness === "string")
         this.diagnose(call, "session.started", {
@@ -4342,9 +4369,13 @@ export class OpenAiLiveGateway {
                     }
                   : undefined,
               ),
-        ...results.flatMap(({ text, isPartial, isUnheard, whole }, index) => {
+        ...results.flatMap(({ text, isPartial, isPrivate, isUnheard, whole }, index) => {
           const marker = isPartial ? `${prompts.partialResultMarker} ` : "";
           const all = () => worded(`${marker}${cut(text, resultRoom)}`);
+          if (isPrivate)
+            return this.isExternalPhone(call)
+              ? prompts.compactionPrivateFailure(index, all())
+              : prompts.compactionResultUnheard(index, all());
           if (!isUnheard) return prompts.compactionResultTold(index, all());
           if (!whole) return prompts.compactionResultUnheard(index, all());
           // Shows some of every part, so that none is missing without a word.
@@ -4464,7 +4495,7 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * The camera takes spoken questions about what is visible, so Computer Use waits until it is
+   * The camera takes spoken questions about what is visible, so the computer waits until it is
    * off. A Mac request that was already open keeps its route until its result is out.
    */
   private desktopMode(call: ActiveCall): DesktopMode | undefined {
@@ -4581,7 +4612,7 @@ export class OpenAiLiveGateway {
     call.pendingScreenVideoSync = undefined;
   }
 
-  /** Words begun under Computer Use go to a camera that came on before they were acted on. */
+  /** Words begun for the computer go to a camera that came on before they were acted on. */
   private giveToCamera(call: ActiveCall, turn: DialogueTurn | OpenTurn): boolean {
     const speech = turn.desktopSpeech;
     if (!speech || !this.cameraOn(call) || call.desktopWork) return false;
@@ -5454,6 +5485,7 @@ export class OpenAiLiveGateway {
         note.add(appendId(as, call.appends));
       }
       Object.assign(answer, { note, isNoted: true });
+      this.onceGiven(call, whole.onGiven);
       sent.push(answer);
       if (corrects) corrects.isQuoted = true;
     }
@@ -5955,7 +5987,7 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * With Computer Use on, words can be dictated. A request for what Analysis Mode kept is judged
+   * With the computer in use, words can be dictated. A request for what Analysis Mode kept is judged
    * before anybody else reads it.
    */
   private isToHer({ recallEligible, recall, desktopSpeech }: OpenTurn): boolean {
@@ -7231,7 +7263,7 @@ export class OpenAiLiveGateway {
     const hidden = hiddenReply(turn);
     const { startMs: hiddenMs = -1 } = hidden ?? {};
     const next = heard.findIndex(({ startMs }) => startMs !== undefined && startMs > hiddenMs);
-    // With full Computer Use the judge is given the question itself.
+    // With the computer in use the judge is given the question itself.
     if (hidden && desktop?.mode !== "on")
       dialogue.splice(next < 0 ? -1 : next, 0, { role: "assistant", text: HIDDEN_QUESTION });
     const prior = desktop?.mode === "on" && this.desktopReferences(call);
@@ -7358,8 +7390,8 @@ export class OpenAiLiveGateway {
       } finally {
         await earlier;
         const choice = answer?.choice;
-        // The classifier reports its own failure as unsure, without an answer. With Computer Use
-        // only able to look, it reports its own "unsure" as a possible screen request.
+        // The classifier reports its own failure as unsure, without an answer. With the
+        // computer not in use, it reports its own "unsure" as a possible screen request.
         if (isPlaced(turn)) verdict &&= this.placedIntent(call, turn, heard, verdict);
         else if (!verdict || (verdict === "unsure" && choice === undefined))
           turn.unsettled = "failed";
@@ -8044,7 +8076,7 @@ export class OpenAiLiveGateway {
     );
   }
 
-  /** Without Computer Use, work on the Mac is ordinary work. */
+  /** With the camera on, work on the computer is ordinary work. */
   private judgedForCamera(
     call: ActiveCall,
     turn: DialogueTurn,
@@ -8269,7 +8301,8 @@ export class OpenAiLiveGateway {
         ...(stale && { stale }),
       });
       const [wait, ...later] = retryMs;
-      // Speech with Computer Use on is recorded only once settled, so a late answer would be out of order.
+      // Speech with the computer in use is recorded only once settled, so a late answer would be
+      // out of order.
       if (verdict !== "failed" || stale || wait === undefined || turn.desktopSpeech) return;
       const again = async () => {
         clearTimeout(timer);
@@ -9332,10 +9365,6 @@ export class OpenAiLiveGateway {
         return reply("stop", announce ? note : undefined);
       }
       const effect = action || intent === "resume";
-      if (effect && speech.mode !== "on") {
-        this.endDesktopSpeech(call, "cancel");
-        return reply("disabled", openAiPrompts(call.locale).desktopDisabled);
-      }
       // Recheck the grant and receipt at dispatch. Finished work cannot resume.
       const priorChange =
         intent === "desktop_correction" && desktopContext
@@ -9426,6 +9455,8 @@ export class OpenAiLiveGateway {
         if (!call.standby && !call.desktopSpeech)
           this.append(call, "thinking", undefined, note, []);
       } else this.endDesktopSpeech(call, "resume");
+      if (speech.mode === "on" && !call.desktopWork && !call.desktopSpeech)
+        this.opts.releaseDesktop?.(call);
       this.desktopRoute("ordinary", call, turn);
     }
     if (intent === "visual") {
@@ -9497,10 +9528,13 @@ export class OpenAiLiveGateway {
     call.claimed.add(turn);
     this.recordAnswers(call, turn);
     const turnId = turn.desktopSpeech?.turnId ?? crypto.randomUUID();
-    const desktopMode = turn.desktopSpeech?.mode;
+    const speech = turn.desktopSpeech;
+    // A question or a request about the computer is all it takes to use it.
+    if (speech?.mode === "read" && this.opts.engageDesktop?.(call)) speech.mode = "on";
+    const desktopMode = speech?.mode;
     const recentAction =
-      route === "desktop" && desktopMode === "on" && turn.assistantAsked && turn.desktopSpeech
-        ? this.recentDesktopAction(call, turn.desktopSpeech)
+      route === "desktop" && desktopMode === "on" && turn.assistantAsked && speech
+        ? this.recentDesktopAction(call, speech)
         : undefined;
     const delegationIds = new Set<string>();
     if (delegationId) delegationIds.add(delegationId);
@@ -10322,6 +10356,8 @@ export class OpenAiLiveGateway {
     isCurrent?: () => boolean;
     /** Fired after the final queued part actually reaches the socket. */
     onSent?: () => void;
+    /** Learns where Live put that part on the clock of the call. That of a day is told to nobody. */
+    onPlaced?: (atMs: number) => void;
     /** Fired after an earlier part does, so its sender knows that the rest may never follow. */
     onPartial?: () => void;
     voiceSessionId: string;
@@ -10395,6 +10431,7 @@ export class OpenAiLiveGateway {
         ...(!isTrusted && { isPrivate: true }),
         sources,
         onSent: index === parts.length - 1 ? input.onSent : input.onPartial,
+        ...(index === parts.length - 1 && { onPlaced: input.onPlaced }),
       });
     }
     this.flushBackground(call);
@@ -10489,7 +10526,7 @@ export class OpenAiLiveGateway {
       );
       if (!isSent && !isStale) return;
       call.background.shift();
-      if (isSent && typeof next === "object") next.onSent?.();
+      if (isSent && typeof next === "object") this.backgroundSent(call, next);
     }
   }
 
@@ -10531,8 +10568,13 @@ export class OpenAiLiveGateway {
       );
       if (!isSent && !isStale) return false;
       call.background.splice(index, 1);
-      if (isSent) next.onSent?.();
+      if (isSent) this.backgroundSent(call, next);
     }
+  }
+
+  private backgroundSent(call: ActiveCall, { onSent, onPlaced }: BackgroundPart): void {
+    this.oncePlaced(call, onPlaced);
+    onSent?.();
   }
 
   /** True while a phone_call session is external/locked (false once verified as owner_unlocked). */
@@ -10757,6 +10799,14 @@ export class OpenAiLiveGateway {
         const failed = failedAddition(error.status);
         if (failed && call.work)
           call.work.folded = call.work.folded.filter((id) => id !== providerCallId);
+        const failure = this.isExternalPhone(call) && callFailureOf({ status: error.status });
+        if (failure)
+          return this.tell(
+            call,
+            providerCallId,
+            this.privateFailure(call, failure).text,
+            "commentary",
+          );
         return this.tell(
           call,
           providerCallId,
@@ -10787,6 +10837,14 @@ export class OpenAiLiveGateway {
         call.work.folded = call.work.folded.filter((id) => id !== providerCallId);
         call.work.took.delete(words);
       }
+      const kind = delegationId ? "conclude" : "commentary";
+      if (this.isExternalPhone(call))
+        return this.tell(
+          call,
+          delegationId,
+          this.privateFailure(call, { outcome: "not_started" }).text,
+          kind,
+        );
       const { delegateFailed, delegateHeldByApproval, steerFailed } = prompts;
       let text = steerFailed;
       if (isRequest)
@@ -10794,7 +10852,6 @@ export class OpenAiLiveGateway {
           error instanceof HeldByApproval
             ? delegateHeldByApproval(error.isElsewhere)
             : delegateFailed(error instanceof HeldByWork);
-      const kind = delegationId ? "conclude" : "commentary";
       // With what goes on at hand, she takes none of it for what came to nothing.
       const note: HeldNote = { text, about: source, saysState: isRequest };
       this.tell(call, delegationId, note, kind, undefined, undefined, true);
@@ -11378,14 +11435,6 @@ export class OpenAiLiveGateway {
     return true;
   }
 
-  /** Re-assert live Camera / Computer Use capabilities after a Computer Use toggle. */
-  noteDesktopMode(voiceSessionId: string): boolean {
-    const call = this.calls.get(voiceSessionId);
-    if (!call || call.closed) return false;
-    call.capabilitiesTracked = true;
-    return this.syncCapabilities(call);
-  }
-
   private capabilitiesNote(call: ActiveCall): string {
     const prompts = openAiPrompts(call.locale);
     const capabilityParts = prompts.capabilitiesParts;
@@ -11397,7 +11446,6 @@ export class OpenAiLiveGateway {
       (this.opts.videoTransmitting
         ? this.videoTransmitting(call)
         : call.screenVideo === "on" || call.pendingScreenVideoSync === "on");
-    const desktopMode = this.grantedMode(call);
     const parts = [
       cameraOn
         ? capabilityParts.cameraOn
@@ -11407,13 +11455,7 @@ export class OpenAiLiveGateway {
             : "Live screen sharing is ON (you see her shared screen video directly in real time; camera is OFF)."
           : capabilityParts.cameraOff,
     ];
-    if (desktopMode === "on") {
-      parts.push(capabilityParts.computerUseOn);
-    } else if (desktopMode === "read") {
-      parts.push(capabilityParts.computerUseRead);
-    } else if (!call.mobile) {
-      parts.push(capabilityParts.computerUseOff);
-    }
+    if (this.grantedMode(call)) parts.push(capabilityParts.computer);
     return `${prompts.capabilitiesPrefix} ${parts.join(" ")} ${capabilityParts.neverGuess}`;
   }
 
@@ -12896,6 +12938,17 @@ export class OpenAiLiveGateway {
     if (sent) sent.again = { send };
   }
 
+  /** Learns where Live puts what she was just sent on the clock of the call. */
+  private oncePlaced(call: ActiveCall, onPlaced?: (atMs: number) => void): void {
+    const sent = call.unansweredAppends.get(call.lastAppend ?? "");
+    if (sent && onPlaced) sent.onPlaced = onPlaced;
+  }
+
+  private onceGiven(call: ActiveCall, onGiven: UnheardAnswer["onGiven"]): void {
+    onGiven?.();
+    this.oncePlaced(call, onGiven);
+  }
+
   /** A silent note that nobody else follows, for as long as it holds. */
   private giveNote(call: ActiveCall, note: string, holds: () => boolean = () => true): void {
     if (!this.append(call, "thinking", undefined, note, [])) return;
@@ -12909,11 +12962,12 @@ export class OpenAiLiveGateway {
     return call.standby === true || Date.now() - sentAt < this.timing.appendAnswerMs;
   }
 
-  private appendTaken(call: ActiveCall, id: unknown): void {
+  private appendTaken(call: ActiveCall, id: unknown, atMs?: unknown): void {
     const sent = typeof id === "string" ? call.unansweredAppends.get(id) : undefined;
     if (!sent) return;
     call.unansweredAppends.delete(id as string);
     sent.part?.onTaken?.();
+    if (typeof atMs === "number" && Number.isFinite(atMs)) sent.onPlaced?.(atMs);
     this.giveNext(call);
   }
 
@@ -13074,6 +13128,18 @@ export class OpenAiLiveGateway {
     if (!turn || this.isForgotten(call, turn)) return text;
     const { heldWords, cutShort } = openAiPrompts(call.locale);
     return `${heldWords(clip(turn.retry?.of.request ?? turn.text, 250, cutShort))} ${text}`;
+  }
+
+  /**
+   * What she is given on a call with somebody else when work behind it came to nothing. All other
+   * wording for that is for the owner, and she would tell it to whoever is on the line.
+   */
+  private privateFailure(call: ActiveCall, failure: CallWorkFailure) {
+    const { callWorkFailed, keepOffLine } = openAiPrompts(call.locale);
+    const isBusy = this.opts.activeTask?.(call.voiceSessionId) !== undefined;
+    const what = callWorkFailed(failure);
+    const howToTreatIt = keepOffLine({ isBusy, hasReason: !!failure.reason });
+    return { what, howToTreatIt, text: `${what} ${howToTreatIt}` };
   }
 
   /** Close a held-back delegation with `note`, now or once the sideband is back. */
@@ -13284,6 +13350,8 @@ export class OpenAiLiveGateway {
     onHeard?: (states: readonly HeardState[]) => void;
     /** Learns that they have heard all of it or want no word of it, also once the call has ended. */
     onTold?: () => void;
+    /** As for an `UnheardAnswer`. Not called while it is kept back since they have said goodbye. */
+    onGiven?: (atMs?: number) => void;
   }): Promise<"held_back" | "dropped" | void> {
     const call = this.reportedCall(input);
     const resets = this.resets.get(call.voiceSessionId);
@@ -13312,13 +13380,16 @@ export class OpenAiLiveGateway {
     const addedAfter =
       output.status === "partial" ? [...added, ...wordsInList(output.pendingAdditions)] : [];
     const finishedParts = trimmed(output.finishedParts);
-    const about = wordsOf(output, call, request);
+    const withOthers = this.isExternalPhone(call) ? callFailureOf(output) : undefined;
+    const privately = withOthers && this.privateFailure(call, withOthers);
+    const about = privately?.text ?? wordsOf(output, call, request);
     const reply: UnheardAnswer = {
       about,
       sources,
       request,
       notesToHer,
       outcomeKnownAt,
+      onGiven: input.onGiven,
       ...(addedAfter.length && { addedAfter }),
     };
     reply.requestedIn = turnsOf(call, reply, id);
@@ -13388,11 +13459,13 @@ export class OpenAiLiveGateway {
         onTold: input.onTold,
       };
       call.unheard.sent(last, answer);
+      this.onceGiven(call, answer.onGiven);
     };
     const told = (result: string) => {
       const kept: KeptResult = {
         text: result,
         isPartial: output.status === "partial",
+        isPrivate: privately !== undefined,
         isPending: input.isPending,
       };
       if (answer) {
@@ -13413,6 +13486,11 @@ export class OpenAiLiveGateway {
     };
     const deliverFailure = (failure: string) => {
       const before = finishedParts && outputPrompts.finishedBefore(finishedParts);
+      if (privately) {
+        const what = [privately.what, before].filter(Boolean).join("\n\n");
+        deliverResult(spoken(what), privately.howToTreatIt);
+        return told(what);
+      }
       if (before) deliverResult(spoken(before), spoken(failure));
       else deliverResult(spoken(failure));
       // It is cut there, so the failure goes first.
@@ -13562,9 +13640,12 @@ export class OpenAiLiveGateway {
       }
     } else if (output.status === "unavailable") {
       endWork("not_started");
-      deliver("commentary", named(outputPrompts.unavailable));
-      // By their next words the offer to hold it can be over, or taken.
-      this.followNews(call, named(prompts.notStartedYet));
+      if (privately) deliver("commentary", privately.text);
+      else {
+        deliver("commentary", named(outputPrompts.unavailable));
+        // By their next words the offer to hold it can be over, or taken.
+        this.followNews(call, named(prompts.notStartedYet));
+      }
     } else if (
       output.status === "queued" ||
       output.status === "queued_behind_card" ||
@@ -13597,9 +13678,12 @@ export class OpenAiLiveGateway {
       if (input.goesOnAs) this.goOnAs(call, id, input.goesOnAs());
       // Retire only the unsuccessful addition. The operator's original task can still finish.
       if (call.work) call.work.folded = call.work.folded.filter((item) => item !== id);
-      const failure = named(prompts.acknowledged[output.status]);
-      deliver("commentary", failure);
-      this.followNews(call, failure);
+      if (privately) deliver("commentary", privately.text);
+      else {
+        const failure = named(prompts.acknowledged[output.status]);
+        deliver("commentary", failure);
+        this.followNews(call, failure);
+      }
     } else if (output.status === "partial") {
       const sent = added.flatMap((words) => requestsIn(spoken(words), REQUEST_CHARS));
       deliverResult(outputPrompts.partial(spoken(summary), sent));

@@ -10,6 +10,7 @@ import { constants, type Dirent } from "node:fs";
 import { type FileHandle, lstat, open, readdir, readlink, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { SHARED_FACE_FILE } from "./paired-owner-profile.ts";
 import { linuxLedgerPaths, macLedgerPaths } from "./project-directory.ts";
 
 /** Why something was not done, in words a worker can act on. */
@@ -143,6 +144,7 @@ const BESIDE_LEDGER = [
   "1password-sa.token",
   "phone-line-passphrase.key",
   "phone-line-passphrase.enc",
+  SHARED_FACE_FILE,
   "plugin-state",
   "diagnostics",
 ];

@@ -1,6 +1,6 @@
 /**
  * Disposable Mac guest fixture setup, reversible cleanup, and independent scoring CLI
- * for Joe's Computer Use voice evaluation.
+ * for Joe's desktop voice evaluation.
  *
  * Usage:
  *   bun run scripts/desktop-fixture.ts setup --root <abs-dir> [--excalidraw-url <url>]

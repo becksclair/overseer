@@ -35,8 +35,8 @@ export function saveJobItem(
       status?: JobStatus | undefined;
       /** A chat message with its own destination and a public title. */
       message?: { sequence: number };
-      /** Only a high one alerts a device. */
-      priority?: "high" | "normal";
+      /** Only from high on it alerts a device. A critical one stays on top until it is read. */
+      priority?: "critical" | "high" | "normal";
     },
 ): PhoneInboxItem {
   const itemId = crypto.randomUUID();
