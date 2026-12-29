@@ -683,6 +683,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     "Eso no ha llegado al trabajo en curso y no se ha iniciado nada nuevo. Díselo en pocas palabras y que puede volver a pedirlo cuando acabe.",
   delegateFailed: (isBusy) =>
     `Esto se ha tomado por una petición nueva y no se ha iniciado nada para ello${isBusy ? ", porque aún había otro trabajo en marcha" : ". No consta el motivo"}. No queda guardado ni se intentará más tarde.`,
+  callHandoffFailed: (isBusy) =>
+    `No se ha hecho nada con lo que acabas de pasar${isBusy ? ", y aún hay otro trabajo de esta llamada en marcha" : ""}. Esto es solo para ti: no se lo menciones a quien está al teléfono, que no sabe nada del trabajo que hay detrás de la llamada. Sigue con la llamada y no des por hecho nada que dependiera de ello. ${isBusy ? "Si están esperando algo, pide solo un momento" : "Si te lo están esperando, di solo que ahora mismo no puedes hacerlo"}. Si la llamada aún lo necesita, puedes volver a pasarlo un poco más tarde.`,
   notStartedYet: "De momento no se ha iniciado nada para esto.",
   delegateHeldByApproval: (isElsewhere) =>
     `Esa petición no se ha podido iniciar, porque un trabajo anterior espera su aprobación en una tarjeta. ${isElsewhere ? "Por un secreto, la tarjeta solo se abre en el dispositivo desde el que lo pidió, no en este" : "La tarjeta está también en la conversación del dispositivo que está usando"}. Díselo en pocas palabras y que puede volver a pedirlo cuando la haya respondido.`,

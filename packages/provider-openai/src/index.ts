@@ -10688,16 +10688,18 @@ export class OpenAiLiveGateway {
         call.work.folded = call.work.folded.filter((id) => id !== providerCallId);
         call.work.took.delete(words);
       }
-      const { delegateFailed, delegateHeldByApproval, steerFailed } = prompts;
+      const { callHandoffFailed, delegateFailed, delegateHeldByApproval, steerFailed } = prompts;
+      const isWithOthers = this.isExternalPhone(call);
       let text = steerFailed;
-      if (isRequest)
+      if (isWithOthers) text = callHandoffFailed(!isRequest || error instanceof HeldByWork);
+      else if (isRequest)
         text =
           error instanceof HeldByApproval
             ? delegateHeldByApproval(error.isElsewhere)
             : delegateFailed(error instanceof HeldByWork);
       const kind = delegationId ? "conclude" : "commentary";
       // With what goes on at hand, she takes none of it for what came to nothing.
-      const note: HeldNote = { text, about: source, saysState: isRequest };
+      const note: HeldNote = { text, about: source, saysState: isRequest && !isWithOthers };
       this.tell(call, delegationId, note, kind, undefined, undefined, true);
     }
   }

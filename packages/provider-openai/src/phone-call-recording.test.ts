@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import {
+  HeldByWork,
   openAiPrompts,
   OpenAiLiveGateway,
   phoneHandoffDialogue,
@@ -54,6 +55,8 @@ type TestCallOptions = {
   classify?: GatewayOptions["classify"];
   judgeRegister?: GatewayOptions["judgeRegister"];
   judgeBackground?: GatewayOptions["judgeBackground"];
+  /** Every handoff fails with this. */
+  handoffError?: Error;
 };
 
 async function setupCall(options: TestCallOptions = {}) {
@@ -95,6 +98,7 @@ async function setupCall(options: TestCallOptions = {}) {
     },
     onFunctionCall: (call) => {
       functionCalls.push(call);
+      if (options.handoffError) throw options.handoffError;
     },
     onRecording: (recording) => {
       recordings.push(recording);
@@ -908,6 +912,43 @@ describe("direct phone-call function events", () => {
       ctx.gateway.closeAll();
     }
   });
+
+  test.each([
+    ["a new handoff", undefined, new Error("The Brain is away"), false],
+    ["a new handoff while other work holds the Brain", undefined, new HeldByWork("Busy"), true],
+    ["an addition to running work", "Save the table", new Error("The Brain is away"), true],
+  ] as const)(
+    "keeps the failure of %s from the person on the line",
+    async (_, task, handoffError, isBusy) => {
+      const ctx = await setupCall({
+        sessionChannel: "phone_call",
+        isPhoneAuthLocked: () => false,
+        activeTask: () => task,
+        handoffError,
+      });
+      try {
+        ctx.socket.emit({
+          type: "session.input_transcript.delta",
+          event_id: "ev-failed-1",
+          delta: "Perfetto, segnato. Arrivederci!",
+        });
+        ctx.socket.emit({
+          type: "session.delegation.created",
+          event_id: "ev-failed-2",
+          delegation: { id: "del-failed" },
+        });
+        const told = () =>
+          ctx.socket.sent.filter(({ delegation_id }) => delegation_id === "del-failed");
+        await until(() => told().length > 0);
+
+        const { callHandoffFailed } = openAiPrompts("en");
+        expect(told()).toHaveLength(1);
+        expect(told()[0]!.content).toBe(callHandoffFailed(isBusy));
+      } finally {
+        ctx.gateway.closeAll();
+      }
+    },
+  );
 
   test("allows locked-out owner_locked phone calls to delegate a fixed dialogue-free end_phone_call hangup", async () => {
     let classifyCalls = 0;
