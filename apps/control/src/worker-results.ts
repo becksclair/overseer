@@ -172,6 +172,8 @@ export type WorkerResult = {
   interim?: Interim;
   /** It was told as interim, and the request has ended without an answer that could hold it. */
   isLeftOut?: true;
+  /** The answer to the request came after it, once something else of the request was done. */
+  isEarlier?: true;
 };
 export type Interim = {
   /** The request itself goes on, or only what it has started. */
@@ -904,10 +906,10 @@ export class WorkerResultStore {
   }
 
   /**
-   * Whether another worker was started for the same request once this one was over, and did settle
-   * its job. What this one did not is then no more than an earlier attempt.
+   * Whether the request went on once this worker was over, and had another job done. That can have been
+   * the same one or not, which only their words say.
    */
-  wasTriedAgain(agentId: string): boolean {
+  wentOnAfter(agentId: string): boolean {
     return !!this.#db()
       .query(
         `WITH run AS (SELECT seq, task_id, finished_at FROM brain_worker_runs WHERE agent_id = ?
@@ -1204,6 +1206,7 @@ const words = {
       return `Overseer's own record, not the worker's: on ${minute(at)} ${how}.${timing}`;
     },
     answered: "Answered: ",
+    earlier: "Older than the answer to its request, which counts where the two differ.",
     notDone: "Not done: ",
     undone: "Still to do: ",
     empty: "Looked and found nothing: ",
@@ -1288,6 +1291,7 @@ const words = {
       return `Registro de Overseer, no del trabajo: el ${minute(at)} ${how}.${timing}`;
     },
     answered: "Resuelto: ",
+    earlier: "Anterior a la respuesta a su petición, que es la que vale si no coinciden.",
     notDone: "Sin hacer: ",
     undone: "Falta: ",
     empty: "Ha buscado y no hay nada: ",
@@ -1349,6 +1353,7 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
   const body = (result.cards ?? []).map(w.card);
   if (!result.isHidden && result.drafts) body.push(...result.drafts.map(w.draft));
   if (result.interim) body.push(w.stillOpen(result.interim));
+  if (result.isEarlier) body.push(w.earlier);
   // What may have gone through says that it was stopped, too.
   const ended =
     outcome === "cancelled" && result.cutOff

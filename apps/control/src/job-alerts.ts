@@ -102,8 +102,10 @@ export type JobWorkers = {
     at: string;
     /** The parent can finish successfully even when this worker failed. */
     failed?: boolean;
-    /** It did not do what it was for, and the job then had another worker do something. */
-    wasTriedAgain?: boolean;
+    /** The job was to do something here and did not. Its answer can fail to say so. */
+    isUndone?: boolean;
+    /** The job went on after this one, which had not done what it was for, and got something done. */
+    wentOn?: boolean;
     /** They are told of it although they called the job off, as something is still open for them. */
     isOwed?: boolean;
     /** When the job itself received this result, if it did. */
@@ -137,6 +139,8 @@ type Part = {
   shown?: string;
   /** The worker's result that it is from. Without one she answered it herself. */
   of?: JobWorkers["finished"][number];
+  /** The worker's result is older than the answer, which can have left it behind. */
+  isEarlier?: boolean;
   /** It is from the records of their rules and reminders, whatever the answer says. */
   saved?: SavedThing;
   /** They have perhaps heard this record. */
@@ -147,6 +151,12 @@ type OneCall = { legs: ReadonlySet<string | undefined>; from: number };
 /** What a job saved. The call can have found that they heard it. */
 type Saved = SavedThing & { isHeard?: true };
 const isAnswer = ({ of, saved }: Part) => !of && !saved;
+/** As they came: what a worker brings after the answer is news to it, which was written without it. */
+const inOrder = (parts: readonly Part[]) => [
+  ...parts.filter(({ isEarlier }) => isEarlier),
+  ...parts.filter(isAnswer),
+  ...parts.filter(({ of, isEarlier }) => of && !isEarlier),
+];
 const isHeardOnCall = ({ said }: JobWorkers["finished"][number]) => said === "yes";
 const textsOf = (turns: readonly Turn[]) => turns.map(({ text }) => text);
 type TurnTimes = Pick<LiveTurn, "beganAt" | "heardFrom">;
@@ -210,6 +220,8 @@ type JobAlertsOptions = {
   leftForCall: (sessionId: string, note: string) => string;
   /** Shows the owner how something is that she told them wrong on a call. */
   toldWrong: (sessionId: string, text: string) => string;
+  /** Shows the owner what was not done before the job went on, beside its answer. */
+  earlierInWork: (sessionId: string, text: string) => string;
   /** Says of something that she was still at that the work on it has ended. */
   nothingMoreComes: (sessionId: string) => string;
   /** Follows what was saved while a card or a look of the job was open, once the work has ended. */
@@ -609,12 +621,15 @@ export class JobAlerts {
       return { standings, judged, asksThem };
     };
 
-    // The answer can only cover what the job had received by then.
+    // The answer can only cover what the job had received by then. That something was not done is
+    // read beside it all the same: the answer can be about what was done, and leave this out.
+    const wasAtHand = ({ toldAt }: JobWorkers["finished"][number]) =>
+      toldAt !== undefined && toldAt <= terminal.createdAt;
     const received = workers.finished.filter(
-      ({ at, toldAt, isOwed }) =>
-        (!isCalledOff || isOwed) &&
-        (!toldAt || toldAt > terminal.createdAt) &&
-        (!toldThrough || at >= toldThrough),
+      (result) =>
+        (!isCalledOff || result.isOwed) &&
+        (result.isUndone || !wasAtHand(result)) &&
+        (!toldThrough || result.at >= toldThrough),
     );
     // The chat shows nothing of what a worker found, so what the call found told is looked at again.
     const ofFound = await readEach(
@@ -646,7 +661,10 @@ export class JobAlerts {
     // One job can hold several answers, and they can have heard one and not the next. What came in
     // since the reply goes first, because they may have read that already.
     const parts: Part[] = [
-      ...later.flatMap((of) => partsOf(of.text).map((text) => ({ text, of }))),
+      ...later.flatMap((of) => {
+        const isEarlier = of.wentOn || wasAtHand(of);
+        return partsOf(of.text).map((text) => ({ text, of, isEarlier }));
+      }),
       ...partsOf(joined([finished, answer])).map((text) => ({ text })),
       ...(forVoice
         ? [{ text: forVoice, shown: this.options.leftForCall(sessionId, forVoice) }]
@@ -773,7 +791,13 @@ export class JobAlerts {
         ...shown
           .filter((part) => wrong.has(part))
           .map((part) => this.options.toldWrong(sessionId, wordsOf(part))),
-        ...shown.filter((part) => !wrong.has(part)).map((part) => part.shown ?? wordsOf(part)),
+        ...shown
+          .filter((part) => !wrong.has(part))
+          .map((part) =>
+            part.isEarlier
+              ? this.options.earlierInWork(sessionId, wordsOf(part))
+              : (part.shown ?? wordsOf(part)),
+          ),
       ]);
     };
     const save = (as?: "normal") => {
@@ -1002,13 +1026,8 @@ export class JobAlerts {
     commandId: string,
   ): Promise<Map<Part, string>> {
     const left = new Map<Part, string>();
-    // What a worker found is news to the answer, which was written without it. An attempt that the
-    // job followed up with another one is older. What was left for the voice is shown whole.
-    const written = [
-      ...parts.filter(({ of }) => of?.wasTriedAgain),
-      ...parts.filter(isAnswer),
-      ...parts.filter(({ of }) => of && !of.wasTriedAgain),
-    ].filter(({ text, shown }) => text && !shown);
+    // What was left for the voice is shown whole.
+    const written = inOrder(parts).filter(({ text, shown }) => text && !shown);
     const lines = written.flatMap((part) => sentencesOf(part.text).map((text) => ({ part, text })));
     // Work that they asked for later can have changed what this job saved.
     const others = this.options
@@ -1062,7 +1081,7 @@ export class JobAlerts {
     commandId: string,
     answeredAt: string,
   ): Promise<ReadonlySet<Part>> {
-    const written = open.filter(({ text }) => text);
+    const written = inOrder(open).filter(({ text }) => text);
     const found = await askWhile(
       () => !this.#isCleared(row),
       () =>

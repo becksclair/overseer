@@ -7411,6 +7411,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     leftForCall: (sessionId, unsaid) =>
       controlPrompts(sessionLocale(sessionId)).leftForCall(unsaid),
     toldWrong: (sessionId, text) => controlPrompts(sessionLocale(sessionId)).toldWrong(text),
+    earlierInWork: (sessionId, text) =>
+      controlPrompts(sessionLocale(sessionId)).earlierInWork(text),
     nothingMoreComes: (sessionId) => controlPrompts(sessionLocale(sessionId)).nothingMoreComes,
     endedSince: (sessionId) => controlPrompts(sessionLocale(sessionId)).endedSince,
     savedNews: (sessionId, saved) => {
@@ -16282,11 +16284,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const end = asked === undefined ? undefined : endOf(asked);
       const toldAt = workers.results.toldAt(result);
       const isAnswered = end?.isCompleted && end.at && toldAt && toldAt <= end.at;
-      // The answer was written with it at hand, and with what came of the next attempt.
-      if (isAnswered && !settlesJob(result) && workers.results.wasTriedAgain(result.handle)) {
-        attempts.add(result.handle);
-        return result;
-      }
       const wasInterim = ambient.results?.some(
         ({ key, isInterim }) => key === result.handle && isInterim,
       );
@@ -16299,7 +16296,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           request:
             end.isCompleted && result.sources === "kept-out" ? undefined : requestOf(end.commandId),
         });
-      return Object.assign({}, result, leftOut.has(id) && { isLeftOut: true as const });
+      const isEarlier =
+        isAnswered && !settlesJob(result) && workers.results.wentOnAfter(result.handle);
+      return Object.assign(
+        {},
+        result,
+        leftOut.has(id) && { isLeftOut: true as const },
+        isEarlier && { isEarlier: true as const },
+      );
     });
     const onTheirWay = new Set<string>();
     for (const owed of owedTasks)

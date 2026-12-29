@@ -680,6 +680,7 @@ function withWorkers(
     workers: () => ({ ...workers }),
     leftForCall: (_sessionId, note) => note,
     toldWrong: (_sessionId, text) => `Put right: ${text}`,
+    earlierInWork: (_sessionId, text) => `Earlier: ${text}`,
     nothingMoreComes: () => "(Nothing more comes.)",
     endedSince: () => WORK_ENDED,
     savedNews: (_sessionId, saved) => {
@@ -1759,10 +1760,17 @@ async function afterCall({
   isWatchedLate?: boolean;
   isRunning?: boolean;
   /**
-   * What a worker brought after the answer, and whether the call found that they heard it. It came
-   * in before anything was said, or after so many turns.
+   * What a worker brought, and whether the call found that they heard it. It came in before anything
+   * was said, or after so many turns, and the answer was written without it, or with it at hand.
    */
-  found?: { text: string; said: SaidOnCall; cameAfter?: number; wasTriedAgain?: boolean }[];
+  found?: {
+    text: string;
+    said: SaidOnCall;
+    cameAfter?: number;
+    isUndone?: boolean;
+    wentOn?: boolean;
+    wasAtHand?: boolean;
+  }[];
   /** After how many turns it was known what came of something that they had approved. */
   knownAfter?: number;
   /** After how many turns the job was done. Without it all was said once it was. */
@@ -1867,8 +1875,9 @@ async function afterCall({
       heardFrom: start + at,
     });
   if (knownAfter !== undefined) about.knownAt = start + knownAfter * 1_000 + 400;
-  const finished = found.map(({ cameAfter = 0, ...one }) => ({
+  const finished = found.map(({ cameAfter = 0, wasAtHand, ...one }) => ({
     ...one,
+    ...(wasAtHand && { toldAt: "2026" }),
     at: new Date(start + cameAfter * 1_000 + 500).toISOString(),
     sources: [],
   }));
@@ -2005,6 +2014,25 @@ describe("what the inbox keeps of a job after the call", () => {
       expect((await after([DRAFT])).items).toMatchObject([{ priority: "normal" }]);
     });
 
+    test("but nothing by an attempt that a later one put right", async () => {
+      const FAILED = "No draft was saved.";
+      const after = async (gone: string[]) => {
+        const { items } = await afterCall({
+          replies: [NORA],
+          turns: [
+            ["assistant", DRAFT],
+            ["user", "Bye"],
+          ],
+          found: [{ text: FAILED, said: "no", cameAfter: 1, isUndone: true, wentOn: true }],
+          gone,
+          wrong: [FAILED],
+          wrongly: DRAFT,
+        });
+        return items.filter(({ summary }) => summary.includes(`Put right: ${FAILED}`)).length;
+      };
+      expect([await after([]), await after([FAILED])]).toEqual([1, 0]);
+    });
+
     test("and she takes it back first if she writes to them herself", async () => {
       const told: EndedWork[] = [];
       const { items } = await afterCall({
@@ -2034,11 +2062,11 @@ describe("what the inbox keeps of a job after the call", () => {
   test("an attempt that did not work only as older than what came of the next one", async () => {
     const failed = "No draft was saved.";
     const saved = "The draft is saved.";
-    const lines = async (wasTriedAgain: boolean) => {
+    const lines = async (wentOn: boolean) => {
       const { items, read } = await afterCall({
         replies: [saved],
         turns: [["user", "Bye"]],
-        found: [{ text: failed, said: "no", wasTriedAgain }],
+        found: [{ text: failed, said: "no", isUndone: true, wentOn }],
         gone: [failed],
       });
       expect(items.find(({ state }) => state === "unread")).toMatchObject({ summary: saved });
@@ -2046,6 +2074,28 @@ describe("what the inbox keeps of a job after the call", () => {
     };
     expect(await lines(true)).toEqual([failed, saved]);
     expect(await lines(false)).toEqual([saved, failed]);
+  });
+
+  // The job knew that one of two things had failed, and its answer speaks only of the other.
+  test("the one of two things that was not done, also if the answer leaves it out", async () => {
+    const failed = "The dinner is not in the calendar: it refused the entry.";
+    const saved = "The draft to Nora is saved.";
+    const after = async (isUndone: boolean, gone: string[] = []) => {
+      const { items, read } = await afterCall({
+        replies: [saved],
+        turns: [["user", "Bye"]],
+        found: [{ text: failed, said: "no", isUndone, wentOn: true, wasAtHand: true }],
+        gone,
+      });
+      return { read, unread: items.filter(({ state }) => state === "unread") };
+    };
+    const { read, unread } = await after(true);
+    expect(read[0]!.lines).toEqual([failed, saved]);
+    expect(unread).toMatchObject([{ summary: `Earlier: ${failed}\n\n${saved}` }]);
+    // It goes only where a later line deals with it.
+    expect((await after(true, [failed])).unread).toMatchObject([{ summary: saved }]);
+    // What a lookup did not find is left to the answer, as before.
+    expect((await after(false)).unread).toMatchObject([{ summary: saved }]);
   });
 
   test("everything, and no other model reads it, if they reset the conversation meanwhile", async () => {

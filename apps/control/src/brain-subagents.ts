@@ -1503,7 +1503,8 @@ export class BrainSubagentCoordinator {
               result.outcome === "failed" ||
               result.undone !== undefined ||
               recorded.some(({ state }) => state !== "done"),
-            wasTriedAgain: !settlesJob(result) && this.results.wasTriedAgain(result.handle),
+            isUndone: result.undone !== undefined,
+            wentOn: !settlesJob(result) && this.results.wentOnAfter(result.handle),
             isOwed: purchases !== undefined,
             toldAt: this.results.toldAt(result),
             said: messages.length && said === "yes" ? "partly" : said,
@@ -1588,7 +1589,7 @@ export class BrainSubagentCoordinator {
       ...(this.results.pendingLookups(record.agentId).length > 0 && {
         lookingAgain: "This lookup is unfinished and resumes by itself, also after the call.",
       }),
-      ...(this.#readsOnly(record.agentId) && { readsOnly: true }),
+      ...((live?.readsOnly ?? this.#readsOnly(record.agentId)) && { readsOnly: true }),
       ...(record.agentType === "plugin" && {
         // In words, because a worker's own text can call a draft "awaiting approval".
         approvalCard: live?.awaitingApproval.size
@@ -1617,8 +1618,8 @@ export class BrainSubagentCoordinator {
 
   /**
    * What a tool call of a request returns on these workers, and on the others of the request that did
-   * not do their job, if the Brain has not heard of it yet: it would answer as if they had. What came
-   * of the others is told to the owner as news, and so is everything that a look at a purchase brings.
+   * not do what they were to do, if the Brain has not heard of it yet: it would answer as if they had.
+   * What else came of the others is told to the owner as news.
    */
   #returned(
     data: object,
@@ -1635,8 +1636,8 @@ export class BrainSubagentCoordinator {
     const others = workers.flatMap(({ agentId, running }) => {
       const other = running || agentIds.includes(agentId) ? undefined : store.get(agentId);
       const result = other && this.results.get(other);
-      const isOpen = result && !settlesJob(result) && !this.results.toldAt(result);
-      return isOpen && !this.#purchasesOf(agentId) ? [other] : [];
+      const isNew = result?.undone !== undefined && !this.results.toldAt(result);
+      return other && isNew ? [other] : [];
     });
     return {
       kind: "untrusted" as const,

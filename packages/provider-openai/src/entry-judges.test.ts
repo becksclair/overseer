@@ -147,6 +147,9 @@ describe("what she told them wrong on the call", () => {
     expect(await twice.judges.toldWrong(input)).toEqual([{ part: 1, turn: 0 }]);
     const once = answering(found("she_1"), found(""));
     expect(await once.judges.toldWrong(input)).toEqual([]);
+    // Two that name different words of hers do not agree on anything.
+    const apart = answering(found("she_1"), found("she_2"), found(""));
+    expect(await apart.judges.toldWrong(input)).toEqual([]);
   });
 
   test("nobody is asked if she said nothing or nothing came of it", async () => {

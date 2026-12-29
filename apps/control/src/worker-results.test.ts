@@ -3933,8 +3933,8 @@ describe("a result that the call is about to be given to say", () => {
     const SAVED = "The reply to Nora is in the drafts";
     const save = { task_name: "Draft", message: "Save the reply to Nora as a draft" };
 
-    test("is no answer once another worker did it", async () => {
-      const { call, files, use, answer, places, line, followed } = await delegated();
+    test("is no more than an earlier attempt once another worker did it", async () => {
+      const { call, files, use, answer, places, last, line, followed } = await delegated();
       const first = use("spawn_agent", save);
       await until(() => files.length === 1);
       files[0]!(REFUSED, "undone");
@@ -3951,8 +3951,41 @@ describe("a result that the call is about to be given to say", () => {
       await until(() => places(SAVED).length === 2);
       call.runtime.workerResultsChanged(SESSION);
       expect(line()).toBe(places(SAVED)[0]!);
-      expect(places(REFUSED)).toEqual([]);
+      // She has it only after the answer, and as older than that.
+      expect(places(REFUSED)).toHaveLength(1);
+      expect(places(REFUSED)[0]!).toBeGreaterThan(line());
+      expect(last(REFUSED)).toContain(
+        `Older than the answer to its request, which counts where the two differ. Not done: ${REFUSED}`,
+      );
       expect(followed).toEqual([]);
+    });
+
+    test("is not hidden by the other thing that its request did get done", async () => {
+      const NO_ENTRY = "The dinner is not in the calendar";
+      const { coordinator, ledger, files, use, answer, places, last } = await delegated();
+      const dinner = use("spawn_agent", { task_name: "Dinner", message: "Enter the dinner" });
+      await until(() => files.length === 1);
+      files[0]!(NO_ENTRY, "undone");
+      const { agentId } = (await dinner).data;
+      const draft = use("spawn_agent", save);
+      await until(() => files.length === 2);
+      files[1]!(SAVED);
+      await draft;
+      // The answer says nothing of the dinner.
+      answer(`${SAVED}.`);
+      await until(() => places(NO_ENTRY).length === 1);
+      expect(last(NO_ENTRY)).toContain(`Not done: ${NO_ENTRY}`);
+      // The owner reads it in the app as well.
+      const { finished } = coordinator.jobWorkers(
+        SESSION,
+        ledger.currentGenerations(SESSION),
+        coordinator.results.requestOf(agentId)!,
+      );
+      expect(finished.find(({ text }) => text.includes(NO_ENTRY))).toMatchObject({
+        failed: true,
+        isUndone: true,
+        wentOn: true,
+      });
     });
 
     test("is told once if its request ends with that, with what is still to be done", async () => {
@@ -3976,15 +4009,15 @@ describe("a result that the call is about to be given to say", () => {
       await until(() => files.length === 1);
       files[0]!(REFUSED, "undone");
       await filed(1);
-      expect(coordinator.results.wasTriedAgain(agentId)).toBe(false);
+      expect(coordinator.results.wentOnAfter(agentId)).toBe(false);
 
       const second = use("spawn_agent", save);
       await until(() => files.length === 2);
-      expect(coordinator.results.wasTriedAgain(agentId)).toBe(false);
+      expect(coordinator.results.wentOnAfter(agentId)).toBe(false);
       files[1]!(SAVED);
       const { data } = (await second) as { data: { alsoEnded?: { result: string }[] } };
       expect(data.alsoEnded).toMatchObject([{ agentId, result: expect.stringContaining(REFUSED) }]);
-      expect(coordinator.results.wasTriedAgain(agentId)).toBe(true);
+      expect(coordinator.results.wentOnAfter(agentId)).toBe(true);
       // It is told that once.
       expect((await use("spawn_agent", { ...save, wait: false })).data).not.toHaveProperty(
         "alsoEnded",

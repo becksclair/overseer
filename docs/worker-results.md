@@ -371,10 +371,11 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   (`settlesJob`) says nothing about the request while that is worked on, because the next one can still
   do it. The Brain gets it at once, and the call only when the request ends without it. Nor does the
   call get it while another worker looks for the same thing. One for something else, or one that waits
-  for the owner's answer on a card, does not count. If the job had another worker do the same after it
-  and answered with both at hand, it is not told at all. A tool call of the request also returns the
-  other workers of it that ended since without doing their job (`alsoEnded`), so that no answer is
-  written as if they had. A look at a purchase is not among them: the owner is told of it in any case.
+  for the owner's answer on a card, does not count. If the request then went on and got something else
+  done, the line says that it is older than the answer, which counts where the two differ. Code cannot
+  tell whether that was the same thing, so it hides nothing. A tool call of the request also returns the
+  other workers of it that ended since with something `undone` (`alsoEnded`), so that no answer is
+  written as if it were done.
 - **After the answer to its request.** What comes in later is followed until the owner has heard it,
   like an answer: silently before Kate's next reply, and aloud once in a silence. It comes under its
   `about`, and between markers as text from outside. It is not followed if the owner called the
@@ -726,9 +727,11 @@ rules and reminders as they stand now and what both of them said since the owner
   that they never heard of does not, such as that somebody waits for their decision: "never mind" can be
   said before anybody told them.
 
-What a worker brought after the answer was written is read as newer than it. An attempt that the job
-followed up with another worker is read as older, so "no draft was saved" goes where the answer says that
-it is saved.
+What a worker brought after the answer was written is read as newer than it. What it did not get done
+before the job went on to something else is read as older, so "no draft was saved" goes where the answer
+says that it is saved. If a job was to do two things and only one was done, the other stays. That holds
+also if the job knew of it and its answer does not say so: something `undone` is always read beside the
+answer. What stays of it begins with "Earlier in this work".
 
 A courtesy goes if nothing else is left beside it. The records hold the reminders that were set since
 the job began as well, because work that came later can have moved one.
@@ -744,8 +747,8 @@ inbox as an entry that is already read and alerts nobody.
 **What she had told them wrong.** She can say that something did not work, and the call ends before the
 result that shows otherwise, or before she has put it right. A third question (`EntryJudges.toldWrong`)
 finds the parts that prove wrong what she told them on the call, and the turn of hers that said so. It
-reads three times as well, and two readings have to agree. A part from before she spoke proves nothing
-wrong. Such an entry begins with that part, after a plain sentence that she had said it wrong. It is
+reads three times as well, and two readings have to agree on the turn. A part from before she spoke
+proves nothing wrong, and neither does one that a later part has left behind. Such an entry begins with that part, after a plain sentence that she had said it wrong. It is
 critical, so it alerts their devices and stands above all others in the inbox until it is read. If she
 writes to them herself, she is told to take it back first.
 

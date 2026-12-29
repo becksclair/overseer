@@ -75,9 +75,9 @@ async function workers(allowResults: boolean) {
     prompts,
     /** What each turn of a worker was given to do. */
     messages,
-    async ask(name: "spawn_agent" | "send_input", args: object) {
+    async ask(name: "spawn_agent" | "send_input" | "wait_agent", args: object) {
       const result = await tools.invoke(name, args, { toolCallId: crypto.randomUUID() });
-      return (result as { data: { agentId: string; summary: string } }).data;
+      return (result as { data: { agentId: string; summary: string; readsOnly?: true } }).data;
     },
     async [Symbol.asyncDispose]() {
       await coordinator.close();
@@ -134,10 +134,14 @@ test.each([
   expect(at.prompts[0]).not.toContain(NODE_REPL_GUIDANCE);
   expect(at.messages[0]).toContain("This job only reads.");
 
-  for (const message of ["Save it as a draft", "And add the date"]) {
-    const next = await at.ask("send_input", { target: agentId, message, wait: true });
-    expect(next.summary).toContain(isOwner ? `42 from ${agentId}` : "none");
-  }
+  const next = (message: string, wait: boolean) =>
+    at.ask("send_input", { target: agentId, message, wait });
+  // What it may do is told from the start of the job, and not only once that is over.
+  expect((await next("Save it as a draft", false)).readsOnly).toBe(isOwner ? undefined : true);
+  await at.ask("wait_agent", { targets: [agentId] });
+  expect((await next("And add the date", true)).summary).toContain(
+    isOwner ? `42 from ${agentId}` : "none",
+  );
   const [, second, third] = at.messages;
   expect(second!.includes("This job only reads.")).toBe(!isOwner);
   expect(second!.includes("Your earlier job only read.")).toBe(isOwner);
