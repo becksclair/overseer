@@ -1,5 +1,6 @@
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { DEFAULT_PHONE_LINE_SETTINGS } from "@overseer/protocol";
+import type { PhoneLineControlBridge } from "./phone-line-control.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 
 export type Realtime = NonNullable<OperatorRuntimeOptions["openAiRealtime"]>;
@@ -60,3 +61,15 @@ export function makeSettings(
     ...overrides,
   };
 }
+
+const line: Partial<PhoneLineControlBridge> = {
+  placeCall: async () => ({ ok: true, commandId: "dial", timestamp: new Date().toISOString() }),
+  snapshot: () => ({ connected: true, deviceId: "line", callState: null, updatedAt: null }),
+  isCellularCallInProgress: () => false,
+  onCallStateChange: () => () => {},
+  fullLineDeviceId: () => "line",
+  bindSessionDevice() {},
+  unbindSessionDevice() {},
+};
+/** A line that takes every call she places, for a daemon whose calls are opened by hand. */
+export const phoneLine = line as PhoneLineControlBridge;

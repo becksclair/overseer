@@ -617,6 +617,11 @@ test.each<[string, Record<string, unknown> | undefined, string[]]>([
   ["is not shown there any more", undefined, ["Thursday works.", "Nobody knows"]],
   ["was changed there", { digest: "v2", text: "Friday works." }, ["Friday works.", "from here"]],
   ["cannot be read there now", { digest: "v2", complete: false }, ["1 was saved. It", "from here"]],
+  [
+    "cannot be read there now and may have gone out",
+    { complete: false, submissionStatus: "uncertain" },
+    ["Thursday works.", "It may have been sent already."],
+  ],
 ])("a saved draft that %s is told as the app has it", async (_case, change, told) => {
   await using mail = await mailbox();
   const saver = await mail.startWorker();

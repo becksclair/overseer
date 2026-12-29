@@ -305,6 +305,8 @@ async function startDaemon() {
     call,
     stop,
     log: () => log,
+    /** What the thinking part was sent. */
+    requests: model.requests,
     origin,
     calendar,
     /** Has the calendar keep its answers back, until the returned function runs. */
@@ -376,9 +378,15 @@ test("a call with somebody else reads what the typed chat reads, whoever placed 
   try {
     for (const direction of ["outbound", "inbound"] as const) {
       const call = await daemon.call(direction);
+      const before = daemon.requests.length;
       const listed = await call("list_connected_reads");
       expect(listed.tools.toSorted()).toEqual([...onEitherCall, ownTool[direction]].toSorted());
-      for (const { plugin } of apps) expect(listed.output).toContain(plugin);
+      // It knows which apps there are before it asks.
+      const told = daemon.requests[before]!.deviceContext;
+      for (const { plugin } of apps) {
+        expect(told).toContain(plugin);
+        expect(listed.output).toContain(plugin);
+      }
 
       const [mail, whatsapp, notes] = apps;
       const email = (await connected(call, mail)).output;

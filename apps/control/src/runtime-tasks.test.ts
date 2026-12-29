@@ -84,6 +84,7 @@ import {
   startSession,
   openAiCall,
 } from "./runtime-fixture.ts";
+import { AFTER_CALL_WITH_OTHERS } from "./phone-call-tools.ts";
 import { voiceNoteTag } from "./voice-note.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
 
@@ -1774,14 +1775,19 @@ describe("sending work back to the operator", () => {
           { reason: "Booking confirmed" },
           { toolCallId: "operator-end" },
         ),
-      ).toEqual({ ok: true, ended: true, reason: "Booking confirmed" });
+      ).toEqual({
+        ok: true,
+        ended: true,
+        reason: "Booking confirmed",
+        note: AFTER_CALL_WITH_OTHERS,
+      });
       expect(
         await voiceTools.invoke(
           "end_phone_call",
           { reason: "Already hung up" },
           { toolCallId: "operator-end-again" },
         ),
-      ).toEqual({ ok: true, ended: true, reason: "Already hung up" });
+      ).toEqual({ ok: true, ended: true, reason: "Already hung up", note: AFTER_CALL_WITH_OTHERS });
       // Cross-path shared binding: direct/bridge end is idempotent after operator end, and DTMF
       // through either path is refused once the call has ended.
       expect(
@@ -1791,7 +1797,12 @@ describe("sending work back to the operator", () => {
           name: "end_phone_call",
           arguments: { reason: "Direct bridge repeat" },
         }),
-      ).toEqual({ ok: true, ended: true, reason: "Direct bridge repeat" });
+      ).toEqual({
+        ok: true,
+        ended: true,
+        reason: "Direct bridge repeat",
+        note: AFTER_CALL_WITH_OTHERS,
+      });
       expect(
         await runtime.invokePhoneCallTool({
           sessionId: "voice-1",
@@ -2076,7 +2087,12 @@ describe("sending work back to the operator", () => {
           name: "end_phone_call",
           arguments: { reason: "Call finished" },
         }),
-      ).toEqual({ ok: true, ended: true, reason: "Call finished" });
+      ).toEqual({
+        ok: true,
+        ended: true,
+        reason: "Call finished",
+        note: AFTER_CALL_WITH_OTHERS,
+      });
       expect(ended).toHaveLength(1);
       // Ending the call does not shed the PhoneTrustGate until the call actually disconnects.
       expect(runtime.sessionTrustTier("voice-1")).toBe("external_phone");

@@ -30,6 +30,7 @@ import {
   type PhoneErrandMandate,
   type ObjectiveGrant,
   type PurchaseTerms,
+  type Sources,
   type EventEnvelope,
   type PhoneCallDirection,
   type PhoneDecisionReplyRequest,
@@ -110,6 +111,7 @@ import {
   type PhoneOutcomeExtraction,
 } from "./phone-outcome-extractor.ts";
 import type { BookingCall, BookingReader } from "./booking-reader.ts";
+import { quoted } from "./caller-messages.ts";
 import type { CallSummarizer, SummarizedCall } from "./call-summary.ts";
 import type { CallBackReader } from "./callback-reader.ts";
 import { callClock } from "./call-clock.ts";
@@ -171,6 +173,8 @@ const DEFAULT_URGENT_REPLY_WAIT_MS = 0;
 const DEFAULT_SCHEDULER_INTERVAL_MS = 30_000;
 /** A calendar request gives up after 10 seconds, so a save has answered by then. */
 const CALENDAR_SAVE_WAIT_MS = 12_000;
+/** The report has the outcome of the call, which must not wait for work that takes long or never ends. */
+const CALL_WORK_WAIT_MS = 60_000;
 const DEFAULT_MAX_RETRY_ATTEMPTS = 2;
 const DEFAULT_IN_HOURS_RETRY_DELAY_MS = 15 * 60_000;
 const MAX_RESEARCH_SNIPPETS_PER_SOURCE = 6;
@@ -370,6 +374,8 @@ export type ActiveOutboundErrandSession = PendingOutboundCallContext &
     deliveredChatSessionId?: string;
   };
 
+export type UnsaidWork = Readonly<{ text: string; sources: Sources }>;
+
 export type OutboundCallOutcome = Readonly<{
   errandId: string;
   status: OutboundCallOutcomeStatus;
@@ -387,6 +393,11 @@ export type OutboundCallOutcome = Readonly<{
   agreement?: PhoneOutcomeExtraction["agreement"];
   /** Keep the scrubbed exchange with the pending result until the goal has its evidence. */
   goalTurns?: BookingCall["turns"];
+  /**
+   * What the work for the call found and nobody on it was told, or `null` if there is none. Without
+   * it the report has yet to ask.
+   */
+  unsaid?: UnsaidWork | null;
   /** What reached the calendar. Absent when the call settled nothing that belongs there. */
   calendar?: SavedCalendarEvent & {
     status: "saved" | "earlier" | "failed" | "unknown" | "missing";
@@ -433,6 +444,8 @@ export type OwnerChatDeliveryInput = {
   urgency?: "low" | "normal" | "high";
   /** An errand's result or a question from its call. Neither belongs in a chat on the full-line phone. */
   offFullLine?: true;
+  /** What the text drew on, if it has more than the call. */
+  sources?: Sources | undefined;
 };
 
 export type OwnerChatDeliveryResult = {
@@ -507,6 +520,19 @@ export type OutboundErrandOrchestratorOptions = {
   ) => OperatorToolBinding | undefined;
   /** How long a finished call waits for a save it had started. */
   calendarSaveWaitMs?: number;
+  /** What came of the requests of a call and no answer on it had. */
+  callWork?: {
+    /** Waits this long for a request that is still being answered. `save` settles what it is given. */
+    intoReport: (
+      phoneSessionId: string,
+      waitMs: number,
+      save: (work: UnsaidWork | undefined) => void,
+    ) => Promise<void>;
+    /** The report is no longer due, so what it does not have can be told by itself. */
+    reported: (phoneSessionId: string) => void;
+  };
+  /** How long the report of a finished call waits for the answer to a request of it. */
+  callWorkWaitMs?: number;
   deliverOwnerChat?: (input: OwnerChatDeliveryInput) => Promise<OwnerChatDeliveryResult>;
   /** She tells the owner herself how an errand ended, if she may write to them unasked now. */
   ownPosts?: {
@@ -1661,6 +1687,14 @@ function inboxDetail(outcome: OutboundCallOutcome): string {
     .join(" ");
 }
 
+const REST_IN_CHAT = "\n\nThe rest is in the chat, in the report of this call.";
+
+/** Nobody on the call heard it, so it must not read like something that was said or agreed there. */
+const withUnsaid = (report: string, { unsaid }: OutboundCallOutcome): string =>
+  unsaid
+    ? `${report}\n\nNot said on the call, from the assistant's work on it:\n\n${quoted(unsaid.text)}`
+    : report;
+
 function outcomeLabel(outcome: OutboundCallOutcome): string {
   const statusLabel: Record<OutboundCallOutcomeStatus, string> = {
     confirmed: outcome.informationOnly ? "Information received" : "Confirmed",
@@ -1704,7 +1738,7 @@ function formatOwnerSummaryMessage(
   options?: { isCallback?: boolean },
 ): string {
   if (!options?.isCallback && outcome.status === "confirmed" && outcome.informationOnly) {
-    return `${outcome.venueName} — ${outcome.notes}`;
+    return withUnsaid(`${outcome.venueName} — ${outcome.notes}`, outcome);
   }
   const calendarLine = formatCalendarLine(outcome);
   const prefix = options?.isCallback ? "Callback update" : "Outbound call summary";
@@ -1741,7 +1775,7 @@ function formatOwnerSummaryMessage(
   if (outcome.notes) {
     lines.push(`- Notes: ${outcome.notes}`);
   }
-  return lines.join("\n");
+  return withUnsaid(lines.join("\n"), outcome);
 }
 
 function briefToSnapshot(
@@ -2844,6 +2878,17 @@ export class OutboundErrandOrchestrator {
   markCallEnding(phoneSessionId: string): void {
     const active = this.#activeByPhoneSessionId.get(phoneSessionId);
     if (active) active.ending = true;
+  }
+
+  /** Whether a call that was placed is still to be reported to the owner, with what came of its work. */
+  isReportDue(phoneSessionId: string): boolean {
+    const pending = this.#store.pendingOutcome(phoneSessionId);
+    if (pending) return pending.unsaid === undefined;
+    if (this.#store.hasCompletedWrapupForPhoneSession(phoneSessionId)) return false;
+    return (
+      this.#inFlightOutboundSessions.has(phoneSessionId) ||
+      this.#activeByPhoneSessionId.get(phoneSessionId)?.kind === "errand"
+    );
   }
 
   activeCallForSession(phoneSessionId: string): ActiveOutboundErrandSession | undefined {
@@ -5674,9 +5719,10 @@ export class OutboundErrandOrchestrator {
               maySave: !active.checkStatusFirst,
             })
           : undefined;
-      const outcome: OutboundCallOutcome = pendingOutcome ?? {
+      const reached: OutboundCallOutcome = pendingOutcome ?? {
         ...rawOutcome,
-        ...(isGoalCall(active.errandId) && { goalTurns: turns }),
+        // No report of a goal's call goes to the chat, so what was not said is told by itself.
+        ...(isGoalCall(active.errandId) && { goalTurns: turns, unsaid: null }),
         ...(acceptedOffer ? { acceptedOffer } : {}),
         ...(calendar ? { calendar } : {}),
         ...(scrubbedConfirmationRef ? { confirmationReference: scrubbedConfirmationRef } : {}),
@@ -5749,14 +5795,14 @@ export class OutboundErrandOrchestrator {
             earlierCommitment,
           });
 
-      const attemptRecord = this.#store.commitAttempt(attemptInput, outcome, {
+      const attemptRecord = this.#store.commitAttempt(attemptInput, reached, {
         state: extraction.errandState,
         outcomeClassification: extraction.classification,
         acceptedTerms: mergedTerms,
         brief: nextBriefSnapshot,
         pendingQuestion: scrubbedOpenQuestion ?? null,
-        callbackExpectedUntil: outcome.callbackExpectedUntil ?? null,
-        callbackWindowText: outcome.callbackWindowText ?? null,
+        callbackExpectedUntil: reached.callbackExpectedUntil ?? null,
+        callbackWindowText: reached.callbackWindowText ?? null,
         commitmentLocked: shouldLockCommitment,
         activePhoneSessionId: null,
         completedAt: isTerminalState ? nowIso : null,
@@ -5817,6 +5863,11 @@ export class OutboundErrandOrchestrator {
         }
       }
 
+      const waitMs = pendingOutcome ? 0 : (this.#options.callWorkWaitMs ?? CALL_WORK_WAIT_MS);
+      const outcome = await this.#withUnsaid(reached, active.phoneSessionId, waitMs);
+      // The daemon is closing. The next one goes on from here.
+      if (!outcome) return undefined;
+
       let allEffectsComplete = true;
 
       // An open decision or a failed alternate call has already notified the owner.
@@ -5825,12 +5876,27 @@ export class OutboundErrandOrchestrator {
           ? "normal"
           : resultPriority(persistedErrand);
 
+      const agreed = agreedTerms(outcome);
+      const inboxSummary = withUnsaid(
+        active.brief.targetLanguage === "it-IT"
+          ? // Whole, because the end of a call can correct its start.
+            inboxDetail(outcome)
+          : truncateChars(
+              agreed ? `${agreed} (${inboxDetail(outcome)})` : inboxDetail(outcome),
+              1_100,
+            ),
+        outcome,
+      );
+      const fitsInbox = inboxSummary.length <= PHONE_INBOX_SUMMARY_MAX;
+
       // 1. Post concise structured outcome summary to Bex's originating Overseer chat (idempotent).
       const chat = await this.#tellInChat(persistedErrand, attemptKey, {
         text: formatOwnerSummaryMessage(outcome),
         turnId: callOutcomeTurnId("summary", active.errandId, active.phoneSessionId),
         urgency: outcome.status === "escalated" ? "high" : "normal",
-        hasEnded: priority === "high" && outcome.classification !== "escalated",
+        // She writes of it from the inbox, so the chat has the report itself if that is too long.
+        hasEnded: priority === "high" && outcome.classification !== "escalated" && fitsInbox,
+        sources: outcome.unsaid?.sources,
       });
       const ownerChatPosted = chat.posted;
       if (!chat.complete) allEffectsComplete = false;
@@ -5876,21 +5942,15 @@ export class OutboundErrandOrchestrator {
           }),
         nowIso,
       );
-      const agreed = agreedTerms(outcome);
       const inboxResult = await this.#upsertInboxItemIdempotent(persistedErrand, attemptKey, {
         kind: outcome.classification === "escalated" ? "owner_decision" : "call_summary",
         priority,
         isHers: chat.isHers,
         callSessionId: active.phoneSessionId,
         title: truncateChars(`${outcome.venueName} — ${outcome.classification}`, 160),
-        summary:
-          active.brief.targetLanguage === "it-IT"
-            ? // Whole, because the end of a call can correct its start.
-              inboxDetail(outcome)
-            : truncateChars(
-                agreed ? `${agreed} (${inboxDetail(outcome)})` : inboxDetail(outcome),
-                1_100,
-              ),
+        summary: fitsInbox
+          ? inboxSummary
+          : `${truncateChars(inboxSummary, PHONE_INBOX_SUMMARY_MAX - REST_IN_CHAT.length)}${REST_IN_CHAT}`,
         lockScreenSummary:
           outcome.classification === "pending_callback"
             ? "Waiting for venue callback"
@@ -5978,7 +6038,24 @@ export class OutboundErrandOrchestrator {
       return wrapUp;
     } finally {
       this.#inFlightOutboundSessions.delete(active.phoneSessionId);
+      this.#options.callWork?.reported(active.phoneSessionId);
     }
+  }
+
+  /** Adds what the work for the call found and nobody on it was told, once for each call. */
+  async #withUnsaid(
+    outcome: OutboundCallOutcome,
+    phoneSessionId: string,
+    waitMs: number,
+  ): Promise<OutboundCallOutcome | undefined> {
+    const { callWork } = this.#options;
+    if (!callWork || outcome.unsaid !== undefined) return outcome;
+    let whole: OutboundCallOutcome | undefined;
+    await callWork.intoReport(phoneSessionId, waitMs, (work) => {
+      whole = { ...outcome, unsaid: work ?? null };
+      this.#store.updatePendingOutcome(phoneSessionId, whole);
+    });
+    return whole;
   }
 
   /** The owner may not speak the language of the call. Without a summary they read the call itself. */
@@ -7375,7 +7452,7 @@ export class OutboundErrandOrchestrator {
     {
       hasEnded,
       ...message
-    }: Pick<OwnerChatDeliveryInput, "text" | "turnId" | "urgency"> & { hasEnded: boolean },
+    }: Omit<OwnerChatDeliveryInput, "sessionId" | "offFullLine"> & { hasEnded: boolean },
   ): Promise<{ posted: boolean; isHers: boolean; complete: boolean }> {
     if (isGoalCall(errand.errandId) || !this.#options.deliverOwnerChat)
       return { posted: false, isHers: false, complete: true };
