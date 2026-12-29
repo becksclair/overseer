@@ -62,6 +62,7 @@ type Verdict = [choice: string, confidence?: number];
 type Verdicts = {
   intent: Verdict;
   reply?: Verdict;
+  what_remains?: Verdict;
   /** A job, "all", "unclear" for a stop of nobody knows what, or "nothing". */
   stops?: Verdict;
   /** How likely the words are to stop anything, if not for certain. */
@@ -109,7 +110,7 @@ async function call(
   const calls: FunctionCall[] = [];
   const dropped: string[] = [];
   const sent: Record<string, unknown>[] = [];
-  const asked: { names: string[]; input: string; stops: string[] }[] = [];
+  const asked: { names: string[]; input: string; stops: string[]; scope?: string }[] = [];
   let latest: Verdicts = { intent: ["none"] };
   /** Several can be judged at once as the call ends. */
   const byWords = new Map<string, Verdicts>();
@@ -131,7 +132,7 @@ async function call(
       apiKey: "fixture",
       fetch: (async (_url: string, init: RequestInit) => {
         const { questions, input } = JSON.parse(String(init.body)) as {
-          questions: { name: string; choices: { value: string }[] }[];
+          questions: { name: string; instructions: string; choices: { value: string }[] }[];
           input: { role: string; content: string | { text: string }[] }[];
         };
         const words = input.findLast(({ role }) => role === "user")?.content[0];
@@ -141,6 +142,7 @@ async function call(
         asked.push({
           names: questions.map(({ name }) => name),
           input: JSON.stringify(input),
+          scope: questions.find(({ name }) => name === "what_remains")?.instructions,
           stops:
             questions.find(({ name }) => name === "which_job")?.choices.map(({ value }) => value) ??
             [],
@@ -275,7 +277,11 @@ test.each([
 describe("several requests in one job", () => {
   const request = "Check the ferry times, set a reminder and find a hotel";
   const combined = { ...FERNS, what: request, job: { ...FERNS.job!, request } };
-  const partial = { intent: ["cancel"], stops: ["part"] } satisfies Verdicts;
+  const partial = {
+    intent: ["cancel"],
+    stops: ["job_1"],
+    what_remains: ["part"],
+  } satisfies Verdicts;
 
   test.each([
     "Skip the ferry.",
@@ -285,7 +291,7 @@ describe("several requests in one job", () => {
   ])("passes on a withdrawal in the owner's words: %s", async (words) => {
     const c = await call([combined]);
     await c.hears(words, partial);
-    expect(c.askedOfJobs()[0]?.stops).toContain("part");
+    expect(c.askedOfJobs()[0]?.names).toContain("what_remains");
     expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: words }]);
   });
 
@@ -298,6 +304,29 @@ describe("several requests in one job", () => {
     expect(c.calls).toMatchObject([{ name: "cancel_operator_task" }]);
   });
 
+  test("a partial verdict cannot change which jobs stop", async () => {
+    const c = await call([combined, CAT, HELPER]);
+    await c.hears("Stop the hotel and cat searches.", { ...partial, stops: ["open"] }, "which");
+    expect(c.calls).toEqual([]);
+    expect(c.given("which")[0]).toContain(stopUnclear);
+    await c.hears("Stop everything.", { ...partial, stops: ["all"] }, "all");
+    expect(c.stopped()).toEqual(["ferns", "cat", "agent-1"]);
+  });
+
+  test("dropping the last request stops the job, including beside a helper", async () => {
+    const first = "Email the hosts and find me a hotel.";
+    const drop = "Leave the hotel.";
+    let active = first;
+    const c = await call([{ ...combined, job: { ...combined.job, request: first } }, HELPER], {
+      activeTask: () => active,
+    });
+    await c.hears(drop, partial);
+    active += "\n" + drop;
+    await c.hears("Don't send the email either.", { ...partial, what_remains: ["whole"] });
+    expect(c.calls.map(({ name }) => name)).toEqual(["steer_operator", "cancel_operator_task"]);
+    expect(c.stopped()).toEqual(["ferns"]);
+  });
+
   test.each(["Forget the boat, I've got a ride.", "Lo del barco déjalo, que me llevan."])(
     "the remaining helper is named beside a withdrawal amid chat: %s",
     async (words) => {
@@ -306,7 +335,7 @@ describe("several requests in one job", () => {
       await c.hears(words, { intent: ["none"], stops: ["job_1"] }, "withdraw");
       const { input, stops } = c.askedOfJobs().at(-1)!;
       expect(input.lastIndexOf("Boat")).toBeGreaterThan(input.indexOf("Ha!"));
-      expect(stops).not.toContain("part");
+      expect(stops).toEqual(["job_1", "open"]);
       expect(c.calls).toMatchObject([{ name: "cancel_operator_task", taskId: "agent-1" }]);
     },
   );
@@ -334,7 +363,7 @@ describe("several requests in one job", () => {
       if (state === "saved") await report("partial", "Saved for 15:30.");
       await c.hears("Leave the ferry out.", partial, "change");
       expect(c.calls.map(({ name }) => name)).toEqual(["delegate_to_operator", "steer_operator"]);
-      expect(c.askedOfJobs().at(-1)?.input).toContain(edit);
+      expect(c.askedOfJobs().at(-1)?.scope).toContain(edit);
       await report("completed", "Hotel found. The reminder stands at 15:30.");
       expect(c.given("first").join()).toContain("Hotel found.");
     },
@@ -399,6 +428,11 @@ describe("several requests in one job", () => {
       expect(c.given("again").join()).toContain(openAiPrompts(language).delegateFailed(false));
       await c.hears("Mm.", { intent: ["none"] }, "talk");
       expect(c.calls.at(-1)?.providerCallId).toBe("again");
+      c.say(aside, { intent: ["none"], reply: ["retry"] });
+      c.sheSays(reply);
+      await c.handsOver("once-more");
+      expect(c.calls.at(-1)?.providerCallId).toBe("once-more");
+      expect(c.calls.at(-1)?.instruction).toContain(change);
     },
   );
 });
@@ -415,7 +449,7 @@ describe("with two at work, a stop", () => {
     expect(c.calls).toHaveLength(ids.length);
     // She hears of it once for what she handed over.
     expect(c.calls.filter(({ providerCallId }) => providerCallId === "item")).toHaveLength(1);
-    expect(c.askedOfJobs()[0]!.stops).toEqual(["job_1", "job_2", "part", "all", "open"]);
+    expect(c.askedOfJobs()[0]!.stops).toEqual(["job_1", "job_2", "all", "open"]);
   });
 
   test.each([
@@ -525,7 +559,7 @@ describe("which job is meant counts for more than what the words are taken for",
     });
     await c.hears("Thanks.", { intent: ["none"] });
     const { input, names } = c.askedOfJobs()[0]!;
-    expect(names).toEqual(["stops", "which_job", "asks_more"]);
+    expect(names).toEqual(["stops", "which_job", "asks_more", "what_remains"]);
     expect(input).not.toContain("Mac");
     expect(input).toContain("Kate");
   });
@@ -1252,7 +1286,7 @@ describe("her question which one is to stop", () => {
     c.say("All right, that one.", { intent: ["none"], stops: ["nothing"], chance: 0 });
     await ends(c);
     const { input, stops } = c.askedOfJobs().at(-1)!;
-    expect(stops).toEqual(["job_1", "job_2", "job_3", "part", "all", "open"]);
+    expect(stops).toEqual(["job_1", "job_2", "job_3", "all", "open"]);
     expect(input).not.toContain("nothing was stopped");
     expect(c.calls).toMatchObject([{ promised: [{}] }]);
   });
@@ -1568,7 +1602,7 @@ describe("while only the work of the call can be meant", () => {
 test("what is being stopped already is not among them", async () => {
   const c = await call([FERNS, { ...CAT, state: "stopping" }]);
   await c.hears(STOP, { intent: ["cancel"], stops: ["job_1"] }, "item");
-  expect(c.askedOfJobs()[0]!.stops).toEqual(["job_1", "part", "open"]);
+  expect(c.askedOfJobs()[0]!.stops).toEqual(["job_1", "open"]);
 });
 
 /** What she is given once the job has stopped. */

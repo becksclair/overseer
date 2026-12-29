@@ -481,31 +481,16 @@ const STOPS = (isAsked: boolean): Question => ({
     },
   ],
 });
-const WHICH_JOB = (jobs: readonly Job[], isAsked: boolean, running: number): Question => ({
+const WHICH_JOB = (jobs: readonly Job[], isAsked: boolean): Question => ({
   name: "which_job",
   instructions: isAsked
     ? "The user's last turn can tell what was to stop. Which of the listed jobs is it? If it rules one out, it is the other."
-    : running >= 0
-      ? "Does the last turn drop just part of a job or the whole job? A job may combine unrelated requests. Compare the scope of the last turn to ALL the requests in each job."
-      : "If the user's last turn is to stop or give up work, which of the listed jobs is it about?",
+    : "If the user's last turn is to stop or give up work, which of the listed jobs is it about?",
   choices: [
     ...jobs.map((job, index) => ({
       value: `job_${index + 1}`,
-      description:
-        jobs.length === 1 && running === index
-          ? "Everything. The user stops work in general, or the job has only one request and the user stops that."
-          : job.by && job.request && jobs.length === 1
-            ? `The user drops the subject of the work in progress: ${JSON.stringify(job.request)}. They can do so without mentioning the helper.`
-            : `Only job ${index + 1}: ${jobText(job)}`,
+      description: `Only job ${index + 1}: ${jobText(job)}`,
     })),
-    ...(running >= 0
-      ? [
-          {
-            value: "part",
-            description: `Part of job ${running + 1}. The user names a particular subject to drop and there are also requests about other subjects. Those stand even if the user does not repeat them.`,
-          },
-        ]
-      : []),
     ...(jobs.length > 1
       ? [{ value: "all", description: "All of them, or everything that the assistant is doing" }]
       : []),
@@ -513,6 +498,23 @@ const WHICH_JOB = (jobs: readonly Job[], isAsked: boolean, running: number): Que
       value: "open",
       description:
         "The words do not say which, and the conversation before does not tell it either",
+    },
+  ],
+});
+/** Whether the call's job still has something to do is separate from which job is meant. */
+const WHAT_REMAINS = (request: string): Question => ({
+  name: "what_remains",
+  instructions: `Does the user stop this entire job, or only part? This job alone, in order: ${JSON.stringify(request)}. Compare their last turn with ALL the requests still wanted. Only requests still open count. Remove requests previously dropped. Count no other job.`,
+  choices: [
+    {
+      value: "whole",
+      description:
+        "Everything. The user stops work in general, stops the only thing requested, or drops the last thing still wanted.",
+    },
+    {
+      value: "part",
+      description:
+        "Only part. The user names a particular subject to drop and this same job still has requests about other subjects. Those stand even if the user does not repeat them.",
     },
   ],
 });
@@ -566,20 +568,28 @@ const stopChance = (stops: TurnAnswer | undefined) =>
   (stops?.probabilities.job ?? 0) + (stops?.probabilities.unsaid ?? 0);
 function jobsVerdict(
   jobs: readonly Job[],
-  [stops, which, more, talk]: readonly (TurnAnswer | undefined)[],
+  [stops, which, more, ...rest]: readonly (TurnAnswer | undefined)[],
+  isOwnOnly: boolean | undefined,
 ): JobsVerdict | undefined {
   if (!stops) return;
+  const talk = isOwnOnly ? rest.shift() : undefined;
+  const [remains] = rest;
   const isNamed = !!which && which.confidence >= WHICH_MIN_CONFIDENCE && which.choice !== "open";
   // Where nothing else runs, a stop without more is for what this call asked for.
   const isPlain = jobs.length === 1 && jobs[0]!.isCalls === true;
+  const named = isPlain
+    ? jobs
+    : isNamed
+      ? jobs.filter((_, index) => which.choice === "all" || which.choice === `job_${index + 1}`)
+      : "unclear";
   return {
     chance: stopChance(stops),
-    isPartial: which?.choice === "part",
-    which: isPlain
-      ? jobs
-      : isNamed
-        ? jobs.filter((_, index) => which.choice === "all" || which.choice === `job_${index + 1}`)
-        : "unclear",
+    which: named,
+    isPartial:
+      remains?.choice === "part" &&
+      named !== "unclear" &&
+      named.length === 1 &&
+      isGivenWords(named[0]!),
     isLikelyOwn: jobs.some(
       (job, index) => isGivenWords(job) && which?.choice === `job_${index + 1}`,
     ),
@@ -894,10 +904,7 @@ const OPERATES_SCREEN: Question = {
 };
 
 const ACTIVE_CHOICES = [
-  {
-    value: "cancel",
-    description: "Stop, abandon, or forget the work that is running, all of it or any part of it",
-  },
+  { value: "cancel", description: "Stop, abandon, or forget the work that is running" },
   {
     value: "steer",
     description:
@@ -1452,6 +1459,8 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       );
     // The turn is judged as on any call with work, if there is nothing else that it could mean.
     const listed = stoppable?.isOwnOnly ? undefined : stoppable;
+    const running = activeTask && stoppable?.jobs.find((job) => isGivenWords(job) && !job.isHeld);
+    const revised = running && stoppable?.isOwnOnly && activeTask !== running.request;
     const enter = analysis === "available" ? [ANALYSIS_CHOICE] : [];
     const activeChoices = [
       ...ACTIVE_CHOICES,
@@ -1581,10 +1590,10 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         role: "developer",
         text: `The previous job stopped at the user's request: ${JSON.stringify(interrupted.stop)}. What does the user ask for now? Acknowledging a promise or chatting does not itself ask for work. Judge the user's last turn separately from earlier edits.`,
       });
-    if (activeTask && stoppable?.isOwnOnly && !desktopMode && !askShown)
+    if (revised && !desktopMode && !askShown)
       heard.splice(-1, 0, {
         role: "developer",
-        text: "Judge only what the user asks now. Earlier edits are already with the running job. Stopping work in progress leaves saved arrangements alone unless the user asks to change them too. Acknowledging an edit does not ask for it again.",
+        text: "Judge only what the user asks now. Earlier edits are already with the running job. Choose cancel when the user gives up work, even part of it. Requests already called off are no longer running. Stopping work in progress leaves saved arrangements alone unless the user asks to change them too. Acknowledging an edit does not ask for it again.",
       });
     // Said where it happened, because what she points at is often what she has just shared.
     if (askShown)
@@ -1739,15 +1748,16 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     const judgeJobs = async (knowsKept = false): Promise<Array<TurnAnswer | undefined>> => {
       if (!stoppable) return [];
       const { unclear, name, isOwnOnly } = stoppable;
-      const jobs = [...stoppable.jobs];
-      const running = activeTask ? jobs.findIndex((job) => isGivenWords(job) && !job.isHeld) : -1;
-      if (running >= 0) jobs[running] = { ...jobs[running]!, request: activeTask };
+      // When choosing between jobs, keep their original names. The scope question gets all edits.
+      const jobs = revised
+        ? stoppable.jobs.map((job) => (job === running ? { ...job, request: activeTask } : job))
+        : stoppable.jobs;
       const isAsked = unclear !== undefined;
       const context: Message[] = [...dialogue];
       if (jobs.length === 1 && jobs[0]?.by && jobs[0].request)
         context.splice(-1, 0, {
           role: "developer",
-          text: `This request is still running for the user through a helper: ${JSON.stringify(jobs[0].request)}. Does the user tell the assistant to give that up in the following turn, even amid other talk?`,
+          text: `The assistant is still doing this for the user: ${JSON.stringify(jobs[0].request)}. The user can drop it by subject without naming the helper, even amid other talk. Does the following turn call that work off?`,
         });
       try {
         return await decideWithConfidence(
@@ -1769,9 +1779,10 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ],
           [
             STOPS(isAsked),
-            WHICH_JOB(jobs, isAsked, running),
+            WHICH_JOB(jobs, isAsked),
             ASKS_MORE,
             ...(isOwnOnly ? [ABOUT_TALK] : []),
+            ...(running && activeTask ? [WHAT_REMAINS(activeTask)] : []),
           ],
           signal,
         );
@@ -1790,7 +1801,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       changed?: (verdict: JobsVerdict) => Partial<JobsVerdict>,
     ) => {
       if (!stoppable) return;
-      const verdict = jobsVerdict(stoppable.jobs, answers);
+      const verdict = jobsVerdict(stoppable.jobs, answers, stoppable.isOwnOnly);
       giveVerdict(verdict && { ...verdict, ...changed?.(verdict) });
     };
     const judgedJobs = listed ? judgeJobs() : undefined;

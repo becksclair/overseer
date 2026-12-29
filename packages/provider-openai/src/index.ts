@@ -10133,8 +10133,8 @@ export class OpenAiLiveGateway {
       (name === "steer_operator" &&
         this.isOwnersCall(call) &&
         this.openJobs(call).some(({ isCalls, takesNoWords }) => isCalls && takesNoWords));
+    const interrupted = call.interrupted;
     if (isRequest) {
-      call.interrupted = undefined;
       if (call.work?.timer) clearTimeout(call.work.timer);
       // Those of an earlier one that still waits are closed along with this one.
       const before = call.work?.folded.filter((id) => id !== providerCallId) ?? [];
@@ -10206,6 +10206,7 @@ export class OpenAiLiveGateway {
     if (name === "delegate_to_operator") call.starting = sent.then(noop, noop);
     try {
       await sent;
+      if (isRequest && call.interrupted === interrupted) call.interrupted = undefined;
     } catch (error) {
       sink?.({ type: "status", status: "failed" });
       this.diagnose(call, "request.failed", { name, providerCallId, error });
