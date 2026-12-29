@@ -38,6 +38,8 @@ async function bookingCall(
     google?: (attempt: number) => Response | Promise<Response>;
     mandate?: PhoneErrandMandate;
     calendarSaveWaitMs?: number;
+    /** The phone line has no calendar of its own, so only a helper with another app could save. */
+    withoutCalendar?: true;
   } = {},
 ) {
   const ledger = new Ledger(":memory:");
@@ -80,7 +82,8 @@ async function bookingCall(
       if (options.reading instanceof Error) throw options.reading;
       return options.reading ?? settled;
     },
-    bookingCalendar: (_session, isAuthorized) => calendar.bind(isAuthorized),
+    bookingCalendar: (_session, isAuthorized) =>
+      options.withoutCalendar ? undefined : calendar.bind(isAuthorized),
     deliverOwnerChat: async ({ text }) => {
       messages.push(text);
       return { delivered: true, persisted: true, liveClients: 1, pushSent: false };
@@ -201,6 +204,18 @@ test("a booking is saved once when the call ends before the save", async () => {
   // The operator's own late attempt finds the call over.
   expect(await call.save()).toMatchObject({ kind: "denied" });
   expect(call.sent).toHaveLength(1);
+});
+
+test("without a calendar of the line's own, the report says that it cannot tell", async () => {
+  const unseen = "- Calendar: I can't tell yet whether this is in your calendar.";
+  const call = await bookingCall({ withoutCalendar: true });
+  const message = await call.hangUp();
+  expect(message).toContain(unseen);
+  expect(message).not.toContain("No event was saved");
+  expect(call.sent).toHaveLength(0);
+
+  const nothing = await bookingCall({ withoutCalendar: true, reading: { appointment: "none" } });
+  expect(await nothing.hangUp()).not.toContain("- Calendar:");
 });
 
 test("a save the hang-up interrupts is finished, not repeated", async () => {

@@ -400,7 +400,8 @@ export type OutboundCallOutcome = Readonly<{
   unsaid?: UnsaidWork | null;
   /** What reached the calendar. Absent when the call settled nothing that belongs there. */
   calendar?: SavedCalendarEvent & {
-    status: "saved" | "earlier" | "failed" | "unknown" | "missing";
+    /** With `unseen`, nobody looked: a helper on the call may have saved it with another app. */
+    status: "saved" | "earlier" | "failed" | "unknown" | "missing" | "unseen";
   };
   price?: string;
   terms?: string;
@@ -1610,6 +1611,8 @@ function formatCalendarLine({
 }: OutboundCallOutcome): string | undefined {
   if (!calendar) return undefined;
   if (calendar.status === "failed") return "- Calendar: The event could not be saved.";
+  if (calendar.status === "unseen")
+    return "- Calendar: I can't tell yet whether this is in your calendar.";
   if (calendar.status === "missing")
     return "- Calendar: No event was saved. Add it yourself if you want one.";
   if (calendar.status === "unknown")
@@ -3191,7 +3194,6 @@ export class OutboundErrandOrchestrator {
       });
     if (reading?.appointment === "none") return known;
 
-    const unsaved = known ?? { status: "missing" as const };
     const mayStill = () => {
       const latest = this.#store.getErrand(errandId);
       return (
@@ -3201,16 +3203,17 @@ export class OutboundErrandOrchestrator {
         latest?.brief?.mandate?.action === "transaction"
       );
     };
+    const binding = this.#options.bookingCalendar?.(phoneSessionId, mayStill);
+    const unsaved = known ?? { status: binding ? ("missing" as const) : ("unseen" as const) };
     if (
       review?.verdict !== "agreed" ||
       !call.maySave ||
       reading?.appointment !== "settled" ||
       Date.parse(reading.event.start) <= Date.parse(call.connectedAt) ||
+      !binding ||
       !mayStill()
     )
       return unsaved;
-    const binding = this.#options.bookingCalendar?.(phoneSessionId, mayStill);
-    if (!binding) return unsaved;
     const { title, start, end, location, notes } = reading.event;
     const args = { title, start, end, ...(location && { location }), ...(notes && { notes }) };
     await this.#saveEvent(errandId, session, args, (guard) =>
