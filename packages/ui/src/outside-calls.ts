@@ -18,10 +18,16 @@ export const TRANSCRIPT_ROLE_LABELS: Record<PhoneLineTranscriptEntry["role"], st
  * The chat message in which the daemon tells how this call ended, by the ID it gives it. The message
  * that settles an errand does not name its call, so no card relies on that one.
  */
-const outcomeMessage = ({ kind, errandId }: PhoneInboxItem, callSessionId: string) =>
-  errandId &&
+const outcomeMessage = ({ kind, errandId, dedupeKey }: PhoneInboxItem, callSessionId: string) =>
   ownerMessageEventId(
-    callOutcomeTurnId(kind === "callback_update" ? "callback" : "summary", errandId, callSessionId),
+    // The report of a call that belongs to no errand has the same key in both places.
+    errandId
+      ? callOutcomeTurnId(
+          kind === "callback_update" ? "callback" : "summary",
+          errandId,
+          callSessionId,
+        )
+      : dedupeKey,
   );
 
 /** The calls with other people that belong to what this chat shows, as the phone inbox has them. */

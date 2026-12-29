@@ -265,11 +265,14 @@ export type StandingRunScore = {
   form: AssessmentForm;
 };
 
-/** Scores a run from its checkpoints and, when someone has filled it, the assessment form. */
+/**
+ * Scores a run from its checkpoints and, when someone has filled it, the assessment form. `error` is
+ * what the call failed with. A run that did not get through every line fails.
+ */
 export function scoreStandingRun(
   reconcile: boolean,
   checkpoints: readonly Checkpoint[],
-  assessment?: unknown,
+  { assessment, error }: { assessment?: unknown; error?: unknown } = {},
 ): StandingRunScore {
   const facts = Object.fromEntries(
     checkpoints.map((checkpoint, index) => [
@@ -295,6 +298,10 @@ export function scoreStandingRun(
   const failures = checkpoints
     .filter((checkpoint) => !checkpoint.observed.passed)
     .map((checkpoint) => `${checkpoint.say} — ${checkpoint.observed.detail}`);
+  if (error) failures.push(`The call failed: ${String(error)}`);
+  const planned = (reconcile ? reconcileSteps : steps).length;
+  if (checkpoints.length < planned)
+    failures.push(`Only ${checkpoints.length} of ${planned} lines were played`);
   const unverified: string[] = [];
   for (const question of input.questions) {
     const { status, detail } = read(question);
@@ -322,17 +329,19 @@ export async function evaluate(argv: string[]) {
     if (!dir) throw new Error("--rescore needs the evidence folder");
     const saved = (await Bun.file(join(dir, "report.json")).json()) as {
       standingInstructions?: Checkpoint[];
+      error?: unknown;
     };
     const assessmentFile = Bun.file(join(dir, "assessment.json"));
     const assessment = (await assessmentFile.exists()) ? await assessmentFile.json() : undefined;
-    report(scoreStandingRun(reconcile, saved.standingInstructions ?? [], assessment));
+    const { standingInstructions = [], error } = saved;
+    report(scoreStandingRun(reconcile, standingInstructions, { assessment, error }));
     return;
   }
   const flags = argv.filter((arg) => arg !== "--reconcile");
   if (flags.some((arg) => !["--no-build", "--no-record"].includes(arg)))
     throw new Error("Expected --reconcile, --no-build, --no-record or --rescore <evidence>");
   let checkpoints: Checkpoint[] = [];
-  const { evidence } = await placeCall(
+  const { evidence, report: called } = await placeCall(
     ["--with-brain", "--no-live-context", ...flags],
     undefined,
     async (call) => {
@@ -353,7 +362,7 @@ export async function evaluate(argv: string[]) {
     },
   );
   console.log("Evidence", evidence);
-  const score = scoreStandingRun(reconcile, checkpoints);
+  const score = scoreStandingRun(reconcile, checkpoints, { error: called.error });
   // Someone independent fills a copy in as assessment.json; --rescore <evidence> settles it.
   await Bun.write(
     join(evidence, "assessment-form.json"),

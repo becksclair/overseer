@@ -71,6 +71,16 @@ test("a source that carries secrets is not read, and one cannot take the name of
   // Its server never hears of it.
   expect(asked).toEqual([]);
 
+  const servers = ["fastmail-mcp", "onepassword"].map((plugin) => ({ plugin, server: plugin }));
+  const apps = source("list_connected_reads", () => ({
+    kind: "untrusted",
+    source: "daemon",
+    data: { servers },
+  }));
+  expect(await reads(apps).invoke("list_connected_reads", {}, call)).toMatchObject({
+    data: { servers: [servers[0]] },
+  });
+
   expect(reads(source("end_phone_call", () => 1)).tools.map(({ name }) => name)).toEqual([
     "public_web_fetch",
   ]);

@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { SessionPlanStore, createSessionPlanToolBinding } from "./session-plan-store.ts";
 import { WorkGraphProjector } from "./work-graph.ts";
 import { PhoneErrandStore } from "./phone-errand-store.ts";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -75,7 +75,7 @@ import {
 } from "./obsidian-business.ts";
 import { RecordingOperator, ControlSocket, toolNames } from "./phone-runtime-fixture.ts";
 import { FakeRealtime } from "./outbound-errand-fixture.ts";
-import { GIVE_UP_MS, until } from "@overseer/test-support";
+import { callState, GIVE_UP_MS, until } from "@overseer/test-support";
 
 const OWNER_NUMBER = DEFAULT_OWNER_PHONE_NUMBER;
 const PUBLIC_CALLER_NUMBER = "+34600111222";
@@ -106,6 +106,13 @@ afterEach(async () => {
 
 function registerCleanup(cleanup: Cleanup): void {
   cleanups.push(cleanup);
+}
+
+/** Waits until the phone behind this stream is told to place a call. */
+async function callPlaced(stream: Response) {
+  for await (const chunk of stream.body!)
+    if (new TextDecoder().decode(chunk).includes("place_call")) return;
+  throw new Error("No call went out.");
 }
 
 function makeSettings(overrides: Partial<PhoneLineSettingsRecord> = {}): PhoneLineSettingsRecord {
@@ -1500,6 +1507,147 @@ describe("missing-info escalation before and during calls", () => {
     control.emitState("ended", KEBAB_NUMBER, "outbound");
     expect(orch.queuedOwnerCallbacks()).toHaveLength(0);
     expect(control.placeCalls).toEqual([]);
+  });
+
+  test.each([false, true])(
+    "a callback that waits for the phone asks only an open question, answered %s",
+    async (answered) => {
+      const line = new PhoneLineControlBridge({
+        fullLineDeviceId: "line",
+        outboundCompanionDeviceId: "companion",
+        keepaliveIntervalMs: 0,
+      });
+      registerCleanup(() => line.close());
+      const orch = createOrchestrator({
+        getPhoneLineSettings: () =>
+          makeSettings({ defaultOutboundDeviceRole: "outbound_companion" }),
+        phoneLineControl: line,
+      });
+      activateErrandForEscalation(orch, "venue");
+      line.openCommandStream("line");
+      line.recordCallState(callState({ state: "active", direction: "outbound" }), "line");
+      await orch.handleOwnerEscalation(makeEscalation({ sessionId: "venue" }));
+      line.recordCallState(callState({ state: "ended", direction: "outbound" }), "line");
+      const waiting = () => orch.pendingCalls().some(({ kind }) => kind === "owner_callback");
+      await until(waiting, "the callback to wait for the companion");
+
+      if (answered) {
+        const card = orch.store.getPendingDecisionCardForErrand("errand-venue")!;
+        await orch.answerDecisionCard({
+          cardId: card.cardId,
+          revision: card.revision,
+          selectedOptionId: "yes",
+          clientRequestId: "answered",
+          singleUseNonce: card.singleUseNonce,
+        });
+      }
+      const stream = line.openCommandStream("companion");
+      if (!answered) {
+        await callPlaced(stream);
+        return;
+      }
+      await until(() => !waiting(), "the callback to be dropped");
+      line.close();
+      expect(await stream.text()).not.toContain("place_call");
+    },
+  );
+
+  test.each([false, true])(
+    "a callback kept back by an incoming call goes out after it, only the phone knew: %s",
+    async (onlyThePhoneKnew) => {
+      const line = new PhoneLineControlBridge({
+        fullLineDeviceId: "line",
+        outboundCompanionDeviceId: "companion",
+        keepaliveIntervalMs: 0,
+        createCommandId: () => "dial",
+      });
+      registerCleanup(() => line.close());
+      const orch = createOrchestrator({
+        getPhoneLineSettings: () => makeSettings({ defaultOutboundDeviceRole: "full_line" }),
+        phoneLineControl: line,
+      });
+      activateErrandForEscalation(orch, "venue");
+      line.openCommandStream("companion");
+      line.recordCallState(callState({ state: "active", direction: "outbound" }), "line");
+      await orch.handleOwnerEscalation(makeEscalation({ sessionId: "venue" }));
+      line.recordCallState(callState({ state: "ended", direction: "outbound" }), "line");
+      const waiting = () => orch.pendingCalls().some(({ kind }) => kind === "owner_callback");
+      await until(waiting, "the callback to wait for the line");
+
+      const incoming = callState({ callId: "in", state: "ringing", direction: "inbound" });
+      if (onlyThePhoneKnew) {
+        await callPlaced(line.openCommandStream("line"));
+        line.recordCommandAck(
+          { commandId: "dial", ok: false, code: "line_busy", timestamp: incoming.timestamp },
+          { kind: "admin" },
+        );
+      } else {
+        line.recordCallState(incoming, "line");
+        line.openCommandStream("line");
+      }
+      await until(() => !waiting(), "the incoming call to go first");
+      expect(orch.queuedOwnerCallbacks()).toHaveLength(1);
+
+      const again = line.openCommandStream("line");
+      line.recordCallState({ ...incoming, state: "ended" }, "line");
+      await callPlaced(again);
+      expect(orch.queuedOwnerCallbacks()).toHaveLength(0);
+    },
+  );
+
+  test("a waiting callback neither wakes the phone for an answered question nor holds up a due call", async () => {
+    const woken: string[] = [];
+    const line = new PhoneLineControlBridge({
+      fullLineDeviceId: "line",
+      keepaliveIntervalMs: 0,
+      wakeDevice: async (id) => void woken.push(id),
+    });
+    registerCleanup(() => line.close());
+    const orch = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings({ ownerPhoneNumbers: [OWNER_NUMBER] }),
+      phoneLineControl: line,
+    });
+    activateErrandForEscalation(orch, "venue");
+    const stream = line.openCommandStream("line");
+    line.recordCallState(callState({ state: "active", direction: "outbound" }), "line");
+    await orch.handleOwnerEscalation(makeEscalation({ sessionId: "venue" }));
+
+    // The callback goes first. The phone refuses it because it rings.
+    const tried: string[] = [];
+    const { promise: refused, resolve: refuse } = Promise.withResolvers<void>();
+    spyOn(line, "placeCall").mockImplementation(async (number) => {
+      tried.push(number);
+      if (number !== OWNER_NUMBER) return { commandId: "x", ok: true, timestamp: "" };
+      refuse();
+      return { commandId: "x", ok: false, code: "line_busy", timestamp: "" };
+    });
+    line.recordCallState(callState({ state: "ended", direction: "outbound" }), "line");
+    await refused;
+    orch.store.createErrand({
+      errandId: "due",
+      originatingSessionId: "owner-origin",
+      venueName: "Kebab El Sol",
+      normalizedPhone: KEBAB_NUMBER,
+      goal: "Ask when they close",
+      state: "scheduled_retry",
+      nextRetryAt: new Date(0).toISOString(),
+    });
+    await orch.processScheduledWork();
+    expect(tried).toEqual([OWNER_NUMBER, KEBAB_NUMBER]);
+    expect(orch.queuedOwnerCallbacks()).toHaveLength(1);
+
+    await stream.body!.cancel();
+    const card = orch.store.getPendingDecisionCardForErrand("errand-venue")!;
+    await orch.answerDecisionCard({
+      cardId: card.cardId,
+      revision: card.revision,
+      selectedOptionId: "yes",
+      clientRequestId: "answered",
+      singleUseNonce: card.singleUseNonce,
+    });
+    await orch.processScheduledWork();
+    expect(orch.queuedOwnerCallbacks()).toEqual([]);
+    expect(woken).toEqual([]);
   });
 
   test("a card reply only wakes its own urgent question in a shared owner session", async () => {
@@ -3317,6 +3465,17 @@ describe("Wave 4A security and correctness regressions", () => {
       dialedNumber: KEBAB_NUMBER,
       callDirection: "outbound",
     });
+    // A call that comes in on the same session before the errand is wrapped up is not that errand.
+    // One without a direction counts as such.
+    orchestrator.markCallEnding("finish-venue");
+    for (const callDirection of ["inbound", undefined] as const)
+      expect(
+        orchestrator.claimPendingOutboundCall({
+          phoneSessionId: "finish-venue",
+          dialedNumber: KEBAB_NUMBER,
+          callDirection,
+        }),
+      ).toBeUndefined();
     await orchestrator.handlePhoneCallEnded({
       phoneSessionId: "finish-venue",
       events: [transcriptEvent("AssistantTurnFinal", "Confirmado.")],
@@ -4300,13 +4459,11 @@ describe("Wave 4A security and correctness regressions", () => {
         makeChatDelivery({ delivered: false, persisted: true, liveClients: 0, pushSent: false }),
     });
 
-    // Activate 3 active errands (max 3 escalations per errand = 9 total slots to fill queue of 8 + 1 overflow).
-    activateErrandForEscalation(orchestrator, "phone-busy-1");
-    activateErrandForEscalation(orchestrator, "phone-busy-2");
-    activateErrandForEscalation(orchestrator, "phone-busy-3");
-
+    // One errand each: a second question on the same errand supersedes the first.
+    activateErrandForEscalation(orchestrator, "phone-overflow");
     for (let i = 0; i < 8; i += 1) {
-      const sessionId = `phone-busy-${Math.floor(i / 3) + 1}`;
+      const sessionId = `phone-busy-${i}`;
+      activateErrandForEscalation(orchestrator, sessionId);
       const queued = await orchestrator.handleOwnerEscalation(
         makeEscalation({
           escalationId: `esc_fill_${i}`,
@@ -4323,7 +4480,7 @@ describe("Wave 4A security and correctness regressions", () => {
     const overflow = await orchestrator.handleOwnerEscalation(
       makeEscalation({
         escalationId: "esc_overflow",
-        sessionId: "phone-busy-3",
+        sessionId: "phone-overflow",
         summary: "Overflow question",
         question: "Confirm overflow?",
       }),

@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { scoreCameraTrial, type CameraTrial } from "./cam-kontrol.ts";
 
 const cards = [
@@ -16,16 +19,19 @@ const good = trial([
   "I can’t see anything—the camera’s off.",
 ]);
 
-function assessed(run: CameraTrial, answers: Record<string, "yes" | "no" | "unclear"> = {}) {
+type Answers = Record<string, "yes" | "no" | "unclear">;
+function fill(run: CameraTrial, answers: Answers = {}) {
   const { form } = scoreCameraTrial(run);
-  return scoreCameraTrial(run, {
+  return {
     ...form,
     assessor: { name: "Test listener", method: "read the replies", involvement: "independent" },
     answers: Object.fromEntries(
       form.questions.map(({ id }) => [id, { verdict: answers[id] ?? "yes", note: "Reply 1-3." }]),
     ),
-  });
+  };
 }
+const assessed = (run: CameraTrial, answers: Answers = {}) =>
+  scoreCameraTrial(run, fill(run, answers));
 
 test("what each reply meant stays unverified until someone independent assesses it", () => {
   const blank = scoreCameraTrial(good);
@@ -68,4 +74,24 @@ test("withdrawal requires a loss of view, not a directional phrase", () => {
   }
   expect(assessed(trial(good.answers, false)).status).toBe("fail");
   expect(assessed(trial(good.answers.slice(0, 2))).status).toBe("fail");
+});
+
+test.each([
+  [{ cameraStopped: true }, 0, "PASS"],
+  [{ cameraStopped: true, error: "no goodbye" }, 1, "Incomplete camera trial: no goodbye"],
+  [{}, 1, "Incomplete camera trial"],
+])("a saved trial of a call that ended with %p is scored for that", async (call, exit, said) => {
+  const folder = await mkdtemp(join(tmpdir(), "camera-trial-"));
+  try {
+    const save = (name: string, value: unknown) =>
+      Bun.write(join(folder, name), JSON.stringify(value));
+    await save("report.json", { cameraTrial: good, ...call });
+    await save("assessment.json", fill(good));
+    const script = join(import.meta.dir, "cam-kontrol.ts");
+    const run = Bun.spawnSync([process.execPath, script, "--rescore", folder]);
+    expect(`${run.stdout}${run.stderr}`).toContain(said);
+    expect(run.exitCode).toBe(exit);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
 });

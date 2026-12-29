@@ -7,31 +7,55 @@ const id = { plugin: "catalog", server: "library" };
 const request = { ...id, tool: "find", argumentsJson: "{}" };
 const call = { toolCallId: "lookup" };
 
-function fixture(answer: () => unknown, isError = false) {
-  const binding = connectedReads(
-    {
-      listPlugins: async () =>
-        [{ name: id.plugin, enabled: true, mcpServers: [{ name: id.server }] }] as never,
-    },
-    {
-      listTools: async () =>
-        [
-          { name: "find", annotations: { readOnlyHint: true } },
-          { name: "search_catalog" },
-        ] as never,
-      callReadOnlyTool: async () => ({
-        data: answer(),
-        isError,
-        text: "",
-        durationMs: 0,
-        trust: "untrusted",
-      }),
-    },
-    () => true,
-  );
-  return (input: unknown = request, name = "read_connected_app") =>
-    binding.invoke(name, input, call);
+function fixture(
+  answer: () => unknown,
+  isError = false,
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<unknown>,
+) {
+  // Each request of a call gets a binding of its own.
+  const bind = () =>
+    connectedReads(
+      {
+        listPlugins: async () =>
+          [
+            {
+              name: id.plugin,
+              displayName: "Town library",
+              description: "Books and loans",
+              enabled: true,
+              mcpServers: [{ name: id.server }],
+            },
+          ] as never,
+      },
+      {
+        listTools: async () =>
+          [
+            { name: "find", annotations: { readOnlyHint: true } },
+            { name: "search_catalog" },
+          ] as never,
+        callReadOnlyTool: async () => ({
+          data: answer(),
+          isError,
+          text: "",
+          durationMs: 0,
+          trust: "untrusted",
+        }),
+      },
+      () => true,
+      sleep,
+    );
+  return (input: unknown = request, name = "read_connected_app", signal?: AbortSignal) =>
+    bind().invoke(name, input, { ...call, signal }) as Promise<{
+      kind: string;
+      data: Record<string, unknown>;
+    }>;
 }
+
+test("the list says what each app is for, as its package name often does not", async () => {
+  expect(await fixture(() => ({}))({}, "list_connected_reads")).toMatchObject({
+    data: { servers: [{ ...id, name: "Town library", description: "Books and loans" }] },
+  });
+});
 
 test("an unmarked tool can be found and delegated, but never invoked as a direct read", async () => {
   let called = false;
@@ -102,7 +126,7 @@ test("a large search keeps server order, counts remaining matches and pages to t
   let offset = 0;
   const found: number[] = [];
   while (offset < matches.length) {
-    const reply = (await read({ ...request, offset })) as {
+    const reply = (await read({ ...request, offset })) as unknown as {
       data: { result: { matches: typeof matches }; remaining: number; next?: number };
     };
     const page = reply.data.result.matches;
@@ -114,4 +138,49 @@ test("a large search keeps server order, counts remaining matches and pages to t
     expect(reply.data.next).toBe(offset < matches.length ? offset : undefined);
   }
   expect(found).toEqual(matches.map((item) => item.rank));
+});
+
+test("a repeated read can wait for what is about to arrive, and gives up in the end", async () => {
+  let messages = ["Hello"];
+  let slept = 0;
+  const read = fixture(
+    () => ({ messages }),
+    false,
+    async () => {
+      if (++slept === 3) messages = ["Hello", "Your code is 593027"];
+    },
+  );
+  const first = await read();
+  expect(first).toMatchObject({ data: { messages: ["Hello"] } });
+  expect(slept).toBe(0);
+  const second = await read({ ...request, waitForOther: first.data.answerVersion });
+  expect(second).toMatchObject({ data: { messages: ["Hello", "Your code is 593027"] } });
+  expect(slept).toBe(3);
+
+  // It is another answer already.
+  expect(await read({ ...request, waitForOther: first.data.answerVersion })).toEqual(second);
+  expect(slept).toBe(3);
+  expect(await read({ ...request, waitForOther: second.data.answerVersion })).toEqual(second);
+  expect(slept).toBe(17);
+});
+
+test("a wait ends as soon as its request does", async () => {
+  const over = new AbortController();
+  let looks = 0;
+  const read = fixture(
+    () => ++looks && ["Hello"],
+    false,
+    // Goes on only once the request is over.
+    (_ms, signal) =>
+      new Promise((_, reject) => {
+        signal!.addEventListener("abort", () => reject(signal!.reason));
+        over.abort();
+      }),
+  );
+  const { data } = await read();
+  expect(data).toMatchObject({ result: ["Hello"] });
+  expect(
+    await read({ ...request, waitForOther: data.answerVersion }, undefined, over.signal),
+  ).toMatchObject({ kind: "unavailable" });
+  expect(looks).toBe(2);
 });

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { PhoneErrandPolicy } from "@overseer/protocol";
-import { authorizeProposalByStandingPolicy } from "./phone-errand-policy.ts";
+import { authorizeProposalByStandingPolicy, openingEnds } from "./phone-errand-policy.ts";
 import type { PhoneErrandProposal } from "./phone-escalation-tool.ts";
 
 const policy: PhoneErrandPolicy = {
@@ -29,6 +29,26 @@ function authorized(
     proposal: { ...proposal, ...proposalPatch },
   }).authorized;
 }
+
+test.each([
+  ["during opening hours", "2027-01-08T12:00:00Z", "2027-01-08T19:00:00.000Z"],
+  ["before opening", "2027-01-08T06:00:00Z", "2027-01-08T19:00:00.000Z"],
+  ["after closing, on Friday", "2027-01-08T20:00:00Z", "2027-01-11T19:00:00.000Z"],
+  ["after the clocks change", "2027-03-29T10:00:00Z", "2027-03-29T18:00:00.000Z"],
+])("a call planned %s has until closing time", (_, plannedAt, ends) => {
+  const hours = {
+    openMinuteOfDay: 9 * 60,
+    closeMinuteOfDay: 20 * 60,
+    timezone: "Europe/Madrid",
+    daysOfWeek: [1, 2, 3, 4, 5],
+  };
+  expect(openingEnds(new Date(plannedAt), hours, "UTC").toISOString()).toBe(ends);
+});
+
+test("a call without known hours has until the end of the day", () => {
+  const ends = openingEnds(new Date("2027-01-08T23:30:00Z"), undefined, "Europe/Madrid");
+  expect(ends.toISOString()).toBe("2027-01-09T23:00:00.000Z");
+});
 
 describe("standing errand policy", () => {
   test("accepts a complete proposal at each limit", () => {
