@@ -14,7 +14,8 @@ export type AfterCallTurn = Readonly<{
  * Gives the work of one finished call one more turn, in the thread it had and with the same rights.
  * It waits this long until nothing else of the call can still write, and never runs once another
  * call has the session. `stands` is asked before it begins and before each thing it does. Undefined
- * if no app is connected that it could use, and false if it could not begin.
+ * if no app is connected that it could use, and false if it could not begin, also because nobody
+ * knows what is connected.
  */
 export type AskAfterCall = (
   turn: AfterCallTurn,

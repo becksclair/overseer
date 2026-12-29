@@ -19889,8 +19889,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const askAfterCall =
     (sessionId: string, connection: OpenAiConnection): AskAfterCall =>
     async (turn, stands, waitMs) => {
-      const apps = options.brainSubagents?.connectedApps();
-      if (!apps || !appsOnCall(apps)) return undefined;
+      const began = performance.now();
+      const look = options.brainSubagents?.lookAtApps();
+      if (!look) return undefined;
+      const apps = (await isSlowerThan(look, waitMs)) ? undefined : await look;
+      if (!apps) return false;
+      if (!appsOnCall(apps)) return undefined;
+      const leftMs = Math.max(0, waitMs - (performance.now() - began));
       if (!connection.externalPhone || !connection.toolContext) return false;
       const { promise, resolve } = Promise.withResolvers<boolean>();
       const isStillLast = () =>
@@ -19922,7 +19927,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const timer = setTimeout(() => {
         waitingLooks.delete(begin);
         resolve(false);
-      }, waitMs);
+      }, leftMs);
       begin();
       return promise.finally(() => clearTimeout(timer));
     };

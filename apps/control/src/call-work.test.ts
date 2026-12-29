@@ -1179,6 +1179,39 @@ test("a look at the calendar that gets no turn does not happen, and the report s
   expect([work.notes, told()]).toEqual([[], []]);
 });
 
+test("a call that ends before anyone knows which apps are connected is looked at once that is known", async () => {
+  const { work, call, reports } = await books();
+  const { coordinator } = work;
+  spyOn(coordinator, "connectedApps").mockReturnValue({ open: [], signedOut: [] });
+  const look = coordinator.lookAtApps.bind(coordinator);
+  const { promise: mayLook, resolve: release } = Promise.withResolvers<void>();
+  const looking = spyOn(coordinator, "lookAtApps").mockImplementation(async () => {
+    await mayLook;
+    return look();
+  });
+  work.follow([{ says: TAKEN_OUT }]);
+  await call.hangUp();
+  await until(() => looking.mock.calls.length > 0);
+  expect(reports()).toEqual([]);
+  release();
+  await until(() => reports().length > 0);
+  expect(reports()).toEqual([expect.stringContaining(TAKEN_OUT)]);
+});
+
+test.each(["fails", "takes too long"])(
+  "nobody has looked at the calendar if the look for connected apps %s",
+  async (what) => {
+    const { work, call, reports } = await books(what === "fails" ? {} : { callWorkWaitMs: 1 });
+    spyOn(work.coordinator, "lookAtApps").mockImplementation(() =>
+      what === "fails" ? Promise.resolve(undefined) : new Promise(() => {}),
+    );
+    await call.hangUp();
+    await until(() => reports().length > 0);
+    expect(reports()).toEqual([expect.stringContaining(NOBODY)]);
+    expect(work.exchange().join("\n")).not.toContain("The call is over");
+  },
+);
+
 test("a look at the calendar that waits as the daemon ends is not made up for", async () => {
   const line = await books();
   const { work, call, reports, told } = line;
