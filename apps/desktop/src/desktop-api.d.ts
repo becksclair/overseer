@@ -287,9 +287,9 @@ interface Window {
     };
     /** The app has started the daemon. */
     localCommands: boolean;
-    /** The daemon runs on this computer, also as a service. */
-    localDesktop: boolean;
-    localComputerUse: boolean;
+    /** The daemon runs on this computer, also as a service. The newest connection decides. */
+    isDaemonHere(): boolean;
+    localComputerUse(): boolean;
     commands: {
       list(): Promise<Array<{ label: string; id: string }> | null>;
       preview(id: string): Promise<string | null>;

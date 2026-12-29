@@ -23,9 +23,8 @@ if (regionOverlay) {
   });
 } else {
   const localCommands = process.argv.includes("--overseer-local-commands");
-  const localDesktop = process.argv.includes("--overseer-local-desktop");
-  const localComputerUse =
-    (process.platform === "darwin" || process.platform === "linux") && localDesktop;
+  // The service can start after the window, so each new connection says it again.
+  let isDaemonHere = process.argv.includes("--overseer-local-desktop");
 
   contextBridge.exposeInMainWorld("overseer", {
     app: {
@@ -281,15 +280,16 @@ if (regionOverlay) {
         ipcRenderer.invoke("history-deletion-retry", clientId, deletionOperationId),
     },
     localCommands,
-    localDesktop,
-    localComputerUse,
+    isDaemonHere: () => isDaemonHere,
+    localComputerUse: () =>
+      (process.platform === "darwin" || process.platform === "linux") && isDaemonHere,
     commands: {
       list: () => ipcRenderer.invoke("desktop-commands"),
       preview: (id: string) => ipcRenderer.invoke("desktop-commands", id),
     },
     windows: {
       list: () =>
-        localDesktop
+        isDaemonHere
           ? ipcRenderer.invoke("desktop-eligible-windows")
           : Promise.resolve({
               status: "unavailable",
@@ -374,7 +374,11 @@ if (regionOverlay) {
       clear: () => ipcRenderer.invoke("bookmarks-clear"),
     },
     control: {
-      connect: (bootstrap: ControlBootstrap) => ipcRenderer.invoke("control-connect", bootstrap),
+      connect: async (bootstrap: ControlBootstrap) => {
+        const connected = await ipcRenderer.invoke("control-connect", bootstrap);
+        if (connected.available) ({ isDaemonHere } = connected);
+        return connected;
+      },
       send: (message: unknown) => ipcRenderer.invoke("control-send", message),
       disconnect: () => ipcRenderer.invoke("control-disconnect"),
       onMessage: (listener: Listener) => {

@@ -2096,7 +2096,7 @@ ipcMain.handle("control-connect", async (event, request) => {
         socket.send(JSON.stringify({ type: "device.time_zone", timeZone }));
       });
       socket.once("close", stopWatching);
-      resolve({ available: true });
+      resolve({ available: true, isDaemonHere: ownedDesktop });
     });
     socket.once("unexpected-response", (_request, response) => {
       clearTimeout(timer);

@@ -2139,7 +2139,7 @@ const computerUseButton = bindComputerUseButton(
   () => computerUse.toggle(),
 );
 const computerUse = createComputerUseController({
-  supported: Boolean(window.overseer.localComputerUse),
+  supported: () => window.overseer.localComputerUse(),
   ensureControl: () => ensureComposerControl(),
   send: (message) => window.overseer.control.send(message),
   onRender: (view) => computerUseButton.render(view),
@@ -3818,7 +3818,7 @@ function watchDesktopSpeech(source: AudioNode, sink: AudioNode, sessionId: strin
         : undefined,
     report: (message) => window.overseer.control.send(message),
     async send(edge) {
-      if (!window.overseer.localDesktop) return { sent: false };
+      if (!window.overseer.isDaemonHere()) return { sent: false };
       // Scripted runs compare these times with the recording and the Mac's own actions.
       const trace = (step: string) =>
         syntheticMicrophone?.record({ type: `overseer.desktop-speech.${edge.phase}.${step}` });
@@ -3829,7 +3829,7 @@ function watchDesktopSpeech(source: AudioNode, sink: AudioNode, sessionId: strin
     },
   });
   desktopSpeech.ready.catch(() => {
-    if (window.overseer.localDesktop)
+    if (window.overseer.isDaemonHere())
       entry("error", "Computer Use can't hear when you start talking");
   });
 }
@@ -5022,7 +5022,7 @@ taskForm.addEventListener("submit", (event) => {
   try {
     const lookup = lookupCommand(
       instruction,
-      window.overseer.localDesktop,
+      window.overseer.isDaemonHere(),
       composerAttachments.size > 0,
     );
     if (lookup) void submitLookup(lookup, instruction).catch(showError);
