@@ -1985,6 +1985,27 @@ describe("missing-info escalation before and during calls", () => {
 });
 
 describe("production escalation decision cards after call disconnect", () => {
+  test("an errand that the owner called off while it rang is not dialed again", async () => {
+    const now = new Date("2026-12-19T10:00:00.000Z");
+    const orchestrator = createOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: new FakePhoneLineControl(),
+      researchSources: {},
+      now: () => now,
+    });
+    const { errandId } = await executeDialing(orchestrator, "owner-origin", {
+      goal: "Book a table for two",
+      venueName: "Restaurante Sol",
+      phoneNumber: KEBAB_NUMBER,
+      policy: { maxRetryAttempts: 2 },
+    });
+    orchestrator.store.updateErrand(errandId, { state: "cancelled" });
+    const wrapUp = await orchestrator.handlePhoneCallEnded({ errandId, connected: false });
+    expect(wrapUp?.outcome.classification).toBe("unanswered");
+    expect(wrapUp?.scheduledRetryAt).toBeUndefined();
+    expect(orchestrator.getErrand(errandId)?.state).toBe("cancelled");
+  });
+
   test("a venue callback promise followed by disconnected No cancels and prevents watchdog redial", async () => {
     let now = new Date("2026-12-19T10:00:00.000Z");
     const control = new FakePhoneLineControl();

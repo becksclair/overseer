@@ -582,6 +582,17 @@ describe("what a turn knows about the sources it has", () => {
       expect(coordinator.connectedApps()).toEqual({ open: ["fastmail"], signedOut: [] });
     });
 
+    test("are found by a look that is waited for while none has ended yet", async () => {
+      const { ledger, coordinator } = await inventory("connected");
+      void coordinator.invalidatePluginInventory();
+      expect(coordinator.connectedApps()).toEqual({ open: [], signedOut: [] });
+      expect(await coordinator.lookAtApps()).toEqual({ open: ["gmail"], signedOut: [] });
+      ledger.plugins.stateFingerprint = () => {
+        throw new Error("Not now");
+      };
+      expect(await coordinator.lookAtApps()).toBeUndefined();
+    });
+
     test("do not include one whose sign-in has ended since the last look", async () => {
       const { clock, coordinator } = await inventory({ expires_in: 3_600 });
       clock.ahead = 3_600_000;

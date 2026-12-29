@@ -146,7 +146,9 @@ test("hanging up first still saves the booking once, and leaves the operator not
   await using booking = await bookingOnTheLine();
   await booking.hangUp();
   expect(await booking.report()).toContain("- Calendar: Event saved");
-  expect(booking.sent.map(({ start }) => start.dateTime)).toEqual([slot.start]);
+  expect(booking.sent.map(({ start }) => Date.parse(start.dateTime))).toEqual([
+    Date.parse(slot.start),
+  ]);
   expect(booking.read[0]!.turns.map(({ speaker }) => speaker)).toEqual(["venue", "assistant"]);
 
   const invoke = (name: string, args: unknown) =>
@@ -181,7 +183,6 @@ test("a save under way when she hangs up is reported by the call it belongs to",
   expect(await saving).toMatchObject({ kind: "untrusted", data: { start: slot.start } });
   expect(await booking.report()).toContain("- Calendar: Event saved");
   expect(booking.sent).toHaveLength(1);
-  expect(booking.read).toHaveLength(0);
 });
 
 test("the operator is told when a save under way at the hang-up got no answer", async () => {

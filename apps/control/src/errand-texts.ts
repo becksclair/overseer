@@ -40,6 +40,7 @@ const EN = {
     saidYes: (offer: string) => `You said yes to: ${offer}`,
     /** Nobody on the call heard it, so it must not read like something said or agreed there. */
     unsaid: "Not said on the call, from the assistant's work on it:",
+    looked: "What it says of the calendar comes from looking at it after the call.",
     restInChat: "The rest is in the chat, in the report of this call.",
     /** Stands in place of a report that a cut could turn into its opposite. */
     wholeInInbox: "What was said, with any correction, is in the phone inbox.",
@@ -61,7 +62,10 @@ const EN = {
   },
   calendar: {
     failed: "The event could not be saved.",
-    unseen: "I can't tell yet whether this is in your calendar.",
+    looking: "I am still looking whether this is in it, and will tell you.",
+    unfinished:
+      "I could not finish looking at your calendar after the call, so check whether this is in it.",
+    unseen: "Nobody has looked at it since the call ended.",
     missing: "No event was saved. Add it yourself if you want one.",
     unknown: "A save was started, but its result is unknown. Check the calendar.",
     earlier: "An event was already saved for this errand.",
@@ -238,6 +242,7 @@ const ES: ErrandTexts = {
     notes: "Notas",
     saidYes: (offer) => `Dijiste que sí a: ${offer}`,
     unsaid: "No se dijo en la llamada, viene del trabajo que se hizo para ella:",
+    looked: "Lo que dice del calendario viene de haberlo mirado después de la llamada.",
     restInChat: "El resto está en el chat, en el informe de esta llamada.",
     wholeInInbox:
       "Lo que se dijo, con las correcciones que hubiera, está en la bandeja del teléfono.",
@@ -260,7 +265,10 @@ const ES: ErrandTexts = {
   },
   calendar: {
     failed: "No se pudo guardar el evento.",
-    unseen: "Todavía no sé si está en tu calendario.",
+    looking: "Todavía estoy mirando si está, y te lo diré.",
+    unfinished:
+      "No pude terminar de mirar tu calendario después de la llamada, así que comprueba si está.",
+    unseen: "Nadie lo ha mirado desde que terminó la llamada.",
     missing: "No se guardó ningún evento. Añádelo tú si lo quieres.",
     unknown: "Se empezó a guardar, pero no se sabe si quedó guardado. Mira el calendario.",
     earlier: "Ya había un evento guardado para este encargo.",

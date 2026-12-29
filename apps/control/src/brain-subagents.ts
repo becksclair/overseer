@@ -471,6 +471,16 @@ type CachedPluginInventory = {
 
 const DEFAULT_PLUGIN_INVENTORY_CACHE_TTL_MS = 5_000;
 
+type AvailablePlugin = { name: string; hasServers: boolean; isSignedIn: boolean };
+type ConnectedApps = { open: string[]; signedOut: string[] };
+const appsOf = (plugins: readonly AvailablePlugin[]): ConnectedApps => {
+  const names = (isSignedIn: boolean) =>
+    plugins
+      .filter((plugin) => plugin.hasServers && plugin.isSignedIn === isSignedIn)
+      .map(({ name }) => name);
+  return { open: names(true), signedOut: names(false) };
+};
+
 async function statPathToken(path: string): Promise<string> {
   try {
     const info = await lstat(path, { bigint: true });
@@ -2037,17 +2047,30 @@ export class BrainSubagentCoordinator {
   }
 
   /** The same for those with an app to read, and those that the owner has to sign in to first. */
-  connectedApps(): { open: string[]; signedOut: string[] } {
-    const apps = this.#pluginsAtLastLook().filter(({ hasServers }) => hasServers);
-    const names = (isSignedIn: boolean) =>
-      apps.filter((app) => app.isSignedIn === isSignedIn).map(({ name }) => name);
-    return { open: names(true), signedOut: names(false) };
+  connectedApps(): ConnectedApps {
+    return appsOf(this.#pluginsAtLastLook());
+  }
+
+  /**
+   * The same from a look that it waits for, as there is none yet after a start or once a plugin has
+   * changed. Undefined if that failed, as nobody knows then what is connected.
+   */
+  async lookAtApps(): Promise<ConnectedApps | undefined> {
+    try {
+      return appsOf(this.#available(await this.#resolvePluginInventory()));
+    } catch {
+      return undefined;
+    }
   }
 
   #pluginsAtLastLook() {
     void this.lookAtPlugins();
+    return this.#available(this.#pluginInventoryCache?.entries ?? []);
+  }
+
+  #available(entries: readonly CachedPluginInventoryEntry[]): AvailablePlugin[] {
     const now = this.#options.now?.() ?? Date.now();
-    return (this.#pluginInventoryCache?.entries ?? [])
+    return entries
       .filter(
         ({ pkg }) =>
           pluginEnabled(pkg, this.#options.stateStore.getInstallation(pkg.name)) &&

@@ -107,16 +107,17 @@ describe("extractSpeakerAttributedOutcome", () => {
   });
   const visit = "La cita es el jueves 26 de agosto de 2027 a las diez.";
   test.each([
-    ["diez en punto", "10:00"],
     ["diez de la mañana en punto", "10:00"],
     ["cinco de la tarde en punto", "17:00"],
+    ["diecisiete", "17:00"],
+    ["doce de la noche", "00:00"],
   ])("an exact appointment time survives the spoken qualifier: %s", (time, expected) => {
     expect(
       appointmentCall(
         "La cita es el jueves 26 de agosto de 2027 a las " + time + ".",
         "El código es RM-8841.",
       ),
-    ).toMatchObject({ classification: "confirmed", etaOrTime: "a las " + expected });
+    ).toMatchObject({ classification: "confirmed", etaOrTime: expected });
   });
   test("a split code survives across adjacent venue turns", () => {
     expect(
@@ -133,12 +134,12 @@ describe("extractSpeakerAttributedOutcome", () => {
       appointmentCall(
         visit,
         "El código es RM-8841.",
-        "Perdón, no es a las diez, es a las once.",
+        "Perdón, no es a las diez, es a las once de la mañana.",
         "Perdón, el código correcto es RM-8814.",
       ),
     ).toMatchObject({
       classification: "confirmed",
-      etaOrTime: "a las 11:00",
+      etaOrTime: "11:00",
       confirmationReference: "RM-8814",
     });
   });
@@ -175,7 +176,7 @@ describe("extractSpeakerAttributedOutcome", () => {
       classification: "confirmed",
       confirmationReference: "RM-8841",
       date: "el jueves 26 de agosto de 2027",
-      etaOrTime: "a las 10:00",
+      etaOrTime: "10:00",
     });
     expect(
       appointmentCall(
@@ -184,14 +185,14 @@ describe("extractSpeakerAttributedOutcome", () => {
     ).toMatchObject({
       classification: "confirmed",
       date: "el jueves 26 de agosto de 2027",
-      etaOrTime: "a las 10:00",
+      etaOrTime: "10:00",
       confirmationReference: "RM-8841",
     });
     expect(appointmentCall(ticket, date, code)).toMatchObject({
       classification: "confirmed",
       confirmationReference: "RM-8841",
       date: "el jueves 26 de agosto",
-      etaOrTime: "a las 10:00",
+      etaOrTime: "10:00",
     });
   });
   test("ticket identity and a callback window do not answer a price and pickup question", () => {
@@ -515,6 +516,32 @@ describe("extractSpeakerAttributedOutcome", () => {
     expect(escalated.classification).toBe("escalated");
     expect(escalated.errandState).toBe("awaiting_owner_input");
     expect(escalated.openQuestion).toBe("Organic or metallic pads?");
+  });
+
+  test("a call back that moves the appointment and leaves the hour open drops the old one", () => {
+    const booking = {
+      ...baseContext,
+      mandate: { action: "transaction", requested: ["date", "etaOrTime"] },
+      review: { verdict: "agreed", commitment: "made", evidence: 0 },
+    } as const satisfies PhoneOutcomeExtractionContext;
+    const earlier = { date: "Thursday 7 January", etaOrTime: "10:00", price: "45 euros" };
+    const moved = extractSpeakerAttributedOutcome(
+      [turn("UserTurnFinal", "We had to move you to Friday, at five.")],
+      true,
+      {
+        ...booking,
+        isCallback: true,
+        previousTerms: earlier,
+        reading: { appointment: "unclear", day: "2027-01-08" },
+      },
+    );
+    expect(moved).toMatchObject({
+      classification: "partial",
+      openQuestion: expect.stringContaining("appointment time"),
+    });
+    const merged = mergeAcceptedTerms(earlier, moved, "en");
+    expect(merged).toMatchObject({ date: "Friday 8 January", price: "45 euros" });
+    expect(merged.etaOrTime).toBeUndefined();
   });
 
   test("mergeAcceptedTerms merges callback updates cleanly over prior tentative facts", () => {

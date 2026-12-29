@@ -41,6 +41,8 @@ export type CallFinding = Readonly<{
   /** What is on record of how it ended, whatever its words say. */
   outcome: "answered" | "empty" | "uncertain" | "not_done" | "failed" | "unrecorded";
   text: string;
+  /** The calendar was looked at once more after all the rest. */
+  isLastLook?: boolean | undefined;
 }>;
 
 /** What the work for a call came to that nobody on it was told, and what the owner knows of the call. */
@@ -121,7 +123,10 @@ export const createIncomingCallReader =
     return reply ? incomingSchema.parse(replyJson(reply)) : undefined;
   };
 
-const workPrompt = ({ isPlaced, toldAlready, isPartOfReport }: CallFindings, locale: VoiceLocale) =>
+const workPrompt = (
+  { isPlaced, toldAlready, isPartOfReport, findings }: CallFindings,
+  locale: VoiceLocale,
+) =>
   [
     `${isPlaced ? "A phone call that you made for the owner" : "A phone call that you answered for the owner"} has ended. "findings" is what your work for it came to and nobody on the call was told. Write the owner a report of it.`,
     'Your whole answer is one JSON object, with nothing before or after it: {"report":"..."}. What follows is about the text of that report.',
@@ -132,6 +137,11 @@ const workPrompt = ({ isPlaced, toldAlready, isPartOfReport }: CallFindings, loc
       : `They read this by itself. Start with the result, in a sentence that names ${isPlaced ? "the place that was called" : "who rang, as far as that is known"}. If "place" is missing, "dialogue" or "findings" can have it.`,
     "Several workers can have reported the same thing. Say each thing once, and leave out how the work was done. Say 'I' for what you did yourself, such as an entry in their calendar. Keep everything else that the owner needs: what was agreed or saved, what they have to do, bring or pay, what failed or was not done, and each question that is still open.",
     '"outcome" is what is on record for a finding. "answered": it is settled. "empty": nothing was found. "uncertain": something in it is open, or nobody knows whether it was done. "not_done" and "failed": something in it was not done. "unrecorded": only its text says how it ended.',
+    ...(findings.some(({ isLastLook }) => isLastLook)
+      ? [
+          'The finding with "isLastLook" is what the calendar holds now. Where another one says otherwise about the calendar, it is out of date.',
+        ]
+      : []),
     "Keep what is confirmed apart from what was only asked, offered, planned or tried. Say that something was booked, sent or saved only if a finding says that it was, and say it of nothing that is open. If something is open or was not done, say so.",
     ...(toldAlready
       ? [

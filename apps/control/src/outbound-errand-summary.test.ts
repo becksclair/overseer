@@ -52,6 +52,7 @@ async function finish(call: {
     calendarSaveWaitMs: 5,
     store: ledger.phoneErrands,
     now: () => new Date(now),
+    timeZone: "Europe/Madrid",
     schedulerIntervalMs: 0,
     researchSources: {},
     getPhoneLineSettings: () => ledger.phoneLineSettings(),

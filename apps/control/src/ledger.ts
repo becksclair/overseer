@@ -844,6 +844,10 @@ export type DelegationSteerInput = {
  */
 export const typedAdditionId = (commandId: string, taskId: string) =>
   `typed:${commandId}:${taskId}`;
+/** The work of a call that is over is asked this once more. Nobody on the line did. */
+export const afterCallId = (commandId: string) => `after-call:${commandId}`;
+export const isAfterCall = (request: { providerCallId: string } | null) =>
+  request?.providerCallId.startsWith("after-call:") === true;
 export const isTypedAddition = ({ providerCallId }: Pick<DelegationSteerInput, "providerCallId">) =>
   providerCallId.startsWith("typed:");
 /** Whether words correct an answer that this work was given before. */
