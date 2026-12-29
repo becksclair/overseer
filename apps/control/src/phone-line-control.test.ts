@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import {
   PhoneLineControlBridge,
@@ -179,6 +179,14 @@ async function nextCommand(sse: ReturnType<typeof sseReader>) {
     if (!event) throw new Error("The stream ended");
     if (event.event === "command") return event.data as { type: string; commandId: string };
   }
+}
+
+async function nextCall(sse: ReturnType<typeof sseReader>) {
+  for (let pings = 0; pings < 5; pings++) {
+    const command = await nextCommand(sse);
+    if (command.type === "place_call") return command;
+  }
+  throw new Error("The call did not go out over this stream");
 }
 
 async function setupBoundTools(
@@ -499,6 +507,127 @@ describe("PhoneLineControlBridge command stream", () => {
     await before.sse.cancel();
     await after.sse.cancel();
     expect(bridge.lineAwaySince()).toBe(TIMESTAMP);
+  });
+
+  describe("a call for which a phone that was gone is woken", () => {
+    const phone = { kind: "device", deviceId: DEVICE_ID } as const;
+
+    /** The call waits, and the phone's last answer over its old stream arrives late. */
+    async function placeWhileGone(options: { wakeDevice?: () => boolean } = {}) {
+      const { bridge } = makeBridge({
+        keepaliveIntervalMs: 100,
+        wakeWaitMs: 400,
+        commandTimeoutMs: 200,
+        ...options,
+      });
+      const old = await openStream(bridge);
+      const { commandId } = await nextCommand(old.sse);
+      await Bun.sleep(650);
+      expect(bridge.snapshot().connected).toBe(false);
+      let sends = 0;
+      const call = bridge.placeCall(PHONE_NUMBER, { onSent: () => sends++ });
+      call.catch(() => {});
+      const answerLate = async () => {
+        bridge.recordCommandAck(ackBody(commandId), phone);
+        await Bun.sleep(10);
+      };
+      const answerCall = async (stream: typeof old) => {
+        const command = await nextCall(stream.sse);
+        bridge.recordCommandAck(ackBody(command.commandId), phone);
+        expect(await call).toMatchObject({ ok: true, commandId: command.commandId });
+        return command.commandId;
+      };
+      return { bridge, old, call, answerLate, answerCall, sends: () => sends };
+    }
+
+    test("goes to the new stream at once if the old one had answered before", async () => {
+      const { bridge, old, answerLate, answerCall, sends } = await placeWhileGone();
+      await answerLate();
+      const first = await nextCall(old.sse);
+      // The phone wakes up in two steps and replaces its stream each time.
+      await Bun.sleep(150);
+      await openStream(bridge);
+      await Bun.sleep(150);
+      const last = await openStream(bridge);
+      const movedAt = Date.now();
+      expect(await answerCall(last)).toBe(first.commandId);
+      expect(Date.now() - movedAt).toBeLessThan(200);
+      expect(sends()).toBe(3);
+      await last.sse.cancel();
+    });
+
+    test("goes out once if the old stream answers after the new one opened", async () => {
+      const { bridge, answerLate, answerCall, sends } = await placeWhileGone();
+      const next = await openStream(bridge);
+      await answerLate();
+      await answerCall(next);
+      expect(sends()).toBe(1);
+      await next.sse.cancel();
+    });
+
+    test("goes out at once over an old stream that lives after all", async () => {
+      const { old, answerLate, answerCall, sends } = await placeWhileGone();
+      await answerLate();
+      await answerCall(old);
+      expect(sends()).toBe(1);
+      await old.sse.cancel();
+    });
+
+    test("goes to a new stream that opens only after the wait for the old one", async () => {
+      for (const wakeDevice of [undefined, () => true]) {
+        const { bridge, answerLate, answerCall } = await placeWhileGone({ wakeDevice });
+        await answerLate();
+        await Bun.sleep(350);
+        const next = await openStream(bridge);
+        await answerCall(next);
+        await next.sse.cancel();
+      }
+    });
+
+    test("is not sent again to a phone that is in a call, or once it is withdrawn", async () => {
+      const { bridge, old, call, answerLate } = await placeWhileGone();
+      await answerLate();
+      const { commandId } = await nextCall(old.sse);
+      const dialing = callState({ callId: "call-1", state: "dialing", direction: "outbound" });
+      bridge.recordCallState(dialing, DEVICE_ID);
+      const next = await openStream(bridge);
+      bridge.recordCommandAck(ackBody(commandId), phone);
+      expect(await call).toMatchObject({ ok: true });
+      expect((await nextCommand(next.sse)).type).toBe("ping");
+      await next.sse.cancel();
+
+      const other = makeBridge({ keepaliveIntervalMs: 100, commandTimeoutMs: 200 });
+      await openStream(other.bridge);
+      let isWanted = true;
+      const withdrawn = other.bridge.placeCall(PHONE_NUMBER, { beforeSend: () => isWanted });
+      withdrawn.catch(() => {});
+      isWanted = false;
+      const fresh = await openStream(other.bridge);
+      expect((await nextCommand(fresh.sse)).type).toBe("ping");
+      await expect(withdrawn).rejects.toMatchObject({ code: "command_timeout", sent: true });
+      await fresh.sse.cancel();
+    });
+  });
+
+  test("a stream that breaks just as its phone counts as gone is told once", async () => {
+    const { bridge } = makeBridge({ keepaliveIntervalMs: 100 });
+    const enqueue = spyOn(ReadableStreamDefaultController.prototype, "enqueue");
+    try {
+      await openStream(bridge);
+      let changes = 0;
+      bridge.onReachChange(() => changes++);
+      await Bun.sleep(550);
+      enqueue.mockImplementation(() => {
+        throw new TypeError("closed");
+      });
+      await Bun.sleep(100);
+      expect({ changes, awaySince: bridge.lineAwaySince() }).toEqual({
+        changes: 1,
+        awaySince: TIMESTAMP,
+      });
+    } finally {
+      enqueue.mockRestore();
+    }
   });
 
   test("a call under way can be handled however long its phone is silent", async () => {
