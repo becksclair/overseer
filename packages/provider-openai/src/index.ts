@@ -1393,10 +1393,20 @@ type GivenAgain = {
 };
 /** One append of what goes to Live in several, written as it is sent. */
 type InstructionPart = {
+  /** Its place among all of them, and that of the first one of its update. */
+  place: number;
+  first: number;
   kind: "instructions" | "thinking";
   write: () => { text: string; sources?: Sources } | undefined;
+  /** Live refused it, so it goes again by itself. */
+  isRefused?: true;
   isRefusedAlone?: true;
 };
+/**
+ * How many go at once. Live takes one in about 0.6 s, and its answer is on its way for as long
+ * again, so one at a time would take twice as long. A result or note waits for no more than these.
+ */
+const PARTS_AT_ONCE = 2;
 /** A finished user turn with the conversation that led up to it. */
 type Request = { turn: DialogueTurn; context: Dialogue; activeHandoff?: string[] };
 /** Words that nothing was started for, and what she has answered to them. It outlives a connection. */
@@ -1514,18 +1524,24 @@ type ActiveCall = {
   desktopRequest?: DesktopRequest;
   /** Most recent ended/aborted Mac action request for retry/continuation follow-ups. */
   recentDesktopAction?: { text: string; endedAt: number; connectionEpoch?: number };
-  /** Instructions that she does not have yet. They go one at a time. */
+  /** Instructions that she does not have yet, in their order. */
   pendingInstructions: InstructionPart[];
-  /** The append with the part that is on its way. */
-  instructionsInFlight?: string;
+  /** How many parts there have been, which gives each its place. */
+  instructionParts: number;
+  /** The last part that went out. */
+  lastPart?: InstructionPart;
   /** What Live has not answered yet, by the name of the append. */
-  unansweredAppends: Map<string, { sentAt: number; again?: GivenAgain; part?: InstructionPart }>;
+  unansweredAppends: Map<
+    string,
+    { sentAt: number; again?: GivenAgain; part?: InstructionPart; isOverdue?: true }
+  >;
   /** Refused, and waiting for what was ahead to be through. */
   toGiveAgain: GivenAgain[];
   appendTimer?: Timer;
   socket?: Socket;
   connected: boolean;
   standby?: boolean;
+  standbySince?: number;
   analysis?: boolean;
   analysisEpoch?: number;
   analysisSwapOutcome?: LiveAnalysisSwapOutcome;
@@ -3331,6 +3347,7 @@ export class OpenAiLiveGateway {
         held: new Map(),
         untold: [],
         pendingInstructions: [],
+        instructionParts: 0,
         unansweredAppends: new Map(),
         toGiveAgain: [],
         provisional: [],
@@ -3699,10 +3716,9 @@ export class OpenAiLiveGateway {
             if (!call.pendingSwap) call.exitSwapTakeaway = undefined;
             call.connected = false;
             call.socket = undefined;
-            // Its answer is lost with the connection. Twice is better than not at all.
-            const { part } = call.unansweredAppends.get(call.instructionsInFlight ?? "") ?? {};
-            if (part) call.pendingInstructions.unshift(part);
-            call.instructionsInFlight = undefined;
+            // Their answers are lost with the connection. Twice is better than not at all.
+            for (const { part } of call.unansweredAppends.values())
+              if (part && !this.isOutdated(call, part)) this.queueParts(call, part);
             call.unansweredAppends.clear();
             if (call.desktopSpeech || call.desktopWork || call.desktopRequest)
               this.clearDesktop(call, "disconnect");
@@ -4265,6 +4281,14 @@ export class OpenAiLiveGateway {
   private setStandby(call: ActiveCall, standby: boolean, eventId: unknown): void {
     if (call.standby === standby) return;
     call.standby = standby;
+    if (standby) call.standbySince = Date.now();
+    else {
+      // Asleep it could not answer, so that time does not count.
+      const since = call.standbySince ?? Date.now();
+      for (const sent of call.unansweredAppends.values())
+        sent.sentAt += Date.now() - Math.max(since, sent.sentAt);
+      this.giveNext(call);
+    }
     if (standby) call.lateRequest = call.heldAgain = undefined;
     this.diagnose(call, "call.standby", { standby });
     if (!standby) call.lastTranscriptAt = Date.now();
@@ -6054,7 +6078,10 @@ export class OpenAiLiveGateway {
       !call.analysis &&
       (turn.recall === true || (!route && turn.recallEligible === true && turn.recall !== false));
     call.open[role] = undefined;
-    if (role === "user") call.userSpeechStopped = undefined;
+    if (role === "user") {
+      call.userSpeechStopped = undefined;
+      this.giveNext(call);
+    }
     clearTimeout(turn.timer);
     // The second try lasts while she goes on from the note. A reply she begins after a silence is
     // about something else, so it does not carry the try on.
@@ -12287,9 +12314,7 @@ export class OpenAiLiveGateway {
   }
 
   private appendTaken(call: ActiveCall, id: unknown): void {
-    if (typeof id !== "string" || !call.unansweredAppends.delete(id)) return;
-    if (call.instructionsInFlight === id) call.instructionsInFlight = undefined;
-    this.giveNext(call);
+    if (typeof id === "string" && call.unansweredAppends.delete(id)) this.giveNext(call);
   }
 
   /**
@@ -12304,14 +12329,16 @@ export class OpenAiLiveGateway {
     const sent = call.unansweredAppends.get(id);
     if (!sent) return;
     call.unansweredAppends.delete(id);
-    if (call.instructionsInFlight === id) call.instructionsInFlight = undefined;
     const isAlone = !this.isAnswerDue(call);
     const refused = sent.part ?? (isFollowed ? undefined : sent.again);
-    const isGivenAgain = refused !== undefined && !(isAlone && refused.isRefusedAlone);
+    const isGivenAgain =
+      refused !== undefined &&
+      !(isAlone && refused.isRefusedAlone) &&
+      !(sent.part && this.isOutdated(call, sent.part));
     this.diagnose(call, "append.refused", { append: id, code: error?.code, isGivenAgain });
     if (isGivenAgain) {
       if (isAlone) refused.isRefusedAlone = true;
-      if (sent.part) call.pendingInstructions.unshift(sent.part);
+      if (sent.part) this.queueParts(call, Object.assign(sent.part, { isRefused: true as const }));
       else call.toGiveAgain.push(sent.again!);
     }
     this.giveNext(call);
@@ -12323,10 +12350,28 @@ export class OpenAiLiveGateway {
     );
   }
 
+  /** The parts that are on their way. */
+  private partsAhead(call: ActiveCall): InstructionPart[] {
+    return [...call.unansweredAppends.values()].flatMap((sent) =>
+      sent.part && this.mayBeAnswered(call, sent.sentAt) ? sent.part : [],
+    );
+  }
+
+  /** Newer instructions have begun to go out, and what is older must not come after them. */
+  private isOutdated(call: ActiveCall, part: InstructionPart): boolean {
+    return call.lastPart !== undefined && part.first < call.lastPart.first;
+  }
+
+  private queueParts(call: ActiveCall, ...parts: InstructionPart[]): void {
+    call.pendingInstructions = [...parts, ...call.pendingInstructions].toSorted(
+      (one, other) => one.place - other.place,
+    );
+  }
+
   /**
-   * Gives her what waits for Live. Of the instructions only one part is ever on its way: sent all at
-   * once, they would hold up everything behind them for as long as Live takes to read them. So a
-   * result or a note can go in between. If no answer comes, they go on without it.
+   * Gives her what waits for Live. Sent all at once, long instructions would hold up everything
+   * behind them for as long as Live takes to read them. So only a few of their parts are on their
+   * way, and a result or a note can go in between. If no answer comes, they go on without it.
    */
   private giveNext(call: ActiveCall): void {
     clearTimeout(call.appendTimer);
@@ -12339,9 +12384,18 @@ export class OpenAiLiveGateway {
         if (isRefusedAlone && sent?.again && call.lastAppend !== before)
           sent.again.isRefusedAlone = true;
       }
-    const inFlight = call.unansweredAppends.get(call.instructionsInFlight ?? "");
-    if (!inFlight || !this.mayBeAnswered(call, inFlight.sentAt)) this.sendPart(call);
-    if (!call.pendingInstructions.length && !call.toGiveAgain.length) return;
+    for (const [id, sent] of call.unansweredAppends) {
+      if (!sent.part || sent.isOverdue || this.mayBeAnswered(call, sent.sentAt)) continue;
+      sent.isOverdue = true;
+      this.diagnose(call, "append.unanswered", { append: id });
+    }
+    while (this.sendPart(call));
+    if (
+      !call.pendingInstructions.length &&
+      !call.toGiveAgain.length &&
+      !this.partsAhead(call).length
+    )
+      return;
     const { appendAnswerMs } = this.timing;
     const waits = [...call.unansweredAppends.values()]
       .map(({ sentAt }) => sentAt + appendAnswerMs - Date.now())
@@ -12350,17 +12404,28 @@ export class OpenAiLiveGateway {
     call.appendTimer.unref?.();
   }
 
-  private sendPart(call: ActiveCall): void {
-    for (let part; (part = call.pendingInstructions[0]);) {
-      const written = part.write();
-      if (written && !this.append(call, part.kind, undefined, written.text, written.sources))
-        return;
-      call.pendingInstructions.shift();
-      if (!written) continue;
-      call.instructionsInFlight = call.lastAppend;
+  /** Whether the next part went out or fell away, so that another may be due. */
+  private sendPart(call: ActiveCall): boolean {
+    const [part] = call.pendingInstructions;
+    if (!part) return false;
+    // She does not hear them well while she is read something. But the first part says where she
+    // stands now, so that one does not wait.
+    if (part.place !== part.first && this.isOwnerSpeaking(call)) return false;
+    // What was refused goes again first, and by itself.
+    if (call.toGiveAgain.length || (part.isRefused && this.isAnswerDue(call))) return false;
+    const ahead = this.partsAhead(call);
+    if (ahead.length >= PARTS_AT_ONCE) return false;
+    // Older instructions can still be refused, and then they go again before anything newer.
+    if (ahead.some(({ isRefused, first }) => isRefused || first !== part.first)) return false;
+    const written = part.write();
+    if (written && !this.append(call, part.kind, undefined, written.text, written.sources))
+      return false;
+    call.pendingInstructions.shift();
+    if (written) {
       call.unansweredAppends.get(call.lastAppend!)!.part = part;
-      return;
+      call.lastPart = part;
     }
+    return true;
   }
 
   /** `text` with the words ahead that it is about. Of any that were Reset nothing is quoted. */
@@ -13165,6 +13230,7 @@ export class OpenAiLiveGateway {
       call.backgroundTimer,
       call.watchTimer,
       call.unheardTimer,
+      call.appendTimer,
     ])
       if (timer) clearTimeout(timer);
     call.reconnectTimer = undefined;
@@ -13207,6 +13273,7 @@ export class OpenAiLiveGateway {
       call.backgroundTimer,
       call.watchTimer,
       call.unheardTimer,
+      call.appendTimer,
     ])
       if (timer) clearTimeout(timer);
     call.open = {};
@@ -13236,11 +13303,11 @@ export class OpenAiLiveGateway {
    * Hot-updates the active Live session's standing instructions via `session.instructions.append`
    * (for example switching from `owner_locked` to the full regular Owner persona on unlock, or
    * notifying the model of permanent passphrase lockout). Splits large prompts cleanly into
-   * `<= MAX_APPEND_CHARS` chunks so nothing is silently clipped, and sends each once Live has
-   * answered the one before it. What is not sent yet goes on after a reconnect. With `withOpenWork`
-   * she reads right after the first chunk what is open for the owner. Without `sources`, nothing
-   * that she says from then on is kept in memory or read by a judge. Returns whether they are on
-   * their way to her.
+   * `<= MAX_APPEND_CHARS` chunks so nothing is silently clipped, and has only a few of them on
+   * their way at a time. All but the first wait while they speak. What is not sent yet goes on after
+   * a reconnect. With `withOpenWork` she reads right after the first chunk what is open for the
+   * owner. Without `sources`, nothing that she says from then on is kept in memory or read by a
+   * judge. Returns whether the line is up to take them.
    */
   updateSessionInstructions(
     voiceSessionId: string,
@@ -13257,19 +13324,29 @@ export class OpenAiLiveGateway {
     const sources = options?.sources;
     if (options?.assistantName !== undefined) call.assistantName = options.assistantName;
     if (options?.language !== undefined) call.locale = resolveVoiceLocale(options.language);
-    const [first, ...rest] = chunkAppendText(content, MAX_APPEND_CHARS).map(
-      (text): InstructionPart => ({ kind: "instructions", write: () => ({ text, sources }) }),
-    );
-    const openWork: InstructionPart = {
-      kind: "thinking",
-      write: () =>
-        this.isAnythingOpen(call) ? this.openWorkNote(call, MAX_APPEND_CHARS) : undefined,
-    };
-    call.pendingInstructions.push(first!, ...(options?.withOpenWork ? [openWork] : []), ...rest);
-    if (!call.instructionsInFlight) this.giveNext(call);
+    const [opening, ...rest] = chunkAppendText(content, MAX_APPEND_CHARS);
+    const first = call.instructionParts;
+    const part = (kind: InstructionPart["kind"], write: InstructionPart["write"]) => ({
+      kind,
+      write,
+      first,
+      place: call.instructionParts++,
+    });
+    const instructions = (text: string) => part("instructions", () => ({ text, sources }));
+    const parts: InstructionPart[] = [instructions(opening!)];
+    if (options?.withOpenWork) {
+      parts.push(
+        part("thinking", () =>
+          this.isAnythingOpen(call) ? this.openWorkNote(call, MAX_APPEND_CHARS) : undefined,
+        ),
+      );
+    }
+    parts.push(...rest.map(instructions));
+    this.queueParts(call, ...parts);
+    this.giveNext(call);
     // The phone may have been unlocked, and what came until then is still open.
     this.awaitSilence(call);
-    return call.instructionsInFlight !== undefined;
+    return call.connected;
   }
 
   /** Scrubs a previously buffered in-memory dialogue turn so spoken secrets never linger. */
@@ -13395,6 +13472,7 @@ export class OpenAiLiveGateway {
       call.backgroundTimer,
       call.watchTimer,
       call.unheardTimer,
+      call.appendTimer,
     ]) {
       if (timer) clearTimeout(timer);
     }
@@ -13508,6 +13586,7 @@ export class OpenAiLiveGateway {
       call.backgroundTimer,
       call.watchTimer,
       call.unheardTimer,
+      call.appendTimer,
       ...[...call.held.values()].map((held) => held.timer),
     ])
       if (timer) clearTimeout(timer);

@@ -72,7 +72,14 @@ async function call(
             : { type: "error", error: { client_event_id, code: "refused", message: "Too late" } },
         );
       };
-      const giveUp = setTimeout(() => void awake.then(() => answer(false)), REFUSED_AFTER_MS);
+      const sentIn = awake;
+      const giveUp = setTimeout(async () => {
+        if (sentIn !== awake) {
+          await awake;
+          await Bun.sleep(REFUSED_AFTER_MS);
+        }
+        answer(false);
+      }, REFUSED_AFTER_MS);
       queue = queue.then(async () => {
         await awake;
         if (isOver) return;
@@ -133,6 +140,9 @@ async function call(
       wake?.();
       push("session.resumed");
     },
+    /** Live never answered it, and says only now that it did not take it. */
+    refusesLate: ({ event_id }: Append) =>
+      push("error", { error: { client_event_id: event_id, code: "refused", message: "Too late" } }),
     /** The service has something else to do before it goes on. */
     isBusyFor: (ms: number) => void (queue = queue.then(() => Bun.sleep(ms))),
   };
@@ -157,7 +167,7 @@ const allIn = (c: Call) => until(() => textOf(c.taken).includes(LAST_RULE), "the
 const got = (c: Call, words: string) =>
   c.taken.filter(({ content }) => content.includes(words)).length;
 
-test("long instructions go one part at a time, and what comes meanwhile goes in between", async () => {
+test("long instructions go two parts at a time, and what comes meanwhile goes in between", async () => {
   const c = await call();
   expect(give(c)).toBe(true);
   await Bun.sleep(2 * READ_MS + 100);
@@ -170,15 +180,15 @@ test("long instructions go one part at a time, and what comes meanwhile goes in 
     sources: [],
   });
   await until(() => got(c, "The ferry leaves at nine."), "the result");
-  // Only the part that was on its way was ahead of it.
+  // Only the parts that were on their way were ahead of it.
   const meanwhile = c.taken.slice(before);
   const ahead = meanwhile.findIndex(({ content }) => content.includes("The ferry leaves at nine."));
-  expect(meanwhile.slice(0, ahead).filter(isRule)).toHaveLength(1);
+  expect(meanwhile.slice(0, ahead).filter(isRule)).toHaveLength(2);
   expect(textOf(c.taken)).not.toContain(LAST_RULE);
   await allIn(c);
   expect(textOf(c.taken)).toBe(PERSONA);
   expect(c.sent.filter(isRule).length).toBeGreaterThan(5);
-  expect(c.instructionsAhead.every((count) => count === 0)).toBe(true);
+  expect(Math.max(...c.instructionsAhead)).toBe(1);
   expect(c.refused).toEqual([]);
   expect(c.errors).toEqual([]);
 });
@@ -213,9 +223,122 @@ test("without an answer to one part the others go on, and nothing is given twice
   give(c);
   await allIn(c);
   expect(textOf(c.sent)).toBe(PERSONA);
-  const [, second, third, fourth] = c.sent;
-  expect(third!.atMs - second!.atMs).toBeWithin(ANSWER_MS, ANSWER_MS + 20);
-  expect(fourth!.atMs - third!.atMs).toBeLessThan(2 * READ_MS);
+});
+
+test.each([false, true])(
+  "newer instructions reach her although the last part never had an answer (they speak: %p)",
+  async (speaks) => {
+    const c = await call({
+      answers: ({ content }) => (content.includes(LAST_RULE) ? "is silent" : "takes"),
+    });
+    give(c);
+    await until(() => textOf(c.sent).includes(LAST_RULE), "the last part");
+    await Bun.sleep(READ_MS);
+    if (speaks) c.says("Well, I was wondering");
+    const newer = `${PERSONA.replaceAll("Rule", "Habit")} And one more.`;
+    c.gateway.updateSessionInstructions("session", newer);
+    await until(() => got(c, "And one more."), "the newer ones");
+    // The part without an answer is given up as one, and not as a reason to stop.
+    expect(textOf(c.sent)).toBe(PERSONA + newer);
+  },
+);
+
+test("a part that is refused late still comes, and before anything that is not sent yet", async () => {
+  const parts = ["Part 1", "Part 2", "Part 3", "Part 4", "Part 5"].map((name) =>
+    `${name}. `.padEnd(1_600, "x"),
+  );
+  const c = await call({
+    answers: ({ content }) => (content.startsWith("Part 1") ? "is silent" : "takes"),
+  });
+  c.gateway.updateSessionInstructions("session", parts.join(""));
+  // The other place goes on without it.
+  const names = () => c.sent.map(({ content }) => content.slice(0, 6));
+  await until(() => names().length === 3, "the third part");
+  c.refusesLate(c.sent[0]!);
+  await until(() => names().includes("Part 5"), "the last part");
+  expect(names().toSpliced(names().lastIndexOf("Part 1"), 1)).toEqual([
+    "Part 1",
+    "Part 2",
+    "Part 3",
+    "Part 4",
+    "Part 5",
+  ]);
+  expect(names().lastIndexOf("Part 1")).toBeLessThan(names().indexOf("Part 5"));
+});
+
+const STAY_LOCKED = "That was not it. The line stays locked.";
+const OPEN_LINE = `The line is open.\n${PERSONA}`;
+test("once newer instructions are on their way, nothing older comes after them", async () => {
+  const c = await call({
+    answers: ({ content }) => (content === STAY_LOCKED ? "is silent" : "takes"),
+  });
+  c.gateway.updateSessionInstructions("session", STAY_LOCKED);
+  await Bun.sleep(ANSWER_MS + 100);
+  // Nothing else was waiting, and it is on record all the same.
+  expect(c.diagnostics).toContainEqual(
+    expect.objectContaining({ type: "append.unanswered", append: c.sent[0]!.event_id }),
+  );
+  c.gateway.updateSessionInstructions("session", OPEN_LINE);
+  await until(() => got(c, "The line is open."), "the first newer part");
+  c.refusesLate(c.sent[0]!);
+  await allIn(c);
+  expect(textOf(c.sent)).toBe(STAY_LOCKED + OPEN_LINE);
+  // Neither does it when the connection drops, which leaves it without an answer for good.
+  c.disconnects();
+  c.gateway.updateSessionInstructions("session", "And one more.");
+  await until(() => got(c, "And one more."), "what came on the next connection");
+  expect(got(c, STAY_LOCKED)).toBe(0);
+  expect(textOf(c.sent)).toBe(`${STAY_LOCKED}${OPEN_LINE}And one more.`);
+});
+
+test("instructions that were refused go again before newer ones begin", async () => {
+  let refusals = 0;
+  const c = await call({
+    answers: ({ content }) => (content === STAY_LOCKED && !refusals++ ? "refuses" : "takes"),
+  });
+  c.gateway.updateSessionInstructions("session", STAY_LOCKED);
+  c.gateway.updateSessionInstructions("session", OPEN_LINE);
+  await allIn(c);
+  expect(c.refused).toHaveLength(1);
+  expect(textOf(c.taken)).toBe(STAY_LOCKED + OPEN_LINE);
+});
+
+test("the time for which Live sleeps does not count as a missing answer", async () => {
+  const c = await call();
+  give(c);
+  await Bun.sleep(READ_MS / 2);
+  c.sleeps();
+  await Bun.sleep(3 * ANSWER_MS);
+  c.wakes();
+  await allIn(c);
+  expect(Math.max(...c.instructionsAhead)).toBe(1);
+  expect(c.diagnostics.filter(({ type }) => type === "append.unanswered")).toEqual([]);
+});
+
+test("while they speak only the first part goes, and the rest once they have finished", async () => {
+  const c = await call();
+  c.says("Hey, remind me");
+  give(c);
+  const words = setInterval(() => c.says(" of the ferry"), 500);
+  await Bun.sleep(5_000);
+  expect(c.sent.filter(isRule)).toHaveLength(1);
+  clearInterval(words);
+  await allIn(c);
+  expect(textOf(c.taken)).toBe(PERSONA);
+});
+
+test("as they begin to speak, no further part goes", async () => {
+  const c = await call();
+  give(c);
+  await Bun.sleep(2 * READ_MS + 100);
+  c.says("Hey, remind me");
+  const { length } = c.sent;
+  const words = setInterval(() => c.says(" of the ferry"), 500);
+  await Bun.sleep(2 * ANSWER_MS);
+  expect(c.sent.filter(isRule)).toHaveLength(length);
+  clearInterval(words);
+  await allIn(c);
+  expect(textOf(c.taken)).toBe(PERSONA);
 });
 
 test("while Live sleeps, nothing more is sent, and it goes on from there", async () => {
@@ -223,23 +346,24 @@ test("while Live sleeps, nothing more is sent, and it goes on from there", async
   give(c);
   await Bun.sleep(READ_MS + 100);
   c.sleeps();
+  const { length } = c.sent;
   await Bun.sleep(3 * ANSWER_MS);
-  expect(c.sent).toHaveLength(2);
+  expect(c.sent).toHaveLength(length);
   c.wakes();
   await allIn(c);
-  expect(textOf(c.sent)).toBe(PERSONA);
+  expect(textOf(c.taken)).toBe(PERSONA);
 });
 
-test("a refused part is given again in its place", async () => {
+test("refused parts are given again in their place", async () => {
   const c = await call();
   c.isBusyFor(REFUSED_AFTER_MS + 1_000);
   give(c);
   await allIn(c);
-  expect(c.refused).toHaveLength(1);
+  expect(c.refused.length).toBeGreaterThan(1);
   expect(textOf(c.taken)).toBe(PERSONA);
-  expect(c.diagnostics.filter(({ type }) => type === "append.refused")).toEqual([
-    expect.objectContaining({ code: "refused", isGivenAgain: true }),
-  ]);
+  expect(c.diagnostics.filter(({ type }) => type === "append.refused")).toEqual(
+    c.refused.map(() => expect.objectContaining({ code: "refused", isGivenAgain: true })),
+  );
 });
 
 test("a part that Live will not have does not hold up the rest", async () => {
@@ -248,9 +372,10 @@ test("a part that Live will not have does not hold up the rest", async () => {
   });
   give(c);
   await allIn(c);
-  expect(c.refused).toHaveLength(2);
+  // Once beside another one, and twice by itself.
+  expect(c.refused).toHaveLength(3);
   expect(textOf([c.refused[0]!])).toContain("Rule 40:");
-  expect(c.errors).toHaveLength(2);
+  expect(c.errors).toHaveLength(3);
   const rest = PERSONA.replace(c.refused[0]!.content, "");
   expect(textOf(c.taken)).toBe(rest);
 });
