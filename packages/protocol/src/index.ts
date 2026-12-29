@@ -2397,6 +2397,8 @@ const eventPayloadSchemas = {
         promisedAt: z.number().optional(),
         /** A wish for the future, or a correction of what is kept for them. */
         isLasting: z.literal(true).optional(),
+        /** The persona on the phone line it was asked on, where that is not the session's own. */
+        personaId: z.string().min(1).optional(),
       })
       .optional(),
     submission: z

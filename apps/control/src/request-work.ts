@@ -7,7 +7,7 @@ import { isParkedQuestionId, type ObjectiveState, type PhoneErrandState } from "
 import { awaitsCodingEnd, codingQuestions, isCodingAsking, questionText } from "./coding-ends.ts";
 import { openTaskRequest } from "./ledger-projections.ts";
 import type { TaskDispatchState } from "./ledger.ts";
-import { tableExists } from "./main-conversation.ts";
+import { ASKED_BY_CALLER, tableExists } from "./main-conversation.ts";
 import { isTaskStopped } from "./stopped-tasks.ts";
 
 /** "asked": nothing has begun yet. "waiting": the owner has to answer something first. */
@@ -95,6 +95,14 @@ const IS_CURRENT = (table: string, session: string) => `EXISTS (
   WHERE thread.voice_session_id = ${table}.${session} AND thread.status = 'active'
     AND thread.thread_generation = ${table}.thread_generation)`;
 
+const isCallers = (database: Database, sessionId: string, taskId: string) =>
+  database
+    .query(`
+      SELECT 1 FROM task_dispatches task JOIN command_receipts receipt USING (command_id)
+      WHERE task.session_id = ? AND task.task_id = ? AND ${ASKED_BY_CALLER("receipt")}
+    `)
+    .get(sessionId, taskId) !== null;
+
 type HelperRow = {
   sessionId: string;
   status: string;
@@ -162,11 +170,11 @@ function readHelper(database: Database, id: string, { tasks }: ReadFor): WorkRec
 
   const { createdAt, updatedAt, sessionId, status, lastEnd } = row;
   const began = { at: run?.startedAt ?? createdAt, sessionId };
-  if (row.isAtWork && (!run || run.isLast))
-    return {
-      ...began,
-      state: !row.isCurrent ? "stopped" : row.isAsking ? "waiting" : "working",
-    };
+  if (row.isAtWork && (!run || run.isLast)) {
+    // The next call on the line begins a thread of its own, and what was asked for on this one goes on.
+    const goesOn = row.isCurrent || tasks.some((task) => isCallers(database, sessionId, task));
+    return { ...began, state: !goesOn ? "stopped" : row.isAsking ? "waiting" : "working" };
+  }
   const isFiled = run && run.state !== "running";
   // The daemon ended while it was at work, which files the turn as cancelled. Nobody had stopped it.
   const isCutOff = run?.isLast && status === "interrupted" && run.state === "cancelled";

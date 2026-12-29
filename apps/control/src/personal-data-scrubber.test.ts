@@ -367,9 +367,8 @@ test("hardens section stripping against BOM, unclosed/inline fences, fake closer
     stripForbiddenMarkdownSections("\uFEFF## Banking\nSecret\n## Preferences\nCoffee").text,
   ).toBe("## Preferences\nCoffee");
   expect(
-    stripForbiddenMarkdownSections("Banking\n-------\nSecret IBAN\n\nPreferences\n===========\nTea")
-      .text,
-  ).toBe("Preferences\n===========\nTea");
+    stripForbiddenMarkdownSections("Banking\n-------\nSecret IBAN\n\n# Preferences\nTea").text,
+  ).toBe("# Preferences\nTea");
 
   // 2. Inline triple backticks & unclosed fence cannot bypass subsequent forbidden headings
   const unclosed = [
@@ -475,6 +474,57 @@ test("catches 1-char trailing IBAN groups, lowercase IBANs, Markdown/table/JSON 
   const benign =
     "Bring your passport tomorrow. Renew DNI appointment. Visit Seguridad Social office. FedEx tracking 6129999999999, Order 4000000000000, call 0034 912 345 674.";
   expect(scrubPersonalData(benign)).toBe(benign);
+});
+
+const strip = (note: string) => stripForbiddenMarkdownSections(note).text;
+
+test("only a real heading ends a private section, whatever else it holds", () => {
+  for (const inside of [
+    "| Bank | Branch |\n|---|---|\n| Santander | North |\n---",
+    "Santander\n---",
+    "Santander\n===",
+    "<!--\n## Note\n-->",
+    "<!-- a\n```\n-->\n```\n## Note\n```",
+    "%%\n## Note\n%%",
+    "<pre>\n## Note\n</pre>",
+    "```\n## Note\n```",
+    "- Santander\n  ## Cards",
+  ]) {
+    const note = `## Contact\nMobile\n## Banking\n${inside}\nhidden\n## Address <!-- home -->\nSafe`;
+    expect(strip(note)).toBe("## Contact\nMobile\n## Address <!-- home -->\nSafe");
+  }
+  // What is left open hides the rest of the note, so nothing after it is let through.
+  for (const open of ["<!--", "%%", "```"])
+    expect(strip(`## Banking\n${open}\n## Note\nhidden`)).toBe("");
+});
+
+test("any separator after a private name, and any underline, still make it private", () => {
+  for (const heading of [
+    "## Banking — Spain",
+    "## Banking – Personal",
+    "## Banking, cards",
+    "## Documents & IDs",
+    "## Key Accounts | main",
+    "Banking\n=",
+    "Banking\n-",
+  ])
+    expect(strip(`${heading}\nhidden\n# Contact\nMobile`)).toBe("# Contact\nMobile");
+  const other = "## Documentation\nkept\n## Banking hours of the library\nkept";
+  expect(strip(other)).toBe(other);
+});
+
+test("front matter hides nothing below it and keeps its own private properties back", () => {
+  expect(strip("---\ntitle: Me\ndocuments: private\n---\nMobile\n### Address\nHome")).toBe(
+    "---\ntitle: Me\n---\nMobile\n### Address\nHome",
+  );
+  expect(
+    strip("---\nbanking:\n  - hidden\n- hidden\ntags: [me]\n---\nMobile\n## Banking\nhidden"),
+  ).toBe("---\ntags: [me]\n---\nMobile");
+  // A note that merely starts with a rule has no front matter.
+  for (const heading of ["## Banking", " ## Banking", "Banking\n---"])
+    expect(strip(`---\n${heading}\nhidden\n---\nhidden\n# Contact\nMobile`)).toBe(
+      "---\n# Contact\nMobile",
+    );
 });
 
 test("blocks Setext breakout inside forbidden sections, colon-inside-bold secrets, adjacent table cells, camelCase keys, and 64KB ReDoS inputs", async () => {

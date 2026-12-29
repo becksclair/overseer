@@ -46,6 +46,7 @@ import {
 import {
   currentThread,
   IS_IN_LANE,
+  laneOfThread,
   otherLane,
   type ThreadOf,
   threadKey,
@@ -1335,10 +1336,10 @@ export function readSaidElsewhere(
 }
 
 /**
- * When the last request that was made in a session by then had its end, if that is later. A thread
- * only knows when an answer began.
+ * When the last request that was made in a thread by then had its end, if that is later. A thread
+ * only knows when an answer began. What is kept out has no end that anyone may read.
  */
-const answeredBy = (database: Database, sessionId: string, until: string) =>
+const answeredBy = (database: Database, { sessionId, lane }: ThreadOf, until: string) =>
   database
     .query<{ at: string }, [string, string]>(`
       SELECT max(?2, ifnull(max(ended.created_at), '')) AS at
@@ -1347,7 +1348,8 @@ const answeredBy = (database: Database, sessionId: string, until: string) =>
         ON e.session_id = ended.session_id AND e.event_type = 'TaskAccepted'
           AND ${EVENT_TASK("e")} = ${EVENT_TASK("ended")}
       WHERE ended.session_id = ?1 AND ended.event_type IN (${HISTORY_EVENT_TYPES})
-        AND ended.created_at > ?2 AND e.created_at <= ?2
+        AND ended.created_at > ?2 AND e.created_at <= ?2 AND ${IS_IN_LANE("ended", lane)}
+        AND json_extract(ended.envelope_json, '$.ingestionPolicy') IS NOT 'exclude'
     `)
     .get(sessionId, until)!.at;
 
@@ -1366,7 +1368,9 @@ export function describeCovered(
   if (conversationOf(database, sessionId) === undefined || !canPeek(sessionId)) return;
   // Nothing opens there while the conversation is kept out of memory.
   if (new MainConversation(database).isWithheld(sessionId)) return;
-  const to = answeredBy(database, sessionId, until.toISOString());
+  const generation = Number(threadId.slice(sessionId.length + 1));
+  const lane = laneOfThread(database, sessionId, generation);
+  const to = answeredBy(database, { sessionId, lane }, until.toISOString());
   const handle = handleOf(new Date(0).toISOString(), to, { isAll: true });
   return `The summary may leave out some of what was said before ${clock.day(to)}, ${clock.time(to)} (${clock.zone}), or its exact words. With ${handle}, peek_context opens all of it: what the owner and you wrote to each other here, and what was said on other devices and on calls. It starts from the newest, and \`focus\` finds words in any of it.`;
 }
@@ -1815,7 +1819,7 @@ export function describePromise(
  */
 export type RequestWords = {
   isTyped: boolean;
-  turns: readonly string[];
+  turns: readonly RuleWord[];
   passedOn?: readonly RuleWord[];
 };
 
@@ -2026,7 +2030,12 @@ export function readConversation(
       ),
     shows: (taskId, { isTyped, turns } = { isTyped: true, turns: [] }) =>
       (isTyped ? asked.some((event) => event.taskId === taskId) : turns.length > 0) &&
-      turns.every((id) => asked.some(({ eventId }) => eventId === id)),
+      turns.every((turn) =>
+        newest.some(
+          ({ sessionId, role, event }) =>
+            role === "user" && sessionId === turn.sessionId && event.eventId === turn.eventId,
+        ),
+      ),
   };
 }
 

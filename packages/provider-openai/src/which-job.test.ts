@@ -25,7 +25,6 @@ const {
   notWork,
   acknowledged,
   functionOutput,
-  busySound,
   delegateFailed,
 } = openAiPrompts("en");
 
@@ -1281,7 +1280,11 @@ describe("beside the work of an earlier call, to which nothing said here is adde
     const { providerCallId } = c.calls[0]!;
     expect(c.given()).toEqual([]);
     await Bun.sleep(6_000);
-    expect(c.given()).toEqual([busySound]);
+    // How it stands, and not what sound to make.
+    const waiting = expect.stringMatching(
+      /^This was started 6 seconds ago and .* that is up to you\.$/u,
+    );
+    expect(c.given()).toEqual([waiting]);
     await c.gateway.sendFunctionOutput({
       voiceSessionId: "session",
       providerSessionId: "provider",
@@ -1290,7 +1293,7 @@ describe("beside the work of an earlier call, to which nothing said here is adde
     });
     // Only what she handed over herself is answered by its ID.
     const result = expect.stringContaining("once a month");
-    expect(c.given(handoff)).toEqual(handoff ? [result] : [busySound, result]);
+    expect(c.given(handoff)).toEqual(handoff ? [result] : [waiting, result]);
     await Bun.sleep(20_000);
     expect(c.given()).toHaveLength(handoff ? 1 : 2);
   });

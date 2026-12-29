@@ -1,7 +1,9 @@
 /** A session on the real daemon runtime that has one thread for the chat and one for calls. */
+import type { OperatorLane } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
 import { outcomes } from "./brain-driver-daemon.ts";
 import type { Ledger } from "./ledger.ts";
+import { currentThread } from "./operator-lanes.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { openAiCall } from "./runtime-fixture.ts";
@@ -75,6 +77,11 @@ export async function session({
   return {
     ...work,
     work,
+    /** Whether the thread that this lane has now is at rest. */
+    isAtRest(lane: OperatorLane = "chat") {
+      const thread = currentThread(work.ledger.database, { sessionId: MAC, lane });
+      return thread !== undefined && work.runtime.isThreadAtRest(thread);
+    },
     realtime,
     chatLane,
     helpers,

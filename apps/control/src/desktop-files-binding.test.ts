@@ -15,7 +15,8 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { consumeComputerObservation, FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
-import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { OwnersManager } from "@overseer/brain-operator/testing/owners-manager";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import { DesktopAccess } from "./desktop-access.ts";
 import { bindDesktop } from "./desktop-binding.ts";
@@ -1196,7 +1197,7 @@ test.skipIf(process.platform !== "darwin").each(["destination-first", "source-fi
       model.end({});
       model.answer(() => (confirmed ? "The brief reached Ready." : "I couldn't confirm the move."));
     });
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       systemPrompt: "File fixture",
       fireworksKeyFile: key,
       fireworksTestBaseUrl: model.baseUrl,
@@ -1281,7 +1282,7 @@ test.skipIf(process.platform !== "darwin").each(["report", "echo"] as const)(
         mode === "report" ? "Moved the file into Ready." : "The source was " + source,
       );
     });
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       systemPrompt: "File fixture",
       fireworksKeyFile: key,
       fireworksTestBaseUrl: model.baseUrl,

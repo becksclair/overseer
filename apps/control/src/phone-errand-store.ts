@@ -1218,6 +1218,15 @@ export class PhoneErrandStore {
     return row ? (JSON.parse(row.pending_outcome_json) as OutboundCallOutcome) : undefined;
   }
 
+  /** Only while its report is not finished. */
+  updatePendingOutcome(phoneSessionId: string, outcome: OutboundCallOutcome): void {
+    this.#database
+      .query(
+        "UPDATE phone_errand_attempts SET pending_outcome_json = ? WHERE phone_session_id = ? AND wrapup_completed = 0",
+      )
+      .run(JSON.stringify(outcome), phoneSessionId);
+  }
+
   isLatestVenueAttempt(errandId: string, sessionId: string) {
     const row = this.#database
       .query<{ id: string }, [string]>(
@@ -1894,7 +1903,11 @@ export class PhoneErrandStore {
   }
 
   /** Puts what a device needs from the owner in the inbox once, or takes it out again. */
-  reportDeviceHealth({ key, alert }: DeviceHealthReport): void {
+  reportDeviceHealth({
+    key,
+    alert,
+    lockScreenSummary = "A device needs your attention.",
+  }: DeviceHealthReport & { lockScreenSummary?: string }): void {
     const dedupeKey = `device-health:${key}`;
     this.#runTx(() => {
       if (!alert) {
@@ -1915,7 +1928,7 @@ export class PhoneErrandStore {
         priority: "high",
         state: "unread",
         ...alert,
-        lockScreenSummary: "A device needs your attention.",
+        lockScreenSummary,
         actions: [],
         deepLink: `overseer://phone-inbox/${itemId}`,
         createdAt: now,

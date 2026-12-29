@@ -191,8 +191,12 @@ test.each(["typed", "call", "independent", "objective"])(
     });
     expect(JSON.stringify(await read("list_standing_instructions"))).toContain("Use metres.");
     expect(JSON.stringify(await read("list_reminders"))).toContain("Buy clay");
-    const catalog = JSON.stringify(await read("list_connected_reads", { plugin: "messenger" }));
-    expect(catalog).toContain("look");
+    const catalog = (await read("list_connected_reads", { plugin: "messenger" })) as {
+      data: { servers: { tools: { name: string }[]; changes: string[] }[] };
+    };
+    const [{ tools, changes }] = catalog.data.servers as [(typeof catalog.data.servers)[number]];
+    const offered = tools.map(({ name }) => name);
+    expect(offered).toContain("look");
     expect(await read("list_connected_reads", { plugin: "missing" })).toMatchObject({
       kind: "unavailable",
       reason: expect.stringContaining("plugin"),
@@ -205,7 +209,9 @@ test.each(["typed", "call", "independent", "objective"])(
       kind: "untrusted",
       data: { error: expect.stringContaining("schema") },
     });
-    expect(catalog).not.toContain("attach");
+    // It is named as something that the app can change, and is no read.
+    expect(offered).not.toContain("attach");
+    expect(changes).toContain("attach");
     expect(await read("read_connected_app", app)).toMatchObject({
       kind: "untrusted",
       sourceLabels: [{ kind: "connector", ref: "messenger" }],

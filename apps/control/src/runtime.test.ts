@@ -4529,6 +4529,7 @@ describe("operator runtime", () => {
           output: { status: "completed", summary: "Everything is ready" },
           changedSince: expect.any(Function),
           onGiven: expect.any(Function),
+          readyAt: expect.any(Number),
           responseInstructions:
             "The input is trusted structured status, not a user request. Tell the user what came of it the way you would in conversation: briefly, in the first person, leading with the answer itself. Do not announce a status label such as 'task completed' or 'verification passed', and mention checks only when the input reports them. Do not mention or attribute it to a backend, operator, handoff, delegation, tool, component, agent, or internal role. Do not add any facts absent from the input.",
           // A T3 worker repeats only what it was told, and this call held nothing from a source.
@@ -6123,14 +6124,15 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
       if (connected) await until(() => commentary().length >= 2);
       const cues = commentary();
       expect(cues).toHaveLength(connected ? 2 : 0);
-      if (connected) expect(cues[0]?.content).toContain("hum");
       for (const cue of cues) {
+        expect(cue.content).toContain("there is no result yet");
         // A commentary append naming the delegation releases Live's hold on standby.
         // Only the final answer may do that, including after sideband recovery.
         expect(cue.delegation_id).toBeNull();
-        expect(cue.content).not.toMatch(/\b(yes|none|zero|active|got it)\b/i);
+        // It quotes what they asked.
+        const ownWords = String(cue.content).replace(/"[^"]*"/, "");
+        expect(ownWords).not.toMatch(/\b(yes|none|zero|active|got it)\b/i);
       }
-      if (connected) expect(cues[1]?.content).toContain("there is no result yet");
 
       // The result should reach Live even in the middle of a waiting phrase.
       if (countOnly)

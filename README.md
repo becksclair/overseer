@@ -1221,6 +1221,8 @@ directory with `rmdir`.
 
 The Android phone chosen as the full line, with Overseer as its default phone app, stays connected while the app is closed. It shows a quiet **Phone line on** notification for this and comes back by itself after a restart, an app update or a lost network. Phones from some makers also need **Autostart** on and no battery restriction for Overseer. Any other phone, also one that only places calls, holds no such connection and is woken by a push when a call is due. A call waits up to 20 seconds for a phone that is away.
 
+While the connected phone is quiet, Overseer asks it every 40 seconds whether it is still there, and counts it as away after about two minutes without a word. If the line stays away for five minutes, for longer than an app update or a change of network takes, a **Phone line down** message appears in your inbox and alerts your devices. Another one follows when the line is back.
+
 ### Book by phone for a goal
 
 Once you agree that Kate can call and book for a goal, she can settle a table or appointment within those terms. If you leave the choice to her, she finds the venue and uses its number. A different time can work if it still fits. If you change a detail while she’s on the phone, she can keep going with the new terms. A deposit or card guarantee also needs permission to buy. If a call cuts out, she checks what the venue recorded before trying again. Stopping her ends further calls. A reservation already made can still stand.
@@ -1230,8 +1232,12 @@ Once you agree that Kate can call and book for a goal, she can settle a table or
 Set `OVERSEER_PHONE_ERRAND_VAULT_ROOT` to the absolute vault root in the
 daemon environment and restart. This enables scoped business and preference
 lookups and tracked errand follow-ups in `00 System/Now.md`. It does not give
-a caller a note reader or a direct follow-up writer, or enable the general
-desktop note tools. Leave it unset to disable this integration. An explicitly
+a caller a direct follow-up writer or enable the general desktop note tools.
+On calls, Kate, Marta and Renata read your contact details from
+`30 Areas/Personal/Agents - Personal Reference.md` in this vault. The general vault
+comes first if you set one, and `OVERSEER_AMBIENT_VAULT_ROOT` is used if neither is set.
+Banking, accounts and documents are left out of what they read. They give your phone
+number or email when a booking or order needs it. Leave it unset to disable this integration. An explicitly
 configured general vault below takes precedence. Phone tool fixtures ignore
 the errand-only setting.
 

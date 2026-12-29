@@ -2,7 +2,6 @@
 import { describe, expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import type { AnswerMatcher, FunctionCall } from "@overseer/provider-openai";
-import { askOwnerTool } from "./ask-owner.ts";
 import { enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
@@ -11,28 +10,12 @@ import type { Ledger } from "./ledger.ts";
 import { passphrase, setup } from "./owner-line-fixture.ts";
 import { FakePhoneRealtime } from "./phone-runtime-fixture.ts";
 import { changeRequestTool, stopRequestTool } from "./request-tools.ts";
-import { type Call, openRequestsIn, type Step } from "./typed-work-fixture.ts";
+import { asks, openRequestsIn, passesOnTo, type Step } from "./typed-work-fixture.ts";
 import { voiceNoteTag } from "./voice-note.ts";
 
 useBrainDaemon();
 
 const COLOUR = "Which colour is it to be?";
-const asks = (question: string): Call => [askOwnerTool.name, { question }];
-/** Passes the message on to the work that asks this, as listed in the prompt. */
-const passesOnTo =
-  (question: string) =>
-  (text: string): Call => {
-    const listed = JSON.parse(text) as { content: string | null | { text?: string }[] }[];
-    const words = listed
-      .flatMap(({ content }) =>
-        Array.isArray(content) ? content.map((part) => part.text ?? "") : [content ?? ""],
-      )
-      .join("\n");
-    const { request_id, question_id } = openRequestsIn(words).findLast(
-      (one) => one.question === question,
-    )!;
-    return [changeRequestTool.name, { request_id, question_id }];
-  };
 const never: AnswerMatcher = async () => ({ answered: [] });
 
 async function onCall(options: Parameters<typeof session>[0] = {}) {
@@ -244,6 +227,26 @@ test("an answer that is with the work when the daemon is killed is not lost, and
   expect(call.endOf(paint.taskId)?.type).toBe("TaskCompleted");
   expect(call.requests.at(-1)!.text).toContain("Dark green");
   expect(call.questions()).toHaveLength(1);
+});
+
+test("a chat is not at rest while a question from a call waits for an answer", async () => {
+  const call = await onCall();
+  const { isAtRest } = call;
+  const paint = await call.asked("Order the paint for the shed", COLOUR);
+  await call.hangUp();
+  await call.typed("The shed is green", "Noted.");
+  expect(isAtRest()).toBe(false);
+  const { socket } = await call.owner();
+  call.work.follow([{ says: "Two tins of dark green are on their way." }]);
+  const { questionId } = call.questions()[0]!.payload as { questionId: string };
+  socket.send({
+    ...command(MAC, socket.epoch, "answer-late"),
+    type: "QuestionRespond",
+    taskId: paint.taskId,
+    payload: { questionId, answers: [["Dark green"]] },
+  });
+  await until(() => call.endOf(paint.taskId), "the result");
+  await until(() => isAtRest(), "nothing to be left");
 });
 
 test("what they type after the call can be the answer", async () => {
@@ -1089,3 +1092,25 @@ test.each(["delegate_to_operator", "steer_operator"] as const)(
     expect(calls.outputs.map(({ output }) => output)).toContainEqual({ status: "answered" });
   },
 );
+
+test("what they ask for as they hang up still has its tools if it was being matched", async () => {
+  const matching = Promise.withResolvers<void>();
+  const isMatched = Promise.withResolvers<void>();
+  const call = await onCall({
+    async matchAnswer() {
+      matching.resolve();
+      await isMatched.promise;
+      return { answered: [] };
+    },
+  });
+  const paint = await call.asked("Order the paint for the shed", COLOUR);
+  const last = call.say("What is left for today?", [["list_reminders"], { says: "Nothing." }]);
+  await matching.promise;
+  await call.hangUp();
+  isMatched.resolve();
+  const { taskId } = await last;
+  await until(() => call.endOf(taskId), "the result");
+  expect(call.endOf(taskId)).toMatchObject({ payload: { summary: "Nothing." } });
+  expect(call.requests.at(-1)!.text).toContain('source=\\\"reminders\\\"');
+  expect(call.endOf(paint.taskId)).toBeUndefined();
+});

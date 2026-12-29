@@ -44,6 +44,7 @@ import {
   type OperatorCatalog,
   type OperatorContract,
   type OperatorDeletionResult,
+  type AskedBy,
   type OperatorLane,
   type OperatorManagerContract,
   type OperatorModelSelection,
@@ -52,7 +53,13 @@ import {
   type ProblemReportLaunch,
   type TrustTier,
 } from "@overseer/operator-contract";
-import { kateTextPrompt, type PersonaSnapshot } from "@overseer/personas";
+import {
+  isPrivatePersona,
+  kateOnCallPrompt,
+  kateTextPrompt,
+  personaLanguage,
+  type PersonaSnapshot,
+} from "@overseer/personas";
 import { parseThreadId } from "./brain-transcript-store.ts";
 import type { OwnerClock } from "./owner-clock.ts";
 import { PROCEDURE_DISCOVERY_PROMPT } from "./learning/discovery.ts";
@@ -98,8 +105,8 @@ const BRAIN_OPERATOR_CONTRACT = [
   EDITABLE_TABLES,
 ].join(" ");
 
-/** The same limits and honesty for a request that Kate answers herself, in the chat. */
-const CHAT_CONTRACT = [
+/** The same limits and honesty where Kate herself does the work: in the chat and on her own calls. */
+const KATE_CONTRACT = [
   "You do the work yourself, with your own tools and the helpers you send. Act only within the",
   "authority that her request and the host's approval boundaries grant. Look at what you can reach",
   "before you ask her, and ask when a missing decision really blocks the work. Preserve her exact",
@@ -131,10 +138,12 @@ function nodeReplPromptBlock(): string {
 }
 
 /**
- * A session generation's system prompt: the brain's own, the operator projection frozen with the
- * session, and the brain's contract. Never the effective operator prompt, which ends in another
- * operator's contract. A snapshot whose projection is missing or does not match its recorded hash
- * is refused; the hash sits in the same row, so this catches damage, not deliberate rewrites.
+ * A session generation's system prompt. On the owner's calls with Kate, in either of her voices, it
+ * is Kate herself who works, so that nothing is lost between her and her voice. For Base, and on
+ * calls with other people, it is the brain's own, the operator projection frozen with the session,
+ * and the brain's contract. Never the effective operator prompt, which ends in another operator's
+ * contract. A snapshot whose projection is missing or does not match its recorded hash is refused;
+ * the hash sits in the same row, so this catches damage, not deliberate rewrites.
  */
 export function brainForegroundPrompt(
   persona: PersonaSnapshot,
@@ -144,10 +153,7 @@ export function brainForegroundPrompt(
   offersNodeRepl = false,
   options?: {
     trustTier?: TrustTier;
-    externalPhoneContext?: {
-      operatorPromptOverride?: string;
-      extraGuidance?: string;
-    };
+    externalPhoneContext?: AskedBy["externalPhone"];
     /** Whether the session is offered `memory_recall`. */
     hasMemory?: boolean;
   },
@@ -161,29 +167,34 @@ export function brainForegroundPrompt(
   )
     throw new Error("The session's persona snapshot has no valid operator projection");
   if (options?.trustTier === "external_phone") {
+    // How the owner's own Kate works for her is nothing for a caller.
     const effectiveOperator =
-      options.externalPhoneContext?.operatorPromptOverride?.trim() || operator;
+      options.externalPhoneContext?.operatorPromptOverride?.trim() ||
+      (isPrivatePersona(persona.id) ? undefined : operator);
     const extraGuidance = options.externalPhoneContext?.extraGuidance?.trim();
     // Never include private owner rules (`OVERSEER_BRAIN_RULE`), procedure discovery or
     // general plugin discovery in `external_phone` threads.
     return [
       BRAIN_SYSTEM_PROMPT,
-      effectiveOperator,
+      ...(effectiveOperator ? [effectiveOperator] : []),
       ...(extraGuidance ? [extraGuidance] : []),
       ...(offersNodeRepl ? [nodeReplPromptBlock()] : []),
       BRAIN_OPERATOR_CONTRACT,
     ].join("\n\n");
   }
+  const guidance = [
+    rule,
+    offersProcedures,
+    offersPlugins,
+    offersNodeRepl,
+    options?.hasMemory === true,
+  ] as const;
+  if (isPrivatePersona(persona.id))
+    return kateWith(kateOnCallPrompt(personaLanguage(persona)), ...guidance);
   return [
     BRAIN_SYSTEM_PROMPT,
     operator,
-    ...ownerGuidance(
-      rule,
-      offersProcedures,
-      offersPlugins,
-      offersNodeRepl,
-      options?.hasMemory === true,
-    ),
+    ...ownerGuidance(...guidance),
     BRAIN_OPERATOR_CONTRACT,
   ].join("\n\n");
 }
@@ -201,6 +212,9 @@ const ownerGuidance = (
   ...(offersNodeRepl ? [nodeReplPromptBlock()] : []),
 ];
 
+const kateWith = (who: string, ...guidance: Parameters<typeof ownerGuidance>) =>
+  [who, ...ownerGuidance(...guidance), KATE_CONTRACT].join("\n\n");
+
 /**
  * The system prompt of a request that the owner typed in the chat: Kate herself, whichever of her
  * voices the session has. It is not frozen with the session, so a later edit reaches every thread.
@@ -212,11 +226,7 @@ export const brainChatPrompt = (
   offersNodeRepl = false,
   hasMemory = false,
 ): string =>
-  [
-    kateTextPrompt(),
-    ...ownerGuidance(rule, offersProcedures, offersPlugins, offersNodeRepl, hasMemory),
-    CHAT_CONTRACT,
-  ].join("\n\n");
+  kateWith(kateTextPrompt(), rule, offersProcedures, offersPlugins, offersNodeRepl, hasMemory);
 
 /**
  * Resolves the active Brain provider/model and its supported reasoning efforts from Pi's provider
@@ -467,10 +477,11 @@ export function brainFromEnvironment(
   /** Where scheduled routine runs record their brain threads; without it they cannot run. */
   routineTranscripts?: BrainTranscripts,
   /**
-   * The persona frozen with a voice session. With it, each new session generation's system prompt
-   * carries that session's operator projection; routine runs and children keep their own prompts.
+   * The persona with this ID, or the one frozen with a voice session. With it, each new session
+   * generation's system prompt carries that persona's operator projection; routine runs and children
+   * keep their own prompts.
    */
-  sessionPersona?: (voiceSessionId: string) => PersonaSnapshot,
+  sessionPersona?: (voiceSessionId: string, personaId?: string) => PersonaSnapshot,
   foregroundRule?: string,
   /** Set when the service may offer saved procedures, so a new session generation looks for them. */
   offersProcedures = false,
@@ -484,12 +495,6 @@ export function brainFromEnvironment(
   onUsage?: (event: BrainUsageEvent) => void,
   /** Set when `node_repl` is installed, so that she has a JavaScript session wherever she works. */
   offersNodeRepl = false,
-  /** Optional resolver returning the trust tier for a voice session thread (`owner` by default). */
-  resolveTrustTier?: (threadId: string) => TrustTier | undefined,
-  /** Optional resolver supplying surname-adjusted operator projection & skyphone guidance for `external_phone`. */
-  resolveExternalPhoneContext?: (
-    sessionId: string,
-  ) => { operatorPromptOverride?: string; extraGuidance?: string } | undefined,
   foregroundPointerIndex?: BrainOperatorOptions["foregroundPointerIndex"],
   /** The options saved in Settings, read again for each use. */
   savedOptions?: () => OperatorSettings["options"],
@@ -500,6 +505,8 @@ export function brainFromEnvironment(
   hasMemory: (voiceSessionId?: string) => boolean = () => false,
   /** Where a thread finds the words that a summary in it covers. */
   describeCovered?: BrainOperatorOptions["describeCovered"],
+  /** Whether a chat can be condensed while the owner is away. */
+  isAtRest?: BrainOperatorOptions["isAtRest"],
 ): BrainDriver {
   const fireworksKeyFile = fireworksKeyFromEnvironment(environment, allowFireworksPluginRoute);
   const anthropicKeyFile = anthropicBrainKeyFromEnvironment(environment);
@@ -519,23 +526,17 @@ export function brainFromEnvironment(
     ...(describeSaves && { describeSaves }),
     ...(foregroundPointerIndex && { foregroundPointerIndex }),
     ...(describeCovered && { describeCovered }),
+    ...(isAtRest && { isAtRest }),
     ...(sessionPersona && {
-      foregroundSystemPrompt: (threadId: string) => {
+      foregroundSystemPrompt: (threadId, { trustTier, personaId, externalPhone }) => {
         const sessionId = parseThreadId(threadId).voiceSessionId;
-        const trustTier = resolveTrustTier?.(threadId);
         return brainForegroundPrompt(
-          sessionPersona(sessionId),
+          sessionPersona(sessionId, personaId),
           foregroundRule,
           offersProcedures,
           offersPlugins,
           offersNodeRepl,
-          {
-            trustTier,
-            hasMemory: hasMemory(sessionId),
-            ...(trustTier === "external_phone"
-              ? { externalPhoneContext: resolveExternalPhoneContext?.(sessionId) }
-              : {}),
-          },
+          { trustTier, hasMemory: hasMemory(sessionId), externalPhoneContext: externalPhone },
         );
       },
     }),
@@ -546,7 +547,6 @@ export function brainFromEnvironment(
     ...(routineTranscripts && { routineTranscripts }),
     ...(onDiagnostic && { onDiagnostic }),
     ...(onUsage && { onUsage }),
-    ...(resolveTrustTier && { resolveTrustTier }),
     ...(environment.OVERSEER_BRAIN_BASE_URL && { baseUrl: environment.OVERSEER_BRAIN_BASE_URL }),
     speed,
   });
@@ -880,20 +880,20 @@ export class OperatorDrivers implements OperatorManagerContract {
     threadGeneration: number,
     model: OperatorModelSelection,
     runtimeMode: OperatorThreadMode,
-    options?: { trustTier?: TrustTier; exact?: boolean; lane?: OperatorLane },
+    options: AskedBy & { exact?: boolean; lane?: OperatorLane },
   ): Promise<OperatorContract> {
     if (this.#generationDriver(voiceSessionId, threadGeneration) !== "brain") {
       return Promise.reject(
         new OperatorBackendError("No active Brain generation for this session"),
       );
     }
-    const brainModel = options?.exact ? model : this.brainSelection(model, options?.lane);
+    const brainModel = options.exact ? model : this.brainSelection(model, options.lane);
     return this.#brain.create(voiceSessionId, threadGeneration, brainModel, runtimeMode, options);
   }
 
   /** What a Brain thread begins with to go on from these records of another one. */
-  readonly continuedRecords: BrainOperatorManager["continuedRecords"] = (records, threadId) =>
-    this.#brain.continuedRecords(records, threadId);
+  readonly continuedRecords: BrainOperatorManager["continuedRecords"] = (...from) =>
+    this.#brain.continuedRecords(...from);
 
   /**
    * The model a new thread of `lane` runs. `model` is what the session asks for; the chat has a
@@ -918,10 +918,10 @@ export class OperatorDrivers implements OperatorManagerContract {
     };
   }
 
-  bind(target: OperatorTarget): Promise<OperatorContract> {
+  bind(target: OperatorTarget, askedBy: AskedBy): Promise<OperatorContract> {
     if (driverOf(target) !== "brain")
       return Promise.reject(new OperatorBackendError("Historical T3 threads cannot resume"));
-    return this.#brain.bind(target);
+    return this.#brain.bind(target, askedBy);
   }
 
   deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult> {

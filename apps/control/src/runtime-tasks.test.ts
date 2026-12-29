@@ -84,6 +84,7 @@ import {
   startSession,
   openAiCall,
 } from "./runtime-fixture.ts";
+import { AFTER_CALL_WITH_OTHERS } from "./phone-call-tools.ts";
 import { voiceNoteTag } from "./voice-note.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
 
@@ -130,6 +131,19 @@ class UnknownSteerOperator extends HeldSendOperator {
     return super.dispatch(action);
   }
 }
+
+/** Some of what a call with somebody else goes without, and the owner's own line has. */
+const NOT_WITH_OTHERS = [
+  "run_android_intent",
+  "open_link",
+  "save_reminder",
+  "add_standing_instruction",
+  "peek_context",
+];
+const pluginsListedBy = async (tools: OperatorToolBinding) => {
+  const listed = await tools.invoke("list_plugins", {}, { toolCallId: "list" });
+  return (listed as { data: { plugins: { name: string }[] } }).data.plugins.map(({ name }) => name);
+};
 
 const isReply = (type: string) => type === "AssistantTurnFinal";
 
@@ -1745,11 +1759,15 @@ describe("sending work back to the operator", () => {
       const voiceTools = bindings[0]!;
       const names = voiceTools.tools.map(({ name }) => name);
       expect(names).toEqual(expect.arrayContaining(["end_phone_call", "send_dtmf"]));
-      expect(names).not.toContain("list_plugins");
-      expect(names).not.toContain("spawn_agent");
-      expect(
-        await voiceTools.invoke("list_plugins", {}, { toolCallId: "blocked-list-plugins" }),
-      ).toMatchObject({ kind: "denied" });
+      // Her subagents are there as in the typed chat. What acts on the owner's devices or settings, or
+      // opens the chat itself, is not.
+      expect(names).toEqual(expect.arrayContaining(["list_plugins", "spawn_agent"]));
+      for (const name of NOT_WITH_OTHERS) {
+        expect(names).not.toContain(name);
+        expect(await voiceTools.invoke(name, {}, { toolCallId: `blocked-${name}` })).toMatchObject({
+          kind: "denied",
+        });
+      }
 
       expect(
         await voiceTools.invoke(
@@ -1757,14 +1775,19 @@ describe("sending work back to the operator", () => {
           { reason: "Booking confirmed" },
           { toolCallId: "operator-end" },
         ),
-      ).toEqual({ ok: true, ended: true, reason: "Booking confirmed" });
+      ).toEqual({
+        ok: true,
+        ended: true,
+        reason: "Booking confirmed",
+        note: AFTER_CALL_WITH_OTHERS,
+      });
       expect(
         await voiceTools.invoke(
           "end_phone_call",
           { reason: "Already hung up" },
           { toolCallId: "operator-end-again" },
         ),
-      ).toEqual({ ok: true, ended: true, reason: "Already hung up" });
+      ).toEqual({ ok: true, ended: true, reason: "Already hung up", note: AFTER_CALL_WITH_OTHERS });
       // Cross-path shared binding: direct/bridge end is idempotent after operator end, and DTMF
       // through either path is refused once the call has ended.
       expect(
@@ -1774,7 +1797,12 @@ describe("sending work back to the operator", () => {
           name: "end_phone_call",
           arguments: { reason: "Direct bridge repeat" },
         }),
-      ).toEqual({ ok: true, ended: true, reason: "Direct bridge repeat" });
+      ).toEqual({
+        ok: true,
+        ended: true,
+        reason: "Direct bridge repeat",
+        note: AFTER_CALL_WITH_OTHERS,
+      });
       expect(
         await runtime.invokePhoneCallTool({
           sessionId: "voice-1",
@@ -1834,7 +1862,13 @@ describe("sending work back to the operator", () => {
       await until(() => bindings.length === 2);
       const unlockedTools = bindings[1]!;
       expect(unlockedTools.tools.map(({ name }) => name)).toEqual(
-        expect.arrayContaining(["list_plugins", "spawn_agent", "end_phone_call", "send_dtmf"]),
+        expect.arrayContaining([
+          "list_plugins",
+          "spawn_agent",
+          "end_phone_call",
+          "send_dtmf",
+          ...NOT_WITH_OTHERS,
+        ]),
       );
       const listed = (await unlockedTools.invoke(
         "list_plugins",
@@ -2039,10 +2073,12 @@ describe("sending work back to the operator", () => {
         instruction: "Confirm the booking.",
       });
       await until(() => bindings.length === 1);
-      expect(bindings[0]!.tools.map(({ name }) => name)).toEqual(
-        expect.arrayContaining(["end_phone_call", "send_dtmf"]),
-      );
-      expect(bindings[0]!.tools.map(({ name }) => name)).not.toContain("list_plugins");
+      const phoneNames = bindings[0]!.tools.map(({ name }) => name);
+      const onlyOnThePhone = ["end_phone_call", "send_dtmf", "note_on_open_goal"];
+      expect(phoneNames).toEqual(expect.arrayContaining(onlyOnThePhone));
+      for (const name of NOT_WITH_OTHERS) expect(phoneNames).not.toContain(name);
+      expect(await pluginsListedBy(bindings[0]!)).toContain("skyphone");
+      expect(runtime.canHoldWorkerResults("voice-1")).toBeTrue();
 
       expect(
         await runtime.invokePhoneCallTool({
@@ -2051,7 +2087,12 @@ describe("sending work back to the operator", () => {
           name: "end_phone_call",
           arguments: { reason: "Call finished" },
         }),
-      ).toEqual({ ok: true, ended: true, reason: "Call finished" });
+      ).toEqual({
+        ok: true,
+        ended: true,
+        reason: "Call finished",
+        note: AFTER_CALL_WITH_OTHERS,
+      });
       expect(ended).toHaveLength(1);
       // Ending the call does not shed the PhoneTrustGate until the call actually disconnects.
       expect(runtime.sessionTrustTier("voice-1")).toBe("external_phone");
@@ -2060,6 +2101,8 @@ describe("sending work back to the operator", () => {
       operatorFinish(operator, "phone-finish");
       const commandId = operator.actions[0]!.commandId;
       await until(() => runtime.ledger.taskDispatchForCommand(commandId)?.state === "completed");
+      // Nothing is to come of the call any more, so the session holds nothing for it either.
+      expect(runtime.canHoldWorkerResults("voice-1")).toBeFalse();
       const closed = await openAiCall(runtime, "DELETE", {
         connectionEpoch: session.connectionEpoch,
       });
@@ -2076,14 +2119,9 @@ describe("sending work back to the operator", () => {
       });
       await until(() => bindings.length === 2);
       const ordinaryNames = bindings[1]!.tools.map(({ name }) => name);
-      expect(ordinaryNames).not.toContain("end_phone_call");
-      expect(ordinaryNames).not.toContain("send_dtmf");
-      const ordinaryListed = (await bindings[1]!.invoke(
-        "list_plugins",
-        {},
-        { toolCallId: "ordinary-list" },
-      )) as { data: { plugins: Array<{ name: string }> } };
-      expect(ordinaryListed.data.plugins.map(({ name }) => name)).not.toContain("skyphone");
+      for (const name of onlyOnThePhone) expect(ordinaryNames).not.toContain(name);
+      expect(ordinaryNames).toEqual(expect.arrayContaining(NOT_WITH_OTHERS));
+      expect(await pluginsListedBy(bindings[1]!)).not.toContain("skyphone");
       expect(
         await runtime.invokePhoneCallTool({
           sessionId: "voice-1",

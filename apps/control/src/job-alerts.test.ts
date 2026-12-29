@@ -221,9 +221,10 @@ describe("a delegated job", () => {
           name: "delegate_to_operator",
           instruction: "Order tulips",
         });
-      // A Reset gives the session a new thread.
+      // A Reset closes the thread of the session, which then gets a new one.
       const thread = () => [...job.operators.operators.values()].at(-1)!;
-      await until(() => thread() !== job.operator && thread().actions.length === 1);
+      await until(() => job.operators.operators.size > 0 && thread() !== job.operator);
+      await until(() => thread().actions.length === 1);
       // The call still knows what was cleared, and repeats it.
       job.says("I will order them. Hotel Sol costs 90 euros, by the way.");
       // A look in that call leaves no placeholder either: all of the call is left out first.
@@ -647,6 +648,8 @@ function withWorkers(
     entry: EntryJudges;
     remindersNow: () => { id: string; text: string }[];
     onError?: (error: unknown) => void;
+    /** The other session on whose call they answered what the job had asked. */
+    answeredOn?: string | undefined;
   },
 ) {
   const { ledger } = runtime;
@@ -671,9 +674,16 @@ function withWorkers(
       open?: number[];
       doubtful?: number[];
     } = { told: false, stands: "done" };
-  const alerts = new JobAlerts({
+  const answeredOn = judges?.answeredOn;
+  const alerts: JobAlerts = new JobAlerts({
     ledger,
     localTime: clockIn("Europe/Madrid").full,
+    ...(answeredOn && {
+      answeringCall: () => ({
+        canTell: false,
+        readHeard: (at, news) => alerts.heardSince(answeredOn, at, news),
+      }),
+    }),
     judge: async (input) => {
       said.push([input.result]);
       about.whileRead?.(input.result);
@@ -1737,6 +1747,7 @@ async function afterCall({
   onError,
   watched,
   isWatchedLate = false,
+  isAnsweredElsewhere = false,
   isRunning = false,
   found = [],
   knownAfter,
@@ -1781,6 +1792,8 @@ async function afterCall({
   watched?: string;
   /** It came to that only once they had said the last of theirs. */
   isWatchedLate?: boolean;
+  /** All of it was said on a call of another session, where they answered what the job had asked. */
+  isAnsweredElsewhere?: boolean;
   isRunning?: boolean;
   /**
    * What a worker brought, and whether the call found that they heard it. It came in before anything
@@ -1850,6 +1863,18 @@ async function afterCall({
         voiceTurnId(leg, role, at),
         voiceTurnId("rtc_voice_1", role, at),
       ]);
+  const callSession = isAnsweredElsewhere ? "voice-2" : "voice-1";
+  if (isAnsweredElsewhere) {
+    const { database } = job.runtime.ledger;
+    job.runtime.ledger.startSessionConnection(callSession, "openai", "desktop");
+    // Behind what that session already has.
+    database.run(
+      `UPDATE session_events SET session_id = ?, sequence = sequence + 1000
+       WHERE event_type IN ('UserTurnFinal', 'AssistantTurnFinal') AND event_id GLOB 'voice:*'`,
+      [callSession],
+    );
+    database.run("UPDATE voice_call_usage SET voice_session_id = ?", [callSession]);
+  }
   const read: Parameters<EntryJudges["lines"]>[0][] = [];
   const judged: Parameters<EntryJudges["toldWrong"]>[0][] = [];
   /** Which models read something, in that order. */
@@ -1861,6 +1886,7 @@ async function afterCall({
   const { ledger, workers, alerts, taskId, about } = withWorkers(job, () => false, tell, {
     remindersNow: () => reminders,
     ...(onError && { onError }),
+    ...(isAnsweredElsewhere && { answeredOn: callSession }),
     judge: async ({ result, parts = [result], said }) => {
       asked.push("judge");
       happens("judge");
@@ -1902,7 +1928,7 @@ async function afterCall({
   if (saved && isSavedHeard) alerts.savedHeard(taskId, saved);
   if (!isRestarted)
     for (const { role, leg = "rtc_voice_1", at } of spoken)
-      alerts.spoke("voice-1", voiceTurnId(leg, role, at), {
+      alerts.spoke(callSession, voiceTurnId(leg, role, at), {
         beganAt: start + at,
         heardFrom: start + at,
       });
@@ -2665,6 +2691,10 @@ describe("news from any source", () => {
   type Call = Parameters<typeof afterCall>[0];
   const sources: [string, Partial<Call>][] = [
     ["an answer", { replies: ["On it.", NEWS] }],
+    [
+      "an answer, told on the call where they answered",
+      { replies: ["On it.", NEWS], isAnsweredElsewhere: true },
+    ],
     ["what was left for the voice", { replies: [`On it.<${VOICE}>${NEWS}</${VOICE}>`] }],
     ["what a worker found", { found: [{ text: NEWS, said: "no" }] }],
     ["what a worker found, perhaps told", { found: [{ text: NEWS, said: "partly" }] }],
@@ -2752,7 +2782,7 @@ describe("news from any source", () => {
       () => ({ turns: toldLate, leave: BYE, gone: [NEWS], during: fails("lines") }),
     ],
   ];
-  /** Of a job, more can still be read once this was found told. Of a watched thread nothing is. */
+  /** Of a job, more can still be read once this was found told. Of what another call told nothing is. */
   const ofJobs: typeof endings = [
     ...endings,
     [
@@ -2851,9 +2881,12 @@ describe("news from any source", () => {
   });
 
   for (const [what, source] of sources) {
-    test.each(source.watched ? endings : ofJobs)(`${what} stays if %s`, async (_, ending) => {
-      expect(await left(source, ending())).toHaveLength(1);
-    });
+    test.each(source.watched || source.isAnsweredElsewhere ? endings : ofJobs)(
+      `${what} stays if %s`,
+      async (_, ending) => {
+        expect(await left(source, ending())).toHaveLength(1);
+      },
+    );
 
     test.each([
       ["before their goodbye", toldInTime],

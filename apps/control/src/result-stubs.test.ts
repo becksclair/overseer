@@ -1,8 +1,17 @@
 /** What the Brain read from outside stays in full only while the request or the call lasts. */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
+import { OwnersManager } from "@overseer/brain-operator/testing/owners-manager";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
-import type { OperatorContract, OperatorToolBinding } from "@overseer/operator-contract";
+import {
+  fixtureAnthropicCredentials,
+  startAnthropicFixture,
+} from "@overseer/brain-operator/testing/anthropic";
+import type {
+  OperatorContract,
+  OperatorModelSelection,
+  OperatorToolBinding,
+} from "@overseer/operator-contract";
 import type { SourceLabel } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { z } from "zod";
@@ -20,7 +29,7 @@ const MODEL = { instanceId: BRAIN_PROVIDER, model: "gpt-6.1-terra", options: [] 
 let ledger: Ledger;
 let fixture: ReturnType<typeof startCodexSseFixture>;
 let credentialsFile: string;
-let brain: BrainOperatorManager;
+let brain: OwnersManager;
 let operator: OperatorContract;
 let prompts: number;
 /** What the chat says after `TEXT`. */
@@ -29,19 +38,19 @@ let more: string;
 let untrusted: (readonly string[] | undefined)[];
 
 type Options = Partial<ConstructorParameters<typeof BrainOperatorManager>[0]>;
-const open = async (options: Options = {}) => {
-  brain = new BrainOperatorManager({
+const open = async (options: Options = {}, model: OperatorModelSelection = MODEL) => {
+  brain = new OwnersManager({
     credentialsFile,
     systemPrompt: "Be brief.",
     baseUrl: fixture.baseUrl,
     transcripts: ledger.brainTranscripts.transcripts,
     ...options,
   });
-  operator = await brain.create("reader", 1, MODEL, "full-access");
+  operator = await brain.create("reader", 1, model, "full-access");
 };
-const restart = async (options?: Options) => {
+const restart = async (options?: Options, model?: OperatorModelSelection) => {
   await brain.close();
-  await open(options);
+  await open(options, model);
 };
 
 beforeEach(async () => {
@@ -179,6 +188,52 @@ describe("a result from outside", () => {
     const [stub] = (await ask("And then?")).toolOutputs;
     expect(stub).not.toContain(TEXT);
     expect(pointerIn(stub!)).toBeDefined();
+  });
+
+  test.each([
+    ["the daemon goes on", false],
+    ["it restarts", true],
+  ])("leaves Claude room to answer once it is a stub (%s)", async (_, restarts) => {
+    const claude = startAnthropicFixture();
+    // The key in the test environment, if any, would stop the route.
+    const ambient = process.env.ANTHROPIC_API_KEY;
+    delete process.env.ANTHROPIC_API_KEY;
+    try {
+      const options = {
+        anthropicKeyFile: await fixtureAnthropicCredentials(),
+        anthropicTestBaseUrl: claude.baseUrl,
+      };
+      const model = {
+        instanceId: "anthropic",
+        model: "claude-sonnet-5-6",
+        options: [{ id: "reasoningEffort", value: "medium" }],
+      };
+      await restart(options, model);
+      // With the chat that is read, the window of a million tokens is nearly full.
+      claude.editStream((events) =>
+        events.map(([type, data]) => {
+          const usage = { input_tokens: claude.requests.length > 1 ? 970_000 : 10 };
+          return type === "message_start"
+            ? [type, { message: { ...(data.message as object), usage } }]
+            : [type, data];
+        }),
+      );
+      more = " Bring a chair.".repeat(77_000);
+      claude.callToolOnce("read_chat");
+      await completed(1, () => send("Read it"));
+      if (restarts) await restart(options, model);
+      await completed(1, () => send("And where?"));
+
+      // At this size a summary is prepared beside it.
+      const next = claude.requests.find(({ lastUserText }) => lastUserText.includes("And where?"));
+      expect(JSON.stringify(claude.requests[1])).toContain("Bring a chair.");
+      expect(JSON.stringify(next)).not.toContain("Bring a chair.");
+      expect(next?.maxTokens).toBe(32_000);
+    } finally {
+      await brain.close();
+      claude.stop();
+      if (ambient !== undefined) process.env.ANTHROPIC_API_KEY = ambient;
+    }
   });
 
   test("stays in full for as long as the call does", async () => {

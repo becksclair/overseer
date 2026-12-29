@@ -9,6 +9,17 @@ export function phoneErrandVault(environment: NodeJS.ProcessEnv) {
   return { root: general || scoped, privateOnly: !general && Boolean(scoped) };
 }
 
+/**
+ * The vault of the owner's Personal Reference note, which calls read contact details from. Any vault
+ * that is configured will do, so that an installation without the general one does not lose the note.
+ */
+export function personalReferenceVault(environment: NodeJS.ProcessEnv) {
+  const ambient = environment.OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE
+    ? undefined
+    : environment.OVERSEER_AMBIENT_VAULT_ROOT;
+  return phoneErrandVault(environment).root || ambient || undefined;
+}
+
 export type ControlListener = {
   hostname: "127.0.0.1";
   port: number;

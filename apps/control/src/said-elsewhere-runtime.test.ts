@@ -320,72 +320,68 @@ describe("a call may repeat what it was told, so once that is taken back, what i
         recordTaskSources(ledger.database, MAC, taskId, "kept-out");
       },
     ],
-  ])(
-    "a result from the call before, of which %s",
-    async (_what, takeBack, isOn = false) => {
-      const judging = Promise.withResolvers<void>();
-      const judged = Promise.withResolvers<void>();
-      let isOnCall = false;
-      const { ledger, runtime, realtime, onMac, onPhone, hangUp, heardAfter } = await devices(
-        {
-          async judgeReply() {
-            if (isOnCall) {
-              judging.resolve();
-              await judged.promise;
-            }
-            return "complete";
-          },
+  ])("a result from the call before, of which %s", async (_what, takeBack, isOn = false) => {
+    const judging = Promise.withResolvers<void>();
+    const judged = Promise.withResolvers<void>();
+    let isOnCall = false;
+    const { ledger, runtime, realtime, onMac, onPhone, hangUp, heardAfter } = await devices(
+      {
+        async judgeReply() {
+          if (isOnCall) {
+            judging.resolve();
+            await judged.promise;
+          }
+          return "complete";
         },
-        { isOn },
-      );
-      const [mac, phone] = [await onMac(), await onPhone()];
-      await phone.say("p1", "My favourites are blue dahlias", [], []);
-      await mac.say("m1", "Which flower do I like?", [], []);
-      isOnCall = true;
-      await openCall(runtime, MAC, mac.socket.epoch);
-      const work = runtime.handleOpenAiFunctionCall({
-        voiceSessionId: MAC,
-        providerSessionId: `rtc_${MAC}`,
-        providerCallId: "flowers",
-        name: "delegate_to_operator",
-        instruction: "List the flowers",
-      });
-      await judging.promise;
-      await hangUp(MAC, mac.socket.epoch);
-      judged.resolve();
-      await work;
-      const lateResult = () =>
-        ledger.database
-          .query<{ payload: string }, []>(`
+      },
+      { isOn },
+    );
+    const [mac, phone] = [await onMac(), await onPhone()];
+    await phone.say("p1", "My favourites are blue dahlias", [], []);
+    await mac.say("m1", "Which flower do I like?", [], []);
+    isOnCall = true;
+    await openCall(runtime, MAC, mac.socket.epoch);
+    const work = runtime.handleOpenAiFunctionCall({
+      voiceSessionId: MAC,
+      providerSessionId: `rtc_${MAC}`,
+      providerCallId: "flowers",
+      name: "delegate_to_operator",
+      instruction: "List the flowers",
+    });
+    await judging.promise;
+    await hangUp(MAC, mac.socket.epoch);
+    judged.resolve();
+    await work;
+    const lateResult = () =>
+      ledger.database
+        .query<{ payload: string }, []>(`
             SELECT payload_json AS payload FROM client_deliveries
             WHERE delivery_id GLOB 'late-outcome-*'
           `)
-          .get();
-      await until(() => lateResult() !== null);
-      expect(lateResult()!.payload).toContain("automatic_reentry");
+        .get();
+    await until(() => lateResult() !== null);
+    expect(lateResult()!.payload).toContain("automatic_reentry");
 
-      // So much was typed since that the next call does not start with any of it.
-      startSession(ledger, "tablet");
-      for (const sessionId of ["tablet", MAC])
-        for (let index = 0; index < 35; index += 1) {
-          const words = `Watering ${"the beds ".repeat(sessionId === MAC ? 1 : 100)}${index}`;
-          const taskId = exchange(ledger, sessionId, words, "Noted.");
-          recordTaskSources(ledger.database, sessionId, taskId, []);
-        }
-      const create = realtime.createCall.bind(realtime);
-      realtime.createCall = async (input) => ({
-        ...(await create(input)),
-        providerSessionId: "rtc_next",
-      });
-      await openCall(runtime, MAC, mac.socket.epoch);
-      expect(JSON.stringify(realtime.created.at(-1))).not.toContain("dahlias");
+    // So much was typed since that the next call does not start with any of it.
+    startSession(ledger, "tablet");
+    for (const sessionId of ["tablet", MAC])
+      for (let index = 0; index < 35; index += 1) {
+        const words = `Watering ${"the beds ".repeat(sessionId === MAC ? 1 : 100)}${index}`;
+        const taskId = exchange(ledger, sessionId, words, "Noted.");
+        recordTaskSources(ledger.database, sessionId, taskId, []);
+      }
+    const create = realtime.createCall.bind(realtime);
+    realtime.createCall = async (input) => ({
+      ...(await create(input)),
+      providerSessionId: "rtc_next",
+    });
+    await openCall(runtime, MAC, mac.socket.epoch);
+    expect(JSON.stringify(realtime.created.at(-1))).not.toContain("dahlias");
 
-      const heard = await heardAfter("rtc_next", "Your azure blossoms are in bloom.");
-      takeBack(ledger);
-      expect(await heard()).not.toContain("azure blossoms");
-    },
-    30_000,
-  );
+    const heard = await heardAfter("rtc_next", "Your azure blossoms are in bloom.");
+    takeBack(ledger);
+    expect(await heard()).not.toContain("azure blossoms");
+  });
 
   test("the answers of its own session that it starts with", async () => {
     const { ledger, runtime, onMac, heardAfter, told } = await devices();

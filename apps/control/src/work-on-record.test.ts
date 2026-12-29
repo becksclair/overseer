@@ -101,6 +101,18 @@ test("nobody knows what came of a call whose worker ended before the answer", ()
   expect(read().text).toContain("so nobody knows whether it went through");
 });
 
+test("a call without a card may have gone through if its worker ended before the answer", () => {
+  works();
+  for (const tool of ["publish", "save"])
+    ledger.subagents.noteBegun(AGENT, MAC, { id: tool, plugin: "post", tool });
+  call("save", { id: "save", mayChange: true });
+  for (let start = 0; start < 2; start += 1) ledger.subagents.abandonUnsettled();
+  const { text } = read();
+  expect(text).toContain('the "post" action "save" (answered)');
+  expect(text).toContain('"publish" (ended before an answer, so it may have gone through)');
+  expect(text.match(/publish/gu)).toHaveLength(1);
+});
+
 test("nothing is said if nothing is on record, or only a card that was not approved", () => {
   expect(read(true)).toEqual({ text: "", sources: [], stated: [] });
   works();

@@ -101,6 +101,8 @@ export interface ControlPrompts {
     wasApproved?: boolean;
     /** The call was told of a card of it that still waits, which is what the summary leaves open. */
     isCardOpen?: boolean;
+    /** Its question was answered on this call, so she is to tell them. */
+    isToTell?: boolean;
   }) => string;
   /**
    * What a request has verifiably done or was refused, although it goes on. She is not to speak
@@ -635,6 +637,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     leftToHer = [],
     wasApproved = false,
     isCardOpen = false,
+    isToTell = false,
   }) => {
     const isSpoken = askedOn?.isSpoken === true;
     const asked = isSpoken ? "said by the owner on a call" : "typed by the owner";
@@ -665,11 +668,13 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     }[status];
     // They have come to it on this call.
     const forHer =
-      askedOn && !wasApproved ? "This is only for you to know, for when they come to it. " : "";
+      askedOn && !wasApproved && !isToTell
+        ? "This is only for you to know, for when they come to it. "
+        : "";
     const left = leftToHer.length
       ? ` Of that, this was written for you to deal with, and does not answer them: “${leftToHer.join("\n\n")}”`
       : "";
-    return `${forHer}${what} ${became}${left}`;
+    return `${forHer}${what} ${became}${left}${isToTell ? " Unless they have heard it from you, it is of use to them now, in your own words." : ""}`;
   },
   workDoneBrief: (done) =>
     withQuotedNames(["", nameOfDone(done)], (_, name) =>

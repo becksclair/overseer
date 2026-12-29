@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { applyPublicPersonaSurname, loadBundledPersonas } from "@overseer/personas";
 import { settingsCapabilitiesSchema } from "@overseer/protocol";
-import { ITALIAN_CALLBACK_HINT } from "./italian-calls.ts";
+import { ITALIAN_CALLBACK_HINT, italianConstraints } from "./italian-calls.ts";
 import {
   extractVenuePhoneNumber,
   inferLanguageFromPhoneNumber,
@@ -129,18 +129,26 @@ test("she is told about her call in Italian, without Marta's or Kate's rules", (
 });
 
 test.each(["it-IT", "es-ES", "en"] as const)(
-  "a call in %s is told what it can look up, and saves a time only where it can",
+  "a call in %s is told what it can look up, and who saves a time that was agreed",
   (locale) => {
     const words = {
-      "it-IT": ["Cosa puoi consultare", "non si può salvare in agenda", "I codici usa e getta"],
+      "it-IT": [
+        "Cosa puoi consultare",
+        "Lo fa un subagente con l'app di calendario",
+        "I codici usa e getta",
+      ],
       "es-ES": [
         "Lo que puedes consultar",
-        "no se puede guardar en el calendario",
+        "Lo hace un subagente con la aplicación de calendario",
         "Los códigos de un solo uso",
       ],
-      en: ["What you can look up", "cannot be saved to her calendar", "One-time codes"],
+      en: [
+        "What you can look up",
+        "A subagent does that with her connected calendar app",
+        "One-time codes",
+      ],
     } as const;
-    const [reads, unsaved, codes] = words[locale];
+    const [reads, bySubagent, codes] = words[locale];
     for (const callDirection of ["inbound", "outbound"] as const)
       for (const canSaveToCalendar of [true, false])
         for (const goalCall of [true, false]) {
@@ -153,7 +161,7 @@ test.each(["it-IT", "es-ES", "en"] as const)(
           });
           expect(rules).toContain(reads);
           expect(rules.includes("PA Calendar")).toBe(canSaveToCalendar && !goalCall);
-          expect(rules.includes(unsaved)).toBe(!canSaveToCalendar && !goalCall);
+          expect(rules.includes(bySubagent)).toBe(!canSaveToCalendar && !goalCall);
           expect(rules.includes(codes)).toBe(callDirection === "inbound");
         }
   },
@@ -655,4 +663,24 @@ describe("what an Italian venue said", () => {
     ]);
     expect(statedFields({ ...mandate, requested: [...mandate.requested] }, "es-ES")).toEqual([]);
   });
+});
+
+const errandRules = (action: "information" | "transaction", maxBudgetEur?: number) =>
+  italianConstraints(false, {
+    mandate: { action },
+    ...(maxBudgetEur && { policy: { maxBudgetEur } }),
+  }).join("\n");
+
+test("ordinary charges are accepted only where the owner set no limits", () => {
+  expect(errandRules("transaction")).toContain("coperto");
+  expect(errandRules("transaction", 30)).not.toContain("coperto");
+  expect(errandRules("transaction", 30)).toContain("Prima di accettare un prezzo, un supplemento");
+  // An enquiry accepts nothing.
+  expect(errandRules("information")).not.toContain("coperto");
+});
+
+test("a booking may get the owner's contact details, an enquiry may not", () => {
+  expect(errandRules("transaction")).toContain("read_personal_reference");
+  expect(errandRules("transaction", 30)).toContain("read_personal_reference");
+  expect(errandRules("information")).not.toContain("read_personal_reference");
 });

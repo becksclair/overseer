@@ -1,16 +1,18 @@
 import { onOwnClock } from "@overseer/test-support/clock";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, mock, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { rm } from "node:fs/promises";
 import {
   operatorModelSelectionSchema,
   type OperatorContract,
+  type OperatorDispatchContext,
   type OperatorEvent,
   type OperatorModelSelection,
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { CLAUDE_FAILURES, waitForClaude } from "./anthropic-foreground.ts";
-import { BrainOperatorManager, type CompactionConfig } from "./index.ts";
+import { type CompactionConfig } from "./index.ts";
+import { OwnersManager } from "./testing/owners-manager.ts";
 import {
   fixtureAnthropicCredentials,
   startAnthropicFixture,
@@ -50,7 +52,7 @@ async function setup(usual: OperatorModelSelection = USUAL, compaction?: Compact
   const claude = startAnthropicFixture();
   const codex = startCodexSseFixture();
   const keyFile = await fixtureAnthropicCredentials();
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     systemPrompt: "Synthetic chat",
     credentialsFile: await fixtureCredentials(),
     baseUrl: codex.baseUrl,
@@ -79,7 +81,7 @@ let prompts = 0;
 async function send(
   operator: OperatorContract,
   text: string,
-  context: { isChat?: true; tools?: OperatorToolBinding } = { isChat: true },
+  context: Pick<OperatorDispatchContext, "isChat" | "tools" | "uploads"> = { isChat: true },
   attachments?: Extract<
     Parameters<OperatorContract["dispatch"]>[0],
     { kind: "prompt" }
@@ -430,6 +432,14 @@ type Asked = { lastUserText: string; dialogue: string[] };
 const givenLast = (requests: Asked[]) =>
   requests.findLast((request) => !isSummary(request.lastUserText))!.dialogue.join("\n");
 
+const textFile = (text: string) => ({
+  filename: "note.txt",
+  mime: "text/plain",
+  sizeBytes: text.length,
+  dataBase64: Buffer.from(text).toString("base64"),
+  sha256: createHash("sha256").update(text).digest("hex"),
+});
+
 /** Claude reports a context of this many tokens from now on. */
 const reportLong = (claude: ReturnType<typeof startAnthropicFixture>, input_tokens = 40_000) =>
   claude.editStream((events) =>
@@ -530,14 +540,7 @@ test.each([
     expect(codex.requests).toEqual([]);
 
     claude.fail(...BAD_KEY);
-    const note = Buffer.from("The spare key is with Mira.");
-    const file = {
-      filename: "note.txt",
-      mime: "text/plain",
-      sizeBytes: note.length,
-      dataBase64: note.toString("base64"),
-      sha256: createHash("sha256").update(note).digest("hex"),
-    };
+    const file = textFile("The spare key is with Mira.");
     const { seen } = await send(operator, "second", undefined, hasFile ? [file] : undefined);
     expect(ended(seen)).toBe("completed");
     const [given, ...others] = codex.requests.filter(
@@ -551,6 +554,28 @@ test.each([
     expect(dialogue.includes("user: The garden was quiet.")).toBe(!isCondensed);
   },
 );
+
+test("the model in Claude's place opens a file only if it has room for it", async () => {
+  const { claude, codex, operator } = await setup(undefined, {
+    modelOverrides: { [USUAL.model]: { compactAtTokens: 30_000 } },
+  });
+  claude.fail(...BAD_KEY);
+  for (const [prompt, length, isOpened] of [
+    ["the short one", 1_000, true],
+    ["the long one", 40_000, false],
+  ] as const) {
+    codex.callToolFor(prompt, "open_attachments");
+    const file = textFile("The spare key is with Mira.".padEnd(length, "."));
+    const { seen } = await send(operator, prompt, {
+      isChat: true,
+      tools: { tools: [], invoke: async () => undefined },
+      uploads: { files: [{ ...file, reference: "upload:1" }], open: async () => [file] },
+    });
+    expect(ended(seen)).toBe("completed");
+    const output = codex.requests.at(-1)!.toolOutputs.at(-1);
+    expect(output?.includes("follow in the next message")).toBe(isOpened);
+  }
+});
 
 test("a chat longer than the window of the model in Claude's place is condensed by it in parts", async () => {
   const { claude, codex, operator } = await setup(undefined, { compactAtTokens: 800_000 });
@@ -566,4 +591,26 @@ test("a chat longer than the window of the model in Claude's place is condensed 
   for (const { lastUserText } of parts) expect(lastUserText.length / 4).toBeLessThan(500_000);
   expect(codex.requests).toHaveLength(parts.length + 1);
   expect(givenLast(codex.requests)).toContain("The garden, condensed.");
+});
+
+test.each([
+  ["Claude goes on with every word at 600,000 tokens", 600_000, "whole", CLAUDE],
+  ["Claude has a summary ready at 650,000", 650_000, "prepared", CLAUDE],
+  ["Claude goes on from a summary at 700,000", 700_000, "condensed", CLAUDE],
+  ["the usual model goes on from one at 400,000", 400_000, "condensed", USUAL],
+] as const)("%s", async (_, tokens, expected, model) => {
+  const summarize = mock(async () => "The garden, condensed.");
+  const { claude, codex, manager } = await setup(undefined, { summarize });
+  reportLong(claude, tokens);
+  // This one reports a token for each character.
+  codex.countTokens(1);
+  const operator = await manager.create("long", 1, { ...model, options: [...model.options] });
+  // More than what always stays as it is.
+  await send(operator, "The garden was quiet.".padEnd(tokens, " It rained."));
+  await send(operator, "second");
+
+  const given = givenLast((model === CLAUDE ? claude : codex).requests);
+  expect(given.includes("The garden, condensed.")).toBe(expected === "condensed");
+  expect(given.includes("The garden was quiet.")).toBe(expected !== "condensed");
+  expect(summarize.mock.calls.length > 0).toBe(expected !== "whole");
 });

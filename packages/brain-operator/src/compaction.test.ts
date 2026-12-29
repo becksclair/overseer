@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import {
+  CLAUDE_COMPACTION_CONFIG,
   COMPACTION_SUMMARY_PREFIX,
   DEFAULT_COMPACTION_CONFIG,
   effectiveCompactionThresholds,
@@ -18,7 +19,6 @@ import {
   selectCut,
 } from "./compaction.ts";
 import {
-  BrainOperatorManager,
   COMPACTION_SYSTEM_PROMPT,
   FIREWORKS_BRAIN_MODEL,
   FIREWORKS_PROVIDER,
@@ -26,6 +26,7 @@ import {
   type BrainTranscriptRecord,
   type BrainTranscripts,
 } from "./index.ts";
+import { OwnersManager } from "./testing/owners-manager.ts";
 import { operatorModelSelectionSchema } from "@overseer/operator-contract";
 
 describe("effectiveCompactionThresholds", () => {
@@ -43,6 +44,17 @@ describe("effectiveCompactionThresholds", () => {
     expect(thresholds.compactAtTokens).toBeLessThan(128_000);
     expect(thresholds.backgroundTriggerTokens).toBeLessThan(thresholds.compactAtTokens);
     expect(thresholds.keepRecentTokens).toBeLessThan(thresholds.backgroundTriggerTokens);
+  });
+
+  test.each([
+    ["stay as they are in its own window", 1_000_000, undefined, 700_000],
+    ["are clamped to a smaller one", 200_000, undefined, 170_000],
+    ["give way to a configured limit", 1_000_000, { compactAtTokens: 2_000 }, 2_000],
+  ])("Claude's limits %s", (_, contextWindow, config, expected) => {
+    const defaults = CLAUDE_COMPACTION_CONFIG;
+    const limits = effectiveCompactionThresholds("claude", contextWindow, config, defaults);
+    expect(limits.compactAtTokens).toBe(expected);
+    expect(limits.backgroundTriggerTokens).toBe(Math.floor(expected * 0.9));
   });
 
   test("applies per-model overrides over global config and clamps consistently", () => {
@@ -516,7 +528,7 @@ describe("COMPACTION_SYSTEM_PROMPT and onCompacted hook", () => {
     const compactedEvents: BrainCompactionEvent[] = [];
     const summaryText = "Active pointer ptr_abc123456789 (waiting): finish Wave 3 tests.";
 
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       systemPrompt: "Compaction hook test",
       fireworksKeyFile: keyFile,
       fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
@@ -622,7 +634,7 @@ describe("COMPACTION_SYSTEM_PROMPT and onCompacted hook", () => {
     cleanups.push(() => server.stop(true));
 
     const transcripts = createMemoryTranscripts();
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       systemPrompt: "Pointer trust hygiene test",
       fireworksKeyFile: keyFile,
       fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
@@ -743,7 +755,7 @@ describe("COMPACTION_SYSTEM_PROMPT and onCompacted hook", () => {
 
     const transcripts = createMemoryTranscripts();
     let observerCalls = 0;
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       systemPrompt: "Async compaction hook test",
       fireworksKeyFile: keyFile,
       fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
@@ -855,7 +867,7 @@ describe("COMPACTION_SYSTEM_PROMPT and onCompacted hook", () => {
     cleanups.push(() => server.stop(true));
 
     const transcripts = createMemoryTranscripts();
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       systemPrompt: "Capture exclusion consistency test",
       fireworksKeyFile: keyFile,
       fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,

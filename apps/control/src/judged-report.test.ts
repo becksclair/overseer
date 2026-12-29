@@ -223,8 +223,10 @@ test.each([
   );
   await using c = await call({}, delayMs);
   const given: (() => string | undefined)[] = [];
+  const askedBefore: number[] = [];
   const give = c.gateway.sendFunctionOutput.bind(c.gateway);
   c.gateway.sendFunctionOutput = async (input) => {
+    askedBefore.push(changed.mock.calls.length);
     given.push(input.changedSince!);
     return give(input);
   };
@@ -236,7 +238,7 @@ test.each([
   if (delayMs) operatorFinish(c.operator, "done");
   await until(() => given.length === 1);
   // Only once somebody wants to know, since it can change as long as the text is open.
-  expect(changed).not.toHaveBeenCalled();
+  expect(askedBefore).toEqual([0]);
   expect(given[0]!()).toContain("the owner said no to it");
   expect(askedOf[0]).toBeWithin(from, writtenBy + 1);
   c.decide();
@@ -757,9 +759,17 @@ describe("while they have asked for a moment", () => {
     c.finish();
     await until(() => c.callback() === "eligible");
     expect(JSON.stringify(c.sinceThen())).not.toContain(RESULT);
+    // Their words last half a second up to when they arrive, and are to begin after it came in.
+    const cameIn = Date.now();
+    await until(() => Date.now() > cameIn + 500);
     c.says(BACK, 90_000);
     await until(() => c.callback() === "sent");
     expect(c.told()).toBe(1);
+    // By then it is no longer new.
+    const notes = c.sinceThen().filter(({ type }) => type === "session.thinking.append");
+    expect(notes.map(({ content }) => content)).toContainEqual(
+      expect.stringMatching(/What follows came in \d+ seconds ago/),
+    );
     expect(c.errors).toEqual([]);
   });
 

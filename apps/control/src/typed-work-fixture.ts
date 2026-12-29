@@ -23,6 +23,7 @@ import {
   RecordingT3,
   recordsUsage,
 } from "./brain-driver-daemon.ts";
+import { askOwnerTool } from "./ask-owner.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
@@ -55,7 +56,7 @@ export type Card = { approvalId: string; state: string; taskId: string; reason?:
 export const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, messageApprovalCards: 1 };
 
 /** The client name of an enrolled phone or tablet, which its connections share. */
-const phoneClient = (deviceId: string) => `android:${deviceId}`;
+export const phoneClient = (deviceId: string) => `android:${deviceId}`;
 
 /** Only a worker is offered this. */
 const isOfWorker = (tools: string[]) => tools.includes("report_result");
@@ -318,6 +319,7 @@ export async function startTypedWork(
   }
   await startDaemon();
   onCleanup(async () => {
+    messenger.answerHeld();
     await runtime!.close();
     await messenger.close();
     ledger.close();
@@ -487,6 +489,7 @@ export async function startTypedWork(
     /** The harmless plugin tools that a worker used. */
     notes: messenger.calls,
     holdAnswers: messenger.holdAnswers,
+    holdShown: messenger.holdShown,
     loseAnswers: messenger.loseAnswers,
     installBrowser: messenger.installBrowser,
     workers,
@@ -554,6 +557,7 @@ export async function startTypedWork(
     state: (id: string) => ledger.taskDispatchForCommand(id)?.state,
     async restart(whileDown?: () => void) {
       await runtime!.close();
+      ledger.subagents.abandonUnsettled();
       whileDown?.();
       await startDaemon();
     },
@@ -619,6 +623,36 @@ export const openRequestsIn = (prompt: string) =>
         question_id?: string;
       },
   );
+
+/** Has the work ask the owner this, and wait for the answer. */
+export const asks = (question: string): Call => [askOwnerTool.name, { question }];
+
+/** Passes the message on to the work that asks this, as listed in the prompt. */
+export const passesOnTo =
+  (question: string) =>
+  (text: string): Call => {
+    const listed = JSON.parse(text) as { content: string | null | { text?: string }[] }[];
+    const words = listed
+      .flatMap(({ content }) =>
+        Array.isArray(content) ? content.map((part) => part.text ?? "") : [content ?? ""],
+      )
+      .join("\n");
+    const { request_id, question_id } = openRequestsIn(words).findLast(
+      (one) => one.question === question,
+    )!;
+    return [changeRequestTool.name, { request_id, question_id }];
+  };
+
+/** The last ended work that a prompt lists. */
+export const lastBlock = (request: string) =>
+  request.slice(request.lastIndexOf("BEGIN ENDED WORK"));
+/** The IDs of the work that she was given in the last block. */
+export const given = (request: string) =>
+  [...lastBlock(request).matchAll(/\\"id\\":\\"([^\\]+)\\"/gu)].map(([, id]) => id!);
+/** Writes to the owner about all of it. */
+export const writes =
+  (message: string, more: object = {}): Step =>
+  (request) => ["write_to_owner", { message, covers: given(request), ...more }];
 
 export const send = (to: string, reference: string): Call => [
   "spawn_agent",

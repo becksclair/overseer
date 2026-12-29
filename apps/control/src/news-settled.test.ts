@@ -43,9 +43,10 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
     sites: [
       site(
         "job-alerts",
-        6,
+        8,
         ["read", "owner", "over", "kept"],
-        "`#check` once its answers were read; `#checkItem` as `OwnPosts` settled it; `#checkPost` " +
+        "`#check` once its answers were read; `#checkCall` once its workers left nothing, or with " +
+          "the message to the owner; `#checkItem` as `OwnPosts` settled it; `#checkPost` " +
           "once seen or alerted; `seen` on a screen; `told_at` once everything was read and its " +
           "workers go on; `rules` as saved",
       ),
@@ -183,8 +184,9 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
         "job-alerts",
         13,
         ["read", "over", "kept"],
-        "`#check` after its reading, with the entry unless all was heard; `#checkItem` in the " +
-          "inbox; both without an alert if the owner had called off what it was for",
+        "`#check` after its reading, also of the call where they answered its question, with the " +
+          "entry unless all was heard; `#checkItem` in the inbox; both without an alert if the " +
+          "owner had called off what it was for",
       ),
       site("runtime", 1, "kept", "another `settle`, of how much effort a task takes"),
       site("live-context-briefing", 1, "kept", "another `settle`, of a source that loads"),
@@ -219,9 +221,10 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
       ),
       site(
         "runtime",
-        5,
+        6,
         "read",
-        "itself and `heardSince`; ended work for `OwnPosts`, updates of T3 and of other watches",
+        "itself and `heardSince`; ended work for `OwnPosts`, work whose question they answered on " +
+          "another call, updates of T3 and of other watches",
       ),
     ],
   },

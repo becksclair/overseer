@@ -217,6 +217,30 @@ function previewOf({ mimeType, sha256, size, data }: z.infer<typeof attachments>
   return { preview, bytes };
 }
 
+/**
+ * What the app has for a draft now, whichever version a call names: whether it went out, and else
+ * its digest and what it says, if that can be shown. "uncertain": nobody knows what came of an
+ * earlier try, and it cannot be shown either.
+ */
+export function draftInApp(
+  meta: Record<string, unknown> | undefined,
+):
+  | { is: "sent" }
+  | { is: "pending" | "uncertain" }
+  | { is: "saved"; digest: string; message?: OutgoingMessage }
+  | undefined {
+  const { data } = reviewResult.safeParse(meta?.[META_KEY]);
+  if (!data) return;
+  const status = "kind" in data ? undefined : data.submissionStatus;
+  if (status === "sent" || status === "pending") return { is: status };
+  const saved = { is: "saved", digest: data.digest } as const;
+  try {
+    return { ...saved, message: outgoingMessage(meta, data.digest).message };
+  } catch {
+    return status === "uncertain" ? { is: status } : saved;
+  }
+}
+
 /** Reads the message a send would deliver, or throws why the owner cannot be shown all of it. */
 export function outgoingMessage(
   meta: Record<string, unknown> | undefined,

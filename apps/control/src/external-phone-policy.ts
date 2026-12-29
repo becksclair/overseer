@@ -45,11 +45,11 @@ export type ExternalPhonePolicyContext = Readonly<{
 }>;
 
 /**
- * The names that the daemon bound to its own read-only sources, for this one binding. She reads them
- * on every call with somebody else, whoever placed it. Nothing of it is there while the line waits
- * for the owner's phrase.
+ * The names of the typed chat's own tools that the daemon bound for this one call: what she reads
+ * there, and her subagents. She has them on every call with somebody else, whoever placed it. None
+ * of them is there while the line waits for the owner's phrase.
  */
-type OwnerReads = ReadonlySet<string> | undefined;
+type ChatTools = ReadonlySet<string> | undefined;
 
 export type ExternalPhoneToolDecision = { allowed: true } | { allowed: false; reason: string };
 
@@ -110,7 +110,7 @@ export class ExternalPhoneToolPolicy {
   isToolAllowed(
     toolName: string,
     context: ExternalPhonePolicyContext,
-    ownerReads?: OwnerReads,
+    asInChat?: ChatTools,
   ): ExternalPhoneToolDecision {
     if (typeof toolName !== "string" || toolName.length === 0 || toolName.trim() !== toolName) {
       return { allowed: false, reason: "Invalid tool name" };
@@ -128,7 +128,7 @@ export class ExternalPhoneToolPolicy {
       context.allowOwnerEscalation === true
         ? EXTERNAL_PUBLIC_WITH_ESCALATION_ALLOWLIST
         : EXTERNAL_PUBLIC_BASE_ALLOWLIST;
-    if (allowlist.has(toolName) || ownerReads?.has(toolName)) return { allowed: true };
+    if (allowlist.has(toolName) || asInChat?.has(toolName)) return { allowed: true };
     if (toolName === OUTBOUND_OWNER_ESCALATION_TOOL_NAME) {
       return {
         allowed: false,
@@ -145,12 +145,12 @@ export class ExternalPhoneToolPolicy {
   filterTools<T extends { name: string }>(
     tools: readonly T[],
     context: ExternalPhonePolicyContext,
-    ownerReads?: OwnerReads,
+    asInChat?: ChatTools,
   ): T[] {
     const allowed = this.allowedToolSet(context);
     if (allowed === "all") return [...tools];
-    const reads = context.authState === "external_public" ? ownerReads : undefined;
-    return tools.filter(({ name }) => allowed.has(name) || reads?.has(name));
+    const known = context.authState === "external_public" ? asInChat : undefined;
+    return tools.filter(({ name }) => allowed.has(name) || known?.has(name));
   }
 
   /**
@@ -167,7 +167,7 @@ export class ExternalPhoneToolPolicy {
   wrapBinding(
     binding: OperatorToolBinding,
     getContext: () => ExternalPhonePolicyContext,
-    options?: { latchRestricted?: boolean; ownerReads?: OwnerReads },
+    options?: { latchRestricted?: boolean; asInChat?: ChatTools },
   ): OperatorToolBinding {
     const filterTools = this.filterTools.bind(this);
     const isToolAllowed = this.isToolAllowed.bind(this);
@@ -175,7 +175,7 @@ export class ExternalPhoneToolPolicy {
     const initialMode = resolveRestrictedMode(initialContext);
     const initialSandboxed = initialMode !== "owner";
     const latchRestricted = options?.latchRestricted === true;
-    const ownerReads = options?.ownerReads;
+    const asInChat = options?.asInChat;
 
     const effectiveContext = (): ExternalPhonePolicyContext => {
       const live = getContext();
@@ -229,15 +229,15 @@ export class ExternalPhoneToolPolicy {
           }
         : {}),
       get tools() {
-        return Object.freeze(filterTools(binding.tools, effectiveContext(), ownerReads));
+        return Object.freeze(filterTools(binding.tools, effectiveContext(), asInChat));
       },
       async invoke(name, args, call) {
         const ctx = effectiveContext();
-        const decision = isToolAllowed(name, ctx, ownerReads);
+        const decision = isToolAllowed(name, ctx, asInChat);
         if (!decision.allowed) {
           return { kind: "denied", reason: decision.reason };
         }
-        const registered = filterTools(binding.tools, ctx, ownerReads);
+        const registered = filterTools(binding.tools, ctx, asInChat);
         if (!registered.some((tool) => tool.name === name)) {
           return {
             kind: "denied",

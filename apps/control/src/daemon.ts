@@ -141,7 +141,12 @@ import { desktopWindowObservation } from "./mac-window-observation.ts";
 import { skyCuaClient, sweepSkyCuaObservations } from "./sky-cua-client.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
 import { watchWrittenFiles } from "./written-files.ts";
-import { controlListener, phoneErrandVault, StartupError } from "./daemon-config.ts";
+import {
+  controlListener,
+  personalReferenceVault,
+  phoneErrandVault,
+  StartupError,
+} from "./daemon-config.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
 import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
 import {
@@ -842,22 +847,14 @@ async function startDaemon(
   const helperRepl = new NodeReplWorkerPool();
   nodeRepl = nodeRepls;
   let allowPointerIndex: ((sessionId: string) => boolean) | undefined;
-  let resolveSessionTrustTier: ((sessionId: string) => "owner" | "external_phone") | undefined;
-  let resolveSessionPersona:
-    | ((sessionId: string) => ReturnType<Ledger["personaSnapshot"]>)
-    | undefined;
-  let resolveExternalPhoneContext:
-    | ((
-        sessionId: string,
-      ) => { operatorPromptOverride?: string; extraGuidance?: string } | undefined)
-    | undefined;
+  let isThreadAtRest: ((threadId: string) => boolean) | undefined;
   const savedOperatorOptions = () => ledger.defaultSettings().settings.operator.options;
   const ownerClock = new OwnerClock();
   const brain = brainFromEnvironment(
     process.env,
     ledger.brainTranscripts.transcripts,
     ledger.routineTranscripts.transcripts,
-    (sessionId) => resolveSessionPersona?.(sessionId) ?? ledger.personaSnapshot(sessionId),
+    (sessionId, personaId) => ledger.personaSnapshot(sessionId, personaId),
     brainRule,
     daemonLearning.offersProcedures,
     noteBrain,
@@ -865,12 +862,6 @@ async function startDaemon(
     allowFireworksPluginRoute,
     onBrainUsage,
     nodeRepls.work.available,
-    (threadId) => {
-      const slash = threadId.lastIndexOf("/");
-      const sessionId = slash > 0 ? threadId.slice(0, slash) : threadId;
-      return resolveSessionTrustTier?.(sessionId);
-    },
-    (sessionId) => resolveExternalPhoneContext?.(sessionId),
     (threadId) => {
       const index = brainPointerIndex(ledger, threadId, (id) => allowPointerIndex?.(id) === true);
       return {
@@ -900,6 +891,7 @@ async function startDaemon(
         clockIn(ownerClock.timeZone),
         (id) => allowPointerIndex?.(id) === true,
       ),
+    (threadId) => isThreadAtRest?.(threadId) === true,
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
@@ -1180,8 +1172,6 @@ async function startDaemon(
         | "broadcastCallCostUpdated"
         | "foregroundTasks"
         | "pendingApprovalNodes"
-        | "operatorPersonaSnapshot"
-        | "externalPhoneOperatorContext"
         | "sessionTrustTier"
         | "sessionAuthState"
         | "phoneTrustGate"
@@ -2052,9 +2042,7 @@ async function startDaemon(
   });
   voice = runtime;
   allowPointerIndex = runtime.canPeekContext;
-  resolveSessionTrustTier = runtime.sessionTrustTier;
-  resolveSessionPersona = runtime.operatorPersonaSnapshot;
-  resolveExternalPhoneContext = runtime.externalPhoneOperatorContext;
+  isThreadAtRest = runtime.isThreadAtRest;
   const connectorEventDispatcher = new ConnectorEventDispatcher({
     store: ledger.connectorEvents,
     pool: pluginMcpPool,
@@ -2119,7 +2107,7 @@ async function startDaemon(
       })
       .catch(() => undefined),
     configurePersonalReferenceRead(
-      vaultRoot,
+      personalReferenceVault(process.env),
       () => console.error("Personal Reference note reading is unavailable"),
       { asyncScrubber: phoneDataScrubber },
     )

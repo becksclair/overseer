@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
+import { OwnersManager } from "@overseer/brain-operator/testing/owners-manager";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import {
   NothingDoneError,
@@ -42,7 +43,7 @@ const MODEL = { instanceId: BRAIN_PROVIDER, model: "gpt-6.1-terra", options: [] 
 let ledger: Ledger;
 let fixture: ReturnType<typeof startCodexSseFixture>;
 let credentialsFile: string;
-let brain: BrainOperatorManager;
+let brain: OwnersManager;
 let operator: OperatorContract;
 let prompts = 0;
 let coordinator: BrainSubagentCoordinator | undefined;
@@ -57,7 +58,7 @@ let noted: { args: unknown; untrustedSources?: readonly string[] }[] = [];
 const open = async (
   options: Partial<ConstructorParameters<typeof BrainOperatorManager>[0]> = {},
 ) => {
-  brain = new BrainOperatorManager({
+  brain = new OwnersManager({
     credentialsFile,
     systemPrompt: "Be brief.",
     baseUrl: fixture.baseUrl,

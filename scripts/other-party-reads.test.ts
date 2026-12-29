@@ -1,5 +1,5 @@
 /**
- * What she can read on a call with somebody else, in the daemon as it starts for real. The apps, the
+ * What she has on a call with somebody else, in the daemon as it starts for real. The apps, the
  * phone and the memory are invented. Nothing that is set up for calls alone is given, so a source
  * that only a fixture or a second configuration provides is missing here, and fails.
  */
@@ -11,8 +11,10 @@ import {
   fixtureCredentials,
   startCodexSseFixture,
 } from "../packages/brain-operator/src/testing/codex-sse-fixture.ts";
-import { freePort, until } from "../packages/test-support/src/index.ts";
+import { arrival, freePort, until } from "../packages/test-support/src/index.ts";
+import { BRIEFED_ON_CALL, brainSubagentToolNames } from "../apps/control/src/brain-subagents.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
+import type { ConversationCard } from "../packages/protocol/src/index.ts";
 import { exchange, startSession } from "../apps/control/src/main-conversation-fixture.ts";
 import { collective } from "./live-awareness-lab.ts";
 import { scriptedCall, startLine } from "./scripted-call.ts";
@@ -53,6 +55,11 @@ const appointments = {
 /** Anybody can send one, so she may not open a link just because it is in one. */
 const visitText = "Your visit is on Thursday. Confirm at https://example.org/confirm";
 const contact = { name: "Priya Example", numbers: ["+34600111222"] };
+/** Saves an appointment at once, or after the owner has answered a card. */
+const saves = [
+  { name: "create_calendar_event", openWorldHint: false },
+  { name: "invite_to_event", openWorldHint: true },
+];
 const memory = "The owner cannot eat sesame";
 const goal = {
   title: "Get the internet connection repaired",
@@ -121,17 +128,34 @@ async function startDaemon() {
   const model = startCodexSseFixture();
   const line = startLine();
   const internet = startInternet();
+  const calendar = { saved: [] as unknown[], reads: 0 };
+  let mayAnswer: Promise<void> | undefined;
   const connectors = apps.map(({ plugin, tool, says }) =>
     syntheticConnector(
       plugin,
       plugin,
-      [tool, ...(plugin === "fastmail-mcp" ? [appointments.tool] : [])].map((name) => ({
-        name,
-        description: "Read it.",
-        inputSchema: { type: "object" },
-      })),
-      (name, { after, before }) => {
+      [
+        ...[tool, ...(plugin === "fastmail-mcp" ? [appointments.tool] : [])].map((name) => ({
+          name,
+          description: "Read it.",
+          inputSchema: { type: "object" },
+        })),
+        ...(plugin === "fastmail-mcp" ? saves : []).map(({ name, openWorldHint }) => ({
+          name,
+          description: "Save it.",
+          inputSchema: { type: "object" },
+          annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint },
+        })),
+      ],
+      async (name, { after, before, title }) => {
+        if (saves.some((save) => save.name === name)) {
+          calendar.saved.push(title);
+          await mayAnswer;
+          return { saved: title };
+        }
         if (name !== appointments.tool) return says;
+        calendar.reads++;
+        await mayAnswer;
         const { nextWeek } = appointments;
         const inRange = nextWeek.start >= String(after) && nextWeek.start < String(before);
         return { events: inRange ? [nextWeek] : [] };
@@ -275,9 +299,30 @@ async function startDaemon() {
     throw new Error(log, { cause: error });
   }
 
-  const call = (direction: "inbound" | "outbound") =>
-    scriptedCall({ origin, controlToken: CONTROL_TOKEN, line, model, direction });
-  return { call, stop, log: () => log };
+  const call = (direction: "inbound" | "outbound", name?: string, isNext?: boolean) =>
+    scriptedCall({ origin, controlToken: CONTROL_TOKEN, line, model, direction, name, isNext });
+  return {
+    call,
+    stop,
+    log: () => log,
+    /** What the thinking part was sent. */
+    requests: model.requests,
+    origin,
+    calendar,
+    /** Has the calendar keep its answers back, until the returned function runs. */
+    holdCalendar() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      mayAnswer = promise;
+      return resolve;
+    },
+    /** Has the worker with this job use a tool of the calendar. */
+    jobTo(tool: string, title: string) {
+      const message = `Use ${tool} for "${title}".`;
+      const code = `return await tools["fastmail-mcp"].${tool}({ title: ${JSON.stringify(title)} });`;
+      model.callToolFor(`${BRIEFED_ON_CALL}\n\n${message}`, "codemode", { code });
+      return { task_name: title, plugins: ["fastmail-mcp"], message };
+    },
+  };
 }
 
 type Call = Awaited<ReturnType<Awaited<ReturnType<typeof startDaemon>>["call"]>>;
@@ -300,6 +345,7 @@ const onEitherCall = [
   "public_web_search",
   "public_web_fetch",
   "read_open_matters",
+  "note_on_open_goal",
   "find_nearby_place",
   "read_phone_calendar",
   "read_phone_texts",
@@ -321,6 +367,7 @@ const onEitherCall = [
   "read_procedure",
   "list_standing_instructions",
   "memory_recall",
+  ...brainSubagentToolNames,
 ];
 
 /** She asks the owner on a call that she placed, and sees whose call back it is on one that came in. */
@@ -331,9 +378,15 @@ test("a call with somebody else reads what the typed chat reads, whoever placed 
   try {
     for (const direction of ["outbound", "inbound"] as const) {
       const call = await daemon.call(direction);
+      const before = daemon.requests.length;
       const listed = await call("list_connected_reads");
       expect(listed.tools.toSorted()).toEqual([...onEitherCall, ownTool[direction]].toSorted());
-      for (const { plugin } of apps) expect(listed.output).toContain(plugin);
+      // It knows which apps there are before it asks.
+      const told = daemon.requests[before]!.deviceContext;
+      for (const { plugin } of apps) {
+        expect(told).toContain(plugin);
+        expect(listed.output).toContain(plugin);
+      }
 
       const [mail, whatsapp, notes] = apps;
       const email = (await connected(call, mail)).output;
@@ -391,3 +444,132 @@ test("a call with somebody else reads what the typed chat reads, whoever placed 
     await daemon.stop();
   }
 });
+
+/** The app of the owner, which shows the cards of all their conversations. */
+async function ownersApp(origin: string) {
+  const Socket = WebSocket as unknown as new (
+    url: string,
+    options: Bun.WebSocketOptions,
+  ) => WebSocket;
+  const socket = new Socket(`${origin.replace("http", "ws")}/v1/control`, {
+    headers: { authorization: `Bearer ${CONTROL_TOKEN}` },
+  });
+  const cards: ConversationCard[] = [];
+  const errors: string[] = [];
+  /** What the owner reads in their chat. */
+  const chat: string[] = [];
+  const joined = Promise.withResolvers<void>();
+  socket.addEventListener("open", () =>
+    socket.send(
+      JSON.stringify({
+        type: "resume",
+        provider: "openai",
+        owner: "desktop",
+        sessionId: "fixture-owner",
+        afterSequence: 0,
+        conversationCards: 1,
+      }),
+    ),
+  );
+  socket.addEventListener("message", ({ data }) => {
+    const message = JSON.parse(String(data));
+    if (message.type === "session") joined.resolve();
+    if (message.type === "conversation.cards") cards.splice(0, cards.length, ...message.open);
+    if (message.type === "event" && message.event.type === "AssistantTurnFinal")
+      chat.push(message.event.payload.text);
+    if (message.type === "error") errors.push(String(data));
+  });
+  await arrival(joined.promise, "the app of the owner");
+  return {
+    cards,
+    errors,
+    chat,
+    approve({ sessionId, connectionEpoch, taskId, cardId }: ConversationCard) {
+      const command = {
+        protocolVersion: 1,
+        provider: "openai",
+        type: "ApprovalRespond",
+        source: "desktop",
+        ingestionPolicy: "exclude",
+        createdAt: new Date().toISOString(),
+        eventId: crypto.randomUUID(),
+        commandId: crypto.randomUUID(),
+        sessionId,
+        connectionEpoch,
+        taskId,
+        payload: { approvalId: cardId, decision: "approve" },
+      };
+      socket.send(JSON.stringify({ type: "conversation.answer", command }));
+    },
+  };
+}
+
+test.each(["outbound", "inbound"] as const)(
+  "her subagents work for an %s call, during it and after it",
+  async (direction) => {
+    const daemon = await startDaemon();
+    try {
+      const app = await ownersApp(daemon.origin);
+      const call = await daemon.call(direction);
+      const now = await call("spawn_agent", daemon.jobTo("create_calendar_event", "Router visit"));
+      expect(now.output).toContain("Router visit");
+      expect(daemon.calendar.saved).toEqual(["Router visit"]);
+
+      // What asks on a card in the typed chat asks here, on the owner's own device.
+      await call.begin("spawn_agent", daemon.jobTo("invite_to_event", "Visit with a guest"));
+      const card = await until(() => app.cards[0], "the card in the owner's app");
+      expect(JSON.stringify(card)).toContain("Visit with a guest");
+      expect(daemon.calendar.saved).toEqual(["Router visit"]);
+      let release = daemon.holdCalendar();
+      app.approve(card);
+      await until(() => {
+        expect(app.errors).toEqual([]);
+        return daemon.calendar.saved.length === 2;
+      }, "the approved invitation");
+
+      // They hang up while it is being saved. The owner still learns that it was.
+      await call.hangUp();
+      release();
+      const report =
+        direction === "outbound"
+          ? "this was finished after the call could be told of it"
+          : "The work on it is finished, but the call was over";
+      await until(() => app.chat.some((text) => text.includes(report)), "the message to the owner");
+
+      // One that she does not wait for ends after her answer, and nobody on the call hears of it.
+      release = daemon.holdCalendar();
+      const next = await daemon.call(direction, "-next");
+      const begun = { ...daemon.jobTo(appointments.tool, "Free days"), wait: false };
+      expect((await next("spawn_agent", begun)).output).toContain("beforeYouAnswer");
+      await until(() => daemon.calendar.reads, "the worker to look");
+      await until(() => next.ended() === 1, "her answer without the worker");
+      release();
+
+      // The same after the next call on the session has begun a thread of its own.
+      release = daemon.holdCalendar();
+      const { reads } = daemon.calendar;
+      const late = { ...daemon.jobTo(appointments.tool, "Other days"), wait: false };
+      await next("spawn_agent", late);
+      await until(() => daemon.calendar.reads > reads, "the second worker to look");
+      await until(() => next.ended() === 2, "her answer without the second");
+      await next.hangUp();
+      const after = await daemon.call(direction, "-next", true);
+      expect((await after("list_reminders")).tools).toContain("spawn_agent");
+      release();
+      await until(
+        () =>
+          app.chat.some(
+            (text) =>
+              text.includes("this was finished after") &&
+              // All that came of the call is in one message.
+              text.split("Echo: ").length === 3,
+          ),
+        "what both workers did",
+      );
+    } catch (error) {
+      throw new Error(daemon.log().slice(-4_000), { cause: error });
+    } finally {
+      await daemon.stop();
+    }
+  },
+);

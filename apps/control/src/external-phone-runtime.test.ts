@@ -55,6 +55,7 @@ import {
   SwitchableManager,
   SwitchableOperator,
 } from "./runtime-fixture.ts";
+import { AFTER_CALL_WITH_OTHERS } from "./phone-call-tools.ts";
 import { HEARD, HEARD_IN_PUBLIC } from "./source-facts.ts";
 import { until } from "@overseer/test-support";
 import { inBothLanes } from "./test-support.ts";
@@ -335,6 +336,7 @@ describe("external phone runtime integration", () => {
       try {
         await expect(
           drivers.create("t3-voice", 1, T3_MODEL, "full-access", {
+            personaId: undefined,
             trustTier: "external_phone",
           }),
         ).rejects.toBeInstanceOf(OperatorBackendError);
@@ -363,6 +365,7 @@ describe("external phone runtime integration", () => {
         const createBrain = spyOn(brain.manager, "create");
         createBrain.mockResolvedValue(fakeOperator);
         const forwarded = await drivers.create("brain-voice", 2, T3_MODEL, "full-access", {
+          personaId: undefined,
           trustTier: "external_phone",
         });
         expect(forwarded).toBe(fakeOperator);
@@ -1638,6 +1641,7 @@ describe("external phone runtime integration", () => {
           "public_web_search",
           "public_web_fetch",
           "read_open_matters",
+          "note_on_open_goal",
           "list_reminders",
           "list_routines",
           "list_watch_rules",
@@ -1690,7 +1694,7 @@ describe("external phone runtime integration", () => {
             name: "end_phone_call",
             arguments: { reason: "Goodbye" },
           }),
-        ).toEqual({ ok: true, ended: true, reason: "Goodbye" });
+        ).toEqual({ ok: true, ended: true, reason: "Goodbye", note: AFTER_CALL_WITH_OTHERS });
         expect(endedCalls).toEqual([{ sessionId, reason: "Goodbye" }]);
         expect(fixture.runtime.sessionTrustTier(sessionId)).toBe("external_phone");
         expect(dtmfCalls).toEqual([]);
@@ -2226,6 +2230,7 @@ describe("external phone runtime integration", () => {
         expect(toolNames(operatorTools!)).toEqual([
           "public_web_search",
           "read_open_matters",
+          "note_on_open_goal",
           "list_reminders",
           "list_routines",
           "list_watch_rules",

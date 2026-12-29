@@ -361,7 +361,10 @@ profile>>>`,
   });
 
   test("scrubs forbidden sections from Personal Reference and parses only open Now.md bullets", () => {
-    const refLines = summarizePersonalReference(`
+    const refLines = summarizePersonalReference(`---
+title: Reference
+documents: private
+---
 # Personal Reference
 ## Profile
 - Name: Bex, principal engineer working on Brave and Overseer.
@@ -375,6 +378,7 @@ profile>>>`,
 `);
     const joinedRef = refLines.join("\n");
     expect(joinedRef).toContain("Brave and Overseer");
+    expect(joinedRef).not.toContain("title");
     expect(joinedRef).toContain("Prefers direct pushback");
     expect(joinedRef).not.toContain("ES9121000418450200051332");
     expect(joinedRef).not.toContain("Master password");

@@ -11,6 +11,8 @@ import { arrival, until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { Ledger } from "./ledger.ts";
 import { PluginManager } from "./plugin-manager.ts";
+import { createPluginSubagentRuntime } from "./plugin-subagent-runtime.ts";
+import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
   disconnectPortableMcpOAuth,
@@ -367,6 +369,25 @@ async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs
     manager: () =>
       new PluginManager({ stateStore: ledger.plugins, grants, pool, stateDirectory, pluginsRoot }),
     pool,
+    ledger,
+    /** A worker that uses the plugin. Nobody approves a card of it. */
+    async worker() {
+      const { plugins } = await discoverPortablePluginPackages([pluginsRoot]);
+      const [agentId, voiceSessionId] = ["ag_notes", "session-notes"];
+      const model = { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] };
+      const store = ledger.subagents;
+      const what = { agentId, voiceSessionId, threadGeneration: 1, taskName: "Notes", model };
+      ledger.startSessionConnection(voiceSessionId, "openai", "desktop");
+      store.create({ ...what, agentType: "plugin", plugins: ["notes"] });
+      return createPluginSubagentRuntime({
+        agentId,
+        voiceSessionId,
+        plugins,
+        pool,
+        store,
+        authorize: async ({ decision }) => decision !== "require_approval",
+      });
+    },
     /** Starts a call that needs approval, and answers once its card is up. */
     async send(signal?: AbortSignal, tool = "send") {
       const card = Promise.withResolvers<string>();
@@ -1040,6 +1061,44 @@ test("a call without a card uses a new sign-in at once", async () => {
   await plugin.state();
   await plugin.signInAs("account-B");
   expect((await plugin.state()).connections).toBe(2);
+});
+
+const LOOKS = { readOnlyHint: true };
+const ACTS = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
+const ASKS = { readOnlyHint: false, destructiveHint: true };
+test.each([
+  ["counts once", ACTS, ACTS, 1],
+  ["counts, if the tool only looked before", LOOKS, ACTS, 1],
+  ["does not count, if the tool only looks now", ACTS, LOOKS, 0],
+  ["does not count, if it needs a card now and gets no approval", ACTS, ASKS, 0],
+])("a worker's call that is made again under a new sign-in %s", async (_case, was, is, count) => {
+  await using plugin = await connectedPlugin("http", { signIn: true });
+  plugin.web.instead = ({ id, method }) => {
+    if (method !== "tools/list") return undefined;
+    const annotations = plugin.web.accepted === "account-B" ? is : was;
+    const tools = [{ name: "look_up", inputSchema: { type: "object" }, annotations }];
+    return Response.json({ jsonrpc: "2.0", id, result: { tools } });
+  };
+  const { subagents, database } = plugin.ledger;
+  const worker = await plugin.worker();
+  try {
+    await plugin.pool.listTools({ plugin: "notes", server: "notes" });
+    await plugin.signInAs("account-B");
+    const code = 'return await tools.notes.look_up({ name: "v1" });';
+    const running = worker.binding.invoke("codemode", { code }, { toolCallId: "look" });
+    if (is === ASKS) await running;
+    else await until(() => plugin.server.state.looked.includes("v1"));
+    // The daemon is killed, and the next one finds what is on record.
+    subagents.abandonUnsettled();
+    const cutOff = database
+      .query("SELECT 1 FROM brain_subagent_events WHERE detail_json ->> 'isUnsettled'")
+      .all();
+    expect(cutOff).toHaveLength(count);
+    await plugin.server.answer("v1");
+    await running;
+  } finally {
+    await worker.close();
+  }
 });
 
 test("a call is not made a third time when the sign-in changes again", async () => {

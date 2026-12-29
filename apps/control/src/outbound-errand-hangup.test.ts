@@ -2,12 +2,12 @@ import { expect, test } from "bun:test";
 import type { BookingCall } from "./booking-reader.ts";
 import { callClock } from "./call-clock.ts";
 import { Ledger } from "./ledger.ts";
-import { FakeRealtime, OWNER_SYNTHETIC_NUMBER } from "./outbound-errand-fixture.ts";
+import { FakeRealtime, OWNER_SYNTHETIC_NUMBER, phoneLine } from "./outbound-errand-fixture.ts";
 import {
   paCalendarCreateEvent,
   paCalendarCreateEventToolName as saveEvent,
 } from "./phone-calendar-tools.ts";
-import type { PhoneLineControlBridge } from "./phone-line-control.ts";
+import { escalateToOwnerToolName } from "./phone-escalation-tool.ts";
 import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { ControlSocket, openCall, RecordingOperatorManager } from "./phone-runtime-fixture.ts";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -53,25 +53,18 @@ async function bookingOnTheLine(google?: Promise<void>, lastWords?: string[]) {
     verifySpokenUtterance: async () => false,
     scrubPassphrase: async (text) => text.replaceAll("abracadabra", REDACTED_PASSPHRASE_MARKER),
   };
-  const line: Partial<PhoneLineControlBridge> = {
-    placeCall: async () => ({ ok: true, commandId: "dial", timestamp: new Date().toISOString() }),
-    snapshot: () => ({ connected: true, deviceId: "line", callState: null, updatedAt: null }),
-    isCellularCallInProgress: () => false,
-    onCallStateChange: () => () => {},
-    fullLineDeviceId: () => "line",
-    bindSessionDevice() {},
-    unbindSessionDevice() {},
-  };
   const runtime = await createOperatorRuntime({
     ledger,
     operators,
     openAiRealtime: realtime,
     authenticate: () => ({ kind: "admin", ownedDesktop: true }),
-    phoneLineControl: line as PhoneLineControlBridge,
+    phoneLineControl: phoneLine,
     phoneTimeZone: "Europe/Madrid",
     phoneCalendar: (_session, _settings, isAuthorized) => calendar.bind(isAuthorized),
     phoneCallControl: { endCall: async () => realtime.closeCall(call), async sendDtmf() {} },
     outboundResearchSources: {},
+    // The request that it was saved with is never answered here.
+    callWorkWaitMs: 1,
     phoneLinePassphrase: passphrase as PhoneLinePassphraseStore,
     judgeErrand: async () => ({ verdict: "agreed", commitment: "made", evidence: 0 }),
     readBooking: async (finished) => {
@@ -149,7 +142,7 @@ async function bookingOnTheLine(google?: Promise<void>, lastWords?: string[]) {
   };
 }
 
-test("hanging up first still saves the booking once, and leaves the operator nothing to use", async () => {
+test("hanging up first still saves the booking once, and leaves the operator nothing of the line", async () => {
   await using booking = await bookingOnTheLine();
   await booking.hangUp();
   expect(await booking.report()).toContain("- Calendar: Event saved");
@@ -162,8 +155,12 @@ test("hanging up first still saves the booking once, and leaves the operator not
     kind: "denied",
     reason: expect.stringContaining("this saved nothing"),
   });
-  for (const { name } of booking.tools.tools)
+  for (const name of ["end_phone_call", "send_dtmf", escalateToOwnerToolName]) {
+    expect(booking.tools.tools.map((tool) => tool.name)).toContain(name);
     expect(await invoke(name, {})).toMatchObject({ kind: "denied" });
+  }
+  // What the request still looks up for the owner is not of the line.
+  expect(await invoke("list_reminders", {})).toMatchObject({ kind: "untrusted" });
   expect(booking.sent).toHaveLength(1);
 });
 

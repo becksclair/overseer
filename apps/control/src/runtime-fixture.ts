@@ -15,7 +15,11 @@ import type {
   OperatorThreadMode,
   OperatorTarget,
 } from "@overseer/operator-contract";
-import { OperatorUnavailableError, type OperatorAvailability } from "@overseer/operator-contract";
+import {
+  ASKED_IN_APP,
+  OperatorUnavailableError,
+  type OperatorAvailability,
+} from "@overseer/operator-contract";
 import { T3McpError } from "@overseer/t3-operator";
 import {
   DEFAULT_VOICE_SETTINGS,
@@ -28,7 +32,13 @@ import {
 } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
-import type { FactReach, HeardState, StandingRule, StillUnheard } from "@overseer/provider-openai";
+import type {
+  Arrival,
+  FactReach,
+  HeardState,
+  StandingRule,
+  StillUnheard,
+} from "@overseer/provider-openai";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 
@@ -222,6 +232,7 @@ export function fakeBackgroundReads(manager: OperatorManagerContract, startup = 
           connectionEpoch,
           { instanceId: "fixture-read", model: "fixture", options: [] },
           "approval-required",
+          ASKED_IN_APP,
         ));
       workers.set(connectionEpoch, worker);
       return { operator: worker, async close() {} };
@@ -491,8 +502,9 @@ export class FakeOpenAiRealtime {
     request?: string;
     isPending?: () => boolean;
     changedSince?: (() => string | undefined) | undefined;
-    onGiven?: (atMs?: number) => void;
+    onGiven?: (arrival: Arrival) => void;
     outcomeKnownAt?: number | undefined;
+    readyAt?: number;
   }> = [];
   /** What the device of the call gives her itself. */
   readonly late: StillUnheard["answers"][number][] = [];

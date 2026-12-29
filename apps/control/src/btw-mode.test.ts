@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
+import { OwnersManager } from "@overseer/brain-operator/testing/owners-manager";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import {
   BtwCoordinator,
@@ -40,7 +41,7 @@ function trackBrain(manager: BrainOperatorManager) {
 }
 
 async function mainTurn(
-  manager: BrainOperatorManager,
+  manager: OwnersManager,
   sessionId: string,
   text: string,
   commandId: string,
@@ -74,7 +75,7 @@ describe("BtwCoordinator", () => {
     ledger.brainTranscripts.onCommitted((turn) => capturedTurns.push(turn));
     const sessionId = "btw-session/test";
     ledger.startSessionConnection(sessionId, "openai", "desktop");
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       credentialsFile: await fixtureCredentials(true),
       systemPrompt: "You are Kate's foreground Brain.",
       baseUrl: fixture.baseUrl,
@@ -157,7 +158,7 @@ describe("BtwCoordinator", () => {
     const ledger = new Ledger(":memory:");
     const sessionId = "btw-mid-run";
     ledger.startSessionConnection(sessionId, "openai", "desktop");
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       credentialsFile: await fixtureCredentials(true),
       systemPrompt: "You are Kate's foreground Brain.",
       baseUrl: fixture.baseUrl,
@@ -217,7 +218,7 @@ describe("BtwCoordinator", () => {
     const ledger = new Ledger(":memory:");
     const sessionId = "btw-cancel";
     ledger.startSessionConnection(sessionId, "openai", "desktop");
-    const manager = new BrainOperatorManager({
+    const manager = new OwnersManager({
       credentialsFile: await fixtureCredentials(true),
       systemPrompt: "You are Kate's foreground Brain.",
       baseUrl: fixture.baseUrl,

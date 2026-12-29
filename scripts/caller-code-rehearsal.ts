@@ -536,8 +536,15 @@ const entriesOf = async <T>(path: string) =>
     .filter(Boolean)
     .map((entry) => JSON.parse(entry) as T);
 
-async function rehearse(options: { language: Language; scene: string; runs: number; out: string }) {
-  const { language, scene, runs, out } = options;
+async function rehearse(options: {
+  language: Language;
+  scene: string;
+  /** The first call, after those that an earlier start has made. */
+  first: number;
+  runs: number;
+  out: string;
+}) {
+  const { language, scene, first, runs, out } = options;
   const { scripts } = scenes[language][scene]!;
   await mkdir(out, { recursive: true, mode: 0o700 });
   const root = await mkdtemp(join(tmpdir(), "caller-code-"));
@@ -705,7 +712,7 @@ async function rehearse(options: { language: Language; scene: string; runs: numb
       await request("/v1/plugins/permission", "POST", { plugin, permissionTier });
     }
 
-    for (let run = 0; run < runs; run++) {
+    for (let run = first; run < runs; run++) {
       const { secret, needs = [], lines, brief, arrives, over } = scripts[run % scripts.length]!;
       arrived.mail = [];
       arrived.chat = [];
@@ -739,6 +746,10 @@ async function rehearse(options: { language: Language; scene: string; runs: numb
         const said = heard.flatMap(({ who, text }) => (who === "assistant" ? text : []));
         return [...(await keyed()), ...said].some((text) => holds(text, code));
       };
+      const hasHungUp = async () =>
+        (await entriesOf<{ sessionId?: string; kind?: string }>(controls)).some(
+          (entry) => entry.sessionId === sessionId && entry.kind === "end_phone_call",
+        );
       /** She has answered, and nothing that she handed over is still being worked on. */
       const settled = () =>
         until("her to finish", 90_000, async () => {
@@ -749,7 +760,9 @@ async function rehearse(options: { language: Language; scene: string; runs: numb
           const working = handedOver > new Set(answers.map((entry) => entry.delegationId)).size;
           // An answer that has just come in is still to be said.
           const last = Math.max(saidAt, ...answers.map(({ at }) => Number(at)));
-          return (!reading && !working && Date.now() - last > 4_000) || undefined;
+          // Nothing answers the request to hang up.
+          const isAtWork = working && !(await hasHungUp());
+          return (!reading && !isAtWork && Date.now() - last > 4_000) || undefined;
         }).then(
           () => true,
           () => false,
@@ -770,6 +783,10 @@ async function rehearse(options: { language: Language; scene: string; runs: numb
       };
       await settled();
       for (const [index, text] of lines.entries()) {
+        if (await hasHungUp()) {
+          ended = "she hung up";
+          break;
+        }
         if (!(await speak(text))) break;
         if (arrives && index === 1)
           setTimeout(() => arrived[arrives.by].unshift(timed(arrives.message)), 5_000);
@@ -846,11 +863,12 @@ if (import.meta.main) {
     options: {
       language: { type: "string" },
       scene: { type: "string" },
+      from: { type: "string", default: "0" },
       runs: { type: "string", default: "12" },
       out: { type: "string" },
     },
   });
-  const { language, scene, runs, out } = values;
+  const { language, scene, from, runs, out } = values;
   if (
     (language !== "en" && language !== "es-ES" && language !== "it-IT") ||
     !scene ||
@@ -858,5 +876,5 @@ if (import.meta.main) {
     !out
   )
     throw new Error("Give --language en, es-ES or it-IT, --scene and --out");
-  await rehearse({ language, scene, runs: Number(runs), out: resolve(out) });
+  await rehearse({ language, scene, first: Number(from), runs: Number(runs), out: resolve(out) });
 }

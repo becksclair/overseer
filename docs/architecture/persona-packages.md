@@ -45,6 +45,18 @@ Persona-authored projections are composed with immutable code-owned contracts:
   retains host authority, approval boundaries, truthfulness, and the prohibition on impersonating the
   voice persona.
 
+The Brain uses the operator projection for Base, for the public personas and on calls with other
+people. On the owner's calls with Kate, in either of her voices, it works as Kate herself:
+`kateOnCallPrompt` in `packages/personas/src/text.ts`, which shares her character with the chat's
+`kateTextPrompt`, then the contract of the chat. The snapshot must still hold a valid operator
+projection, or the Brain opens no thread.
+
+Who asked for a piece of work, and as which persona she answers, is settled when they ask and goes
+with the request (`AskedBy`). Nothing reads it from the session later, because a call can be over, or
+another one on the line, before the thread begins. So work for a caller who has hung up never gets the
+owner's Kate, and a last request on an unlocked line keeps the language of that line, also after a
+restart. A caller's thread never holds the projection of a private persona.
+
 `ContextSnapshot` is a separate, bounded, tagged background plane appended only after the effective
 live instructions. It never becomes part of a persona package or operator prompt.
 

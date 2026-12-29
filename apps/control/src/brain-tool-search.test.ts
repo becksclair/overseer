@@ -406,15 +406,13 @@ test("tool_search discovers deferred tools by natural language queries through B
       { toolCallId: `search-${query}` },
     )) as {
       kind: string;
-      loaded: { name: string; description: string; parameters: Record<string, unknown> }[];
+      loaded: { name: string }[];
       totalDeferredRemaining: number;
     };
     expect(result.kind).toBe("result");
-    expect(result.loaded.some((tool) => tool.name === expected)).toBe(true);
-    const match = result.loaded.find((tool) => tool.name === expected)!;
-    expect(match.description.length).toBeGreaterThan(0);
-    expect(match.parameters).toMatchObject({ type: "object" });
-    expect(match.parameters).not.toHaveProperty("$schema");
+    // The definition comes with the tool itself, so the result only names it.
+    expect(result.loaded).toContainEqual({ name: expected });
+    expect(wrapped.tools.map((tool) => tool.name)).toContain(expected);
     expect(result.totalDeferredRemaining).toBe(20 - result.loaded.length);
     expect(registry.loadedTools("session-q", 1)).toEqual(result.loaded.map((tool) => tool.name));
   }

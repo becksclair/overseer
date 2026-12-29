@@ -9,6 +9,7 @@ import type { ContextSnapshot } from "@overseer/protocol";
 import { budget, FakeSocket } from "./gateway-fixture.ts";
 import {
   APPEND_TOKENS,
+  type Arrival,
   type HeardState,
   type LiveGatewayOptions,
   type TurnIntent,
@@ -4151,7 +4152,7 @@ describe("a question that she took on herself", () => {
       expect(about(c, "commentary")).toHaveLength(1);
     });
 
-    test(`${isSure ? "goes before" : "leaves her"} the sound over work`, async () => {
+    test(`${isSure ? "goes before" : "leaves her"} the cue on the work`, async () => {
       const ASK = "And what did Nora write?";
       const c = await call(() => "awaited", {
         classify: async (input) =>
@@ -4166,7 +4167,7 @@ describe("a question that she took on herself", () => {
       await turnEnds();
       await Bun.sleep(5_000);
       const [first, ...more] = c.contents("commentary");
-      expect(first).toContain(isSure ? STIFF : "try a little hum");
+      expect(first).toContain(isSure ? STIFF : "there is no result yet");
       expect(more).toEqual([]);
     });
   });
@@ -4398,12 +4399,30 @@ describe("whoever sent it learns when it reached her on the clock of the call", 
 
   test("of an answer as it goes out, and with the place once Live gives that", async () => {
     const c = await call(() => "awaited");
-    const given: (number | undefined)[] = [];
-    const onGiven = (atMs?: number) => void given.push(atMs);
+    const given: Arrival[] = [];
+    const onGiven = (arrival: Arrival) => void given.push(arrival);
     await c.result(TULIPS, undefined, { onGiven });
-    expect(given).toEqual([undefined]);
+    const leg = "provider";
+    expect(given).toEqual([{ leg }]);
     await c.result(ROSES, 5_000, { onGiven });
-    expect(given).toEqual([undefined, undefined, 5_000]);
+    expect(given).toEqual([{ leg }, { leg }, { leg, startMs: 5_000 }]);
+  });
+
+  test("of an answer that she gets again on a new connection, with the place on that one", async () => {
+    const legs = ["provider", "next"];
+    const c = await call(() => "awaited", {
+      fetch: async () =>
+        Response.json({ session: { id: legs.shift() }, transport: { sdp: "v=0\r\n" } }),
+    });
+    const given: Arrival[] = [];
+    await c.result(TULIPS, undefined, { onGiven: (arrival) => given.push(arrival) });
+    await c.reconnect(snapshot("So?"));
+    c.owner(1_000, 1_500, "So?");
+    await verdict();
+    expect(c.notes()).toEqual([expect.stringContaining(TULIPS)]);
+    const client_event_id = c.ids("thinking").at(-1);
+    c.push("session.thinking.appended", { client_event_id, start_ms: 2_000 });
+    expect(given).toEqual([{ leg: "provider" }, { leg: "next" }, { leg: "next", startMs: 2_000 }]);
   });
 
   test("of what she reads in the background only with its last part", async () => {
@@ -4416,14 +4435,14 @@ describe("whoever sent it learns when it reached her on the clock of the call", 
       brief,
       sources: [],
       onSent: () => given.push("sent"),
-      onPlaced: (atMs) => given.push(`placed at ${atMs}`),
+      onGiven: ({ startMs = "some time" }) => given.push(`given at ${startMs}`),
     });
     const parts = c.ids("instructions").slice(length);
     expect(parts.length).toBeGreaterThan(1);
-    expect(given).toEqual(["sent"]);
+    expect(given).toEqual(["given at some time", "sent"]);
     for (const [part, client_event_id] of parts.entries())
       c.push("session.instructions.appended", { client_event_id, start_ms: 1_000 * (part + 1) });
-    expect(given).toEqual(["sent", `placed at ${1_000 * parts.length}`]);
+    expect(given.slice(2)).toEqual([`given at ${1_000 * parts.length}`]);
   });
 
   test("and of one that is kept back because they said goodbye there is nothing to learn", async () => {
@@ -4971,12 +4990,10 @@ describe("after they have said goodbye", () => {
     expect(c.cues()).toHaveLength(1);
   });
 
-  test("she may still hum over the work, but does not say how it stands", async () => {
+  test("she is not told how the work stands", async () => {
     const c = await leftEarly({ timing: { workingNudgeMs: [6_000, 8_000] } });
     await Bun.sleep(60_000);
-    const [cue, ...more] = c.contents("commentary");
-    expect(cue).toContain("hum");
-    expect(more).toEqual([]);
+    expect(c.contents("commentary")).toEqual([]);
   });
 
   /** Nothing is open and nothing runs. They say goodbye and she says it back. */
@@ -5190,7 +5207,11 @@ async function waiting(
   heard: Parameters<typeof call>[0] = () => "awaited",
   options: Parameters<typeof call>[1] = {},
 ) {
-  const c = await call(heard, { classify: async () => "delegate", ...options });
+  const c = await call(heard, {
+    classify: async () => "delegate",
+    timing: { workingNudgeMs: [6_000, 20_000, 30_000] },
+    ...options,
+  });
   await c.result(TULIPS, 1_000);
   await exchange(c, 2, "And which paper did Teo want?", "I'll find out.");
   /** What she was given to say since, and what she read right before the last of it. */
@@ -5206,13 +5227,12 @@ async function waiting(
 }
 
 describe("while they wait for other work", () => {
-  const HUM = "try a little hum";
   const WAIT = "there is no result yet";
-  test("the answer that they have not heard goes before a sound", async () => {
+  test("the answer that they have not heard goes before how the work stands", async () => {
     const c = await waiting();
     const { cues } = await c.next(12_000);
     expect(cues).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
-    expect(cues.join()).not.toContain(HUM);
+    expect(cues.join()).not.toContain(WAIT);
   });
 
   test("she reads of it again with each word on the work, until she has told it", async () => {
@@ -5227,30 +5247,36 @@ describe("while they wait for other work", () => {
     c.she(40_000, 41_000, "The tulips are four euros.");
     const told = await c.next(34_000);
     expect(told.cues).toEqual([expect.stringContaining(WAIT)]);
-    expect(told.cues[0]).toContain("Another little sound");
+    expect(told.cues[0]).toEndWith("something else: that is up to you.");
     expect(told.notes).toEqual([]);
   });
 
-  test("she is not asked for quiet by the next work either, if she passed it over", async () => {
+  test("the next work does not bring it up again, if she passed it over", async () => {
     const c = await call(() => "awaited", { classify: async () => "delegate" });
     await c.result(TULIPS, 1_000);
     await longSilence();
     expect(c.cues()).toHaveLength(1);
     await exchange(c, 25, "And which paper did Teo want?", "I'll find out.");
+    const notes = c.contents("thinking").length;
     await Bun.sleep(8_000);
-    expect(c.contents("commentary").at(-1)).toContain(WAIT);
-    expect(c.contents("commentary").join()).not.toContain(HUM);
+    expect(c.cues()).toHaveLength(1);
+    // The first cue on that work comes with a silent reminder of it.
+    const cue = c.contents("commentary").at(-1);
+    expect(cue).toContain(WAIT);
+    expect(cue).toContain("are on something else that they may still wait to hear");
+    const reminders = c.contents("thinking").slice(notes);
+    expect(reminders.filter((note) => note.includes(`“${TULIPS}”`))).toHaveLength(1);
   });
 
   test.each([
-    ["they want quiet", (): HeardVerdict => "awaited", { mayBegin: () => false }],
+    ["this is no moment to begin", (): HeardVerdict => "awaited", { mayBegin: () => false }],
     ["nobody would miss it", (): HeardVerdict => "minor", {}],
     ["she has probably told it", (): HeardVerdict => "likely_told", {}],
     ["the judge does not answer", (): undefined => undefined, {}],
-  ] as const)("it is a sound as ever if %s", async (_, heard, options) => {
+  ] as const)("she is told how the work stands as ever if %s", async (_, heard, options) => {
     const c = await waiting(heard as Parameters<typeof call>[0], options);
     const { cues } = await c.next(12_000);
-    expect(cues).toEqual([expect.stringContaining(HUM)]);
+    expect(cues).toEqual([expect.stringContaining(WAIT)]);
     expect((await c.next(24_000)).cues).toEqual([expect.stringContaining(WAIT)]);
   });
 
@@ -5260,13 +5286,16 @@ describe("while they wait for other work", () => {
       "turns out to say",
       (_: string, { isSilent }: Asked): HeardVerdict => (isSilent ? "done" : "awaited"),
     ],
-  ] as const)("one that only %s that something was done goes before a sound", async (_, heard) => {
-    const c = await waiting(heard as Parameters<typeof call>[0]);
-    const { cues } = await c.next(12_000);
-    expect(cues).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
-    // Once is enough, and then it is how the work stands.
-    expect((await c.next(20_000)).cues).toEqual([expect.stringContaining(WAIT)]);
-  });
+  ] as const)(
+    "one that only %s that something was done goes before how the work stands",
+    async (_, heard) => {
+      const c = await waiting(heard as Parameters<typeof call>[0]);
+      const { cues } = await c.next(12_000);
+      expect(cues).toEqual([expect.stringContaining(`“${TULIPS}”`)]);
+      // Once is enough, and then it is how the work stands.
+      expect((await c.next(20_000)).cues).toEqual([expect.stringContaining(WAIT)]);
+    },
+  );
 
   test("one that they may have heard is brought up once, and not with every word", async () => {
     const c = await waiting(() => "unclear");
@@ -5343,9 +5372,9 @@ describe("while they wait for other work", () => {
     await verdict();
     reading.resolve("awaited");
     await verdict();
-    expect(c.contents("commentary").join()).not.toContain(HUM);
+    expect(c.contents("commentary").join()).not.toContain(WAIT);
     await Bun.sleep(8_000);
-    expect(c.contents("commentary").at(-1)).toContain(HUM);
+    expect(c.contents("commentary").at(-1)).toContain(WAIT);
   });
 
   test("nothing is said of work that has ended while the judge reads", async () => {
@@ -5360,7 +5389,7 @@ describe("while they wait for other work", () => {
     reading.resolve("awaited");
     const { cues } = await c.next(40_000);
     expect(cues.length).toBeGreaterThan(1);
-    expect(cues.join()).not.toMatch(new RegExp(`${HUM}|${WAIT}`, "u"));
+    expect(cues.join()).not.toContain(WAIT);
   });
 
   test("what she passed over is not repeated along with what is brought up first", async () => {
@@ -7688,7 +7717,7 @@ describe("a result that comes while they have asked for a moment", () => {
   });
 
   describe("so does a cue while work runs", () => {
-    const CUE = "try a little hum";
+    const CUE = "there is no result yet";
     test("which comes once they are back", async () => {
       const c = await working(isMoment);
       await Bun.sleep(60_000);
@@ -7696,6 +7725,20 @@ describe("a result that comes while they have asked for a moment", () => {
       c.owner(70_000, 70_500, "Here I am.");
       await Bun.sleep(13_000);
       expect(c.contents("commentary")).toEqual([expect.stringContaining(CUE)]);
+    });
+
+    test("and in a wait of a minute there is never long to the next", async () => {
+      const c = await working();
+      const started = Date.now();
+      const at: number[] = [started];
+      while (Date.now() < started + 60_000) {
+        await Bun.sleep(500);
+        while (at.length <= c.contents("commentary").length) at.push(Date.now());
+      }
+      const gaps = at.slice(1).map((time, index) => time - at[index]!);
+      expect(gaps.length).toBeGreaterThan(3);
+      // She mostly makes one sound for each and is quiet until the next.
+      expect(Math.max(...gaps)).toBeLessThan(20_000);
     });
 
     test.each<[string, () => Response | Promise<Response>]>([
@@ -7707,7 +7750,7 @@ describe("a result that comes while they have asked for a moment", () => {
       const without = await working();
       await Bun.sleep(65_000);
       const cues = without.contents("commentary").length;
-      expect(cues).toBe(3);
+      expect(cues).toBeGreaterThan(1);
       const c = await working(quietJudgeOver(answer));
       await Bun.sleep(65_000);
       expect(c.contents("commentary")).toHaveLength(cues);

@@ -657,6 +657,21 @@ export type ProblemReportLaunch = {
 /** What the owner types outside a call has a thread of its own. All other work shares one. */
 export type OperatorLane = "chat" | "work";
 
+/**
+ * Who asked for the work that a thread begins with, as it was when they did. Their call can be over
+ * by the time it begins, or another one can be on the line.
+ */
+export type AskedBy = {
+  trustTier: TrustTier;
+  /** The persona on the phone line they asked on. If they asked on none, the session's own counts. */
+  personaId: string | undefined;
+  /** What a call with somebody else goes by. */
+  externalPhone?: { operatorPromptOverride?: string; extraGuidance?: string };
+};
+
+/** The owner asked for it in the app, where the session's own persona answers. */
+export const ASKED_IN_APP: AskedBy = { trustTier: "owner", personaId: undefined };
+
 export interface OperatorManagerContract {
   create(
     voiceSessionId: string,
@@ -664,9 +679,10 @@ export interface OperatorManagerContract {
     model: OperatorModelSelection,
     runtimeMode: OperatorThreadMode,
     /** `exact` runs `model` as given. Without it, the lane decides, and `work` is the default. */
-    options?: { trustTier?: TrustTier; exact?: boolean; lane?: OperatorLane },
+    options: AskedBy & { exact?: boolean; lane?: OperatorLane },
   ): Promise<OperatorContract>;
-  bind(target: OperatorTarget): Promise<OperatorContract>;
+  /** `askedBy` is for a thread that ended before anything was recorded in it, and so begins now. */
+  bind(target: OperatorTarget, askedBy: AskedBy): Promise<OperatorContract>;
   deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult>;
   discard(operator: OperatorContract): Promise<void>;
   /** Best effort: settle the backend thread once its work has finished. Never throws. */

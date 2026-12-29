@@ -10,6 +10,7 @@ import {
   phoneErrandPolicySchema,
   type ObjectiveGrant,
   type PurchaseTerms,
+  type PhoneErrandMandate,
   type PhoneErrandRecord,
 } from "@overseer/protocol";
 import { z } from "zod";
@@ -18,6 +19,7 @@ import { seenByOthers } from "./objective-changes.ts";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
 import { another, type BookingGoal, type ObjectiveBookings } from "./objective-bookings.ts";
 import type { OutboundErrandOrchestrator } from "./outbound-errand.ts";
+import { CONTACT_RULE } from "./phone-errand-policy.ts";
 import { readPhoneErrand, type PhoneErrandStore } from "./phone-errand-store.ts";
 import type { OwnerPhoneEscalation, OwnerPhoneEscalationResult } from "./phone-escalation-tool.ts";
 
@@ -122,12 +124,14 @@ const GOAL_REPLACEMENT: CallLanguageCatalog<string> = {
 export function goalCallPrompt(
   terms: ObjectiveGrant,
   language: CallLanguage,
-  canBook: boolean,
+  action: PhoneErrandMandate["action"] = "information",
   purchase?: PurchaseTerms,
 ) {
+  const canBook = action === "transaction";
   return [
     GOAL_TERMS[language],
     canBook ? GOAL_BOOKING[language] : GOAL_READ_ONLY[language],
+    ...(action === "information" ? [] : [CONTACT_RULE[language]]),
     JSON.stringify({
       what: terms.what,
       sharing: terms.sharing,
@@ -326,10 +330,12 @@ export class GoalCalls {
       .map(({ text, spend }) => ({ text, spend }));
     const canBook =
       !!row.booking && live.terms.actions.includes("book") && !callBrief?.checkStatusFirst;
+    const isStatus = callBrief?.checkStatusFirst || callBrief?.mandate?.action === "status";
+    const action = canBook ? "transaction" : isStatus ? "status" : "information";
     const brief =
       (live.id === row.grant_id
         ? GOAL_UPDATE[language]
-        : [GOAL_REPLACEMENT[language], ...goalCallPrompt(live.terms, language, canBook)].join(
+        : [GOAL_REPLACEMENT[language], ...goalCallPrompt(live.terms, language, action)].join(
             "\n",
           )) +
       "\n" +

@@ -1,7 +1,8 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { dirname } from "node:path";
-import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
+import { BRAIN_PROVIDER } from "@overseer/brain-operator";
+import { OwnersManager } from "@overseer/brain-operator/testing/owners-manager";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import { googleCalendarRead, googleCalendarReadToolName } from "./google-calendar-read.ts";
 
@@ -234,7 +235,7 @@ test.each(["abort", "revoke"] as const)("withholds a pending page after %s", asy
 test("the actual brain binding sends one fenced Calendar projection to a synthetic model", async () => {
   const credentialsFile = await fixtureCredentials();
   const fixture = startCodexSseFixture();
-  const manager = new BrainOperatorManager({
+  const manager = new OwnersManager({
     credentialsFile,
     baseUrl: fixture.baseUrl,
     systemPrompt: "Synthetic Calendar check",
