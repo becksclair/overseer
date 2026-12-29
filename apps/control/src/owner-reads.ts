@@ -88,6 +88,8 @@ type Options = Pick<
 >;
 type Run =
   | { sessionId: string; signal: AbortSignal }
+  /** A call with somebody else. The owner is not on the line, so it has none of their cards. */
+  | { sessionId: string; isCurrent: () => boolean }
   | {
       sessionId: string;
       scope: DaemonToolScope;
@@ -213,8 +215,9 @@ function extraReads(
   ]);
 }
 
-/** One read surface for the owner's private conversation, objectives and wakes. The caller
- * supplies the lifetime of that work. No connection is needed to read the daemon's sources. */
+/** One read surface for the owner's private conversation, objectives, wakes and calls with
+ * somebody else. The caller supplies the lifetime of that work. No connection is needed to read the
+ * daemon's sources. */
 export function ownerReads(options: Options, ledger: Ledger, run: Run): OperatorToolBinding {
   const { sessionId } = run;
   const isCurrent = "signal" in run ? () => !run.signal.aborted : run.isCurrent;
