@@ -6,6 +6,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, spyOn, test } from "bun:test";
+import { loadBundledPersonas } from "@overseer/personas";
 import { arrival, until } from "@overseer/test-support";
 import { createControlService, type ControlServiceOptions } from "./service.ts";
 import { Ledger } from "./ledger.ts";
@@ -315,18 +316,20 @@ describe("control service", () => {
         { id: "pearl", label: "Pearl (Australian)" },
         { id: "quartz", label: "Quartz (Australian)" },
       ];
+      const personas = loadBundledPersonas();
+      const revisionOf = (id: string) => personas.get(id).revision;
       expect((await personaCapabilities.json()).personas).toEqual([
-        expect.objectContaining({ id: "base", revision: 7 }),
+        expect.objectContaining({ id: "base", revision: revisionOf("base") }),
         expect.objectContaining({
           id: "kate-public",
-          revision: 10,
+          revision: revisionOf("kate-public"),
           language: "en",
           audience: "public",
           voices: kateVoices,
         }),
         expect.objectContaining({
           id: "marta",
-          revision: 10,
+          revision: revisionOf("marta"),
           language: "es-ES",
           voices: [
             { id: "senda", label: "Senda", outputGainDb: 3.5 },
@@ -344,7 +347,7 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "marta-public",
-          revision: 16,
+          revision: revisionOf("marta-public"),
           language: "es-ES",
           audience: "public",
           voices: [
@@ -366,10 +369,14 @@ describe("control service", () => {
             { id: "voice_6b249545b0e881918315b31f2c7ba90b", label: "Norte Clara" },
           ],
         }),
-        expect.objectContaining({ id: "renata-public", revision: 2, audience: "public" }),
+        expect.objectContaining({
+          id: "renata-public",
+          revision: revisionOf("renata-public"),
+          audience: "public",
+        }),
         expect.objectContaining({
           id: "sky",
-          revision: 21,
+          revision: revisionOf("sky"),
           voices: kateVoices,
         }),
       ]);
@@ -2409,7 +2416,7 @@ describe("control service", () => {
           owner: scenario.owner,
           threadGeneration: 1,
           contextEpoch: 1,
-          persona: { id: "sky", revision: 21, displayName: "Kate" },
+          persona: { id: "sky", revision: persona.revision, displayName: "Kate" },
         });
         expect(session.livePersona).toEqual({
           provider: "openai",
