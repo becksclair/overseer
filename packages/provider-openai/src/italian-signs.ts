@@ -103,12 +103,3 @@ export const readableSigns = (text: string, language?: string | null): string =>
   resolveCallLanguage(language) === "it-IT"
     ? italianNumbers(text).replace(LITTLE_WORD, (said) => LITTLE_WORDS[said.toLowerCase()]!)
     : text;
-
-const DIGIT = `(?:${UNITS.join("|")})`;
-const DICTATED = new RegExp(`(?<!\\p{L})(?:${DIGIT}[\\s,]+){2,}${DIGIT}(?!\\p{L})`, "giu");
-
-/** Digits dictated one by one, written as the number they make, for a reviewer who compares codes. */
-export const dictatedDigits = (text: string, language?: string | null): string =>
-  resolveCallLanguage(language) === "it-IT"
-    ? text.replace(DICTATED, (said) => italianNumbers(said).replace(/\D/gu, ""))
-    : text;

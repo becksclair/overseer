@@ -10,6 +10,7 @@ import {
 } from "./outbound-errand.ts";
 import { buildExternalPublicPhoneInstructions } from "./phone-call-prompt.ts";
 import {
+  codeCandidates,
   conditionCandidates,
   extractSpeakerAttributedOutcome,
   mergeAcceptedTerms,
@@ -188,18 +189,17 @@ describe("what an Italian venue said", () => {
     expect(outcome.notes).toContain(quote);
   });
 
-  test("a code is one the review found, never a charge beside it", () => {
+  test("a code reaches the owner as it was said, never as digits of ours", () => {
     const said =
       "Prenotazione confermata, codice 4702. Sono 100 euro a notte, a parte 3 euro di tassa di soggiorno.";
-    const booked = (codes?: Review["codes"]) =>
+    const booked = (stated?: Review["stated"]) =>
       outcomeOf(
         [said],
-        { verdict: "agreed", commitment: "made", ...(codes && { codes }) },
+        { verdict: "agreed", commitment: "made", ...(stated && { stated }) },
         { action: "transaction", requested: ["confirmationReference"] },
       );
-    const given = booked([{ code: "4702", sure: true }]);
+    const given = booked({ confirmationReference: 0 });
     expect(given.missingAnswers).toEqual([]);
-    expect(given.notes).toContain("Codes they gave: 4702.");
     const none = booked();
     expect(none.missingAnswers).toEqual(["reference number"]);
     for (const outcome of [given, none]) {
@@ -207,6 +207,22 @@ describe("what an Italian venue said", () => {
       expect(outcome.confirmationReference).toBeUndefined();
       expect(mergeAcceptedTerms(null, outcome).summary).toBeUndefined();
       expect(outcome.notes).toContain(said);
+      expect(outcome.notes).not.toContain("Codes");
+    }
+
+    // "Sei" is six and "you are": the code is 318.
+    const box = "Il codice della cassettina è tre uno otto, sei a posto così.";
+    expect(
+      codeCandidates([{ speaker: "venue", text: box }], { goal: "", language: "it-IT" }),
+    ).toEqual([]);
+    // Nobody asked for it, and the review rests on another turn or could not settle the call.
+    for (const verdict of ["answered", "unverified"] as const) {
+      const { notes } = outcomeOf(["Certo, può arrivare a mezzanotte.", box, "A domani!"], {
+        verdict,
+        codeTurns: [1],
+      });
+      expect(notes).toContain(box);
+      expect(notes).not.toContain("318");
     }
   });
 
@@ -457,11 +473,15 @@ describe("what an Italian venue said", () => {
   });
 
   test("the review looks for what no pattern finds in Italian", () => {
-    const mandate = { action: "status", requested: ["date", "price", "partNumber"] } as const;
+    const mandate = {
+      action: "status",
+      requested: ["date", "price", "partNumber", "confirmationReference"],
+    } as const;
     expect(statedFields({ ...mandate, requested: [...mandate.requested] }, "it-IT")).toEqual([
       "date",
       "price",
       "partNumber",
+      "confirmationReference",
     ]);
     expect(statedFields({ ...mandate, requested: [...mandate.requested] }, "es-ES")).toEqual([]);
   });

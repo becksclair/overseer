@@ -10,7 +10,7 @@ import { goalCallPrompt, isGoalCall, type GoalCalls } from "./phone-errand-goal.
 import type { BusinessCallChoice } from "./worker-profiles.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { DEFAULT_PUBLIC_SURNAMES } from "@overseer/personas";
-import { dictatedDigits, withMarkedCodes } from "@overseer/provider-openai";
+import { withMarkedCodes } from "@overseer/provider-openai";
 import type { OperatorModelSelection, OperatorToolBinding } from "@overseer/operator-contract";
 import {
   CALL_LANGUAGES,
@@ -540,10 +540,6 @@ const PUBLIC_PERSONA_FOR: CallLanguageCatalog<OutboundPublicPersonaId> = {
   "es-ES": "marta-public",
   "it-IT": "renata-public",
 };
-
-/** A reviewer compares "4702" more surely with digits than with "quattro sette zero due". */
-const withDigits = <T extends { text: string }>(turns: readonly T[], language?: CallLanguage) =>
-  turns.map((turn) => ({ ...turn, text: dictatedDigits(turn.text, language) }));
 
 const CHECKING_BACK: CallLanguageCatalog<string> = {
   en: "Checking back on the callback update the venue promised earlier.",
@@ -5390,7 +5386,7 @@ export class OutboundErrandOrchestrator {
             mayAlreadyStand:
               !active.checkStatusFirst &&
               this.#store.getErrand(active.errandId)?.brief?.earlierCommitment === "possible",
-            turns: withDigits(turns, active.brief.targetLanguage),
+            turns,
             prices: quoteCandidates(turns, active.brief.mandate, active.brief.targetLanguage),
             codes: codeCandidates(turns, {
               goal: active.brief.goal,

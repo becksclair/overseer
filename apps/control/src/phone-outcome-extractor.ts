@@ -10,7 +10,7 @@ import type {
   SpeakerAttributedFact,
   SpeakerAttributedFactField,
 } from "@overseer/protocol";
-import { readableSigns, writtenCodes, type StatedField } from "@overseer/provider-openai";
+import { writtenCodes, type StatedField } from "@overseer/provider-openai";
 import { parseLocalizedEurAmount } from "./phone-errand-policy.ts";
 import type { NowFollowupSection } from "./now-followup-tool.ts";
 
@@ -694,7 +694,11 @@ export const statedFields = (
   language === "it-IT"
     ? (mandate?.requested ?? []).filter(
         (field) =>
-          field === "date" || field === "etaOrTime" || field === "partNumber" || field === "price",
+          field === "date" ||
+          field === "etaOrTime" ||
+          field === "partNumber" ||
+          field === "price" ||
+          field === "confirmationReference",
       )
     : [];
 
@@ -754,10 +758,7 @@ const wordsOf = ({ text }: TranscriptTurn) => text.replace(/^[\s.,;…]+/u, "");
 
 const plainCode = (text = "") => text.toUpperCase().replaceAll(/[^A-Z0-9]/gu, "");
 
-type KnownCodes = Pick<
-  PhoneOutcomeExtractionContext,
-  "goal" | "orderOrDetails" | "previousTerms" | "language"
->;
+type KnownCodes = Pick<PhoneOutcomeExtractionContext, "goal" | "orderOrDetails" | "previousTerms">;
 
 const ownersCodes = ({ goal, orderOrDetails }: KnownCodes) =>
   writtenCodes(`${goal}. ${orderOrDetails ?? ""}`);
@@ -778,8 +779,7 @@ function spokenCodes(
   let latest = earlier ? [earlier] : [];
   let dictated = "";
   let aside = true;
-  for (const { speaker, text: words } of turns) {
-    const text = readableSigns(words, known.language);
+  for (const { speaker, text } of turns) {
     const said = writtenCodes(text);
     if (speaker === "assistant") {
       const heard = writtenCodes(dictated, 1).at(-1);
@@ -811,9 +811,16 @@ function spokenCodes(
   return { codes: others(codes), endings: others(corrected) };
 }
 
-/** The codes to ask the reviewer about. */
-export function codeCandidates(...call: Parameters<typeof spokenCodes>) {
-  const { codes, endings } = spokenCodes(...call);
+/**
+ * The codes to ask the reviewer about. None on an Italian call: "sei" is six and "you are", so "tre
+ * uno otto, sei a posto" would pass for 3186. There the review finds the turns that hold a code.
+ */
+export function codeCandidates(
+  turns: Parameters<typeof spokenCodes>[0],
+  { language, ...known }: KnownCodes & { language?: CallLanguage },
+) {
+  if (language === "it-IT") return [];
+  const { codes, endings } = spokenCodes(turns, known);
   return [...new Set([...codes, ...endings])];
 }
 
@@ -1381,6 +1388,7 @@ export function extractSpeakerAttributedOutcome(
       ...(review?.supportingTurns ?? []),
       ...selectedConditions.map((condition) => condition.turn),
       ...statedTurns,
+      ...(review?.codeTurns ?? []),
     ])
       if (turns[turn]?.speaker === "venue") relied.add(turn);
     if (evidence) {
