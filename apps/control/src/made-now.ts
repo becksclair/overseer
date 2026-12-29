@@ -1,9 +1,11 @@
 import type { VoiceLocale } from "@overseer/protocol";
+import type { UnansweredCard, WorkerCard } from "./brain-subagent-store.ts";
 import type { Ledger } from "./ledger.ts";
 import { recipients } from "./plugin-approvals.ts";
 import { controlPrompts } from "./prompts/index.ts";
+import { type HelperCard, isOpenRequest, type RequestState } from "./request-work.ts";
 import { shownApp, type AppNames, type MadeNow } from "./requests.ts";
-import { draftLeft } from "./worker-results.ts";
+import { cardOutcome, draftLeft } from "./worker-results.ts";
 
 const quoted = (text: string) => text.replace(/^/gm, "> ");
 
@@ -50,3 +52,13 @@ export function asItIsNow(
     }
   }
 }
+
+/** Without those that more can come of, while the request goes on. */
+export const settledCards = (cards: readonly HelperCard[], state: RequestState | undefined) =>
+  cards.filter(({ isOpen }) => !isOpen || (state !== undefined && !isOpenRequest(state)));
+
+/** Says to the owner what came of a card, with its app by the name that people know. */
+export const cameOfCard = (
+  card: WorkerCard | UnansweredCard,
+  { locale, appName }: { locale: VoiceLocale | undefined; appName?: AppNames | undefined },
+) => cardOutcome({ ...card, plugin: shownApp(card.plugin, appName) }, locale);

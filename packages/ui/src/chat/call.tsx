@@ -139,7 +139,8 @@ const ALWAYS_LISTED: ReadonlySet<SessionRequest["state"]> = new Set([
   "failed",
 ]);
 /** Where a result is from, if she did not write it to them herself. */
-const FROM: Partial<Record<CallResult["by"], string>> = {
+const FROM: Partial<Record<CallResult["by"] | "record", string>> = {
+  record: "On record",
   helper: "Found by a helper",
   coding: "From the coding job",
   call: "From the phone call",
@@ -220,10 +221,10 @@ function Results({
   renderRow: (row: IdentifiedRow) => ReactNode;
   onShow: (id: string) => void;
 }) {
-  return results.map(({ by, at, rows, isHere, uncertain }) => (
+  return results.map(({ by, isRecord, at, rows, isHere, uncertain }) => (
     <div className="chat-call-result" key={rows[0]!.id}>
       <small>
-        {FROM[by] && `${FROM[by]} · `}
+        {FROM[isRecord ? "record" : by] && `${FROM[isRecord ? "record" : by]} · `}
         <time dateTime={at}>{dayAndTime(at)}</time>
       </small>
       {isHere ? (

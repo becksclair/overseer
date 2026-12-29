@@ -66,11 +66,7 @@ export function saveJobItem(
     state: "unread",
     sessionId,
     title: shorten(title, 160, "…"),
-    summary: shorten(
-      text,
-      JOB_TEXT_MAX,
-      "…\n\nThis is only the beginning. The rest is in the conversation.",
-    ),
+    summary: beginningOf(text, JOB_TEXT_MAX),
     ...(status && { job: { status, ...(eventSequence && { eventSequence }) } }),
     lockScreenSummary: message
       ? title
@@ -132,6 +128,10 @@ function pagesOf(text: string, max: number): string[] {
   const written = [...pages, rest].filter((page) => page.trim());
   return written.length ? written : [text];
 }
+
+/** A text that the conversation has as well, cut to this length if it is longer. */
+export const beginningOf = (text: string, max: number) =>
+  shorten(text, max, "…\n\nThis is only the beginning. The rest is in the conversation.");
 
 /** Cuts at a whole character and says that it did. */
 function shorten(text: string, max: number, note: string): string {

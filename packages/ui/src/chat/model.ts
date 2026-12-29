@@ -225,10 +225,15 @@ export type FeedItem =
   | { kind: "row"; row: IdentifiedRow }
   | { kind: "work"; rows: IdentifiedRow[]; taskId?: string };
 
-/** What she said last, what came in after it, and each answer that nothing shows they have heard. */
+/**
+ * What she said last, what came in after it, and each answer that nothing shows they have heard. What
+ * came of a card is with them also from before that, because she can have answered without it.
+ */
 export function latestResults({ results }: CallRequest): CallResult[] {
   const answered = results.findLastIndex(({ by }) => by === "answer");
-  return results.filter(({ isTold }, index) => index >= answered || isTold === false);
+  return results.filter(
+    ({ isTold, isRecord }, index) => index >= answered || isTold === false || isRecord,
+  );
 }
 
 /**

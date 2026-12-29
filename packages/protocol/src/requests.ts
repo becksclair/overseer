@@ -50,6 +50,8 @@ export const sessionRequestSchema = z.object({
       at: z.iso.datetime(),
       /** What it is from. "answer": what she wrote to them herself. */
       by: z.enum(["answer", "helper", "coding", "call", "goal", "watch"]),
+      /** Not in the words of the helper, but by the record of its cards: what was sent or done, or not. */
+      isRecord: z.literal(true).optional(),
       /** The messages of the chat that have it: each part, then the end of the task. */
       eventIds: z.array(z.string().min(1)).min(1).optional(),
       /** Of an answer: whether they have heard it. Missing until the call was read. */

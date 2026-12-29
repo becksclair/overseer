@@ -7,7 +7,7 @@ import type { UnansweredCard, WorkerCard } from "./brain-subagent-store.ts";
 import { reset } from "./main-conversation-fixture.ts";
 import { BRIEF } from "./requests-fixture.ts";
 import { workOfTask } from "./request-work.ts";
-import { noteWork } from "./requests.ts";
+import { noteReceipt, noteWork } from "./requests.ts";
 import {
   cleanUpRuntimeDatabases,
   FakeOperator,
@@ -286,6 +286,8 @@ function writes({ ledger, taskId }: Awaited<ReturnType<typeof called>>, session 
         state,
       } as WorkerCard);
     },
+    /** Tells the helper something else, for which it leaves what it was at. */
+    tells: () => subagents.appendEvent("writes", session, "input", { interrupt: true }),
     files() {
       results.file(run, { outcome: "answered", decision: "I asked for it" }, []);
       subagents.updateStatus("writes", "completed");
@@ -409,6 +411,36 @@ test("of a message whose sender was gone before it had an answer, nobody knows w
         saved: "Nobody knows whether the message to Nora was sent.",
       },
     ]);
+  }));
+
+test("a message that was on its way as they stopped the request is not left out", () =>
+  running(async (c) => {
+    const { card } = writes(c);
+    card("waiting");
+    await c.answers();
+    card("approved");
+    const { database, requests } = c.ledger;
+    const task = workOfTask({ sessionId: SESSION, taskId: c.taskId });
+    noteReceipt(database, requests.of(task)[0]!.id, "stop", { to: task, turn: "said" });
+    // Its helper still waits for the app.
+    expect(c.finished()).toMatchObject([
+      {
+        state: "settled",
+        saved: "Nobody knows whether the message to Nora was sent.\nThe work on it was stopped.",
+      },
+    ]);
+  }));
+
+test("a message that they changed is told as the one that went out", () =>
+  running(async (c) => {
+    const { card, tells, files } = writes(c);
+    card("waiting");
+    await c.answers();
+    card("withdrawn");
+    tells();
+    card("done", { id: "changed" });
+    files();
+    expect(c.finished()).toEqual([{ ...CARDS, hasMoved: true, saved: SENT }]);
   }));
 
 test("who a message was to is not said if the one who wrote it drew on what may not be named", () =>

@@ -130,6 +130,7 @@ import {
   type Told,
   type UnheardChange,
 } from "./call-records.ts";
+import { cardLanguage } from "./card-reasons.ts";
 import {
   partsTold,
   repliesNotGiven,
@@ -3550,7 +3551,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     : undefined;
   const callEpisodes = new CallEpisodeStore(ledger.database);
   const appName = (plugin: string) => options.brainSubagents?.appName(plugin);
-  const callRecords = new CallRecords(ledger.database, appName);
+  const callRecords = new CallRecords(ledger.database, appName, (sessionId) =>
+    cardLanguage(ledger, sessionId),
+  );
   /** Calls that ended while their last words, and so the request for a brief, are still to come. */
   const briefsDue = new Set<string>();
   /** Calls that a stop of the daemon cut short, or their brief, until it is known that they are over. */
