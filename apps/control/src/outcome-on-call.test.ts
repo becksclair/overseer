@@ -236,6 +236,25 @@ describe.each(OUTCOMES)("a call without a pause, and the message: %s", (what, _,
     expect(c.alerts()).toHaveLength(1);
   });
 
+  test("it reaches them after the call if they tapped after their goodbye", async () => {
+    const c = await brisk(what);
+    await c.she("So, the drawing has nerve.");
+    using clock = stoppedClock();
+    c.owner(BYE);
+    await clock.pass(1_000);
+    // That the card waits is hers to say as they leave.
+    const before = c.reached("commentary", ASKED).length;
+    c.desk.approve(c.card);
+    await clock.until(() => c.work.notes.length > 0);
+    await clock.pass(1_000);
+    expect(c.reached("thinking", fact)).toEqual([]);
+    expect(c.reached("commentary", ASKED)).toHaveLength(before);
+    c.work.follow([takesForKnown, takesForKnown]);
+    c.desk.socket.close();
+    await c.hangUp();
+    await clock.until(() => c.alerts().length > 0);
+  });
+
   test("it is hers to write if they hang up right after the tap", async () => {
     const c = await brisk(what);
     const answer = c.work.holdAnswers();

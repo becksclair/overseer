@@ -652,7 +652,8 @@ news go only if a whole reading that still holds shows that she told them before
 Whatever else happens, the news stays as it was written. If something speaks for it that they heard it,
 it stays unread and alerts no device: only one of two readings found it told, the call itself found it
 told and the reading after the call cannot confirm that, she told it after their goodbye, or nobody
-could read whether there was one. News that nothing shows them to have heard alerts them as described
+could read whether there was one. A failure, a question and what came of an approval alert them all the
+same. News that nothing shows them to have heard alerts them as described
 above, also if the judge failed or broke off. If a Reset comes in between, everything found out until
 then is dropped and the check starts over without a model. A new source of news has to go through the
 same place, and a row in the table "news from any source" in `job-alerts.test.ts` puts it through every
