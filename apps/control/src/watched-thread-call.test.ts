@@ -13,6 +13,8 @@ const LOOK_MS = 5_000;
 const THREAD = `thread:delegated-task:${"x".repeat(230)}`;
 
 type Look = {
+  /** T3 Code answers only after this. */
+  held?: Promise<void>;
   questions?: string[];
   approvals?: string[];
   /** Approvals that are only counted. */
@@ -49,6 +51,8 @@ async function watchedCall(
   /** What the judge was given to read, and what it finds. */
   const judged: Parameters<JobJudge>[0][] = [];
   let verdict = heardAll;
+  /** Whether what the owner said last is taken for a goodbye. */
+  let isLeaving = false;
   /** What the judge of the call takes for told. */
   const telling = new Set<string>();
   const judgeHeard: HeardJudge = async ({ dialogue, results, unread, isReplyDue }) => {
@@ -61,7 +65,7 @@ async function watchedCall(
       doubtful: results.map(() => []),
       isMissed: results.map(() => true),
       mayBegin: true,
-      ...(isReplyDue && { mayAdd: false, isLeaving: false }),
+      ...(isReplyDue && { mayAdd: false, isLeaving }),
     };
   };
   let answer: Promise<void> | undefined;
@@ -79,6 +83,7 @@ async function watchedCall(
       t3Inspector: {
         listThreads: async () => ({ threads: [] }),
         readThreadActivity: async (threadId) => {
+          await look.held;
           const { questions = [], approvals = [], counted = 0, status = "running" } = look;
           const { run = "run", moved, archived = false } = look;
           if (look.deleted) throw new T3McpError("Not found", "definite", "thread_not_found");
@@ -143,6 +148,7 @@ async function watchedCall(
     judged,
     telling,
     finds: (next: typeof verdict) => void (verdict = next),
+    leaves: (next: boolean) => void (isLeaving = next),
     /** She says this. The owner hears it, unless they speak at the same time. */
     async she(words: string, { over }: { over?: string } = {}) {
       talk.say("output", words, now(), 900);
@@ -381,6 +387,63 @@ describe("until they have heard what she was given to say", () => {
     await report("passed", "The build works again.");
     expect(c.given("thinking", "The build is broken.")).toBe(0);
     expect(c.given("thinking", "The build works again.")).toBe(1);
+  });
+
+  test("so does one that comes in standby, or that she is only to know", async () => {
+    for (const newer of [undefined, "nudge", "silent"] as const) {
+      await using c = await passedOver(drawn);
+      const { reportBuild, setStandby, timers } = c.call;
+      await timers.through(reportBuild("failed", "The build is broken."));
+      await timers.pass(10 * 60_000);
+      setStandby(newer !== "silent");
+      if (newer) await timers.through(reportBuild("passed", "The build works again.", newer));
+      await timers.pass(10_000);
+      setStandby(false);
+      await c.turnsTo("I'll write to Teo.", "Thanks. It is raining here.");
+      expect(c.given("thinking", "The build is broken.")).toBe(newer ? 0 : 1);
+    }
+  });
+
+  test("she knows that it is open also if they had said goodbye and then stayed", async () => {
+    await using call = await watchedCall(undefined, {}, { isFollowed: true });
+    const { reportBuild, timers } = call;
+    const BROKEN = "The build is broken.";
+    const given = (kind: "thinking" | "commentary", from = 0) =>
+      call.sent
+        .slice(from)
+        .filter((message) => message.includes(`session.${kind}.`) && message.includes(BROKEN))
+        .length;
+    call.leaves(true);
+    call.say("input", "I have to go, bye!", 1, 900);
+    await timers.through(reportBuild("failed", BROKEN));
+    await timers.pass(60_000);
+    expect(given("commentary")).toBe(0);
+    call.leaves(false);
+    await call.owner("Wait, one more thing.");
+    expect(given("commentary")).toBe(1);
+    const from = call.sent.length;
+    await call.she("Sure, what is it?");
+    await call.owner("How is the weather?");
+    expect(given("thinking", from)).toBe(1);
+  });
+
+  test("the inbox waits for the call again if they stayed after a goodbye", async () => {
+    await using call = await watchedCall(undefined, {}, { isFollowed: true });
+    await call.shows(drawn, { talking: true });
+    // Nothing is saved between two looks.
+    const { promise: held, resolve } = Promise.withResolvers<void>();
+    call.leaves(true);
+    const next = call.shows({ ...drawn, held });
+    await call.owner("I have to go, bye!");
+    await next;
+    await call.timers.pass(10_000);
+    expect(call.inbox()).toEqual([]);
+    call.leaves(false);
+    await call.owner("Wait, one more thing.");
+    expect(await call.given()).toHaveLength(1);
+    resolve();
+    await call.timers.pass(4 * LOOK_MS);
+    expect(call.inbox()).toEqual([]);
   });
 
   test("a question is open only until it has its answer in T3 Code", async () => {

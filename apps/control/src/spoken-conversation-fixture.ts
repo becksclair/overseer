@@ -199,10 +199,14 @@ export async function conversation({
     });
     if (!response.ok) throw new Error(await response.text());
   };
-  /** A script of the owner reports how a build ended, which they want to be told at once. */
-  const reportBuild = async (kind: string, summary: string) => {
+  /** A script of the owner reports how a build ended. She is to say it, or only to know it. */
+  const reportBuild = async (
+    kind: string,
+    summary: string,
+    action: "nudge" | "silent" = "nudge",
+  ) => {
     const source = "build";
-    await postAsAdmin("watch-rules", { name: "Builds", source, action: "nudge" });
+    await postAsAdmin("watch-rules", { name: "Builds", source, kinds: [kind], action });
     await postAsAdmin("watch-events", {
       source,
       subjectId: "atlas",

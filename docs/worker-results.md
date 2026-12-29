@@ -784,7 +784,8 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   the hang-up, and a verdict that comes in while she writes counts too.
 - **An update of something watched.** On a call she gets it to say in the first pause. Something else can
   come up right then, so from there on it is followed like a result: she learns that nothing shows they
-  heard it, and when she tells it is hers to decide. A newer update of the same thing takes its place.
+  heard it, and when she tells it is hers to decide. A newer update of the same thing takes its place,
+  also one that she is not given, as in standby.
 - **A message in hand.** When she takes on a message for which a card could open, she learns that it is
   only being prepared, that no card for it is open yet and that its final words are not known
   (`messageInHand`). Once one opens, she is given that and its text.
