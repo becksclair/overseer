@@ -20,6 +20,8 @@ ownClock();
 const READ_MS = 600;
 const REFUSED_AFTER_MS = 5_400;
 const ANSWER_MS = 6_000;
+/** After that long without a word from anybody, the time is hers. */
+const SILENT_MS = 10_000;
 /** Words that she did not hand over herself are acted on about this long after them. */
 const SETTLES_MS = 4_300;
 const PROMPTS = openAiPrompts("en");
@@ -343,6 +345,80 @@ test("while they speak only the first part goes, and the rest once they have fin
   await Bun.sleep(5_000);
   expect(c.sent.filter(isRule)).toHaveLength(1);
   clearInterval(words);
+  await allIn(c);
+  expect(textOf(c.taken)).toBe(PERSONA);
+});
+
+/** What she can be read before they are likely to speak, and as she begins to answer them. */
+const IN_A_PAUSE = 5;
+const A_TURN = 2;
+const ruleCount = (c: Call) => c.sent.filter(isRule).length;
+test("what is more than she can be read before they speak waits until they have finished", async () => {
+  const c = await call();
+  c.says("Copper lantern.");
+  c.handsOver("passphrase");
+  give(c);
+  await Bun.sleep(ANSWER_MS);
+  // Their words are known only a while after they are said, so nothing else may be on its way. That
+  // what they said before has settled since does not bring more.
+  expect(ruleCount(c)).toBe(IN_A_PAUSE);
+  expect(c.taken.filter(isRule)).toHaveLength(IN_A_PAUSE);
+  c.says("Hey, remind me of the ferry.");
+  await Bun.sleep(1_000);
+  expect(ruleCount(c)).toBe(IN_A_PAUSE);
+  // That she took it for complete is known before their turn has settled.
+  c.handsOver("ferry");
+  await Bun.sleep(100);
+  expect(ruleCount(c)).toBe(IN_A_PAUSE + A_TURN);
+  await Bun.sleep(ANSWER_MS);
+  expect(ruleCount(c)).toBe(IN_A_PAUSE + A_TURN);
+  await allIn(c);
+  expect(textOf(c.taken)).toBe(PERSONA);
+});
+
+test("if they go on after she took it for complete, no further part goes until they have finished", async () => {
+  const c = await call();
+  give(c);
+  await Bun.sleep(ANSWER_MS);
+  c.says("Hey, remind me of the ferry");
+  c.handsOver("ferry");
+  c.says(" and of the tide");
+  expect(ruleCount(c)).toBe(IN_A_PAUSE + A_TURN);
+  const words = setInterval(() => c.says(" and the wind"), 500);
+  await Bun.sleep(3_000);
+  clearInterval(words);
+  expect(ruleCount(c)).toBe(IN_A_PAUSE + A_TURN);
+  await Bun.sleep(2_000);
+  expect(ruleCount(c)).toBeGreaterThan(IN_A_PAUSE + A_TURN);
+  await allIn(c);
+  expect(textOf(c.taken)).toBe(PERSONA);
+});
+
+test("how things stand on this connection waits until she knows who she is", async () => {
+  const c = await call();
+  const note = (key: string, thisConnectionOnly: boolean) =>
+    c.gateway.noteWatch({
+      voiceSessionId: "session",
+      providerSessionId: "provider",
+      key,
+      brief: `News of ${key}.`,
+      sources: [],
+      thisConnectionOnly,
+    });
+  give(c);
+  note("cards", true);
+  note("tides", false);
+  await Bun.sleep(ANSWER_MS);
+  expect([got(c, "News of tides."), got(c, "News of cards.")]).toEqual([1, 0]);
+  await until(() => got(c, "News of cards."), "the other note");
+  expect(textOf(c.taken)).toBe(PERSONA);
+});
+
+test("the rest comes also if nobody says a word", async () => {
+  const c = await call();
+  give(c);
+  await Bun.sleep(2 * READ_MS + SILENT_MS);
+  expect(ruleCount(c)).toBe(IN_A_PAUSE);
   await allIn(c);
   expect(textOf(c.taken)).toBe(PERSONA);
 });
