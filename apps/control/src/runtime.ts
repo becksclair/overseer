@@ -134,6 +134,7 @@ import {
   withoutParts,
   writtenAt,
 } from "./still-unheard.ts";
+import { isSlowerThan } from "./time-limit.ts";
 import { judgeToldAnswers } from "./told-answers.ts";
 import {
   buildDeterministicCallEpisode,
@@ -1858,17 +1859,6 @@ const afterHidden = (tail: TaskSteerTranscriptTail | undefined) =>
  */
 function noteGiven(task: ActiveTask, ...sources: Sources[]) {
   task.givenSources = joinSources([task.givenSources ?? [], ...sources.map(withoutOwn)]);
-}
-
-/** Whether this takes longer. It goes on in any case. */
-async function isSlowerThan(done: Promise<void>, ms: number): Promise<boolean> {
-  const { promise: late, resolve } = Promise.withResolvers<true>();
-  const timer = setTimeout(resolve, ms, true);
-  try {
-    return (await Promise.race([done, late])) === true;
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 /** What a request starts with. `background` reaches only the operator, never the task. */

@@ -125,6 +125,24 @@ const thinking = (all: Owner): Step => {
   };
 };
 
+/**
+ * A job whose message is on its way: approved, and not answered yet. The request itself waits for its
+ * worker by then. Were it only about to, it could take the first step of a job that comes after it.
+ */
+async function sending(all: Owner) {
+  const job = await all.delegate(
+    "Tell Nora",
+    spawn("Nora"),
+    script(["messenger.send_message", "See you at eight"], ...EVERY_KIND),
+    waitsAgain,
+  );
+  const card = await all.desk.card();
+  await until(() => all.requests.some(({ got }) => got.startsWith("wait_agent")));
+  all.desk.approve(card);
+  await until(() => all.notes.length > 0);
+  return job;
+}
+
 /** Every way to stop a job that runs. */
 const WAYS: Record<string, (all: Owner, taskId: string) => unknown> = {
   "by voice": ({ say }) => say("cancel_operator_task"),
@@ -168,14 +186,7 @@ describe("a job from a call that the owner stops", () => {
     test(`${way} lets a message that was on its way finish, and nothing begins after it`, async () => {
       const all = await owner();
       const release = all.holdAnswers();
-      const job = await all.delegate(
-        "Tell Nora",
-        spawn("Nora"),
-        script(["messenger.send_message", "See you at eight"], ...EVERY_KIND),
-        waitsAgain,
-      );
-      all.desk.approve(await all.desk.card());
-      await until(() => all.notes.length > 0);
+      const job = await sending(all);
       await stop(all, job.id);
       await until(() => all.ledger.taskCancelRequested("mac", job.id));
       release();
@@ -277,14 +288,7 @@ describe("an action without a card that a stop cut off", () => {
 test("a job that is asked for after a stop is another one, and it begins", async () => {
   const all = await owner();
   const release = all.holdAnswers();
-  await all.delegate(
-    "Tell Nora",
-    spawn("Nora"),
-    script(["messenger.send_message", "See you at eight"], ...EVERY_KIND),
-    waitsAgain,
-  );
-  all.desk.approve(await all.desk.card());
-  await until(() => all.notes.length > 0);
+  await sending(all);
   await all.say("cancel_operator_task");
   release();
   await all.settled();
@@ -296,14 +300,7 @@ test("a job that is asked for after a stop is another one, and it begins", async
 test("a job that is asked for while the stopped one still ends starts by itself after it", async () => {
   const all = await owner();
   const release = all.holdAnswers();
-  await all.delegate(
-    "Tell Nora",
-    spawn("Nora"),
-    script(["messenger.send_message", "See you at eight"], ...EVERY_KIND),
-    waitsAgain,
-  );
-  all.desk.approve(await all.desk.card());
-  await until(() => all.notes.length > 0);
+  await sending(all);
   await all.say("cancel_operator_task");
   await all.delegate("Post that we are open", spawn("Post"), script(["messenger.post", "Open"]));
   expect(all.jobs().map(({ state }) => state)).toEqual(["cancelled", "queued"]);
@@ -316,10 +313,7 @@ test("a job that is asked for while the stopped one still ends starts by itself 
 async function goesOnAfterStopped(isKilled: boolean, change?: string) {
   const all = await owner();
   const release = all.holdAnswers();
-  const sends = script(["messenger.send_message", "See you at eight"], ...EVERY_KIND);
-  await all.delegate("Tell Nora", spawn("Nora"), sends, waitsAgain);
-  all.desk.approve(await all.desk.card());
-  await until(() => all.notes.length > 0);
+  await sending(all);
   await all.say("cancel_operator_task");
   await all.delegate("Post that we are open", spawn("Post"), script(["messenger.post", "Open"]));
   await all.hangUp();
@@ -513,14 +507,7 @@ test("what the owner adds to a job stops nothing of it", async () => {
 test("a stopped job stays stopped after the daemon was killed, and its worker can be given another", async () => {
   const all = await owner();
   const release = all.holdAnswers();
-  const job = await all.delegate(
-    "Tell Nora",
-    spawn("Nora"),
-    script(["messenger.send_message", "See you at eight"], ...EVERY_KIND),
-    waitsAgain,
-  );
-  all.desk.approve(await all.desk.card());
-  await until(() => all.notes.length > 0);
+  const job = await sending(all);
   await all.say("cancel_operator_task");
   const { database } = all.ledger;
   expect(isTaskStopped(database, "mac", job.id)).toBe(true);
