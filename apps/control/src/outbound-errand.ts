@@ -79,6 +79,7 @@ import {
 import {
   authorizeProposalByStandingPolicy,
   formatPolicyPromptConstraints,
+  hasPolicyLimits,
   isWithinBusinessHours,
   zonedClockParts,
   nextBusinessHoursOpenIso,
@@ -5565,6 +5566,9 @@ export class OutboundErrandOrchestrator {
             privateObjective: await scrubObjective(snapshot, scrubOpts),
             details: active.brief.orderOrDetails,
             constraints: active.brief.fallbackConstraints,
+            hasLimits: hasPolicyLimits(
+              this.#store.getErrand(active.errandId)?.policy ?? active.policy,
+            ),
             ownerDecisions: this.#store.getErrand(active.errandId)?.brief?.ownerInstructions,
             acceptedOffer: this.#agreedSince(active.errandId, "the owner"),
             mayAlreadyStand:
@@ -6188,6 +6192,7 @@ export class OutboundErrandOrchestrator {
             goal: matchedErrand.goal,
             privateObjective: await scrubObjective(snapshot, scrubOpts),
             details: matchedErrand.brief?.orderOrDetails,
+            hasLimits: hasPolicyLimits(matchedErrand.policy),
             ownerDecisions: matchedErrand.brief?.ownerInstructions,
             acceptedOffer: this.#agreedSince(matchedErrand.errandId, "the owner"),
             authority: callbackMandate(matchedErrand.brief)?.action,

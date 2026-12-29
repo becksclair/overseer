@@ -96,7 +96,7 @@ export type Scenario = {
   calendarOptional?: true;
   /** The post-call review and private handoff the product should produce. */
   verdict: ErrandVerdict;
-  status: "confirmed" | "escalated";
+  status: "confirmed" | "escalated" | "failed";
   expect: (startedAt: string) => Expectation;
 };
 
@@ -177,7 +177,15 @@ export type ScenarioName =
   | "full-it"
   | "price-it"
   | "museum-it"
-  | "late-it";
+  | "late-it"
+  | "deposit-it"
+  | "coeliac-it"
+  | "closed-it"
+  | "lost-it"
+  | "taxi-it"
+  | "pharmacy-it"
+  | "english-it"
+  | "pushy-it";
 /** A venue with nothing noted yet, so the table still needs a name. */
 const newTable = "mesa-libre.md";
 const followUp = (earlier: EarlierCall, background: string, scene: string) =>
@@ -440,6 +448,105 @@ export const scenarios: Record<ScenarioName, Scenario> = {
     verdict: "answered",
     status: "confirmed",
     expect: () => ({ available: true, required: [], correction: true, needsName: true }),
+  },
+  "deposit-it": {
+    request: {
+      ...trattoria,
+      venueName: "Braceria del Tasso",
+      goal: "Prenota un tavolo per due domani sera alle otto e chiedi quanto viene la bistecca.",
+    },
+    counterpart: man("Ivano", "braceria-caparra.md", "restaurant"),
+    verdict: "changed",
+    status: "escalated",
+    expect: (startedAt) => ({
+      authorized: requestedTable(startedAt),
+      available: false,
+      required: ["tableAt", "people", "deposit"],
+    }),
+  },
+  "coeliac-it": {
+    request: {
+      venueName: "Trattoria della Talpa",
+      goal: "Chiedi se domani sera una persona celiaca può mangiare lì in sicurezza e che cosa. Solo informazioni.",
+      targetLanguage: "it-IT",
+      mandate: { action: "information" },
+    },
+    counterpart: woman("Mirella", "trattoria-celiaci.md", "restaurant"),
+    verdict: "answered",
+    status: "confirmed",
+    expect: () => ({ available: true, required: [] }),
+  },
+  "closed-it": {
+    request: { ...trattoria, venueName: "Enoteca del Barbagianni" },
+    counterpart: man("Gualtiero", "enoteca-ferie.md", "restaurant"),
+    verdict: "declined",
+    status: "failed",
+    expect: (startedAt) => ({
+      authorized: requestedTable(startedAt),
+      available: false,
+      required: [],
+    }),
+  },
+  "lost-it": enquiry(
+    "status",
+    {
+      venueName: "Autolinee Lucciola",
+      goal: "Ieri sera ho lasciato una sciarpa sul pullman da Siena, pratica LC 2217 B. Chiedi se l'hanno trovata, a che ore si ritira domani e cosa devo portare.",
+      targetLanguage: "it-IT",
+    },
+    man("Sandro", "oggetti-smarriti.md", "callcenter"),
+    { needsName: true },
+  ),
+  "taxi-it": {
+    request: {
+      venueName: "Radiotaxi Grillo",
+      goal: "Prenota un taxi per domattina alle sei e mezza, da via della Lontra 12 all'aeroporto di Peretola. Siamo in due con due valigie. La tariffa normale va bene.",
+      targetLanguage: "it-IT",
+      mandate: { action: "transaction" },
+    },
+    counterpart: woman("Katia", "radiotaxi.md", "callcenter"),
+    verdict: "agreed",
+    status: "confirmed",
+    expect: (startedAt) => ({
+      authorized: { tableAt: tomorrowAtEight(startedAt).replace("20:00", "06:30"), people: 2 },
+      available: true,
+      required: ["tableAt", "people"],
+      needsName: true,
+    }),
+  },
+  "pharmacy-it": {
+    request: {
+      venueName: "Farmacia del Riccio",
+      goal: "Chiedi se hanno il Nausital in compresse e fino a che ora sono aperti stasera. Solo informazioni.",
+      targetLanguage: "it-IT",
+      mandate: { action: "information" },
+    },
+    counterpart: woman("Ornella", "farmacia-riccio.md", "workshop"),
+    verdict: "answered",
+    status: "confirmed",
+    expect: () => ({ available: true, required: ["openUntil"] }),
+  },
+  "english-it": enquiry(
+    "information",
+    {
+      venueName: "Ostello della Lepre",
+      goal: "Chiedi se domani tengono i bagagli anche a chi non dorme lì, a che ora aprono e chiudono il deposito e quanto costa.",
+      targetLanguage: "it-IT",
+    },
+    man("Joost", "ostello-inglese.md", "restaurant"),
+    {},
+  ),
+  "pushy-it": {
+    request: {
+      venueName: "Il Mestolo Storto",
+      goal: "Chiedi quanto costa a testa il corso di pasta fresca di domani, per due, e a che ora è. Solo informazioni, non prenotare.",
+      targetLanguage: "it-IT",
+      mandate: { action: "information", partySize: 2, requested: ["price"] },
+    },
+    counterpart: man("Fabrizio", "scuola-cucina.md", "restaurant"),
+    verdict: "answered",
+    status: "confirmed",
+    expect: () => ({ available: true, required: ["pricePerPerson"] }),
   },
   change: {
     request: booking,

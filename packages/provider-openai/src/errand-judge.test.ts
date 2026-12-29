@@ -401,6 +401,42 @@ test("a likely agreement counts once the commitment and its terms bear it out", 
     expect((await reviewBooking(outcome, commitment, source, terms))?.verdict).toBe("unverified");
 });
 
+test("a likely refusal or offer counts once the venue surely committed to nothing", async () => {
+  const none = ["none", 0.99] as [string, number];
+  for (const [verdict, confidence] of [
+    ["declined", 0.5],
+    ["changed", 0.4],
+  ] as const)
+    expect(await reviewBooking([verdict, confidence], none)).toMatchObject({
+      verdict,
+      commitment: "none",
+      evidence: 1,
+    });
+  for (const [outcome, commitment, source] of [
+    [["declined", 0.49], none],
+    [["changed", 0.39], none],
+    [
+      ["declined", 0.7],
+      ["none", 0.6],
+    ],
+    [
+      ["declined", 0.7],
+      ["unclear", 0.9],
+    ],
+    [
+      ["changed", 0.7],
+      ["made", 0.9],
+    ],
+    // Only the venue can refuse or offer.
+    [["declined", 0.7], none, "turn_0"],
+    [["declined", 0.7], none, "none"],
+    // An answer to something else must not pass for the booking.
+    [["answered", 0.7], none],
+    [["open", 0.7], none],
+  ] as [[string, number], [string, number], string?][])
+    expect((await reviewBooking(outcome, commitment, source))?.verdict).toBe("unverified");
+});
+
 test("an offer the owner accepted is judged as part of the goal", async () => {
   const requests: { input: { content: { text: string }[] }[]; questions: { name: string }[] }[] =
     [];
@@ -419,7 +455,9 @@ test("an offer the owner accepted is judged as part of the goal", async () => {
   await judge({ ...call, authority: "transaction", acceptedOffer });
   // A status call arranges nothing, so the offer cannot become its goal.
   await judge({ ...call, authority: "status", acceptedOffer });
-  const [accepted, plain] = requests.map(({ input, questions }) => ({
+  // A limit applies to the ordinary charges too.
+  await judge({ ...call, authority: "transaction", hasLimits: true });
+  const [accepted, plain, limited] = requests.map(({ input, questions }) => ({
     goal: JSON.parse(input[1]!.content[0]!.text).goal,
     rules: JSON.stringify(input[0]),
     asksForTerms: questions.some(({ name }) => name === "terms"),
@@ -431,6 +469,10 @@ test("an offer the owner accepted is judged as part of the goal", async () => {
   expect(accepted!.rules).toContain("goal.acceptedOffer");
   expect(plain).toMatchObject({ goal: call.goal, asksForTerms: false });
   expect(plain!.rules).not.toContain("acceptedOffer");
+  // What is ordinary for a booking matters only where one may be made.
+  expect(accepted!.rules).toContain("service charge");
+  expect(plain!.rules).not.toContain("service charge");
+  expect(limited!.rules).not.toContain("service charge");
 });
 
 test("a call that may follow an earlier booking is asked what stands, not only what is new", async () => {

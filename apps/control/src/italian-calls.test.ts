@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { applyPublicPersonaSurname, loadBundledPersonas } from "@overseer/personas";
 import { settingsCapabilitiesSchema } from "@overseer/protocol";
-import { ITALIAN_CALLBACK_HINT } from "./italian-calls.ts";
+import { ITALIAN_CALLBACK_HINT, italianConstraints } from "./italian-calls.ts";
 import {
   extractVenuePhoneNumber,
   inferLanguageFromPhoneNumber,
@@ -655,4 +655,18 @@ describe("what an Italian venue said", () => {
     ]);
     expect(statedFields({ ...mandate, requested: [...mandate.requested] }, "es-ES")).toEqual([]);
   });
+});
+
+const errandRules = (action: "information" | "transaction", maxBudgetEur?: number) =>
+  italianConstraints(false, {
+    mandate: { action },
+    ...(maxBudgetEur && { policy: { maxBudgetEur } }),
+  }).join("\n");
+
+test("ordinary charges are accepted only where the owner set no limits", () => {
+  expect(errandRules("transaction")).toContain("coperto");
+  expect(errandRules("transaction", 30)).not.toContain("coperto");
+  expect(errandRules("transaction", 30)).toContain("Prima di accettare un prezzo, un supplemento");
+  // An enquiry accepts nothing.
+  expect(errandRules("information")).not.toContain("coperto");
 });
