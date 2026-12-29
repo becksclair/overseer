@@ -94,6 +94,7 @@ import {
   isCompactionSummaryMessage,
   isContextOverflowError,
   nextPart,
+  noteReplaced,
   requestTokens,
   selectCut,
   transcriptLines,
@@ -1491,6 +1492,11 @@ export const COMPACTION_SYSTEM_PROMPT = [
 
 const COMPACTION_LIMIT_MS = 5 * 60_000;
 
+/** Ends a request to the model in Claude's place before it is sent. Only this file reads it. */
+const TOO_LONG_FOR_STAND_IN = ownError(
+  "The chat is above the limit of the model in Claude's place",
+);
+
 /** The route of the model that answers in Claude's place, ready to send with. */
 type StandInRoute = {
   models: MutableModels;
@@ -1713,7 +1719,8 @@ class BrainOperator implements OperatorContract {
   readonly #messageSequences = new WeakMap<AgentMessage, number>();
   #messageCount = 0;
   #preparedCompaction: PreparedCompaction | undefined;
-  #backgroundCompaction: Promise<void> | undefined;
+  /** The summary that is being written, and where the messages begin that it leaves as they are. */
+  #backgroundCompaction: { job: Promise<void>; firstKeptSequence: number } | undefined;
   #backgroundCompactionAbort: AbortController | undefined;
   /** ChatGPT refused a request of this run for longer, so nothing is prepared in the background. */
   #isRefused = false;
@@ -1980,34 +1987,8 @@ class BrainOperator implements OperatorContract {
             const seen = { ...ctx, messages };
             return this.#observation.stream(seen, streamOptions, last ? "limit" : undefined);
           }
-          if (this.#attachments) {
-            const { blocks, tokens } = this.#attachments;
-            const context = this.#withDialogue(m, ctx);
-            // A call to a tool this turn does not have leaves its refusal after the owner's message.
-            const at = context.messages.findLastIndex((message) => message.role === "user");
-            const asked = context.messages[at];
-            const available = Math.min(
-              this.#compactionThresholds(m).compactAtTokens,
-              m.contextWindow - m.maxTokens,
-            );
-            if (
-              asked?.role !== "user" ||
-              estimateMessagesTokens(context.messages) + tokens > available
-            ) {
-              throw new Error(ATTACHMENT_OVERFLOW);
-            }
-            const content =
-              typeof asked.content === "string"
-                ? [{ type: "text" as const, text: asked.content }]
-                : asked.content;
-            const messages = context.messages.with(at, {
-              ...asked,
-              content: [...content, ...blocks],
-            });
-            return this.#send(m, { ...context, messages }, streamOptions, options);
-          }
           if (deps.budget || !this.#compactionEnabled()) {
-            return this.#send(m, this.#withDialogue(m, ctx), streamOptions, options);
+            return this.#send(m, this.#asSent(m, ctx), streamOptions, options);
           }
           return this.#streamWithOverflowRetry(m, ctx, streamOptions, options);
         });
@@ -2232,7 +2213,7 @@ class BrainOperator implements OperatorContract {
         this.#agent.abort();
         await settled;
       }
-      await this.#backgroundCompaction?.catch(() => undefined);
+      await this.#backgroundCompaction?.job;
       if (!this.#sessionReleased) {
         this.#sessionReleased = true;
         if (releaseSessionRef(this.#sessionId)) {
@@ -3335,6 +3316,7 @@ class BrainOperator implements OperatorContract {
   #stub(stubs: Stubs) {
     if (!stubs.size) return;
     this.#placeStubs(stubs);
+    noteReplaced(this.#agent.state.messages, stubs);
     this.#agent.state.messages = withStubs(this.#agent.state.messages, stubs);
   }
 
@@ -3392,20 +3374,9 @@ class BrainOperator implements OperatorContract {
     const existingPrepared = this.#preparedCompaction;
     if (existingPrepared) {
       if (existingPrepared.firstKeptSequence === firstKeptSequence) return;
-      const existingIdx = messages.findIndex(
-        (message) => this.#messageSequences.get(message) === existingPrepared.firstKeptSequence,
-      );
-      if (existingIdx > 0 && existingIdx < messages.length) {
-        const candidateKeep = messages.slice(existingIdx);
-        const prefixSystem = getCurrentSystemMessage(messages.slice(0, existingIdx));
-        const candidateTs = Math.max(Date.now(), maxAssistantTimestamp(candidateKeep) + 1);
-        const candidate: AgentMessage[] = [
-          ...(prefixSystem ? [prefixSystem] : []),
-          syntheticCompactionMessage(existingPrepared.summary, this.#nonce, candidateTs),
-          ...candidateKeep,
-        ];
-        if (estimateMessagesTokens(candidate) < thresholds.compactAtTokens) return;
-      }
+      const { firstKeptSequence: from, summary } = existingPrepared;
+      const prepared = this.#cutAt(messages, from, summary);
+      if (prepared && prepared.tokens < thresholds.compactAtTokens) return;
     }
     const previousSummary = extractPreviousCompactionSummary(messages);
     const controller = new AbortController();
@@ -3429,12 +3400,33 @@ class BrainOperator implements OperatorContract {
     })()
       .catch(() => undefined)
       .finally(() => {
-        if (this.#backgroundCompaction === job) this.#backgroundCompaction = undefined;
+        if (this.#backgroundCompaction?.job === job) this.#backgroundCompaction = undefined;
         if (this.#backgroundCompactionAbort === controller) {
           this.#backgroundCompactionAbort = undefined;
         }
       });
-    this.#backgroundCompaction = job;
+    this.#backgroundCompaction = { job, firstKeptSequence };
+  }
+
+  /** Where a summary of what came before `sequence` cuts, and what the thread takes with it. */
+  #cutAt(messages: readonly AgentMessage[], sequence: number, summary: string) {
+    const cutIndex = messages.findIndex(
+      (message) => this.#messageSequences.get(message) === sequence,
+    );
+    if (cutIndex <= 0) return undefined;
+    const toKeep = messages.slice(cutIndex);
+    const system = getCurrentSystemMessage(messages.slice(0, cutIndex));
+    const at = Math.max(Date.now(), maxAssistantTimestamp(toKeep) + 1);
+    const tokens = estimateMessagesTokens([
+      ...(system ? [system] : []),
+      syntheticCompactionMessage(summary, this.#nonce, at),
+      ...toKeep,
+    ]);
+    return { cutIndex, toKeep, tokens };
+  }
+
+  #summaryDeadline(): AbortSignal {
+    return AbortSignal.timeout(this.#deps.compaction?.limitMs ?? COMPACTION_LIMIT_MS);
   }
 
   /**
@@ -3447,6 +3439,7 @@ class BrainOperator implements OperatorContract {
     previousSummary: string | undefined,
     signal: AbortSignal | undefined,
     extractTokens?: number,
+    deadline = this.#summaryDeadline(),
   ): Promise<string | undefined> {
     const handleOf = this.#canReopen
       ? (result: unknown) => resultPointer(result as ToolResult)
@@ -3467,9 +3460,7 @@ class BrainOperator implements OperatorContract {
       return extract(messages, previousSummary);
     }
 
-    const { contextWindow, maxTokens } = this.#deps.model;
     const system = fencedPrompt(COMPACTION_SYSTEM_PROMPT, this.#nonce, this.#trustTier);
-    const deadline = AbortSignal.timeout(this.#deps.compaction?.limitMs ?? COMPACTION_LIMIT_MS);
     const limit = signal ? AbortSignal.any([signal, deadline]) : deadline;
     const lines = transcriptLines(messages, handleOf);
     let summary = previousSummary?.trim() || undefined;
@@ -3479,6 +3470,8 @@ class BrainOperator implements OperatorContract {
     const canRetry = extractTokens !== undefined;
     let isRetry = false;
     while (place.index < lines.length) {
+      // The model in Claude's place writes it once that has the run, and can take much less.
+      const { contextWindow, maxTokens } = this.#standingIn?.model ?? this.#deps.model;
       const room =
         contextWindow -
         Math.min(maxTokens, contextWindow / 2) -
@@ -3647,32 +3640,37 @@ class BrainOperator implements OperatorContract {
     let firstKeptSequence: number | undefined;
     let summary: string | undefined;
 
-    const prepared = this.#preparedCompaction;
-    if (prepared) {
-      const idx = messages.findIndex(
-        (message) => this.#messageSequences.get(message) === prepared.firstKeptSequence,
-      );
-      if (idx > 0 && idx < messages.length) {
-        const candidateKeep = messages.slice(idx);
-        const prefixSystem = getCurrentSystemMessage(messages.slice(0, idx));
-        const candidateTs = Math.max(Date.now(), maxAssistantTimestamp(candidateKeep) + 1);
-        const candidate: AgentMessage[] = [
-          ...(prefixSystem ? [prefixSystem] : []),
-          syntheticCompactionMessage(prepared.summary, this.#nonce, candidateTs),
-          ...candidateKeep,
-        ];
-        const candidateTokens = estimateMessagesTokens(candidate);
-        const acceptable = options.force
-          ? candidateTokens < tokensBefore
-          : candidateTokens < thresholds.compactAtTokens;
-        if (acceptable) {
-          cutIndex = idx;
-          toKeep = candidateKeep;
-          firstKeptSequence = prepared.firstKeptSequence;
-          summary = prepared.summary;
-          this.#preparedCompaction = undefined;
-        }
+    /** Where a summary up to `sequence` cuts, if there is then room for the request. */
+    const cutAt = (sequence: number, text: string) => {
+      const cut = this.#cutAt(messages, sequence, text);
+      const limit = options.force ? tokensBefore : thresholds.compactAtTokens;
+      return cut && cut.tokens < limit ? cut : undefined;
+    };
+    const takePrepared = () => {
+      const prepared = this.#preparedCompaction;
+      const cut = prepared && cutAt(prepared.firstKeptSequence, prepared.summary);
+      if (!cut) return;
+      cutIndex = cut.cutIndex;
+      toKeep = cut.toKeep;
+      firstKeptSequence = prepared.firstKeptSequence;
+      summary = prepared.summary;
+      this.#preparedCompaction = undefined;
+    };
+
+    /** Waiting for a summary and writing another take no longer than one alone. */
+    let deadline: AbortSignal | undefined;
+    takePrepared();
+    const background = this.#backgroundCompaction;
+    if (summary === undefined && background) {
+      // The one that is being written is nearer to its end than another one, and is paid for.
+      if (cutAt(background.firstKeptSequence, "")) {
+        deadline = this.#summaryDeadline();
+        const limit = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+        await abortable(() => background.job, limit).catch(() => undefined);
+        if (options.signal?.aborted || this.#isCut) return undefined;
+        takePrepared();
       }
+      if (summary === undefined) this.#backgroundCompactionAbort?.abort();
     }
 
     if (summary === undefined || cutIndex === undefined || toKeep === undefined) {
@@ -3691,6 +3689,7 @@ class BrainOperator implements OperatorContract {
         previousSummary,
         options.signal,
         keepTokens,
+        deadline,
       );
       // Nothing was recorded, so all the messages stay as they are.
       if (summary === undefined || options.signal?.aborted || this.#isCut) return undefined;
@@ -3844,6 +3843,28 @@ class BrainOperator implements OperatorContract {
     };
   }
 
+  /** The context with what only the request has: the dialogue, and the files the owner attached. */
+  #asSent(model: Model<any>, context: Parameters<MutableModels["streamSimple"]>[1]) {
+    const said = this.#withDialogue(model, context);
+    if (!this.#attachments) return said;
+    const { blocks, tokens } = this.#attachments;
+    // A call to a tool this turn does not have leaves its refusal after the owner's message.
+    const at = said.messages.findLastIndex((message) => message.role === "user");
+    const asked = said.messages[at];
+    const available = Math.min(
+      this.#compactionThresholds(model).compactAtTokens,
+      model.contextWindow - model.maxTokens,
+    );
+    if (asked?.role !== "user" || estimateMessagesTokens(said.messages) + tokens > available)
+      throw new Error(ATTACHMENT_OVERFLOW);
+    const content =
+      typeof asked.content === "string"
+        ? [{ type: "text" as const, text: asked.content }]
+        : asked.content;
+    const messages = said.messages.with(at, { ...asked, content: [...content, ...blocks] });
+    return { ...said, messages };
+  }
+
   /** Why a prompt cannot be sent now. For what the owner typed, another model can stand in. */
   async #unavailable(isChat: OperatorDispatchContext["isChat"]) {
     const unavailable = await this.#deps.checkAuth();
@@ -3872,13 +3893,15 @@ class BrainOperator implements OperatorContract {
   /**
    * One request of a run. What the owner typed goes to the stand-in once Anthropic refuses the
    * account. It is the refused request that is sent again, so nothing the run has done is repeated.
-   * `asked` is what Pi asked for, before anything of this thread's own route.
+   * `asked` is what Pi asked for, before anything of this thread's own route. With `canCondense` the
+   * caller condenses a chat that is too long for the stand-in, and sends it again.
    */
   #send(
     model: Model<any>,
     context: Parameters<MutableModels["streamSimple"]>[1],
     options: SimpleStreamOptions | undefined,
     asked: SimpleStreamOptions | undefined,
+    canCondense = false,
   ) {
     const files = this.#opened?.files ?? this.#attachments;
     const attached = files?.images.reduce((sum, { length }) => sum + length, 0) ?? 0;
@@ -3903,6 +3926,7 @@ class BrainOperator implements OperatorContract {
         { ...options, ...checked(this.#deps) },
         asked,
         checked,
+        canCondense,
       ),
     );
   }
@@ -3936,6 +3960,7 @@ class BrainOperator implements OperatorContract {
     options: SimpleStreamOptions | undefined,
     asked: SimpleStreamOptions | undefined,
     more: (route: StandInRoute) => object | undefined,
+    canCondense: boolean,
   ) {
     const direct = () => this.#deps.models.streamSimple(model, context, options);
     const standIn = this.#isChat ? this.#deps.standIn : undefined;
@@ -3980,7 +4005,15 @@ class BrainOperator implements OperatorContract {
         }
         if (!isRefused) return wrapper.end(await answer.result());
       }
-      const answer = instead(this.#standingIn);
+      const route = this.#standingIn;
+      // Its context window can be much smaller than Claude's.
+      if (
+        canCondense &&
+        estimateMessagesTokens(context.messages) >=
+          this.#compactionThresholds(route.model).compactAtTokens
+      )
+        throw new Error(TOO_LONG_FOR_STAND_IN);
+      const answer = instead(route);
       for await (const event of answer) {
         if (event.type !== "error") {
           if (event.type !== "start") this.#sayTakeover(standIn);
@@ -4102,6 +4135,7 @@ class BrainOperator implements OperatorContract {
     void (async () => {
       let activeContext = initialContext;
       let retried = false;
+      let canCondense = true;
       // What the owner said since the quotes were read can correct them.
       const tail = this.#transcript;
       let recall = tail?.recall;
@@ -4111,12 +4145,18 @@ class BrainOperator implements OperatorContract {
         let emittedStart = false;
         const inner = this.#send(
           model,
-          this.#withDialogue(model, activeContext),
+          this.#asSent(model, activeContext),
           streamOptions,
           asked,
+          canCondense,
         );
         let overflowError: AssistantMessage | undefined;
+        let isForStandIn = false;
         for await (const event of inner) {
+          if (event.type === "error" && event.error.errorMessage === TOO_LONG_FOR_STAND_IN) {
+            isForStandIn = true;
+            break;
+          }
           if (
             event.type === "error" &&
             !emittedStart &&
@@ -4145,6 +4185,23 @@ class BrainOperator implements OperatorContract {
           }
           wrapper.push(event);
         }
+        if (isForStandIn && this.#standingIn) {
+          canCondense = false;
+          const condensed = await this.#compactMessages(activeContext.messages, {
+            force: false,
+            signal: streamOptions?.signal,
+            reason: "threshold",
+            model: this.#standingIn.model,
+          });
+          streamOptions?.signal?.throwIfAborted();
+          // Without a summary it is sent whole, as the limit is below what the model can take.
+          if (condensed) {
+            this.#agent.state.messages = condensed;
+            this.#pendingCompactedMessages = condensed;
+            activeContext = normalizeContext({ messages: condensed });
+          }
+          continue;
+        }
         if (!overflowError) {
           const finalMsg = await inner.result();
           if (
@@ -4165,7 +4222,7 @@ class BrainOperator implements OperatorContract {
           force: true,
           signal: streamOptions?.signal,
           reason: "overflow",
-          model,
+          model: this.#standingIn?.model ?? model,
         });
         streamOptions?.signal?.throwIfAborted();
         if (!compacted) {
@@ -6028,7 +6085,13 @@ function restore(
     lastPromptId = commandIds.at(-1);
     drawnOn.carry();
     outsideText.begin(reading.request);
-    for (const [message, stub] of inFull.begin(reading)) stubs.set(message, stub);
+    const taken = inFull.begin(reading);
+    if (taken.size) {
+      // Answers since the last summary never counted what that covers.
+      const from = latestCompaction ? firstKept(latestCompaction, allMessages) : 0;
+      noteReplaced(allMessages.slice(from), taken);
+    }
+    for (const [message, stub] of taken) stubs.set(message, stub);
     for (const id of commandIds) consumed.add(id);
   };
   records.forEach((record, index) => {

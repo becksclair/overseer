@@ -63,7 +63,7 @@ test("a new call remembers ordinary speech and the answer to a resolved look", a
 });
 
 test.each([false, true])(
-  "last words that are judged only during the next call are still remembered (Computer Use: %s)",
+  "last words that are judged only during the next call are still remembered (beside the computer: %s)",
   async (mayUseComputer) => {
     using timers = stoppedClock();
     const lastWords = Promise.withResolvers<void>();
@@ -737,7 +737,7 @@ test("a phone call whose line died without a hang-up is over once its last words
   }
 });
 
-/** With Computer Use, words are recorded only once they are judged. */
+/** Beside the computer, words are recorded only once they are judged. */
 const stopWhileOpen = async (timers: ReturnType<typeof stoppedClock>, { hungUp = false } = {}) => {
   const verdict = Promise.withResolvers<"ordinary" | "screen">();
   let isAsked = false;
@@ -785,7 +785,7 @@ describe("a daemon that stops while words are still open", () => {
       onTestFinished(() => talk.ledger.close());
       expect((await timers.through(talk.call("POST", inbound))).ok).toBe(true);
       talk.say("input", "Is the fair on?", 100);
-      // With Computer Use, words are checked only once they are judged, which is after the stop here.
+      // Beside the computer, words are checked only once they are judged, which is after the stop here.
       await timers.until(() => (mayUseComputer ? isJudged : check.isAsked()));
       let isDone = false;
       const stopped = talk.runtime.close().then(() => (isDone = true));

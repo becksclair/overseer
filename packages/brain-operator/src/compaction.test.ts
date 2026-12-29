@@ -14,6 +14,7 @@ import {
   extractiveCompactionSummary,
   isCompactionSummaryMessage,
   isContextOverflowError,
+  noteReplaced,
   selectCut,
 } from "./compaction.ts";
 import {
@@ -76,6 +77,14 @@ describe("effectiveCompactionThresholds", () => {
   });
 });
 
+const result = (chars: number) => ({ role: "toolResult", content: "x".repeat(chars) });
+const reporting = (totalTokens: number) => ({
+  role: "assistant",
+  content: [{ type: "text", text: "ok" }],
+  stopReason: "stop",
+  usage: { totalTokens },
+});
+
 describe("token estimation", () => {
   test("estimates text, thinking, tool calls, and images", () => {
     expect(estimateMessageTokens({ role: "user", content: "a".repeat(400) })).toBe(100);
@@ -119,6 +128,40 @@ describe("token estimation", () => {
       { role: "user", content: "x".repeat(400), timestamp: 4 },
     ];
     expect(estimateMessagesTokens(messages)).toBe(300_500 + 100);
+  });
+
+  test("takes off what was replaced after the answer that counted it", () => {
+    const [long, short] = [result(40_000), result(400)];
+    const messages = [
+      { role: "user", content: "hi" },
+      long,
+      reporting(20_000),
+      short,
+      reporting(20_200),
+    ];
+    noteReplaced(messages, new Map([[long, result(400)]]));
+    const [, , first, , last] = messages;
+    expect(estimateMessagesTokens([first])).toBe(20_000 - 9_900);
+    expect(estimateMessagesTokens(messages)).toBe(20_200 - 9_900);
+
+    // One that comes later adds to it, also when it is longer than what it replaces.
+    noteReplaced(messages, new Map([[short, result(800)]]));
+    expect(estimateMessagesTokens([first])).toBe(20_000 - 9_900);
+    expect(estimateMessagesTokens([last])).toBe(20_200 - 9_800);
+  });
+
+  test("never counts less than what is left when what was replaced took few tokens", () => {
+    // 80,000 characters that the provider counted as 8,000 tokens.
+    const long = result(80_000);
+    const messages = [{ role: "user", content: "x".repeat(40_000) }, long, reporting(18_000)];
+    noteReplaced(messages, new Map([[long, result(400)]]));
+    const left = [messages[0], result(400), messages[2]];
+    expect(estimateMessagesTokens(left)).toBe(10_000 + 100 + 1);
+
+    // Nor more than was reported.
+    const few = [{ role: "user", content: "x".repeat(40_000) }, long, reporting(9_000)];
+    noteReplaced(few, new Map([[long, result(400)]]));
+    expect(estimateMessagesTokens(few)).toBe(9_000);
   });
 
   test("falls back to input+cacheRead+cacheWrite+output when totalTokens is zero", () => {

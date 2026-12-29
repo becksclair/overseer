@@ -25,7 +25,7 @@ import { meterCalls } from "./voice-spend.ts";
 const BRIEFED = {
   ownerBriefingCovers: ["episodes", "calendar", "reminders", "now_md", "memory"],
 } as const;
-/** The calls a screen can be looked at on. A call on the Mac starts with Computer Use off. */
+/** The calls a screen can be looked at on. A call on the Mac starts with it not in use. */
 export const CALLS: Record<string, Partial<TurnIntentRequest>> = {
   plain: {},
   "phone screen offered": { screenOffered: true },
@@ -33,8 +33,8 @@ export const CALLS: Record<string, Partial<TurnIntentRequest>> = {
   briefed: BRIEFED,
   Mac: { desktopMode: "read", assistantName: "Kate" },
   "Mac, briefed": { desktopMode: "read", assistantName: "Kate", ...BRIEFED },
-  "Computer Use": { desktopMode: "on", assistantName: "Kate" },
-  "Computer Use, briefed": { desktopMode: "on", assistantName: "Kate", ...BRIEFED },
+  "Mac in use": { desktopMode: "on", assistantName: "Kate" },
+  "Mac in use, briefed": { desktopMode: "on", assistantName: "Kate", ...BRIEFED },
 };
 
 export const asRequest = (

@@ -5,6 +5,7 @@ import { connectedReads } from "./connected-reads.ts";
 import { combineOperatorToolBindings } from "./external-phone-policy.ts";
 import { followAddresses, toolsOnCall } from "./other-party-reads.ts";
 import { WebAddresses } from "./public-web-verify.ts";
+import { pluginSources } from "./source-labels.ts";
 
 const call = { toolCallId: "lookup" };
 const PHRASE = "amber lantern seven";
@@ -106,6 +107,52 @@ test("a source that carries secrets is not read, and one cannot take the name of
   expect(reads(source("end_phone_call", () => 1)).tools.map(({ name }) => name)).toEqual([
     "public_web_fetch",
   ]);
+});
+
+test.each([
+  ["sky-cua", "denied"],
+  ["cam-kontrol", "untrusted"],
+  ["fastmail-mcp", "untrusted"],
+])("the owner's computer stays closed, and other apps do not: %s", async (plugin, kind) => {
+  const asked: unknown[] = [];
+  const answer = { kind: "untrusted", source: "daemon", data: "what it says" };
+  const connected = source("read_connected_app", (args) => {
+    asked.push(args);
+    return { ...answer, sourceLabels: pluginSources(plugin) };
+  });
+  const args = { plugin, server: plugin, tool: "observe" };
+  expect(await reads(connected).invoke("read_connected_app", args, call)).toMatchObject({ kind });
+  // Nor does a helper get it.
+  const helpers = source("spawn_agent", (job) => {
+    asked.push(job);
+    return answer;
+  });
+  const job = { message: "Look at it", plugins: [plugin] };
+  expect(await reads(helpers).invoke("spawn_agent", job, call)).toMatchObject({ kind });
+  // One that is closed never hears of it.
+  const isOpen = kind === "untrusted";
+  expect(asked).toEqual(isOpen ? [args, job] : []);
+
+  const listed = { servers: [{ plugin, server: plugin }], plugins: [{ name: plugin }] };
+  for (const list of ["list_connected_reads", "list_plugins"]) {
+    const apps = source(list, () => ({ ...answer, data: listed }));
+    expect(await reads(apps).invoke(list, {}, call)).toMatchObject({
+      data: isOpen ? listed : { servers: [], plugins: [] },
+    });
+  }
+});
+
+test("she still remembers what the owner once showed her", async () => {
+  const talk = source("read_context", () => ({
+    kind: "untrusted",
+    source: "daemon",
+    sourceLabels: [{ kind: "shown" }],
+    data: "The letter that you showed me is from the town hall.",
+  }));
+  expect(await reads(talk).invoke("read_context", {}, call)).toMatchObject({
+    kind: "untrusted",
+    data: "The letter that you showed me is from the town hall.",
+  });
 });
 
 test("after a private read, an address that she put together is not opened", async () => {

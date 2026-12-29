@@ -48,7 +48,7 @@ export async function conversation({
   judgeScreen: NonNullable<LiveGatewayOptions["judgeScreen"]>;
   classify?: LiveGatewayOptions["classify"];
   camera?: { on: boolean };
-  /** With Computer Use, words are recorded only once they are judged. */
+  /** With the computer in use, words are recorded only once they are judged. */
   mayUseComputer?: boolean;
   /** Called where the daemon starts to save what was said. */
   onSpoke?: () => void;

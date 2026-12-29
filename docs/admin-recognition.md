@@ -4,7 +4,8 @@ Use Settings → Camera to enroll one owner on the desktop. The existing local m
 `~/.overseer/models` with `face_landmarker.task`, which only enrollment uses, and
 `face_recognition_sface_2021dec.onnx`. The desktop app brings its own face finder (YuNet) and head
 follower (ViTTrack) from the OpenCV model zoo in `apps/desktop/assets`, with their licenses.
-Paired Android and iPad calls require the owner's existing opt-in to share the profile with that device.
+Paired Android and iPad calls require the owner's opt-in to share the profile with their devices. The
+service keeps that copy in `shared-owner-face.json` beside its ledger, on whichever computer it runs.
 Start a call and turn on a camera. On desktop choose Device or share a video feed in Cam Kontrol.
 Only the local preview gets the yellow ADMIN reticle. Its shape is measured from Person of Interest and is the same
 on desktop, Android and iPad. On desktop every other face gets a white one without a label: somebody is there, and it is

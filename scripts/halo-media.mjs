@@ -70,6 +70,8 @@ export const proveMedia =
     // The gallery has the pictures that are there when it opens, and a drawing takes a moment.
     await page.getByRole("button", { name: "Expand Mermaid diagram" }).waitFor();
     await opens.click();
+    // The message behind it hears nothing of a press on the picture.
+    await viewer.locator(".chat-viewer-image").click({ button: "right" });
     await button("Save").click();
     await note.filter({ hasText: said }).waitFor();
     await button("Next image").click();
@@ -82,6 +84,8 @@ export const proveMedia =
         [second.split(" ")[0].toLowerCase(), tablet, "Tablet"],
       ],
     );
+
+    assert.equal(await page.locator(".chat-menu").count(), 0);
 
     // Each picture has its own save, and only that one says how it went.
     const refusal = "Not saved. Check the connection and the free space, then try again.";

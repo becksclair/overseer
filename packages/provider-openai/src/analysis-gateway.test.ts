@@ -1487,11 +1487,10 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
       ),
     ).toBe(true);
 
-    // Toggling camera/desktop during Analysis Mode must NOT append camera/capability notes into bare Dolores peer.
+    // The camera during Analysis Mode must not append its notes into the bare Dolores peer.
     const sentBeforeCapToggle = socket2.sent.length;
     gateway.noteCamera("sess-reg", { kind: "off" });
     gateway.noteCamera("sess-reg", { kind: "on" });
-    gateway.noteDesktopMode("sess-reg");
     expect(socket2.sent.slice(sentBeforeCapToggle)).toEqual([]);
 
     // Exit Analysis Mode -> Exit swap restores camera capability cleanly.

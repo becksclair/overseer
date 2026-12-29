@@ -171,9 +171,7 @@ export type FunctionOutputPrompts = {
 export type CapabilitiesParts = {
   readonly cameraOn: string;
   readonly cameraOff: string;
-  readonly computerUseOn: string;
-  readonly computerUseRead: string;
-  readonly computerUseOff: string;
+  readonly computer: string;
   readonly neverGuess: string;
 };
 
@@ -206,6 +204,11 @@ export type WorkState = {
   sameSince?: number;
   /** She was just reminded of something besides it that they still wait to hear. */
   isMoreOpen?: true;
+};
+
+export type CallWorkFailure = {
+  outcome: "not_started" | "unconfirmed" | "failed";
+  reason?: string | undefined;
 };
 
 export type OpenAiLivePrompts = {
@@ -313,6 +316,8 @@ export type OpenAiLivePrompts = {
   readonly compactionNoWork: (waiting?: { state: WaitingStatus; instruction: string }) => string;
   readonly compactionResultTold: (index: number, result: string) => string;
   readonly compactionResultUnheard: (index: number, result: string) => string;
+  /** What came to nothing behind a call with somebody else, who was told nothing of it. */
+  readonly compactionPrivateFailure: (index: number, failure: string) => string;
   /** How many more results there are that they may not have heard. */
   readonly compactionOthersUnheard: (count: number) => string;
   /** Oldest first. `leftOut` did not fit. */
@@ -339,7 +344,6 @@ export type OpenAiLivePrompts = {
   readonly endingCallNote: string;
   readonly desktopHeldChange: string;
   readonly desktopIdlePrompt: string;
-  readonly desktopDisabled: string;
   readonly androidScreenNotNeeded: string;
   readonly androidScreenUnclear: string;
   readonly desktopUnverifiedRest: string;
@@ -351,6 +355,13 @@ export type OpenAiLivePrompts = {
   readonly delegateFailed: (isBusy: boolean) => string;
   /** The same while an offer to hold the request may still be taken. */
   readonly notStartedYet: string;
+  /** What became of work behind a call with somebody else. `keepOffLine` goes after it. */
+  readonly callWorkFailed: (failure: CallWorkFailure) => string;
+  /**
+   * `isBusy`: other work of the call still runs, and may yet bring what they wait for. It has to fit
+   * into the last part of a long note, as that is what makes her speak.
+   */
+  readonly keepOffLine: (state: { isBusy: boolean; hasReason: boolean }) => string;
   readonly delegateHeldByApproval: (isElsewhere: boolean) => string;
   readonly workStarted: string;
 };
@@ -658,11 +669,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     cameraOn:
       "Camera is ON (you see live video directly; on-demand lookback handles earlier moments and fine text).",
     cameraOff: "Camera is OFF (you cannot see live video through her camera).",
-    computerUseOn:
-      "Computer Use is ON (the Mac operator can see and control her desktop on request).",
-    computerUseRead:
-      "Computer Use is OFF (you can only inspect a window when asked, not control her Mac).",
-    computerUseOff: "Computer Use is OFF (you cannot see or control her Mac right now).",
+    computer: "The computer she calls from: you can see and use it whenever she asks.",
     neverGuess: "Never guess or contradict these states from older turns.",
   },
   greetingStyles: [
@@ -835,6 +842,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   compactionResultTold: (index, result) => `Result ${index + 1} she was told: ${result}`,
   compactionResultUnheard: (index, result) =>
     `Result ${index + 1} she may not have heard: ${result}`,
+  compactionPrivateFailure: (index, failure) =>
+    `Result ${index + 1} is only for you, so tell the person on the line nothing of it: ${failure}`,
   compactionOthersUnheard: (count) =>
     `Not listed here: ${count} more ${count === 1 ? "result" : "results"} she may not have heard.`,
   compactionUpdates: (updates, leftOut) =>
@@ -1084,7 +1093,6 @@ speech>>>`,
   endingCallNote: "The caller is ending this call. Say a short goodbye if you haven't already.",
   desktopHeldChange: "The Mac task is paused. Ask which change the caller wants to keep.",
   desktopIdlePrompt: "What would you like me to do?",
-  desktopDisabled: "Computer Use is off. Ask her to turn it on to operate her Mac.",
   androidScreenNotNeeded:
     "These words did not seem to be about the phone screen she offered, so nobody has looked at it for them. It is still on offer. If they are about it after all, hand the request over so that it can be looked at, and don't tell her that you can't see it. Otherwise handle the request normally.",
   androidScreenUnclear:
@@ -1098,6 +1106,19 @@ speech>>>`,
     "That did not reach the work that is running, and nothing new was started. Tell her so in a few words, and that she can ask again once it is done.",
   delegateFailed: (isBusy) =>
     `This was taken for a new request, and nothing was started for it${isBusy ? ", because other work was still going on" : ". No reason was given"}. It is not kept and will not be tried later.`,
+  callWorkFailed: ({ outcome, reason }) =>
+    `${
+      {
+        not_started:
+          "Nothing was done with what you handed over. If the call still needs it, you can hand it over again a little later.",
+        unconfirmed:
+          "What you handed over may not have reached the work that is running. Don't hand it over again.",
+        failed:
+          "The work on what you handed over failed, and part of it may be done. If the call still needs it, you can hand it over again and have it checked first what is done.",
+      }[outcome]
+    }${reason ? ` The reason given: ${reason}` : ""}`,
+  keepOffLine: ({ isBusy, hasReason }) =>
+    `This is only for you: tell the person on the line nothing of this work or its failure${hasReason ? ", except that the owner has their message if the reason says so" : ""}. Go on with the call, and call nothing done that depended on it. ${isBusy ? "Other work of this call still runs, so if they are waiting, ask them for a moment." : "If they are waiting for it, say only that you can't do it right now."}`,
   notStartedYet: "Nothing has been started for this so far.",
   delegateHeldByApproval: (isElsewhere) =>
     `That request could not be started, because earlier work is waiting for her approval on a card. ${isElsewhere ? "Because of a secret, the card opens only on the device she asked from, not on this one" : "The card is in the conversation on the device she is using, too"}. Tell her so in a few words, and that she can ask again once she has answered it.`,

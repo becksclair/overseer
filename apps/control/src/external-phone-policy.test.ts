@@ -34,7 +34,7 @@ const PRIVATE_TOOL_NAMES = [
   "send_coding_instruction",
   "stop_coding_job",
   "list_coding_jobs",
-  // Computer Use
+  // The computer
   "sky_cua_observe",
   "desktop_click",
   "desktop_type",

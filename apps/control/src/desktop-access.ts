@@ -1,4 +1,3 @@
-import type { ComputerUseState } from "@overseer/protocol";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { DesktopPreviewWindow } from "./desktop-preview.ts";
 import { note } from "./diagnostic-note.ts";
@@ -14,8 +13,9 @@ type Preview = {
 type Connection = {
   owner: DesktopOwner;
   current: () => boolean;
-  state: (state: ComputerUseState) => void;
-  enabled: boolean;
+  onUse: (inUse: boolean) => void;
+  /** A spoken request has the computer in use. */
+  isEngaged: boolean;
   speechEpoch: number;
   hold?: ReturnType<typeof Promise.withResolvers<void>>;
   pendingScope?: FinderScope;
@@ -40,7 +40,6 @@ export const aheadMs = 3000;
 
 export type DesktopRun = {
   id: string;
-  mode: DesktopMode;
   readonly fileScope?: FinderScope;
   signal: AbortSignal;
   current: () => boolean;
@@ -62,7 +61,11 @@ function matches(a: DesktopOwner, b: DesktopOwner) {
   );
 }
 
-/** One foreground Mac surface. A grant belongs to the socket, never to the saved session. */
+/**
+ * The computer beside the app of a call. What the owner says decides: a question or a request about
+ * it engages it, until they talk about something else. It belongs to the socket, never to the saved
+ * session.
+ */
 export class DesktopAccess {
   #connection?: Connection;
   constructor(
@@ -71,15 +74,15 @@ export class DesktopAccess {
       available: (sessionId: string) => boolean;
       invalidate: (sessionId: string) => void;
       interrupt: (sessionId: string, id: string) => void;
-      onState?: (sessionId: string) => void;
     },
   ) {}
 
-  attach(owner: DesktopOwner, current: () => boolean, state: Connection["state"]) {
+  /** `onUse` is told when the computer is in use for the owner, and when it no longer is. */
+  attach(owner: DesktopOwner, current: () => boolean, onUse: (inUse: boolean) => void = () => {}) {
     this.close();
-    const connection = { owner, current, state, enabled: false, speechEpoch: 0 };
+    const connection = { owner, current, onUse, isEngaged: false, speechEpoch: 0 };
     this.#connection = connection;
-    this.#publish(connection, "connected");
+    this.#note(connection, "connected");
   }
 
   #active(c: Connection) {
@@ -90,26 +93,18 @@ export class DesktopAccess {
     }
   }
 
-  #publish(c: Connection, reason: string) {
-    const available = this.#active(c);
-    const { enabled, owner } = c;
-    note("computer_use.state", { session: owner.sessionId, enabled, available, reason });
-    c.state({
-      type: "computer-use.state",
-      sessionId: c.owner.sessionId,
-      connectionEpoch: c.owner.connectionEpoch,
-      enabled: c.enabled && available,
-      available,
-      ...(!available && {
-        reason:
-          "Use the Overseer app on the computer that runs the service, with Sky CUA and a Brain model.",
-      }),
-    });
-    if (reason === "turned on" || reason === "turned off") this.options.onState?.(owner.sessionId);
+  #use(c: Connection, isEngaged: boolean) {
+    if (c.isEngaged === isEngaged) return;
+    c.isEngaged = isEngaged;
+    c.onUse(isEngaged);
+  }
+
+  #note({ owner, isEngaged }: Connection, reason: string) {
+    note("computer_use.state", { session: owner.sessionId, enabled: isEngaged, reason });
   }
 
   #revoke(c: Connection) {
-    c.enabled = false;
+    this.#use(c, false);
     c.ahead?.stop();
     c.checked = undefined;
     c.replacement = undefined;
@@ -130,36 +125,45 @@ export class DesktopAccess {
     )
       return;
     this.#connection = undefined;
-    const wasEnabled = c.enabled;
     const reason = sessionId === undefined ? "replaced or shut down" : "owner left";
-    note("computer_use.closed", { session: c.owner.sessionId, enabled: c.enabled, reason });
+    note("computer_use.closed", { session: c.owner.sessionId, enabled: c.isEngaged, reason });
     this.#revoke(c);
-    if (wasEnabled) this.options.onState?.(c.owner.sessionId);
   }
 
-  /** Whether the owner has handed the Mac over in this session. */
-  isOn(sessionId: string): boolean {
+  /** Whether a spoken request has the computer in use in this session. */
+  isEngaged(sessionId: string): boolean {
     const c = this.#connection;
-    return c?.owner.sessionId === sessionId && c.enabled && this.#active(c);
+    return c?.owner.sessionId === sessionId && c.isEngaged && this.#active(c);
   }
 
   mode(owner?: DesktopOwner): DesktopMode | undefined {
     const c = this.#connection;
     if (!c || !owner || !matches(c.owner, owner) || !this.#active(c)) return;
-    return c.enabled ? "on" : "read";
+    return c.isEngaged ? "on" : "read";
   }
 
-  set(owner: DesktopOwner, enabled: boolean) {
+  /** The owner asked for something there. That is all it takes. */
+  engage(owner: DesktopOwner): boolean {
     const c = this.#connection;
-    if (!c || !matches(c.owner, owner)) return false;
-    if (!enabled || !this.#active(c)) this.#revoke(c);
-    else if (!c.enabled) {
-      this.#revoke(c);
-      c.enabled = true;
-      this.options.preview.start(() => c.enabled && this.#active(c));
-    }
-    this.#publish(c, enabled ? "turned on" : "turned off");
+    if (!c || !this.mode(owner)) return false;
+    if (c.isEngaged) return true;
+    this.#use(c, true);
+    this.options.preview.start(() => c.isEngaged && this.#active(c));
+    this.#note(c, "requested");
     return true;
+  }
+
+  /** They talk about something else, and nothing is being done there. */
+  release(owner: DesktopOwner) {
+    const c = this.#connection;
+    if (!c?.isEngaged || !matches(c.owner, owner) || c.run || c.hold) return;
+    this.#use(c, false);
+    c.ahead?.stop();
+    c.checked = undefined;
+    c.replacement = undefined;
+    c.pendingScope = undefined;
+    this.options.preview.stop();
+    this.#note(c, "released");
   }
 
   // The microphone edge must hold a pending action even while the turn judge is outstanding.
@@ -190,8 +194,9 @@ export class DesktopAccess {
 
   endCall(sessionId: string, epoch: number) {
     const c = this.#connection;
-    if (c && c.owner.sessionId === sessionId && c.owner.connectionEpoch === epoch)
-      this.speech(c.owner, "cancel");
+    if (!c || c.owner.sessionId !== sessionId || c.owner.connectionEpoch !== epoch) return;
+    this.speech(c.owner, "cancel");
+    this.release(c.owner);
   }
 
   /** Read ahead for a finished turn that is still being judged. Its speech hold stays in place. */
@@ -228,12 +233,11 @@ export class DesktopAccess {
   begin(
     owner: DesktopOwner,
     id: string,
-    mode: DesktopMode,
     dependentTurn?: string,
     priorChange?: { moves: number; renames: number },
   ): DesktopRun | undefined {
     const c = this.#connection;
-    if (!c || c.run || c.hold || this.mode(owner) !== mode) return;
+    if (!c || c.run || c.hold || this.mode(owner) !== "on") return;
     const previous = c.replacement?.turnId === dependentTurn ? c.replacement : undefined;
     c.replacement = undefined;
     c.pendingScope = undefined;
@@ -244,14 +248,13 @@ export class DesktopAccess {
       // It cannot reopen a prior grant or inherit the browser's inputs.
       const checked = previous?.checked;
       if (
-        mode !== "on" ||
         !checked?.length ||
         checked.filter((r) => r.operation === "move").length !== priorChange.moves ||
         checked.filter((r) => r.operation === "rename").length !== priorChange.renames
       )
         return;
       fileScope = { correcting: checked };
-    } else if (mode === "on") {
+    } else {
       if (dependentTurn === undefined) fileScope = {};
       else {
         fileScope = previous?.scope ?? {};
@@ -261,7 +264,7 @@ export class DesktopAccess {
       }
     }
     const abort = new AbortController();
-    const current = () => !abort.signal.aborted && c.run === run && this.mode(owner) === mode;
+    const current = () => !abort.signal.aborted && c.run === run && this.mode(owner) === "on";
     // A held request may have already verified changes before this turn.
     // Only the effects of the new turn belong to its own final receipt.
     const previousChanges = fileScope?.verified?.length ?? 0;
@@ -284,7 +287,6 @@ export class DesktopAccess {
     };
     const run: DesktopRun = {
       id,
-      mode,
       fileScope,
       signal: abort.signal,
       current,
@@ -294,7 +296,7 @@ export class DesktopAccess {
         while (c.hold && current()) await c.hold.promise;
         return current();
       },
-      preview: () => (mode === "on" && current() ? this.options.preview.latest() : undefined),
+      preview: () => (current() ? this.options.preview.latest() : undefined),
       finish,
       cancel: () => {
         if (c.run !== run) return;
@@ -304,7 +306,7 @@ export class DesktopAccess {
       },
     };
     c.run = run;
-    note("computer_use.run", { session: owner.sessionId, task: id, mode, dependentTurn });
+    note("computer_use.run", { session: owner.sessionId, task: id, dependentTurn });
     return run;
   }
 }

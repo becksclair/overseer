@@ -11,6 +11,7 @@ import { pluginSources } from "./source-labels.ts";
 const HER_ADDRESS =
   "Nothing was opened. You have read something private of the owner's on this call, and you put this address together yourself, so it could carry that away. Use an address as it was given, by a search, an opened page or what you read. If you have none, search for the page.";
 const SECRETS = "Passwords and other secrets are not read on a call with somebody else.";
+const SCREEN = "The owner's computer is not looked at or used on a call with somebody else.";
 
 type Fields = Record<string, unknown>;
 const fieldsOf = (value: unknown): Fields =>
@@ -23,18 +24,21 @@ const outsideResult = (result: unknown) => {
     : undefined;
 };
 
-const isSecretApp = (name: unknown) =>
-  typeof name === "string" && pluginSources(name) === "kept-out";
+/** Why an app is closed on such a call, by the owner's decision, if it is. */
+const whyClosed = (name: unknown) => {
+  if (name === "sky-cua") return SCREEN;
+  return typeof name === "string" && pluginSources(name) === "kept-out" ? SECRETS : undefined;
+};
 /** The connected apps without those that are closed on such a call, so that she does not ask them. */
 const openApps = (data: unknown) => {
   const { servers, plugins } = fieldsOf(data);
   return {
     ...fieldsOf(data),
     ...(Array.isArray(servers) && {
-      servers: servers.filter((app) => !isSecretApp(fieldsOf(app).plugin)),
+      servers: servers.filter((app) => !whyClosed(fieldsOf(app).plugin)),
     }),
     ...(Array.isArray(plugins) && {
-      plugins: plugins.filter((app) => !isSecretApp(fieldsOf(app).name)),
+      plugins: plugins.filter((app) => !whyClosed(fieldsOf(app).name)),
     }),
   };
 };
@@ -118,7 +122,8 @@ export function toolsOnCall(options: {
     async invoke(name, args, call) {
       const { plugin, plugins } = fieldsOf(args);
       const named = [plugin, ...(Array.isArray(plugins) ? plugins : [])];
-      if (named.some(isSecretApp)) return { kind: "denied", reason: SECRETS };
+      const closed = named.map(whyClosed).find(Boolean);
+      if (closed) return { kind: "denied", reason: closed };
       let result: unknown;
       try {
         result = await reads.invoke(name, args, call);

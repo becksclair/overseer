@@ -23,6 +23,8 @@ let credentialsFile: string;
 let brain: BrainOperatorManager;
 let operator: OperatorContract;
 let prompts: number;
+/** What the chat says after `TEXT`. */
+let more: string;
 /** The outside sources that each call of a tool was told of. */
 let untrusted: (readonly string[] | undefined)[];
 
@@ -48,6 +50,7 @@ beforeEach(async () => {
   fixture.answerTools("It starts at half past seven.");
   credentialsFile = await fixtureCredentials();
   prompts = 0;
+  more = "";
   untrusted = [];
   startSession(ledger, "source");
   startSession(ledger, "reader");
@@ -74,7 +77,12 @@ function tools(canPeek = true): OperatorToolBinding {
       untrusted.push(call.untrustedSources);
       if (name === "own_plan") return { steps: ["Buy walnuts"] };
       if (name !== "read_chat") return pointers.invoke(name, args, call);
-      return { kind: "untrusted", source: "whatsapp", sourceLabels: [MIRA], data: { text: TEXT } };
+      return {
+        kind: "untrusted",
+        source: "whatsapp",
+        sourceLabels: [MIRA],
+        data: { text: TEXT + more },
+      };
     },
   };
 }
@@ -306,6 +314,58 @@ describe("a result from outside", () => {
       await ask(`Go on (${prompts})`, ["own_plan"], { continues });
       expect(untrusted.map((sources) => !!sources?.includes("whatsapp"))).toEqual([false, true]);
     }
+  });
+
+  test.each([
+    ["the daemon goes on", false],
+    ["it restarts", true],
+  ])("no longer counts as part of the thread, which stays whole (%s)", async (_, restarts) => {
+    const options = { compaction: { compactAtTokens: 30_000, keepRecentTokens: 10 } };
+    await restart(options);
+    fixture.countTokens();
+    more = " The garden was quiet again today.".repeat(2_300);
+    await read();
+    if (restarts) await restart(options);
+
+    // Either is short enough, and both together are not.
+    await ask(`And where? ${"I looked in the garden. ".repeat(2_500)}`);
+    expect(fixture.requests).toHaveLength(3);
+    expect(fixture.requests.at(-1)!.dialogue).toContain("assistant: It starts at half past seven.");
+  });
+
+  test.each([
+    ["the daemon goes on", false],
+    ["it restarts", true],
+  ])("that a summary covers is not taken off what came after it (%s)", async (_, restarts) => {
+    const options = {
+      compaction: {
+        compactAtTokens: 32_000,
+        keepRecentTokens: 10,
+        summarize: async () => "The dinner, condensed.",
+      },
+    };
+    await restart(options);
+    fixture.countTokens(2);
+    fixture.answer(() => "Noted.");
+    more = " The garden was quiet again today.".repeat(2_100);
+    const callId = "call-1";
+    await read({ callId });
+    // The result was still there in full, and the summary for this one covers it.
+    const later = `And where? ${"I looked in the garden. ".repeat(2_100)}`;
+    const { dialogue } = await ask(later, undefined, { callId });
+    expect(dialogue.join("\n")).toContain("The dinner, condensed.");
+
+    // This one takes the results out, and has no answer that counts what is left.
+    fixture.refuseNext({ status: 400, error: { code: "invalid_prompt" } });
+    const controller = new AbortController();
+    const events = await operator.events(controller.signal);
+    await send("Who else comes?");
+    for await (const { kind } of events) if (kind === "failed") controller.abort();
+    if (restarts) await restart(options);
+
+    // With the last request there is no room for this one.
+    const next = await ask(`And then? ${"I looked again. ".repeat(2_000)}`);
+    expect(next.dialogue.join("\n")).not.toContain("And where?");
   });
 
   test("does not change what the thread says it answered", async () => {

@@ -109,9 +109,7 @@ function speechAndVoice(
     if (
       metric(at) &&
       typeof name === "string" &&
-      /^(call\.(connected|ended)|partner\.joined|computer-use\.(on|off)|outcome\.((moved|created)\.)?\d{1,4})$/.test(
-        name,
-      )
+      /^(call\.(connected|ended)|partner\.joined|outcome\.((moved|created)\.)?\d{1,4})$/.test(name)
     )
       markers.push({ source: "harness", kind: name, atMs: at });
   }
@@ -334,11 +332,7 @@ function reviewedClaims(
       if (e.atMs === null) return false;
       if (e.kind === "user")
         return e.atMs < audio + endMs && e.atMs + (e.durationMs ?? 0) > final.atMs;
-      return (
-        (e.kind === "call.ended" || e.kind === "computer-use.off") &&
-        e.atMs >= request.atMs &&
-        e.atMs < until
-      );
+      return e.kind === "call.ended" && e.atMs >= request.atMs && e.atMs < until;
     });
     if (superseded || interrupted) throw invalid;
     reviews.push({

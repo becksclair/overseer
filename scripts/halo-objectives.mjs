@@ -80,14 +80,14 @@ export async function proveObjectives(page, { served, theme, picture, name }) {
     await shot(`detail-${mode}`);
     const back = async () =>
       name === "phone"
-        ? page.evaluate(() => window.dispatchEvent(new Event("overseer-objectives-back")))
+        ? page.evaluate(() => window.dispatchEvent(new Event("overseer-back")))
         : page.keyboard.press("Escape");
-    if (name === "phone") assert(await page.evaluate(() => window.objectivesOpen));
+    if (name === "phone") assert(await page.evaluate(() => window.takesBack));
     await back();
     await dialog.locator(".objectives__row").first().waitFor();
     await back();
     await dialog.waitFor({ state: "detached" });
-    if (name === "phone") await page.waitForFunction(() => window.objectivesOpen === false);
+    if (name === "phone") await page.waitForFunction(() => window.takesBack === false);
   }
   await links.last().click();
   await dialog.getByRole("button", { name: "Show in chat" }).click();

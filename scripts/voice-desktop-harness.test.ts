@@ -357,37 +357,32 @@ describe("the Joe scene", () => {
     for (const name of Object.values(spoken)) expect(filled).not.toContain(name);
     expect(() => fillScene("Show me {{folder}}.", {})).toThrow("scene.folder");
     expect(fillScene("Folder {{folder}}. " + scene, spoken)).toContain(spoken.folder);
-    expect(() => fillScene("Say hello.", {})).toThrow(CUES.on);
+    expect(() => fillScene("Say hello.", {})).toThrow(CUES.end);
   });
 
   test("cues are heard across transcript pieces, whole and in order", () => {
     const cues = cueListener();
-    cues.hear("Okay, I'm turning Comp");
-    expect(cues.said(CUES.on)).toBeFalse();
-    cues.hear("uter Use on.");
-    expect(cues.said(CUES.on)).toBeTrue();
-    expect(cues.said(CUES.on)).toBeFalse();
-    cues.hear(" Thanks, I'm turning Computer Use off. ");
-    expect(cues.said(CUES.off)).toBeTrue();
+    cues.hear("Thank you, Kate. Bye, f");
     expect(cues.said(CUES.end)).toBeFalse();
-    cues.hear("Bye, for now!");
+    cues.hear("or now!");
     expect(cues.said(CUES.end)).toBeTrue();
+    expect(cues.said(CUES.end)).toBeFalse();
   });
 
   test("a cue that the caller says before it is due does not count", () => {
     const cues = cueListener();
-    cues.hear("I'm turning Computer Use off. And can you see the window behind that one?");
-    expect(cues.said(CUES.off, false)).toBeFalse();
+    cues.hear("Bye for now. And can you see the window behind that one?");
+    expect(cues.said(CUES.end, false)).toBeFalse();
     // Given its line later, the caller has to say it again.
-    expect(cues.said(CUES.off, true)).toBeFalse();
-    cues.hear(" Thanks, I'm turning Computer Use off.");
-    expect(cues.said(CUES.off, true)).toBeTrue();
+    expect(cues.said(CUES.end, true)).toBeFalse();
+    cues.hear(" Thank you, Kate. Bye for now.");
+    expect(cues.said(CUES.end, true)).toBeTrue();
   });
 
   test("a cue is not taken from inside a longer word", () => {
     const cues = cueListener();
-    cues.hear("I keep turning Computer Use only when asked");
-    expect(cues.said(CUES.on)).toBeFalse();
+    cues.hear("Bye for nowadays");
+    expect(cues.said(CUES.end)).toBeFalse();
   });
 });
 
