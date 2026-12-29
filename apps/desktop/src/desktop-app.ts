@@ -776,6 +776,7 @@ function currentDesktopIdleSnapshot(): DesktopIdleSnapshot {
     !actionApprovalRoot.hidden ||
     !draftCardRoot.hidden ||
     ownerCards.holdsApp() ||
+    phoneInbox.hasBegun() ||
     !reminderPauseRoot.hidden ||
     !reminderCreateRoot.hidden ||
     !reminderMoveRoot.hidden ||

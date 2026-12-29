@@ -10,7 +10,7 @@ import type {
   OperatorDispatchContext,
   OperatorEvent,
 } from "@overseer/operator-contract";
-import { T3McpError, type CodingWorkerState } from "@overseer/t3-operator";
+import { T3McpError, type CodingAnswers, type CodingWorkerState } from "@overseer/t3-operator";
 import { areNamed } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
@@ -899,7 +899,7 @@ async function codingJob(
   chatLane = false,
   loseReply = false,
 ) {
-  const answers: Record<string, string>[] = [];
+  const answers: CodingAnswers[] = [];
   let state: CodingWorkerState = { status: "running", running: true };
   let lane: ReturnType<typeof codingLane> | undefined;
   let runtime: { codingJobEnded(sessionId: string): void } | undefined;

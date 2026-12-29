@@ -458,7 +458,7 @@ import {
 } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import type { WrittenFiles } from "./written-files.ts";
-import { JobAlerts } from "./job-alerts.ts";
+import { itemAlert, itemOfAlert, JobAlerts } from "./job-alerts.ts";
 import type { ObjectiveLine } from "./objective-purchase.ts";
 import { ObjectiveTool, objectiveBrief } from "./objective-tool.ts";
 import { ThreadObjectives } from "./objective-access.ts";
@@ -473,7 +473,14 @@ import { goalCoding, objectiveLookups } from "./objective-lookups.ts";
 import { GoalCalls, isGoalCall } from "./phone-errand-goal.ts";
 import { saveJobItem } from "./job-items.ts";
 import { type EndedWork, type MayWrite, OwnPosts } from "./own-posts.ts";
-import { codingEnd, codingResultSources, isEndToldByWatch } from "./worker-jobs.ts";
+import {
+  codingEnd,
+  codingQuestionOf,
+  codingResultSources,
+  codingStarterOf,
+  isEndToldByWatch,
+} from "./worker-jobs.ts";
+import { answerNews, describeAnswer, type OwnerAnswer, ownerAnswers } from "./coding-answers.ts";
 import {
   type ResultItem,
   answerId,
@@ -1912,6 +1919,8 @@ export async function fitImageAttachments(attachments: OperatorAttachment[], bra
   }
   return prepared;
 }
+
+const DAY_MS = 24 * 60 * 60_000;
 
 /** What the report of a placed call has from the work for it, in the labels of that call. */
 const CALL_REPORT = "call-report";
@@ -5955,6 +5964,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const id of new Set([...openAiConnections.keys(), ...creatingOpenAiCalls.keys()]))
       noteForCall(id, task, event);
   };
+  /** Whether the owner's other devices may not show this work. */
+  const isHiddenElsewhere = (task: ActiveTask) =>
+    task.ingestionPolicy === "exclude" || service.showsTask(task.sessionId, task.taskId) !== true;
+  /** Whether a call in another session gets nothing of it, also not of what it has drawn on. */
+  const isPrivateElsewhere = (task: ActiveTask) =>
+    isHiddenElsewhere(task) ||
+    !areNamed(recordedSources(ledger.database, task.sessionId, task.taskId));
   /** `event` is the one that accepted or ended the task. */
   const noteForCall = (voiceSessionId: string, task: ActiveTask, event: EventEnvelope): void => {
     const { sessionId, commandId } = task;
@@ -5984,10 +6000,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const isPrivateNow = () =>
       // Nothing has worked on it as it comes in, so there are only their own words.
       (isOver && !areNamed(sourcesNow())) ||
-      task.ingestionPolicy === "exclude" ||
       (isHere
-        ? service.isWithheldTask(sessionId, task.taskId)
-        : service.showsTask(sessionId, task.taskId) !== true);
+        ? task.ingestionPolicy === "exclude" || service.isWithheldTask(sessionId, task.taskId)
+        : isHiddenElsewhere(task));
     const sources = sourcesNow();
     const isPrivate = isPrivateNow();
     const prompts = controlPrompts(sessionLocale(voiceSessionId));
@@ -7632,7 +7647,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const isOwnerOnCall = () => callSessions().some((id) => isOwnersSession(id) && isCallUp(id));
 
   /** Whether the owner may hear on a call of this session how work ended, perhaps of another one. */
-  const mayKnowEnded = (id: string, work: EndedWork): boolean => {
+  const mayKnowEnded = (
+    id: string,
+    work: Pick<EndedWork, "sessionId" | "sources" | "taskId">,
+  ): boolean => {
     const { sessionId, sources } = work;
     const isElsewhere = id !== sessionId;
     if (!isPrivateConversation(id) || service.onFullLinePhone(id)) return false;
@@ -7775,6 +7793,102 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return knowing();
   }
 
+  const inboxItem = (key: string) => ledger.phoneErrands.currentInboxItem(key);
+  /** The questions of coding jobs that each call knows to be over. */
+  const settledOnCall = new WeakMap<OpenAiConnection, Set<string>>();
+  /**
+   * What a coding job asked is over, so she no longer answers it or asks the owner about it. A call
+   * learns this silently if it was given the question. What the owner answered in the inbox every
+   * call learns, since the conversation before it can hold the question.
+   */
+  function noteSettledQuestions(): void {
+    const ready = [...openAiConnections].filter(([, { state }]) => state === "ready");
+    if (!ready.length) return;
+    const lately = answersSince(DAY_MS);
+    for (const [id, connection] of ready) {
+      const answers = lately.filter((answer) => mayKnowAnswer(id, answer));
+      const settled = settledOnCall.get(connection) ?? new Set<string>();
+      settledOnCall.set(connection, settled);
+      const others = [...connection.endedWork.keys()].flatMap((workId) => {
+        const key = itemOfAlert(workId);
+        const isOver = key && codingQuestionOf(ledger.database, key) === "over";
+        return isOver && !answers.some((answer) => answer.key === key) ? key : [];
+      });
+      const over = [
+        ...answers.map((answer) => ({
+          key: answer.key,
+          answer: answer.isConfirmed ? ("confirmed" as const) : ("unconfirmed" as const),
+          mayStillWait: answer.mayStillWait,
+          text: describeAnswer(answer),
+        })),
+        ...others.map((key) => {
+          // The call has the question. What became of it can be more than it may know by now.
+          const starter = codingStarterOf(ledger.database, key);
+          const item = starter && mayKnowAnswer(id, { ...starter, key }) && inboxItem(key);
+          const known = lately.find((answer) => answer.key === key);
+          const mayStillWait = known ? known.mayStillWait : starter?.isHandedOff === true;
+          return { key, mayStillWait, text: item ? item.summary : undefined };
+        }),
+      ];
+      for (const { key, ...standing } of over) {
+        if (settled.has(key)) continue;
+        const jobSession = codingStarterOf(ledger.database, key)?.sessionId;
+        const sources = jobSession && codingResultSources(ledger.database, jobSession, key);
+        const sessionId = jobSession && ownPartOf(jobSession);
+        if (!sources || !sessionId || !mayKnowEnded(id, { sessionId, sources })) continue;
+        const isNoted = options.openAiRealtime?.noteWatch?.({
+          voiceSessionId: id,
+          providerSessionId: connection.providerSessionId,
+          key: `outcome:${itemAlert(key)}`,
+          brief: controlPrompts(sessionLocale(id)).questionSettled(standing),
+          sources: id === sessionId ? sources : lentSources(sources),
+          restsOn: { pieces: [endPiece(sessionId, itemAlert(key))] },
+          bare: true,
+        });
+        if (isNoted) settled.add(key);
+      }
+    }
+  }
+
+  const forgetInbox = ledger.phoneErrands.onInboxChange(() => {
+    try {
+      if (!closing) noteSettledQuestions();
+    } catch (error) {
+      options.onError?.(error);
+    }
+  });
+
+  /** What the owner answered in the inbox lately to jobs whose question is over. */
+  const answersSince = (ms: number) =>
+    ownerAnswers(ledger.database, { since: new Date(Date.now() - ms).toISOString() }).filter(
+      ({ key }) => codingQuestionOf(ledger.database, key) === "over",
+    );
+  /**
+   * Whether she may know in this session what the owner answered. A Reset takes it from her. Another
+   * device's part learns it only if that part is open to the others and all behind the job is named.
+   */
+  const mayKnowAnswer = (
+    id: string,
+    {
+      sessionId,
+      threadGeneration,
+      key,
+    }: Pick<OwnerAnswer, "sessionId" | "threadGeneration" | "key">,
+  ) => {
+    if (!ledger.isCurrentGeneration(sessionId, threadGeneration)) return false;
+    if (id === sessionId) return true;
+    const ownPart = ownPartOf(sessionId);
+    if (!ownPart || !isOwnersLeg(id) || !isOwnersLeg(ownPart)) return false;
+    if (id !== ownPart && ledger.conversation.isWithheld(ownPart) !== false) return false;
+    const sources = codingResultSources(ledger.database, sessionId, key);
+    return !!sources && areNamed(sources);
+  };
+  /** The public line never joins the conversation. What it asks of the owner goes to theirs. */
+  const ownPartOf = (sessionId: string) =>
+    isPhoneLineSession(ledger.database, sessionId) || isPhoneCallSessionId(sessionId)
+      ? ownerSession()
+      : sessionId;
+
   /** Reads once a call is over whether they heard this there, by all that was said until its end. */
   async function readHeardOn(
     sessionId: string,
@@ -7849,11 +7963,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     tell: (work) => {
       // The public line never joins the conversation. Only the verified owner's coding job can
       // return a question here, and only an owner session can receive it.
-      const sessionId =
-        work.codingQuestion &&
-        (isPhoneLineSession(ledger.database, work.sessionId) ||
-          isPhoneCallSessionId(work.sessionId)) &&
-        ownerSession();
+      const sessionId = work.codingQuestion && ownPartOf(work.sessionId);
       ownPosts.offer(sessionId ? { ...work, sessionId } : work);
     },
     chatFor: (sessionId, jobId) =>
@@ -8447,9 +8557,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /**
    * What this thread has not heard of the owner's other devices and of the session's other thread,
-   * once for all of it: the check that made way there, and what became of approvals that it cannot
-   * know of. `told` is what its prompts have brought already. The approvals in `toldBeside` are told
-   * beside this.
+   * once for all of it: the check that made way there, what became of approvals that it cannot know
+   * of, and what they answered in the inbox. `told` is what its prompts have brought already. The
+   * approvals in `toldBeside` are told beside this.
    */
   const newsFromElsewhere = (
     { sessionId, lane }: ThreadOf,
@@ -8472,7 +8582,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const cards = service
       .ownerCardsElsewhere(sessionId, generation)
       .filter((card) => mayTell(card.sessionId) && heard.cards[card.approvalId] !== card.state);
-    if (!checks.length && !cards.length) return;
+    const answers = answersSince(7 * DAY_MS).filter(
+      (answer) => mayKnowAnswer(sessionId, answer) && !heard.answers.includes(answer.key),
+    );
+    if (!checks.length && !cards.length && !answers.length) return;
     const untold = cards.filter(({ approvalId }) => !toldBeside.has(approvalId));
     const { listed, left } = listApprovals(ledger.database, untold);
     const isNew = untold.filter(({ approvalId }) => !(approvalId in heard.cards));
@@ -8507,16 +8620,24 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         `In work of yours ${placeOf(unclear)} the owner had approved something, and what came of it is not known.`,
       left,
       ...listed.map((card) => card.text),
+      ...answers.map(answerNews),
     ];
     return {
       text: text.filter(Boolean).join("\n"),
-      sources: [...checks, ...listed].map((work) =>
-        recordedSources(ledger.database, work.sessionId, work.taskId),
-      ),
+      sources: [
+        ...[...checks, ...listed].map((work) =>
+          recordedSources(ledger.database, work.sessionId, work.taskId),
+        ),
+        ...answers.map(({ sessionId: id, key }) => {
+          const drawn = codingResultSources(ledger.database, id, key) ?? "unknown";
+          return id === sessionId ? drawn : lentSources(drawn);
+        }),
+      ],
       told: {
         // Also those that are only counted, or told beside this.
         cards: Object.fromEntries(cards.map(({ approvalId, state }) => [approvalId, state])),
         checks: checks.map((check) => check.taskId),
+        answers: answers.map(({ key }) => key),
       } satisfies HeardElsewhere,
     };
   };
@@ -13271,6 +13392,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     (error: unknown) => options.onError?.(error),
                   );
                 }
+                noteSettledQuestions();
                 if (analysisSwap === "enter") ambient?.slots.hold();
                 else if (ambient)
                   startAmbient(
@@ -14645,7 +14767,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   /** Work of another session under this name is what a call waits for that answered it. */
-  const workElsewhere = (task: Pick<ActiveTask, "taskId">) => `elsewhere:${task.taskId}`;
+  const ELSEWHERE = "elsewhere:";
+  const workElsewhere = (task: Pick<ActiveTask, "taskId">) => `${ELSEWHERE}${task.taskId}`;
 
   /** The call that is told of a request. With `answering` it is one of another session. */
   type Listener = {
@@ -20283,9 +20406,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /**
    * How it stands with the work of the session's calls. With `callId` only if that is the request
-   * it was started by: while the result of one is still checked, the next can be running.
+   * it was started by: while the result of one is still checked, the next can be running. It can also
+   * be work of another session that this call answered, whose result it waits for.
    */
   function activeWork(sessionId: string, callId?: string): ActiveWork | undefined {
+    const jobElsewhere = callId?.startsWith(ELSEWHERE) && callId.slice(ELSEWHERE.length);
+    if (jobElsewhere) {
+      const owed = isOwedHere(sessionId, jobElsewhere) ? taskAt(jobElsewhere) : undefined;
+      return owed && !isPrivateElsewhere(owed) ? standingOf(owed, true) : undefined;
+    }
     const task = workKnownToCall(sessionId);
     if (!task) return undefined;
     if (
@@ -20297,7 +20426,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   /** How it stands with a running task, as far as the operator has said. */
-  function standingOf(task: ActiveTask): ActiveWork {
+  function standingOf(task: ActiveTask, isElsewhere = false): ActiveWork {
     const { sessionId, step, awaitsApproval } = task;
     const waitsFor = openQuestion(task)
       ? "answer"
@@ -20308,13 +20437,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       task.taskId,
       sessionId,
       ledger.currentGenerations(sessionId),
-      (agentId) => helperNameSources({ ledger, service }, sessionId, agentId),
+      (agentId) => {
+        const sources = helperNameSources({ ledger, service }, sessionId, agentId, isElsewhere);
+        return sources && isElsewhere ? lentSources(sources) : sources;
+      },
     );
+    const sources = recordedSources(ledger.database, sessionId, task.taskId);
     return {
       ...(step && { step: { text: step.text, at: step.at } }),
       ...(waitsFor && { waitsFor }),
       ...(helpers && helpers.running.length + helpers.unnamed > 0 && { helpers }),
-      sources: recordedSources(ledger.database, sessionId, task.taskId),
+      sources: isElsewhere ? lentSources(sources) : sources,
     };
   }
 
@@ -21273,6 +21406,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       rehearsal.close();
       if (ownsOutboundErrands) outboundErrands?.close();
       forgetRequests();
+      forgetInbox();
       unsubscribeErrands();
       unsubscribeWorkGraph?.();
       unsubscribePlugins?.();

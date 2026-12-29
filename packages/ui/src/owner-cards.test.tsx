@@ -1,8 +1,10 @@
-import type {
-  CardDecision,
-  ConversationAnswer,
-  ConversationCard,
-  WithheldCard,
+import {
+  ANSWER_NOT_TAKEN,
+  codingQuestionKey,
+  type CardDecision,
+  type ConversationAnswer,
+  type ConversationCard,
+  type WithheldCard,
 } from "@overseer/protocol";
 import { afterEach, beforeEach, expect, jest, test } from "bun:test";
 import { elementTree, mountComponent, recordRoots, settle } from "./component-fixture.ts";
@@ -725,4 +727,49 @@ test("an app may restart unless the owner can answer here or has typed something
   type(6, "Lunch at one, my place?");
   cards.disconnected();
   expect(cards.holdsApp()).toBe(true);
+});
+
+test("a question of a coding job is only for the inbox, and is answered from there", async () => {
+  jest.useFakeTimers();
+  const { cards, sent, host, told } = app();
+  const cardId = codingQuestionKey("job-1", "1a2b");
+  const asked = { ...question, cardId, card: { ...question.card, questionId: cardId } };
+  const tell = (inbox: ConversationCard[]) =>
+    cards.handleMessage({
+      type: "conversation.cards",
+      open: [],
+      decided: [],
+      withheld: [],
+      inbox,
+    });
+  tell([asked as ConversationCard]);
+  expect(host.hidden).toBe(true);
+  expect(told).toEqual([]);
+  expect(cards.shown().cards).toEqual([]);
+  expect(cards.holdsApp()).toBe(false);
+
+  const refusal = cards
+    .question(cardId)!
+    .answer([["Brass"]])
+    .catch((error: Error) => error.message);
+  expect(sent[0]!.command).toMatchObject({
+    type: "QuestionRespond",
+    sessionId: "mac",
+    payload: { questionId: cardId, answers: [["Brass"]] },
+  });
+  // No reply came, so it asks. The daemon can tell more than that nothing arrived.
+  jest.advanceTimersByTime(10_000);
+  expect(sent[1]).toEqual({ ...sent[0]!, lookup: true });
+  cards.handleMessage({
+    type: "error",
+    commandId: sent[0]!.command.commandId,
+    error: { code: ANSWER_NOT_TAKEN, message: "This was answered in T3 Code already." },
+  });
+  expect(await refusal).toBe("This was answered in T3 Code already.");
+
+  tell([]);
+  expect(cards.question(cardId)).toBeUndefined();
+  tell([asked as ConversationCard]);
+  cards.reset();
+  expect(cards.question(cardId)).toBeUndefined();
 });

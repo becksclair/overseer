@@ -52,10 +52,11 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
       ),
       site(
         "worker-jobs",
-        2,
-        "over",
+        3,
+        ["over", "kept"],
         "the job was stopped, or its end is saved in the inbox; `closeCodingQuestions` once T3 no " +
-          "longer lists the question, or the owner had its job stopped",
+          "longer lists the question, or the owner had its job stopped; `renameCodingQuestions` " +
+          "gives an open question from before the key that it would have now",
       ),
     ],
   },
@@ -77,6 +78,12 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
         "a migration, Reset, saving and its update, a device that is well again, removing, " +
           "marking as read, what was sent on WhatsApp, expiry, and that what came of one request " +
           "expires together",
+      ),
+      site(
+        "worker-jobs",
+        1,
+        "kept",
+        "`renameCodingQuestions` gives an open question from before the key that it would have now",
       ),
     ],
   },
@@ -113,7 +120,8 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
         "worker-jobs",
         1,
         "over",
-        "`closeCodingQuestions`: T3 no longer lists the question, or the owner had its job stopped",
+        "`closeCodingQuestions`: it was answered, T3 no longer lists it, or its job was stopped or " +
+          "handed to the owner",
       ),
     ],
   },
@@ -136,7 +144,12 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
           "set aside is saved as read, and what came of something that the owner had called off",
       ),
       site("t3-watch-news", 1, ["read", "kept"], "unread, quiet only if the reading was unsure"),
-      site("worker-jobs", 2, "kept", "how a coding job ended, and a question of it"),
+      site(
+        "worker-jobs",
+        3,
+        ["over", "kept"],
+        "how a coding job ended, a question of it, and what became of that",
+      ),
       site("card-alerts", 1, "kept", "a card that waits"),
       site("outbound-errand", 1, "kept", "how an errand ended"),
       site(

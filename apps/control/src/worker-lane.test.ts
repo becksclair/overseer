@@ -2,7 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
+import { isCodingQuestion, PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import {
   CodingTargetRejected,
   CodingThreadChanged,
@@ -670,7 +670,7 @@ describe.each(["completed", "failed", "interrupted"])(
         },
         /** The owner removes how it ended from their inbox. */
         removesEnd: () => {
-          const end = items().find(({ job }) => job?.status !== "needs_decision")!;
+          const end = items().find((item) => !isCodingQuestion(item))!;
           phoneErrands.removeInboxItem(end.itemId);
         },
         /** The questions that the owner still sees and is told of. */
@@ -685,7 +685,7 @@ describe.each(["completed", "failed", "interrupted"])(
             .map(({ summary }) => summary)
             .toSorted(),
         has: (prompt: string) => items().some(({ summary }) => summary === prompt),
-        ends: () => items().filter(({ job }) => job?.status !== "needs_decision").length,
+        ends: () => items().filter((item) => !isCodingQuestion(item)).length,
         reads: () => reads,
       };
     }

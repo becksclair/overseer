@@ -39,10 +39,14 @@ export const codingQuestions = (database: Database, jobId: string): CodingQuesti
 /** One question as the owner reads it, with what there is to choose from. */
 export const questionText = ({ prompt, questions = [] }: CodingQuestion): string =>
   [
-    prompt,
-    ...questions.map(({ question, options = [] }) =>
-      [question, ...options.map(({ label }) => label)].join("\n"),
+    // A single question often is the prompt.
+    questions.some(({ question }) => question === prompt) ? undefined : prompt,
+    ...questions.map(({ header, question, options = [] }) =>
+      [question || header, ...options.map(optionLine)].filter(Boolean).join("\n"),
     ),
   ]
     .filter(Boolean)
-    .join("\n");
+    .join("\n\n");
+type Option = { label: string; description?: string; preview?: string };
+const optionLine = ({ label, description, preview }: Option) =>
+  [`• ${label}${description ? `: ${description}` : ""}`, preview].filter(Boolean).join("\n");

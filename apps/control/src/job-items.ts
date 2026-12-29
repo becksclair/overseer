@@ -138,12 +138,23 @@ function pagesOf(text: string, max: number): string[] {
   return written.length ? written : [text];
 }
 
-/** A text that the conversation has as well, cut to this length if it is longer. */
-export const beginningOf = (text: string, max: number, locale: VoiceLocale) =>
-  shorten(text, max, `…\n\n${REST[locale]}`);
-const REST: Record<VoiceLocale, string> = {
-  en: "This is only the beginning. The rest is in the conversation.",
-  "es-ES": "Esto es solo el principio. El resto está en la conversación.",
+/** A text that can be read whole elsewhere, cut to this length if it is longer. */
+export const beginningOf = (
+  text: string,
+  max: number,
+  locale: VoiceLocale,
+  /** Where the rest is. */
+  place: "conversation" | "T3 Code" = "conversation",
+) => shorten(text, max, `…\n\n${REST[locale][place]}`);
+const REST: Record<VoiceLocale, Record<"conversation" | "T3 Code", string>> = {
+  en: {
+    conversation: "This is only the beginning. The rest is in the conversation.",
+    "T3 Code": "This is only the beginning. The rest is in T3 Code.",
+  },
+  "es-ES": {
+    conversation: "Esto es solo el principio. El resto está en la conversación.",
+    "T3 Code": "Esto es solo el principio. El resto está en T3 Code.",
+  },
 };
 
 /** Cuts at a whole character and says that it did. */

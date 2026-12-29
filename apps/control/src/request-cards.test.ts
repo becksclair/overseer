@@ -464,7 +464,7 @@ describe("the card of a call", () => {
       prompt: "Which color?",
     });
     expect(await all.shows("waiting")).toMatchObject({ asks: "Which color?" });
-    closeCodingQuestions(ledger, id);
+    closeCodingQuestions(ledger, id, "stopped");
     await all.shows("done");
   });
 

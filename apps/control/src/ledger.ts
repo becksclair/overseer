@@ -4695,6 +4695,63 @@ export class Ledger {
     if (result.changes !== 1) throw new Error("Missing reserved daemon approval receipt");
   }
 
+  /** An answer to a coding job goes out now. Keeps what was asked, which the job forgets with it. */
+  reserveCodingAnswer(input: CommandEnvelope, said: { asked: string; answer: string }): void {
+    const command = parseCommandEnvelope(input);
+    const outcome: CommandOutcome = { status: "indeterminate", eventRefs: [] };
+    const now = new Date().toISOString();
+    const hash = commandHash(command);
+    this.insertCommandReceipt(command, hash, outcome, now, false, false, undefined, said);
+  }
+
+  /** T3 said what became of it. */
+  completeCodingAnswer(input: CommandEnvelope, status: "succeeded" | "failed"): void {
+    this.database
+      .query(
+        `UPDATE command_receipts SET state = ?, outcome_json = ?, completed_at = ?
+         WHERE command_id = ? AND command_type = 'QuestionRespond' AND state = 'indeterminate'`,
+      )
+      .run(
+        status,
+        JSON.stringify({ status, eventRefs: [] } satisfies CommandOutcome),
+        new Date().toISOString(),
+        input.commandId,
+      );
+  }
+
+  /** It never reached T3, as if it had not been given. */
+  withdrawCodingAnswer({ commandId }: CommandEnvelope): void {
+    this.database
+      .query(
+        `DELETE FROM command_receipts
+         WHERE command_id = ? AND command_type = 'QuestionRespond' AND state = 'indeterminate'`,
+      )
+      .run(commandId);
+  }
+
+  /** Something else settled the question, so what T3 never confirmed did not count. */
+  failOpenCodingAnswers(sessionId: string, questionId: string): void {
+    const outcome: CommandOutcome = { status: "failed", eventRefs: [] };
+    this.database
+      .query(
+        `UPDATE command_receipts SET state = 'failed', outcome_json = ?
+         WHERE session_id = ? AND command_type = 'QuestionRespond' AND state = 'indeterminate'
+           AND envelope_json ->> '$.payload.questionId' = ?`,
+      )
+      .run(JSON.stringify(outcome), sessionId, questionId);
+  }
+
+  /** T3 no longer lists the question, and never said what became of these answers. */
+  noteCodingQuestionOver(sessionId: string, questionId: string): void {
+    this.database
+      .query(
+        `UPDATE command_receipts SET envelope_json = json_set(envelope_json, '$.isOver', json('true'))
+         WHERE session_id = ? AND command_type = 'QuestionRespond' AND state = 'indeterminate'
+           AND envelope_json ->> '$.payload.questionId' = ?`,
+      )
+      .run(sessionId, questionId);
+  }
+
   private daemonApprovalReceiptCommand(input: CommandEnvelope) {
     const command = parseCommandEnvelope(input);
     const daemonOwned =
@@ -4714,7 +4771,7 @@ export class Ledger {
     desktop = false,
     needsOwner = false,
     snapshotDiagnosis?: string,
-    answer?: AnswerMarks,
+    answer?: AnswerMarks | { asked: string; answer: string },
   ): void {
     const generation = this.database
       .query<{ history_generation: number }, []>(

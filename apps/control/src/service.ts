@@ -40,6 +40,7 @@ import {
   callConnectSurfaceSchema,
   analysisCompanionRequestSchema,
   type AnalysisActionClientMessage,
+  ANSWER_NOT_TAKEN,
   CONTROL_CALL_ELSEWHERE,
   CONTROL_TAKEN_OVER,
   desktopSpeechSchema,
@@ -461,6 +462,8 @@ import {
 } from "./card-answers.ts";
 import { DOUBTS } from "./card-reasons.ts";
 import { createConversationFeed } from "./conversation-feed.ts";
+import { answersCodingJob } from "./coding-answers.ts";
+import { AnswerNotTaken, CodingInbox } from "./coding-inbox.ts";
 import { answeredCard, type CardListener, OwnerCards, withoutRepeats } from "./owner-cards.ts";
 import type { ConversationReader, Reader } from "./conversation-reader.ts";
 import { handleConversationRoute, matchConversationRoute } from "./conversation-routes.ts";
@@ -820,7 +823,12 @@ export type ControlServiceOptions = {
     ReturnType<typeof createCodingWorkerLane>,
     "bind" | "afterReset" | "afterStop"
   > &
-    Partial<Pick<ReturnType<typeof createCodingWorkerLane>, "answerQuestion" | "stopJob">>;
+    Partial<
+      Pick<
+        ReturnType<typeof createCodingWorkerLane>,
+        "answerQuestion" | "answerFromInbox" | "lookAtQuestion" | "stopJob"
+      >
+    >;
   /** General-purpose Brain subagents + live `list_plugins` connector runtime. */
   brainSubagents?: BrainSubagentCoordinator;
   /** Her JavaScript sessions (`node_repl`), bound wherever she works for the owner. */
@@ -2621,6 +2629,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       connection: socket,
       showsLongCards: longApprovalCards === true,
       showsRepeats: chatRepeatWarnings === true,
+      readsInbox: () => readsInbox(socket.data),
       send: (message) => void socket.send(message),
     };
   }
@@ -2757,9 +2766,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
       conversation: options.conversation,
       read: openCards,
       isConnected: (sessionId) => !!targetFor(ledger.actionSession(sessionId), false)?.socket,
+      inInbox: ({ deviceId }) =>
+        (codingInbox?.cards() ?? []).flatMap(({ item, card }) =>
+          cardAlerts.mayShow(item, deviceId) ? card : [],
+        ),
       listeners: cardListeners,
       onChange: (sessionId) => conversationFeed?.cards(sessionId),
     });
+  const { answerFromInbox, lookAtQuestion } = options.codingWorkers ?? {};
+  const codingInbox =
+    answerFromInbox && lookAtQuestion
+      ? new CodingInbox({
+          ledger,
+          send: answerFromInbox,
+          look: lookAtQuestion,
+          onError: options.onError,
+        })
+      : undefined;
   /** Shows the cards of a session as they are now, on the device that holds it and on the others. */
   function cardsChanged(sessionId: string): void {
     const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
@@ -2886,6 +2909,34 @@ export function createControlService(options: ControlServiceOptions = {}) {
         decision,
       } satisfies ConversationCardsMessage),
     );
+  /** The owner answers in the inbox what a coding job asks, or asks what became of an answer. */
+  async function answerInInbox(
+    socket: ServerWebSocket<SocketData>,
+    command: Extract<CommandEnvelope, { type: "QuestionRespond" }>,
+    lookup: boolean,
+  ): Promise<void> {
+    const { questionId } = command.payload;
+    const reader = cardListener(socket);
+    // The item stays there for a while once its question is over, and says what became of that.
+    const maySee = () => {
+      const item = ledger.phoneErrands.currentInboxItem(questionId);
+      return (
+        item?.sessionId === command.sessionId &&
+        isOwnersDevice(reader!.deviceId) &&
+        cardAlerts.mayShow(item, reader!.deviceId)
+      );
+    };
+    if (
+      !codingInbox ||
+      !reader?.readsInbox() ||
+      command.source !== socket.data.owner ||
+      !(maySee() || ledger.commandResult(command))
+    )
+      throw new Error("This question cannot be answered on this device");
+    // The connection may break while the answer waits for its turn, and the owner has sent it.
+    sendReceipt(socket, command, await codingInbox.answer(command, lookup, maySee));
+  }
+
   /**
    * The owner answers a card of another part of their conversation on this device, or stops what
    * they asked for there. What the device may do is asked now, because it can have been revoked since
@@ -7777,7 +7828,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const { command: sent, lookup = false } = conversationAnswerSchema.parse(value);
             const command = parseCommandEnvelope(sent);
             commandId = command.commandId;
-            await answerElsewhere(socket, command, lookup);
+            if (answersCodingJob(command)) await answerInInbox(socket, command, lookup);
+            else await answerElsewhere(socket, command, lookup);
             return;
           }
           if (value?.type === "conversation.attention") {
@@ -8058,7 +8110,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ? { code: "unavailable", message: "The ledger is busy" }
                 : error instanceof CallElsewhereError
                   ? CONTROL_CALL_ELSEWHERE
-                  : { code: "invalid_message", message: safeMessage(error) },
+                  : error instanceof AnswerNotTaken
+                    ? { code: ANSWER_NOT_TAKEN, message: error.message }
+                    : { code: "invalid_message", message: safeMessage(error) },
             }),
           );
         }
@@ -8081,6 +8135,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
     return deviceId !== null && phoneLineControl.deviceRole(deviceId) === "full_line";
   };
 
+  /** Whether a device may read the inbox at all. The phone of the public line never does. */
+  const isOwnersDevice = (deviceId?: string): boolean =>
+    deviceId === undefined ||
+    (phoneLineControl.deviceRole(deviceId) !== "full_line" &&
+      ledger
+        .androidDevices()
+        .some((device) => device.deviceId === deviceId && device.status === "active"));
+
   function inboxAccess(data: SocketData): false | "companion" | "ipad" | "whatsapp" {
     if (
       closed ||
@@ -8092,13 +8154,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     )
       return false;
     const { deviceId } = data.principal;
-    if (
-      phoneLineControl.deviceRole(deviceId) === "full_line" ||
-      !ledger
-        .androidDevices()
-        .some((device) => device.deviceId === deviceId && device.status === "active")
-    )
-      return false;
+    if (!isOwnersDevice(deviceId)) return false;
     try {
       ledger.assertSessionAuthorized(data.sessionId, deviceId);
     } catch {
@@ -8110,19 +8166,26 @@ export function createControlService(options: ControlServiceOptions = {}) {
     return data.callDevice?.kind === "ipad" ? "ipad" : "whatsapp";
   }
 
+  /** Whether the inbox is open to this connection, of a phone or of the desktop app. */
+  function readsInbox(data: SocketData): boolean {
+    const { sessionId } = data;
+    const connection = sessionId ? ledger.currentSessionConnection(sessionId) : undefined;
+    const isDesktopApp =
+      data.principal.kind === "admin" &&
+      data.owner === "desktop" &&
+      !!sessionId &&
+      data.sessionChannel !== "phone_call" &&
+      isEligibleOwnerChatSession(sessionId) &&
+      connection?.owner === "desktop" &&
+      connection.connectionEpoch === data.epoch;
+    return isDesktopApp || !!inboxAccess(data);
+  }
+
   const stopInboxChanges = ledger.phoneErrands.onInboxChange(() => {
+    conversationFeed?.inboxMoved();
     for (const [socket, data] of clients) {
       try {
-        const desktop =
-          data.principal.kind === "admin" &&
-          data.owner === "desktop" &&
-          data.sessionId &&
-          data.sessionChannel !== "phone_call" &&
-          isEligibleOwnerChatSession(data.sessionId) &&
-          ledger.currentSessionConnection(data.sessionId)?.owner === "desktop" &&
-          ledger.currentSessionConnection(data.sessionId)?.connectionEpoch === data.epoch;
-        if (desktop || inboxAccess(data))
-          socket.send(JSON.stringify({ type: "phone_inbox.changed" }));
+        if (readsInbox(data)) socket.send(JSON.stringify({ type: "phone_inbox.changed" }));
       } catch {
         /* The next connection reads the current snapshot. */
       }

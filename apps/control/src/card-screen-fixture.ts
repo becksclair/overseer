@@ -20,12 +20,16 @@ export function cardScreen(
 ) {
   const received = <T extends { type: string }>(type: T["type"]) =>
     socket.messages.filter((message) => message.type === type) as unknown as T[];
-  /** What it shows of the other parts. */
-  const shown = (): Snapshot => {
+  /** The frames of the last snapshot, which all but the last one say go on. */
+  const lastParts = () => {
     const frames = received<{ type: "conversation.cards" } & Snapshot>("conversation.cards");
     const last = frames.findLastIndex(({ more }) => !more);
     const first = frames.slice(0, last).findLastIndex(({ more }) => !more) + 1;
-    const parts = frames.slice(first, last + 1);
+    return frames.slice(first, last + 1);
+  };
+  /** What it shows of the other parts. */
+  const shown = (): Snapshot => {
+    const parts = lastParts();
     return {
       open: parts.flatMap(({ open }) => open),
       withheld: parts.flatMap(({ withheld }) => withheld),
@@ -42,6 +46,8 @@ export function cardScreen(
   return {
     sessionId,
     shown,
+    /** The questions of coding jobs that it can answer in the inbox. */
+    inInbox: () => lastParts().flatMap(({ inbox = [] }) => inbox),
     received,
     respond,
     approval: (card: ConversationCard, decision: "approve" | "deny" = "approve") =>
