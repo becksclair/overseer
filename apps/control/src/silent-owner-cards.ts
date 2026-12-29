@@ -77,7 +77,7 @@ import { sceneHostTool } from "./voice-scenes.ts";
  * These only read, so one that breaks off has done nothing. A secret goes to the same model as in any
  * request.
  */
-const ONLY_READ: ReadonlySet<string> = new Set([
+export const ONLY_READ: ReadonlySet<string> = new Set([
   OP_LIST_ITEMS_TOOL_NAME,
   OP_RESOLVE_SECRET_TOOL_NAME,
   PUBLIC_WEB_SEARCH_TOOL_NAME,
