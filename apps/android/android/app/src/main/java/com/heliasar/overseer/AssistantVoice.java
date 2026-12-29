@@ -342,13 +342,13 @@ final class AssistantVoice {
     }
 
     void reportSpeech(OwnerSpeech event) {
-        if (current == this && live != null && focused)
-            control.send(OwnerSpeechCapture.frame(live.sessionId(), live.epoch(), event));
+        if (current == this && controlBinding != null && control.acceptsSpeech())
+            control.send(OwnerSpeechCapture.frame(controlBinding.sessionId(), controlBinding.epoch(), event));
     }
 
     private boolean applyAudioFocus() {
         try {
-            peer.focus(focused);
+            peer.focus(focused, devices);
             return true;
         } catch (RuntimeException | LinkageError unavailable) {
             finish("Android could not enable assistant call audio.");

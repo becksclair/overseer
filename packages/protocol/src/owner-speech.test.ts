@@ -10,9 +10,14 @@ test("owner speech carries only a fenced edge or capture observation and its tim
     atMs: 1200,
     detectedAtMs: 1500,
   } as const;
-  for (const phase of ["start", "end", "quiet", "speaking"] as const)
+  for (const phase of ["start", "end", "quiet", "speaking", "stopped"] as const)
     expect(ownerSpeechSchema.parse({ ...edge, phase })).toEqual({ ...edge, phase });
+  for (const route of ["earpiece", "loudspeaker", "wired", "bluetooth", "unknown"] as const)
+    expect(ownerSpeechSchema.parse({ ...edge, route }).route).toBe(route);
   for (const change of [
+    { route: "personal headset name" },
+    { route: 17 },
+    { echoCancellation: "device name" },
     { sessionId: "" },
     { connectionEpoch: 0 },
     { phase: "maybe" },

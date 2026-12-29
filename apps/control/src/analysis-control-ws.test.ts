@@ -308,17 +308,27 @@ test("owner speech requires the current control owner, including on phone calls"
     closers.push(async () => {
       socket.close();
     });
-    const ready = Promise.withResolvers<number>();
+    const ready = Promise.withResolvers<{ connectionEpoch: number; ownerSpeech?: number }>();
+    const ownerSpeech = sessionId === "mismatch" ? undefined : 1;
     socket.addEventListener("message", ({ data }) => {
       const msg = JSON.parse(String(data));
-      if (msg.type === "session") ready.resolve(msg.connectionEpoch);
+      if (msg.type === "session") ready.resolve(msg);
       if (msg.type === "error") ready.reject(new Error("session rejected"));
     });
     await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
     socket.send(
-      JSON.stringify({ type: "start", sessionId, provider: "openai", owner, sessionChannel }),
+      JSON.stringify({
+        type: "start",
+        sessionId,
+        provider: "openai",
+        owner,
+        sessionChannel,
+        ownerSpeech,
+      }),
     );
-    const connectionEpoch = await ready.promise;
+    const ack = await ready.promise;
+    expect(ack.ownerSpeech).toBe(ownerSpeech);
+    const { connectionEpoch } = ack;
     const frame = {
       type: "client.owner-speech",
       sessionId,

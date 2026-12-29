@@ -1,124 +1,186 @@
 # Checking speech reports
 
-These observations are for [local diagnostics](../diagnostics-log.md) only. They do
-not determine when to speak, interrupt a call, authorize a caller or identify a
-speaker. On the phone line the observed voice is the caller's.
+These [local diagnostics](../diagnostics-log.md) do not drive call behavior or
+identify a speaker. On a phone line the observed voice is the caller's. The
+client advertises `ownerSpeech: 1` on start or resume and sends observations
+only if the daemon echoes it in the session frame. Older peers send no reports.
 
-`client.owner-speech` goes over the current control connection. The capture device
-reports `start` and `end`, plus `speaking` or `quiet` after a second without an
-edge. Only incoming audio frames drive these updates. `atMs` estimates the start
-of the first or the end of the last voiced frame. `detectedAtMs` is when the
-detector had enough audio to decide. Both use the device's Unix clock. For the
-bridge, frame arrival is the available clock, so the estimate includes transport
-to the bridge. The desktop uses the audio clock and still sends its original
-Computer Use edges independently.
+Each `client.owner-speech` reports a `start` or `end`, or a `speaking` or
+`quiet` snapshot after one second without an edge. Only incoming frames drive
+snapshots. The client estimates the first or last voiced frame (`atMs`) and
+the detector decision (`detectedAtMs`) in Unix milliseconds. The bridge uses
+frame arrival, which includes transport to the bridge. Desktop uses the audio
+clock and sends its Computer Use edges independently.
 
-The gateway logs edges, first contact and recovery as `owner.speech`. It counts
-routine updates without logging each one. The `owner.speech.summary` at teardown
-gives counts, last observation, age on the gateway clock and status. A call with
-no report is `missing`, including calls with older apps. After three seconds
-without a report it is `stale`. The next report counts a gap and restores
-`current`. The two machines' clocks need not agree. An edge can be lost during
-reconnection, so counts need not balance.
+The gateway logs edges, first contact, recovery and route or canceller changes
+as `owner.speech`. Routine updates count without individual log lines.
+The `owner.speech.summary` at teardown includes totals and Android counts by
+route. Android reports the active communication device class on the next
+processed frame, even when the proximity sensor switches between the two
+phone outputs. No product name or device ID is included. `echoCancellation`
+is the effective implementation reported by WebRTC. Values include `platform`
+(the phone's own), `software`, `software_and_platform`, `disabled` and `unknown`.
+
+- With no reports the status is `missing`. After three seconds without an
+  expected update it is `stale`. The next update counts a gap and restores
+  `current`. Liveness uses gateway receipt times, independent of clock skew.
+- Android mute, focus loss and observer failures emit `stopped`. This closes
+  an open start (`stoppedSpeaking`) and suspends the expectation of updates.
+  It is distinct from a measured speech end. A reconnect or handoff may lose
+  an edge, so counts need not balance.
 
 ## Quick physical phone check
 
-Use a test call with local diagnostics enabled. Filter the current log without
+Use a test call with diagnostics enabled. Filter the current log without
 printing any conversation.
 
 ```sh
 tail -f "$log" | jq --unbuffered 'select(.type == "owner.speech" or .type == "owner.speech.summary") |
-  {type, phase, atMs, detectedAtMs, previous, status, starts, ends, reports, gaps, ageMs}'
+  {type, phase, atMs, detectedAtMs, previous, status, starts, ends, reports, gaps, ageMs,
+   route, previousRoute, echoCancellation, routes}'
 ```
 
-1. On loudspeaker, ask for a long answer. Stay quiet for ten seconds, then
-   repeat at high volume. Count any starts while only the loudspeaker plays.
-2. Say a short English phrase and a quiet Spanish one with two seconds between
-   them. Try “wait” and “espera” during playback. For each, look for a start
-   and an end. Note missing, split or early edges and the decision delay
-   (`detectedAtMs - atMs`). Check both ends of the call still sound normal.
-3. Repeat on the earpiece and a headset, switching routes during the call.
-   Background the app for one of the runs. Finish with five seconds of quiet,
-   then hang up. Expect a current summary and no unexplained gaps. Note the
-   route and volume for each failure.
-4. In a separate test, suspend microphone capture for over three seconds and
-   resume. Check for recovery from stale when frames return. Compare with an
-   older app, which should finish with zero reports and missing status.
+1. On loudspeaker, ask for a long answer. Stay quiet for ten seconds and
+   repeat at high volume. Count starts from playback alone.
+2. Say an English phrase and a quiet Spanish one with two seconds between
+   them. Try “wait” and “espera” during playback. Keep talking after it stops.
+   Check the edges and whether both ends of the call sound normal.
+3. Bring the phone to your ear and away. Connect a wired headset, then a
+   Bluetooth one. Repeat on each available route. Verify actual route changes
+   and the effective echo canceller, including after switching back.
+4. Mute mid-phrase for five seconds and resume. Repeat with a temporary focus
+   loss. Look for `stopped`, a fresh observation and no gap. Try backgrounding
+   the app and hanging up after five seconds of quiet. Check route counts.
+   A separate run with an older daemon should yield no errors and no reports.
 
-Only real hardware can establish routing delays, acoustic coupling, device
-echo cancellation, capture timestamps, recording quality and battery drain.
-For power, compare equal-duration calls with the same route, volume, screen
-state and signal on both builds, measuring process CPU and battery current.
+### Physical acceptance
 
-## Offline Android replay
+The quick check cannot clear a route. Use the summaries to identify routes
+actually used. Test each separately, including wired and Bluetooth separately.
+Keep an unavailable or unknown route unverified.
 
-The observer uses the existing WebRTC audio device callbacks. The microphone
-tap precedes software echo cancellation. A rolling 300 ms spectrum of actual
-playout estimates leakage, with separate gains below and above 400 Hz. A
-different voice can still register while playout is active. The detector
-requires six net active 10 ms frames and confirms an end after 500 ms of
-quiet. It does not modify samples or enable another recorder.
+1. With independent timing labels on the capture clock, collect **at least
+   60 utterances in English and Spanish combined while the assistant is silent**
+   including quiet and short phrases, and **at least 60 more entirely during
+   playback**. Include both languages in each set. Also measure playback alone
+   and cases where the owner continues for at least 500 ms after playback stops.
+   Keep route and volume fixed per run. Check the log for missing reports,
+   gaps, stops and route changes before scoring. Repeat affected trials.
+2. Score each route against the limits below. Then replay result delivery with
+   the measured phone rates. At most 10% of results may land on the owner's
+   speech on any route. Until the used routes pass on hardware, keep the
+   feature flag off. A failing route needs the word-based fallback in the
+   future delivery path. Run two of the eight final scenes on a physical
+   loudspeaker.
+3. Only hardware can establish acoustic coupling, device cancellation, actual
+   timestamp offsets and energy cost. Compare CPU and battery current on
+   equal-duration calls with the same route, volume, screen and signal.
 
-Use Java 21 and 48 kHz mono signed little-endian PCM16 files starting at the
-same instant. Omit the playout argument for a quiet room. Include at least
-half a second of trailing silence. The output has relative milliseconds.
+## Replay and scoring
+
+The observer reads 10 ms mono frames after WebRTC audio processing. It uses
+an adaptive RMS threshold, six net active frames for onset and 500 ms of
+quiet for an end. It measures durations on a monotonic clock and converts
+to Unix time when reporting. The capture timestamp comes from AudioRecord
+when available. No extra recorder, playout copy, timer or wake lock is needed.
+
+Use Java 21 and 48 kHz mono signed little-endian PCM16 **after** cancellation.
+Include at least half a second of trailing silence. The Java replay emits
+relative milliseconds. Supply independent labels in the same time base.
 
 ```sh
 classes=$(mktemp -d)
 src=apps/android/android/app/src/main/java/com/heliasar/overseer
 javac -d "$classes" "$src/OwnerSpeech.java" "$src/OwnerSpeechDetector.java" scripts/ReplayOwnerSpeech.java
-java -cp "$classes" com.heliasar.overseer.ReplayOwnerSpeech mic.pcm playout.pcm
+java -cp "$classes" com.heliasar.overseer.ReplayOwnerSpeech processed.pcm > observations.csv
+bun scripts/score-owner-speech.ts route.json observations.csv
 ```
 
-### Development measurements
+For a single uninterrupted physical session, use its own Unix timestamps in
+the labels and export only the observation fields from the diagnostics log.
 
-We used these recordings to tune the detector. No private
-audio or transcripts are included. For each labeled clip, match the first
-start frame overlapping the clip and the end of its last detected segment.
-Count all extra starts as false, including splits at pauses inside the clip.
-Timing columns are signed median milliseconds relative to clip boundaries
-among matches. Negative means early. Clip boundaries include some quiet.
-Decision times exclude network and control scheduling.
+```sh
+{ echo phase,atMs,detectedAtMs
+  jq -r --arg session "$session" 'select(.session == $session and .type == "owner.speech") |
+    [.phase, .atMs, .detectedAtMs] | join(",")' "$log"
+} > observations.csv
+```
 
-| Recording                                       | Clips | Misses | False starts | Start / end reported | Start / end decided |
-| ----------------------------------------------- | ----: | -----: | -----------: | -------------------: | ------------------: |
-| English, −30 dBFS                               |    25 |      0 |            6 |            +18 / −82 |          +78 / +418 |
-| English, −42 dBFS                               |    25 |      0 |            7 |            +43 / −86 |         +103 / +414 |
-| Spanish, −30 dBFS                               |    23 |      0 |            2 |            +10 / −34 |          +70 / +466 |
-| Spanish, −42 dBFS                               |    23 |      0 |            2 |            +22 / −36 |          +82 / +464 |
-| Music, 60 s                                     |     0 |      — |            1 |                    — |                   — |
-| Television, 60 s                                |     0 |      — |           10 |                    — |                   — |
-| Assistant alone, simulated phone speaker, 699 s |     0 |      — |            0 |                    — |                   — |
-| Assistant alone, Chromium output, 66 s          |     0 |      — |            0 |                    — |                   — |
-| Simulated phone, equal levels                   |    18 |      8 |            1 |          +208 / −972 |         +268 / −472 |
-| Simulated phone, echo 10 dB louder              |    18 |     12 |            0 |         +1181 / −495 |          +1241 / +5 |
-| Raw mix, echo 10 dB quieter                     |    18 |      4 |            1 |         +160 / −1109 |         +220 / −609 |
-| Raw mix, equal levels                           |    18 |      9 |            1 |          +227 / −791 |         +287 / −291 |
-| Raw mix, echo 10 dB louder                      |    18 |     13 |            0 |         +1174 / −591 |         +1234 / −91 |
-| Chromium, echo 10 dB quieter                    |    18 |      3 |            2 |          +137 / −791 |         +197 / −291 |
-| Chromium, equal levels                          |    18 |      9 |            2 |         +227 / −1163 |         +287 / −663 |
-| Chromium, echo 10 dB louder                     |    18 |     14 |            1 |         +1196 / −651 |        +1256 / −151 |
+The label file lists ordered utterances and playout intervals in milliseconds.
+Only add `results` with `onOwner` and `total` from the separate delivery replay.
 
-The isolated clips came from recorded simulated callers, normalized by active
-sample RMS with one second between clips. Background tests used a local
-instrumental recording and [Apollo 8 television audio](https://commons.wikimedia.org/wiki/File:Apollo_8_Live_from_the_Moon.ogg)
-at −36 dBFS without a playout reference. They occupied 11.65 s and 32.61 s
-of detector time respectively. A television can sound exactly like a caller.
+```json
+{
+  "route": "earpiece",
+  "utterances": [
+    { "startMs": 1000, "endMs": 2600, "language": "en" },
+    { "startMs": 5000, "endMs": 6400, "language": "es" }
+  ],
+  "playout": [[4000, 8000]]
+}
+```
 
-The overlapping runs reuse nine clips per language. The small speaker simulation
-high-passed recorded playout at 450 Hz, applied soft clipping and a decaying
-room response with 30, 90 or 160 ms delay. Mixed runs used 90 ms. The raw mixes
-simulate a laptop room before software echo cancellation. Chromium
-recordings are a separate stress test after browser audio processing, aligned
-to the original microphone mix by cross-correlation. The Chromium echo-only portions
-use the first 11 seconds per run. Loud overlap can erase nearly the whole
-utterance or cause a very early end. These results do not establish that it
-is safe to use the reports for turn taking.
+Count a miss if no start frame overlaps the utterance with a decision by its
+end. Start lateness uses the first decision. End earliness uses the last
+segment's reported sound time. Extra starts within a clip count separately,
+including splits at pauses. The checks use nonnegative errors and nearest-rank
+percentiles. Recovery is zero if speech was already detected when playback
+stopped. A missing recovery fails the check. Playback-alone rates exclude all
+labeled owner speech. Timing excludes network and control scheduling.
 
-On a Linux host running Java 21, the median per-file thread CPU mean was
-about 15 µs per 10 ms capture/playout pair (0.15% of one core), including
-buffer copies in the replay loop. This excludes Android scheduling, network
-and runtime costs. Enabling the playback callback adds about 96 kB/s of temporary copies at
-48 kHz mono. The detector reuses scratch arrays and keeps 30 × 20 band
-levels. Reports add roughly one small control frame per second plus edges.
-No extra capture thread, polling timer or wake lock is needed.
+## Development evidence
+
+**No physical route has passed yet.** The offline runs use recorded simulated
+callers and the desktop WebRTC audio processor with echo cancellation, noise
+suppression and gain control. They reuse 25 English and 23 Spanish clips,
+repeating some at a second level to make 30 per language per condition.
+Each run includes 60 isolated, 60 fully overlapping and 24 recovery trials.
+The 253 seconds of playback alone include intervals between utterances.
+Clip boundaries include some quiet. These are development measurements.
+
+| Measurement                      | Limit                           |  Earpiece |     Wired | Bluetooth |   Loudspeaker |
+| -------------------------------- | ------------------------------- | --------: | --------: | --------: | ------------: |
+| Alone missed                     | ≤2/60                           |      0/60 |      0/60 |      0/60 |          0/60 |
+| Alone start late, ms p50 / p90   | ≤200 / 400                      |  90 / 110 |  90 / 110 |  90 / 110 |      90 / 110 |
+| Alone end early, ms p50 / p90    | p90 ≤300                        |   33 / 89 |   33 / 89 |   33 / 89 |       33 / 89 |
+| All ends early, ms p50 / p90     | p90 ≤300                        |  36 / 129 |  33 / 105 |  36 / 115 |  **44 / 394** |
+| Playback alone, false starts/min | ≤1, loudspeaker ≤3              |         0 |         0 |         0 |          0.24 |
+| Overlap missed                   | ≤25%, loudspeaker measured only |      0/60 |      0/60 |      0/60 |          3/60 |
+| Recovery, ms p50 / p90 / max     | all ≤500                        | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 240 / 270 |
+| Extra starts inside clips        | counted                         |        24 |        23 |        23 |            37 |
+| Results over owner               | ≤10%                            |   pending |   pending |   pending |       pending |
+
+The route names represent **simulated leakage levels**. The same recordings
+play at −30 or −42 dBFS with a noise floor of −68 dBFS. The simulated echo
+has a 450 Hz high-pass filter, soft clipping, a decaying room response and
+90 ms delay. Echo levels are −50 dBFS for earpiece, none for wired, −60 dBFS
+for Bluetooth and −30 dBFS for loudspeaker. These assumptions do not predict
+an individual phone's behavior. Loudspeaker end timing exceeds the limit.
+
+Additional recordings below use signed p50 / p90 milliseconds relative to
+clip boundaries. Negative means early. The music was an instrumental track
+and the [television audio](https://commons.wikimedia.org/wiki/File:Apollo_8_Live_from_the_Moon.ogg)
+was a broadcast, both at −36 dBFS. Other voices can trigger this detector.
+
+| Recording                                  | Missed | Extra or false starts | Start decision | End sound |
+| ------------------------------------------ | -----: | --------------------: | -------------: | --------: |
+| English, −30 dBFS                          |   0/25 |                     6 |       93 / 103 | −47 / −27 |
+| English, −42 dBFS                          |   0/25 |                     6 |       93 / 103 | −47 / −27 |
+| Spanish, −30 dBFS                          |   0/23 |                     2 |        87 / 91 |  −20 / −4 |
+| Spanish, −42 dBFS                          |   0/23 |                     2 |        87 / 92 |  −20 / −4 |
+| Music, 60 s                                |      — |                     3 |              — |         — |
+| Television, 60 s                           |      — |                    16 |              — |         — |
+| Two cold starts with loud echo alone, 22 s |      — |                     2 |              — |         — |
+
+The cold starts produced 2.66 seconds of false speech while cancellation
+settled. Short calls can therefore fare worse than the continuous run.
+
+The Java 21 host replay used 2.1–3.2 µs of thread CPU per 10 ms frame
+(0.02–0.032% of one core), including conversion to float. This excludes the
+existing audio processor, Android callback overhead, scheduling and network.
+The native hook supplies a direct buffer. The observer retains no samples.
+
+The opt-in `OwnerSpeechCaptureTest` runs two consecutive local calls on a
+disposable Android 16 emulator with `-e speechLoopback 1`. It injects a tone
+before processing, observes a start with software cancellation, mutes,
+resumes and observes another start on each call. There is no remote service.

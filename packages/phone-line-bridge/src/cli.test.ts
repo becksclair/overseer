@@ -488,6 +488,7 @@ describe("runPhoneLineBridgeCli", () => {
                 type: "session",
                 sessionId: parsed.sessionId,
                 connectionEpoch: startedSessionIds.length,
+                ...(startedSessionIds.length === 1 && { ownerSpeech: 1 }),
               }),
             );
           }
@@ -526,7 +527,8 @@ describe("runPhoneLineBridgeCli", () => {
       atMs: 480,
       detectedAtMs: 500,
     } as const;
-    first.reportSpeech(report);
+    expect(second.reportSpeech).toBeUndefined(); // Older daemon did not opt in.
+    first.reportSpeech!(report);
     await until(() => reports.length > 0, "speech report on the allocated socket");
     expect(reports).toEqual([report]);
     first.release();

@@ -487,6 +487,89 @@ test("owner reports only log timing, including a stalled capture loop and its re
   ]);
 });
 
+test("a route switch during silence is logged once and counts stay separate", async () => {
+  const events: unknown[] = [];
+  const live = harness({
+    onDiagnostic(event) {
+      if (String(event.type).startsWith("owner.speech")) events.push(event);
+    },
+  });
+  await live.start();
+  const report = {
+    type: "client.owner-speech",
+    sessionId: "voice-1",
+    connectionEpoch: 1,
+    phase: "quiet",
+    atMs: 100,
+    detectedAtMs: 100,
+  } as const;
+  live.gateway.ownerSpeech({ ...report, route: "earpiece" }, "live_1");
+  live.gateway.ownerSpeech(
+    { ...report, route: "loudspeaker", atMs: 120, detectedAtMs: 120 },
+    "live_1",
+  );
+  live.gateway.ownerSpeech(
+    { ...report, route: "loudspeaker", atMs: 1120, detectedAtMs: 1120 },
+    "live_1",
+  );
+  live.gateway.ownerSpeech(
+    { ...report, route: "loudspeaker", phase: "start", atMs: 1200, detectedAtMs: 1260 },
+    "live_1",
+  );
+  live.gateway.closeCall("voice-1");
+  expect(events).toMatchObject([
+    { route: "earpiece", phase: "quiet" },
+    { route: "loudspeaker", previousRoute: "earpiece", atMs: 120 },
+    { route: "loudspeaker", phase: "start" },
+    {
+      type: "owner.speech.summary",
+      reports: 4,
+      lastRoute: "loudspeaker",
+      routes: {
+        earpiece: { reports: 1, starts: 0, ends: 0 },
+        loudspeaker: { reports: 3, starts: 1, ends: 0 },
+      },
+    },
+  ]);
+});
+
+test("stopping capture closes an open start without a spurious reporting gap", async () => {
+  const events: unknown[] = [];
+  const live = harness({
+    onDiagnostic(event) {
+      if (String(event.type).startsWith("owner.speech")) events.push(event);
+    },
+  });
+  await live.start();
+  const report = {
+    type: "client.owner-speech",
+    sessionId: "voice-1",
+    connectionEpoch: 1,
+    route: "wired",
+    echoCancellation: "platform",
+    atMs: 100,
+    detectedAtMs: 100,
+  } as const;
+  live.gateway.ownerSpeech({ ...report, phase: "start" }, "live_1");
+  live.gateway.ownerSpeech({ ...report, phase: "stopped" }, "live_1");
+  jest.advanceTimersByTime(5000);
+  live.gateway.ownerSpeech({ ...report, phase: "quiet" }, "live_1");
+  live.gateway.ownerSpeech({ ...report, phase: "stopped" }, "live_1");
+  jest.advanceTimersByTime(5000);
+  live.gateway.closeCall("voice-1");
+  expect(events).toMatchObject([
+    { phase: "start", echoCancellation: "platform" },
+    { phase: "stopped", stoppedSpeaking: true, ends: 1 },
+    { phase: "quiet", previous: "stopped" },
+    { phase: "stopped", ends: 1 },
+    {
+      status: "stopped",
+      gaps: 0,
+      routes: { wired: { starts: 1, ends: 1, echoCancellation: "platform" } },
+    },
+  ]);
+});
+
 test("a call without an owner detector is distinguishable from silence", async () => {
   const summaries: unknown[] = [];
   const live = harness({

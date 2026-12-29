@@ -162,6 +162,7 @@ type ControlSocketRecord = {
   pending: Map<string, PendingControlCommand>;
   identity?: Pick<OwningClientSession, "sessionId" | "connectionEpoch">;
   openaiDataChannelId?: number;
+  ownerSpeech?: boolean;
 };
 
 type ControlHttpResult =
@@ -1973,6 +1974,7 @@ ipcMain.handle("control-connect", async (event, request) => {
         connectionEpoch: message.connectionEpoch,
       };
       record.openaiDataChannelId = message.openaiDataChannelId;
+      record.ownerSpeech = message.ownerSpeech === 1;
       void cameraByWindow.get(event.sender.id)?.reconcile();
       bubbleByWindow.get(event.sender.id)?.setCompact(false);
     }
@@ -2059,6 +2061,7 @@ ipcMain.handle("control-connect", async (event, request) => {
       socket.send(
         JSON.stringify({
           ...bootstrapFrame(bootstrap),
+          ownerSpeech: 1,
           callDevice: device,
           ...selftestPhoneCallMetadata(),
           ...(isSupportedDesktop
@@ -2126,6 +2129,7 @@ ipcMain.handle("control-send", (event, message) => {
     return sendControlFrame(record.socket, validated.payload);
   }
   if (message?.type === "client.owner-speech") {
+    if (!record.ownerSpeech) return { sent: false };
     const parsed = ownerSpeechSchema.safeParse(message);
     if (
       !parsed.success ||

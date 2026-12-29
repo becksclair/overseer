@@ -17,6 +17,7 @@ import livekit.org.webrtc.DataChannel;
 import livekit.org.webrtc.DefaultVideoDecoderFactory;
 import livekit.org.webrtc.DefaultVideoEncoderFactory;
 import livekit.org.webrtc.EglBase;
+import livekit.org.webrtc.ExternalAudioProcessingFactory;
 import livekit.org.webrtc.IceCandidate;
 import livekit.org.webrtc.MediaConstraints;
 import livekit.org.webrtc.MediaStream;
@@ -59,6 +60,7 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
     private JavaAudioDeviceModule devices;
     private EglBase eglBase;
     private PeerConnectionFactory factory;
+    private ExternalAudioProcessingFactory processing;
     protected PeerConnection peer;
     protected AudioSource source;
     protected AudioTrack microphone;
@@ -88,6 +90,50 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
         initialized = true;
     }
 
+    // WebRTC 150 exposes one process-wide APM. Its destroy() clears an initialized callback
+    // through a null pointer. Keep one factory for the process and unlink the peer after disposal.
+    private static ExternalAudioProcessingFactory sharedProcessing;
+    private static boolean observing;
+    private static final ExternalAudioProcessingFactory.AudioProcessing IDLE =
+        new ExternalAudioProcessingFactory.AudioProcessing() {
+            @Override public void initialize(int rate, int channels) {}
+            @Override public void reset(int rate) {}
+            @Override public void process(int bands, int frames, ByteBuffer buffer) {}
+        };
+
+    protected final boolean observeCapture(ExternalAudioProcessingFactory.AudioProcessing observer) {
+        synchronized (OpenAiRtcPeer.class) {
+            if (observing) return false;
+            try {
+                if (sharedProcessing == null) sharedProcessing = new ExternalAudioProcessingFactory();
+                sharedProcessing.setCapturePostProcessing(observer);
+                processing = sharedProcessing;
+                observing = true;
+                return true;
+            } catch (RuntimeException | LinkageError unavailable) {
+                return false;
+            }
+        }
+    }
+
+    private void releaseProcessing() {
+        synchronized (OpenAiRtcPeer.class) {
+            if (processing == null) return;
+            processing.setCapturePostProcessing(IDLE);
+            observing = false;
+            processing = null;
+        }
+    }
+
+    protected final String echoCancellation() {
+        if (factory == null || processing == null) return "unknown";
+        try {
+            return factory.getAudioProcessingState().echoCancellation.effective.name().toLowerCase(java.util.Locale.ROOT);
+        } catch (RuntimeException | LinkageError unavailable) {
+            return "unknown";
+        }
+    }
+
     /** Takes ownership of the supplied ADM, including on partial setup failure. Strictly audio-only. */
     protected final void open(JavaAudioDeviceModule audio, boolean sendOnly, boolean input, boolean output,
                               Consumer<String> offered) {
@@ -109,6 +155,7 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
         PeerConnectionFactory.Builder builder = PeerConnectionFactory.builder()
             .setFieldTrials(TRIALS)
             .setAudioDeviceModule(devices);
+        if (processing != null) builder.setAudioProcessingFactory(processing);
         if (enableVideo) {
             eglBase = EglBase.create();
             builder
@@ -526,6 +573,7 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
             videoSource = null;
         }
         if (factory != null) factory.dispose();
+        releaseProcessing();
         if (devices != null) devices.release();
         if (eglBase != null) {
             eglBase.release();

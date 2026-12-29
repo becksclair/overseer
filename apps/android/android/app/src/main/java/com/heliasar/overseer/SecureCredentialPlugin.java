@@ -2143,7 +2143,7 @@ public class SecureCredentialPlugin extends Plugin {
         if (plugin == null) return;
         synchronized (plugin) {
             ControlResume session = plugin.resume;
-            if (session == null || plugin.controlSocket == null ||
+            if (session == null || !session.ownerSpeech || plugin.controlSocket == null ||
                     !plugin.ownsMedia(session.sessionId, session.epoch, callId)) return;
             plugin.controlSocket.send(OwnerSpeechCapture.frame(session.sessionId, session.epoch, event).toString());
         }

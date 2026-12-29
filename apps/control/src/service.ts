@@ -6612,6 +6612,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 type: "session",
                 sessionId: init.sessionId,
                 connectionEpoch: epoch,
+                // Older clients strictly validate this frame. Only acknowledge advertised capabilities.
+                ...(value.ownerSpeech === 1 && { ownerSpeech: 1 }),
                 ...(data.callCalendar && {
                   callCalendar: 1,
                   // Only then does the device send the owner's answers and what they declined.

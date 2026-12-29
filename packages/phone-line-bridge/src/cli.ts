@@ -256,7 +256,7 @@ export function createOverseerControlSessionAllocator(options: {
     sessionId: string;
     connectionEpoch: number;
     release: () => void;
-    reportSpeech: (report: OwnerSpeech) => void;
+    reportSpeech?: (report: OwnerSpeech) => void;
   }>;
   closeAll: () => void;
 } {
@@ -288,10 +288,8 @@ export function createOverseerControlSessionAllocator(options: {
         }
       };
 
-      const ack = await new Promise<{
-        sessionId: string;
-        connectionEpoch: number;
-      }>((resolve, reject) => {
+      type SessionAck = { sessionId: string; connectionEpoch: number; ownerSpeech: boolean };
+      const ack = await new Promise<SessionAck>((resolve, reject) => {
         let settled = false;
         const onMessage = (raw: WebSocketClient.RawData) => {
           try {
@@ -306,6 +304,7 @@ export function createOverseerControlSessionAllocator(options: {
               finish(undefined, {
                 sessionId,
                 connectionEpoch: data.connectionEpoch,
+                ownerSpeech: data.ownerSpeech === 1,
               });
               return;
             }
@@ -329,13 +328,7 @@ export function createOverseerControlSessionAllocator(options: {
         const onCloseBeforeAck = () => {
           finish(new Error("Overseer control WebSocket closed before session ack"));
         };
-        const finish = (
-          err?: Error,
-          result?: {
-            sessionId: string;
-            connectionEpoch: number;
-          },
-        ) => {
+        const finish = (err?: Error, result?: SessionAck) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
@@ -373,6 +366,7 @@ export function createOverseerControlSessionAllocator(options: {
               sessionId,
               provider: "openai",
               owner: "desktop",
+              ownerSpeech: 1,
               sessionChannel: "phone_call",
               ...(event.callerNumber !== undefined ? { callerNumber: event.callerNumber } : {}),
               ...(event.direction ? { callDirection: event.direction } : {}),
@@ -384,9 +378,11 @@ export function createOverseerControlSessionAllocator(options: {
       return {
         sessionId: ack.sessionId,
         connectionEpoch: ack.connectionEpoch,
-        reportSpeech(report) {
-          if (ws.readyState === WebSocketClient.OPEN) ws.send(JSON.stringify(report));
-        },
+        reportSpeech: ack.ownerSpeech
+          ? (report) => {
+              if (ws.readyState === WebSocketClient.OPEN) ws.send(JSON.stringify(report));
+            }
+          : undefined,
         release,
       };
     },
