@@ -5865,6 +5865,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     for (const id of new Set([...openAiConnections.keys(), ...creatingOpenAiCalls.keys()]))
       noteForCall(id, task, event);
   };
+  /** How a request of another lane or session stands, of which a call is only told the latest. */
+  const workNoteKey = (commandId: string) =>
+    `${ledger.isTyped(commandId) ? "typed" : "ended"}:${commandId}`;
   /** `event` is the one that accepted or ended the task. */
   const noteForCall = (voiceSessionId: string, task: ActiveTask, event: EventEnvelope): void => {
     const { sessionId, commandId } = task;
@@ -5930,7 +5933,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     options.openAiRealtime?.noteWatch?.({
       voiceSessionId,
       providerSessionId: connection.providerSessionId,
-      key: `${isTyped ? "typed" : "ended"}:${commandId}`,
+      key: workNoteKey(commandId),
       brief:
         ending ??
         prompts.typedBrief({
@@ -14092,7 +14095,43 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     options.workGraph?.markDirty(task.sessionId);
     service.cardsMoved(task.sessionId);
     askOnCall(task, question, prompt, true);
+    askOnAnsweringCall({ ...task, question }, prompt);
     drainSoon();
+  }
+
+  /**
+   * Asks it on the call of another session on which they answered what this work had asked before.
+   * That one owes them what comes of it, and they would hang up believing that it is seen to.
+   */
+  function askOnAnsweringCall(task: ActiveTask, question: string) {
+    const { sessionId, taskId: jobId, commandId } = task;
+    const owing = owingCall(jobId);
+    const connection = owing && openAiConnections.get(owing.callSession);
+    if (!owing?.canTell || !takesNews(connection)) return;
+    const { callSession } = owing;
+    const mayAsk = () =>
+      stillAsks(task) &&
+      isOwedHere(callSession, jobId) &&
+      canAnswerFrom(callSession, task, !!unlockedLine(callSession));
+    if (!mayAsk()) return;
+    const brief = controlPrompts(sessionLocale(callSession)).askedNext({
+      request: task.instruction,
+      question,
+    });
+    options.openAiRealtime?.noteWatch?.({
+      voiceSessionId: callSession,
+      providerSessionId: connection.providerSessionId,
+      key: workNoteKey(commandId),
+      brief,
+      toSay: () => (mayAsk() ? brief : undefined),
+      // It is no word of how something that they approved went.
+      outcomeKnownAt: undefined,
+      sources: lentSources(recordedSources(ledger.database, sessionId, jobId)),
+      restsOn: cardWork(task, callSession),
+      bare: true,
+      isMinor: true,
+      isCurrent: mayAsk,
+    });
   }
 
   /** Asks it on the call, also later if she may not speak of it now. */

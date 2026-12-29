@@ -18,6 +18,7 @@ useBrainDaemon();
 
 const PAINT = "Order the paint for the shed";
 const COLOUR = "Which colour is it to be?";
+const FINISH = "Is it to be matt or glossy?";
 const NEXT = "phone-line-next";
 const CALL_RECOVERY_MS = 60_000;
 const PICK_UP = {
@@ -566,6 +567,83 @@ test.each([
     await until(() => at.posts().length > 0, "the result in the chat");
     expect(at.told).toEqual([]);
     expect(at.posts()).toEqual([ORDERED]);
+  },
+);
+
+test.each(["the phone line", "their call in the app"])(
+  "what the work asks after an answer on %s is asked there once, and answered there",
+  async (where) => {
+    const at = await asked();
+    const isOfLine = where === "the phone line";
+    const on = isOfLine ? NEXT : "mac";
+    const next = isOfLine ? await at.ring() : await at.callOnMac();
+    const [before] = at.questionIds();
+    await next.asks("The dark green", [asks(FINISH)]);
+    await until(() => at.questionIds().some((id) => id !== before), "the next question");
+    expect(at.told).toEqual([{ on, words: expect.stringContaining(FINISH) }]);
+    expect(at.told[0]!.words).toContain(PAINT);
+    await next.asks("Matt", [{ says: "Green is ordered." }]);
+    await at.ended();
+    expect(at.waiting()).toBe(0);
+    expect(at.matched.at(-1)).toEqual([FINISH]);
+    expect(outcomes(at.ledger, on)).toEqual([]);
+    expect(at.told.slice(1)).toEqual([{ on, words: expect.stringContaining("Green is ordered.") }]);
+  },
+);
+
+test.each([
+  ["they have hung up", undefined],
+  ["somebody else has the line", { from: "+12025550177", unlock: false }],
+])("what the work asks once %s waits in the inbox, and no call is told", async (_, stranger) => {
+  const at = await asked();
+  const next = await at.ring();
+  const release = at.work.keepBusy();
+  await next.asks("The dark green", [asks(FINISH)]);
+  await next.hang();
+  if (stranger) await at.ring(stranger);
+  release();
+  await until(() => at.inbox().some(({ summary }) => summary === FINISH), "it in the inbox");
+  expect(at.waiting()).toBe(1);
+  expect(at.inbox()).toContainEqual({ title: PAINT, summary: FINISH, state: "unread" });
+  expect(at.told).toEqual([]);
+  // It is not lost: they can still answer it on a later call.
+  if (stranger) return;
+  const later = await at.ring({ sessionId: "phone-line-later" });
+  await later.asks("Matt", [{ says: "Green is ordered." }]);
+  await at.ended();
+  expect(at.waiting()).toBe(0);
+});
+
+test.each(["answered it elsewhere", "hung up"])(
+  "a question that she has not come to yet is not asked any more once they have %s",
+  async (what) => {
+    const at = await asked();
+    const next = await at.ring();
+    let toSay: (() => string | undefined) | undefined;
+    Object.assign(at.calls, {
+      noteWatch: (note: { toSay?: () => string | undefined }) => {
+        toSay ??= note.toSay;
+        return true;
+      },
+    });
+    await next.asks("The dark green", [asks(FINISH)]);
+    await until(() => toSay !== undefined, "the question for the call");
+    expect(toSay!()).toContain(FINISH);
+    if (what === "hung up") await next.hang();
+    else {
+      const [questionId] = at.questionIds();
+      at.work.follow([{ says: "Green is ordered." }]);
+      at.screen.elsewhere(
+        at.screen.respond(
+          await at.screen.sees(questionId),
+          "QuestionRespond",
+          { questionId, answers: [["Matt"]] },
+          "answer",
+        ),
+      );
+      await at.ended();
+    }
+    expect(toSay!()).toBeUndefined();
   },
 );
 

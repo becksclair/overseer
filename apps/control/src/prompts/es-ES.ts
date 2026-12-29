@@ -264,6 +264,12 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     };
     return withQuotedNames([change.plugin, namedOn(change)], ...waysToWrite(write));
   },
+  askedNext: ({ request, question }) =>
+    withQuotedNames(
+      ["", request],
+      (_, quoted) =>
+        `El trabajo de ${quoted} ha seguido con la respuesta que ha dado la usuaria en esta llamada. Ahora necesita saber otra cosa y no está terminado: espera a que ella responda. Lo que pregunta: ${question} Pregúntaselo, en tus propias palabras.`,
+    ),
   workDoneBrief: (done) =>
     withQuotedNames(["", nameOfDone(done)], (_, name) =>
       done.did === "refused"

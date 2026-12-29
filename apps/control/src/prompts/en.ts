@@ -104,6 +104,8 @@ export interface ControlPrompts {
     /** Its question was answered on this call, so she is to tell them. */
     isToTell?: boolean;
   }) => string;
+  /** What work that goes on with an answer from this call has to know from them next. */
+  readonly askedNext: (asked: { request: string; question: string }) => string;
   /**
    * What a request has verifiably done or was refused, although it goes on. She is not to speak
    * because of it.
@@ -664,6 +666,12 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       : "";
     return `${forHer}${what} ${became}${left}${isToTell ? " Unless they have heard it from you, it is of use to them now, in your own words." : ""}`;
   },
+  askedNext: ({ request, question }) =>
+    withQuotedNames(
+      ["", request],
+      (_, quoted) =>
+        `The work on ${quoted} went on with the answer that the owner gave on this call. It now needs to know something else from them, and is not finished: it waits until they answer. What it asks: ${question} Ask them, in your own words.`,
+    ),
   workDoneBrief: (done) =>
     withQuotedNames(["", nameOfDone(done)], (_, name) =>
       done.did === "refused"
