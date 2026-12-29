@@ -225,6 +225,7 @@ import {
   tellOwnerOfCaller,
   findingsOfCall,
   newestOwnerSession,
+  ownerLanguage,
   tellOwnerOfCallWork,
   toldSources,
 } from "./caller-messages.ts";
@@ -613,6 +614,7 @@ import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
 import {
   PhoneAuthThrottle,
   PhoneEnrolledDeviceUnlockCoordinator,
+  SECURITY_ALERT,
   SqlitePhoneAuthThrottleStore,
 } from "./phone-auth-throttle.ts";
 import {
@@ -4728,16 +4730,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   const phoneAuthThrottle = new PhoneAuthThrottle({
     store: new SqlitePhoneAuthThrottleStore(ledger.database, { ensureSchema: false }),
-    onSecurityAlert: ({ occurredAt, summary }) => {
+    onSecurityAlert: (alert) => {
+      const { occurredAt } = alert;
+      const text = SECURITY_ALERT[ownerLanguage(ledger)];
       const itemId = crypto.randomUUID();
       ledger.phoneErrands.upsertInboxItem({
         itemId,
         kind: "auth_alert",
         priority: "high",
         state: "unread",
-        title: "Phone verification warning",
-        summary,
-        lockScreenSummary: "Open Overseer to review a security alert.",
+        title: text.title,
+        summary: text.summary(alert),
+        lockScreenSummary: text.lockScreen,
         actions: [],
         deepLink: `overseer://phone-inbox/${itemId}`,
         createdAt: occurredAt,

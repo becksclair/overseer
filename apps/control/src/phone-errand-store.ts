@@ -638,6 +638,12 @@ export type CreateDecisionCardInput = {
   supersedePreviousForErrand?: boolean;
 };
 
+/** What a locked screen shows of a device that only its owner can put right. */
+const DEVICE_NEEDS_THEM: Record<VoiceLocale, string> = {
+  en: "A device needs your attention.",
+  "es-ES": "Un dispositivo necesita tu atención.",
+};
+
 /**
  * Durable SQLite store for SkyPhone errand state, attempts, atomic idempotent effects,
  * Phone Inbox summaries, and single-use owner decision cards.
@@ -1939,11 +1945,14 @@ export class PhoneErrandStore {
   }
 
   /** Puts what a device needs from the owner in the inbox once, or takes it out again. */
-  reportDeviceHealth({
-    key,
-    alert,
-    lockScreenSummary = "A device needs your attention.",
-  }: DeviceHealthReport & { lockScreenSummary?: string }): void {
+  reportDeviceHealth(
+    {
+      key,
+      alert,
+      lockScreenSummary,
+    }: DeviceHealthReport & { lockScreenSummary?: string | undefined },
+    locale: VoiceLocale = "en",
+  ): void {
     const dedupeKey = `device-health:${key}`;
     this.#runTx(() => {
       if (!alert) {
@@ -1964,7 +1973,7 @@ export class PhoneErrandStore {
         priority: "high",
         state: "unread",
         ...alert,
-        lockScreenSummary,
+        lockScreenSummary: lockScreenSummary ?? DEVICE_NEEDS_THEM[locale],
         actions: [],
         deepLink: `overseer://phone-inbox/${itemId}`,
         createdAt: now,

@@ -1533,6 +1533,9 @@ describe("Wave 1 phone end-to-end integration", () => {
   test("production gates share the failed-attempt budget across distinct incoming calls", async () => {
     const fixture = await createWave1Fixture({ phoneLinePersona: "kate-public" });
     try {
+      // The owner reads the alert in their language, not in that of the line.
+      const { revision, settings } = fixture.ledger.defaultSettings();
+      fixture.ledger.updateDefaultSettings(revision, { ...settings, persona_id: "marta" });
       await requireOwnerPassphrase(fixture);
       for (const [index, attempts] of [3, 2, 0, 0].entries()) {
         const sessionId = `wave1-rolling-${index}`;
@@ -1567,7 +1570,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       };
       const alerts = snapshot.items.filter((item) => item.kind === "auth_alert");
       expect(alerts).toHaveLength(1);
-      expect(alerts[0]?.lockScreenSummary).toBe("Open Overseer to review a security alert.");
+      expect(alerts[0]?.lockScreenSummary).toBe("Abre Overseer para ver un aviso de seguridad.");
       for (const sensitive of [
         OWNER_NUMBER,
         PASSPHRASE,

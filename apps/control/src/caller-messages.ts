@@ -11,6 +11,7 @@ import {
   type Sources,
   type VoiceLocale,
 } from "@overseer/protocol";
+import { personaLanguage } from "@overseer/personas";
 import { phoneHandoffDialogue } from "@overseer/provider-openai";
 import { callClock } from "./call-clock.ts";
 import { readCleared } from "./call-limits.ts";
@@ -402,6 +403,17 @@ export const newestOwnerSession = (database: Database): string | undefined =>
         `)
         .get()?.id
     : undefined;
+
+/**
+ * The language in which the owner reads what belongs to no conversation: that of the one they used
+ * last, or before the first one, of the voice that they chose for new ones.
+ */
+export function ownerLanguage(ledger: Ledger): VoiceLocale {
+  const chat = newestOwnerSession(ledger.database);
+  return chat
+    ? cardLanguage(ledger, chat)
+    : personaLanguage(ledger.personaPackage(ledger.defaultSettings().settings.persona_id));
+}
 
 /**
  * Tells the owner in the chat what a caller wanted, once. Returns whether they have it. Calls that

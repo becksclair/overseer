@@ -1,12 +1,41 @@
-import type { Database } from "bun:sqlite";
-import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS } from "@overseer/protocol";
-import type { PhoneErrandStore } from "./phone-errand-store.ts";
+import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS, type VoiceLocale } from "@overseer/protocol";
+import { ownerLanguage } from "./caller-messages.ts";
+import type { Ledger } from "./ledger.ts";
 import type { PhoneLineControlBridge } from "./phone-line-control.ts";
 
 /** An app update, a restart of the phone and a change of network take less. */
 export const STAYS_DOWN_MS = 5 * 60_000;
 const DOWN = "phone-line-down";
 const BACK = "phone-line-back";
+
+const TEXTS = {
+  en: {
+    [BACK]: {
+      title: "Phone line back",
+      summary: "The phone with your phone line can be reached again.",
+      lockScreen: "The phone line is back.",
+    },
+    [DOWN]: {
+      title: "Phone line down",
+      summary:
+        "The phone with your phone line cannot be reached, so your assistant can neither take nor place calls on it. Check that it is on and online, and open Overseer on it.",
+      lockScreen: undefined,
+    },
+  },
+  "es-ES": {
+    [BACK]: {
+      title: "La línea de teléfono vuelve a funcionar",
+      summary: "Ya se puede contactar otra vez con el móvil que tiene tu línea de teléfono.",
+      lockScreen: "La línea de teléfono vuelve a funcionar.",
+    },
+    [DOWN]: {
+      title: "La línea de teléfono no funciona",
+      summary:
+        "No se puede contactar con el móvil que tiene tu línea de teléfono, así que tu asistente no puede recibir ni hacer llamadas con él. Comprueba que está encendido y conectado a internet, y abre Overseer en él.",
+      lockScreen: undefined,
+    },
+  },
+} satisfies Record<VoiceLocale, unknown>;
 
 /** Tells the owner once that the phone line stays down, and once that it is back. */
 export class PhoneLineWatch {
@@ -15,13 +44,12 @@ export class PhoneLineWatch {
   readonly #stops: ReadonlyArray<() => void>;
 
   constructor(
-    private readonly database: Database,
+    private readonly ledger: Ledger,
     private readonly bridge: PhoneLineControlBridge,
-    private readonly store: PhoneErrandStore,
   ) {
     // What has to outlast a restart: whether the phone last had Overseer as its phone app, and
     // whether the owner knows that it is away.
-    database.exec(`
+    ledger.database.exec(`
       CREATE TABLE IF NOT EXISTS phone_line_phones (
         device_id TEXT PRIMARY KEY,
         has_dialer_role INTEGER NOT NULL CHECK (has_dialer_role IN (0, 1)),
@@ -44,7 +72,7 @@ export class PhoneLineWatch {
   /** The owner removed this phone. */
   forget(deviceId: string): void {
     if (deviceId === this.#line) this.#drop(deviceId);
-    this.database.query("DELETE FROM phone_line_phones WHERE device_id = ?").run(deviceId);
+    this.ledger.database.query("DELETE FROM phone_line_phones WHERE device_id = ?").run(deviceId);
   }
 
   #look() {
@@ -64,13 +92,8 @@ export class PhoneLineWatch {
     this.#stopWaiting();
     if (!isTold) return;
     this.#setTold(line, 0);
-    this.store.reportDeviceHealth({ key: DOWN, alert: null });
-    this.#say(
-      BACK,
-      "Phone line back",
-      "The phone with your phone line can be reached again.",
-      "The phone line is back.",
-    );
+    this.ledger.phoneErrands.reportDeviceHealth({ key: DOWN, alert: null });
+    this.#say(BACK);
   }
 
   #tell(line: string) {
@@ -78,19 +101,16 @@ export class PhoneLineWatch {
     // Only a phone with Overseer as its phone app stays connected and takes calls.
     if (!this.#phone(line)?.has_dialer_role) return;
     this.#setTold(line, 1);
-    this.store.reportDeviceHealth({ key: BACK, alert: null });
-    this.#say(
-      DOWN,
-      "Phone line down",
-      "The phone with your phone line cannot be reached, so your assistant can neither take nor place calls on it. Check that it is on and online, and open Overseer on it.",
-    );
+    this.ledger.phoneErrands.reportDeviceHealth({ key: BACK, alert: null });
+    this.#say(DOWN);
   }
 
   /** This phone is not the line any more, so nothing that was said of it holds. */
   #drop(line: string) {
     this.#stopWaiting();
     this.#setTold(line, 0);
-    for (const key of [DOWN, BACK]) this.store.reportDeviceHealth({ key, alert: null });
+    for (const key of [DOWN, BACK])
+      this.ledger.phoneErrands.reportDeviceHealth({ key, alert: null });
   }
 
   #stopWaiting() {
@@ -99,7 +119,7 @@ export class PhoneLineWatch {
   }
 
   #phone(line: string) {
-    return this.database
+    return this.ledger.database
       .query<{ has_dialer_role: 0 | 1; is_told: 0 | 1 }, [string]>(
         "SELECT has_dialer_role, is_told FROM phone_line_phones WHERE device_id = ?",
       )
@@ -107,7 +127,7 @@ export class PhoneLineWatch {
   }
 
   #setTold(line: string, isTold: 0 | 1) {
-    this.database
+    this.ledger.database
       .query("UPDATE phone_line_phones SET is_told = ? WHERE device_id = ?")
       .run(isTold, line);
   }
@@ -118,7 +138,7 @@ export class PhoneLineWatch {
     if (!state) return;
     const hasRole = state.hasDialerRole ? 1 : 0;
     if (this.#phone(line)?.has_dialer_role === hasRole) return;
-    this.database
+    this.ledger.database
       .query(
         `INSERT INTO phone_line_phones(device_id, has_dialer_role) VALUES (?, ?)
          ON CONFLICT(device_id) DO UPDATE SET has_dialer_role = excluded.has_dialer_role`,
@@ -126,8 +146,13 @@ export class PhoneLineWatch {
       .run(line, hasRole);
   }
 
-  #say(key: string, title: string, summary: string, lockScreenSummary?: string) {
+  #say(key: typeof DOWN | typeof BACK) {
+    const locale = ownerLanguage(this.ledger);
+    const { title, summary, lockScreen: lockScreenSummary } = TEXTS[locale][key];
     const expiresAt = new Date(Date.now() + PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS).toISOString();
-    this.store.reportDeviceHealth({ key, alert: { title, summary, expiresAt }, lockScreenSummary });
+    this.ledger.phoneErrands.reportDeviceHealth(
+      { key, alert: { title, summary, expiresAt }, lockScreenSummary },
+      locale,
+    );
   }
 }

@@ -1,7 +1,12 @@
 import { createHash } from "node:crypto";
 import type { AmbientItem } from "./ambient-context.ts";
 import { z } from "zod";
-import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS, type WhatsAppAudio } from "@overseer/protocol";
+import {
+  PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
+  type VoiceLocale,
+  type WhatsAppAudio,
+} from "@overseer/protocol";
+import { ownerLanguage } from "./caller-messages.ts";
 import type { Ledger } from "./ledger.ts";
 import { ledgerHint } from "./ledger-hint.ts";
 import { type Clock, clockIn } from "./owner-clock.ts";
@@ -346,13 +351,27 @@ export async function whatsappUpdates(
   return updates;
 }
 
+/** What the owner reads. The update itself is for the model. */
+const TEXTS = {
+  en: {
+    title: "WhatsApp send failed",
+    summary: "A message could not be sent. Check the draft before retrying.",
+    lockScreen: "Open Overseer to review a WhatsApp update.",
+  },
+  "es-ES": {
+    title: "WhatsApp · No se ha podido enviar",
+    summary: "No se ha podido enviar un mensaje. Revisa el borrador antes de volver a intentarlo.",
+    lockScreen: "Abre Overseer para ver una novedad de WhatsApp.",
+  },
+} satisfies Record<VoiceLocale, unknown>;
+
 export function whatsappFailure(proposal: string, timestamp: string): WhatsAppUpdate {
   return {
     key: key("failed", proposal),
     time: timestamp,
     failed: true,
-    title: "WhatsApp send failed",
-    summary: "A message could not be sent. Check the draft before retrying.",
+    title: TEXTS.en.title,
+    summary: TEXTS.en.summary,
   };
 }
 
@@ -398,7 +417,9 @@ export function notifyWhatsApp(
   expires: number,
   wakes?: { offer(update: WhatsAppUpdate): void },
 ) {
-  const { key: itemId, title, summary, time: createdAt } = update;
+  const { key: itemId, time: createdAt } = update;
+  const text = TEXTS[ownerLanguage(ledger)];
+  const { title, summary } = update.failed ? text : update;
   ledger.phoneErrands.upsertInboxItem({
     itemId,
     kind: "whatsapp",
@@ -411,7 +432,7 @@ export function notifyWhatsApp(
       summary.length > 1200
         ? summary.slice(0, 1199).replace(/\p{Surrogate}/gu, "�") + "…"
         : summary,
-    lockScreenSummary: "Open Overseer to review a WhatsApp update.",
+    lockScreenSummary: text.lockScreen,
     actions: [],
     deepLink: "overseer://phone-inbox/" + itemId,
     createdAt,

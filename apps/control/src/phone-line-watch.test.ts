@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { Ledger } from "./ledger.ts";
+import { startSession } from "./main-conversation-fixture.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { PhoneLineWatch, STAYS_DOWN_MS } from "./phone-line-watch.ts";
 import { createControlService } from "./service.ts";
@@ -31,7 +32,7 @@ const state = (hasDialerRole = true) => ({
 
 function start(ledger = new Ledger(":memory:")) {
   const bridge = new PhoneLineControlBridge({ authorizedDeviceId: LINE, keepaliveIntervalMs: 0 });
-  const watch = new PhoneLineWatch(ledger.database, bridge, ledger.phoneErrands);
+  const watch = new PhoneLineWatch(ledger, bridge);
   cleanups.push(() => (watch.close(), bridge.close()));
   /** Connects the phone. What it returns takes it away again. */
   const connect = (hasDialerRole = true) => {
@@ -186,6 +187,27 @@ describe("the owner and the phone line", () => {
       {
         title: "Phone line down",
         summary: expect.stringContaining("can neither take nor place calls on it."),
+      },
+    ]);
+  });
+
+  test("read of it in their own language", () => {
+    const { ledger, connect, items } = start();
+    startSession(ledger, "chat", { persona: "marta" });
+    connect()();
+    pass(STAYS_DOWN_MS + 1_000);
+    expect(items()).toMatchObject([
+      {
+        title: "La línea de teléfono no funciona",
+        summary: expect.stringContaining("no puede recibir ni hacer llamadas con él."),
+        lockScreenSummary: "Un dispositivo necesita tu atención.",
+      },
+    ]);
+    connect();
+    expect(items()).toMatchObject([
+      {
+        title: "La línea de teléfono vuelve a funcionar",
+        lockScreenSummary: "La línea de teléfono vuelve a funcionar.",
       },
     ]);
   });

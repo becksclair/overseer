@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Database } from "bun:sqlite";
+import type { VoiceLocale } from "@overseer/protocol";
 import { note } from "./diagnostic-note.ts";
 
 /** Global owner-auth throttle scope preventing bypass by alternating spoofed owner numbers. */
@@ -272,7 +273,6 @@ export type PhoneAuthSecurityAlert = Readonly<{
   cooldownMs: number;
   totalLockouts: number;
   occurredAt: string;
-  summary: string;
 }>;
 
 export type PhoneAuthThrottleConfig = {
@@ -327,17 +327,47 @@ function toIsoTimestamp(ms: number): string {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : new Date().toISOString();
 }
 
-function formatDurationLabel(ms: number): string {
-  if (ms >= 60 * 60_000 && ms % (60 * 60_000) === 0) {
-    const hours = ms / (60 * 60_000);
-    return `${hours}h`;
-  }
-  if (ms >= 60_000) {
-    const mins = Math.ceil(ms / 60_000);
-    return `${mins}m`;
-  }
-  return `${Math.max(1, Math.ceil(ms / 1_000))}s`;
+function formatDurationLabel(ms: number, units = ["h", "m", "s"]): string {
+  const [hour, minute, second] = units;
+  if (ms >= 60 * 60_000 && ms % (60 * 60_000) === 0) return `${ms / (60 * 60_000)}${hour}`;
+  if (ms >= 60_000) return `${Math.ceil(ms / 60_000)}${minute}`;
+  return `${Math.max(1, Math.ceil(ms / 1_000))}${second}`;
 }
+
+/** The alert as the owner reads it. */
+export const SECURITY_ALERT: Record<
+  VoiceLocale,
+  { title: string; lockScreen: string; summary: (alert: PhoneAuthSecurityAlert) => string }
+> = {
+  en: {
+    title: "Phone verification warning",
+    lockScreen: "Open Overseer to review a security alert.",
+    summary({ kind, maskedCallerId: caller = "enrolled number", ...alert }) {
+      const cooldown = formatDurationLabel(alert.cooldownMs);
+      const failed = alert.failedAttemptsInWindow;
+      if (kind === "cooldown_activated")
+        return `Owner phone auth cooldown (${cooldown}) activated after ${failed} failed attempts for ${caller}.`;
+      if (kind === "cooldown_blocked_call")
+        return `Incoming call claiming ${caller} was routed to public mode while owner phone auth cooldown is active (${cooldown} remaining).`;
+      return `${failed} failed owner phone auth attempts detected within ${formatDurationLabel(alert.rollingWindowMs)} for ${caller}.`;
+    },
+  },
+  "es-ES": {
+    title: "Aviso sobre la verificación por teléfono",
+    lockScreen: "Abre Overseer para ver un aviso de seguridad.",
+    summary({ kind, maskedCallerId, ...alert }) {
+      const units = [" h", " min", " s"];
+      const caller = maskedCallerId ? `el número ${maskedCallerId}` : "uno de tus números";
+      const cooldown = formatDurationLabel(alert.cooldownMs, units);
+      const failed = `${alert.failedAttemptsInWindow} ${alert.failedAttemptsInWindow === 1 ? "intento fallido" : "intentos fallidos"}`;
+      if (kind === "cooldown_activated")
+        return `La verificación por teléfono queda bloqueada durante ${cooldown} tras ${failed} con ${caller}.`;
+      if (kind === "cooldown_blocked_call")
+        return `Entró una llamada que decía venir de ${caller}. Se atendió como la de cualquier desconocido, porque la verificación por teléfono está bloqueada (tiempo restante: ${cooldown}).`;
+      return `${failed} de verificación por teléfono en ${formatDurationLabel(alert.rollingWindowMs, units)} con ${caller}.`;
+    },
+  },
+};
 
 /**
  * Cross-call rolling owner authentication throttle with per-caller and global budgets,
@@ -689,13 +719,6 @@ export class PhoneAuthThrottle {
     if (!sink) return false;
 
     const maskedCallerId = maskCallerIdForAlert(callerId);
-    const callerLabel = maskedCallerId ?? "enrolled number";
-    const summary =
-      kind === "cooldown_activated"
-        ? `Owner phone auth cooldown (${formatDurationLabel(cooldownMs)}) activated after ${record.failedAttempts.length} failed attempts for ${callerLabel}.`
-        : kind === "cooldown_blocked_call"
-          ? `Incoming call claiming ${callerLabel} was routed to public mode while owner phone auth cooldown is active (${formatDurationLabel(cooldownMs)} remaining).`
-          : `${record.failedAttempts.length} failed owner phone auth attempts detected within ${formatDurationLabel(this.#rollingWindowMs)} for ${callerLabel}.`;
 
     const alert: PhoneAuthSecurityAlert = {
       kind,
@@ -708,7 +731,6 @@ export class PhoneAuthThrottle {
       cooldownMs,
       totalLockouts: record.totalLockouts,
       occurredAt: toIsoTimestamp(nowMs),
-      summary,
     };
 
     const deliver = () => {

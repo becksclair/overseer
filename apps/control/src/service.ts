@@ -58,6 +58,7 @@ import {
 } from "@overseer/protocol";
 import { LiveCreditsExhausted, LiveSessionRateLimit } from "@overseer/provider-openai";
 import { NotReadAsWritten } from "@overseer/provider-openai/read-aloud";
+import { ownerLanguage } from "./caller-messages.ts";
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
 import { asOfThread, type DeliveryThread } from "./delivery-thread.ts";
 import { goesOnStill, LANES } from "./operator-lanes.ts";
@@ -2157,7 +2158,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   // Isolated test doubles have no phone to watch.
   const phoneLineWatch =
     phoneLineControl instanceof PhoneLineControlBridge
-      ? new PhoneLineWatch(ledger.database, phoneLineControl, ledger.phoneErrands)
+      ? new PhoneLineWatch(ledger, phoneLineControl)
       : undefined;
   const routineOwner =
     options.routineOwner ?? (options.objectiveRunner ? currentOwner() : undefined);
@@ -5731,7 +5732,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (url.pathname === "/v1/phone-inbox/device-health") {
           const parsed = deviceHealthReportSchema.safeParse(body);
           if (!parsed.success) return errorResponse("invalid_request", "Invalid device report");
-          store.reportDeviceHealth(parsed.data);
+          store.reportDeviceHealth(parsed.data, ownerLanguage(ledger));
           return privateJson({ ok: true });
         }
         if (url.pathname === "/v1/phone-inbox/reply") {
