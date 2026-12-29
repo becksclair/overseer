@@ -265,6 +265,40 @@ export const voicePreviewSchema = voicePreviewRequestSchema.extend({
 });
 export type VoicePreview = z.infer<typeof voicePreviewSchema>;
 
+/** Room for any message, not a limit on what can be read. */
+export const READ_ALOUD_REQUEST_BYTES = 1_048_576;
+
+/**
+ * Asks for the audio of a message, in the voice of its conversation. The audio comes while it is
+ * being spoken: ask again with `from` as the last answer's `next`, until it says `done`.
+ */
+export const readAloudRequestSchema = z.strictObject({
+  /** Names this one time that it is listened to. Two apps can listen to the same words. */
+  reading: z.string().min(1).max(64),
+  sessionId: z.string().min(1).max(256),
+  text: z.string().min(1),
+  /** The chat shows the text as it is, and not as Markdown. */
+  verbatim: z.boolean().optional(),
+  /**
+   * Where to go on. Only the first request begins a reading, and has `"start"` instead. After that,
+   * one that ended or failed stays so.
+   */
+  from: z.union([z.literal("start"), z.number().int().min(0)]),
+  /** This reading is not listened to any more. Another one of the same words goes on. */
+  stop: z.boolean().optional(),
+});
+export type ReadAloudRequest = z.infer<typeof readAloudRequestSchema>;
+
+export const readAloudChunkSchema = z.object({
+  /** MP3, in base64. Empty when nothing new was said for a while. */
+  audio: z.string(),
+  next: z.number().int().min(0),
+  done: z.boolean(),
+  /** The message has a table, code, a file or a scene that is not read. */
+  leftOut: z.boolean(),
+});
+export type ReadAloudChunk = z.infer<typeof readAloudChunkSchema>;
+
 /** Resolves the configured playback gain in dB for a voice option (defaults to 0 dB). */
 export function resolveVoiceOptionOutputGainDb(
   voices: readonly PersonaVoiceOption[] | undefined,

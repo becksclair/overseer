@@ -284,6 +284,7 @@ if (regionOverlay) {
       page: (options: { limit: number; before?: string }) =>
         ipcRenderer.invoke("conversation-page", options),
       updates: (after: string) => ipcRenderer.invoke("conversation-updates", after),
+      readAloud: (options: unknown) => ipcRenderer.invoke("read-aloud", options),
     },
     history: {
       page: (options?: { limit?: number; cursor?: string }) =>

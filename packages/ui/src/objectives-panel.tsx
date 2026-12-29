@@ -109,9 +109,9 @@ export function ObjectivesPanel({
     node.showModal();
     const back = () =>
       node.dispatchEvent(new Event("cancel", { cancelable: true })) && node.close();
-    window.addEventListener("overseer-objectives-back", back);
+    window.addEventListener("overseer-back", back);
     return () => {
-      window.removeEventListener("overseer-objectives-back", back);
+      window.removeEventListener("overseer-back", back);
       node.close();
     };
   }, []);

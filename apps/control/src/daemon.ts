@@ -47,12 +47,14 @@ import {
   OpenAiLiveGateway,
   resolveLiveAudioControlFlags,
 } from "@overseer/provider-openai";
+import { readAloudWithOpenAi } from "@overseer/provider-openai/read-aloud";
 import { generateOpenAiVoicePreview } from "@overseer/provider-openai/voice-preview";
 import projectPackage from "../../../package.json";
 import { withoutCredentialsIn } from "./kept-for-owner.ts";
 import { localBrowse } from "./objective-browse.ts";
 import { Ledger } from "./ledger.ts";
 import { clockIn, OwnerClock } from "./owner-clock.ts";
+import { priceVoiceUsage } from "./usage-pricing.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
@@ -1579,6 +1581,25 @@ async function startDaemon(
         voice: voiceId,
         language,
         signal: shutdown.signal,
+      }),
+    generateReadAloud: ({ signal, ...input }) =>
+      readAloudWithOpenAi({
+        ...input,
+        apiKey: openAiApiKey,
+        signal: AbortSignal.any([signal, shutdown.signal]),
+        onCompared: (counts) => note("read_aloud.compared", counts),
+        onSession: ({ id, seconds }) =>
+          onAuxiliaryUsage({
+            provider: "openai",
+            model: OPENAI_LIVE_MODEL,
+            createdAt: new Date().toISOString(),
+            requestId: id,
+            inputTokens: 0,
+            cachedInputTokens: 0,
+            cacheWriteTokens: 0,
+            outputTokens: 0,
+            reportedCostUsd: priceVoiceUsage({ activeSeconds: seconds, pausedSeconds: 0 }).costUsd,
+          }),
       }),
     // A packaged Mac never falls back to the separate snapshot model, even when
     // this configuration or an existing generation cannot use the foreground route.
