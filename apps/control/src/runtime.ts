@@ -1234,6 +1234,7 @@ export type OperatorRuntimeOptions = Omit<
         language?: VoiceLocale;
         sources?: Sources;
         withOpenWork?: boolean;
+        heldTo?: string;
       },
     ): boolean;
     /** Scrub a buffered in-memory dialogue turn so spoken passphrases never linger. */
@@ -1259,6 +1260,7 @@ export type OperatorRuntimeOptions = Omit<
     /** Silent background for the voice model; see `prepare_context`. */
     addBackground?(input: {
       volatile?: boolean;
+      isDay?: boolean;
       withdraws?: boolean;
       isCurrent?: () => boolean;
       onPartial?: () => void;
@@ -2107,6 +2109,8 @@ type CallAmbient = BriefingCall & {
   /** When the sources that cannot announce every change were last asked. */
   askedAtMs: number;
 };
+/** What an unlocked phone line is told of the owner's day. Each part takes from what she hears. */
+const lineSources: readonly BriefingSource[] = ["calendar", "reminders"];
 /** Google Calendar and WhatsApp do not announce edits. While Bex talks, they are asked this often. */
 const ASK_AGAIN_MS = 2 * 60_000;
 /** She works out how long there is until a plan from the last time she was told. */
@@ -4179,6 +4183,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (unlocked)
       setLimit(() => liftLimitAtUnlock(ledger.database, sessionId, callIdForUsage(unlocked)));
     const timeZone = zoneOf(sessionId);
+    const standingRules = ownerRules(sessionId, timeZone);
     options.openAiRealtime?.ownerUnlocked?.(sessionId);
     options.openAiRealtime?.updateSessionInstructions?.(
       sessionId,
@@ -4186,7 +4191,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ownerPersona,
         locale,
         timeZone,
-        standingRules: ownerRules(sessionId, timeZone),
+        standingRules,
       }),
       {
         assistantName: ownerPersona.displayName,
@@ -4194,10 +4199,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         // The open work names its own.
         sources: [],
         withOpenWork: true,
+        // Read all of her persona at once, she would stumble in her greeting.
+        heldTo: standingRules ?? "",
       },
     );
-    if (unlocked)
+    if (unlocked) {
       noteSendApproval(sessionId, unlocked).catch((error: unknown) => options.onError?.(error));
+      unlocked.ambient = ambientFor(sessionId, ownerPersona, undefined, unlocked);
+      startAmbient(unlocked, undefined, true);
+      if (unlocked.ambient) readAmbient(unlocked.ambient);
+    }
     const status = {
       type: "phone_auth_unlocked" as const,
       callId: upgradeEvent.callId,
@@ -11479,7 +11490,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               const effectiveOwnerEventId = existingConnection?.ownerEventId ?? ownerEventId;
               let ambient = analysisSwap
                 ? existingConnection?.ambient
-                : isOwnerSession && resolvedSessionChannel !== "phone_call"
+                : isOwnerSession &&
+                    (resolvedSessionChannel !== "phone_call" || unlockedLine(sessionId))
                   ? ambientFor(sessionId, persona, callDevice, recoveringMediaConnection)
                   : undefined;
               creation.ambient = ambient;
@@ -15514,7 +15526,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     device?: CallDevice,
     recovering?: OpenAiConnection,
   ): CallAmbient | undefined {
-    if (!mayUsePrivateMemory(ledger, sessionId, false)) return;
+    const isLine = isPhoneCallSessionId(sessionId);
+    if (isLine ? !unlockedLine(sessionId) : !mayUsePrivateMemory(ledger, sessionId, false)) return;
     const { ambient, ownerEventId } = recovering ?? {};
     if (ambient && ownsSessionSince(ledger.database, sessionId, ownerEventId ?? null))
       return ambient;
@@ -15530,10 +15543,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   ): CallAmbient {
     const locale = personaLanguage(persona);
     const isPrivate = isPrivatePersona(persona.id);
+    const isLine = isPhoneCallSessionId(sessionId);
+    const timeZone = isLine ? zoneOf(sessionId) : device?.timeZone;
     const earlier = new Map(isPrivate ? lastCall.day : undefined);
     if (lastCall.device !== deviceOf(device)) earlier.delete("deviceCalendar");
     // What moved or was cancelled on an earlier day is old news.
-    const day = (ms: number) => localDay(ms, device?.timeZone);
+    const day = (ms: number) => localDay(ms, timeZone);
     const today = day(Date.now());
     for (const [source, { changes = [], ...memory }] of earlier)
       earlier.set(source, {
@@ -15568,6 +15583,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           sources: withdraws ? [] : isNews ? sources : asCarried(sources),
           restsOn: withdraws ? NOTHING : () => ({ pieces: piecesOf(sessionId, source, items) }),
           volatile: !withdraws,
+          // The calendar is among the first things that the owner of a phone line asks about, and
+          // the first one that could be read may come after word that there was none.
+          isDay: isLine && !withdraws,
           withdraws,
           isCurrent: () => {
             const active = openAiConnections.get(sessionId);
@@ -15576,11 +15594,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               active?.ambient?.slots === slots &&
               active.state === "ready" &&
               active.providerSessionId === providerSessionId &&
-              active.sessionChannel !== "phone_call" &&
-              !isPhoneCallSessionId(sessionId) &&
+              ((active.sessionChannel !== "phone_call" && !isPhoneCallSessionId(sessionId)) ||
+                !!unlockedLine(sessionId)) &&
               sessionTrustTier(sessionId) === "owner" &&
               ownsSessionSince(ledger.database, sessionId, active.ownerEventId) &&
-              (!restores || canPeekContext(sessionId));
+              (!restores || canPeekContext(sessionId, true));
             if (!mayTell) return false;
             if (isCurrent()) {
               // Only now is it sure to be sent, and a limit holds for the whole call.
@@ -15610,9 +15628,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const ambient = {
       sessionId,
       personaId: persona.id,
-      timeZone: device?.timeZone,
+      timeZone,
       locale,
       slots,
+      ...(isLine && { sources: lineSources }),
       clockAtMs: Date.now(),
       askedAtMs: Date.now(),
     };
@@ -15636,11 +15655,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     )
       return;
     // Another device shows other calendars, and one that stopped sharing leaves nothing behind.
-    lastCall.day.delete("deviceCalendar");
-    lastCall.device = deviceOf(callDevice);
-    for (const [source, memory] of ambient.slots.memory())
+    if (!ambient.sources) {
+      lastCall.day.delete("deviceCalendar");
+      lastCall.device = deviceOf(callDevice);
+    }
+    for (const [source, memory] of ambient.slots.memory()) {
+      if (ambient.sources && !ambient.sources.some((own) => own === source)) continue;
       if (memory) lastCall.day.set(source, memory);
       else lastCall.day.delete(source);
+    }
   }
 
   /** What time it is, and how long is left until each plan of today that the phone shares. */
@@ -15652,7 +15675,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!ambient || !isOwned()) return;
     const now = Date.now();
     ambient.clockAtMs = now;
-    const timeZone = connection.callDevice?.timeZone;
+    const { timeZone } = ambient;
     if (!timeZone) return;
     const locale = resolveSessionLocale(sessionId);
     const intent = androidCallIntents.get(sessionId);
@@ -15688,7 +15711,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!ownsSessionSince(ledger.database, sessionId, connection.ownerEventId)) return;
     const now = Date.now();
     pruneAmbient(ambient);
-    const timeZone = connection.callDevice?.timeZone;
+    const { timeZone } = ambient;
     // She has no clock, so she is told the time, and at once when a new day began.
     if (
       now - ambient.clockAtMs >= CLOCK_MS ||
@@ -15775,8 +15798,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     which?: { fresh?: boolean; sources?: readonly BriefingSource[] },
   ) {
     if (options.backgroundChecksEnabled === false || options.liveContextEnabled === false) return;
-    ownerBriefingBuilder.read({ ...ambient, signal: ambient.slots.signal, ...which }, (state) =>
-      ambient.slots.update(state),
+    const { slots, sources: own = briefingSources } = ambient;
+    const sources = which?.sources?.filter((source) => own.includes(source)) ?? own;
+    ownerBriefingBuilder.read({ ...ambient, ...which, sources, signal: slots.signal }, (state) =>
+      slots.update(state),
     );
   }
 
@@ -15786,7 +15811,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const calls = [...openAiConnections.values(), ...creatingOpenAiCalls.values()];
     for (const ambient of new Set(calls.map((call) => call.ambient))) {
       if (!ambient || ambient.slots.signal.aborted) continue;
-      ambient.slots.recheck(briefingSources);
+      ambient.slots.recheck(ambient.sources ?? briefingSources);
       readAmbient(ambient);
     }
   }
@@ -15799,7 +15824,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const { sessionId, locale, slots } = ambient;
     const workers = options.brainSubagents;
     const generations = ledger.currentGenerations(sessionId);
-    if (!workers || !generations.length) return;
+    if (!workers || !generations.length || ambient.sources) return;
     // A call that is still being set up has asked for nothing.
     const connection = openAiConnections.get(sessionId);
     const call = connection?.ambient === ambient ? connection : undefined;
@@ -16052,15 +16077,23 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       service.retellWaitingCards(call.voiceSessionId);
     }
     sendPointerIndex(call, true);
-    const connection = pointerConnection(call);
+    const line =
+      compacted?.state === "ready" &&
+      compacted.providerSessionId === call.providerSessionId &&
+      unlockedLine(call.voiceSessionId) &&
+      ownsSessionSince(ledger.database, call.voiceSessionId, compacted.ownerEventId)
+        ? compacted
+        : undefined;
+    const connection = line ?? pointerConnection(call);
     if (
+      closing ||
       !connection ||
       !options.openAiRealtime?.addBackground ||
       options.backgroundChecksEnabled === false ||
-      connection.sessionChannel === "phone_call"
+      (!line && connection.sessionChannel === "phone_call")
     )
       return;
-    restoreSurroundings(call, connection);
+    if (!line) restoreSurroundings(call, connection);
     const { ambient } = connection;
     if (!ambient) return;
     connection.briefed?.fading.clear();
@@ -16068,7 +16101,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     ambient.clockAtMs = 0;
     publishCoverage(connection);
     readAmbient(ambient, { fresh: true });
-    askWhatsAppAgain(call.voiceSessionId, connection);
+    if (!line) askWhatsAppAgain(call.voiceSessionId, connection);
     ambient.askedAtMs = Date.now();
   };
   /** The other legs read these pointers as they are, so work is recorded where it happens. */
