@@ -247,11 +247,14 @@ const fits = { fits: true, payment: "none" };
 const accepted = { data: { channel: "standing_policy", delivered: true } };
 const refused = { data: { channel: "none", delivered: false } };
 
-test.each(["en", "es-ES"] as const)(
+test.each([
+  ["en", "accept directly", "before you accept"],
+  ["es-ES", "aceptar directamente", "antes de aceptar"],
+  ["it-IT", "accettare tu, direttamente", "prima di accettare"],
+] as const)(
   "the %s voice has one booking authority and leaves reporting and the calendar to the goal",
-  (locale) => {
-    const spanish = locale === "es-ES";
-    const brief = goalCallPrompt(grant, spanish, true).join("\n");
+  (locale, accepts, asksFirst) => {
+    const brief = goalCallPrompt(grant, locale, true).join("\n");
     const context = buildPhoneCallContextBlock({
       callDirection: "outbound",
       allowOwnerEscalation: true,
@@ -260,8 +263,8 @@ test.each(["en", "es-ES"] as const)(
       outboundBrief: brief,
     });
     expect(context).toContain(grant.what);
-    expect(context).toContain(spanish ? "aceptar directamente" : "accept directly");
-    expect(context).toContain(spanish ? "antes de aceptar" : "before you accept");
+    expect(context).toContain(accepts);
+    expect(context).toContain(asksFirst);
     expect(context).not.toContain("pa_calendar_create_event");
     expect(context).not.toContain("PA Calendar");
   },

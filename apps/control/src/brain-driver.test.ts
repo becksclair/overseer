@@ -3508,7 +3508,9 @@ describe("brain driver", () => {
         expect(addition!.tools).toEqual(fixture.requests[0]!.tools);
         if (external) {
           expect(addition!.tools).toContain("public_web_search");
-          expect(addition!.tools).not.toContain("list_watch_rules");
+          // She reads there what she reads in chat, and changes nothing.
+          expect(addition!.tools).toContain("list_watch_rules");
+          expect(addition!.tools).not.toContain("remove_watch_rule");
           expect(addition!.lastUserText).toContain('source="phone_caller"');
           expect(captured(ledger, sessionId)).toEqual([]);
         } else {

@@ -53,6 +53,36 @@ export async function brainReply(input: {
   }
 }
 
+/** Who reads a finished call. It has no tools, so nothing said there can do more than be told. */
+export type CallReader =
+  | {
+      brain: OneShotBrain;
+      model: (phoneSessionId: string) => OperatorModelSelection;
+      timeoutMs?: number;
+    }
+  /** Answers a prompt without a Brain, for a lab. */
+  | { ask: (systemPrompt: string, prompt: string) => Promise<string | undefined> };
+
+export const readCall = (
+  reader: CallReader,
+  what: string,
+  systemPrompt: string,
+  call: object,
+  phoneSessionId: string,
+): Promise<string | undefined> => {
+  const prompt = JSON.stringify(call);
+  return "ask" in reader
+    ? reader.ask(systemPrompt, prompt)
+    : brainReply({
+        brain: reader.brain,
+        model: reader.model(phoneSessionId),
+        childId: `${what}-${crypto.randomUUID()}`,
+        systemPrompt,
+        prompt,
+        signal: AbortSignal.timeout(reader.timeoutMs ?? 60_000),
+      });
+};
+
 /** The JSON in a reply, with or without a Markdown fence around it. */
 export const replyJson = (reply: string): unknown =>
   JSON.parse(

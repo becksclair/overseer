@@ -46,6 +46,7 @@ import {
   isPrivatePersona,
   isPublicPersona,
   personaContracts,
+  personaCallLanguage,
   personaLanguage,
   resolvePersonaVoice,
   resolvePersonaVoiceOutputGainDb,
@@ -97,6 +98,7 @@ import {
   type ActivePhoneCallRuntimeRecord,
 } from "./phone-line-live-routes.ts";
 import {
+  inferLanguageFromPhoneNumber,
   OutboundErrandOrchestrator,
   type OutboundErrandOrchestratorOptions,
   type OutboundResearchSources,
@@ -281,6 +283,7 @@ import {
   type PhoneAuthState,
   type PhoneCallDirection,
   type TrustTier,
+  type CallLanguage,
   type VoiceLocale,
   voiceTurnId,
   voiceTurnLeg,
@@ -542,6 +545,7 @@ import {
 import { normalizeSpokenTokens } from "./phone-line-passphrase.ts";
 import {
   createPhoneTrustGate,
+  isEnrolledOwnerNumber,
   redactLockedPhoneTranscriptSync,
   shouldExcludePhoneTurnFromHindsight,
   type PhoneAuthLockoutEvent,
@@ -1185,7 +1189,7 @@ export type OperatorRuntimeOptions = Omit<
         effectiveLiveInstructions: string;
         voice: string;
         assistantName?: string;
-        language?: VoiceLocale;
+        language?: CallLanguage;
       };
       /** The conversation so far. Only a call of the owner's has it. */
       contextSnapshot?: ContextSnapshot;
@@ -1319,6 +1323,8 @@ export type OperatorRuntimeOptions = Omit<
         sources?: Sources;
         standing?: { whenSending?: string };
         bare?: boolean;
+        /** Refused if it is too long to go out uncut. */
+        onlyWhole?: boolean | undefined;
         isMinor?: boolean;
         thisConnectionOnly?: boolean;
         isPassing?: boolean;
@@ -1460,6 +1466,7 @@ export type OperatorRuntimeOptions = Omit<
   /** Whether a request on a phone call is only to end that call. */
   judgeCallEnd?: import("@overseer/provider-openai").CallEndJudge;
   readBooking?: import("./booking-reader.ts").BookingReader;
+  summarizeCall?: import("./call-summary.ts").CallSummarizer;
   /** The zone the phone line's calendar is kept in. */
   phoneTimeZone?: string;
   whatsappRead?: WhatsAppRead;
@@ -3893,7 +3900,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return [];
     }
   };
-  const phoneOperatorLessons = (direction: PhoneCallDirection, locale: VoiceLocale) =>
+  const phoneOperatorLessons = (direction: PhoneCallDirection, locale: CallLanguage) =>
     buildValidatedPhoneCallLessonsSection(phoneLessons(direction), { direction, locale });
   const finishPhoneObservation = (
     connection: OpenAiConnection,
@@ -7243,6 +7250,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           sources,
           restsOn,
           bare: true,
+          onlyWhole: work.onlyWhole,
           isCurrent: isPending,
         });
         if (isNoted) {
@@ -7424,6 +7432,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       : undefined;
   const goalCalendarBinding = (id: string, current: () => boolean) =>
     options.phoneCalendar?.(id, ledger.phoneLineSettings(), current);
+  const operatorAvailabilitySnapshot = () => options.operators.availabilitySnapshot?.();
+  /** What she can look up in work that nobody waits for. */
+  const unattendedReads = (sessionId: string, signal: AbortSignal) =>
+    ownerReads({ ...options, operatorAvailabilitySnapshot, watchRules, t3Watcher }, ledger, {
+      sessionId,
+      signal,
+    });
   const objectiveRunner =
     options.objectiveRunner ??
     (options.objectiveBrain &&
@@ -7446,7 +7461,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           messages: objectiveMessages,
           timeZone: () => options.ownerClock?.timeZone,
           calendar: goalCalendarBinding,
-          reads: (sessionId, signal) => ownerReads(options, ledger, { sessionId, signal }),
+          reads: unattendedReads,
         }),
         rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
         postsInChat: () => ledger.ownWriting().enabled,
@@ -7502,7 +7517,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           runId,
           signal,
           messages,
-          reads: (id, bound) => ownerReads(options, ledger, { sessionId: id, signal: bound }),
+          reads: unattendedReads,
           conversation() {
             const conversation = readConversation(ledger.database, sessionId);
             const checks = service.checkingNow();
@@ -11319,7 +11334,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       retryDeletion,
       launchProblemReport: options.operators.launchProblemReport?.bind(options.operators),
       operatorAvailability: () => options.operators.availability?.(),
-      operatorAvailabilitySnapshot: () => options.operators.availabilitySnapshot?.(),
+      operatorAvailabilitySnapshot,
       reportDefaultModel: options.operators.reportDefaultModel?.bind(options.operators),
       followSettings,
       threadModel: async (sessionId, choice) => {
@@ -11675,14 +11690,24 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     !isPublicPersona(persona)
                   ) {
                     const phoneLine = ledger.phoneLineSettings();
-                    const configuredPersonaId =
-                      effectiveInitDirection === "outbound"
-                        ? phoneLine.outboundPersonaId
-                        : phoneLine.inboundPersonaId;
-                    const configuredVoice =
-                      effectiveInitDirection === "outbound"
-                        ? phoneLine.outboundVoice
-                        : phoneLine.inboundVoice;
+                    const isInbound = effectiveInitDirection !== "outbound";
+                    // Renata rings Italian places, so she is the one they call back. The owner's own
+                    // Italian number still gets the persona from the settings.
+                    const caller = callerNumber ?? existingMeta?.callerNumber;
+                    const isItalianCaller =
+                      isInbound &&
+                      !isEnrolledOwnerNumber(caller, phoneLine.ownerPhoneNumbers) &&
+                      inferLanguageFromPhoneNumber(caller) === "it-IT";
+                    const configuredPersonaId = isItalianCaller
+                      ? "renata-public"
+                      : isInbound
+                        ? phoneLine.inboundPersonaId
+                        : phoneLine.outboundPersonaId;
+                    const configuredVoice = isItalianCaller
+                      ? undefined
+                      : isInbound
+                        ? phoneLine.inboundVoice
+                        : phoneLine.outboundVoice;
                     mergePhoneCallMeta(sessionId, {
                       personaIdOverride: configuredPersonaId,
                       ...(configuredVoice ? { voiceOverride: configuredVoice } : {}),
@@ -13085,6 +13110,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       researchSources: options.outboundResearchSources,
       preCallResearch: options.preCallResearch,
       readBooking: options.readBooking,
+      summarizeCall: options.summarizeCall,
+      ownerLocale: sessionLocale,
       timeZone: options.phoneTimeZone,
       bookingCalendar: (phoneSessionId, isAuthorized) =>
         options.phoneCalendar?.(phoneSessionId, ledger.phoneLineSettings(), isAuthorized),
@@ -18768,7 +18795,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ? meta.allowOwnerEscalation
           : entry?.allowOwnerEscalation || callDirection === "outbound",
       );
-      const locale = personaLanguage(snapshot);
+      const locale = personaCallLanguage(snapshot);
       const contextBlock = buildPhoneCallContextBlock({
         callDirection,
         courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
@@ -18830,7 +18857,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           ? meta.allowOwnerEscalation
           : entry?.allowOwnerEscalation || callDirection === "outbound",
       );
-      const locale = personaLanguage(snapshot);
+      const locale = personaCallLanguage(snapshot);
       const contextBlock = buildPhoneCallContextBlock({
         callDirection,
         courierCheckAvailable: hasCourierCheck(sessionId, callDirection),

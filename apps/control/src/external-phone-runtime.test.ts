@@ -1600,6 +1600,10 @@ describe("external phone runtime integration", () => {
           "public_web_fetch",
           "read_open_matters",
           "list_reminders",
+          "list_routines",
+          "list_watch_rules",
+          "get_daemon_health",
+          "get_call_weather",
           "list_standing_instructions",
           "portable_owner_read",
         ]);
@@ -2183,6 +2187,10 @@ describe("external phone runtime integration", () => {
           "public_web_search",
           "read_open_matters",
           "list_reminders",
+          "list_routines",
+          "list_watch_rules",
+          "get_daemon_health",
+          "get_call_weather",
           "list_standing_instructions",
           "portable_owner_read",
         ]);

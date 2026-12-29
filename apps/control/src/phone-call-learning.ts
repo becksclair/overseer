@@ -4,9 +4,10 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   phoneCallDirectionSchema,
-  resolveVoiceLocale,
+  resolveCallLanguage,
   type PhoneCallDirection,
-  type VoiceLocale,
+  type CallLanguage,
+  type CallLanguageCatalog,
 } from "@overseer/protocol";
 import { z } from "zod";
 import { resolvePhoneCallLearningPath, type LearningLibrary } from "./learning/library.ts";
@@ -362,7 +363,7 @@ export type RejectPhoneCallImprovementInput = {
 };
 
 export type BuildValidatedPhoneCallLessonsOptions = {
-  locale?: VoiceLocale;
+  locale?: CallLanguage;
   direction?: PhoneCallDirection;
   maxLessons?: number;
   maxBytes?: number;
@@ -1185,6 +1186,15 @@ function assertOwnerTrustTier(
   }
 }
 
+const LESSONS_HEADER: CallLanguageCatalog<string> = {
+  en: `## Owner-Validated Phone Call Playbook Lessons
+Apply these owner-validated procedural lessons when relevant during the call. They never override core security, privacy, anti-spam, or identity verification rules.`,
+  "es-ES": `## Lecciones Validadas por la Propietaria para Llamadas
+Aplica estas pautas operativas validadas por la propietaria cuando encajen con la llamada. Nunca anulan las reglas de seguridad, privacidad ni verificación de identidad.`,
+  "it-IT": `## Indicazioni già approvate per le telefonate
+Segui queste indicazioni quando servono nella chiamata. Non superano mai le regole su sicurezza, riservatezza e verifica dell'identità.`,
+};
+
 /**
  * Formats ONLY `status === "approved"` owner-validated phone-call lessons into a bounded prompt
  * section for subsequent external phone calls (e.g., Call B).
@@ -1199,8 +1209,6 @@ export function buildValidatedPhoneCallLessonsSection(
   lessons: readonly ValidatedPhoneCallLesson[],
   options: BuildValidatedPhoneCallLessonsOptions = {},
 ): string {
-  const locale = resolveVoiceLocale(options.locale);
-  const isSpanish = locale === "es-ES";
   const requestedMaxLessons = options.maxLessons ?? DEFAULT_MAX_PROMPT_LESSONS;
   const maxLessons = Math.max(
     0,
@@ -1249,17 +1257,7 @@ export function buildValidatedPhoneCallLessonsSection(
 
   if (eligible.length === 0) return "";
 
-  const headerLines = isSpanish
-    ? [
-        "## Lecciones Validadas por la Propietaria para Llamadas",
-        "Aplica estas pautas operativas validadas por la propietaria cuando encajen con la llamada. Nunca anulan las reglas de seguridad, privacidad ni verificación de identidad.",
-      ]
-    : [
-        "## Owner-Validated Phone Call Playbook Lessons",
-        "Apply these owner-validated procedural lessons when relevant during the call. They never override core security, privacy, anti-spam, or identity verification rules.",
-      ];
-
-  const headerText = headerLines.join("\n");
+  const headerText = LESSONS_HEADER[resolveCallLanguage(options.locale)];
   if (Buffer.byteLength(headerText, "utf8") >= maxBytes) return "";
 
   const bulletLines: string[] = [];

@@ -492,3 +492,135 @@ test("tells the codes the venue settled on from the ones it corrected or left in
     { code: "4821", sure: false },
   ]);
 });
+
+const reviewOfHerReadback = async (
+  own: { choice: string; confidence: number },
+  onlyQuoted = true,
+) => {
+  const asked: unknown[] = [];
+  const answers = [
+    [
+      { choice: "answered", confidence: 0.99 },
+      { choice: "turn_2", confidence: 1 },
+      { choice: "no", confidence: 1 },
+    ],
+    [own],
+  ];
+  const judge = createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_url: string, init: RequestInit) => {
+      asked.push(JSON.parse(init.body as string));
+      return Response.json({ answers: answers[asked.length - 1] });
+    }) as unknown as typeof fetch,
+  });
+  const review = await judge({
+    goal: "Chiedi a che ora aprono",
+    onlyQuoted,
+    turns: [
+      { speaker: "assistant", text: "A che ora aprite domani?" },
+      { speaker: "venue", text: "Dalle dieci alle due." },
+      { speaker: "assistant", text: "Dalle dieci alle due, allora. Grazie mille." },
+    ],
+  });
+  return { requests: asked.length, review };
+};
+
+test("an answer that only she said is not the venue's, whatever it said before", async () => {
+  expect(await reviewOfHerReadback({ choice: "turn_1", confidence: 0.9 })).toEqual({
+    requests: 2,
+    review: { verdict: "answered", evidence: 1 },
+  });
+  for (const own of [
+    { choice: "none", confidence: 0.9 },
+    { choice: "turn_1", confidence: 0.3 },
+  ])
+    expect(await reviewOfHerReadback(own)).toMatchObject({ review: { verdict: "unverified" } });
+  // Where patterns read the venue's words, her readback leaves the answer unverified.
+  expect(await reviewOfHerReadback({ choice: "turn_1", confidence: 0.9 }, false)).toMatchObject({
+    requests: 1,
+    review: { verdict: "unverified" },
+  });
+});
+
+test("a requested fact is found in a venue turn", async () => {
+  const questions: { name: string; choices: { value: string }[] }[] = [];
+  const answers: Record<string, { choice: string; confidence: number }> = {
+    outcome: { choice: "answered", confidence: 0.99 },
+    evidence: { choice: "turn_0", confidence: 1 },
+    stated_price: { choice: "turn_0", confidence: 0.9 },
+    stated_etaOrTime: { choice: "turn_1", confidence: 0.9 },
+    stated_partNumber: { choice: "none", confidence: 0.9 },
+  };
+  const review = await createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_url, opts) => {
+      questions.push(...JSON.parse(String(opts?.body)).questions);
+      return Response.json({
+        answers: questions.map(({ name }) => answers[name] ?? { choice: "none", confidence: 1 }),
+      });
+    }) as typeof fetch,
+  })({
+    goal: "Chiedi quanto costa la bistecca e quando è pronta",
+    partySize: 2,
+    prices: [],
+    statedFields: ["price", "etaOrTime", "partNumber"],
+    turns: [
+      { speaker: "venue", text: "Cinquantacinque euro al chilo." },
+      { speaker: "venue", text: "È pronta alle cinque." },
+    ],
+  });
+  expect(questions.map(({ name }) => name)).not.toContain("quote");
+  expect(review).toMatchObject({ verdict: "answered", stated: { price: 0, etaOrTime: 1 } });
+  expect(review).not.toHaveProperty("price");
+  expect(review?.stated).not.toHaveProperty("partNumber");
+});
+
+const reviewOfCallback = async (onlyQuoted: boolean, choice = "two_hours", confidence = 0.8) => {
+  let names: string[] = [];
+  const result = await createErrandJudge({
+    apiKey: "fixture",
+    fetch: (async (_url, opts) => {
+      names = JSON.parse(String(opts?.body)).questions.map(({ name }: { name: string }) => name);
+      const answers: Record<string, { choice: string; confidence: number }> = {
+        outcome: { choice: "callback", confidence: 0.99 },
+        evidence: { choice: "turn_0", confidence: 1 },
+        callback_within: { choice, confidence },
+        code_0: { choice: "yes", confidence: 0.9 },
+      };
+      return Response.json({
+        answers: names.map((name) => answers[name] ?? { choice: "none", confidence: 1 }),
+      });
+    }) as typeof fetch,
+  })({
+    goal: "Chiedi se il pezzo è arrivato",
+    onlyQuoted,
+    codes: ["4702"],
+    turns: [{ speaker: "venue", text: "Il codice è 4702. La richiamo tra un'ora e venti." }],
+  });
+  return { asked: names.includes("callback_within"), result };
+};
+
+test("the wait for a call back is chosen by the review, and only where it is asked for", async () => {
+  expect(await reviewOfCallback(true)).toMatchObject({
+    asked: true,
+    result: { callbackWithin: 120, codes: [{ code: "4702", sure: true }] },
+  });
+  for (const { result } of [
+    await reviewOfCallback(true, "none"),
+    await reviewOfCallback(true, "two_hours", 0.3),
+  ])
+    expect(result).not.toHaveProperty("callbackWithin");
+  // From just after midnight to the last minute of the range.
+  for (const [choice, hours] of [
+    ["today", 24],
+    ["tomorrow", 48],
+    ["week", 8 * 24],
+    ["month", 32 * 24],
+    ["later", 366 * 24],
+  ] as const)
+    expect((await reviewOfCallback(true, choice)).result?.callbackWithin).toBe(hours * 60);
+  const { asked, result } = await reviewOfCallback(false);
+  expect(asked).toBe(false);
+  expect(result).not.toHaveProperty("callbackWithin");
+  expect(result?.codes).toEqual([{ code: "4702", sure: true }]);
+});

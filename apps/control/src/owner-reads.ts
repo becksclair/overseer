@@ -2,9 +2,15 @@ import { join } from "node:path";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import type { CallCalendarRead } from "./call-calendars.ts";
+import {
+  bindConnectorEventTools,
+  LIST_CONNECTOR_EVENT_SUBSCRIPTIONS_TOOL_NAME,
+} from "./connector-event-tools.ts";
+import { currentWeather } from "./current-weather.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
-import { DaemonToolPolicy } from "./daemon-tool-policy.ts";
+import { DaemonToolPolicy, getCallWeather } from "./daemon-tool-policy.ts";
 import { combineOperatorToolBindings } from "./external-phone-policy.ts";
+import { spokenContactLookup } from "./google-contacts-read.ts";
 import { recalledSources } from "./hindsight-recall.ts";
 import type { Ledger } from "./ledger.ts";
 import { errandNotes } from "./live-context-briefing.ts";
@@ -15,6 +21,7 @@ import { phoneTextsTool } from "./phone-texts.ts";
 import type { ControlServiceOptions } from "./service.ts";
 import { pluginSources } from "./source-labels.ts";
 import { workerFiles } from "./worker-files.ts";
+import { bindT3WatchTools, listT3ThreadsTool } from "./t3-watch-tools.ts";
 import { standingTools } from "./standing-instructions.ts";
 
 const lists = {
@@ -69,6 +76,15 @@ type Options = Pick<
   | "phoneTexts"
   | "phoneContacts"
   | "ownerConnections"
+  | "googleContactsRead"
+  | "googleDriveRead"
+  | "procedureDiscovery"
+  | "t3Watcher"
+  | "watchRules"
+  | "connectorEvents"
+  | "operatorAvailabilitySnapshot"
+  | "resolveArea"
+  | "fetchLocalWeather"
 >;
 type Run =
   | { sessionId: string; signal: AbortSignal }
@@ -81,17 +97,55 @@ type Run =
       callCalendar?: CallCalendarRead;
     };
 
+function weather(options: Options, isCurrent: () => boolean): OperatorToolBinding {
+  return {
+    tools: [getCallWeather],
+    async invoke(_name, args, { signal }) {
+      const input = getCallWeather.inputSchema.safeParse(args);
+      if (!input.success) return { kind: "denied", reason: "Invalid weather arguments" };
+      const { area } = input.data;
+      return currentWeather(options, { area, mayLocate: true, signal }, isCurrent);
+    },
+  };
+}
+
+/** The connector events that the owner is subscribed to. What else there is to subscribe to serves
+ * only a next step that this work does not take. */
+function subscriptions({ tools, invoke }: OperatorToolBinding): OperatorToolBinding {
+  return {
+    tools: tools.filter(({ name }) => name === LIST_CONNECTOR_EVENT_SUBSCRIPTIONS_TOOL_NAME),
+    invoke,
+  };
+}
+
 /** A private owner request already has stateful bindings for these reads (including the list
  * reviewed before a rule edit). An independent run has no request, cards or connection. */
 function independentReads(
   options: Options,
   ledger: Ledger,
-  sessionId: string,
+  scope: DaemonToolScope,
   isCurrent: () => boolean,
-): OperatorToolBinding[] {
+): (OperatorToolBinding | undefined)[] {
   const rules = standingTools[0]!;
-  const reads: OperatorToolBinding[] = [
-    new DaemonToolPolicy(ledger).bindReminderRead(),
+  const daemon = new DaemonToolPolicy(ledger, {
+    availabilitySnapshot: options.operatorAvailabilitySnapshot,
+    watchRules: options.watchRules,
+  });
+  const { googleContactsRead, connectorEvents } = options;
+  const reads: (OperatorToolBinding | undefined)[] = [
+    daemon.bindReminderRead(),
+    daemon.bindRoutineRead(),
+    daemon.bindStatusReads(),
+    options.t3Watcher && {
+      ...bindT3WatchTools(options.t3Watcher, isCurrent),
+      tools: [listT3ThreadsTool],
+    },
+    connectorEvents && subscriptions(bindConnectorEventTools({ connectorEvents, isCurrent })),
+    options.googleDriveRead?.bind(scope, isCurrent),
+    googleContactsRead &&
+      spokenContactLookup((prefix) => googleContactsRead.bind(scope, isCurrent, prefix)),
+    options.procedureDiscovery?.bind(isCurrent),
+    weather(options, isCurrent),
     {
       tools: [rules],
       async invoke(_name, args) {
@@ -106,7 +160,7 @@ function independentReads(
     },
   ];
   const memory = options.hindsight?.bind({
-    scope: { sessionId, threadGeneration: 1 },
+    scope,
     trigger: "read-only",
     isCurrent,
     claimRetain: () => false,
@@ -197,7 +251,7 @@ export function ownerReads(options: Options, ledger: Ledger, run: Run): Operator
     ...(options.ownerConnections?.(isCurrent) ?? []),
     ...("scope" in run
       ? [run.callCalendar?.bind(isCurrent)]
-      : independentReads(options, ledger, sessionId, isCurrent)),
+      : independentReads(options, ledger, scope, isCurrent)),
   ]);
   const binding = "scope" in run ? directly : extraReads(options, isCurrent, directly);
   return {

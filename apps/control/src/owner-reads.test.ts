@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,7 @@ import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { connectedReads } from "./connected-reads.ts";
 import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
+import { everyTool } from "./every-tool-fixture.ts";
 import { HindsightIntegration } from "./hindsight-capture.ts";
 import type { FastmailReadBinding } from "./fastmail-read.ts";
 import { googleCalendarRead } from "./google-calendar-read.ts";
@@ -16,6 +17,7 @@ import { objectiveLookups } from "./objective-lookups.ts";
 import { chooseObjectiveTools } from "./objective-authority.ts";
 import { ownerFiles, ownerReads } from "./owner-reads.ts";
 import type { ControlServiceOptions } from "./service.ts";
+import { ONLY_READ } from "./silent-owner-cards.ts";
 
 const app = {
   plugin: "messenger",
@@ -218,3 +220,142 @@ test.each(["typed", "call", "independent", "objective"])(
     }
   },
 );
+
+/** What only a typed request reads, although work that nobody waits for has everything set up. */
+const NOT_ALONE = [
+  // They are about the conversation that asks, and such work has one of its own.
+  "get_current_model",
+  "get_session_voice",
+  "session_plan_read",
+  // It answers a call in which the owner offered the screen.
+  "look_at_phone_screen",
+  // They choose what a next step acts on, which such work does not do.
+  "find_android_intents",
+  "list_agents",
+  "list_connector_events",
+  "list_plugins",
+  "read_agent",
+  // It has find_nearby_place, and the phone's location for the center.
+  "nearby_places",
+  // Passwords and codes are only for the owner's own request.
+  "op_list_items",
+  "op_resolve_secret",
+];
+
+/** A daemon with everything set up, where the owner types and a goal or a message check runs. */
+async function everyRead(more: Partial<ControlServiceOptions> = {}) {
+  const { options } = await everyTool((cleanup) => onTestFinished(() => void cleanup()));
+  let all: ControlServiceOptions = {};
+  const control = toolService((ledger) => (all = { ...options(ledger), ...more }), "Look it up");
+  onTestFinished(() => control[Symbol.asyncDispose]());
+  await control.connect("private", "desktop");
+  const stop = new AbortController();
+  const run = chooseObjectiveTools(
+    objectiveLookups({
+      web: () => all.ownerWeb!({} as never, {} as never)!,
+      search: async () => [],
+      reads: (sessionId, signal) => ownerReads(all, control.ledger, { sessionId, signal }),
+    })({ id: "run" }, stop.signal),
+  );
+  return {
+    stop,
+    run,
+    typed: control.offered("private").tools.map(({ name }) => name),
+    read: (name: string, args = {}) => run.invoke(name, args, call),
+  };
+}
+
+test("work that nobody waits for reads what a typed request reads, and changes nothing", async () => {
+  const { typed, run } = await everyRead();
+  const here = run.tools.map(({ name }) => name);
+  expect(typed.filter((name) => ONLY_READ.has(name) && !here.includes(name)).toSorted()).toEqual(
+    NOT_ALONE.toSorted(),
+  );
+  // The page behind an address is a read as well. It is not on the list because it leaves the house.
+  expect(here.filter((name) => !ONLY_READ.has(name))).toEqual(["public_web_fetch"]);
+});
+
+const answered = (data: object) => () => ({
+  tools: [],
+  invoke: async () => ({ kind: "untrusted", source: "fixture", data }),
+});
+
+test("it reads the weather, a contact, a document, a procedure and how the daemon is", async () => {
+  const HERE = { latitude: 35, longitude: 10 };
+  const measured: object[] = [];
+  const { read, stop } = await everyRead({
+    phoneReadings: { currentLocation: async () => HERE, bind: answered({}) } as never,
+    resolveArea: async () => ({ latitude: 41, longitude: 2 }),
+    async fetchLocalWeather(center) {
+      measured.push(center);
+      return {
+        brief: "Fair",
+        observedAt: Date.now(),
+        readings: { temperatureC: 27, apparentTemperatureC: 26, wmoCode: 1 },
+      };
+    },
+    googleContactsRead: {
+      bind: (_scope, _current, prefix) => answered({ matches: [{ displayName: `${prefix}y` }] })(),
+    },
+    googleDriveRead: {
+      bind: () => ({
+        ...answered({ modifiedTime: "2026-01-02T03:04:05Z" })(),
+        tools: [
+          { name: "drive_doc_modified_time", description: "", inputSchema: z.strictObject({}) },
+        ],
+      }),
+    },
+    operatorAvailabilitySnapshot: () => ({ status: "available" }) as never,
+    connectorEvents: {
+      snapshot: () => ({
+        configured: true,
+        eventsOrigin: null,
+        allowLoopback: false,
+        catalogs: [],
+        subscriptions: [],
+      }),
+    } as never,
+  });
+
+  const fair = { kind: "untrusted", source: "weather", data: { temperatureC: 27 } };
+  expect(await read("get_call_weather")).toMatchObject(fair);
+  expect(await read("get_call_weather", { area: "Winding Quay" })).toMatchObject(fair);
+  expect(measured).toEqual([HERE, { latitude: 41, longitude: 2 }]);
+  expect(await read("contacts_find_name", { prefix: "Am" })).toMatchObject({
+    data: { matches: [{ displayName: "Amy" }] },
+  });
+  expect(await read("drive_doc_modified_time")).toMatchObject({
+    data: { modifiedTime: "2026-01-02T03:04:05Z" },
+  });
+  expect(await read("get_daemon_health")).toMatchObject({
+    kind: "untrusted",
+    source: "daemon",
+    data: { ok: true, operator: { status: "available" } },
+  });
+  expect(await read("list_watch_rules")).toEqual({
+    kind: "untrusted",
+    source: "daemon",
+    data: { rules: [] },
+  });
+  expect(await read("list_connector_event_subscriptions")).toMatchObject({
+    source: "connector-events",
+    data: { subscriptions: [] },
+  });
+  expect(await read("list_routines")).toMatchObject({ kind: "untrusted", source: "routines" });
+  expect(await read("find_procedures", { task: "Buy clay" })).toMatchObject({
+    reason: "There are no saved procedures",
+  });
+  expect(await read("list_t3_threads")).toMatchObject({ data: { threads: [] } });
+
+  // The ones that change something share a source with a read, and are out of reach.
+  for (const name of [
+    "remove_watch_rule",
+    "watch_t3_thread",
+    "stop_watching_t3_thread",
+    "subscribe_connector_event",
+    "unsubscribe_connector_event",
+  ])
+    expect(await read(name)).toMatchObject({ kind: "denied" });
+  stop.abort();
+  expect(await read("get_call_weather")).toMatchObject({ kind: "denied" });
+});

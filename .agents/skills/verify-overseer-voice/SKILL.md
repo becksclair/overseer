@@ -161,7 +161,7 @@ bun run voice:selftest --partner .agents/skills/verify-overseer-voice/scenes/fli
   `--partner-name` does (it adds "Your name is <name>. Introduce yourself by that name." to the
   brief), so one scene runs with any tester.
 - Select another persona with `--persona <id>` (e.g. `--persona marta`) and optionally pick one
-  of its declared voices with `--persona-voice <voiceId>`. `--partner-lang <en|es-ES>` defaults to
+  of its declared voices with `--persona-voice <voiceId>`. `--partner-lang <en|es-ES|it-IT>` defaults to
   the selected persona's language.
 - The usual testers, by their gpt-live voice:
   - English (Kate): Mary is `--partner-voice willow --partner-name Mary` and Joe is
@@ -176,6 +176,9 @@ bun run voice:selftest --partner .agents/skills/verify-overseer-voice/scenes/fli
       `elena-madrid`, warm/crisp/slightly dry Madrid female voice distinct from Marta's
       `Senda`, `Valencia Terciopelo`, `Madrid Viva`, and `Norte Clara`).
     - Any built-in or Prompt-to-Voice `voice_*` ID works.
+  - Italian (Renata, public calls only): `phone-price-eval.ts --scenario <name>` with `hours-it`,
+    `book-it`, `full-it`, `price-it`, `museum-it` or `late-it`. Ask the listener whether she sounds
+    native, too.
 - `scenes/`:
   - `thanksgiving.md`: a friend who borrowed the phone, planning Thanksgiving. Warm and teasing,
     no flirting: it checks her default register and that she does not flirt first.
