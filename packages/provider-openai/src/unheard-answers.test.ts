@@ -27,6 +27,7 @@ import {
 } from "./intent.ts";
 import { splitText } from "./prompts/en.ts";
 import {
+  forJudge,
   precedingOwner,
   type KeptResult,
   partsOf,
@@ -6670,6 +6671,24 @@ describe("which turn settles a result", () => {
           ?.choices.map(({ value }: { value: string }) => value),
     }));
   };
+
+  test("is read with the day of the call where a reminder says by its date when it is due", async () => {
+    const about =
+      'Done: the reminder "Roses" was saved, and now it is due Monday, 8 June 2026 at 18:00.';
+    const saved = forJudge({ about, sources: [], request: undefined, hasDate: true })!;
+    const { messages } = await settled({}, { results: [{ text: TULIPS }, saved] });
+    // She says "today at six".
+    expect(messages).toContain("The call is on Monday, June 8, 2026.");
+    expect(messages).toContain("8 June 2026 at 18:00");
+    expect(messages).not.toContain("hasDate");
+    // Of a private one it reads no date.
+    const request = "Remind me of the roses";
+    expect(forJudge({ about, sources: "kept-out", request, hasDate: true })).toEqual({
+      request,
+      text: "(private)",
+    });
+    expect((await settled({})).messages).not.toContain("The call is on");
+  });
 
   test("is chosen among those that are new to it, and all of them are there to read", async () => {
     const { choices, messages } = await settled({});

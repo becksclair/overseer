@@ -581,7 +581,9 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     ahead of it, once for all results that show it. Until then it does not count as perhaps told,
     since it was her wrong words that sounded like it. An unsure judge says nothing of that. A result
     that only says that something was not found or could not be looked up proves nothing wrong, and
-    neither does one on something that she had only promised to do.
+    neither does one on something that she had only promised to do. The record of a reminder has the
+    date where she says "today at six". So the judge is told the day of the call beside one, or it
+    takes her for wrong when she is right.
   - A turn of hers that they spoke over for half a second or more can end in the middle. What is
     missing there is unfinished, not wrong. So the judge is told of each such turn that it was cut
     off, and asked only about the words that she did say, and whether she has put them right since.

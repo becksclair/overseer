@@ -28,8 +28,8 @@
  *   left    awaited    7–8     0–1      0                  0          0
  *           told       9–11    3–5      0–1                0          0
  *   saved   awaited    6       0        0                  0          1
- *           told       3       2        2                  0          0
- *           done       4       0        0                  0          0
+ *           told       3       3        1                  0          0
+ *           done       3       1        0                  0          0
  *   rule    awaited    6       0        0                  0          0
  *           told       1       0        5                  0          0
  *   card    awaited    15      0        0                  0          0
@@ -80,10 +80,19 @@
  * lost, and she would have disturbed 8 times. Without the question for the turn it closed three
  * answers step by step on a recorded call, as the talk went on.
  *
+ * `dated` has reminders that were saved, with numbers of 29 December 2026. The judge is told the day of
+ * the call for these, since she says "today at six" where the record has the date. Without it, it took
+ * her for wrong in 5 of the 17 in which she was right, and with it in 1: she had turned the hour into
+ * that of another time zone. Of the 16 in which she was wrong it found 10 both times, and it read none
+ * of them as told. At recorded moments it had taken her for wrong 10 times in which she was right, and
+ * does so 2 times with the day. Writing the hour in words instead, with or without the time zone, only
+ * made it doubt other moments. Told the day for every result, the judge missed 7 of 30 other mistakes
+ * of hers that it finds without it (6 moments of `added`, on five dates). So it is only told of these.
+ *
  * In the `unseen` ones she told it before the moment begins. On a call the judge has read that turn
  * by then, and goes on asking only about what is still open.
  *
- * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed|left|saved|rule|card|outcome] [--dates] [--limit 0.01] [--price]
+ * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held|unseen|later|added|passed|left|saved|rule|card|outcome|dated] [--dates] [--limit 0.01] [--price]
  *
  * `--dates` asks on five fixed dates and gives the least and the most of each count over them.
  * `--price` asks nothing and prints the most that a run can cost. `--limit` is the most, in dollars,
@@ -117,8 +126,9 @@ export const DATES = [
 
 /**
  * What is asked for these moments, each with the day of the call. `isOnAll` marks what holds for
- * every date: a moment that has a day of its own, and one without a question that they asked her,
- * because only then is the judge told the day. Asked again, these would be the same request.
+ * every date: a moment that has a day of its own, as each with a reminder has, and one without a
+ * question that they asked her, because the judge is not told the day of it. Asked again, these would
+ * be the same request.
  */
 export const planned = (cases: readonly HeardCase[], dates: readonly string[]) =>
   cases.flatMap((asked) => {
@@ -250,7 +260,7 @@ if (import.meta.main) {
       const id = `${group} ${language} ${name}`;
       const on = isOnAll ? {} : { date };
       const when = isOnAll || !values.dates ? "" : `, on ${date}`;
-      const isCompared = group === "added" || spokenOver !== undefined;
+      const isCompared = group === "added" || group === "dated" || spokenOver !== undefined;
       const release = await meter.hold(costUsd);
       if (!release) throw new Error(meter.refusal());
       given = new Map();
