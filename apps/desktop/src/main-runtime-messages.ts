@@ -1,12 +1,5 @@
-import {
-  computerUseControlSchema,
-  computerUseStateSchema,
-  desktopSpeechSchema,
-  type ComputerUseControl,
-  type DesktopSpeech,
-} from "@overseer/protocol";
+import { computerInUseSchema, desktopSpeechSchema, type DesktopSpeech } from "@overseer/protocol";
 
-export const CLIENT_COMPUTER_USE_TYPE = "client.computer-use" as const;
 export const CLIENT_DESKTOP_SPEECH_TYPE = "client.desktop-speech" as const;
 export const CLIENT_LIVE_VIDEO_STATS_TYPE = "client.live_video.stats" as const;
 export const CLIENT_ANALYSIS_SWAP_CANCELLED_TYPE = "client.analysis_swap.cancelled" as const;
@@ -38,7 +31,7 @@ export interface ClientLiveVideoStatsMessage {
   } | null;
 }
 
-export type MainControlIdentity = Pick<ComputerUseControl, "sessionId" | "connectionEpoch">;
+export type MainControlIdentity = Pick<DesktopSpeech, "sessionId" | "connectionEpoch">;
 
 type ValidationResult<T> = { ok: true; payload: T } | { ok: false; reason: string };
 
@@ -55,33 +48,6 @@ function matchesIdentity(
     parsed.sessionId === identity.sessionId &&
     parsed.connectionEpoch === identity.connectionEpoch
   );
-}
-
-export function validateClientComputerUseMessage(
-  message: unknown,
-  context: {
-    ownedDesktop: boolean;
-    isMainDesktopWindow: boolean;
-    identity: MainControlIdentity | undefined;
-  },
-): ValidationResult<ComputerUseControl> {
-  if (!context.ownedDesktop || !context.isMainDesktopWindow)
-    return { ok: false, reason: "Computer Use requires the local desktop app." };
-  // Pick only protocol fields before strict validation so extra renderer keys are stripped rather
-  // than forwarded onto the control socket.
-  const parsed = computerUseControlSchema.safeParse(
-    isRecord(message)
-      ? {
-          type: message.type,
-          enabled: message.enabled,
-          sessionId: message.sessionId,
-          connectionEpoch: message.connectionEpoch,
-        }
-      : message,
-  );
-  if (!parsed.success || !matchesIdentity(parsed.data, context.identity))
-    return { ok: false, reason: "Computer Use toggle is stale" };
-  return { ok: true, payload: parsed.data };
 }
 
 export function validateClientDesktopSpeechMessage(
@@ -234,17 +200,11 @@ export function validateClientAnalysisSwapCancelledMessage(
   };
 }
 
-export function resolveBubbleCompactFromControlMessage(
+/** The voice bubble is small while the assistant uses this computer, so that it covers less of it. */
+export function bubbleCompactFrom(
   message: unknown,
-  context: {
-    platform: NodeJS.Platform;
-    ownedDesktop: boolean;
-    identity: MainControlIdentity | undefined;
-  },
+  identity: MainControlIdentity | undefined,
 ): boolean | undefined {
-  if ((context.platform !== "darwin" && context.platform !== "linux") || !context.ownedDesktop)
-    return undefined;
-  const parsed = computerUseStateSchema.safeParse(message);
-  if (!parsed.success || !matchesIdentity(parsed.data, context.identity)) return undefined;
-  return parsed.data.enabled && parsed.data.available;
+  const parsed = computerInUseSchema.safeParse(message);
+  return parsed.success && matchesIdentity(parsed.data, identity) ? parsed.data.inUse : undefined;
 }

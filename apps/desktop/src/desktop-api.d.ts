@@ -112,12 +112,13 @@ interface Window {
       ownerProfile(): Promise<import("@overseer/camera-vision").OwnerEmbedding | null>;
       saveOwnerProfile(
         embedding: import("@overseer/camera-vision").OwnerEmbedding,
-      ): Promise<{ ok: boolean; notificationFailed?: boolean }>;
-      clearOwnerProfile(): Promise<{ ok: boolean; notificationFailed?: boolean }>;
+      ): Promise<import("./owner-enrollment.ts").ProfileWriteResult>;
+      clearOwnerProfile(): Promise<import("./owner-enrollment.ts").ProfileWriteResult>;
+      ownerProfileShared(): Promise<boolean | undefined>;
       shareOwnerProfile(
         enrolledAt: string,
-        enabled: boolean,
-      ): Promise<{ ok: boolean; notificationFailed?: boolean }>;
+      ): Promise<import("./owner-enrollment.ts").ProfileWriteResult>;
+      unshareOwnerProfile(): Promise<import("./owner-enrollment.ts").ProfileWriteResult>;
       followSighting(input: {
         cameraId: string;
         sighting: import("./camera-follow.ts").OwnerSighting | null;
@@ -290,6 +291,7 @@ interface Window {
     conversation: {
       page(options: { limit: number; before?: string }): Promise<SettingsResponse>;
       updates(after: string): Promise<SettingsResponse>;
+      readAloud(options: import("@overseer/protocol").ReadAloudRequest): Promise<SettingsResponse>;
     };
     history: {
       page(options?: { limit?: number; cursor?: string }): Promise<SettingsResponse>;
@@ -301,7 +303,6 @@ interface Window {
     localCommands: boolean;
     /** The daemon runs on this computer, also as a service. The newest connection decides. */
     isDaemonHere(): boolean;
-    localComputerUse(): boolean;
     commands: {
       list(): Promise<Array<{ label: string; id: string }> | null>;
       preview(id: string): Promise<string | null>;

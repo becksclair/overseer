@@ -108,9 +108,7 @@ test("a message shows no speaker or time, and keeps its speaker and copy action"
         copy={copy}
         timed={timed}
         entering={false}
-        actionsVisible={false}
-        onRevealActions={() => {}}
-        onDismissActions={() => {}}
+        onMenu={() => {}}
       />,
     );
   const html = message(true);
@@ -119,8 +117,9 @@ test("a message shows no speaker or time, and keeps its speaker and copy action"
   expect(html).not.toContain(">You<");
   expect(html).toContain('data-meta="true"');
   expect(html).toContain('</div></div><div class="chat-message-meta"><button');
-  expect(message(false)).not.toContain("<button");
-  expect(message(false)).not.toContain("chat-message-meta");
+  expect(message(false)).not.toContain("Copy message");
+  expect(message(false)).not.toContain("data-meta");
+  expect(message(false)).toContain('aria-label="Message actions"');
   expect(message(false, true)).toContain('<time dateTime="2026-11-27T19:04:00.000Z"');
   expect(message(false, true)).toContain('data-meta="true"');
 });
@@ -132,9 +131,7 @@ test("assistant messages use the configured assistant name", () => {
       options={{ assistantName: "Marta" }}
       copy
       entering={false}
-      actionsVisible={false}
-      onRevealActions={() => {}}
-      onDismissActions={() => {}}
+      onMenu={() => {}}
     />,
   );
   expect(html).toContain('aria-label="Marta"');
@@ -153,9 +150,7 @@ test("words from a call with someone else name their speaker and are never forma
       options={{ assistantName: "Kate" }}
       copy={false}
       entering={false}
-      actionsVisible={false}
-      onRevealActions={() => {}}
-      onDismissActions={() => {}}
+      onMenu={() => {}}
     />,
   );
   expect(html).toContain('aria-label="Caller"');
@@ -1154,9 +1149,7 @@ test("the button sends the request again", () => {
     options: { onSendAgain: (request: unknown) => sent.push(request) },
     copy: false,
     entering: false,
-    actionsVisible: false,
-    onRevealActions: () => {},
-    onDismissActions: () => {},
+    onMenu: () => {},
   });
   const button = [...elementTree(message.element("chat-send-again"))].find(
     ({ type }) => type === "button",

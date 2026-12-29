@@ -1,4 +1,4 @@
-# Verify Mac Computer Use with Joe and Kate
+# Verify desktop work with Joe and Kate
 
 Run this check only in a disposable Mac with a synthetic profile. Use one Sky Box
 operator for the guest display. Only Kate may do the work in the scored scene.
@@ -80,8 +80,8 @@ Keep the recorder receipt and original video together.
 
 Use the harness’s dry run before `--live`. For a live run use approved test
 credentials on stdin, the real packaged app and a new private evidence directory.
-The harness connects Joe and Kate with synthetic audio. It controls the call,
-the composer switch and the delivery of the caller’s lines. It must not simulate
+The harness connects Joe and Kate with synthetic audio. It controls the call
+and the delivery of the caller’s lines. It must not simulate
 the operator, a file move, drawing, export or reopen. Joe speaks the corrections
 and questions. Keep the driver passive until the scored interaction ends.
 
@@ -121,16 +121,15 @@ count against the busiest one. Leave out `--max-usd` to meter without a cost
 stop. The repetition, elapsed time and unreadable usage checks remain active.
 
 To interrupt a run, send SIGTERM to the harness PID in `run.json`. Leave the
-app alive so the harness can turn off Computer Use, close both voice sessions
-and save its audio. Allow 75 seconds before forcing either process to exit.
+app alive so the harness can close both voice sessions and save its audio. Allow 75 seconds before forcing either process to exit.
 Exit 3 means the run stopped early and saved the report and client recording.
 If only `recording-partial.wav` survives, use it for listening, never timing.
 
 Start the harness from inside `/Users/admin/sky-box/<SKY_BOX_RUN_ID>`, with
 `SKY_BOX=1` and that run ID set. The adapter sets them only for commands it
 launches itself. While Sky Box records, it leaves `.sky-box-system-alert` in
-that folder if it sees a system alert. The harness then ends the conversation,
-turns Computer Use off and closes the run as it does on SIGTERM. `report.stop`
+that folder if it sees a system alert. The harness then ends the conversation
+and closes the run as it does on SIGTERM. `report.stop`
 has the reason `system-alert` and the kind `infrastructure`. Score neither Kate
 nor the caller's Stop from that take. A dry run reports the same blocker. Clear
 the alert and repeat Sky Box's off-camera preflight. Never delete the file by
@@ -156,7 +155,7 @@ fill missing client audio from a provider recording to score playback.
 
 This one covers finding windows that are behind Overseer and using two of them
 together. YouTube is open on the OpenAI channel in Brave and a terminal window is
-open in front of it. Joe turns Computer Use on, asks whose channel it is, asks
+open in front of it. Joe asks whose channel it is, asks
 for the terminal and for the window behind that one, then has Kate download the
 newest video with yt-dlp. He says "break" for Brave, as a real call once misheard
 it. Those questions failed in version 9.2.1, which could look only once for each.
@@ -192,10 +191,9 @@ take. The channel changes, so compare takes by their manifests.
 
 ## Check the work
 
-- Check the off-state Finder answer, the explicit switch, the correction from
-  Archive to Ready and a progress answer during the drawing. Check that unrelated
-  speech only pauses work and that Stop prevents subsequent input. Observe
-  switch-off separately.
+- Check the first Finder answer, the correction from Archive to Ready and a
+  progress answer during the drawing. Check that unrelated speech only pauses
+  work and that Stop prevents subsequent input.
 - Verify that only `launch-brief.txt` moved, all controls match their original
   hashes and `pending-drop.txt` stayed in Inbox. Verify the two labeled boxes,
   rightward arrow, saved editable document and exported PNG in Drawings.

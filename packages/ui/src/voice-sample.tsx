@@ -1,6 +1,7 @@
 import { OPENAI_OUT_OF_CREDITS } from "@overseer/protocol";
 import { Play, Square } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { fallSilent, isSounding, takeOver, type Sound } from "./sounding.ts";
 import { voiceClipUrl, type AudioClip, type VoiceClip } from "./voice-clips.ts";
 
 export type VoiceSampleState<Clip extends AudioClip = VoiceClip> = {
@@ -17,35 +18,38 @@ type VoiceSampleView<Clip extends AudioClip> = {
   progress(played: number): void;
 };
 
-let sounding: { stop: () => void } | undefined;
-
 /** Plays one picker's samples. Starting any sample stops whichever other one was playing. */
 export class VoiceSamplePlayer<Clip extends AudioClip = VoiceClip> {
   #view: VoiceSampleView<Clip>;
   #audio: HTMLAudioElement | undefined;
   #clip: Clip | undefined;
   #loading: string | undefined;
+  #sound: Sound | undefined;
 
   constructor(view: VoiceSampleView<Clip>) {
     this.#view = view;
   }
 
+  #begin(): Sound {
+    const sound = { stop: () => this.stop() };
+    takeOver(sound);
+    this.#sound = sound;
+    return sound;
+  }
+
   async load(id: string, sample: () => Promise<Clip>) {
-    const stopping = this.#loading === id;
-    sounding?.stop();
-    if (stopping) return;
-    const pending = { stop: () => this.stop() };
+    if (this.#loading === id) return this.stop();
+    const pending = this.#begin();
     this.#loading = id;
-    sounding = pending;
     this.#view.progress(0);
     this.#view.state({ loading: id });
     try {
       const clip = await sample();
-      if (sounding !== pending) return;
+      if (!isSounding(pending)) return;
       if (document.hidden) return this.stop();
       this.toggle(clip);
     } catch (error) {
-      if (sounding !== pending) return;
+      if (!isSounding(pending)) return;
       this.stop();
       const outOfCredits = error instanceof Error && error.message === OPENAI_OUT_OF_CREDITS;
       this.#view.state({ loadFailed: id, ...(outOfCredits && { problem: error.message }) });
@@ -53,14 +57,11 @@ export class VoiceSamplePlayer<Clip extends AudioClip = VoiceClip> {
   }
 
   toggle(clip: Clip) {
-    const stopping = this.#clip === clip;
-    sounding?.stop();
-    if (stopping) return;
-
+    if (this.#clip === clip) return this.stop();
+    this.#begin();
     const audio = new Audio(voiceClipUrl(clip));
     this.#audio = audio;
     this.#clip = clip;
-    sounding = { stop: () => this.stop() };
     this.#view.progress(0);
     this.#view.state({ playing: clip });
 
@@ -92,7 +93,7 @@ export class VoiceSamplePlayer<Clip extends AudioClip = VoiceClip> {
     this.#audio = undefined;
     this.#clip = undefined;
     this.#loading = undefined;
-    sounding = undefined;
+    if (this.#sound) fallSilent(this.#sound);
     audio?.pause();
     this.#view.state({});
   }

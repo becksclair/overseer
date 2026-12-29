@@ -126,6 +126,9 @@ public class SecureCredentialPlugin extends Plugin {
         static final OkHttpClient CONTROL = REQUEST.newBuilder().pingInterval(5, TimeUnit.SECONDS).build();
         static final OkHttpClient REPORT = REQUEST.newBuilder().readTimeout(2, TimeUnit.MINUTES).build();
         static final OkHttpClient SCENE = REQUEST.newBuilder().readTimeout(3, TimeUnit.MINUTES).build();
+        // An answer waits up to 20 seconds for something to be said.
+        static final OkHttpClient READ_ALOUD = REQUEST.newBuilder()
+            .readTimeout(30, TimeUnit.SECONDS).callTimeout(40, TimeUnit.SECONDS).build();
         static final OkHttpClient PREVIEW = REQUEST.newBuilder()
             .readTimeout(20, TimeUnit.SECONDS).callTimeout(20, TimeUnit.SECONDS).build();
     }
@@ -658,7 +661,7 @@ public class SecureCredentialPlugin extends Plugin {
     static String safeCode(Exception error) {
         if (error instanceof ComputerUnreachable) return "COMPUTER_UNREACHABLE";
         String value = error.getMessage();
-        return value != null && value.matches("HTTP_[0-9]{3}|REMINDER_EXPIRED") ? value : "TRANSPORT_ERROR";
+        return value != null && value.matches("HTTP_[0-9]{3}|REMINDER_EXPIRED|IN_CALL") ? value : "TRANSPORT_ERROR";
     }
 
     private synchronized void requireForegroundSession(String sessionId, Integer epoch) throws IOException {
@@ -1718,10 +1721,10 @@ public class SecureCredentialPlugin extends Plugin {
 
 
     @PluginMethod
-    public void setObjectivesOpen(PluginCall call) {
+    public void takeBack(PluginCall call) {
         MainActivity activity = (MainActivity) getActivity();
         activity.runOnUiThread(() -> {
-            activity.objectivesBack.setEnabled(Boolean.TRUE.equals(call.getBoolean("open")));
+            activity.viewBack.setEnabled(Boolean.TRUE.equals(call.getBoolean("open")));
             call.resolve();
         });
     }
@@ -1943,6 +1946,22 @@ public class SecureCredentialPlugin extends Plugin {
                 .put("voice", voice);
             return executeRequest(Clients.PREVIEW, device, "/v1/settings/voice-preview", "POST", body, null);
         });
+    }
+
+    /** Goes on while the screen is locked, because what is read aloud does. */
+    @PluginMethod
+    public void readAloud(PluginCall call) {
+        runHttp(call, previewIo, device -> {
+            if (!Boolean.TRUE.equals(call.getBoolean("stop")) && isInCall()) throw new IllegalStateException("IN_CALL");
+            return executeRequest(Clients.READ_ALOUD, device, "/v1/read-aloud", "POST",
+                new JSONObject(call.getData().toString()), null);
+        });
+    }
+
+    /** Any call on this phone, of any app. The other side would hear what is read. */
+    private boolean isInCall() {
+        int mode = ((AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE)).getMode();
+        return mode != AudioManager.MODE_NORMAL && mode != AudioManager.MODE_RINGTONE;
     }
 
     private void runPluginHttp(PluginCall call, String path, String method, JSONObject body) {

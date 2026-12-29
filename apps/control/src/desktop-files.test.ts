@@ -950,13 +950,9 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
       invalidate() {},
       interrupt() {},
     });
-    access.attach(
-      owner,
-      () => true,
-      () => {},
-    );
-    access.set(owner, true);
-    const run = access.begin(owner, "first", "on")!;
+    access.attach(owner, () => true);
+    access.engage(owner);
+    const run = access.begin(owner, "first")!;
     const grant: Grant = {
       signal: run.signal,
       isCurrent: run.current,
@@ -972,7 +968,7 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
     access.speech(owner, "replace");
     expect(await pending).toEqual({ kind: "cancelled", dispatched: false });
     f.service.dispose();
-    const next = access.begin(owner, "correction", "on")!;
+    const next = access.begin(owner, "correction")!;
     const service = createDesktopFiles(f.root, f.expected)!;
     try {
       const current: Grant = {

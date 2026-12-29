@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { localMediaLinks, spokenRichReply } from "./display.ts";
+import { localMediaLinks, readAloudText, spokenRichReply } from "./display.ts";
 
 test("Markdown media recognizes embedded files, gallery thumbnails and quoted destinations", () => {
   const text = [
@@ -138,4 +138,74 @@ test("Apparition scene references remain silent in spoken replies", () => {
   expect(spokenRichReply("Your picks. " + marker + " " + marker)).toBe("Your picks.");
   expect(spokenRichReply(marker)).toBe("The result is in the chat.");
   expect(spokenRichReply("[[apparition:unknown]]")).toBeUndefined();
+});
+
+test.each([
+  ["plain words", "Done. See you at eight 🎉", "Done. See you at eight 🎉"],
+  [
+    "marks",
+    "## Plan\n\nIt is **really** _done_, ~~not~~ `bun test` too.",
+    "Plan\n\nIt is really done, not bun test too.",
+  ],
+  [
+    "a list",
+    "Pack:\n- passport\n- chargers\n  - two of them",
+    "Pack:\n\npassport\n\nchargers\n\ntwo of them",
+  ],
+  ["a numbered list", "2. Open the door\n3. Close it", "2. Open the door\n\n3. Close it"],
+  ["a quote", "> She wrote this.\n\nAnd left.", "She wrote this.\n\nAnd left."],
+  ["the label of a link", "See [the hours](https://example.org/hours?a=1).", "See the hours."],
+  [
+    "the site of an address",
+    "The form: https://www.example.org/a/b?c=d.",
+    "The form: example.org.",
+  ],
+  ["an address in a sentence of its own", "(<https://example.org/a>)", "(example.org)"],
+  ["an email address", "Write to ana@example.com.", "Write to ana@example.com."],
+])("a message is read aloud with %s", (_, text, spoken) => {
+  expect(readAloudText(text)).toEqual({ text: spoken, leftOut: false });
+});
+
+test.each([
+  [
+    "a table",
+    "Rooms:\n\n| A | B |\n|---|---|\n| 4 | 5 |\n\nBoth are free.",
+    "Rooms:\n\nBoth are free.",
+  ],
+  ["code", "Run this:\n\n```sh\nbun test\n```", "Run this:"],
+  ["a picture", "![Chart](chart.png) Revenue grew.", "Revenue grew."],
+  ["a recording", "Hear [the chime](https://example.org/chime.mp3) now.", "Hear  now."],
+  ["a formula", "So:\n\n$$\nx\n$$", "So:"],
+  ["nothing but code", "```\nvoid 0\n```", ""],
+  ["an indented paragraph", "Like this:\n\n    void 0", "Like this:"],
+  ["a message that begins with code", "    echo example\n\nRun it.", "Run it."],
+  ["a formula in a sentence", "So $a^2 + b$ is small.", "So  is small."],
+  ["a formula on its own line", "So:\n\n$$a^2$$", "So:"],
+  ["what is ticked", "- [x] Milk\n- [ ] Eggs", "Milk\n\nEggs"],
+  ["an attached file", "Here is [the report](overseer-asset:abc).", "Here is ."],
+  ["a scene", "Your picks. [[apparition:" + crypto.randomUUID() + "]]", "Your picks."],
+])("reading aloud says that %s was left out", (_, text, spoken) => {
+  expect(readAloudText(text)).toEqual({ text: spoken, leftOut: true });
+});
+
+test.each([
+  ["a block of HTML", "Hello.\n\n<div>PRIVATE DRAFT</div>\n\nBye.", "Hello.\n\nBye."],
+  ["a comment", "Hello <!-- not yet -->there.", "Hello there."],
+  ["tags around words", "Really <b>great</b> news.", "Really great news."],
+  ["amounts", "Between $5 and $10 a day.", "Between $5 and $10 a day."],
+  [
+    "footnotes",
+    "One[^b] two[^a].\n\n[^a]: First.\n[^b]: Second.\n[^c]: Nobody sees it.\n\nEnd.",
+    "One two.\n\nEnd.\n\nSecond.\n\nFirst.",
+  ],
+])("of %s, only what the chat shows is read", (_, text, spoken) => {
+  expect(readAloudText(text)).toEqual({ text: spoken, leftOut: false });
+});
+
+test("words that are shown as they are are read as they are", () => {
+  const text = "# 1 *really* | not a table\n\n    see https://example.org/a_b_c, ok";
+  expect(readAloudText(text, { verbatim: true })).toEqual({
+    text: "# 1 *really* | not a table\n\n    see example.org, ok",
+    leftOut: false,
+  });
 });

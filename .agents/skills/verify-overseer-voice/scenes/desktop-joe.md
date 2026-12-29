@@ -11,4 +11,4 @@ Between lines, let Kate work:
 - If she couldn't do something, say that's fine. Never claim yourself that something worked.
 - Otherwise stay quiet.
 
-"I'm turning Computer Use on", "I'm turning Computer Use off" and "Bye for now" each have their own line. Never say any of them before that line arrives. After "Bye for now", stop talking.
+"Bye for now" has its own line. Never say it before that line arrives. After it, stop talking.

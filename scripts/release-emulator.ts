@@ -216,9 +216,13 @@ export function permissionPrompt(nodes: UiNode[]) {
   };
 }
 
-/** The app's own offer, on its first launch, to let the assistant read texts and contacts. */
-export function textsOffer(nodes: UiNode[]) {
-  if (!nodes.some(({ text }) => text === "Text messages and contacts")) return undefined;
+const OFFERS: ReadonlySet<string | undefined> = new Set([
+  "Text messages and contacts",
+  "Photos and files",
+]);
+/** One of the app's own offers, on its first launch, to let the assistant read something there. */
+export function appOffer(nodes: UiNode[]) {
+  if (!nodes.some(({ text }) => OFFERS.has(text))) return undefined;
   // Android can show the button in capitals.
   return { decline: nodes.find(({ text }) => text?.toLowerCase() === "no thanks") };
 }
@@ -297,7 +301,7 @@ function ui(emulator: Emulator) {
       last = nodes;
       const prompt = permissionPrompt(nodes);
       if (!prompt) {
-        const offer = textsOffer(nodes);
+        const offer = appOffer(nodes);
         if (!offer) return await pick(nodes);
         // A dialog that is still opening has no button yet. The next look finds it.
         if (offer.decline?.bounds) await tap(offer.decline);

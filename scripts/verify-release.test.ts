@@ -4,11 +4,11 @@ import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { temporaryDirectories, until } from "../packages/test-support/src/index.ts";
 import {
+  appOffer,
   calendarState,
   checkReleaseInstall,
   CommandFailed,
   describe,
-  type Emulator,
   errorDialog,
   grantedPermissions,
   labelled,
@@ -18,10 +18,10 @@ import {
   permissionPrompt,
   RefusedTarget,
   requiredSpace,
-  type Run,
   sectionButton,
   Skipped,
-  textsOffer,
+  type Emulator,
+  type Run,
 } from "./release-emulator.ts";
 import { check, exitStatus, judgeMac, readStableRelease, type Result } from "./verify-release.ts";
 
@@ -342,12 +342,14 @@ test("recognizes the calendar prompt and both ways Android offers to deny it", (
   expect(permissionPrompt(parseScreen(node({ text: "Share calendar" })))).toBeUndefined();
 });
 
-test("declines only the app's own offer to read texts", () => {
+test("declines only the app's own offers of a first launch", () => {
   const button = node({ class: "android.widget.Button", text: "NO THANKS" });
-  const offer = parseScreen(node({ text: "Text messages and contacts" }) + button);
-  expect(textsOffer(offer)?.decline).toBe(offer[1]);
+  for (const text of ["Text messages and contacts", "Photos and files"]) {
+    const offer = parseScreen(node({ text }) + button);
+    expect(appOffer(offer)?.decline).toBe(offer[1]);
+  }
   const calendar = parseScreen(node({ text: "Share your calendar?" }) + button);
-  expect(textsOffer(calendar)).toBeUndefined();
+  expect(appOffer(calendar)).toBeUndefined();
 });
 
 test("finds a button by name on Android 16 and 17", () => {
