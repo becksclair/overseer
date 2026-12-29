@@ -559,12 +559,14 @@ describe("what a turn knows about the sources it has", () => {
       // What the owner turned off is off at once.
       ledger.plugins.setEnabled("gmail", false);
       expect(coordinator.usablePlugins()).toEqual(["fastmail"]);
+      expect(coordinator.connectedApps()).toEqual({ open: ["fastmail"], signedOut: [] });
     });
 
     test("do not include one whose sign-in has ended since the last look", async () => {
       const { clock, coordinator } = await inventory({ expires_in: 3_600 });
       clock.ahead = 3_600_000;
       expect(coordinator.usablePlugins()).toEqual([]);
+      expect(coordinator.connectedApps()).toEqual({ open: [], signedOut: ["gmail"] });
     });
 
     test.each(["fails", "finds things still changing"])(

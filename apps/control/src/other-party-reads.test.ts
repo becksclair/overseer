@@ -141,8 +141,12 @@ test.each([
     });
   }
   // Nor does a request of such a call name it.
-  expect(appsOnCall(["whatsapp-mcp", "onepassword", plugin])).toStartWith(
-    `The connected apps are whatsapp-mcp${isOpen ? `, ${plugin}` : ""}. `,
+  const named = `whatsapp-mcp${isOpen ? `, ${plugin}` : ""}.`;
+  const apps = ["whatsapp-mcp", "onepassword", plugin];
+  expect(appsOnCall({ open: apps, signedOut: [] })).toStartWith(`The connected apps are ${named} `);
+  // What nobody is signed in to is not left out without a word.
+  expect(appsOnCall({ open: [], signedOut: apps })).toEndWith(
+    `until the owner signs in again: ${named}`,
   );
 });
 

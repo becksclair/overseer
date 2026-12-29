@@ -5225,7 +5225,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!isPrivateTask(task)) {
       const apps =
         tools.has(LIST_CONNECTED_READS) &&
-        appsOnCall(options.brainSubagents?.usablePlugins() ?? []);
+        options.brainSubagents &&
+        appsOnCall(options.brainSubagents.connectedApps());
       return { text: [toolFacts(hasTools), apps].filter(Boolean).join(" "), accepted };
     }
     const text = sourceFacts({
