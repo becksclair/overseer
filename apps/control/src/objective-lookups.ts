@@ -10,7 +10,10 @@ import type { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { objectiveBrowser, OBJECTIVE_BROWSER_TOOLS } from "./objective-browser.ts";
 import type { ObjectivePurchases } from "./objective-purchase-store.ts";
 import { z } from "zod";
-import type { Objective, ObjectiveOrigin } from "@overseer/protocol";
+import { isObjectiveOpen, type Objective, type ObjectiveOrigin } from "@overseer/protocol";
+import type { Ledger } from "./ledger.ts";
+import { isHeld } from "./objective-changes.ts";
+import { workerLaneToolNames, type createCodingWorkerLane } from "./worker-lane.ts";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
 import type { PlaceSearch } from "./phone-places.ts";
 import { PUBLIC_WEB_TOOL_NAMES, WebAddresses } from "./public-web-verify.ts";
@@ -53,6 +56,7 @@ function places(search: PlaceSearch): OperatorToolBinding {
 // A portable reader may share a name with a built-in lookup or one of the run's own tools.
 const reserved = new Set<string>([
   ...PUBLIC_WEB_TOOL_NAMES,
+  ...workerLaneToolNames,
   BOOKING_RESULT,
   GOAL_CALL,
   ...OBJECTIVE_BROWSER_TOOLS,
@@ -66,11 +70,60 @@ const reserved = new Set<string>([
   "write_to_owner",
 ]);
 
+/** An owner's goal keeps the coding tools of the conversation that started it. */
+export function goalCoding(
+  ledger: Ledger,
+  workers: Pick<ReturnType<typeof createCodingWorkerLane>, "bind">,
+  isOwner: (sessionId: string) => boolean,
+) {
+  return (
+    goal: Pick<Objective, "id" | "revision" | "origin">,
+    signal: AbortSignal,
+  ): ObjectiveToolOffer | undefined => {
+    if (!goal.origin) return;
+    const { sessionId, id: taskId } = goal.origin;
+    const generation =
+      ledger.operatorGeneration(sessionId, "chat") ?? ledger.operatorGeneration(sessionId);
+    if (generation?.driver !== "brain") return;
+    const { threadGeneration } = generation;
+    const current = () => {
+      if (
+        signal.aborted ||
+        !isOwner(sessionId) ||
+        !ledger.isCurrentGeneration(sessionId, threadGeneration)
+      )
+        return false;
+      const live = ledger.objectives.readable(goal.id);
+      return (
+        !!live &&
+        !isHeld(live) &&
+        isObjectiveOpen(live) &&
+        ledger.objectives.ownerRevision(goal.id) <= goal.revision
+      );
+    };
+    if (!current()) return;
+    const binding = workers.bind(
+      {
+        sessionId,
+        threadGeneration,
+        taskId,
+        dispatchId: goal.id,
+        startedFrom: "goal",
+        goalId: goal.id,
+      },
+      current,
+    );
+    if (binding)
+      return { binding, grant: { id: goal.id, allows: current }, effectOf: () => "grant" };
+  };
+}
+
 /** The shared owner binding admits only reads, including at the connected app boundary. */
 export function objectiveLookups(options: {
   web: (addresses: WebAddresses, maxLookups: number) => OperatorToolBinding;
   search?: PlaceSearch;
   browse?: Browse | undefined;
+  coding?: ReturnType<typeof goalCoding> | undefined;
   bookings?: ObjectiveBookings;
   phone?: () => OutboundErrandOrchestrator | undefined;
   purchases?: ObjectivePurchases | undefined;
@@ -81,9 +134,9 @@ export function objectiveLookups(options: {
   reads?: (id: string, signal: AbortSignal) => OperatorToolBinding;
 }) {
   return (
-    objective: Pick<Objective, "id" | "limits" | "revision"> | Pick<Objective, "id">,
+    objective: Pick<Objective, "id" | "limits" | "revision" | "origin"> | Pick<Objective, "id">,
     signal: AbortSignal,
-    _origin?: ObjectiveOrigin | null,
+    origin?: ObjectiveOrigin | null,
     onSeen?: (current: Objective) => void,
   ) => {
     const { id } = objective;
@@ -96,6 +149,10 @@ export function objectiveLookups(options: {
           PUBLIC_WEB_TOOL_NAMES.some((tool) => tool === name) ? "read" : undefined,
       },
     ];
+    if ("origin" in objective && origin) {
+      const offer = options.coding?.(objective, signal);
+      if (offer) offers.push(offer);
+    }
     if (options.search)
       offers.push({
         binding: places(options.search),

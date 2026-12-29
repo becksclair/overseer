@@ -56,7 +56,6 @@ export async function setup({
   const { runtime, ledger } = work;
   enrollPhone(ledger, "pocket");
   const { socket } = await work.owner("chat", "pocket", {
-    codingApprovalCards: 1,
     draftCards: 1,
     actionApprovalCards: 1,
     pluginApprovalCards: 1,
@@ -75,7 +74,6 @@ export async function setup({
   const phone = await connect(runtime.port!, sessionId, {
     type: "start",
     owner: "desktop",
-    codingApprovalCards: 1,
     draftCards: 1,
     actionApprovalCards: 1,
     pluginApprovalCards: 1,

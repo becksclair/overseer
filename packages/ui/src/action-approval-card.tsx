@@ -1,13 +1,12 @@
 import {
   type ActionApproval,
-  type CodingApproval,
   type OutgoingChat,
   type OutgoingEmail,
   type OutgoingMessage,
   ownCardTitle,
   PURCHASE_CARD_TOOL,
 } from "@overseer/protocol";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { ApprovalFiles } from "./approval-files.ts";
 import { type StillUp, createAnsweredCard } from "./answered-card";
@@ -28,39 +27,6 @@ const outcomeText: Record<Extract<ActionApproval, { state: "resolved" }>["outcom
   failed: "Watch rule could not be removed.",
   indeterminate: "Removal outcome unknown. Check the watch rules before trying again.",
 };
-
-const codingCopy: Record<CodingApproval["tool"], { heading: string; scope: string }> = {
-  delegate_coding: {
-    heading: "Start coding job",
-    scope:
-      "T3 runs this job with full access. The shell and configured connectors can read and change files outside this project.",
-  },
-  coding_steer: {
-    heading: "Send coding follow-up",
-    scope:
-      "Sends this message once to the full-access T3 job. Its shell and configured connectors can change files outside this project.",
-  },
-  coding_cancel: {
-    heading: "Cancel coding job",
-    scope:
-      "Asks T3 to stop this full-access job. The shell and configured connectors may keep working until T3 confirms the stop.",
-  },
-};
-
-function codingPayload(approval: CodingApproval): { label: string; text: string } | undefined {
-  switch (approval.tool) {
-    case "delegate_coding":
-      return { label: "Instruction", text: approval.args.task };
-    case "coding_steer":
-      return { label: "Message", text: approval.args.message };
-    case "coding_cancel":
-      return undefined;
-  }
-}
-
-function isLongPayload(text: string): boolean {
-  return text.length > 320 || text.split("\n").length > 6;
-}
 
 function fileSize(bytes: number): string {
   const units = ["B", "KB", "MB", "GB"];
@@ -436,8 +402,6 @@ export function ActionApprovalCard({
   /** What was decided elsewhere. It takes the place of the buttons. */
   decided?: string;
 }) {
-  const [expanded, setExpanded] = useState(false);
-  const payloadId = useId();
   const expiresAt = approval.state === "pending" ? approval.expiresAt : undefined;
   const [expired, setExpired] = useState(() => expiresAt !== undefined && expiresAt <= Date.now());
   const [busy, setBusy] = useState(false);
@@ -506,7 +470,7 @@ export function ActionApprovalCard({
     );
   }
 
-  if (approval.tool === "plugin_mcp_call" && approval.args.message) {
+  if (approval.args.message) {
     const { message } = approval.args;
     const heading = messageHeading(message);
     const loadFile = files && ((index: number) => files.load(approval.approvalId, index));
@@ -527,122 +491,44 @@ export function ActionApprovalCard({
     );
   }
 
-  if (approval.tool === "plugin_mcp_call") {
-    const ownTitle = ownCardTitle(approval.args);
-    if (ownTitle)
-      return (
-        <section className="action-approval-card action-approval-card--whole" aria-label={ownTitle}>
-          <h2 aria-live="polite">{ownTitle}</h2>
-          <CallDetails summary={approval.args.summary} />
-          <div className="action-approval-card__decision">
-            <p className="action-approval-card__reason" tabIndex={0}>
-              {approval.reason}
-            </p>
-            {approval.args.mcpTool === PURCHASE_CARD_TOOL
-              ? actionsWith({ deny: "Don't buy", approve: "Buy" })
-              : actions}
-          </div>
-        </section>
-      );
-    const heading = approval.args.destructive
-      ? "Confirm destructive plugin action"
-      : "Confirm plugin action";
+  const ownTitle = ownCardTitle(approval.args);
+  if (ownTitle)
     return (
-      <section className="action-approval-card action-approval-card--whole" aria-label={heading}>
-        <h2 aria-live="polite">{heading}</h2>
-        <dl>
-          <dt>Plugin</dt>
-          <dd>
-            <code>{approval.args.plugin}</code>
-          </dd>
-          <dt>Server</dt>
-          <dd>
-            <code>{approval.args.server}</code>
-          </dd>
-          <dt>Action</dt>
-          <dd>
-            <code>{approval.args.mcpTool}</code>
-          </dd>
-        </dl>
-        <p>{approval.reason}</p>
+      <section className="action-approval-card action-approval-card--whole" aria-label={ownTitle}>
+        <h2 aria-live="polite">{ownTitle}</h2>
         <CallDetails summary={approval.args.summary} />
-        {actions}
+        <div className="action-approval-card__decision">
+          <p className="action-approval-card__reason" tabIndex={0}>
+            {approval.reason}
+          </p>
+          {approval.args.mcpTool === PURCHASE_CARD_TOOL
+            ? actionsWith({ deny: "Don't buy", approve: "Buy" })
+            : actions}
+        </div>
       </section>
     );
-  }
-
-  const copy = codingCopy[approval.tool];
-  const payload = codingPayload(approval);
-  const longPayload = payload ? isLongPayload(payload.text) : false;
-
+  const heading = approval.args.destructive
+    ? "Confirm destructive plugin action"
+    : "Confirm plugin action";
   return (
-    <section
-      className="action-approval-card action-approval-card--coding"
-      aria-label={copy.heading}
-      aria-live="polite"
-    >
-      <h2>{copy.heading}</h2>
+    <section className="action-approval-card action-approval-card--whole" aria-label={heading}>
+      <h2 aria-live="polite">{heading}</h2>
       <dl>
-        <dt>Tool</dt>
+        <dt>Plugin</dt>
         <dd>
-          <code>{approval.tool}</code>
+          <code>{approval.args.plugin}</code>
         </dd>
-        <dt>Project</dt>
+        <dt>Server</dt>
         <dd>
-          <code>{approval.target.projectId}</code>
+          <code>{approval.args.server}</code>
         </dd>
-        <dt>Model</dt>
+        <dt>Action</dt>
         <dd>
-          <code>{approval.target.model}</code>{" "}
-          <span className="action-approval-card__meta">({approval.target.instanceId})</span>
+          <code>{approval.args.mcpTool}</code>
         </dd>
-        {approval.target.reasoningEffort && (
-          <>
-            <dt>Effort</dt>
-            <dd>
-              <code>{approval.target.reasoningEffort}</code>
-            </dd>
-          </>
-        )}
-        {"jobId" in approval.args && (
-          <>
-            <dt>Job ID</dt>
-            <dd>
-              <code>{approval.args.jobId}</code>
-            </dd>
-          </>
-        )}
-        <dt>Reason</dt>
-        <dd className="action-approval-card__verbatim">{approval.reason}</dd>
       </dl>
-      {payload && (
-        <div className="action-approval-card__payload-group">
-          <div className="action-approval-card__payload-header">
-            <span className="action-approval-card__payload-label">{payload.label}</span>
-            {longPayload && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                aria-expanded={expanded}
-                aria-controls={payloadId}
-                onClick={() => setExpanded((current) => !current)}
-              >
-                {expanded ? "Collapse" : "Expand"}
-              </Button>
-            )}
-          </div>
-          <pre
-            id={payloadId}
-            className={`action-approval-card__payload${expanded ? " action-approval-card__payload--expanded" : ""}`}
-            aria-label={payload.label}
-            tabIndex={0}
-          >
-            {payload.text}
-          </pre>
-        </div>
-      )}
-      <p className="action-approval-card__scope">{copy.scope}</p>
+      <p>{approval.reason}</p>
+      <CallDetails summary={approval.args.summary} />
       {actions}
     </section>
   );

@@ -314,7 +314,7 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   from the answer, on the call or in the chat. It comes from the record of its card, so it is also told
   if the worker files nothing after that: sent, declined, not approved in time, turned down by the
   messenger, or unknown. If a step is to follow the message, the Brain waits for the same worker again,
-  and that wait lasts until the card is answered. The cards of files, purchases, coding and Overseer's
+  and that wait lasts until the card is answered. The cards of files, purchases and Overseer's
   own tools hold their request as before, also when their worker has a message to ask for as well.
   Cards of several requests come up one after the other, and the time of one that waits its turn does
   not run yet.
@@ -636,8 +636,11 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
 - **One turn, no task.** Once the thread of the work is free and the chat answers nothing, she gets
   everything of that conversation that is untold at that moment, so jobs that end close together
   share a turn. No waiting time decides that.
-  Her only tool is `write_to_owner`. She writes a message and names the work it covers, says that the
-  owner knows something already, or leaves it in the inbox. If she thinks they already know, the
+  Her only tool is `write_to_owner`. A waiting coding question has its own receipt. She can
+  answer it directly through this tool from what she knows or ask the owner in chat with an
+  alert. A question that leaves the thread’s pending list closes even if the answer’s receipt
+  was lost. The job still reports how it ends. For other outcomes she writes a message and names
+  the work it covers, says that the owner knows something already, or leaves it in the inbox. If she thinks they already know, the
   result still stays unread in the inbox without an alert, just as when she decides it needs no
   message. Only ordinary news can wait there like that because she finds it not worth a message. A
   failure, a decision, what came of an approval, a standing rule or a reminder that the work saved,

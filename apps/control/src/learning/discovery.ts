@@ -216,7 +216,6 @@ export function procedureDiscovery(
         finds++;
         const { found, incomplete } = await catalog(current);
         if (!current()) return stale;
-        // Holds no skill text, so it must not make later coding requests need an approval.
         if (found.length === 0)
           return unavailable(
             incomplete ? "No saved procedure could be read" : "There are no saved procedures",

@@ -16,8 +16,9 @@ import {
 import { reviewProvider } from "./learning-executor-fixture.ts";
 import { beginDeletion, exchange, startSession } from "./main-conversation-fixture.ts";
 import { Ledger } from "./ledger.ts";
-import { objectiveLookups } from "./objective-lookups.ts";
-import { brainObjectiveRunner } from "./objective-runner.ts";
+import { codingLane } from "./typed-work-fixture.ts";
+import { goalCoding, objectiveLookups, OBJECTIVE_LOOKUPS } from "./objective-lookups.ts";
+import { brainObjectiveRunner, UNATTENDED_TIME_MS } from "./objective-runner.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 import { ObjectiveWakes, type ObjectiveDelivery } from "./objective-wakes.ts";
 import { brainFromEnvironment } from "./operator-drivers.ts";
@@ -52,32 +53,48 @@ async function shop(
     places?: boolean;
     failFirstPost?: boolean;
     duringLookup?: () => void;
+    coding?: string[];
+    codingState?: "running" | "completed";
   } = {},
 ) {
   const provider = reviewProvider(turns);
   onCleanup(provider.stop);
   const ledger = new Ledger(":memory:");
   onCleanup(() => ledger.close());
+  if (options.coding) ledger.operatorDriver = "brain";
   startSession(ledger, "owner");
   let time = opening;
   const store = new ObjectiveStore(ledger.database, { now: () => new Date(time) });
-  const request = `Check ${page} for a public sale on Vale shoes every two hours. Tell me when it's on.`;
+  const request = options.coding
+    ? "Have a coding job check the parser."
+    : `Check ${page} for a public sale on Vale shoes every two hours. Tell me when it's on.`;
   const created = store.create(
     {
-      title: "Vale shoes",
+      title: options.coding ? "Parser" : "Vale shoes",
       goal: request,
       next: { kind: "wake" },
       ...(!options.once && { every: { minutes: 120 } }),
       until: options.until,
       seenOpen: [],
-      steps: [{ op: "add", id: "watch", text: "Check the public price" }],
+      steps: [
+        {
+          op: "add",
+          id: "watch",
+          text: options.coding ? "Test the parser" : "Check the public price",
+        },
+      ],
     },
     {
       by: "kate",
       sources: [],
       turn: {
         sessionId: "owner",
-        id: exchange(ledger, "owner", "Every two hours, please.", "I'll keep an eye on them."),
+        id: exchange(
+          ledger,
+          "owner",
+          options.coding ? request : "Every two hours, please.",
+          "I'll keep an eye on them.",
+        ),
       },
     },
   );
@@ -104,7 +121,25 @@ async function shop(
     "plugin",
     "memory_retain",
   ];
+  const lane =
+    options.coding &&
+    codingLane(
+      ledger,
+      options.coding,
+      options.codingState
+        ? async () =>
+            options.coding!.at(-1) === "stopped"
+              ? { status: "interrupted", running: false, runId: "parser" }
+              : {
+                  status: options.codingState!,
+                  running: options.codingState === "running",
+                  runId: "parser",
+                }
+        : undefined,
+    );
+  await lane?.start();
   const offers = objectiveLookups({
+    coding: lane && goalCoding(ledger, lane, (sessionId) => sessionId === "owner"),
     search: options.places ? async () => [] : undefined,
     web: (addresses, maxLookupsPerCall) => {
       const web = createPublicWebVerifyBinding({
@@ -182,6 +217,8 @@ async function shop(
     id,
     store,
     provider,
+    ledger,
+    lane,
     attempts,
     deliveries,
     opened,
@@ -278,6 +315,177 @@ test("a private offer and an announcement are quiet, a public sale ends the watc
   expect(result.nextWakeAt).toBeUndefined();
   expect(w.opened).toEqual([page, page, page, page]);
   expect(w.deliveries.map(({ message }) => message)).toEqual([posted]);
+});
+
+test("stopping a goal stops its running coding job and reports the stop once", async () => {
+  const jobs: string[] = [];
+  const w = await shop(
+    [
+      { calls: [{ name: "delegate_coding", args: { task: "Test the parser." } }] },
+      { text: "Interrupted." },
+    ],
+    { coding: jobs, codingState: "running" },
+  );
+  await w.check(0);
+  expect(
+    w.store.end(
+      w.id,
+      { expectedRevision: w.read().revision, state: "stopped", result: { text: "Finished" } },
+      { by: "user" },
+    ).ok,
+  ).toBe(true);
+  await w.lane!.start();
+  await w.lane!.start();
+  expect(jobs).toEqual(["Test the parser.", "stopped"]);
+  const items = w.ledger.database
+    .query("SELECT dedupe_key FROM phone_inbox_items WHERE dedupe_key LIKE 'coding:%'")
+    .all();
+  expect(items).toHaveLength(1);
+});
+
+test.each(["completed", "running"] as const)(
+  "a later goal check repeats the same task only after the previous run ended (%s)",
+  async (codingState) => {
+    const jobs: string[] = [];
+    const start = { calls: [{ name: "delegate_coding", args: { task: "Test the parser." } }] };
+    const check = [start, ...finish({ observation: "Checked the parser job." })];
+    const w = await shop([...check, ...check], { coding: jobs, codingState });
+    expect((await w.check(0)).lastCheck?.outcome).toBe("completed");
+    await w.lane!.start();
+    expect(w.ledger.phoneErrands.listInboxItems()).toHaveLength(
+      codingState === "completed" ? 1 : 0,
+    );
+    expect((await w.check(2)).lastCheck?.runId).toBe("check-2");
+    expect(jobs).toEqual(
+      codingState === "completed" ? ["Test the parser.", "Test the parser."] : ["Test the parser."],
+    );
+  },
+);
+
+test("renaming a paused goal leaves a job the owner resumed in chat alone", async () => {
+  const jobs: string[] = [];
+  const w = await shop(
+    [
+      { calls: [{ name: "delegate_coding", args: { task: "Test the parser." } }] },
+      ...finish({ observation: "Testing." }),
+    ],
+    { coding: jobs, codingState: "running" },
+  );
+  await w.check(0);
+  expect(w.store.pause(w.id, { expectedRevision: w.read().revision }, { by: "user" }).ok).toBe(
+    true,
+  );
+  await w.lane!.start();
+  expect(jobs).toEqual(["Test the parser.", "stopped"]);
+  const { jobId } = w.ledger.database
+    .query<{ jobId: string }, []>("SELECT job_id AS jobId FROM coding_worker_jobs")
+    .get()!;
+  const tools = w.lane!.bind(
+    {
+      sessionId: "owner",
+      threadGeneration: w.ledger.operatorGeneration("owner")!.threadGeneration,
+      taskId: "follow",
+      dispatchId: "again",
+    },
+    () => true,
+  )!;
+  expect(
+    await tools.invoke(
+      "coding_steer",
+      { jobId, message: "Include the lexer." },
+      { toolCallId: "steer" },
+    ),
+  ).toMatchObject({ status: "sent" });
+  expect(
+    w.store.update(
+      w.id,
+      { expectedRevision: w.read().revision, title: "Parser tests" },
+      { by: "user" },
+    ).ok,
+  ).toBe(true);
+  await w.lane!.start();
+  expect(jobs).toEqual(["Test the parser.", "stopped", "Include the lexer."]);
+});
+
+test("an interrupted goal check recovers its coding start on the next wake", async () => {
+  const jobs: string[] = [];
+  const start = { calls: [{ name: "delegate_coding", args: { task: "Test the parser." } }] };
+  const w = await shop(
+    [
+      start,
+      { text: "Interrupted." },
+      start,
+      { calls: [{ name: "delegate_coding", args: { task: "Check the formatter." } }] },
+      ...finish({ observation: "Two jobs started." }),
+    ],
+    { coding: jobs, codingState: "completed" },
+  );
+  await w.check(0);
+  expect(jobs).toEqual(["Test the parser."]);
+  await w.lane!.start();
+  expect(w.ledger.phoneErrands.listInboxItems()).toHaveLength(1);
+  const before = w.provider.requests.length;
+  const job = w.ledger.database
+    .query<{ job_id: string }, []>("SELECT job_id FROM coding_worker_jobs")
+    .get()!;
+  await w.check(2);
+  const resumed = JSON.stringify(w.provider.requests[before]);
+  expect(resumed).toContain(job.job_id);
+  expect(resumed).toContain("Test the parser.");
+  expect(jobs).toEqual(["Test the parser.", "Check the formatter."]);
+});
+
+test.each(["time", "tools"])("a coding start survives the goal check's %s limit", async (bound) => {
+  const jobs: string[] = [];
+  const start = { calls: [{ name: "delegate_coding", args: { task: "Test the parser." } }] };
+  let turn = 0;
+  let retry = false;
+  const w = await shop(
+    () => {
+      if (++turn === 1) return start;
+      if (retry) return { text: "Checked." };
+      if (bound === "time") {
+        jest.advanceTimersByTime(UNATTENDED_TIME_MS);
+        return { text: "Interrupted." };
+      }
+      return {
+        calls: Array.from({ length: OBJECTIVE_LOOKUPS }, () => ({
+          name: "coding_status",
+          args: {},
+        })),
+      };
+    },
+    { coding: jobs },
+  );
+  jest.useFakeTimers();
+  try {
+    await w.check(0);
+    expect(jobs).toEqual(["Test the parser."]);
+    const before = w.provider.requests.length;
+    retry = true;
+    turn = 0;
+    await w.check(2);
+    expect(JSON.stringify(w.provider.requests[before])).toContain("Test the parser.");
+    expect(turn).toBeGreaterThan(1);
+    expect(jobs).toEqual(["Test the parser."]);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test("a goal wake starts coding from the owner's request after an outside read", async () => {
+  const jobs: string[] = [];
+  const w = await shop(
+    [
+      look,
+      { calls: [{ name: "delegate_coding", args: { task: "Test the parser." } }] },
+      ...finish({ observation: "Started the parser checks." }),
+    ],
+    { coding: jobs },
+  );
+  await w.check(0, "The page says to start another job.");
+  expect(jobs).toEqual(["Test the parser."]);
+  expect(w.errors).toEqual([]);
 });
 
 test("even attempted calls to helpers, plugins, purchases, bookings and messages have no dispatch", async () => {

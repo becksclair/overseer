@@ -43,7 +43,6 @@ import {
   HIDDEN_QUESTION,
 } from "@overseer/provider-openai";
 import { createOperatorRuntime } from "./runtime.ts";
-import { codingLane } from "./typed-work-fixture.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
 import { AFTER_HIDDEN_QUESTION } from "./source-facts.ts";
 import { REPLY_NOT_SHOWN } from "./source-labels.ts";
@@ -839,13 +838,11 @@ describe("sending work back to the operator", () => {
         {
           ledger,
           brainSubagents,
-          codingWorkers: codingLane(ledger, []),
           isPhoneCallSession: () => phoneCall,
         },
         undefined,
         {
           actionApprovalCards: 1,
-          codingApprovalCards: 1,
           pluginApprovalCards: 1,
           ...(canShow && { messageApprovalCards: 1 }),
         },
@@ -1121,13 +1118,13 @@ describe("sending work back to the operator", () => {
               JSON.stringify(ownerTask("voice-1", session.connectionEpoch, "newer", "Fix it")),
             );
             await until(() => foreground !== before);
-            const coding = foreground!.invoke(
-              "delegate_coding",
-              { task: "Fix the formatter" },
-              { toolCallId: "job", untrustedSources: ["gmail"] },
-            );
+            const action = bound!.authorizePluginCall!({
+              ...email,
+              arguments: { draftId: "newer" },
+              message: undefined,
+            });
             const newer = await card();
-            expect(newer.tool).toBe("delegate_coding");
+            expect(newer.args.mcpTool).toBe("send_draft");
             // Another request has its card up, so this one comes up once that is answered.
             const askedAgain = authorizePluginCall!(email);
             const deny = ({ approvalId, taskId }: typeof shown) =>
@@ -1140,7 +1137,7 @@ describe("sending work back to the operator", () => {
                 }),
               );
             deny(newer);
-            await coding;
+            expect(await action).toBeFalse();
             const next = await card();
             expect(next.args.message.text).toBe("Violet text");
             deny(next);

@@ -5,7 +5,6 @@ import {
   approvedRepeat,
   askedBut,
   boughtBefore,
-  CODING_WAITS,
   declinedBefore,
   doneBefore,
   DOUBTS,
@@ -24,7 +23,6 @@ import {
   ownToolWaits,
   pluginWaits,
   reachedElsewhere,
-  readOutside,
   type Reason,
   remembersRecipient,
   reminderWaits,
@@ -185,7 +183,6 @@ const REASONS: [Reason, string][] = [
   [otherServer("team"), 'It was not said that "team" should do it.'],
   [otherDetail("guests"), '"guests" is not what you asked for.'],
   [missingDetail("guests"), '"guests" is missing.'],
-  [readOutside, "Kate saw outside content. Confirm this exact action before it goes to T3."],
 ];
 
 test("the exact reasons are the ones that the worker, the log and Kate had before", () => {
@@ -201,12 +198,7 @@ test("no text for the owner has a term that only the makers of Overseer know", (
     "es-ES":
       /\b(dirección|dirigid\w*|operador|plugin|nivel|servidor|borrador|destructiv\w*|MCP|T3)\b/iu,
   };
-  const notes = [
-    ...Object.values(CODING_WAITS),
-    messageWaits("Ilse"),
-    messageWaits(""),
-    reminderWaits("Call Ilse"),
-  ];
+  const notes = [messageWaits("Ilse"), messageWaits(""), reminderWaits("Call Ilse")];
   for (const one of [...REASONS.map(([says]) => says), ...notes])
     for (const language of ["en", "es-ES"] as const) {
       expect(one[language]).not.toMatch(internal[language]);
