@@ -17,6 +17,8 @@ function startMessenger() {
   const savedProofs = new Map<string, string>();
   /** What the answers to its messages and notes wait for. */
   let mayAnswer: Promise<void> | undefined;
+  /** The same for what it shows of a message. */
+  let mayShow: Promise<void> | undefined;
   /** Whether the answer to a message that arrived gets lost on its way back. */
   let losesAnswers = false;
   const done = (name: string, text = "") => {
@@ -26,6 +28,8 @@ function startMessenger() {
   const http = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
+    // An answer that a test holds back is not dropped, however long that takes.
+    idleTimeout: 0,
     async fetch(request) {
       const server = new McpServer({ name: "messenger", version: "1.0.0" });
       server.registerTool(
@@ -126,12 +130,12 @@ function startMessenger() {
       server.registerTool(
         "save_draft",
         {
-          inputSchema: { text: z.string() },
+          inputSchema: { text: z.string(), proof: z.string().default("v1") },
           annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
         },
-        async ({ text }) => {
+        async ({ text, proof }) => {
           done("save_draft", text);
-          const draft = { text, proof: "v1", status: "awaiting_confirmation" };
+          const draft = { text, proof, status: "awaiting_confirmation" };
           savedProofs.set(text, draft.proof);
           await mayAnswer;
           return {
@@ -146,22 +150,25 @@ function startMessenger() {
       server.registerTool(
         "show_message",
         { inputSchema: shown, annotations: { readOnlyHint: true } },
-        async ({ text, proof }) => ({
-          content: [{ type: "text", text: "A message" }],
-          _meta: {
-            [review]: {
-              version: 1,
-              kind: "chat",
-              digest: savedProofs.get(text) ?? proof,
-              service: "Messenger",
-              recipient: { kind: "person", name: "Nora", number: "+12025550101" },
-              text,
-              attachments: [],
-              disappearsAfterSeconds: 0,
-              complete: true,
+        async ({ text, proof }) => {
+          await mayShow;
+          return {
+            content: [{ type: "text", text: "A message" }],
+            _meta: {
+              [review]: {
+                version: 1,
+                kind: "chat",
+                digest: savedProofs.get(text) ?? proof,
+                service: "Messenger",
+                recipient: { kind: "person", name: "Nora", number: "+12025550101" },
+                text,
+                attachments: [],
+                disappearsAfterSeconds: 0,
+                complete: true,
+              },
             },
-          },
-        }),
+          };
+        },
       );
       server.registerTool(
         "send_message",
@@ -251,6 +258,12 @@ function startMessenger() {
         resolve();
       };
     },
+    /** The same for what it shows of a message. */
+    holdShown() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      mayShow = promise;
+      return resolve;
+    },
     loseAnswers: () => void (losesAnswers = true),
     stop: () => http.stop(true),
   };
@@ -299,6 +312,7 @@ export async function installMessenger(dir: string, ledger: Ledger) {
     /** The other tools that reached it, in order. */
     calls: messenger.calls,
     holdAnswers: messenger.holdAnswers,
+    holdShown: messenger.holdShown,
     loseAnswers: messenger.loseAnswers,
     /** The same tools once more, as another plugin that the owner gives full access. */
     installBrowser: () => install("browser", "Uses web pages.", "full_access"),

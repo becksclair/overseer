@@ -226,6 +226,18 @@ export class HindsightReceipts {
       .get(id);
   }
 
+  /** Whether the last save by itself that has ended was refused, or never confirmed. */
+  lastCaptureFailed(destination: string): boolean {
+    const last = this.database
+      .query<{ status: string }, [string]>(`
+        SELECT status FROM hindsight_retain_receipts
+        WHERE origin = 'capture' AND destination = ? AND status <> 'reserved'
+        ORDER BY rowid DESC LIMIT 1
+      `)
+      .get(destination);
+    return last !== null && last.status !== "completed";
+  }
+
   /**
    * Which of these statements were spoken on a call, by the ID of their request and when they were
    * said, however that time is written. One is left out if the ledger no longer has what was said,
