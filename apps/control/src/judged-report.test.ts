@@ -757,8 +757,9 @@ describe("while they have asked for a moment", () => {
     c.finish();
     await until(() => c.callback() === "eligible");
     expect(JSON.stringify(c.sinceThen())).not.toContain(RESULT);
-    // Their words took half a second, and began after it came in.
-    await Bun.sleep(600);
+    // Their words last half a second up to when they arrive, and are to begin after it came in.
+    const cameIn = Date.now();
+    await until(() => Date.now() > cameIn + 500);
     c.says(BACK, 90_000);
     await until(() => c.callback() === "sent");
     expect(c.told()).toBe(1);
