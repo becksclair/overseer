@@ -920,6 +920,9 @@ export class ObjectiveStore {
         updatedAt: now,
         updatedBy: "overseer",
       };
+      // Retire only warnings in a deliverable message before deciding whether another receipt is due.
+      if (check.reportedBookings?.length && !isRemoved && !isDiscarded)
+        this.bookings.reported(id, check.reportedBookings);
       if (check.toOwner && !isRemoved && !isDiscarded) {
         const sent = newEvidence(
           { text: "Sent to the owner: " + check.toOwner, sources: [] },
@@ -1186,6 +1189,7 @@ export type CheckRecord = {
   paymentAttempt?: string;
   revisitAt?: string;
   reported?: boolean;
+  reportedBookings?: BookingReports;
   unfinished?: Objective["unfinished"];
   /** It was cut off rather than tried, so the first time it is made up for at once. */
   isInterrupted?: boolean;
@@ -1516,6 +1520,13 @@ function forget(
     canStillBeRead,
     true,
   );
+  // A checkout offer can repeat the owner's words. Keep the attempt to prevent a second click.
+  if (context.length || (cleaned.isUnconfirmed && !objective.isUnconfirmed))
+    database
+      .query(
+        "DELETE FROM objective_page_offers WHERE attempt IN (SELECT attempt FROM objective_bookings WHERE objective=?)",
+      )
+      .run(id);
   if (context.length && !cleaned.isUnconfirmed) {
     // Match a quoted reply or an uncertain send without retaining the original words.
     const remember = database.query(

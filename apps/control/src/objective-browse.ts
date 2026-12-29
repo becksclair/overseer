@@ -76,7 +76,14 @@ const status = z.object({
     browsers: z.array(z.object({ id: z.string(), connected: z.boolean() })),
   }),
   tabs: z.array(
-    z.object({ id: z.string().nullish(), browser: z.string(), lent: z.boolean().optional() }),
+    z.object({
+      id: z.string().nullish(),
+      tab: z.number().int().optional(),
+      group: z.string().nullish(),
+      browser: z.string(),
+      lent: z.boolean().optional(),
+      url: z.string().nullish(),
+    }),
   ),
 });
 
