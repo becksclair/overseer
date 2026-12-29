@@ -1885,7 +1885,11 @@ export class PhoneErrandStore {
   }
 
   /** Puts what a device needs from the owner in the inbox once, or takes it out again. */
-  reportDeviceHealth({ key, alert }: DeviceHealthReport): void {
+  reportDeviceHealth({
+    key,
+    alert,
+    lockScreenSummary = "A device needs your attention.",
+  }: DeviceHealthReport & { lockScreenSummary?: string }): void {
     const dedupeKey = `device-health:${key}`;
     this.#runTx(() => {
       if (!alert) {
@@ -1906,7 +1910,7 @@ export class PhoneErrandStore {
         priority: "high",
         state: "unread",
         ...alert,
-        lockScreenSummary: "A device needs your attention.",
+        lockScreenSummary,
         actions: [],
         deepLink: `overseer://phone-inbox/${itemId}`,
         createdAt: now,

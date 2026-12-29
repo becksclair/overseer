@@ -645,6 +645,12 @@ final class PhoneLineDaemonTransport {
         String type = cmd.optString("type", "").trim();
         if (commandId.isEmpty() || type.isEmpty()) return;
 
+        // The daemon asks whether this phone is still there, so no command in progress may delay it.
+        if ("ping".equals(type)) {
+            postCommandAckAsync(pairing, buildAckJson(commandId, true, null, null));
+            return;
+        }
+
         synchronized (dedupLock) {
             if (seenCommands.containsKey(commandId)) {
                 JSONObject cachedAck = seenCommands.get(commandId);

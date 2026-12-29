@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import {
   PhoneLineControlBridge,
@@ -171,6 +171,22 @@ async function readCommandEvent(sse: ReturnType<typeof sseReader>) {
   const data = event!.data as Record<string, unknown>;
   expect(data.commandId).toBe(event!.id);
   return data;
+}
+
+async function nextCommand(sse: ReturnType<typeof sseReader>) {
+  for (;;) {
+    const event = await sse.nextEvent();
+    if (!event) throw new Error("The stream ended");
+    if (event.event === "command") return event.data as { type: string; commandId: string };
+  }
+}
+
+async function nextCall(sse: ReturnType<typeof sseReader>) {
+  for (let pings = 0; pings < 5; pings++) {
+    const command = await nextCommand(sse);
+    if (command.type === "place_call") return command;
+  }
+  throw new Error("The call did not go out over this stream");
 }
 
 async function setupBoundTools(
@@ -418,6 +434,245 @@ describe("PhoneLineControlBridge command stream", () => {
     const failedResponse = await failedPromise;
     expect(failedResponse.status).toBe(409);
     expect(await failedResponse.json()).toEqual(failedAck);
+  });
+
+  test("counts a phone as gone after a while without a word, and keeps its stream", async () => {
+    const COMPANION_ID = "companion";
+    const { bridge } = makeBridge({ keepaliveIntervalMs: 100, wakeWaitMs: 50 });
+    const { sse } = await openStream(bridge);
+    expect((await sse.nextEvent())?.event).toBe("connected");
+    let changes = 0;
+    bridge.onReachChange(() => changes++);
+    const connected = () => bridge.snapshot().connected;
+
+    // It is asked while it is quiet, and one that is slow to answer stays.
+    const { type, commandId } = await nextCommand(sse);
+    expect({ type, commandId }).toEqual({ type: "ping", commandId: expect.any(String) });
+    await nextCommand(sse);
+    await Bun.sleep(150);
+    expect(connected()).toBe(true);
+    bridge.heardFrom(DEVICE_ID);
+    await Bun.sleep(450);
+    expect({ connected: connected(), changes }).toEqual({ connected: true, changes: 0 });
+
+    await Bun.sleep(150);
+    expect({ connected: connected(), changes }).toEqual({ connected: false, changes: 1 });
+    expect(bridge.lineAwaySince()).toBeString();
+    let isSent = false;
+    const onSent = () => (isSent = true);
+    await expect(bridge.placeCall(PHONE_NUMBER, { onSent })).rejects.toMatchObject({
+      code: "device_offline",
+      message: "The phone that carries the calls cannot be reached.",
+      sent: false,
+    });
+    expect(isSent).toBe(false);
+
+    // Another phone that may place calls is still there.
+    bridge.configureDevices({ outboundCompanionDeviceId: COMPANION_ID });
+    const companion = await openStream(bridge, COMPANION_ID);
+    const call = bridge.placeCall(PHONE_NUMBER, { onSent });
+    expect(isSent).toBe(true);
+    bridge.disconnectDevice(COMPANION_ID);
+    await expect(call).rejects.toThrow();
+    await companion.sse.cancel();
+
+    // A late answer is enough. Nothing has to reconnect.
+    changes = 0;
+    bridge.recordCommandAck(ackBody(commandId), { kind: "device", deviceId: DEVICE_ID });
+    expect({ connected: connected(), changes }).toEqual({ connected: true, changes: 1 });
+    await sse.cancel();
+  });
+
+  test("a call that waits for its phone goes out over the stream the phone comes back with", async () => {
+    const { bridge, setNow } = makeBridge({ keepaliveIntervalMs: 100, wakeWaitMs: 400 });
+    const before = await openStream(bridge);
+    await Bun.sleep(650);
+    expect(bridge.lineAwaySince()).toBe(TIMESTAMP);
+    const call = bridge.placeCall(PHONE_NUMBER);
+
+    // It reports its state first, while the old stream still looks open here.
+    bridge.heardFrom(DEVICE_ID);
+    bridge.recordCallState(callState({ callId: null, state: "idle", direction: null }), DEVICE_ID);
+    await Bun.sleep(50);
+    expect(bridge.snapshot().connected).toBe(false);
+    const after = await openStream(bridge);
+    const command = await nextCommand(after.sse);
+    expect(command.type).toBe("place_call");
+    bridge.recordCommandAck(ackBody(command.commandId), { kind: "device", deviceId: DEVICE_ID });
+    expect(await call).toMatchObject({ ok: true });
+
+    // The end of a stream that was gone already says nothing new about when the phone left.
+    await Bun.sleep(650);
+    setNow("2026-12-18T10:20:00.000Z");
+    await before.sse.cancel();
+    await after.sse.cancel();
+    expect(bridge.lineAwaySince()).toBe(TIMESTAMP);
+  });
+
+  describe("a call for which a phone that was gone is woken", () => {
+    const phone = { kind: "device", deviceId: DEVICE_ID } as const;
+
+    /** The call waits, and the phone's last answer over its old stream arrives late. */
+    async function placeWhileGone(options: { wakeDevice?: () => boolean } = {}) {
+      const { bridge } = makeBridge({
+        keepaliveIntervalMs: 100,
+        wakeWaitMs: 400,
+        commandTimeoutMs: 200,
+        ...options,
+      });
+      const old = await openStream(bridge);
+      const { commandId } = await nextCommand(old.sse);
+      await Bun.sleep(650);
+      expect(bridge.snapshot().connected).toBe(false);
+      let sends = 0;
+      const call = bridge.placeCall(PHONE_NUMBER, { onSent: () => sends++ });
+      call.catch(() => {});
+      const answerLate = async () => {
+        bridge.recordCommandAck(ackBody(commandId), phone);
+        await Bun.sleep(10);
+      };
+      const answerCall = async (stream: typeof old) => {
+        const command = await nextCall(stream.sse);
+        bridge.recordCommandAck(ackBody(command.commandId), phone);
+        expect(await call).toMatchObject({ ok: true, commandId: command.commandId });
+        return command.commandId;
+      };
+      return { bridge, old, call, answerLate, answerCall, sends: () => sends };
+    }
+
+    test("goes to the new stream at once if the old one had answered before", async () => {
+      const { bridge, old, answerLate, answerCall, sends } = await placeWhileGone();
+      await answerLate();
+      const first = await nextCall(old.sse);
+      // The phone wakes up in two steps and replaces its stream each time.
+      await Bun.sleep(150);
+      await openStream(bridge);
+      await Bun.sleep(150);
+      const last = await openStream(bridge);
+      const movedAt = Date.now();
+      expect(await answerCall(last)).toBe(first.commandId);
+      expect(Date.now() - movedAt).toBeLessThan(200);
+      expect(sends()).toBe(3);
+      await last.sse.cancel();
+    });
+
+    test("goes out once if the old stream answers after the new one opened", async () => {
+      const { bridge, answerLate, answerCall, sends } = await placeWhileGone();
+      const next = await openStream(bridge);
+      await answerLate();
+      await answerCall(next);
+      expect(sends()).toBe(1);
+      await next.sse.cancel();
+    });
+
+    test("goes out at once over an old stream that lives after all", async () => {
+      const { old, answerLate, answerCall, sends } = await placeWhileGone();
+      await answerLate();
+      await answerCall(old);
+      expect(sends()).toBe(1);
+      await old.sse.cancel();
+    });
+
+    test("goes to a new stream that opens only after the wait for the old one", async () => {
+      for (const wakeDevice of [undefined, () => true]) {
+        const { bridge, answerLate, answerCall } = await placeWhileGone({ wakeDevice });
+        await answerLate();
+        await Bun.sleep(350);
+        const next = await openStream(bridge);
+        await answerCall(next);
+        await next.sse.cancel();
+      }
+    });
+
+    test("is not sent again to a phone that is in a call, or once it is withdrawn", async () => {
+      const { bridge, old, call, answerLate } = await placeWhileGone();
+      await answerLate();
+      const { commandId } = await nextCall(old.sse);
+      const dialing = callState({ callId: "call-1", state: "dialing", direction: "outbound" });
+      bridge.recordCallState(dialing, DEVICE_ID);
+      const next = await openStream(bridge);
+      bridge.recordCommandAck(ackBody(commandId), phone);
+      expect(await call).toMatchObject({ ok: true });
+      expect((await nextCommand(next.sse)).type).toBe("ping");
+      await next.sse.cancel();
+
+      const other = makeBridge({ keepaliveIntervalMs: 100, commandTimeoutMs: 200 });
+      await openStream(other.bridge);
+      let isWanted = true;
+      const withdrawn = other.bridge.placeCall(PHONE_NUMBER, { beforeSend: () => isWanted });
+      withdrawn.catch(() => {});
+      isWanted = false;
+      const fresh = await openStream(other.bridge);
+      expect((await nextCommand(fresh.sse)).type).toBe("ping");
+      await expect(withdrawn).rejects.toMatchObject({ code: "command_timeout", sent: true });
+      await fresh.sse.cancel();
+    });
+  });
+
+  test("a stream that breaks just as its phone counts as gone is told once", async () => {
+    const { bridge } = makeBridge({ keepaliveIntervalMs: 100 });
+    const enqueue = spyOn(ReadableStreamDefaultController.prototype, "enqueue");
+    try {
+      await openStream(bridge);
+      let changes = 0;
+      bridge.onReachChange(() => changes++);
+      await Bun.sleep(550);
+      enqueue.mockImplementation(() => {
+        throw new TypeError("closed");
+      });
+      await Bun.sleep(100);
+      expect({ changes, awaySince: bridge.lineAwaySince() }).toEqual({
+        changes: 1,
+        awaySince: TIMESTAMP,
+      });
+    } finally {
+      enqueue.mockRestore();
+    }
+  });
+
+  test("a call under way can be handled however long its phone is silent", async () => {
+    const { bridge } = makeBridge({ keepaliveIntervalMs: 100 });
+    const { sse } = await openStream(bridge);
+    bridge.recordCallState(callState({ callId: "call-1", state: "active" }), DEVICE_ID);
+    await Bun.sleep(1_000);
+    expect(bridge.snapshot().connected).toBe(false);
+
+    for (const send of [
+      () => bridge.sendDtmfCommand("1", { callId: "call-1" }),
+      () => bridge.takeOverCall({ callId: "call-1" }),
+      () => bridge.endCallCommand({ callId: "call-1" }),
+    ]) {
+      const done = send();
+      done.catch(() => {});
+      let command = await nextCommand(sse);
+      while (command.type === "ping") command = await nextCommand(sse);
+      bridge.recordCommandAck(ackBody(command.commandId), {
+        kind: "device",
+        deviceId: DEVICE_ID,
+      });
+      expect(await done).toMatchObject({ ok: true });
+    }
+    await sse.cancel();
+  });
+
+  test("a phone that connects again was never gone", async () => {
+    const { bridge } = makeBridge();
+    const before = await openStream(bridge);
+    const seen: boolean[] = [];
+    bridge.onReachChange(() => seen.push(bridge.snapshot().connected));
+    const after = await openStream(bridge);
+    await before.sse.cancel();
+    expect(seen).toEqual([true]);
+    await after.sse.cancel();
+  });
+
+  test("keeps the owner's own stream, which nobody answers", async () => {
+    const { bridge } = makeBridge({ keepaliveIntervalMs: 100 });
+    const principal: PhoneLinePrincipal = { kind: "admin" };
+    const response = await callRoute(bridge, "/v1/phone-line/commands/stream", { principal });
+    await Bun.sleep(1_000);
+    expect(bridge.snapshot().connected).toBe(true);
+    await response.body?.cancel();
   });
 
   test("rejects non-admin command dispatch with 403", async () => {
