@@ -288,3 +288,23 @@ for (const { goesOn, isTold } of [
     );
     expect(call.tracesOf("maple", "granite", "juniper")).toEqual([]);
   });
+
+test("words that ended while the passphrase was still being checked are asked for again", async () => {
+  const call = await lockedCall();
+  using clock = stoppedClock();
+  const check = call.holdCheck();
+  call.say(`${PASSPHRASE}.`, 1000);
+  await clock.through(check.checking);
+  call.say("Water the juniper.", 3000);
+  // The line is still locked as they finish.
+  await clock.pass(100);
+  expect(call.isOpen()).toBe(false);
+  check.release();
+  const turns = () =>
+    call.work.ledger.replay(sessionId, 0).events.filter(({ type }) => type === "UserTurnFinal");
+  await clock.until(() => turns().length === 2, "both turns");
+  expect(call.isOpen()).toBe(true);
+  const notices = call.work.ledger.phoneErrands.listInboxItems({ kind: "job_result" });
+  expect(notices.map(({ summary }) => summary)).toEqual([expect.stringContaining("say it again")]);
+  expect(call.tracesOf("maple", "juniper")).toEqual([]);
+});

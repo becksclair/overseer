@@ -17602,8 +17602,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return;
       } else if (lockedAtEnqueue || !capturedEntry) {
         sanitizedText = REDACTED_PASSPHRASE_MARKER;
-        // They can have asked for something as the line opened, and nobody acts on it.
-        if (capturedEntry && !isLineLocked && turn.role === "user") {
+        // They can have asked for something as the line opened, and nobody acts on it. The passphrase
+        // may still have been checked when these words ended.
+        if (
+          capturedEntry?.gate.authState === "owner_unlocked" &&
+          turn.role === "user" &&
+          !ledger.hasEvent(turnId)
+        ) {
           const rest = await capturedEntry.gate.sanitizeTranscript(turn.text);
           if (normalizeSpokenTokens(rest.replaceAll(REDACTED_PASSPHRASE_MARKER, " ")).length)
             jobAlerts.spokeWhileUnlocking(turn.voiceSessionId, turnId);
