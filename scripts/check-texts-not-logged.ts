@@ -13,6 +13,7 @@ import { Database } from "bun:sqlite";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { isSameNumber } from "../apps/control/src/phone-records.ts";
 
 const { values } = parseArgs({
   options: {
@@ -41,6 +42,7 @@ function wanted() {
         json_each(person.value, '$.numbers') AS number
     `)
     .all();
+  if (!contacts.length) throw new Error("No contacts have arrived yet");
   return { texts, contacts };
 }
 /** A log can have a number with or without its country, spaces and dashes. */
@@ -51,7 +53,6 @@ const escaped = (value: string) => [value, JSON.stringify(value).slice(1, -1)];
 const { texts, contacts } = wanted();
 /** Enough of a number to tell whose it is, with its country or without. */
 const ending = (number: string) => digits(number).slice(-9);
-const senders = new Set(texts.map(({ address }) => ending(address)).filter(isLong));
 const looksFor: Record<string, { in: "words" | "digits"; values: string[] }> = {
   "message text": { in: "words", values: texts.flatMap(({ text }) => escaped(text)) },
   "a number in it": {
@@ -62,12 +63,14 @@ const looksFor: Record<string, { in: "words" | "digits"; values: string[] }> = {
     in: "words",
     values: [
       ...texts.map(({ address }) => address),
-      ...contacts.filter(({ number }) => senders.has(ending(number))).map(({ name }) => name),
+      ...contacts
+        .filter(({ number }) => texts.some(({ address }) => isSameNumber(number, address)))
+        .map(({ name }) => name),
     ].flatMap(escaped),
   },
   "sender's number": {
     in: "digits",
-    values: [...senders],
+    values: texts.map(({ address }) => ending(address)).filter(isLong),
   },
   "number of any contact": {
     in: "digits",
