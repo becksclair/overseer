@@ -1749,18 +1749,22 @@ const forOwner = {
         ? `${saved}. Nobody knows whether it is still there. It may have been sent already.`
         : `${saved} and left unsent.`;
     },
-    message: (to = "", isAsked = false) => {
+    card: ({ plugin, tool, sendsMessage, to, isAsked }: Omit<WorkerCard, "state">) => {
       const allowed = isAsked ? "asked for" : "approved";
-      const message = `message${to && ` to ${to}`}`;
+      const what = sendsMessage
+        ? `message${to ? ` to ${to}` : ""}`
+        : `${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
+      const done = sendsMessage ? "sent" : "carried out";
       return {
-        sent: `The ${message} was accepted for sending.`,
-        declined: `The ${message} was not sent, because you declined it.`,
-        refused: `The ${message} came back with an error, although you had ${allowed} it.`,
-        unreached: `The ${message} was not sent, although you had ${allowed} it.`,
-        unknown: `Nobody knows whether the ${message} was sent.`,
-        unapproved: `The ${message} was not sent, because you had not approved it yet.`,
+        done: `The ${what} was ${sendsMessage ? "accepted for sending" : done}.`,
+        declined: `The ${what} was not ${done}, because you declined it.`,
+        refused: `The ${what} came back with an error, although you had ${allowed} it.`,
+        unreached: `The ${what} was not ${done}, although you had ${allowed} it.`,
+        unknown: `Nobody knows whether the ${what} was ${done}.`,
+        unapproved: `The ${what} was not ${done}, because you had not approved it yet.`,
       };
     },
+    work: { failed: "The work on it failed.", stopped: "The work on it was stopped." },
   },
   "es-ES": {
     answered: "",
@@ -1785,34 +1789,41 @@ const forOwner = {
         ? `${saved}. No se sabe si sigue ahí. Puede que ya se haya enviado.`
         : `${saved} y se ha dejado sin enviar.`;
     },
-    message: (to = "", isAsked = false) => {
+    card: ({ plugin, tool, sendsMessage, to, isAsked }: Omit<WorkerCard, "state">) => {
       const allowed = isAsked ? "pedido" : "aprobado";
-      const message = `mensaje${to && ` para ${to}`}`;
+      const it = sendsMessage ? "lo" : "la";
+      const what = sendsMessage
+        ? `mensaje${to ? ` para ${to}` : ""}`
+        : `acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`;
+      const [the, The] = sendsMessage ? ["el", "El"] : ["la", "La"];
+      const done = sendsMessage ? "enviado" : "hecho";
       return {
-        sent: `El ${message} se ha aceptado para su envío.`,
-        declined: `El ${message} no se ha enviado, porque lo rechazaste.`,
-        refused: `El ${message} ha dado un error, aunque lo habías ${allowed}.`,
-        unreached: `El ${message} no se ha enviado, aunque lo habías ${allowed}.`,
-        unknown: `No se sabe si el ${message} se ha enviado.`,
-        unapproved: `El ${message} no se ha enviado, porque todavía no lo habías aprobado.`,
+        done: `${The} ${what} se ha ${sendsMessage ? "aceptado para su envío" : done}.`,
+        declined: `${The} ${what} no se ha ${done}, porque ${it} rechazaste.`,
+        refused: `${The} ${what} ha dado un error, aunque ${it} habías ${allowed}.`,
+        unreached: `${The} ${what} no se ha ${done}, aunque ${it} habías ${allowed}.`,
+        unknown: `No se sabe si ${the} ${what} se ha ${done}.`,
+        unapproved: `${The} ${what} no se ha ${done}, porque todavía no ${it} habías aprobado.`,
       };
     },
+    work: { failed: "El trabajo en ello falló.", stopped: "El trabajo en ello se detuvo." },
   },
 } satisfies Record<VoiceLocale, unknown>;
 
-/** What became of a message, by the record of its card, for the owner. */
-export function messageOutcome(card: WorkerCard, locale: VoiceLocale = "en"): string {
-  const { state, to, isAsked } = card;
-  const w = forOwner[locale].message(to, isAsked);
-  switch (state) {
+/** What became of a message or another call of a worker, by the record of its card, for the owner. */
+export function cardOutcome(card: WorkerCard | UnansweredCard, locale: VoiceLocale = "en"): string {
+  const w = forOwner[locale].card(card);
+  switch (card.state) {
     case "done":
-      return w.sent;
+      return w.done;
     case "declined":
       return w.declined;
     case "refused":
       return w.refused;
     case "not_run":
       return w.unreached;
+    // Whoever made the call was gone before it had an answer.
+    case "approved":
     case "unknown":
     case "unreadable":
       return w.unknown;
@@ -1820,6 +1831,10 @@ export function messageOutcome(card: WorkerCard, locale: VoiceLocale = "en"): st
       return w.unapproved;
   }
 }
+
+/** That the work on a request ended without being done, for the owner. */
+export const workOutcome = (state: "failed" | "stopped", locale: VoiceLocale = "en") =>
+  forOwner[locale].work[state];
 
 /** What a worker had begun without a card when it was cut off, for the owner. */
 export function begunActions(

@@ -10,6 +10,7 @@ import {
   type EventEnvelope,
   type PhoneLineCallCommandAck,
   type PhoneLineCallStateEvent,
+  voiceTurnId,
 } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator, type OwnerChatDeliveryResult } from "./outbound-errand.ts";
@@ -86,7 +87,7 @@ function makeTurnEvent(
     createdAt,
     type,
     payload: {
-      turnId: `turn-long-${index}`,
+      turnId: voiceTurnId("line", type === "UserTurnFinal" ? "user" : "assistant", index),
       text,
       ...(type === "AssistantTurnFinal" ? { displayed: true } : {}),
     },

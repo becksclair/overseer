@@ -297,6 +297,20 @@ test("a role binds the chosen number, the venue offers another time and the call
   expect(f.read().evidence).toHaveLength(1);
   expect(f.dials).toEqual([number]);
 });
+test("a booking with something left to check is booked for its goal, so nothing books again", async () => {
+  const f = setup();
+  await f.dial();
+  const { errandId } = f.connect()!;
+  f.sim.review = { verdict: "agreed", commitment: "made", evidence: 0, doubts: ["cost"] };
+  await f.end("You're booked for Friday at 20:30. We took a twenty euro deposit.");
+  expect(f.calls.getErrand(errandId)?.state).toBe("partial");
+  expect(f.bookings.get(errandId)?.state).toBe("booked");
+  expect(f.read().evidence.at(-1)?.text).toMatch(/Please check: .*A booking was agreed/su);
+  expect(await f.dial()).toMatchObject({
+    data: { reason: "Check the existing booking first. Do not book twice." },
+  });
+  expect(f.dials).toEqual([number]);
+});
 test("the goal gets final terms beyond the reviewer's excerpt and keeps the speakers distinct", async () => {
   const f = setup();
   await f.dial();

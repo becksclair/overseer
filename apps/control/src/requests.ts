@@ -12,8 +12,10 @@ import { ASKED_BY_CALLER, tableExists } from "./main-conversation.ts";
 import type { ThreadOf } from "./operator-lanes.ts";
 import {
   allWork,
+  cardsOfHelper,
   comesFrom,
   GOING_ON,
+  type HelperCard,
   isListed,
   isOpenRequest,
   keyOf,
@@ -900,6 +902,30 @@ export class RequestStore {
     if (!hasList(this.database)) return [];
     const work = workOf(this.database, id);
     return readResults(this.database, { entry: id, work, tasks: tasksOf(this.database, id) });
+  }
+
+  /** When each piece of its work was over, as far as that is known. */
+  ends(id: string): { by: Work; at: string }[] {
+    if (!hasList(this.database)) return [];
+    const tasks = tasksOf(this.database, id);
+    return workOf(this.database, id).flatMap((by) => {
+      const { state, endedAt: at } = readWork(this.database, by, { tasks, entry: id }) ?? {};
+      return at && state && !isOpenRequest(state) ? { by, at } : [];
+    });
+  }
+
+  /** The cards that were put up for these requests, in the order of what came of them. */
+  cards(ids: readonly string[]): HelperCard[] {
+    if (!hasList(this.database)) return [];
+    const tasks = ids.flatMap((id) => tasksOf(this.database, id));
+    const helpers = new Set(
+      ids
+        .flatMap((id) => workOf(this.database, id))
+        .flatMap(({ kind, id }) => (kind === "helper" ? id : [])),
+    );
+    return [...helpers]
+      .flatMap((id) => cardsOfHelper(this.database, id, tasks))
+      .toSorted((one, other) => one.settledAt.localeCompare(other.settledAt));
   }
 
   /** The request that the owner changed with words that were passed on to its task. */

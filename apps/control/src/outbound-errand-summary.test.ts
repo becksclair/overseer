@@ -1,7 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
-import type { ErrandReview } from "@overseer/provider-openai";
-import type { EventEnvelope, PhoneErrandMandate } from "@overseer/protocol";
+import type { ErrandJudge, ErrandReview } from "@overseer/provider-openai";
+import { voiceTurnId, type EventEnvelope, type PhoneErrandMandate } from "@overseer/protocol";
+import { createContextPointerToolBinding, PEEK_CONTEXT_TOOL_NAME } from "./context-pointer-peek.ts";
+import { renderPointerIndex } from "./context-pointers.ts";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
@@ -23,7 +25,7 @@ afterEach(() => {
 async function finish(call: {
   goal: string;
   mandate: PhoneErrandMandate;
-  /** "V" is the venue and "A" the assistant. */
+  /** "V" is the venue, "A" the assistant and "W" what her work wrote for her to say. */
   turns: readonly string[];
   review: ErrandReview | undefined;
   calendar?: "saved" | "failed" | "pending";
@@ -38,7 +40,7 @@ async function finish(call: {
   const messages: string[] = [];
   const dialed: string[] = [];
   const hers: string[] = [];
-  const asked: { callDate?: string }[] = [];
+  const asked: Pick<Parameters<ErrandJudge>[0], "callDate" | "turns">[] = [];
   const now = "2026-12-23T18:00:00.000Z";
   const errands = new OutboundErrandOrchestrator({
     calendarSaveWaitMs: 5,
@@ -126,15 +128,18 @@ async function finish(call: {
   }
 
   const spoken = (turns: readonly string[]) =>
-    turns.map(
-      (line, sequence) =>
-        ({
-          eventId: "event-" + sequence,
-          type: line.startsWith("V") ? "UserTurnFinal" : "AssistantTurnFinal",
-          payload: { text: line.slice(2), turnId: "voice:" + sequence },
-          createdAt: now,
-        }) as unknown as EventEnvelope,
-    );
+    turns.map((line, sequence) => {
+      const isVenue = line.startsWith("V");
+      return {
+        // A line of "W" is what the work handed to the voice, which nobody on the call heard.
+        eventId: line.startsWith("W")
+          ? "written-" + sequence
+          : voiceTurnId("line", isVenue ? "user" : "assistant", sequence),
+        type: isVenue ? "UserTurnFinal" : "AssistantTurnFinal",
+        payload: { text: line.slice(2) },
+        createdAt: now,
+      } as unknown as EventEnvelope;
+    });
   const end = { phoneSessionId, connected: true, events: spoken(call.turns) };
   await errands.handlePhoneCallEnded(end);
   await errands.handlePhoneCallEnded(end);
@@ -150,6 +155,18 @@ async function finish(call: {
     });
     expect(settled?.errandId).toBe(placed.errandId);
   }
+  const errand = errands.getErrand(placed.errandId)!;
+  const { pointerId } = ledger.contextPointers.upsertPointer({
+    parentSessionId: "owner",
+    kind: "phone_call",
+    refId: placed.errandId,
+    title: `Phone errand: ${venueName}`,
+    summary: messages[0] ?? "Nothing was written.",
+    // As the daemon stores it, which knows only these two endings.
+    state: ["confirmed", "partial"].includes(errand.state) ? "completed" : "failed",
+    createdAt: now,
+    now,
+  });
   const items = ledger.phoneErrands.listInboxItems({ nowIso: now });
   const inbox = items.find((item) => !call.callback || item.kind === "callback_update")!;
   return {
@@ -160,7 +177,22 @@ async function finish(call: {
     hers: items.filter(({ dedupeKey }) => hers.includes(dedupeKey)),
     agreements: inbox.agreements,
     saves,
-    errand: errands.getErrand(placed.errandId)!,
+    reviewed: asked[0]!.turns,
+    errand,
+    /** What a later chat reads of the call, at once and the next day. */
+    remembered: [0, 24].map(
+      (hours) =>
+        renderPointerIndex(ledger.contextPointers.listPointers("owner"), {
+          surface: "brain",
+          nowMs: Date.parse(now) + hours * 3_600_000,
+        }).text,
+    ),
+    peeked: await createContextPointerToolBinding({
+      store: ledger.contextPointers,
+      currentSessionId: "owner",
+      trustTier: "owner",
+      now: () => Date.parse(now),
+    }).invoke(PEEK_CONTEXT_TOOL_NAME, { pointerId }, { toolCallId: "peek" }),
   };
 }
 
@@ -285,6 +317,20 @@ test("a confirmed booking gives the saved time and exactly one event", async () 
   );
 });
 
+test("only what was said on the line is reviewed, not what her work wrote for her", async () => {
+  const written = "W La reserva es para dos, mañana a las nueve y media.";
+  const review = { verdict: "agreed", evidence: 2, commitment: "made" } as const;
+  const [first, ...rest] = booked;
+  const { reviewed, message } = await finish({
+    goal: booking,
+    mandate: transaction,
+    turns: [first!, written, ...rest],
+    review,
+  });
+  expect(reviewed.map(({ text }) => text)).toEqual(booked.map((line) => line.slice(2)));
+  expect(message).not.toContain(written.slice(2));
+});
+
 test("the calendar line reports the actual effect, not the intention", async () => {
   const base = { goal: booking, mandate: transaction, turns: booked } as const;
   const review = { verdict: "agreed", evidence: 2, commitment: "made" } as const;
@@ -364,6 +410,63 @@ test("signs of a commitment stay a specific warning, given once with the words b
   });
   expect(beyond.message).toContain("possibly on terms you did not ask for");
   expect(beyond.message).toContain("Os he cargado veinte euros de señal.");
+});
+
+test("a booking that may not be what the owner allowed is reported as made, with what to check", async () => {
+  const [time, cost] = [
+    "the day or time may be one that you had ruled out",
+    "a price, a deposit, a charge or a card guarantee may go beyond what you agreed to",
+  ];
+  for (const [doubts, check] of [
+    [["time"], `Please check: ${time}.`],
+    [["time", "cost"], `Please check: ${time}; ${cost}.`],
+    [[], "Please check: this may not be quite what you asked for."],
+  ] as const) {
+    const { message, inbox, errand, peeked } = await finish({
+      goal: booking,
+      mandate: transaction,
+      turns: booked,
+      review: { verdict: "agreed", evidence: 2, commitment: "made", doubts },
+    });
+    expect(message).toContain("(Went ahead, please check)");
+    expect(message).toContain(`- Open: ${check}`);
+    expect(message).toContain("Anotada queda");
+    expect(message).not.toMatch(/confirmed/iu);
+    expect(inbox).toContain(check);
+    expect(errand).toMatchObject({ state: "partial", commitmentLocked: true });
+    expect(JSON.stringify(peeked)).not.toContain("failed");
+  }
+
+  const asked = await finish({
+    goal: booking,
+    mandate: { ...transaction, requested: ["price"] },
+    turns: booked,
+    asked: "They want twenty euros in advance. Is that all right?",
+    review: { verdict: "agreed", evidence: 2, commitment: "made", doubts: ["cost"] },
+  });
+  expect(asked.message).toContain(`Please check: ${cost}. Still missing: price.`);
+  expect(asked.message).toContain("still open: They want twenty euros in advance.");
+});
+
+test("a later chat never reads that a booking failed when it may stand", async () => {
+  const call = { goal: booking, mandate: transaction, turns: booked };
+  for (const [review, state] of [
+    [{ verdict: "unverified", commitment: "made" }, "went ahead, booked or ordered"],
+    [
+      { verdict: "unverified", commitment: "possible" },
+      "unclear, may already be booked or ordered",
+    ],
+    [undefined, "unclear, may already be booked or ordered"],
+    // A refusal leaves nothing standing, so asking again there or elsewhere is right.
+    [{ verdict: "declined", evidence: 2, commitment: "none" }, "failed"],
+  ] satisfies [ErrandReview | undefined, string][]) {
+    const { remembered, peeked } = await finish({ ...call, review });
+    for (const text of remembered) expect(text).toContain(`phone_call · ${state}`);
+    // Opened on its own, it says the same in the field and in the text.
+    expect(peeked).toMatchObject({
+      data: { state, excerpt: expect.stringContaining(`state=${state}`) },
+    });
+  }
 });
 
 test("a review that never answered is unknown, not a suspected commitment", async () => {

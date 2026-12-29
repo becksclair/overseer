@@ -90,10 +90,10 @@ import { askedRule, ownerAskedSchema, type OwnerAsked } from "./owner-asked.ts";
 import {
   answerId,
   begunActions,
+  cardOutcome,
   draftLeft,
   draftText,
   forLaterReader,
-  messageOutcome,
   settlesJob,
   stillToDo,
   WORKER_REPORT_RULE,
@@ -1571,7 +1571,7 @@ export class BrainSubagentCoordinator {
             purchases
               ? result.error
               : result.outcome === "failed" && `A part of it failed. ${result.error ?? ""}`.trim(),
-            ...recorded.map((card) => messageOutcome(card, locale)),
+            ...recorded.map((card) => cardOutcome(card, locale)),
             ...(result.isHidden ? [] : begunActions(result, locale)),
           ];
           const report = workerResultItem(result);

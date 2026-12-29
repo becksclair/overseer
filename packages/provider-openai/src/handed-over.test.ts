@@ -1903,7 +1903,9 @@ describe("words that are judged again as they hang up", () => {
     const count = { intent: 0, jobs: 0 };
     const c = await call(verdict(choice, 0.97), {
       openWork: () => atWork,
-      judges: (questions) => {
+      judges: async (questions) => {
+        // What the list of requests says has no say here.
+        if (questions.includes("listed")) return {};
         const kind = questions.includes("intent") ? "intent" : "jobs";
         const { promise, resolve } = Promise.withResolvers<Answers>();
         requests[`${kind} ${count[kind]++}`] = resolve;

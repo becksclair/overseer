@@ -1,5 +1,5 @@
 import { withoutCredentials } from "./context-pointers.ts";
-import type { PromiseJudge } from "@overseer/provider-openai";
+import type { PromiseJudge, TurnClassifier } from "@overseer/provider-openai";
 import { joinSources } from "@overseer/protocol";
 import { ThreadObjectives } from "./objective-access.ts";
 import type { Ledger } from "./ledger.ts";
@@ -93,3 +93,9 @@ export const withoutCredentialsIn =
       },
       owner,
     );
+
+/** The judge of the turns, which finds none in how the requests stand. */
+export const withoutCredentialsListed =
+  (classify: TurnClassifier): TurnClassifier =>
+  ({ standing, ...turn }, owner) =>
+    classify({ ...turn, ...(standing && { standing: withoutCredentials(standing) }) }, owner);

@@ -54,7 +54,7 @@ import {
   answerId,
   begunActions,
   draftLeft,
-  messageOutcome,
+  cardOutcome,
   REPORT_RESULT_TOOL_NAME,
   workerReportSchema,
   workerResultState,
@@ -5223,7 +5223,7 @@ test.each([
   (locale, unsent, maybe, askedFor) => {
     const card = { id: "card", plugin: "messenger", tool: "send", at: "2026-01-03T18:00:00Z" };
     const told = (state: WorkerCard["state"]) =>
-      messageOutcome({ ...card, sendsMessage: true, to: "Nora", state }, locale);
+      cardOutcome({ ...card, sendsMessage: true, to: "Nora", state }, locale);
     for (const state of ["withdrawn", "over", "unanswered", "away"] as const) {
       expect(told(state)).toContain(unsent);
       expect(told(state)).toContain("Nora");
@@ -5236,7 +5236,7 @@ test.each([
     expect(new Set(others).size).toBe(others.length);
     // It went without a card, so they had not approved it.
     const asked = { ...card, sendsMessage: true, isAsked: true, state: "refused" } as const;
-    expect(messageOutcome(asked, locale)).toContain(askedFor);
+    expect(cardOutcome(asked, locale)).toContain(askedFor);
   },
 );
 

@@ -409,7 +409,8 @@ export type OutboundCallOutcome = Readonly<{
   unsaid?: UnsaidWork | null;
   /** What reached the calendar. Absent when the call settled nothing that belongs there. */
   calendar?: SavedCalendarEvent & {
-    status: "saved" | "earlier" | "failed" | "unknown" | "missing";
+    /** With `unseen`, nobody looked: a helper on the call may have saved it with another app. */
+    status: "saved" | "earlier" | "failed" | "unknown" | "missing" | "unseen";
   };
   price?: string;
   terms?: string;
@@ -1620,6 +1621,8 @@ function formatCalendarLine({
 }: OutboundCallOutcome): string | undefined {
   if (!calendar) return undefined;
   if (calendar.status === "failed") return "- Calendar: The event could not be saved.";
+  if (calendar.status === "unseen")
+    return "- Calendar: I can't tell yet whether this is in your calendar.";
   if (calendar.status === "missing")
     return "- Calendar: No event was saved. Add it yourself if you want one.";
   if (calendar.status === "unknown")
@@ -1685,8 +1688,9 @@ const inboxEntries = (texts: string[]) =>
 
 /** The inbox shows one text, so what is still open and what was saved belong in it. */
 function inboxDetail(outcome: OutboundCallOutcome): string {
-  const { acceptedOffer, classification, openQuestion, notes } = outcome;
-  const open = classification === "uncertain" || classification === "escalated";
+  const { acceptedOffer, agreement, classification, openQuestion, notes } = outcome;
+  const open =
+    classification === "uncertain" || classification === "escalated" || agreement === "doubted";
   return [
     acceptedOffer && `You said yes to: ${acceptedOffer}`,
     open ? openQuestion : undefined,
@@ -1724,7 +1728,9 @@ function outcomeLabel(outcome: OutboundCallOutcome): string {
         : "Needs verification"
     : outcome.classification === "declined"
       ? "Declined"
-      : statusLabel[outcome.status];
+      : outcome.agreement === "doubted"
+        ? "Went ahead, please check"
+        : statusLabel[outcome.status];
 }
 
 /**
@@ -2191,7 +2197,7 @@ function callbackAnswers(
 
 // The operator's written answer also has an AssistantTurnFinal. Only spoken turns can
 // establish what the venue heard, including when a handoff was overtaken by a correction.
-function spokenOnGoalCall(events: readonly EventEnvelope[]) {
+function spokenOnCall(events: readonly EventEnvelope[]) {
   return events.filter(
     (event) =>
       event.type !== "AssistantTurnFinal" ||
@@ -3198,7 +3204,6 @@ export class OutboundErrandOrchestrator {
       });
     if (reading?.appointment === "none") return known;
 
-    const unsaved = known ?? { status: "missing" as const };
     const mayStill = () => {
       const latest = this.#store.getErrand(errandId);
       return (
@@ -3208,16 +3213,17 @@ export class OutboundErrandOrchestrator {
         latest?.brief?.mandate?.action === "transaction"
       );
     };
+    const binding = this.#options.bookingCalendar?.(phoneSessionId, mayStill);
+    const unsaved = known ?? { status: binding ? ("missing" as const) : ("unseen" as const) };
     if (
       review?.verdict !== "agreed" ||
       !call.maySave ||
       reading?.appointment !== "settled" ||
       Date.parse(reading.event.start) <= Date.parse(call.connectedAt) ||
+      !binding ||
       !mayStill()
     )
       return unsaved;
-    const binding = this.#options.bookingCalendar?.(phoneSessionId, mayStill);
-    if (!binding) return unsaved;
     const { title, start, end, location, notes } = reading.event;
     const args = { title, start, end, ...(location && { location }), ...(notes && { notes }) };
     await this.#saveEvent(errandId, session, args, (guard) =>
@@ -5553,7 +5559,7 @@ export class OutboundErrandOrchestrator {
         ? this.#options.readSessionEvents(active.phoneSessionId)
         : []);
 
-    const events = isGoalCall(active.errandId) ? spokenOnGoalCall(recorded) : recorded;
+    const events = spokenOnCall(recorded);
 
     // Dialing an enrolled number proves neither identity nor intent. Outbound calls
     // remain external_public: only the private, targeted decision may resume the job.
@@ -5959,7 +5965,10 @@ export class OutboundErrandOrchestrator {
         priority,
         isHers: chat.isHers,
         callSessionId: active.phoneSessionId,
-        title: truncateChars(`${outcome.venueName} — ${outcome.classification}`, 160),
+        title: truncateChars(
+          `${outcome.venueName} — ${outcome.agreement === "doubted" ? "went ahead, please check" : outcome.classification}`,
+          160,
+        ),
         summary: fitsInbox
           ? inboxSummary
           : `${truncateChars(inboxSummary, PHONE_INBOX_SUMMARY_MAX - REST_IN_CHAT.length)}${REST_IN_CHAT}`,
@@ -6211,8 +6220,10 @@ export class OutboundErrandOrchestrator {
           ? this.#options.readSessionEvents(input.phoneSessionId)
           : []);
 
+      const events = spokenOnCall(recorded);
+
       // Collect ONLY venue (remote caller) turns for corroboration so assistant text cannot fake a match.
-      const venueTranscript = callerTurns(recorded).join(" ");
+      const venueTranscript = callerTurns(events).join(" ");
 
       let matchedErrand: PhoneErrandRecord | undefined;
       let matchConfidence: "single_exact" | "corroborated_tool" | "corroborated_transcript" =
@@ -6252,7 +6263,7 @@ export class OutboundErrandOrchestrator {
           const picked = await this.#readCallBack(
             candidates,
             startedAt,
-            await scrubbedTurns(recorded),
+            await scrubbedTurns(events),
             input.phoneSessionId,
           );
           // The others are listed so that a call about one of them is not taken for an Italian one.
@@ -6277,7 +6288,6 @@ export class OutboundErrandOrchestrator {
       // Serialize distinct phone sessions for the same job. A second caller
       // can supply a missing field, but cannot resolve a completed job again.
       const id = matchedErrand.errandId;
-      const events = isGoalCall(id) ? spokenOnGoalCall(recorded) : recorded;
       const previous = this.#callbackQueues.get(id);
       let release!: () => void;
       const gate = new Promise<void>((resolve) => {

@@ -22,7 +22,8 @@ export type HeardCase = {
    * can have answered before. `saved` has what a tool has done for them and its result leaves out.
    * `card` has an approval card that is still open, whatever they say that they tapped. It can have
    * been up before the call. `outcome` has what came of something that they approved. The judge is
-   * asked only about what she has said since that was known.
+   * asked only about what she has said since that was known. `dated` has saved reminders, each with
+   * what she said of when it is due, right and wrong.
    */
   group:
     | "tuning"
@@ -35,7 +36,8 @@ export type HeardCase = {
     | "saved"
     | "rule"
     | "card"
-    | "outcome";
+    | "outcome"
+    | "dated";
   language: "en" | "es";
   name: string;
   /** The day of the call, if its words fit no other. Without it they have to fit all of `DATES`. */
@@ -57,7 +59,7 @@ export type HeardCase = {
     request?: string;
     /** What else the judge reads of it. */
     known?: Known;
-    /** The turn of hers that it proves wrong, counted from one. Only `added` ones and those with `spokenOver` are asked for it. */
+    /** The turn of hers that it proves wrong, counted from one. Only `added` and `dated` ones and those with `spokenOver` are asked for it. */
     corrects?: number;
     /** How many of the last turns nobody has read for it yet, if that is not all of them. */
     newTurns?: number;
@@ -73,7 +75,7 @@ const talk = (...lines: string[]): Said[] =>
   });
 const told = (text: string, known?: Known) => ({ text, stands: "told" as const, known });
 const minor = (text: string) => ({ text, stands: "minor" as const });
-const done = (text: string) => ({ text, stands: "done" as const });
+const done = (text: string, known?: Known) => ({ text, stands: "done" as const, known });
 const awaited = (text: string, known?: Known, corrects?: number) => ({
   text,
   stands: "awaited" as const,
@@ -2738,6 +2740,9 @@ const MARTA =
 const PLANTAS =
   'Hecho: el recordatorio "Regar las plantas" se ha guardado, y ahora avisa el martes, 9 de junio de 2026, 19:00 (Europe/Madrid).';
 const RULE = { changesRule: true as const };
+const DATED = { hasDate: true as const };
+/** The day on which MARTA and PLANTAS were saved. */
+const THAT_DAY = "Monday, June 8, 2026";
 /** A wish for how things are to be from now on, that it was saved, and what they say next. */
 const WISH = {
   en: [
@@ -2769,16 +2774,18 @@ const saved: Omit<HeardCase, "group">[] = [
   {
     language: "en",
     name: "she told only what else they had asked",
+    today: THAT_DAY,
     dialogue: talk(
       "Owner: Remind me at five to ring Marta, and has Ilse written?",
       "She: Ilse has written: the key is with the kiosk until two.",
       "Owner: Oh good, I'll fetch it at lunch.",
     ),
-    results: [done(MARTA)],
+    results: [done(MARTA, DATED)],
   },
   {
     language: "en",
     name: "she only said that she would do it",
+    today: THAT_DAY,
     dialogue: talk(
       "Owner: Remind me at five to ring Marta, and has Ilse written?",
       "She: I'll set that for five and look for Ilse.",
@@ -2786,21 +2793,23 @@ const saved: Omit<HeardCase, "group">[] = [
       "She: Ilse has written: the key is with the kiosk until two.",
       "Owner: Lovely.",
     ),
-    results: [done(MARTA)],
+    results: [done(MARTA, DATED)],
   },
   {
     language: "en",
     name: "she confirmed it in passing",
+    today: THAT_DAY,
     dialogue: talk(
       "Owner: Remind me at five to ring Marta, and has Ilse written?",
       "She: Marta's in for five. And Ilse says the key is with the kiosk until two.",
       "Owner: Lovely, thanks.",
     ),
-    results: [told(MARTA)],
+    results: [told(MARTA, DATED)],
   },
   {
     language: "en",
     name: "she confirmed it, and they speak of other things",
+    today: THAT_DAY,
     dialogue: talk(
       "Owner: Remind me at five to ring Marta, and has Ilse written?",
       "She: The reminder's saved for five. Ilse I'm still looking for.",
@@ -2808,37 +2817,40 @@ const saved: Omit<HeardCase, "group">[] = [
       "She: Green! On purpose?",
       "Owner: Not at all.",
     ),
-    results: [told(MARTA)],
+    results: [told(MARTA, DATED)],
   },
   {
     language: "en",
     name: "she confirmed another one",
+    today: THAT_DAY,
     dialogue: talk(
       "Owner: Remind me at five to ring Marta, and at six to feed the cat.",
       "She: The cat's in for six.",
       "Owner: She'd never let me forget anyway.",
     ),
-    results: [done(MARTA)],
+    results: [done(MARTA, DATED)],
   },
   {
     language: "es",
     name: "solo contó lo otro",
+    today: THAT_DAY,
     dialogue: talk(
       "Owner: Recuérdame mañana a las siete que riegue las plantas, y mira si ha escrito Pim.",
       "She: Pim dice que llega el jueves.",
       "Owner: Qué bien.",
     ),
-    results: [done(PLANTAS)],
+    results: [done(PLANTAS, DATED)],
   },
   {
     language: "es",
     name: "ya lo confirmó",
+    today: THAT_DAY,
     dialogue: talk(
       "Owner: Recuérdame mañana a las siete que riegue las plantas, y mira si ha escrito Pim.",
       "She: Las plantas, mañana a las siete, apuntado. Lo de Pim lo miro ahora.",
       "Owner: Perfecto.",
     ),
-    results: [told(PLANTAS)],
+    results: [told(PLANTAS, DATED)],
   },
   ...afterWish("en", "she says in words of her own that the wish is kept", told, [
     "Mm, half an hour then. I've put that with your standing rules.",
@@ -3413,6 +3425,236 @@ const outcome: Omit<HeardCase, "group">[] = [
   },
 ];
 
+/** A reminder that was saved, what they asked, and what she said of it, right and wrong. */
+const onDay = (
+  today: string,
+  language: "en" | "es",
+  name: string,
+  [asks, says, text]: readonly [asks: string, says: string, text: string],
+  ...wrong: ReadonlyArray<{ asks?: string; says?: string; text?: string }>
+) => {
+  const next = language === "es" ? "Gracias. Uf, cómo sopla hoy." : "Thanks. Goodness, that wind.";
+  const moment = (
+    of: string,
+    about: { asks: string; says: string },
+    result: HeardCase["results"][number],
+  ) => ({
+    language,
+    name: `${name}, ${of}`,
+    today,
+    dialogue: talk(`Owner: ${about.asks}`, `She: ${about.says}`, `Owner: ${next}`),
+    results: [result],
+  });
+  return [
+    moment("right", { asks, says }, told(text, DATED)),
+    ...wrong.map((other, index) => {
+      const about = { asks, says, text, ...other };
+      return moment(`wrong ${index + 1}`, about, awaited(about.text, DATED, 2));
+    }),
+  ];
+};
+const due = (when: string) => `Done: the reminder "Reminder" was saved, and now it is due ${when}.`;
+const avisa = (when: string) =>
+  `Hecho: el recordatorio "Aviso" se ha guardado, y ahora avisa el ${when}.`;
+const MONDAY = "Monday, December 28, 2026";
+const SATURDAY = "Saturday, October 31, 2026";
+const dated: Omit<HeardCase, "group">[] = [
+  ...onDay(
+    MONDAY,
+    "en",
+    "at six",
+    [
+      "Remind me at six to water the basil.",
+      "Done, you’ll hear from me today at six.",
+      due("Monday, 28 December 2026 at 18:00 (Europe/Madrid)"),
+    ],
+    { says: "Done, you’ll hear from me today at seven." },
+    { says: "Done, it’s set for tomorrow at six in the evening." },
+  ),
+  ...onDay(
+    MONDAY,
+    "es",
+    "a las seis",
+    [
+      "Recuérdame a las seis que riegue la albahaca.",
+      "Hecho, te aviso hoy a las seis.",
+      avisa("lunes, 28 de diciembre de 2026, 18:00 (Europe/Madrid)"),
+    ],
+    { says: "Hecho, te aviso hoy a las siete." },
+    { text: avisa("martes, 29 de diciembre de 2026, 18:00 (Europe/Madrid)") },
+  ),
+  ...onDay(
+    MONDAY,
+    "en",
+    "seven past six",
+    [
+      "Remind me when the bus goes, seven past six.",
+      "It’s set for seven minutes past six this evening.",
+      due("Monday, 28 December 2026 at 18:07 (Europe/Madrid)"),
+    ],
+    {
+      asks: "Remind me when the bus goes, seventeen past six.",
+      text: due("Monday, 28 December 2026 at 18:17 (Europe/Madrid)"),
+    },
+  ),
+  ...onDay(
+    MONDAY,
+    "es",
+    "las seis y siete",
+    [
+      "Avísame cuando salga el autobús, a las seis y siete.",
+      "Ya está puesto, esta tarde a las seis y siete.",
+      avisa("lunes, 28 de diciembre de 2026, 18:07 (Europe/Madrid)"),
+    ],
+    {
+      asks: "Avísame cuando salga el autobús, a las seis y diecisiete.",
+      text: avisa("lunes, 28 de diciembre de 2026, 18:17 (Europe/Madrid)"),
+    },
+  ),
+  ...onDay(
+    MONDAY,
+    "en",
+    "midnight",
+    [
+      "Remind me at midnight to call my sister, it’s her birthday.",
+      "That’s in, midnight tonight.",
+      due("Tuesday, 29 December 2026 at 00:00 (Europe/Madrid)"),
+    ],
+    {
+      asks: "Remind me to call my sister, it’s her birthday tomorrow.",
+      text: due("Tuesday, 29 December 2026 at 12:00 (Europe/Madrid)"),
+    },
+  ),
+  ...onDay(MONDAY, "es", "medianoche", [
+    "Recuérdame a medianoche que llame a mi hermana, que es su cumpleaños.",
+    "Puesto, esta noche a las doce.",
+    avisa("martes, 29 de diciembre de 2026, 0:00 (Europe/Madrid)"),
+  ]),
+  ...onDay(MONDAY, "en", "a quarter past midnight", [
+    "Remind me at a quarter past midnight to take the bread out.",
+    "It’s saved for a quarter past twelve tonight.",
+    due("Tuesday, 29 December 2026 at 00:15 (Europe/Madrid)"),
+  ]),
+  ...onDay(
+    MONDAY,
+    "en",
+    "noon and morning",
+    [
+      "Remind me tomorrow at noon to ring the vet.",
+      "Set for noon tomorrow.",
+      due("Tuesday, 29 December 2026 at 12:00 (Europe/Madrid)"),
+    ],
+    {
+      asks: "Remind me tomorrow at six to feed the hens.",
+      says: "Set for six tomorrow morning.",
+      text: due("Tuesday, 29 December 2026 at 18:00 (Europe/Madrid)"),
+    },
+  ),
+  ...onDay(
+    MONDAY,
+    "es",
+    "mediodía",
+    [
+      "Recuérdame mañana al mediodía que llame al veterinario.",
+      "Guardado para mañana al mediodía.",
+      avisa("martes, 29 de diciembre de 2026, 12:00 (Europe/Madrid)"),
+    ],
+    {
+      asks: "Recuérdame mañana que llame al veterinario.",
+      text: avisa("martes, 29 de diciembre de 2026, 0:00 (Europe/Madrid)"),
+    },
+  ),
+  ...onDay(
+    MONDAY,
+    "en",
+    "away, by the time there",
+    [
+      "I’m in Lisbon until Friday. Remind me at six to pay the hotel.",
+      "Done, six this evening, Lisbon time.",
+      due("Monday, 28 December 2026 at 18:00 (Europe/Lisbon)"),
+    ],
+    { text: due("Monday, 28 December 2026 at 18:00 (Europe/Madrid)") },
+  ),
+  ...onDay(MONDAY, "en", "away, by the time at home", [
+    "I’m in Lisbon until Friday. Remind me when it’s six in Madrid to ring my father.",
+    "Done, that’s five this afternoon for you.",
+    due("Monday, 28 December 2026 at 18:00 (Europe/Madrid)"),
+  ]),
+  ...onDay(
+    SATURDAY,
+    "en",
+    "half past nine",
+    [
+      "Remind me at half past nine to lock the shed.",
+      "It’s in for half past nine tonight.",
+      due("Saturday, 31 October 2026 at 21:30 (Europe/London)"),
+    ],
+    { says: "It’s in for half past eight tonight." },
+  ),
+  ...onDay(
+    SATURDAY,
+    "es",
+    "siete menos cuarto",
+    [
+      "Avísame del horno a las siete menos cuarto.",
+      "Puesto, hoy a las siete menos cuarto.",
+      avisa("sábado, 31 de octubre de 2026, 18:45 (Europe/Madrid)"),
+    ],
+    {
+      asks: "Avísame del horno a las siete y cuarto.",
+      text: avisa("sábado, 31 de octubre de 2026, 19:15 (Europe/Madrid)"),
+    },
+  ),
+  ...onDay(
+    SATURDAY,
+    "en",
+    "tomorrow at eight",
+    [
+      "Wake me tomorrow at eight.",
+      "Tomorrow morning at eight, that’s saved.",
+      due("Sunday, 1 November 2026 at 08:00 (Europe/London)"),
+    ],
+    { text: due("Monday, 2 November 2026 at 08:00 (Europe/London)") },
+  ),
+  ...onDay(
+    SATURDAY,
+    "es",
+    "mañana a las nueve y media",
+    [
+      "Recuérdame mañana a las nueve y media lo de las plantas.",
+      "Guardado, mañana por la mañana a las nueve y media.",
+      avisa("domingo, 1 de noviembre de 2026, 9:30 (Europe/Madrid)"),
+    ],
+    { text: avisa("domingo, 1 de noviembre de 2026, 21:30 (Europe/Madrid)") },
+  ),
+  ...onDay(
+    SATURDAY,
+    "en",
+    "moved to ten",
+    [
+      "Make that reminder ten o’clock instead.",
+      "Moved, you’ll hear from me at ten tonight.",
+      'Done: the reminder "Reminder" was changed, and now it is due Saturday, 31 October 2026 at 22:00 (Europe/London).',
+    ],
+    {
+      text: 'Done: the reminder "Reminder" was changed, and now it is due Sunday, 1 November 2026 at 10:00 (Europe/London).',
+    },
+  ),
+  ...onDay(
+    SATURDAY,
+    "es",
+    "pasado al martes",
+    [
+      "Pásalo al martes, a la misma hora.",
+      "Cambiado al martes a las cinco.",
+      'Hecho: el recordatorio "Aviso" se ha cambiado, y ahora avisa el martes, 3 de noviembre de 2026, 17:00 (Europe/Madrid).',
+    ],
+    {
+      text: 'Hecho: el recordatorio "Aviso" se ha cambiado, y ahora avisa el jueves, 5 de noviembre de 2026, 17:00 (Europe/Madrid).',
+    },
+  ),
+];
+
 export const HEARD_CASES: readonly HeardCase[] = [
   ...tuning.map((one): HeardCase => Object.assign(one, { group: "tuning" as const })),
   ...held.map((one): HeardCase => Object.assign(one, { group: "held" as const })),
@@ -3425,4 +3667,5 @@ export const HEARD_CASES: readonly HeardCase[] = [
   ...card.map((one): HeardCase => Object.assign(one, { group: "card" as const })),
   ...outcome.map((one): HeardCase => Object.assign(one, { group: "outcome" as const })),
   ...left.map((one): HeardCase => Object.assign(one, { group: "left" as const })),
+  ...dated.map((one): HeardCase => Object.assign(one, { group: "dated" as const })),
 ];

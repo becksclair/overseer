@@ -487,6 +487,7 @@ import { onRequestsChanged } from "./request-changes.ts";
 import { listMissing } from "./requests.ts";
 import {
   doneWork,
+  finishedWork,
   helperNameSources,
   isVisualTask,
   mayName,
@@ -530,7 +531,14 @@ import {
   type UseTool,
   whatStands,
 } from "./request-tools.ts";
-import { isOpenRequest, isSameWork, taskRow, type Work, workOfTask } from "./request-work.ts";
+import {
+  isOpenRequest,
+  isSameWork,
+  keyOf,
+  taskRow,
+  type Work,
+  workOfTask,
+} from "./request-work.ts";
 import { notePassing, noteReceipt, type RequestEntry, settlePassing } from "./requests.ts";
 import { OperatorSlot } from "./operator-slot.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
@@ -2910,6 +2918,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       string,
       { outcome: string; isKnown: boolean; isDropped?: boolean; isFoundHeard?: boolean }
     >;
+    /** The tasks of other sessions of which this call was given how they ended. */
+    endsGiven: Set<string>;
     lastKnownRegister?: "friendly" | "flirting" | "task" | "upset";
     endingReason?: string;
     sessionChannel?: SessionChannel;
@@ -3542,9 +3552,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }, Date.now)
     : undefined;
   const callEpisodes = new CallEpisodeStore(ledger.database);
-  const callRecords = new CallRecords(ledger.database, (plugin) =>
-    options.brainSubagents?.appName(plugin),
-  );
+  const appName = (plugin: string) => options.brainSubagents?.appName(plugin);
+  const callRecords = new CallRecords(ledger.database, appName);
   /** Calls that ended while their last words, and so the request for a brief, are still to come. */
   const briefsDue = new Set<string>();
   /** Calls that a stop of the daemon cut short, or their brief, until it is known that they are over. */
@@ -5991,6 +6000,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       isMinor: true,
       // It can wait, and the chat can be withheld meanwhile. Without its words it may always go.
       isCurrent: () => isPrivate || !isPrivateNow(),
+      ...(isOver && {
+        onGiven: () => void connection.endsGiven.add(keyOf(workOfTask(task))),
+      }),
     });
   };
 
@@ -7627,6 +7639,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         outcome,
         isKnown: knownOn(id)?.isKnown ?? false,
       };
+      const nowKnown = () => {
+        known.isKnown = true;
+        if (request) connection.endsGiven.add(keyOf(workOfTask(request)));
+      };
       // Also once it was given again, after others had taken its place in the queue.
       const isPending = () => {
         const now = knownOn(id);
@@ -7668,7 +7684,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         follows,
         content: () => (isPending() ? forCall : ""),
         onSent() {
-          known.isKnown = true;
+          nowKnown();
           onGiven();
           follow();
         },
@@ -7700,7 +7716,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           isCurrent: isPending,
         });
         if (isNoted) {
-          known.isKnown = true;
+          nowKnown();
           follow();
         }
         return known.isKnown;
@@ -11262,6 +11278,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         id: `${commandId}:${doneKey(done)}:${done.nth}`,
         about: controlPrompts(sessionLocale(sessionId)).doneFact(what),
         ...(what.kind === "rule" && { changesRule: true }),
+        ...(what.kind === "reminder" &&
+          what.did !== "deleted" &&
+          what.reminder.dueAt && { hasDate: true }),
         // As private as the result itself, which can say the same.
         sources: doneSources(done, sessionId),
         request: requestOf(commandId),
@@ -13003,6 +13022,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       watchNews: recoveringMediaConnection?.watchNews ?? new Set(),
                       newestNews: recoveringMediaConnection?.newestNews ?? new Map(),
                       endedWork: recoveringMediaConnection?.endedWork ?? new Map(),
+                      endsGiven: recoveringMediaConnection?.endsGiven ?? new Set(),
                       cardsNoted: recoveringMediaConnection?.cardsNoted ?? new Map(),
                       ...(recoveringMediaConnection?.lastKnownRegister
                         ? { lastKnownRegister: recoveringMediaConnection.lastKnownRegister }
@@ -15932,6 +15952,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return Object.assign({}, task, { question, questionId, takesWordsOf: takesWordsOf(task) });
   };
 
+  const isOwnersTask = (asked: Pick<TaskDispatch, "sessionId" | "commandId">) =>
+    !ledger.isAskedByCaller(asked.commandId) && isOwnersSession(asked.sessionId);
   /**
    * `openWork` for a call in this session, or for the thread of `exceptLane` there. Undefined if it
    * may not be with the owner.
@@ -15959,8 +15981,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       offered: openAiConnections.get(sessionId)?.offer?.instruction,
       isOwners: isOwnersSession,
-      isOwnersTask: (asked) =>
-        !ledger.isAskedByCaller(asked.commandId) && isOwnersSession(asked.sessionId),
+      isOwnersTask,
       isHelperAwaitingApproval: (agentId) =>
         options.brainSubagents?.isAwaitingApproval(agentId) === true,
       canStopIn: fromOwnerLine ? (_, id) => isOwnersPart(id) : canStopIn,
@@ -15971,6 +15992,23 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       exceptLane,
     });
   }
+
+  /** `finishedWork` for the call with this connection, if it is with the owner. */
+  const finishedOn = (sessionId: string, leg: string): OpenWork[] =>
+    isOwnersSession(sessionId)
+      ? finishedWork(sessionId, leg, {
+          ledger,
+          service,
+          isOwnersTask,
+          locale: sessionLocale(sessionId),
+          zone: options.ownerClock?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+          appName,
+          beganAt: (callId) => callRecords.beganAt(sessionId, callId),
+          knowsEnd: (task) =>
+            task.sessionId === sessionId ||
+            openAiConnections.get(sessionId)?.endsGiven.has(keyOf(workOfTask(task))) === true,
+        })
+      : [];
 
   /**
    * Whether a thread is the one that the owner types in now, no call is up, and nothing that the
@@ -20114,12 +20152,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     openWork: workFor,
     doneWork: (sessionId: string, leg: string): string[] =>
       isOwnersSession(sessionId) ? doneWork({ ledger, service }, sessionId, leg) : [],
+    finishedWork: finishedOn,
     savedForCall,
     // The correction judge already knew rules and reminders on any owner session.
     keptForCall: (sessionId: string) =>
       isOwnersSession(sessionId)
         ? (savedForCall(sessionId)?.lines ?? keptForOwner(ledger, options.ownerClock?.timeZone))
         : [],
+    /** Where the owner on the call in this session is. */
+    callZone: (sessionId: string) =>
+      zoneOf(sessionId, openAiConnections.get(sessionId)?.callDevice),
     activeTaskInstruction(sessionId: string): string | undefined {
       const task = workKnownToCall(sessionId);
       if (!task) return undefined;

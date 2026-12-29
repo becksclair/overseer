@@ -581,7 +581,10 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     ahead of it, once for all results that show it. Until then it does not count as perhaps told,
     since it was her wrong words that sounded like it. An unsure judge says nothing of that. A result
     that only says that something was not found or could not be looked up proves nothing wrong, and
-    neither does one on something that she had only promised to do.
+    neither does one on something that she had only promised to do. The record of a reminder has the
+    date where she says "today at six". So the judge is told the day on which she spoke, where the
+    call is, or it takes her for wrong when she is right. Told that beside other results, it misses
+    mistakes of hers about these. So what has a date is asked about in a request of its own.
   - A turn of hers that they spoke over for half a second or more can end in the middle. What is
     missing there is unfinished, not wrong. So the judge is told of each such turn that it was cut
     off, and asked only about the words that she did say, and whether she has put them right since.
@@ -599,6 +602,29 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   `partly` for what its workers had found: it can be "it is on your screen" and leave the finding
   out. `yes` takes the result itself, followed after the answer. The verdict on her last words can come
   after the hang-up. The job alerts of that conversation are looked at again then.
+- **How it all stands.** With a turn that she is to answer herself, she reads how everything stands
+  that the owner asked for. What ended on this call is on that list too, whichever call it was asked
+  for on (`finishedWork` in `open-work.ts`): done, failed or cancelled, what came of it, and what it
+  has saved, such as a reminder, as that is now. It holds only what this call was given word of, and
+  nothing from before a Reset. If room is short, what is over is left out first, and counted.
+  "Is that all sorted now?" sounds like work to the judge of the turns. So while the list has anything
+  on it, a second question goes out beside the first, with the list at hand: does it say all that they
+  want to know? If so, no work starts and she answers from the list. How something out in the world is
+  by now, a detail that is not on the list, a check, and anything new in the same words are work. So is
+  every turn on which that question is unsure, fails or takes longer than a second. If she hands the
+  same words over again, work starts.
+  If its helpers put up cards, a request gets no such state: one can have been sent and another
+  declined. She reads that it is over, and then what came of each card in turn (`cardsOfHelper` in
+  `request-work.ts`), before or after the answer, of a message ("The message to Nora was not sent,
+  because you declined it.") as of what an app was to do. If the work itself failed or was stopped,
+  that is said last. The request list in the app still goes by the work alone.
+  If something ended after the last word that the call was given, or the call was never given how it
+  ended, the list says that it is over and that this is not known, and never that it is done.
+  To ask how things stand counts as a handoff for a quiet that could not be read: it ends, and what was
+  held goes out before the list. An open offer to hold a request ends with such words as with any
+  others. The list still has it, so she can say that it was offered and has not started, and a yes to
+  that is a new request. If she did not hand the words over, the list comes as a silent note. It waits
+  for the end of a quiet, and with it she can still hand them over, which starts work.
 - **Other words are no news.** A result counts as told by the facts it states, not by its text, so
   an update that words it differently neither tells the thread again nor alerts the owner. Every
   field of `WorkerResult` that the text states is a fact, a new one too. A result that was told
