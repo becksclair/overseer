@@ -58,7 +58,8 @@ const FERRY: OpenWork = {
 };
 const FAR: OpenWork = { ...FERRY, job: { ...FERRY.job!, isOutOfReach: true } };
 
-type Verdict = [choice: string, confidence?: number];
+/** `or` is as likely as the choice. */
+type Verdict = [choice: string, confidence?: number, or?: string];
 type Verdicts = {
   intent: Verdict;
   reply?: Verdict;
@@ -158,12 +159,14 @@ async function call(
           return new Response(null, { status: 503 });
         return Response.json({
           answers: questions.map(({ name }) => {
-            const [choice, confidence = 0.9] = verdicts[name as "intent"] ?? ["nothing"];
+            const [choice, confidence = 0.9, or] = verdicts[name as "intent"] ?? ["nothing"];
             return (
               { ...aboutJobs(verdicts) }[name as "stops"] ?? {
                 choice,
                 confidence,
-                probabilities: [],
+                probabilities: [choice, or ?? []]
+                  .flat()
+                  .map((value) => ({ value, probability: confidence })),
               }
             );
           }),
@@ -1532,6 +1535,8 @@ describe("while only the work of the call can be meant", () => {
   test.each([
     ["to be quiet, handed over", "quiet", "item"],
     ["to be quiet", "quiet", undefined],
+    ["to wait a moment, handed over", "moment", "item"],
+    ["to wait a moment", "moment", undefined],
     ["somebody else, handed over", "somebody_else", "item"],
   ])("words that only tell %s leave it at work without a word", async (_, talk, handoff) => {
     const c = await call(own);
@@ -1555,6 +1560,13 @@ describe("while only the work of the call can be meant", () => {
     c.sheSays("Shall I stop looking up the ferns?");
     await c.hears("Yes.", { intent: ["cancel"], stops: ["job_1"] }, "answer");
     expect(c.stopped()).toEqual(["ferns"]);
+  });
+
+  test("to be quiet and to wait come to the same, so the judge may be torn between them", async () => {
+    const c = await call(own);
+    await c.hears("Shush a minute.", { ...QUIET, about_talk: ["quiet", 0.4, "moment"] }, "item");
+    expect(c.calls).toEqual([]);
+    expect(c.given("item").join()).not.toContain(stopUnclear);
   });
 
   test("being quiet has to be clear, or she asks", async () => {
