@@ -1,5 +1,5 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
-import { joinSources, type Sources } from "@overseer/protocol";
+import { areNamed, joinSources, type Sources } from "@overseer/protocol";
 import { LIST_CONNECTED_READS } from "./connected-reads.ts";
 import { combineOperatorToolBindings } from "./external-phone-policy.ts";
 import { applyAsyncScrubber, type AsyncPersonalDataScrubber } from "./personal-data-scrubber.ts";
@@ -10,6 +10,8 @@ import { pluginSources } from "./source-labels.ts";
 const HER_ADDRESS =
   "Nothing was opened. You have read something private of the owner's on this call, and you put this address together yourself, so it could carry that away. Use an address as it was given, by a search, an opened page or what you read. If you have none, search for the page.";
 const SECRETS = "Passwords and other secrets are not read on a call with somebody else.";
+const SCREENS =
+  "The owner's screen and cameras are not looked at or used on a call with somebody else.";
 
 type Fields = Record<string, unknown>;
 const fieldsOf = (value: unknown): Fields =>
@@ -22,15 +24,20 @@ const outsideResult = (result: unknown) => {
     : undefined;
 };
 
-const isSecretApp = (name: unknown) =>
-  typeof name === "string" && pluginSources(name) === "kept-out";
+/** Why nothing of these sources is there on such a call, by the owner's decision, if that is so. */
+const whyClosed = (sources: Sources) => {
+  if (!areNamed(sources)) return SECRETS;
+  return sources.some(({ kind }) => kind === "shown") ? SCREENS : undefined;
+};
+const whyAppClosed = (name: unknown) =>
+  typeof name === "string" ? whyClosed(pluginSources(name)) : undefined;
 /** The connected apps without those that are closed on such a call, so that she does not ask them. */
 const openApps = (data: unknown) => {
   const { servers } = fieldsOf(data);
   if (!Array.isArray(servers)) return data;
   return {
     ...fieldsOf(data),
-    servers: servers.filter((app) => !isSecretApp(fieldsOf(app).plugin)),
+    servers: servers.filter((app) => !whyAppClosed(fieldsOf(app).plugin)),
   };
 };
 
@@ -110,8 +117,8 @@ export function readsOnCall(options: {
   return {
     tools: reads.tools,
     async invoke(name, args, call) {
-      const { plugin } = fieldsOf(args);
-      if (isSecretApp(plugin)) return { kind: "denied", reason: SECRETS };
+      const appClosed = whyAppClosed(fieldsOf(args).plugin);
+      if (appClosed) return { kind: "denied", reason: appClosed };
       let result: unknown;
       try {
         result = await reads.invoke(name, args, call);
@@ -124,7 +131,8 @@ export function readsOnCall(options: {
 
       const outside = outsideResult(result);
       if (!outside) return withoutPhrase(result);
-      if (sourcesRead(outside) === "kept-out") return { kind: "denied", reason: SECRETS };
+      const closed = whyClosed(sourcesRead(outside));
+      if (closed) return { kind: "denied", reason: closed };
       if (isWeb(name)) return result;
       const data = name === LIST_CONNECTED_READS ? openApps(outside.data) : outside.data;
       const { images, ...words } = fieldsOf(data);

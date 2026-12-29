@@ -5,6 +5,7 @@ import { connectedReads } from "./connected-reads.ts";
 import { combineOperatorToolBindings } from "./external-phone-policy.ts";
 import { followAddresses, readsOnCall } from "./other-party-reads.ts";
 import { WebAddresses } from "./public-web-verify.ts";
+import { pluginSources } from "./source-labels.ts";
 
 const call = { toolCallId: "lookup" };
 const PHRASE = "amber lantern seven";
@@ -105,6 +106,39 @@ test("a source that carries secrets is not read, and one cannot take the name of
     "public_web_fetch",
   ]);
 });
+
+test.each([
+  ["sky-cua", "denied"],
+  ["cam-kontrol", "denied"],
+  ["fastmail-mcp", "untrusted"],
+])(
+  "the owner's screen and cameras stay closed, and other apps do not: %s",
+  async (plugin, kind) => {
+    const asked: unknown[] = [];
+    const answer = { kind: "untrusted", source: "daemon", data: "what it says" };
+    const connected = source("read_connected_app", (args) => {
+      asked.push(args);
+      return answer;
+    });
+    const args = { plugin, server: plugin, tool: "observe" };
+    expect(await reads(connected).invoke("read_connected_app", args, call)).toMatchObject({ kind });
+    // One that is closed never hears of it.
+    const isOpen = kind === "untrusted";
+    expect(asked).toEqual(isOpen ? [args] : []);
+
+    const servers = [{ plugin, server: plugin }];
+    const apps = source("list_connected_reads", () => ({ ...answer, data: { servers } }));
+    expect(await reads(apps).invoke("list_connected_reads", {}, call)).toMatchObject({
+      data: { servers: isOpen ? servers : [] },
+    });
+    // Also what another tool brought along from there.
+    const other = source("read_context", () => ({
+      ...answer,
+      sourceLabels: pluginSources(plugin),
+    }));
+    expect(await reads(other).invoke("read_context", {}, call)).toMatchObject({ kind });
+  },
+);
 
 test("after a private read, an address that she put together is not opened", async () => {
   const binding = reads(mail({ text: "See https://example.com/booking/7" }));
