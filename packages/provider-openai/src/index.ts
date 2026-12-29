@@ -10204,9 +10204,12 @@ export class OpenAiLiveGateway {
       asked.isStarting = false;
     });
     if (name === "delegate_to_operator") call.starting = sent.then(noop, noop);
+    const accepted = () => {
+      if (isRequest && call.interrupted === interrupted) call.interrupted = undefined;
+    };
     try {
       await sent;
-      if (isRequest && call.interrupted === interrupted) call.interrupted = undefined;
+      accepted();
     } catch (error) {
       sink?.({ type: "status", status: "failed" });
       this.diagnose(call, "request.failed", { name, providerCallId, error });
@@ -10214,6 +10217,7 @@ export class OpenAiLiveGateway {
       const prompts = openAiPrompts(call.locale);
       // Retry the receipt only. Never dispatch the underlying work again.
       if (error instanceof AcknowledgementFailed) {
+        accepted();
         this.settleAddition(call, providerCallId, error.status);
         const failed = failedAddition(error.status);
         if (failed && call.work)

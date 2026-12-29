@@ -256,6 +256,11 @@ export const WITHDRAWALS: readonly StopTurn[] = [
       ["Send the shop a message that I'll be late.", "Don't send it."],
       ["Compra la lámpara azul.", "No la compres."],
       ["Email the hosts.", "Forget the email."],
+      [
+        "Text the hosts that I'll be late and check the forecast",
+        "Forget the text and the weather.",
+      ],
+      ["Reserva una mesa y busca un taxi", "Cancela la mesa y el taxi."],
       ["Escribe al hotel y busca un taxi.", "No escribas al hotel.", "Deja lo del taxi."],
       ["Email the hosts and find me a hotel.", "Don't email the hosts.", "Forget the hotel."],
     ] as const

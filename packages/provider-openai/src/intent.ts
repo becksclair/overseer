@@ -518,6 +518,15 @@ const WHAT_REMAINS = (request: string): Question => ({
     },
   ],
 });
+/** A list of specific withdrawals can cover the job just as fully as a general stop. */
+const DROPPED = (request: string, words: string): Question => ({
+  name: "dropped",
+  instructions: `For each request in ${JSON.stringify(request)}, identify the part of ${JSON.stringify(words)} that calls it off. Can you match them all?`,
+  choices: [
+    { value: "all", description: "Yes, all requests are called off." },
+    { value: "some", description: "No, some are not accounted for." },
+  ],
+});
 const ASKS_MORE: Question = {
   name: "asks_more",
   instructions: "Which of these does the user's last turn hold?",
@@ -573,7 +582,7 @@ function jobsVerdict(
 ): JobsVerdict | undefined {
   if (!stops) return;
   const talk = isOwnOnly ? rest.shift() : undefined;
-  const [remains] = rest;
+  const [remains, dropped] = rest;
   const isNamed = !!which && which.confidence >= WHICH_MIN_CONFIDENCE && which.choice !== "open";
   // Where nothing else runs, a stop without more is for what this call asked for.
   const isPlain = jobs.length === 1 && jobs[0]!.isCalls === true;
@@ -587,6 +596,7 @@ function jobsVerdict(
     which: named,
     isPartial:
       remains?.choice === "part" &&
+      dropped?.choice !== "all" &&
       named !== "unclear" &&
       named.length === 1 &&
       isGivenWords(named[0]!),
@@ -1782,7 +1792,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             WHICH_JOB(jobs, isAsked),
             ASKS_MORE,
             ...(isOwnOnly ? [ABOUT_TALK] : []),
-            ...(running && activeTask ? [WHAT_REMAINS(activeTask)] : []),
+            ...(running && activeTask
+              ? [WHAT_REMAINS(activeTask), DROPPED(activeTask, dialogue.at(-1)?.text ?? "")]
+              : []),
           ],
           signal,
         );

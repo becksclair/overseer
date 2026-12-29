@@ -63,6 +63,7 @@ type Verdicts = {
   intent: Verdict;
   reply?: Verdict;
   what_remains?: Verdict;
+  dropped?: Verdict;
   /** A job, "all", "unclear" for a stop of nobody knows what, or "nothing". */
   stops?: Verdict;
   /** How likely the words are to stop anything, if not for certain. */
@@ -281,6 +282,7 @@ describe("several requests in one job", () => {
     intent: ["cancel"],
     stops: ["job_1"],
     what_remains: ["part"],
+    dropped: ["some"],
   } satisfies Verdicts;
 
   test.each([
@@ -302,6 +304,12 @@ describe("several requests in one job", () => {
     const c = await call([job]);
     await c.hears(words, { intent: ["cancel"], stops: ["job_1"] });
     expect(c.calls).toMatchObject([{ name: "cancel_operator_task" }]);
+  });
+
+  test("naming every request stops the job even when each withdrawal sounds partial", async () => {
+    const c = await call([combined, HELPER]);
+    await c.hears("Drop the ferry, hotel and reminder.", { ...partial, dropped: ["all"] });
+    expect(c.calls).toMatchObject([{ name: "cancel_operator_task", taskId: combined.job.id }]);
   });
 
   test("a partial verdict cannot change which jobs stop", async () => {
@@ -397,6 +405,7 @@ describe("several requests in one job", () => {
         kept: () => ["Reminder: boat, 14:00"],
         onFunctionCall: async ({ providerCallId }) => {
           if (providerCallId === "again") throw new Error("Worker unavailable");
+          if (providerCallId === "once-more") throw new AcknowledgementFailed("queued");
         },
       });
       await c.hears(ask, { intent: ["delegate"] }, "first");
@@ -433,6 +442,10 @@ describe("several requests in one job", () => {
       await c.handsOver("once-more");
       expect(c.calls.at(-1)?.providerCallId).toBe("once-more");
       expect(c.calls.at(-1)?.instruction).toContain(change);
+
+      // The retry was saved. Losing its receipt must not invite a second retry.
+      await c.hears("Hmm.", { intent: ["none"], reply: ["retry"] }, "stray");
+      expect(c.calls.at(-1)?.providerCallId).toBe("once-more");
     },
   );
 });
@@ -559,7 +572,7 @@ describe("which job is meant counts for more than what the words are taken for",
     });
     await c.hears("Thanks.", { intent: ["none"] });
     const { input, names } = c.askedOfJobs()[0]!;
-    expect(names).toEqual(["stops", "which_job", "asks_more", "what_remains"]);
+    expect(names).toEqual(["stops", "which_job", "asks_more", "what_remains", "dropped"]);
     expect(input).not.toContain("Mac");
     expect(input).toContain("Kate");
   });
