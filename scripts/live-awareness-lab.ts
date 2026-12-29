@@ -36,6 +36,7 @@ import { saveReminderTool } from "../apps/control/src/voice-reminders.ts";
 import type {
   OpenAiSpeechEagerness,
   PhoneCallDirection,
+  CallLanguage,
   VoiceLocale,
 } from "../packages/protocol/src/index.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
@@ -624,7 +625,7 @@ export async function typedOutcome(
 export type LabCaller = {
   brief: string;
   voice: string;
-  language: VoiceLocale;
+  language: CallLanguage;
   /** What was said before, for a call that starts in the middle of a conversation. */
   opening?: readonly Turn[];
   /** The app that calls shows approval cards. Without it no screen is connected. */
