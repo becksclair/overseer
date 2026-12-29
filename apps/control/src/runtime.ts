@@ -7005,6 +7005,23 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /**
+   * The chat's thread can change its model while a request that a call has put there waits. The
+   * request then has its rights in the present one, unless the conversation has started over.
+   */
+  const inItsThread = (
+    { sessionId, lane }: ThreadOf,
+    start: DispatchStart | undefined,
+  ): DispatchStart | undefined => {
+    const tools = start?.foregroundTools;
+    const now = ledger.operatorGeneration(sessionId, lane);
+    if (!tools || !now || !goesOnStill(ledger.database, sessionId, tools.scope.threadGeneration))
+      return start;
+    const { threadGeneration, contextEpoch } = now;
+    const scope = { ...tools.scope, threadGeneration, contextEpoch };
+    return { ...start, foregroundTools: { ...tools, scope } };
+  };
+
+  /**
    * What a held request's turn starts with, or undefined while its owner is not there for it. One
    * typed on a phone or tablet runs while they are away. One typed on the desktop waits for it,
    * because its tools are chosen at the start. A phone call in the same conversation is not its
@@ -7013,7 +7030,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const heldRequest = (task: TaskDispatch): DispatchStart | undefined => {
     if (!task.needsOwner) {
       if (!mayTellThread(task)) return;
-      return startsLater.get(task.commandId)?.() ?? startFromRecord(task);
+      return inItsThread(task, startsLater.get(task.commandId)?.()) ?? startFromRecord(task);
     }
     if (
       !ledger.actionSession(task.sessionId)?.deviceId &&
