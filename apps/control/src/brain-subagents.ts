@@ -116,6 +116,7 @@ import {
   workerFilesRule,
   withPhotoCopies,
   type HandedFile,
+  type ReadPhoneFile,
   type ReadUpload,
 } from "./worker-files.ts";
 
@@ -255,7 +256,7 @@ const spawnAgentArgsSchema = z.strictObject({
     .max(10)
     .optional()
     .describe(
-      'Files that a plugin worker needs to pass on, such as a photo to send. For a file on this computer give its absolute path, or one that starts with "~/". A general worker can find one whose exact name you do not know. For a file the owner attached in the app give its reference, which starts with "overseer-file:". Name only what the owner\'s request calls for. The worker gets a reference to each, and the plugin gets the file itself. For a photo it also gets a copy that fits the usual limits for sending photos, is upright and has no location in it. If the owner wants the original quality, say in the message to send the original as a file.',
+      'Files that a plugin worker needs to pass on, such as a photo to send. For a file on this computer give its absolute path, or one that starts with "~/". A general worker can find one whose exact name you do not know. For a file the owner attached in the app give its reference, which starts with "overseer-file:", and for one on the owner\'s phone its "phone-file:" reference. Name only what the owner\'s request calls for. The worker gets a reference to each, and the plugin gets the file itself. For a photo it also gets a copy that fits the usual limits for sending photos, is upright and has no location in it. If the owner wants the original quality, say in the message to send the original as a file.',
     ),
   profile: z
     .enum(SPAWN_PROFILE_IDS)
@@ -393,6 +394,7 @@ export type BrainSubagentCoordinatorOptions = {
   ownerCardNews?: (voiceSessionId: string, threadGeneration: number) => OwnerCardNews | undefined;
   /** A file the owner attached in this session, for a plugin worker to pass on. */
   readUpload?: (voiceSessionId: string, id: string) => ReturnType<ReadUpload>;
+  readPhoneFile?: ReadPhoneFile;
   /** The models this daemon has credentials for. Without it no profile can run. */
   brainChoices?: () => readonly BrainChoice[];
   unavailable?: ModelAvailability;
@@ -1674,6 +1676,12 @@ export class BrainSubagentCoordinator {
     return Boolean(this.#live.get(agentId)?.awaitingApproval.size);
   }
 
+  /** The same, or whether its card first has to come up, behind another one. */
+  hasOpenCard(agentId: string): boolean {
+    const live = this.#live.get(agentId);
+    return live !== undefined && callsOnCards(live).length > 0;
+  }
+
   /** What a worker is at now, and the request that gave it that, if known. */
   jobOf(
     agentId: string,
@@ -1684,14 +1692,6 @@ export class BrainSubagentCoordinator {
     return live?.activeRun && live.jobId !== undefined
       ? { id: live.jobId, taskId: live.taskId, isStopping: this.#stoppedRuns.has(live.activeRun) }
       : undefined;
-  }
-
-  /** The worker that is at this now, by the ID that `jobOf` gives. */
-  workerAt(jobId: string): { agentId: string; sessionId: string } | undefined {
-    if (this.results.pendingLookups(jobId).length)
-      return { agentId: jobId, sessionId: this.#options.store.get(jobId)!.voiceSessionId };
-    const live = [...this.#live.values()].find((entry) => entry.jobId === jobId);
-    return live?.activeRun && { agentId: live.agentId, sessionId: live.voiceSessionId };
   }
 
   /** Resolves once no worker is at work for this request any more. */
@@ -2903,8 +2903,12 @@ export class BrainSubagentCoordinator {
 
       let handed: HandedFile[] = [];
       if (input.files?.length) {
-        const result = await handFiles(input.files, this.#closedPlaces, parentSignal, async (id) =>
-          this.#options.readUpload?.(sessionId, id),
+        const result = await handFiles(
+          input.files,
+          this.#closedPlaces,
+          parentSignal,
+          async (id) => this.#options.readUpload?.(sessionId, id),
+          this.#options.readPhoneFile,
         );
         if ("files" in result) handed = await withPhotoCopies(result.files);
         if (isSpawnInvalidated() || !this.#filesResults(sessionId))

@@ -6,14 +6,14 @@ const SEEN_MS = 5_000;
 export const showInConversation = {
   name: "show_in_conversation",
   description:
-    "Show the owner pictures, videos or sounds in this conversation, on the device they are using for it. During a call on their phone, that phone is the screen. What they ask for on the phone line appears in the chat of their app. Their app opens the conversation for it, and nobody else gets anything. Plugins that show things on other screens, such as a TV, do not list this device. In the answer, `onScreen` is true once the app has reported that the owner has it in view. If it is false, the file waits in the conversation.",
+    "Show the owner pictures, videos, sounds or a PDF in this conversation, on the device they are using for it. During a call on their phone, that phone is the screen. What they ask for on the phone line appears in the chat of their app. Their app opens the conversation for it, and nobody else gets anything. Plugins that show things on other screens, such as a TV, do not list this device. In the answer, `onScreen` is true once the app has reported that the owner has it in view. If it is false, the file waits in the conversation.",
   inputSchema: z.strictObject({
     files: z
       .array(z.string().trim().min(1).max(4096))
       .min(1)
       .max(10)
       .describe(
-        'For a file on this computer its absolute path, or one that starts with "~/". A general worker can find one whose exact name you do not know. For a file the owner attached in the app its reference, which starts with "overseer-file:".',
+        'For a file on this computer its absolute path, or one that starts with "~/". A general worker can find one whose exact name you do not know. For a file the owner attached in the app its reference, which starts with "overseer-file:". For one on their phone the "phone-file:" reference that find_phone_files gave.',
       ),
   }),
   validateRawArguments: true,

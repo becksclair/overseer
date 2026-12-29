@@ -27,6 +27,7 @@ public final class MessageStoreChanges extends JobService {
         // A computer that was just paired, and one that the owner took something from, hear of it.
         if (PhoneTexts.available(context)) HandoffWorker.enqueue(context, PhoneTexts.SYNC, false);
         HandoffWorker.enqueue(context, PhoneContacts.SYNC, false);
+        HandoffWorker.enqueue(context, PhoneMedia.SYNC, false);
     }
 
     /** The owner may come back from Android's settings. What is off was already said to be. */
@@ -35,6 +36,8 @@ public final class MessageStoreChanges extends JobService {
         if (PhoneTexts.available(context) && PhoneTexts.wanted(context))
             HandoffWorker.enqueue(context, PhoneTexts.SYNC, false);
         if (PhoneContacts.wanted(context)) HandoffWorker.enqueue(context, PhoneContacts.SYNC, false);
+        // Saving a file needs no permission, so the computer hears of a phone that shares nothing too.
+        HandoffWorker.enqueue(context, PhoneMedia.SYNC, false);
     }
 
     /** Here and not only in the saved work, which needs a pairing and waits for a network. */

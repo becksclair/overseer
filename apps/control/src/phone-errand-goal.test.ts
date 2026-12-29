@@ -1056,6 +1056,32 @@ test("a stop on a callback leaves another caller alone and cancels the queued er
   expect(f.goals.waiting()).toEqual([]);
 });
 
+test("a stop while a call back without a number is read still ends the errand", async () => {
+  const f = setup();
+  await f.dial();
+  const id = f.connect()!.errandId;
+  f.sim.review = { verdict: "callback", evidence: 0 };
+  await f.end("I will call back in 30 minutes.");
+  const callback = { callerNumber: null, phoneSessionId: "return" };
+  f.calls.matchInboundCallbackContext(callback);
+  f.sim.onCallback = f.stop;
+  const result = await f.calls.handleInboundCallEnded({
+    ...callback,
+    events: [
+      {
+        eventId: "still-unknown",
+        type: "UserTurnFinal",
+        payload: {
+          text: "It's Copper Plum about your table for two on Friday. I will call back tomorrow.",
+        },
+      } as EventEnvelope,
+    ],
+  });
+  expect(result?.outcome.classification).toBe("pending_callback");
+  expect(f.calls.getErrand(id)?.state).toBe("cancelled");
+  expect(f.goals.waiting()).toEqual([]);
+});
+
 async function removeConversation(f: ReturnType<typeof setup>, session = "owner") {
   startSession(f.ledger, "other");
   const finalize = beginDeletion(f.ledger, "other", session);

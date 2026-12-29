@@ -29,20 +29,24 @@ export async function session({
   isWithheld = false,
   ownsMac = false,
   realtime = new FakePhoneRealtime(),
+  withLedger,
   ...options
 }: {
   isOn?: boolean;
   isWithheld?: boolean;
   ownsMac?: boolean;
   realtime?: FakePhoneRealtime;
+  /** Options that need the ledger. */
+  withLedger?: (ledger: Ledger) => Partial<OperatorRuntimeOptions>;
 } & Partial<OperatorRuntimeOptions> = {}) {
   const chatLane = { isOn };
   const work = await startTypedWork(
-    {
+    (ledger) => ({
       openAiRealtime: realtime,
       isSessionExcludedFromHindsight: () => isWithheld,
       ...options,
-    },
+      ...withLedger?.(ledger),
+    }),
     chatLane,
     ownsMac,
   );
