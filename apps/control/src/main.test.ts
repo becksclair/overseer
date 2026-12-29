@@ -1,5 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fakeCodexCredentials } from "@overseer/brain-operator/testing";
@@ -389,17 +397,33 @@ describe("the desktop of a daemon", () => {
       );
       if (given) expect(instance).toBe(given);
       expect(readDesktopInstance("another-token", folder)).toBeUndefined();
-      // Only an app on the computer of the daemon may do this.
-      const reportChange = async (headers: Record<string, string>) =>
+      // The owner's app shares their face from any computer, however the daemon was started.
+      const face = async (method: string, body?: object) =>
         (
-          await fetch(`http://127.0.0.1:${fixture.port}/v1/camera/owner-profile/changed`, {
-            method: "POST",
-            headers: { Authorization: "Bearer local-control-token", ...headers },
+          await fetch(`http://127.0.0.1:${fixture.port}/v1/camera/owner-profile`, {
+            method,
+            headers: { Authorization: "Bearer local-control-token" },
+            ...(body && { body: JSON.stringify(body) }),
           })
-        ).status;
-      expect(await reportChange({ "X-Overseer-Desktop-Instance": instance })).toBe(200);
-      expect(await reportChange({ "X-Overseer-Desktop-Instance": "a-guess" })).toBe(403);
-      expect(await reportChange({})).toBe(403);
+        ).json();
+      const profile = {
+        version: 1,
+        model: "face_recognition_sface_2021dec.onnx",
+        dims: 128,
+        vector: [1, ...Array(127).fill(0)],
+        enrolledAt: "2026-12-01T00:00:00Z",
+      };
+      const copies = new Bun.Glob("**/shared-owner-face.json*");
+      const kept = () => [...copies.scanSync({ cwd: fixture.home, dot: true })];
+      expect(await face("GET")).toEqual({ shared: false });
+      expect(await face("PUT", profile)).toEqual({ ok: true });
+      expect(await face("GET")).toEqual({ shared: true });
+      expect(kept()).toHaveLength(1);
+      const copy = join(fixture.home, kept()[0]!);
+      expect(statSync(copy).mode & 0o777).toBe(0o600);
+      expect(await face("DELETE")).toEqual({ ok: true });
+      expect(await face("GET")).toEqual({ shared: false });
+      expect(kept()).toEqual([]);
     } finally {
       await fixture.close();
     }

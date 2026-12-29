@@ -7,6 +7,7 @@ import { createFakeVision, DEFAULT_SFACE_MODEL_NAME } from "@overseer/camera-vis
 import type { OperatorContract, OperatorManagerContract } from "@overseer/operator-contract";
 import { CameraSessions, type CameraNote, type CameraUpload } from "./camera-sessions.ts";
 import { Ledger } from "./ledger.ts";
+import { SHARED_FACE_FILE } from "./paired-owner-profile.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { createControlService } from "./service.ts";
 
@@ -398,13 +399,13 @@ describe("camera route", () => {
     ledger.operatorDriver = "t3";
     const dir = await mkdtemp(join(tmpdir(), "camera-profile-"));
     closers.push(() => rm(dir, { recursive: true, force: true }));
-    const ownerProfilePath = join(dir, "camera-owner-embedding.json");
+    const ownerProfilePath = join(dir, SHARED_FACE_FILE);
     const runtime = await createOperatorRuntime({
       port: 0,
       ledger,
       operators,
       camera,
-      pairedOwnerFiles: { desktopDirectory: dir, modelPaths: [] },
+      pairedOwnerFiles: { directory: dir, modelPaths: [] },
       authenticate: (request) => {
         const token = request.headers.get("authorization");
         if (token === "Bearer admin") return { kind: "admin" };
@@ -533,7 +534,7 @@ describe("camera route", () => {
     expect(await (await loadProfile()).json()).toMatchObject({ profile: null, revision: null });
     await writeFile(
       ownerProfilePath,
-      JSON.stringify({ ...profile, pairedRevision: "rev-1", unexpected: "private" }),
+      JSON.stringify({ ...profile, revision: "rev-1", unexpected: "private" }),
     );
     expect((await loadProfile({ Authorization: "Bearer other" })).status).toBe(403);
     expect(

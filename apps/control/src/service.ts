@@ -220,13 +220,7 @@ import { isTaskKeptOut, isWithheldFromMemory, mayUsePrivateMemory } from "./priv
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore, UnsupportedAttachmentError } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
-import {
-  DEFAULT_SFACE_MODEL_NAME,
-  validateOwnerEmbedding,
-  parseFramePose,
-  type FramePose,
-  type OwnerFaceBox,
-} from "@overseer/camera-vision";
+import { parseFramePose, type FramePose, type OwnerFaceBox } from "@overseer/camera-vision";
 import { summarizeFramePose } from "./analysis-spatial-trace.ts";
 import type {
   LiveVideoInspectionSnapshot,
@@ -519,7 +513,14 @@ import {
   escalateToOwnerToolName,
   type OwnerPhoneEscalationHandler,
 } from "./phone-escalation-tool.ts";
-import { pairedOwnerResponse, type PairedOwnerFiles } from "./paired-owner-profile.ts";
+import {
+  pairedOwnerResponse,
+  shareFace,
+  sharedFace,
+  unshareFace,
+  usableFace,
+  type PairedOwnerFiles,
+} from "./paired-owner-profile.ts";
 import type { AsyncPersonalDataScrubber } from "./personal-data-scrubber.ts";
 export { Ledger } from "./ledger.ts";
 
@@ -3695,9 +3696,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : data.owner === "desktop" && data.principal.kind === "admin"),
         );
       };
-      if (url.pathname === "/v1/camera/owner-profile/changed" && request.method === "POST") {
-        if (authenticated.kind !== "admin" || !authenticated.ownedDesktop)
-          return errorResponse("forbidden", "Desktop only", 403);
+      // The owner's app hands over the copy for their phones, and takes it back, from any computer.
+      if (
+        url.pathname === "/v1/camera/owner-profile" &&
+        ["GET", "PUT", "DELETE"].includes(request.method)
+      ) {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Only the owner's app on a computer can do this", 403);
+        const directory = options.pairedOwnerFiles?.directory;
+        if (!directory)
+          return errorResponse("unavailable", "A face profile cannot be kept here", 404);
+        if (request.method === "GET") return json({ shared: !!(await sharedFace(directory)) });
+        if (request.method === "PUT") {
+          const bytes = await readBoundedRequestBytes(request, 16 * 1024).catch(() => undefined);
+          let face: ReturnType<typeof usableFace> = null;
+          try {
+            face = usableFace(JSON.parse(new TextDecoder().decode(bytes)));
+          } catch {
+            // Refused below.
+          }
+          if (!face) return errorResponse("invalid_request", "Invalid face profile", 400);
+          await shareFace(directory, face);
+        } else await unshareFace(directory);
         invalidatePairedProfiles();
         return json({ ok: true });
       }
@@ -3796,17 +3816,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             !grantCurrent()
           )
             return forbidden();
-          if (!shared) return response;
-          const profile = validateOwnerEmbedding(shared.profile);
-          const revision = shared.revision;
-          if (
-            profile?.model !== DEFAULT_SFACE_MODEL_NAME ||
-            profile.dims !== 128 ||
-            typeof revision !== "string" ||
-            !/^[A-Za-z0-9-]+$/u.test(revision)
-          )
-            return { enrolled: false, profile: null, revision: null };
-          return { enrolled: true, profile, revision };
+          return shared ?? response;
         };
         if (wantsOwnerAsset) {
           const result = await loadOwnerAsset(cameraIdentityMatch[2] === "owner-model");
