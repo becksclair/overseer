@@ -8,6 +8,7 @@ import {
   type OpenWork,
   type OpenWorkState,
 } from "@overseer/provider-openai";
+import { readCleared } from "./call-limits.ts";
 import type { ConversationReader } from "./conversation-reader.ts";
 import type { Ledger, TaskDispatch } from "./ledger.ts";
 import { readableConversation } from "./main-conversation.ts";
@@ -133,7 +134,10 @@ export function openWork(sessionId: string, options: Options): OpenWork[] {
   return works;
 }
 
-/** What was asked for on the call with this connection and is done, oldest first. */
+/**
+ * What was asked for on the call with this connection and is done, oldest first. Of what a Reset
+ * cleared, no model gets to know.
+ */
 export function doneWork(
   options: Parameters<typeof nameOf>[0],
   sessionId: string,
@@ -141,15 +145,16 @@ export function doneWork(
 ): string[] {
   const { database, requests } = options.ledger;
   return database
-    .query<{ taskId: string }, [string, string]>(
+    .query<{ taskId: string }, [string, string, string]>(
       `SELECT asked.task_id AS taskId FROM delegations asked LEFT JOIN voice_call_usage leg
          ON leg.voice_session_id = asked.session_id
          AND leg.provider_session_id = asked.provider_session_id
        WHERE asked.session_id = ?
          AND coalesce(leg.logical_call_id, asked.provider_session_id) = ?
+         AND asked.created_at > ?
        ORDER BY asked.created_at, asked.rowid`,
     )
-    .all(sessionId, callOf(database, sessionId, leg))
+    .all(sessionId, callOf(database, sessionId, leg), readCleared(database, sessionId).at)
     .flatMap(({ taskId }) => {
       const entries = requests.of(workOfTask({ sessionId, taskId }));
       const isDone = entries.length > 0 && entries.every(({ state }) => state === "done");

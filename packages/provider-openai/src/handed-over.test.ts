@@ -1354,6 +1354,8 @@ describe("what she promises to words that were taken for talk", () => {
       openWork: (): OpenWork[] => [
         { what: COFFEE, state: "ended", sources: [] },
         { what: LETTER, state: "held", sources: [] },
+        // They asked for it once more, in the same words.
+        { what: COFFEE, state: "running", sources: [] },
       ],
       doneWork: (_session, leg) => {
         legs.push(leg);
@@ -1368,7 +1370,7 @@ describe("what she promises to words that were taken for talk", () => {
     c.sheSays(PROMISE);
     await Bun.sleep(20_000);
     expect(judged).toEqual([
-      { said: CORRECTION, reply: PROMISE, askedEarlier: [LETTER], done: [COFFEE] },
+      { said: CORRECTION, reply: PROMISE, askedEarlier: [LETTER, COFFEE], done: [COFFEE] },
     ]);
     expect(legs).toEqual([expect.stringMatching(/./)]);
   });

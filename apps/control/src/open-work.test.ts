@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { linkWork } from "./main-conversation.ts";
-import { startSession } from "./main-conversation-fixture.ts";
+import { reset, startSession } from "./main-conversation-fixture.ts";
 import { workOfTask } from "./request-work.ts";
 import { noteWork } from "./requests.ts";
 import {
@@ -568,6 +568,19 @@ describe("what is done of all that was asked for on a call", () => {
           [SESSION, leg, LONG_AGO],
         );
       expect(c.done("rtc_voice_2")).toEqual([REQUEST]);
+    } finally {
+      await c.close();
+    }
+  });
+
+  test("not one from before a Reset, which the call can go on after", async () => {
+    const c = await called();
+    try {
+      reset(c.ledger, SESSION);
+      expect(c.done()).toEqual([]);
+      const since = new Date(Date.now() + 1_000).toISOString();
+      c.ledger.database.run("UPDATE delegations SET created_at = ?", [since]);
+      expect(c.done()).toEqual([REQUEST]);
     } finally {
       await c.close();
     }

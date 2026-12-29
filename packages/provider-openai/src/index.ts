@@ -7784,7 +7784,11 @@ export class OpenAiLiveGateway {
         const done = this.opts.doneWork?.(voiceSessionId, providerSessionId) ?? [];
         const askedEarlier = (this.opts.openWork?.(voiceSessionId) ?? []).flatMap(
           ({ what, state, sources }) =>
-            what && state !== "offered" && sources !== "kept-out" && !done.includes(what)
+            what &&
+            state !== "offered" &&
+            sources !== "kept-out" &&
+            // Asked for in the same words, another one can still go on.
+            !(state === "ended" && done.includes(what))
               ? [what]
               : [],
         );
