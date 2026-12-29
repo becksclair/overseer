@@ -21,6 +21,8 @@ export type CardListener = Reader & {
   showsLongCards: boolean;
   /** It shows that a chat message may have been sent before. */
   showsRepeats: boolean;
+  /** Whether it may read the inbox now. */
+  readsInbox: () => boolean;
   send: (message: string) => void;
 };
 
@@ -94,6 +96,8 @@ export class OwnerCards {
       /** The cards that wait in a leg now, whether or not its device is connected. */
       read: (sessionId: string) => readonly ConversationCard[];
       isConnected: (sessionId: string) => boolean;
+      /** The questions that this device can answer in the inbox. */
+      inInbox?: (reader: CardListener) => readonly ConversationCard[];
       listeners: () => Iterable<CardListener>;
       /** Has `tell` called once the cards of a leg can be read. */
       onChange: (sessionId: string) => void;
@@ -102,7 +106,8 @@ export class OwnerCards {
 
   /** Brings every device up to date with the cards of these legs. */
   tell(sessionIds: ReadonlySet<string>): void {
-    for (const sessionId of sessionIds) this.#reread(sessionId);
+    // A card of another leg can have expired since. What became of it goes out as it disappears.
+    for (const sessionId of new Set([...this.#open.keys(), ...sessionIds])) this.#reread(sessionId);
     for (const listener of this.options.listeners()) this.#show(listener);
   }
 
@@ -128,6 +133,13 @@ export class OwnerCards {
       (this.#isLeg(reader, sessionId) ||
         (cardId !== undefined && this.#isOnLine(sessionId, cardId)))
     );
+  }
+
+  /** The questions of coding jobs that this device answers in the inbox. They have no leg. */
+  inInbox(reader: CardListener): readonly ConversationCard[] {
+    return this.#mayRead(reader) && reader.readsInbox()
+      ? (this.options.inInbox?.(reader) ?? [])
+      : [];
   }
 
   /** The card as this device shows it, or nothing if it is not open or none of its business. */
@@ -195,7 +207,9 @@ export class OwnerCards {
       .filter((sessionId) => sessionId !== listener.sessionId)
       .flatMap((sessionId) => this.options.read(sessionId))
       .flatMap((card) => this.#seenBy(listener, card) ?? []);
+    const inbox = [...this.inInbox(listener)];
     return {
+      ...(inbox.length > 0 && { inbox }),
       open: seen.flatMap(({ state, card }) => (state === "open" ? card : [])),
       withheld: seen.flatMap(({ state, card }) => (state === "withheld" ? card : [])),
       decided: [...this.#last]
@@ -287,8 +301,10 @@ export class OwnerCards {
 }
 
 /** A phone closes its connection on a frame that is too long, and one card can fill most of it. */
-function* inFrames({ open, ...rest }: Snapshot): Iterable<ConversationCardsMessage> {
+function* inFrames({ open, inbox, ...rest }: Snapshot): Iterable<ConversationCardsMessage> {
   const type = "conversation.cards";
+  for (const card of inbox ?? [])
+    yield { type, open: [], withheld: [], decided: [], inbox: [card], more: true };
   for (const card of open.slice(0, -1))
     yield { type, open: [card], withheld: [], decided: [], more: true };
   yield { type, open: open.slice(-1), ...rest };

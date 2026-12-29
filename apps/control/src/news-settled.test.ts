@@ -113,7 +113,8 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
         "worker-jobs",
         1,
         "over",
-        "`closeCodingQuestions`: T3 no longer lists the question, or the owner had its job stopped",
+        "`closeCodingQuestions`: it was answered, T3 no longer lists it, or its job was stopped or " +
+          "handed to the owner",
       ),
     ],
   },
@@ -136,7 +137,12 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
           "set aside is saved as read, and what came of something that the owner had called off",
       ),
       site("t3-watch-news", 1, ["read", "kept"], "unread, quiet only if the reading was unsure"),
-      site("worker-jobs", 2, "kept", "how a coding job ended, and a question of it"),
+      site(
+        "worker-jobs",
+        3,
+        ["over", "kept"],
+        "how a coding job ended, a question of it, and what became of that",
+      ),
       site("card-alerts", 1, "kept", "a card that waits"),
       site("outbound-errand", 1, "kept", "how an errand ended"),
       site(

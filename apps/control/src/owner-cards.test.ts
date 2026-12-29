@@ -45,6 +45,7 @@ test("an older app gets the card of a chat message without the warning that it w
       connection: {},
       showsLongCards: true,
       showsRepeats,
+      readsInbox: () => false,
       send: (sent: string) => void (shown[sessionId] = JSON.parse(sent).open[0].card.args.message),
     });
     const cards = new OwnerCards({
@@ -71,6 +72,7 @@ test("an owner app may answer only the particular card lent by the line", () => 
       connection: {},
       showsLongCards: true,
       showsRepeats: true,
+      readsInbox: () => false,
       send() {},
     };
     const cards = new OwnerCards({

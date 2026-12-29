@@ -117,6 +117,15 @@ test("only a leg that the daemon has shown opens files and takes messages", asyn
   });
   expect(ipc.has("spare-phone")).toBe(true);
   expect(ipc.has("secret")).toBe(false);
+  // A question of a coding job, which only the inbox shows, can be of a leg that shows nothing else.
+  ipc.received({
+    type: "conversation.cards",
+    open: [],
+    inbox: [{ sessionId: "coding-leg" } as ConversationCard],
+    withheld: [],
+    decided: [],
+  });
+  expect(goes(answer("coding-leg"))).toEqual({ frame: answer("coding-leg") });
   const lookup = { ...answer("spare-phone"), lookup: true };
   for (const frame of [
     answer("spare-phone"),

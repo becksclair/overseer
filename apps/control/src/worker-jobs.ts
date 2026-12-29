@@ -1,4 +1,8 @@
-import type { VoiceLocale } from "@overseer/protocol";
+import {
+  codingQuestionKey,
+  PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
+  type VoiceLocale,
+} from "@overseer/protocol";
 import type { CodingQuestion } from "@overseer/t3-operator";
 import type { Database } from "bun:sqlite";
 import {
@@ -9,8 +13,9 @@ import {
   questionText,
 } from "./coding-ends.ts";
 import { cardLanguage } from "./card-language.ts";
+import { ownerAnswers } from "./coding-answers.ts";
 import { itemAlert } from "./job-alerts.ts";
-import { saveJobItem } from "./job-items.ts";
+import { JOB_TEXT_MAX, LOCK_SCREEN, beginningOf, saveJobItem } from "./job-items.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import type { Ledger } from "./ledger.ts";
 import { recordChanged } from "./request-changes.ts";
@@ -139,8 +144,8 @@ type StartedJob = {
 };
 
 /** The ID of a run holds that of its thread, which can be longer than a key may be. */
-const endedKey = (jobId: string, runId: string) =>
-  `${awaited(jobId)}:${new Bun.CryptoHasher("sha256").update(runId).digest("hex")}`;
+const endedKey = (jobId: string, runId: string) => `${awaited(jobId)}:${hashOf(runId)}`;
+const hashOf = (id: string) => new Bun.CryptoHasher("sha256").update(id).digest("hex");
 
 /** Whether an inbox item is a question of a job, and still waits for the owner. */
 export function codingQuestionOf(
@@ -155,18 +160,22 @@ export function codingQuestionOf(
   return question ? (question.isOpen ? "open" : "over") : undefined;
 }
 
-/** The thread of the job whose end an inbox item is about. */
-export function codingThreadOf(database: Database, dedupeKey: string): string | undefined {
+/** The job that an inbox item is about. */
+function jobOfItem(database: Database, dedupeKey: string) {
   const jobId = codingJobOf(dedupeKey);
   if (!jobId) return;
-  return (
-    database
-      .query<{ thread_id: string | null }, [string]>(
-        "SELECT thread_id FROM coding_worker_jobs WHERE job_id = ?",
-      )
-      .get(jobId)?.thread_id ?? undefined
-  );
+  return database
+    .query<{ thread_id: string | null; session_id: string }, [string]>(
+      "SELECT thread_id, session_id FROM coding_worker_jobs WHERE job_id = ?",
+    )
+    .get(jobId);
 }
+/** The thread of the job whose end an inbox item is about. */
+export const codingThreadOf = (database: Database, dedupeKey: string): string | undefined =>
+  jobOfItem(database, dedupeKey)?.thread_id ?? undefined;
+/** The session that started the job. */
+export const codingSessionOf = (database: Database, dedupeKey: string): string | undefined =>
+  jobOfItem(database, dedupeKey)?.session_id;
 
 /** What this coding result may repeat, including instructions that have since been withheld. */
 export function codingResultSources(database: Database, sessionId: string, dedupeKey: string) {
@@ -234,8 +243,9 @@ export function forgetCodingEnd(database: Database, jobId: string): void {
 export function saveCodingQuestion(ledger: Ledger, job: StartedJob, question: CodingQuestion) {
   const { database } = ledger;
   if (!ledger.isCurrentGeneration(job.session_id, job.thread_generation)) return false;
-  const key = endedKey(job.job_id, `question:${question.requestId}`);
+  const key = codingQuestionKey(job.job_id, hashOf(question.requestId));
   const content = JSON.stringify(question);
+  const locale = cardLanguage(ledger, job.session_id);
   return database.transaction(() => {
     const { changes } = database.run("INSERT OR IGNORE INTO coding_questions VALUES(?,?,?,?)", [
       key,
@@ -247,8 +257,8 @@ export function saveCodingQuestion(ledger: Ledger, job: StartedJob, question: Co
     saveJobItem(ledger, {
       sessionId: job.session_id,
       dedupeKey: key,
-      title: CODING[cardLanguage(ledger, job.session_id)].question,
-      text: questionText(question) || content,
+      title: CODING[locale].question,
+      text: beginningOf(questionText(question) || content, JOB_TEXT_MAX, locale, "T3 Code"),
       status: "needs_decision",
       priority: "normal",
     });
@@ -285,30 +295,107 @@ export const hasOpenQuestions = (database: Database, jobId: string): boolean =>
   database.query("SELECT 1 FROM coding_questions WHERE job_id=? AND content<>''").get(jobId) !==
   null;
 
-/** An answer or stop can overtake a pending alert. Keep its receipt so it cannot be offered twice. */
+/** Why a question no longer waits. Whoever answered it here says what. */
+type QuestionOver =
+  | { by: "owner" | "her"; answer: string }
+  /** T3 no longer lists it. */
+  | "gone"
+  | "stopped"
+  | "handed off";
+
+/**
+ * An answer or stop can overtake a pending alert. Keep its receipt so it cannot be offered twice.
+ * Its item says from then on what became of it.
+ */
 export function closeCodingQuestions(
   ledger: Ledger,
   jobId: string,
+  over: QuestionOver,
   close: (requestId: string) => boolean = () => true,
 ) {
-  const { database, phoneErrands } = ledger;
-  const keys = database
-    .query<{ key: string; requestId: string }, [string]>(
-      "SELECT dedupe_key AS key, request_id AS requestId FROM coding_questions WHERE job_id=? AND content<>''",
+  const { database } = ledger;
+  const open = database
+    .query<{ key: string; requestId: string; content: string }, [string]>(
+      "SELECT dedupe_key AS key, request_id AS requestId, content FROM coding_questions WHERE job_id=? AND content<>''",
     )
     .all(jobId)
     .filter(({ requestId }) => close(requestId));
-  if (!keys.length) return;
+  if (!open.length) return;
   inOneTransaction(database, () => {
-    for (const { key } of keys) {
+    for (const { key, requestId, content } of open) {
       database.run("UPDATE coding_questions SET content='' WHERE dedupe_key=?", [key]);
       database.run("DELETE FROM job_alerts WHERE task_id=?", [itemAlert(key)]);
-      const item = phoneErrands.unreadInboxItem(key);
-      if (item) phoneErrands.markInboxItemReviewed(item.itemId, "read");
+      if (requestId) settleQuestionItem(ledger, key, content, over);
     }
     recordChanged(database, { kind: "coding", id: jobId });
   });
 }
+
+function settleQuestionItem(ledger: Ledger, key: string, content: string, over: QuestionOver) {
+  const { database, phoneErrands } = ledger;
+  const item = phoneErrands.currentInboxItem(key);
+  if (!item) return;
+  const locale = item.sessionId ? cardLanguage(ledger, item.sessionId) : "en";
+  const { answered, unconfirmed, ...texts } = QUESTION_OVER[locale];
+  // T3 may have taken an answer without saying so, also before a restart.
+  const sent = over === "gone" || over === "handed off" ? ownerAnswers(database, { key }) : [];
+  const given = [...new Set(sent.map(({ answer }) => answer))];
+  const became =
+    typeof over === "string"
+      ? [
+          ...given.map((answer) => answered.owner(answer)),
+          over === "gone" && given.length > 0 ? unconfirmed : texts[over],
+        ].join("\n")
+      : answered[over.by](over.answer);
+  const asked = questionText(JSON.parse(content)) || content;
+  const { job, reviewedAt: _, ...saved } = item;
+  const now = new Date();
+  phoneErrands.upsertInboxItem({
+    ...saved,
+    state: "unread",
+    summary: beginningOf(`${became}\n\n${asked}`, JOB_TEXT_MAX, locale, "T3 Code"),
+    // What they stopped themselves goes with its request. The others stay to be read.
+    ...(over === "stopped" && job && { job }),
+    lockScreenSummary: LOCK_SCREEN[locale].update,
+    updatedAt: now.toISOString(),
+    expiresAt: new Date(now.getTime() + PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS).toISOString(),
+  });
+  phoneErrands.markInboxItemReviewed(item.itemId, "read");
+}
+
+const lines = (words: string, answer: string) =>
+  `${words}${answer.includes("\n") ? "\n" : " "}${answer}`;
+/** What the item of a question says once that is over. */
+const QUESTION_OVER: Record<
+  VoiceLocale,
+  Record<Extract<QuestionOver, string> | "unconfirmed", string> & {
+    answered: Record<"owner" | "her", (answer: string) => string>;
+  }
+> = {
+  en: {
+    answered: {
+      owner: (answer) => lines("Your answer:", answer),
+      her: (answer) => lines("I answered this for you:", answer),
+    },
+    unconfirmed:
+      "T3 Code did not confirm that it arrived, but the question no longer waits for an answer.",
+    gone: "This no longer waits for an answer. It was answered in T3 Code, or the job went on without one.",
+    stopped: "The job was stopped before this was answered.",
+    "handed off":
+      "I can no longer reach this job from here. If it still waits, answer it in T3 Code.",
+  },
+  "es-ES": {
+    answered: {
+      owner: (answer) => lines("Tu respuesta:", answer),
+      her: (answer) => lines("He respondido por ti:", answer),
+    },
+    unconfirmed: "T3 Code no ha confirmado que llegara, pero la pregunta ya no espera respuesta.",
+    gone: "Esto ya no espera respuesta. Se respondió en T3 Code, o el trabajo siguió sin ella.",
+    stopped: "El trabajo se detuvo antes de que se respondiera a esto.",
+    "handed off":
+      "Ya no puedo acceder a este trabajo desde aquí. Si sigue esperando, respóndele en T3 Code.",
+  },
+};
 
 /** Puts how the job ended into the inbox, for `JobAlerts` to see that the owner hears of it. */
 export function saveCodingEnd(
@@ -424,6 +511,13 @@ export function saveHandedOffJobs(ledger: Ledger): string[] {
     )
     .all();
   for (const job of jobs) saveCodingEnd(ledger, job, { status: MANUAL });
+  const asking = ledger.database
+    .query<{ jobId: string }, []>(
+      `SELECT DISTINCT job_id AS jobId FROM coding_questions JOIN coding_worker_jobs USING (job_id)
+       WHERE content <> '' AND state = '${MANUAL}'`,
+    )
+    .all();
+  for (const { jobId } of asking) closeCodingQuestions(ledger, jobId, "handed off");
   return jobs.map((job) => job.session_id);
 }
 

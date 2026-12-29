@@ -1531,21 +1531,24 @@ export function readTypedElsewhere(
 
 /**
  * What one prompt told a thread of the owner's other devices: the state of each card that they had
- * approved there, and the tasks whose check was stopped. It stands beside a `SaidMark`.
+ * approved there, the tasks whose check was stopped, and what they answered in the inbox. It stands beside a `SaidMark`.
  */
 const heardElsewhereSchema = z.object({
   cards: z.record(z.string(), z.string()),
   checks: z.array(z.string()),
+  /** What the owner answered in the inbox to coding jobs, by the command. */
+  answers: z.array(z.string()).default([]),
 });
 export type HeardElsewhere = z.infer<typeof heardElsewhereSchema>;
 
 /** The latest that a thread was told of each. */
 export function readHeardElsewhere(marks: readonly unknown[]): HeardElsewhere {
-  const heard: HeardElsewhere = { cards: {}, checks: [] };
+  const heard: HeardElsewhere = { cards: {}, checks: [], answers: [] };
   for (const mark of marks) {
-    const { cards, checks = [] } = heardElsewhereSchema.safeParse(mark).data ?? {};
+    const { cards, checks = [], answers = [] } = heardElsewhereSchema.safeParse(mark).data ?? {};
     Object.assign(heard.cards, cards);
     heard.checks.push(...checks);
+    heard.answers.push(...answers);
   }
   return heard;
 }

@@ -18,10 +18,16 @@ export type CodingQuestion = {
   prompt?: string;
   questions?: Array<{
     id?: string;
+    header?: string;
     question?: string;
-    options?: Array<{ label: string; description?: string }>;
+    options?: Array<{ label: string; description?: string; value?: string; preview?: string }>;
+    multiSelect?: boolean;
+    minSelections?: number;
+    allowCustomAnswer?: boolean;
   }>;
 };
+/** By the ID of the question. A list for one that takes several choices. */
+export type CodingAnswers = Record<string, string | string[]>;
 
 export async function pendingQuestionIds(client: Pick<T3McpClient, "call">, threadId: string) {
   const { requestIds, requests } = await client.call<{ requestIds?: unknown; requests?: unknown }>(
@@ -73,10 +79,11 @@ export interface CodingWorkerHost {
     commit?: () => void,
   ): Promise<void>;
   read(threadId: string): Promise<CodingWorkerState>;
+  /** `authorized` is asked last, just before the answer goes out. */
   answer?(
     threadId: string,
     requestId: string,
-    answers: Record<string, string>,
+    answers: CodingAnswers,
     authorized: () => boolean,
   ): Promise<boolean>;
   /**

@@ -1,8 +1,10 @@
 import {
   alertedCard,
+  askedCard,
   type InboxEntry,
   inboxEntries,
   inboxRef,
+  isCodingQuestion,
   isUnreadEntry,
   type PhoneDecisionReplyRequest,
   type PhoneDecisionReplyResponse,
@@ -83,6 +85,9 @@ export type InboxQuestion = WaitingQuestion & {
   /** What was decided, and where. */
   decided?: string | undefined;
 };
+/** A question that nobody has touched yet can be missing from the form. */
+const hasWords = ({ picked, typed }: QuestionForm) =>
+  [...picked, ...typed].some((entered?: string | readonly string[]) => entered?.length);
 
 type DraftWhatsAppReply = (item: PhoneInboxItem) => string | undefined;
 
@@ -357,6 +362,8 @@ export function PhoneInboxItemCard({
   const isClosedCard = item.state === "acted" && alertedCard(item) !== undefined;
   /** She or a worker of hers wrote it, also if it does not say how a job stands. */
   const isWritten = item.kind === "job_result" || item.kind === "assistant_message";
+  /** An agent wrote it, so it is shown as text and opens no links. */
+  const isAsked = isCodingQuestion(item);
   const canOpenConversation = isWritten && item.sessionId && onOpenConversation;
   const [busyOperation, setBusyOperation] = useState<"action" | "review" | "delete" | null>(null);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
@@ -524,6 +531,12 @@ export function PhoneInboxItemCard({
       <h3 className="phone-inbox__item-title" dir="auto">
         {title}
       </h3>
+      {/* What became of it stands above what the owner had entered and not sent. */}
+      {isAsked && question?.decided && (
+        <p className="phone-inbox__summary" dir="auto">
+          {item.summary}
+        </p>
+      )}
       {question ? (
         <>
           {question.notice && (
@@ -539,7 +552,7 @@ export function PhoneInboxItemCard({
             decided={
               question.decided ??
               (expiredNow || item.state === "dismissed"
-                ? "This entry is over. The question still waits in your conversation."
+                ? `This entry is over. The question still waits in ${isAsked ? "T3 Code" : "your conversation"}.`
                 : undefined)
             }
           />
@@ -548,7 +561,7 @@ export function PhoneInboxItemCard({
         <p className="phone-inbox__summary">
           This does not wait for you any more. It was answered, or it ended without an answer.
         </p>
-      ) : isWritten ? (
+      ) : isWritten && !isAsked ? (
         <JobResult text={item.summary} openLink={openLink} />
       ) : (
         <p className="phone-inbox__summary" dir="auto">
@@ -879,8 +892,8 @@ export type PhoneInboxController = {
   dispose(): void;
   /** Something else may wait for the owner now. */
   questionsChanged(): void;
-  /** Whether they have entered something for this question and not sent it. */
-  hasBegun(cardId: string): boolean;
+  /** Whether they have entered something for this question, or for any that waits, and not sent it. */
+  hasBegun(cardId?: string): boolean;
 };
 
 export type PhoneInboxDrawerProps = {
@@ -1254,7 +1267,7 @@ export function PhoneInboxDrawer({
                       </p>
                     ) : (
                       history.map(({ item, below }) => {
-                        const cardId = alertedCard(item);
+                        const cardId = askedCard(item);
                         const linked = pendingCards.find(
                           (card) =>
                             card.cardId === item.decisionCardId &&
@@ -1418,7 +1431,10 @@ export function mountPhoneInbox(
   };
 
   /** The questions that were in it since it was opened, or that have words of the owner. */
-  const questions = new Map<string, { waiting: WaitingQuestion; form: QuestionForm }>();
+  const questions = new Map<
+    string,
+    { waiting: WaitingQuestion; form: QuestionForm; isSent?: boolean }
+  >();
 
   const render = () => {
     if (disposed || !rootInstance) return;
@@ -1608,16 +1624,27 @@ export function mountPhoneInbox(
       // Asked again it can be answered again, and what they entered is still theirs.
       const isSame = known?.waiting.key === waiting.key;
       const form = known ? (isSame ? known.form : { ...known.form, isBusy: false }) : EMPTY_FORM;
-      questions.set(cardId, (known = { waiting, form }));
+      questions.set(
+        cardId,
+        (known = { waiting, form, ...(isSame && known?.isSent && { isSent: true }) }),
+      );
     }
     if (!known) return;
+    // The entry of a coding question says itself what became of it. Only words that did not go out
+    // stay beside that.
+    const isOfJob = isCodingQuestion({ dedupeKey: cardId });
+    if (!waiting && isOfJob && (known.isSent || !hasWords(known.form))) return;
     return {
       ...known.waiting,
       form: known.form,
       change: (next) => changeForm(cardId, next),
       ...(!waiting && {
         notice: undefined,
-        decided: chat?.decisionOf?.(cardId) ?? "This does not wait for your answer any more.",
+        decided: !isOfJob
+          ? (chat?.decisionOf?.(cardId) ?? "This does not wait for your answer any more.")
+          : known.form.isBusy
+            ? "Your answer is on its way."
+            : known.form.error || "This does not wait any more. Your answer was not sent.",
       }),
       answer: (answers) => answerQuestion(cardId, answers),
     };
@@ -1642,13 +1669,15 @@ export function mountPhoneInbox(
       if (!isSame || !shownQuestions().has(cardId)) chat?.onUntold?.(failure);
       return;
     }
+    const now = questions.get(cardId);
+    if (now?.waiting.key === asked.waiting.key) now.isSent = true;
     await refresh();
   }
   /** The cards that can be answered in the entries on the screen, or say what was decided. */
   function shownQuestions(): Set<string> {
     if (!state.open || !state.historyOpen || chat?.isOpen() === false) return new Set();
     const cards = (state.snapshot?.items ?? []).flatMap((item) =>
-      isOver(item) ? [] : (alertedCard(item) ?? []),
+      isOver(item) ? [] : (askedCard(item) ?? []),
     );
     return new Set(cards.filter((cardId) => questionOf(cardId)));
   }
@@ -1683,8 +1712,10 @@ export function mountPhoneInbox(
     dispose,
     questionsChanged: render,
     hasBegun(cardId) {
-      const { picked = [], typed = [] } = questions.get(cardId)?.form ?? {};
-      return [...picked, ...typed].some(({ length }) => length);
+      if (cardId !== undefined) return hasWords(questions.get(cardId)?.form ?? EMPTY_FORM);
+      return [...questions].some(
+        ([one, { form, isSent }]) => !isSent && hasWords(form) && chat?.waitingQuestion?.(one),
+      );
     },
   };
 }

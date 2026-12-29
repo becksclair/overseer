@@ -6,6 +6,7 @@ import {
   CodingTargetRejected,
   CodingThreadChanged,
   isAmbiguousWorkerFailure,
+  type CodingAnswers,
   type CodingWorkerBinding,
   type CodingWorkerHost,
   type CodingWorkerState,
@@ -16,7 +17,8 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { refreshOpenPointers } from "./context-pointer-sources.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { Ledger } from "./ledger.ts";
-import { awaitCodingEnd, awaitsCodingEnd, isCodingAsking } from "./coding-ends.ts";
+import { herAnswerText } from "./coding-answers.ts";
+import { awaitCodingEnd, awaitsCodingEnd, codingQuestions, isCodingAsking } from "./coding-ends.ts";
 import { ledgerHint } from "./ledger-hint.ts";
 import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
 import { isPrivateWork, linkWork, settleDelivery } from "./main-conversation.ts";
@@ -62,6 +64,20 @@ type JobRow = {
   stop_id: string | null;
   delivery_unknown: 0 | 1;
 };
+
+/** What came of an answer to a job. */
+export type AnswerEnd =
+  | "answered"
+  /** T3 no longer listed the question, so this answer may have been the one that it took. */
+  | "over"
+  /** The question was over before this one could go out. */
+  | "closed"
+  | "unsent"
+  | "refused"
+  /** It went out, and the question still waits. */
+  | "unconfirmed";
+/** What the lane reports of an answer that has a receipt. `sends` is the last thing before it goes. */
+export type SentAnswer = { text: string; sends: () => void; arrived: () => void };
 
 /** What a send attempt established. */
 type Delivery = "sent" | "unconfirmed" | "refused" | "unknown" | "stale";
@@ -193,6 +209,10 @@ function serialQueue() {
   };
 }
 
+/** For her, who only has to know whether it still waits. */
+const settled = (end: AnswerEnd): boolean | "closed" =>
+  end === "answered" || ((end === "over" || end === "closed") && "closed");
+
 /** Each full-access job keeps its original binding. Reset stops the previous generation's jobs. */
 export function createCodingWorkerLane(options: {
   ledger: Ledger;
@@ -317,7 +337,7 @@ export function createCodingWorkerLane(options: {
       awaitsCodingEnd(database, jobId) || followsQuestions(database, jobId, worker.runId);
     const isListed = (id: string) => questions.some(({ requestId }) => requestId === id);
     const isAnyNew = inOneTransaction(database, () => {
-      closeCodingQuestions(ledger, jobId, (id) => (id ? !isListed(id) : !questions.length));
+      closeCodingQuestions(ledger, jobId, "gone", (id) => (id ? !isListed(id) : !questions.length));
       if (!isOurs || isCalledOff(job)) return false;
       const started = { ...job, thread_id: job.thread_id! };
       return questions.filter((one) => saveCodingQuestion(ledger, started, one)).length > 0;
@@ -492,7 +512,7 @@ export function createCodingWorkerLane(options: {
     const fromGoal = origin(job.job_id)?.stopping;
     inOneTransaction(database, () => {
       update(job.job_id, { state: "stopped" });
-      closeCodingQuestions(ledger, job.job_id);
+      closeCodingQuestions(ledger, job.job_id, "stopped");
       if (!fromGoal) return;
       database.run("UPDATE coding_job_starts SET stopping=0 WHERE job_id=?", [job.job_id]);
       if (runId)
@@ -568,13 +588,15 @@ export function createCodingWorkerLane(options: {
     await settle(host.interrupt(started.thread_id, stopId, { runId: worker.runId, commit }));
   }
 
+  /** `sent` keeps a receipt for an answer of the owner. Without it, this is an answer of hers. */
   async function answer(
     job: JobRow,
     requestId: string,
-    answers: Record<string, string>,
+    answers: CodingAnswers,
     current: () => boolean,
-  ): Promise<boolean | "closed"> {
-    if (job.state !== "open" || !job.thread_id || !host.answer) return false;
+    sent?: SentAnswer,
+  ): Promise<AnswerEnd> {
+    if (job.state !== "open" || !job.thread_id || !host.answer) return "unsent";
     const target = await binding();
     const authorized = () =>
       !disposed &&
@@ -589,19 +611,38 @@ export function createCodingWorkerLane(options: {
       !boundTo(job, target) ||
       !authorized()
     )
-      return false;
+      return "unsent";
+    let isOut = false;
+    const sends = () => {
+      if (!authorized()) return false;
+      sent?.sends();
+      isOut = true;
+      return true;
+    };
+    const asked = codingQuestions(database, job.job_id).find((one) => one.requestId === requestId);
     try {
-      if (await settle(host.answer(job.thread_id, requestId, answers, authorized))) {
-        closeCodingQuestions(ledger, job.job_id, (id) => id === requestId);
-        return true;
+      if (await settle(host.answer(job.thread_id, requestId, answers, sends))) {
+        const over = sent
+          ? ({ by: "owner", answer: sent.text } as const)
+          : ({ by: "her", answer: asked ? herAnswerText(asked, answers) : "" } as const);
+        inOneTransaction(database, () => {
+          closeCodingQuestions(ledger, job.job_id, over, (id) => id === requestId);
+          sent?.arrived();
+        });
+        return "answered";
       }
     } catch (error) {
-      if (!isAmbiguousWorkerFailure(error)) throw error;
+      if (!isAmbiguousWorkerFailure(error)) {
+        if (!sent || !isOut || error instanceof LaneClosed) throw error;
+        onError?.(error);
+        return operatorUnavailableReason(error) ? "unsent" : "refused";
+      }
     }
     // A response may have reached the thread even if its acknowledgement never came back.
     const worker = await readBound(job, authorized);
     const isPending = worker?.questions?.some((one) => one.requestId === requestId);
-    return isPending === false ? "closed" : false;
+    if (isPending === false) return isOut ? "over" : "closed";
+    return isOut ? "unconfirmed" : "unsent";
   }
 
   /** Saves how the job's run ended, if it has, for an owner who still has to hear of it. */
@@ -629,7 +670,7 @@ export function createCodingWorkerLane(options: {
       job.stop_id === stopOfRun(job, runId);
     const end = wasCutOff ? { ...worker, status: STOPPED_WITH_REQUEST } : worker;
     inOneTransaction(database, () => {
-      if (isCalledOff(job)) closeCodingQuestions(ledger, jobId);
+      if (isCalledOff(job)) closeCodingQuestions(ledger, jobId, "stopped");
       else if (worker.questions?.length !== 0) followQuestions(database, jobId, worker.runId);
       if (isStopped) update(jobId, { state: "stopped" });
       if (isOwed) saveCodingEnd(ledger, { ...job, thread_id: job.thread_id! }, end);
@@ -707,13 +748,32 @@ export function createCodingWorkerLane(options: {
   const timer = setInterval(() => void start(), SWEEP_MS);
   timer.unref?.();
 
+  const answerPending = (
+    key: string,
+    answers: CodingAnswers,
+    current: () => boolean,
+    sent?: SentAnswer,
+  ) =>
+    serial(async () => {
+      if (disposed || !current()) return "unsent";
+      const pending = codingQuestion(database, key);
+      if (sent && !pending?.content) return "closed";
+      const job = pending && row(pending.jobId);
+      return job ? answer(job, pending.requestId, answers, current, sent) : "unsent";
+    });
+
   return {
-    answerQuestion: (key: string, answers: Record<string, string>, current: () => boolean) =>
+    answerQuestion: async (key: string, answers: CodingAnswers, current: () => boolean) =>
+      settled(await answerPending(key, answers, current)),
+    /** An answer that the owner gave in the inbox, and what became of it. */
+    answerFromInbox: (...given: Required<Parameters<typeof answerPending>>) =>
+      answerPending(...given),
+    /** Reads the thread of a question again, which closes the question if it no longer waits. */
+    lookAtQuestion: (key: string) =>
       serial(async () => {
-        if (disposed || !current()) return false;
-        const pending = codingQuestion(database, key);
-        const job = pending && row(pending.jobId);
-        return job ? answer(job, pending.requestId, answers, current) : false;
+        const pending = disposed ? undefined : codingQuestion(database, key);
+        const job = pending?.content && row(pending.jobId);
+        if (job && isOutstanding(job)) await readBound(job);
       }),
     /** Stops a job of any session. The caller knows that the owner may do that from where they are. */
     stopJob(jobId: string, isWanted: () => boolean) {
@@ -968,11 +1028,13 @@ export function createCodingWorkerLane(options: {
               return denied("No such coding job");
             const { message, requestId, answers } = input.data;
             if (requestId && answers && !message) {
-              const sent = await answer(
-                job,
-                requestId,
-                answers,
-                () => mayAct() && !!owned(input.data.jobId) && !isDropped(steer),
+              const sent = settled(
+                await answer(
+                  job,
+                  requestId,
+                  answers,
+                  () => mayAct() && !!owned(input.data.jobId) && !isDropped(steer),
+                ),
               );
               return sent
                 ? { kind: "result", status: sent === "closed" ? "no longer pending" : "answered" }

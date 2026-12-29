@@ -720,6 +720,9 @@ export {
   callOutcomeTurnId,
   callQuestionTurnId,
   alertedCard,
+  askedCard,
+  codingQuestionKey,
+  isCodingQuestion,
   assistantMessageLink,
   assistantMessageSequence,
   inboxForDisplay,
@@ -2447,6 +2450,8 @@ const eventPayloadSchemas = {
           question: z.string().min(1),
           options: z.array(z.object({ label: z.string().min(1), description: z.string() })),
           multiple: z.boolean().optional(),
+          /** The fewest options that an answer has to have, if several can be chosen. */
+          atLeast: z.number().int().positive().optional(),
           custom: z.boolean().optional(),
         }),
       )
@@ -3546,6 +3551,11 @@ export const conversationCardsMessageSchema = z.discriminatedUnion("type", [
     more: z.literal(true).optional(),
     open: z.array(conversationCardSchema),
     withheld: z.array(withheldCardSchema),
+    /**
+     * Questions of coding jobs. They are answered in their inbox item, whose key is the ID of the
+     * card, and are shown nowhere else.
+     */
+    inbox: z.array(conversationCardSchema).optional(),
     /** What became of the last card of each leg, also of the device's own, until the next one. */
     decided: z.array(cardDecisionSchema),
   }),
@@ -3570,6 +3580,9 @@ export const conversationAnswerSchema = z.strictObject({
 export type ConversationAnswer = Omit<z.infer<typeof conversationAnswerSchema>, "command"> & {
   command: CommandEnvelope;
 };
+
+/** The error of an answer that did not count. Its message says what became of it, to the owner. */
+export const ANSWER_NOT_TAKEN = "answer_not_taken";
 
 /**
  * Whether the owner is at this device now, and the cards they have in front of them there. Sent

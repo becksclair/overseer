@@ -172,6 +172,9 @@ const POST = "post:";
 /** An outcome that waits in the inbox, by its key there, until she has written to them about it. */
 const ITEM = "item:";
 export const itemAlert = (dedupeKey: string) => `${ITEM}${dedupeKey}`;
+/** The key of the item that an alert is about. */
+export const itemOfAlert = (id: string): string | undefined =>
+  id.startsWith(ITEM) ? id.slice(ITEM.length) : undefined;
 
 const statusOf = (errand: PhoneErrandRecord | undefined): EndedWork["status"] =>
   errand?.pendingQuestion

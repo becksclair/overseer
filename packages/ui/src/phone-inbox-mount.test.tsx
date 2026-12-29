@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, jest, mock, test } from "bun:test";
 import {
   cardItemKey,
+  codingQuestionKey,
   inboxQuestionLink,
   inboxRowLink,
   type PhoneDecisionCard as PhoneDecisionCardData,
@@ -264,7 +265,20 @@ describe("PhoneInboxDrawer rendering", () => {
 });
 
 /** An inbox with one question, as an app has it. */
-async function questionInbox() {
+async function questionInbox(
+  cardId = "finish",
+  prompt = "Which finish?",
+  questions: WaitingQuestion["question"]["questions"] = [
+    {
+      header: "Finish",
+      question: "Which finish?",
+      options: [
+        { label: "Brass", description: "Warm" },
+        { label: "Steel", description: "" },
+      ],
+    },
+  ],
+) {
   roots.reset();
   const item = makeItem({
     kind: "job_result",
@@ -272,27 +286,14 @@ async function questionInbox() {
     title: "Order the desk lamp",
     summary: "Which finish?\n• Brass\n• Steel",
     job: { status: "needs_decision" },
-    dedupeKey: cardItemKey({ taskId: "task", cardId: "finish" }),
+    dedupeKey: cardId === "finish" ? cardItemKey({ taskId: "task", cardId }) : cardId,
   });
   const harness = createMountHarness(makeSnapshot({ items: [item], pendingDecisions: [] }));
   const sends: { answers: string[][]; reply: ReturnType<typeof Promise.withResolvers<void>> }[] =
     [];
   const ask: WaitingQuestion = {
     key: "finish 0",
-    question: {
-      questionId: "finish",
-      prompt: "Which finish?",
-      questions: [
-        {
-          header: "Finish",
-          question: "Which finish?",
-          options: [
-            { label: "Brass", description: "Warm" },
-            { label: "Steel", description: "" },
-          ],
-        },
-      ],
-    },
+    question: { questionId: cardId, prompt, questions },
     answer(answers) {
       const reply = Promise.withResolvers<void>();
       sends.push({ answers, reply });
@@ -303,7 +304,7 @@ async function questionInbox() {
   const app = {
     waiting: ask as WaitingQuestion | undefined,
     decision: undefined as string | undefined,
-    cards: ["finish"],
+    cards: [cardId],
     onUntold: mock<(error: unknown) => void>(() => {}),
     showCard: mock<(cardId: string) => void>(() => {}),
   };
@@ -313,7 +314,7 @@ async function questionInbox() {
     input: {} as HTMLTextAreaElement,
     hasAttachments: () => false,
     openConversation() {},
-    waitingQuestion: (cardId) => (cardId === "finish" ? app.waiting : undefined),
+    waitingQuestion: (one) => (one === cardId ? app.waiting : undefined),
     decisionOf: () => app.decision,
     waitingCards: () => app.cards,
     showCard: app.showCard,
@@ -340,6 +341,7 @@ async function questionInbox() {
     sends,
     look,
     find,
+    fire: (...event: Parameters<typeof screen.fire>) => screen.fire(...event),
     type: (value: string) =>
       screen.fire(
         find(({ props }) => props["aria-label"] === "Other answer"),
@@ -361,6 +363,158 @@ async function questionInbox() {
     },
   };
 }
+
+/** What a coding job asks waits in the inbox and in T3 Code, and not in the conversation. */
+describe("a question of a coding job", () => {
+  const prompt = "Where do the ratings live?\nSee https://example.com/ratings and **both** files.";
+  const questions: WaitingQuestion["question"]["questions"] = [
+    {
+      header: "Store",
+      question: prompt,
+      options: [
+        { label: "SQLite", description: "One file" },
+        { label: "Postgres", description: "Needs a server" },
+      ],
+    },
+    {
+      header: "Screens",
+      question: "Which screens show them?",
+      multiple: true,
+      atLeast: 2,
+      custom: false,
+      options: ["List", "Detail", "Search"].map((label) => ({ label, description: "" })),
+    },
+  ];
+  async function setup() {
+    const it = await questionInbox(codingQuestionKey("job-1", "1a2b"), prompt, questions);
+    it.app.cards = [];
+    return {
+      ...it,
+      choose(label: string) {
+        const option = it.find(({ type, key }) => type === "label" && key === label);
+        const [input] = option.props.children as [RenderedElement];
+        it.fire(input, "onChange", { target: { checked: true } });
+      },
+      submit: () => it.find(({ props }) => props.type === "submit").props,
+      /** The daemon takes the question back, and the entry says what became of it. */
+      async ends(summary: string) {
+        it.app.waiting = undefined;
+        it.controller.questionsChanged();
+        const { job: _, ...item } = it.item;
+        it.harness.setSnapshot(
+          makeSnapshot({ items: [{ ...item, state: "acted", summary }], pendingDecisions: [] }),
+        );
+        await it.controller.refresh();
+      },
+    };
+  }
+
+  test("goes out once all of it is answered, and the entry then says what was answered", async () => {
+    const { controller, sends, look, choose, send, submit, ends } = await setup();
+    expect(look()).toContain("Choose at least 2.");
+    choose("SQLite");
+    choose("List");
+    expect(submit().disabled).toBe(true);
+    send();
+    expect(sends).toEqual([]);
+
+    choose("Search");
+    expect(controller.hasBegun()).toBe(true);
+    send();
+    send();
+    expect(sends.map(({ answers }) => answers)).toEqual([[["SQLite"], ["List", "Search"]]]);
+
+    // The question can go before the reply to the answer is here.
+    await ends("You answered: SQLite. List, Search.");
+    expect(look()).toContain("Your answer is on its way.");
+    sends[0]!.reply.resolve();
+    await settle();
+    expect(look()).toContain("You answered: SQLite. List, Search.");
+    expect(look()).not.toContain("<form");
+    expect(controller.hasBegun()).toBe(false);
+    controller.dispose();
+  });
+
+  test("an agent wrote it, so it is text whole and opens nothing", async () => {
+    const { controller, app, look, find } = await setup();
+    const expectText = () => {
+      expect(look()).toContain("See https://example.com/ratings and **both** files.");
+      expect(look()).not.toContain("<a ");
+      expect(find(({ type }) => type === ChatMarkdown)).toBeUndefined();
+    };
+    expectText();
+    // Without the form, as in an app that is out of reach, the entry has the words.
+    app.waiting = undefined;
+    controller.questionsChanged();
+    expect(look()).not.toContain("<form");
+    controller.dispose();
+
+    const plain = await setup();
+    plain.app.waiting = undefined;
+    plain.harness.setSnapshot(
+      makeSnapshot({ items: [{ ...plain.item, summary: prompt }], pendingDecisions: [] }),
+    );
+    await plain.controller.refresh();
+    expect(plain.look()).toContain("See https://example.com/ratings and **both** files.");
+    expect(plain.look()).not.toContain("<a ");
+    expect(plain.find(({ type }) => type === ChatMarkdown)).toBeUndefined();
+    plain.controller.dispose();
+  });
+
+  test("answered elsewhere, the entry says so, and keeps words that did not go out", async () => {
+    const over = "You answered in T3 Code: Postgres.";
+    const untouched = await setup();
+    await untouched.ends(over);
+    expect(untouched.look()).toContain(over);
+    expect(untouched.look()).not.toContain("<form");
+    untouched.controller.dispose();
+
+    const { controller, look, type, ends } = await setup();
+    type("A text file");
+    await ends(over);
+    expect(look()).toContain(over);
+    expect(look()).toContain('value="A text file"');
+    expect(look()).toContain("Your answer was not sent.");
+    expect(look()).not.toContain("Send answer");
+    // Nothing waits for these words, so they hold no update back.
+    expect(controller.hasBegun()).toBe(false);
+    controller.dispose();
+  });
+
+  test("a refused answer says why, and stays to be sent again or to be read", async () => {
+    const { controller, sends, look, type, choose, send, ends } = await setup();
+    const refused = "T3 Code could not be reached. Your answer was not sent.";
+    type("A text file");
+    choose("List");
+    choose("Detail");
+    send();
+    sends[0]!.reply.reject(new Error(refused));
+    await settle();
+    expect(look()).toContain(refused);
+    expect(look()).toContain('value="A text file"');
+    send();
+    expect(sends).toHaveLength(2);
+
+    const late = "This was answered already. Your answer was not sent.";
+    await ends("You answered in T3 Code: Postgres.");
+    sends[1]!.reply.reject(new Error(late));
+    await settle();
+    expect(look()).toContain(late);
+    expect(look()).toContain('value="A text file"');
+    controller.dispose();
+  });
+
+  test("an entry that is over says where the question still waits", async () => {
+    const { controller, item, harness, look } = await setup();
+    harness.setSnapshot(
+      makeSnapshot({ items: [{ ...item, state: "dismissed" }], pendingDecisions: [] }),
+    );
+    await controller.refresh();
+    expect(look()).toContain("The question still waits in T3 Code.");
+    expect(look()).not.toContain("Send answer");
+    controller.dispose();
+  });
+});
 
 describe("mountPhoneInbox controller", () => {
   test("arrivals survive closing chat and Reply only prefills an empty, local composer", async () => {

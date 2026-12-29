@@ -919,7 +919,8 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   share a turn. No waiting time decides that.
   Her only tool is `write_to_owner`. A waiting coding question has its own receipt. She can
   answer it directly through this tool from what she knows or ask the owner in chat with an
-  alert. A question that leaves the thread’s pending list closes even if the answer’s receipt
+  alert. The owner can also [answer it in the inbox](#answer-a-coding-job-in-the-inbox).
+  A question that leaves the thread’s pending list closes even if the answer’s receipt
   was lost. That its run ended closes nothing: the thread is read until T3 no longer lists the
   question or the owner has the job stopped. Whoever reads the thread takes over the whole list: what is
   not on it closes, and a new question of the same run is saved, also if Kate looks at the job or one
@@ -1014,6 +1015,36 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
 is an inbox item, save it with normal priority and call `JobAlerts.tellItem` with its key in the
 same transaction. Name its sources in `itemSources`, or no model reads it and it alerts the owner
 as it is.
+
+## Answer a coding job in the inbox
+
+When a coding job in T3 Code asks something, its inbox item has all of its questions, with every choice.
+The owner answers there, on any of their devices, by choice or in their own words. One request can hold
+several questions. Nothing goes out until each of them has an answer.
+
+- **It asks for no approval.** The item is the same one that alerts today, and the lock screen says no
+  more than before. The question does not appear in the chat unless Kate writes about it.
+- **An agent wrote it.** The question is shown in full and as plain text. Links in it don't open.
+- **The same path as other cards.** `conversation.cards` carries these questions in `inbox`, which older
+  apps ignore. An answer is a `conversation.answer` with a `QuestionRespond` command. Older apps keep
+  showing the question as text, without a form.
+- **One answer counts.** `CodingInbox` passes it to the lane that sends Kate's own answers, one at a time.
+  The lane reads the thread first and sends only if T3 still lists that question. The receipt in
+  `command_receipts` is saved before the answer goes out, and nothing sends it a second time after a
+  restart.
+
+| What happens                                                 | What the owner reads                                                  |
+| ------------------------------------------------------------ | --------------------------------------------------------------------- |
+| T3 took the answer                                           | The item says what they answered, on every device                     |
+| Kate answered it, or it was answered or withdrawn in T3      | The item says so. Words that were not sent stay beside it             |
+| The job was stopped, or cannot be reached any more           | The item says so                                                      |
+| T3 cannot be reached now                                     | The answer was not sent. What they entered stays, and they can retry  |
+| T3 refused the answer                                        | The question still waits                                              |
+| T3 did not confirm it, or the daemon restarted while it went | It is not confirmed. They can send it again, and T3 counts one answer |
+
+Kate learns the question and the answer: in the call that is open or in the next one, and once in each
+thread that talks with the owner. A request above 200 KB, or one without IDs for its questions, has no
+form and is answered in T3 Code.
 
 ## Which model does what
 
