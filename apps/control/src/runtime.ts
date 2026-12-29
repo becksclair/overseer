@@ -36,6 +36,8 @@ import {
   type ShowFilesResult,
 } from "./show-files.ts";
 import { NO_PHONE_SCREEN, PHONE_SCREEN_SHARED, type PhoneScreenAnswer } from "./phone-screen.ts";
+import { Refused } from "./closed-places.ts";
+import type { SaveToPhone } from "./phone-files.ts";
 import { handFiles } from "./worker-files.ts";
 import { chooseLeg } from "./conversation-leg.ts";
 import { ConversationReader } from "./conversation-reader.ts";
@@ -10803,6 +10805,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // Work that has ended does not wait with a card, whichever of them came first.
       onCardsChanged: () => drainSoon(),
       showFiles,
+      ...(options.phoneFiles && { saveToPhone }),
       ...(options.visionLane && { lookAtPhoneScreen }),
       writeInChat(askedIn, text, sources) {
         const sessionId = ownerSession(askedIn);
@@ -14028,8 +14031,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ? runningTask(asked.sessionId, asked.taskId)
         : undefined;
     if (!current()) return over;
-    const handed = await handFiles(names, { ledger: ledger.database.filename }, signal, (id) =>
-      service.attachments.submitted(sessionId, id),
+    const handed = await handFiles(
+      names,
+      { ledger: ledger.database.filename },
+      signal,
+      (id) => service.attachments.submitted(sessionId, id),
+      options.phoneFiles?.forTheScreen,
     );
     if ("refused" in handed) return notShown(handed.refused);
     const threadId = ledger.operatorBinding(asked.sessionId, current()?.lane)?.opencodeSessionId;
@@ -14065,6 +14072,40 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const onScreen = await publishAndWatch(sessionId, publish, seenListeners, signal);
     const shown = assets.map(({ title }) => title);
     return { kind: "untrusted", source: "local-files", data: { shown, onScreen } };
+  }
+
+  /** Saves files to the owner's phone, for the task they asked it in. */
+  async function saveToPhone(
+    asked: { sessionId: string; taskId: string; onLine: boolean },
+    { files: names, ...where }: SaveToPhone,
+    signal?: AbortSignal,
+  ) {
+    const { phoneFiles } = options;
+    const uploads = asked.onLine ? ownerSession() : asked.sessionId;
+    if (!phoneFiles || !runningTask(asked.sessionId, asked.taskId))
+      return { kind: "denied", reason: "Nothing was saved. This request has ended." };
+    const handed = await handFiles(
+      names,
+      { ledger: ledger.database.filename },
+      signal,
+      async (id) => (uploads ? service.attachments.submitted(uploads, id, true) : undefined),
+      phoneFiles.handOver,
+    );
+    if ("refused" in handed)
+      return { kind: "denied", reason: `Nothing was saved. ${handed.refused}` };
+    const files = handed.files.map(({ name, mime, base64 }) => {
+      const bytes = Buffer.from(base64, "base64");
+      return { name, mime: mediaMime(bytes, name) ?? mime, bytes };
+    });
+    if (signal?.aborted || !runningTask(asked.sessionId, asked.taskId))
+      return { kind: "denied", reason: "Nothing was saved. This request has ended." };
+    try {
+      return await phoneFiles.save(files, where, asked.sessionId, signal);
+    } catch (error) {
+      // No phone was chosen, so none was contacted.
+      if (!(error instanceof Refused)) throw error;
+      return { kind: "denied", reason: `Nothing was saved. ${error.message}` };
+    }
   }
 
   /** How many of the owner's requests another model answered in Claude's place since start. */

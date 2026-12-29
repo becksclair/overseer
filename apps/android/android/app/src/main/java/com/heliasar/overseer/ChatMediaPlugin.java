@@ -100,12 +100,26 @@ public final class ChatMediaPlugin extends Plugin {
         }
     }
 
-    /** Only a whole file is used. OkHttp itself refuses one that is shorter than the length it was announced with. */
-    static JSObject whole(Response response, String title, MediaUse use) throws Exception {
-        if (response.code() != 200) throw new IOException("HTTP_" + response.code());
+    private static String mime(Response response) {
         var type = response.body().contentType();
-        String mime = type == null ? "" : type.type() + "/" + type.subtype();
-        if (mime.equals("text/html")) throw new NotTheFile("The address gives a web page instead of the file.");
+        return type == null ? "" : type.type() + "/" + type.subtype();
+    }
+
+    /** Only a whole file is used. OkHttp itself refuses one that is shorter than the length it was announced with. */
+    static InputStream file(Response response) throws IOException {
+        if (response.code() != 200) throw new IOException("HTTP_" + response.code());
+        if (mime(response).equals("text/html"))
+            throw new NotTheFile("The address gives a web page instead of the file.");
+        var bytes = new PushbackInputStream(response.body().byteStream());
+        int first = bytes.read();
+        if (first < 0) throw new NotTheFile("The file is empty.");
+        bytes.unread(first);
+        return bytes;
+    }
+
+    static JSObject whole(Response response, String title, MediaUse use) throws Exception {
+        InputStream bytes = file(response);
+        String mime = mime(response);
         if (!mime.startsWith("image/") && !mime.startsWith("video/")) {
             // Some servers do not say what a file is. Its address often does.
             String extension = MimeTypeMap.getFileExtensionFromUrl(response.request().url().toString());
@@ -113,10 +127,6 @@ public final class ChatMediaPlugin extends Plugin {
             if (known != null) mime = known;
             else if (mime.isEmpty()) mime = "application/octet-stream";
         }
-        var bytes = new PushbackInputStream(response.body().byteStream());
-        int first = bytes.read();
-        if (first < 0) throw new NotTheFile("The file is empty.");
-        bytes.unread(first);
         return use.with(title, mime, bytes);
     }
 
@@ -177,8 +187,12 @@ public final class ChatMediaPlugin extends Plugin {
         String name = title.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").strip();
         MimeTypeMap types = MimeTypeMap.getSingleton();
         int dot = name.lastIndexOf('.');
-        String extension = dot < 0 ? "" : name.substring(dot);
-        if (!extension.isEmpty()
+        // A long one is only the last part of a title with a dot in it.
+        String extension = dot < 0 || name.length() - dot > 16 ? "" : name.substring(dot);
+        // The type that stands for any file says nothing against the name.
+        if (!extension.isEmpty() && mime.equals("application/octet-stream")) {
+            name = name.substring(0, dot);
+        } else if (!extension.isEmpty()
                 && mime.equals(types.getMimeTypeFromExtension(extension.substring(1).toLowerCase(Locale.ROOT)))) {
             name = name.substring(0, dot);
         } else {

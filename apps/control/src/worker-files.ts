@@ -27,8 +27,8 @@ export const READ_FILE_TOOL_NAME = "read_file";
 const MAX_FOUND = 200;
 const MAX_PLACES_PER_FILE = 5;
 const MAX_NAMED = 40;
-const MAX_FILE_BYTES = 32 * 1024 * 1024;
-const PAGE_CHARS = 40_000;
+export const MAX_FILE_BYTES = 32 * 1024 * 1024;
+export const PAGE_CHARS = 40_000;
 const AROUND_MATCH = 160;
 const FIND_MS = 25_000;
 const READ_MS = 20_000;
@@ -155,10 +155,22 @@ async function textOf(file: OpenedFile, signal: AbortSignal) {
   const pdf = extname(file.path).toLowerCase() === ".pdf";
   // Looks at the start first, so that a search does not load every photo and video whole.
   const { buffer, bytesRead } = await handle.read(Buffer.alloc(8192), 0, 8192, 0);
-  const start = buffer.subarray(0, bytesRead);
+  assertText(buffer.subarray(0, bytesRead), pdf);
+  return textIn(await handle.readFile({ signal }), pdf, signal);
+}
+
+function assertText(start: Uint8Array, pdf: boolean) {
   if (!pdf && !isUtf16(start) && start.includes(0))
     throw new NoText("This file holds no text that can be read.");
-  const bytes = await handle.readFile({ signal });
+}
+
+/** The words of a text file or a PDF. Throws why there are none. */
+export async function textIn(
+  bytes: Uint8Array,
+  pdf: boolean,
+  signal: AbortSignal = AbortSignal.timeout(READ_MS),
+) {
+  assertText(bytes.subarray(0, 8192), pdf);
   if (pdf) {
     const text = await readPublicPdf(bytes, signal).catch(() => undefined);
     if (!text)
@@ -370,6 +382,14 @@ async function handUpload(id: string, limit: number, readUpload: ReadUpload | un
   };
 }
 
+/** Reads a file of a paired phone by its reference. Undefined if it is no such reference. */
+export type ReadPhoneFile = (
+  named: string,
+  signal?: AbortSignal,
+) =>
+  | Promise<{ name: string; location: string; mime: string; bytes: Buffer } | undefined>
+  | undefined;
+
 async function handLocal(
   named: string,
   limit: number,
@@ -395,15 +415,21 @@ export async function handFiles(
   closed: ClosedPlacesOptions,
   signal?: AbortSignal,
   readUpload?: ReadUpload,
+  readPhoneFile?: ReadPhoneFile,
 ): Promise<{ files: HandedFile[] } | { refused: string }> {
   const files: HandedFile[] = [];
   let left = MAX_FILE_BYTES;
   for (const [index, named] of requested.entries()) {
     try {
       const upload = named.startsWith(SCHEME) && named.slice(SCHEME.length);
-      const { bytes, ...file } = await withinLimit(READ_MS, signal, (stop) =>
-        upload ? handUpload(upload, left, readUpload) : handLocal(named, left, stop, closed),
-      );
+      // A phone has its own time to wake up and send.
+      const onPhone = await readPhoneFile?.(named, signal);
+      if (onPhone) assertSize(onPhone.bytes.length, left);
+      const { bytes, ...file } =
+        onPhone ??
+        (await withinLimit(READ_MS, signal, (stop) =>
+          upload ? handUpload(upload, left, readUpload) : handLocal(named, left, stop, closed),
+        ));
       files.push({
         ref: upload ? named : `${SCHEME}${index + 1}`,
         ...file,
