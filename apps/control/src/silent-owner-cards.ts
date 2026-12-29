@@ -61,6 +61,7 @@ import {
   SESSION_PLAN_UPDATE_TOOL_NAME,
 } from "./session-plan-store.ts";
 import { addToOtherWorkTool, stopOtherWorkTool } from "./other-work.ts";
+import { lookAtPhoneScreen } from "./phone-screen.ts";
 import { showInConversation } from "./show-files.ts";
 import {
   listT3ThreadsTool,
@@ -103,6 +104,7 @@ const ONLY_READ: ReadonlySet<string> = new Set([
   "find_android_intents",
   "find_nearby_place",
   voicePlaces.name,
+  lookAtPhoneScreen.name,
   listT3ThreadsTool.name,
   LIST_PLUGINS_TOOL_NAME,
   LIST_AGENTS_TOOL_NAME,
