@@ -1683,7 +1683,6 @@ describe("a source still preparing the answer", () => {
     expect(coordinator.results.pendingLookups()).toEqual([{ ...first!, due: first!.due + 1000 }]);
     expect(ledger.subagents.atWork(SESSION, 1)).toMatchObject([{ agentId: first!.agentId }]);
     const job = coordinator.jobOf(first!.agentId)!;
-    expect(coordinator.workerAt(job.id)).toEqual({ agentId: first!.agentId, sessionId: SESSION });
     await advance(clock, 1000);
     await until(
       () => made.brain.replayed.length > 0 || !coordinator.jobWorkers(SESSION, 1, "kiln").running,

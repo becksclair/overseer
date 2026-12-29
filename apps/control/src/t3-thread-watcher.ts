@@ -1,5 +1,6 @@
 import { SQLiteError } from "bun:sqlite";
 import { T3McpError, threadIsBusy, type T3ReadOnlyInspector } from "@overseer/t3-operator";
+import type { Work } from "./request-work.ts";
 import { t3WatchStateSchema, type T3WatchStore } from "./t3-watch-store.ts";
 
 export type T3WatchEventKind =
@@ -45,10 +46,6 @@ export interface T3WatchEvent {
   outcome?: string;
   observedAt: string;
 }
-
-/** All that an update has to tell. */
-export const wholeUpdate = ({ summary, outcome }: Pick<T3WatchEvent, "summary" | "outcome">) =>
-  outcome ? `${summary}\n\n${outcome}` : summary;
 
 /** What a look at a thread found when the owner asked to have it watched. */
 export type T3WatchStart = {
@@ -213,11 +210,15 @@ export class T3ThreadWatcher {
 
   /**
    * Looks at a thread and starts to watch it, unless nothing is left there to wait for. A new watch
-   * ends with the next run that ends, unless `once` is false.
+   * ends with the next run that ends, unless `once` is false. `startedBy`: the task that asks for it.
    */
   async begin(
     threadId: string,
-    { once, isWanted = () => true }: { once?: boolean; isWanted?: () => boolean } = {},
+    {
+      once,
+      isWanted = () => true,
+      startedBy,
+    }: { once?: boolean; isWanted?: () => boolean; startedBy?: Work } = {},
   ): Promise<T3WatchStart> {
     // On its own, a look tells nobody and finds all that is open.
     const { inspector, onError, now } = this;
@@ -269,15 +270,18 @@ export class T3ThreadWatcher {
       return { watch: this.watch(id, undefined, entry), seen, requests };
     }
     const state = this.stateOf(entry);
-    this.store?.save({ ...entry, state });
+    this.store?.save({ ...entry, state }, startedBy);
     this.stored.set(entry, state);
     this.watches.set(id, entry);
     return { watch: { ...entry }, seen, requests };
   }
 
   unwatch(threadId: string): boolean {
-    const id = threadId.trim();
-    this.store?.remove(id);
+    return this.end(threadId.trim(), "stopped");
+  }
+
+  private end(id: string, how: "done" | "stopped"): boolean {
+    this.store?.remove(id, how);
     for (const [key, event] of this.retries) if (event.threadId === id) this.retries.delete(key);
     return this.watches.delete(id);
   }
@@ -640,7 +644,7 @@ export class T3ThreadWatcher {
     if (this.incomplete.has(entry)) return;
     for (const { threadId } of this.retries.values()) if (threadId === entry.threadId) return;
     if (this.over.has(entry)) {
-      this.unwatch(entry.threadId);
+      this.end(entry.threadId, "done");
       return;
     }
     if (!this.store) return;

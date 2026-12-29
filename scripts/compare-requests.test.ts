@@ -7,7 +7,7 @@ import type { Ledger } from "../apps/control/src/ledger.ts";
 import { linkWork } from "../apps/control/src/main-conversation.ts";
 import { epochOf } from "../apps/control/src/main-conversation-fixture.ts";
 import type { RequestState, Work } from "../apps/control/src/request-work.ts";
-import { noteWork } from "../apps/control/src/requests.ts";
+import { notePassing, noteWork, settlePassing } from "../apps/control/src/requests.ts";
 import {
   clock,
   commandOf,
@@ -474,6 +474,84 @@ test("a coding job that has no thread yet is shown on its own, and is on the lis
   expect(missing).toContainEqual(expect.stringContaining("on 0 entries"));
   database.run("UPDATE coding_worker_jobs SET thread_id = NULL");
   expect(compareRecorded(ledger).differences).toEqual([]);
+});
+
+/** What the daemon notes of the words of `message`, which a worker has for these requests. */
+function passOn(
+  { database, requests }: World,
+  message: Work,
+  to: Work,
+  type: "change" | "stop",
+  ...tasks: [Work, ...Work[]]
+) {
+  const [id, ...others] = tasks.map((task) => requests.of(task)[0]!.id);
+  const about = { to, turn: `accepted:${commandOf(message)}` };
+  settlePassing(database, notePassing(database, [id!, ...others], about), { id: id!, type });
+}
+
+describe("a message that was only passed on", () => {
+  test("to a helper, which is at work for the request that it changes", () => {
+    const here = world();
+    const { ask, finish, help, turnOf, answer, ledger, stateOf } = here;
+    clock(0);
+    const [task, message] = [ask(), ask()];
+    const helper = help("reads", task);
+    answer(turnOf(helper, task));
+    clock(1);
+    const run = turnOf(helper, message);
+    passOn(here, message, helper, "change", task);
+    for (const each of [task, message]) finish(each, "I am on it");
+    expect([task, message].map(stateOf)).toEqual([["working"], ["done"]]);
+    expect(compareRecorded(ledger).differences).toEqual([]);
+
+    clock(2);
+    answer(run, "It is red");
+    ledger.subagents.updateStatus("reads", "idle");
+    expect([task, message].map(stateOf)).toEqual([["done"], ["done"]]);
+    expect(compareRecorded(ledger)).toMatchObject({ differences: [], toRead: [] });
+  });
+
+  test("to a helper that goes on for one request and not for the other", () => {
+    const here = world();
+    const { ask, finish, help, turnOf, answer, ledger, stateOf } = here;
+    clock(0);
+    const [off, on, message] = [ask(), ask(), ask()];
+    const helper = help("reads", off, on);
+    for (const task of [off, on]) answer(turnOf(helper, task));
+    clock(1);
+    const run = turnOf(helper, message);
+    passOn(here, message, helper, "stop", off, on);
+    for (const each of [off, on, message]) finish(each, "I am on it");
+    expect([off, on, message].map(stateOf)).toEqual([["stopped"], ["working"], ["done"]]);
+    expect(compareRecorded(ledger).differences).toEqual([]);
+
+    clock(2);
+    answer(run, "It is red");
+    ledger.subagents.updateStatus("reads", "idle");
+    expect([off, on].map(stateOf)).toEqual([["stopped"], ["done"]]);
+    expect(compareRecorded(ledger).differences).toEqual([]);
+    claim(ledger, on, "stopped");
+    expect(compareRecorded(ledger).differences).toHaveLength(1);
+  });
+
+  test("to a coding job", () => {
+    const here = world();
+    const { ask, finish, code, ledger, database, stateOf } = here;
+    clock(0);
+    const [task, message] = [ask(), ask()];
+    const job = code("codes", task);
+    clock(1);
+    linkWork(database, { sessionId: SESSION, kind: "t3_thread", refId: "thread-codes" }, [
+      message.id,
+    ]);
+    noteWork(database, job);
+    database.run("UPDATE coding_worker_jobs SET send_task = ?", [commandOf(message)]);
+    awaitCodingEnd(database, { job_id: job.id, session_id: SESSION });
+    passOn(here, message, job, "change", task);
+    for (const each of [task, message]) finish(each, "I am on it");
+    expect([task, message].map(stateOf)).toEqual([["working"], ["done"]]);
+    expect(compareRecorded(ledger).differences).toEqual([]);
+  });
 });
 
 describe("work that is missing or in two places", () => {

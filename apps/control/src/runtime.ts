@@ -208,7 +208,7 @@ import {
   wasSent,
 } from "./said-elsewhere.ts";
 import { SessionPlanStore } from "./session-plan-store.ts";
-import { isUntouched } from "./work-on-record.ts";
+import { isUntouched, workOnRecord } from "./work-on-record.ts";
 import {
   type CallerNews,
   type CallerWork,
@@ -395,6 +395,10 @@ import {
   HEARD_LASTING,
   HEARD_TOO,
   STOPPED_MAC,
+  ABOUT_REQUEST,
+  CALLED_OFF,
+  PASSED_ON,
+  STANDS_ALREADY,
   TYPED_BEFORE,
   TYPED_ELSEWHERE,
   TYPED_TOO,
@@ -424,9 +428,9 @@ import {
 } from "./source-labels.ts";
 import { readSharedTurns } from "./conversation-history.ts";
 import { turnsAfterHidden } from "./spoken-order.ts";
-import { T3ThreadWatcher, type T3ThreadWatcherOptions, wholeUpdate } from "./t3-thread-watcher.ts";
+import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
 import { T3WatchNews } from "./t3-watch-news.ts";
-import { createT3Watches, T3WatchStore } from "./t3-watch-store.ts";
+import { T3WatchStore, threadOfWatch, wholeUpdate } from "./t3-watch-store.ts";
 import {
   WatchRulesBroker,
   type AmbiguousEventTriager,
@@ -463,7 +467,27 @@ import { mayUsePrivateMemory } from "./private-memory.ts";
 import type { createVisionLane } from "./vision-lane.ts";
 import { listMissing } from "./requests.ts";
 import { helperNameSources, isVisualTask, mayName, nameOf, openWork } from "./open-work.ts";
-import { describeOtherWork, nothingDone, type OtherWork } from "./other-work.ts";
+import {
+  codingOutcome,
+  describeRequests,
+  ENDED,
+  goesOnAlone,
+  HAS_STOPPED,
+  helperHasIt,
+  IS_OVER,
+  IS_STOPPING,
+  isDenied,
+  nothingDone,
+  type RequestChanges,
+  type ListedRequest,
+  type RequestToolResult,
+  requestOver,
+  stopOutcome,
+  type UseTool,
+  whatStands,
+} from "./request-tools.ts";
+import { isOpenRequest, isSameWork, type Work, workOfTask } from "./request-work.ts";
+import { notePassing, noteReceipt, type RequestEntry, settlePassing } from "./requests.ts";
 import { OperatorSlot } from "./operator-slot.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { DaemonToolTrigger } from "./daemon-tool-policy.ts";
@@ -1867,6 +1891,18 @@ const afterHidden = (tail: TaskSteerTranscriptTail | undefined) =>
 function noteGiven(task: ActiveTask, ...sources: Sources[]) {
   task.givenSources = joinSources([task.givenSources ?? [], ...sources.map(withoutOwn)]);
 }
+
+const isOfThread = (task: ThreadOf, thread: ThreadOf) =>
+  task.sessionId === thread.sessionId && task.lane === thread.lane;
+
+const isAt = (entry: RequestEntry, work: Work) =>
+  entry.goingOn.some((one) => isSameWork(one, work));
+/** How it stands without its task. A helper waits only on a card, and the others ask something. */
+const stateOf = ({ state }: RequestEntry, { kind }: Work): OpenWork["state"] =>
+  state !== "waiting" ? "running" : kind === "helper" ? "waits_for_approval" : "waits_for_answer";
+/** A task takes its helpers along when it is stopped. */
+const tasksFirst = (one: Work, other: Work) =>
+  Number(other.kind === "task") - Number(one.kind === "task");
 
 /** What a request starts with. `background` reaches only the operator, never the task. */
 type DispatchStart = {
@@ -8434,7 +8470,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             noteGiven(claimed, attachments.length ? from("files") : [], background?.sources ?? []);
             // The tools stay the same from request to request, or the thread would be read in anew.
             const fromOwnerLine = !!phoneRequest;
-            const canReachOtherWork =
+            const canReachRequests =
               currentTrustTier === "owner" &&
               (claimed.lane === "chat" ||
                 fromOwnerLine ||
@@ -8496,7 +8532,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         afterCall: { ownerHolds: () => !closing, jobRuns: isUnderWay },
                       }),
                       previousTask: previousTaskOf(claimed),
-                      ...(canReachOtherWork && { otherWork: otherWorkOf(claimed, fromOwnerLine) }),
+                      ...(canReachRequests && {
+                        requestChanges: requestChangesOf(claimed, fromOwnerLine),
+                      }),
                       ...(currentTrustTier === "owner" &&
                         (effectiveTrigger === "user" || allowVoicePlugins) && {
                           callCalendar: calendarForRequest(claimed.sessionId),
@@ -8638,8 +8676,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       !currentPhoneTrust || sessionAuthState(claimed.sessionId) === "owner_unlocked"
                         ? objectives?.brief()
                         : undefined,
-                      canReachOtherWork && !lookup
-                        ? otherWorkFor(claimed, fromOwnerLine)
+                      canReachRequests && !lookup
+                        ? openRequestsFor(claimed, fromOwnerLine)
                         : undefined,
                       said,
                       failed,
@@ -9262,6 +9300,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const isFromElsewhere = (steer: DurableDelegationSteer) =>
     isTypedAddition(steer) && typedAt(steer)?.sessionId !== steer.sessionId;
 
+  /** What work is told beside words that were passed on to it, as it may not know of it. */
+  const passedOnNotes = (steer: DurableDelegationSteer): string[] => {
+    const left = whatStands(ledger.requests.passedOnFor(steer.steerId)?.made ?? []);
+    return left ? [STANDS_ALREADY(left)] : [];
+  };
+
   /**
    * What the owner typed for work, as a part of its prompt that can be taken out again. What is from
    * another device is recorded as read, so that it leaves the thread with that device.
@@ -9280,8 +9324,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return typed ? requestPiece(typed.sessionId, typed.taskId) : [];
       }),
     );
+    // Words on their own get this in the note beside them.
+    const about = (steer: DurableDelegationSteer) => (lead ? passedOnNotes(steer) : []);
     const textOf = (some: readonly DurableDelegationSteer[]) =>
-      [lead, ...some.map(({ instruction }) => `Owner: ${instruction}`)].filter(Boolean).join("\n");
+      [lead, ...some.flatMap((steer) => [`Owner: ${steer.instruction}`, ...about(steer)])]
+        .filter(Boolean)
+        .join("\n");
     const own = steers.filter((steer) => !lent.includes(steer));
     return {
       text: textOf(steers),
@@ -9417,6 +9465,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           const heard = isBrain
             ? [
                 isTypedAddition(claimed) ? TYPED_TOO : HEARD_TOO,
+                ...passedOnNotes(claimed),
                 isLasting && HEARD_LASTING,
                 stoppedMac && STOPPED_MAC,
                 claimed.afterHiddenQuestion && transcriptTail && AFTER_HIDDEN_QUESTION,
@@ -10093,7 +10142,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     onSaved: (sessionId, dedupeKey) => service.resultSaved(sessionId, dedupeKey),
     onError: options.onError,
   });
-  createT3Watches(ledger.database);
   const t3Watcher: T3ThreadWatcher | undefined =
     options.t3Watcher ??
     (t3Inspector
@@ -15276,53 +15324,103 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       canPeekContext(readerId, fromOwnerLine) &&
       ledger.conversation.isWithheld(sessionId) === false);
 
+  const doneBy: Partial<Record<Work["kind"], ListedRequest["by"]>> = {
+    helper: "a helper",
+    coding: "a coding job",
+    errand: "a phone call",
+    watch: "a watch",
+    watch_rule: "a watch",
+  };
+  /** What the records of a request do not say: whether a card of its is up. */
+  const liveCards = {
+    isWaiting: (sessionId: string, id: string) =>
+      service.waitingCards(sessionId).some((card) => card.taskId === id),
+  };
+  /** The other requests that a helper or a coding job is for at this moment. A task has just one. */
+  const alsoFor = (work: Work, entry: RequestEntry) =>
+    ledger.requests
+      .of(work, liveCards)
+      .filter((other) => other.id !== entry.id && isAt(other, work) && isOpenRequest(other.state));
+
   /**
-   * What runs outside the thread of an owner request, for its prompt. Each name that it shows is
-   * recorded as read, so that it leaves the thread if its device is withheld or Reset.
+   * The open requests beside this one, for its prompt. Each name that it shows is recorded as read,
+   * so that it leaves the thread if its device is withheld or Reset.
    */
-  function otherWorkFor({ sessionId, lane }: TaskDispatch, fromOwnerLine: boolean) {
+  function openRequestsFor(request: TaskDispatch, fromOwnerLine: boolean) {
+    const { sessionId, lane } = request;
     if (fromOwnerLine && !canPeekContext(sessionId, true)) return;
     const { database } = ledger;
     const pieces: Opened[] = [];
-    const text = describeOtherWork(
-      (workFor(sessionId, lane, fromOwnerLine) ?? []).flatMap(
-        ({ job, what, sources, by, state }) => {
-          if (!job || job.isOutOfReach) return [];
-          const { id, askedOn } = job;
-          const task = taskAt(id);
-          const worker = task ? undefined : options.brainSubagents?.workerAt(id);
-          const at = task?.sessionId ?? worker?.sessionId;
-          const askedIn = task && ledger.delegationForTask(task.sessionId, id)?.providerSessionId;
-          // The call may name what it was asked for after something private. A later reader may not.
-          const isShown =
-            what !== undefined &&
-            at !== undefined &&
-            mayTellIn(sessionId, at, fromOwnerLine) &&
-            !(task && untitledTasks(database, at)(id));
-          if (isShown) {
-            const asked = requestPiece(at, id);
-            // What a helper was asked can repeat what it was given of other devices.
-            pieces.push(worker ? { ...asked, kind: "subagent", refId: worker.agentId } : asked);
-          }
-          const isUp =
-            askedIn !== undefined &&
-            openAiConnections.get(at!)?.providerSessionIds?.has(askedIn) === true &&
-            liveCallId(at!) !== undefined;
-          return {
-            id,
-            what: isShown ? what : undefined,
-            sources,
-            by,
-            state,
-            askedOn,
-            call: askedIn === undefined ? undefined : isUp ? ("up" as const) : ("over" as const),
-            takesAdditions:
-              task !== undefined &&
-              mayTellIn(sessionId, task.sessionId, fromOwnerLine) &&
-              takesAdditions(task),
-          };
-        },
+    const works = new Map(
+      (workFor(sessionId, undefined, fromOwnerLine) ?? []).flatMap((work) =>
+        work.job ? [[work.job.id, work] as const] : [],
       ),
+    );
+    const text = describeRequests(
+      ledger.requests.open(liveCards).flatMap((entry) => {
+        if (!isReached(request, entry, fromOwnerLine)) return [];
+        // A goal is listed as one. What waits in this thread comes to it as its own message.
+        const goingOn = entry.goingOn.filter((work) => {
+          const task = work.kind === "task" ? taskAt(work.id) : undefined;
+          return work.kind !== "objective" && !(task && isOfThread(task, { sessionId, lane }));
+        });
+        const [first] = goingOn;
+        if (!first) return [];
+
+        const task = goingOn.find(({ kind }) => kind === "task");
+        const helper = goingOn.find(({ kind }) => kind === "helper");
+        const now = works.get(
+          task?.id ?? (helper && options.brainSubagents?.jobOf(helper.id)?.id) ?? "",
+        );
+        const at = entry.sessionId;
+        const asked = entry.work.find((work) => work.kind === "task");
+        const words =
+          asked && nameOf({ ledger, service }, sessionId, { ...asked, taskId: asked.id });
+        // The phone line is not in the conversation, and may still have what its open work is named.
+        const [named, { what, sources }] =
+          words?.what === undefined ? [task ?? helper, now ?? { sources: [] }] : [asked, words];
+        // A call may name what it was asked for after something private. A later reader may not.
+        const isShown =
+          what !== undefined &&
+          named !== undefined &&
+          at !== undefined &&
+          mayTellIn(sessionId, at, fromOwnerLine) &&
+          !(named.kind === "task" && untitledTasks(database, at)(named.id));
+        if (isShown) {
+          const piece = requestPiece(at, named.id);
+          // What a helper was asked can repeat what it was given of other devices.
+          pieces.push(
+            named.kind === "helper" ? { ...piece, kind: "subagent", refId: named.id } : piece,
+          );
+        }
+
+        const askedOn = entry.work.flatMap((work) =>
+          work.kind === "task"
+            ? (ledger.delegationForTask(work.sessionId, work.id)?.providerSessionId ?? [])
+            : [],
+        )[0];
+        const isUp =
+          askedOn !== undefined &&
+          openAiConnections.get(at!)?.providerSessionIds?.has(askedOn) === true &&
+          liveCallId(at!) !== undefined;
+        // Outside a conversation, only a watch can be set and go on. It has a name of its own.
+        const watched = asked ? undefined : ledger.requests.wordsOf(entry);
+        return {
+          id: entry.id,
+          what: isShown ? what : watched,
+          sources: joinSources([
+            sources,
+            (isShown && now?.question && now.sources) || [],
+            watched ? [{ kind: "coding" }] : [],
+          ]),
+          question: now?.question,
+          state: now?.state ?? stateOf(entry, first),
+          by: task ? undefined : doneBy[first.kind],
+          askedOn: now?.job?.askedOn,
+          call: askedOn === undefined ? undefined : isUp ? ("up" as const) : ("over" as const),
+          takesChanges: typeof takerOf(request, entry, fromOwnerLine) !== "string",
+        };
+      }),
     );
     recordRead({ sessionId, lane }, pieces);
     return text;
@@ -15334,94 +15432,230 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       (task) => task.taskId === id,
     );
   /**
-   * The work with this ID that an owner request can reach outside its own thread: in the other thread
-   * of its session, or on another device as a call there could.
+   * Whether an owner request can change or stop this one: another request of this device, or one of
+   * another device as a call there could.
    */
-  const workOutside = (
-    { sessionId, lane }: ThreadOf,
-    id: string,
-    mayStop: (id: string) => boolean,
-  ): ActiveTask | undefined => {
-    const task = taskAt(id);
-    if (!task || ledger.isAskedByCaller(task.commandId)) return;
-    const isReached = task.sessionId === sessionId ? task.lane !== lane : mayStop(task.sessionId);
-    return isReached ? task : undefined;
-  };
+  function isReached(request: TaskDispatch, entry: RequestEntry, fromOwnerLine: boolean): boolean {
+    const { sessionId } = request;
+    const mayReach = (id: string) => (fromOwnerLine ? isOwnersPart(id) : canStopIn(sessionId, id));
+    return (
+      entry.isVerified &&
+      !entry.work.some((work) => isSameWork(work, workOfTask(request))) &&
+      (entry.sessionId === undefined || entry.sessionId === sessionId || mayReach(entry.sessionId))
+    );
+  }
 
-  /** What an owner request can do with that work. Only its model can tell that it is meant. */
-  function otherWorkOf(request: ActiveTask, fromOwnerLine: boolean): OtherWork {
-    const isOver = "No such work is under way any more.";
-    const mayStop = (id: string) =>
-      fromOwnerLine ? isOwnersPart(id) : canStopIn(request.sessionId, id);
-    return {
-      async add(workId) {
-        const task = workOutside(request, workId, mayStop);
-        if (!task) return nothingDone(isOver);
-        const isElsewhere = task.sessionId !== request.sessionId;
-        if (!mayTellIn(request.sessionId, task.sessionId, fromOwnerLine))
-          return nothingDone("It runs on a device that takes no part in this conversation now.");
-        if (!mayName({ service }, request.sessionId, request, isElsewhere && !fromOwnerLine))
-          return nothingDone("This message is private, so that work may not be given it.");
-        const delegation = ledger.delegationForTask(task.sessionId, task.taskId);
-        if (!delegation)
-          return nothingDone("Only work that was asked for on a call takes additions.");
-        const { delegationId, providerSessionId } = delegation;
-        const providerCallId = typedAdditionId(request.commandId, task.taskId);
-        const earlier = ledger.delegationSteerForProviderCall(
-          task.sessionId,
-          providerSessionId,
-          providerCallId,
-        );
-        if (!earlier && openQuestion(task))
-          return nothingDone(
-            "It waits for the owner's answer to a question of its own, on its card or on the call.",
-          );
-        if (!earlier && !takesAdditions(task))
-          return nothingDone(
-            task.cancelledBy ? "It is being stopped." : "It takes nothing in at this moment.",
-          );
-        const known: Partial<Record<DelegationSteerState, "steered" | "steer_refused">> = {
-          completed: "steered",
-          failed: "steer_refused",
-        };
-        const steer =
+  /** What of an open request takes the owner's words now, or why nothing does. */
+  function takerOf(
+    request: TaskDispatch,
+    entry: RequestEntry,
+    fromOwnerLine: boolean,
+  ): { task: ActiveTask } | { worker: Work } | string {
+    const { sessionId, lane } = request;
+    if (entry.sessionId !== undefined && !mayTellIn(sessionId, entry.sessionId, fromOwnerLine))
+      return "It runs on a device that takes no part in this conversation now.";
+    const work = entry.goingOn.find(({ kind }) => kind === "task");
+    if (work) {
+      const task = taskAt(work.id);
+      if (!task || isOfThread(task, { sessionId, lane })) return IS_OVER;
+      if (task.cancelledBy) return "It is being stopped.";
+      if (openQuestion(task)) return { task };
+      if (!ledger.delegationForTask(task.sessionId, task.taskId))
+        return "Only work that was asked for on a call takes a change while it runs.";
+      return takesAdditions(task) ? { task } : "It takes nothing in at this moment.";
+    }
+
+    const others = entry.goingOn.filter(({ kind }) => kind === "helper" || kind === "coding");
+    const [one, another] = others;
+    if (another)
+      return `More than one works on it, and only you can tell which one the message is about: ${others.map(({ kind, id }) => JSON.stringify(kind === "helper" ? { agentId: id } : { jobId: id })).join(", ")}. Tell that one yourself.`;
+    if (one)
+      return isInReach(request, one)
+        ? { worker: one }
+        : "A helper of another thread is at it, which takes no message from here. It can be stopped.";
+    const [rest] = entry.goingOn;
+    return rest ? goesOnAlone(rest) : IS_OVER;
+  }
+  /** Whether this worker takes a message from the thread of this request. A helper is of one thread. */
+  function isInReach({ sessionId, lane }: TaskDispatch, { kind, id }: Work): boolean {
+    if (kind === "coding") return true;
+    const helper = ledger.subagents.get(id);
+    return (
+      helper?.voiceSessionId === sessionId &&
+      helper.threadGeneration === ledger.operatorGeneration(sessionId, lane)?.threadGeneration
+    );
+  }
+
+  /** What an owner request can do with the others. Only its model can tell which one is meant. */
+  function requestChangesOf(request: ActiveTask, fromOwnerLine: boolean): RequestChanges {
+    const { sessionId, instruction: said } = request;
+    const turn = `accepted:${request.commandId}`;
+    const refused = {
+      unknown: "There is no such request, or it is not one that this message can reach.",
+      private: "This message is private, so the work of that request may not be given it.",
+    };
+    const find = (id: string) => {
+      const entry = ledger.requests.get(id, liveCards);
+      if (!entry || !isReached(request, entry, fromOwnerLine)) return refused.unknown;
+      if (isOpenRequest(entry.state)) return entry;
+      return requestOver(entry.state, entry.made, doneFor(entry));
+    };
+    /** The words can go to another session only as far as those of a request may. */
+    const isPrivateFor = ({ sessionId: at = sessionId }: RequestEntry) =>
+      !mayName({ service }, sessionId, request, at !== sessionId && !fromOwnerLine);
+    /**
+     * Sends the message to some work. The receipts come first, and only an answer settles them, so
+     * that no request which the work is for loses it when nobody hears how that went.
+     */
+    async function sendWords(
+      { id }: RequestEntry,
+      others: readonly RequestEntry[],
+      to: Work,
+      type: "change" | "stop",
+      send: () => Promise<RequestToolResult>,
+    ): Promise<RequestToolResult> {
+      const ids = [id, ...others.map((other) => other.id)];
+      const passing = notePassing(ledger.database, ids, { to, turn });
+      const told = await send();
+      if (isDenied(told)) settlePassing(ledger.database, passing);
+      else if (told.status !== "unconfirmed") settlePassing(ledger.database, passing, { id, type });
+      return told;
+    }
+
+    /** Passes the message on to a task, word for word. */
+    async function tellTask(task: ActiveTask, entry: RequestEntry): Promise<RequestToolResult> {
+      const { sessionId: at, taskId: id } = task;
+      const { delegationId, providerSessionId } = ledger.delegationForTask(at, id)!;
+      const providerCallId = typedAdditionId(request.commandId, id);
+      const earlier = ledger.delegationSteerForProviderCall(at, providerSessionId, providerCallId);
+      const known: Partial<Record<DelegationSteerState, "steered" | "steer_refused">> = {
+        completed: "steered",
+        failed: "steer_refused",
+      };
+      const steer = inOneTransaction(ledger.database, () => {
+        const addition =
           earlier ??
           ledger.commitDelegationSteer({
             steerId: crypto.randomUUID(),
-            sessionId: task.sessionId,
+            sessionId: at,
             delegationId,
-            taskId: task.taskId,
+            taskId: id,
             providerSessionId,
             providerCallId,
             connectionEpoch: task.connectionEpoch,
-            instruction: request.instruction,
+            instruction: said,
           }).steer;
-        if (steer.state === "pending" && isBeforeStart(task.state))
-          return {
-            status: "kept",
-            note: "The work has not begun. The message is kept with it word for word, and the work gets it when it begins, unless it is stopped before that.",
-          };
-        if (earlier?.state === "pending" || earlier?.state === "dispatching")
-          return {
-            status: "on_its_way",
-            note: "This message was already passed on to the work and is on its way there. It is not sent a second time.",
-          };
-        const sent = earlier ? known[earlier.state] : await dispatchSteer(steer, "chat");
-        if (sent === "steer_refused") return nothingDone("The work did not take it.");
-        return sent === "steered"
-          ? {
-              status: "added",
-              note: "It has the message and reads it at its next step. An approval card that it has up stays as it is until the owner answers it. What comes of the work is told where it was asked for.",
-            }
-          : { status: "unconfirmed", note: "Nobody knows whether the work has the message." };
-      },
-      async stop(workId) {
-        const { sessionId } = request;
-        const task = workOutside(request, workId, mayStop);
-        const helper =
-          !task && options.brainSubagents?.stop(workId, (id) => id === sessionId || mayStop(id));
-        if (!task && !helper) return nothingDone(isOver);
-        if (task) {
+        noteReceipt(ledger.database, entry.id, "change", {
+          to: { kind: "steer", id: addition.steerId },
+          turn,
+        });
+        return addition;
+      });
+      if (steer.state === "pending" && isBeforeStart(task.state))
+        return {
+          status: "kept",
+          note: "The work has not begun. The message is kept with it word for word, and the work gets it when it begins, unless it is stopped before that.",
+        };
+      if (earlier?.state === "pending" || earlier?.state === "dispatching")
+        return {
+          status: "on_its_way",
+          note: "This message was already passed on to the work and is on its way there. It is not sent a second time.",
+        };
+      const sent = earlier ? known[earlier.state] : await dispatchSteer(steer, "chat");
+      if (sent === "steer_refused") return nothingDone("The work did not take it.");
+      return sent === "steered"
+        ? {
+            status: "added",
+            note: "It has the message and reads it at its next step. An approval card that it has up stays as it is until the owner answers it. What comes of the work is told where it was asked for.",
+          }
+        : { status: "unconfirmed", note: "Nobody knows whether the work has the message." };
+    }
+
+    /** Gives the message as the answer that a task waits for. */
+    async function answer(task: ActiveTask, entry: RequestEntry): Promise<RequestToolResult> {
+      const waiting = openQuestion(task)!;
+      task.question = undefined;
+      if (task.sessionId !== sessionId) {
+        recordRead(task, [requestPiece(sessionId, request.taskId)]);
+        recordTold(task, ledger.operatorGeneration(task.sessionId, task.lane)?.driver, [
+          [{ kind: "session" }],
+        ]);
+      }
+      return sendWords(entry, [], workOfTask(task), "change", async () => {
+        const outcome = await commitControl(task, {
+          type: "QuestionRespond",
+          payload: { questionId: waiting.requestId, answers: waiting.questions.map(() => [said]) },
+        });
+        if (outcome === "accepted")
+          return { status: "answered", note: "It has the message as the answer to its question." };
+        const isStillOpen =
+          ledger.pendingTaskRequest(task.sessionId, task.taskId)?.requestId === waiting.requestId;
+        if (isStillOpen) task.question ??= waiting;
+        return outcome === "rejected"
+          ? nothingDone("The answer was refused.")
+          : { status: "unconfirmed", note: "Nobody knows whether the work has the answer." };
+      });
+    }
+
+    /** Passes the message on to a helper or a coding job, as this request itself could. */
+    async function tellWorker(
+      work: Work,
+      entry: RequestEntry,
+      type: "change" | "stop",
+      use: UseTool,
+    ): Promise<RequestToolResult> {
+      const others = alsoFor(work, entry);
+      const isHelper = work.kind === "helper";
+      const hasCard = isHelper && options.brainSubagents?.hasOpenCard(work.id) === true;
+      // A message interrupts a helper, which takes away a card that can be the other request's.
+      if (others.length > 0 && hasCard)
+        return nothingDone(
+          `Its helper ${work.id} is also at another request of theirs and has a card up that can be for that one. A message would take the card away. It can be told once they have answered the card.`,
+        );
+      const words = (type === "stop" || others.length > 0) && ledger.requests.wordsOf(entry);
+      const left = whatStands(entry.made);
+      const about = [
+        words && (type === "stop" ? CALLED_OFF : ABOUT_REQUEST)(words),
+        left && STANDS_ALREADY(left),
+      ];
+      const message = [PASSED_ON, said, about.filter(Boolean).join(" ")]
+        .filter(Boolean)
+        .join("\n\n");
+
+      return sendWords(entry, others, work, type, async () => {
+        const result = await (isHelper
+          ? use(SEND_INPUT_TOOL_NAME, { target: work.id, message, interrupt: true, wait: false })
+          : use("coding_steer", { jobId: work.id, message }));
+        if (isDenied(result)) return result;
+        return isHelper
+          ? helperHasIt(work.id)
+          : codingOutcome((result as { status: string }).status);
+      });
+    }
+
+    /** Ends some work of a request, or tells it what is no longer wanted if it is for others too. */
+    async function end(work: Work, entry: RequestEntry, use: UseTool): Promise<RequestToolResult> {
+      const isWorker = work.kind === "helper" || work.kind === "coding";
+      if (isWorker && alsoFor(work, entry).length > 0) {
+        if (isPrivateFor(entry)) return nothingDone(refused.private);
+        if (!isInReach(request, work))
+          return nothingDone(
+            "A helper of another thread is at it and at another request of theirs. It takes no message from here, and stopping it would end both.",
+          );
+        const told = await tellWorker(work, entry, "stop", use);
+        return isDenied(told) || told.status === "unconfirmed"
+          ? told
+          : {
+              status: "dropped",
+              note: "The work is also for another request of theirs. It was told what is no longer wanted, and goes on with the rest.",
+            };
+      }
+
+      let done: Promise<void> | undefined;
+      switch (work.kind) {
+        case "task": {
+          const task = taskAt(work.id);
+          if (!task || isOfThread(task, request)) return nothingDone(IS_OVER);
           const outcome = await commitControl(task, {
             type: "TaskCancel",
             payload: { reason: "User explicitly requested cancellation" },
@@ -15430,18 +15664,102 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             return nothingDone("The stop was refused, and the work goes on.");
           if (outcome !== "accepted")
             return {
-              status: "stop_requested",
+              status: "unconfirmed",
               note: "The stop is on its way. Nobody knows yet that the work has ended.",
             };
+          done = options.brainSubagents?.whenDone(work.id);
+          break;
         }
-        const done = helper ? helper.done : options.brainSubagents?.whenDone(workId);
-        const isLate = await isSlowerThan(done ?? Promise.resolve(), options.helperStopMs ?? 3_000);
-        return isLate
-          ? {
-              status: "stop_requested",
-              note: "Nothing new begins in it. Something that the owner had approved is still on its way.",
-            }
-          : { status: "stopped", note: "What it had done before stays done." };
+        case "helper": {
+          const jobId = options.brainSubagents?.jobOf(work.id)?.id;
+          const stopped = jobId && options.brainSubagents?.stop(jobId, () => true);
+          if (!stopped) return nothingDone(IS_OVER);
+          ({ done } = stopped);
+          break;
+        }
+        case "coding":
+          return codingOutcome(
+            await options.codingWorkers?.stopJob?.(work.id, () => isActive(request)),
+          );
+        case "watch":
+          if (!t3Watcher?.unwatch(threadOfWatch(work.id))) return nothingDone(IS_OVER);
+          break;
+        case "watch_rule":
+          if (!watchRules.removeRule(work.id)) return nothingDone(IS_OVER);
+          break;
+        default:
+          return nothingDone(goesOnAlone(work));
+      }
+      const isLate = await isSlowerThan(done ?? Promise.resolve(), options.helperStopMs ?? 3_000);
+      return isLate ? IS_STOPPING : HAS_STOPPED;
+    }
+
+    const isTold = (at: string) => mayTellIn(sessionId, at, fromOwnerLine);
+    const tell = (at: string, id: string, text: string) => {
+      if (text) recordRead(request, [requestPiece(at, id)]);
+      return text || [];
+    };
+    /** What is on record of all that was done for a request, as far as this one may hear of it. */
+    function doneFor(entry: RequestEntry): string {
+      const { database, phoneErrands } = ledger;
+      const calls = entry.work.flatMap((one) => {
+        const call = one.kind === "errand" && !isAt(entry, one) && phoneErrands.getErrand(one.id);
+        if (!call || !isTold(call.originatingSessionId)) return [];
+        const text = `A phone call ${one.id} was made for it, which ended as ${call.state}.`;
+        return tell(call.originatingSessionId, call.brief?.originatingTaskId ?? one.id, text);
+      });
+      const helpers = new Set(entry.work.flatMap(({ kind, id }) => (kind === "helper" ? id : [])));
+      const tasks = ledger.requests.tasks(entry.id).flatMap((task) => {
+        const { sessionId: at, id } = task;
+        if (!isTold(at)) return [];
+        const { text } = workOnRecord(database, at, id, {
+          timeZone: options.ownerClock?.timeZone,
+          isElsewhere: !isOfThread(task, request),
+          // What names somebody after something from outside would bring that along unmarked.
+          allowOutside: false,
+          // A message that was passed on is a request of its own beside that.
+          only: entry.work.some((one) => isSameWork(one, task)) ? undefined : helpers,
+        });
+        return tell(at, id, text);
+      });
+      return [...calls, ...tasks].join(" ");
+    }
+
+    return {
+      async change(id, use) {
+        const entry = find(id);
+        if (typeof entry === "string") return nothingDone(entry);
+        const receipt = ledger.requests.receiptOf(id, turn);
+        if (receipt === "change")
+          return { status: "on_its_way", note: "This message was already passed on to it." };
+        if (receipt)
+          return {
+            status: "unconfirmed",
+            note: "This message was already on its way to it, and nobody knows yet whether it arrived.",
+          };
+        const taker = takerOf(request, entry, fromOwnerLine);
+        if (typeof taker === "string") return nothingDone(taker);
+        if (isPrivateFor(entry)) return nothingDone(refused.private);
+        if (!("task" in taker)) return tellWorker(taker.worker, entry, "change", use);
+        return openQuestion(taker.task) ? answer(taker.task, entry) : tellTask(taker.task, entry);
+      },
+      async stop(id, use) {
+        const entry = find(id);
+        if (typeof entry === "string") return nothingDone(entry);
+        const ended: Work[] = [];
+        const results: RequestToolResult[] = [];
+        for (const work of entry.goingOn.toSorted(tasksFirst)) {
+          const now = results.length > 0 ? ledger.requests.get(id, liveCards) : entry;
+          if (!now || !isAt(now, work)) continue;
+          const result = await end(work, entry, use);
+          results.push(result);
+          if (!isDenied(result) && ENDED.has(result.status)) ended.push(work);
+        }
+        // What was only told so has its own receipt, and what still goes on says so itself.
+        if (ended.length === results.length)
+          for (const to of ended) noteReceipt(ledger.database, id, "stop", { to, turn });
+        const now = ledger.requests.get(id) ?? entry;
+        return stopOutcome(results, now.made, results.every(isDenied) ? "" : doneFor(now));
       },
     };
   }
