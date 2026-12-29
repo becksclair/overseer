@@ -2213,14 +2213,17 @@ const isPerhapsTold = (answer: UnheardAnswer) => isProbablyTold(answer) || isDou
 
 /**
  * Whether it is hers to say as they leave. A result waits in the app, so a goodbye is no reason to
- * read it out. That leaves what stands still until they know of it: a card that waits for their tap,
- * and a question of theirs that nothing else brings back, if it surely was one. To hear of these
- * twice costs them less than never to hear of them. So one that she has perhaps told counts as well
+ * read it out. That leaves what they would leave with a wrong idea of, because she had said it wrong,
+ * and what stands still until they know of it: a card that waits for their tap, and a question of
+ * theirs that nothing else brings back, if it surely was one. To hear of these twice costs them less
+ * than never to hear of them. So one that she has perhaps told counts as well
  * if they would miss it, unless she did so after it had been brought up. One that she then passed
  * over counts, except word that something was done.
  */
 const mayBeLast = (answer: UnheardAnswer) =>
-  (answer.needsTap || (answer.isAsked && !answer.isUnsure)) &&
+  (answer.needsTap === true ||
+    answer.corrects !== undefined ||
+    (answer.isAsked && !answer.isUnsure)) &&
   !answer.isForHer &&
   !answer.wasLast &&
   answer.sources !== "kept-out" &&

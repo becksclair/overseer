@@ -671,6 +671,7 @@ function withWorkers(
       entry: {
         lines: (input) => judges.entry.lines(input),
         farewell: (turns) => judges.entry.farewell(turns),
+        toldWrong: (input) => judges.entry.toldWrong(input),
       },
       remindersNow: judges.remindersNow,
     }),
@@ -678,6 +679,7 @@ function withWorkers(
     mayBeSeen,
     workers: () => ({ ...workers }),
     leftForCall: (_sessionId, note) => note,
+    toldWrong: (_sessionId, text) => `Put right: ${text}`,
     nothingMoreComes: () => "(Nothing more comes.)",
     endedSince: () => WORK_ENDED,
     savedNews: (_sessionId, saved) => {
@@ -1703,6 +1705,9 @@ async function afterCall({
   gone = [],
   unfinished = [],
   polite = [],
+  wrong = [],
+  wrongly,
+  tell,
   reminders = [],
   leave,
   heard = () => false,
@@ -1714,6 +1719,7 @@ async function afterCall({
   isRunning = false,
   found = [],
   knownAfter,
+  answeredAfter,
   over,
 }: {
   replies: string[];
@@ -1731,6 +1737,11 @@ async function afterCall({
   gone?: string[];
   unfinished?: string[];
   polite?: string[];
+  /** What proves wrong something that she said on the call and never put right, and her words. */
+  wrong?: string[];
+  wrongly?: string;
+  /** What she can write to them about by herself. Without it all goes to the inbox. */
+  tell?: (work: EndedWork) => void;
   /** How the reminders stand once the call is over. */
   reminders?: { id: string; text: string }[];
   /** What the user took their leave with, or that nobody could read that. */
@@ -1751,9 +1762,11 @@ async function afterCall({
    * What a worker brought after the answer, and whether the call found that they heard it. It came
    * in before anything was said, or after so many turns.
    */
-  found?: { text: string; said: SaidOnCall; cameAfter?: number }[];
+  found?: { text: string; said: SaidOnCall; cameAfter?: number; wasTriedAgain?: boolean }[];
   /** After how many turns it was known what came of something that they had approved. */
   knownAfter?: number;
+  /** After how many turns the job was done. Without it all was said once it was. */
+  answeredAfter?: number;
 }) {
   // None of the replies is only narration, so the result holds all of them.
   const job = await delegated(undefined, { judgeNarration: async () => false });
@@ -1800,7 +1813,7 @@ async function afterCall({
   const happens = (what: Parameters<NonNullable<typeof during>>[0]) => {
     if (!watched || open(job.runtime.ledger) === 0) during?.(what, job.runtime.ledger);
   };
-  const { ledger, workers, alerts, taskId, about } = withWorkers(job, () => false, undefined, {
+  const { ledger, workers, alerts, taskId, about } = withWorkers(job, () => false, tell, {
     remindersNow: () => reminders,
     ...(onError && { onError }),
     judge: async ({ result, parts = [result], said }) => {
@@ -1832,10 +1845,20 @@ async function afterCall({
         const at = said.findLastIndex(({ role }) => role === "user");
         return at >= 0 && said[at]!.text === leave ? at : "none";
       },
+      toldWrong: async ({ parts, call }) =>
+        placed(parts, wrong).map((part) => ({
+          part,
+          turn: call.findIndex(({ text }) => text === wrongly),
+        })),
     },
   });
   // Everything was said after the job was handed over.
   ledger.database.run("UPDATE job_alerts SET created_at = '2026'");
+  if (answeredAfter !== undefined)
+    ledger.database.run(
+      "UPDATE session_events SET envelope_json = json_set(envelope_json, '$.createdAt', ?) WHERE event_type = 'TaskCompleted'",
+      [new Date(start + answeredAfter * 1_000 + 500).toISOString()],
+    );
   if (saved) alerts.saved(taskId, saved);
   if (saved && isSavedHeard) alerts.savedHeard(taskId, saved);
   for (const { role, leg = "rtc_voice_1", at } of spoken)
@@ -1951,6 +1974,78 @@ describe("what the inbox keeps of a job after the call", () => {
       { summary: "You have: Ring the framer at 17:30", state: "unread", priority: "high" },
     ]);
     expect((await after([])).items).toMatchObject([{ summary: set }]);
+  });
+
+  describe("where she had said something wrong and the call ended before she took it back", () => {
+    const DRAFT = "The draft for Nora is saved.";
+    const WRONG = "I couldn’t save the draft.";
+
+    test("first how it really is, on top and with an alert, also if they have perhaps heard it", async () => {
+      const after = (wrong: string[], answeredAfter?: number) =>
+        afterCall({
+          answeredAfter,
+          replies: [NORA, DRAFT],
+          turns: [
+            ["assistant", WRONG],
+            ["user", "Bye"],
+            ["assistant", `${NORA} ${DRAFT}`],
+          ],
+          leave: "Bye",
+          heard: (part, said) => said.includes(part),
+          wrong,
+          wrongly: WRONG,
+        });
+      expect((await after([])).items).toMatchObject([
+        { summary: `${NORA}\n\n${DRAFT}`, priority: "normal" },
+      ]);
+      expect((await after([DRAFT], 2)).items).toMatchObject([
+        { summary: `Put right: ${DRAFT}\n\n${NORA}`, priority: "critical" },
+      ]);
+      // She said it after the job was done, so what she wrote for it is the older of the two.
+      expect((await after([DRAFT])).items).toMatchObject([{ priority: "normal" }]);
+    });
+
+    test("and she takes it back first if she writes to them herself", async () => {
+      const told: EndedWork[] = [];
+      const { items } = await afterCall({
+        replies: ["I’ll see to the draft."],
+        turns: [
+          ["assistant", WRONG],
+          ["user", "Bye"],
+        ],
+        found: [{ text: DRAFT, said: "no", cameAfter: 1 }],
+        wrong: [DRAFT],
+        wrongly: WRONG,
+        tell(work) {
+          told.push(work);
+          expect(work.heardBefore).toContain(`take it back first: ["${DRAFT}"]`);
+          expect(work.alertsAnyway!()).toBe(true);
+          // Even where she leaves it to the inbox.
+          work.settle("inbox");
+        },
+      });
+      expect(told).toHaveLength(1);
+      expect(items).toMatchObject([
+        { summary: expect.stringContaining(`Put right: ${DRAFT}`), priority: "critical" },
+      ]);
+    });
+  });
+
+  test("an attempt that did not work only as older than what came of the next one", async () => {
+    const failed = "No draft was saved.";
+    const saved = "The draft is saved.";
+    const lines = async (wasTriedAgain: boolean) => {
+      const { items, read } = await afterCall({
+        replies: [saved],
+        turns: [["user", "Bye"]],
+        found: [{ text: failed, said: "no", wasTriedAgain }],
+        gone: [failed],
+      });
+      expect(items.find(({ state }) => state === "unread")).toMatchObject({ summary: saved });
+      return read[0]!.lines;
+    };
+    expect(await lines(true)).toEqual([failed, saved]);
+    expect(await lines(false)).toEqual([saved, failed]);
   });
 
   test("everything, and no other model reads it, if they reset the conversation meanwhile", async () => {

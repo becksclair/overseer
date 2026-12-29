@@ -49,6 +49,7 @@ import {
   workerResultState,
   withoutWords,
   workerResultItem,
+  workerAnswer,
   workerResultText,
   WorkerResultStore,
   type WorkerReport,
@@ -2575,9 +2576,6 @@ describe("a Brain thread", () => {
     expect(item.text).toContain(
       "Also still open for the same request: still running: Bank; 1 more.",
     );
-    // Next to one that found nothing they may still find it.
-    const nothing = workerResultItem({ ...result!, sources, interim, outcome: "empty" });
-    expect(nothing.text).toContain("still running for it: Bank, 1 more.");
     expect(item.sources).toEqual([...sources, { kind: "whatsapp", ref: "Bank" }]);
   });
 
@@ -3013,6 +3011,19 @@ describe("a live call's slot", () => {
     expect(text).toContain("Desactualizado: el proyecto va por export-8.");
     expect(text).toContain("Resuelto: Pay €342.60");
   });
+
+  test("does not call answered what its worker did not get done", () => {
+    const undone = { ...result, decision: "No draft was saved", undone: "Save the draft" };
+    const text = workerResultText(undone);
+    expect(text).toContain("Not done: No draft was saved. ");
+    expect(text).toContain("Still to do: Save the draft.");
+    expect(text).not.toMatch(/Answered|No open points/u);
+    expect(workerResultText(undone, "es-ES")).toMatch(/Sin hacer: No draft .*Falta: Save the/u);
+    expect(workerAnswer(undone)).toBe("No draft was saved. Still to do: Save the draft.");
+    // Its words may be withheld, and that nothing came of it is still true.
+    expect(workerResultText(withoutWords(undone))).toContain("Not done:");
+    expect(workerResultText(withoutWords(undone))).not.toContain("draft");
+  });
 });
 
 /** A live call that keeps what she is told in the background. */
@@ -3282,7 +3293,7 @@ async function delegated(
   } = {},
 ) {
   let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
-  type Outcome = "answered" | "empty" | "unknown" | "fails";
+  type Outcome = "answered" | "undone" | "empty" | "unknown" | "fails";
   const files: ((decision: string, outcome?: Outcome) => void)[] = [];
   const { ledger, coordinator } = workers(
     async (_id, _prompt, _turn, tools) => {
@@ -3294,7 +3305,14 @@ async function delegated(
         outcome === "unknown"
           ? { uncertain: "Which note is right", lookAgain: options.lookup }
           : {};
-      await report(tools, { outcome, decision, reference: "Notes, under Waiting", ...uncertain });
+      await report(tools, {
+        ...(outcome === "undone"
+          ? { outcome: "answered", undone: "Save the reply as a draft" }
+          : { outcome }),
+        decision,
+        reference: "Notes, under Waiting",
+        ...uncertain,
+      });
       return "Filed.";
     },
     {
@@ -3391,6 +3409,8 @@ async function delegated(
           coordinator.workerResults(SESSION, 1)?.filter(({ outcome }) => outcome === "answered")
             .length === count,
       ),
+    /** Until so many have filed what they have, whether or not the voice is told of it. */
+    filed: (count: number) => until(() => coordinator.workerResults(SESSION, 1)?.length === count),
   };
 }
 
@@ -3476,7 +3496,6 @@ describe("a result that the call is about to be given to say", () => {
     await until(() => places(FRAMER).length === 2);
     expect(line()).toBe(places(FRAMER)[0]!);
     expect(heard[places(FRAMER)[1]!]).toContain(`Answered: ${FRAMER}`);
-    expect(heard[places(FRAMER)[1]!]).not.toContain("Interim");
   });
 
   describe("while others still look for the same", () => {
@@ -3492,34 +3511,31 @@ describe("a result that the call is about to be given to say", () => {
       await search("Key in the chats");
       await until(() => at.files.length === 2);
       at.files[0]!(NOTHING);
-      await until(() => at.places(NOTHING).length === 1);
+      await at.filed(1);
       return at;
     }
 
-    test("is interim, and says what goes on for the request", async () => {
-      const { call, files, answer, places, last, line } = await searching();
-      expect(last(NOTHING)).toContain("still being worked on");
-      expect(last(NOTHING)).toContain("still running for it: Key in the chats");
-      expect(last(NOTHING)).toContain(`Looked and found nothing: ${NOTHING}`);
+    test("is no answer yet if it found nothing, and is told once nobody looks any more", async () => {
+      const { call, files, answer, places, line } = await searching();
       const { helpers } = call.runtime.activeWork(SESSION)!;
       expect(helpers).toMatchObject({ running: ["Key in the chats"], unnamed: 0 });
 
       // The request ends before the other search does. What it answers is not the end of it either.
       answer("Nothing so far.");
       await until(() => line() >= 0);
+      call.runtime.workerResultsChanged(SESSION);
+      expect(places(NOTHING)).toEqual([]);
       files[1]!(SHED);
-      await until(() => places(SHED).length === 1);
-      expect(last(SHED)).not.toContain("Interim");
+      await until(() => places(SHED).length === 1 && places(NOTHING).length === 1);
     });
 
     test.each(["is answered", "fails"])(
-      "is interim no more once the request %s, also after a compaction",
+      "is told once the request %s, also after a compaction",
       async (how) => {
-        const { call, files, use, answer, operator, places, last, line, followed } =
+        const { call, files, filed, use, answer, operator, places, line, followed } =
           await searching();
         files[1]!(SHED);
-        await until(() => places(SHED).length === 1);
-        expect(last(SHED)).toContain("Interim");
+        await filed(2);
         // The Brain has both as it answers.
         await use("list_agents", {});
         if (how === "is answered") answer(`${SHED}.`);
@@ -3527,18 +3543,18 @@ describe("a result that the call is about to be given to say", () => {
           // It is tried once more.
           operatorFail(operator, "end", "The provider went away");
           await until(() => operator.actions.length === 2);
-          expect(last(SHED)).toContain("Interim");
+          call.runtime.workerResultsChanged(SESSION);
           operatorFail(operator, "end again", "The provider went away");
         }
         await until(() => line() >= 0);
-        const isTold = (words: string) => last(words)?.includes("Interim") === false;
-        // An answer has told what they say. If there is none, they are told as they are now.
-        if (how === "is answered") expect(places(NOTHING)).toHaveLength(1);
-        else await until(() => isTold(NOTHING) && isTold(SHED));
-        await until(() => {
-          call.runtime.handleOpenAiContextCompacted(call.voiceCall);
-          return isTold(NOTHING) && isTold(SHED);
-        });
+        // Both come after the line that ends the request, and again once she may have lost them.
+        const notes = (words: string) => places(words).filter((at) => at !== line());
+        const times = (count: number) =>
+          [NOTHING, SHED].every((words) => notes(words).length === count);
+        await until(() => times(1));
+        expect(Math.min(...notes(NOTHING), ...notes(SHED))).toBeGreaterThan(line());
+        call.runtime.handleOpenAiContextCompacted(call.voiceCall);
+        await until(() => times(2));
         // The owner still has to hear what no answer held.
         const open = new Set(followed.map(({ about }) => about));
         expect([...open].toSorted()).toEqual(
@@ -3550,7 +3566,7 @@ describe("a result that the call is about to be given to say", () => {
     );
 
     test.each(["right before the request answers", "while that is handed over"])(
-      "is told again if it was found %s without it",
+      "is told if it was found %s without it",
       async (when) => {
         let find: (() => void) | undefined;
         const isLate = when === "while that is handed over";
@@ -3559,12 +3575,11 @@ describe("a result that the call is about to be given to say", () => {
         find = () => files[1]!(SHED);
         if (!isLate) {
           find();
-          await until(() => places(SHED).length === 1);
-          expect(last(SHED)).toContain("Interim");
+          await at.filed(2);
         }
         answer("Nothing so far.");
-        await until(() => line() >= 0 && last(SHED)?.includes("Interim") === false);
-        expect(places(SHED).at(-1)!).toBeGreaterThan(line());
+        await until(() => line() >= 0 && places(SHED).length > 0);
+        expect(places(SHED)[0]!).toBeGreaterThan(line());
         expect(last(SHED)).toContain(`Looked and found nothing: ${SHED}`);
         const { followed, call } = at;
         const late = followed.find(({ about }) => about.includes(SHED))!;
@@ -3597,13 +3612,12 @@ describe("a result that the call is about to be given to say", () => {
       },
     );
 
-    test("is told again if only a later request was given it, although that one is answered", async () => {
-      const { call, files, use, operator, places, last, line, answer } = await searching();
+    test("is told if only a later request was given it, although that one is answered", async () => {
+      const { call, files, use, operator, places, line, answer } = await searching();
       const isUnderWay = (id: string) => call.runtime.activeWork(SESSION, id) !== undefined;
       expect(isUnderWay(call.voiceCall.providerCallId)).toBe(true);
       answer("Nothing so far.");
       await until(() => line() >= 0);
-      expect(last(NOTHING)).toContain("Interim");
 
       await call.runtime.handleOpenAiFunctionCall({
         ...call.voiceCall,
@@ -3619,12 +3633,12 @@ describe("a result that the call is about to be given to say", () => {
       files[1]!(SHED);
       // What changed is told in one go, the older one first.
       await until(() => places(SHED).length > 0);
-      expect(last(NOTHING)).not.toContain("Interim");
-      expect(places(NOTHING).at(-1)!).toBeGreaterThan(line());
+      expect(places(NOTHING)).toHaveLength(1);
+      expect(places(NOTHING)[0]!).toBeGreaterThan(line());
     });
 
     test("counts those whose names may not be told", async () => {
-      const { call, use, files, places, last } = await delegated({ outcome: "empty" });
+      const { call, use, files, places, last } = await delegated();
       expect(call.runtime.activeWork(SESSION)!.helpers).toBeUndefined();
       const search = (task_name: string) =>
         use("spawn_agent", { task_name, message: "Where is the spare key?", wait: false });
@@ -3637,10 +3651,10 @@ describe("a result that the call is about to be given to say", () => {
         .listForSession(SESSION)
         .find(({ taskName }) => taskName === "Letter from the clinic")!;
       recordSources(ledger.database, SESSION, helperSource(agentId), "kept-out");
-      files[0]!(NOTHING);
-      await until(() => places(NOTHING).length === 1);
-      expect(last(NOTHING)).toContain("still running for it: Key in the chats, 1 more");
-      expect(last(NOTHING)).not.toContain("clinic");
+      files[0]!(SHED);
+      await until(() => places(SHED).length === 1);
+      expect(last(SHED)).toContain("still running: Key in the chats; 1 more");
+      expect(last(SHED)).not.toContain("clinic");
       // So it is with what she hears as the wait goes on.
       const { helpers } = call.runtime.activeWork(SESSION)!;
       expect(helpers).toMatchObject({ running: ["Key in the chats"], unnamed: 1 });
@@ -3708,7 +3722,6 @@ describe("a result that the call is about to be given to say", () => {
       const { files, places, last, kiln, late, said, hangUp, coordinator } = await afterAnswer();
       files[1]!(FREE);
       await until(() => places(FREE).length === 1);
-      expect(last(FREE)).not.toContain("Interim");
       expect(last(FREE)).toContain("waiting for the owner's answer on a card: Message to Nora.");
       expect(late(kiln)).toMatchObject({
         about: `${FREE}.`,
@@ -3738,7 +3751,6 @@ describe("a result that the call is about to be given to say", () => {
       at.isOnCard.mockReturnValue(false);
       at.files[1]!(FREE);
       await until(() => at.late(at.kiln) !== undefined);
-      expect(at.last(FREE)).not.toContain("Interim");
       expect(at.last(FREE)).toContain("still running: Message to Nora");
     });
 
@@ -3747,18 +3759,20 @@ describe("a result that the call is about to be given to say", () => {
       ["looks for something else", NORA, false, false],
       ["only waits on its card", KILN, true, false],
     ] as const)(
-      "is interim if it found nothing only while the other %s",
-      async (what, other, isOnCard, isInterim) => {
+      "is held if it found nothing only while the other %s",
+      async (_, other, isOnCard, isHeld) => {
         const at = await afterAnswer({ other });
         if (!isOnCard) at.isOnCard.mockReturnValue(false);
         at.files[1]!("No chat names the kiln", "empty");
-        await until(() => at.places("No chat names").length === 1);
-        expect(at.last("No chat names")!.includes("Interim")).toBe(isInterim);
-        expect(at.late(at.kiln) === undefined).toBe(isInterim);
-        if (what !== "looks for the same") return;
-        // Nobody finds it any more.
-        at.files[0]!("No note does either", "empty");
+        await at.filed(1);
+        if (isHeld) {
+          expect(at.places("No chat names")).toEqual([]);
+          expect(at.late(at.kiln)).toBeUndefined();
+          // Nobody finds it any more.
+          at.files[0]!("No note does either", "empty");
+        }
         await until(() => at.late(at.kiln) !== undefined);
+        expect(at.places("No chat names")).toHaveLength(1);
         expect(at.late(at.kiln)!.about).toBe("Nothing was found: No chat names the kiln.");
       },
     );
@@ -3911,6 +3925,70 @@ describe("a result that the call is about to be given to say", () => {
       );
       at.call.runtime.workerResultsChanged(SESSION);
       expect(at.followed.some(({ about }) => about.includes(FREE))).toBe(isTold);
+    });
+  });
+
+  describe("that did not get done what it was for", () => {
+    const REFUSED = "No draft was saved";
+    const SAVED = "The reply to Nora is in the drafts";
+    const save = { task_name: "Draft", message: "Save the reply to Nora as a draft" };
+
+    test("is no answer once another worker did it", async () => {
+      const { call, files, use, answer, places, line, followed } = await delegated();
+      const first = use("spawn_agent", save);
+      await until(() => files.length === 1);
+      files[0]!(REFUSED, "undone");
+      // The request learns of it and goes on, and the call is not told of an attempt.
+      expect((await first).data.result).toContain(`Not done: ${REFUSED}`);
+      await use("list_agents", {});
+      expect(places(REFUSED)).toEqual([]);
+
+      const second = use("spawn_agent", save);
+      await until(() => files.length === 2);
+      files[1]!(SAVED);
+      await second;
+      answer(`${SAVED}.`);
+      await until(() => places(SAVED).length === 2);
+      call.runtime.workerResultsChanged(SESSION);
+      expect(line()).toBe(places(SAVED)[0]!);
+      expect(places(REFUSED)).toEqual([]);
+      expect(followed).toEqual([]);
+    });
+
+    test("is told once if its request ends with that, with what is still to be done", async () => {
+      const { call, files, use, answer, places, last, line } = await delegated();
+      const waited = use("spawn_agent", save);
+      await until(() => files.length === 1);
+      files[0]!(REFUSED, "undone");
+      await waited;
+      await use("list_agents", {});
+      answer("That did not work.");
+      await until(() => places(REFUSED).length === 1);
+      call.runtime.workerResultsChanged(SESSION);
+      expect(places(REFUSED)).toHaveLength(1);
+      expect(places(REFUSED)[0]!).toBeGreaterThan(line());
+      expect(last(REFUSED)).toContain("Still to do: Save the reply as a draft.");
+    });
+
+    test("reaches the request with the next worker, although it did not wait for the first", async () => {
+      const { coordinator, files, filed, use } = await delegated();
+      const { agentId } = (await use("spawn_agent", { ...save, wait: false })).data;
+      await until(() => files.length === 1);
+      files[0]!(REFUSED, "undone");
+      await filed(1);
+      expect(coordinator.results.wasTriedAgain(agentId)).toBe(false);
+
+      const second = use("spawn_agent", save);
+      await until(() => files.length === 2);
+      expect(coordinator.results.wasTriedAgain(agentId)).toBe(false);
+      files[1]!(SAVED);
+      const { data } = (await second) as { data: { alsoEnded?: { result: string }[] } };
+      expect(data.alsoEnded).toMatchObject([{ agentId, result: expect.stringContaining(REFUSED) }]);
+      expect(coordinator.results.wasTriedAgain(agentId)).toBe(true);
+      // It is told that once.
+      expect((await use("spawn_agent", { ...save, wait: false })).data).not.toHaveProperty(
+        "alsoEnded",
+      );
     });
   });
 

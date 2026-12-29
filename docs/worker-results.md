@@ -27,6 +27,10 @@ The synthetic file behind it has 120 records and 18,351 bytes. The line has 448 
 | `cancelled` | code   | It was stopped before it had an answer. Actions without a card that it had begun by then are named.                                                                                |
 | `unfiled`   | code   | It finished without filing. A tool that waited gets its plain text. In the background Kate is told that it finished and reads the text through the handle, because it can be long. |
 
+That something was not done can be the answer, so a worker files `answered` for it as well. If its job was
+to save, send or change something and that has not happened, it says in `undone` what is still to be
+done. The line then begins with `Not done:` and not with `Answered:`.
+
 A result filed before a turn breaks off stands. A report may have any length, and nothing is cut.
 One that lacks its evidence, or that names another project, is refused with the reason, so the worker
 can correct it.
@@ -342,10 +346,15 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   learns only that it has ended. What a caller asked for is not told, nor does a caller hear of the
   owner's requests. A coding job that ends later than the request that started it is not in this.
 - **More than one worker.** The request says with `about` what a worker is to look up, and gives those
-  the same words that look for the same thing in different places. A worker that found nothing
-  is interim while another may still find it. One for something else, or one that waits for the owner's
-  answer on a card, does not count. An answer is never interim for the sake of another worker: its
-  line only names what is still open beside it.
+  the same words that look for the same thing in different places. An answer goes to the call at once,
+  and its line names what is still open beside it.
+- **An attempt is no answer.** A worker that found nothing, failed or did not do what its job was
+  (`settlesJob`) says nothing about the request while that is worked on, because the next one can still
+  do it. The Brain gets it at once, and the call only when the request ends without it. Nor does the
+  call get it while another worker looks for the same thing. One for something else, or one that waits
+  for the owner's answer on a card, does not count. If the job had another worker do the same after it
+  and answered with both at hand, it is not told at all. A tool call of the request also returns what
+  other workers of it have brought since (`alsoEnded`), so that no answer is written without knowing it.
 - **After the answer to its request.** What comes in later is followed until the owner has heard it,
   like an answer: silently before Kate's next reply, and aloud once in a silence. It comes under its
   `about`, and between markers as text from outside. It is not followed if the owner called the
@@ -437,9 +446,10 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     what only says that something was done, is in the cue only if nothing else is open.
   - If they end the call with these words, a result is no longer hers to say. It waits in the app, and
     read out at the door it keeps them on the line. She reads no note of it at their goodbye either,
-    and the pause after it is not filled with one. Two things are still given to her to say then,
-    with one cue: that a card waits for their tap (`needsTap`), since nothing moves before that, and
-    what they asked her and she took on herself, since nothing else brings it back. To hear of these
+    and the pause after it is not filled with one. Three things are still given to her to say then,
+    with one cue: that a card waits for their tap (`needsTap`), since nothing moves before that,
+    what they asked her and she took on herself, since nothing else brings it back, and what proves
+    wrong something that she had told them (`corrects`), since they would leave with it. To hear of these
     twice costs them less than never to hear of them. So that goes also for one that she has perhaps
     or probably told, if they would miss it (`missed` of at least a half) and it was not brought up
     before. She reads that they may not have heard it, ahead of others that are surely open. One that
@@ -563,7 +573,11 @@ is told the home folder and where the notes are (`OVERSEER_AMBIENT_VAULT_ROOT`, 
   plugin saves for the owner belongs in a folder of theirs, such as Downloads. This does not cover `js`
   (`node_repl`), which runs with the rights of the daemon's user.
 - **The file tools only read.** Beside them each worker has a JavaScript session of its own (`js`), which
-  can write files and run programs, and ends with the worker. A worker started with `reads_only` has none.
+  can write files and run programs, and ends with the worker. A worker started with `reads_only` has none
+  while that job lasts. Such a job may start before the owner's last addition is read, and that is all
+  that the limit is for. An instruction that comes later waits until it is read. So in the owner's own
+  session the worker can then do what the new job needs, like any other. While someone else is on the
+  line it keeps the limit for good.
 - **Nothing is left out unseen.** An answer names the folders it did not search (hidden ones,
   `node_modules`, the home folder's `Library`, links to folders) and the files it could not read. It
   counts the files that hold no text, such as photos, and says when it stopped early. A long file comes in pages.
@@ -692,6 +706,10 @@ rules and reminders as they stand now and what both of them said since the owner
   that they never heard of does not, such as that somebody waits for their decision: "never mind" can be
   said before anybody told them.
 
+What a worker brought after the answer was written is read as newer than it. An attempt that the job
+followed up with another worker is read as older, so "no draft was saved" goes where the answer says that
+it is saved.
+
 A courtesy goes if nothing else is left beside it. The records hold the reminders that were set since
 the job began as well, because work that came later can have moved one.
 
@@ -702,6 +720,14 @@ by itself. The conversation keeps every reply as it was written, and "Show in co
 entry leads there. What a background worker found is not in the conversation, so it loses no sentence.
 If none of it holds, as when they dropped that request, it is left out as a whole and stays in the
 inbox as an entry that is already read and alerts nobody.
+
+**What she had told them wrong.** She can say that something did not work, and the call ends before the
+result that shows otherwise, or before she has put it right. A third question (`EntryJudges.toldWrong`)
+finds the parts that prove wrong what she told them on the call, and the turn of hers that said so. It
+reads three times as well, and two readings have to agree. A part from before she spoke proves nothing
+wrong. Such an entry begins with that part, after a plain sentence that she had said it wrong. It is
+critical, so it alerts their devices and stands above all others in the inbox until it is read. If she
+writes to them herself, she is told to take it back first.
 
 **What she says after their goodbye.** A second question (`EntryJudges.farewell`) finds the turn in
 which the owner took their leave. What only her words after that turn tell stays in the inbox and alerts

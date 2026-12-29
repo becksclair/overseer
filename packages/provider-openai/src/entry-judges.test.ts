@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { createEntryJudges } from "./intent.ts";
 import { partsOf, sentencesOf } from "./unheard-answers.ts";
 
@@ -20,7 +20,7 @@ function answering(...answers: object[]) {
       });
     }) as typeof fetch,
   });
-  return { judges, errors, sent: () => JSON.parse(asked[0]!.input[0]!.content[0]!.text) };
+  return { judges, errors, asked, sent: () => JSON.parse(asked[0]!.input[0]!.content[0]!.text) };
 }
 const reading = (...lines: Line[]) =>
   Object.fromEntries(
@@ -102,6 +102,61 @@ test("readings that take a line away for different reasons do not agree", async 
   expect(await judges.lines(entry)).toEqual(NOTHING);
 });
 
+const found = (wrong: string, put_right = "") => ({
+  part_1: { wrong: "", put_right: "" },
+  part_2: { wrong, put_right },
+});
+describe("what she told them wrong on the call", () => {
+  const input = {
+    request: "Save a reply to Nora as a draft.",
+    parts: ["The framer is at five.", "The draft for Nora is saved."],
+    call: [
+      { role: "assistant" as const, text: "I couldn't save it." },
+      { role: "user" as const, text: "Oh. Bye then!" },
+      { role: "assistant" as const, text: "It is saved af", isTalkedOver: true },
+    ],
+  };
+
+  test("each turn of hers has a name", async () => {
+    const { judges, sent } = answering(found(""));
+    expect(await judges.toldWrong(input)).toEqual([]);
+    expect(sent()).toEqual({
+      request: input.request,
+      parts: { part_1: input.parts[0], part_2: input.parts[1] },
+      call: [
+        { she_1: "I couldn't save it." },
+        { user: "Oh. Bye then!" },
+        { she_2: "It is saved af", talked_over: true },
+      ],
+    });
+  });
+
+  test.each<[string, [string, string?], number[]]>([
+    ["she never put it right", ["she_1"], [0]],
+    ["she put it right later", ["she_1", "she_2"], []],
+    ["she put it right with the next words", ["she_2", "she_2"], []],
+    ["she had it right before and then wrong", ["she_2", "she_1"], [2]],
+    ["it names no turn of hers", ["user"], []],
+  ])("a part shows it if %s", async (_, [wrong, putRight], turns) => {
+    const { judges } = answering(found(wrong, putRight));
+    expect(await judges.toldWrong(input)).toEqual(turns.map((turn) => ({ part: 1, turn })));
+  });
+
+  test("one reading of three is not enough to take anything back", async () => {
+    const twice = answering(found("she_1"), found("she_1"), found(""));
+    expect(await twice.judges.toldWrong(input)).toEqual([{ part: 1, turn: 0 }]);
+    const once = answering(found("she_1"), found(""));
+    expect(await once.judges.toldWrong(input)).toEqual([]);
+  });
+
+  test("nobody is asked if she said nothing or nothing came of it", async () => {
+    const { judges, asked } = answering(found("she_1"));
+    expect(await judges.toldWrong({ ...input, parts: [] })).toEqual([]);
+    expect(await judges.toldWrong({ ...input, call: input.call.slice(1, 2) })).toEqual([]);
+    expect(asked).toEqual([]);
+  });
+});
+
 test.each([
   ["without an answer", () => new Response(null, { status: 500 })],
   [
@@ -117,7 +172,9 @@ test.each([
   const { judges, errors } = answering(answer());
   expect(await judges.lines(entry)).toEqual(NOTHING);
   expect(await judges.farewell([{ role: "user", text: "Bye" }])).toBe("unknown");
-  expect(errors).toHaveLength(2);
+  const { request, call } = entry;
+  expect(await judges.toldWrong({ request, parts: ["The framer is at five."], call })).toEqual([]);
+  expect(errors).toHaveLength(3);
 });
 
 test("the goodbye is a turn of theirs, by its place in the whole call", async () => {

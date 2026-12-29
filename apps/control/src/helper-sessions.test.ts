@@ -14,7 +14,7 @@ import { PortableMcpPool } from "./portable-mcp-pool.ts";
 
 const call = () => ({ toolCallId: crypto.randomUUID(), untrustedSources: ["portable-mcp"] });
 
-/** Real workers whose model calls `js` in each turn and answers with what it said. */
+/** Real workers whose model calls `js` in each turn, if it has it, and answers with what it said. */
 async function workers(allowResults: boolean) {
   const directory = mkdtempSync(join(tmpdir(), "helper-sessions-"));
   const plugin = join(directory, "plugins", "shelf");
@@ -40,7 +40,9 @@ async function workers(allowResults: boolean) {
   const fake = fakeSessions();
   const given: NonNullable<OperatorDispatchContext["tools"]>[] = [];
   const prompts: string[] = [];
-  const brain = makeFakeBrainFactory(async (_id, _prompt, _turn, tools) => {
+  const messages: string[] = [];
+  const brain = makeFakeBrainFactory(async (_id, message, _turn, tools) => {
+    messages.push(message);
     if (!tools?.tools.some(({ name }) => name === "js")) return "none";
     given.push(tools);
     const result = await tools.invoke("js", { code: "6 * 7" }, call());
@@ -71,6 +73,8 @@ async function workers(allowResults: boolean) {
     ...fake,
     given,
     prompts,
+    /** What each turn of a worker was given to do. */
+    messages,
     async ask(name: "spawn_agent" | "send_input", args: object) {
       const result = await tools.invoke(name, args, { toolCallId: crypto.randomUUID() });
       return (result as { data: { agentId: string; summary: string } }).data;
@@ -118,9 +122,25 @@ test.each([true, false])(
   },
 );
 
-test("a worker that she lets only read has none, because a script could change anything", async () => {
-  await using at = await workers(true);
+test.each([
+  ["has one from the next job on in the owner's session", true],
+  ["has none later either while someone else is on the line", false],
+])("a worker that she lets only read has none, and %s", async (_, isOwner) => {
+  await using at = await workers(isOwner);
   const job = { task_name: "Look", message: "Find the note", reads_only: true, wait: true };
-  expect((await at.ask("spawn_agent", job)).summary).toContain("none");
+  const { agentId, summary } = await at.ask("spawn_agent", job);
+  // A script could change anything.
+  expect(summary).toContain("none");
   expect(at.prompts[0]).not.toContain(NODE_REPL_GUIDANCE);
+  expect(at.messages[0]).toContain("This job only reads.");
+
+  for (const message of ["Save it as a draft", "And add the date"]) {
+    const next = await at.ask("send_input", { target: agentId, message, wait: true });
+    expect(next.summary).toContain(isOwner ? `42 from ${agentId}` : "none");
+  }
+  const [, second, third] = at.messages;
+  expect(second!.includes("This job only reads.")).toBe(!isOwner);
+  expect(second!.includes("Your earlier job only read.")).toBe(isOwner);
+  expect(second!.includes(NODE_REPL_GUIDANCE)).toBe(isOwner);
+  expect(third!.includes("only read")).toBe(!isOwner);
 });

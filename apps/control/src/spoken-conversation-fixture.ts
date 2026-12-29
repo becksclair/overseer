@@ -24,6 +24,7 @@ const ADMIN_TOKEN = "admin-token";
 export const NO_GOODBYE: EntryJudges = {
   lines: async () => ({ gone: [], unfinished: [], polite: [] }),
   farewell: async () => "none",
+  toldWrong: async () => [],
 };
 
 /** A call through the real gateway, runtime and ledger, with made-up verdicts. */

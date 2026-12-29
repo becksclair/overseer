@@ -4429,6 +4429,23 @@ describe("as they are leaving", () => {
     },
   );
 
+  test("a result that proves her wrong is hers to say, or they would leave with the wrong idea", async () => {
+    const said = "The tulips are sold out.";
+    const c = await call(() => "awaited", {
+      isLeaving,
+      corrects: (_, { dialogue }) => dialogue.findIndex(({ text }) => text === said),
+    });
+    c.owner(0, 900, "Are there tulips?");
+    await turnEnds();
+    c.she(1_500, 2_500, said);
+    await turnEnds();
+    await c.result(TULIPS, 5_000);
+    const { length } = c.contents("commentary");
+    c.owner(6_000, 7_000, BYE);
+    await turnEnds();
+    expect(c.contents("commentary").slice(length)).toEqual([expect.stringContaining(TULIPS)]);
+  });
+
   test("she does not even read of one that she has passed over twice", async () => {
     const c = await passedOverTwice(() => "awaited", { isLeaving });
     const { length } = c.sent();

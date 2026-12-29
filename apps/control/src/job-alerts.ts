@@ -102,6 +102,8 @@ export type JobWorkers = {
     at: string;
     /** The parent can finish successfully even when this worker failed. */
     failed?: boolean;
+    /** It did not do what it was for, and the job then had another worker do something. */
+    wasTriedAgain?: boolean;
     /** They are told of it although they called the job off, as something is still open for them. */
     isOwed?: boolean;
     /** When the job itself received this result, if it did. */
@@ -206,6 +208,8 @@ type JobAlertsOptions = {
   partsBefore?: (end: EventEnvelope) => string;
   /** Shows the owner what was left for the voice, which may not have come to it. */
   leftForCall: (sessionId: string, note: string) => string;
+  /** Shows the owner how something is that she told them wrong on a call. */
+  toldWrong: (sessionId: string, text: string) => string;
   /** Says of something that she was still at that the work on it has ended. */
   nothingMoreComes: (sessionId: string) => string;
   /** Follows what was saved while a card or a look of the job was open, once the work has ended. */
@@ -693,20 +697,26 @@ export class JobAlerts {
     /** Something speaks for it that they have heard it. */
     const isUnsure = (part: Part) => part.isUnsure ?? standingOf(part) === "unsure";
     // What came of an approval can be that it failed, which only its words say.
-    const isDoubtful = () => !isOutcome && open.every((part) => !part.of?.failed && isUnsure(part));
+    const isDoubtful = () =>
+      !isOutcome && open.every((part) => !part.of?.failed && !wrong.has(part) && isUnsure(part));
     /** They can remove it, or the reminder can come up, until they are told. */
     const holds = (part: Part) =>
       !part.saved || this.options.savedNews?.(sessionId, part.saved) !== undefined;
 
-    const standing =
+    const call = this.#inOrder(sessionId, said, asked);
+    const [standing, wrong] = await Promise.all([
       isJudged && terminal.type === "TaskCompleted" && isReadable()
-        ? await this.#stillStanding(
+        ? this.#stillStanding(
             row,
             { parts, open, saved: savedParts, isRunning: workers.running },
-            this.#inOrder(sessionId, said, asked),
+            call,
             commandId,
           )
-        : new Map<Part, string>();
+        : new Map<Part, string>(),
+      isJudged && isReadable()
+        ? this.#toldWrong(row, open, call, commandId, terminal.createdAt)
+        : new Set<Part>(),
+    ]);
     if (isTooEarly()) return;
     // The chat does not show these, so they stay in the inbox, among what was read.
     const setAside = open.filter((part) => part.of && standing.get(part) === "");
@@ -756,9 +766,19 @@ export class JobAlerts {
       ...news.map((result) => result.sources),
       ...(isAnswerOpen || hasSaved ? [recordedSources(this.#database, sessionId, key)] : []),
     ]);
-    const textOf = () => joined(open.filter(holds).map((part) => part.shown ?? wordsOf(part)));
-    const save = (priority?: "normal") => {
+    // What they believe by mistake comes first.
+    const textOf = () => {
+      const shown = open.filter(holds);
+      return joined([
+        ...shown
+          .filter((part) => wrong.has(part))
+          .map((part) => this.options.toldWrong(sessionId, wordsOf(part))),
+        ...shown.filter((part) => !wrong.has(part)).map((part) => part.shown ?? wordsOf(part)),
+      ]);
+    };
+    const save = (as?: "normal") => {
       if (!open.some(holds)) return;
+      const priority = open.some((part) => wrong.has(part)) ? "critical" : as;
       this.#save(
         this.#subject(row),
         status,
@@ -788,8 +808,14 @@ export class JobAlerts {
       const isInPart =
         news.some(({ said: onCall }) => onCall === "partly") ||
         offeredParts.some((part) => !open.includes(part));
-      if (isInPart)
-        return `They may know some of this already, from a call or the chat. Nothing clearly shows that they know this: ${JSON.stringify(open.map(wordsOf))}`;
+      const left = open.filter((part) => wrong.has(part)).map(wordsOf);
+      const known = [
+        left.length > 0 &&
+          `On the call you told them something else about this, and it ended before you could put that right. They still believe it, so take it back first: ${JSON.stringify(left)}`,
+        isInPart &&
+          `They may know some of this already, from a call or the chat. Nothing clearly shows that they know this: ${JSON.stringify(open.map(wordsOf))}`,
+      ];
+      return known.filter(Boolean).join(" ") || undefined;
     };
     // Only for what is done does a judge read the answers that they were given in the chat since.
     const mayHaveRead = () =>
@@ -845,6 +871,7 @@ export class JobAlerts {
       alertsAnyway: () =>
         isOutcome ||
         !isDone ||
+        open.some((part) => wrong.has(part)) ||
         saved.some((part) => !isUnsure(part)) ||
         ((isFromCall || said.length > 0) &&
           open.some((part) => judged.has(part) && !isUnsure(part))),
@@ -975,10 +1002,13 @@ export class JobAlerts {
     commandId: string,
   ): Promise<Map<Part, string>> {
     const left = new Map<Part, string>();
-    // What a worker found came in after the answer. What was left for the voice is shown whole.
-    const written = [...parts.filter(isAnswer), ...parts.filter(({ of }) => of)].filter(
-      ({ text, shown }) => text && !shown,
-    );
+    // What a worker found is news to the answer, which was written without it. An attempt that the
+    // job followed up with another one is older. What was left for the voice is shown whole.
+    const written = [
+      ...parts.filter(({ of }) => of?.wasTriedAgain),
+      ...parts.filter(isAnswer),
+      ...parts.filter(({ of }) => of && !of.wasTriedAgain),
+    ].filter(({ text, shown }) => text && !shown);
     const lines = written.flatMap((part) => sentencesOf(part.text).map((text) => ({ part, text })));
     // Work that they asked for later can have changed what this job saved.
     const others = this.options
@@ -1018,6 +1048,38 @@ export class JobAlerts {
       else if (kept.length < own.length) left.set(part, text);
     }
     return left;
+  }
+
+  /**
+   * The open parts that prove wrong what she told them on the call, where it ended before she could put
+   * it right. They believe that now, so it is no ordinary news. What she said once a part was there is
+   * newer than the part, and does not count.
+   */
+  async #toldWrong(
+    row: JobRow,
+    open: readonly Part[],
+    call: readonly CallTurn[],
+    commandId: string,
+    answeredAt: string,
+  ): Promise<ReadonlySet<Part>> {
+    const written = open.filter(({ text }) => text);
+    const found = await askWhile(
+      () => !this.#isCleared(row),
+      () =>
+        this.options.entry?.toldWrong(
+          { request: this.#request(row), parts: written.map(({ text }) => text), call },
+          commandId,
+        ),
+      this.options.onError,
+    );
+    const times = this.#turnTimes.get(row.session_id);
+    return new Set(
+      found?.flatMap(({ part: index, turn }) => {
+        const part = written[index]!;
+        const { beganAt = -Infinity } = times?.get(call[turn]!.eventId) ?? {};
+        return beganAt <= Date.parse(part.of?.at ?? answeredAt) ? part : [];
+      }),
+    );
   }
 
   /**
@@ -1325,8 +1387,8 @@ export class JobAlerts {
     status: NonNullable<PhoneInboxItem["job"]>["status"],
     text: string,
     eventSequence?: number,
-    /** Only without it a device alerts them. What is saved as read is there to look up. */
-    priority?: "normal" | "read",
+    /** A device alerts them without it or with a critical one. What is saved as read is to look up. */
+    priority?: "critical" | "normal" | "read",
     after?: string | null,
     sources?: Sources,
   ) {
@@ -1339,7 +1401,7 @@ export class JobAlerts {
       title,
       text,
       status,
-      ...(priority && { priority: "normal" as const }),
+      ...(priority && { priority: priority === "read" ? ("normal" as const) : priority }),
     };
     this.#database.transaction(() => {
       // The conversation shows the rest of an answer that is too long for an item, and of nothing else.
@@ -1352,7 +1414,7 @@ export class JobAlerts {
           store.upsertInboxItem({ ...saved, state: "read", reviewedAt: saved.createdAt });
       }
     })();
-    if (!priority) this.options.onSaved?.(sessionId, dedupeKey);
+    if (!priority || priority === "critical") this.options.onSaved?.(sessionId, dedupeKey);
   }
 
   #unread(sessionId: string) {

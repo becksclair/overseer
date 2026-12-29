@@ -173,6 +173,8 @@ export interface ControlPrompts {
   readonly firstPartWithdrawn: string;
   /** Shows the owner what an operator left for the voice, once no call is there to be told. */
   readonly leftForCall: (note: string) => string;
+  /** Shows the owner how something is, after she said it wrong on a call and it ended with that. */
+  readonly toldWrong: (text: string) => string;
   /** Follows something in a result that was still going on when it was written. */
   readonly nothingMoreComes: string;
   /** Follows a result that was saved while a card or a look was open, once the work has ended. */
@@ -799,6 +801,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   firstPartWithdrawn:
     "The part before your addition stopped because something it was using was removed. Some of it may already be done. You can ask for it again.",
   leftForCall: (note) => `This was left for your call, and you may not have heard it:\n\n${note}`,
+  toldWrong: (text) => `I got this wrong on the call. This is how it is:\n\n${text}`,
   nothingMoreComes: "(This work has ended since, so no answer to that will follow by itself.)",
   endedSince:
     "(The work on this has ended since. If it speaks of a card or a check, that is no longer open.)",

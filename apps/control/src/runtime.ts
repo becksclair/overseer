@@ -450,6 +450,7 @@ import {
   type ResultItem,
   answerId,
   isYetToCome,
+  settlesJob,
   workerAnswer,
   type WorkerResult,
   workerResultState,
@@ -7328,6 +7329,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     entry: options.judgeEntry && {
       lines: (input, commandId) => options.judgeEntry!.lines(input, usageOf(commandId)),
       farewell: (turns, commandId) => options.judgeEntry!.farewell(turns, usageOf(commandId)),
+      toldWrong: (input, commandId) => options.judgeEntry!.toldWrong(input, usageOf(commandId)),
     },
     localTime: (at) => clockIn(options.ownerClock?.timeZone).full(at),
     outcomeKnownAt,
@@ -7391,6 +7393,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     },
     leftForCall: (sessionId, unsaid) =>
       controlPrompts(sessionLocale(sessionId)).leftForCall(unsaid),
+    toldWrong: (sessionId, text) => controlPrompts(sessionLocale(sessionId)).toldWrong(text),
     nothingMoreComes: (sessionId) => controlPrompts(sessionLocale(sessionId)).nothingMoreComes,
     endedSince: (sessionId) => controlPrompts(sessionLocale(sessionId)).endedSince,
     savedNews: (sessionId, saved) => {
@@ -16238,8 +16241,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const found = workers.workerResults(sessionId, generations, {
       callId: call && callIdForUsage(call),
     });
+    // Of these she keeps what she was told before. A job that did not find or do what it was for is
+    // no answer while its request goes on: another attempt can still bring it.
+    const attempts = new Set<string>();
     const results = found?.map((each) => {
       const interim = workers.interimOf(each, sessionId, generations, known);
+      if (interim && !settlesJob(each)) {
+        attempts.add(each.handle);
+        return each;
+      }
       const result: WorkerResult = interim ? Object.assign({}, each, { interim }) : each;
       if (isYetToCome(result)) return result;
       const id = answerId(result);
@@ -16248,6 +16258,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const end = asked === undefined ? undefined : endOf(asked);
       const toldAt = workers.results.toldAt(result);
       const isAnswered = end?.isCompleted && end.at && toldAt && toldAt <= end.at;
+      // The answer was written with it at hand, and with what came of the next attempt.
+      if (isAnswered && !settlesJob(result) && workers.results.wasTriedAgain(result.handle)) {
+        attempts.add(result.handle);
+        return result;
+      }
       const wasInterim = ambient.results?.some(
         ({ key, isInterim }) => key === result.handle && isInterim,
       );
@@ -16268,7 +16283,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         for (const agentId of workers.awaited(owed)) onTheirWay.add(agentId);
     const state = workerResultState(results, {
       locale,
-      onTheirWay,
+      keptAsTold: new Set([...onTheirWay, ...attempts]),
       told: ambient.results,
       ...(results && { isCurrent: () => canPeekContext(sessionId) }),
     });
