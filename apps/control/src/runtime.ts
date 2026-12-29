@@ -529,6 +529,7 @@ import {
   createFastmailCourierEmailSource,
   VERIFY_EXPECTED_DELIVERY_TOOL_NAME,
 } from "./courier-delivery-matcher.ts";
+import { normalizeSpokenTokens } from "./phone-line-passphrase.ts";
 import {
   createPhoneTrustGate,
   redactLockedPhoneTranscriptSync,
@@ -1233,7 +1234,12 @@ export type OperatorRuntimeOptions = Omit<
     updateSessionInstructions?(
       voiceSessionId: string,
       content: string,
-      options?: { assistantName?: string; language?: VoiceLocale; sources?: Sources },
+      options?: {
+        assistantName?: string;
+        language?: VoiceLocale;
+        sources?: Sources;
+        withOpenWork?: boolean;
+      },
     ): boolean;
     /** Scrub a buffered in-memory dialogue turn so spoken passphrases never linger. */
     scrubDialogueTurn?(
@@ -4177,8 +4183,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     options.openAiRealtime?.ownerUnlocked?.(sessionId);
     options.openAiRealtime?.updateSessionInstructions?.(
       sessionId,
-      buildOwnerUnlockedHotSwapPrompt({ ownerPersona, locale }),
-      { assistantName: ownerPersona.displayName, language: locale, sources: [] },
+      buildOwnerUnlockedHotSwapPrompt({
+        ownerPersona,
+        locale,
+        timeZone: options.phoneTimeZone,
+      }),
+      {
+        assistantName: ownerPersona.displayName,
+        language: locale,
+        // The open work names its own.
+        sources: [],
+        withOpenWork: true,
+      },
     );
     const status = {
       type: "phone_auth_unlocked" as const,
@@ -17817,7 +17833,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const capturedEntry =
       phoneTrustSessions.get(turn.voiceSessionId) ??
       lastLine(turn.voiceSessionId, turn.providerSessionId);
-    const lockedAtEnqueue = sessionAuthState(turn.voiceSessionId) === "owner_locked";
+    const isLineLocked = sessionAuthState(turn.voiceSessionId) === "owner_locked";
+    // A turn can begin on the locked line and end once it is open.
+    const lockedAtEnqueue = isLineLocked || turn.whileLocked === true;
     const externalAtEnqueue = sessionTrustTier(turn.voiceSessionId) !== "owner";
     const prior =
       phoneTurnQueues.get(turn.voiceSessionId) ?? capturedEntry?.saving ?? Promise.resolve();
@@ -17837,8 +17855,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         phoneTrustSessions.get(turn.voiceSessionId) === capturedEntry &&
         openAiConnections.get(turn.voiceSessionId)?.providerSessionId === turn.providerSessionId;
       let sanitizedText: string;
-      let forceExclude =
-        lockedAtEnqueue || externalAtEnqueue || !capturedEntry || turn.whileLocked === true;
+      let forceExclude = lockedAtEnqueue || externalAtEnqueue || !capturedEntry;
       if (turn.text.trim().length === 0) {
         sanitizedText = "";
       } else if (
@@ -17901,6 +17918,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return;
       } else if (lockedAtEnqueue || !capturedEntry) {
         sanitizedText = REDACTED_PASSPHRASE_MARKER;
+        // They can have asked for something as the line opened, and nobody acts on it. The passphrase
+        // may still have been checked when these words ended.
+        if (
+          capturedEntry?.gate.authState === "owner_unlocked" &&
+          turn.role === "user" &&
+          !ledger.hasEvent(turnId)
+        ) {
+          const rest = await capturedEntry.gate.sanitizeTranscript(turn.text);
+          if (normalizeSpokenTokens(rest.replaceAll(REDACTED_PASSPHRASE_MARKER, " ")).length)
+            jobAlerts.spokeWhileUnlocking(turn.voiceSessionId, turnId);
+        }
       } else {
         sanitizedText = await capturedEntry.gate.sanitizeTranscript(turn.text);
       }
