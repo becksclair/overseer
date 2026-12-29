@@ -44,6 +44,7 @@ type Other =
   | "noteVideoTransmitting"
   | "offerAndroidScreen"
   | "ownerSpeechPending"
+  | "ownerUnlocked"
   | "phoneRequest"
   | "reachOf"
   | "recordCallsEnabled"
