@@ -8,6 +8,12 @@ import { DEFAULT_SFACE_MODEL_NAME } from "../../packages/camera-vision/src/owner
 const SFACE_SHA256 = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79";
 const SFACE_SOURCE = `https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_recognition_sface/${DEFAULT_SFACE_MODEL_NAME}`;
 
+async function downloadSFace(): Promise<Uint8Array> {
+  const response = await fetch(SFACE_SOURCE);
+  if (!response.ok) throw new Error(`Failed to download SFace (HTTP ${response.status})`);
+  return new Uint8Array(await response.arrayBuffer());
+}
+
 function bundleSFace(): Plugin {
   return {
     name: "overseer-bundle-sface",
@@ -18,9 +24,8 @@ function bundleSFace(): Plugin {
       if (existsSync(local)) {
         source = readFileSync(local);
       } else {
-        const response = await fetch(SFACE_SOURCE);
-        if (!response.ok) throw new Error(`Failed to download SFace (HTTP ${response.status})`);
-        source = new Uint8Array(await response.arrayBuffer());
+        // A connection that breaks off in the middle of the 37 MB is no reason to give the build up.
+        source = await downloadSFace().catch(downloadSFace).catch(downloadSFace);
       }
       if (createHash("sha256").update(source).digest("hex") !== SFACE_SHA256) {
         throw new Error(`Unexpected SFace model checksum for ${DEFAULT_SFACE_MODEL_NAME}`);

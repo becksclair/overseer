@@ -156,7 +156,7 @@ describe("createComputerUseController", () => {
     const views: ComputerUseView[] = [];
     const sent: ComputerUseControl[] = [];
     const controller = createComputerUseController({
-      supported: false,
+      supported: () => false,
       ensureControl: async () => ({ sessionId: "s-1", connectionEpoch: 1 }),
       send: async (message) => {
         sent.push(message);
@@ -184,11 +184,27 @@ describe("createComputerUseController", () => {
     expect(controller.view().pressed).toBe(false);
   });
 
+  test("shows the button once a new connection says that the daemon is here", () => {
+    let isDaemonHere = false;
+    const controller = createComputerUseController({
+      supported: () => isDaemonHere,
+      ensureControl: async () => ({ sessionId: "s-1", connectionEpoch: 1 }),
+      send: async () => ({ sent: true }),
+      onRender: () => {},
+    });
+    expect(controller.view().visible).toBe(false);
+
+    // The service started after the window.
+    isDaemonHere = true;
+    controller.bindConnection({ sessionId: "s-1", connectionEpoch: 1 });
+    expect(controller.view()).toMatchObject({ visible: true, disabled: false });
+  });
+
   test("starts off by default with authoritative server state and complete authority copy", async () => {
     const sent: ComputerUseControl[] = [];
     const timers = createFakeTimers();
     const controller = createComputerUseController({
-      supported: true,
+      supported: () => true,
       ensureControl: async () => ({ sessionId: "s-1", connectionEpoch: 1 }),
       send: async (message) => {
         sent.push(message);
@@ -260,7 +276,7 @@ describe("createComputerUseController", () => {
     let controller!: ReturnType<typeof createComputerUseController>;
 
     controller = createComputerUseController({
-      supported: true,
+      supported: () => true,
       ensureControl: async () => {
         controller.prepareConnect();
         // Simulate server sending session + initial off snapshot upon connect.
@@ -303,7 +319,7 @@ describe("createComputerUseController", () => {
   test("a failed enable after reset clears pending even when ensureControl returns a fresh identity", async () => {
     const errors: string[] = [];
     const controller = createComputerUseController({
-      supported: true,
+      supported: () => true,
       ensureControl: async () => ({ sessionId: "s-new", connectionEpoch: 2 }),
       send: async () => ({ sent: false, reason: "connection lost" }),
       onRender: () => {},
@@ -321,7 +337,7 @@ describe("createComputerUseController", () => {
   test("never silently restores ON after reconnect, reset, owner change, or session switch", async () => {
     const sent: ComputerUseControl[] = [];
     const controller = createComputerUseController({
-      supported: true,
+      supported: () => true,
       ensureControl: async () => ({ sessionId: "s-1", connectionEpoch: 2 }),
       send: async (message) => {
         sent.push(message);
@@ -364,7 +380,7 @@ describe("createComputerUseController", () => {
     const sent: ComputerUseControl[] = [];
     const timers = createFakeTimers();
     const controller = createComputerUseController({
-      supported: true,
+      supported: () => true,
       ensureControl: async () => ({ sessionId: "s-1", connectionEpoch: 1 }),
       send: async (message) => {
         sent.push(message);
@@ -459,7 +475,7 @@ describe("createComputerUseController", () => {
     };
 
     const controller = createComputerUseController({
-      supported: true,
+      supported: () => true,
       ensureControl: async () => ({ sessionId: "s-1", connectionEpoch: 1 }),
       send: async () => sendResult,
       onRender: () => {},
@@ -502,7 +518,7 @@ describe("createComputerUseController", () => {
 
   test("applies staged pre-session computer-use.state only when matching the bound identity", () => {
     const controller = createComputerUseController({
-      supported: true,
+      supported: () => true,
       ensureControl: async () => ({ sessionId: "s-1", connectionEpoch: 1 }),
       send: async () => ({ sent: true }),
       onRender: () => {},
@@ -542,7 +558,7 @@ describe("createComputerUseController", () => {
     let controller!: ReturnType<typeof createComputerUseController>;
 
     controller = createComputerUseController({
-      supported: true,
+      supported: () => true,
       ensureControl: () =>
         new Promise<ComputerUseIdentity>((resolve) => {
           controller.prepareConnect();
@@ -591,7 +607,7 @@ describe("DOM binding, markup, keyboard, and theme checks", () => {
     );
 
     const controller = createComputerUseController({
-      supported: true,
+      supported: () => true,
       ensureControl: async () => ({ sessionId: "s-1", connectionEpoch: 1 }),
       send: async () => ({ sent: true }),
       onRender: (view) => binding.render(view),
@@ -647,9 +663,9 @@ describe("DOM binding, markup, keyboard, and theme checks", () => {
     expect(html).toContain('id="look-dialog"');
     expect(desktopApp).toContain('if (lookup === "/look")');
 
-    // Gated to local app-owned macOS and Linux desktops only.
+    // Only on the macOS or Linux computer of the daemon, which can also run as a service.
     expect(preload).toContain(
-      '(process.platform === "darwin" || process.platform === "linux") && localCommands',
+      '(process.platform === "darwin" || process.platform === "linux") && isDaemonHere',
     );
     expect(desktopApp).toContain("window.overseer.localComputerUse");
     expect(mainRuntime).toContain("validateClientComputerUseMessage");

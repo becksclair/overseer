@@ -17,11 +17,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import {
   captureSkyCuaWindow,
+  skyCuaClient,
   SkyCuaCaptureError,
   sweepSkyCuaObservations,
 } from "./sky-cua-client.ts";
@@ -632,5 +633,18 @@ describe("the cleanup child", () => {
       expect(result.exitCode).toBe(1);
       expect(result.stdout.toString()).toBe("");
     }
+  });
+});
+
+test("a service with a home of its own works with the desktop of the account", () => {
+  const install = join(root, "sky-cua");
+  const env = { HOME: join(root, "service-home"), SKY_CUA_ROOT: install };
+  expect(skyCuaClient(env)).toMatchObject({ isInstalled: false, home: env.HOME });
+  mkdirSync(join(install, "bin"), { recursive: true });
+  writeFileSync(join(install, "bin", "sky-cua-client"), "");
+  expect(skyCuaClient(env)).toEqual({
+    path: join(install, "bin", "sky-cua-client"),
+    home: userInfo().homedir,
+    isInstalled: true,
   });
 });

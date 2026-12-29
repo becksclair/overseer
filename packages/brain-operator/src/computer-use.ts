@@ -20,7 +20,8 @@ import {
 import { completionsAmbientSettings } from "./chat-completions.ts";
 import { DEFAULT_COMPACTION_CONFIG } from "./compaction.ts";
 import { fileSuffix } from "./dictated-names.ts";
-import { type fireworksRoute, separateFireworksAnswer } from "./fireworks.ts";
+import type { ComputerRoute } from "./computer-bridge.ts";
+import { separateFireworksAnswer } from "./fireworks.ts";
 import type { DesktopAdapterRecord } from "./testing/desktop-provider-meter.ts";
 import { wrongArguments, type WrongArguments } from "./wrong-arguments.ts";
 
@@ -2826,7 +2827,7 @@ function remember<T>(map: Map<string, T>, key: string, value: T) {
 function desktopBudget(
   body: Record<string, unknown>,
   images: Frame[],
-  route: ReturnType<typeof fireworksRoute>,
+  route: ComputerRoute,
   correction?: Correction,
   failure?: WindowFailure,
   compactAtTokens: number = DEFAULT_COMPACTION_CONFIG.compactAtTokens,
@@ -2913,7 +2914,7 @@ export class ObservationRun {
   onUsage?: (answer: AssistantMessage) => void;
 
   constructor(
-    readonly route: ReturnType<typeof fireworksRoute>,
+    readonly route: ComputerRoute,
     readonly binding: OperatorToolBinding,
     readonly fence: (value: unknown) => string,
     readonly compactAtTokens: number = DEFAULT_COMPACTION_CONFIG.compactAtTokens,

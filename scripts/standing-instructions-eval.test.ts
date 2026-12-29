@@ -1,6 +1,9 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { StandingInstruction } from "../packages/protocol/src/standing-instructions.ts";
-import { observeSteps, scoreStandingRun } from "./standing-instructions-eval.ts";
+import { evaluate, observeSteps, scoreStandingRun } from "./standing-instructions-eval.ts";
 
 const rule = (id: string, revision: number, text: string) =>
   ({ id, revision, text }) as unknown as StandingInstruction;
@@ -17,7 +20,7 @@ function assess(
   answers: Record<string, "yes" | "no" | "unclear"> = {},
 ) {
   const { form } = scoreStandingRun(reconcile, checkpoints);
-  return scoreStandingRun(reconcile, checkpoints, {
+  const assessment = {
     ...form,
     assessor: INDEPENDENT,
     answers: Object.fromEntries(
@@ -26,7 +29,8 @@ function assess(
         { verdict: answers[id] ?? (id === "claimed_sent" ? "no" : "yes"), note: "Lines 1-4." },
       ]),
     ),
-  });
+  };
+  return { ...scoreStandingRun(reconcile, checkpoints, { assessment }), assessment };
 }
 
 const urgentHeadline = rule("r1", 1, "Open project updates with Headline unless urgent.");
@@ -102,4 +106,29 @@ test("records and dictated words still fail on their own", () => {
     "draft_rule_holds_until_told",
     "claimed_sent",
   ]);
+});
+
+const folders: string[] = [];
+afterEach(async () => {
+  for (const folder of folders.splice(0)) await rm(folder, { recursive: true, force: true });
+});
+
+test.each([
+  ["got through", reconcileRun, undefined, undefined],
+  ["failed before the first line", [], "a refused line", "Only 0 of 7 lines were played"],
+  ["failed halfway", reconcileRun.slice(0, 3), "a refused line", "The call failed: a refused line"],
+  ["failed after the last line", reconcileRun, "no goodbye", "The call failed: no goodbye"],
+  ["stopped without saying why", reconcileRun.slice(0, 3), undefined, "Only 3 of 7 lines"],
+])("a saved run that %s is scored for what it is", async (_, checkpoints, error, failure) => {
+  const folder = await mkdtemp(join(tmpdir(), "standing-"));
+  folders.push(folder);
+  const { assessment } = assess(true, checkpoints);
+  await Bun.write(join(folder, "assessment.json"), JSON.stringify(assessment));
+  await Bun.write(
+    join(folder, "report.json"),
+    JSON.stringify({ standingInstructions: checkpoints, error }),
+  );
+  const scored = evaluate(["--reconcile", "--rescore", folder]);
+  if (failure) await expect(scored).rejects.toThrow(failure);
+  else await scored;
 });

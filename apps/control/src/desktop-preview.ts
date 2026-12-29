@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
 import { homedir } from "node:os";
-import { join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 import {
@@ -12,7 +11,7 @@ import {
   resolveLinuxDesktopAppId,
   stableDesktopWindowId,
 } from "@overseer/protocol";
-import { skyCuaClientEnv } from "./sky-cua-client.ts";
+import { skyCuaClient, skyCuaClientEnv } from "./sky-cua-client.ts";
 
 const run = promisify(execFile);
 /** This app's own window is never the one a request is about. */
@@ -142,8 +141,9 @@ function changed(a?: DesktopPreviewWindow, b?: DesktopPreviewWindow) {
 
 // Sky CUA 0.12.11 reads the live window inventory for focused-window. Desktop
 // captures either publish a snapshot (even across sibling windows) or leave files.
-async function focusedWindow(home: string, signal: AbortSignal): Promise<unknown> {
-  const { stdout } = await run(join(home, ".local/bin/sky-cua-client"), ["focused-window"], {
+async function focusedWindow(ownHome: string, signal: AbortSignal): Promise<unknown> {
+  const { path, home } = skyCuaClient(process.env, ownHome);
+  const { stdout } = await run(path, ["focused-window"], {
     env: skyCuaClientEnv(home),
     cwd: "/",
     signal,

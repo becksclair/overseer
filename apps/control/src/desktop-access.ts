@@ -101,7 +101,8 @@ export class DesktopAccess {
       enabled: c.enabled && available,
       available,
       ...(!available && {
-        reason: "Use the local Mac app with Sky CUA and Fireworks Brain on high.",
+        reason:
+          "Use the Overseer app on the computer that runs the service, with Sky CUA and a Brain model.",
       }),
     });
     if (reason === "turned on" || reason === "turned off") this.options.onState?.(owner.sessionId);

@@ -1141,6 +1141,8 @@ describe("brain driver", () => {
         );
       }
     });
+    const planSteps = [[{ name: skyCuaObserveToolName, args: "{}" }], "Code 425."];
+    if (scenario === "codex") codex.script(() => planSteps.shift() ?? "Nothing left.");
     const { portableRead, invocations } = collidingPortable(skyCuaObserveToolName);
     let judges = 0;
     const { runtime } = await start(ledger, t3, true, undefined, undefined, {
@@ -1239,6 +1241,14 @@ describe("brain driver", () => {
             ledger.replay(id, 0).events.find((e) => e.type === "TaskAccepted")?.payload,
           ).toMatchObject({ submission: { text: "/look" } });
           expect(history).not.toContain("Unverified screenshot.");
+        } else if (scenario === "codex") {
+          expect(outcome?.type).toBe("TaskCompleted");
+          expect(captures.splice(0)).toEqual([target]);
+          expect(codex.requests.map(({ unspoken }) => unspoken.includes(encoded))).toEqual([
+            false,
+            true,
+          ]);
+          expect(png.every((byte) => byte === 0)).toBe(true);
         } else expect(outcome?.type).toBe("TaskFailed");
       }
       if (scenario === "missing-checkpoint" || scenario === "changed-checkpoint") {
@@ -1281,7 +1291,7 @@ describe("brain driver", () => {
         codex.requests.length,
         t3.actions.length,
         t3.created.length,
-      ]).toEqual([0, 0, 0, 0, 0]);
+      ]).toEqual([0, 0, scenario === "codex" ? 2 : 0, 0, 0]);
     } finally {
       release.resolve();
       owner.close();

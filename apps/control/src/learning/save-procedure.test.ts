@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -239,4 +239,34 @@ test("a request that is over saves nothing, even if it ends while the text is wr
   let checks = 0;
   expect(await request(workspace, () => ++checks < 2)(invoice)).toEqual(denied("no longer active"));
   expect(await listSkills(workspace)).toEqual([]);
+});
+
+test("before anything was saved, there is none to forget or bring back", async () => {
+  const workspace = join(project(), "library");
+  expect(await request(workspace)(forget)).toEqual(denied("not in the active skill catalog"));
+  expect(await request(workspace)(bringBack)).toMatchObject({ kind: "unavailable", setAside: [] });
+  expect(existsSync(workspace)).toBe(false);
+});
+
+test("a procedure of an unknown source is read as one, and not as if every source were known", async () => {
+  const workspace = project();
+  await request(workspace)(invoice, { sources: "unknown" });
+  const later = procedureDiscovery(workspace).bind(() => true);
+  await later.invoke(find, { task: "invoice" }, call);
+  expect(await later.invoke(read, { name: invoice.name }, call)).toMatchObject({
+    sourceLabels: "unknown",
+    data: { writtenFrom: ["unknown"] },
+  });
+  expect(await request(workspace)(invoice)).toMatchObject({ sourceLabels: "unknown" });
+});
+
+test("a procedure that has grown too large to show is named as such, not cut", async () => {
+  const workspace = project();
+  await request(workspace)(invoice);
+  const { content } = await readSkill(workspace, invoice.name);
+  const path = join(workspace, ".agents", "skills", invoice.name, "SKILL.md");
+  const grown = content + "x".repeat(MAX_PROCEDURE_BYTES);
+  writeFileSync(path, grown);
+  expect(await request(workspace)(invoice)).toEqual(denied("too large to show"));
+  expect(readFileSync(path, "utf8")).toBe(grown);
 });
