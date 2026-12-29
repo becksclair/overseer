@@ -778,10 +778,11 @@ const forSpeaking = (replies: readonly Reply[], lead: string) =>
 
 const voiceNotesOf = (task: ActiveTask) => [...(task.voiceNotes ?? [])].join("\n\n");
 
-/** Notes with nothing for the owner to read are no result. What they say can be news all the same. */
-const hasOnlyNotes = (task: ActiveTask) => task.replyText === "" && !!task.voiceNotes?.size;
+/** It replied with nothing for the owner to read, which is no result. A note can be news all the same. */
+const hasNoResult = (task: ActiveTask) =>
+  task.replyText === "" && !!(task.replies?.length || task.voiceNotes?.size);
 /** What the next attempt does not know that the voice still has to hear. */
-const notesToKeep = (task: ActiveTask) => (hasOnlyNotes(task) ? task.voiceNotes : undefined);
+const notesToKeep = (task: ActiveTask) => (hasNoResult(task) ? task.voiceNotes : undefined);
 
 /** The replies that the call was given, or is being given now. */
 const spokenReplies = new WeakSet<Reply>();
@@ -14423,7 +14424,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
         narrationAsResult(task);
         // Older threads can still leave a note for the voice.
-        if (hasOnlyNotes(task))
+        if (hasNoResult(task))
           return handleOperatorEvent(
             line,
             { ...event, kind: "failed", message: BRAIN_FAILURES.noReply },

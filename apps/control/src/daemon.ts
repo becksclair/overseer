@@ -1282,6 +1282,7 @@ async function startDaemon(
       await voice.handleOpenAiFunctionCall(call);
     },
     judgeLastWords: createLastWordsJudge(decisions),
+    matchAnswer: createAnswerMatcher(decisions),
     judgePromise: withoutCredentialsIn(createPromiseJudge(decisions)),
     onRequestDropped: (request) => voice?.handleLastWordsDropped(request),
     onSidebandReconnected: (call) => voice?.handleOpenAiSidebandReconnected(call),

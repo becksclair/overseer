@@ -476,6 +476,7 @@ test("every tool works on every surface of the owner, or says why where it is bo
   const elsewhere = [...SILENT_OWNER_RULES.keys()].filter((name) => !(name in typed));
   expect(elsewhere.toSorted()).toEqual([
     "apparition_host", // Pictures on the screen of a call.
+    "ask_owner", // Work that the owner typed asks in the chat itself.
     "end_phone_call",
     "end_voice_call",
     "learn_from_previous_task", // Only a typed request is in the record that it learns from.

@@ -58,6 +58,7 @@ import {
   createWishJudge,
   createScreenJudge,
   isAside,
+  type AnswerMatcher,
   type JobsVerdict,
   isGivenWords,
   isGoAhead,
@@ -731,6 +732,8 @@ export type LiveGatewayOptions = {
   onFunctionCall: (call: FunctionCall) => void | Promise<void>;
   /** Whether her last turn, which nobody answered, still asks for something. */
   judgeLastWords?: LastWordsJudge;
+  /** Tells whether words answer what earlier work waits to be told. */
+  matchAnswer?: AnswerMatcher;
   /** She asked for this as she hung up, and it needs the call. */
   onRequestDropped?: (
     request: Pick<FunctionCall, "voiceSessionId" | "providerSessionId" | "providerCallId"> & {
@@ -7305,7 +7308,18 @@ export class OpenAiLiveGateway {
     // They were put to the judge again meanwhile, which says what they are taken for now.
     if (turn.attempt !== attempt) return judged;
     Object.assign(turn, heard);
-    const intent = this.settleStop(call, turn, input, judged);
+    let intent = this.settleStop(call, turn, input, judged);
+    const isAnswer =
+      (intent === "none" || intent === "offer" || intent === "unsure") &&
+      request.waitingTask?.state !== "offered" &&
+      !isPlaced(turn) &&
+      (await this.answersOpenWork(call, turn));
+    if (this.isForgotten(call, turn)) return "none";
+    if (turn.attempt !== attempt) return judged;
+    if (isAnswer) {
+      turn.unsettled = undefined;
+      intent = request.activeTask === undefined ? "delegate" : "steer";
+    }
     turn.retry =
       answer?.reply?.choice === "retry" && isGoAhead(answer.reply) && intent === "delegate"
         ? input.interrupted
@@ -7337,6 +7351,24 @@ export class OpenAiLiveGateway {
     if (intent === "desktop_comment" && answer?.choice === "acknowledge")
       turn.acknowledgement = true;
     return intent;
+  }
+
+  /**
+   * Long after the question an answer can sound like mere talk, and then it would reach nobody. So
+   * while work waits for one, such words are held against what it asked.
+   */
+  private async answersOpenWork(call: ActiveCall, turn: DialogueTurn): Promise<boolean> {
+    if (!this.opts.matchAnswer || this.isExternalPhone(call)) return false;
+    const questions = this.openJobs(call).flatMap(({ request = "", asks, isOutOfReach }) =>
+      asks === undefined || isOutOfReach ? [] : [{ request, question: asks }],
+    );
+    if (!questions.length) return false;
+    const { voiceSessionId, providerSessionId } = call;
+    const answered = await this.opts.matchAnswer(
+      { questions, said: turn.text },
+      { voiceSessionId, providerSessionId },
+    );
+    return answered.length > 0;
   }
 
   private openJobs(call: ActiveCall): Job[] {

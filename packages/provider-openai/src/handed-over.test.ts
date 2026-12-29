@@ -753,6 +753,57 @@ test.each([
   ]);
 });
 
+describe("words that are taken for talk while work waits for an answer", () => {
+  const asking = { ...listed("running")()[0]!, state: "waits_for_answer" as const };
+  const asks = { request: "Order the paint", question: "Which colour?" };
+  const waiting = {
+    openWork: (): OpenWork[] => [
+      { ...asking, question: asks.question, job: { id: "paint", request: asks.request } },
+    ],
+  };
+  const words = "I meant the one like the door.";
+  /** Says it, and tells what came of it and what the matcher was asked. */
+  const said = async (
+    answered: number[],
+    { isHandedOver = true, ...options }: Parameters<typeof call>[1] & { isHandedOver?: boolean },
+  ) => {
+    const matched: unknown[] = [];
+    const c = await call(TALK, {
+      asked: NO,
+      matchAnswer: async (input) => {
+        matched.push(input);
+        return answered;
+      },
+      ...options,
+    });
+    c.says(words);
+    if (isHandedOver) c.sheHandsOver();
+    // Without a handoff they are judged once none has come.
+    await Bun.sleep(10_000);
+    expect(c.errors).toEqual([]);
+    return { calls: c.calls, matched };
+  };
+
+  test.each([
+    ["handed over", {}, "delegate_to_operator"],
+    ["handed over beside other work", running, "steer_operator"],
+    ["not handed over", { isHandedOver: false }, "delegate_to_operator"],
+  ])("reach it if they answer it, %s", async (_, options, name) => {
+    const { calls, matched } = await said([0], { ...waiting, ...options });
+    expect(calls).toMatchObject([{ name, instruction: words }]);
+    expect(matched).toEqual([{ questions: [asks], said: words }]);
+  });
+
+  test("stay talk if they do not", async () => {
+    expect((await said([], waiting)).calls).toEqual([]);
+  });
+
+  test("are held against nothing while no work asks", async () => {
+    const { calls, matched } = await said([0], { openWork: listed("running") });
+    expect([calls, matched]).toEqual([[], []]);
+  });
+});
+
 /** As rehearsed: she said that she would change it, and did not know that nothing had started. */
 test("what may be more than talk is held with word that nothing was done for it", async () => {
   const words = "I named the wrong coffee a moment ago. It is the Marlin.";
