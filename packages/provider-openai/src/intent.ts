@@ -1361,7 +1361,7 @@ async function judgeReply(
           text: [
             "A voice call. A job that may contain several requests stopped. The assistant just handed work over again.",
             `Requests and edits from the user: ${JSON.stringify(interrupted.request)}`,
-            `What the user called off: ${JSON.stringify(interrupted.stop)}`,
+            `The words on which the job was stopped: ${JSON.stringify(interrupted.stop)}. They can have been misread. Someone who only asks for a moment or for quiet still wants everything. Someone who gives up a part still wants the rest. Work that they no longer want, however softly they said so, stays off even if the assistant takes it up again.`,
             `Currently saved: ${JSON.stringify(kept)}`,
             ...dialogue.map(({ role, text }) => `${role}: ${JSON.stringify(text)}`),
             ...(interrupted.reply ? [`assistant: ${JSON.stringify(interrupted.reply)}`] : []),
@@ -1373,12 +1373,12 @@ async function judgeReply(
     ? {
         name: "reply",
         instructions:
-          "What do the last words of the assistant and the user settle about work left to do? Choose other for news of something already done, or work the user withdrew.",
+          "Is there work left to do that the user still wants, now that the assistant hands it over again? Choose other for news of something already done, or work the user withdrew.",
         choices: [
           {
             value: "retry",
             description:
-              "The assistant is taking care of a specific unfinished request that the user still wants. This includes putting right an edit the stopped job did not save, even across a brief acknowledgement.",
+              "The user still wants a specific unfinished request, and the assistant is taking care of it. This includes putting right an edit the stopped job did not save. The user's last words need not mention it: they can be back from a pause, acknowledge something or talk of something else.",
           },
           ...REPLY.choices,
         ],
