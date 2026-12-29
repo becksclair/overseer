@@ -7,6 +7,7 @@ const pictures = {
   "https://pictures.invalid/portrait.jpg": "packages/ui/src/media/kate.jpg",
   "https://pictures.invalid/tablet.png": "docs/design/halo/call-tablet.png",
 };
+const clip = "https://pictures.invalid/clip.mp4";
 
 /** Runs in the page after the other stand-ins: a device that keeps what it is asked to do. */
 export function installMedia() {
@@ -47,11 +48,13 @@ export const proveMedia =
   async (page, { served, theme, picture, name }) => {
     for (const [url, path] of Object.entries(pictures))
       await page.route(url, (route) => route.fulfill({ path }));
+    // It stays loading, so the player and its buttons stay.
+    await page.route(clip, () => {});
     await page.addInitScript(installMedia);
     const daemon = createFakeConversation({ leg: { sessionId: OWN } });
     const [portrait, tablet] = Object.keys(pictures);
     const drawing = "```mermaid\nflowchart LR\n  A[Ferry] --> B[Islay]\n```";
-    const text = `Two pictures:\n\n![Portrait](${portrait})\n\n![Tablet](${tablet})\n\n${drawing}`;
+    const text = `Two pictures:\n\n![Portrait](${portrait})\n\n![Tablet](${tablet})\n\n${drawing}\n\n![Clip](${clip})`;
     daemon.ask(OWN, "Show me both", text);
     served.serve(daemon);
     await page.reload();
@@ -102,4 +105,13 @@ export const proveMedia =
       await picture(`media-${name}-${appearance}-failed`);
     }
     await button("Close preview").click();
+
+    // The address of a video on the web says nothing about its type, and no clipboard takes one.
+    await page.evaluate(() => (window.qaMedia.refuses = undefined));
+    const player = page.locator(".chat-player").filter({ hasText: "Clip" });
+    await player.getByRole("button", { name: "Save", exact: true }).click();
+    await player.getByRole("status").filter({ hasText: said }).waitFor();
+    const { name: did, url } = (await asked()).at(-1);
+    assert.deepEqual([did, url], ["save", clip]);
+    assert.equal(await player.getByRole("button", { name: /^Copy/ }).count(), 0);
   };
