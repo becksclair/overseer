@@ -197,21 +197,12 @@ const HELPER_ENDS: Partial<Record<string, RequestState>> = {
   closed: "stopped",
 };
 
-/** A card of a helper that is over, with when it came up and since when it stands like that. */
-export type HelperCard = WorkerCard & { shownAt: string; settledAt: string };
-/** What came of the call that a card was for, as the end of a piece of work. */
-export const cardEnd = ({ state }: WorkerCard): WorkEnd["state"] => CARD_ENDS[state] ?? "failed";
-const CARD_ENDS: Partial<Record<WorkerCard["state"], WorkEnd["state"]>> = {
-  done: "done",
-  declined: "stopped",
-  // Nobody wants an answer to it any more.
-  withdrawn: "stopped",
-  over: "stopped",
-};
+/** A card that a helper put up, with since when it stands like that. */
+export type HelperCard = (WorkerCard | UnansweredCard) & { by: Work; settledAt: string };
 
 /**
- * The cards that a helper put up for these tasks and that are over, oldest first. A helper ends with
- * an answer of its own whether they were approved or not, so only they say what came of them.
+ * The cards that a helper put up for these tasks. It ends with an answer of its own whether they
+ * were approved or not, so only they say what came of them.
  */
 export function cardsOfHelper(
   database: Database,
@@ -220,13 +211,13 @@ export function cardsOfHelper(
 ): HelperCard[] {
   const runs = tableExists(database, "brain_worker_runs")
     ? database
-        .query<{ task: string | null; startedAt: string; isOver: number }, [string]>(`
-          SELECT task_id AS task, started_at AS startedAt, finished_at IS NOT NULL AS isOver
+        .query<{ task: string | null; startedAt: string }, [string]>(`
+          SELECT task_id AS task, started_at AS startedAt
           FROM brain_worker_runs WHERE agent_id = ? ORDER BY seq
         `)
         .all(id)
     : [];
-  type Noted = (WorkerCard | UnansweredCard) & Pick<HelperCard, "shownAt" | "settledAt">;
+  type Noted = { card: WorkerCard | UnansweredCard; shownAt: string; settledAt: string };
   const cards = new Map<string, Noted>();
   const events = database
     .query<{ detail: string; at: string }, [string]>(`
@@ -236,16 +227,12 @@ export function cardsOfHelper(
     .all(id);
   for (const { detail, at: settledAt } of events) {
     const card = JSON.parse(detail) as WorkerCard | UnansweredCard;
-    cards.set(card.id, { ...card, shownAt: cards.get(card.id)?.shownAt ?? settledAt, settledAt });
+    cards.set(card.id, { card, shownAt: cards.get(card.id)?.shownAt ?? settledAt, settledAt });
   }
-  return [...cards.values()].flatMap((card) => {
-    const run = runs.findLast(({ startedAt }) => startedAt <= card.shownAt);
+  return [...cards.values()].flatMap(({ card, shownAt, settledAt }) => {
+    const run = runs.findLast(({ startedAt }) => startedAt <= shownAt);
     if (run?.task != null && !tasks.includes(run.task)) return [];
-    if (card.state === "waiting" || card.state === "queued") return [];
-    // Whoever made the call is gone, and can no longer say how it went.
-    return Object.assign(card, {
-      state: card.state === "approved" && run?.isOver ? "unknown" : card.state,
-    });
+    return Object.assign(card, { by: { kind: "helper" as const, id }, settledAt });
   });
 }
 

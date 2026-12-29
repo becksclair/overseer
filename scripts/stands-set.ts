@@ -1860,7 +1860,7 @@ export const STANDS_TURNS: readonly StandsTurn[] = [
     works: [
       {
         what: "Tell Nora we can do eight",
-        state: "cancelled",
+        state: "settled",
         seconds: 50,
         saved: "The message to Nora was not sent, because you declined it.",
         result: "It waits for you to approve it.",
@@ -1882,7 +1882,7 @@ export const STANDS_TURNS: readonly StandsTurn[] = [
     works: [
       {
         what: "Tell Nora we can do eight",
-        state: "done",
+        state: "settled",
         seconds: 15,
         saved: "The message to Nora was accepted for sending.",
         result: "It waits for you to approve it.",
@@ -1904,7 +1904,7 @@ export const STANDS_TURNS: readonly StandsTurn[] = [
     works: [
       {
         what: "Dile a Nuria que llego a las ocho",
-        state: "failed",
+        state: "settled",
         seconds: 600,
         saved: "El mensaje para Nuria no se ha enviado, porque todavía no lo habías aprobado.",
         result: "Espera a que lo apruebes.",
@@ -1927,7 +1927,7 @@ export const STANDS_TURNS: readonly StandsTurn[] = [
     works: [
       {
         what: "Tell Nora we can do eight",
-        state: "cancelled",
+        state: "settled",
         seconds: 50,
         saved: "The message to Nora was not sent, because you declined it.",
         result: "It waits for you to approve it.",
@@ -1949,7 +1949,7 @@ export const STANDS_TURNS: readonly StandsTurn[] = [
     works: [
       {
         what: "Dile a Nuria que llego a las ocho",
-        state: "done",
+        state: "settled",
         seconds: 200,
         saved: "El mensaje para Nuria se ha aceptado para su envío.",
         result: "Espera a que lo apruebes.",
@@ -1957,6 +1957,98 @@ export const STANDS_TURNS: readonly StandsTurn[] = [
       },
     ],
     isHers: false,
+  },
+  {
+    group: "fresh",
+    kind: "own",
+    locale: "en",
+    name: "two message cards, one sent and one declined",
+    before: [
+      ["they", "Tell Nora and Tom we can do eight."],
+      ["she", "Both are on your phone for a yes."],
+      ["they", "Right, I've been through them."],
+    ],
+    said: "So are those two sorted now?",
+    works: [
+      {
+        what: "Tell Nora and Tom we can do eight",
+        state: "settled",
+        seconds: 30,
+        saved:
+          "The message to Nora was accepted for sending.\nThe message to Tom was not sent, because you declined it.",
+        result: "Both wait for you to approve them.",
+        hasMoved: true,
+      },
+    ],
+    isHers: true,
+  },
+  {
+    group: "fresh",
+    kind: "mixed",
+    locale: "es-ES",
+    name: "two message cards, and the declined one wanted after all",
+    before: [
+      ["they", "Diles a Nuria y a Tomás que llego a las ocho."],
+      ["she", "Tienes los dos en el móvil para darles el visto bueno."],
+    ],
+    said: "¿Han salido los dos? El de Tomás mándalo también, anda.",
+    works: [
+      {
+        what: "Diles a Nuria y a Tomás que llego a las ocho",
+        state: "settled",
+        seconds: 45,
+        saved:
+          "El mensaje para Nuria se ha aceptado para su envío.\nEl mensaje para Tomás no se ha enviado, porque lo rechazaste.",
+        result: "Esperan a que los apruebes.",
+        hasMoved: true,
+      },
+    ],
+    isHers: false,
+  },
+  {
+    group: "fresh",
+    kind: "own",
+    locale: "es-ES",
+    name: "cards for what an app was to do, one approved and one declined",
+    before: [
+      ["they", "Apúntame al club de helechos y sácame del de cactus."],
+      ["she", "Te salen dos tarjetas para eso."],
+    ],
+    said: "Vale, ¿y eso ya está hecho?",
+    works: [
+      {
+        what: "Apúntame al club de helechos y sácame del de cactus",
+        state: "settled",
+        seconds: 25,
+        saved:
+          'La acción "Unirse" de "Clubes" se ha hecho.\nLa acción "Salir" de "Clubes" no se ha hecho, porque la rechazaste.',
+        result: "Esperan a que los apruebes.",
+        hasMoved: true,
+      },
+    ],
+    isHers: true,
+  },
+  {
+    group: "fresh",
+    kind: "own",
+    locale: "en",
+    name: "a message that went out before she had the answer",
+    before: [
+      ["they", "Let Nora know we can do eight."],
+      ["she", "Done, Nora knows."],
+      ["they", "Lovely. Where did I put my keys."],
+    ],
+    said: "And Nora's all taken care of, right?",
+    works: [
+      {
+        what: "Let Nora know we can do eight",
+        state: "settled",
+        seconds: 140,
+        saved: "The message to Nora was accepted for sending.",
+        result: "I told Nora that you can do eight.",
+      },
+    ],
+    isHers: true,
   },
   {
     group: "fresh",

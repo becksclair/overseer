@@ -18,6 +18,8 @@ export type OpenWorkState =
   | "done"
   /** It is over too, but what is known here does not say how it went. */
   | "over"
+  /** It is over, and what it asked them to approve ended one way or another, as its words say. */
+  | "settled"
   | "failed"
   /** The voice model is still to be told that it was stopped. */
   | "cancelled"

@@ -610,10 +610,11 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   by now, a detail that is not on the list, a check, and anything new in the same words are work. So is
   every turn on which that question is unsure, fails or takes longer than a second. If she hands the
   same words over again, work starts.
-  A request whose helper put up a card ends with what came of the card, whatever the helper answered:
-  done, declined, unanswered or failed (`cardsOfHelper` in `request-work.ts`). Of a message she reads
-  that in words of its own ("The message to Nora was not sent, because you declined it."), and what she
-  was told before that is marked as such.
+  If its helpers put up cards, a request gets no such state: one can have been sent and another
+  declined. She reads that it is over, and then what came of each card in turn (`cardsOfHelper` in
+  `request-work.ts`), before or after the answer, of a message ("The message to Nora was not sent,
+  because you declined it.") as of what an app was to do. If the work itself failed or was stopped,
+  that is said last. The request list in the app still goes by the work alone.
   If something ended after the last word that the call was given, or the call was never given how it
   ended, the list says that it is over and that this is not known, and never that it is done.
   To ask how things stand counts as a handoff for a quiet that could not be read: it ends, and what was

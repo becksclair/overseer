@@ -10,7 +10,6 @@ import {
   type PhoneErrandState,
 } from "@overseer/protocol";
 import { ApprovedCardStore } from "./approved-cards.ts";
-import type { UnansweredCard, WorkerCard } from "./brain-subagent-store.ts";
 import { awaitCodingEnd } from "./coding-ends.ts";
 import { saveJobItem } from "./job-items.ts";
 import { followQuestions, forgetCodingEnd } from "./worker-jobs.ts";
@@ -364,36 +363,6 @@ function handedOver() {
   return { ...now, task };
 }
 
-/** A helper that has put up a card for the request, which got its answer meanwhile. */
-function cardIsUp({ sendsMessage = true } = {}) {
-  const at = handedOver();
-  const { task, help, turnOf, finish, ledger } = at;
-  const helper = help("writes", task);
-  const run = turnOf(helper, task);
-  const card = (id: string, state: (WorkerCard | UnansweredCard)["state"], more = {}) =>
-    ledger.subagents.noteOwnerCard(helper.id, SESSION, {
-      id,
-      plugin: "mail",
-      tool: sendsMessage ? "send" : "archive",
-      sendsMessage,
-      ...(sendsMessage && { to: "Nora" }),
-      at: new Date().toISOString(),
-      ...more,
-      state,
-    } as WorkerCard);
-  clock(2);
-  card("first", "waiting");
-  clock(3);
-  finish(task, "It waits for you");
-  clock(4);
-  /** The helper is through, whatever came of its cards. */
-  const files = () => {
-    at.answer(run, "I asked for it");
-    ledger.subagents.updateStatus(helper.id, "idle");
-  };
-  return { ...at, helper, card, files };
-}
-
 describe("an entry is done only if nothing that was tried for it was left undone", () => {
   test("a phone call that nobody answered, after the chat had said that it calls", () => {
     const { ledger, task, phone, finish, stateOf } = handedOver();
@@ -543,89 +512,6 @@ describe("an entry is done only if nothing that was tried for it was left undone
     ledger.database.run("ALTER TABLE brain_worker_runs DROP COLUMN undone");
     expect(stateOf(task)).toEqual(["done"]);
     expect(requests.results(requests.of(task)[0]!.id)[0]).not.toHaveProperty("undone");
-  });
-
-  test.each<[WorkerCard["state"], RequestState]>([
-    ["done", "done"],
-    ["declined", "stopped"],
-    ["unanswered", "failed"],
-    ["away", "failed"],
-    ["refused", "failed"],
-    ["not_run", "failed"],
-    ["unknown", "failed"],
-  ])("a card that is %s says so, though its helper has answered", (state, expected) => {
-    for (const sendsMessage of [true, false]) {
-      const { card, files, task, stateOf } = cardIsUp({ sendsMessage });
-      expect(stateOf(task)).toEqual(["waiting"]);
-      card("first", state);
-      files();
-      expect(stateOf(task)).toEqual([expected]);
-    }
-  });
-
-  test("a yes is not enough if whoever made the call is gone without its answer", () => {
-    const { card, files, task, stateOf } = cardIsUp();
-    card("first", "approved");
-    expect(stateOf(task)).toEqual(["working"]);
-    files();
-    expect(stateOf(task)).toEqual(["failed"]);
-  });
-
-  test("a card counts no more once another one for the same came after it", () => {
-    const { card, files, task, stateOf } = cardIsUp();
-    card("first", "unanswered");
-    clock(5);
-    // One to somebody else does not take its place.
-    card("second", "done", { to: "Tom" });
-    files();
-    expect(stateOf(task)).toEqual(["failed"]);
-    card("third", "done");
-    expect(stateOf(task)).toEqual(["done"]);
-  });
-
-  test("one that does not say who it is to can be for somebody else than the next such card", () => {
-    const { card, files, task, stateOf } = cardIsUp();
-    card("first", "unanswered", { to: undefined });
-    clock(5);
-    card("second", "done", { to: undefined });
-    files();
-    expect(stateOf(task)).toEqual(["failed"]);
-  });
-
-  test("a card that the task knew of, or that was for another request, does not say how it ended", () => {
-    const { ledger, task, help, turnOf, answer, finish, ask, stateOf } = handedOver();
-    const helper = help("writes", task);
-    const note = (id: string, state: "waiting" | "declined") =>
-      ledger.subagents.noteOwnerCard(helper.id, SESSION, {
-        id,
-        plugin: "mail",
-        tool: "send",
-        sendsMessage: true,
-        at: new Date().toISOString(),
-        state,
-      } as WorkerCard);
-    const run = turnOf(helper, task);
-    note("first", "waiting");
-    clock(2);
-    note("first", "declined");
-    answer(run, "They said no");
-    ledger.subagents.updateStatus(helper.id, "idle");
-    clock(3);
-    finish(task, "You declined it, so I left it");
-    expect(stateOf(task)).toEqual(["done"]);
-
-    const other = ask();
-    clock(4);
-    const next = turnOf(helper, other);
-    ledger.subagents.updateStatus(helper.id, "running");
-    note("second", "waiting");
-    clock(5);
-    finish(other, "It waits for you");
-    clock(6);
-    note("second", "declined");
-    answer(next, "They said no");
-    ledger.subagents.updateStatus(helper.id, "idle");
-    expect([stateOf(task), stateOf(other)]).toEqual([["done"], ["stopped"]]);
   });
 
   test("what came after it says how it ended", () => {

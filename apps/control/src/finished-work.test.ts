@@ -272,7 +272,9 @@ function writes({ ledger, taskId }: Awaited<ReturnType<typeof called>>, session 
   const results = new WorkerResultStore(database);
   const run = results.begin(subagents.get("writes")!, { taskId });
   return {
-    card: (state: (WorkerCard | UnansweredCard)["state"]) =>
+    /** What becomes of a card, a second after whatever was before it. */
+    card(state: (WorkerCard | UnansweredCard)["state"], more: Partial<WorkerCard> = {}) {
+      setSystemTime(new Date(Date.now() + 1000));
       subagents.noteOwnerCard("writes", session, {
         id: "to-nora",
         plugin: "mail",
@@ -280,8 +282,10 @@ function writes({ ledger, taskId }: Awaited<ReturnType<typeof called>>, session 
         sendsMessage: true,
         to: "Nora",
         at: new Date().toISOString(),
+        ...more,
         state,
-      } as WorkerCard),
+      } as WorkerCard);
+    },
     files() {
       results.file(run, { outcome: "answered", decision: "I asked for it" }, []);
       subagents.updateStatus("writes", "completed");
@@ -289,17 +293,106 @@ function writes({ ledger, taskId }: Awaited<ReturnType<typeof called>>, session 
   };
 }
 const SENT = "The message to Nora was accepted for sending.";
+const DECLINED = "The message to Nora was not sent, because you declined it.";
+const click = (tool: string) => ({
+  id: tool,
+  plugin: "home-assistant",
+  tool,
+  sendsMessage: false,
+  to: undefined,
+});
+type Came = [state: WorkerCard["state"], more?: Partial<WorkerCard>];
+/** With cards, how it went is what came of each of them, and no one state says that. */
+const CARDS = { ...DONE, state: "settled" } as const;
 
-test("a message that had gone out before the answer is not told beside it, one that goes out after is", () =>
+test.each<[string, Came[], string]>([
+  ["one that was sent", [["done"]], SENT],
+  ["one that they declined", [["declined"]], DECLINED],
+  [
+    "one sent and one declined",
+    [["done"], ["declined", { id: "to-tom", to: "Tom" }]],
+    `${SENT}\n${DECLINED.replace("Nora", "Tom")}`,
+  ],
+  [
+    "one declined and then one to somebody else",
+    [["declined"], ["done", { id: "to-tom", to: "Tom" }]],
+    `${DECLINED}\n${SENT.replace("Nora", "Tom")}`,
+  ],
+  [
+    "several for the same person",
+    [["done"], ["declined", { id: "again" }], ["done", { id: "once-more" }]],
+    `${SENT}\n${DECLINED}\n${SENT}`,
+  ],
+  [
+    "what an app was to do",
+    [
+      ["done", click("Join")],
+      ["declined", click("Leave")],
+    ],
+    'The "home assistant" action "Join" was carried out.\nThe "home assistant" action "Leave" was not carried out, because you declined it.',
+  ],
+])(
+  "what came of each card is told in turn, whether before the answer or after it: %s",
+  (_, cards, saved) =>
+    running(async (c) => {
+      const { card, files } = writes(c);
+      for (const [, more] of cards) card("waiting", more);
+      const [first, ...rest] = cards;
+      card(...first!);
+      if (!rest.length) files();
+      await c.answers();
+      for (const one of rest) card(...one);
+      if (rest.length) files();
+      expect(c.finished()).toEqual([{ ...CARDS, ...(rest.length && { hasMoved: true }), saved }]);
+    }),
+);
+
+test("beside what came of its cards it says if the work itself failed or was stopped", () =>
+  running(async (c) => {
+    const { card } = writes(c);
+    card("waiting");
+    card("done");
+    await c.answers();
+    const { subagents, database } = c.ledger;
+    subagents.updateStatus("writes", "failed");
+    const failed = { ...CARDS, hasMoved: true, saved: `${SENT}\nThe work on it failed.` };
+    expect(c.finished()).toEqual([failed]);
+    database.run(
+      `INSERT INTO request_events (request_id, type, ref_kind, ref_id, ref_session, turn, created_at)
+       SELECT request_id, 'stop', 'task', ?1, ?2, 'a-turn', '2099-01-01T00:00:00.000Z'
+       FROM request_events WHERE type = 'work' AND ref_id = ?1`,
+      [c.taskId, SESSION],
+    );
+    expect(c.finished()).toEqual([{ ...failed, saved: `${SENT}\nThe work on it was stopped.` }]);
+  }));
+
+test("a request that may not be named says nothing of its cards, and not that all is known", () =>
+  running(async (c) => {
+    const { card, files } = writes(c);
+    card("waiting");
+    await c.answers();
+    card("declined");
+    files();
+    c.ledger.database.run(
+      `UPDATE command_receipts SET envelope_json =
+         json_set(envelope_json, '$.requiresDesktopDispatch', json('true'))
+       WHERE command_id = (SELECT command_id FROM delegations)`,
+    );
+    expect(c.finished()).toEqual([{ state: "over", at: expect.any(Number), sources: [] }]);
+  }));
+
+test("a card that its helper put up for another request is not told with this one", () =>
   running(async (c) => {
     const { card, files } = writes(c);
     card("waiting");
     card("done");
     files();
     await c.answers();
-    expect(c.finished()).toEqual([DONE]);
-    card("done");
-    expect(c.finished()).toEqual([{ ...DONE, hasMoved: true, saved: SENT }]);
+    const { subagents, database } = c.ledger;
+    new WorkerResultStore(database).begin(subagents.get("writes")!, { taskId: "another" });
+    card("waiting", { id: "to-tom", to: "Tom" });
+    card("declined", { id: "to-tom", to: "Tom" });
+    expect(c.finished()).toEqual([{ ...CARDS, saved: SENT }]);
   }));
 
 test("of a message whose sender was gone before it had an answer, nobody knows whether it went out", () =>
@@ -311,8 +404,7 @@ test("of a message whose sender was gone before it had an answer, nobody knows w
     files();
     expect(c.finished()).toEqual([
       {
-        ...DONE,
-        state: "failed",
+        ...CARDS,
         hasMoved: true,
         saved: "Nobody knows whether the message to Nora was sent.",
       },
@@ -326,10 +418,10 @@ test("who a message was to is not said if the one who wrote it drew on what may 
     await c.answers();
     card("done");
     files();
-    expect(c.finished()).toEqual([{ ...DONE, hasMoved: true, saved: SENT }]);
+    expect(c.finished()).toEqual([{ ...CARDS, hasMoved: true, saved: SENT }]);
     recordSources(c.ledger.database, SESSION, helperSource("writes"), "kept-out");
     expect(c.finished()).toEqual([
-      { ...DONE, hasMoved: true, saved: SENT.replace(" to Nora", "") },
+      { ...CARDS, hasMoved: true, saved: SENT.replace(" to Nora", "") },
     ]);
   }));
 
@@ -340,7 +432,7 @@ test("who a message was to is also said if the request went on in another sessio
     await c.answers();
     card("done");
     files();
-    expect(c.finished()).toEqual([{ ...DONE, hasMoved: true, saved: SENT }]);
+    expect(c.finished()).toEqual([{ ...CARDS, hasMoved: true, saved: SENT }]);
   }));
 
 test("what somebody else asked for on the call is not on it", () =>

@@ -347,20 +347,20 @@ describe("once the request has its answer", () => {
   });
 });
 
-describe("on the call that asked for it, the request stands as what came of its card", () => {
+describe("on the call that asked for it, the request is settled as its card was", () => {
   type OnCall = Awaited<ReturnType<typeof onCall>>;
   const DECLINED = "The message to Nora was not sent, because you declined it.";
   const SENT = "The message to Nora was accepted for sending.";
   const stands = (c: Pick<OnCall, "runtime">) => c.runtime.finishedWork(MAC, `rtc_${MAC}`);
-  const before = { result: "It waits.", hasMoved: true };
+  const before = { state: "settled", result: "It waits.", hasMoved: true };
 
   test.each([
-    ["declined", { state: "cancelled", saved: DECLINED }],
-    ["sent", { state: "done", saved: SENT }],
-    ["expired", { state: "failed", saved: UNSENT }],
-    ["refused", { state: "failed", saved: expect.stringContaining("error") }],
-    ["lost", { state: "failed", saved: expect.stringMatching(/not known|Nobody knows/u) }],
-  ] as const)("a message that was %s", async (what, stood) => {
+    ["declined", DECLINED],
+    ["sent", SENT],
+    ["expired", UNSENT],
+    ["refused", expect.stringContaining("error")],
+    ["lost", expect.stringContaining("Nobody knows")],
+  ])("a message that was %s", async (what, saved) => {
     const c = await onCall(what === "refused" ? "Refused by the messenger" : undefined);
     expect(stands(c)).toEqual([]);
     if (what === "lost") c.work.loseAnswers();
@@ -369,13 +369,13 @@ describe("on the call that asked for it, the request stands as what came of its 
       setSystemTime(new Date(Date.now() + 1.1 * 60 * 60_000));
     } else c.desk.approve(c.card, what === "declined" ? "deny" : "approve");
     await until(() => stands(c).length === 1);
-    expect(stands(c)).toMatchObject([{ what: "Tell Nora about eight", ...stood, ...before }]);
+    expect(stands(c)).toMatchObject([{ what: "Tell Nora about eight", saved, ...before }]);
   });
 
   test.each([
-    ["deny", "cancelled", []],
-    ["approve", "done", ["click Join"]],
-  ] as const)("what an app was to do, after their %s", async (tap, state, did) => {
+    ["deny", "was not carried out, because you declined it", []],
+    ["approve", "was carried out", ["click Join"]],
+  ] as const)("what an app was to do, after their %s", async (tap, outcome, did) => {
     const c = await at();
     await c.begin();
     c.work.helpWith(async (tools) => {
@@ -393,11 +393,12 @@ describe("on the call that asked for it, the request stands as what came of its 
     expect(stands(c)).toEqual([]);
     desk.approve(card, tap);
     await until(() => stands(c).length === 1);
-    expect(stands(c)).toMatchObject([{ what: "Join the ferns club", state, ...before }]);
-    expect([stands(c)[0]!.saved, c.work.notes]).toEqual([undefined, [...did]]);
+    const saved = `The "messenger" action "click" ${outcome}.`;
+    expect(stands(c)).toMatchObject([{ what: "Join the ferns club", saved, ...before }]);
+    expect(c.work.notes).toEqual([...did]);
   });
 
-  test("another one that goes out after it is what counts, and the first is not left out", async () => {
+  test("another one that goes out after it is told after it", async () => {
     const c = await at();
     await c.begin();
     c.work.helpWith(async (tools) => {
@@ -417,7 +418,7 @@ describe("on the call that asked for it, the request stands as what came of its 
     desk.approve(card, "deny");
     desk.approve(await desk.card(card));
     await until(() => stands(c).length === 1);
-    expect(stands(c)).toMatchObject([{ state: "done", saved: `${DECLINED}\n${SENT}`, ...before }]);
+    expect(stands(c)).toMatchObject([{ saved: `${DECLINED}\n${SENT}`, ...before }]);
   });
 
   test("an answer that was written after the tap has it, and is not from before", async () => {
