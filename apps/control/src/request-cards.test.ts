@@ -254,6 +254,21 @@ describe("the card of a call", () => {
       expect(results).toMatchObject([{ by: "answer" }, onRecord(`${DECLINED}\n\n${SENT}`)]);
     });
 
+    test("but not while the message is on its way", async () => {
+      const all = await onCall();
+      const release = all.work.holdAnswers();
+      await asksForNora(all);
+      const card = await all.owner.card();
+      await until(() => all.rows()[0]?.results.length === 1);
+      all.owner.approve(card);
+      await until(() => all.work.notes.length === 1);
+      await all.type("How is it going?", [{ says: "It is on its way." }]);
+      expect(await all.shows("working")).toMatchObject({ results: [{ by: "answer" }] });
+      release();
+      const { results } = await all.shows("done");
+      expect(results).toMatchObject([{ by: "answer" }, onRecord(SENT)]);
+    });
+
     test("but not of one that was taken away as they changed the message", async () => {
       const all = await onCall();
       const texts = ["See you at eight", "See you at nine"];

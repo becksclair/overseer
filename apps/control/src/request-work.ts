@@ -197,33 +197,36 @@ const HELPER_ENDS: Partial<Record<string, RequestState>> = {
   closed: "stopped",
 };
 
-/** A card that a helper put up, with since when it stands like that. */
-export type HelperCard = (WorkerCard | UnansweredCard) & { by: Work; settledAt: string };
+/**
+ * A card that a helper put up, with since when it stands like that. `isOpen`: its helper is at work, so
+ * more can come of it, such as the answer of its app or another card for one that was withdrawn.
+ */
+export type HelperCard = (WorkerCard | UnansweredCard) & {
+  by: Work;
+  settledAt: string;
+  isOpen: boolean;
+};
 
 /**
- * What came of the cards that a helper put up for these tasks. It ends with an answer of its own
- * whether they were approved or not, so only they say so. While it is at work, one that waits for the
- * owner or for its app has come to nothing yet and is left out. So is one that was withdrawn, as the
- * helper can still put up another for it.
+ * The cards that a helper put up for these tasks. It ends with an answer of its own whether they
+ * were approved or not, so only they say what came of them.
+ *
+ * One that was withdrawn as the helper was told something else is left out once the helper puts up
+ * another to the same people for it. A card does not say what it was about, so it is only left out
+ * where that is all but certain: one line too many is better than none of what was not done.
  */
 export function cardsOfHelper(
   database: Database,
   id: string,
   tasks: readonly string[],
 ): HelperCard[] {
-  type Noted = { card: WorkerCard | UnansweredCard; shownAt: string; settledAt: string };
-  const cards = new Map<string, Noted>();
   const events = database
-    .query<{ detail: string; at: string }, [string]>(`
-      SELECT detail_json AS detail, created_at AS at FROM brain_subagent_events
-      WHERE agent_id = ? AND event_type = 'owner_card' ORDER BY seq
+    .query<{ type: "owner_card" | "input"; detail: string; at: string }, [string]>(`
+      SELECT event_type AS type, detail_json AS detail, created_at AS at FROM brain_subagent_events
+      WHERE agent_id = ? AND event_type IN ('owner_card', 'input') ORDER BY seq
     `)
     .all(id);
-  for (const { detail, at: settledAt } of events) {
-    const card = JSON.parse(detail) as WorkerCard | UnansweredCard;
-    cards.set(card.id, { card, shownAt: cards.get(card.id)?.shownAt ?? settledAt, settledAt });
-  }
-  if (!cards.size) return [];
+  if (!events.some(({ type }) => type === "owner_card")) return [];
 
   const runs = tableExists(database, "brain_worker_runs")
     ? database
@@ -233,16 +236,45 @@ export function cardsOfHelper(
         `)
         .all(id)
     : [];
+  type Noted = { card: WorkerCard | UnansweredCard; shownAt: string; settledAt: string };
+  const cards = new Map<string, Noted>();
+  /** Withdrawn since the helper was last told something, and those that it was then told to change. */
+  let withdrawn: Noted[] = [];
+  let changed: Noted[] = [];
+  for (const { type, detail, at: settledAt } of events) {
+    if (type === "input") {
+      const { interrupt } = JSON.parse(detail) as { interrupt?: boolean };
+      // Told again before it had put up another, it still has the earlier ones to change.
+      if (!interrupt) changed = [];
+      else if (withdrawn.length > 0) changed = withdrawn;
+      withdrawn = [];
+      continue;
+    }
+    const card = JSON.parse(detail) as WorkerCard | UnansweredCard;
+    const { plugin, tool, to } = card;
+    const shownAt = cards.get(card.id)?.shownAt ?? settledAt;
+    const run = runs.findLast(({ startedAt }) => startedAt <= shownAt);
+    if (run?.task != null && !tasks.includes(run.task)) continue;
+    if (!cards.has(card.id) && to !== undefined) {
+      const former = changed.findIndex(
+        (one) => one.card.plugin === plugin && one.card.tool === tool && one.card.to === to,
+      );
+      if (former >= 0) cards.delete(changed.splice(former, 1)[0]!.card.id);
+    }
+    const noted = { card, shownAt, settledAt };
+    cards.set(card.id, noted);
+    if (card.state === "withdrawn") withdrawn.push(noted);
+  }
+
   const { state } = readHelper(database, id, { tasks }) ?? {};
   const isAtWork = state !== undefined && isOpenRequest(state);
-  const isOpen = (card: WorkerCard | UnansweredCard) =>
-    isAtWork && (isUnanswered(card) || card.state === "approved" || card.state === "withdrawn");
-  return [...cards.values()].flatMap(({ card, shownAt, settledAt }) => {
-    const run = runs.findLast(({ startedAt }) => startedAt <= shownAt);
-    if (run?.task != null && !tasks.includes(run.task)) return [];
-    if (isOpen(card)) return [];
-    return Object.assign(card, { by: { kind: "helper" as const, id }, settledAt });
-  });
+  return [...cards.values()].map(({ card, settledAt }) =>
+    Object.assign(card, {
+      by: { kind: "helper" as const, id },
+      settledAt,
+      isOpen: isAtWork && (isUnanswered(card) || ["approved", "withdrawn"].includes(card.state)),
+    }),
+  );
 }
 
 type CodingRow = {

@@ -740,10 +740,21 @@ test("what came of a card is what the row begins with, and it is not called a fi
   const folded = ferryCard({ isTold: true, words: undefined, results });
   expect(folded).toContain(text);
   expect(folded).not.toContain("answer ferry");
-  const open = ferryCard({ isTold: false, results });
-  expect(open).toContain(`<p>${text}</p>`);
+});
+
+test.each(["before", "after"])("what came of a card stands open %s the answer as well", (when) => {
+  const text = "The message to Nora was not sent, because you declined it.";
+  const record = { ...foundBy(text), isRecord: true as const };
+  const results = when === "before" ? [record, answerOf("ferry")] : [answerOf("ferry"), record];
+  const found = foundBy("Nora is at home.");
+  const [open, folded] = ferryCard({ isTold: false, results: [found, ...results] }).split(
+    "<details",
+  );
+  for (const one of [text, "answer ferry"]) expect(open).toContain(`<p>${one}</p>`);
   expect(open).toContain("On record · ");
   expect(open).not.toContain("Found by a helper");
+  expect(folded).toContain("Earlier (1)");
+  expect(folded).toContain("Nora is at home.");
 });
 
 test("an answer that was never told is not among the earlier ones", () => {

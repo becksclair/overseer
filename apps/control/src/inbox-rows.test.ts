@@ -479,6 +479,9 @@ describe("the inbox", () => {
           ...card,
         } as Card);
       cards.forEach(note);
+      /** Tells the helper something, for which it leaves what it was at. */
+      const tells = (interrupt = true) =>
+        ledger.subagents.appendEvent(helper.id, sessionId, "input", { interrupt });
       const files = () => {
         file(run);
         ledger.subagents.updateStatus(helper.id, "completed");
@@ -486,7 +489,9 @@ describe("the inbox", () => {
       save(task, "17", answer, { sessionId });
       return {
         ...made,
+        task,
         note,
+        tells,
         files,
         summary: (mayShow?: boolean) => made.shown(mayShow)[0]!.summary,
       };
@@ -534,20 +539,75 @@ describe("the inbox", () => {
       expect(both.summary()).toBe([NOW, SENT, DECLINED, NOON, SAID].join("\n\n"));
     });
 
-    test("and nothing of one that was withdrawn for another", () => {
+    describe("and of one that was withdrawn", () => {
+      const NOT_SENT = EXPIRED.replace("Tom", "Nora");
       const withdrawn = { state: "withdrawn", to: "Nora" } as const;
-      const one = asked([withdrawn]);
-      // Its helper has the change, and has not put up the other one.
-      expect(one.summary()).toBe(SAID);
-      one.note({ to: "Nora" }, 1);
-      expect(one.summary()).toBe(SAID);
-      one.note(sent, 1);
-      expect(one.summary()).toBe(SAID);
-      one.files();
-      expect(one.summary()).toBe(SAID);
-      const other = asked([{ ...withdrawn, to: "Tom" }, sent]);
-      other.files();
-      expect(other.summary()).toBe([NOW, EXPIRED, SENT, NOON, SAID].join("\n\n"));
+
+      test("nothing once its helper was told to change it and put up another", () => {
+        const { note, tells, files, summary } = asked([withdrawn]);
+        // The change is with the helper, which has not put up the other one.
+        expect(summary()).toBe(SAID);
+        tells();
+        expect(summary()).toBe(SAID);
+        // Told again before that, as they had one more thing to say.
+        tells();
+        note({ to: "Nora" }, 1);
+        expect(summary()).toBe(SAID);
+        note(sent, 1);
+        files();
+        expect(summary()).toBe(SAID);
+      });
+
+      test("that it was not sent if nothing says that another one is for it", () => {
+        const act = { ...leaves, state: "withdrawn" } as const;
+        const NOT_DONE =
+          'The "Home" action "Leave" was not carried out, because you had not approved it yet.';
+        for (const [first, change, next, lines] of [
+          // The helper went on by itself, so the next one is one more message.
+          [[withdrawn], undefined, [sent], [NOT_SENT, SENT]],
+          // It was told something once it was done with that.
+          [[withdrawn], false, [sent], [NOT_SENT, SENT]],
+          [[{ ...withdrawn, to: "Tom" }], true, [sent], [EXPIRED, SENT]],
+          // Two actions of an app can be about two things.
+          [
+            [act],
+            true,
+            [{ ...leaves, state: "done" }],
+            [NOT_DONE, 'The "Home" action "Leave" was carried out.'],
+          ],
+          // One stands for one.
+          [[withdrawn, withdrawn], true, [sent], [NOT_SENT, SENT]],
+        ] as const) {
+          const { note, tells, files, summary } = asked(first);
+          if (change !== undefined) tells(change);
+          next.forEach((card, index) => note(card, first.length + index));
+          files();
+          expect(summary()).toBe([NOW, ...lines, NOON, SAID].join("\n\n"));
+        }
+      });
+    });
+
+    test("and that nobody knows of one that was on its way as they stopped the request", () => {
+      const { ledger, database, note, summary, task } = asked([{ to: "Nora" }]);
+      note({ state: "approved", to: "Nora" });
+      expect(summary()).toBe(SAID);
+      noteReceipt(database, ledger.requests.of(task)[0]!.id, "stop", { to: task, turn: "said" });
+      expect(summary()).toBe(
+        [NOW, "Nobody knows whether the message to Nora was sent.", NOON, SAID].join("\n\n"),
+      );
+    });
+
+    test("above a text that has no room beside it, which then says that it is cut", () => {
+      const guests = Array.from({ length: 90 }, (_, index) => `Guest ${index}`);
+      const { files, summary } = asked(
+        guests.map((to) => ({ state: "declined", to })),
+        "a word ".repeat(JOB_TEXT_MAX / 7),
+      );
+      files();
+      const lines = guests.map((to) => DECLINED.replace("Tom", to));
+      expect(summary()).toStartWith([NOW, ...lines, NOON, "a word a word"].join("\n\n"));
+      expect(summary()).toEndWith("The rest is in the conversation.");
+      expect(summary()).toHaveLength(PHONE_INBOX_SUMMARY_MAX);
     });
 
     test("and nothing of one that is not over", () => {

@@ -8,9 +8,9 @@ import {
   type VoiceLocale,
 } from "@overseer/protocol";
 import { cardLanguage } from "./card-reasons.ts";
-import { isAside, isPageAmong, LOCK_SCREEN } from "./job-items.ts";
+import { beginningOf, isAside, isPageAmong, LOCK_SCREEN } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
-import { asItIsNow, cameOfCard, notReplaced } from "./made-now.ts";
+import { asItIsNow, cameOfCard, settledCards } from "./made-now.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { AppNames, MadeNow } from "./requests.ts";
 import type { RequestState } from "./request-work.ts";
@@ -160,15 +160,15 @@ export class InboxRows {
     // What was written about it can say how it was before, so that comes below and with its time. So
     // does what stands below a question, which can be newer or older.
     const made = isShown ? ledger.requests.made(id) : [];
-    const cards = isShown ? notReplaced(ledger.requests.cards([id])) : [];
+    const cards = isShown ? settledCards(ledger.requests.cards([id]), state) : [];
     // That all of it went out is what the answers say. Whatever else came of a card, they may not.
     const came = cards.every(({ state: end }) => end === "done")
       ? []
       : cards.map((card) => cameOfCard(card, { locale, appName }));
     const known = new Set(lead.summary.split("\n"));
     const outcomes = came.every((line) => known.has(line)) ? [] : came;
-    const withState = (isWhole: boolean) => {
-      const now = made
+    const withState = (left: readonly MadeNow[], isWhole: boolean) => {
+      const now = left
         .map((one) => ({
           one,
           text: asItIsNow(one, { ledger, locale, zone, appName }, isWhole),
@@ -181,9 +181,15 @@ export class InboxRows {
       const parts = [...heading, ...lines, dated(lead, said)];
       return { text: parts.filter(Boolean).join("\n\n"), said };
     };
-    const top = [withState(true), withState(false)].find(({ text }) => fits(text));
-    const said = top?.said ?? new Set();
-    let summary = top?.text ?? lead.summary;
+    const short = withState([], false);
+    const top = [withState(made, true), withState(made, false), short].find(({ text }) =>
+      fits(text),
+    );
+    const { said } = top ?? short;
+    // Only the row says what came of a card. The rest of what was written is in the conversation.
+    const cut = () =>
+      outcomes.length > 0 ? beginningOf(short.text, PHONE_INBOX_SUMMARY_MAX) : lead.summary;
+    let summary = top?.text ?? cut();
 
     // One that does not fit any more keeps a row of its own.
     const shown = [lead];

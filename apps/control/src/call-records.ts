@@ -11,7 +11,7 @@ import type { HeardState, LookKind } from "@overseer/provider-openai";
 import { readCleared } from "./call-limits.ts";
 import { isEligibleEpisodeText, migrateCallEpisodeStore } from "./call-episodes.ts";
 import type { UnsettledCall } from "./conversation-snapshot.ts";
-import { cameOfCard, notReplaced } from "./made-now.ts";
+import { cameOfCard, settledCards } from "./made-now.ts";
 import { tableExists } from "./main-conversation.ts";
 import { questionOf } from "./request-work.ts";
 import { type AppNames, type Live, type MadeNow, RequestStore, shownApp } from "./requests.ts";
@@ -653,7 +653,7 @@ export class CallRecords {
           },
         ];
       });
-    const cards = notReplaced(this.#requests.cards([id]));
+    const cards = settledCards(this.#requests.cards([id]), state);
     if (cards.length > 0) {
       const locale = this.language?.(sessionId);
       results.push({
