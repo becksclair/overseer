@@ -657,14 +657,16 @@ describe("what an Italian venue said", () => {
   });
 });
 
+const errandRules = (action: "information" | "transaction", maxBudgetEur?: number) =>
+  italianConstraints(false, {
+    mandate: { action },
+    ...(maxBudgetEur && { policy: { maxBudgetEur } }),
+  }).join("\n");
+
 test("ordinary charges are accepted only where the owner set no limits", () => {
-  const rules = (policy?: { maxBudgetEur: number }) =>
-    italianConstraints(false, { mandate: { action: "transaction" }, policy }).join("\n");
-  expect(rules()).toContain("coperto");
-  expect(rules({ maxBudgetEur: 30 })).not.toContain("coperto");
-  expect(rules({ maxBudgetEur: 30 })).toContain("Prima di accettare un prezzo, un supplemento");
+  expect(errandRules("transaction")).toContain("coperto");
+  expect(errandRules("transaction", 30)).not.toContain("coperto");
+  expect(errandRules("transaction", 30)).toContain("Prima di accettare un prezzo, un supplemento");
   // An enquiry accepts nothing.
-  expect(
-    italianConstraints(false, { mandate: { action: "information" } }).join("\n"),
-  ).not.toContain("coperto");
+  expect(errandRules("information")).not.toContain("coperto");
 });
