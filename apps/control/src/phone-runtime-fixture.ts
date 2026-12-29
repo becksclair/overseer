@@ -255,6 +255,7 @@ export async function openCall(
     callDirection?: "inbound" | "outbound";
     outboundBrief?: string;
     desktopAttemptId?: string;
+    voiceCallId?: string;
   },
   clientId?: string,
 ): Promise<void> {

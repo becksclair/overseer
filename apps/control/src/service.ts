@@ -3025,11 +3025,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
     );
   /** What their phone last measured also answers for a device that cannot tell. */
   async function locate(asker: ScreenAsker): Promise<PhoneResult> {
-    // An app on a call can tell where it is even if it can open nothing.
+    // An assistant call on the phone tells where it is even if it can open nothing. A call on the
+    // watch or the iPad shares its locality only, and never answers this.
     const onCall = asker.onLine
       ? undefined
       : targetFor(ledger.actionSession(asker.sessionId), false)?.socket;
-    const own = askedOn(asker) ?? (onCall?.data.callLocality ? onCall : undefined);
+    const tellsWhere = onCall?.data.callLocality && onCall.data.callDevice?.kind === "phone";
+    const own = askedOn(asker) ?? (tellsWhere ? onCall : undefined);
     const measured = own && (await sendAction(own, { kind: "location" }));
     if (measured?.status === "location" || (measured && !asker.reachesPhone)) return measured;
     const point = asker.reachesPhone && (await options.phoneReadings?.currentLocation());

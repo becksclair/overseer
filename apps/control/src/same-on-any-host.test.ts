@@ -4,6 +4,7 @@
  * and each surface is asked something, so these are the tools that the model really got.
  */
 import { expect, test } from "bun:test";
+import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -163,6 +164,7 @@ async function onSurface<Tried>(
     persona,
     answer,
     canAct = true,
+    callOn,
   }: {
     app: "phone" | "computer";
     isHost?: boolean;
@@ -170,6 +172,8 @@ async function onSurface<Tried>(
     answer?: Answer;
     /** Whether the app that asks can open links and maps, which an old one cannot. */
     canAct?: boolean;
+    /** A call of its own on this device, which shares where it is and opens nothing. */
+    callOn?: "phone" | "watch" | "ipad";
   },
   attempt: (work: Work, screens: Screen[]) => Promise<Tried>,
 ) {
@@ -200,9 +204,11 @@ async function onSurface<Tried>(
       app === "phone" ? (["android", "pocket"] as const) : ["desktop" as const];
     work.ledger.startSessionConnection("owner", "openai", source, settings, deviceId);
   }
+  const voiceCallId = callOn && crypto.randomUUID();
+  const callFrame = { voiceCallId, callLocality: 1, callDevice: { kind: callOn, name: "Device" } };
   const connectApp = async () => {
     const owner = await (app === "phone"
-      ? work.owner("owner", "pocket", canAct ? PHONE : CARDS)
+      ? work.owner("owner", "pocket", callOn ? callFrame : canAct ? PHONE : CARDS)
       : work.owner("owner", undefined, canAct ? COMPUTER : CARDS));
     answersActions(owner, "owner", answer);
     return owner;
@@ -227,7 +233,8 @@ async function onSurface<Tried>(
   const { runtime, ledger } = work;
   const { epoch } = owner.socket;
   const clientId = app === "phone" ? "android:pocket" : undefined;
-  await openCall(runtime, "owner", epoch, { sessionChannel: "standard" }, clientId);
+  const channel = { sessionChannel: "standard", voiceCallId } as const;
+  await openCall(runtime, "owner", epoch, channel, clientId);
   const providerSessionId = "rtc_owner";
   const turn = { providerSessionId, role: "user" as const, startMs: 1000 };
   const instruction = "Look into it.";
@@ -617,6 +624,31 @@ test("an app is found, started and cancelled on the same phone", async () => {
     await use(work, "cancel_after_call_playback", {});
     expect(askedOf(phone!)).toEqual(["find_intents", "run_intent", "cancel_after_call_playback"]);
     expect(askedOf(tablet)).toEqual([]);
+  });
+});
+
+test.each([
+  ["watch", false],
+  ["ipad", false],
+  ["phone", true],
+] as const)("no time is lost on asking a call on the %s where it is", async (callOn, tells) => {
+  const inVain = Promise.withResolvers<string>();
+  const answer: Answer = (kind) => {
+    if (kind !== "location" || tells) return;
+    inVain.resolve("It was asked, and never answers.");
+    return "nothing";
+  };
+  await onSurface("call", { app: "phone", callOn, answer }, async (work, [device]) => {
+    using _ = stoppedClock();
+    for (const [name, args] of [
+      ["find_nearby_place", { query: "Pharmacy" }],
+      ["nearby_places", { category: "amenity:pharmacy" }],
+    ] as const) {
+      const found = await Promise.race([use(work, name, args), inVain.promise]);
+      expect(JSON.stringify(found)).toContain("Blue Pharmacy");
+    }
+    const asked = askedOf(device!).filter((kind) => kind === "location");
+    expect(asked).toHaveLength(tells ? 2 : 0);
   });
 });
 
