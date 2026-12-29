@@ -801,7 +801,11 @@ describe("words that are taken for talk while work waits for an answer", () => {
     expect(matched).toEqual([{ questions: [asks], said: words }]);
   });
 
-  test("come with when they were said, however long they are matched", async () => {
+  test.each([
+    ["nothing", undefined],
+    ["a space", " "],
+    ["other words", "Thanks."],
+  ])("come with when they were said, if %s is heard while they are matched", async (_, later) => {
     const first = Promise.withResolvers<void>();
     const c = await call(TALK, {
       asked: NO,
@@ -811,19 +815,18 @@ describe("words that are taken for talk while work waits for an answer", () => {
         return { answered: [0] };
       },
     });
+    const heardAt = Date.now();
     c.says(words);
     c.sheHandsOver();
-    await Bun.sleep(1_000);
-    c.says("No, the light one.");
-    c.sheHandsOver();
+    // Long enough for the clock of the call to be off by more than the words took.
+    await Bun.sleep(20_000);
+    if (later) c.says(later);
     await Bun.sleep(5_000);
     first.resolve();
     await Bun.sleep(5_000);
     expect(c.errors).toEqual([]);
-    const at = (instruction: string) => c.calls.find((one) => one.instruction === instruction)!;
-    const [older, newer] = [at(words), at("No, the light one.")];
-    expect(newer.beganAt! - older.beganAt!).toBe(newer.said![0]!.startMs - older.said![0]!.startMs);
-    expect(newer.beganAt).toBeGreaterThan(older.beganAt!);
+    // Their transcript came as they ended, half a second after they began.
+    expect(c.calls.find(({ instruction }) => instruction === words)?.beganAt).toBe(heardAt - 500);
   });
 
   test("still name the question if it is settled while they are matched", async () => {

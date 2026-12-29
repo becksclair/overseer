@@ -1059,6 +1059,8 @@ type DialogueTurn = {
   placeLeft?: TurnPlace;
   /** Where the owner said it, also once the call goes on over another connection. */
   saidAt?: TurnPlace;
+  /** When they said its first words, in wall-clock time, as worked out when those came. */
+  beganAt?: number | undefined;
   /** What waiting work asked the owner as this was judged. */
   questions?: { id: string; request: string; question: string }[];
   /** What it answers of that, as far as it is known. */
@@ -1410,6 +1412,8 @@ type OpenTurn = {
   endMs: number;
   /** Wall-clock timestamp when this open turn first received a delta. */
   startedAt: number;
+  /** When the owner said its first words, in wall-clock time. */
+  beganAt?: number | undefined;
   timer?: Timer;
   /** When the last transcribed words arrived. */
   heardAt?: number;
@@ -5124,6 +5128,9 @@ export class OpenAiLiveGateway {
         startMs: Number(event.start_ms) || turn.endMs,
         until: call.outputPlayoutUntil ?? 0,
       });
+    // Kept from here on, since every later transcript moves the clock of the call.
+    if (role === "user" && event.delta.trim())
+      turn.beganAt ??= this.wallClock(call, Number(event.start_ms) || turn.startMs);
     turn.text += event.delta;
     turn.heardAt = Date.now();
     turn.endMs = Number(event.end_ms) || turn.endMs;
@@ -6319,9 +6326,14 @@ export class OpenAiLiveGateway {
     return saidAt >= answer.outcomeKnownAt!;
   }
 
-  /** In wall-clock time. */
-  private beganAt({ inputClockOrigin }: ActiveCall, { startMs }: DialogueTurn) {
+  /** The wall-clock time of a place in the call, as far as it is known now. */
+  private wallClock({ inputClockOrigin }: ActiveCall, startMs: number | undefined) {
     if (startMs !== undefined && inputClockOrigin !== undefined) return inputClockOrigin + startMs;
+  }
+
+  /** In wall-clock time. */
+  private beganAt(call: ActiveCall, { beganAt, startMs }: DialogueTurn) {
+    return beganAt ?? this.wallClock(call, startMs);
   }
 
   private timesOf(call: ActiveCall, turn: DialogueTurn): Pick<LiveTurn, "beganAt" | "heardFrom"> {
@@ -6510,6 +6522,7 @@ export class OpenAiLiveGateway {
       endMs: turn.endMs,
       ...(role === "user" && {
         saidAt: { providerSessionId: call.providerSessionId, role, startMs: turn.startMs },
+        beganAt: turn.beganAt,
       }),
       startedAt: turn.startedAt,
       finishedAt: Date.now(),
