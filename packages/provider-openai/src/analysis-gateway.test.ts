@@ -2775,6 +2775,28 @@ test("what she still has to say goes over to a new connection, and is said once"
   gateway.closeAll();
 });
 
+test("a fact that only holds as a whole is refused rather than cut", async () => {
+  const { sockets, gateway, connect } = swappingCall();
+  await connect();
+  await Bun.sleep(10);
+  const note = (key: string, brief: string) =>
+    gateway.noteWatch({
+      voiceSessionId: "sess-say",
+      providerSessionId: "live_1",
+      key,
+      brief,
+      bare: true,
+      onlyWhole: true,
+    });
+  const price = "The room is 120 euro. ";
+  expect(note("long", `${price.repeat(80)}No, it is 140.`)).toBeFalse();
+  expect(note("short", `${price}No, it is 140.`)).toBeTrue();
+  const sent = () => sockets[0]!.sent.filter(({ content }) => String(content).includes("120 euro"));
+  await until(() => sent().length > 0);
+  expect(sent().map(({ content }) => content)).toEqual([`${price}No, it is 140.`]);
+  gateway.closeAll();
+});
+
 test("whoever noted a fact hears if it is forgotten before she was sent it", async () => {
   const { sockets, gateway, connect, goToAnalysis } = swappingCall();
   await connect();

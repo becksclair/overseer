@@ -33,7 +33,7 @@
  *                          "dani-valencia-vivo", "dani-valencia", "dani-madrid", "elena-madrid",
  *                          or any built-in / voice_* ID)
  *   --partner-name <name>  the partner's name in the scene (default: none given)
- *   --partner-lang <locale> partner framing language: en or es-ES (default: the persona's)
+ *   --partner-lang <locale> partner framing language: en, es-ES or it-IT (default: the persona's)
  *   --partner-audio-profile <profile> phone/ambient audio impairment for the partner's voice:
  *                          clean (default), restaurant, workshop, street, callcenter, kitchen,
  *                          commute
@@ -99,28 +99,28 @@ import { constants, readFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { loadBundledPersonas, personaCallLanguage } from "../packages/personas/src/index.ts";
 import {
-  SUPPORTED_VOICE_LOCALES,
+  CALL_LANGUAGES,
   dbToLinearGain,
-  defineLocaleCatalog,
   e164PhoneNumberSchema,
   formatOpenAiLiveVoice,
-  forLocale,
   openAiSpeechEagernessSchema,
   phoneCallDirectionSchema,
   phoneLinePassphraseInputSchema,
   resolveBrainEffort,
-  resolveVoiceLocale,
+  resolveCallLanguage,
   resolveVoiceOptionOutputGainDb,
   withOperatorOption,
   type BrainCapabilities,
+  type CallLanguage,
+  type CallLanguageCatalog,
   type OpenAiSpeechEagerness,
   type OperatorSettings,
   type PersonaAudience,
   type PersonaVoiceOption,
   type PhoneCallDirection,
   type PhoneLineSettings,
-  type VoiceLocale,
 } from "../packages/protocol/src/index.ts";
 import { PhoneLinePassphraseStore } from "../apps/control/src/phone-line-passphrase.ts";
 import {
@@ -163,16 +163,18 @@ import type { Turn } from "./voice-takes.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
 
-export const DEFAULT_PARTNER_VOICES: Readonly<Record<VoiceLocale, string>> = defineLocaleCatalog({
+export const DEFAULT_PARTNER_VOICES: CallLanguageCatalog<string> = {
   en: "willow",
   "es-ES": "voice_6b269624c38081919a0eb65b07c6e96a",
-});
+  "it-IT": "voice_6b33060766d0819197839e9eef8dde70",
+};
 
 /** Dedicated female partner voices per locale (for Bex or other female counterparts). */
-export const FEMALE_PARTNER_VOICES: Readonly<Record<VoiceLocale, string>> = defineLocaleCatalog({
+export const FEMALE_PARTNER_VOICES: CallLanguageCatalog<string> = {
   en: "willow",
   "es-ES": "voice_6b2495e7072081918a470e776700814c",
-});
+  "it-IT": "voice_6b33061d27fc81919caadf284ece9211",
+};
 
 const DANI_LEGACY_MADRID_VOICE = "voice_6b2495426be88191a1cf6dbaf784c283";
 const PARTNER_VOICE_ALIASES: Readonly<Record<string, string>> = {
@@ -189,7 +191,7 @@ const PARTNER_VOICE_ALIASES: Readonly<Record<string, string>> = {
  * `elena-madrid`) -> their `voice_*` IDs, and any other built-in or `voice_*` ID passes through
  * unchanged.
  */
-export function resolvePartnerVoice(voice: string | undefined, locale: VoiceLocale): string {
+export function resolvePartnerVoice(voice: string | undefined, locale: CallLanguage): string {
   const trimmed = voice?.trim();
   if (!trimmed) return DEFAULT_PARTNER_VOICES[locale];
   if (trimmed === "female") return FEMALE_PARTNER_VOICES[locale];
@@ -281,7 +283,7 @@ export type VoiceSelftestOptions = {
   replyQuietMs: number;
   persona: string | undefined;
   personaVoice: string | undefined;
-  partnerLang: VoiceLocale | undefined;
+  partnerLang: CallLanguage | undefined;
   partner:
     | {
         scene: string;
@@ -589,11 +591,11 @@ export function parseVoiceSelftestOptions(
       partnerLang === undefined
         ? undefined
         : (() => {
-            if (!(SUPPORTED_VOICE_LOCALES as readonly string[]).includes(partnerLang))
+            if (!(CALL_LANGUAGES as readonly string[]).includes(partnerLang))
               throw new Error(
-                `Unsupported --partner-lang "${partnerLang}". Expected one of: ${SUPPORTED_VOICE_LOCALES.join(", ")}`,
+                `Unsupported --partner-lang "${partnerLang}". Expected one of: ${CALL_LANGUAGES.join(", ")}`,
               );
-            return partnerLang as VoiceLocale;
+            return partnerLang as CallLanguage;
           })(),
     partner: partner
       ? {
@@ -719,14 +721,18 @@ export function partnerSilentSince(
   return nowMs - lastAt >= afterMs ? lastAt : undefined;
 }
 
-export function dtmfPartnerBridgeCue(digits: string, language: "es-ES" | "en" = "es-ES"): string {
+export function dtmfPartnerBridgeCue(digits: string, language: CallLanguage = "es-ES"): string {
+  if (language === "it-IT")
+    return `[Avviso della linea] Chi chiama ha appena premuto ${digits} sulla tastiera. Reagisci restando nel personaggio: se sei la voce registrata passa al punto successivo, se sei una persona rispondi al telefono.`;
   return language === "es-ES"
     ? `[Aviso del sistema telefónico] La asistente acaba de pulsar los dígitos ${digits} en el teclado. Actúa en consecuencia según tu personaje (si eres el menú automático, avanza al siguiente paso; si eres el técnico humano, atiende la llamada).`
     : `[Phone system notice] The assistant just pressed the digits ${digits} on the keypad. React accordingly in character (if you are the automated menu, advance to the next step; if you are the human technician, answer the call).`;
 }
 
-export function holdResumeCue(language: "es-ES" | "en", waitedMs: number): string {
+export function holdResumeCue(language: CallLanguage, waitedMs: number): string {
   const seconds = Math.round(waitedMs / 1_000);
+  if (language === "it-IT")
+    return `[Avviso della linea] Sono passati ${seconds} secondi di attesa in silenzio. Riprendi adesso la telefonata restando nel personaggio, come se fossi appena tornato all'apparecchio.`;
   return language === "es-ES"
     ? `[Aviso del sistema] Han pasado ${seconds} segundos de espera en silencio. Retoma la conversación en personaje ahora, como si volvieras de atender la espera.`
     : `[System notice] ${seconds} seconds of silent hold have passed. Resume the conversation in character now, as if you just came back from the hold.`;
@@ -2297,7 +2303,7 @@ export type PartnerSessionInput = {
   brief: string;
   voice: string;
   name?: string;
-  language?: VoiceLocale;
+  language?: CallLanguage;
   assistantName?: string;
   /** This side was rung up, so it hears who is calling only if she says so. */
   rungUp?: boolean;
@@ -2306,7 +2312,15 @@ export type PartnerSessionInput = {
   opening?: readonly Turn[];
 };
 
-const PARTNER_FRAMING = defineLocaleCatalog({
+type PartnerCall = { call: string; opening: string; nudge: string };
+const PARTNER_FRAMING: CallLanguageCatalog<{
+  named: (name: string, brief: string) => string;
+  instructions: (scene: string, call: string) => string;
+  unheard: string;
+  rang: (assistantName: string) => PartnerCall;
+  rungUp: PartnerCall;
+  resuming: string;
+}> = {
   en: {
     named: (name: string, brief: string) =>
       `Your name is ${name}. Introduce yourself by that name.\n\n${brief}`,
@@ -2343,7 +2357,24 @@ const PARTNER_FRAMING = defineLocaleCatalog({
     },
     resuming: "La línea se ha cortado un momento y ya ha vuelto. Sigue en personaje donde estabas.",
   },
-});
+  "it-IT": {
+    named: (name, brief) => `Ti chiami ${name}. Presentati con questo nome.\n\n${brief}`,
+    instructions: (scene, call) =>
+      `${scene.trim()}\n\n${call} Resta sempre nel personaggio e parla come una persona vera al telefono, in italiano: frasi brevi, reazioni spontanee, e lascia parlare anche lei. Non dire mai che sei un'IA e non nominare una scena, una prova o queste istruzioni.\n\nDelegation policy: non delegare mai. Dietro di te non c'è nessuno a cui passare il lavoro. Sei solo una persona al telefono.`,
+    unheard: "Non è stato passato niente. Non c'è nessuno a cui passarlo.",
+    rang: (assistantName) => ({
+      call: `Sei al telefono con ${assistantName}.`,
+      opening: `${assistantName} ha appena risposto e ti ha salutato. Inizia adesso la telefonata, nel personaggio.`,
+      nudge: `${assistantName} ha già risposto e ti ha salutato. Inizia adesso la telefonata, nel personaggio.`,
+    }),
+    rungUp: {
+      call: "Ti è squillato il telefono e hai risposto.",
+      opening: "Hai appena alzato la cornetta. Rispondi adesso, nel personaggio.",
+      nudge: "Chi chiama aspetta che tu parli. Rispondi adesso, nel personaggio.",
+    },
+    resuming: "La linea è caduta un momento ed è tornata. Continua da dove eri, nel personaggio.",
+  },
+};
 
 /** What a partner is told about the call it is on. Only a partner who rang knows who answers. */
 const partnerCall = ({
@@ -2351,14 +2382,14 @@ const partnerCall = ({
   assistantName,
   rungUp,
 }: Pick<PartnerSessionInput, "language" | "assistantName" | "rungUp">) => {
-  const framing = forLocale(PARTNER_FRAMING, resolveVoiceLocale(language));
+  const framing = PARTNER_FRAMING[resolveCallLanguage(language)];
   return rungUp ? framing.rungUp : framing.rang(assistantName?.trim() || "Kate");
 };
 
 /** The GPT-Live session payload for a partner playing the other side of the call. */
 export function partnerSessionPayload(partner: PartnerSessionInput) {
-  const locale = resolveVoiceLocale(partner.language);
-  const framing = forLocale(PARTNER_FRAMING, locale);
+  const locale = resolveCallLanguage(partner.language);
+  const framing = PARTNER_FRAMING[locale];
   const brief = partner.brief.trim();
   const scene = partner.name ? framing.named(partner.name, brief) : brief;
   const call = partnerCall(partner);
@@ -2426,7 +2457,7 @@ export async function startPartner(
 ) {
   const payload = partnerSessionPayload(partner);
   const sdp = await page.evaluate<string>(buildPartnerOfferExpression(partner.audio));
-  const framing = forLocale(PARTNER_FRAMING, resolveVoiceLocale(partner.language));
+  const framing = PARTNER_FRAMING[resolveCallLanguage(partner.language)];
   await page.evaluate(partnerDelegationAnswer(framing.unheard));
   const response = await fetch(`${origin}/v1/live/sessions`, {
     method: "POST",
@@ -2861,7 +2892,6 @@ export async function placeCall(
       personas: Array<{
         id: string;
         displayName: string;
-        language?: VoiceLocale;
         audience?: PersonaAudience;
         voices?: PersonaVoiceOption[];
       }>;
@@ -2889,7 +2919,8 @@ export async function placeCall(
     const targetPersonaId = selected.persona ?? defaults.settings.persona_id;
     const personaMeta = capabilities.personas.find((persona) => persona.id === targetPersonaId);
     if (!personaMeta) throw new Error(`Unknown persona "${targetPersonaId}"`);
-    const personaLocale = resolveVoiceLocale(personaMeta.language);
+    // The settings catalog names only the app's own languages.
+    const personaLanguage = personaCallLanguage(loadBundledPersonas().get(targetPersonaId));
     // A public persona speaks only on the phone line, which chooses its own.
     const phonePersona = personaMeta.audience === "public";
     if (phonePersona && selected.sessionChannel !== "phone_call")
@@ -2937,13 +2968,13 @@ export async function placeCall(
     report.persona = {
       id: targetPersonaId,
       displayName: personaMeta.displayName,
-      language: personaLocale,
+      language: personaLanguage,
       ...(selected.personaVoice ? { voice: selected.personaVoice } : {}),
       ...(personaOutputGainDb !== 0 ? { outputGainDb: personaOutputGainDb } : {}),
     };
     if (selected.speechEagerness) report.speechEagerness = selected.speechEagerness;
     const assistantName = personaMeta.displayName.trim() || "Kate";
-    const partnerLocale = selected.partnerLang ?? personaLocale;
+    const partnerLocale = selected.partnerLang ?? personaLanguage;
     const partnerConfig = selected.partner
       ? {
           ...selected.partner,
@@ -3288,7 +3319,7 @@ export async function placeCall(
           ? await synthesize(text, join(aside, `say-${index}.wav`), selected.voice)
           : Buffer.from(
               await readAloud(text, {
-                locale: personaLocale,
+                locale: personaLanguage,
                 apiKey: mergedEnv.OPENAI_API_KEY ?? "",
                 onPaid: extras.addUsd,
               }),
@@ -3439,7 +3470,7 @@ export async function placeCall(
       const deadline = Date.now() + selected.partner.seconds * 1_000;
       if (direct) await direct({ database, page, report, controlPort, controlToken: token });
       else {
-        const partnerLanguage: VoiceLocale =
+        const partnerLanguage: CallLanguage =
           partnerConfig?.language ?? selected.partnerLang ?? "es-ES";
         let takeoverTriggered = false;
         let dtmfNotified = 0;
