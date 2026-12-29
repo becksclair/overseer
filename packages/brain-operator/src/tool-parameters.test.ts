@@ -110,6 +110,15 @@ test("a tool is sent with its whole schema if a reference would lead nowhere", (
   });
 });
 
+test("a definition without a name is taken for nothing else", () => {
+  const text = { type: "string" };
+  const own = { type: "object", properties: { a: { $ref: "#/$defs/" }, b: { type: "number" } } };
+  const sent = toolParameters({
+    toJSONSchema: () => ({ ...own, $defs: { "": text } }),
+  } as unknown as Parameters<typeof toolParameters>[0]);
+  expect(sent).toEqual({ ...own, properties: { ...own.properties, a: text } });
+});
+
 test("a part that contains itself is kept, and so is a pattern that says something", () => {
   const sent = toolParameters(
     z.strictObject({ value: z.json(), currency: z.string().regex(/^[A-Z]{3}$/u) }),

@@ -17,7 +17,9 @@ const DEFINITIONS = "#/$defs/";
 export function toolParameters(schema: Schema): Node {
   const raw = schema.toJSONSchema({ io: "input", reused: "ref" }) as Node;
   const { $schema: _, $defs = {}, ...root } = mapped(raw, withoutNoise);
-  const definitions = new Map(Object.entries($defs as Record<string, Node>));
+  const definitions = new Map<string | undefined, Node>(
+    Object.entries($defs as Record<string, Node>),
+  );
 
   // Zod also makes a definition of what comes once and can be left out, so the uses are counted.
   const uses = new Map<string, number>();
@@ -25,7 +27,7 @@ export function toolParameters(schema: Schema): Node {
     mapped(node, (part) => {
       const name = referred(part);
       const definition = definitions.get(name);
-      if (!definition) return part;
+      if (name === undefined || !definition) return part;
       uses.set(name, (uses.get(name) ?? 0) + 1);
       if (uses.get(name) === 1) count(definition);
       return part;
@@ -38,7 +40,7 @@ export function toolParameters(schema: Schema): Node {
     mapped(node, (part) => {
       const name = referred(part);
       const definition = definitions.get(name);
-      if (!definition || kept.has(name)) return part;
+      if (name === undefined || !definition || kept.has(name)) return part;
       if (open.has(name)) {
         // It contains itself, so it can only be referred to.
         uses.set(name, Infinity);
@@ -94,7 +96,7 @@ export const sentAs = (parameters: Node, sent: Node): Node =>
 const referred = ({ $ref }: Node) =>
   typeof $ref === "string" && $ref.startsWith(DEFINITIONS)
     ? unescaped($ref.slice(DEFINITIONS.length))
-    : "";
+    : undefined;
 
 const unescaped = (name: string) => name.replaceAll("~1", "/").replaceAll("~0", "~");
 
