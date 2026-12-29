@@ -84,6 +84,7 @@ import {
   type WaitingTask,
   type AnswersTo,
 } from "./intent.ts";
+import { endReading, isQuietKnown, newQuiet, wishAfter, type Quiet } from "./asked-quiet.ts";
 import {
   forJudge,
   type HeardState,
@@ -1507,31 +1508,6 @@ type UnsavedWishes = {
    */
   replacedIn?: DialogueTurn | undefined;
 };
-
-/** What is known of a quiet that the owner asked for. All connections of a call share one. */
-type Quiet = {
-  /** What they had said when it was last read. */
-  words?: string;
-  /** While that is being read. */
-  reading?: Promise<void>;
-  /** What the last reading that came to anything found, and which one that was. */
-  isAsked: boolean;
-  knownAs: number;
-  /** With which words they asked for it, and in which reading, for as long as it lasts. */
-  request?: { words: string; readAs: number };
-  /** How often it was read. */
-  readings: number;
-  /** Results wait. It lasts until the end of the turn in which they are back. */
-  holdsResults: boolean;
-  /** The last reading failed or took too long. What was known before it still holds. */
-  hasFailed?: boolean;
-};
-const newQuiet = (): Quiet => ({
-  isAsked: false,
-  knownAs: 0,
-  readings: 0,
-  holdsResults: false,
-});
 
 type ActiveCall = {
   ownerSpeech: OwnerSpeechLog;
@@ -5452,35 +5428,26 @@ export class OpenAiLiveGateway {
     if (said && quiet.words !== said) {
       quiet.words = said;
       const readAs = ++quiet.readings;
-      const request = quiet.request?.words;
+      const request = wishAfter(quiet, 0)?.words;
       // It can be longer ago than what is read, or on the connection before.
       if (request && !theirs.some((text) => text.includes(request)))
         dialogue.unshift({ role: "user", text: request });
       const last = theirs.at(-1)!;
-      const reading = this.askForQuiet(call, judgeQuiet, dialogue).then((isAsked) => {
-        // The first reading that finds it has the words. A later one can end with a hum.
-        const { request: known } = quiet;
-        if (isAsked && (!known || last.includes(known.words) || readAs < known.readAs))
-          quiet.request = { words: last, readAs };
-        if (isAsked !== undefined && readAs > quiet.knownAs) {
-          quiet.knownAs = readAs;
-          quiet.isAsked = isAsked;
-          if (!isAsked) quiet.request = undefined;
-        }
-        if (quiet.reading === reading) {
-          quiet.reading = undefined;
-          quiet.hasFailed = isAsked === undefined;
-        }
-        // They have said more since, and that is being read.
-        if (quiet.reading) return;
-        quiet.holdsResults ||= quiet.isAsked;
+      quiet.open.add(readAs);
+      void this.askForQuiet(call, judgeQuiet, dialogue).then((isAsked) => {
+        const wasKnown = isQuietKnown(quiet);
+        endReading(quiet, { readAs, words: last }, isAsked);
+        if (wasKnown || !isQuietKnown(quiet)) return;
+        quiet.known?.resolve();
+        quiet.known = undefined;
+        const isWanted = quiet.wishes.length > 0;
+        quiet.holdsResults ||= isWanted;
         // Results can have come to wait for this, whoever asked for it to be read.
         const now = this.calls.get(call.voiceSessionId);
-        if (!quiet.isAsked && now?.quiet === quiet) void this.releaseResults(now);
+        if (!isWanted && now?.quiet === quiet) void this.releaseResults(now);
       });
-      quiet.reading = reading;
     }
-    return quiet.reading ? undefined : quiet.isAsked;
+    return isQuietKnown(quiet) ? quiet.wishes.length > 0 : undefined;
   }
 
   /** Reads it again until nothing was said meanwhile. */
@@ -5488,7 +5455,7 @@ export class OpenAiLiveGateway {
     for (;;) {
       const wantsQuiet = this.wantsQuiet(call);
       if (wantsQuiet !== undefined) return wantsQuiet;
-      await call.quiet.reading;
+      await (call.quiet.known ??= Promise.withResolvers()).promise;
     }
   }
 
@@ -5553,7 +5520,7 @@ export class OpenAiLiveGateway {
     const { quiet } = this.calls.get(voiceSessionId) ?? this.leftOver.get(voiceSessionId) ?? {};
     if (!quiet) return false;
     // Nobody waits here for it to be read, so until then they may want quiet.
-    quiet.holdsResults ||= quiet.reading !== undefined;
+    quiet.holdsResults ||= !isQuietKnown(quiet);
     return quiet.holdsResults;
   }
 
@@ -10676,8 +10643,8 @@ export class OpenAiLiveGateway {
     // A result can wait for the same reading, and then that is what they hear.
     if (!isQuiet && !work.judging && !hasSpoken && this.isNobodySpeaking(call))
       this.cueWait(call, work, kind, alsoOpen);
-    if (quiet.hasFailed) {
-      // Read again now, so that the next cue need not wait for it.
+    if (quiet.answered < quiet.readings && isQuietKnown(quiet)) {
+      // The last reading failed. Read again now, so that the next cue need not wait for it.
       delete quiet.words;
       this.wantsQuiet(call);
     }

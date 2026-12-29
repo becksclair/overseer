@@ -10,6 +10,7 @@ import { PERSONA_VOICE_PATTERNS, resolvePersonaVoice } from "@overseer/personas"
 import { type TrustTier, type VoiceProvider } from "@overseer/protocol";
 import { daemonToolScopeKey, type DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { Ledger } from "./ledger.ts";
+import { voicePlaces } from "./voice-places.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import { WatchRulesBroker, type WatchRule } from "./watch-rules.ts";
 
@@ -53,9 +54,9 @@ const getSessionVoice = {
 export const getCallWeather = {
   name: "get_call_weather",
   description:
-    "Read this call's current weather measurement, if available. Does not request a location or refresh the weather.",
+    "Get current weather for a public place the owner names (area), or without one where the owner is now, as their call or their paired phone tells.",
   risk: "read-only",
-  inputSchema: z.strictObject({}),
+  inputSchema: voicePlaces.inputSchema.pick({ area: true }),
   validateRawArguments: true,
 } as const;
 const getDaemonHealth = {
@@ -211,6 +212,8 @@ export class DaemonToolPolicy {
     currentScope: () => DaemonToolScope | undefined,
     expectedScope = currentScope(),
     trustTier: TrustTier = "owner",
+    /** Whether a job from a call still goes on. It outlives the connection of the call. */
+    jobIsLive?: () => boolean,
   ) {
     if (!expectedScope) throw new Error("An active task and authenticated owner are required");
     if (trustTier !== "owner") {
@@ -223,7 +226,9 @@ export class DaemonToolPolicy {
       };
     }
     const key = daemonToolScopeKey(expectedScope);
-    const offerOwnerReads = trigger === "user" && this.isLiveOwner(expectedScope);
+    const isLive = jobIsLive ?? ((scope: DaemonToolScope) => this.isLiveOwner(scope));
+    const offerOwnerReads =
+      trigger === "user" && (jobIsLive !== undefined || isLive(expectedScope));
     const tools = [
       listWatchRules,
       ...(trigger === "user" ? [removeWatchRule] : []),
@@ -241,7 +246,7 @@ export class DaemonToolPolicy {
           return { kind: "result", rules: this.watchRules.listRules() };
         }
         if (name === listReminders.name || name === getDaemonHealth.name) {
-          if (!offerOwnerReads || !this.isLiveOwner(current))
+          if (!offerOwnerReads || !isLive(current))
             return { kind: "denied", reason: "Tool is unavailable for this trigger or owner" };
           if (name === getDaemonHealth.name) {
             if (!getDaemonHealth.inputSchema.safeParse(args).success)

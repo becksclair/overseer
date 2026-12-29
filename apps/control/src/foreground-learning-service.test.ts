@@ -200,7 +200,7 @@ function setup(options: ControlServiceOptions = {}) {
   return { ledger, connect, stamps };
 }
 
-test("offers saved procedures only to the local desktop owner's own Brain turns", async () => {
+test("offers saved procedures to the owner's own Brain turns on any computer", async () => {
   const { connect, ledger } = setup({
     portableRead: {
       bind: () => ({
@@ -236,9 +236,11 @@ test("offers saved procedures only to the local desktop owner's own Brain turns"
   }
   await refuses(await local.dispatch("read-only", { trigger: "read-only" }));
   const remote = await (await connect("remote", { remote: true })).dispatch("remote");
-  await refuses(remote);
-  // The remote desktop keeps its other owner reads.
-  expect(remote.names).toContain("get_session_voice");
+  expect(remote.names.filter((name) => discoveryTools.includes(name))).toEqual(discoveryTools);
+  expect(await remote.call(findProceduresToolName, { task: "daemon health" })).toMatchObject({
+    data: { procedures: [{ name: "check-daemon" }] },
+  });
+  await remote.complete();
   await refuses(await (await connect("t3", { driver: "t3" })).dispatch("t3"));
   expect(ledger.operatorGeneration("t3")?.driver).toBe("t3");
 });
@@ -299,9 +301,12 @@ test("only a direct diagnostic the owner asked for becomes evidence", async () =
 
   const remote = await (await connect("remote", { remote: true })).dispatch("remote");
   expect(await remote.call(health)).toEqual({ kind: "result", ok: true });
-  expect(await remote.complete()).toBeNull();
+  expect(await remote.complete()).toMatchObject({ actions: [{ tool: health }] });
 
-  expect(stamps()).toEqual([{ dispatch_id: "direct", tool: health }]);
+  expect(stamps()).toEqual([
+    { dispatch_id: "direct", tool: health },
+    { dispatch_id: "remote", tool: health },
+  ]);
 });
 
 test("a window lookup is offered neither procedures nor evidence", async () => {

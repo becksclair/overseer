@@ -6714,6 +6714,103 @@ describe("a result that comes while they have asked for a moment", () => {
     expect(c.contents("commentary")).toEqual([]);
   });
 
+  test("waits if their next words cannot be read, until it is known what they said before", async () => {
+    const first = Promise.withResolvers<boolean>();
+    const c = await call(() => "awaited", {
+      judgeQuiet: async (dialogue) => (dialogue.length === 1 ? first.promise : undefined),
+    });
+    c.owner(0, 500, MOMENT);
+    await turnEnds();
+    c.owner(2_000, 2_400, "Hm, hm.");
+    await turnEnds();
+    const given = give(c);
+    await verdict();
+    expect(c.contents("commentary")).toEqual([]);
+    first.resolve(true);
+    expect(await given).toBe("held_back");
+  });
+
+  test("is given as soon as newer words are read, also if it waited for older ones", async () => {
+    const slow = Promise.withResolvers<boolean>();
+    const latest = Promise.withResolvers<boolean>();
+    const readings = [slow.promise, Promise.resolve(undefined), latest.promise];
+    const c = await call(() => "awaited", { judgeQuiet: async () => readings.shift() });
+    c.owner(0, 500, "And the vase?");
+    await turnEnds();
+    c.owner(2_000, 2_400, "Hm, hm.");
+    await turnEnds();
+    const given = give(c);
+    await verdict();
+    c.owner(4_100, 4_500, "It is blue.");
+    await Bun.sleep(1_800);
+    expect(readings).toEqual([]);
+    expect(c.contents("commentary")).toEqual([]);
+    latest.resolve(false);
+    await verdict();
+    expect(c.contents("commentary")).toEqual([TULIPS]);
+    expect(await given).toBeUndefined();
+  });
+
+  describe.each([[[0, 1, 2]], [[0, 2, 1]], [[1, 0, 2]], [[1, 2, 0]], [[2, 0, 1]], [[2, 1, 0]]])(
+    "whatever order their turns are read in (%p)",
+    (order) => {
+      const PHONE = "Wait, the phone.";
+      const BACK = "I am back.";
+      type Turns = readonly (readonly [words: string, isAsked: boolean | undefined])[];
+      const again: Turns = [
+        [MOMENT, true],
+        [BACK, false],
+        [PHONE, true],
+      ];
+      const isBack: Turns = [
+        [MOMENT, true],
+        ["Hm, hm.", true],
+        [BACK, false],
+      ];
+      const hums: Turns = [
+        [MOMENT, true],
+        ["Hm, hm.", true],
+        ["La, la.", true],
+      ];
+      const isUnread: Turns = [
+        [MOMENT, true],
+        [BACK, false],
+        ["Hm, hm.", undefined],
+      ];
+      test.each([
+        ["they ask, come back and ask again", again, PHONE],
+        ["they ask, hum and come back", isBack, undefined],
+        ["they ask, and hum twice", hums, MOMENT],
+        ["they ask and come back, and a hum cannot be read", isUnread, undefined],
+      ])("the newest that could be read decides: %s", async (_, turns, request) => {
+        const comes = turns.map(() => Promise.withResolvers<boolean | undefined>());
+        const inputs: string[][] = [];
+        const c = await call(() => "awaited", {
+          judgeQuiet: (dialogue) => {
+            inputs.push(dialogue.map(({ text }) => text));
+            return comes[inputs.length - 1]?.promise ?? Promise.resolve(false);
+          },
+        });
+        for (const [at, [words]] of turns.entries()) {
+          c.owner(at * 2_000, at * 2_000 + 400, words);
+          await turnEnds();
+        }
+        expect(inputs).toHaveLength(turns.length);
+        for (const at of order) {
+          comes[at]!.resolve(turns[at]![1]);
+          await verdict();
+        }
+        expect(await give(c)).toBe(request ? "held_back" : undefined);
+        // On a new connection the words that they asked with are read along, and no older ones.
+        await c.reconnect(snapshot("So?"));
+        c.owner(20_000, 20_400, "Mm.");
+        await turnEnds();
+        const kept = inputs[turns.length]!.filter((text) => [MOMENT, PHONE, BACK].includes(text));
+        expect(kept).toEqual(request ? [request] : []);
+      });
+    },
+  );
+
   test("still waits after a dozen hums, with what they had asked for before them", async () => {
     const c = await held({
       judgeQuiet: async (dialogue) => dialogue.some(({ text }) => text === MOMENT),

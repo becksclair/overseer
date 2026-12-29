@@ -1497,7 +1497,7 @@ export type OperatorRuntimeOptions = Omit<
     maxExcerptBytes?: number;
   };
   /**
-   * The opt-in per-task effort choice (`OVERSEER_SUBAGENTS_CONFIG`). A task the desktop owner types
+   * The opt-in per-task effort choice (`OVERSEER_SUBAGENTS_CONFIG`). A task the owner types
    * on the brain may have its effort picked once, among same-model tandems, before its first send;
    * every later prompt of that task reuses the stored choice.
    */
@@ -3253,7 +3253,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       taskId: `analysis-inspect:${sessionId}`,
       dispatchId: `analysis-inspect:${sessionId}`,
     };
-    const normalTrigger: DaemonToolTrigger = service.ownsDesktopBrain(scope) ? "user" : "read-only";
+    const normalTrigger: DaemonToolTrigger = service.isOwnersRequest(scope) ? "user" : "read-only";
     const normalBinding = service.bindOperatorTools(
       scope,
       normalTrigger,
@@ -4745,7 +4745,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const weatherForDispatch = (scope: DaemonToolScope) => {
     const { sessionId } = scope;
     const connection = openAiConnections.get(sessionId);
-    if (!connection?.surroundings || connection.owner !== "desktop") return;
+    if (!connection?.surroundings) return;
     const { providerSessionId, surroundings, toolContext, ownerEventId } = connection;
     if (
       !ownerEventId ||
@@ -7012,7 +7012,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !claimed.cancelledBy &&
       canStillSend(claimed, operator) &&
       isCurrent() &&
-      service.ownsDesktopBrain(owner);
+      service.isOwnersRequest(owner);
     if (!stillWanted() || !effortChoices.reserve(claimed)) return true;
     const abort = new AbortController();
     effortChoicesInFlight.set(claimed.commandId, abort);
@@ -7943,8 +7943,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     slot.claim(claimed);
     if (answer) restoreProgress(claimed);
     options.workGraph?.markDirty(claimed.sessionId);
-    const callWeather =
-      foregroundTools?.trigger === "user" ? weatherForDispatch(foregroundTools.scope) : undefined;
+    const callWeather = foregroundTools && weatherForDispatch(foregroundTools.scope);
     let result: OperatorResult | undefined;
     let attachments: Awaited<ReturnType<typeof service.attachments.resolve>> = [];
     let uploads: OperatorUploads["files"];
@@ -7996,7 +7995,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !claimed.queuedAt &&
       !ledger.isFromCall(claimed) &&
       claimed.ingestionPolicy === "eligible" &&
-      service.ownsDesktopBrain(owner, true)
+      service.mayLearnFrom(owner)
     ) {
       // Only this typed, eligible owner dispatch gets the learning tools. The Brain decides
       // whether her words ask to learn the previous task or correct it.
@@ -8234,11 +8233,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             noteGiven(claimed, attachments.length ? from("files") : [], background?.sources ?? []);
             // The tools stay the same from request to request, or the thread would be read in anew.
             const fromOwnerLine = !!phoneRequest;
-            const seesOtherWork =
-              currentTrustTier === "owner" && (claimed.lane === "chat" || fromOwnerLine);
-            // The next request of a call can be the answer that an earlier one waits for.
             const canReachOtherWork =
-              seesOtherWork || (isTold && !lookup && parkedTasks(claimed.sessionId).length > 0);
+              currentTrustTier === "owner" &&
+              (claimed.lane === "chat" ||
+                fromOwnerLine ||
+                (isPrivateTask(claimed) && (effectiveTrigger === "user" || allowVoicePlugins)));
             // Nobody reads along what a call asked for, so its work has to say that it needs an answer.
             claimed.canAsk =
               isTold && ledger.delegationForTask(claimed.sessionId, claimed.taskId) !== null;
@@ -8442,7 +8441,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         ? objectives?.brief()
                         : undefined,
                       canReachOtherWork && !lookup
-                        ? otherWorkFor(claimed, fromOwnerLine, !seesOtherWork)
+                        ? otherWorkFor(claimed, fromOwnerLine)
                         : undefined,
                       said,
                       failed,
@@ -10633,6 +10632,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // Work that has ended does not wait with a card, whichever of them came first.
       onCardsChanged: () => drainSoon(),
       showFiles,
+      writeInChat(askedIn, text, sources) {
+        const sessionId = ownerSession(askedIn);
+        if (sessionId) postToOwner(sessionId, text, sources, undefined)();
+        return sessionId !== undefined;
+      },
       onStandingInstructionsChanged() {
         for (const [id, connection] of openAiConnections) {
           if (connection.state === "closed" || options.openAiRealtime?.isAnalysisMode?.(id))
@@ -13320,7 +13324,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   let lastRecovery: Promise<void> | undefined;
 
   // The Brain's learning tool reviews only the task immediately before this dispatch, and only
-  // while this dispatch still holds the slot and its owner still owns the desktop Brain.
+  // while this dispatch still holds the slot and its owner still has the Brain.
   async function learnFromPrevious(task: ActiveTask): Promise<BrainReviewResult["status"]> {
     const native = options.nativeLearning;
     const owner = task.learningOwner;
@@ -13330,7 +13334,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       !native.signal.aborted &&
       isActive(task) &&
       !task.cancelledBy &&
-      service.ownsDesktopBrain(owner, true);
+      service.mayLearnFrom(owner);
     const { sessionId, threadGeneration, ownerId } = owner;
     await lastRecovery;
     if (!current()) return "invalidated";
@@ -13363,8 +13367,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const owner = task.learningOwner;
     if (!native || !owner) return;
     const { sessionId, threadGeneration, ownerId } = owner;
-    const current = () =>
-      !closing && !native.signal.aborted && service.ownsDesktopBrain(owner, true);
+    const current = () => !closing && !native.signal.aborted && service.mayLearnFrom(owner);
     // Never hold the operator slot or the voice callback on learning I/O.
     const failed = () => options.onError?.(new Error("Automatic procedure review failed"));
     const review = async () => {
@@ -13934,22 +13937,24 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /** Shows the owner files in the conversation, for the task they asked it in. */
   async function showFiles(
-    asked: { sessionId: string; taskId: string },
+    asked: { sessionId: string; taskId: string; onLine: boolean },
     names: readonly string[],
     signal?: AbortSignal,
   ): Promise<ShowFilesResult> {
-    const { sessionId } = asked;
+    // The phone line has no screen and is no part of the chat, where the files go instead.
+    const sessionId = asked.onLine ? ownerSession() : asked.sessionId;
+    const over = notShown("This conversation cannot show files now. Do not claim it was shown.");
+    if (!sessionId) return over;
     const current = () =>
       !signal?.aborted && canPeekContext(sessionId)
-        ? runningTask(sessionId, asked.taskId)
+        ? runningTask(asked.sessionId, asked.taskId)
         : undefined;
-    const over = notShown("This conversation cannot show files now. Do not claim it was shown.");
     if (!current()) return over;
     const handed = await handFiles(names, { ledger: ledger.database.filename }, signal, (id) =>
       service.attachments.submitted(sessionId, id),
     );
     if ("refused" in handed) return notShown(handed.refused);
-    const threadId = ledger.operatorBinding(sessionId, current()?.lane)?.opencodeSessionId;
+    const threadId = ledger.operatorBinding(asked.sessionId, current()?.lane)?.opencodeSessionId;
     if (!threadId) return over;
     const unknown = handed.files.find(
       ({ base64, name }) => !mediaMime(Buffer.from(base64.slice(0, 64), "base64"), name),
@@ -13959,18 +13964,26 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const assets: DisplayAsset[] = [];
     for (const { name: title, mime, base64 } of handed.files) {
       const source = { type: "bytes" as const, title, mime, base64 };
-      assets.push(await service.attachments.importDisplayAsset({ sessionId, threadId, source }));
+      const input = { sessionId, threadSession: asked.sessionId, threadId, source };
+      assets.push(await service.attachments.importDisplayAsset(input));
     }
     const task = current();
     if (!task) return over;
-    const publish = () =>
-      append(task, {
-        eventId: `shown:${crypto.randomUUID()}`,
-        source: "operator",
-        ingestionPolicy: "exclude",
-        type: "TaskDisplay",
-        payload: { text: "", assets },
-      }).sequence;
+    const display = {
+      eventId: `shown:${crypto.randomUUID()}`,
+      source: "operator",
+      ingestionPolicy: "exclude",
+      type: "TaskDisplay",
+      taskId: asked.taskId,
+      payload: { text: "", assets },
+    } as const;
+    const publish = () => {
+      if (!asked.onLine) return append(task, display).sequence;
+      const { connectionEpoch } = ledger.currentSessionConnection(sessionId)!;
+      const event = ledger.appendEvent(sessionId, connectionEpoch, display);
+      service.publish(event);
+      return event.sequence;
+    };
     const onScreen = await publishAndWatch(sessionId, publish, seenListeners, signal);
     const shown = assets.map(({ title }) => title);
     return { kind: "untrusted", source: "local-files", data: { shown, onScreen } };
@@ -15156,11 +15169,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * What runs outside the thread of an owner request, for its prompt. Each name that it shows is
    * recorded as read, so that it leaves the thread if its device is withheld or Reset.
    */
-  function otherWorkFor(
-    { sessionId, lane }: TaskDispatch,
-    fromOwnerLine: boolean,
-    onlyParked = false,
-  ) {
+  function otherWorkFor({ sessionId, lane }: TaskDispatch, fromOwnerLine: boolean) {
     if (fromOwnerLine && !canPeekContext(sessionId, true)) return;
     const { database } = ledger;
     const pieces: Opened[] = [];
@@ -15171,7 +15180,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           const { id, askedOn } = job;
           const task = taskAt(id);
           const isParked = task && parked(task) !== undefined;
-          if (onlyParked && !isParked) return [];
           const worker = task ? undefined : options.brainSubagents?.workerAt(id);
           const at = task?.sessionId ?? worker?.sessionId;
           const askedIn = task && ledger.delegationForTask(task.sessionId, id)?.providerSessionId;

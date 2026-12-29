@@ -293,9 +293,9 @@ test.each([
     for (const { tool } of sources)
       expect(toolNames(finalRequest).includes(tool)).toBe(
         tool === googleContactsReadToolName
-          ? contactSelected
+          ? configuration !== "unset" && !docSelected
           : tool === googleDriveReadToolName
-            ? docSelected
+            ? configuration !== "unset" && !contactSelected
             : configuration !== "unset",
       );
     for (const request of requests) {
