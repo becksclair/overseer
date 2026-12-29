@@ -755,6 +755,38 @@ test("what comes late of one call has nothing of another call in the same sessio
   expect([late.place, late.goal, late.toldAlready]).toEqual([undefined, undefined, undefined]);
 });
 
+test("the report of a call has nothing of a later call in its session that ended first", async () => {
+  const { given, writeCallWork } = writer(async ({ findings }) =>
+    findings.map(({ text }) => text).join(" "),
+  );
+  const { work, places, rings, reports, told } = await setup({ writeCallWork });
+  const { outboundErrands } = work.runtime;
+  const wrapUp = outboundErrands.handlePhoneCallEnded.bind(outboundErrands);
+  const mayWrapUp = Promise.withResolvers<void>();
+  spyOn(outboundErrands, "handlePhoneCallEnded").mockImplementationOnce(async (input) => {
+    await mayWrapUp.promise;
+    return wrapUp(input);
+  });
+  await places();
+  const first = await rings("outbound");
+  const release = work.holdWorkers();
+  await first.ask("They can lift it at nine.", [has(LIFTED)]);
+  await first.hangUp();
+  const second = await rings("outbound");
+  await second.ask("The tide is high at six.", [has("remember The tide is high at six")]);
+  release();
+  await until(() => work.notes.length === 2 && areDone(work));
+  await second.hangUp();
+  mayWrapUp.resolve();
+  await until(() => reports().length > 0 && told().length > 0);
+  expect(reports()).toEqual([expect.stringContaining("The boat is lifted at nine")]);
+  expect(reports()[0]).not.toContain("The tide is high");
+  expect(told()).toEqual(["Done: The tide is high at six"]);
+  // Nor does the other call pass for the one that the errand was about.
+  const late = given.find(({ isPartOfReport }) => !isPartOfReport)!;
+  expect([late.place, late.goal, late.toldAlready]).toEqual([undefined, undefined, undefined]);
+});
+
 test("the report still counts as sent when much else has come to the inbox since", async () => {
   const { given, writeCallWork } = writer(async () => "The boat is lifted at nine.");
   const { work, places, rings, reports, told } = await setup({ writeCallWork });

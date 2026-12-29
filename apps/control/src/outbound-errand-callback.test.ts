@@ -2992,6 +2992,67 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     expect(retained).toBe(0);
   });
 
+  test("late work of a call back waits for its inbox item, and for no other step", async () => {
+    const phoneSessionId = "call-back";
+    const failing = { memory: true, inbox: true };
+    const released: boolean[] = [];
+    const orch: OutboundErrandOrchestrator = new OutboundErrandOrchestrator({
+      judgeCallback: reviewUpdate,
+      getPhoneLineSettings: () => makeSettings(),
+      schedulerIntervalMs: 0,
+      deliverOwnerChat: async (input) =>
+        deliveredChat({ sessionId: input.sessionId ?? "owner-session-1" }),
+      retainHindsight: async () => {
+        if (failing.memory) throw new Error("The memory is away");
+        return true;
+      },
+      callWork: {
+        intoReport: async () => {},
+        reported: (sessionId) => void released.push(!orch.isReportDue(sessionId)),
+      },
+    });
+    cleanups.push(() => orch.close());
+    orch.store.createErrand({
+      errandId: "errand_bike",
+      originatingSessionId: "owner-session-1",
+      venueName: "Taller Ciclos Norte",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
+      goal: "Bike brake repair quote",
+      state: "awaiting_venue_callback",
+      createdAt: new Date().toISOString(),
+    });
+    const { store } = orch;
+    const saveItem = store.upsertInboxItem.bind(store);
+    store.upsertInboxItem = (...item) => {
+      if (failing.inbox) throw new Error("The disk is full");
+      return saveItem(...item);
+    };
+
+    orch.matchInboundCallbackContext({ phoneSessionId, callerNumber: REPAIR_SHOP_NUMBER });
+    await orch.handleInboundCallEnded({
+      phoneSessionId,
+      callerNumber: REPAIR_SHOP_NUMBER,
+      events: [
+        makeTurnEvent(
+          "UserTurnFinal",
+          "Hola, de Taller Ciclos Norte sobre los frenos de la bicicleta: 52,50 € confirmado hoy a las 18:00.",
+        ),
+      ],
+    });
+    expect(released).toEqual([false]);
+
+    failing.inbox = false;
+    await orch.processScheduledWork();
+    expect(store.listInboxItems({ kind: "callback_update" })).toHaveLength(1);
+    expect(released).toEqual([false, true]);
+    // The memory step is still to be done.
+    expect(store.pendingOutcome(phoneSessionId)?.learnedMemory).toBeDefined();
+    failing.memory = false;
+    await orch.processScheduledWork();
+    expect(store.pendingOutcome(phoneSessionId)).toBeUndefined();
+    expect(orch.isReportDue(phoneSessionId)).toBe(false);
+  });
+
   test("concurrent valid inbound callback and due deadline watchdog never dials a check-back when callback starts first", async () => {
     const control = new FakePhoneLineControl();
     const now = new Date("2026-12-19T14:00:00.000Z");

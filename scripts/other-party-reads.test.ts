@@ -124,9 +124,16 @@ const requestJson = async (origin: string, path: string, body: unknown, bearer =
   return text ? JSON.parse(text) : undefined;
 };
 
+/** How what is given to the writer of the work for a call begins. */
+const CALL_WORK = '{"isPlaced":';
+
 async function startDaemon() {
   const home = await mkdtemp(join(tmpdir(), "overseer-call-reads-"));
   const model = startCodexSseFixture();
+  // Whoever writes of the work for a call repeats in the report what it was given.
+  model.answer((text) =>
+    text.startsWith(CALL_WORK) ? JSON.stringify({ report: text }) : undefined,
+  );
   const line = startLine();
   const internet = startInternet();
   const calendar = { saved: [] as unknown[], reads: 0 };
@@ -507,7 +514,7 @@ async function ownersApp(origin: string) {
 
 /** What the message about the work for a call was written from, which this model repeats. */
 const workIn = (text: string): CallFindings | undefined =>
-  text.startsWith('Echo: {"isPlaced":') ? JSON.parse(text.slice("Echo: ".length)) : undefined;
+  text.startsWith(CALL_WORK) ? JSON.parse(text) : undefined;
 
 test.each(["outbound", "inbound"] as const)(
   "her subagents work for an %s call, during it and after it",
@@ -564,7 +571,7 @@ test.each(["outbound", "inbound"] as const)(
       await until(
         () =>
           // All that came of the call is in one message.
-          app.chat.some((text) => workIn(text)?.findings.split("Echo: ").length === 3),
+          app.chat.some((text) => workIn(text)?.findings.length === 2),
         "what both workers did",
       );
     } catch (error) {
