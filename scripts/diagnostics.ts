@@ -156,11 +156,11 @@ const lines: Record<string, (event: LogEvent, show: Show) => string> = {
   "report.withheld": (e) => `  report WITHHELD${e.claim ? ` (${String(e.claim)})` : ""}`,
   "proposal.rejected": (e) => `  proposal REJECTED at ${String(e.stage)}`,
   "computer_use.speech": (e) =>
-    `  Computer Use, caller speech ${String(e.phase)}${e.held ? " while held" : ""}`,
-  "computer_use.run": (e) => `Mac request started, Computer Use ${String(e.mode)}`,
-  "computer_use.stopped": () => "Mac request STOPPED",
+    `  Computer, caller speech ${String(e.phase)}${e.held ? " while held" : ""}`,
+  "computer_use.run": () => "Computer request started",
+  "computer_use.stopped": () => "Computer request STOPPED",
   "computer_use.state": (e) =>
-    `Computer Use ${e.enabled ? "on" : "off"}${e.available ? "" : ", unavailable"} (${String(e.reason)})`,
+    `Computer ${e.enabled ? "in use" : "not in use"} (${String(e.reason)})`,
   judge: (e, show) =>
     `  judge ${show(e.questions)}: ${e.error ? `FAILED ${errorText(e.error)}` : show(e.answer)}, ${ms(e.latencyMs)}`,
   "session.event": (e, show) =>
@@ -181,7 +181,7 @@ export function timeline({ session, events }: Call, all = false): string {
   const rows = events.flatMap((event) => {
     const repeats =
       REPEATED.has(event.type) ||
-      // The steps of the evaluation trace. The tool, model and Computer Use events say more.
+      // The steps of the evaluation trace. The tool, model and computer events say more.
       event.type.startsWith("desktop.") ||
       (event.type === "turn.start" && !event.interrupts) ||
       (event.type === "session.event" && !failureIn(event));

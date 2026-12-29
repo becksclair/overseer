@@ -1624,7 +1624,7 @@ test("a worker that only reads starts past an unread addition, and closing it on
   }
 });
 
-test("a worker that only reads stays one for later instructions, also after a restart", async () => {
+test("a worker that only reads is one after a restart too, until the owner has more for it to do", async () => {
   const dir = mkdtempSync(join(tmpdir(), "overseer-subagent-reads-restart-"));
   const pluginsRoot = join(dir, "plugins");
   const stateDirectory = join(dir, "plugin-state");
@@ -1675,8 +1675,9 @@ test("a worker that only reads stays one for later instructions, also after a re
       }),
       stateDirectory,
       pluginsRoots: [pluginsRoot],
-      // A look reports to the owner.
+      // A look reports to the owner, who is the one in this session.
       allowResults: () => true,
+      isOwnerIn: () => true,
       resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
     });
     ledgers.push(ledger);
@@ -1746,18 +1747,16 @@ test("a worker that only reads stays one for later instructions, also after a re
       ),
     ).toMatchObject({ kind: "denied", reason: expect.stringContaining("looked at what became") });
 
-    for (const [worker, readsOnly] of [
-      [reader, true],
-      [writer, undefined],
-      [{ agentId: cutReader }, true],
-    ] as const) {
-      const { data } = await second.call("send_input", {
-        target: worker.agentId,
-        message: "And the next one",
-      });
-      expect(data.readsOnly).toBe(readsOnly);
-      expect(data.summary.includes("ask_to_buy")).toBe(!readsOnly);
+    for (const target of [reader.agentId, writer.agentId, cutReader]) {
+      const { data } = await second.call("send_input", { target, message: "And the next one" });
+      expect(data.readsOnly).toBeUndefined();
+      expect(data.summary).toContain("ask_to_buy");
     }
+    // What it was given last is what counts from then on.
+    const third = start();
+    const target = reader.agentId;
+    const { data } = await third.call("read_agent", { target });
+    expect(data.readsOnly).toBeUndefined();
   } finally {
     setUp.resolve();
     await Promise.allSettled(cut);

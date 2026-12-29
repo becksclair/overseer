@@ -128,7 +128,6 @@ test("routing evidence keeps only fixed decisions and hold transitions on the pr
     "missing_handoff",
     "no_transcript",
     "status",
-    "disabled",
     "stale",
     "ordinary",
     "read",

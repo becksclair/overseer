@@ -42,7 +42,6 @@ import {
   type AnalysisActionClientMessage,
   CONTROL_CALL_ELSEWHERE,
   CONTROL_TAKEN_OVER,
-  computerUseControlSchema,
   desktopSpeechSchema,
   ownerSpeechSchema,
   type OwnerSpeech,
@@ -221,13 +220,7 @@ import { isTaskKeptOut, isWithheldFromMemory, mayUsePrivateMemory } from "./priv
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore, UnsupportedAttachmentError } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
-import {
-  DEFAULT_SFACE_MODEL_NAME,
-  validateOwnerEmbedding,
-  parseFramePose,
-  type FramePose,
-  type OwnerFaceBox,
-} from "@overseer/camera-vision";
+import { parseFramePose, type FramePose, type OwnerFaceBox } from "@overseer/camera-vision";
 import { summarizeFramePose } from "./analysis-spatial-trace.ts";
 import type {
   LiveVideoInspectionSnapshot,
@@ -426,6 +419,7 @@ import {
   defaultsForOlderApp,
   selectableVoiceSettingsSchema,
   withOptionsNotShown,
+  type ComputerInUse,
 } from "@overseer/protocol";
 import {
   createSessionPlanToolBinding,
@@ -487,6 +481,7 @@ import {
   type VoiceCallEndRequest,
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
+import { bindUseComputer, useComputerTool, type OwnComputer } from "./use-computer.ts";
 import { idOf, stillHolds, type WorkDone, watchForDone } from "./done-so-far.ts";
 import { changeReminder, deleteReminderTool, reminderChangeTools } from "./reminder-changes.ts";
 import type { OwnCallOutcome, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
@@ -518,7 +513,14 @@ import {
   escalateToOwnerToolName,
   type OwnerPhoneEscalationHandler,
 } from "./phone-escalation-tool.ts";
-import { pairedOwnerResponse, type PairedOwnerFiles } from "./paired-owner-profile.ts";
+import {
+  pairedOwnerResponse,
+  shareFace,
+  sharedFace,
+  unshareFace,
+  usableFace,
+  type PairedOwnerFiles,
+} from "./paired-owner-profile.ts";
 import type { AsyncPersonalDataScrubber } from "./personal-data-scrubber.ts";
 export { Ledger } from "./ledger.ts";
 
@@ -957,6 +959,8 @@ export type ControlServiceOptions = {
    * Without it no procedure is offered, and no task is recorded as evidence to learn from.
    */
   procedureDiscovery?: ReturnType<typeof procedureDiscovery>;
+  /** The computer that the daemon runs on, where its desktop can be used. */
+  ownComputer?: (sessionId: string, lane: OperatorLane) => OwnComputer | undefined;
   /** Whether the owner's own words call for a change to a standing rule. */
   judgeRuleChange?: RuleChangeJudge;
   judgePurchase?: PurchaseJudge;
@@ -2457,19 +2461,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     )
       return;
     const scope = localDesktopOwner(socket);
-    if (!scope) {
-      socket.send(
-        JSON.stringify({
-          type: "computer-use.state",
-          sessionId,
-          connectionEpoch: epoch,
-          available: false,
-          enabled: false,
-          reason: "Choose a Brain model for this conversation.",
-        }),
-      );
-      return;
-    }
+    if (!scope) return;
     access.attach(
       scope,
       () => {
@@ -2480,7 +2472,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
           current.ownerId === scope.ownerId
         );
       },
-      (state) => socket.send(JSON.stringify(state)),
+      (inUse) => {
+        const message: ComputerInUse = {
+          type: "computer.in-use",
+          sessionId,
+          connectionEpoch: epoch,
+          inUse,
+        };
+        socket.send(JSON.stringify(message));
+      },
     );
   }
 
@@ -3696,9 +3696,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : data.owner === "desktop" && data.principal.kind === "admin"),
         );
       };
-      if (url.pathname === "/v1/camera/owner-profile/changed" && request.method === "POST") {
-        if (authenticated.kind !== "admin" || !authenticated.ownedDesktop)
-          return errorResponse("forbidden", "Desktop only", 403);
+      // The owner's app hands over the copy for their phones, and takes it back, from any computer.
+      if (
+        url.pathname === "/v1/camera/owner-profile" &&
+        ["GET", "PUT", "DELETE"].includes(request.method)
+      ) {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Only the owner's app on a computer can do this", 403);
+        const directory = options.pairedOwnerFiles?.directory;
+        if (!directory)
+          return errorResponse("unavailable", "A face profile cannot be kept here", 404);
+        if (request.method === "GET") return json({ shared: !!(await sharedFace(directory)) });
+        if (request.method === "PUT") {
+          const bytes = await readBoundedRequestBytes(request, 16 * 1024).catch(() => undefined);
+          let face: ReturnType<typeof usableFace> = null;
+          try {
+            face = usableFace(JSON.parse(new TextDecoder().decode(bytes)));
+          } catch {
+            // Refused below.
+          }
+          if (!face) return errorResponse("invalid_request", "Invalid face profile", 400);
+          await shareFace(directory, face);
+        } else await unshareFace(directory);
         invalidatePairedProfiles();
         return json({ ok: true });
       }
@@ -3797,17 +3816,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             !grantCurrent()
           )
             return forbidden();
-          if (!shared) return response;
-          const profile = validateOwnerEmbedding(shared.profile);
-          const revision = shared.revision;
-          if (
-            profile?.model !== DEFAULT_SFACE_MODEL_NAME ||
-            profile.dims !== 128 ||
-            typeof revision !== "string" ||
-            !/^[A-Za-z0-9-]+$/u.test(revision)
-          )
-            return { enrolled: false, profile: null, revision: null };
-          return { enrolled: true, profile, revision };
+          return shared ?? response;
         };
         if (wantsOwnerAsset) {
           const result = await loadOwnerAsset(cameraIdentityMatch[2] === "owner-model");
@@ -7031,24 +7040,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
               options.onOwnerSpeech?.(report.data);
             return;
           }
-          if (value?.type === "client.computer-use" || value?.type === "client.desktop-speech") {
+          if (value?.type === "client.desktop-speech") {
             const access = options.desktopAccess;
             const owner = localDesktopOwner(socket);
-            const frame =
-              value.type === "client.computer-use"
-                ? computerUseControlSchema.parse(value)
-                : desktopSpeechSchema.parse(value);
+            const frame = desktopSpeechSchema.parse(value);
             if (
               !access ||
               !owner ||
               frame.sessionId !== owner.sessionId ||
               frame.connectionEpoch !== owner.connectionEpoch
             )
-              throw new Error("Computer Use requires the owner’s app on this computer");
-            if (frame.type === "client.computer-use") {
-              if (!access.set(owner, frame.enabled))
-                throw new Error("Computer Use session changed");
-            } else if (access.mode(owner)) options.onDesktopEdge?.(owner, frame.phase);
+              throw new Error("Only the owner’s app on this computer can hold its input");
+            if (access.mode(owner)) options.onDesktopEdge?.(owner, frame.phase);
             return;
           }
           if (typeof value?.type === "string" && value.type.startsWith("android.screen.")) {
@@ -8815,6 +8818,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
               callCalendar: bindOptions?.callCalendar,
             })
           : undefined;
+      const theComputer = () => options.ownComputer?.(sessionId, ledger.laneOf(dispatchId));
+      // What others say on a phone call never gets here. A public persona has it only in the app that
+      // runs on that computer, typed or on a call there.
+      const computer =
+        (isPrivate ? ownerBrain : ownerApp && hasDesktopHere(sessionId)) &&
+        !lookup &&
+        !ephemeralReplay &&
+        theComputer()
+          ? bindUseComputer(theComputer, {
+              isCurrent: () => ownerBrainCurrent() && (isPrivate || hasDesktopHere(sessionId)),
+              admitted: admissionAccepted,
+              said: () => wordsToJudge()?.said.map(({ text }) => text) ?? [],
+              authorize: bindApprovals(),
+            })
+          : undefined;
       const ownerStatus = ownerBrain
         ? [
             daemonTools.bindRoutineRead(),
@@ -8869,8 +8887,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ]
               : []),
             coding,
+            computer,
           ]
-        : [personal, coding];
+        : [personal, coding, computer];
       const offered = options.portableRead?.bind({
         isCurrent: stillBound,
       });
@@ -8889,6 +8908,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === draftMessageToolName ||
           name === askToBuyTool.name ||
           name === lookAtPhoneScreen.name ||
+          name === useComputerTool.name ||
           name === saveReminderTool.name ||
           reminderChangeTools.some((tool) => tool.name === name) ||
           t3WatchTools.some((tool) => tool.name === name) ||
@@ -9307,7 +9327,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         approve &&
         !lookup &&
         (trigger === "user" || allowVoicePlugins) &&
-        (nodeReplBinding || subagentBinding?.tools.length)
+        (nodeReplBinding || computer || subagentBinding?.tools.length)
           ? askToBuyTool
           : undefined;
       /** What a card says in place of arguments that only have an ID, or that read badly as data. */

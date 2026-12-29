@@ -23,6 +23,8 @@ export type KeptResult = {
   isUnheard?: boolean;
   /** It is only what had come in so far. */
   isPartial?: boolean;
+  /** It came to nothing behind a call with somebody else, who is not to hear of it. */
+  isPrivate?: boolean;
   /** Whether it still stands. One that was taken back is not restated. */
   isPending?: (() => boolean) | undefined;
   /** Its parts, once they have heard one of them. */
@@ -177,6 +179,11 @@ export type UnheardAnswer = {
   /** It asks them something, or is about a question that still waits for its answer. */
   isQuestion?: boolean;
   result?: KeptResult;
+  /**
+   * Called each time that it goes out to her, and again once Live says where it put that on the clock
+   * of the call.
+   */
+  onGiven?: ((atMs?: number) => void) | undefined;
   /** When it was sent to her, on whichever connection of the call. */
   sentAt?: number;
   /** Where Live put it on the session clock. Without that it has not reached her yet. */

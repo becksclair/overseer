@@ -2081,6 +2081,8 @@ describe("brain driver", () => {
         onTurn: (turn) => runtime.recordVoiceTurn(turn),
         onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
         desktopMode: (session, call) => runtime.desktopMode(session, call),
+        engageDesktop: (e) => runtime.engageDesktop(e),
+        releaseDesktop: (e) => runtime.releaseDesktop(e),
         onDesktopSpeech: (e) => runtime.desktopSpeech(e),
         onDesktopJudging: (e) => runtime.desktopJudging(e),
         onDesktopRequest: (q) => runtime.handleDesktopRequest(q),
@@ -2399,13 +2401,7 @@ describe("brain driver", () => {
         "local-owner",
       );
       const identity = { sessionId: id, connectionEpoch: owner.epoch };
-      const toggle = (enabled: boolean) =>
-        owner.send({ ...identity, type: "client.computer-use", enabled });
       try {
-        if (scenario !== "read") {
-          toggle(true);
-          await timers.until(() => active);
-        }
         const offer = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
           method: "POST",
           headers: { "Content-Type": "application/json", "x-client-id": "local-owner" },
@@ -2413,7 +2409,12 @@ describe("brain driver", () => {
         });
         expect(offer.status).toBe(200);
         await timers.until(() => !!push);
-        expect(runtime.desktopMode(id, "mac-live")).toBe(scenario === "read" ? "read" : "on");
+        expect(runtime.desktopMode(id, "mac-live")).toBe("read");
+        // For all but one, the caller has been at work there already.
+        if (scenario !== "read") {
+          expect(runtime.engageDesktop(liveCall)).toBe(true);
+          expect(active).toBe(true);
+        }
         if (capture) {
           push!({
             type: "session.input_transcript.delta",
@@ -2588,7 +2589,7 @@ describe("brain driver", () => {
             ingestionPolicy: "eligible",
             payload: {
               message:
-                "I stopped repeating the same steps on your Mac. I couldn't confirm the result.",
+                "I stopped repeating the same steps on your computer. I couldn't confirm the result.",
             },
           });
         } else if (scenario === "blocked-drag") {
@@ -2607,14 +2608,14 @@ describe("brain driver", () => {
           );
         } else if (scenario === "no-window") {
           await timers.until(() => disposed);
-          expect(sent.join("")).toContain("I couldn't find that window on your Mac.");
+          expect(sent.join("")).toContain("I couldn't find that window on your computer.");
           expect(sent.join("")).not.toContain("Untrusted service detail");
           expect(sent.join("")).not.toContain(answer);
           expect(
             ledger.replay(id, 0).events.find((event) => event.type === "TaskFailed"),
           ).toMatchObject({
             ingestionPolicy: "eligible",
-            payload: { message: "I couldn't find that window on your Mac." },
+            payload: { message: "I couldn't find that window on your computer." },
           });
         } else if (cannotConfirm) {
           await timers.until(() => disposed);
@@ -2656,7 +2657,7 @@ describe("brain driver", () => {
           expect(wire).toHaveLength(1);
           expect(sent.join("")).not.toContain(answer);
         } else if (scenario === "revoke") {
-          toggle(false);
+          owner.close();
           await timers.until(() => !active && disposed);
           release.resolve();
           await timers.until(() => png.every((b) => b === 0));
@@ -2694,17 +2695,12 @@ describe("brain driver", () => {
           expect(disposed).toBe(true);
           expect(fixture.requests[0]?.tools).toBe(
             // Whoever can click can also ask before a purchase.
-            scenario === "read" ? 3 : skyDesktopTools.length + 1,
+            scenario === "read" ? 5 : skyDesktopTools.length + 1,
           );
         }
         const lookups = ["desktop_look", ...(withFile ? ["desktop_list_folder"] : [])];
         // A correction of a finished move has file tools only and makes its own checks.
-        const requests =
-          scenario === "read"
-            ? 0
-            : ["replace", "independent", "move-held-final"].includes(scenario)
-              ? 2
-              : 1;
+        const requests = ["replace", "independent", "move-held-final"].includes(scenario) ? 2 : 1;
         // Read while the turn was judged, then erased: small talk, a question about the screen and
         // that correction, which has no use for the window list.
         const unread = ["desktop_look"];

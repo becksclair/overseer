@@ -78,6 +78,8 @@ describe("camera main process", () => {
       "camera-owner-profile-save",
       "camera-owner-profile-clear",
       "camera-owner-profile-share",
+      "camera-owner-profile-shared",
+      "camera-owner-profile-unshare",
       "camera-end",
       "camera-follow-sighting",
       "camera-follow-set",

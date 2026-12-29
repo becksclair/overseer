@@ -10,7 +10,7 @@
  *   --withdrawals  only combined requests, last remaining requests and stops beside other jobs
  *   --corrections  only stops beside a rule, saved or new, that is about the same
  *   --moments      only "wait" and "one moment" while something is looked up, beside real stops
- *   --call         only in this kind of call: plain, briefed or "Computer Use"
+ *   --call         only in this kind of call: plain, briefed or "Mac in use"
  *   --answers      a file that keeps every answer of the classifier, so that what is asked in the
  *                  same words again costs nothing. For a change to what is made of the answers
  *   --limit 0.25   the most that may be noted for the purpose. Looked at before each request
@@ -128,7 +128,7 @@ const requests = { all: 0, lost: 0 };
 /** Stops alone and words that want nothing, and how many would begin or add to work as well. */
 const alone = { all: 0, extra: 0 };
 const idle = { all: 0, extra: 0 };
-for (const kind of ["plain", "briefed", "Computer Use"].filter(
+for (const kind of ["plain", "briefed", "Mac in use"].filter(
   (one) => !values.call || one === values.call,
 )) {
   await Promise.all(

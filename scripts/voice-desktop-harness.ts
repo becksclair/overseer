@@ -2,11 +2,10 @@
  * A live voice call in which a GPT-Live partner asks Kate to drive a real desktop, against the
  * packaged app that owns its bundled daemon. Runs only inside a disposable Sky Box Mac.
  *
- * `voice:selftest` runs the daemon from source and points the app at it, so the app does not own
- * that daemon and Computer Use is rightly refused. This launches a built Overseer.app as a person
- * would, in a temporary home, with the Brain on Fireworks. The partner only speaks and this driver
- * only starts the call and presses the Computer Use button, with mouse input. Everything that
- * happens on the desktop is Kate's operator.
+ * `voice:selftest` runs the daemon from source and points the app at it. This launches a built
+ * Overseer.app as a person would, in a temporary home, with the Brain on Fireworks. The partner only
+ * speaks and this driver only starts the call, with mouse input. Everything that happens on the
+ * desktop is Kate's operator.
  *
  * Usage: voice-desktop-harness --app </abs/Overseer.app> --partner </abs/scene.md>
  *          --fixture </abs/manifest.json> --keys <-|/abs/keys.json> --evidence </abs/new-folder>
@@ -19,14 +18,14 @@
  *
  *   --rehearse  prove the recording for free: launch the same app with no daemon, no keys and no
  *               call, play timed tones through both sides, and check each one in recording.wav.
- *               It proves nothing about voice, Computer Use or the fixture.
+ *               It proves nothing about voice, the desktop or the fixture.
  *   --live      place the call. Without it the run checks the guest, app, fixture and sky-cua, and
  *               stops before anything is sent or billed.
  *   --fixture   the manifest `desktop-fixture.ts setup` wrote.
  *   --compare   deepseek or terra, only with a non-publishable --desktop-eval build
  *   --keys      {"openai": "...", "fireworks": "fw_..."}, on stdin (-) or in an owner-only file.
  *   --max-s     longest call, up to 1200 seconds. The run also stops when nobody speaks for three
- *               minutes, or when the partner never asks for Computer Use.
+ *               minutes.
  *   --max-requests  default 140. Multi-task scenes can allow up to 240 in total, always at most
  *                   140 per task. Unattributed requests count against the busiest task.
  *   --max-usd   stop at this upper estimate of the cost. Without it, cost never stops the run; the
@@ -37,7 +36,7 @@
  * recording-provider.wav (the provider's copy), capture-timing.json (when each buffer arrived),
  * desktop-trace.jsonl, run.json (process IDs) and a filtered daemon.log to the evidence folder.
  *
- * SIGTERM, a limit or an error stops a live run: Computer Use off, both sessions closed, evidence
+ * SIGTERM, a limit or an error stops a live run: both sessions closed, evidence
  * saved, app ended, all within 60 seconds. Signal this process and not its group, wait 75 seconds,
  * and only then kill it and the app. recording-partial.wav is kept up to date during the call and
  * stays if recording.wav could not be saved. Exit 3 is a run stopped early with its recording and
@@ -151,8 +150,6 @@ type Page = Awaited<ReturnType<typeof attach>>;
 
 const STARTUP_MS = 90_000;
 const SILENCE_MS = 180_000;
-/** The partner asks for one look first, so this leaves time for that. */
-const TURN_ON_MS = 180_000;
 /** A stopped run waits this long for the provider's recording, and leaves this much to finish in. */
 const PROVIDER_STOPPED_MS = 10_000;
 const PROVIDER_LEFT_MS = 28_000;
@@ -180,25 +177,6 @@ const HANG_UP = `(() => {
 const CALL_OVER = `document.querySelector("#activity-label")?.textContent === "Ready" &&
   document.querySelector("#start-session .voice-toggle__label").textContent === "Start voice"`;
 
-/**
- * The composer's Computer Use button, found the way a screen reader would: by its name and its
- * pressed state. The centre is given only when a click there would land on it.
- */
-const COMPUTER_USE = `(() => {
-  const named = (button) =>
-    /computer use/i.test(button.getAttribute("aria-label") || button.textContent || "");
-  const button = [...document.querySelectorAll("#task-form button")].find(named);
-  if (!button) return null;
-  const box = button.getBoundingClientRect();
-  const [x, y] = [box.left + box.width / 2, box.top + box.height / 2];
-  return {
-    on: (button.getAttribute("aria-pressed") ?? button.getAttribute("aria-checked")) === "true",
-    ready: !button.disabled && button.contains(document.elementFromPoint(x, y)),
-    x,
-    y,
-  };
-})()`;
-
 const centreOf = (selector: string) => `(() => {
   const target = document.querySelector(${JSON.stringify(selector)});
   const box = target?.getBoundingClientRect();
@@ -222,24 +200,6 @@ async function readKeys(source: string): Promise<Keys> {
   if (!file.isFile() || file.uid !== process.getuid?.() || (file.mode & 0o077) !== 0)
     throw new Error("--keys must be a file only its owner can read (0600)");
   return parseKeys(await readFile(source, "utf8"));
-}
-
-async function pressComputerUse(
-  page: Pick<Page, "evaluate" | "click">,
-  on: boolean,
-): Promise<number> {
-  type Button = { on: boolean; ready: boolean; x: number; y: number } | null;
-  const button = await until("the Computer Use button", 10_000, async () => {
-    const found = await page.evaluate<Button>(COMPUTER_USE);
-    return found?.ready ? found : undefined;
-  });
-  if (button.on === on) throw new Error(`Computer Use was already ${on ? "on" : "off"}`);
-  const at = Date.now();
-  await page.click(button.x, button.y);
-  await until(`Computer Use to turn ${on ? "on" : "off"}`, 10_000, async () =>
-    (await page.evaluate<Button>(COMPUTER_USE))?.on === on ? true : undefined,
-  );
-  return at;
 }
 
 // The guest sound device runs at 48 kHz. At 256 frames its I/O budget was
@@ -799,11 +759,6 @@ async function main() {
           }
         return now;
       };
-      let turnedOn = false;
-      let turningOff: Promise<void> | undefined;
-      /** Pressed once only: a second press would turn it on again. */
-      const turnOff = () =>
-        (turningOff ??= pressComputerUse(page!, false).then((at) => mark("computer-use.off", at)));
       let joining: Promise<void> | undefined;
 
       const converse = async () => {
@@ -883,12 +838,6 @@ async function main() {
           )
         )
           await clickOn("#chat-drawer-toggle");
-        // Fail before paying for the partner if this build has no button.
-        await until("the Computer Use button", 10_000, async () =>
-          (await current.evaluate<{ ready: boolean } | null>(COMPUTER_USE))?.ready
-            ? true
-            : undefined,
-        );
         stop.check();
         started.partner = true;
         joinedAt = Date.now();
@@ -907,14 +856,7 @@ async function main() {
         mark("partner.joined");
         startedAt = lastWordAt = partnerJoinedAt = Date.now();
 
-        phase = "computer-use.off.read";
-        await heard(CUES.on, TURN_ON_MS);
-        turnedOn = true;
-        mark("computer-use.on", await pressComputerUse(current, true));
-        phase = "computer-use.on";
-        await heard(CUES.off);
-        await turnOff();
-        phase = "goodbye";
+        phase = "conversation";
         await heard(CUES.end);
         // Give the final phrase time to finish and keep the call open for Kate’s goodbye.
         await Bun.sleep(6_000);
@@ -928,7 +870,7 @@ async function main() {
         const over = spending!.check(now, {
           voiceMs: since(connectedAt) + since(joinedAt),
           decisions,
-          working: turnedOn,
+          working: partnerJoinedAt !== undefined,
         });
         if (over) stop.request(over);
       }, 250);
@@ -948,17 +890,6 @@ async function main() {
         let hungUpAt: number | undefined;
         let over = false;
         closed = await endCall(stop, current, started, {
-          off: turnedOn
-            ? async () => {
-                if (!turningOff)
-                  await until("Computer Use to be on", 2_000, async () =>
-                    (await current.evaluate<{ on: boolean } | null>(COMPUTER_USE))?.on
-                      ? true
-                      : undefined,
-                  );
-                await turnOff();
-              }
-            : undefined,
           hangUp: async () => {
             // Whatever the provider made of the close, the partner is heard no more.
             await current.evaluate(`window.__partner?.close()`);

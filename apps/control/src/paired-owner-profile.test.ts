@@ -1,13 +1,24 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, writeFile, rm, unlink, chmod } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdtemp,
+  readdir,
+  rename,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { SHARED_FACE_FILE } from "./paired-owner-profile.ts";
 import { createControlService } from "./service.ts";
 
 test("only a paired device in a live owner camera call gets the opted-in profile and model", async () => {
-  const desktopDirectory = await mkdtemp(join(tmpdir(), "overseer-profile-"));
-  const path = join(desktopDirectory, "camera-owner-embedding.json");
-  const model = join(desktopDirectory, "sface.onnx");
+  const directory = await mkdtemp(join(tmpdir(), "overseer-profile-"));
+  const path = join(directory, SHARED_FACE_FILE);
+  const model = join(directory, "sface.onnx");
   const profile = {
     version: 1,
     model: "face_recognition_sface_2021dec.onnx",
@@ -15,8 +26,15 @@ test("only a paired device in a live owner camera call gets the opted-in profile
     vector: [1, ...Array(127).fill(0)],
     enrolledAt: new Date().toISOString(),
   };
-  const enroll = (pairedRevision?: string) =>
-    writeFile(path, JSON.stringify({ ...profile, pairedRevision }), { mode: 0o600 });
+  const change = (method: string, body?: unknown, token = "admin") =>
+    fetch(`http://127.0.0.1:${service.port}/v1/camera/owner-profile`, {
+      method,
+      headers: { Authorization: `Bearer ${token}` },
+      ...(body !== undefined && { body: JSON.stringify(body) }),
+    });
+  const share = async () => expect((await change("PUT", profile)).status).toBe(200);
+  const unshare = async () => expect((await change("DELETE")).status).toBe(200);
+  const isShared = async () => (await change("GET")).json();
   let cameraOn = false,
     owner = true,
     revoked = false,
@@ -27,11 +45,11 @@ test("only a paired device in a live owner camera call gets the opted-in profile
   const service = createControlService({
     port: 0,
     get pairedOwnerFiles() {
-      return standalone ? undefined : { desktopDirectory, modelPaths: [model] };
+      return standalone ? undefined : { directory, modelPaths: [model] };
     },
     authenticate: (request) => {
       const auth = request.headers.get("authorization");
-      if (auth === "Bearer admin") return { kind: "admin", ownedDesktop: true };
+      if (auth === "Bearer admin") return { kind: "admin" };
       if (auth === "Bearer phone" && !revoked) {
         const device = { kind: "device", deviceId: "phone" } as const;
         if (beforeReauth && request.bodyUsed) return beforeReauth().then(() => device);
@@ -58,21 +76,16 @@ test("only a paired device in a live owner camera call gets the opted-in profile
     },
   });
   const get = (resource = "profile", token = "phone", etag?: string) =>
-    fetch(
-      `http://127.0.0.1:${service.port}/v1/${resource.endsWith("changed") ? "" : "sessions/mobile-owner/"}camera/owner-${resource}`,
-      {
-        method: resource.endsWith("changed") ? "POST" : "GET",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "x-connection-epoch": "1",
-          "x-camera-id": "mobile-camera",
-          ...(etag ? { "If-None-Match": etag } : {}),
-        },
+    fetch(`http://127.0.0.1:${service.port}/v1/sessions/mobile-owner/camera/owner-${resource}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "x-connection-epoch": "1",
+        "x-camera-id": "mobile-camera",
+        ...(etag ? { "If-None-Match": etag } : {}),
       },
-    );
+    });
   let socket: WebSocket | undefined;
   try {
-    await enroll();
     expect((await get("profile", "unknown")).status).toBe(401);
     expect((await get()).status).toBe(403);
     socket = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
@@ -98,17 +111,33 @@ test("only a paired device in a live owner camera call gets the opted-in profile
     await ready.promise;
     expect((await get()).status).toBe(409);
     cameraOn = true;
-    const unscoped = await fetch(`http://127.0.0.1:${service.port}/v1/camera/owner-profile`, {
-      headers: { Authorization: "Bearer phone" },
-    });
-    expect(unscoped.status).toBe(404);
+    // A phone gets it for its own call and nowhere else, and changes nothing.
+    for (const method of ["GET", "PUT", "DELETE"])
+      expect((await change(method, method === "PUT" ? profile : undefined, "phone")).status).toBe(
+        403,
+      );
     const empty = { enrolled: false, profile: null, revision: null };
     expect(await (await get()).json()).toEqual(empty);
     expect((await get("model")).status).toBe(403);
-    await enroll("rev-1");
+    expect(await isShared()).toEqual({ shared: false });
+    for (const bad of [
+      null,
+      {},
+      { ...profile, model: "another.onnx" },
+      { ...profile, dims: 2, vector: [1, 0] },
+      { ...profile, note: "x".repeat(20_000) },
+    ])
+      expect((await change("PUT", bad)).status).toBe(400);
+    expect(await isShared()).toEqual({ shared: false });
+    await share();
+    expect(await changed.promise).toEqual({ type: "camera.owner_profile.changed" });
+    expect(await isShared()).toEqual({ shared: true });
+    expect(await readdir(directory)).toEqual([SHARED_FACE_FILE]);
+    expect((await stat(path)).mode & 0o777).toBe(0o600);
     const result = await get();
     expect(result.headers.get("Cache-Control")).toBe("no-store");
-    expect(await result.json()).toEqual({ enrolled: true, profile, revision: "rev-1" });
+    const first = await result.json();
+    expect(first).toEqual({ enrolled: true, profile, revision: expect.any(String) });
     expect((await get("model")).status).toBe(404);
     await writeFile(model, "model bytes");
     const bytes = await get("model");
@@ -117,7 +146,6 @@ test("only a paired device in a live owner camera call gets the opted-in profile
     const etag = bytes.headers.get("ETag")!;
     expect((await get("model", "phone", etag)).status).toBe(304);
     expect((await get("profile", "other")).status).toBe(403);
-    expect((await get("profile/changed")).status).toBe(403);
     owner = false;
     expect((await get()).status).toBe(403);
     owner = true;
@@ -126,15 +154,19 @@ test("only a paired device in a live owner camera call gets the opted-in profile
     voice = true;
     await chmod(path, 0o644);
     expect(await (await get()).json()).toEqual(empty);
-    await chmod(path, 0o600);
-    await enroll("rev-2");
-    expect((await get("profile/changed", "admin")).ok).toBeTrue();
-    expect(await changed.promise).toEqual({ type: "camera.owner_profile.changed" });
-    expect(await (await get()).json()).toMatchObject({ revision: "rev-2" });
+    // Nor is what lies elsewhere passed on, and sharing again replaces the link itself.
+    const elsewhere = join(directory, "elsewhere.json");
+    await rename(path, elsewhere);
+    await chmod(elsewhere, 0o600);
+    await symlink(elsewhere, path);
+    expect(await (await get()).json()).toEqual(empty);
+    await share();
+    expect((await lstat(path)).isFile()).toBeTrue();
+    const { revision } = await (await get()).json();
+    expect(revision).not.toBe(first.revision);
     // Revoke between the file read and reauthorization of the matched hint.
     beforeReauth = async () => {
-      await enroll();
-      expect((await get("profile/changed", "admin")).ok).toBeTrue();
+      await unshare();
     };
     const hint = (matched: boolean) =>
       fetch(`http://127.0.0.1:${service.port}/v1/sessions/mobile-owner/camera/identity-hint`, {
@@ -143,7 +175,7 @@ test("only a paired device in a live owner camera call gets the opted-in profile
           Authorization: "Bearer phone",
           "x-connection-epoch": "1",
           "x-camera-id": "mobile-camera",
-          "x-owner-revision": "rev-2",
+          "x-owner-revision": revision,
         },
         body: JSON.stringify({ faceCount: 2, atMs: 300, ...(matched && { ownerFaceIndex: 0 }) }),
       });
@@ -159,11 +191,16 @@ test("only a paired device in a live owner camera call gets the opted-in profile
     expect((await hint(true)).status).toBe(403);
     expect(await (await hint(false)).json()).toEqual({ delivered: true });
     expect(delivered).toBe(1);
+    expect((await change("PUT", profile)).status).toBe(404);
     standalone = false;
-    await unlink(path);
+    await share();
+    await unshare();
+    expect(await isShared()).toEqual({ shared: false });
+    // Taking back what is not there is no failure.
+    await unshare();
     expect(await (await get()).json()).toEqual(empty);
     expect((await get("model", "phone", etag)).status).toBe(403);
-    await enroll("rev-3");
+    await share();
     revoked = true;
     expect((await get()).status).toBe(401);
     revoked = false;
@@ -177,6 +214,6 @@ test("only a paired device in a live owner camera call gets the opted-in profile
   } finally {
     socket?.close();
     await service.close();
-    await rm(desktopDirectory, { recursive: true, force: true });
+    await rm(directory, { recursive: true, force: true });
   }
 });

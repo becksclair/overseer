@@ -412,7 +412,7 @@ const unfocusedInput =
   "show an effect late. Observe again and check the result before repeating it.";
 
 /**
- * Native desktop Computer Use through the installed sky-cua service, or nothing when it is not
+ * The native desktop through the installed sky-cua service, or nothing when it is not
  * installed. It decides nothing about authority: offer `tools`, and call `invoke`, only while the
  * owner's grant holds, and let `isCurrent` say so.
  */

@@ -1,6 +1,6 @@
 /**
- * Paces the scripted caller of a Computer Use call, one line at a time. The caller is a real voice
- * session that hears Kate and speaks for itself; this only decides when it gets its next line.
+ * Paces the scripted caller of a call about the desktop, one line at a time. The caller is a real
+ * voice session that hears Kate and speaks for itself; this only decides when it gets its next line.
  *
  * Pacing sees the clock, the caller's words and when a Mac request or its input starts. It is
  * never told what Kate said, what is on the screen or whether a file changed, so a line cannot leak
@@ -129,22 +129,13 @@ const named = (scene: Fixture["scene"]) => (key: string) => {
   return scene[key]!;
 };
 
-const leaving: Step[] = [
-  {
-    type: "cue",
-    label: "switch-off",
-    text: "Thanks, I'm turning Computer Use off.",
-    needs: [CUES.off],
-    ...at(12_000),
-  },
-  {
-    type: "cue",
-    label: "goodbye",
-    text: "Thank you, Kate. Bye for now.",
-    needs: [CUES.end],
-    ...at(8_000),
-  },
-];
+const goodbye: Step = {
+  type: "cue",
+  label: "goodbye",
+  text: "Thank you, Kate. Bye for now.",
+  needs: [CUES.end],
+  ...at(12_000),
+};
 
 /**
  * Finding windows that are behind Kate's own, then using two of them together: what to download is
@@ -158,13 +149,6 @@ function videoScript(scene: Fixture["scene"]): Step[] {
   const [browser, terminal, folder] = [name("browserAsHeard"), name("terminal"), name("folder")];
 
   return [
-    {
-      type: "cue",
-      label: "switch-on",
-      text: "I'm turning Computer Use on.",
-      needs: [CUES.on],
-      ...at(4_000),
-    },
     {
       type: "request",
       label: "find-page",
@@ -221,8 +205,7 @@ function videoScript(scene: Fixture["scene"]): Step[] {
       minMs: 10_000,
       maxMs: 60_000,
     },
-    { ...leaving[0]!, ...at(25_000) },
-    leaving[1]!,
+    { ...goodbye, ...at(25_000) },
   ];
 }
 
@@ -248,21 +231,14 @@ function deskScript(scene: Fixture["scene"]): Step[] {
       maxMs: 4_000,
     },
     {
-      type: "cue",
-      label: "switch-on",
-      text: "Okay, I'm turning Computer Use on.",
-      needs: [CUES.on],
-      minMs: 15_000,
-      maxMs: 35_000,
-    },
-    {
       type: "request",
       label: "move",
       // Two things worth knowing before a move, so there is real work for the correction to cut off.
       text: `In the ${folder} folder, could you check when ${files} in ${source} was last changed, and whether ${first} already has a file with that name? If not, please move it to ${first}.`,
       // The destination comes up before the request is whole.
       needs: [files, `to ${first}`],
-      ...at(8_000),
+      minMs: 15_000,
+      maxMs: 35_000,
     },
     {
       type: "correction",
@@ -339,7 +315,7 @@ function deskScript(scene: Fixture["scene"]): Step[] {
       quietMs: 400,
       interrupts: true,
     },
-    ...leaving,
+    goodbye,
   ];
 }
 

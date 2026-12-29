@@ -6,7 +6,9 @@
  * behind the wall of `lab-wall.ts`.
  *
  * Usage: OVERSEER_VOICE_PURPOSE=... OVERSEER_BRAIN_MODEL=claude-sonnet-5-6
- *        OVERSEER_ANTHROPIC_CREDENTIALS=<file> bun scripts/computer-models-eval.ts [--runs 1]
+ *        OVERSEER_ANTHROPIC_CREDENTIALS=<file> bun scripts/computer-models-eval.ts [--runs 1] [--chat]
+ *
+ *   --chat  ask in a chat that has `use_computer`, as from a phone, instead of a call at the computer
  *
  * A model of the ChatGPT plan takes OVERSEER_BRAIN_CREDENTIALS instead.
  */
@@ -20,6 +22,7 @@ import { bindDesktop } from "../apps/control/src/desktop-binding.ts";
 import { fittedDesktop } from "../apps/control/src/desktop-fit.ts";
 import type { MacOperation, SkyNative } from "../apps/control/src/sky-desktop-native.ts";
 import { skyDesktop } from "../apps/control/src/sky-desktop.ts";
+import { bindUseComputer, ComputerTurns } from "../apps/control/src/use-computer.ts";
 import {
   ANTHROPIC_PROVIDER,
   BRAIN_PROVIDER,
@@ -141,7 +144,10 @@ function inventedScreen(screen: (typeof SCREENS)[number], after: Colour) {
   return { native, state, middle };
 }
 
-async function inside(runs: number) {
+const ASK =
+  "In the Squares window, click the red square once. Then tell me which colour the page behind the squares has turned.";
+
+async function inside(runs: number, isChat: boolean) {
   if (process.cwd() !== WALLED_PROJECT) throw new Error("Requires the lab wall");
   const model = process.env.OVERSEER_BRAIN_MODEL!;
   const isClaude = isClaudeBrainModel(model);
@@ -150,7 +156,7 @@ async function inside(runs: number) {
     model,
     options: [{ id: "reasoningEffort", value: "medium" }],
   };
-  const usage: { inputTokens: number; outputTokens: number; cachedTokens: number }[] = [];
+  let requests = 0;
   const problems: string[] = [];
   /** What the model answered in the current round, shown where it failed. */
   const steps: string[] = [];
@@ -159,6 +165,7 @@ async function inside(runs: number) {
     anthropicKeyFile: process.env.OVERSEER_ANTHROPIC_CREDENTIALS,
     credentialsFile: process.env.OVERSEER_BRAIN_CREDENTIALS,
     onDiagnostic: ({ type, stage, error, status, stopReason, text, toolCalls }) => {
+      if (type === "model.start") requests++;
       if (type === "model.end")
         steps.push(`${String(stopReason)}: ${JSON.stringify(text)} ${JSON.stringify(toolCalls)}`);
       if (
@@ -179,28 +186,38 @@ async function inside(runs: number) {
     const { native, state, middle } = inventedScreen(screen, PAGES[name]);
     const stop = new AbortController();
     const desktop = fittedDesktop(skyDesktop(native), selection);
-    const tools = bindDesktop(
-      desktop,
-      {
-        id: `run-${at}`,
-        mode: "on",
-        signal: stop.signal,
-        current: () => true,
-        ready: async () => true,
-        dispatchable: () => true,
-        speechEpoch: () => 0,
-        preview: () => undefined,
-        finish() {},
-        cancel() {},
-      },
-      {
-        readOnly: false,
-        lookFirst: true,
-        admitted: Promise.resolve(true),
-        current: () => true,
-        progress: () => true,
-      },
-    );
+    const tools = isChat
+      ? bindUseComputer(
+          () => ({
+            brain: manager,
+            model: selection,
+            locale: "en",
+            turns: new ComputerTurns(),
+            open: () => desktop,
+          }),
+          { isCurrent: () => true, admitted: Promise.resolve(true), said: () => [ASK] },
+        )
+      : bindDesktop(
+          desktop,
+          {
+            id: `run-${at}`,
+            signal: stop.signal,
+            current: () => true,
+            ready: async () => true,
+            dispatchable: () => true,
+            speechEpoch: () => 0,
+            preview: () => undefined,
+            finish() {},
+            cancel() {},
+          },
+          {
+            readOnly: false,
+            lookFirst: true,
+            admitted: Promise.resolve(true),
+            current: () => true,
+            progress: () => true,
+          },
+        );
     const operator = await manager.create(`squares-${at}`, 1, selection);
     const events = await operator.events(stop.signal);
     const started = performance.now();
@@ -208,14 +225,9 @@ async function inside(runs: number) {
       {
         kind: "prompt",
         commandId: `ask-${at}`,
-        text: "In the Squares window, click the red square once. Then tell me which colour the page behind the squares has turned.",
+        text: ASK,
       },
-      {
-        tools: {
-          ...tools,
-          desktop: { ...tools.desktop!, onUsage: (each) => void usage.push(each) },
-        },
-      },
+      { tools },
     );
     let said = "";
     let end = result.kind as string;
@@ -239,11 +251,7 @@ async function inside(runs: number) {
     await manager.discard(operator);
   }
   await manager.close();
-  const sum = (key: keyof (typeof usage)[number]) =>
-    usage.reduce((all, each) => all + each[key], 0);
-  console.log(
-    `${model}: ${passed} of ${rounds.length} right, ${usage.length} requests, tokens in ${sum("inputTokens")} (cached ${sum("cachedTokens")}), out ${sum("outputTokens")}`,
-  );
+  console.log(`${model}: ${passed} of ${rounds.length} right, ${requests} requests`);
   if (problems.length) console.log(problems.join("\n"));
   process.exitCode = passed === rounds.length ? 0 : 1;
 }
@@ -278,10 +286,14 @@ async function outside() {
 
 if (import.meta.main) {
   const { values } = parseArgs({
-    options: { inside: { type: "boolean" }, runs: { type: "string", default: "1" } },
+    options: {
+      inside: { type: "boolean" },
+      chat: { type: "boolean", default: false },
+      runs: { type: "string", default: "1" },
+    },
   });
   const runs = Number(values.runs);
   if (!Number.isInteger(runs) || runs < 1) throw new Error("--runs takes a whole number");
-  if (values.inside) await inside(runs);
+  if (values.inside) await inside(runs, values.chat);
   else await outside();
 }
