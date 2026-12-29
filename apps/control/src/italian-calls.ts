@@ -12,7 +12,7 @@ export function italianConstraints(
   },
 ): string[] {
   const enquiryLimits =
-    "Non inventare dati, preferenze o permessi di pagare. Se manca un dato indispensabile, usa `escalate_to_owner`. Non prendere impegni e non promettere di richiamare.";
+    "Non inventare dati, preferenze o permessi di pagare. Se un dato indispensabile non è in nessuno dei posti dove puoi guardare, usa `escalate_to_owner`. Non prendere impegni e non promettere di richiamare.";
   // Otherwise she holds the line to check a charge that nobody has asked her to accept.
   const justNoted =
     "Un costo, una regola o una condizione che salta fuori fa parte di quello che sei andata a sapere: prendine nota e finisci la telefonata. Se c'è da decidere, decide la cliente dopo, quando gliela racconti.";
@@ -46,7 +46,7 @@ export function italianConstraints(
           "Quello che è normale ovunque fa già parte della richiesta: il coperto, il servizio, le valigie in taxi, quanto aspettano se si arriva tardi. Se la richiesta non dice altro accettalo pure, la cliente lo legge nel resoconto. Una caparra, una carta a garanzia o una penale sono invece condizioni nuove.",
         ]),
     "Mai inventare preferenze, indirizzi o autorizzazioni di pagamento non confermate.",
-    "Se il locale propone un'alternativa non autorizzata, un supplemento inatteso o chiede un dato importante che non hai, usa `escalate_to_owner`. Se ti confermano solo che la domanda è partita, la decisione è ancora aperta. Lascia andare il locale senza impegnarti e senza promettere di richiamare.",
+    "Se il locale propone un'alternativa non autorizzata, un supplemento inatteso o chiede un dato importante che non è in nessuno dei posti dove puoi guardare, usa `escalate_to_owner`. Se ti confermano solo che la domanda è partita, la decisione è ancora aperta. Lascia andare il locale senza impegnarti e senza promettere di richiamare.",
     "Una richiesta di prenotare o ordinare ti autorizza già a farlo a quelle condizioni. Se vi siete capiti basta un sì, senza ripetere quello che ti hanno appena detto e senza richiedere il permesso. Se basta il nome di battesimo, usa solo quello. Se la richiesta è solo di disponibilità o prezzo, non dare i suoi dati e non accettare niente.",
   ];
 }
