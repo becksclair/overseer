@@ -1,11 +1,14 @@
 import { expect, test } from "bun:test";
 import { buildPhoneCallContextBlock } from "./phone-call-prompt.ts";
 
-test.each(["en", "es-ES"] as const)(
+test.each(["en", "es-ES", "it-IT"] as const)(
   "only a call she placed says a code that was sent for it (%s)",
   (locale) => {
-    const given = locale === "en" ? "Then say it, or key it in" : "Después dilo, o márcalo";
-    const kept = locale === "en" ? "stay there" : "no salen de ahí";
+    const { given, kept } = {
+      en: { given: "Then say it, or key it in", kept: "stay there" },
+      "es-ES": { given: "Después dilo, o márcalo", kept: "no salen de ahí" },
+      "it-IT": { given: "Poi dillo, o digitalo", kept: "restano lì" },
+    }[locale];
     const context = (callDirection: "inbound" | "outbound", goalCall: boolean) =>
       buildPhoneCallContextBlock({ callDirection, goalCall, locale, allowOwnerEscalation: false });
 
