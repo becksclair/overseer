@@ -39,6 +39,8 @@ export type SkillMetadata = {
   author: string | null;
   learned: boolean;
   hidden?: true;
+  /** The kinds of source it was written from, where that was noted. */
+  from?: string[];
   executionOverride?: SkillModelEffortOverride;
 };
 
@@ -96,6 +98,9 @@ function hasControlChars(value: string): boolean {
   return false;
 }
 
+const isStrings = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((each) => typeof each === "string");
+
 /** Parse YAML frontmatter safely into normalized skill metadata, or `null` when absent/malformed. */
 export function parseSkillFrontmatter(
   content: string,
@@ -126,6 +131,7 @@ export function parseSkillFrontmatter(
     author,
     learned,
     ...(parsed["disable-model-invocation"] === true && { hidden: true }),
+    ...(isStrings(metadata?.from) && { from: metadata.from }),
     ...(!learned && parsedOverride.override && { executionOverride: parsedOverride.override }),
   };
 }

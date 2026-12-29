@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { until } from "@overseer/test-support";
 import { brainRunReceipt } from "@overseer/brain-operator";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
-import { learnFromPreviousToolName } from "./learning/brain-learning-tools.ts";
+import { saveProcedureToolName } from "./learning/discovery.ts";
 import { health, model, nextBrainEvidence, setup, voice } from "./learning/brain-test-fixture.ts";
 import { learningRoutineTools } from "./learning/routine-tools.ts";
 import { listSkills, withWriteLock } from "./learning/skill.ts";
@@ -239,8 +239,8 @@ test("ineligible history, a learning request and failed reads never trigger a mo
   const h = fixture();
   await h.run("Check the model", [model], { excluded: true });
   await h.run("Check the model", [model], { failed: true });
-  // A learning request runs the unstamped learning tool, so it is never evidence itself.
-  await h.run("Kate, learn that", [learnFromPreviousToolName]);
+  // What she saves herself is not evidence.
+  await h.run("Kate, learn that", [saveProcedureToolName]);
   const run = h.claim();
   expect(await run.start()).toEqual({ status: "completed" });
   expect(run.summary().reason).toBe("no-eligible");

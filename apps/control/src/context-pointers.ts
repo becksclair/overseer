@@ -106,6 +106,12 @@ const TOKEN_SECRET_RE =
 const FENCE_TAG_RE =
   /<\/?(?:untrusted_data_[0-9a-f]{8,64}|untrusted_pointer_[0-9a-f]{8,64})[^>]*>/gi;
 
+/** Leaves out keys and tokens, and nothing else. The layout stays. */
+export const withoutTokens = (text: string) =>
+  text
+    .replaceAll(REDACTED_PASSPHRASE_MARKER, REDACTED_PLACEHOLDER)
+    .replaceAll(TOKEN_SECRET_RE, REDACTED_PLACEHOLDER);
+
 /** The owner's own words, or a text about them, for a judge. */
 export const withoutCredentials = (text: string) =>
   scrubOwnerPointerText(text, { preserveNewlines: true });
@@ -905,10 +911,7 @@ export function scrubOwnerPointerText(
     preserveNewlines?: boolean;
   } = {},
 ): string {
-  let text = value;
-  text = text.replaceAll(REDACTED_PASSPHRASE_MARKER, REDACTED_PLACEHOLDER);
-  text = scrubExtraSecretsOnly(text, options.extraSecrets);
-  text = text.replaceAll(TOKEN_SECRET_RE, REDACTED_PLACEHOLDER);
+  let text = withoutTokens(scrubExtraSecretsOnly(value, options.extraSecrets));
   text = text.replaceAll(FENCE_TAG_RE, " ");
   text = text.replaceAll(/>{3,}/gu, ">").replaceAll(/<{3,}/gu, "<");
   if (options.preserveNewlines) {
