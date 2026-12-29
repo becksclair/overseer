@@ -2189,6 +2189,7 @@ async function overtaken(sources: Sources = [], decision = "Pay €349.60") {
   let now = Date.now();
   const pass = () => setSystemTime((now += 1_000));
   cleanups.push(() => setSystemTime());
+  pass();
   const isFiled = Promise.withResolvers<void>();
   const isTaken = Promise.withResolvers<void>();
   const made = session(async (_id, _prompt, _turn, tools) => {
@@ -2256,6 +2257,7 @@ test("news counts from when the thread took it if its worker has filed nothing s
     return new Date(now).toISOString();
   };
   cleanups.push(() => setSystemTime());
+  pass();
   const made = background();
   const { coordinator, turns, next } = made;
   await hand(made, "oak", "Reconcile Oak");
