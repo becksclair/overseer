@@ -140,6 +140,15 @@ export class PhoneReadings {
     return answer.promise.finally(() => this.#pending.delete(name));
   }
 
+  /** Refresh the same paired phones as a location read. A stale fix cannot answer "near me". */
+  async currentLocation() {
+    await Promise.all(this.#phones("location").map((phone) => this.#refresh("location", phone)));
+    const reading = this.#phones("location")[0]?.reading;
+    if (!reading) return;
+    const { latitude, longitude, observedAt: at } = location.parse(JSON.parse(reading));
+    if (recent(this.now() - Date.parse(at))) return { latitude, longitude };
+  }
+
   bind(): OperatorToolBinding {
     // Do not load calendar payloads or push tokens just to list the available tools.
     const kinds = [

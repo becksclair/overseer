@@ -34,6 +34,34 @@ const prefixSchema = z
       !loneSurrogate.test(value) &&
       !control.test(value),
   );
+/** On a call the owner speaks the prefix instead of selecting it in a form. */
+export function spokenContactLookup(
+  select: (prefix: string) => OperatorToolBinding | undefined,
+): OperatorToolBinding {
+  const spoken = z.strictObject({ prefix: prefixSchema });
+  return {
+    tools: [
+      {
+        name: googleContactsReadToolName,
+        description:
+          "Look up the name prefix the owner gave on this call in the selected contact group.",
+        inputSchema: spoken,
+        validateRawArguments: true,
+      },
+    ],
+    async invoke(name, args, call) {
+      const input = spoken.safeParse(args);
+      const lookup =
+        input.success && name === googleContactsReadToolName
+          ? select(input.data.prefix)
+          : undefined;
+      return lookup
+        ? lookup.invoke(name, {}, call)
+        : { kind: "denied", reason: "Contact lookup is unavailable." };
+    },
+  };
+}
+
 const inputSchema = z.strictObject({});
 const personName = z.string().regex(/^people\/[A-Za-z0-9_-]{1,128}$/u);
 const text = z

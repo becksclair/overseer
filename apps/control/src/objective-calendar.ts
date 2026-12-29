@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { ObjectiveToolOffer } from "./objective-authority.ts";
 import { clockIn, utcOffset } from "./owner-clock.ts";
 import { createEventInputSchema, paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
+import type { ObjectiveGrants } from "./objective-grants.ts";
 import { fingerprint } from "./portable-mcp-target.ts";
 
 export const removeAppointment = "remove_goal_appointment";
@@ -27,7 +28,8 @@ export function goalCalendar(
   id: string,
   calendar: OperatorToolBinding,
   current: () => boolean,
-  ownerZone?: string,
+  ownerZone: string | undefined,
+  grants: ObjectiveGrants,
 ): ObjectiveToolOffer {
   return {
     grant: { id, allows: current },
@@ -53,11 +55,14 @@ export function goalCalendar(
         : [],
       async invoke(name, args, call) {
         const { occasion: key = "main" } = z.looseObject({ occasion }).parse(args);
+        if (!current()) return { kind: "denied", reason: "The goal changed. Nothing saved." };
+        const eventId = grants.calendarEvent(id, key);
         const context = {
           ...call,
-          calendarEventId: fingerprint([id, key]).slice(0, 32),
+          calendarEventId: eventId,
           calendarEntry: {
-            marker: fingerprint(["goal", id, key]),
+            marker: (event: string) => fingerprint(["goal", event]),
+            replaceCancelled: (cancelled: string) => grants.calendarEvent(id, key, cancelled),
             action: name === removeAppointment ? ("remove" as const) : ("save" as const),
           },
           calendarStillAuthorized: current,

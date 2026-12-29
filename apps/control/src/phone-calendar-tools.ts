@@ -898,12 +898,20 @@ export function paCalendarCreateEvent(
           if (calendarEntry && !calendarEventId) return createInvalid;
           const ownEntry = async (url: string, request: AbortSignal) => {
             const raw = await googleCalendarJsonRequest(dependencies, url, "GET", request, current);
+            const gone = z
+              .object({ id: z.literal(calendarEventId!), status: z.literal("cancelled") })
+              .safeParse(raw);
+            if (gone.success) return gone.data;
             return z
               .object({
                 id: z.literal(calendarEventId!),
-                status: z.enum(["confirmed", "tentative", "cancelled"]),
+                status: z.enum(["confirmed", "tentative"]),
+                location: z.string().nullish(),
+                description: z.string().nullish(),
                 extendedProperties: z.object({
-                  private: z.object({ overseerGoal: z.literal(calendarEntry!.marker) }),
+                  private: z.object({
+                    overseerGoal: z.literal(calendarEntry!.marker(calendarEventId!)),
+                  }),
                 }),
               })
               .parse(raw);
@@ -985,7 +993,9 @@ export function paCalendarCreateEvent(
           const eventPayload = {
             ...(calendarEventId ? { id: calendarEventId } : {}),
             ...(calendarEntry && {
-              extendedProperties: { private: { overseerGoal: calendarEntry.marker } },
+              extendedProperties: {
+                private: { overseerGoal: calendarEntry.marker(calendarEventId!) },
+              },
             }),
             summary: cleanTitle,
             start: {
@@ -1002,7 +1012,10 @@ export function paCalendarCreateEvent(
 
           /** The event was sent, and nothing said yet that the calendar turned it down. */
           let unconfirmed = false;
-          const postEvent = async (calendarId: string) => {
+          const retained: string[] = [];
+          const postEvent = async (
+            calendarId: string,
+          ): Promise<z.infer<typeof googleCreatedEventSchema>> => {
             if (calendarId.trim().toLowerCase() === "primary") {
               throw new CalendarApiError("Refusing to write to primary calendar");
             }
@@ -1030,10 +1043,20 @@ export function paCalendarCreateEvent(
                 unconfirmed = false;
               if (!calendarEventId || status !== 409) throw error;
               if (calendarEntry) {
+                unconfirmed = false;
                 const address = `${url}/${calendarEventId}`;
                 const before = await ownEntry(address, requestSignal);
-                if (before.status === "cancelled")
-                  throw new CalendarApiError("This appointment was cancelled");
+                if (before.status === "cancelled") {
+                  if (!current()) throw new CalendarApiError("Permission withdrawn");
+                  calendarEventId = calendarEntry.replaceCancelled(calendarEventId);
+                  eventPayload.id = calendarEventId;
+                  eventPayload.extendedProperties = {
+                    private: { overseerGoal: calendarEntry.marker(calendarEventId!) },
+                  };
+                  return postEvent(calendarId);
+                }
+                if (!cleanLocation && before.location) retained.push("location");
+                if (!cleanNotes && before.description) retained.push("notes");
                 const { id: _, ...changes } = eventPayload;
                 const updated = await googleCalendarJsonRequest(
                   posting,
@@ -1100,6 +1123,7 @@ export function paCalendarCreateEvent(
                 source: "pa_calendar",
                 data: {
                   eventId: created.id,
+                  ...(retained.length && { retainedFromPreviousEntry: retained }),
                   calendarName: paCalendarName,
                   start: created.start?.dateTime ?? created.start?.date ?? start,
                   end: created.end?.dateTime ?? created.end?.date ?? end,

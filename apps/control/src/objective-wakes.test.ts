@@ -10,8 +10,10 @@ import {
   everythingBehind,
   MAX_TURNS_NAMED,
   PART_NOT_SHOWN,
+  seenByOthers,
   type ObjectiveAuthor,
 } from "./objective-changes.ts";
+import { ThreadObjectives } from "./objective-access.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 import {
   ObjectiveWakes,
@@ -1601,6 +1603,8 @@ async function waitingAtBank(repeating = false) {
     next: { kind: "wake", at: iso(1) },
     ...(repeating && { every: { minutes: 10 } }),
   });
+  // The earlier reply was made in this fixture, with no external sources.
+  recordSources(w.ledger.database, "today", w.read(id).origin!.id, []);
   startSession(w.ledger, "other");
   const turn = {
     sessionId: "other",
@@ -1647,6 +1651,180 @@ async function waitingAtBank(repeating = false) {
     });
   return { w, id, messages, run, payment, ask };
 }
+
+function inChat(w: ReturnType<typeof world>) {
+  const thread = new ThreadObjectives(
+    { database: w.ledger.database, objectives: w.store, contextPointers: w.ledger.contextPointers },
+    { sessionId: "today", lane: "work" },
+  );
+  thread.list({ isOpen: true });
+  return thread;
+}
+
+test.each([true, false])(
+  "losing a line of context preserves Ana’s wait and hides outgoing words (labelled %s)",
+  async (labelled) => {
+    const w = world();
+    const other = w.asked("How windy is it at the coast?");
+    const id = await w.create({ next: { kind: "wake", at: iso(1) } });
+    const approval = w.asked("Message Ana for dinner.");
+    if (labelled) {
+      recordSources(w.ledger.database, "today", other.turn.id, [{ kind: "mail" }]);
+      recordSources(w.ledger.database, "today", w.read(id).origin!.id, []);
+    }
+    const granted = inChat(w).change("allowGrant", { turn: approval.turn, sources: [] }, id, {
+      expectedRevision: w.read(id).revision,
+      grant: {
+        what: "Dinner",
+        actions: ["message"],
+        contacts: [{ name: "Ana", destination: { kind: "whatsapp", chatId: "ana" } }],
+      },
+    });
+    expect(granted.ok).toBe(true);
+    expect(w.read(id).limits[0]?.from).toContainEqual(everythingBehind(id));
+    await w.at(1);
+    const run = w.runs[0]!;
+    if (labelled) {
+      expect(run.agreementSources).toContainEqual({ kind: "mail" });
+      expect(run.agreementDialogue).toContainEqual(
+        expect.objectContaining({ role: "assistant", sources: ["mail"] }),
+      );
+    }
+    w.ledger.database
+      .query(
+        "INSERT INTO objective_messages VALUES ('a1','p1','r1',?,1,'ana','Ana','Windy on the coast. Thursday?',NULL,NULL,'sent')",
+      )
+      .run(id);
+    await run.finish({
+      ...saw("Asked Ana"),
+      decision: {
+        revision: w.read(id).revision,
+        progress: {
+          evidence: [{ id: "sent", text: "Invitation about wind", sources: [] }],
+          steps: [
+            { op: "add", text: "Asked Ana about Thursday", status: "done", evidence: ["sent"] },
+          ],
+          latest: { text: "Message sent", evidence: ["sent"] },
+          next: { kind: "waiting", for: "person", text: "Ana to confirm", at: iso(30) },
+        },
+      },
+    });
+    expect(w.errors).toEqual([]);
+    const own = seenByOthers(w.read(id), { withPlan: true });
+    expect(own.steps[0]?.text).toBe("Asked Ana about Thursday");
+    expect(own.evidence[0]?.text).toBe("Invitation about wind");
+    if (!labelled) expect(seenByOthers(w.read(id)).steps[0]?.text).toBe(PART_NOT_SHOWN);
+    excludeTask(w.ledger, "today", other.turn.id);
+    expect(w.read(id)).toMatchObject({
+      state: "waiting",
+      nextWakeAt: iso(30),
+      waitingFor: { kind: "person", text: PART_NOT_SHOWN },
+      steps: [{ text: PART_NOT_SHOWN, status: "done" }],
+      evidence: [],
+    });
+    expect(w.store.grants.current(id)).toBeDefined();
+    expect(w.ledger.database.query("SELECT body,state FROM objective_messages").get()).toEqual({
+      body: "",
+      state: "sent",
+    });
+    await w.restart(30);
+    expect(w.runs).toHaveLength(2);
+    expect(JSON.stringify(w.runs[1]?.agreementDialogue)).not.toContain("windy");
+    await w.runs[1]!.finish(saw("Awaiting a reply"));
+    excludeTask(w.ledger, "today", approval.turn.id);
+    expect(w.read(id).isUnconfirmed).toBe(true);
+    expect(w.store.grants.current(id)).toBeUndefined();
+  },
+);
+
+test("forgetting context interrupts its reader even before the first run saves anything", async () => {
+  const w = world();
+  const earlier = w.asked("Wind on the coast?");
+  const id = await w.create({ next: { kind: "wake", at: iso(1) }, every: { minutes: 10 } });
+  const turn = w.asked("Yes, message Ana.").turn;
+  expect(
+    inChat(w).change("allowGrant", { turn, sources: [] }, id, {
+      expectedRevision: w.read(id).revision,
+      grant: {
+        what: "Dinner",
+        actions: ["message"],
+        contacts: [{ name: "Ana", destination: { kind: "whatsapp", chatId: "ana" } }],
+      },
+    }).ok,
+  ).toBe(true);
+  await w.at(1);
+  const run = w.runs[0]!;
+  excludeTask(w.ledger, "today", earlier.turn.id);
+  await settle();
+  expect(run.signal.aborted).toBe(true);
+  await run.finish(saw("Wind on the coast"));
+  expect(JSON.stringify(w.read(id))).not.toContain("Wind on the coast");
+  expect(w.store.grants.current(id)).toBeDefined();
+});
+
+test("forgetting context after buying hides the step, preserves the agreement and cannot pay twice", async () => {
+  const w = world();
+  const unrelated = w.asked("How windy is it at the coast?");
+  const id = await w.create({ next: { kind: "wake", at: iso(1) }, every: { minutes: 10 } });
+  const earlier = exchange(w.ledger, "today", "Wait for a discount.", "Public or members only?");
+  recordSources(w.ledger.database, "today", earlier, []);
+  const agreed = w.asked("Public, please. Buy a pair for up to 90.");
+  expect(
+    inChat(w).change("allowPurchase", { turn: agreed.turn, sources: [] }, id, {
+      expectedRevision: w.read(id).revision,
+      terms: {
+        what: "Shoes",
+        quantity: 1,
+        maxTotal: 90,
+        currency: "EUR",
+        sellers: ["Vale"],
+        expires: iso(60),
+        condition: "Public, please.",
+      },
+    }).ok,
+  ).toBe(true);
+  w.asked("Anything interesting in the news?");
+  await w.at(1);
+  const run = w.runs[0]!;
+  expect(run.agreementDialogue?.slice(-3)).toMatchObject([
+    { role: "user", text: "Wait for a discount." },
+    { role: "assistant", text: "Public or members only?" },
+    { role: "user", text: "Public, please. Buy a pair for up to 90." },
+  ]);
+  expect(JSON.stringify(run.agreementDialogue)).toContain("windy");
+  expect(JSON.stringify(run.agreementDialogue)).not.toContain("news");
+  const order = {
+    shop: "Vale",
+    items: [{ name: "Shoes", quantity: 1 }],
+    total: 82,
+    currency: "EUR",
+  };
+  const paid = w.store.purchases.claim(run.objective, order, run.signal);
+  if (paid.kind !== "claimed") throw new Error(paid.reason);
+  expect(w.store.purchases.settle(id, paid.attempt, "bought")).toBe(true);
+  await run.finish({
+    ...saw("Ordered"),
+    decision: {
+      revision: w.read(id).revision,
+      progress: { steps: [{ op: "add", text: "Check shipping to the coast", status: "done" }] },
+    },
+  });
+  expect(w.read(id).steps[0]?.text).toContain("coast");
+  excludeTask(w.ledger, "today", unrelated.turn.id);
+  expect(w.read(id).steps[0]).toMatchObject({
+    text: PART_NOT_SHOWN,
+    status: "done",
+    isRemoved: true,
+  });
+  expect(w.read(id).isUnconfirmed).toBeFalsy();
+  expect(w.read(id).limits[0]?.purchase?.condition).toBe("Public, please.");
+  await w.restart(11);
+  const again = w.runs[1]!;
+  expect(JSON.stringify(again.agreementDialogue)).not.toContain("windy");
+  expect(w.store.purchases.claim(again.objective, order, again.signal).kind).toBe("denied");
+  expect(w.store.purchases.orders(id)).toHaveLength(1);
+  await again.finish(saw("Paid already"));
+});
 
 test("deleting the original session still alerts the owner without repeating the erased title", async () => {
   const { w, id, run, messages } = await waitingAtBank();
@@ -2119,6 +2297,77 @@ describe("receipts from an errand", () => {
     expect(w.store.recordReceipt(id, first)).toBe(false);
     expect(w.runs).toHaveLength(2);
     expect(w.errors).toEqual([]);
+  });
+
+  test.each(["before", "during"])(
+    "a reply from %s the final check never also reaches the ordinary inbox",
+    async (when) => {
+      const passed: string[] = [];
+      const delivered: string[] = [];
+      const w = world({
+        passReply: (_, receipt) => void passed.push(receipt.receiptId),
+        deliver:
+          ({ message }) =>
+          () => {
+            if (message) delivered.push(message);
+          },
+      });
+      const id = await w.create(when === "before" ? { next: waiting } : {});
+      w.store.recordReceipt(id, {
+        receiptId: "table",
+        text: "Table confirmed",
+        reply: { chatId: "lime", messageId: "yes" },
+      });
+      if (when === "before") await w.restart(2);
+      const run = w.runs[0]!;
+      const first = when === "before" ? run.objective : run.newFacts!(run.objective.revision)!;
+      expect(first.evidence.at(-1)?.text).toBe("Table confirmed");
+      w.store.recordReceipt(id, {
+        receiptId: "ana",
+        text: "Friday is perfect.",
+        reply: { chatId: "ana", messageId: "yes" },
+      });
+      const goal = run.newFacts!(first.revision)!;
+      expect(goal.evidence.at(-1)?.text).toBe("Friday is perfect.");
+      await run.finish({
+        ...saw("Booked"),
+        decision: {
+          revision: goal.revision,
+          end: { state: "done", result: { text: "Booked" } },
+          message: "Booked",
+        },
+      });
+      await w.restart(3);
+      expect(delivered).toEqual(["Booked"]);
+      expect(passed).toEqual([]);
+      expect(w.store.nextReceipt(id)).toBeNull();
+    },
+  );
+
+  test("ending while passing unrelated replies sends each one back to the inbox once", async () => {
+    const passed: string[] = [];
+    const w = world({ passReply: (_, receipt) => void passed.push(receipt.receiptId) });
+    const id = await w.create({ next: waiting });
+    for (const receiptId of ["coffee", "coat"])
+      w.store.recordReceipt(id, {
+        receiptId,
+        text: receiptId,
+        reply: { chatId: "ana", messageId: receiptId },
+      });
+    await w.restart(2);
+    const run = w.runs[0]!;
+    await run.finish({
+      ...saw("Done"),
+      decision: {
+        revision: run.objective.revision,
+        passReply: true,
+        end: { state: "done", result: { text: "Finished" } },
+      },
+    });
+    expect(passed).toEqual(["coffee", "coat"]);
+    await w.restart(3);
+    expect(w.store.nextReceipt(id)).toBeNull();
+    expect(passed).toEqual(["coffee", "coat"]);
   });
 
   test("an unrelated reply returns to ordinary handling exactly once across restart", async () => {
@@ -2707,3 +2956,27 @@ test("a payment-only check can report the table and deposit together and finish 
   await w.restart(2);
   expect(messages).toEqual([message, confirmation]);
 });
+
+test.each(["active", "stopped", "reported"])(
+  "a failed deposit does not undo a confirmed table (%s)",
+  async (phase) => {
+    const { w, id, run, messages, attempt } = await submittedTable(true);
+    const { bookings, purchases } = w.store;
+    const table = bookings.get(attempt)!;
+    expect(bookings.settle(table, "booked", "Plum confirmed Friday for two.")).toBe(true);
+    if (phase === "reported") bookings.reported(id, [{ attempt, state: "booked" }]);
+    expect(purchases.settle(id, table.payment!, "failed")).toBe(true);
+    if (phase === "stopped") {
+      w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+      await settle();
+    }
+    await run.finish(failed("Cut off after checking the bank"));
+    await w.restart(2);
+    expect(messages).toEqual([expect.stringContaining("No EUR 20 charge was made")]);
+    expect(messages[0]).toContain("reservation was confirmed");
+    expect(messages[0]).not.toContain("No order");
+    expect(w.store.bookings.get(attempt)).toMatchObject({ state: "booked", reported: "booked" });
+    expect(w.store.purchases.updates(id)).toEqual([]);
+    expect(w.errors).toEqual([]);
+  },
+);

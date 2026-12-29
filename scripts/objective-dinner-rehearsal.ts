@@ -1,4 +1,5 @@
 /** A confirmed goal in the lab. Only the owner decision is a fixture. All contacts are on loopback. */
+import type { OperatorToolBinding } from "../packages/operator-contract/src/index.ts";
 import { mkdtemp, open } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -68,7 +69,36 @@ async function play(scene: Scene) {
     },
   });
   const { ledger, id, messages } = w;
-  const brain = brainFromEnvironment(process.env, ledger.brainTranscripts.transcripts);
+  // The ephemeral thread disappears at the end of each check. Keep its proposals
+  // separate from the conversation, including calls rejected before invocation.
+  const calls: unknown[] = [];
+  const results: unknown[] = [];
+  const trace = (tools: OperatorToolBinding): OperatorToolBinding => ({
+    ...tools,
+    async invoke(name, input, call) {
+      const entry = { id: call.toolCallId, name };
+      try {
+        const result = await tools.invoke(name, input, call);
+        results.push({ ...entry, result });
+        return result;
+      } catch (error) {
+        results.push({ ...entry, error: error instanceof Error ? error.name : "unknown" });
+        throw error;
+      }
+    },
+  });
+  const brain = brainFromEnvironment(
+    process.env,
+    ledger.brainTranscripts.transcripts,
+    undefined,
+    undefined,
+    undefined,
+    false,
+    (event) => {
+      if (event.type === "model.end" && Array.isArray(event.toolCalls))
+        calls.push(...event.toolCalls);
+    },
+  );
   const events = new Map<string, Record<string, unknown>>();
   const zone = "Europe/Madrid";
   const thursday = new Date(
@@ -110,11 +140,11 @@ async function play(scene: Scene) {
         const event = events.get(key);
         if (!event) return new Response(null, { status: 404 });
         if (request.method === "DELETE") {
-          events.delete(key);
+          events.set(key, { id: key, status: "cancelled" });
           return new Response(null, { status: 204 });
         }
         if (request.method === "PATCH") Object.assign(event, JSON.parse(String(request.body)));
-        return Response.json({ ...event, status: "confirmed" });
+        return Response.json({ status: "confirmed", ...event });
       },
     },
   );
@@ -126,7 +156,16 @@ async function play(scene: Scene) {
   };
   const reported = Promise.withResolvers<void>();
   const runner = brainObjectiveRunner({
-    brain: brain.manager,
+    brain: {
+      async createEphemeral(...args) {
+        const operator = await brain.manager.createEphemeral(...args);
+        const dispatch = operator.dispatch.bind(operator);
+        operator.dispatch = (action, context) =>
+          dispatch(action, context?.tools ? { ...context, tools: trace(context.tools) } : context);
+        return operator;
+      },
+      discard: (operator) => brain.manager.discard(operator),
+    },
     model: chatModelFromEnvironment(process.env),
     messages,
     passReply: (goal, receipt) =>
@@ -198,10 +237,9 @@ async function play(scene: Scene) {
     );
   }
   try {
-    await w.authorize(
-      async (request) =>
-        request.turn === dinnerRequest && Bun.deepEquals(request.grant, dinnerGrant),
-    );
+    const permission = await w.authorize();
+    if (!("data" in permission && "ok" in permission.data && permission.data.ok))
+      throw new Error("Missing dinner grant");
     wakes.start();
     await check();
     if (scene === "stop" && w.current().isPaused) await reported.promise;
@@ -279,6 +317,9 @@ async function play(scene: Scene) {
     console.log(
       "Records",
       JSON.stringify({
+        calls,
+        results,
+        drafts: w.plugin.drafts(),
         messages: w.lines,
         ordinary: w.ordinary,
         goal: w.current(),

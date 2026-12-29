@@ -111,6 +111,33 @@ test("without the main conversation there are no objectives", async () => {
   expect((await call("")).status).toBe(503);
 });
 
+test("the owner sees the condition on a purchase even on a client with the older terms", async () => {
+  const { ledger, call, id } = start();
+  const condition = "Only when they go on sale.";
+  const turn = { sessionId: "today", id: exchange(ledger, "today", condition, "All right.") };
+  const terms = {
+    what: "Vale shoes",
+    condition,
+    quantity: 1,
+    maxTotal: 75,
+    currency: "EUR",
+    sellers: ["Vale"],
+    expires: "2099-01-02T18:00:00Z",
+  };
+  expect(
+    ledger.objectives.allowPurchase(
+      id,
+      { expectedRevision: 2, terms },
+      { by: "kate", turn, sources: [] },
+    ).ok,
+  ).toBe(true);
+  const { body } = await call("/" + id);
+  expect(body.agreements[0].purchase.condition).toBe(condition);
+  expect(body.objective.limits[0].purchase).not.toHaveProperty("condition");
+  expect(body.objective.limits[0].text).toContain(condition);
+  expect(ledger.objectives.read(id)!.limits[0]?.purchase?.condition).toBe(condition);
+});
+
 test.each(["pause", "end"])(
   "the goal view can %s even if a reply arrived while the form was open",
   async (action) => {

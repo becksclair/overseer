@@ -449,6 +449,13 @@ function parseJsonOrUndefined<T>(raw: string | null, schema: z.ZodType<T>): T | 
   return parsed.success ? parsed.data : undefined;
 }
 
+export function readPhoneErrand(database: Database, errandId: string) {
+  const row = database
+    .query<PhoneErrandRow, [string]>("SELECT * FROM phone_errands WHERE errand_id = ?")
+    .get(errandId);
+  return row ? rowToErrand(row) : undefined;
+}
+
 function rowToErrand(row: PhoneErrandRow): PhoneErrandRecord {
   const alternatePhones = parseJsonOrUndefined(row.alternate_phones_json, phoneArraySchema) ?? [];
   const brief = parseJsonOrUndefined(row.brief_json, phoneErrandBriefSnapshotSchema);
@@ -837,10 +844,7 @@ export class PhoneErrandStore {
   }
 
   getErrand(errandId: string): PhoneErrandRecord | undefined {
-    const row = this.#database
-      .query<PhoneErrandRow, [string]>("SELECT * FROM phone_errands WHERE errand_id = ?")
-      .get(errandId);
-    return row ? rowToErrand(row) : undefined;
+    return readPhoneErrand(this.#database, errandId);
   }
 
   findByActivePhoneSessionId(phoneSessionId: string): PhoneErrandRecord | undefined {

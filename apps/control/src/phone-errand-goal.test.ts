@@ -94,7 +94,7 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
   const read = () => store.readable(id)!;
   const stop = () => ok(store.pause(id, { expectedRevision: read().revision }, author));
   const bookings = store.bookings;
-  const goals = new GoalCalls(bookings, ledger.phoneErrands);
+  let goals = new GoalCalls(bookings, ledger.phoneErrands);
   const dials: string[] = [];
   const hungUp: string[] = [];
   const closed: string[] = [];
@@ -225,7 +225,9 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
     read,
     stop,
     bookings,
-    goals,
+    get goals() {
+      return goals;
+    },
     run,
     dial,
     connect,
@@ -233,6 +235,7 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
     end,
     restart() {
       calls.close();
+      goals = new GoalCalls(bookings, ledger.phoneErrands);
       calls = create();
     },
     get calls() {
@@ -871,7 +874,12 @@ async function checkReceipt(f: ReturnType<typeof setup>) {
             observation,
             findings: [{ id: "pending", text: "A call is still queued." }],
             message: "I am waiting to reach the venue.",
-            next: { kind: "waiting", for: "person", text: "Waiting for the restaurant" },
+            next: {
+              kind: "waiting",
+              for: "person",
+              text: "Waiting for the restaurant",
+              at: new Date(Date.now() + 3600000).toISOString(),
+            },
           },
         },
       ],
@@ -1445,7 +1453,7 @@ test.each(["natural", "unavailable", "deleted"])(
     expect(await f.proposal({ ...fits, payment: "charge", quantity: 1 }, 20)).toMatchObject(
       accepted,
     );
-    await f.end("Your table for Friday is booked.");
+    await f.end("Your table is booked for Friday at 20:30.");
     const payment = f.bookings.get(attempt)!.payment!;
     expect(f.store.purchases.settle(f.read().id, payment, "bought")).toBe(true);
     f.stop();
@@ -1497,8 +1505,12 @@ test.each(["natural", "unavailable", "deleted"])(
     expect(messages).toEqual([
       mode === "natural"
         ? "Copper Plum booked your table and took the €20 deposit."
-        : "Your booking and the EUR 20 payment are confirmed.",
+        : expect.stringContaining("Your booking and the EUR 20 payment are confirmed."),
     ]);
+    if (mode === "unavailable") {
+      expect(messages[0]).toContain("Copper Plum");
+      expect(messages[0]).toContain("20:30");
+    }
     expect(sources).toEqual([[{ kind: "phone" }]]);
     expect(f.bookings.get(attempt)?.reported).toBe("booked");
     expect(f.store.purchases.updates(f.read().id)).toEqual([]);
@@ -1601,7 +1613,9 @@ test.each(["booked", "declined", "explained"])(
     await f.dial();
     f.connect();
     if (mode !== "booked") f.sim.review = { verdict: "declined", commitment: "none", evidence: 0 };
-    await f.end(mode === "booked" ? "Confirmed for two on Friday." : "We're fully booked.");
+    await f.end(
+      mode === "booked" ? "Confirmed for two on Friday at 20:30." : "We're fully booked.",
+    );
     f.stop();
     const posts: string[] = [];
     const asked: string[] = [];
@@ -1637,6 +1651,10 @@ test.each(["booked", "declined", "explained"])(
           ? expect.stringContaining("booking was agreed")
           : expect.stringContaining("declined"),
     ]);
+    if (mode === "booked") {
+      expect(posts[0]).toContain("Copper Plum");
+      expect(posts[0]).toContain("20:30");
+    }
     expect(posts[0]).not.toContain("Spoken exchange");
     expect(posts[0]).not.toContain('"speaker"');
   },
@@ -1732,4 +1750,125 @@ test("the runtime refreshes the call on connect and drops obsolete partial and f
     socket.close();
     await runtime.close();
   }
+});
+
+test("a new grant for another role ends the current venue call", async () => {
+  const f = setup();
+  await f.dial();
+  f.connect();
+  replaceGrant(f, { ...grant, contacts: [{ role: "a nearby florist" }] });
+  await Promise.resolve();
+  expect(f.hungUp).toEqual(["line-1"]);
+  expect(f.closed).toEqual([phoneSessionId]);
+});
+
+test("an unanswered call after a grant change frees the goal immediately without promising a retry", async () => {
+  const f = setup();
+  await f.dial();
+  const id = f.goals.waiting()[0]!;
+  replaceGrant(f, { ...grant, what: "A later dinner." });
+  await Promise.resolve();
+  await f.calls.handlePhoneCallEnded({ errandId: id, connected: false });
+  expect(f.read().evidence.at(-1)?.text).not.toContain("Retry at");
+  expect(f.goals.waiting()).toEqual([]);
+  expect(f.calls.getErrand(id)?.nextRetryAt).toBeFalsy();
+  expect(f.bookings.get(id)?.state).toBe("absent");
+  await f.dial();
+  expect(f.dials).toHaveLength(2);
+});
+
+test.each(["queued", "waiting for callback"])(
+  "a replacement while %s does not extend an earlier call",
+  async (phase) => {
+    const f = setup();
+    if (phase === "queued") await f.dial(closed);
+    else {
+      await f.dial();
+      f.connect();
+      f.sim.review = { verdict: "callback", evidence: 0 };
+      await f.end("I will call back in 30 minutes.");
+    }
+    const id = f.goals.waiting()[0]!;
+    replaceGrant(f, { ...grant, what: "A later dinner." });
+    await Promise.resolve();
+    expect(f.calls.getErrand(id)?.state).toBe("cancelled");
+    expect(f.goals.live(id)).toBeUndefined();
+    await until(() => !f.goals.waiting().length, "cancellation receipt");
+  },
+);
+
+test("a replacement survives a restart solely to receive the promised callback", async () => {
+  const f = setup();
+  await f.dial();
+  const id = f.connect()!.errandId;
+  replaceGrant(f, { ...grant, what: "A later dinner." });
+  await Promise.resolve();
+  f.sim.review = { verdict: "callback", evidence: 0 };
+  await f.end("I will call back in 30 minutes.");
+  f.restart();
+  const callback = { callerNumber: number, phoneSessionId: "return" };
+  expect(f.calls.getErrand(id)?.state).toBe("awaiting_venue_callback");
+  expect(f.goals.retry(f.calls.getErrand(id)!)).toBe(false);
+  expect(f.calls.matchInboundCallbackContext(callback)?.matchMode).toBe("single_exact");
+  f.sim.review = { verdict: "agreed", evidence: 0, commitment: "made" };
+  await f.calls.handleInboundCallEnded({
+    ...callback,
+    events: [
+      {
+        type: "UserTurnFinal",
+        eventId: "confirm",
+        payload: { text: "It's Copper Plum. Your table for two on Friday at 20:30 is booked." },
+      } as EventEnvelope,
+    ],
+  });
+  expect(f.bookings.get(id)?.state).toBe("booked");
+  expect(f.goals.live(id)).toBeUndefined();
+  expect(f.dials).toEqual([number]);
+});
+
+test.each(["status", "information"])(
+  "%s calls stay inquiries under replacement terms and the stop notice points to the answer",
+  async (action) => {
+    const f = setup({ ...grant, actions: ["call"] });
+    await f.dial({ mandate: { action } });
+    f.connect();
+    const { revision } = replaceGrant(f, grant);
+    await Promise.resolve();
+    expect(f.updates).toEqual([expect.stringContaining("Information or status only")]);
+    expect(await f.proposal({ ...fits, revision }, 38)).toMatchObject(refused);
+    f.sim.review = { verdict: "answered", evidence: 0, commitment: "none" };
+    await f.end("Your existing reservation is confirmed for Friday at eight.");
+    f.stop();
+    const { messages } = watchDeletion(f);
+    expect(messages).toEqual([expect.stringContaining("answer is saved in the goal")]);
+    expect(messages[0]).not.toContain("without a confirmed booking");
+  },
+);
+
+test("an unclear call warns of a possible booking without giving an unconfirmed time", async () => {
+  const f = setup();
+  await f.dial();
+  f.connect();
+  f.sim.review = { verdict: "unverified" };
+  await f.end("I could check for 20:30. One second.");
+  f.stop();
+  const { messages } = watchDeletion(f);
+  expect(messages).toEqual([expect.stringContaining("reservation may exist")]);
+  expect(messages[0]).toContain("Copper Plum");
+  expect(messages[0]).not.toContain("20:30");
+  expect(messages[0]).not.toContain("Spoken exchange");
+});
+
+test("a promised callback leaves the booking unconfirmed when the owner stops", async () => {
+  const f = setup();
+  await f.dial();
+  f.connect();
+  f.sim.review = { verdict: "callback", evidence: 0 };
+  await f.end("I will call back in thirty minutes.");
+  f.stop();
+  await until(() => !f.goals.waiting().length, "callback cancelled");
+  const { messages } = watchDeletion(f);
+  expect(messages[0]).toContain("without a confirmed booking");
+  expect(messages[0]).toContain("Copper Plum");
+  expect(messages.join(" ")).not.toContain("Spoken exchange");
 });

@@ -11,7 +11,8 @@ import { withoutCredentials } from "./context-pointers.ts";
 import type { Ledger } from "./ledger.ts";
 import type { ThreadObjectives } from "./objective-access.ts";
 import { browserReady, type Browse } from "./objective-browse.ts";
-import { readConversation } from "./said-elsewhere.ts";
+import { fingerprint } from "./portable-mcp-target.ts";
+import { ownerTurnsAfter, readConversation } from "./said-elsewhere.ts";
 
 export const allowPurchaseSchema = objectiveUpdateSchema
   .pick({ expectedRevision: true, next: true })
@@ -20,6 +21,12 @@ export const allowPurchaseSchema = objectiveUpdateSchema
     action: z.literal("allow_purchase"),
     id: z.string().min(1),
     terms: purchaseTermsSchema,
+    readThrough: z
+      .string()
+      .optional()
+      .describe(
+        "Only on a retry after reading newer owner messages. Use the readThrough value returned with them. Solo al reintentar después de leer mensajes nuevos, con el valor readThrough recibido.",
+      ),
     anotherOrder: z
       .boolean()
       .optional()
@@ -29,7 +36,7 @@ export const allowPurchaseSchema = objectiveUpdateSchema
   });
 
 export const allowGrantSchema = allowPurchaseSchema
-  .pick({ id: true, expectedRevision: true, next: true, anotherOrder: true })
+  .pick({ id: true, expectedRevision: true, next: true, anotherOrder: true, readThrough: true })
   .extend({
     action: z.literal("allow_grant"),
     grant: objectiveGrantSchema,
@@ -76,9 +83,8 @@ export async function allowPurchase(
   };
   const unavailable = {
     kind: "denied",
-    reason: `The confirmation service could not check this request. Retry ${request.action} yourself. Do not ask the owner to confirm again.`,
+    reason: `The confirmation service could not check this request. Retry ${request.action} yourself. If it stays unavailable, tell the owner the check failed and nothing was authorized. Do not ask the owner to confirm again.`,
   };
-  if (!judge) return unavailable;
   const requestTurns = () => {
     const current = turn();
     return Array.isArray(current) ? current : current ? [current] : [];
@@ -112,13 +118,8 @@ export async function allowPurchase(
     },
   });
   if (terms && bought().length && !anotherOrder) return alreadyBought();
-  // Check connectivity concurrently, but even a stalled relay cannot delay the grant.
   let ready: boolean | undefined = browse ? undefined : false;
-  const probe = new AbortController();
-  if (browse && terms)
-    void browserReady(browse, AbortSignal.any([signal, probe.signal])).then((value) => {
-      ready = value;
-    });
+  let probe: AbortController | undefined;
   let turns: TurnRef[];
   let from: TurnRef;
   try {
@@ -140,12 +141,60 @@ export async function allowPurchase(
           )
         : turns.flatMap((origin) => ledger.objectives.origin({ origin }) ?? []);
       if (words.length !== turns.length) return phone ? missingPhoneTurn(phone) : refused;
+      // In chat Kate has the conversation. A call delegates only part of it, so the
+      // spoken request still needs to be checked against the recorded dialogue.
+      if (
+        opened.objective.isPaused &&
+        words.at(-1)!.at <= (opened.objective.pausedAt ?? opened.objective.updatedAt)
+      )
+        return {
+          kind: "denied" as const,
+          reason: "The owner paused this goal after that request. Leave it paused.",
+        };
+      if (!phone && words.every((word) => "isSpoken" in word && !word.isSpoken)) {
+        const newer = ownerTurnsAfter(ledger.database, last);
+        if (newer.length) {
+          const readThrough = fingerprint([
+            id,
+            opened.objective.revision,
+            last,
+            newer.map((row) => row.eventId),
+          ]);
+          if (request.readThrough !== readThrough)
+            return {
+              kind: "untrusted" as const,
+              source: "objective",
+              sourceLabels: opened.sources,
+              data: {
+                ok: false as const,
+                reason:
+                  "Newer owner messages arrived. Decide what still stands in light of them and the current agreement. If still authorized, retry with readThrough. No new confirmation is needed.",
+                newer: newer.map(({ at, text }) => ({ at, text })),
+                readThrough,
+                current: opened.objective,
+              },
+            };
+        }
+        break;
+      }
+      if (!judge) return unavailable;
+      if (browse && terms && !probe) {
+        probe = new AbortController();
+        void browserReady(browse, AbortSignal.any([signal, probe.signal])).then((value) => {
+          ready = value;
+        });
+      }
       const conversation = (lines = onLine()) =>
-        lines?.map(({ role, text }) => ({ role, text: withoutCredentials(text) })) ??
-        readConversation(ledger.database, last.sessionId).lines;
+        lines?.map(({ id: eventId, role, text }) => ({
+          role,
+          text: withoutCredentials(text),
+          ...(role === "user" &&
+            turns.some((origin) => origin.id === eventId) && { inRequest: true as const }),
+        })) ?? readConversation(ledger.database, last.sessionId, [], turns).lines;
       const byOwner = (lines: ReturnType<typeof conversation>) =>
         lines.filter((line) => line.role !== "assistant");
       const dialogue = conversation(spoken);
+      if (dialogue.filter((line) => line.inRequest).length !== turns.length) return unavailable;
       const yes = await judge(
         {
           dialogue,
@@ -176,13 +225,13 @@ export async function allowPurchase(
         !Bun.deepEquals(byOwner(dialogue), byOwner(conversation()))
       )
         continue;
-      if (yes) break;
+      if (yes === true) break;
       if (yes === false) return refused;
       if (!retry) return unavailable;
       retry = false;
     }
   } finally {
-    probe.abort();
+    probe?.abort();
   }
   if (terms && bought().some((row) => !orders.some((order) => order.attempt === row.attempt)))
     return alreadyBought();

@@ -5,7 +5,7 @@ import { until } from "@overseer/test-support";
 import { command, task } from "./brain-driver-fixture.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { Ledger } from "./ledger.ts";
-import { MAX_CARD_BYTES, PluginApprovals } from "./plugin-approvals.ts";
+import { MAX_CARD_BYTES, PluginApprovals, type PluginApprovalChange } from "./plugin-approvals.ts";
 import type { AllowedCallOutcome, OwnCallOutcome } from "./portable-mcp-pool.ts";
 
 const SESSION = "mac";
@@ -328,7 +328,7 @@ test("the same message on a new card is still known to be the same", async () =>
   await until(() => next.approvals.cards(SESSION, 1)[1]?.state === "done");
   expect(next.approvals.outcomesSince(SESSION, 0, "call")).toMatchObject([
     { approvalId: first, state: "unknown" },
-    { approvalId: again, state: "done", earlier: "unknown" },
+    { approvalId: again, state: "done", mayRepeat: "alike" },
   ]);
 });
 
@@ -484,10 +484,10 @@ test("an outcome that comes after a Reset does not bring the card back", async (
 
 /** Two devices, and what the operator is told of their cards. */
 const reported = () => {
-  const told: [string, string, string | undefined][] = [];
+  const told: [string, string, PluginApprovalChange["mayRepeat"]][] = [];
   const at = conversation();
-  const approvals = new PluginApprovals(at.ledger, ({ sessionId, state, earlier }) => {
-    told.push([sessionId, state, earlier]);
+  const approvals = new PluginApprovals(at.ledger, ({ sessionId, state, mayRepeat }) => {
+    told.push([sessionId, state, mayRepeat]);
   });
   const pocket = conversation(at.ledger, "pocket").start(approvals);
   return { told, at, approvals, pocket };
@@ -562,10 +562,10 @@ describe("a card for what the owner approved before", () => {
     const second = await pocket.ask(pocket.message(Promise.resolve("done")));
     await mac.send(Promise.resolve("unknown"));
     await until(() => told.some(([, state]) => state === "unknown"));
-    expect(told.at(-1)).toEqual(["pocket", "waiting", "unknown"]);
+    expect(told.at(-1)).toEqual(["pocket", "waiting", "alike"]);
     await second.tap();
     await until(() => told.some(([, state]) => state === "done"));
-    expect(told.at(-1)).toEqual(["pocket", "done", "unknown"]);
+    expect(told.at(-1)).toEqual(["pocket", "done", "alike"]);
   });
 
   test("tells her nothing of one that was approved after it", async () => {

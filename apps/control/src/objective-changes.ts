@@ -99,6 +99,10 @@ export const everythingBehind = (objectiveId: string): TurnRef => ({
   id: EVERYTHING,
 });
 
+/** Reads around a permission explain what a run wrote, never what the owner authorized. */
+const DIALOGUE = "*dialogue";
+export const dialogueBehind = (sessionId: string): TurnRef => ({ sessionId, id: DIALOGUE });
+
 type Behind = { from: readonly TurnRef[]; sources: Sources };
 const joined = (all: readonly Behind[]) => ({
   from: unique(all.flatMap(({ from }) => from)),
@@ -466,7 +470,12 @@ export const MAX_TURNS_NAMED = 100;
  */
 export const withBoundedTurns = (objective: Objective): Objective =>
   mapTexts(objective, (text) =>
-    text.from.length > MAX_TURNS_NAMED ? { ...text, from: [everythingBehind(objective.id)] } : text,
+    text.from.length > MAX_TURNS_NAMED
+      ? {
+          ...text,
+          from: [everythingBehind(objective.id), ...text.from.filter((t) => t.id === DIALOGUE)],
+        }
+      : text,
   );
 
 /** All that it says draws on. */
@@ -491,6 +500,7 @@ export function withoutTurns(
   isGone: (turn: TurnRef) => boolean,
   now: string,
   canStillBeRead: (turn: TurnRef) => boolean,
+  contextOnly = false,
 ): Objective {
   if (!objectiveTurns(objective).some(isGone)) return objective;
   const isLost = ({ from }: Pick<ObjectiveStamp, "from">) => from.some(isGone);
@@ -514,6 +524,8 @@ export function withoutTurns(
         }
       : text;
 
+  // A run can draw on the conversation around an approval. Forgetting part of
+  // that context clears the step's words, without undoing an intact agreement.
   const withoutLost = (step: ObjectiveStep): ObjectiveStep => {
     const { notes, ...rest } = kept(step);
     const note = notes && !isLost(notes) ? notes : undefined;
@@ -521,6 +533,7 @@ export function withoutTurns(
     const hasLost = notes !== note || evidence.length < step.evidence.length;
     return {
       ...rest,
+      ...(contextOnly && isLost(step) && { text: PART_NOT_SHOWN, isRemoved: true }),
       ...(note && { notes: note }),
       evidence,
       outputs: step.outputs.map((output) => {
@@ -533,8 +546,8 @@ export function withoutTurns(
   };
 
   const { origin, plan, limits, steps, latest, lastCheck, waitingFor, result } = objective;
-  const isStartGone = !!origin && isGone(origin);
-  const isPlanLost = isStartGone || [plan, ...limits, ...steps].some(isLost);
+  const isStartGone = !contextOnly && !!origin && isGone(origin);
+  const isPlanLost = isStartGone || (!contextOnly && [plan, ...limits, ...steps].some(isLost));
   const cleaned = withIds(
     {
       ...objective,
@@ -546,13 +559,16 @@ export function withoutTurns(
       steps: steps.map(withoutLost),
       ...(latest && { latest: cleared(latest) }),
       ...(lastCheck && { lastCheck: cleared(lastCheck) }),
+      ...(contextOnly &&
+        waitingFor &&
+        isLost(waitingFor) && { waitingFor: { ...cleared(waitingFor), text: PART_NOT_SHOWN } }),
       ...(result && { result: cleared(result) }),
     },
     // What a removed fact corrected stays wrong, but its ID can have words of the fact.
     { facts: new Map([...gone].map((id) => [id, "removed"])), steps: new Map(), limits: new Map() },
   );
 
-  const isReasonLost = !!waitingFor && isLost(waitingFor);
+  const isReasonLost = !contextOnly && !!waitingFor && isLost(waitingFor);
   if (!isObjectiveOpen(cleaned) || !(isPlanLost || isReasonLost)) return cleaned;
   // Only the owner can say whether it still matters.
   const { nextWakeAt: _, ...asking } = cleaned;
@@ -620,7 +636,14 @@ const hideKeptOut = <T extends ObjectiveStamp & { text?: string }>(text: T): T =
  */
 export function seenByOthers(objective: Objective, { withPlan = false } = {}): Objective {
   if (!objective.isUnconfirmed) {
-    const shown = mapTexts(objective, hideKeptOut);
+    // A reply from an old conversation can lack labels. Work derived from it
+    // stays local to the same goal, even when other readers must not see it.
+    const dialogue = dialogueBehind(objective.id);
+    const shown = mapTexts(objective, (text) =>
+      withPlan && text.from.some((t) => t.sessionId === dialogue.sessionId && t.id === dialogue.id)
+        ? text
+        : hideKeptOut(text),
+    );
     if (withPlan) return { ...shown, plan: objective.plan, limits: objective.limits };
     if (!isKeptOut(objective.plan)) return shown;
     const { until: _, ...rest } = shown;
@@ -642,7 +665,7 @@ export function seenByOthers(objective: Objective, { withPlan = false } = {}): O
     steps: [],
     evidence: [],
     ...(state === "waiting" && { waitingFor }),
-    ...(isPaused && { isPaused }),
+    ...(isPaused && { isPaused, pausedAt: objective.pausedAt }),
     createdAt,
     updatedAt,
     updatedBy,

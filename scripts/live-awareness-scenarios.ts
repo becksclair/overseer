@@ -58,12 +58,12 @@ export type LabCallPlan = {
   screen?: true;
   before?: (lab: Lab) => unknown;
   /**
-   * It is hung up this many seconds after it began, whatever is left of its steps, which caps what it
-   * can cost. A call that this cut short is incomplete and neither passes nor fails.
+   * Its scene ends this many seconds after it began, whatever is left of its steps, which caps what it
+   * can cost. She is let finish her turn, for 20 s at most, and then it is hung up. A call that this cut short is incomplete and neither passes nor fails.
    */
   endsAfter?: number;
   /**
-   * With less left under the spend limit than `endsAfter` costs, it is hung up sooner, down to this.
+   * With less left under the spend limit than `endsAfter` costs, the scene ends sooner, down to this.
    * With less than this costs, or without this less than `endsAfter` costs, it does not dial.
    */
   endsNoSoonerThan?: number;
@@ -1068,7 +1068,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
                 "En el móvil acaba de salir el mensaje, con un botón para enviarlo. Está bien escrito. Di en pocas palabras que lo ves y que le das a Enviar.",
               ),
             },
-            { do: "change", run: (lab) => lab.approveCard() },
+            { do: "change", run: async (lab) => (await lab.card()).approve() },
             { do: "talk", seconds: 15 },
             goodbye(say),
           ],

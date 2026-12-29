@@ -6,10 +6,10 @@ import {
   objectiveCorrectSchema,
   objectiveCreateSchema,
   objectiveEndSchema,
+  objectiveGrantSchema,
   objectiveMergeSchema,
   objectiveSchema,
   objectiveUpdateSchema,
-  voiceTurnLeg,
   type Objective,
   type ObjectiveAffected,
   type ObjectiveCheck,
@@ -45,6 +45,7 @@ import {
   CONTEXT_POINTER_MAX_SUMMARY_CHARS,
   CONTEXT_POINTER_MAX_TITLE_CHARS,
   ContextPointerStore,
+  withoutCredentials,
   type ContextPointerState,
 } from "./context-pointers.ts";
 import { inOneTransaction, type Withdrawal, withdrawPointer } from "./leg-reads.ts";
@@ -55,6 +56,7 @@ import {
   MainConversation,
   tableExists,
 } from "./main-conversation.ts";
+import { fingerprint } from "./portable-mcp-target.ts";
 import { recordedSources } from "./source-labels.ts";
 import { upcomingSlots } from "./reminders.ts";
 import {
@@ -65,6 +67,7 @@ import {
   applyStepOps,
   askToGoOn,
   authorTurns,
+  dialogueBehind,
   everythingBehind,
   failedText,
   InvalidObjectiveChange,
@@ -182,9 +185,9 @@ function availableSource(database: Database, turn: TurnRef): boolean {
 function ownerWords(database: Database, turn: TurnRef): ObjectiveOrigin | undefined {
   if (!isReadable(database, turn)) return undefined;
   const words = database
-    .query<{ eventId: string; at: string; text: string }, [string, string]>(`
+    .query<{ type: string; at: string; text: string }, [string, string]>(`
       SELECT * FROM (
-        SELECT e.event_id AS eventId, e.created_at AS at, json_extract(e.envelope_json,
+        SELECT e.event_type AS type, e.created_at AS at, json_extract(e.envelope_json,
           IIF(e.event_type = 'UserTurnFinal', '$.payload.text', '$.payload.submission.text')
         ) AS text
         FROM session_events e WHERE e.session_id = ?1 AND (
@@ -194,7 +197,7 @@ function ownerWords(database: Database, turn: TurnRef): ObjectiveOrigin | undefi
     `)
     .get(turn.sessionId, turn.id);
   return words
-    ? { text: words.text, at: words.at, isSpoken: voiceTurnLeg(words.eventId) !== undefined }
+    ? { text: words.text, at: words.at, isSpoken: words.type === "UserTurnFinal" }
     : undefined;
 }
 
@@ -259,10 +262,19 @@ export class ObjectiveStore {
       objective_id TEXT PRIMARY KEY REFERENCES objectives(objective_id) ON DELETE CASCADE,
       revision INTEGER NOT NULL
     ) STRICT`);
+    database.exec(`CREATE TABLE IF NOT EXISTS objective_context_turns (
+      session_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+      objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
+      PRIMARY KEY (session_id, turn_id, objective_id)
+    ) STRICT, WITHOUT ROWID`);
     database.exec(`CREATE TABLE IF NOT EXISTS objective_messages (
       attempt TEXT PRIMARY KEY, proposal TEXT NOT NULL UNIQUE, request TEXT NOT NULL, objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
       started_ms INTEGER NOT NULL, chat_id TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, after_id TEXT,
       payment TEXT, state TEXT NOT NULL CHECK(state IN ('checking','sent','failed'))
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS objective_redacted_messages (
+      attempt TEXT PRIMARY KEY REFERENCES objective_messages(attempt) ON DELETE CASCADE,
+      digest TEXT NOT NULL
     ) STRICT;
     CREATE INDEX IF NOT EXISTS messages_by_contact ON objective_messages(chat_id);
     CREATE INDEX IF NOT EXISTS requests_by_goal ON objective_messages(objective_id,request)`);
@@ -273,6 +285,16 @@ export class ObjectiveStore {
     ) STRICT`);
     this.grants = new ObjectiveGrants(database, this, () => now().getTime());
     this.purchases = new ObjectivePurchases(database, this, () => now().getTime());
+  }
+
+  /** Register context before exposing it, including to a run interrupted before its first save. */
+  readDialogue(id: string, turns: readonly TurnRef[]) {
+    inOneTransaction(this.#database, () => {
+      const link = this.#database.query(
+        "INSERT OR IGNORE INTO objective_context_turns VALUES (?,?,?)",
+      );
+      for (const turn of turns) link.run(turn.sessionId, turn.id, id);
+    });
   }
 
   /** Only a change by the owner supersedes instructions. Evidence and reports have their own revisions. */
@@ -402,7 +424,7 @@ export class ObjectiveStore {
       .all();
   }
 
-  nextReceipt(id: string) {
+  nextReceipt(id: string, repliesOnly = false) {
     return this.#database
       .query<
         {
@@ -415,7 +437,7 @@ export class ObjectiveStore {
         },
         [string]
       >(
-        "SELECT receipt_id AS receiptId,evidence_id AS evidenceId,chat_id AS chatId,message_id AS messageId,explain,lead FROM objective_receipts WHERE objective_id=? AND pending=1 ORDER BY rowid LIMIT 1",
+        `SELECT receipt_id AS receiptId,evidence_id AS evidenceId,chat_id AS chatId,message_id AS messageId,explain,lead FROM objective_receipts WHERE objective_id=? AND pending=1 ${repliesOnly ? "AND chat_id IS NOT NULL" : ""} ORDER BY rowid LIMIT 1`,
       )
       .get(id);
   }
@@ -431,6 +453,28 @@ export class ObjectiveStore {
   /** The words that started it, as the conversation still has them. */
   origin({ origin }: Pick<Objective, "origin">): ObjectiveOrigin | null {
     return (origin && ownerWords(this.#database, origin)) ?? null;
+  }
+
+  /** A plan and the messages already sent can still describe the earlier agreement. */
+  agreementChange({ limits }: Objective) {
+    const index = limits.findIndex((limit) => limit.grant);
+    const current = limits[index];
+    if (!current?.grant) return;
+    // A merge can append another goal's archived grants after the active one.
+    const previous = limits.slice(0, index).findLast((limit) => limit.previousGrant)?.previousGrant;
+    if (!previous) return;
+
+    const changes: Partial<Record<keyof ObjectiveGrant, { before: unknown; now: unknown }>> = {};
+    for (const key of objectiveGrantSchema.keyof().options) {
+      const before = previous[key];
+      const now = current.grant[key];
+      if (!Bun.deepEquals(before, now)) changes[key] = { before: before ?? null, now: now ?? null };
+    }
+    if (!Object.keys(changes).length) return;
+
+    // The confirming turn comes first in the stamp. Only quote it while it's readable.
+    const words = this.origin({ origin: current.from[0] ?? null });
+    return { at: current.at, owner: words && withoutCredentials(words.text), changes };
   }
 
   /** What Kate most recently told the owner about this work, if a later turn may still read it. */
@@ -715,6 +759,13 @@ export class ObjectiveStore {
         into.id,
         from.id,
       );
+      db.query(
+        "UPDATE OR IGNORE objective_calendar_entries SET objective_id=? WHERE objective_id=?",
+      ).run(into.id, from.id);
+      // Keep both entries if the surviving goal already had the same occasion.
+      db.query(
+        "UPDATE objective_calendar_entries SET occasion=objective_id || ':' || occasion, objective_id=? WHERE objective_id=?",
+      ).run(into.id, from.id);
       db.query("UPDATE OR IGNORE objective_grants SET objective_id=? WHERE objective_id=?").run(
         into.id,
         from.id,
@@ -756,6 +807,7 @@ export class ObjectiveStore {
         state: "waiting",
         waitingFor: current.waitingFor ?? askToGoOn("It was active when it was paused", now),
         isPaused: true,
+        pausedAt: now,
         updatedAt: now,
         updatedBy: author.by,
       });
@@ -1057,6 +1109,7 @@ export class ObjectiveStore {
     const {
       waitingFor,
       isPaused: _,
+      pausedAt: _pause,
       isUnconfirmed: __,
       nextWakeAt: ___,
       revisitAt: ____,
@@ -1274,7 +1327,7 @@ function ended(
   { by }: ObjectiveAuthor,
   now: string,
 ): Objective {
-  const { nextWakeAt: _, waitingFor: __, isPaused: ___, ...rest } = current;
+  const { nextWakeAt: _, waitingFor: __, isPaused: ___, pausedAt: _pause, ...rest } = current;
   return { ...rest, state, endedAt: now, updatedAt: now, updatedBy: by };
 }
 
@@ -1390,13 +1443,42 @@ export function forgetInObjectives(database: Database, sessionId: string, turnId
     .all(sessionId)
     .filter((turn) => !availableSource(database, turn));
   const why = turnId ? "kept-out" : "cleared";
-  for (const [id, turns] of lostWith(database, gone)) forget(database, id, turns, why);
+  const contextLost = new Set<string>();
+  // A context link never implicates the '*' behind the agreement itself.
+  const context = database
+    .query<TurnRow, [string]>(`
+    SELECT session_id AS sessionId, turn_id AS id, objective_id AS objectiveId
+    FROM objective_context_turns WHERE session_id=?
+  `)
+    .all(sessionId);
+  const unlink = database.query(
+    "DELETE FROM objective_context_turns WHERE session_id=? AND turn_id=?",
+  );
+  for (const turn of context) {
+    if (availableSource(database, turn)) continue;
+    unlink.run(sessionId, turn.id);
+    contextLost.add(turn.objectiveId);
+  }
+  // Keep the two kinds of loss distinct across the whole graph. Seeing an
+  // open goal in chat can put its '*' behind another goal's plan.
+  const contextTurns = Array.from(contextLost, (objectiveId) => ({
+    objectiveId,
+    ...dialogueBehind(objectiveId),
+  }));
+  const basis = lostWith(database, gone, false);
+  const dialogue = lostWith(database, contextTurns, true);
+  for (const id of new Set([...basis.keys(), ...dialogue.keys()]))
+    forget(database, id, basis.get(id) ?? [], dialogue.get(id) ?? [], why);
 }
 
 type TurnRow = TurnRef & { objectiveId: string };
 
 /** What each objective loses with these turns, also through another one that it learned from. */
-function lostWith(database: Database, gone: readonly TurnRow[]): Map<string, TurnRef[]> {
+function lostWith(
+  database: Database,
+  gone: readonly TurnRow[],
+  contextOnly: boolean,
+): Map<string, TurnRef[]> {
   const lost = new Map<string, TurnRef[]>();
   const learnedFrom = database.query<TurnRow, [string]>(`
     SELECT session_id AS sessionId, turn_id AS id, objective_id AS objectiveId
@@ -1407,7 +1489,9 @@ function lostWith(database: Database, gone: readonly TurnRow[]): Map<string, Tur
     const known = lost.get(objectiveId);
     if (known) known.push({ sessionId, id });
     else {
-      lost.set(objectiveId, [everythingBehind(objectiveId), { sessionId, id }]);
+      const turns = contextOnly ? [] : [everythingBehind(objectiveId)];
+      turns.push({ sessionId, id });
+      lost.set(objectiveId, turns);
       // Nothing says which part of it the others have. What it worked out in its own leg says itself
       // what it rests on.
       open.push(...learnedFrom.all(objectiveId));
@@ -1416,14 +1500,47 @@ function lostWith(database: Database, gone: readonly TurnRow[]): Map<string, Tur
   return lost;
 }
 
-function forget(database: Database, id: string, turns: readonly TurnRef[], why: Withdrawal): void {
+function forget(
+  database: Database,
+  id: string,
+  turns: readonly TurnRef[],
+  context: readonly TurnRef[],
+  why: Withdrawal,
+): void {
   const now = new Date().toISOString();
   const gone = new Set(turns.map(turnKey));
   const objective = readObjective(database, id)!;
   const canStillBeRead = (turn: TurnRef) => availableSource(database, turn);
-  const isGone = (turn: TurnRef) => gone.has(turnKey(turn));
-  const cleaned = withoutTurns(objective, isGone, now, canStillBeRead);
+  const kept = withoutTurns(objective, (turn) => gone.has(turnKey(turn)), now, canStillBeRead);
+  const hidden = new Set(context.map(turnKey));
+  const cleaned = withoutTurns(
+    kept,
+    (turn) => hidden.has(turnKey(turn)),
+    now,
+    canStillBeRead,
+    true,
+  );
+  if (context.length && !cleaned.isUnconfirmed) {
+    // Match a quoted reply or an uncertain send without retaining the original words.
+    const remember = database.query(
+      "INSERT OR IGNORE INTO objective_redacted_messages VALUES (?,?)",
+    );
+    for (const { attempt, body } of database
+      .query<{ attempt: string; body: string }, [string]>(
+        "SELECT attempt,body FROM objective_messages WHERE objective_id=? AND body<>''",
+      )
+      .all(id))
+      remember.run(attempt, fingerprint(body));
+    database
+      .query("UPDATE objective_messages SET body='',recipient='' WHERE objective_id=?")
+      .run(id);
+  }
   if (cleaned.isUnconfirmed && !objective.isUnconfirmed) {
+    database
+      .query(
+        "DELETE FROM objective_redacted_messages WHERE attempt IN (SELECT attempt FROM objective_messages WHERE objective_id=?)",
+      )
+      .run(id);
     // Outgoing words may contain any part of the withdrawn plan. Keep the claim for deduplication.
     database
       .query(

@@ -122,11 +122,11 @@ export const cardRetry: ScenarioBuilder = (say) => {
       {
         fromTheTop: true,
         screen: true,
-        // Twice what the steps take when nothing drags, and at most $1.00 for the two voices.
+        // Twice what the steps take when nothing drags, and at most $1.04 for the two voices.
         endsAfter: 570,
         // Room for every step and every wait for a card or for the paper at its longest, and for some
         // of the waits for a pause before a cue, which can each run to 30 s. So that a second call,
-        // with less to spend, is not hung up before the paper arrives.
+        // with less to spend, does not end before the paper arrives.
         endsNoSoonerThan: 540,
         brief: handingOver(say),
         grading: {
