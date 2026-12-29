@@ -22,7 +22,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseArgs, parseEnv } from "node:util";
 import {
-  fixtureCredentials,
+  fakeCodexCredentials,
   startCodexSseFixture,
 } from "../packages/brain-operator/src/testing/codex-sse-fixture.ts";
 import { freePort, until } from "../packages/test-support/src/index.ts";
@@ -238,6 +238,9 @@ async function checkIn(copyHome: string, options: Options) {
     options.ledger ?? given.OVERSEER_DATABASE ?? linuxLedgerPaths(liveHome, given).installed;
   const live = { home: liveHome, ledger: liveLedger, settings: given };
   const copy = await copyInto(copyHome, live);
+  // `fixtureCredentials` belongs to a running test, and this check also runs as a command.
+  const credentials = join(copyHome, "credentials.json");
+  await writeFile(credentials, JSON.stringify(fakeCodexCredentials()), { mode: 0o600 });
   const model = startCodexSseFixture();
   const line = startLine();
   const controlToken = crypto.randomUUID();
@@ -269,7 +272,7 @@ async function checkIn(copyHome: string, options: Options) {
         OVERSEER_CONTROL_TOKEN: controlToken,
         OVERSEER_T3_ORIGIN: "http://127.0.0.1:1",
         OVERSEER_T3_CREDENTIAL: join(copyHome, "absent-t3.json"),
-        OVERSEER_BRAIN_CREDENTIALS: await fixtureCredentials(),
+        OVERSEER_BRAIN_CREDENTIALS: credentials,
         OVERSEER_BRAIN_BASE_URL: model.baseUrl,
         OVERSEER_VOICE_REHEARSAL_URL: line.url,
         ...env,
