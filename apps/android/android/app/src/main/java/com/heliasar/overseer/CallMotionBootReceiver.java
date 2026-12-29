@@ -5,8 +5,8 @@ import android.content.Context;
 import android.content.Intent;
 
 /**
- * Restores what Android drops on a reboot or APK update: Activity Transition updates and inbox
- * notifications. Never reads Intent extras.
+ * Restores what Android drops on a reboot or APK update: the phone line, Activity Transition updates
+ * and inbox notifications. Never reads Intent extras.
  */
 public final class CallMotionBootReceiver extends BroadcastReceiver {
     @Override
@@ -19,6 +19,7 @@ public final class CallMotionBootReceiver extends BroadcastReceiver {
                 ReleaseUpdateWorker.clear(context);
                 ReleaseUpdateWorker.schedule(context);
             }
+            PhoneLineCallController.resumeLine(context);
             CallMotion.syncRegistration(context);
             CalendarChanges.sync(context);
             MessageStoreChanges.sync(context);

@@ -5,7 +5,7 @@ import type { ObjectiveGrants } from "./objective-grants.ts";
 import { goalCalendar, removeAppointment } from "./objective-calendar.ts";
 import type { Browse } from "./objective-browse.ts";
 import { BOOKING_RESULT, type ObjectiveBookings } from "./objective-bookings.ts";
-import { GOAL_CALL } from "./phone-errand-goal.ts";
+import { GOAL_CALL, WITHDRAW_GOAL_CALL } from "./phone-errand-goal.ts";
 import type { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { objectiveBrowser, OBJECTIVE_BROWSER_TOOLS } from "./objective-browser.ts";
 import type { ObjectivePurchases } from "./objective-purchase-store.ts";
@@ -60,6 +60,7 @@ const reserved = new Set<string>([
   ...workerLaneToolNames,
   BOOKING_RESULT,
   GOAL_CALL,
+  WITHDRAW_GOAL_CALL,
   ...OBJECTIVE_BROWSER_TOOLS,
   ...OBJECTIVE_MESSAGE_TOOLS,
   paCalendarCreateEventToolName,

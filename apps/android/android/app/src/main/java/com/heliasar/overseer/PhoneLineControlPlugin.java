@@ -132,6 +132,8 @@ public final class PhoneLineControlPlugin extends Plugin {
             controller.onDialerRoleStateChanged();
             notifyListeners("dialerRoleChanged", dialerRoleStatusObject());
         }
+        // Android can refuse the standby in the background. On the screen it is always allowed.
+        controller.syncStandby();
     }
 
     @Override
