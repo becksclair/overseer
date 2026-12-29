@@ -1,5 +1,5 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
-import type { PhoneAuthState, PhoneCallDirection, TrustTier } from "@overseer/protocol";
+import type { PhoneAuthState, TrustTier } from "@overseer/protocol";
 
 /** Tool names explicitly allowlisted while a phone call is in `owner_locked` state. */
 export const OWNER_LOCKED_ALLOWED_TOOL_NAMES = ["end_phone_call"] as const;
@@ -54,8 +54,6 @@ export type ExternalPhoneBindOptions = {
   trustTier: TrustTier;
   authState?: PhoneAuthState;
   allowOwnerEscalation?: boolean;
-  /** Who placed the call. A call that nobody has said this of came in. */
-  callDirection?: PhoneCallDirection;
   /** Dynamic context resolver re-checked at tool invocation time (e.g., reading PhoneTrustGate). */
   currentContext?: () => ExternalPhonePolicyContext;
   /** Phone-safe tool bindings (e.g., skyphone controls, safe personal-data, public web verify). */

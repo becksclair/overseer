@@ -137,6 +137,9 @@ export class ControlSocket {
   async start(
     sessionId: string,
     extra?: {
+      /** For a session that the daemon has already. */
+      type?: "resume";
+      afterSequence?: number;
       sessionChannel?: "standard" | "phone_call";
       callerNumber?: string | null;
       callDirection?: "inbound" | "outbound";

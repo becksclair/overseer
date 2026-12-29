@@ -10,6 +10,7 @@ import {
   type OperatorContract,
   type OperatorManagerContract,
   type OperatorModelSelection,
+  type OperatorTarget,
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
@@ -32,6 +33,7 @@ import {
   type PassphraseVerifier,
   type PhoneTrustGate,
 } from "./phone-trust-gate.ts";
+import type { WebAddresses } from "./public-web-verify.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
 import { PhoneCallLearningStore } from "./phone-call-learning.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
@@ -45,7 +47,7 @@ import {
   FakePhoneRealtime,
   openCall,
 } from "./phone-runtime-fixture.ts";
-import { OPERATOR_MODEL } from "./runtime-fixture.ts";
+import { FakeOperator, OPERATOR_MODEL, operatorFinish, operatorReply } from "./runtime-fixture.ts";
 import { HEARD, HEARD_IN_PUBLIC } from "./source-facts.ts";
 import { until } from "@overseer/test-support";
 import { inBothLanes } from "./test-support.ts";
@@ -1666,6 +1668,155 @@ describe("external phone runtime integration", () => {
         socket.close();
         await fixture.close();
       }
+    });
+
+    describe("the addresses of a call", () => {
+      const sessionId = "phone-line-addresses";
+      const providerSessionId = `rtc_${sessionId}`;
+      const onPhone = {
+        sessionChannel: "phone_call",
+        callerNumber: "+34600111222",
+        callDirection: "inbound",
+      } as const;
+
+      /** A phone session, and the addresses that each request of its calls was given. */
+      async function phoneSession() {
+        const given: WebAddresses[] = [];
+        const operators: FakeOperator[] = [];
+        const threads = new (class extends RecordingOperatorManager {
+          override async create(
+            session: string,
+            generation: number,
+            model: OperatorModelSelection,
+          ) {
+            const threadId = `${session}/${generation}`;
+            const target = { projectId: BRAIN_PROJECT_ID, threadId, model };
+            const operator = Object.assign(new FakeOperator(), { target });
+            operators.push(operator);
+            return operator;
+          }
+          override async bind({ threadId }: OperatorTarget) {
+            return operators.find(({ target }) => target.threadId === threadId)!;
+          }
+        })();
+        const fixture = await createRuntimeFixture({
+          operators: threads,
+          publicWebVerify: (_sessionId, addresses) => {
+            given.push(addresses);
+            return toolBinding(["public_web_fetch"]).binding;
+          },
+          phoneCallControl: { async endCall() {}, async sendDtmf() {} },
+        });
+        const { runtime, realtime } = fixture;
+        let line: { socket: ControlSocket; epoch: number } | undefined;
+        const requests = () => operators.flatMap(({ actions }) => actions).length;
+        return {
+          ...fixture,
+          async dial() {
+            const socket = await ControlSocket.open(`ws://127.0.0.1:${runtime.port!}/v1/control`);
+            const again = line && ({ type: "resume", afterSequence: 0 } as const);
+            line = { socket, epoch: await socket.start(sessionId, { ...onPhone, ...again }) };
+            await openCall(runtime, sessionId, line.epoch, onPhone);
+          },
+          /** What a request of the call that is up now works with. */
+          async ask() {
+            const before = requests();
+            await runtime.handleOpenAiFunctionCall({
+              voiceSessionId: sessionId,
+              providerSessionId,
+              providerCallId: crypto.randomUUID(),
+              name: "delegate_to_operator",
+              instruction: "Look up the opening hours",
+            });
+            await until(() => requests() > before, "the request");
+            const operator = operators.at(-1)!;
+            operatorReply(operator, crypto.randomUUID(), "They open at nine.");
+            operatorFinish(operator, crypto.randomUUID());
+            return given.at(-1)!;
+          },
+          endings: {
+            "the caller hangs up": async () => {
+              const response = await fetch(`http://127.0.0.1:${runtime.port!}/v1/openai/calls`, {
+                method: "DELETE",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ sessionId, connectionEpoch: line!.epoch }),
+              });
+              expect(response.ok).toBe(true);
+              line!.socket.close();
+            },
+            "the line drops": async () => {
+              line!.socket.close();
+              realtime.endLine(sessionId);
+            },
+          },
+          async close() {
+            line?.socket.close();
+            await fixture.close();
+          },
+        };
+      }
+
+      test.each(["the caller hangs up", "the line drops"] as const)(
+        "are gone once %s, also for a call that reuses the session",
+        async (ending) => {
+          const phone = await phoneSession();
+          try {
+            await phone.dial();
+            const first = await phone.ask();
+            expect(await phone.ask()).toBe(first);
+            await phone.endings[ending]();
+            await until(() => !phone.runtime.appConnected(sessionId), "the end of the connection");
+            await until(() => !phone.runtime.phoneTrustGate(sessionId), "the end of the call");
+
+            await phone.dial();
+            expect(await phone.ask()).not.toBe(first);
+          } finally {
+            await phone.close();
+          }
+        },
+      );
+
+      test("belong to one thread, so a request of the next one starts anew", async () => {
+        const given: WebAddresses[] = [];
+        const fixture = await createServiceFixture({
+          publicWebVerify: (_sessionId, addresses) => {
+            given.push(addresses);
+            return toolBinding(["public_web_fetch"]).binding;
+          },
+        });
+        const { ledger, scope, service } = fixture;
+        const bind = (thread: { threadGeneration: number; contextEpoch: number }) => {
+          service.bindOperatorTools(
+            { ...scope, ...thread },
+            "user",
+            Promise.resolve(true),
+            () => true,
+            undefined,
+            undefined,
+            false,
+            false,
+            { trustTier: "external_phone", authState: "external_public" },
+          );
+          return given.at(-1);
+        };
+        try {
+          const first = bind(scope);
+          expect(bind(scope)).toBe(first);
+          const next = { threadGeneration: 2, contextEpoch: 2 };
+          const { driver } = ledger.operatorGeneration(scope.sessionId)!;
+          // The next thread takes over while the request of the one before still runs.
+          spyOn(ledger, "operatorGeneration").mockReturnValue({
+            voiceSessionId: scope.sessionId,
+            driver,
+            ...next,
+          });
+          const second = bind(next);
+          expect(second).not.toBe(first);
+          expect(bind(next)).toBe(second);
+        } finally {
+          await fixture.close();
+        }
+      });
     });
 
     test.each(["known", "delayed", "abandoned"])("one paired rehearsal (%s)", async (scenario) => {

@@ -4525,8 +4525,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         trustTier: ctx.trustTier,
         authState: ctx.authState,
         ...(entry.allowOwnerEscalation === true ? { allowOwnerEscalation: true } : {}),
-        // Only a call that the daemon knows that she placed counts as one.
-        callDirection: phoneCallMeta.get(sessionId)?.callDirection ?? "inbound",
         currentContext: readLiveExternalPhoneContext(sessionId),
         ...(entry.phoneBindings ? { phoneBindings: entry.phoneBindings } : {}),
       };

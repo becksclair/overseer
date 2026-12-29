@@ -12,11 +12,13 @@ const { hostname, port } = new URL(internet);
 const dns = require("node:dns/promises");
 const http = require("node:http");
 const https = require("node:https");
+// Another preload may stand in front of this one, and sees each request once.
+const { request: send } = http;
 dns.lookup = async () => [{ address: "93.184.215.14", family: 4 }];
 https.request = (options: RequestOptions, answer: unknown) => {
   const { lookup: _lookup, headers, method, path, signal } = options;
   const meantFor = { ...headers, "x-meant-for": options.hostname };
-  return http.request({ hostname, port, headers: meantFor, method, path, signal }, answer);
+  return send({ hostname, port, headers: meantFor, method, path, signal }, answer);
 };
 
 const { fetch } = globalThis;

@@ -11,10 +11,11 @@ import {
   fixtureCredentials,
   startCodexSseFixture,
 } from "../packages/brain-operator/src/testing/codex-sse-fixture.ts";
-import { arrival, freePort, until } from "../packages/test-support/src/index.ts";
+import { freePort, until } from "../packages/test-support/src/index.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
 import { exchange, startSession } from "../apps/control/src/main-conversation-fixture.ts";
 import { collective } from "./live-awareness-lab.ts";
+import { scriptedCall, startLine } from "./scripted-call.ts";
 import { syntheticConnector } from "./synthetic-connector.ts";
 
 const CONTROL_TOKEN = "fixture-control-token";
@@ -61,67 +62,6 @@ const errand = {
   goal: "Ask when the brake cable arrives",
   state: "awaiting_venue_callback",
 } as const;
-
-/**
- * GPT-Live as far as a call needs it to hand work over: `voice-rehearsal-preload.ts` has the daemon
- * open its sessions here. The other person says a line, and the voice delegates.
- */
-function startLine() {
-  const sockets = new Map<string, Bun.ServerWebSocket<string>>();
-  const attached = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
-  const attachmentOf = (id: string) => {
-    const waiting = attached.get(id) ?? Promise.withResolvers<void>();
-    attached.set(id, waiting);
-    return waiting;
-  };
-  let sessions = 0;
-  const server = Bun.serve<string>({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch(request, bun) {
-      const { pathname } = new URL(request.url);
-      const id = /\/sessions\/([^/]+)\/attach$/u.exec(pathname)?.[1];
-      if (id)
-        return bun.upgrade(request, { data: id }) ? undefined : new Response(null, { status: 426 });
-      if (request.method !== "POST" || !pathname.endsWith("/sessions"))
-        return new Response(null, { status: 404 });
-      return Response.json({
-        session: { id: `live_fixture_${++sessions}` },
-        transport: { type: "webrtc", sdp: "v=0\r\n" },
-      });
-    },
-    websocket: {
-      open(socket) {
-        sockets.set(socket.data, socket);
-        socket.send(
-          JSON.stringify({
-            type: "session.started",
-            session: { id: socket.data, status: "active" },
-          }),
-        );
-        attachmentOf(socket.data).resolve();
-      },
-      message() {},
-    },
-  });
-  let at = 0;
-  return {
-    url: `http://127.0.0.1:${server.port}`,
-    async handOver(id: string, said: string) {
-      await arrival(attachmentOf(id).promise, `the sideband of ${id}`);
-      const send = (event: object) =>
-        sockets.get(id)!.send(JSON.stringify({ event_id: crypto.randomUUID(), ...event }));
-      at += 5_000;
-      send({ type: "session.input_transcript.delta", delta: said, start_ms: at, end_ms: at + 900 });
-      send({
-        type: "session.delegation.created",
-        offset_ms: at + 1_000,
-        delegation: { id: `item_${crypto.randomUUID()}`, type: "delegation", target: "client" },
-      });
-    },
-    stop: () => server.stop(true),
-  };
-}
 
 /** The internet as `loopback-only-preload.ts` shows it to the daemon: a web search and a map. */
 function startInternet() {
@@ -246,9 +186,7 @@ async function startDaemon() {
     for await (const chunk of stream) log += decoder.decode(chunk, { stream: true });
   };
   const drained = Promise.all([drain(daemon.stdout), drain(daemon.stderr)]);
-  const sockets: WebSocket[] = [];
   const stop = async () => {
-    for (const socket of sockets) socket.close();
     daemon.kill();
     await daemon.exited;
     await drained;
@@ -307,61 +245,8 @@ async function startDaemon() {
     throw new Error(log, { cause: error });
   }
 
-  /** A call whose thinking part does what the test says, one tool at a time. */
-  async function call(callDirection: "inbound" | "outbound") {
-    const sessionId = `fixture-${callDirection}`;
-    const Socket = WebSocket as unknown as new (
-      url: string,
-      options: Bun.WebSocketOptions,
-    ) => WebSocket;
-    const socket = new Socket(`ws://127.0.0.1:${port}/v1/control`, {
-      headers: { authorization: `Bearer ${CONTROL_TOKEN}` },
-    });
-    sockets.push(socket);
-    const epoch = Promise.withResolvers<number>();
-    const voice = Promise.withResolvers<{ callId: string }>();
-    socket.addEventListener("open", () =>
-      socket.send(
-        JSON.stringify({
-          type: "start",
-          sessionId,
-          provider: "openai",
-          owner: "desktop",
-          sessionChannel: "phone_call",
-          callDirection,
-        }),
-      ),
-    );
-    socket.addEventListener("message", ({ data }) => {
-      const message = JSON.parse(String(data));
-      if (message.type === "session") epoch.resolve(message.connectionEpoch);
-      if (message.type === "session.call") voice.resolve(message.call);
-      if (message.type === "error") epoch.reject(new Error(JSON.stringify(message)));
-    });
-    const connectionEpoch = await arrival(epoch.promise, "the call session");
-    await requestJson(origin, "/v1/openai/calls", {
-      sessionId,
-      connectionEpoch,
-      sdp: "v=0\r\n",
-      sessionChannel: "phone_call",
-      callDirection,
-    });
-    const { callId } = await arrival(voice.promise, "the voice of the call");
-    // Each request has the earlier results of the call in front of it too.
-    let results = 0;
-    return async (tool: string, args: Record<string, unknown> = {}) => {
-      const before = model.requests.length;
-      model.callNext(tool, args);
-      await line.handOver(callId, `Could you look at ${tool} for me?`);
-      const answered = await until(
-        () =>
-          model.requests.slice(before).findLast(({ toolOutputs }) => toolOutputs.length > results),
-        `${tool} on the ${callDirection} call`,
-      );
-      results = answered.toolOutputs.length;
-      return { tools: answered.tools, output: answered.toolOutputs.at(-1)! };
-    };
-  }
+  const call = (direction: "inbound" | "outbound") =>
+    scriptedCall({ origin, controlToken: CONTROL_TOKEN, line, model, direction });
   return { call, stop, log: () => log };
 }
 
@@ -382,7 +267,6 @@ const connected = (
 const onEitherCall = [
   "end_phone_call",
   "send_dtmf",
-  "lookup_personal_context",
   "public_web_search",
   "public_web_fetch",
   "read_open_matters",
@@ -411,9 +295,8 @@ test("a call with somebody else reads what the typed chat reads, whoever placed 
 
       const [mail, whatsapp, notes] = apps;
       const email = (await connected(call, mail)).output;
-      expect(email).toContain("QX-7741-LM. Customer code 88421.");
-      // A stranger who calls gets no code out of her, so none is in front of her then.
-      expect(email.includes("480216")).toBe(direction === "outbound");
+      // Also on a call that came in. What she hands on of it is hers to judge.
+      expect(email).toContain("QX-7741-LM. Customer code 88421. Verification code: 480216");
       expect((await connected(call, whatsapp)).output).toContain("Make it five of us");
       expect((await connected(call, notes)).output).toContain("quiet room");
 
