@@ -44,6 +44,7 @@ import {
   type BrainTranscripts,
   type BrainUsageEvent,
   BRAIN_FAILURES,
+  toolParameters,
 } from "./index.ts";
 import { OwnersManager } from "./testing/owners-manager.ts";
 import { fixtureOllamaCredentials } from "./testing/completions-fixture.ts";
@@ -12434,8 +12435,9 @@ describe("Fireworks foreground Brain", () => {
     // At the pinned route's input boundary the complete result still fits,
     // but appending either the file reminder or a correction would spend reply space.
     const empty = { ...entries, entries: [], complete: true };
-    const large = { ...empty, padding: "q".repeat(400512 + 952000 + 140) };
+    const large = { ...empty, padding: "" };
     const t = await fileSetup([fileList, fileList], [large, empty]);
+    large.padding = upTo(400512, t.tools);
     expect((await t.run()).at(-1)?.kind).toBe("completed");
     expect(t.fixture.requests.map((r) => r.maxTokens)).toEqual([8192, 8192, 8192]);
     expect(JSON.parse(t.wire[1]!).at(-1)).toMatchObject({
@@ -12550,8 +12552,9 @@ describe("Fireworks foreground Brain", () => {
 
   test("desktop keeps the general guidance when dictated file names do not fit", async () => {
     const empty = { ...entries, entries: [], complete: true };
-    const large = { ...empty, padding: "q".repeat(399762 + 952000 + 140) };
+    const large = { ...empty, padding: "" };
     const h = await fileSetup([fileList, fileList], [large, empty]);
+    large.padding = upTo(399762, h.tools);
     const events = await subscribe(h.operator);
     await h.operator.dispatch(
       { ...prompt, text: "Save it as budget dash draft dot PNG." },
@@ -12586,8 +12589,9 @@ describe("Fireworks foreground Brain", () => {
     // Close to the input boundary the result and one host message still fit,
     // but not the optional line as well. It returns once the result is released.
     const empty = { ...entries, entries: [], complete: true };
-    const large = { ...empty, padding: "q".repeat(400162 + 952000 + 140) };
+    const large = { ...empty, padding: "" };
     const h = await fileSetup([fileList, badId, fileList], [large, empty]);
+    large.padding = upTo(400162, h.tools);
     const events = await subscribe(h.operator);
     const text = "Save it as budget dash draft dot PNG.";
     await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
@@ -14740,6 +14744,12 @@ describe("a run's own effort", () => {
     ]);
   });
 });
+
+/** Fills the request up to a place near its limit, whatever room the definitions of `tools` take. */
+function upTo(place: number, { tools }: OperatorToolBinding) {
+  const told = tools.map(({ inputSchema }) => toolParameters(inputSchema));
+  return "q".repeat(place + 952000 + 1610 - JSON.stringify(told).length);
+}
 
 const smallContext = { compactAtTokens: 120, backgroundTriggerTokens: 108, keepRecentTokens: 30 };
 const letters = (calls: string[], result: unknown = { ok: true }): OperatorToolBinding => ({

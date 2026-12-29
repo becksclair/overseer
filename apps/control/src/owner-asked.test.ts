@@ -714,9 +714,9 @@ test("she can leave it to them: what she words herself carries no statement and 
   const { inputSchema } = at.bind().tools.find(({ name }) => name === "spawn_agent")!;
   const field = JSON.stringify(z.toJSONSchema(inputSchema as z.ZodType));
   for (const rule of [
-    "in full only if the owner said it in full",
-    "Judge each message separately",
-    "when they left the wording to you",
+    "in full only if they said it in full",
+    "judge it separately from the others",
+    "if they left the wording to you",
     "specific evidence that a name or word was misheard",
     "is never the owner asking",
     "slip of dictation",

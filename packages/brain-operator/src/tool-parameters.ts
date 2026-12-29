@@ -99,11 +99,13 @@ const referred = ({ $ref }: Node) =>
 const unescaped = (name: string) => name.replaceAll("~1", "/").replaceAll("~0", "~");
 
 function withoutNoise(node: Node): Node {
-  const { pattern, minimum, maximum, propertyNames, ...rest } = node;
+  const { pattern, minLength, minimum, maximum, propertyNames, ...rest } = node;
   return {
     ...rest,
     ...(pattern !== undefined && !KNOWN_FORMATS.has(node.format) && { pattern }),
     ...(minimum !== undefined && minimum !== Number.MIN_SAFE_INTEGER && { minimum }),
+    // That a text is not empty goes without saying.
+    ...(minLength !== undefined && minLength !== 1 && { minLength }),
     ...(maximum !== undefined && maximum !== Number.MAX_SAFE_INTEGER && { maximum }),
     ...(propertyNames !== undefined && !isAnyString(propertyNames) && { propertyNames }),
   };
