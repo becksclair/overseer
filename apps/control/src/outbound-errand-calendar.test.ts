@@ -348,6 +348,13 @@ test("nothing is saved unless the venue confirmed a booking", async () => {
   }
 });
 
+test("a booking that may not be what the owner allowed is in the calendar all the same", async () => {
+  const review = { verdict: "agreed", commitment: "made", doubts: ["cost"], evidence: 0 } as const;
+  const call = await bookingCall({ review });
+  expect(await call.hangUp()).toContain(saved);
+  expect(call.sent).toHaveLength(1);
+});
+
 test("a booking whose slot nobody can vouch for is reported, not guessed", async () => {
   const past = { ...slot, start: "2026-12-22T20:00:00+01:00", end: "2026-12-22T21:30:00+01:00" };
   for (const reading of [

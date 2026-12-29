@@ -5535,7 +5535,7 @@ type Condition = { excerpt?: string; turn: number; value: string; kind: "minimum
  * `beyond` is a commitment whose unverified outcome points outside the mandate.
  */
 export type ErrandCommitment = "none" | "made" | "beyond" | "possible";
-/** The point on which a booking goes beyond the owner's word. */
+/** A point on which a booking can go beyond the owner's word. */
 export type ErrandBeyond = "time" | "cost" | "extra";
 const STATED = {
   date: "the day or date of what was asked about or agreed",
@@ -5573,8 +5573,11 @@ export type ErrandReview = {
   conditions?: Partial<Record<Condition["kind"], { turn: number; value: string } | null>>;
   objectiveResolved?: boolean;
   acceptedReadback?: boolean;
-  /** With `outside`, the point that surely goes beyond the owner's word. Absent when none is sure. */
-  beyond?: ErrandBeyond;
+  /**
+   * With `agreed`: it went ahead, but may not be what the owner allowed. Names the points in doubt,
+   * and none when only the outcome as a whole is.
+   */
+  doubts?: readonly ErrandBeyond[];
   /** Where the venue gave each of the `statedFields`. One that it did not give is absent. */
   stated?: Partial<Record<StatedField, number>>;
   /** Minutes after the call by which the venue should have rung back. Absent when it gave no time. */
@@ -5655,12 +5658,12 @@ const BEYOND_QUESTIONS: readonly Question[] = [
   {
     name: "beyond_cost",
     instructions:
-      "Did the venue charge something, or keep a card or a deposit, that the owner had not accepted?",
+      "Did the venue charge something, keep a card or a deposit, or name a price, that the owner had not accepted?",
     choices: [
       {
         value: "yes",
         description:
-          "Yes. A deposit, a charge, a card guarantee or a cancellation fee came with it, and the owner never agreed to that.",
+          "Yes. A deposit, a charge, a card guarantee or a cancellation fee came with it, and the owner never agreed to that. Or its price is above the owner's limit.",
       },
       {
         value: "no",
@@ -6133,14 +6136,11 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           own && own.choice !== "none" && own.confidence >= 0.5 ? Number(own.choice.slice(5)) : -1;
       }
       const certain = standing && standing.confidence >= 0.75;
-      const beyond: ErrandBeyond | undefined =
-        cost?.choice === "yes" && cost.confidence >= 0.75
-          ? "cost"
-          : when?.choice === "ruled_out" && when.confidence >= 0.5
-            ? "time"
-            : more?.choice === "yes" && more.confidence >= 0.75
-              ? "extra"
-              : undefined;
+      const beyond: ErrandBeyond[] = [
+        ...(when?.choice === "ruled_out" ? (["time"] as const) : []),
+        ...(cost?.choice === "yes" ? (["cost"] as const) : []),
+        ...(more?.choice === "yes" ? (["extra"] as const) : []),
+      ];
       // The outcome question weighs ten answers and swings on whether the owner allowed something.
       // That the venue booked it is steadier, so a doubt about the one never hides the other. Two of
       // the answers say that nothing was settled yet, so the booking has to be surer against them.
@@ -6150,13 +6150,14 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         (["agreed", "outside"].includes(verdict.choice)
           ? standing.confidence >= 0.5
           : ["possible", "changed"].includes(verdict.choice) && certain);
-      const outcome = !booked
-        ? verdict.choice
-        : beyond
-          ? "outside"
-          : verdict.confidence < 0.75
-            ? "agreed"
-            : verdict.choice;
+      const outcome = booked ? "agreed" : verdict.choice;
+      // A needless question costs the owner a glance, and a booking beyond their word can cost money.
+      // So any sign of one is passed on, however weak.
+      const doubted =
+        booked &&
+        (verdict.choice !== "agreed" ||
+          beyond.length > 0 ||
+          (!certain && verdict.confidence < 0.75));
       // A refusal or an offer that awaits the owner leaves nothing standing. A sure "none" bears it out.
       // An offer needs less, because a wrong one only asks the owner a question.
       const nothingStands =
@@ -6167,7 +6168,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       const grounded =
         (verdict.confidence >= 0.75 || booked || nothingStands) &&
         turns[evidence] &&
-        (turns[evidence]!.speaker === "venue" || verdict.choice === "possible");
+        (turns[evidence]!.speaker === "venue" || outcome === "possible");
       // Only a confident "none" clears the call. Any other doubtful answer is a sign
       // of a commitment, but too weak to overturn an outcome that passed its checks.
       const commitment: ErrandCommitment | undefined =
@@ -6193,7 +6194,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           ? commitment
           : commitment !== "made"
             ? "possible"
-            : outcome === "outside"
+            : verdict.choice === "outside" || beyond.length
               ? "beyond"
               : "made";
         return {
@@ -6209,7 +6210,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           : null;
       return {
         verdict: outcome as ErrandVerdict,
-        ...(outcome === "outside" && beyond ? { beyond } : {}),
+        ...(doubted ? { doubts: beyond } : {}),
         ...(commitment ? { commitment } : {}),
         ...(codes.length ? { codes: given } : {}),
         ...(kinds.length ? { conditions: selectedConditions } : {}),
@@ -6221,7 +6222,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         ...(objective
           ? { objectiveResolved: objective.choice === "resolved" && objective.confidence >= 0.9 }
           : {}),
-        ...(verdict.choice === "agreed" &&
+        ...(outcome === "agreed" &&
         readback?.choice === "yes" &&
         readback.confidence >= 0.75 &&
         turns[evidence - 1]?.speaker === "assistant"

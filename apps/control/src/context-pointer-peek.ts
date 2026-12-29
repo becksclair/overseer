@@ -307,7 +307,7 @@ export type PeekContextOwnerResult = {
   pointerId: string;
   pointerKind: ContextPointer["kind"];
   refId: string;
-  state: ContextPointer["state"];
+  state: ReturnType<typeof pointerState>;
   trust: "owner_memory";
   title: string;
   summary: string;
@@ -326,7 +326,7 @@ export type PeekContextUntrustedPayload = {
   pointerId: string;
   pointerKind: ContextPointer["kind"];
   refId: string;
-  state: ContextPointer["state"];
+  state: ReturnType<typeof pointerState>;
   trust: "untrusted_external" | "fenced_phone_caller";
   title: string;
   summary: string;
@@ -2120,7 +2120,7 @@ export function createContextPointerToolBinding(
               pointerId: touched.pointerId,
               pointerKind: touched.kind,
               refId: touched.refId,
-              state: touched.state,
+              state: pointerState(touched),
               trust: effectiveTrust as "untrusted_external" | "fenced_phone_caller",
               title: safeTitle,
               summary: safeSummary,
@@ -2141,7 +2141,7 @@ export function createContextPointerToolBinding(
           pointerId: touched.pointerId,
           pointerKind: touched.kind,
           refId: touched.refId,
-          state: touched.state,
+          state: pointerState(touched),
           trust: "owner_memory",
           title: touched.title,
           summary: touched.summary,

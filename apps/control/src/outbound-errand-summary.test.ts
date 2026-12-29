@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import type { ErrandJudge, ErrandReview } from "@overseer/provider-openai";
 import { voiceTurnId, type EventEnvelope, type PhoneErrandMandate } from "@overseer/protocol";
+import { createContextPointerToolBinding, PEEK_CONTEXT_TOOL_NAME } from "./context-pointer-peek.ts";
 import { renderPointerIndex } from "./context-pointers.ts";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
@@ -154,14 +155,15 @@ async function finish(call: {
     });
     expect(settled?.errandId).toBe(placed.errandId);
   }
-  // As the daemon has always stored a call without a clean result.
-  ledger.contextPointers.upsertPointer({
+  const errand = errands.getErrand(placed.errandId)!;
+  const { pointerId } = ledger.contextPointers.upsertPointer({
     parentSessionId: "owner",
     kind: "phone_call",
     refId: placed.errandId,
     title: `Phone errand: ${venueName}`,
     summary: messages[0] ?? "Nothing was written.",
-    state: "failed",
+    // As the daemon stores it, which knows only these two endings.
+    state: ["confirmed", "partial"].includes(errand.state) ? "completed" : "failed",
     createdAt: now,
     now,
   });
@@ -176,7 +178,7 @@ async function finish(call: {
     agreements: inbox.agreements,
     saves,
     reviewed: asked[0]!.turns,
-    errand: errands.getErrand(placed.errandId)!,
+    errand,
     /** What a later chat reads of the call, at once and the next day. */
     remembered: [0, 24].map(
       (hours) =>
@@ -185,6 +187,12 @@ async function finish(call: {
           nowMs: Date.parse(now) + hours * 3_600_000,
         }).text,
     ),
+    peeked: await createContextPointerToolBinding({
+      store: ledger.contextPointers,
+      currentSessionId: "owner",
+      trustTier: "owner",
+      now: () => Date.parse(now),
+    }).invoke(PEEK_CONTEXT_TOOL_NAME, { pointerId }, { toolCallId: "peek" }),
   };
 }
 
@@ -404,47 +412,61 @@ test("signs of a commitment stay a specific warning, given once with the words b
   expect(beyond.message).toContain("Os he cargado veinte euros de señal.");
 });
 
-test("a booking that goes beyond the owner's word is reported as made, with the point", async () => {
-  for (const [beyond, point] of [
-    ["time", "at a day or time that you had ruled out"],
-    ["cost", "with a deposit, a charge or a card guarantee that you had not agreed to"],
-    ["extra", "with something else that you had not asked for"],
+test("a booking that may not be what the owner allowed is reported as made, with what to check", async () => {
+  const [time, cost] = [
+    "the day or time may be one that you had ruled out",
+    "a price, a deposit, a charge or a card guarantee may go beyond what you agreed to",
+  ];
+  for (const [doubts, check] of [
+    [["time"], `Please check: ${time}.`],
+    [["time", "cost"], `Please check: ${time}; ${cost}.`],
+    [[], "Please check: this may not be quite what you asked for."],
   ] as const) {
-    const { message, inbox, errand, saves } = await finish({
+    const { message, inbox, errand, peeked } = await finish({
       goal: booking,
       mandate: transaction,
       turns: booked,
-      review: { verdict: "outside", evidence: 2, commitment: "made", beyond },
+      review: { verdict: "agreed", evidence: 2, commitment: "made", doubts },
     });
-    expect(message).toContain("(Went ahead, beyond what you allowed)");
-    expect(message).toContain(`This went ahead, but ${point}.`);
+    expect(message).toContain("(Went ahead, please check)");
+    expect(message).toContain(`- Open: ${check}`);
     expect(message).toContain("Anotada queda");
-    expect(inbox).toContain(point);
-    expect(errand).toMatchObject({ state: "uncertain", commitmentLocked: true });
-    expect(saves).toBe(0);
+    expect(message).not.toMatch(/confirmed/iu);
+    expect(inbox).toContain(check);
+    expect(errand).toMatchObject({ state: "partial", commitmentLocked: true });
+    expect(JSON.stringify(peeked)).not.toContain("failed");
   }
+
+  const asked = await finish({
+    goal: booking,
+    mandate: { ...transaction, requested: ["price"] },
+    turns: booked,
+    asked: "They want twenty euros in advance. Is that all right?",
+    review: { verdict: "agreed", evidence: 2, commitment: "made", doubts: ["cost"] },
+  });
+  expect(asked.message).toContain(`Please check: ${cost}. Still missing: price.`);
+  expect(asked.message).toContain("still open: They want twenty euros in advance.");
 });
 
 test("a later chat never reads that a booking failed when it may stand", async () => {
   const call = { goal: booking, mandate: transaction, turns: booked };
-  const reads = async (review: ErrandReview | undefined) =>
-    (await finish({ ...call, review })).remembered;
-  for (const review of [
-    { verdict: "unverified", commitment: "made" },
-    { verdict: "outside", evidence: 2, commitment: "made", beyond: "cost" },
-  ] satisfies ErrandReview[])
-    for (const text of await reads(review)) {
-      expect(text).toContain("phone_call · went ahead, booked or ordered");
-      expect(text).not.toContain("· failed");
-    }
-  for (const review of [{ verdict: "unverified", commitment: "possible" } as const, undefined])
-    for (const text of await reads(review)) {
-      expect(text).toContain("phone_call · unclear, may already be booked or ordered");
-      expect(text).not.toContain("· failed");
-    }
-  // A refusal leaves nothing standing, so asking again there or elsewhere is right.
-  for (const text of await reads({ verdict: "declined", evidence: 2, commitment: "none" }))
-    expect(text).toContain("phone_call · failed");
+  for (const [review, state] of [
+    [{ verdict: "unverified", commitment: "made" }, "went ahead, booked or ordered"],
+    [
+      { verdict: "unverified", commitment: "possible" },
+      "unclear, may already be booked or ordered",
+    ],
+    [undefined, "unclear, may already be booked or ordered"],
+    // A refusal leaves nothing standing, so asking again there or elsewhere is right.
+    [{ verdict: "declined", evidence: 2, commitment: "none" }, "failed"],
+  ] satisfies [ErrandReview | undefined, string][]) {
+    const { remembered, peeked } = await finish({ ...call, review });
+    for (const text of remembered) expect(text).toContain(`phone_call · ${state}`);
+    // Opened on its own, it says the same in the field and in the text.
+    expect(peeked).toMatchObject({
+      data: { state, excerpt: expect.stringContaining(`state=${state}`) },
+    });
+  }
 });
 
 test("a review that never answered is unknown, not a suspected commitment", async () => {

@@ -1622,10 +1622,7 @@ function formatCalendarLine({
   const until = end && (end.day === start?.day ? end.time : `${end.day}, ${end.time}`);
   const slot = start ? ` for ${start.day}, ${start.time}${until ? `–${until}` : ""}` : "";
   const agreed =
-    classification === "confirmed" ||
-    classification === "partial" ||
-    agreement === "unchecked" ||
-    agreement === "beyond";
+    classification === "confirmed" || classification === "partial" || agreement === "unchecked";
   const earlier = calendar.status === "earlier";
   return [
     earlier
@@ -1681,8 +1678,9 @@ const inboxEntries = (texts: string[]) =>
 
 /** The inbox shows one text, so what is still open and what was saved belong in it. */
 function inboxDetail(outcome: OutboundCallOutcome): string {
-  const { acceptedOffer, classification, openQuestion, notes } = outcome;
-  const open = classification === "uncertain" || classification === "escalated";
+  const { acceptedOffer, agreement, classification, openQuestion, notes } = outcome;
+  const open =
+    classification === "uncertain" || classification === "escalated" || agreement === "doubted";
   return [
     acceptedOffer && `You said yes to: ${acceptedOffer}`,
     open ? openQuestion : undefined,
@@ -1715,12 +1713,12 @@ function outcomeLabel(outcome: OutboundCallOutcome): string {
       ? "Still open"
       : outcome.agreement === "unchecked"
         ? "Agreed, details unchecked"
-        : outcome.agreement === "beyond"
-          ? "Went ahead, beyond what you allowed"
-          : "Needs verification"
+        : "Needs verification"
     : outcome.classification === "declined"
       ? "Declined"
-      : statusLabel[outcome.status];
+      : outcome.agreement === "doubted"
+        ? "Went ahead, please check"
+        : statusLabel[outcome.status];
 }
 
 /**
@@ -5956,7 +5954,7 @@ export class OutboundErrandOrchestrator {
         isHers: chat.isHers,
         callSessionId: active.phoneSessionId,
         title: truncateChars(
-          `${outcome.venueName} — ${outcome.agreement === "beyond" ? "went ahead" : outcome.classification}`,
+          `${outcome.venueName} — ${outcome.agreement === "doubted" ? "went ahead, please check" : outcome.classification}`,
           160,
         ),
         summary: fitsInbox
@@ -6176,8 +6174,10 @@ export class OutboundErrandOrchestrator {
           ? this.#options.readSessionEvents(input.phoneSessionId)
           : []);
 
+      const events = spokenOnCall(recorded);
+
       // Collect ONLY venue (remote caller) turns for corroboration so assistant text cannot fake a match.
-      const venueTranscript = callerTurns(recorded).join(" ");
+      const venueTranscript = callerTurns(events).join(" ");
 
       let matchedErrand: PhoneErrandRecord | undefined;
       let matchConfidence: "single_exact" | "corroborated_tool" | "corroborated_transcript" =
@@ -6217,7 +6217,7 @@ export class OutboundErrandOrchestrator {
           const picked = await this.#readCallBack(
             candidates,
             startedAt,
-            await scrubbedTurns(recorded),
+            await scrubbedTurns(events),
             input.phoneSessionId,
           );
           // The others are listed so that a call about one of them is not taken for an Italian one.
@@ -6242,7 +6242,6 @@ export class OutboundErrandOrchestrator {
       // Serialize distinct phone sessions for the same job. A second caller
       // can supply a missing field, but cannot resolve a completed job again.
       const id = matchedErrand.errandId;
-      const events = spokenOnCall(recorded);
       const previous = this.#callbackQueues.get(id);
       let release!: () => void;
       const gate = new Promise<void>((resolve) => {
