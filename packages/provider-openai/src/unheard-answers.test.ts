@@ -6720,6 +6720,27 @@ describe("a result that comes while they have asked for a moment", () => {
     expect(await given).toBe("held_back");
   });
 
+  test("is given as soon as newer words are read, also if it waited for older ones", async () => {
+    const slow = Promise.withResolvers<boolean>();
+    const latest = Promise.withResolvers<boolean>();
+    const readings = [slow.promise, Promise.resolve(undefined), latest.promise];
+    const c = await call(() => "awaited", { judgeQuiet: async () => readings.shift() });
+    c.owner(0, 500, "And the vase?");
+    await turnEnds();
+    c.owner(2_000, 2_400, "Hm, hm.");
+    await turnEnds();
+    const given = give(c);
+    await verdict();
+    c.owner(4_100, 4_500, "It is blue.");
+    await Bun.sleep(1_800);
+    expect(readings).toEqual([]);
+    expect(c.contents("commentary")).toEqual([]);
+    latest.resolve(false);
+    await verdict();
+    expect(c.contents("commentary")).toEqual([TULIPS]);
+    expect(await given).toBeUndefined();
+  });
+
   describe.each([[[0, 1, 2]], [[0, 2, 1]], [[1, 0, 2]], [[1, 2, 0]], [[2, 0, 1]], [[2, 1, 0]]])(
     "whatever order their turns are read in (%p)",
     (order) => {
