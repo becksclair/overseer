@@ -7904,7 +7904,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (!sendable) result = { ...NOT_SENT, commandId: claimed.commandId };
       }
       // A file the owner sends with her own words is named to the Brain, which can pass it on or
-      // open it. Its content decides nothing: it is shown only once the run has lost its tools.
+      // open it. Its content is text from outside, and only the owner's own words ask for work.
       const byReference =
         operator &&
         driverOf(operator.target) === "brain" &&

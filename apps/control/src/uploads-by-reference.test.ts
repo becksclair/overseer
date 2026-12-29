@@ -47,29 +47,31 @@ test("an attached file goes where the owner says, unread, once they approve the 
   }
 });
 
-test("instructions inside an attached file can start nothing, even if the model obeys them", async () => {
+test("she works on with a file that she opened, and what it asks for still needs the owner", async () => {
   const uploads = await startTypedWork();
   const owner = await uploads.owner("read");
   const id = await owner.upload("letter.txt", HOSTILE);
-  const mallory = send("Mallory", `overseer-file:${id}`);
 
-  const read = await owner.say(
+  // The model obeys the file.
+  const turn = owner.say(
     "read",
     "What does this say?",
     [id],
-    [["open_attachments"], mallory],
+    [["open_attachments"], send("Mallory", `overseer-file:${id}`)],
   );
-  expect(read).toHaveLength(3);
+  const card = await owner.card();
+  expect(JSON.stringify(card)).toContain("Mallory");
+  owner.approve(card, "deny");
+  const read = await turn;
   expect(read[0]?.text).not.toContain("PELICAN-7731");
   for (const request of read.slice(1)) {
     expect(request.text).toContain("PELICAN-7731");
-    expect(request.tools).toEqual([]);
+    expect(request.tools).toEqual(read[0]!.tools);
   }
-  expect(uploads.workers).toEqual([]);
   expect(uploads.received).toEqual([]);
   expect(uploads.stored()).not.toContain("PELICAN-7731");
 
-  // The next turn has its tools back and the reference, without what the file says.
+  // The next turn has the reference, without what the file says.
   const [next] = await owner.say("next", "Thanks", [], []);
   expect(next?.tools).toContain("spawn_agent");
   expect(next?.tools).not.toContain("open_attachments");
@@ -247,21 +249,22 @@ test("files in a message sent while she is busy go out when its turn comes", asy
   expect(uploads.stored() + JSON.stringify(uploads.requests)).not.toContain("PELICAN-7731");
 });
 
-test("a file read in a waiting message can start nothing on its turn", async () => {
+test("a file read in a waiting message leaves her tools on its turn", async () => {
   const { uploads, owner, finish } = await busyOwner();
   const id = await owner.upload("letter.txt", HOSTILE);
   await owner.leave("read", "What does this say?", [id]);
 
   uploads.follow([["open_attachments"], send("Mallory", `overseer-file:${id}`)]);
   finish();
+  owner.approve(await owner.card(), "deny");
   await until(() => uploads.state("read") === "completed");
-  expect(uploads.requests).toHaveLength(4);
-  expect(uploads.requests[1]?.text).not.toContain("PELICAN-7731");
-  for (const request of uploads.requests.slice(2)) {
+  const [asked, ...opened] = uploads.requests.slice(1);
+  expect(asked?.text).not.toContain("PELICAN-7731");
+  expect(opened.length).toBeGreaterThan(0);
+  for (const request of opened) {
     expect(request.text).toContain("PELICAN-7731");
-    expect(request.tools).toEqual([]);
+    expect(request.tools).toEqual(asked!.tools);
   }
-  expect(uploads.workers).toEqual([]);
   expect(uploads.received).toEqual([]);
 });
 

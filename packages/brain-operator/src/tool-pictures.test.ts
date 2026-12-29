@@ -140,10 +140,10 @@ async function brain(name: keyof typeof PROVIDERS, transcripts?: BrainTranscript
         Object.values(value).flatMap(picturesIn);
   return {
     /**
-     * Has her call `js` once, and then open what the owner sent, if anything. Returns the pictures
-     * in each request, and the last one whole.
+     * Has her call `js` once, and open what the owner sent, if anything, after it or before. Returns
+     * the pictures in each request, and the last one whole.
      */
-    async draw(images: Emitted[], sent?: string) {
+    async draw(images: Emitted[], sent?: string, opensFirst = false) {
       const before = requests().length;
       const stop = new AbortController();
       cleanup.push(() => stop.abort());
@@ -152,13 +152,20 @@ async function brain(name: keyof typeof PROVIDERS, transcripts?: BrainTranscript
       const file = { filename: "a.png", mime: "image/png" as const, sizeBytes: bytes.length };
       const sha256 = createHash("sha256").update(bytes).digest("hex");
       const result = await operator.dispatch(
-        { kind: "prompt", text: callOnce("js"), commandId: crypto.randomUUID() },
         {
-          tools: session(images, () => sent && callOnce("open_attachments")),
+          kind: "prompt",
+          text: callOnce(opensFirst ? "open_attachments" : "js"),
+          commandId: crypto.randomUUID(),
+        },
+        {
+          tools: session(images, () => sent && !opensFirst && callOnce("open_attachments")),
           ...(sent && {
             uploads: {
               files: [{ ...file, reference: "upload:1" }],
-              open: async () => [{ ...file, sha256, dataBase64: sent }],
+              open: async () => {
+                if (opensFirst) callOnce("js");
+                return [{ ...file, sha256, dataBase64: sent }];
+              },
             },
           }),
         },
@@ -207,6 +214,8 @@ test.each(["claude", "fireworks"] as const)(
     for (const own of ["T1dO", PIXEL]) {
       const { seen } = await at.draw([picture(own)], PIXEL);
       expect(seen.at(-1)!.slice(-2)).toEqual([own, PIXEL]);
+      const later = await at.draw([picture(own)], PIXEL, true);
+      expect(later.seen.at(-1)!.slice(-2)).toEqual([PIXEL, own]);
     }
   },
 );

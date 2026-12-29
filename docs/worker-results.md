@@ -560,8 +560,9 @@ reference when it calls the plugin. The approval card shows the recipient, the t
 file comes from.
 
 An attached file can contain instructions meant for Kate. She starts with the reference only. If she
-opens it with `open_attachments`, the turn loses its tools before she reads a word, so whatever it
-says can only end up in her answer.
+opens it with `open_attachments`, she keeps her tools, and what it says reaches her as text from
+outside: fenced, with the label `files`, and named to each tool that she calls afterwards. Only the
+owner's own words say what is done with it. Sending something still shows its card.
 
 ## After the call
 
