@@ -3,16 +3,28 @@ import {
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   PHONE_INBOX_SUMMARY_MAX,
   type PhoneInboxItem,
+  type VoiceLocale,
 } from "@overseer/protocol";
-import type { PhoneErrandStore } from "./phone-errand-store.ts";
+import { cardLanguage } from "./card-reasons.ts";
+import type { Ledger } from "./ledger.ts";
 
 type Job = NonNullable<PhoneInboxItem["job"]>;
 export type JobStatus = Job["status"];
 
-export const LOCK_SCREEN: Record<JobStatus, string> = {
-  needs_decision: "A job needs your decision.",
-  failed: "A job could not be finished.",
-  finished: "A job is finished.",
+/** What a locked screen shows of a job, or of something without a status. It names nothing. */
+export const LOCK_SCREEN: Record<VoiceLocale, Record<JobStatus | "update", string>> = {
+  en: {
+    needs_decision: "A job needs your decision.",
+    failed: "A job could not be finished.",
+    finished: "A job is finished.",
+    update: "Open Overseer to review this update.",
+  },
+  "es-ES": {
+    needs_decision: "Un trabajo necesita tu decisión.",
+    failed: "Un trabajo no se ha podido terminar.",
+    finished: "Un trabajo ha terminado.",
+    update: "Abre Overseer para ver esta novedad.",
+  },
 };
 
 /** Kept only to look it up: found out of date, or of a request that they called off. */
@@ -31,7 +43,7 @@ export const JOB_TEXT_MAX = PHONE_INBOX_SUMMARY_MAX - ROOM_IN_ROW;
 
 /** Puts what the owner has to know of a job into the inbox, from where it alerts their devices. */
 export function saveJobItem(
-  store: PhoneErrandStore,
+  ledger: Ledger,
   {
     sessionId,
     dedupeKey,
@@ -59,20 +71,17 @@ export function saveJobItem(
   const itemId = crypto.randomUUID();
   const now = Date.now();
   const at = new Date(now).toISOString();
-  return store.upsertInboxItem({
+  const locale = cardLanguage(ledger, sessionId);
+  return ledger.phoneErrands.upsertInboxItem({
     itemId,
     kind: "job_result",
     priority,
     state: "unread",
     sessionId,
     title: shorten(title, 160, "…"),
-    summary: beginningOf(text, JOB_TEXT_MAX),
+    summary: beginningOf(text, JOB_TEXT_MAX, locale),
     ...(status && { job: { status, ...(eventSequence && { eventSequence }) } }),
-    lockScreenSummary: message
-      ? title
-      : status
-        ? LOCK_SCREEN[status]
-        : "Open Overseer to review this update.",
+    lockScreenSummary: message ? title : LOCK_SCREEN[locale][status ?? "update"],
     actions: [],
     deepLink: message
       ? assistantMessageLink(itemId, message.sequence)
@@ -89,16 +98,16 @@ export function saveJobItem(
  * the next, and only the first alerts them, which comes first here as well.
  */
 export function saveJobPages(
-  store: PhoneErrandStore,
+  ledger: Ledger,
   item: Omit<Parameters<typeof saveJobItem>[1], "eventSequence" | "message">,
 ): PhoneInboxItem[] {
   const pages = pagesOf(item.text, JOB_TEXT_MAX);
-  if (pages.length === 1) return [saveJobItem(store, item)];
+  if (pages.length === 1) return [saveJobItem(ledger, item)];
   // The first one is saved last, so that it stands on top.
   return [...pages.entries()]
     .toReversed()
     .map(([index, text]) =>
-      saveJobItem(store, {
+      saveJobItem(ledger, {
         ...item,
         dedupeKey: index ? pageKey(item.dedupeKey, index + 1) : item.dedupeKey,
         title: `(${index + 1}/${pages.length}) ${item.title}`,
@@ -130,8 +139,12 @@ function pagesOf(text: string, max: number): string[] {
 }
 
 /** A text that the conversation has as well, cut to this length if it is longer. */
-export const beginningOf = (text: string, max: number) =>
-  shorten(text, max, "…\n\nThis is only the beginning. The rest is in the conversation.");
+export const beginningOf = (text: string, max: number, locale: VoiceLocale) =>
+  shorten(text, max, `…\n\n${REST[locale]}`);
+const REST: Record<VoiceLocale, string> = {
+  en: "This is only the beginning. The rest is in the conversation.",
+  "es-ES": "Esto es solo el principio. El resto está en la conversación.",
+};
 
 /** Cuts at a whole character and says that it did. */
 function shorten(text: string, max: number, note: string): string {

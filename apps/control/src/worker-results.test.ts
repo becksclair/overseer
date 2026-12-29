@@ -51,6 +51,7 @@ import {
   recordSources,
 } from "./source-labels.ts";
 import {
+  partFailed,
   answerId,
   begunActions,
   draftLeft,
@@ -1035,6 +1036,12 @@ describe("the workers of one job", () => {
       { text: "The raincoat is wet" },
     ]);
     expect(job("balcony")).toMatchObject([{ text: "The fern needs shade" }]);
+  });
+
+  test("that a part of it failed is said in the language of the owner", () => {
+    const failed = { error: "The calendar is down" } as WorkerResult;
+    expect(partFailed(failed, "es-ES")).toBe("Una parte ha fallado. The calendar is down");
+    expect(partFailed(failed)).toBe("A part of it failed. The calendar is down");
   });
 
   const cameToNothing = [

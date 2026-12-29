@@ -8012,7 +8012,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               [{ id, title }],
             );
           // A provider outage cannot write a chat message. Leave one durable service alert instead.
-          saveJobItem(ledger.phoneErrands, {
+          saveJobItem(ledger, {
             sessionId,
             dedupeKey: eventId,
             title,

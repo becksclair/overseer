@@ -9,6 +9,7 @@ import {
   type PhoneErrandRecord,
   type PhoneInboxItem,
   type Sources,
+  type VoiceLocale,
   voiceTurnLeg,
 } from "@overseer/protocol";
 import {
@@ -22,6 +23,7 @@ import {
 import { readCleared, type Cleared } from "./call-limits.ts";
 import type { CallFinding } from "./call-summary.ts";
 import { isCallToOthers } from "./caller-messages.ts";
+import { cardLanguage } from "./card-reasons.ts";
 import { inSpokenOrder, startOf } from "./spoken-order.ts";
 import { readRepliesSince } from "./said-elsewhere.ts";
 import { idOf, type SavedThing } from "./done-so-far.ts";
@@ -393,6 +395,26 @@ type JobAlertsOptions = {
   startDelayMs?: number;
 };
 
+/** What the owner reads of a job where nobody wrote anything. */
+const TEXTS = {
+  en: {
+    call: "Your phone call",
+    locked:
+      "I couldn't act on words spoken with the passphrase. If you asked for something, please say it again or send it in chat.",
+    notStarted:
+      "You said this as you hung up, but it may not have gone through. Ask again if you still want it.",
+    noResult: "The job finished without a written result.",
+  },
+  "es-ES": {
+    call: "Tu llamada",
+    locked:
+      "No he podido hacer nada con lo que dijiste junto con la contraseña. Si pedías algo, dilo otra vez o escríbelo en el chat.",
+    notStarted:
+      "Lo dijiste al colgar, pero puede que no haya llegado. Pídelo otra vez si todavía lo quieres.",
+    noResult: "El trabajo ha terminado sin un resultado escrito.",
+  },
+} satisfies Record<VoiceLocale, unknown>;
+
 /**
  * Puts the outcome of a job that the owner delegated by voice, or typed on any device, into the
  * phone inbox, from where `CardAlerts` brings it to the device they are at, unless they were given
@@ -513,12 +535,16 @@ export class JobAlerts {
     for (const { session_id } of sessions) this.changed(session_id);
   }
 
+  #texts(sessionId: string) {
+    return TEXTS[cardLanguage(this.options.ledger, sessionId)];
+  }
+
   /** Only the notice goes to the owner. Nothing from a locked turn belongs in the inbox. */
   spokeWhileUnlocking(sessionId: string, turnId: string): void {
     this.#save(
-      { sessionId, key: turnId, title: "Your phone call" },
+      { sessionId, key: turnId, title: this.#texts(sessionId).call },
       "failed",
-      "I couldn't act on words spoken with the passphrase. If you asked for something, please say it again or send it in chat.",
+      this.#texts(sessionId).locked,
     );
   }
 
@@ -527,7 +553,7 @@ export class JobAlerts {
     this.#save(
       { sessionId, key: requestId, title: request },
       "failed",
-      "You said this as you hung up, but it may not have gone through. Ask again if you still want it.",
+      this.#texts(sessionId).notStarted,
     );
   }
 
@@ -561,7 +587,7 @@ export class JobAlerts {
     const status = (["needs_decision", "failed"] as const).find((worst) =>
       works?.some((work) => work.status === worst),
     );
-    saveJobItem(this.options.ledger.phoneErrands, {
+    saveJobItem(this.options.ledger, {
       sessionId,
       dedupeKey: key,
       text,
@@ -871,7 +897,7 @@ export class JobAlerts {
         : []),
     ];
     if (!parts.length && (later.length || !isAnswerTold))
-      parts.push({ text: "", shown: "The job finished without a written result." });
+      parts.push({ text: "", shown: this.#texts(sessionId).noResult });
 
     const isFound = ({ of }: Part) => of !== undefined && isHeardOnCall(of);
     const fresh = parts.filter((part) => !isFound(part));
@@ -1288,7 +1314,7 @@ export class JobAlerts {
       ...news,
     ];
     if (!told.length) return undefined;
-    const noWords = "The job finished without a written result.";
+    const noWords = this.#texts(sessionId).noResult;
     return {
       sessionId,
       commandIds: requests.map(({ commandId }) => commandId),
@@ -2009,8 +2035,8 @@ export class JobAlerts {
     this.#database.transaction(() => {
       // The conversation shows the rest of an answer that is too long for an item, and of nothing else.
       const items = eventSequence
-        ? [saveJobItem(store, { ...item, eventSequence })]
-        : saveJobPages(store, item);
+        ? [saveJobItem(this.options.ledger, { ...item, eventSequence })]
+        : saveJobPages(this.options.ledger, item);
       for (const saved of items) {
         if (sources) recordSources(this.#database, sessionId, saved.dedupeKey, sources);
         if (isPutAside)

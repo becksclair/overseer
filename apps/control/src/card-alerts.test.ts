@@ -118,7 +118,7 @@ function setup(given: { phones?: readonly string[]; ledger?: Ledger } = {}) {
     /** The result of a job that nobody has seen by now. */
     finish(task = "plan", sessionId = "mac", isJob = true) {
       const dedupeKey = `job:${task}:12`;
-      saveJobItem(ledger.phoneErrands, {
+      saveJobItem(ledger, {
         sessionId,
         dedupeKey,
         title: "Plan the week",
@@ -463,7 +463,10 @@ const speaksSpanish = ({ database }: Ledger) =>
   );
 
 describe("the note of a card", () => {
-  const LOCK_SCREEN = "A job needs your decision.";
+  const LOCK_SCREEN: Record<VoiceLocale, string> = {
+    en: "A job needs your decision.",
+    "es-ES": "Un trabajo necesita tu decisión.",
+  };
   const NO_NUMBER = notOnePerson({
     kind: "chat",
     service: "WhatsApp",
@@ -532,7 +535,7 @@ describe("the note of a card", () => {
       {
         title: YOUR_REQUEST[language],
         summary: `${text}\n\n${HOW_TO_ANSWER[language]}`,
-        lockScreenSummary: LOCK_SCREEN,
+        lockScreenSummary: LOCK_SCREEN[language],
       },
     ]);
   });
@@ -554,7 +557,7 @@ describe("the note of a card", () => {
     raise("mac", pluginCard("en", message, NO_NUMBER));
     await Bun.sleep(SEEN);
     expect(items()).toMatchObject([
-      { title: YOUR_REQUEST.en, summary: HOW_TO_ANSWER.en, lockScreenSummary: LOCK_SCREEN },
+      { title: YOUR_REQUEST.en, summary: HOW_TO_ANSWER.en, lockScreenSummary: LOCK_SCREEN.en },
     ]);
   });
 });

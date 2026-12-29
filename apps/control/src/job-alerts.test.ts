@@ -1059,6 +1059,22 @@ describe("a job that left work to background workers", () => {
     expect(jobs(ledger).map(({ summary }) => summary)).toEqual([letter]);
   });
 
+  test("an owner who reads Spanish is told in it what did not go through", async () => {
+    const { ledger, alerts } = await handedOn();
+    ledger.database.run(
+      "UPDATE session_persona_snapshots SET snapshot_json=json_set(snapshot_json,'$.language','es-ES')",
+    );
+    alerts.spokeWhileUnlocking("voice-1", "locked-turn");
+    alerts.notStarted("voice-1", "Pide limones", "lemons");
+    const told = new Map(jobs(ledger).map((item) => [item.title, item]));
+    expect([...told.keys()].toSorted()).toEqual(["Pide limones", "Tu llamada"]);
+    expect(told.get("Tu llamada")).toMatchObject({
+      summary: expect.stringContaining("junto con la contraseña"),
+      lockScreenSummary: "Un trabajo no se ha podido terminar.",
+    });
+    expect(told.get("Pide limones")!.summary).toStartWith("Lo dijiste al colgar");
+  });
+
   test.each([
     ["it-IT", true],
     ["es-ES", false],
@@ -1486,7 +1502,7 @@ describe("a job that left work to background workers", () => {
   test("says of what was saved while a card waited that the work has ended, and asks no model", async () => {
     const SENT = "The message to Nora is sent.";
     const { ledger, workers, alerts, said, taskId } = await handedOn();
-    const card = saveJobItem(ledger.phoneErrands, {
+    const card = saveJobItem(ledger, {
       sessionId: "voice-1",
       dedupeKey: `job:${taskId}:card:nora`,
       title: "Nora",

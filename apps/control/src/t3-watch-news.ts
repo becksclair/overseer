@@ -158,7 +158,7 @@ export class T3WatchNews {
     const isQuestion = event.kind === "completed" && asksThem;
     // They have perhaps heard it, so it is there to read and alerts nobody.
     const isUnsure = standing === "unsure" && event.kind === "completed" && !isQuestion;
-    const items = saveJobPages(ledger.phoneErrands, {
+    const items = saveJobPages(ledger, {
       sessionId,
       dedupeKey,
       title: event.title || "A thread in T3 Code",
