@@ -19,7 +19,8 @@ import {
   OutboundErrandOrchestrator,
   type OutboundErrandOrchestratorOptions,
 } from "./outbound-errand.ts";
-import { GoalCalls, GOAL_CALL } from "./phone-errand-goal.ts";
+import { buildPhoneCallContextBlock } from "./phone-call-prompt.ts";
+import { GoalCalls, GOAL_CALL, goalCallPrompt } from "./phone-errand-goal.ts";
 import { bindOwnerEscalationTool, escalateToOwnerToolName } from "./phone-escalation-tool.ts";
 
 const cleanup: (() => void)[] = [];
@@ -93,6 +94,7 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
   const hungUp: string[] = [];
   const closed: string[] = [];
   const notices: string[] = [];
+  const updates: string[] = [];
   const sim = {
     busy: false,
     review: { verdict: "agreed", evidence: 0, commitment: "made" } as ErrandReview,
@@ -122,6 +124,7 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
       goalCalls: goals,
       ownerSession: () => sessionId,
       stopGoalCall: (s) => closed.push(s),
+      injectLiveCallContext: ({ brief }) => updates.push(brief),
       schedulerIntervalMs: 0,
       phoneLineControl: bridge ?? line,
       now: () => sim.now,
@@ -212,6 +215,7 @@ function setup(terms = grant, paid = false, bridge?: PhoneLineControlBridge) {
     hungUp,
     closed,
     notices,
+    updates,
     store,
     read,
     stop,
@@ -235,6 +239,25 @@ const fits = { fits: true, payment: "none" };
 const accepted = { data: { channel: "standing_policy", delivered: true } };
 const refused = { data: { channel: "none", delivered: false } };
 
+test.each(["en", "es-ES"] as const)(
+  "the %s voice has one booking authority and leaves reporting and the calendar to the goal",
+  (locale) => {
+    const spanish = locale === "es-ES";
+    const brief = goalCallPrompt(grant, spanish, true).join("\n");
+    const context = buildPhoneCallContextBlock({
+      callDirection: "outbound",
+      allowOwnerEscalation: true,
+      locale,
+      goalCall: true,
+      outboundBrief: brief,
+    });
+    expect(context).toContain(grant.what);
+    expect(context).toContain(spanish ? "aceptar directamente" : "accept directly");
+    expect(context).toContain(spanish ? "antes de aceptar" : "before you accept");
+    expect(context).not.toContain("pa_calendar_create_event");
+    expect(context).not.toContain("PA Calendar");
+  },
+);
 test("a role binds the chosen number, the venue offers another time and the call drops after agreement", async () => {
   const f = setup();
   expect(await f.dial()).toMatchObject({ data: { status: "dialing" } });
@@ -253,6 +276,73 @@ test("a role binds the chosen number, the venue offers another time and the call
   expect(f.read().evidence).toHaveLength(1);
   expect(f.dials).toEqual([number]);
 });
+test("the goal gets final terms beyond the reviewer's excerpt and keeps the speakers distinct", async () => {
+  const f = setup();
+  await f.dial();
+  f.connect();
+  const lines = [
+    [
+      "UserTurnFinal",
+      "The menu is €27 per guest including tax, €54 total. Pay here. No deposit or card.",
+    ],
+    ["AssistantTurnFinal", "Could I book for two under Nora Vega?"],
+    [
+      "UserTurnFinal",
+      "Yes. That is Friday the first at eight thirty for two under Nora Vega, reference Fern.",
+    ],
+  ] as const;
+  await f.calls.handlePhoneCallEnded({
+    phoneSessionId,
+    connected: true,
+    events: [
+      {
+        type: "AssistantTurnFinal",
+        eventId: "draft",
+        payload: { turnId: "operator", text: "A draft the venue never heard." },
+      } as EventEnvelope,
+      ...lines.map(
+        ([type, text], index) =>
+          ({
+            eventId:
+              "voice:leg:" + (type === "AssistantTurnFinal" ? "assistant" : "user") + ":" + index,
+            type,
+            payload: { text },
+          }) as EventEnvelope,
+      ),
+    ],
+  });
+  f.restart();
+  const [receipt] = f.read().evidence;
+  for (const [, line] of lines) expect(receipt!.text).toContain(line);
+  expect(receipt!.text).not.toContain("A draft the venue never heard.");
+  expect(receipt!.text).toContain('"speaker":"venue"');
+  expect(receipt!.text).toContain('"speaker":"assistant"');
+  expect(f.read().evidence).toHaveLength(1);
+  expect(f.ledger.phoneErrands.pendingOutcome(phoneSessionId)).toBeUndefined();
+});
+
+test("the live voice hears a correction without having to ask about an offer", async () => {
+  const f = setup();
+  await f.dial();
+  f.connect();
+  const goal = f.read();
+  f.store.recordReceipt(goal.id, { receiptId: "fact", text: "A new reply arrived.", sources: [] });
+  await Promise.resolve();
+  expect(f.updates).toEqual([]);
+  ok(
+    f.store.update(
+      goal.id,
+      {
+        expectedRevision: f.read().revision,
+        limits: [{ op: "add", text: "Actually 40 at most." }],
+      },
+      { by: "user" },
+    ),
+  );
+  await Promise.resolve();
+  expect(f.updates).toEqual([expect.stringContaining("Actually 40 at most.")]);
+});
+
 test("outside times, a price above the limit, a deposit and a venue's claim to wider authority give no approval", async () => {
   const f = setup();
   await f.dial();
@@ -1083,7 +1173,7 @@ test("a later completed check cannot hide the owner's change to a queued call", 
 });
 
 test.each(["ringing", "connected"])(
-  "owner changes while %s prevent a live agreement and return the call to the goal",
+  "owner changes while %s invalidate the previous proposal without stopping the call",
   async (phase) => {
     const f = setup(grant, true);
     await f.dial();
@@ -1096,9 +1186,15 @@ test.each(["ringing", "connected"])(
         { by: "user" },
       ),
     );
-    if (phase === "ringing") f.connect();
+    await Promise.resolve();
+    if (phase === "ringing") {
+      expect(f.updates).toEqual([]);
+      f.connect();
+      f.calls.refreshGoalCall(phoneSessionId);
+    }
+    expect(f.updates).toEqual([expect.stringContaining("Actually 40 at most.")]);
     expect(await f.proposal(fits, 55)).toMatchObject({
-      data: { ...refused.data, note: expect.stringContaining("End the conversation courteously") },
+      data: { ...refused.data, note: expect.stringContaining("Actually 40 at most.") },
     });
     expect(await f.proposal({ fits: true, quantity: 1, payment: "charge" }, 20)).toMatchObject(
       refused,
@@ -1113,6 +1209,39 @@ test.each(["ringing", "connected"])(
     expect(f.dials).toHaveLength(2);
   },
 );
+
+test("the caller can take a revised offer without starting a second call or inheriting a stale yes", async () => {
+  const f = setup(grant, true);
+  await f.dial();
+  const id = f.connect()!.errandId;
+  expect(await f.proposal(fits, 54)).toMatchObject(accepted);
+  const change = (text: string) =>
+    ok(
+      f.store.update(
+        f.read().id,
+        { expectedRevision: f.read().revision, limits: [{ op: "add", text }] },
+        { by: "user" },
+      ),
+    ).revision;
+  const revision = change("Forty total at most.");
+  await Promise.resolve();
+  expect(f.updates[0]).toContain(`"revision":${revision}`);
+  expect(await f.proposal(fits, 54)).toMatchObject(refused);
+  expect(await f.proposal({ ...fits, revision, fits: false }, 54)).toMatchObject(refused);
+  expect(await f.proposal({ ...fits, revision }, 38)).toMatchObject(accepted);
+  const newer = change("Only on the terrace.");
+  await Promise.resolve();
+  expect(f.updates[1]).toContain("Only on the terrace.");
+  expect(f.updates[1]).toContain("Forty total at most.");
+  const charge = { ...fits, quantity: 1, payment: "charge" };
+  expect(await f.proposal({ ...charge, revision }, 10)).toMatchObject(refused);
+  expect(f.store.purchases.attempt(f.read().id)).toBeNull();
+  expect(await f.proposal({ ...charge, revision: newer }, 10)).toMatchObject(accepted);
+  await f.end("I have your terrace table for two at nine. That is €38 including your deposit.");
+  expect(f.bookings.get(id)?.state).toBe("booked");
+  expect(f.dials).toEqual([number]);
+  expect(f.hungUp).toEqual([]);
+});
 
 test("a queued call never sent to an offline phone leaves no possible booking", async () => {
   const f = setup();
@@ -1224,7 +1353,7 @@ test("a live call cannot use a revision from before its goal merged into another
   expect(merged.revision).toBeLessThanOrEqual(source.revision);
   expect(f.bookings.get(id)?.objective).toBe(merged.id);
   expect(await f.proposal(fits, 55)).toMatchObject({
-    data: { ...refused.data, note: expect.stringContaining("End the conversation courteously") },
+    data: { ...refused.data, note: expect.stringContaining("Spend at most €40.") },
   });
 });
 

@@ -1167,7 +1167,7 @@ directory with `rmdir`.
 
 ### Book by phone for a goal
 
-Once you agree that Kate can call and book for a goal, she can settle a table or appointment within those terms. If you leave the choice to her, she finds the venue and uses its number. A different time can work if it still fits. A deposit or card guarantee also needs permission to buy. If a call cuts out, she checks what the venue recorded before trying again. Stopping her ends further calls. A reservation already made can still stand.
+Once you agree that Kate can call and book for a goal, she can settle a table or appointment within those terms. If you leave the choice to her, she finds the venue and uses its number. A different time can work if it still fits. If you change a detail while she’s on the phone, she can keep going with the new terms. A deposit or card guarantee also needs permission to buy. If a call cuts out, she checks what the venue recorded before trying again. Stopping her ends further calls. A reservation already made can still stand.
 
 ### Use business notes and Now.md for phone errands only
 
