@@ -204,7 +204,7 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
       site("heard-on-call", 1, "store", "itself"),
       site(
         "job-alerts",
-        4,
+        3,
         "read",
         "the answer, what workers found, saved rules and reminders, and `heardSince` for the rest",
       ),

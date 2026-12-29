@@ -431,8 +431,10 @@ export type LiveTurn = {
   afterHiddenQuestion?: true;
   /** What was said first after that, if it is not this turn. */
   hiddenBefore?: TurnPlace;
-  /** When it began, in wall-clock time. Left out if that is not known or it was spoken over. */
-  heardFrom?: number;
+  /** When it began, in wall-clock time. Left out if that is not known. */
+  beganAt?: number | undefined;
+  /** The same, but also left out if it was spoken over. */
+  heardFrom?: number | undefined;
   /** The outside sources it may draw on. */
   sources: Sources;
   /**
@@ -6083,9 +6085,10 @@ export class OpenAiLiveGateway {
     if (startMs !== undefined && inputClockOrigin !== undefined) return inputClockOrigin + startMs;
   }
 
-  private heardFrom(call: ActiveCall, turn: DialogueTurn): Pick<LiveTurn, "heardFrom"> {
-    const heardFrom = this.isTalkedOver(call, turn) ? undefined : this.beganAt(call, turn);
-    return heardFrom === undefined ? {} : { heardFrom };
+  private timesOf(call: ActiveCall, turn: DialogueTurn): Pick<LiveTurn, "beganAt" | "heardFrom"> {
+    const beganAt = this.beganAt(call, turn);
+    if (beganAt === undefined) return {};
+    return { beganAt, ...(!this.isTalkedOver(call, turn) && { heardFrom: beganAt }) };
   }
 
   /** Some of their words were over hers, so they may not have heard them. */
@@ -6394,7 +6397,7 @@ export class OpenAiLiveGateway {
         ...(saveLook && { shown: true }),
         ...(isAnalysisTurn ? { analysis: true } : {}),
         ...recordedAfterHidden(finished, call.providerSessionId),
-        ...this.heardFrom(call, finished),
+        ...this.timesOf(call, finished),
         sources: finished.sources ?? "unknown",
         ...(finished.whileLocked && { whileLocked: true }),
       });
@@ -8166,7 +8169,7 @@ export class OpenAiLiveGateway {
       ...(turn.isNotShown && { isNotShown: true }),
       ...(this.isTalkedOver(call, turn) && { spokenOver: true }),
       ...recordedAfterHidden(turn, call.providerSessionId),
-      ...this.heardFrom(call, turn),
+      ...this.timesOf(call, turn),
       ...(turn.whileLocked && { whileLocked: true }),
       sources: turn.sources ?? "unknown",
     });

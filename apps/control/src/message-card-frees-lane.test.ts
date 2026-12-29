@@ -594,7 +594,7 @@ test("only what she said since the outcome was known can have told it before the
       text,
       startMs: (startMs += 1_000),
       sources: [],
-      ...(heardFrom !== undefined && { heardFrom }),
+      ...(heardFrom !== undefined && { beganAt: heardFrom, heardFrom }),
     });
   let startMs = 0;
   const before = Date.now();

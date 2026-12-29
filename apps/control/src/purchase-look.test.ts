@@ -1251,7 +1251,7 @@ describe("a later look", () => {
           text: found,
           startMs: 1_000,
           sources: [],
-          heardFrom: Date.now(),
+          beganAt: Date.now(),
         });
         const { results } = coordinator;
         const [look] = at.looks();

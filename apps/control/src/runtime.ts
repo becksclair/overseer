@@ -17709,7 +17709,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       spokenOver?: true;
       afterHiddenQuestion?: true;
       hiddenBefore?: TurnPlace;
-      heardFrom?: number;
+      beganAt?: number | undefined;
+      heardFrom?: number | undefined;
       sources?: Sources;
     },
     optionsOverride?: {
@@ -17722,7 +17723,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (turn.analysis) return;
     const preSanitized = optionsOverride?.preSanitized === true;
     const turnId = voiceTurnId(turn.providerSessionId, turn.role, turn.startMs);
-    jobAlerts.spoke(turn.voiceSessionId, turnId, turn.heardFrom);
+    jobAlerts.spoke(turn.voiceSessionId, turnId, turn);
     const phoneEntry =
       optionsOverride?.capturedEntry ?? phoneTrustSessions.get(turn.voiceSessionId);
     const words = turn.isNotShown ? REPLY_NOT_SHOWN : turn.text;
@@ -17842,7 +17843,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     spokenOver?: true;
     afterHiddenQuestion?: true;
     hiddenBefore?: TurnPlace;
-    heardFrom?: number;
+    beganAt?: number | undefined;
+    heardFrom?: number | undefined;
     sources?: Sources;
     whileLocked?: true;
   }): Promise<void> => {
@@ -18629,7 +18631,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       spokenOver?: true;
       afterHiddenQuestion?: true;
       hiddenBefore?: TurnPlace;
-      heardFrom?: number;
+      beganAt?: number | undefined;
+      heardFrom?: number | undefined;
       sources?: Sources;
       whileLocked?: true;
     }) {

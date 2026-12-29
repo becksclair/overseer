@@ -93,7 +93,10 @@ async function delegated(
       text: string,
       startMs = 1_000,
       role: "assistant" | "user" = "assistant",
-      more: { sources?: "kept-out"; visual?: boolean } = {},
+      more: {
+        sources?: "kept-out";
+        visual?: boolean;
+      } = {},
     ) =>
       runtime.recordVoiceTurn({
         voiceSessionId: "voice-1",
@@ -1565,6 +1568,7 @@ async function afterCall({
   isWatchedLate = false,
   isRunning = false,
   found = [],
+  knownAfter,
 }: {
   replies: string[];
   /** Said in this order, on the first call unless they name another connection. */
@@ -1595,8 +1599,13 @@ async function afterCall({
   /** It came to that only once they had said the last of theirs. */
   isWatchedLate?: boolean;
   isRunning?: boolean;
-  /** What a worker brought after the answer, and whether the call found that they heard it. */
-  found?: { text: string; said: SaidOnCall }[];
+  /**
+   * What a worker brought after the answer, and whether the call found that they heard it. It came
+   * in before anything was said, or after so many turns.
+   */
+  found?: { text: string; said: SaidOnCall; cameAfter?: number }[];
+  /** After how many turns it was known what came of something that they had approved. */
+  knownAfter?: number;
 }) {
   // None of the replies is only narration, so the result holds all of them.
   const job = await delegated(undefined, { judgeNarration: async () => false });
@@ -1624,6 +1633,7 @@ async function afterCall({
         1,
       ),
     );
+  const start = Date.now();
   for (const { role, text, at } of spoken) job.says(text, at, role);
   await job.hangUp();
   await job.settled();
@@ -1641,7 +1651,7 @@ async function afterCall({
   const happens = (what: Parameters<NonNullable<typeof during>>[0]) => {
     if (!watched || open(job.runtime.ledger) === 0) during?.(what, job.runtime.ledger);
   };
-  const { ledger, workers, alerts, taskId } = withWorkers(job, () => false, undefined, {
+  const { ledger, workers, alerts, taskId, about } = withWorkers(job, () => false, undefined, {
     remindersNow: () => reminders,
     ...(onError && { onError }),
     judge: async ({ result, parts = [result], said }) => {
@@ -1679,7 +1689,17 @@ async function afterCall({
   ledger.database.run("UPDATE job_alerts SET created_at = '2026'");
   if (saved) alerts.saved(taskId, saved);
   if (saved && isSavedHeard) alerts.savedHeard(taskId, saved);
-  const finished = found.map((one) => ({ ...one, at: later(1), sources: [] }));
+  for (const { role, leg = "rtc_voice_1", at } of spoken)
+    alerts.spoke("voice-1", voiceTurnId(leg, role, at), {
+      beganAt: start + at,
+      heardFrom: start + at,
+    });
+  if (knownAfter !== undefined) about.knownAt = start + knownAfter * 1_000 + 400;
+  const finished = found.map(({ cameAfter = 0, ...one }) => ({
+    ...one,
+    at: new Date(start + cameAfter * 1_000 + 500).toISOString(),
+    sources: [],
+  }));
   Object.assign(workers, { running: isRunning, onCard: isRunning, finished });
   alerts.changed("voice-1");
   await until(() => (isRunning ? jobs(ledger).length > 0 : open(ledger) === 0));
@@ -2122,6 +2142,36 @@ describe("news from any source", () => {
     // Two pages of the worker, and those of the thread, which starts with how it ended.
     const pages = items.map(({ title }) => title.slice(0, 5)).toSorted();
     expect(pages).toEqual(["(1/2)", "(1/3)", "(2/2)", "(2/3)", "(3/3)"]);
+  });
+
+  // What she said of one worker's result can be word for word what the next one brings.
+  describe.each([
+    ["without an approval", undefined],
+    ["with an approval that was settled first", 0],
+    ["with an approval that was settled last", 3],
+  ])("of a worker, %s,", (_, knownAfter) => {
+    const turns: Call["turns"] = [
+      ["user", "Any luck?"],
+      ["assistant", TOLD],
+    ];
+    // That they perhaps heard it is never enough for what came of an approval.
+    const found =
+      knownAfter === undefined ? (["no", "partly", "yes"] as const) : (["no", "yes"] as const);
+    test.each(found)(
+      "is told only by words from after it came in (the call found: %s)",
+      async (said) => {
+        const after = (...times: number[]) =>
+          left(
+            { found: times.map((cameAfter) => ({ text: NEWS, said, cameAfter })) },
+            { turns, knownAfter },
+          );
+        expect(await after(0)).toEqual([]);
+        expect(await after(1)).toEqual([]);
+        expect(await after(2)).toMatchObject([{ summary: NEWS }]);
+        // One of the two was told, so it is there once.
+        expect(await after(0, 2)).toMatchObject([{ summary: NEWS }]);
+      },
+    );
   });
 
   for (const [what, source] of sources) {
