@@ -1330,6 +1330,8 @@ type OpenTurn = {
     text: string;
     answers: readonly UnheardAnswer[];
     settled: readonly UnheardAnswer[];
+    /** Something was open that they could settle. Otherwise only their leave was looked for. */
+    isOnOpen: boolean;
     isLeaving?: boolean;
   };
   cueTimer?: Timer;
@@ -1726,9 +1728,9 @@ type ActiveCall = {
   isWatchRestated?: true;
   /** Last time any transcript delta arrived, used to gate idle-beat nudges. */
   lastTranscriptAt: number;
-  /** Unsolicited watch nudges queued until the call is quiet and idle. */
-  /** With their last words they took their leave, so no pause after these is one to fill. */
+  /** With their last words they took their leave, or since then the end of the call is due. */
   hasTakenLeave?: boolean;
+  /** Unsolicited watch nudges queued until the call is quiet and idle. */
   idleNudges: Array<{
     key?: string;
     words: () => string;
@@ -5446,7 +5448,31 @@ export class OpenAiLiveGateway {
     ms: number,
     at: "turn" | "silence" | "wait",
   ): UnheardAnswer[] {
-    return call.unheard.before(ms, judgedTurns(call).length, at);
+    const open = call.unheard.before(ms, judgedTurns(call).length, at);
+    return at !== "turn" && this.isLeaving(call) ? open.filter(mayBeLast) : open;
+  }
+
+  /**
+   * They have said goodbye and nothing since, so no result is hers to say: it waits in the app. If
+   * the end of the call waits for one, that one is.
+   */
+  private isLeaving(call: ActiveCall): boolean {
+    return (
+      call.hasTakenLeave === true &&
+      !call.pendingEnd?.waitingForResult &&
+      this.opts.judgeHeard !== undefined &&
+      this.mayJudgeHeard(call)
+    );
+  }
+
+  /** Something is open or can still come that she would say after their goodbye. */
+  private mayStillCome(call: ActiveCall): boolean {
+    return (
+      call.work !== undefined ||
+      call.idleNudges.length > 0 ||
+      this.opts.activeTask?.(call.voiceSessionId) !== undefined ||
+      this.openAnswers(call, Infinity, "silence").length > 0
+    );
   }
 
   /**
@@ -5525,20 +5551,25 @@ export class OpenAiLiveGateway {
    * She has passed it over and somebody waits for it. The very words that they are finishing can
    * settle it or keep them from listening. So the judge reads these too, once the pause that ends
    * the turn is half over. If they go on, it reads them again. If they are taking their leave, it is
-   * the last chance for all that is open, and she gets it as soon as the judge has answered.
+   * the last chance for all that is open, and she gets it as soon as the judge has answered. Whether
+   * they are is also read if nothing can be given to her now, but may be later.
    */
   private readBeforeCue(call: ActiveCall, turn: OpenTurn): void {
     clearTimeout(turn.cueTimer);
     const { toAdd = [], owed = [], heardAt = 0, endsAt = 0 } = turn;
-    if (!toAdd.length && !owed.length) return;
+    if (!toAdd.length && !owed.length && !this.mayStillCome(call)) return;
     turn.cueTimer = setTimeout(
       () => {
         const { text, cue } = turn;
-        if (cue?.text === text || !this.mayNoteIn(call, turn) || !this.isForHerToAnswer(call, turn))
-          return;
-        const read: OpenTurn["cue"] = (turn.cue = { text, answers: [], settled: [] });
-        const answers = [...toAdd, ...owed].filter((answer) => call.unheard.has(answer));
-        const at = toAdd.length ? "reply" : "leaving";
+        const answers = this.mayNoteIn(call, turn)
+          ? [...toAdd, ...owed].filter((answer) => call.unheard.has(answer))
+          : [];
+        if (cue?.text === text && (cue.isOnOpen || !answers.length)) return;
+        if (call.open.user !== turn || !this.isForHerToAnswer(call, turn)) return;
+        if (!this.mayJudgeHeard(call) || !(answers.length || this.mayStillCome(call))) return;
+        const isOnOpen = answers.length > 0;
+        const read: OpenTurn["cue"] = (turn.cue = { text, answers: [], settled: [], isOnOpen });
+        const at = isOnOpen && toAdd.length ? "reply" : "leaving";
         void this.judgeUnheard(call, answers, at, turn).then((judged) => {
           read.settled = judged.unheard.flatMap(({ answer, verdict }) =>
             verdict === "told" ? [answer] : [],
@@ -5553,7 +5584,10 @@ export class OpenAiLiveGateway {
             return isNow ? [answer] : [];
           });
           read.isLeaving = judged.isLeaving;
-          if (call.open.user === turn || !call.open.user) call.hasTakenLeave = judged.isLeaving;
+          const last = call.open.user ?? call.lastUserTurn;
+          const isEndDue = call.pendingEnd?.waitingForResult === false;
+          if (last?.startMs === turn.startMs)
+            call.hasTakenLeave = judged.isLeaving === true || isEndDue;
           this.addAtGoodbye(call, turn);
         });
       },
@@ -5739,7 +5773,7 @@ export class OpenAiLiveGateway {
     const asked = readable
       .filter(({ answer }) => chosen.has(answer))
       .map((each) => Object.assign(each, { turns: each.answer.turns ?? 0 }));
-    if (!this.opts.judgeHeard || !asked.length) return NOTHING_JUDGED;
+    if (!this.opts.judgeHeard || (!asked.length && at !== "leaving")) return NOTHING_JUDGED;
     const judgement = (call.judgements ?? 0) + 1;
     call.judgements = judgement;
     for (const { answer } of asked) answer.judgedIn = judgement;
@@ -10280,7 +10314,10 @@ export class OpenAiLiveGateway {
     work.timer.unref?.();
   }
 
-  /** A sound at first, and then how the work stands. That comes after what is open besides it. */
+  /**
+   * A sound at first, and then how the work stands. That comes after what is open besides it. Once
+   * they have said goodbye she says nothing of how it stands.
+   */
   private cueWait(
     call: ActiveCall,
     work: NonNullable<ActiveCall["work"]>,
@@ -10289,6 +10326,7 @@ export class OpenAiLiveGateway {
   ): void {
     const { busySound, stillWorking, cutShort } = openAiPrompts(call.locale);
     const isSound = !work.nudges && !alsoOpen.length;
+    if (!isSound && this.isLeaving(call)) return;
     const active = isSound ? undefined : this.opts.activeWork?.(call.voiceSessionId, work.callId);
     const { step, waitsFor, helpers } = active ?? {};
     const { cued } = work;
@@ -12467,6 +12505,22 @@ export class OpenAiLiveGateway {
     let appendsBefore = call.appends;
     /** `ending` is what she must be given to say, also if there is much before it. */
     const deliverResult = (summary: string, ending?: string) => {
+      if (isKeptBack) {
+        deliver("conclude", outputPrompts.afterGoodbye);
+        const { inputClockOrigin } = call;
+        answer = {
+          ...reply,
+          about: about || summary,
+          isPending: input.isPending,
+          changedSince: input.changedSince,
+          atMs: inputClockOrigin === undefined ? -Infinity : Date.now() - inputClockOrigin,
+          turns: 0,
+          onHeard: input.onHeard,
+          onTold: input.onTold,
+        };
+        call.unheard.sent(undefined, answer);
+        return;
+      }
       // Live rejects appends over 500 tokens. A byte is a conservative token bound.
       // Only the last part should trigger speech and release the native delegation. The silent
       // ones look like background, so the last part says that they are the same result. If it is on
@@ -12575,6 +12629,9 @@ export class OpenAiLiveGateway {
       )
         return "held_back";
     }
+    // They have said goodbye, so it waits for them. If they go on, she reads it before she answers.
+    // A question holds up the work, so that is still put to them.
+    const isKeptBack = output.status !== "question" && this.isLeaving(call);
     this.settleAddition(call, id, output.status);
     input.beforeTold?.();
     // From here on nothing waits, so all that goes out until it is told belongs to it, but for what
@@ -12612,7 +12669,7 @@ export class OpenAiLiveGateway {
       } else deliver("conclude", outputPrompts.completedAlreadyHeard);
     } else if (output.status === "completed") {
       endWork("completed");
-      if (summary) deliver("thinking", outputPrompts.completedWrapUpThinking);
+      if (summary && !isKeptBack) deliver("thinking", outputPrompts.completedWrapUpThinking);
       deliverResult(spoken(summary) || outputPrompts.completedDefault);
       if (summary) told(summary);
     } else if (output.status === "failed") {
@@ -12701,8 +12758,7 @@ export class OpenAiLiveGateway {
       deliverResult(outputPrompts.questionPrompt({ prompt: spoken(output.prompt), choices }));
     }
     if (call.pendingEnd?.waitingForResult && isEnd) {
-      call.pendingEnd.waitingForResult = false;
-      call.pendingEnd.readyAt = Date.now();
+      this.stopWaitingForResult(call, call.pendingEnd);
       this.schedulePendingEndCheck(call);
     }
   }
@@ -12728,8 +12784,7 @@ export class OpenAiLiveGateway {
       return false;
     if (call.pendingEnd) {
       if (!options?.waitForResult && call.pendingEnd.waitingForResult) {
-        call.pendingEnd.waitingForResult = false;
-        call.pendingEnd.readyAt = Date.now();
+        this.stopWaitingForResult(call, call.pendingEnd);
         this.schedulePendingEndCheck(call);
       }
       return true;
@@ -12743,8 +12798,19 @@ export class OpenAiLiveGateway {
       ...(waitForResult ? {} : { readyAt: now }),
       onEnd: options?.onEnd,
     };
+    if (!waitForResult) call.hasTakenLeave = true;
     this.schedulePendingEndCheck(call);
     return true;
+  }
+
+  /** The call ends once she has finished, so what else comes is no longer hers to say. */
+  private stopWaitingForResult(
+    call: ActiveCall,
+    pending: NonNullable<ActiveCall["pendingEnd"]>,
+  ): void {
+    pending.waitingForResult = false;
+    pending.readyAt = Date.now();
+    call.hasTakenLeave = true;
   }
 
   /** The line is cut while she speaks. What was not played by then has told nobody anything. */
@@ -12772,8 +12838,7 @@ export class OpenAiLiveGateway {
         pending.timer = setTimeout(() => this.schedulePendingEndCheck(call), waitUntil - now);
         return;
       }
-      pending.waitingForResult = false;
-      pending.readyAt = now;
+      this.stopWaitingForResult(call, pending);
     }
     const { readyAt = now } = pending;
     const limitAt = pending.armedAt + this.timing.callEndLimitMs;

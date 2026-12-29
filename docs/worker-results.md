@@ -445,11 +445,19 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     before. She reads that they may not have heard it, ahead of others that are surely open. One that
     is surely open is hers to say then also if she passed it over when it was brought up. It is hers
     to say at a goodbye once. Whether they leave is also asked in the pause that ends each of their
-    turns while such a part is open, and changes nothing if they stay: what was held back is hers to
-    add to her next reply. Thanks and a goodbye sound as if they needed nothing more. So these words
+    turns while anything is open or can still come, such as the result of running work, and changes
+    nothing if they stay: what was held back is hers to add to her next reply. Somebody who asks for
+    something and wants to go once they have heard it is not leaving yet. Thanks and a goodbye sound as if they needed nothing more. So these words
     either surely settle a result or count for nothing. The cue goes out with the verdict, since her
     goodbye follows at once, or as soon as their voice has stopped if the verdict was faster. If she
     has begun her goodbye by then, she is not interrupted.
+  - Until they speak again, the same holds for what comes after the goodbye (`isLeaving`), and once the
+    end of the call is due, however it was asked for. A result that comes then closes its hand-off with
+    a line that asks for no reply. She is not given its words, and it stays open: if they go on after
+    all, she reads it before she answers, and otherwise it waits in the app. No silence is broken for
+    an older one, and she says nothing of how running work stands, though she may still hum. A
+    question that holds up the work, a card that waits for their tap and what she took on herself are
+    still told. So is the result that the end of the call itself waits for.
   - While other work runs, she gets a cue after a pause: a sound first, and later how the work stands.
     That names the workers that still run for the request, because she can have read that another one
     found nothing. One that filed its result or waits on a card is left out. Names she may not have,
