@@ -650,6 +650,18 @@ export type ProblemReportLaunch = {
 /** What the owner types outside a call has a thread of its own. All other work shares one. */
 export type OperatorLane = "chat" | "work";
 
+/**
+ * Who asked for the work that a thread begins with, as it was when they did. Their call can be over
+ * by the time it begins, or another one can be on the line.
+ */
+export type AskedBy = {
+  trustTier: TrustTier;
+  /** The persona on the phone line they asked on. Without it, the session's own. */
+  personaId?: string;
+  /** What a call with somebody else goes by. */
+  externalPhone?: { operatorPromptOverride?: string; extraGuidance?: string };
+};
+
 export interface OperatorManagerContract {
   create(
     voiceSessionId: string,
@@ -657,7 +669,7 @@ export interface OperatorManagerContract {
     model: OperatorModelSelection,
     runtimeMode: OperatorThreadMode,
     /** `exact` runs `model` as given. Without it, the lane decides, and `work` is the default. */
-    options?: { trustTier?: TrustTier; exact?: boolean; lane?: OperatorLane },
+    options?: Partial<AskedBy> & { exact?: boolean; lane?: OperatorLane },
   ): Promise<OperatorContract>;
   bind(target: OperatorTarget): Promise<OperatorContract>;
   deleteTarget(target: OperatorTarget): Promise<OperatorDeletionResult>;

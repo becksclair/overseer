@@ -831,21 +831,13 @@ async function startDaemon(
   nodeRepl = nodeRepls;
   let allowPointerIndex: ((sessionId: string) => boolean) | undefined;
   let resolveSessionTrustTier: ((sessionId: string) => "owner" | "external_phone") | undefined;
-  let resolveSessionPersona:
-    | ((sessionId: string) => ReturnType<Ledger["personaSnapshot"]>)
-    | undefined;
-  let resolveExternalPhoneContext:
-    | ((
-        sessionId: string,
-      ) => { operatorPromptOverride?: string; extraGuidance?: string } | undefined)
-    | undefined;
   const savedOperatorOptions = () => ledger.defaultSettings().settings.operator.options;
   const ownerClock = new OwnerClock();
   const brain = brainFromEnvironment(
     process.env,
     ledger.brainTranscripts.transcripts,
     ledger.routineTranscripts.transcripts,
-    (sessionId) => resolveSessionPersona?.(sessionId) ?? ledger.personaSnapshot(sessionId),
+    (sessionId, personaId) => ledger.personaSnapshot(sessionId, personaId),
     brainRule,
     daemonLearning.offersProcedures,
     noteBrain,
@@ -858,7 +850,6 @@ async function startDaemon(
       const sessionId = slash > 0 ? threadId.slice(0, slash) : threadId;
       return resolveSessionTrustTier?.(sessionId);
     },
-    (sessionId) => resolveExternalPhoneContext?.(sessionId),
     (threadId) => {
       const index = brainPointerIndex(ledger, threadId, (id) => allowPointerIndex?.(id) === true);
       return {
@@ -1149,8 +1140,6 @@ async function startDaemon(
         | "broadcastCallCostUpdated"
         | "foregroundTasks"
         | "pendingApprovalNodes"
-        | "operatorPersonaSnapshot"
-        | "externalPhoneOperatorContext"
         | "sessionTrustTier"
         | "sessionAuthState"
         | "phoneTrustGate"
@@ -1996,8 +1985,6 @@ async function startDaemon(
   voice = runtime;
   allowPointerIndex = runtime.canPeekContext;
   resolveSessionTrustTier = runtime.sessionTrustTier;
-  resolveSessionPersona = runtime.operatorPersonaSnapshot;
-  resolveExternalPhoneContext = runtime.externalPhoneOperatorContext;
   const connectorEventDispatcher = new ConnectorEventDispatcher({
     store: ledger.connectorEvents,
     pool: pluginMcpPool,

@@ -1326,7 +1326,9 @@ test("on the owner's calls Kate does the work herself, and on nobody else's", ()
       trustTier: "external_phone",
     });
     expect(withOthers).toStartWith("You are Overseer's operator brain.");
-    expect(withOthers).toContain(persona.raw.operator);
+    // Nothing of it is for a caller, not even how it would work for her.
+    expect(withOthers).not.toContain(persona.raw.operator);
+    expect(withOthers).not.toContain("Bex");
   }
   for (const id of ["base", "kate-public", "marta-public", "renata-public"]) {
     const persona = personas.get(id);

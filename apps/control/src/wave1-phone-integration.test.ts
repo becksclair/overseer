@@ -1940,7 +1940,10 @@ describe("Wave 1 phone end-to-end integration", () => {
           expect(fixture.operators.created[0]).toMatchObject({
             voiceSessionId: sessionId,
           });
-          expect(fixture.operators.created[0]!.options).toBeUndefined();
+          expect(fixture.operators.created[0]!.options).toEqual({
+            trustTier: "owner",
+            personaId: ownerPersona.id,
+          });
           const context = operator.contexts[0]!;
           expect(context.trustTier).toBe("owner");
           const ownerTools = context.tools!;
@@ -2279,7 +2282,10 @@ describe("Wave 1 phone end-to-end integration", () => {
           voiceSessionId: sessionId,
           threadGeneration: generation.threadGeneration + 1,
         });
-        expect(fixture.operators.created.at(-1)!.options).toBeUndefined();
+        expect(fixture.operators.created.at(-1)!.options).toEqual({
+          trustTier: "owner",
+          personaId: "sky",
+        });
         const postUnlockTools = operator.contexts.at(-1)?.tools;
         expect(postUnlockTools).toBeDefined();
         expect(toolNames(postUnlockTools!)).toContain("list_watch_rules");

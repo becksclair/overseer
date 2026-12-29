@@ -44,6 +44,7 @@ import {
   type OperatorCatalog,
   type OperatorContract,
   type OperatorDeletionResult,
+  type AskedBy,
   type OperatorLane,
   type OperatorManagerContract,
   type OperatorModelSelection,
@@ -153,10 +154,7 @@ export function brainForegroundPrompt(
   offersNodeRepl = false,
   options?: {
     trustTier?: TrustTier;
-    externalPhoneContext?: {
-      operatorPromptOverride?: string;
-      extraGuidance?: string;
-    };
+    externalPhoneContext?: AskedBy["externalPhone"];
     /** Whether the session is offered `memory_recall`. */
     hasMemory?: boolean;
   },
@@ -170,14 +168,16 @@ export function brainForegroundPrompt(
   )
     throw new Error("The session's persona snapshot has no valid operator projection");
   if (options?.trustTier === "external_phone") {
+    // How the owner's own Kate works for her is nothing for a caller.
     const effectiveOperator =
-      options.externalPhoneContext?.operatorPromptOverride?.trim() || operator;
+      options.externalPhoneContext?.operatorPromptOverride?.trim() ||
+      (isPrivatePersona(persona.id) ? undefined : operator);
     const extraGuidance = options.externalPhoneContext?.extraGuidance?.trim();
     // Never include private owner rules (`OVERSEER_BRAIN_RULE`), procedure discovery or
     // general plugin discovery in `external_phone` threads.
     return [
       BRAIN_SYSTEM_PROMPT,
-      effectiveOperator,
+      ...(effectiveOperator ? [effectiveOperator] : []),
       ...(extraGuidance ? [extraGuidance] : []),
       ...(offersNodeRepl ? [nodeReplPromptBlock()] : []),
       BRAIN_OPERATOR_CONTRACT,
@@ -478,10 +478,11 @@ export function brainFromEnvironment(
   /** Where scheduled routine runs record their brain threads; without it they cannot run. */
   routineTranscripts?: BrainTranscripts,
   /**
-   * The persona frozen with a voice session. With it, each new session generation's system prompt
-   * carries that session's operator projection; routine runs and children keep their own prompts.
+   * The persona with this ID, or the one frozen with a voice session. With it, each new session
+   * generation's system prompt carries that persona's operator projection; routine runs and children
+   * keep their own prompts.
    */
-  sessionPersona?: (voiceSessionId: string) => PersonaSnapshot,
+  sessionPersona?: (voiceSessionId: string, personaId?: string) => PersonaSnapshot,
   foregroundRule?: string,
   /** Set when the service may offer saved procedures, so a new session generation looks for them. */
   offersProcedures = false,
@@ -497,10 +498,6 @@ export function brainFromEnvironment(
   offersNodeRepl = false,
   /** Optional resolver returning the trust tier for a voice session thread (`owner` by default). */
   resolveTrustTier?: (threadId: string) => TrustTier | undefined,
-  /** Optional resolver supplying surname-adjusted operator projection & skyphone guidance for `external_phone`. */
-  resolveExternalPhoneContext?: (
-    sessionId: string,
-  ) => { operatorPromptOverride?: string; extraGuidance?: string } | undefined,
   foregroundPointerIndex?: BrainOperatorOptions["foregroundPointerIndex"],
   /** The options saved in Settings, read again for each use. */
   savedOptions?: () => OperatorSettings["options"],
@@ -529,22 +526,15 @@ export function brainFromEnvironment(
     ...(foregroundPointerIndex && { foregroundPointerIndex }),
     describeTold: (told) => describeSaid(told, ownerClock?.timeZone),
     ...(sessionPersona && {
-      foregroundSystemPrompt: (threadId: string) => {
+      foregroundSystemPrompt: (threadId, { trustTier, personaId, externalPhone }) => {
         const sessionId = parseThreadId(threadId).voiceSessionId;
-        const trustTier = resolveTrustTier?.(threadId);
         return brainForegroundPrompt(
-          sessionPersona(sessionId),
+          sessionPersona(sessionId, personaId),
           foregroundRule,
           offersProcedures,
           offersPlugins,
           offersNodeRepl,
-          {
-            trustTier,
-            hasMemory: hasMemory(sessionId),
-            ...(trustTier === "external_phone"
-              ? { externalPhoneContext: resolveExternalPhoneContext?.(sessionId) }
-              : {}),
-          },
+          { trustTier, hasMemory: hasMemory(sessionId), externalPhoneContext: externalPhone },
         );
       },
     }),
@@ -890,7 +880,7 @@ export class OperatorDrivers implements OperatorManagerContract {
     threadGeneration: number,
     model: OperatorModelSelection,
     runtimeMode: OperatorThreadMode,
-    options?: { trustTier?: TrustTier; exact?: boolean; lane?: OperatorLane },
+    options?: Partial<AskedBy> & { exact?: boolean; lane?: OperatorLane },
   ): Promise<OperatorContract> {
     if (this.#generationDriver(voiceSessionId, threadGeneration) !== "brain") {
       return Promise.reject(
@@ -902,8 +892,8 @@ export class OperatorDrivers implements OperatorManagerContract {
   }
 
   /** What a Brain thread begins with to go on from these records of another one. */
-  readonly continuedRecords: BrainOperatorManager["continuedRecords"] = (records, threadId) =>
-    this.#brain.continuedRecords(records, threadId);
+  readonly continuedRecords: BrainOperatorManager["continuedRecords"] = (...from) =>
+    this.#brain.continuedRecords(...from);
 
   /**
    * The model a new thread of `lane` runs. `model` is what the session asks for; the chat has a

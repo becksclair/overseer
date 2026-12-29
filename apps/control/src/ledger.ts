@@ -2307,7 +2307,14 @@ export class Ledger {
     return saved;
   }
 
-  personaSnapshot(sessionId: string): PersonaSnapshot {
+  /** The persona frozen with a session, or the one with this ID, as a phone line can have another. */
+  personaSnapshot(sessionId: string, personaId?: string): PersonaSnapshot {
+    if (personaId)
+      try {
+        return this.personaPackage(personaId);
+      } catch {
+        // It is gone since, so the session's own has to do.
+      }
     const row = this.database
       .query<{ snapshot_json: string }, [string]>(
         "SELECT snapshot_json FROM session_persona_snapshots WHERE session_id = ?",

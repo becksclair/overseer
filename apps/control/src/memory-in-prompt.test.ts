@@ -81,7 +81,6 @@ test.each([
       undefined,
       undefined,
       undefined,
-      undefined,
       offersMemory(ledger, hindsight),
     );
     const runtime = await createOperatorRuntime({
