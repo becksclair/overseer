@@ -492,6 +492,48 @@ describe("runFastPreCallResearch", () => {
       expect(unnamed.businessLookupBlocked).toBeUndefined();
     });
 
+    test("leaves time for the notes before it and the other sources after it", async () => {
+      const lateNotes = {
+        lookupBusinessByNameOrPhone: () => delay(14_900),
+        readScopedPreferences: async () => [],
+      };
+      const result = await timed(() =>
+        runFastPreCallResearch(
+          { goal: "Order the usual", mandate: { action: "transaction" } },
+          {
+            obsidianStore: lateNotes as unknown as ObsidianBusinessStore,
+            sources: {
+              hindsight: { recall: (_query, signal) => slowly(19_900)(signal) },
+              places: async ({ venueName }, signal) => {
+                await delay(9_900, signal);
+                return [{ venueName, snippet: "Kebab Ejemplo", address: "Calle Ficticia 1" }];
+              },
+            },
+          },
+        ),
+      );
+
+      expect(result.took).toBeWithin(44_700, 44_730);
+      expect(result.sourcesUnread).toEqual([]);
+      expect(result.address?.value).toBe("Calle Ficticia 1");
+      expect(result.businessLookupBlocked).toBeUndefined();
+    });
+
+    test("does not use up a shorter total", async () => {
+      const result = await timed(() =>
+        runFastPreCallResearch(
+          { goal: "Ask about hours", venueName: "Kebab Ejemplo" },
+          {
+            totalTimeoutMs: 4_000,
+            sources: { hindsight: { recall: (_q, signal) => never(signal) } },
+          },
+        ),
+      );
+      expect(result.took).toBeWithin(2_000, 2_010);
+      expect(result.sourcesUnread).toEqual([unanswered("hindsight")]);
+      expect(result.businessLookupBlocked).toBeUndefined();
+    });
+
     test("does not give the other sources or the notes more time", async () => {
       const result = await researchWithMemory("Kebab Ejemplo", slowly(1_000), {
         places: (_query, signal) => never(signal),
