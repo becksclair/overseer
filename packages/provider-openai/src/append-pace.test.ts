@@ -9,6 +9,7 @@ import { FakeSocket } from "./gateway-fixture.ts";
 import {
   type LiveDiagnostic,
   type LiveGatewayOptions,
+  type LiveTurn,
   OpenAiLiveGateway,
   openAiPrompts,
   type OpenWork,
@@ -129,6 +130,12 @@ async function call(
         start_ms: (atMs += 5_000),
         end_ms: atMs + 500,
       }),
+    replies: (delta: string) =>
+      push("session.output_transcript.delta", {
+        delta,
+        start_ms: (atMs += 5_000),
+        end_ms: atMs + 500,
+      }),
     handsOver: (id: string) =>
       push("session.delegation.created", { delegation: { id }, delegation_id: id }),
     disconnects: () => socket.close(),
@@ -215,6 +222,20 @@ test.each([
   expect(c.taken[1]!.content.includes("The report on tulips")).toBe(comesSecond);
   expect(isRule(c.taken[1]!)).toBe(!comesSecond);
   expect(textOf(c.taken)).toBe(PERSONA);
+});
+
+test("the open work names where it comes from, and the instructions around it draw on nothing", async () => {
+  const open: OpenWork[] = [{ ...OPEN, sources: [{ kind: "whatsapp" }] }];
+  for (const withOpenWork of [true, false]) {
+    const turns: LiveTurn[] = [];
+    const c = await call({ openWork: () => open, onTurn: (turn) => turns.push(turn) });
+    c.gateway.ownerUnlocked("session");
+    give(c, withOpenWork);
+    await allIn(c);
+    c.replies("Hello, you.");
+    await until(() => turns.length > 0, "what she said");
+    expect(turns.map((turn) => turn.sources)).toEqual([withOpenWork ? open[0]!.sources : []]);
+  }
 });
 
 test("without an answer to one part the others go on, and nothing is given twice", async () => {

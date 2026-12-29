@@ -9,6 +9,7 @@ import {
 import { tableExists } from "./main-conversation.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import {
+  archiveGrant,
   InvalidObjectiveChange,
   isHeld,
   seenByOthers,
@@ -25,6 +26,7 @@ function withPurchase(
   input: PurchaseTerms,
   author: ObjectiveAuthor,
   now: string,
+  purchaseGrantId?: string,
 ): Objective {
   const purchase = purchaseTermsSchema.parse(input);
   const { what, quantity, maxTotal, currency, sellers, expires } = purchase;
@@ -39,14 +41,18 @@ function withPurchase(
     text: `${count} × ${what} from ${sellers.join(", ")} until ${expires}, including fees`,
     spend: { max: maxTotal, currency },
     purchase,
+    ...(purchaseGrantId && { purchaseGrantId }),
   };
   return { ...objective, limits: [...objective.limits.filter((item) => !item.purchase), limit] };
 }
 
 /** A pause or loss of the owner's words permanently withdraws it, including across a resume. */
-export function withdrawPurchase(objective: Objective): Objective {
+export function withdrawPermissions(objective: Objective): Objective {
   if (!isHeld(objective) && isObjectiveOpen(objective)) return objective;
-  return withoutPurchase(objective);
+  return {
+    ...objective,
+    limits: objective.limits.filter((limit) => !limit.purchase).map(archiveGrant),
+  };
 }
 
 function withoutPurchase(objective: Objective) {
@@ -102,7 +108,7 @@ export function forgetPhonePurchases(db: Database, sessionId: string) {
 export class ObjectivePurchases {
   constructor(
     private readonly db: Database,
-    private readonly store: Pick<ObjectiveStore, "readable">,
+    private readonly store: Pick<ObjectiveStore, "readable" | "ownerRevision">,
     private readonly now = Date.now,
   ) {
     db.exec(`CREATE TABLE IF NOT EXISTS objective_purchases (
@@ -156,9 +162,9 @@ export class ObjectivePurchases {
     terms: PurchaseTerms,
     author: ObjectiveAuthor,
     now: string,
-    afterOrders?: string[],
+    { afterOrders, purchaseGrantId }: { afterOrders?: string[]; purchaseGrantId?: string } = {},
   ) {
-    const changed = withPurchase(objective, terms, author, now);
+    const changed = withPurchase(objective, terms, author, now, purchaseGrantId);
     if (!author.turn)
       throw new InvalidObjectiveChange("This purchase requires the owner's confirmation.");
     const { id } = objective;
@@ -359,6 +365,7 @@ export class ObjectivePurchases {
     objective: Pick<Objective, "id" | "limits" | "revision">,
     args: unknown,
     signal: AbortSignal,
+    { independent = false }: { independent?: boolean } = {},
   ) {
     const checked = checkPurchase(args, true);
     if ("kind" in checked) return checked;
@@ -368,8 +375,10 @@ export class ObjectivePurchases {
       const grant = this.permission(objective);
       if (!grant || signal.aborted)
         return denied("No current permission. Check any outstanding order first.");
-      // A note need not withdraw permission. It does mean the offer must be judged with that note.
-      const current = this.changedSince(objective.id, objective.revision);
+      // An owner correction needs reconsideration. Recording a result does not revoke the order.
+      const current =
+        this.store.ownerRevision(objective.id) > objective.revision &&
+        this.changedSince(objective.id, objective.revision);
       if (current)
         return {
           kind: "changed" as const,
@@ -377,6 +386,21 @@ export class ObjectivePurchases {
           current,
         };
       const { quantity, minimum = quantity, currency, maxTotal } = grant.terms;
+      const limits = this.store.readable(objective.id)!.limits;
+      const linked = limits.find((item) => item.id === grant.id)?.purchaseGrantId;
+      const agreement = limits.find((item) => item.grant);
+      if (linked && agreement?.id !== linked)
+        return denied("This reservation's permission has changed.");
+      // A separately authorized purchase may have its own budget on the same goal.
+      const scope = agreement?.grant;
+      if (
+        (linked || !independent) &&
+        scope &&
+        ((scope.spend &&
+          (order.currency !== scope.spend.currency || order.total > scope.spend.max)) ||
+          (scope.expires && Date.parse(scope.expires) <= this.now()))
+      )
+        return denied("This order falls outside the owner's grant for the objective.");
       if (
         units < minimum ||
         units > quantity ||

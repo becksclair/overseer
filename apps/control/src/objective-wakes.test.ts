@@ -10,8 +10,10 @@ import {
   everythingBehind,
   MAX_TURNS_NAMED,
   PART_NOT_SHOWN,
+  seenByOthers,
   type ObjectiveAuthor,
 } from "./objective-changes.ts";
+import { ThreadObjectives } from "./objective-access.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 import {
   ObjectiveWakes,
@@ -62,7 +64,11 @@ const settle = async () => {
 };
 
 /** The daemon with a clock that the test moves, and a runner that the test plays. */
-function world(options: Partial<Pick<ObjectiveRunner, "offers" | "deliver" | "postsInChat">> = {}) {
+function world(
+  options: Partial<
+    Pick<ObjectiveRunner, "offers" | "deliver" | "postsInChat" | "passReply" | "explainStop">
+  > = {},
+) {
   const directory = mkdtempSync(join(tmpdir(), "overseer-objective-wakes-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const time = { now: START };
@@ -72,6 +78,8 @@ function world(options: Partial<Pick<ObjectiveRunner, "offers" | "deliver" | "po
     offers: options.offers ?? (() => []),
     deliver: options.deliver,
     postsInChat: options.postsInChat,
+    passReply: options.passReply,
+    explainStop: options.explainStop,
     run(prepared) {
       const { promise, resolve, reject } = Promise.withResolvers<ObjectiveRunResult>();
       runs.push({
@@ -1492,6 +1500,16 @@ test.each(["pause", "end", "timeout", "restart"])(
   async (stop) => {
     const messages: string[] = [];
     const w = world({
+      offers: (goal) => [
+        {
+          binding: {
+            tools: [{ name: "contact", description: "Send", inputSchema: z.object({}) }],
+            invoke: async () => ({}),
+          },
+          grant: { id: goal.id, allows: () => true },
+          effectOf: () => "grant",
+        },
+      ],
       deliver:
         ({ message }) =>
         () => {
@@ -1542,7 +1560,18 @@ test.each(["pause", "end", "timeout", "restart"])(
     await w.at(stop === "restart" ? 2.01 : 1.01);
     const follow = w.runs[1]!;
     expect(follow).toBeDefined();
-    if (stop === "pause" || stop === "end") expect(follow.orderOnly).toBe(true);
+    if (stop === "pause" || stop === "end") {
+      expect(follow.orderOnly).toBe(true);
+      expect(run.tools.tools.map((t) => t.name)).toContain("contact");
+      expect(follow.tools.tools.map((t) => t.name)).not.toContain("contact");
+      w.store.recordReceipt(id, { receiptId: "bank", text: "Still checking", observed: true });
+      await settle();
+      expect(follow.signal.aborted).toBe(false);
+      expect(follow.newFacts!(follow.objective.revision)?.evidence.at(-1)?.text).toBe(
+        "Still checking",
+      );
+      expect(w.store.nextReceipt(id)).toBeNull();
+    }
     expect(w.store.purchases.permission(follow.objective)).toBeUndefined();
     await follow.finish(saw("No receipt yet"));
     expect(messages).toHaveLength(1);
@@ -1574,6 +1603,8 @@ async function waitingAtBank(repeating = false) {
     next: { kind: "wake", at: iso(1) },
     ...(repeating && { every: { minutes: 10 } }),
   });
+  // The earlier reply was made in this fixture, with no external sources.
+  recordSources(w.ledger.database, "today", w.read(id).origin!.id, []);
   startSession(w.ledger, "other");
   const turn = {
     sessionId: "other",
@@ -1620,6 +1651,180 @@ async function waitingAtBank(repeating = false) {
     });
   return { w, id, messages, run, payment, ask };
 }
+
+function inChat(w: ReturnType<typeof world>) {
+  const thread = new ThreadObjectives(
+    { database: w.ledger.database, objectives: w.store, contextPointers: w.ledger.contextPointers },
+    { sessionId: "today", lane: "work" },
+  );
+  thread.list({ isOpen: true });
+  return thread;
+}
+
+test.each([true, false])(
+  "losing a line of context preserves Ana’s wait and hides outgoing words (labelled %s)",
+  async (labelled) => {
+    const w = world();
+    const other = w.asked("How windy is it at the coast?");
+    const id = await w.create({ next: { kind: "wake", at: iso(1) } });
+    const approval = w.asked("Message Ana for dinner.");
+    if (labelled) {
+      recordSources(w.ledger.database, "today", other.turn.id, [{ kind: "mail" }]);
+      recordSources(w.ledger.database, "today", w.read(id).origin!.id, []);
+    }
+    const granted = inChat(w).change("allowGrant", { turn: approval.turn, sources: [] }, id, {
+      expectedRevision: w.read(id).revision,
+      grant: {
+        what: "Dinner",
+        actions: ["message"],
+        contacts: [{ name: "Ana", destination: { kind: "whatsapp", chatId: "ana" } }],
+      },
+    });
+    expect(granted.ok).toBe(true);
+    expect(w.read(id).limits[0]?.from).toContainEqual(everythingBehind(id));
+    await w.at(1);
+    const run = w.runs[0]!;
+    if (labelled) {
+      expect(run.agreementSources).toContainEqual({ kind: "mail" });
+      expect(run.agreementDialogue).toContainEqual(
+        expect.objectContaining({ role: "assistant", sources: ["mail"] }),
+      );
+    }
+    w.ledger.database
+      .query(
+        "INSERT INTO objective_messages VALUES ('a1','p1','r1',?,1,'ana','Ana','Windy on the coast. Thursday?',NULL,NULL,'sent')",
+      )
+      .run(id);
+    await run.finish({
+      ...saw("Asked Ana"),
+      decision: {
+        revision: w.read(id).revision,
+        progress: {
+          evidence: [{ id: "sent", text: "Invitation about wind", sources: [] }],
+          steps: [
+            { op: "add", text: "Asked Ana about Thursday", status: "done", evidence: ["sent"] },
+          ],
+          latest: { text: "Message sent", evidence: ["sent"] },
+          next: { kind: "waiting", for: "person", text: "Ana to confirm", at: iso(30) },
+        },
+      },
+    });
+    expect(w.errors).toEqual([]);
+    const own = seenByOthers(w.read(id), { withPlan: true });
+    expect(own.steps[0]?.text).toBe("Asked Ana about Thursday");
+    expect(own.evidence[0]?.text).toBe("Invitation about wind");
+    if (!labelled) expect(seenByOthers(w.read(id)).steps[0]?.text).toBe(PART_NOT_SHOWN);
+    excludeTask(w.ledger, "today", other.turn.id);
+    expect(w.read(id)).toMatchObject({
+      state: "waiting",
+      nextWakeAt: iso(30),
+      waitingFor: { kind: "person", text: PART_NOT_SHOWN },
+      steps: [{ text: PART_NOT_SHOWN, status: "done" }],
+      evidence: [],
+    });
+    expect(w.store.grants.current(id)).toBeDefined();
+    expect(w.ledger.database.query("SELECT body,state FROM objective_messages").get()).toEqual({
+      body: "",
+      state: "sent",
+    });
+    await w.restart(30);
+    expect(w.runs).toHaveLength(2);
+    expect(JSON.stringify(w.runs[1]?.agreementDialogue)).not.toContain("windy");
+    await w.runs[1]!.finish(saw("Awaiting a reply"));
+    excludeTask(w.ledger, "today", approval.turn.id);
+    expect(w.read(id).isUnconfirmed).toBe(true);
+    expect(w.store.grants.current(id)).toBeUndefined();
+  },
+);
+
+test("forgetting context interrupts its reader even before the first run saves anything", async () => {
+  const w = world();
+  const earlier = w.asked("Wind on the coast?");
+  const id = await w.create({ next: { kind: "wake", at: iso(1) }, every: { minutes: 10 } });
+  const turn = w.asked("Yes, message Ana.").turn;
+  expect(
+    inChat(w).change("allowGrant", { turn, sources: [] }, id, {
+      expectedRevision: w.read(id).revision,
+      grant: {
+        what: "Dinner",
+        actions: ["message"],
+        contacts: [{ name: "Ana", destination: { kind: "whatsapp", chatId: "ana" } }],
+      },
+    }).ok,
+  ).toBe(true);
+  await w.at(1);
+  const run = w.runs[0]!;
+  excludeTask(w.ledger, "today", earlier.turn.id);
+  await settle();
+  expect(run.signal.aborted).toBe(true);
+  await run.finish(saw("Wind on the coast"));
+  expect(JSON.stringify(w.read(id))).not.toContain("Wind on the coast");
+  expect(w.store.grants.current(id)).toBeDefined();
+});
+
+test("forgetting context after buying hides the step, preserves the agreement and cannot pay twice", async () => {
+  const w = world();
+  const unrelated = w.asked("How windy is it at the coast?");
+  const id = await w.create({ next: { kind: "wake", at: iso(1) }, every: { minutes: 10 } });
+  const earlier = exchange(w.ledger, "today", "Wait for a discount.", "Public or members only?");
+  recordSources(w.ledger.database, "today", earlier, []);
+  const agreed = w.asked("Public, please. Buy a pair for up to 90.");
+  expect(
+    inChat(w).change("allowPurchase", { turn: agreed.turn, sources: [] }, id, {
+      expectedRevision: w.read(id).revision,
+      terms: {
+        what: "Shoes",
+        quantity: 1,
+        maxTotal: 90,
+        currency: "EUR",
+        sellers: ["Vale"],
+        expires: iso(60),
+        condition: "Public, please.",
+      },
+    }).ok,
+  ).toBe(true);
+  w.asked("Anything interesting in the news?");
+  await w.at(1);
+  const run = w.runs[0]!;
+  expect(run.agreementDialogue?.slice(-3)).toMatchObject([
+    { role: "user", text: "Wait for a discount." },
+    { role: "assistant", text: "Public or members only?" },
+    { role: "user", text: "Public, please. Buy a pair for up to 90." },
+  ]);
+  expect(JSON.stringify(run.agreementDialogue)).toContain("windy");
+  expect(JSON.stringify(run.agreementDialogue)).not.toContain("news");
+  const order = {
+    shop: "Vale",
+    items: [{ name: "Shoes", quantity: 1 }],
+    total: 82,
+    currency: "EUR",
+  };
+  const paid = w.store.purchases.claim(run.objective, order, run.signal);
+  if (paid.kind !== "claimed") throw new Error(paid.reason);
+  expect(w.store.purchases.settle(id, paid.attempt, "bought")).toBe(true);
+  await run.finish({
+    ...saw("Ordered"),
+    decision: {
+      revision: w.read(id).revision,
+      progress: { steps: [{ op: "add", text: "Check shipping to the coast", status: "done" }] },
+    },
+  });
+  expect(w.read(id).steps[0]?.text).toContain("coast");
+  excludeTask(w.ledger, "today", unrelated.turn.id);
+  expect(w.read(id).steps[0]).toMatchObject({
+    text: PART_NOT_SHOWN,
+    status: "done",
+    isRemoved: true,
+  });
+  expect(w.read(id).isUnconfirmed).toBeFalsy();
+  expect(w.read(id).limits[0]?.purchase?.condition).toBe("Public, please.");
+  await w.restart(11);
+  const again = w.runs[1]!;
+  expect(JSON.stringify(again.agreementDialogue)).not.toContain("windy");
+  expect(w.store.purchases.claim(again.objective, order, again.signal).kind).toBe("denied");
+  expect(w.store.purchases.orders(id)).toHaveLength(1);
+  await again.finish(saw("Paid already"));
+});
 
 test("deleting the original session still alerts the owner without repeating the erased title", async () => {
   const { w, id, run, messages } = await waitingAtBank();
@@ -2058,4 +2263,300 @@ test("a promised look after a decline survives an earlier interval with no new q
     await look.finish(saw("Nothing new"));
   }
   expect(w.errors).toEqual([]);
+});
+
+describe("receipts from an errand", () => {
+  const waiting = {
+    kind: "waiting" as const,
+    for: "person" as const,
+    text: "Waiting for the restaurant",
+  };
+  test("two receipts, in order, even after a restart, one check per delivery", async () => {
+    const w = world();
+    const id = await w.create({ next: waiting });
+    const first = { receiptId: "phone-one", text: "The bistro is full." };
+    expect(w.store.recordReceipt(id, first)).toBe(true);
+    expect(w.store.recordReceipt(id, first)).toBe(false);
+    expect(
+      w.store.recordReceipt(id, { receiptId: "phone-two", text: "A table just opened." }),
+    ).toBe(true);
+    await w.restart(2);
+    expect(w.runs).toHaveLength(1);
+    expect(w.runs[0]?.receipt?.evidenceId).toBe(w.read(id).evidence[0]?.id);
+    const finish = (run: Run) =>
+      run.finish({
+        ...saw("Heard"),
+        decision: { revision: run.objective.revision, progress: { next: waiting } },
+      });
+    await finish(w.runs[0]!);
+    await w.at(3);
+    expect(w.runs).toHaveLength(2);
+    expect(w.runs[1]?.receipt?.evidenceId).toBe(w.read(id).evidence[1]?.id);
+    await finish(w.runs[1]!);
+    await w.restart(4);
+    expect(w.store.recordReceipt(id, first)).toBe(false);
+    expect(w.runs).toHaveLength(2);
+    expect(w.errors).toEqual([]);
+  });
+
+  test.each(["before", "during"])(
+    "a reply from %s the final check never also reaches the ordinary inbox",
+    async (when) => {
+      const passed: string[] = [];
+      const delivered: string[] = [];
+      const w = world({
+        passReply: (_, receipt) => void passed.push(receipt.receiptId),
+        deliver:
+          ({ message }) =>
+          () => {
+            if (message) delivered.push(message);
+          },
+      });
+      const id = await w.create(when === "before" ? { next: waiting } : {});
+      w.store.recordReceipt(id, {
+        receiptId: "table",
+        text: "Table confirmed",
+        reply: { chatId: "lime", messageId: "yes" },
+      });
+      if (when === "before") await w.restart(2);
+      const run = w.runs[0]!;
+      const first = when === "before" ? run.objective : run.newFacts!(run.objective.revision)!;
+      expect(first.evidence.at(-1)?.text).toBe("Table confirmed");
+      w.store.recordReceipt(id, {
+        receiptId: "ana",
+        text: "Friday is perfect.",
+        reply: { chatId: "ana", messageId: "yes" },
+      });
+      const goal = run.newFacts!(first.revision)!;
+      expect(goal.evidence.at(-1)?.text).toBe("Friday is perfect.");
+      await run.finish({
+        ...saw("Booked"),
+        decision: {
+          revision: goal.revision,
+          end: { state: "done", result: { text: "Booked" } },
+          message: "Booked",
+        },
+      });
+      await w.restart(3);
+      expect(delivered).toEqual(["Booked"]);
+      expect(passed).toEqual([]);
+      expect(w.store.nextReceipt(id)).toBeNull();
+    },
+  );
+
+  test("ending while passing unrelated replies sends each one back to the inbox once", async () => {
+    const passed: string[] = [];
+    const w = world({ passReply: (_, receipt) => void passed.push(receipt.receiptId) });
+    const id = await w.create({ next: waiting });
+    for (const receiptId of ["coffee", "coat"])
+      w.store.recordReceipt(id, {
+        receiptId,
+        text: receiptId,
+        reply: { chatId: "ana", messageId: receiptId },
+      });
+    await w.restart(2);
+    const run = w.runs[0]!;
+    await run.finish({
+      ...saw("Done"),
+      decision: {
+        revision: run.objective.revision,
+        passReply: true,
+        end: { state: "done", result: { text: "Finished" } },
+      },
+    });
+    expect(passed).toEqual(["coffee", "coat"]);
+    await w.restart(3);
+    expect(w.store.nextReceipt(id)).toBeNull();
+    expect(passed).toEqual(["coffee", "coat"]);
+  });
+
+  test("an unrelated reply returns to ordinary handling exactly once across restart", async () => {
+    const passed: string[] = [];
+    const w = world({ passReply: (_, receipt) => void passed.push(receipt.receiptId) });
+    const id = await w.create({ next: waiting });
+    const reply = {
+      receiptId: "coffee",
+      text: "Coffee tomorrow?",
+      reply: { chatId: "ana", messageId: "two" },
+    };
+    w.store.recordReceipt(id, reply);
+    await w.restart(2);
+    const run = w.runs[0]!;
+    expect(run.receipt?.chatId).toBe("ana");
+    await run.finish({
+      ...saw("Another topic"),
+      decision: { revision: run.objective.revision, passReply: true, progress: { next: waiting } },
+    });
+    await w.restart(3);
+    expect(w.store.recordReceipt(id, reply)).toBe(false);
+    expect(passed).toEqual(["coffee"]);
+    expect(w.runs).toHaveLength(1);
+    expect(w.errors).toEqual([]);
+  });
+
+  test("a late booking reaches the owner once without restarting a paused goal", async () => {
+    const messages: string[] = [];
+    const w = world({
+      deliver:
+        ({ message }) =>
+        () =>
+          void messages.push(message!),
+    });
+    const id = await w.create({ next: waiting });
+    w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+    const receipt = {
+      receiptId: "late",
+      text: "Lime House confirmed your table for two at 20:00.",
+    };
+    w.store.recordReceipt(id, receipt);
+    await settle();
+    await w.restart(1);
+    expect(w.read(id).evidence.at(-1)?.text).toBe(receipt.text);
+    expect(messages).toEqual([receipt.text]);
+    expect(w.runs).toHaveLength(0);
+    expect(w.errors).toEqual([]);
+  });
+});
+
+test("the running goal sees fresh facts and its own receipts without losing the owner's instruction", async () => {
+  const w = world();
+  const id = await w.create({});
+  const run = w.runs[0]!;
+  const { revision } = run.objective;
+  w.store.recordReceipt(id, { receiptId: "observed", text: "A table is free.", observed: true });
+  expect(w.store.nextReceipt(id)).toBeNull();
+  const checked = run.newFacts!(revision)!;
+  expect(checked.evidence.at(-1)?.text).toBe("A table is free.");
+  expect(w.store.ownerRevision(id)).toBe(revision);
+  expect(run.newFacts!(checked.revision)).toBeUndefined();
+  await run.finish({
+    ...saw("Heard"),
+    decision: {
+      revision: checked.revision,
+      progress: { next: { kind: "waiting", for: "person", text: "Waiting for Ana" } },
+    },
+  });
+  await w.restart(2);
+  expect(w.runs).toHaveLength(1);
+  expect(w.store.ownerRevision(id)).toBe(revision);
+  await w.update(id, { latest: { text: "Friday only" } }, w.asked("Friday only, please."));
+  expect(w.store.ownerRevision(id)).toBe(w.read(id).revision);
+  expect(w.errors).toEqual([]);
+});
+
+test("the first reply arrives during a check and still has its own wake after restart", async () => {
+  const w = world();
+  const id = await w.create({});
+  const run = w.runs[0]!;
+  w.store.recordReceipt(id, { receiptId: "ana", text: "Friday instead!" });
+  const current = run.newFacts!(run.objective.revision)!;
+  expect(current.evidence.at(-1)?.text).toBe("Friday instead!");
+  await run.finish({
+    ...saw("Asked Ana"),
+    decision: {
+      revision: current.revision,
+      progress: { next: { kind: "waiting", for: "person", text: "Waiting for Ana" } },
+    },
+  });
+  await w.restart(2);
+  expect(w.runs[1]?.receipt?.receiptId).toBe("ana");
+  await w.runs[1]!.finish(saw("Heard"));
+  await w.restart(3);
+  expect(w.store.nextReceipt(id)).toBeNull();
+  expect(w.runs).toHaveLength(2);
+  expect(w.errors).toEqual([]);
+});
+
+test("a reply goes back to ordinary handling if its goal loses the owner's words", async () => {
+  const passed: string[] = [];
+  const w = world({
+    deliver: () => () => {
+      throw new Error("No goal report");
+    },
+    passReply: (_, receipt) => void passed.push(receipt.receiptId),
+  });
+  const id = await w.create({ next: { kind: "waiting", for: "person", text: "Waiting for Ana" } });
+  w.store.recordReceipt(id, {
+    receiptId: "coffee",
+    text: "Coffee?",
+    reply: { chatId: "ana", messageId: "coffee" },
+  });
+  const origin = w.read(id).origin!;
+  excludeTask(w.ledger, origin.sessionId, origin.id);
+  await settle();
+  await w.restart(2);
+  expect(w.read(id).isUnconfirmed).toBe(true);
+  expect(passed).toEqual(["coffee"]);
+  expect(w.errors).toEqual([]);
+});
+
+test("a stop report interrupted by restart reaches the owner exactly once", async () => {
+  const messages: string[] = [];
+  const started = Promise.withResolvers<void>();
+  let first = true;
+  const w = world({
+    deliver:
+      ({ message }) =>
+      () =>
+        void messages.push(message!),
+    explainStop: async (_goal, _origin, _receipt, signal) => {
+      if (!first) return "Your message went out.";
+      first = false;
+      started.resolve();
+      await new Promise<void>((resolve) =>
+        signal.addEventListener("abort", () => resolve(), { once: true }),
+      );
+      return "Interrupted";
+    },
+  });
+  const id = await w.create({ next: { kind: "waiting", for: "person", text: "Ana" } });
+  w.store.pause(id, { expectedRevision: w.read(id).revision }, owner);
+  w.store.recordReceipt(id, { receiptId: "sent", text: "Sent", explain: true });
+  await started.promise;
+  await w.restart(1);
+  await w.restart(2);
+  expect(messages).toEqual(["Your message went out."]);
+  expect(w.errors).toEqual([]);
+});
+
+test("a grant ending without a reply wakes the goal to report", async () => {
+  const messages: string[] = [];
+  const w = world({
+    deliver:
+      ({ message }) =>
+      () =>
+        void messages.push(message!),
+  });
+  const id = await w.create({ next: { kind: "waiting", for: "person", text: "Ana" } });
+  const result = w.store.allowGrant(
+    id,
+    {
+      expectedRevision: w.read(id).revision,
+      grant: {
+        what: "Write to Ana",
+        contacts: [{ name: "Ana", destination: { kind: "whatsapp", chatId: "ana" } }],
+        actions: ["message"],
+        expires: iso(5),
+      },
+    },
+    w.asked("Write to Ana. Stop in five minutes."),
+  );
+  expect(result.ok).toBe(true);
+  expect(w.read(id).nextWakeAt).toBe(iso(5));
+  await w.restart(4);
+  expect(w.runs).toHaveLength(0);
+  await w.at(5);
+  expect(w.store.grants.current(id)).toBeUndefined();
+  expect(w.runs).toHaveLength(1);
+  await w.runs[0]!.finish({
+    ...saw("No answer"),
+    decision: {
+      revision: w.read(id).revision,
+      message: "No reply from Ana.",
+      progress: { next: { kind: "waiting", for: "owner", text: "No reply from Ana." } },
+    },
+  });
+  await w.restart(6);
+  expect(messages).toEqual(["No reply from Ana."]);
+  expect(w.runs).toHaveLength(1);
 });

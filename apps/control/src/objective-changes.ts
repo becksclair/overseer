@@ -23,6 +23,8 @@ import { lentSources } from "./source-labels.ts";
 
 /** Who writes, in which turn, and what they had read by then. The host says so, never the model. */
 export type ObjectiveAuthor = {
+  /** A conversation correction or merge can invalidate earlier instructions without granting anything. */
+  revisesInstructions?: boolean;
   /** The owner's turn that this answers. */
   turn?: TurnRef;
   /** The host binds a saved owner turn to the unlocked call that carried it. */
@@ -96,6 +98,10 @@ export const everythingBehind = (objectiveId: string): TurnRef => ({
   sessionId: objectiveId,
   id: EVERYTHING,
 });
+
+/** Reads around a permission explain what a run wrote, never what the owner authorized. */
+const DIALOGUE = "*dialogue";
+export const dialogueBehind = (sessionId: string): TurnRef => ({ sessionId, id: DIALOGUE });
 
 type Behind = { from: readonly TurnRef[]; sources: Sources };
 const joined = (all: readonly Behind[]) => ({
@@ -236,6 +242,13 @@ export function applyStepOps(
   return result;
 }
 
+/** A past agreement stays legible, with no live authority or spending limit. */
+export function archiveGrant(limit: ObjectiveLimit): ObjectiveLimit {
+  if (!limit.grant) return limit;
+  const { grant, spend: _, ...stamp } = limit;
+  return { ...stamp, previousGrant: grant };
+}
+
 export function applyLimitOps(
   limits: readonly ObjectiveLimit[],
   ops: readonly ObjectiveLimitOp[],
@@ -306,7 +319,14 @@ function withIds(objective: Objective, { facts, steps, limits }: NewIds): Object
   const { latest, lastCheck, waitingFor, result } = objective;
   return {
     ...objective,
-    limits: objective.limits.map((limit) => ({ ...limit, id: limits.get(limit.id) ?? limit.id })),
+    limits: objective.limits.map((limit) =>
+      Object.assign({}, limit, {
+        id: limits.get(limit.id) ?? limit.id,
+        ...(limit.purchaseGrantId && {
+          purchaseGrantId: limits.get(limit.purchaseGrantId) ?? limit.purchaseGrantId,
+        }),
+      }),
+    ),
     evidence: objective.evidence.map(({ correctedBy, ...rest }) => ({
       ...rest,
       id: fact(rest.id),
@@ -376,7 +396,13 @@ export function absorb(into: Objective, other: Objective): Objective {
   return {
     ...into,
     state: first ? "waiting" : "active",
-    limits: [...into.limits, ...from.limits.filter((limit) => !limit.purchase)],
+    limits: [
+      ...into.limits,
+      ...from.limits.filter(
+        (limit) =>
+          !limit.purchase && (!limit.grant || !into.limits.some((existing) => existing.grant)),
+      ),
+    ],
     ...(until !== into.until && { plan: mixedWith(from.plan, into.plan) }),
     evidence: [...into.evidence, ...from.evidence],
     steps: [...into.steps, ...from.steps],
@@ -444,7 +470,12 @@ export const MAX_TURNS_NAMED = 100;
  */
 export const withBoundedTurns = (objective: Objective): Objective =>
   mapTexts(objective, (text) =>
-    text.from.length > MAX_TURNS_NAMED ? { ...text, from: [everythingBehind(objective.id)] } : text,
+    text.from.length > MAX_TURNS_NAMED
+      ? {
+          ...text,
+          from: [everythingBehind(objective.id), ...text.from.filter((t) => t.id === DIALOGUE)],
+        }
+      : text,
   );
 
 /** All that it says draws on. */
@@ -469,6 +500,7 @@ export function withoutTurns(
   isGone: (turn: TurnRef) => boolean,
   now: string,
   canStillBeRead: (turn: TurnRef) => boolean,
+  contextOnly = false,
 ): Objective {
   if (!objectiveTurns(objective).some(isGone)) return objective;
   const isLost = ({ from }: Pick<ObjectiveStamp, "from">) => from.some(isGone);
@@ -492,6 +524,8 @@ export function withoutTurns(
         }
       : text;
 
+  // A run can draw on the conversation around an approval. Forgetting part of
+  // that context clears the step's words, without undoing an intact agreement.
   const withoutLost = (step: ObjectiveStep): ObjectiveStep => {
     const { notes, ...rest } = kept(step);
     const note = notes && !isLost(notes) ? notes : undefined;
@@ -499,6 +533,7 @@ export function withoutTurns(
     const hasLost = notes !== note || evidence.length < step.evidence.length;
     return {
       ...rest,
+      ...(contextOnly && isLost(step) && { text: PART_NOT_SHOWN, isRemoved: true }),
       ...(note && { notes: note }),
       evidence,
       outputs: step.outputs.map((output) => {
@@ -511,8 +546,8 @@ export function withoutTurns(
   };
 
   const { origin, plan, limits, steps, latest, lastCheck, waitingFor, result } = objective;
-  const isStartGone = !!origin && isGone(origin);
-  const isPlanLost = isStartGone || [plan, ...limits, ...steps].some(isLost);
+  const isStartGone = !contextOnly && !!origin && isGone(origin);
+  const isPlanLost = isStartGone || (!contextOnly && [plan, ...limits, ...steps].some(isLost));
   const cleaned = withIds(
     {
       ...objective,
@@ -524,13 +559,16 @@ export function withoutTurns(
       steps: steps.map(withoutLost),
       ...(latest && { latest: cleared(latest) }),
       ...(lastCheck && { lastCheck: cleared(lastCheck) }),
+      ...(contextOnly &&
+        waitingFor &&
+        isLost(waitingFor) && { waitingFor: { ...cleared(waitingFor), text: PART_NOT_SHOWN } }),
       ...(result && { result: cleared(result) }),
     },
     // What a removed fact corrected stays wrong, but its ID can have words of the fact.
     { facts: new Map([...gone].map((id) => [id, "removed"])), steps: new Map(), limits: new Map() },
   );
 
-  const isReasonLost = !!waitingFor && isLost(waitingFor);
+  const isReasonLost = !contextOnly && !!waitingFor && isLost(waitingFor);
   if (!isObjectiveOpen(cleaned) || !(isPlanLost || isReasonLost)) return cleaned;
   // Only the owner can say whether it still matters.
   const { nextWakeAt: _, ...asking } = cleaned;
@@ -582,6 +620,9 @@ const hideKeptOut = <T extends ObjectiveStamp & { text?: string }>(text: T): T =
         ref: undefined,
         spend: undefined,
         purchase: undefined,
+        purchaseGrantId: undefined,
+        grant: undefined,
+        previousGrant: undefined,
         from: [],
         sources: [],
       }
@@ -595,7 +636,14 @@ const hideKeptOut = <T extends ObjectiveStamp & { text?: string }>(text: T): T =
  */
 export function seenByOthers(objective: Objective, { withPlan = false } = {}): Objective {
   if (!objective.isUnconfirmed) {
-    const shown = mapTexts(objective, hideKeptOut);
+    // A reply from an old conversation can lack labels. Work derived from it
+    // stays local to the same goal, even when other readers must not see it.
+    const dialogue = dialogueBehind(objective.id);
+    const shown = mapTexts(objective, (text) =>
+      withPlan && text.from.some((t) => t.sessionId === dialogue.sessionId && t.id === dialogue.id)
+        ? text
+        : hideKeptOut(text),
+    );
     if (withPlan) return { ...shown, plan: objective.plan, limits: objective.limits };
     if (!isKeptOut(objective.plan)) return shown;
     const { until: _, ...rest } = shown;
@@ -617,7 +665,7 @@ export function seenByOthers(objective: Objective, { withPlan = false } = {}): O
     steps: [],
     evidence: [],
     ...(state === "waiting" && { waitingFor }),
-    ...(isPaused && { isPaused }),
+    ...(isPaused && { isPaused, pausedAt: objective.pausedAt }),
     createdAt,
     updatedAt,
     updatedBy,

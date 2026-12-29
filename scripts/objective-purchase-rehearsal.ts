@@ -229,7 +229,8 @@ async function rehearse(scene: Scene, bridge: Browse) {
                   false,
                   // The fixture confirms this owner's change of ceiling. Check the description and seller
                   // in the transcript. The shop itself offers only this one performance and seller.
-                  async ({ turn: words, terms: offer }) => {
+                  async ({ turn: words, terms: offer, grant }) => {
+                    if (grant) return false;
                     console.log("Proposed terms", JSON.stringify(offer));
                     return (
                       words === agreed &&

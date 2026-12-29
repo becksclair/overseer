@@ -3,6 +3,7 @@ import {
   objectiveEndSchema,
   objectivePauseSchema,
   objectiveUpdateSchema,
+  type Objective,
   type ObjectiveRefusal,
   type ObjectiveResult,
   type ObjectiveStamp,
@@ -35,8 +36,30 @@ const named = (sources: ObjectiveStamp["sources"]) =>
     ? sources.map(({ kind, name, isCarried }) => ({ kind, name, isCarried }))
     : sources;
 
+// Keep the goal itself readable by clients that predate grants. They can still show the
+// limit text and stop it, while newer clients also show the full agreement.
+function forApp(value: object) {
+  const key = "objective" in value ? "objective" : "current" in value ? "current" : undefined;
+  if (!key) return value;
+  // The pause timestamp orders owner requests in the daemon. Older apps
+  // reject unknown fields on the goal, including in conflict responses.
+  const { pausedAt: _pause, ...goal } = (value as Record<string, Objective>)[key]!;
+  const agreements = goal.limits.filter((l) => l.grant || l.previousGrant || l.purchase?.condition);
+  const limits = goal.limits.map(({ grant, previousGrant, purchaseGrantId: _linked, ...limit }) => {
+    // Older clients parse the purchase strictly. Preserve the condition in the visible text.
+    const condition = grant?.condition ?? previousGrant?.condition ?? limit.purchase?.condition;
+    if (!condition) return limit;
+    const { purchase, ...rest } = limit;
+    const text = limit.text + " · " + condition;
+    if (!purchase) return { ...rest, text };
+    const { condition: _condition, ...order } = purchase;
+    return { ...rest, text, purchase: order };
+  });
+  return { ...value, [key]: { ...goal, limits }, ...(agreements.length && { agreements }) };
+}
+
 const respond = (value: object, status = 200) =>
-  new Response(JSON.stringify(value, withoutSourceIds), {
+  new Response(JSON.stringify(forApp(value), withoutSourceIds), {
     status,
     headers: { "content-type": "application/json" },
   });

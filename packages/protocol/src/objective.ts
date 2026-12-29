@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { SESSION_PLAN_MAX_ITEMS, sessionPlanItemSchema } from "./session-plan.ts";
+import { e164PhoneNumberSchema } from "./phone-line.ts";
 import { sourcesSchema } from "./source-labels.ts";
 
 /**
@@ -84,9 +85,16 @@ const limitFields = {
     .strictObject({ max: z.number().nonnegative(), currency: z.string().regex(/^[A-Z]{3}$/) })
     .optional(),
 };
+const condition = text
+  .optional()
+  .describe(
+    "What must be true before acting, in the owner's words. Include what has to change, if anything. Lo que tiene que cumplirse para actuar, en palabras de quien te lo pidió. Incluye qué debe cambiar, si procede.",
+  );
+
 /** Terms the owner confirmed for a single order. A plain spending limit never grants this. */
 export const purchaseTermsSchema = z.strictObject({
   what: text,
+  condition,
   quantity: z.int().positive().describe("Exact quantity, or maximum if a minimum was agreed."),
   minimum: z
     .int()
@@ -96,15 +104,48 @@ export const purchaseTermsSchema = z.strictObject({
   maxTotal: z.number().nonnegative().describe("Highest total including fees, delivery and tax."),
   currency: z.string().regex(/^[A-Z]{3}$/),
   sellers: z.array(text).min(1).describe("Sellers or kinds of seller the owner accepts."),
-  expires: instant,
+  expires: instant.describe(
+    "Deadline to place the order. A delivery deadline belongs in condition. Plazo para hacer el pedido. Si hay una fecha de entrega obligatoria, guárdala en condition.",
+  ),
 });
 export type PurchaseTerms = z.infer<typeof purchaseTermsSchema>;
+
+export const objectiveDestinationSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("whatsapp"), chatId: text }),
+  z.strictObject({ kind: z.literal("phone"), number: e164PhoneNumberSchema }),
+  z.strictObject({
+    kind: z.literal("site"),
+    origin: z.httpUrl().transform((url) => new URL(url).origin),
+  }),
+]);
+export type ObjectiveDestination = z.output<typeof objectiveDestinationSchema>;
+
+/** A role names whom the owner leaves to Kate to choose, such as the restaurant for dinner. */
+export const objectiveGrantSchema = z.strictObject({
+  what: text,
+  condition,
+  actions: z.array(z.enum(["message", "call", "book", "calendar"])).min(1),
+  contacts: z.array(
+    z.union([
+      z.strictObject({ name: text, destination: objectiveDestinationSchema }),
+      z.strictObject({ role: text }),
+    ]),
+  ),
+  sharing: text.optional().describe("Only a restriction the owner put on what may be shared."),
+  spend: limitFields.spend,
+  expires: instant.optional(),
+});
+export type ObjectiveGrant = z.output<typeof objectiveGrantSchema>;
 
 /** What the owner allows or asks for, in one sentence, with the amount if there is one. */
 export const objectiveLimitSchema = objectiveStampSchema.extend({
   id,
   ...limitFields,
   purchase: purchaseTermsSchema.optional(),
+  /** If this order was confirmed as part of arranging the goal. */
+  purchaseGrantId: id.optional(),
+  grant: objectiveGrantSchema.optional(),
+  previousGrant: objectiveGrantSchema.optional(),
 });
 export type ObjectiveLimit = z.infer<typeof objectiveLimitSchema>;
 
@@ -191,6 +232,7 @@ export const objectiveSchema = z
     latest: learnedSchema.optional(),
     waitingFor: waitingForSchema.optional(),
     isPaused: z.literal(true).optional(),
+    pausedAt: z.string().optional(),
     nextWakeAt: z.string().optional(),
     /** One promised look after a decline, in addition to the owner's interval. */
     revisitAt: z.string().optional(),

@@ -1,4 +1,9 @@
-import { objectiveSummarySchema, objectiveSchema, objectiveOriginSchema } from "@overseer/protocol";
+import {
+  objectiveLimitSchema,
+  objectiveSummarySchema,
+  objectiveSchema,
+  objectiveOriginSchema,
+} from "@overseer/protocol";
 import type {
   ObjectiveDetail,
   ObjectiveEnd,
@@ -28,6 +33,15 @@ export type ObjectiveRequest =
   | { action: "end"; id: string; body: ObjectiveEnd };
 
 export type ObjectiveBridge = (request: ObjectiveRequest) => Promise<unknown>;
+
+function readGoal(value: unknown, reply: object) {
+  const goal = objectiveSchema.parse(value);
+  if ("agreements" in reply) {
+    const agreements = objectiveLimitSchema.array().parse(reply.agreements);
+    goal.limits = goal.limits.map((limit) => agreements.find((l) => l.id === limit.id) ?? limit);
+  }
+  return goal;
+}
 
 /** A single owner list feeds both the conversation links and the panel. */
 export function createObjectivesFeed(send: ObjectiveBridge) {
@@ -67,13 +81,13 @@ export function createObjectivesFeed(send: ObjectiveBridge) {
       throw new Error("Unable to change the objective.");
     void poll();
     if (result.ok === true && "objective" in result)
-      return { ok: true, objective: objectiveSchema.parse(result.objective) };
+      return { ok: true, objective: readGoal(result.objective, result) };
     if (
       "reason" in result &&
       (result.reason === "conflict" || result.reason === "ended") &&
       "current" in result
     )
-      return { ok: false, reason: result.reason, current: objectiveSchema.parse(result.current) };
+      return { ok: false, reason: result.reason, current: readGoal(result.current, result) };
     throw new Error("This can no longer be changed.");
   }
 
@@ -89,7 +103,7 @@ export function createObjectivesFeed(send: ObjectiveBridge) {
       )
         throw new Error("Unable to load the objective.");
       return {
-        objective: objectiveSchema.parse(result.objective),
+        objective: readGoal(result.objective, result),
         origin: objectiveOriginSchema.nullable().parse(result.origin),
       };
     },

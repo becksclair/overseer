@@ -1788,6 +1788,8 @@ describe("Wave 1 phone end-to-end integration", () => {
           expect(update.options).toMatchObject({
             assistantName: testCase.assistantName,
             language: testCase.locale,
+            // It draws on nothing from outside, or the line would count as limited again.
+            sources: [],
             withOpenWork: true,
           });
           // Live reads it in parts of up to 1,600 characters, and the first one says who they both are.

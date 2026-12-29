@@ -6,10 +6,10 @@ import {
   objectiveCorrectSchema,
   objectiveCreateSchema,
   objectiveEndSchema,
+  objectiveGrantSchema,
   objectiveMergeSchema,
   objectiveSchema,
   objectiveUpdateSchema,
-  voiceTurnLeg,
   type Objective,
   type ObjectiveAffected,
   type ObjectiveCheck,
@@ -18,6 +18,8 @@ import {
   type ObjectiveEnd,
   type ObjectiveEvery,
   type ObjectiveInterval,
+  type ObjectiveGrant,
+  type Sources,
   type ObjectiveMerge,
   type PurchaseTerms,
   type ObjectiveOrigin,
@@ -29,10 +31,11 @@ import {
   type TurnRef,
 } from "@overseer/protocol";
 import { z } from "zod";
+import { ObjectiveGrants, checkWithdrawals } from "./objective-grants.ts";
 import {
   ObjectivePurchases,
   phonePurchaseSource,
-  withdrawPurchase,
+  withdrawPermissions,
 } from "./objective-purchase-store.ts";
 import {
   clipAtWordBoundary,
@@ -41,6 +44,7 @@ import {
   CONTEXT_POINTER_MAX_SUMMARY_CHARS,
   CONTEXT_POINTER_MAX_TITLE_CHARS,
   ContextPointerStore,
+  withoutCredentials,
   type ContextPointerState,
 } from "./context-pointers.ts";
 import { inOneTransaction, type Withdrawal, withdrawPointer } from "./leg-reads.ts";
@@ -51,6 +55,7 @@ import {
   MainConversation,
   tableExists,
 } from "./main-conversation.ts";
+import { fingerprint } from "./portable-mcp-target.ts";
 import { recordedSources } from "./source-labels.ts";
 import { upcomingSlots } from "./reminders.ts";
 import {
@@ -61,9 +66,11 @@ import {
   applyStepOps,
   askToGoOn,
   authorTurns,
+  dialogueBehind,
   everythingBehind,
   failedText,
   InvalidObjectiveChange,
+  archiveGrant,
   isHeld,
   learned,
   mixedWith,
@@ -177,9 +184,9 @@ function availableSource(database: Database, turn: TurnRef): boolean {
 function ownerWords(database: Database, turn: TurnRef): ObjectiveOrigin | undefined {
   if (!isReadable(database, turn)) return undefined;
   const words = database
-    .query<{ eventId: string; at: string; text: string }, [string, string]>(`
+    .query<{ type: string; at: string; text: string }, [string, string]>(`
       SELECT * FROM (
-        SELECT e.event_id AS eventId, e.created_at AS at, json_extract(e.envelope_json,
+        SELECT e.event_type AS type, e.created_at AS at, json_extract(e.envelope_json,
           IIF(e.event_type = 'UserTurnFinal', '$.payload.text', '$.payload.submission.text')
         ) AS text
         FROM session_events e WHERE e.session_id = ?1 AND (
@@ -189,7 +196,7 @@ function ownerWords(database: Database, turn: TurnRef): ObjectiveOrigin | undefi
     `)
     .get(turn.sessionId, turn.id);
   return words
-    ? { text: words.text, at: words.at, isSpoken: voiceTurnLeg(words.eventId) !== undefined }
+    ? { text: words.text, at: words.at, isSpoken: words.type === "UserTurnFinal" }
     : undefined;
 }
 
@@ -208,6 +215,7 @@ export type ObjectiveDecision = {
   end?: Omit<ObjectiveEnd, "expectedRevision">;
   message?: string;
   paymentQuestion?: boolean;
+  passReply?: boolean;
   reportsFailure?: boolean;
   failureSummary?: string;
   unfinished?: Objective["unfinished"];
@@ -221,15 +229,75 @@ function readObjective(database: Database, id: string): Objective | undefined {
   return row ? objectiveSchema.parse(JSON.parse(row.body)) : undefined;
 }
 
+export type ObjectiveMessageAttempt = {
+  attempt: string;
+  chatId: string;
+  text: string;
+  recipient: string;
+  afterId: string | null;
+  payment: string | null;
+};
+
 export class ObjectiveStore {
   readonly #database: Database;
+  readonly #onMerge = new Set<(fromId: string, intoId: string) => void>();
   readonly purchases: ObjectivePurchases;
+  readonly grants: ObjectiveGrants;
   readonly #now: () => Date;
 
   constructor(database: Database, { now = () => new Date() }: { now?: () => Date } = {}) {
     this.#database = database;
     this.#now = now;
+    database.exec(`CREATE TABLE IF NOT EXISTS objective_receipts (
+      objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
+      receipt_id TEXT NOT NULL, evidence_id TEXT NOT NULL, pending INTEGER NOT NULL DEFAULT 1,
+      chat_id TEXT, message_id TEXT, fallback TEXT, explain INTEGER NOT NULL, lead TEXT, passed INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (objective_id, receipt_id)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS pending_objective_receipts ON objective_receipts(objective_id) WHERE pending=1`);
+    database.exec(`CREATE TABLE IF NOT EXISTS objective_owner_revisions (
+      objective_id TEXT PRIMARY KEY REFERENCES objectives(objective_id) ON DELETE CASCADE,
+      revision INTEGER NOT NULL
+    ) STRICT`);
+    database.exec(`CREATE TABLE IF NOT EXISTS objective_context_turns (
+      session_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+      objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
+      PRIMARY KEY (session_id, turn_id, objective_id)
+    ) STRICT, WITHOUT ROWID`);
+    database.exec(`CREATE TABLE IF NOT EXISTS objective_messages (
+      attempt TEXT PRIMARY KEY, proposal TEXT NOT NULL UNIQUE, request TEXT NOT NULL, objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
+      started_ms INTEGER NOT NULL, chat_id TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, after_id TEXT,
+      payment TEXT, state TEXT NOT NULL CHECK(state IN ('checking','sent','failed'))
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS objective_redacted_messages (
+      attempt TEXT PRIMARY KEY REFERENCES objective_messages(attempt) ON DELETE CASCADE,
+      digest TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS messages_by_contact ON objective_messages(chat_id);
+    CREATE INDEX IF NOT EXISTS requests_by_goal ON objective_messages(objective_id,request)`);
+    this.grants = new ObjectiveGrants(database, this, () => now().getTime());
     this.purchases = new ObjectivePurchases(database, this, () => now().getTime());
+  }
+
+  /** Register context before exposing it, including to a run interrupted before its first save. */
+  readDialogue(id: string, turns: readonly TurnRef[]) {
+    inOneTransaction(this.#database, () => {
+      const link = this.#database.query(
+        "INSERT OR IGNORE INTO objective_context_turns VALUES (?,?,?)",
+      );
+      for (const turn of turns) link.run(turn.sessionId, turn.id, id);
+    });
+  }
+
+  /** Only a change by the owner supersedes instructions. Evidence and reports have their own revisions. */
+  ownerRevision(id: string): number {
+    return (
+      this.#database
+        .query<{ revision: number }, [string]>(
+          "SELECT revision FROM objective_owner_revisions WHERE objective_id=?",
+        )
+        .get(id)?.revision ?? 0
+    );
   }
 
   /** Not there while the move to the main conversation could not be made. */
@@ -263,9 +331,135 @@ export class ObjectiveStore {
       .map(({ body }) => objectiveSchema.parse(JSON.parse(body)));
   }
 
+  /** The receipt, its evidence and the wake commit together. Even a stopped call can have booked. */
+  recordReceipt(
+    id: string,
+    receipt: {
+      receiptId: string;
+      text: string;
+      sources?: Sources;
+      at?: string;
+      reply?: { chatId: string; messageId: string };
+      fallback?: string;
+      explain?: boolean;
+      /** The running check is already looking at this result. */
+      observed?: boolean;
+      lead?: string;
+    },
+  ): boolean {
+    return inOneTransaction(this.#database, () => {
+      const current = this.readable(id);
+      if (!current) return false;
+      const now = this.#now().toISOString();
+      const { receiptId, text, sources = [{ kind: "outside" }], at, reply } = receipt;
+      const fact = newEvidence(
+        { text, sources: areNamed(sources) ? [...sources] : sources, ...(at && { at }) },
+        stamper(DAEMON, now),
+      );
+      const saved = this.#database
+        .query(
+          "INSERT OR IGNORE INTO objective_receipts(objective_id,receipt_id,evidence_id,chat_id,message_id,fallback,explain,lead) VALUES(?,?,?,?,?,?,?,?)",
+        )
+        .run(
+          id,
+          receiptId,
+          fact.id,
+          reply?.chatId ?? null,
+          reply?.messageId ?? null,
+          receipt.fallback ?? null,
+          Number(!!receipt.explain),
+          receipt.lead ?? null,
+        );
+      if (!saved.changes) return false;
+      const changed: Objective = {
+        ...current,
+        evidence: [...current.evidence, fact],
+        updatedAt: now,
+        updatedBy: "overseer",
+      };
+      if (receipt.observed) this.received(id, fact.id);
+      this.#save(receipt.observed ? changed : this.#wakeForReceipt(changed, now));
+      return true;
+    });
+  }
+
+  #wakeForReceipt(current: Objective, now: string) {
+    if (
+      !isObjectiveOpen(current) ||
+      isHeld(current) ||
+      (current.nextWakeAt && current.nextWakeAt <= now)
+    )
+      return current;
+    return this.#wakes({ ...current, nextWakeAt: now }, now);
+  }
+
+  pendingMessage(id: string, chatId?: string) {
+    return this.#database
+      .query<ObjectiveMessageAttempt, [string, string | null]>(
+        "SELECT attempt,chat_id AS chatId,recipient,body AS text,after_id AS afterId,payment FROM objective_messages WHERE objective_id=? AND state='checking' AND (?2 IS NULL OR chat_id=?2) ORDER BY rowid",
+      )
+      .get(id, chatId ?? null);
+  }
+
+  pendingReceipts() {
+    return this.#database
+      .query<{ id: string }, []>(
+        "SELECT DISTINCT objective_id AS id FROM objective_receipts WHERE pending=1",
+      )
+      .all();
+  }
+
+  nextReceipt(id: string, repliesOnly = false) {
+    return this.#database
+      .query<
+        {
+          receiptId: string;
+          evidenceId: string;
+          chatId: string | null;
+          messageId: string | null;
+          explain: number;
+          lead: string | null;
+        },
+        [string]
+      >(
+        `SELECT receipt_id AS receiptId,evidence_id AS evidenceId,chat_id AS chatId,message_id AS messageId,explain,lead FROM objective_receipts WHERE objective_id=? AND pending=1 ${repliesOnly ? "AND chat_id IS NOT NULL" : ""} ORDER BY rowid LIMIT 1`,
+      )
+      .get(id);
+  }
+
+  received(id: string, evidenceId: string) {
+    this.#database
+      .query(
+        "UPDATE objective_receipts SET pending=0, fallback=NULL WHERE objective_id=? AND evidence_id=?",
+      )
+      .run(id, evidenceId);
+  }
+
   /** The words that started it, as the conversation still has them. */
   origin({ origin }: Pick<Objective, "origin">): ObjectiveOrigin | null {
     return (origin && ownerWords(this.#database, origin)) ?? null;
+  }
+
+  /** A plan and the messages already sent can still describe the earlier agreement. */
+  agreementChange({ limits }: Objective) {
+    const index = limits.findIndex((limit) => limit.grant);
+    const current = limits[index];
+    if (!current?.grant) return;
+    // A merge can append another goal's archived grants after the active one.
+    const previous = limits.slice(0, index).findLast((limit) => limit.previousGrant)?.previousGrant;
+    if (!previous) return;
+
+    const changes: Partial<Record<keyof ObjectiveGrant, { before: unknown; now: unknown }>> = {};
+    for (const key of objectiveGrantSchema.keyof().options) {
+      const before = previous[key];
+      const now = current.grant[key];
+      if (!Bun.deepEquals(before, now)) changes[key] = { before: before ?? null, now: now ?? null };
+    }
+    if (!Object.keys(changes).length) return;
+
+    // The confirming turn comes first in the stamp. Only quote it while it's readable.
+    const words = this.origin({ origin: current.from[0] ?? null });
+    return { at: current.at, owner: words && withoutCredentials(words.text), changes };
   }
 
   /** What Kate most recently told the owner about this work, if a later turn may still read it. */
@@ -365,6 +559,54 @@ export class ObjectiveStore {
     });
   }
 
+  allowGrant(
+    id: string,
+    input: Pick<ObjectiveUpdate, "expectedRevision" | "next"> & {
+      grant: ObjectiveGrant;
+      purchase?: PurchaseTerms;
+      afterOrders?: string[];
+      undelivered?: string;
+    },
+    author: ObjectiveAuthor,
+  ): ObjectiveResult {
+    return this.#change(author, id, (now) => {
+      if (!author.turn || !this.#ownerTurn(author))
+        throw new Refused({
+          ok: false,
+          reason: "needs_owner",
+          message: "Only the owner can grant permission.",
+        });
+      const { expectedRevision, next } = objectiveUpdateSchema
+        .pick({ expectedRevision: true, next: true })
+        .parse({
+          expectedRevision: input.expectedRevision,
+          next: input.next,
+        });
+      const current = this.#current(author, id, expectedRevision);
+      if (current.isUnconfirmed)
+        throw new InvalidObjectiveChange("The owner must first confirm the objective.");
+      const changed = this.#apply(current, next ? { next } : {}, author, now);
+      const granted = this.grants.allow(changed, input.grant, author, now);
+      if (input.undelivered) {
+        // The owner resolved delivery only. The outcome of a payment still needs its own evidence.
+        const failed = this.#database
+          .query(
+            "UPDATE objective_messages SET state='failed' WHERE objective_id=? AND attempt=? AND state='checking'",
+          )
+          .run(id, input.undelivered);
+        if (!failed.changes)
+          throw new InvalidObjectiveChange("This delivery has already been resolved.");
+      }
+      const objective = input.purchase
+        ? this.purchases.allow(granted, input.purchase, author, now, {
+            purchaseGrantId: granted.limits.find((item) => item.grant)!.id,
+            afterOrders: input.afterOrders,
+          })
+        : granted;
+      return { objective: this.#save(withoutTellingIds(dueBy(objective, now), current)) };
+    });
+  }
+
   /** Only the conversation can supply the owner turn, never an app edit or a wake. */
   allowPurchase(
     id: string,
@@ -392,7 +634,9 @@ export class ObjectiveStore {
       return {
         objective: this.#save(
           withoutTellingIds(
-            this.purchases.allow(changed, input.terms, author, now, input.afterOrders),
+            this.purchases.allow(changed, input.terms, author, now, {
+              afterOrders: input.afterOrders,
+            }),
             current,
           ),
         ),
@@ -431,9 +675,17 @@ export class ObjectiveStore {
     });
   }
 
+  /** Move durable effects along with a merged goal, inside the same transaction. */
+  onMerge(move: (fromId: string, intoId: string) => void) {
+    this.#onMerge.add(move);
+    return () => {
+      this.#onMerge.delete(move);
+    };
+  }
+
   /** Moves the work of one objective into another. The first one ends and names the other. */
   merge(input: ObjectiveMerge, author: ObjectiveAuthor): ObjectiveResult {
-    return this.#change(author, undefined, (now) => {
+    return this.#change({ ...author, revisesInstructions: true }, undefined, (now) => {
       const { from, into, differentPurchases } = objectiveMergeSchema.parse(input);
       if (from.id === into.id)
         throw new InvalidObjectiveChange("An objective cannot be merged into itself");
@@ -447,14 +699,50 @@ export class ObjectiveStore {
         throw new InvalidObjectiveChange(
           "The owner asked for both to be checked, each at its own interval",
         );
+      const fromGrant = this.grants.current(source.id);
+      const intoGrant = this.grants.current(target.id);
+      if (
+        fromGrant &&
+        (isHeld(target) || (intoGrant && !Bun.deepEquals(fromGrant.terms, intoGrant.terms)))
+      )
+        throw new InvalidObjectiveChange(
+          "Merging would lose an active grant. Keep these instructions separate or resolve the differing terms first.",
+        );
       const by = { updatedAt: now, updatedBy: author.by };
       const merged = {
         ...this.purchases.merge(source, absorb(target, source), differentPurchases),
         ...by,
       };
-      const objective = this.#save(
-        merged.nextWakeAt === target.nextWakeAt ? merged : this.#wakes(merged, now),
+      const db = this.#database;
+      db.query("UPDATE objective_messages SET objective_id=? WHERE objective_id=?").run(
+        into.id,
+        from.id,
       );
+      db.query(
+        "UPDATE OR IGNORE objective_calendar_entries SET objective_id=? WHERE objective_id=?",
+      ).run(into.id, from.id);
+      // Keep both entries if the surviving goal already had the same occasion.
+      db.query(
+        "UPDATE objective_calendar_entries SET occasion=objective_id || ':' || occasion, objective_id=? WHERE objective_id=?",
+      ).run(into.id, from.id);
+      db.query("UPDATE OR IGNORE objective_grants SET objective_id=? WHERE objective_id=?").run(
+        into.id,
+        from.id,
+      );
+      db.query("UPDATE OR IGNORE objective_receipts SET objective_id=? WHERE objective_id=?").run(
+        into.id,
+        from.id,
+      );
+      db.query("DELETE FROM objective_receipts WHERE objective_id=?").run(from.id);
+      db.query("UPDATE objective_receipts SET lead=? WHERE lead=?").run(into.id, from.id);
+      const objective = this.#save(
+        this.nextReceipt(into.id)
+          ? this.#wakeForReceipt(merged, now)
+          : merged.nextWakeAt === target.nextWakeAt
+            ? dueBy(merged, now)
+            : this.#wakes(merged, now),
+      );
+      for (const move of this.#onMerge) move(source.id, target.id);
       this.#save({ ...ended(source, "stopped", author, now), mergedInto: target.id });
       return { objective };
     });
@@ -470,12 +758,15 @@ export class ObjectiveStore {
     author: ObjectiveAuthor,
   ): ObjectiveResult {
     return this.#change(author, undefined, (now) => {
-      const { nextWakeAt: _, ...current } = this.#current(author, id, expectedRevision);
+      const { nextWakeAt: _, ...current } = this.#current(author, id, expectedRevision, {
+        ownerStop: true,
+      });
       const objective = this.#save({
         ...current,
         state: "waiting",
         waitingFor: current.waitingFor ?? askToGoOn("It was active when it was paused", now),
         isPaused: true,
+        pausedAt: now,
         updatedAt: now,
         updatedBy: author.by,
       });
@@ -486,7 +777,7 @@ export class ObjectiveStore {
   end(id: string, input: ObjectiveEnd, author: ObjectiveAuthor): ObjectiveResult {
     return this.#change(author, id, (now) => {
       const { expectedRevision, state, result } = objectiveEndSchema.parse(input);
-      const current = this.#current(author, id, expectedRevision);
+      const current = this.#current(author, id, expectedRevision, { ownerStop: true });
       return {
         objective: this.#save({
           ...ended(current, state, author, now),
@@ -567,6 +858,11 @@ export class ObjectiveStore {
         outcome === "failed" ? failedChecks + 1 : check.unfinished ? failedChecks : 0;
       const checked: Objective = {
         ...rest,
+        ...(check.toOwner && {
+          limits: rest.limits.map((l) =>
+            l.grant?.expires && l.grant.expires <= now ? archiveGrant(l) : l,
+          ),
+        }),
         ...(check.revisitAt && { revisitAt: check.revisitAt }),
         ...((check.questionEventId || check.paymentAttempt) &&
           rest.waitingFor?.kind === "owner" && {
@@ -583,6 +879,31 @@ export class ObjectiveStore {
         updatedAt: now,
         updatedBy: "overseer",
       };
+      if (check.toOwner && !isRemoved && !isDiscarded) {
+        const sent = newEvidence(
+          { text: "Sent to the owner: " + check.toOwner, sources: [] },
+          stamper(author, check.at, current.evidence),
+        );
+        checked.evidence = [...current.evidence, sent];
+      }
+      if (
+        check.receipt &&
+        outcome === "completed" &&
+        !check.unfinished &&
+        !isRemoved &&
+        !isDiscarded
+      ) {
+        this.received(id, check.receipt);
+      }
+      // A receipt can arrive after this check took its snapshot, including the first reply.
+      if (
+        outcome === "completed" &&
+        !check.unfinished &&
+        isObjectiveOpen(checked) &&
+        !isHeld(checked) &&
+        this.nextReceipt(id)
+      )
+        return this.#save(this.#wakes({ ...checked, nextWakeAt: now }, now));
       if (check.unfinished && outcome === "completed" && isDue(checked, check.dueAt)) {
         // This is still the same look, even on the end date. Preserve any question and cadence.
         const nextWakeAt = new Date(
@@ -618,6 +939,11 @@ export class ObjectiveStore {
         )
           throw new Refused({ ok: false, reason: "source_unavailable" });
         const made = work(this.#now().toISOString());
+        if (author.revisesInstructions || this.#isOwner(author))
+          this.#database
+            .query(`INSERT INTO objective_owner_revisions VALUES (?,?)
+            ON CONFLICT(objective_id) DO UPDATE SET revision=excluded.revision`)
+            .run(made.objective.id, made.objective.revision);
         return { ok: true as const, ...made, objective: shownTo(author, made.objective) };
       });
     } catch (error) {
@@ -638,12 +964,12 @@ export class ObjectiveStore {
     author: ObjectiveAuthor,
     id: string,
     expectedRevision: number,
-    { evenEnded = false } = {},
+    { evenEnded = false, ownerStop = false } = {},
   ): Objective {
     const objective = this.read(id);
     if (!objective) throw new Refused({ ok: false, reason: "not_found" });
     const current = shownTo(author, objective);
-    if (objective.revision !== expectedRevision)
+    if (objective.revision !== expectedRevision && !(ownerStop && this.#isOwner(author)))
       throw new Refused({ ok: false, reason: "conflict", current });
     if (!evenEnded && !isObjectiveOpen(objective))
       throw new Refused({ ok: false, reason: "ended", current });
@@ -739,6 +1065,7 @@ export class ObjectiveStore {
     const {
       waitingFor,
       isPaused: _,
+      pausedAt: _pause,
       isUnconfirmed: __,
       nextWakeAt: ___,
       revisitAt: ____,
@@ -801,6 +1128,8 @@ const DAEMON: ObjectiveAuthor = { by: "overseer" };
 
 /** What a run hands back, in the words of whoever made it. */
 export type CheckRecord = {
+  receipt?: string;
+  toOwner?: string;
   runId: string;
   /** The wake that it was for. */
   dueAt: string;
@@ -942,7 +1271,10 @@ export function setObjectiveAlarm(database: Database, alarm: ObjectiveAlarm): ()
 
 /** A transaction never spans a turn of the event loop, so it is over by then. */
 const announce = (database: Database, id: string, isForgotten = false): void =>
-  queueMicrotask(() => alarms.get(database)?.changed(id, isForgotten));
+  queueMicrotask(() => {
+    checkWithdrawals(database, id);
+    alarms.get(database)?.changed(id, isForgotten);
+  });
 
 function ended(
   current: Objective,
@@ -950,13 +1282,18 @@ function ended(
   { by }: ObjectiveAuthor,
   now: string,
 ): Objective {
-  const { nextWakeAt: _, waitingFor: __, isPaused: ___, ...rest } = current;
+  const { nextWakeAt: _, waitingFor: __, isPaused: ___, pausedAt: _pause, ...rest } = current;
   return { ...rest, state, endedAt: now, updatedAt: now, updatedBy: by };
 }
 
 /** Looks once more on the date after which the work has no point, so that nothing stays open past it. */
 function dueBy(objective: Objective, now: string): Objective {
-  const { until, nextWakeAt } = objective;
+  const { nextWakeAt } = objective;
+  const expires = objective.limits.find((item) => item.grant)?.grant?.expires;
+  const until =
+    expires && expires > now && (!objective.until || expires < objective.until)
+      ? expires
+      : objective.until;
   return until && until > now && (!nextWakeAt || nextWakeAt > until)
     ? { ...objective, nextWakeAt: until }
     : objective;
@@ -973,7 +1310,7 @@ function linkTurns(database: Database, objective: Objective): void {
 /** Writes the next revision with its pointer. Belongs in a transaction. */
 function saveObjective(database: Database, changed: Objective): Objective {
   const objective = objectiveSchema.parse({
-    ...withBoundedTurns(withdrawPurchase(changed)),
+    ...withBoundedTurns(withdrawPermissions(changed)),
     revision: changed.revision + 1,
   });
   const { id, state, nextWakeAt, updatedAt } = objective;
@@ -1061,13 +1398,42 @@ export function forgetInObjectives(database: Database, sessionId: string, turnId
     .all(sessionId)
     .filter((turn) => !availableSource(database, turn));
   const why = turnId ? "kept-out" : "cleared";
-  for (const [id, turns] of lostWith(database, gone)) forget(database, id, turns, why);
+  const contextLost = new Set<string>();
+  // A context link never implicates the '*' behind the agreement itself.
+  const context = database
+    .query<TurnRow, [string]>(`
+    SELECT session_id AS sessionId, turn_id AS id, objective_id AS objectiveId
+    FROM objective_context_turns WHERE session_id=?
+  `)
+    .all(sessionId);
+  const unlink = database.query(
+    "DELETE FROM objective_context_turns WHERE session_id=? AND turn_id=?",
+  );
+  for (const turn of context) {
+    if (availableSource(database, turn)) continue;
+    unlink.run(sessionId, turn.id);
+    contextLost.add(turn.objectiveId);
+  }
+  // Keep the two kinds of loss distinct across the whole graph. Seeing an
+  // open goal in chat can put its '*' behind another goal's plan.
+  const contextTurns = Array.from(contextLost, (objectiveId) => ({
+    objectiveId,
+    ...dialogueBehind(objectiveId),
+  }));
+  const basis = lostWith(database, gone, false);
+  const dialogue = lostWith(database, contextTurns, true);
+  for (const id of new Set([...basis.keys(), ...dialogue.keys()]))
+    forget(database, id, basis.get(id) ?? [], dialogue.get(id) ?? [], why);
 }
 
 type TurnRow = TurnRef & { objectiveId: string };
 
 /** What each objective loses with these turns, also through another one that it learned from. */
-function lostWith(database: Database, gone: readonly TurnRow[]): Map<string, TurnRef[]> {
+function lostWith(
+  database: Database,
+  gone: readonly TurnRow[],
+  contextOnly: boolean,
+): Map<string, TurnRef[]> {
   const lost = new Map<string, TurnRef[]>();
   const learnedFrom = database.query<TurnRow, [string]>(`
     SELECT session_id AS sessionId, turn_id AS id, objective_id AS objectiveId
@@ -1078,7 +1444,9 @@ function lostWith(database: Database, gone: readonly TurnRow[]): Map<string, Tur
     const known = lost.get(objectiveId);
     if (known) known.push({ sessionId, id });
     else {
-      lost.set(objectiveId, [everythingBehind(objectiveId), { sessionId, id }]);
+      const turns = contextOnly ? [] : [everythingBehind(objectiveId)];
+      turns.push({ sessionId, id });
+      lost.set(objectiveId, turns);
       // Nothing says which part of it the others have. What it worked out in its own leg says itself
       // what it rests on.
       open.push(...learnedFrom.all(objectiveId));
@@ -1087,13 +1455,54 @@ function lostWith(database: Database, gone: readonly TurnRow[]): Map<string, Tur
   return lost;
 }
 
-function forget(database: Database, id: string, turns: readonly TurnRef[], why: Withdrawal): void {
+function forget(
+  database: Database,
+  id: string,
+  turns: readonly TurnRef[],
+  context: readonly TurnRef[],
+  why: Withdrawal,
+): void {
   const now = new Date().toISOString();
   const gone = new Set(turns.map(turnKey));
   const objective = readObjective(database, id)!;
   const canStillBeRead = (turn: TurnRef) => availableSource(database, turn);
-  const isGone = (turn: TurnRef) => gone.has(turnKey(turn));
-  const cleaned = withoutTurns(objective, isGone, now, canStillBeRead);
+  const kept = withoutTurns(objective, (turn) => gone.has(turnKey(turn)), now, canStillBeRead);
+  const hidden = new Set(context.map(turnKey));
+  const cleaned = withoutTurns(
+    kept,
+    (turn) => hidden.has(turnKey(turn)),
+    now,
+    canStillBeRead,
+    true,
+  );
+  if (context.length && !cleaned.isUnconfirmed) {
+    // Match a quoted reply or an uncertain send without retaining the original words.
+    const remember = database.query(
+      "INSERT OR IGNORE INTO objective_redacted_messages VALUES (?,?)",
+    );
+    for (const { attempt, body } of database
+      .query<{ attempt: string; body: string }, [string]>(
+        "SELECT attempt,body FROM objective_messages WHERE objective_id=? AND body<>''",
+      )
+      .all(id))
+      remember.run(attempt, fingerprint(body));
+    database
+      .query("UPDATE objective_messages SET body='',recipient='' WHERE objective_id=?")
+      .run(id);
+  }
+  if (cleaned.isUnconfirmed && !objective.isUnconfirmed) {
+    database
+      .query(
+        "DELETE FROM objective_redacted_messages WHERE attempt IN (SELECT attempt FROM objective_messages WHERE objective_id=?)",
+      )
+      .run(id);
+    // Outgoing words may contain any part of the withdrawn plan. Keep the claim for deduplication.
+    database
+      .query(
+        "UPDATE objective_messages SET body='',recipient='',after_id=NULL WHERE objective_id=?",
+      )
+      .run(id);
+  }
   if (cleaned !== objective)
     saveObjective(database, { ...cleaned, updatedAt: now, updatedBy: "overseer" });
   const unlink = database.query(

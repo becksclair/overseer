@@ -688,6 +688,32 @@ describe("what memory may keep of a call", () => {
     r.gateway.closeCall("voice-1");
     expect(memorable(r.turns)).toEqual([100]);
   });
+
+  test("what the call held before the owner unlocked the line limits nothing after it", async () => {
+    const r = dialogueHarness();
+    const unnamed: object[] = [];
+    r.gateway.setMemoryObserver({
+      contextUnnamed: (call) => void unnamed.push(call),
+      turnsSettled() {},
+      lastWords() {},
+    });
+    await r.start();
+    const ids = { voiceSessionId: "voice-1", providerSessionId: "live_1" };
+    r.gateway.addBackground({ ...ids, brief: "The rules of a locked line" });
+    expect(unnamed).toHaveLength(1);
+    r.gateway.ownerUnlocked("voice-1");
+    r.pair();
+    await until(() => r.turns.length === 2);
+    expect(r.turns.at(-1)).toMatchObject({ role: "assistant", sources: [] });
+
+    // It is held to what it is given from then on like any other call.
+    r.gateway.addBackground({ ...ids, brief: "From an unknown source" });
+    expect(unnamed).toHaveLength(2);
+    r.pair(300);
+    await until(() => r.turns.length === 4);
+    expect(r.turns.at(-1)).toMatchObject({ role: "assistant", sources: "unknown" });
+    r.gateway.closeCall("voice-1");
+  });
 });
 
 test("standby outranks transcript tails and their timers until speech resumes", async () => {
@@ -5750,14 +5776,19 @@ describe("Decisions judges", () => {
     isLocked = false;
     expect(live.gateway.phoneRequest(target)!()).not.toMatch(/maple/iu);
     live.say(" lantern.");
-    live.reply("You are in.");
+    live.push({
+      type: "session.output_transcript.delta",
+      delta: "You are in.",
+      start_ms: 500,
+      end_ms: 900,
+    });
     expect(await live.gateway.finishPhoneSpeech(target)).toEqual(["Assistant: You are in."]);
     expect(heard).toEqual(["You are in."]);
     live.gateway.closeCall(target.voiceSessionId);
     expect(JSON.stringify([diagnostics, live.classified])).not.toMatch(/maple|lantern/iu);
     // Only the daemon gets the words as they were said, to check the passphrase.
     expect(live.turns.map(({ role, text, whileLocked }) => ({ role, text, whileLocked }))).toEqual([
-      { role: "assistant", text: "[REDACTED_PASSPHRASE]", whileLocked: undefined },
+      { role: "assistant", text: "[REDACTED_PASSPHRASE]", whileLocked: true },
       { role: "user", text: "Copper maple lantern.", whileLocked: true },
       { role: "assistant", text: "You are in.", whileLocked: undefined },
     ]);
