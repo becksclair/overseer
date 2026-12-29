@@ -414,12 +414,16 @@ describe.each([
     expect((await saved(`${NORA} And that is done for the ${thing.name}.`)).items).toEqual([]);
   });
 
-  test("is there if they talked over her as she said it, and no judge takes that for heard", async () => {
+  test("is there if they talked over her as she said it and nothing shows that they heard", async () => {
     const { judged, items } = await saved(`${NORA} And that is done for the ${thing.name}.`, {
       spokenOver: true,
     });
     expect(items).toEqual([thing.shown]);
-    expect(judged.map(({ result }) => result)).toEqual([NORA]);
+    // What they said next can show it, so the judge gets those words of hers, marked as such.
+    const call = [
+      { role: "assistant", text: expect.stringContaining(thing.name), isTalkedOver: true },
+    ];
+    expect(judged).toMatchObject([{ result: NORA }, { result: thing.kept, said: [], call }]);
   });
 
   test("is not if they had heard it on the call, and nobody asks again", async () => {

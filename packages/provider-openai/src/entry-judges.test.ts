@@ -36,9 +36,11 @@ const entry = {
   asked: ["Oh, and leave the water question. I've seen the note."],
 };
 
+const NOTHING = { gone: [], unfinished: [], polite: [] };
+
 test("the lines, the records and their words are given by name", async () => {
   const { judges, sent } = answering(reading({}, {}, {}));
-  expect(await judges.lines(entry)).toEqual({ gone: [], unfinished: [] });
+  expect(await judges.lines(entry)).toEqual(NOTHING);
   expect(sent()).toEqual({
     request: entry.request,
     lines: { line_1: entry.lines[0], line_2: entry.lines[1], line_3: entry.lines[2] },
@@ -57,22 +59,31 @@ test.each<[string, Line, number[]]>([
   ["their words", { stands: "withdrawn", quote: "leave the water question" }, [1]],
   ["words that they never said", { stands: "withdrawn", quote: "forget about Nora" }, []],
   ["no words", { stands: "withdrawn" }, []],
+  ["their answer", { stands: "answered", quote: "I've seen the note" }, [1]],
+  ["an answer that they never gave", { stands: "answered", quote: "at six" }, []],
 ])("a line is gone by %s: %o", async (_, line, gone) => {
   const { judges } = answering(reading({}, line, {}));
-  expect(await judges.lines(entry)).toEqual({ gone, unfinished: [] });
+  expect(await judges.lines(entry)).toEqual({ ...NOTHING, gone });
 });
 
-test("both readings have to find it", async () => {
-  const gone = { stands: "overtaken", by: "line_2" };
-  const one = answering(reading(gone, {}, { stands: "unfinished" }), reading(gone, {}, {}));
-  expect(await one.judges.lines(entry)).toEqual({ gone: [0], unfinished: [] });
-  const both = answering(reading({}, {}, { stands: "unfinished" }));
-  expect(await both.judges.lines(entry)).toEqual({ gone: [], unfinished: [2] });
+test.each([
+  ["two readings of three find it", 2, true],
+  ["one reading of three finds it", 1, false],
+])("%s", async (_, times, isFound) => {
+  const found = reading(
+    { stands: "overtaken", by: "line_2" },
+    { stands: "polite" },
+    { stands: "unfinished" },
+  );
+  const readings = [0, 1, 2].map((at) => (at < times ? found : reading({}, {}, {})));
+  expect(await answering(...readings).judges.lines(entry)).toEqual(
+    isFound ? { gone: [0], polite: [1], unfinished: [2] } : NOTHING,
+  );
 });
 
 test("everything stays as it is without an answer", async () => {
   const { judges, errors } = answering(new Response(null, { status: 500 }));
-  expect(await judges.lines(entry)).toEqual({ gone: [], unfinished: [] });
+  expect(await judges.lines(entry)).toEqual(NOTHING);
   expect(await judges.farewell([{ role: "user", text: "Bye" }])).toBeUndefined();
   expect(errors).toHaveLength(2);
 });

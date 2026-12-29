@@ -7066,6 +7066,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const { doneFact, savedForOwner } = controlPrompts(sessionLocale(sessionId));
       return { text: doneFact(saved), shown: savedForOwner(saved) };
     },
+    remindersNow: (sessionId, since, ids) => {
+      const { doneFact } = controlPrompts(sessionLocale(sessionId));
+      return [...ledger.reminders.scheduled(), ...ledger.reminders.paused()]
+        .filter(({ id, createdAt }) => createdAt >= since || ids.includes(id))
+        .map((reminder) => ({
+          id: reminder.id,
+          text: doneFact({ kind: "reminder", did: "saved", reminder }),
+        }));
+    },
     onSaved: (sessionId, dedupeKey) => service.resultSaved(sessionId, dedupeKey),
     onError: options.onError,
     ...options.jobAlertTiming,

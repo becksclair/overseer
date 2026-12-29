@@ -616,7 +616,11 @@ function withWorkers(
   { runtime, taskId }: Awaited<ReturnType<typeof delegated>>,
   mayBeSeen: () => boolean,
   tell?: (work: EndedWork) => void,
-  judges?: { judge: JobJudge; entry: EntryJudges },
+  judges?: {
+    judge: JobJudge;
+    entry: EntryJudges;
+    remindersNow: () => { id: string; text: string }[];
+  },
 ) {
   const { ledger } = runtime;
   for (const { itemId } of jobs(ledger)) ledger.phoneErrands.removeInboxItem(itemId);
@@ -652,6 +656,7 @@ function withWorkers(
         lines: (input) => judges.entry.lines(input),
         farewell: (turns) => judges.entry.farewell(turns),
       },
+      remindersNow: judges.remindersNow,
     }),
     callActive: () => false,
     mayBeSeen,
@@ -1527,6 +1532,8 @@ async function afterCall({
   saved,
   gone = [],
   unfinished = [],
+  polite = [],
+  reminders = [],
   leave,
   heard = () => false,
   isRunning = false,
@@ -1537,6 +1544,9 @@ async function afterCall({
   saved?: SavedThing;
   gone?: string[];
   unfinished?: string[];
+  polite?: string[];
+  /** How the reminders stand once the call is over. */
+  reminders?: { id: string; text: string }[];
   /** What the user took their leave with. */
   leave?: string;
   /** Whether what she said tells this part. */
@@ -1556,6 +1566,7 @@ async function afterCall({
   await job.settled();
   const read: Parameters<EntryJudges["lines"]>[0][] = [];
   const { ledger, workers, alerts, taskId } = withWorkers(job, () => false, undefined, {
+    remindersNow: () => reminders,
     judge: async ({ result, parts = [result], said }) => {
       const untold = [...parts.keys()].filter((index) => !heard(parts[index]!, said.join(" ")));
       return { told: !untold.length, open: untold, stands: "done" };
@@ -1563,7 +1574,11 @@ async function afterCall({
     entry: {
       lines: async (input) => {
         read.push(input);
-        return { gone: placed(input.lines, gone), unfinished: placed(input.lines, unfinished) };
+        return {
+          gone: placed(input.lines, gone),
+          unfinished: placed(input.lines, unfinished),
+          polite: placed(input.lines, polite),
+        };
       },
       farewell: async (said) => {
         const at = said.findIndex(({ text }) => text === leave);
@@ -1629,15 +1644,53 @@ describe("what the inbox keeps of a job after the call", () => {
     ]);
   });
 
-  test("all that a worker brought, because the chat has none of it", async () => {
-    const set = "The framer is at five.";
-    const { items } = await afterCall({
-      replies: [set],
-      turns: [["user", "Leave Nora, I have her on the phone"]],
-      gone: [set, ...NORA.split(/(?<=six\.) /)],
-      found: [{ text: NORA, said: "no" }],
+  test("not where a reminder stood before work that came later moved it", async () => {
+    const set = "I’ll remind you at five to ring the framer.";
+    const { items, read } = await afterCall({
+      replies: [`${set} ${NORA}`],
+      turns: [["user", "Half past five, sorry"]],
+      reminders: [{ id: "framer", text: "The framer is due at 17:30" }],
+      gone: [set],
     });
     expect(items).toMatchObject([{ summary: NORA }]);
+    expect(read).toMatchObject([{ records: ["The framer is due at 17:30"] }]);
+  });
+
+  test("not a courtesy by itself, and one that stands beside something else", async () => {
+    const lead = "Of course, Bex.";
+    const set = "The framer is at five.";
+    const after = (replies: string[], gone: string[]) =>
+      afterCall({ replies, turns: [["user", "Thanks"]], polite: [lead], gone });
+    expect((await after([`${lead} ${set}`], [set])).items).toEqual([]);
+    expect((await after([`${lead} ${set}`], [])).items).toMatchObject([
+      { summary: `${lead} ${set}` },
+    ]);
+  });
+
+  describe("what a worker brought and they no longer want", () => {
+    const notice = "The water is off from nine to one.";
+    const loading = "The chat is still loading.";
+    const after = (gone: string[]) =>
+      afterCall({
+        replies: ["On it."],
+        turns: [["user", "Leave the water question"]],
+        heard: (part) => part === "On it.",
+        gone,
+        found: [{ text: `${loading} ${notice}`, said: "no" }],
+      });
+
+    // The chat has none of it, so the inbox is where they can still look it up.
+    test("is there as read, and alerts nobody", async () => {
+      const { items } = await after([loading, notice]);
+      expect(items).toMatchObject([
+        { summary: `${loading} ${notice}`, state: "read", priority: "normal" },
+      ]);
+    });
+
+    test("is left whole if they still want some of it", async () => {
+      const { items } = await after([loading]);
+      expect(items).toMatchObject([{ summary: `${loading} ${notice}`, state: "unread" }]);
+    });
   });
 
   test.each([

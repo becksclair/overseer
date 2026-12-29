@@ -49,6 +49,34 @@ test("gets the parts, what each of them said, and nothing as an instruction", as
   expect(JSON.stringify(asked[0]!.text.format)).not.toContain("calling");
 });
 
+/** What they talked over is told only if she said it and what they said next shows that they had it. */
+test.each([
+  ["her words", "It's set for nine… Lovely, thanks", true],
+  ["only their own", "Remind me at nine … Lovely, thanks", false],
+  ["words that nobody said", "It's set for ten", false],
+])("a reminder that they talked over counts as told by %s", async (_, evidence, isTold) => {
+  const { judge, asked } = reading({ evidence, heard: "yes" });
+  const { told } = await judge({
+    ...job,
+    parts: ["The reminder is set for 09:00."],
+    said: [],
+    call: [
+      { role: "user", text: "Remind me at nine", isTalkedOver: false },
+      { role: "assistant", text: "It's set for nine.", isTalkedOver: true },
+      { role: "user", text: "Lovely, thanks", isTalkedOver: false },
+    ],
+  });
+  expect(told).toBe(isTold);
+  expect(JSON.parse(asked[0]!.input[0]!.content[0]!.text)).toMatchObject({
+    she_said: [],
+    call: [
+      { user: "Remind me at nine" },
+      { she: "It's set for nine.", talked_over: true },
+      { user: "Lovely, thanks" },
+    ],
+  });
+});
+
 /** A part is settled only if something shows it, so whatever is unknown reaches the owner. */
 test.each([
   ["one was heard and the other not", [TOLD, {}], [1]],

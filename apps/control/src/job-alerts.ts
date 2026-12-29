@@ -123,8 +123,13 @@ type Part = {
 const isAnswer = ({ of, saved }: Part) => !of && !saved;
 const isHeardOnCall = ({ said }: JobWorkers["finished"][number]) => said === "yes";
 /** What somebody said on a call, and where the record has it. */
-type Turn = { sequence: number; text: string };
+type Turn = { sequence: number; text: string; isTalkedOver: boolean };
 const textsOf = (turns: readonly Turn[]) => turns.map(({ text }) => text);
+const inOrder = (said: readonly Turn[], asked: readonly Turn[]) =>
+  [
+    ...said.map((turn) => ({ ...turn, role: "assistant" as const })),
+    ...asked.map((turn) => ({ ...turn, role: "user" as const })),
+  ].toSorted((a, b) => a.sequence - b.sequence);
 const joined = (texts: readonly (string | false | undefined)[]) =>
   texts.filter(Boolean).join("\n\n");
 
@@ -167,6 +172,12 @@ type JobAlertsOptions = {
    * so, as when they removed it since or the reminder has come up.
    */
   savedNews?: (sessionId: string, saved: SavedThing) => { text: string; shown: string } | undefined;
+  /** How the reminders with these IDs, and those that were set since then, stand now. */
+  remindersNow?: (
+    sessionId: string,
+    since: string,
+    ids: readonly string[],
+  ) => ReadonlyArray<{ id: string; text: string }>;
   /** What her answer cannot have told, for her to write to the owner. Without it they get it raw. */
   tell?: (work: EndedWork) => void;
   /** Whether the owner is on a call that cannot be told of this. They are not written to then. */
@@ -606,6 +617,18 @@ export class JobAlerts {
           )
         : new Map<Part, string>();
     if (isTooEarly()) return;
+    // The chat does not show these, so they stay in the inbox, among what was read.
+    const setAside = open.filter((part) => part.of && standing.get(part) === "");
+    if (setAside.length)
+      this.#save(
+        this.#subject(row),
+        "finished",
+        joined(setAside.map(({ text }) => text)),
+        undefined,
+        "read",
+        toldThrough,
+        joinSources(setAside.map(({ of }) => of!.sources)),
+      );
     open = open.filter((part) => standing.get(part) !== "");
     if (!open.length) return settle();
     const wordsOf = (part: Part) => standing.get(part) ?? part.text;
@@ -756,10 +779,7 @@ export class JobAlerts {
     asked: readonly Turn[],
     commandId: string,
   ): Promise<Turn[] | undefined> {
-    const turns = [
-      ...said.map((turn) => ({ ...turn, role: "assistant" as const })),
-      ...asked.map((turn) => ({ ...turn, role: "user" as const })),
-    ].toSorted((a, b) => a.sequence - b.sequence);
+    const turns = inOrder(said, asked);
     const at = await this.options.entry?.farewell(
       turns.map(({ role, text }) => ({ role, text })),
       commandId,
@@ -774,7 +794,7 @@ export class JobAlerts {
    * What is left of each open part without the sentences that no longer hold. A job answers each
    * thing as soon as it has it, and its result keeps all of these answers: "still looking" stands
    * there next to what was found, and what they took back stands there too. The chat shows each of
-   * them whole. It shows nothing of what a worker found, so that loses no sentence here.
+   * them whole. It shows nothing of what a worker found, so that is only ever left out as a whole.
    */
   async #stillStanding(
     row: JobRow,
@@ -792,18 +812,29 @@ export class JobAlerts {
       ({ text, shown }) => text && !shown,
     );
     const lines = written.flatMap((part) => sentencesOf(part.text).map((text) => ({ part, text })));
-    const records = open.flatMap(({ saved, text }) => (saved ? [text] : []));
-    const isAnyOpen = lines.some(({ part }) => isAnswer(part) && open.includes(part));
+    // Work that they asked for later can have changed what this job saved.
+    const told = open.flatMap(({ saved, text }) => (saved ? [{ id: idOf(saved), text }] : []));
+    const others = this.options
+      .remindersNow?.(row.session_id, row.created_at, Object.keys(savedOf(row)))
+      .filter(({ id }) => !told.some((known) => known.id === id));
+    const records = [...told, ...(others ?? [])].map(({ text }) => text);
+    const isAnyOpen = lines.some(({ part }) => open.includes(part));
     if (!isAnyOpen || lines.length + records.length + asked.length < 2) return left;
     const read = await this.options.entry?.lines(
       { request: this.#request(row), lines: lines.map(({ text }) => text.trim()), records, asked },
       commandId,
     );
     if (!read) return left;
-    const { gone, unfinished } = read;
-    for (const part of open.filter(isAnswer)) {
+    const { gone, unfinished, polite } = read;
+    for (const part of open) {
       const own = [...lines.keys()].filter((index) => lines[index]!.part === part);
-      const kept = own.filter((index) => !gone.includes(index));
+      if (!own.length) continue;
+      const holding = own.filter((index) => !gone.includes(index));
+      const kept = holding.every((index) => polite.includes(index)) ? [] : holding;
+      if (part.of) {
+        if (!kept.length) left.set(part, "");
+        continue;
+      }
       const text = kept
         .map((index) => lines[index]!.text)
         .join("")
@@ -834,12 +865,12 @@ export class JobAlerts {
       return news ? [{ ...news, saved }] : [];
     });
     // No approval was needed for them, so she can have told them at any time. What they talked over
-    // did not tell them on the call either.
-    const said = textsOf(
-      this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared, { isHeardWhole: true }),
-    );
+    // did not tell them on the call either, unless they went on to show that they had heard it.
+    const spoken = this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared);
+    const said = textsOf(spoken.filter(({ isTalkedOver }) => !isTalkedOver));
     if (read) said.push(read);
-    if (!judge || !parts.length || !said.length || cleared.at >= since || !isReadable) return parts;
+    const isAnySaid = spoken.length > 0 || read !== "";
+    if (!judge || !parts.length || !isAnySaid || cleared.at >= since || !isReadable) return parts;
     const texts = parts.map(({ text }) => text);
     const { told, open } = await judge(
       {
@@ -849,6 +880,9 @@ export class JobAlerts {
         said,
         // That they asked for it does not show that they know it is saved.
         asked: [],
+        ...(spoken.length > 0 && {
+          call: inOrder(spoken, this.#saidSince(sessionId, since, "UserTurnFinal", cleared)),
+        }),
         callPlaced: false,
       },
       commandId,
@@ -1015,21 +1049,28 @@ export class JobAlerts {
     status: NonNullable<PhoneInboxItem["job"]>["status"],
     text: string,
     eventSequence?: number,
-    priority?: "normal",
+    /** Only without it a device alerts them. What is saved as read is there to look up. */
+    priority?: "normal" | "read",
     after?: string | null,
     sources?: Sources,
   ) {
-    const dedupeKey = `job:${key}:${eventSequence ?? (after ? `workers:${after}` : "workers")}`;
+    const part = eventSequence ?? (after ? `workers:${after}` : "workers");
+    const dedupeKey = `job:${key}:${part}${priority === "read" ? ":aside" : ""}`;
     if (sources) recordSources(this.#database, sessionId, dedupeKey, sources);
-    saveJobItem(this.options.ledger.phoneErrands, {
-      sessionId,
-      dedupeKey,
-      title,
-      text,
-      status,
-      ...(eventSequence && { eventSequence }),
-      ...(priority && { priority }),
-    });
+    const store = this.options.ledger.phoneErrands;
+    this.#database.transaction(() => {
+      const item = saveJobItem(store, {
+        sessionId,
+        dedupeKey,
+        title,
+        text,
+        status,
+        ...(eventSequence && { eventSequence }),
+        ...(priority && { priority: "normal" as const }),
+      });
+      if (priority === "read")
+        store.upsertInboxItem({ ...item, state: "read", reviewedAt: item.createdAt });
+    })();
     if (!priority) this.options.onSaved?.(sessionId, dedupeKey);
   }
 
@@ -1056,37 +1097,40 @@ export class JobAlerts {
 
   /**
    * What either of them said on calls of this conversation since then, for a judge to read. With
-   * `knownAt`, only what began once that was known. With `isHeardWhole`, nothing that the other
-   * talked over.
+   * `knownAt`, only what began once that was known.
    */
   #saidSince(
     sessionId: string,
     at: string,
     turn: "AssistantTurnFinal" | "UserTurnFinal",
     cleared: Cleared,
-    { knownAt, isHeardWhole }: { knownAt?: number | undefined; isHeardWhole?: true } = {},
+    { knownAt }: { knownAt?: number | undefined } = {},
   ): Turn[] {
     const heardFrom = this.#heardFrom.get(sessionId);
     return this.#database
       .query<
-        { eventId: string; sequence: number; text: string },
-        [string, string, string, boolean]
+        { eventId: string; sequence: number; text: string; isTalkedOver: 0 | 1 },
+        [string, string, string]
       >(
-        `SELECT event_id AS eventId, sequence, envelope_json->>'$.payload.text' AS text
+        `SELECT event_id AS eventId, sequence, envelope_json->>'$.payload.text' AS text,
+           envelope_json->>'$.payload.spokenOver' IS TRUE AS isTalkedOver
          FROM session_events
          WHERE session_id = ? AND event_type = ? AND created_at >= ?
            AND envelope_json->>'$.source' = 'openai'
            AND envelope_json->>'$.ingestionPolicy' IS NOT 'exclude'
-           AND NOT (? AND envelope_json->>'$.payload.spokenOver' IS TRUE)
          ORDER BY sequence`,
       )
-      .all(sessionId, turn, at, isHeardWhole === true)
+      .all(sessionId, turn, at)
       .flatMap((said) => {
         if (cleared.hides(said)) return [];
         if (knownAt !== undefined && (heardFrom?.get(said.eventId) ?? -Infinity) < knownAt)
           return [];
         const isHidden = isHiddenReply(this.#database, sessionId, said.eventId);
-        return { sequence: said.sequence, text: isHidden ? REPLY_NOT_SHOWN : said.text };
+        return {
+          sequence: said.sequence,
+          text: isHidden ? REPLY_NOT_SHOWN : said.text,
+          isTalkedOver: said.isTalkedOver === 1,
+        };
       });
   }
 
