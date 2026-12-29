@@ -9,6 +9,7 @@ import {
 import { z } from "zod";
 import { inOneTransaction } from "./leg-reads.ts";
 import type { Clock } from "./owner-clock.ts";
+import { wordsDeleted } from "./ledger-log.ts";
 
 /** A change that the owner made to a rule in Settings. Not what the rule said. */
 export type ChangeByHand = {
@@ -311,6 +312,7 @@ export class StandingInstructionStore {
         case "delete":
           this.db.query("DELETE FROM standing_instructions WHERE id = ?").run(id);
       }
+      if (change.action !== "add") wordsDeleted(this.db);
       this.forgetRefusals(id);
       if (author === "owner")
         this.db

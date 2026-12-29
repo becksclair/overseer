@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { cutRecords } from "@overseer/brain-operator";
+import { wordsDeleted } from "./ledger-log.ts";
 
 /**
  * What the threads of one leg opened of the others. Once a source takes something back, each thread
@@ -226,6 +227,7 @@ function withdraw(database: Database, where: string, param: string, why: Withdra
         FROM leg_reads WHERE ${where} GROUP BY thread_id
       `)
       .all(param);
+    if (threads.length > 0) wordsDeleted(database);
     const told = untold.get(database) ?? new Map<string, WithdrawnRead>();
     untold.set(database, told);
 
@@ -317,6 +319,7 @@ export function withdrawLeg(database: Database, sessionId: string): void {
     "cleared",
   );
   takers.get(database)?.leg(sessionId);
+  wordsDeleted(database);
 }
 
 /** Deletion begins. These sessions go together, so what they read of each other is not looked at. */

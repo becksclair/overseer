@@ -27,6 +27,7 @@ import {
 } from "../packages/brain-operator/src/testing/codex-sse-fixture.ts";
 import { freePort, until } from "../packages/test-support/src/index.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
+import { openToRead } from "../apps/control/src/ledger-log.ts";
 import { linuxLedgerPaths } from "../apps/control/src/project-directory.ts";
 import { scriptedCall, startLine } from "./scripted-call.ts";
 
@@ -159,7 +160,7 @@ async function copyInto(
     });
   }
 
-  using from = new Database(live.ledger, { readonly: true });
+  using from = openToRead(live.ledger);
   const copy = new Ledger(database);
   const to = copy.database;
   type Reading = { device_id: string; kind: string; reading: string | null };

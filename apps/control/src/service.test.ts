@@ -830,14 +830,7 @@ describe("control service", () => {
       peer.exec("BEGIN EXCLUSIVE");
       inbox.socket.send(JSON.stringify(taskCommand));
       expect(await inbox.next("error")).toMatchObject(busy);
-      inbox.socket.send(JSON.stringify({ type: "client.command.lookup", command: taskCommand }));
-      expect(await inbox.next("error")).toMatchObject(busy);
-      // A frame that never reaches the ledger is still the client's fault.
-      inbox.socket.send("not-json");
-      expect(await inbox.next("error")).toMatchObject({ error: { code: "invalid_message" } });
-      peer.exec("ROLLBACK");
-
-      // Nothing was committed under contention: the retry is the first delivery, then a duplicate.
+      // Nothing was committed under contention, and the lookup does not have to wait to say so.
       inbox.socket.send(JSON.stringify({ type: "client.command.lookup", command: taskCommand }));
       expect(await inbox.next("error")).toMatchObject({
         commandId: taskCommand.commandId,
@@ -846,6 +839,12 @@ describe("control service", () => {
           message: expect.stringContaining("No committed receipt"),
         },
       });
+      // A frame that never reaches the ledger is still the client's fault.
+      inbox.socket.send("not-json");
+      expect(await inbox.next("error")).toMatchObject({ error: { code: "invalid_message" } });
+      peer.exec("ROLLBACK");
+
+      // The retry is the first delivery, then a duplicate.
       inbox.socket.send(JSON.stringify(taskCommand));
       expect((await inbox.next("event")).event.type).toBe("TaskAccepted");
       expect((await inbox.next("command")).duplicate).toBeFalse();

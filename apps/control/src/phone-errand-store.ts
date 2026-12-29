@@ -43,6 +43,7 @@ import type { OutboundCallOutcome } from "./outbound-errand.ts";
 import { migratePhoneAuthThrottle } from "./phone-auth-throttle.ts";
 import { normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
 import { noteWork } from "./requests.ts";
+import { wordsDeleted } from "./ledger-log.ts";
 
 export type CallbackMatchMode = "none" | "single_exact" | "ambiguous_multiple" | "no_number_match";
 
@@ -1923,6 +1924,7 @@ export class PhoneErrandStore {
   /** Only remove the review copy, never cancel an errand or consume a pending decision. */
   removeInboxItem(itemId: string): void {
     this.#database.query("DELETE FROM phone_inbox_items WHERE item_id = ?").run(itemId);
+    wordsDeleted(this.#database);
     this.#inboxChanged();
   }
 
@@ -2089,6 +2091,7 @@ export class PhoneErrandStore {
       const inboxDeleted = this.#database
         .query("DELETE FROM phone_inbox_items WHERE expires_at <= ? OR state = 'expired'")
         .run(canonicalNow);
+      if (inboxDeleted.changes > 0) wordsDeleted(this.#database);
       const cardsExpired = this.#database
         .query(
           "UPDATE phone_decision_cards SET state = 'expired' WHERE state = 'pending' AND expires_at <= ?",

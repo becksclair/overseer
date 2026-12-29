@@ -15,6 +15,7 @@ import {
   withdrawSaidOnCall,
 } from "./said-reads.ts";
 import { callOf, relabelSince, REPLY_NOT_SHOWN } from "./source-labels.ts";
+import { wordsDeleted } from "./ledger-log.ts";
 
 /**
  * Schema 89. What the words that a call was told came from. A call cannot lose what it knows, so
@@ -591,6 +592,7 @@ function limitCallThatKnows(
 /** Written when the connection dropped. The recap at the end of the call replaces it. */
 function removeRecaps(database: Database, sessionId: string, leg: string): void {
   if (!tableExists(database, "call_episode_summaries")) return;
+  wordsDeleted(database);
   const pointers = new ContextPointerStore(database, { ensureSchema: false });
   for (const { id } of database
     .query<{ id: string }, [string, string]>(`

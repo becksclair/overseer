@@ -288,6 +288,7 @@ import {
 } from "./source-labels.ts";
 import type { EarlierSaid } from "./owner-asked.ts";
 import { wholeReply } from "./voice-note.ts";
+import { closeLog, useLog, wordsDeleted } from "./ledger-log.ts";
 
 export { SCHEMA_VERSION };
 
@@ -1274,7 +1275,7 @@ export class Ledger {
     this.usage = new UsageStore(this.database);
     this.contextPointers = new ContextPointerStore(this.database, { ensureSchema: false });
     this.phoneErrands = new PhoneErrandStore(this.database);
-    this.configure();
+    this.configure(path);
     // An upgrade can take something back too.
     onWithdrawn(this.database, {
       leg: (sessionId) => {
@@ -1284,7 +1285,13 @@ export class Ledger {
       },
       calls: (...withdrawal) => withdrawFromCalls(this.database, ...withdrawal),
     });
-    this.migrate(path);
+    try {
+      this.migrate(path);
+    } catch (error) {
+      // The ledger stays as it was found, without the files of a log beside it.
+      this.close();
+      throw error;
+    }
     createCodingStarts(this.database);
     this.addSteerColumn();
     migrateOwnWriting(this.database);
@@ -1297,15 +1304,14 @@ export class Ledger {
   }
 
   close(): void {
+    closeLog(this.database);
     this.database.close();
   }
 
-  private configure(): void {
-    this.database.exec("PRAGMA journal_mode = DELETE");
-    this.database.exec("PRAGMA synchronous = EXTRA");
+  private configure(path: string): void {
+    useLog(this.database, path);
     this.database.exec("PRAGMA foreign_keys = ON");
     this.database.exec("PRAGMA secure_delete = ON");
-    this.database.exec("PRAGMA busy_timeout = 5000");
   }
 
   private migrate(path: string): void {
@@ -3060,6 +3066,7 @@ export class Ledger {
   revokeAndroidDevice(deviceId: string, now = Date.now()): EnrolledAndroidDevice {
     return this.transaction(() => {
       const device = this.#androidEnrollment.revokeAndroidDevice(deviceId, now);
+      wordsDeleted(this.database);
       this.database.query("DELETE FROM phone_readings WHERE device_id = ?").run(deviceId);
       forgetPhoneTexts(this.database, deviceId);
       forgetPhoneContacts(this.database, deviceId);
@@ -4741,6 +4748,7 @@ export class Ledger {
       const now = new Date().toISOString();
       const begun = this.startOverInside(command.sessionId, current.threadGeneration, "reset", now);
       limitCallsAtReset(this.database, command.sessionId);
+      wordsDeleted(this.database);
       purgeApprovedCards(this.database, command.sessionId);
       clearUnheard(this.database, command.sessionId);
       // The phone line has no conversation leg to clear.
@@ -5412,6 +5420,7 @@ export class Ledger {
       )
         throw new Error("Attachment is missing, unauthorized, or already submitted");
       this.database.query("DELETE FROM attachments WHERE id = ?").run(id);
+      wordsDeleted(this.database);
       return this.mapAttachment(row);
     });
   }
@@ -10165,6 +10174,7 @@ export class Ledger {
         .run(JSON.stringify(["all", row.command_id]), generation - 1, row.command_id, now);
     }
 
+    wordsDeleted(this.database);
     purgeArchivedTranscripts(
       this.database,
       frozen.map((session) => session.session_id),

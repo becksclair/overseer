@@ -360,7 +360,9 @@ describe("phone line settings HTTP routes", () => {
       hasOwnerPassphrase: true,
     });
 
-    expect(readFileSync(ledgerPath).includes(Buffer.from(secret, "utf8"))).toBe(false);
+    // What was saved last is only in the log.
+    for (const path of [ledgerPath, `${ledgerPath}-wal`])
+      expect(readFileSync(path).includes(Buffer.from(secret, "utf8"))).toBe(false);
     const encrypted = readFileSync(store.encryptedPath);
     expect(encrypted.includes(Buffer.from(secret, "utf8"))).toBe(false);
     expect(encrypted.includes(Buffer.from("saffron", "utf8"))).toBe(false);
