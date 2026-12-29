@@ -8,6 +8,7 @@ import {
   type CallFindings,
   type CallWorkWriter,
   createCallWorkWriter,
+  type SummarizedCall,
   type WrittenCallWork,
 } from "./call-summary.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
@@ -1099,6 +1100,28 @@ test.each([
   expect(result).toBe(`${RESULT} Calendar: ${calendar}`);
   expect(below).toHaveLength(isAddedBelow ? 2 : 0);
   if (isAddedBelow) expect(below[1]).toBe(`> ${rest}`);
+});
+
+test("a call that is still being summed up as the daemon ends is told once, summed up", async () => {
+  const asked: SummarizedCall[] = [];
+  const { work, call, reports } = await books({
+    summarizeCall: async (summed) => (
+      asked.push(summed),
+      asked.length > 1 ? RESULT : new Promise(() => {})
+    ),
+  });
+  work.follow([{ says: SAVED }]);
+  await call.hangUp();
+  await until(() => asked.length > 0);
+  expect(isWrappedUp(work)).toBe(true);
+  await work.kill();
+  await work.runtime.outboundErrands.processScheduledWork();
+  await until(() => reports().length > 0);
+  expect(reports()).toEqual([expect.stringContaining(RESULT)]);
+  // The next one knows the same of the call.
+  expect(asked).toHaveLength(2);
+  expect(asked[1]!.turns).toEqual(asked[0]!.turns);
+  expect(asked[1]!.callClock).toBe(asked[0]!.callClock);
 });
 
 test("a slow look at the calendar does not hold the report up, and is told of after it", async () => {

@@ -17,6 +17,7 @@ import type { ErrandJudge } from "@overseer/provider-openai";
 import type { CallBack } from "./callback-reader.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
 import { renderPointerIndex } from "./context-pointers.ts";
+import { errandTexts } from "./errand-texts.ts";
 import { Ledger } from "./ledger.ts";
 import { summarizeNowFollowups } from "./live-context-briefing.ts";
 import {
@@ -2569,7 +2570,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       expect(told).toEqual([expect.stringContaining("Osteria della Civetta")]);
     });
 
-    test.each(["readCallBack", "summarizeCall", "readBooking"] as const)(
+    test.each(["readCallBack", "readBooking"] as const)(
       "does not bring back an errand that the owner ends during %s",
       async (step) => {
         const [asked, answer] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
@@ -2577,15 +2578,11 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
           asked.resolve();
           await answer.promise;
         };
-        const steps: Pick<
-          OutboundErrandOrchestratorOptions,
-          "readCallBack" | "summarizeCall" | "readBooking"
-        > = {
+        const steps: Pick<OutboundErrandOrchestratorOptions, "readCallBack" | "readBooking"> = {
           readCallBack: async ({ errands }) => (
             await wait(),
             errands.find(({ venueName }) => venueName === "Osteria della Civetta")?.errand
           ),
-          summarizeCall: async () => (await wait(), "The table is yours."),
           readBooking: async () => (await wait(), { appointment: "unclear" }),
         };
         const { orch, chats, ring } = civetta({ [step]: steps[step] });
@@ -2613,6 +2610,27 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
         expect(chats).toEqual([]);
       },
     );
+
+    test("is on record before it is summed up, and stays ended if the owner ends it then", async () => {
+      const [asked, answer] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+      const { orch, chats, ring } = civetta({
+        summarizeCall: async () => {
+          asked.resolve();
+          await answer.promise;
+          return "The table is yours.";
+        },
+      });
+      const over = ring();
+      await asked.promise;
+      expect(orch.getErrand("civetta")?.state).toBe("confirmed");
+      const [attempt] = orch.store.listAttempts("civetta");
+      expect(attempt).toMatchObject({ outcomeClassification: "confirmed" });
+      orch.store.updateErrand("civetta", { state: "cancelled" });
+      answer.resolve();
+      await over;
+      expect(orch.getErrand("civetta")?.state).toBe("cancelled");
+      expect(chats).toMatchObject([{ text: expect.stringContaining("The table is yours.") }]);
+    });
   });
 
   test("an Italian errand still makes a call back ambiguous", async () => {
@@ -2914,6 +2932,44 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       expect(text?.includes("4720")).toBe(!isSummed);
     }
     expect(JSON.stringify(item?.scrubbedTranscript)).toContain(said);
+  });
+
+  test("a long summary of a call back is on record whole, or not at all", async () => {
+    const correction = "In the end it is ready on Friday.";
+    const pointers: string[] = [];
+    const orch = new OutboundErrandOrchestrator({
+      judgeCallback: reviewUpdate,
+      summarizeCall: async () =>
+        `North Bike has your bike ready. ${"They talked about the brakes. ".repeat(40)}${correction}`,
+      onWrapUpComplete: (_, { summary }) => pointers.push(summary),
+      getPhoneLineSettings: () => makeSettings(),
+      schedulerIntervalMs: 0,
+    });
+    cleanups.push(() => orch.close());
+    orch.store.createErrand({
+      errandId: "bike",
+      originatingSessionId: "owner",
+      venueName: "North Bike",
+      normalizedPhone: REPAIR_SHOP_NUMBER,
+      goal: "Ask for bike brake price ticket BK-4821",
+      state: "awaiting_venue_callback",
+      createdAt: new Date().toISOString(),
+    });
+    await orch.handleInboundCallEnded({
+      phoneSessionId: "bike-back",
+      callerNumber: REPAIR_SHOP_NUMBER,
+      events: [
+        makeTurnEvent("UserTurnFinal", "North Bike about ticket BK-4821. The brakes are 80 euros."),
+      ],
+    });
+    const [item] = orch.store.listInboxItems({ nowIso: new Date().toISOString() });
+    expect(item?.summary).toContain(correction);
+    const [attempt] = orch.store.listAttempts("bike");
+    for (const text of [attempt?.scrubbedSummary, ...pointers]) {
+      expect(text).toContain(errandTexts("en").report.wholeInInbox);
+      expect(text).not.toContain("They talked about");
+    }
+    expect(pointers).toHaveLength(1);
   });
 
   test("a delayed outbound delivery cannot reopen a resolved callback", async () => {

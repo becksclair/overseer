@@ -9,6 +9,7 @@ import {
 } from "@overseer/protocol";
 import type { AfterCallTurn, AskAfterCall } from "./after-call-turn.ts";
 import type { BookingCall, BookingReading } from "./booking-reader.ts";
+import type { SummarizedCall } from "./call-summary.ts";
 import { errandTexts } from "./errand-texts.ts";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
@@ -65,6 +66,7 @@ async function bookingCall(
   const ledger = new Ledger(":memory:");
   const sent: { id: string; start: { dateTime: string } }[] = [];
   const read: BookingCall[] = [];
+  const summed: SummarizedCall[] = [];
   const messages: string[] = [];
   let phoneSessionId = "phone-booking";
   let live = true;
@@ -99,7 +101,10 @@ async function bookingCall(
     calendarSaveWaitMs: options.calendarSaveWaitMs,
     getPhoneLineSettings: () => ledger.phoneLineSettings(),
     judgeErrand: async () => review,
-    summarizeCall: async () => options.summary,
+    summarizeCall: async (call) => {
+      summed.push(call);
+      return options.summary;
+    },
     readBooking: async (call) => {
       read.push(call);
       options.onRead?.();
@@ -159,6 +164,7 @@ async function bookingCall(
   return {
     sent,
     read,
+    summed,
     ledger,
     errandId,
     /** The operator saves the event while the call is up. */
@@ -613,6 +619,41 @@ test.each(["The eye test is on Thursday at 17:00.", undefined])(
     expect(item!.summary).toStartWith(`${summary ?? settledAs} Please check: ${doubts.cost}.`);
   },
 );
+
+test("whoever sums a call up has what the review, the calendar and an earlier call came to", async () => {
+  const { language, lines } = calls[0];
+  const call = await bookingCall({
+    language,
+    ownerLocale: "en",
+    lines: [...lines.slice(0, 2), `${lines[2]} The code is K7M2.`],
+    review: {
+      ...confirmed,
+      evidence: 2,
+      doubts: ["cost"],
+      codes: [{ code: "K7M2", sure: false }],
+    },
+    mandate: eyeTest,
+    reading: atFive,
+  });
+  call.ledger.phoneErrands.updateErrand(call.errandId, {
+    acceptedTerms: { summary: "total 80 euros" },
+  });
+  const report = await call.hangUp();
+  expect(call.summed).toHaveLength(1);
+  const { record, turns } = call.summed[0]!;
+  const { label, outcome } = errandTexts("en");
+  expect(turns).toHaveLength(3);
+  expect(record).toMatchObject({
+    result: label.doubted,
+    terms: expect.stringContaining("17:00"),
+    earlierTerms: "total 80 euros",
+    open: outcome.pleaseCheck(outcome.doubts.cost),
+    calendar: expect.stringContaining("Calendar"),
+    notes: expect.stringContaining("K7M2"),
+  });
+  // Nobody could write it, so the owner reads that itself.
+  for (const known of [record.open!, record.notes]) expect(report).toContain(known);
+});
 
 test("a written result is on record whole, or not at all", async () => {
   const correction = "They moved it to 18:00 in the end.";

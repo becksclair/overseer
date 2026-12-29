@@ -194,6 +194,7 @@ const MAX_ESCALATIONS_PER_ERRAND = 3;
 const MAX_COMPLETED_ERRAND_IDS = 512;
 const MAX_GOOGLE_PLACES_RESPONSE_BYTES = 128 * 1024;
 const MAX_NOW_FOLLOWUP_ENTRY_CHARS = 500;
+const MAX_ATTEMPT_SUMMARY_CHARS = 900;
 const MAX_NOW_FOLLOWUP_CALLER_CHARS = 120;
 
 const loneSurrogate = /\p{Surrogate}/u;
@@ -1597,7 +1598,6 @@ function buildOutcomeFromExtraction(
   };
 }
 
-/** There is nothing in it that the owner could check, so only the diagnostics have it. */
 const noteUndecided = (
   review: import("@overseer/provider-openai").ErrandReview | null | undefined,
   session: string,
@@ -5764,28 +5764,15 @@ export class OutboundErrandOrchestrator {
       let snapshot: ReturnType<typeof privateObjective>;
       const transcript = extractTranscriptTurns(events, nowIso);
       let review: import("@overseer/provider-openai").ErrandReview | null | undefined;
-      const turns =
-        !pendingOutcome && connected
-          ? await Promise.all(
-              transcript.map(async ({ speaker, text }) => ({
-                speaker,
-                text: await scrubStrict(text, scrubOpts),
-              })),
-            )
-          : [];
-      const summarizing = this.#summarize(
-        {
-          callClock: callClock(active.connectedAt, this.#options.timeZone),
-          caller: active.brief.personaDisplayName,
-          goal: active.brief.goal,
-          details: active.brief.orderOrDetails,
-          ownerDecisions: this.#store.getErrand(active.errandId)?.brief?.ownerInstructions,
-          venueName: active.brief.venueName,
-          turns,
-        },
-        active,
-      );
-      if (judge && turns.length) {
+      const turns = connected
+        ? await Promise.all(
+            transcript.map(async ({ speaker, text }) => ({
+              speaker,
+              text: await scrubStrict(text, scrubOpts),
+            })),
+          )
+        : [];
+      if (judge && !pendingOutcome && turns.length) {
         // Use only this errand’s brief, scrubbed decision history and spoken exchange.
         snapshot = privateObjective(
           this.#store,
@@ -5852,11 +5839,7 @@ export class OutboundErrandOrchestrator {
         reading,
         this.#zoneOf(reading, active.connectedAt),
       );
-      // Without a summary the owner reads the call itself.
-      const summary = await summarizing;
-      const scrubbedNotes = collapseWhitespace(
-        await scrubStrict(summary ?? rawOutcome.notes, scrubOpts),
-      );
+      const scrubbedNotes = collapseWhitespace(await scrubStrict(rawOutcome.notes, scrubOpts));
       const scrubbedFollowupEntry = rawOutcome.followupEntry
         ? truncateChars(
             collapseWhitespace(await scrubStrict(rawOutcome.followupEntry, scrubOpts)),
@@ -5919,7 +5902,6 @@ export class OutboundErrandOrchestrator {
         ...(scrubbedSummary ? { acceptedTermsSummary: scrubbedSummary } : {}),
         ...(scrubbedOpenQuestion ? { openQuestion: scrubbedOpenQuestion } : {}),
         notes: scrubbedNotes,
-        ...(summary && { isWritten: true }),
         ...(scrubbedFollowupEntry ? { followupEntry: scrubbedFollowupEntry } : {}),
         ...(cleanLearnedMemory
           ? { learnedMemory: cleanLearnedMemory }
@@ -5956,8 +5938,8 @@ export class OutboundErrandOrchestrator {
         outcomeClassification: extraction.classification,
         extractedFacts: extraction.facts,
         scrubbedSummary: truncateChars(
-          reportWithin(900, scrubbedNotes, reached, locale, active.brief),
-          900,
+          reportWithin(MAX_ATTEMPT_SUMMARY_CHARS, scrubbedNotes, reached, locale, active.brief),
+          MAX_ATTEMPT_SUMMARY_CHARS,
         ),
         createdAt: nowIso,
       };
@@ -6051,13 +6033,21 @@ export class OutboundErrandOrchestrator {
         }
       }
 
-      const outcome = await this.#withUnsaid(
+      const outcome = await this.#withReport(
         reached,
         {
           ...active,
           targetLanguage: active.brief.targetLanguage,
-          isPlaced: true,
-          turns,
+          call: {
+            callClock: callClock(active.connectedAt, this.#options.timeZone),
+            caller: active.brief.personaDisplayName,
+            goal: active.brief.goal,
+            details: active.brief.orderOrDetails,
+            ownerDecisions: persistedErrand.brief?.ownerInstructions,
+            venueName: active.brief.venueName,
+            turns,
+          },
+          earlierTerms: existingErrand.acceptedTerms?.summary,
           askAfter: input.askAfter,
         },
         pendingOutcome !== undefined,
@@ -6235,25 +6225,27 @@ export class OutboundErrandOrchestrator {
     }
   }
 
-  /** Adds what the work for the call found and nobody on it was told, once for each call. */
-  async #withUnsaid(
+  /**
+   * Sums the call up for the owner, and adds what the work for it found and nobody on it was told,
+   * once for each call. The outcome is on record by then, so a restart starts over from here.
+   */
+  async #withReport(
     outcome: OutboundCallOutcome,
     {
       phoneSessionId,
       originatingSessionId,
       targetLanguage,
-      isPlaced,
       connectedAt,
-      turns,
+      call,
+      earlierTerms,
       askAfter,
     }: {
       phoneSessionId: string;
       originatingSessionId: string;
-      targetLanguage: string | undefined;
-      /** Otherwise the venue rang back. */
-      isPlaced: boolean;
+      targetLanguage: OutboundTargetLanguage | undefined;
       connectedAt: string;
-      turns: BookingCall["turns"];
+      call: Omit<SummarizedCall, "record">;
+      earlierTerms: string | undefined;
       askAfter: AskAfterCall | undefined;
     },
     isLater: boolean,
@@ -6261,14 +6253,32 @@ export class OutboundErrandOrchestrator {
     const { callWork, writeCallWork } = this.#options;
     const waitMs = this.#options.callWorkWaitMs ?? CALL_WORK_WAIT_MS;
     const began = performance.now();
+    const locale = this.#ownerLocale({ originatingSessionId }) ?? "en";
+    const summing = outcome.isWritten
+      ? undefined
+      : this.#summarize(
+          {
+            ...call,
+            record: {
+              result: outcomeLabel(outcome, locale),
+              terms: agreedTerms(outcome),
+              earlierTerms,
+              ownerSaidYesTo: outcome.acceptedOffer,
+              open: outcome.openQuestion ?? outcome.remark,
+              calendar: calendarNews(outcome, locale),
+              notes: outcome.notes,
+            },
+          },
+          locale,
+          phoneSessionId,
+        );
     let { unsaid } = outcome;
     let reported = outcome;
     const stands = () => this.#stillStands(outcome.errandId, connectedAt);
     const { calendar } = outcome;
     if (askAfter && calendar?.status === "unseen" && stands()) {
-      const locale = this.#ownerLocale({ originatingSessionId }) ?? "en";
       const hasBegun = await askAfter(
-        calendarTurn({ turns, leftOpen: outcome.openQuestion, locale }),
+        calendarTurn({ turns: call.turns, leftOpen: outcome.openQuestion, locale }),
         stands,
         waitMs,
       );
@@ -6300,14 +6310,26 @@ export class OutboundErrandOrchestrator {
           save(work ?? null);
         },
       );
-    if (!unsaid?.findings) return callWork && unsaid === undefined ? undefined : reported;
+    if (callWork && unsaid === undefined) return undefined;
 
-    // It is on record by now, so a restart starts over from here and loses nothing.
+    const summary = await summing;
+    if (summary) {
+      reported = { ...reported, notes: summary, isWritten: true };
+      this.#store.updatePendingOutcome(
+        phoneSessionId,
+        reported,
+        reportWithin(MAX_ATTEMPT_SUMMARY_CHARS, summary, reported, locale, {
+          targetLanguage,
+          errandId: outcome.errandId,
+        }),
+      );
+    } else if (summing && this.#closed) return undefined;
+    if (!unsaid?.findings) return reported;
+
     const { findings, ...found } = unsaid;
-    const locale = this.#ownerLocale({ originatingSessionId }) ?? "en";
     const written = await writeCallWork?.(
       {
-        isPlaced,
+        isPlaced: !call.isCallBack,
         place: outcome.venueName,
         goal: outcome.goal,
         // Not all of it goes to the chat, and all of them get this.
@@ -6347,15 +6369,23 @@ export class OutboundErrandOrchestrator {
   /** What came of a call, in the owner's language. Without a summary they read the call itself. */
   async #summarize(
     call: SummarizedCall,
-    owner: { originatingSessionId: string; phoneSessionId: string },
+    locale: VoiceLocale,
+    phoneSessionId: string,
   ): Promise<string | undefined> {
     if (!call.turns.some(({ speaker }) => speaker === "venue")) return undefined;
-    return this.#options
-      .summarizeCall?.(call, this.#ownerLocale(owner) ?? "en", owner.phoneSessionId)
-      .catch((error: unknown) => {
-        this.#options.onError?.(error);
-        return undefined;
-      });
+    const { extraSecrets, extraScrubber, asyncScrubber } = this.#options;
+    try {
+      const summary = await this.#options.summarizeCall?.(call, locale, phoneSessionId);
+      return (
+        summary &&
+        collapseWhitespace(
+          await scrubStrict(summary, { extraSecrets, extraScrubber, asyncScrubber }),
+        )
+      );
+    } catch (error) {
+      if (!this.#closed) this.#options.onError?.(error);
+      return undefined;
+    }
   }
 
   /** The errand that a call which no pattern can read was about, going by what the caller said. */
@@ -6436,8 +6466,9 @@ export class OutboundErrandOrchestrator {
             text: await scrubStrict(text, scrubOpts),
           })),
         );
-      const startedAt = inboundState?.startedAt ?? nowIso;
       const priorIncompleteAttempt = this.#store.getAttemptByPhoneSession(input.phoneSessionId);
+      const startedAt =
+        inboundState?.startedAt ?? priorIncompleteAttempt?.attempt.startedAt ?? nowIso;
       const effectiveCaller =
         input.callerNumber ??
         inboundState?.callerNumberNormalized ??
@@ -6556,23 +6587,10 @@ export class OutboundErrandOrchestrator {
       );
       let review: import("@overseer/provider-openai").ErrandReview | undefined;
       let turns: BookingCall["turns"] = [];
-      let summary: string | undefined;
-      if ((judge || isGoalCall(id)) && !this.#store.pendingOutcome(input.phoneSessionId)) {
+      const savedOutcome = this.#store.pendingOutcome(input.phoneSessionId);
+      if (judge || isGoalCall(id)) {
         turns = await scrubbedTurns(events);
-        const summarizing = this.#summarize(
-          {
-            callClock: callClock(startedAt, this.#options.timeZone),
-            caller: input.assistant ?? "the assistant",
-            isCallBack: true,
-            goal: matchedErrand.goal,
-            details: matchedErrand.brief?.orderOrDetails,
-            ownerDecisions: matchedErrand.brief?.ownerInstructions,
-            venueName: matchedErrand.venueName,
-            turns,
-          },
-          { ...matchedErrand, phoneSessionId: input.phoneSessionId },
-        );
-        if (judge && turns.length)
+        if (judge && !savedOutcome && turns.length)
           review = await judge({
             callDate: callClock(startedAt, this.#options.timeZone),
             goal: matchedErrand.goal,
@@ -6603,10 +6621,8 @@ export class OutboundErrandOrchestrator {
               : [],
           }).catch(() => undefined);
         noteUndecided(review, input.phoneSessionId);
-        summary = await summarizing;
         if (hasEnded()) return undefined;
       }
-      const savedOutcome = this.#store.pendingOutcome(input.phoneSessionId);
       const reading = savedOutcome
         ? undefined
         : await this.#bookingOf({
@@ -6656,9 +6672,7 @@ export class OutboundErrandOrchestrator {
         },
       );
 
-      const scrubbedNotes = collapseWhitespace(
-        await scrubStrict(summary ?? rawOutcome.notes, scrubOpts),
-      );
+      const scrubbedNotes = collapseWhitespace(await scrubStrict(rawOutcome.notes, scrubOpts));
       const scrubbedConfirmationRef = rawOutcome.confirmationReference
         ? collapseWhitespace(await scrubStrict(rawOutcome.confirmationReference, scrubOpts))
         : undefined;
@@ -6711,17 +6725,12 @@ export class OutboundErrandOrchestrator {
         ...(scrubbedSummary ? { acceptedTermsSummary: scrubbedSummary } : {}),
         ...(scrubbedOpenQuestion ? { openQuestion: scrubbedOpenQuestion } : {}),
         notes: scrubbedNotes,
-        ...(summary && { isWritten: true }),
         ...(cleanLearnedMemory
           ? { learnedMemory: cleanLearnedMemory }
           : { learnedMemory: undefined }),
       };
 
-      const reportOf = (maxChars: number, report: string) =>
-        reportWithin(maxChars, report, reached, locale, {
-          targetLanguage: language,
-          errandId: id,
-        });
+      const place = { targetLanguage: language, errandId: id };
       const normalizedCaller = normalizeE164PhoneNumber(effectiveCaller);
       const updatedAltPhones =
         normalizedCaller &&
@@ -6744,7 +6753,10 @@ export class OutboundErrandOrchestrator {
           connected: true,
           outcomeClassification: extraction.classification,
           extractedFacts: extraction.facts,
-          scrubbedSummary: truncateChars(reportOf(900, scrubbedNotes), 900),
+          scrubbedSummary: truncateChars(
+            reportWithin(MAX_ATTEMPT_SUMMARY_CHARS, scrubbedNotes, reached, locale, place),
+            MAX_ATTEMPT_SUMMARY_CHARS,
+          ),
           createdAt: nowIso,
         },
         reached,
@@ -6788,21 +6800,29 @@ export class OutboundErrandOrchestrator {
 
       if (!isReconcilingReplay)
         this.#applyObjective(updatedErrand, snapshot, review?.objectiveResolved);
-      const outcome = isGoalCall(id)
-        ? reached
-        : await this.#withUnsaid(
-            reached,
-            {
-              phoneSessionId: input.phoneSessionId,
-              originatingSessionId: updatedErrand.originatingSessionId,
-              targetLanguage: language,
-              isPlaced: false,
-              connectedAt: startedAt,
-              turns,
-              askAfter: input.askAfter,
-            },
-            savedOutcome !== undefined,
-          );
+      const outcome = await this.#withReport(
+        // The report of a call back for a goal has nothing of its work.
+        isGoalCall(id) ? { ...reached, unsaid: null } : reached,
+        {
+          phoneSessionId: input.phoneSessionId,
+          originatingSessionId: updatedErrand.originatingSessionId,
+          targetLanguage: language,
+          connectedAt: startedAt,
+          call: {
+            callClock: callClock(startedAt, this.#options.timeZone),
+            caller: input.assistant ?? "the assistant",
+            isCallBack: true,
+            goal: matchedErrand.goal,
+            details: matchedErrand.brief?.orderOrDetails,
+            ownerDecisions: matchedErrand.brief?.ownerInstructions,
+            venueName: matchedErrand.venueName,
+            turns,
+          },
+          earlierTerms: matchedErrand.acceptedTerms?.summary,
+          askAfter: input.askAfter,
+        },
+        savedOutcome !== undefined,
+      );
       // The daemon is closing. The next one goes on from here.
       if (!outcome) return undefined;
       const legacyReplay = isReconcilingReplay && !savedOutcome;
@@ -6958,9 +6978,12 @@ export class OutboundErrandOrchestrator {
           originatingSessionId: updatedErrand.originatingSessionId,
           originatingGeneration: updatedErrand.brief?.originatingGeneration,
           createdAt: updatedErrand.createdAt,
-          summary: reportOf(
+          summary: reportWithin(
             CONTEXT_POINTER_SHOWN_SUMMARY_CHARS,
             formatOwnerSummaryMessage(outcome, locale, { isCallback: true }),
+            outcome,
+            locale,
+            place,
           ),
         });
       } catch (error) {
