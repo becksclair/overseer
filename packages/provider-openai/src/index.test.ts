@@ -5744,6 +5744,56 @@ describe("Decisions judges", () => {
     live.gateway.closeCall(target.voiceSessionId);
   });
 
+  test("a locked line hangs up without a judge reading what is said on it", async () => {
+    let isLocked = true;
+    const heard: string[] = [];
+    const diagnostics: unknown[] = [];
+    const live = harness({
+      sessionChannel: "phone_call",
+      isPhoneAuthLocked: () => isLocked,
+      // Turns stay unfinished until the call moves on.
+      timing: {
+        userTurnGapMs: 5_000,
+        assistantTurnGapMs: 5_000,
+        callEndPlayoutBufferMs: 10,
+        callEndMaxWaitMs: 60,
+      },
+      judgeHangup: async (dialogue) => {
+        heard.push(...dialogue.map(({ text }) => text));
+        return true;
+      },
+      onDiagnostic: (event) => diagnostics.push(event),
+    });
+    const { providerSessionId } = await live.start();
+    const target = { voiceSessionId: "voice-1", providerSessionId };
+    await live.gateway.waitUntilConnected(target);
+    live.say("Copper maple");
+    live.reply("Was that maple?");
+    expect(await live.gateway.finishPhoneSpeech(target)).toBeUndefined();
+    expect(heard).toEqual([]);
+
+    // Words that began on the locked line stay out of it, also if they end after the unlock.
+    isLocked = false;
+    expect(live.gateway.phoneRequest(target)!()).not.toMatch(/maple/iu);
+    live.say(" lantern.");
+    live.push({
+      type: "session.output_transcript.delta",
+      delta: "You are in.",
+      start_ms: 500,
+      end_ms: 900,
+    });
+    expect(await live.gateway.finishPhoneSpeech(target)).toEqual(["Assistant: You are in."]);
+    expect(heard).toEqual(["You are in."]);
+    live.gateway.closeCall(target.voiceSessionId);
+    expect(JSON.stringify([diagnostics, live.classified])).not.toMatch(/maple|lantern/iu);
+    // Only the daemon gets the words as they were said, to check the passphrase.
+    expect(live.turns.map(({ role, text, whileLocked }) => ({ role, text, whileLocked }))).toEqual([
+      { role: "assistant", text: "[REDACTED_PASSPHRASE]", whileLocked: true },
+      { role: "user", text: "Copper maple lantern.", whileLocked: true },
+      { role: "assistant", text: "You are in.", whileLocked: undefined },
+    ]);
+  });
+
   test("a phone call gives all that was said on it, also once it is over", async () => {
     const live = harness({ sessionChannel: "phone_call" });
     const { providerSessionId } = await live.start();

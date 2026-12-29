@@ -275,17 +275,20 @@ const limits = (ledger: Ledger) =>
 const spoken = ({ ledger, sessionId }: { ledger: Ledger; sessionId: string }) =>
   turns(ledger, sessionId).filter(({ text }) => text !== "Done");
 
-const PASSPHRASE = { text: "[REDACTED_PASSPHRASE]", isKept: false, sources: "unknown" };
-const theirs = (text: string) => ({ text, isKept: true, sources: [] });
-const locked = (text: string) => ({ text, isKept: false, sources: "unknown" });
+type Spoken = ReturnType<typeof spoken>[number];
+/** Whoever said it on the locked line, its words are in no record. */
+const REDACTED: Spoken = { text: "[REDACTED_PASSPHRASE]", isKept: false, sources: "unknown" };
+const theirs = (text: string): Spoken => ({ text, isKept: true, sources: [] });
 
-/** Ends the call, and gives what was said on it in the order of their time. */
+/** Ends the call, and gives what is kept of what was said on it, and what is not. */
 async function wordsOf(at: Awaited<ReturnType<typeof incoming>>, count: number) {
   await at.hang();
   await until(() => spoken(at).length === count);
   expect(at.errors).toEqual([]);
   expect(limits(at.ledger)).toEqual([]);
-  return spoken(at);
+  // Whose turn is saved first depends on when each of them is taken to have finished.
+  const all = spoken(at).toSorted((one, other) => one.text.localeCompare(other.text));
+  return { kept: all.filter(({ isKept }) => isKept), left: all.filter(({ isKept }) => !isKept) };
 }
 
 describe("the passphrase comes while she speaks", () => {
@@ -297,15 +300,10 @@ describe("the passphrase comes while she speaks", () => {
     at.says(", please?", 1_000, 1_500);
     at.hear("It's me.", 3_000, 3_500);
     at.says("Hello, you.", 6_000, 6_500);
-    const all = await wordsOf(at, 4);
-    expect(all).toEqual(
-      expect.arrayContaining([
-        PASSPHRASE,
-        locked("Who is calling, please?"),
-        theirs("It's me."),
-        theirs("Hello, you."),
-      ]),
-    );
+    expect(await wordsOf(at, 4)).toEqual({
+      kept: [theirs("Hello, you."), theirs("It's me.")],
+      left: [REDACTED, REDACTED],
+    });
   });
 
   test("what she tells once it is taken is theirs, also if she had gone on before that", async () => {
@@ -316,15 +314,10 @@ describe("the passphrase comes while she speaks", () => {
     await at.unlocks();
     at.hear("It's me.", 2_100, 2_500);
     at.says("The tulips are on the balcony.", 3_000, 3_500);
-    const all = await wordsOf(at, 4);
-    expect(all).toEqual(
-      expect.arrayContaining([
-        PASSPHRASE,
-        locked("Who is calling, please?"),
-        theirs("It's me."),
-        theirs("The tulips are on the balcony."),
-      ]),
-    );
+    expect(await wordsOf(at, 4)).toEqual({
+      kept: [theirs("It's me."), theirs("The tulips are on the balcony.")],
+      left: [REDACTED, REDACTED],
+    });
   });
 
   test("words that took no time by the clock stay out as well", async () => {
@@ -332,9 +325,7 @@ describe("the passphrase comes while she speaks", () => {
     at.says("Who is calling?", 500, 500);
     at.hear(passphrase, 700, 900);
     await at.unlocks();
-    expect(await wordsOf(at, 2)).toEqual(
-      expect.arrayContaining([PASSPHRASE, locked("Who is calling?")]),
-    );
+    expect(await wordsOf(at, 2)).toEqual({ kept: [], left: [REDACTED, REDACTED] });
   });
 });
 

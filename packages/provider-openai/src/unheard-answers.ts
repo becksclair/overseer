@@ -687,11 +687,14 @@ export class UnheardAnswers {
   /**
    * Live refused all or a part of it, which never reached her. She can still be given it once. A
    * refused note counts for nothing: if she has read the answer itself, only the reminder is due.
+   * Returns whether that is seen to here.
    */
-  refused(id: string): void {
+  refused(id: string): boolean {
+    let isFollowed = false;
     for (const answer of this.#answers) {
       const isNote = answer.note?.has(id) === true;
       if (answer.sentAs !== id && !answer.unread?.has(id) && !isNote) continue;
+      isFollowed ||= !answer.isPassing;
       const { result } = answer.whole ?? answer;
       if (result) result.isUnheard = true;
       if (isNote && answer.isNoteLast) {
@@ -716,6 +719,7 @@ export class UnheardAnswers {
       }
     }
     this.report();
+    return isFollowed;
   }
 
   /** What she says from now on shows whether they hear it. She has it from a note. */

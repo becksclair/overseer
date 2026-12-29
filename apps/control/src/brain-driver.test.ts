@@ -4949,46 +4949,58 @@ describe("brain driver", () => {
     }
   });
 
-  test("a task claimed at a crash that the Brain never admitted ends unsent, and the next one runs", async () => {
-    const { directory, fixture, openLedger, start } = await daemonParts();
-    const ledger = openLedger("brain");
-    const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
-    ledger.commitCommand(task("voice-1", epoch, "first", "What day is it?"));
-    const crashed = join(directory, "crashed.sqlite");
-    const { runtime } = await start(ledger);
-    try {
-      await until(() => ledger.taskDispatchForCommand("first")?.state === "completed");
-      // The daemon dies after claiming the next task but before Brain records admission.
-      ledger.commitCommand(task("voice-1", epoch, "second", "Report readiness"));
-      expect(ledger.claimTaskDispatch("second")?.state).toBe("dispatching");
-      ledger.database.exec(`VACUUM INTO '${crashed}'`);
-    } finally {
-      await runtime.close();
-      ledger.close();
-    }
+  test.each([false, true])(
+    "a task claimed at a crash that the Brain never admitted ends unsent, and the next one runs (desktop: %s)",
+    async (desktop) => {
+      const { directory, fixture, openLedger, start } = await daemonParts();
+      const ledger = openLedger("brain");
+      const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
+      ledger.commitCommand(task("voice-1", epoch, "first", "What day is it?"));
+      const crashed = join(directory, "crashed.sqlite");
+      const { runtime } = await start(ledger);
+      try {
+        await until(() => ledger.taskDispatchForCommand("first")?.state === "completed");
+        // The daemon dies after claiming the next task but before Brain records admission.
+        ledger.commitCommand(
+          task("voice-1", epoch, "second", "Report readiness"),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { desktop },
+        );
+        const claimed = ledger.claimTaskDispatch("second");
+        expect(claimed?.state).toBe("dispatching");
+        expect(claimed?.requiredLookup).toBe(desktop ? "desktop" : undefined);
+        ledger.database.exec(`VACUUM INTO '${crashed}'`);
+      } finally {
+        await runtime.close();
+        ledger.close();
+      }
 
-    const recovered = openLedger("t3", crashed);
-    const { runtime: next, t3 } = await start(recovered);
-    const control = await connect(next.port!, "voice-1");
-    try {
-      await until(() => recovered.taskDispatchForCommand("second")?.state === "failed");
-      expect(outcomes(recovered, "voice-1")[1]).toMatchObject({
-        type: "TaskFailed",
-        payload: { message: "Overseer stopped before the task was sent", retryable: true },
-      });
-      control.send(task("voice-1", control.epoch, "third", "And now?"));
-      await until(() => recovered.taskDispatchForCommand("third")?.state === "completed");
-      expect(fixture.requests.map(({ lastUserText }) => lastUserText)).toEqual([
-        "What day is it?",
-        "And now?",
-      ]);
-      expect(t3.actions).toEqual([]);
-    } finally {
-      control.close();
-      await next.close();
-      recovered.close();
-    }
-  });
+      const recovered = openLedger("t3", crashed);
+      const { runtime: next, t3 } = await start(recovered);
+      const control = await connect(next.port!, "voice-1");
+      try {
+        await until(() => recovered.taskDispatchForCommand("second")?.state === "failed");
+        expect(outcomes(recovered, "voice-1")[1]).toMatchObject({
+          type: "TaskFailed",
+          payload: { message: "Overseer stopped before the task was sent", retryable: true },
+        });
+        control.send(task("voice-1", control.epoch, "third", "And now?"));
+        await until(() => recovered.taskDispatchForCommand("third")?.state === "completed");
+        expect(fixture.requests.map(({ lastUserText }) => lastUserText)).toEqual([
+          "What day is it?",
+          "And now?",
+        ]);
+        expect(t3.actions).toEqual([]);
+      } finally {
+        control.close();
+        await next.close();
+        recovered.close();
+      }
+    },
+  );
 
   test("a Cancel outstanding at a crash settles the task, not the replayed retry", async () => {
     const { directory, fixture, openLedger, start } = await daemonParts();

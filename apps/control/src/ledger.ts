@@ -1196,31 +1196,17 @@ const INTERRUPT_OWNERS = `
     AND b.opencode_session_id = json_extract(i.target_json, '$.threadId')
 `;
 
-/**
- * A restart ended the task before anything of it was handed to the operator. A request about the
- * desktop can act there without the operator, so for one of those nothing proves that it did not.
- */
-export const endedBeforeSend = ({
-  commandId,
-  requiredLookup,
-}: Pick<TaskDispatch, "commandId" | "requiredLookup">): EventDraft => ({
+/** A restart ended the task before the operator received it. */
+export const endedBeforeSend = (commandId: string): EventDraft => ({
   eventId: `dispatch-failed:${commandId}`,
   source: "operator",
   ingestionPolicy: "eligible",
   type: "TaskFailed",
-  payload:
-    requiredLookup === "desktop"
-      ? {
-          code: "operator_failed",
-          message:
-            "Overseer stopped while it was working on this. It may already be done, so check before you ask again.",
-          retryable: false,
-        }
-      : {
-          code: "operator_unavailable",
-          message: "Overseer stopped before the task was sent",
-          retryable: true,
-        },
+  payload: {
+    code: "operator_unavailable",
+    message: "Overseer stopped before the task was sent",
+    retryable: true,
+  },
 });
 
 /** What a late delivery carries, and the candidate that it was made from if it says. */
@@ -5511,7 +5497,7 @@ export class Ledger {
       .all();
     for (const row of unsent)
       if (row.queued_at !== null) this.requeueTaskDispatch(row.command_id);
-      else this.appendTaskEvent(row.command_id, endedBeforeSend(this.mapDispatch(row)), "failed");
+      else this.appendTaskEvent(row.command_id, endedBeforeSend(row.command_id), "failed");
     // A Cancel is acknowledged before the task it ends is recorded cancelled. Recorded or not, a
     // task that was never sent is ended here, before startup can send it. The same append
     // completes the Cancel.

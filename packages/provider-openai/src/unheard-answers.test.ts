@@ -3265,6 +3265,39 @@ describe("an answer that she has passed over twice", () => {
     expect([c.notes(), c.cues()].map(({ length }) => length)).toEqual([3, 0]);
   });
 
+  test("is judged without what was begun on a line that was still locked", async () => {
+    let isLocked = false;
+    let isCameraOn = false;
+    const contexts: unknown[] = [];
+    const c = await passedOverTwice(undefined, {
+      channel: "phone_call",
+      isPhoneAuthLocked: () => isLocked,
+      isExternalPhoneSession: () => isLocked,
+      cameraOn: () => isCameraOn,
+      classify: async ({ dialogue }) => (contexts.push(dialogue), "none"),
+    });
+    c.asked.length = contexts.length = 0;
+    isLocked = true;
+    c.owner(10_000, 10_400, "Copper maple");
+    c.she(10_100, 10_300, "Juniper?");
+    // The line opens. She is quiet, and they still speak.
+    isLocked = false;
+    for (let part = 0; part < 6; part++) {
+      await Bun.sleep(500);
+      c.owner(10_500 + part * 500, 10_900 + part * 500, " granite");
+    }
+    await longSilence();
+    expect(c.asked.length).toBeGreaterThan(0);
+
+    isLocked = isCameraOn = true;
+    c.she(30_000, 30_300, "Juniper?");
+    isLocked = false;
+    c.owner(30_100, 30_900, "And now?");
+    await longSilence();
+    expect(contexts.length).toBeGreaterThan(0);
+    expect(JSON.stringify([c.asked, contexts])).not.toMatch(/maple|granite|juniper/iu);
+  });
+
   test("stays silent if their very words keep them from listening", async () => {
     const c = await passedOverTwice(undefined, { mayAdd: (asked) => !finishes(asked, BUSY) });
     c.owner(10_000, 11_000, BUSY);

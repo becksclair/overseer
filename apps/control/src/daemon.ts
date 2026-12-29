@@ -1113,7 +1113,6 @@ async function startDaemon(
         | "sceneSpeechStarted"
         | "phoneSceneCommand"
         | "desktopJudging"
-        | "allowDesktopPhrase"
         | "handleDesktopRequest"
         | "hasDesktopSnapshotCapability"
         | "activeTaskInstruction"
@@ -1290,11 +1289,6 @@ async function startDaemon(
     onDesktopRequest: (question) => voice?.handleDesktopRequest(question),
     desktopWaiting: (sessionId) => voice?.desktopWaiting(sessionId),
     onDesktopStatus: desktopStatusEvidence,
-    // Off unless OVERSEER_DESKTOP_PHRASES=1: runs a few exact spoken commands without the Brain.
-    allowDesktopPhrase:
-      process.env.OVERSEER_DESKTOP_PHRASES === "1"
-        ? (request) => voice?.allowDesktopPhrase(request) ?? false
-        : undefined,
     async onVisualQuestion(question) {
       if (!voice) return;
       await voice.handleVisualQuestion(question);
