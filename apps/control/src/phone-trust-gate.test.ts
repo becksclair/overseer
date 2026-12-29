@@ -1,10 +1,14 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { until } from "@overseer/test-support";
 import { REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
 import type { CollectiveFetch } from "./hindsight-collective.ts";
 import { configureHindsight } from "./hindsight-daemon.ts";
 import { HindsightSpeech } from "./hindsight-live.ts";
 import { HindsightReceipts } from "./hindsight-receipts.ts";
-import { addDiagnosticSink } from "./diagnostic-note.ts";
+import { addDiagnosticSink, note } from "./diagnostic-note.ts";
 import { clearRuntimeSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { loadBundledPersonas } from "@overseer/personas";
 import {
@@ -36,6 +40,7 @@ import {
   buildPhoneCallContextBlock,
 } from "./phone-call-prompt.ts";
 import { Ledger } from "./ledger.ts";
+import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 
 const OWNER_NUMBER = "+34669910242";
 const OWNER_NUMBER_FORMATTED = "+34 669 910 242";
@@ -107,9 +112,232 @@ function makeVerifier(options: VerifierOptions = {}) {
   };
 }
 
+const keptOf = (words: string) => sanitize({ text: `Was it ${words} again?` });
+
+async function withStore(work: (store: PhoneLinePassphraseStore) => Promise<void>) {
+  const directory = mkdtempSync(join(tmpdir(), "phone-trust-gate-"));
+  clearRuntimeSecrets();
+  try {
+    await work(new PhoneLinePassphraseStore(directory));
+  } finally {
+    clearRuntimeSecrets();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+async function openWith(verifier: PhoneLinePassphraseStore, said: string) {
+  const gate = await createPhoneTrustGate({
+    callId: "finders",
+    callerId: OWNER_NUMBER,
+    ownerPhoneNumbers: [OWNER_NUMBER],
+    verifier,
+  });
+  expect(await gate.handleCallerUtterance(said)).toMatchObject({ outcome: "unlocked" });
+}
+/** How often a text is split into words, and how often a word is compared. */
+function workOn(text: string) {
+  const split = spyOn(String.prototype, "matchAll");
+  const compare = spyOn(String.prototype, "startsWith");
+  try {
+    sanitize({ text });
+    return { splits: split.mock.calls.length, compared: compare.mock.calls.length };
+  } finally {
+    split.mockRestore();
+    compare.mockRestore();
+  }
+}
+const callsWith = (one: string, other: string) =>
+  Array.from({ length: 40 }, (_, call) => `${one}${",".repeat(call + 1)} ${other}`);
+
 describe("phone trust gate", () => {
   afterEach(() => {
     clearRuntimeSecrets();
+  });
+
+  test.each([
+    ["harbour 42 grey", ["harbor 42 gray", "harbour forty-two gray", "Harbor, forty two, grey"]],
+    ["faroles 42 psicología", ["faroles cuarenta y dos sicologia", "faroles 42 sicología"]],
+  ])("%s opens in another spelling, which then stays nowhere", async (passphrase, said) => {
+    const directory = mkdtempSync(join(tmpdir(), "phone-trust-gate-"));
+    const closing = new AbortController();
+    try {
+      const verifier = new PhoneLinePassphraseStore(directory);
+      await verifier.setPassphrase(passphrase);
+      void verifier.keepSpellings(
+        async () => [
+          { part: "harbour", spellings: ["harbor"] },
+          { part: "grey", spellings: ["gray"] },
+          { part: "psicología", spellings: ["sicología"] },
+          { part: "42", spellings: ["forty two", "cuarenta y dos"] },
+        ],
+        { signal: closing.signal, onError: () => {} },
+      );
+      await until(() => verifier.verifySpokenUtterance(said[0]!));
+
+      for (const words of said) {
+        clearRuntimeSecrets();
+        const gate = await createPhoneTrustGate({
+          callId: "spelled",
+          callerId: OWNER_NUMBER,
+          ownerPhoneNumbers: [OWNER_NUMBER],
+          verifier,
+        });
+        const wrong = await gate.handleCallerUtterance("Hi, it's the harbour 43 grey");
+        expect(wrong).toMatchObject({ outcome: "failed", attemptsUsed: 1, remainingAttempts: 2 });
+        const opened = await gate.handleCallerUtterance(`Hi, it's ${words}, thanks`);
+        expect(opened).toMatchObject({
+          outcome: "unlocked",
+          sanitizedText: REDACTED_PASSPHRASE_MARKER,
+          excludeFromHindsight: true,
+        });
+        // What she or the owner says of it later, and what the diagnostics keep.
+        expect(await gate.sanitizeTranscript(`You said ${words}.`)).toBe(
+          `You said ${REDACTED_PASSPHRASE_MARKER}.`,
+        );
+        const kept = JSON.stringify(sanitize({ text: `You said ${words}.` }));
+        expect(kept).not.toContain(words);
+      }
+    } finally {
+      closing.abort();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  describe("what the diagnostics keep after an unlock", () => {
+    const PARTS = [
+      { part: "grey", spellings: ["gray"] },
+      { part: "harbour", spellings: ["harbor"] },
+      { part: "42", spellings: ["forty two"] },
+    ];
+    const EVERY_WAY = [
+      "grey harbour 42",
+      "gray harbor forty two",
+      "gray-harbor 42",
+      "grayharbor 42",
+      "grey harbor forty-two",
+      "GREY, HARBOUR, 42",
+    ];
+
+    /** The turns as they are logged, before anything else has looked at them. */
+    async function loggedAfter(said: string, spelled: "before" | "after" | "never") {
+      const directory = mkdtempSync(join(tmpdir(), "phone-trust-gate-"));
+      const closing = new AbortController();
+      const logged: string[] = [];
+      const stop = addDiagnosticSink({
+        record: (_, fields) => logged.push(JSON.stringify(sanitize(fields))),
+        protect() {},
+      });
+      try {
+        const verifier = new PhoneLinePassphraseStore(directory);
+        await verifier.setPassphrase("grey harbour 42");
+        const spell = async () => {
+          // Trying one would already tell the diagnostics, so this looks at the file alone.
+          const before = readFileSync(verifier.encryptedPath, "utf8");
+          void verifier.keepSpellings(async () => PARTS, {
+            signal: closing.signal,
+            onError: () => {},
+          });
+          await until(() => readFileSync(verifier.encryptedPath, "utf8") !== before);
+          await verifier.hasPassphrase();
+        };
+        if (spelled === "before") await spell();
+        clearRuntimeSecrets();
+        const gate = await createPhoneTrustGate({
+          callId: "logged",
+          callerId: OWNER_NUMBER,
+          ownerPhoneNumbers: [OWNER_NUMBER],
+          verifier,
+        });
+        expect(await gate.handleCallerUtterance(said)).toMatchObject({ outcome: "unlocked" });
+        if (spelled === "after") await spell();
+        logged.length = 0;
+        for (const text of EVERY_WAY) note("turn", { text: `Was it ${text} again?` });
+        note("turn", { text: "The grey boat left the harbour at 42 knots" });
+        return logged;
+      } finally {
+        stop();
+        closing.abort();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    }
+    const HIDDEN = JSON.stringify({ text: "Was it [redacted] again?" });
+    const OTHER = JSON.stringify({ text: "The grey boat left the harbour at 42 knots" });
+
+    test.each([
+      "gray harbor forty two",
+      "It's grayharbor 42, hello",
+      "grey harbour 42, grey harbour 42",
+      "gray harbor 42. I said grey harbour forty two!",
+    ])("holds it in no spelling, opened with: %s", async (said) => {
+      expect(await loggedAfter(said, "before")).toEqual([...EVERY_WAY.map(() => HIDDEN), OTHER]);
+    });
+
+    test("holds none that was only written down after the unlock", async () => {
+      const logged = await loggedAfter("grey harbour 42", "after");
+      expect(logged).toEqual([...EVERY_WAY.map(() => HIDDEN), OTHER]);
+    });
+
+    test("holds a single one no longer after it was said twice, without any spellings", async () => {
+      const [first] = await loggedAfter("grey harbour 42 grey harbour 42", "never");
+      expect(first).toBe(HIDDEN);
+    });
+  });
+
+  describe("what finds the passphrase in the diagnostics", () => {
+    const HIDDEN = { text: "Was it [redacted] again?" };
+
+    test("is one, however many calls opened with other wordings", () =>
+      withStore(async (store) => {
+        await store.setPassphrase("bluebird fireplace");
+        await openWith(store, "bluebird fireplace");
+        const text = "A blue bird sat on the bluebird box by the fire";
+        const afterOne = workOn(text);
+        expect(afterOne).toMatchObject({ splits: 1 });
+        expect(afterOne.compared).toBeGreaterThan(0);
+
+        for (const said of callsWith("bluebird", "fireplace")) await openWith(store, said);
+        expect(workOn(text)).toEqual(afterOne);
+        expect(workOn("Nothing of it is in here")).toEqual({ splits: 0, compared: 0 });
+        // None of those wordings pushed it out.
+        expect(keptOf("blue bird fire place")).toEqual(HIDDEN);
+      }));
+
+    test("splits a text once for the passphrase and the one it replaced", () =>
+      withStore(async (store) => {
+        for (const passphrase of ["copper lantern", "silver lantern", "bluebird fireplace"]) {
+          await store.setPassphrase(passphrase);
+          await openWith(store, passphrase);
+        }
+        expect(workOn("A silver bluebird").splits).toBe(1);
+        expect(keptOf("sil-ver lan-tern")).toEqual(HIDDEN);
+        expect(keptOf("blue bird fire place")).toEqual(HIDDEN);
+        // Of the one before those only the wording that was said is still known.
+        expect(keptOf("copper lantern")).toEqual(HIDDEN);
+        expect(keptOf("cop-per lan-tern")).not.toEqual(HIDDEN);
+      }));
+
+    test("stays for a cleared passphrase, and starts anew for the next", () =>
+      withStore(async (store) => {
+        await store.setPassphrase("silver lantern");
+        await openWith(store, "silver lantern");
+        await store.clearPassphrase();
+        expect(keptOf("sil-ver lan-tern")).toEqual(HIDDEN);
+
+        await store.setPassphrase("grey harbour");
+        const closing = new AbortController();
+        const before = readFileSync(store.encryptedPath, "utf8");
+        void store.keepSpellings(async () => [{ part: "grey", spellings: ["gray"] }], {
+          signal: closing.signal,
+          onError: () => {},
+        });
+        await until(() => readFileSync(store.encryptedPath, "utf8") !== before);
+        await store.hasPassphrase();
+        closing.abort();
+        // Nobody has said this one, so the diagnostics are not told of it.
+        expect(keptOf("gray harbour")).not.toEqual(HIDDEN);
+        await openWith(store, "grey harbour");
+        expect(keptOf("gray har-bour")).toEqual(HIDDEN);
+        expect(keptOf("sil-ver lan-tern")).toEqual(HIDDEN);
+      }));
   });
 
   test("defaults and input validation", async () => {

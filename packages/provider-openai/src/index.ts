@@ -126,6 +126,7 @@ import {
 import { type CodeEar, codesIn } from "./code-ear.ts";
 import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 export { createCodeEar, writtenCodes } from "./code-ear.ts";
+export { createPassphraseSpeller } from "./passphrase-speller.ts";
 export { withMarkedCodes, withSpokenCodes };
 export { partsOf };
 export type { HeardState, LookKind, NoteToHer, StoredAnswer };
