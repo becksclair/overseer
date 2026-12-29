@@ -708,7 +708,7 @@ function buildGuidance(params: {
   return (
     "No matching expected order was found, but legitimate unexpected deliveries (gifts, unlogged orders, or a real courier downstairs) remain possible." +
     truncationNote +
-    " Do NOT reject or hang up rudely as a scam solely because no order matched. Handle politely without revealing private details, door codes, or owner schedules: ask who sent it or what name is on the label, offer safe handling (leave at portería/door if appropriate, log a follow-up in Now.md, or escalate to Rebecca if allowed). " +
+    " Do NOT reject or hang up rudely as a scam solely because no order matched. Handle politely without revealing private details, door codes, or owner schedules: ask who sent it or what name is on the label, offer safe handling (leave at portería/door if appropriate, keep a follow-up for Rebecca, or escalate to Rebecca if allowed). " +
     noPreferencePromotion
   );
 }

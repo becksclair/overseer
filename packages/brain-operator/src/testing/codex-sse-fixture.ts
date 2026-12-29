@@ -72,6 +72,7 @@ export function startCodexSseFixture() {
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
   let toolAnswer: string | undefined;
   const toolCalls = new Map<string, { name: string; args: string }[]>();
+  let nextCall: { name: string; args: string } | undefined;
   const started: Array<() => void> = [];
   const refreshes: Array<{ grantType: string | null; refreshToken: string | null }> = [];
 
@@ -166,8 +167,11 @@ export function startCodexSseFixture() {
       // Pi ends the input with its reasoning settings; the turn is the item before them.
       const last = input.findLast((i) => i.type !== "configuration_update");
       const call = /^call:(\S+) (.*)$/s.exec(lastUserText);
-      const calls =
-        toolCalls.get(lastUserText) ?? (call ? [{ name: call[1]!, args: call[2]! }] : []);
+      const next = last?.role === "user" ? nextCall : undefined;
+      if (next) nextCall = undefined;
+      const calls = next
+        ? [next]
+        : (toolCalls.get(lastUserText) ?? (call ? [{ name: call[1]!, args: call[2]! }] : []));
       // "(no reply)" ends the response without any output text.
       const events =
         last?.type === "function_call_output"
@@ -252,6 +256,10 @@ export function startCodexSseFixture() {
     /** Answers a request that carries a tool's output with this text instead of the output. */
     answerTools(text: string) {
       toolAnswer = text;
+    },
+    /** Answers the next user turn with this call, whatever its words, as on a call she hands over. */
+    callNext(name: string, args: Record<string, unknown> = {}) {
+      nextCall = { name, args: JSON.stringify(args) };
     },
     /** Request a tool for an exact, application-defined prompt without changing the recorded input. */
     callToolFor(prompt: string, name: string, args: Record<string, unknown> = {}) {

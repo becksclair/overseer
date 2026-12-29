@@ -52,7 +52,7 @@ const tool = (kind: Kind, description: string) => ({
 export const phoneTools = {
   calendar: tool(
     "calendar",
-    "Read the owner's shared phone calendars, including responses and availability, from two days before observedAt to three days after in the phone's time zone. Other dates are unknown.",
+    "Read the owner's shared phone calendars, including responses and availability, from two days before observedAt to three days after in the phone's time zone. It says nothing about any other date, so never take one as free from it. For another date read the owner's connected calendar app, if there is one.",
   ),
   location: tool(
     "location",

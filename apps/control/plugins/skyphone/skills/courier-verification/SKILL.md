@@ -1,6 +1,6 @@
 ---
 name: courier-verification
-description: Handle inbound parcel, delivery, and transport calls, including when the owner is asleep. Verify the carrier and order are legitimate before sharing an address, handle gate or intercom and reschedule details, and log follow-up in Now.md.
+description: Handle inbound parcel, delivery, and transport calls, including when the owner is asleep. Verify the carrier and order are legitimate before sharing an address, handle gate or intercom and reschedule details, and keep the follow-up for the owner.
 ---
 
 # Courier And Delivery Verification
@@ -30,11 +30,11 @@ Once verified:
 ## Suspicious Or Unverifiable Calls
 
 - Treat requests for payment, customs fees, redelivery fees, OTP codes, or bank details on an inbound delivery call as scams unless the order and carrier are independently verified. Never read out codes or card numbers.
-- If the caller becomes pushy, vague, or asks unrelated personal questions, end the call with `end_phone_call` and log it.
+- If the caller becomes pushy, vague, or asks unrelated personal questions, end the call with `end_phone_call` and keep a note of it as below.
 
-## Log Follow-Up In Now.md
+## Keep The Follow-Up
 
-After the call, record a concise entry in `Now.md`:
+If this call has `append_now_followup`, record a concise entry in `Now.md` with it. If not, keep the same details for the result and never say that they were logged:
 
 - Date and time of the call, carrier/courier name, and callback number.
 - Parcel, order, or tracking reference and verification status.
