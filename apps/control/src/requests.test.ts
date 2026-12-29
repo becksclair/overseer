@@ -583,6 +583,15 @@ describe("an entry is done only if nothing that was tried for it was left undone
     expect(stateOf(task)).toEqual(["done"]);
   });
 
+  test("one that does not say who it is to can be for somebody else than the next such card", () => {
+    const { card, files, task, stateOf } = cardIsUp();
+    card("first", "unanswered", { to: undefined });
+    clock(5);
+    card("second", "done", { to: undefined });
+    files();
+    expect(stateOf(task)).toEqual(["failed"]);
+  });
+
   test("a card that the task knew of, or that was for another request, does not say how it ended", () => {
     const { ledger, task, help, turnOf, answer, finish, ask, stateOf } = handedOver();
     const helper = help("writes", task);

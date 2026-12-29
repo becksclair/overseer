@@ -1,8 +1,9 @@
 /** What ended while a call was up, as the call may be reminded of it. */
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setSystemTime, test } from "bun:test";
 import type { Sources } from "@overseer/protocol";
 import type { OpenWork } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
+import type { UnansweredCard, WorkerCard } from "./brain-subagent-store.ts";
 import { reset } from "./main-conversation-fixture.ts";
 import { BRIEF } from "./requests-fixture.ts";
 import { workOfTask } from "./request-work.ts";
@@ -18,7 +19,8 @@ import {
 import { helperSource, recordSources } from "./source-labels.ts";
 import { WorkerResultStore } from "./worker-results.ts";
 
-afterEach(cleanUpRuntimeDatabases);
+cleanUpRuntimeDatabases();
+afterEach(() => void setSystemTime());
 
 const REQUEST = "Count the files and name the branch";
 const SESSION = "voice-1";
@@ -58,6 +60,8 @@ async function called(sources: Sources = []) {
       operatorReply(operator, "result", "Three files");
       operatorFinish(operator, "finished");
       await until(isGiven);
+      // Whatever a test does next is later than the answer, on a machine of any speed.
+      setSystemTime(new Date(Date.now() + 1000));
     },
   };
 }
@@ -239,6 +243,105 @@ test.each([
       expect(c.finished()).toEqual([{ ...DONE, state, hasMoved: true }]);
     }),
 );
+
+/** A helper at work for what the call asked for, which can put up cards. */
+function writes({ ledger, taskId }: Awaited<ReturnType<typeof called>>, session = SESSION) {
+  const { subagents, database } = ledger;
+  database.run(
+    `INSERT OR IGNORE INTO sessions (session_id, provider, history_generation, created_at, updated_at)
+     VALUES (?1, 'openai', 0, ?2, ?2)`,
+    [session, LONG_AGO],
+  );
+  subagents.create({
+    agentId: "writes",
+    voiceSessionId: session,
+    threadGeneration: ledger.operatorGeneration(SESSION)!.threadGeneration,
+    taskName: "Write to Nora",
+    agentType: "general",
+    plugins: [],
+    model: { instanceId: "test", model: "test-model", options: [] },
+  });
+  subagents.updateStatus("writes", "running");
+  noteWork(database, { kind: "helper", id: "writes" }, workOfTask({ sessionId: SESSION, taskId }));
+  database.run(
+    "INSERT INTO work_sources (session_id, kind, ref_id, source) VALUES (?, 'subagent', 'writes', ?)",
+    [session, session === SESSION ? taskId : "goes-on"],
+  );
+  for (const work of ["goes-on", helperSource("writes")])
+    recordSources(database, session, work, []);
+  const results = new WorkerResultStore(database);
+  const run = results.begin(subagents.get("writes")!, { taskId });
+  return {
+    card: (state: (WorkerCard | UnansweredCard)["state"]) =>
+      subagents.noteOwnerCard("writes", session, {
+        id: "to-nora",
+        plugin: "mail",
+        tool: "send",
+        sendsMessage: true,
+        to: "Nora",
+        at: new Date().toISOString(),
+        state,
+      } as WorkerCard),
+    files() {
+      results.file(run, { outcome: "answered", decision: "I asked for it" }, []);
+      subagents.updateStatus("writes", "completed");
+    },
+  };
+}
+const SENT = "The message to Nora was accepted for sending.";
+
+test("a message that had gone out before the answer is not told beside it, one that goes out after is", () =>
+  running(async (c) => {
+    const { card, files } = writes(c);
+    card("waiting");
+    card("done");
+    files();
+    await c.answers();
+    expect(c.finished()).toEqual([DONE]);
+    card("done");
+    expect(c.finished()).toEqual([{ ...DONE, hasMoved: true, saved: SENT }]);
+  }));
+
+test("of a message whose sender was gone before it had an answer, nobody knows whether it went out", () =>
+  running(async (c) => {
+    const { card, files } = writes(c);
+    card("waiting");
+    await c.answers();
+    card("approved");
+    files();
+    expect(c.finished()).toEqual([
+      {
+        ...DONE,
+        state: "failed",
+        hasMoved: true,
+        saved: "Nobody knows whether the message to Nora was sent.",
+      },
+    ]);
+  }));
+
+test("who a message was to is not said if the one who wrote it drew on what may not be named", () =>
+  running(async (c) => {
+    const { card, files } = writes(c);
+    card("waiting");
+    await c.answers();
+    card("done");
+    files();
+    expect(c.finished()).toEqual([{ ...DONE, hasMoved: true, saved: SENT }]);
+    recordSources(c.ledger.database, SESSION, helperSource("writes"), "kept-out");
+    expect(c.finished()).toEqual([
+      { ...DONE, hasMoved: true, saved: SENT.replace(" to Nora", "") },
+    ]);
+  }));
+
+test("who a message was to is also said if the request went on in another session, which wrote it", () =>
+  running(async (c) => {
+    const { card, files } = writes(c, "voice-2");
+    card("waiting");
+    await c.answers();
+    card("done");
+    files();
+    expect(c.finished()).toEqual([{ ...DONE, hasMoved: true, saved: SENT }]);
+  }));
 
 test("what somebody else asked for on the call is not on it", () =>
   running(async (c) => {
