@@ -2,13 +2,20 @@
  * With a chat of its own, a session has two threads: one for what the owner types, and one for what
  * calls ask for. On the real daemon runtime with scripted models.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
-import { connect, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import {
+  connect,
+  onCleanup,
+  outcomes,
+  reset as resetCommand,
+  useBrainDaemon,
+} from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import type { Ledger } from "./ledger.ts";
 import { count, laneOf, MAC, note, session } from "./chat-lane-fixture.ts";
 import { reset } from "./main-conversation-fixture.ts";
+import { OperatorDrivers } from "./operator-drivers.ts";
 import { calendarCoverage } from "./personal-read-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
@@ -119,6 +126,54 @@ describe("what one thread has", () => {
   });
 });
 
+test.each(["chat", "work"] as const)(
+  "a request that is answered in the thread for %s leaves that thread at rest",
+  async (lane) => {
+    const { typed, isAtRest } = await session({ isOn: lane === "chat" });
+    let seen: boolean[] = [];
+    const look = () => void (seen = [isAtRest(lane), lane === "chat" && isAtRest("work")]);
+    await typed("The ferns need water", "Noted.", [look]);
+    // To the other thread, it is something that is still under way.
+    expect(seen).toEqual([true, false]);
+  },
+);
+
+test("a chat is not at rest during a call, nor while a card waits for the owner", async () => {
+  const { work, typed, begin, owner: device, isAtRest } = await session();
+  await typed("The ferns need water", "Noted.");
+  await until(() => isAtRest(), "nothing to be left");
+  const { hangUp } = await begin();
+  expect(isAtRest()).toBe(false);
+  await hangUp();
+  await until(() => isAtRest(), "the call to be over");
+
+  const [name, args] = write("See you at eight");
+  await typed("Write to Nora", "It waits for you.", [[name, { ...args, wait: false }]]);
+  const owner = await device();
+  const card = await owner.card();
+  expect(isAtRest()).toBe(false);
+  owner.approve(card);
+  await until(() => work.notes.length === 1);
+  await until(() => isAtRest(), "nothing to be left");
+});
+
+test("a Reset closes the thread of the chat, which is not at rest any more", async () => {
+  const discard = spyOn(OperatorDrivers.prototype, "discard");
+  onCleanup(() => discard.mockRestore());
+  const { work, ledger, typed, owner } = await session();
+  await typed("The ferns need water", "Noted.");
+  const thread = `${MAC}/${ledger.operatorGeneration(MAC, "chat")!.threadGeneration}`;
+  await until(() => work.runtime.isThreadAtRest(thread), "nothing to be left");
+
+  const { socket } = await owner();
+  const { threadGeneration } = ledger.operatorGeneration(MAC)!;
+  socket.send(resetCommand(MAC, socket.epoch, "reset", threadGeneration));
+  await until(() => ledger.operatorGeneration(MAC)!.threadGeneration > threadGeneration);
+  await until(() => discard.mock.calls.length > 0, "the thread to be closed");
+  expect(discard.mock.calls.map(([{ target }]) => target.threadId)).toContain(thread);
+  expect(work.runtime.isThreadAtRest(thread)).toBe(false);
+});
+
 test("what is typed during a call goes to the thread of the chat", async () => {
   const { work, ledger, begin, typed } = await session();
   await typed("The ferns need water", "Noted.");
@@ -135,7 +190,7 @@ test("what is typed during a call goes to the thread of the chat", async () => {
 
 describe("helpers", () => {
   test("of both threads are known in each, and only their own one instructs them", async () => {
-    const { work, ledger, helpers, holdWorkers, typed, onCall } = await session();
+    const { isAtRest, work, ledger, helpers, holdWorkers, typed, onCall } = await session();
     const release = holdWorkers();
     await typed("Note the ferns", "On it.", [note("Ferns")]);
     await onCall("Note the cat", "Will do.", [note("Cat")]);
@@ -145,6 +200,8 @@ describe("helpers", () => {
         ["Cat", "helper"],
       ]),
     );
+
+    expect(isAtRest()).toBe(false);
 
     const cat = helpers().find(({ name }) => name === "Cat")!.id;
     const asked = await typed("How is it going?", "Well.", [
@@ -159,6 +216,7 @@ describe("helpers", () => {
 
     release();
     await until(() => helpers().every(({ status }) => status === "completed"));
+    await until(() => isAtRest(), "nothing to be left");
     // Each thread learns of both once. Only writing turns can repeat an open report.
     for (const ask of [typed, onCall])
       for (const words of ["Is it done?", "Really?"]) {
