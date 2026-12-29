@@ -3391,7 +3391,7 @@ describe("operator runtime", () => {
     },
   );
 
-  test("a new chat offers Computer Use only when its saved model can run it", async () => {
+  test("a new chat offers Computer Use whichever model it is saved with", async () => {
     let model = {
       instanceId: "fireworks",
       model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
@@ -3419,17 +3419,22 @@ describe("operator runtime", () => {
       };
       expect(await offered("voice-1")).toBe(true);
       model = { ...model, instanceId: "openai-codex", model: "gpt-6.1-terra" };
-      expect(await offered("voice-2")).toBe(false);
+      expect(await offered("voice-2")).toBe(true);
     } finally {
       await runtime.close();
     }
   });
 
-  test("a packaged Mac without the native route never passes a window to the legacy model", async () => {
+  test.each([
+    ["on this computer never passes", { kind: "admin", ownedDesktop: true }],
+    ["on another computer passes", { kind: "admin" }],
+  ] as const)("an app %s a window to the legacy model", async (_, principal) => {
+    const isHere = "ownedDesktop" in principal;
     const delivered: { summary: string; failed?: boolean }[] = [];
     let inspections = 0;
     const snapshots = new SnapshotStore({ maxPerSession: 1 });
     const runtime = await createT3OperatorRuntime({
+      authenticate: () => principal,
       operators: managerFor(new FakeOperator()),
       openAiRealtime: Object.assign(new FakeOpenAiRealtime(), {
         deliverVisualAnswer({ summary, failed }: { summary: string; failed?: boolean }) {
@@ -3483,8 +3488,14 @@ describe("operator runtime", () => {
         question: "What's in this window?",
       };
       await runtime.handleVisualQuestion({ ...question, trigger: "armed", snapshotId });
+      if (!isHere) {
+        expect(inspections).toBe(1);
+        expect(delivered).toEqual([{ summary: "Not the foreground model", failed: undefined }]);
+        inbox.socket.close();
+        return;
+      }
       expect(inspections).toBe(0);
-      const refusal = { summary: expect.stringContaining("Fireworks Brain"), failed: true };
+      const refusal = { summary: expect.stringContaining("I need Sky CUA"), failed: true };
       expect(delivered).toEqual([refusal]);
       await runtime.handleVisualQuestion({ ...question, trigger: "voice", turnId: "visual-2" });
       expect(delivered[1]).toEqual(refusal);

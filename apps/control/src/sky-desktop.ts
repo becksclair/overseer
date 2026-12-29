@@ -1,12 +1,10 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { z } from "zod";
 import { isOverseerApp } from "./desktop-preview.ts";
-import { resolveSkyCuaSocketPath, skyCuaClientEnv } from "./sky-cua-client.ts";
+import { resolveSkyCuaSocketPath, skyCuaClient, skyCuaClientEnv } from "./sky-cua-client.ts";
 import {
   skyNative,
   SkyRefusal,
@@ -420,11 +418,11 @@ const unfocusedInput =
  */
 export function createSkyDesktop(
   env: NodeJS.ProcessEnv,
-  home = env.HOME ?? homedir(),
+  ownHome = env.HOME ?? homedir(),
 ): SkyDesktop | undefined {
-  const client = join(home, ".local/bin/sky-cua-client");
+  const { path: client, home, isInstalled } = skyCuaClient(env, ownHome);
+  if (!isInstalled) return;
   const socket = resolveSkyCuaSocketPath(env, home);
-  if (!existsSync(client)) return;
   return skyDesktop(
     skyNative(socket, async (signal) => {
       // The installed client starts the signed service. No permission prompt and no setup.

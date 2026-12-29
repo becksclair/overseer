@@ -2,7 +2,10 @@
   "name": "@overseer/protocol",
   "private": true,
   "type": "module",
-  "exports": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./desktop-instance": "./src/desktop-instance.ts"
+  },
   "scripts": {
     "build": "../../node_modules/.bin/tsc -b",
     "typecheck": "../../node_modules/.bin/tsc -b"

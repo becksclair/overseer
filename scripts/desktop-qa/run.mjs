@@ -325,7 +325,7 @@ async function proveWindowSelection() {
       height: 720,
       webPreferences: {
         preload: root + "/dist/preload.cjs",
-        additionalArguments: ["--overseer-local-commands"],
+        additionalArguments: ["--overseer-local-commands", "--overseer-local-desktop"],
         sandbox: true,
         contextIsolation: true,
         nodeIntegration: false,

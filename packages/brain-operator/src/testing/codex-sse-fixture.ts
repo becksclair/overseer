@@ -71,6 +71,7 @@ export function startCodexSseFixture() {
   let reported: Item | undefined;
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
   let toolAnswer: string | undefined;
+  let nextStep: (() => string | { name: string; args: string }[]) | undefined;
   const toolCalls = new Map<string, { name: string; args: string }[]>();
   let nextCall: { name: string; args: string } | undefined;
   const started: Array<() => void> = [];
@@ -173,17 +174,22 @@ export function startCodexSseFixture() {
         ? [next]
         : (toolCalls.get(lastUserText) ?? (call ? [{ name: call[1]!, args: call[2]! }] : []));
       // "(no reply)" ends the response without any output text.
+      const step = nextStep?.();
       const events =
-        last?.type === "function_call_output"
-          ? script(id, toolAnswer ?? `Echo: ${outputText(last)}`)
-          : calls.length && last?.role === "user"
-            ? callScript(id, calls)
-            : script(
-                id,
-                answerWith?.(lastUserText) ??
-                  (lastUserText === "(no reply)" ? "" : `Echo: ${lastUserText}`),
-                signed,
-              );
+        step !== undefined
+          ? typeof step === "string"
+            ? script(id, step)
+            : callScript(id, step)
+          : last?.type === "function_call_output"
+            ? script(id, toolAnswer ?? `Echo: ${outputText(last)}`)
+            : calls.length && last?.role === "user"
+              ? callScript(id, calls)
+              : script(
+                  id,
+                  answerWith?.(lastUserText) ??
+                    (lastUserText === "(no reply)" ? "" : `Echo: ${lastUserText}`),
+                  signed,
+                );
       const pausing = pause.next();
       const end = events.findLastIndex((event) => event.type === "response.output_item.done");
       const hold = held === lastUserText;
@@ -256,6 +262,10 @@ export function startCodexSseFixture() {
     /** Answers a request that carries a tool's output with this text instead of the output. */
     answerTools(text: string) {
       toolAnswer = text;
+    },
+    /** Answers every request with what `step` returns, whatever the request asked. */
+    script(step: () => string | { name: string; args: string }[]) {
+      nextStep = step;
     },
     /** Answers the next user turn with this call, whatever its words, as on a call she hands over. */
     callNext(name: string, args: Record<string, unknown> = {}) {

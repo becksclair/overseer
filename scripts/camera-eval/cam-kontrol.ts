@@ -172,6 +172,11 @@ async function exercise({ page, report, database }: PartnerScene) {
   }
 }
 
+function assertComplete({ cameraStopped, error }: { cameraStopped?: unknown; error?: unknown }) {
+  if (!cameraStopped || error)
+    throw Error(`Incomplete camera trial${error ? `: ${String(error)}` : ""}`);
+}
+
 async function writeJson(path: string, value: unknown) {
   await Bun.write(path, `${JSON.stringify(value, null, 2)}\n`);
 }
@@ -189,7 +194,10 @@ if (import.meta.main) {
     // Settle an earlier trial from its saved report and a filled assessment.json, placing no call.
     const report = (await Bun.file(join(values.rescore, "report.json")).json()) as {
       cameraTrial?: CameraTrial;
+      cameraStopped?: boolean;
+      error?: unknown;
     };
+    assertComplete(report);
     if (!report.cameraTrial) throw Error("No camera trial in " + values.rescore);
     const assessmentFile = Bun.file(join(values.rescore, "assessment.json"));
     const assessment = (await assessmentFile.exists()) ? await assessmentFile.json() : undefined;
@@ -224,7 +232,7 @@ if (import.meta.main) {
     { isolatedHome: true },
   );
   console.log(evidence, report.cameraUsage, report.cameraTrial, report.cameraStopped);
-  if (!report.cameraStopped || report.error) throw Error("Incomplete camera trial");
+  assertComplete(report);
   const score = scoreCameraTrial(report.cameraTrial as CameraTrial);
   // Someone independent fills a copy in as assessment.json; --rescore <evidence> settles it.
   await writeJson(join(evidence, "assessment-form.json"), score.form);

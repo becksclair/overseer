@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { scoreFarewell } from "./voice-farewell-eval.ts";
 
 type Scenario = Parameters<typeof scoreFarewell>[0];
@@ -24,20 +27,23 @@ const INDEPENDENT = {
 };
 
 /** Fills the scorer's own form as an independent assessor would; every answer is "yes" unless given. */
-function settle(scenario: Scenario, events: Events, answers: Record<string, Answer> = {}) {
-  const blank = scoreFarewell(scenario, events);
-  if (!blank.form) return blank;
-  return scoreFarewell(scenario, events, {
-    ...blank.form,
-    assessor: INDEPENDENT,
-    answers: Object.fromEntries(
-      blank.form.questions.map(({ id }) => [
-        id,
-        { verdict: answers[id] ?? "yes", note: "Lines 1-4 show it." },
-      ]),
-    ),
-  });
+function fill(scenario: Scenario, events: Events, answers: Record<string, Answer> = {}) {
+  const { form } = scoreFarewell(scenario, events);
+  return (
+    form && {
+      ...form,
+      assessor: INDEPENDENT,
+      answers: Object.fromEntries(
+        form.questions.map(({ id }) => [
+          id,
+          { verdict: answers[id] ?? "yes", note: "Lines 1-4 show it." },
+        ]),
+      ),
+    }
+  );
 }
+const settle = (scenario: Scenario, events: Events, answers: Record<string, Answer> = {}) =>
+  scoreFarewell(scenario, events, fill(scenario, events, answers));
 const status = (scenario: Scenario, events: Events, answers: Record<string, Answer> = {}) =>
   settle(scenario, events, answers).status;
 
@@ -214,4 +220,30 @@ test("late bye transcripts can arrive during the clarification", () => {
       output(49000, "Sunlight and raindrops."),
     ]),
   ).toBe("pass");
+});
+
+test.each([
+  [undefined, 0, "PASS correction"],
+  ["a refused line", 1, "FAIL correction a refused line"],
+])("a saved call that failed with %p is scored for that", async (error, exit, said) => {
+  const folder = await mkdtemp(join(tmpdir(), "farewell-"));
+  try {
+    const events = [
+      input(3000, "Night."),
+      output(4000, "You heading off?"),
+      input(9000, "No, I said nine. What is nine plus two?"),
+      output(11000, "Eleven."),
+    ];
+    const save = (name: string, value: unknown) =>
+      Bun.write(join(folder, "correction", name), JSON.stringify(value));
+    await save("events.json", events);
+    await save("assessment.json", fill("correction", events));
+    await save("call.json", { error });
+    const script = join(import.meta.dir, "voice-farewell-eval.ts");
+    const run = Bun.spawnSync([process.execPath, script, "--rescore", folder]);
+    expect(`${run.stdout}${run.stderr}`).toContain(said);
+    expect(run.exitCode).toBe(exit);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
 });

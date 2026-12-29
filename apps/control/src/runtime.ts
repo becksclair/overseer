@@ -56,6 +56,7 @@ import { controlPrompts } from "./prompts/index.ts";
 import { DesktopAccess, type DesktopAhead, type DesktopRun } from "./desktop-access.ts";
 import { openingReads, readAhead, type EarlyReads } from "./desktop-ahead.ts";
 import { bindDesktop } from "./desktop-binding.ts";
+import { fittedDesktop } from "./desktop-fit.ts";
 import type { DesktopFiles } from "./desktop-files.ts";
 import {
   SEND_INPUT_TOOL_NAME,
@@ -134,6 +135,7 @@ import {
   withoutParts,
   writtenAt,
 } from "./still-unheard.ts";
+import { isSlowerThan } from "./time-limit.ts";
 import { judgeToldAnswers } from "./told-answers.ts";
 import {
   buildDeterministicCallEpisode,
@@ -358,12 +360,7 @@ import {
   type ThreadOf,
 } from "./operator-lanes.ts";
 import { brainThreadId, parseThreadId } from "./brain-transcript-store.ts";
-import {
-  ANTHROPIC_PROVIDER,
-  BRAIN_FAILURES,
-  isForegroundSelection,
-  LATER_WORDS_MARK,
-} from "@overseer/brain-operator";
+import { ANTHROPIC_PROVIDER, BRAIN_FAILURES, LATER_WORDS_MARK } from "@overseer/brain-operator";
 import { isBrainFailure, spokenFailureReason } from "./brain-failure.ts";
 import { selectWindow, skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
@@ -1893,17 +1890,6 @@ function noteGiven(task: ActiveTask, ...sources: Sources[]) {
   task.givenSources = joinSources([task.givenSources ?? [], ...sources.map(withoutOwn)]);
 }
 
-/** Whether this takes longer. It goes on in any case. */
-async function isSlowerThan(done: Promise<void>, ms: number): Promise<boolean> {
-  const { promise: late, resolve } = Promise.withResolvers<true>();
-  const timer = setTimeout(resolve, ms, true);
-  try {
-    return (await Promise.race([done, late])) === true;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 /** What a request starts with. `background` reaches only the operator, never the task. */
 type DispatchStart = {
   background?: LabelledText;
@@ -2009,7 +1995,7 @@ const desktopLookups = {
   drive: { name: googleDriveReadToolName, error: "Drive lookup is unavailable." },
   window: {
     name: skyCuaObserveToolName,
-    error: "Window observation requires Fireworks Brain and a fresh selection.",
+    error: "Window observation requires a Brain session and a fresh selection.",
   },
 };
 
@@ -2023,9 +2009,6 @@ function desktopLookup(
   if (contactNamePrefix !== undefined) return { kind: "contact", prefix: contactNamePrefix };
 }
 
-function allowsWindowObservation(target: OperatorTarget) {
-  return driverOf(target) === "brain" && isForegroundSelection(target.model);
-}
 const SHARED_ID = "The command ID is shared with earlier operator work";
 const REPORT_COMMAND_PREFIX = "coordinator-report:";
 /** The suffixes of the IDs the runtime derives from a task's: its send-backs and their aborts. */
@@ -8174,7 +8157,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         operator &&
         lookup &&
         isVisualTask(claimed) &&
-        !allowsWindowObservation(operator.target)
+        driverOf(operator.target) !== "brain"
       )
         result = {
           kind: "rejected",
@@ -9537,15 +9520,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const unboundBrainModel = (sessionId: string) =>
     options.businessCalls?.model(sessionId) ??
     options.operators.brainSelection?.(askedModel(sessionId));
+  /** The desktop for this chat, in pictures that its model sees whole. */
+  const openDesktop = (sessionId: string) => {
+    const native = options.desktop?.open();
+    const binding = ledger.operatorBinding(sessionId);
+    const model = binding ? targetFromBinding(binding).model : unboundBrainModel(sessionId);
+    return native && fittedDesktop(native, model);
+  };
   const desktopAccess = options.desktop
     ? new DesktopAccess({
         preview: options.desktop.preview,
         available(sessionId) {
           if (closing || !options.desktop?.installed()) return false;
           const binding = ledger.operatorBinding(sessionId);
-          if (binding) return allowsWindowObservation(targetFromBinding(binding));
-          const model = unboundBrainModel(sessionId);
-          return !model || isForegroundSelection(model);
+          return !binding || driverOf(targetFromBinding(binding)) === "brain";
         },
         invalidate(sessionId) {
           options.openAiRealtime?.clearVisualSnapshot?.({
@@ -9659,7 +9647,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (waitForDesktopStop) return;
     const ahead = desktopAccess?.ahead(owner, turn.turnId);
     if (!ahead) return;
-    const native = desktop.open();
+    const native = openDesktop(turn.voiceSessionId);
     if (!native) return ahead.stop();
     const { signal, current } = ahead;
     desktopTelemetry({ kind: "ahead", status: "start" });
@@ -9865,7 +9853,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             kind: "desktop",
             bind: (admitted, current, authorize) => {
               const early = prepared?.early;
-              const native = prepared?.native ?? options.desktop?.open();
+              const native = prepared?.native ?? openDesktop(sessionId);
               prepared = undefined;
               if (!native) return;
               return bindDesktop(native, run, {
@@ -19379,7 +19367,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           if (answer) deliver(answer.text);
           return;
         }
-        if (voice.owner === "desktop" && options.desktop) {
+        if (
+          voice.owner === "desktop" &&
+          options.desktop &&
+          service.isAppHere(question.voiceSessionId)
+        ) {
           // A scoped question would already have gone to spokenDesktopRequest. Missing
           // scope is not permission to capture a selection or send a stored snapshot.
           fail(visualCopy.visualDesktopRequired);

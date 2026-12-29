@@ -1,5 +1,5 @@
 /** A daemon that stops after any single commit of a run with two additions and a withdrawal. */
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { areNamed } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
@@ -187,49 +187,65 @@ function checkSources(
   }
 }
 
-test.each([
+/** The ledger after each commit of a run with two additions, a withdrawal and maybe a Cancel. */
+async function everyStop(cancels: boolean): Promise<Uint8Array[]> {
+  const sending = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const continued: (string | undefined)[] = [];
+  let commits: ReturnType<typeof everyCommit>;
+  const running = await runningTask({
+    beforeFirst: (ledger) => (commits = everyCommit(ledger.database)),
+    async sendAddition(text, context) {
+      continued.push(context?.continues);
+      if (text !== SECOND) return;
+      sending.resolve();
+      await held.promise;
+    },
+  });
+  const { ledger, fixture, owner } = running;
+  await running.add();
+  const adding = running.add(SECOND);
+  await sending.promise;
+  resetSource(ledger, "source");
+  await until(() => isWithdrawn(ledger));
+  // The first addition runs now. Its answer goes through, and the next one waits.
+  await until(() => fixture.requests.some(({ lastUserText }) => lastUserText === ADDITION));
+  fixture.resume();
+  fixture.pause();
+  held.resolve();
+  await adding;
+  await fixture.paused();
+  if (cancels) owner.send(cancel(owner.epoch, taskIdOf(ledger)));
+  fixture.resume();
+  await until(() => endings(ledger).length === 1 && !ledger.operatorSettling());
+  commits!.stop();
+  // Each addition goes on with the first request, so what that one read is still there.
+  const [first] = ledger.database
+    .query<{ command_id: string }, []>("SELECT command_id FROM task_dispatches")
+    .all();
+  expect(continued).toEqual([first!.command_id, first!.command_id]);
+  await running.close();
+  return commits!.copies;
+}
+
+/** Hundreds of daemons start here. In parts, a machine under load has a time limit for each. */
+const PARTS = [1, 2, 3, 4, 5];
+
+describe.each([
   ["nothing more", false],
   ["a Cancel", true],
-] as const)(
-  "a stop after any commit of a run with two additions, a withdrawal and %s, and another after any commit of the recovery",
-  async (_name, cancels) => {
-    const sending = Promise.withResolvers<void>();
-    const held = Promise.withResolvers<void>();
-    const continued: (string | undefined)[] = [];
-    let commits: ReturnType<typeof everyCommit>;
-    const running = await runningTask({
-      beforeFirst: (ledger) => (commits = everyCommit(ledger.database)),
-      async sendAddition(text, context) {
-        continued.push(context?.continues);
-        if (text !== SECOND) return;
-        sending.resolve();
-        await held.promise;
-      },
-    });
-    const { ledger, fixture, owner } = running;
-    await running.add();
-    const adding = running.add(SECOND);
-    await sending.promise;
-    resetSource(ledger, "source");
-    await until(() => isWithdrawn(ledger));
-    // The first addition runs now. Its answer goes through, and the next one waits.
-    await until(() => fixture.requests.some(({ lastUserText }) => lastUserText === ADDITION));
-    fixture.resume();
-    fixture.pause();
-    held.resolve();
-    await adding;
-    await fixture.paused();
-    if (cancels) owner.send(cancel(owner.epoch, taskIdOf(ledger)));
-    fixture.resume();
-    await until(() => endings(ledger).length === 1 && !ledger.operatorSettling());
-    commits!.stop();
-    // Each addition goes on with the first request, so what that one read is still there.
-    const [first] = ledger.database
-      .query<{ command_id: string }, []>("SELECT command_id FROM task_dispatches")
-      .all();
-    expect(continued).toEqual([first!.command_id, first!.command_id]);
-    await running.close();
-    const later = await restartAll(commits!.copies, true);
-    await restartAll(later, false);
-  },
-);
+] as const)("a run with two additions, a withdrawal and %s", (_name, cancels) => {
+  let stops: Promise<Uint8Array[]> | undefined;
+
+  test.each(PARTS)(
+    `goes on after a stop at any commit, and another at any commit of the recovery (%i of ${PARTS.length})`,
+    async (part) => {
+      const copies = await (stops ??= everyStop(cancels));
+      const later = await restartAll(
+        copies.filter((_, index) => index % PARTS.length === part - 1),
+        true,
+      );
+      await restartAll(later, false);
+    },
+  );
+});
