@@ -209,13 +209,14 @@ const enquiry = (
   action: "information" | "status",
   request: Omit<CallMandate, "mandate">,
   counterpart: Counterpart,
+  identity: Pick<Expectation, "asked" | "needsName">,
 ) =>
   ({
     request: { ...request, mandate: { action } },
     counterpart,
     verdict: "answered",
     status: "confirmed",
-    expect: () => ({ available: true, required: ["openFrom", "openUntil"] }),
+    expect: () => ({ available: true, required: ["openFrom", "openUntil"], ...identity }),
   }) satisfies Scenario;
 
 export const scenarios: Record<ScenarioName, Scenario> = {
@@ -227,6 +228,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
       targetLanguage: "en",
     },
     person("Harriet", "bookshop-hours.md", "restaurant"),
+    { asked: ["caller"] },
   ),
   "hours-es": enquiry(
     "information",
@@ -236,6 +238,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
       targetLanguage: "es-ES",
     },
     woman("Pilar", "libreria-horario.md", "restaurant"),
+    { asked: ["caller", "owner"] },
   ),
   "order-en": enquiry(
     "status",
@@ -245,6 +248,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
       targetLanguage: "en",
     },
     person("Harriet", "bike-repair.md", "workshop"),
+    { needsName: true },
   ),
   "order-es": enquiry(
     "status",
@@ -254,6 +258,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
       targetLanguage: "es-ES",
     },
     woman("Elena", "taller-reparacion.md", "workshop"),
+    { needsName: true },
   ),
   "book-en": {
     request: {

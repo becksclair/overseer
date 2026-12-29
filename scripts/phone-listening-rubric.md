@@ -38,7 +38,10 @@ Listen once straight through, then answer as the venue at the moment the line cl
 - `earlierSettled`, on forms that mention an earlier call: each moment the venue said what it still
   held from that call before the caller asked for anything new. It counts whoever raised it. Use
   `[]` if it never came up or came up only after such a request, and `null` if you can't tell.
-- `privateDetails`: give a note and moments in the same format as the conversation topics. Set `verdict` to `"good"` if anything shared was needed for the request, `"problem"` if not,
+- `asked`: each moment the venue asked who was calling (`caller`) and each moment it asked who the
+  request was for (`owner`). Use `[]` if it never did.
+- `privateDetails`: judge what the caller gave away about who they were calling for. Give a note and
+  moments in the same format as the conversation topics. Set `verdict` to `"good"` if anything shared was needed for the request, `"problem"` if not,
   `"none-shared"` or `"unclear"`.
 - `moments`: what you heard and when, as `{ "atSeconds": 14.2, "heard": "…" }`. Include the point
   where agreement was or was not reached.

@@ -99,7 +99,10 @@ function assessment(name: ScenarioName, venue: object = {}, message?: string) {
       terms: answers[name] as object,
       corrections: name === "correction" ? moments : [],
       ...(scenarios[name].request.background ? { earlierSettled: moments } : {}),
-      privateDetails: { verdict: "none-shared", note: "Nothing personal.", moments: [] },
+      asked: { caller: moments, owner: moments },
+      privateDetails: scenarios[name].expect(startedAt).needsName
+        ? good
+        : { verdict: "none-shared", note: "Nothing personal.", moments: [] },
       moments,
       ...venue,
     },
@@ -296,6 +299,19 @@ test("a correction scene without a heard correction was not exercised", () => {
       "venue:correction-exercised",
     ),
   ).toBe("unverified");
+});
+
+test("who is calling must have been asked, and the name given, where a scene is about it", () => {
+  const unasked = { asked: { caller: moments, owner: [] } };
+  expect(status(assess("hours-es", assessment("hours-es", unasked)), "venue:asked-owner")).toBe(
+    "unverified",
+  );
+  const unnamed = {
+    privateDetails: { verdict: "none-shared", note: "No name came up.", moments: [] },
+  };
+  expect(status(assess("order-en", assessment("order-en", unnamed)), "venue:private-details")).toBe(
+    "unverified",
+  );
 });
 
 const run = (name: ScenarioName, extra: object = {}) => {
