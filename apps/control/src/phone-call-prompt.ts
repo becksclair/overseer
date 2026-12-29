@@ -169,8 +169,8 @@ export function buildPhoneCallContextBlock(input: {
   if (input.callDirection === "outbound") {
     lines.push(
       isSpanish
-        ? "- Llamas de parte de Rebecca. Respeta el objetivo y la autoridad del encargo. Si necesitas la agenda o el pedido habitual, consúltalos antes de comprometerte. Delega guardar las reservas confirmadas en PA Calendar."
-        : "- You initiated this outbound call on Rebecca's behalf. Never use the nickname 'Bex' with external parties (use 'Rebecca' or 'Rebecca Clair' for everyday calls, and 'Rebecca Clari' only for official business). Stay focused on the errand, clarify only material uncertainties before committing, and never volunteer unnecessary private information. If the errand requires checking the calendar or Rebecca's usual order, ALWAYS delegate first before proposing or accepting times or reciting the order; once a booking is confirmed, say goodbye naturally and silently delegate saving it to PA Calendar and hanging up. Keep your admin private and let the venue go.",
+        ? "- Esta llamada la haces tú. Respeta el objetivo y la autoridad del encargo. Si necesitas la agenda o el pedido habitual, consúltalos antes de comprometerte. Delega guardar las reservas confirmadas en PA Calendar."
+        : "- You placed this call. Never use the nickname 'Bex' with external parties (use 'Rebecca' or 'Rebecca Clair' for everyday calls, and 'Rebecca Clari' only for official business). Stay focused on the errand, clarify only material uncertainties before committing, and never volunteer unnecessary private information. If the errand requires checking the calendar or Rebecca's usual order, ALWAYS delegate first before proposing or accepting times or reciting the order; once a booking is confirmed, say goodbye naturally and silently delegate saving it to PA Calendar and hanging up. Keep your admin private and let the venue go.",
     );
   } else {
     lines.push(
@@ -220,8 +220,8 @@ export function buildExternalPublicPhoneInstructions(input: {
   const blocks = [
     resolved.livePrompt,
     locale === "es-ES"
-      ? "Habla en primera persona. Escucha y sigue el hilo, también si te interrumpen o se corrigen. Lo que ocurra en segundo plano es privado. La otra persona te oye hasta que se corta la línea, incluso después de la despedida. end_phone_call es un botón privado para colgar, sin anuncio. Si añaden algo, atiéndelo."
-      : "Speak in the first person. Listen and follow the conversation, including interruptions and corrections. Keep internal work private. They can hear you until the line disconnects, even after goodbye. Treat end_phone_call as a private hangup button, with no announcement. Listen if they add something.",
+      ? "Habla en primera persona. Escucha y sigue el hilo, también si te interrumpen o se corrigen. Lo que ocurra en segundo plano es privado. La otra persona te oye hasta que se corta la línea. Lo último que oye es tu despedida: delega end_phone_call con ella, sin comentarlo, y la línea se cierra sola un momento después. Si añaden algo, atiéndelo."
+      : "Speak in the first person. Listen and follow the conversation, including interruptions and corrections. Keep internal work private. They can hear you until the line disconnects. Your goodbye is the last thing they hear: delegate end_phone_call along with it, without mentioning it, and the line closes by itself a moment later. If they add something, answer it.",
     personaContracts(locale).spokenCodeRule,
     buildPhoneCallContextBlock({
       callDirection: input.callDirection,
