@@ -53,6 +53,7 @@ import {
   type PhoneAccess,
   type PhoneInboxItem,
   type PhoneInboxSnapshot,
+  type PhonePhotosAccess,
   type ProblemReportRequest,
   type SettingsCapabilities,
   type VoiceProvider,
@@ -249,6 +250,12 @@ type NativeBridge = {
     offer?: boolean;
     settings?: boolean;
   }): Promise<PhoneMessagesPreferences>;
+  phoneFiles(options: {
+    photos?: boolean;
+    files?: boolean;
+    offer?: boolean;
+    settings?: boolean;
+  }): Promise<{ photos: PhonePhotosAccess; files: PhoneAccess }>;
   callMotion(options: {
     enabled?: boolean;
     offer?: boolean;
@@ -3316,6 +3323,46 @@ messagesPermission.addEventListener("click", () => {
   void configureMessages({ settings: true }).catch(showError);
 });
 
+const fileSwitches = {
+  photos: $<HTMLInputElement>("#phone-photos-enabled"),
+  files: $<HTMLInputElement>("#phone-files-enabled"),
+};
+const filesPermission = $<HTMLButtonElement>("#phone-files-permission");
+async function configureFiles(options: Parameters<typeof Native.phoneFiles>[0] = {}) {
+  if (isIPad) return;
+  const { photos, files } = await Native.phoneFiles(options);
+  // The owner's choice, which stands until Android allows it too.
+  fileSwitches.photos.checked = photos !== "off";
+  fileSwitches.files.checked = files !== "off";
+  const waiting = [
+    photos === "notAllowed" ? "photos and videos" : [],
+    // They picked a few, and the rest is as good as not there.
+    photos === "selected" && files === "notAllowed" ? "all photos" : [],
+    files === "notAllowed" ? "all files" : [],
+  ].flat();
+  filesPermission.textContent = waiting.length
+    ? `Android still has to allow ${waiting.join(" and ")}`
+    : photos === "selected"
+      ? "Android shows only the photos you picked · Allow all"
+      : "Android permissions for photos and files";
+}
+for (const [kind, input] of Object.entries(fileSwitches))
+  input.addEventListener("change", () => {
+    const enabled = input.checked;
+    input.disabled = true;
+    void configureFiles({ [kind]: enabled })
+      .catch((error) => {
+        input.checked = !enabled;
+        showError(error);
+      })
+      .finally(() => {
+        input.disabled = false;
+      });
+  });
+filesPermission.addEventListener("click", () => {
+  void configureFiles({ settings: true }).catch(showError);
+});
+
 const callMotionEnabled = $<HTMLInputElement>("#call-motion-enabled");
 const motionPermission = $<HTMLButtonElement>("#motion-permission");
 function renderCallMotion(value: CallMotionPreferences) {
@@ -3584,6 +3631,7 @@ async function displayApp(status: EnrollmentStatus | { pending: true }, paired =
   if (enrolled) {
     void configureCalendar().catch(showError);
     void configureMessages().catch(showError);
+    void configureFiles().catch(showError);
   }
   if (isIPad) {
     appReady = true;
@@ -3631,6 +3679,7 @@ async function displayApp(status: EnrollmentStatus | { pending: true }, paired =
     offerNotifications: async () => {
       await callAudio.offerNotifications();
       await configureMessages({ offer: true }).catch(showError);
+      await configureFiles({ offer: true }).catch(showError);
     },
     startAssistantVoice: assistantStarter(),
     discardCapture: discardScreen,
@@ -4174,6 +4223,7 @@ void Native.addListener("foregroundReady", (event) => {
   if (enrolled) {
     void configureCalendar().catch(showError);
     void configureMessages().catch(showError);
+    void configureFiles().catch(showError);
   }
   if (enrolled || !isIPad) void Native.callLocation({}).then(renderCallLocation).catch(showError);
   if (!isIPad) void Native.callMotion?.({}).then(renderCallMotion).catch(showError);

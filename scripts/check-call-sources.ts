@@ -10,9 +10,10 @@
  * where held back requests were to go, and those can name an address or a file.
  *
  * Nothing is written to the installation. Its ledger is only read, for the enabled plugins and the
- * last calendar and location of the phone, and for which phones share texts and contacts. Where no
- * daemon runs, that leaves the files of an empty log beside it. Its memory gets nothing to save. `reads-only-preload.ts`
- * lets only known reads out. A sign-in is copied without what renews it, because a renewal here
+ * last calendar and location of the phone, and for which phones share texts, contacts and files. Where
+ * no daemon runs, that leaves the files of an empty log beside it. No phone is woken, so its files are
+ * listed as not asked. Its memory gets nothing to save. `reads-only-preload.ts` lets only known reads
+ * out. A sign-in is copied without what renews it, because a renewal here
  * could end the one of the running daemon. If one has run out, use the app there once and try again.
  * A local app server runs as it does there, and what it does by itself is not watched.
  */
@@ -187,10 +188,11 @@ async function copyInto(
     // It cannot be asked for a new one from here.
     to.query("INSERT INTO phone_readings VALUES (?, ?, 1, ?, 0)").run(id, kind, reading);
   }
-  // Whether a phone shares its texts and contacts is enough here. None of them is copied.
+  // Whether a phone shares its texts, contacts and files is enough here. None of them is copied.
   for (const [table, columns] of [
     ["phone_text_access", "device_id, revision, state, codes_held_back, since"],
     ["phone_contacts", "device_id, revision, state, version, read_at"],
+    ["phone_file_access", "device_id, revision, photos, files"],
   ] as const) {
     // An installation from before these were read does not have the table.
     if (!from.query("SELECT 1 FROM sqlite_schema WHERE name = ?").get(table)) continue;

@@ -801,9 +801,12 @@ export const androidEnrollmentExchangeSchema = z
   })
   .strict();
 
-/** Whether a phone lets the assistant read its texts or contacts, and if not, whose choice that is. */
+/** Whether a phone lets the assistant read its texts, contacts or files, and if not, whose choice that is. */
 export const phoneAccessSchema = z.enum(["on", "off", "notAllowed"]);
 export type PhoneAccess = z.infer<typeof phoneAccessSchema>;
+/** Android can also show an app only the photos and videos that the owner picks. */
+export const phonePhotosAccessSchema = z.enum([...phoneAccessSchema.options, "selected"]);
+export type PhonePhotosAccess = z.infer<typeof phonePhotosAccessSchema>;
 
 export const enrolledAndroidDeviceSchema = z
   .object({
@@ -815,6 +818,8 @@ export const enrolledAndroidDeviceSchema = z
     /** Only for a reader that asks for them. Absent when the phone never said. */
     texts: phoneAccessSchema.optional(),
     contacts: phoneAccessSchema.optional(),
+    photos: phonePhotosAccessSchema.optional(),
+    files: phoneAccessSchema.optional(),
   })
   .strict();
 

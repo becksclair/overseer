@@ -1181,6 +1181,7 @@ describe("the list lasts", () => {
 
   /** Takes away what each version brought, back to that version. */
   const back = {
+    100: "DROP TABLE phone_file_access; PRAGMA user_version = 100;",
     99: `DROP TABLE request_events; DROP TABLE requests; DROP INDEX task_dispatches_task;
       DROP INDEX reminder_request_tombstones_routine;
       ALTER TABLE brain_worker_runs DROP COLUMN earlier; PRAGMA user_version = 99;`,
@@ -1201,9 +1202,13 @@ describe("the list lasts", () => {
         database.query("SELECT 1 FROM sqlite_schema WHERE name = ?").get(table) !== null;
       const [entries, whole] = [listed(before), formOf(before.ledger)];
       expect(whole.version).toEqual({ user_version: SCHEMA_VERSION });
-      database.exec(back[99]);
+      database.exec(back[100] + back[99]);
       if (version === 98) database.exec(back[98]);
-      expect(["requests", "phone_texts"].map(isHere)).toEqual([false, version === 99]);
+      expect(["phone_file_access", "requests", "phone_texts"].map(isHere)).toEqual([
+        false,
+        false,
+        version === 99,
+      ]);
       before.ledger.close();
 
       const reopened = () => {
