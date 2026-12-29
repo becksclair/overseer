@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fakeCodexCredentials } from "@overseer/brain-operator/testing";
+import { loginFolder, readDesktopInstance } from "@overseer/protocol/desktop-instance";
 import { Ledger } from "./ledger.ts";
 import { arrival, freePort, until } from "@overseer/test-support";
 
@@ -60,6 +61,7 @@ async function serveDaemon(environment: Record<string, string>) {
     env: {
       ...inherited,
       HOME: directory,
+      XDG_RUNTIME_DIR: directory,
       OPENAI_API_KEY: "local-test-key",
       OVERSEER_PROJECT_DIR: directory,
       OVERSEER_PORT: String(port),
@@ -362,6 +364,42 @@ describe("overseerd route validation", () => {
       expect(await operatorStatus(fixture.port)).toBe("available");
       accepted.kill("SIGTERM");
       expect(await accepted.exited).toBe(0);
+    } finally {
+      await fixture.close();
+    }
+  });
+});
+
+describe("the desktop of a daemon", () => {
+  test.skipIf(!["darwin", "linux"].includes(process.platform)).each([
+    ["that no app started", false, undefined],
+    ["that a service started with an instance", true, "given-by-the-service"],
+  ])("%s is offered to an app on the same computer", async (_, desktopOwned, given) => {
+    const fixture = daemonFixture();
+    try {
+      const login = { XDG_RUNTIME_DIR: fixture.home };
+      const folder = loginFolder(process.platform, login);
+      fixture.spawn(desktopOwned, {
+        ...login,
+        ...(given && { OVERSEER_DESKTOP_INSTANCE: given }),
+      });
+      const instance = await until(
+        () => readDesktopInstance("local-control-token", folder),
+        "the daemon to offer its desktop",
+      );
+      if (given) expect(instance).toBe(given);
+      expect(readDesktopInstance("another-token", folder)).toBeUndefined();
+      // Only an app on the computer of the daemon may do this.
+      const reportChange = async (headers: Record<string, string>) =>
+        (
+          await fetch(`http://127.0.0.1:${fixture.port}/v1/camera/owner-profile/changed`, {
+            method: "POST",
+            headers: { Authorization: "Bearer local-control-token", ...headers },
+          })
+        ).status;
+      expect(await reportChange({ "X-Overseer-Desktop-Instance": instance })).toBe(200);
+      expect(await reportChange({ "X-Overseer-Desktop-Instance": "a-guess" })).toBe(403);
+      expect(await reportChange({})).toBe(403);
     } finally {
       await fixture.close();
     }

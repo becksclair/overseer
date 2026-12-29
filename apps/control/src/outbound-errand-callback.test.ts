@@ -2240,7 +2240,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
       const call = { phoneSessionId: "civetta-back", callerNumber };
       const context = orch.matchInboundCallbackContext(call);
       if (callerNumber === italianPhone)
-        expect(context?.promptHint).toContain("delega un appunto per lei");
+        expect(context?.promptHint).toContain("dopo la telefonata riceve un resoconto");
 
       const calendar = orch.wrapPhoneCalendarBinding(call.phoneSessionId, {
         tools: [],
@@ -2264,7 +2264,7 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
           { toolCallId: "match" },
         ),
       ).toMatchObject({
-        data: { matched: false, note: expect.stringContaining("follow-up for the owner") },
+        data: { matched: false, note: expect.stringContaining("The owner gets a report") },
       });
       expect(await orch.handleInboundCallEnded(call)).toBeUndefined();
       expect(orch.getErrand("civetta")).toEqual(waiting);

@@ -5,7 +5,7 @@ import type {
   OperatorResult,
 } from "@overseer/operator-contract";
 import type { ObservationRun } from "./computer-use.ts";
-import type { fireworksRoute } from "./fireworks.ts";
+import type { ComputerRoute } from "./computer-bridge.ts";
 
 /**
  * One step of a brain run for a host's private, local log. It can carry what the caller said, what
@@ -19,7 +19,6 @@ export type BrainDiagnostic = {
   commandId?: string;
 } & Record<string, unknown>;
 
-type Route = ReturnType<typeof fireworksRoute>;
 type Observe = (event: BrainDiagnostic) => void;
 
 /** Whether a provider event carries any of the answer, its reasoning or a tool call. */
@@ -156,7 +155,7 @@ export class BrainTap {
   }
 
   /** The same desktop route, with a request the provider refused and that was sent again. */
-  route(route: Route): Route {
+  route(route: ComputerRoute): ComputerRoute {
     return {
       ...route,
       models: this.models(route.models),

@@ -1,6 +1,7 @@
 import {
   createWatchTriage,
   type EntryJudges,
+  type HeardJudge,
   type JobJudge,
   OpenAiLiveGateway,
   type LiveGatewayOptions,
@@ -42,6 +43,7 @@ export async function conversation({
   onError,
   phoneLinePassphrase,
   judgeJob,
+  judgeHeard,
 }: {
   judgeScreen: NonNullable<LiveGatewayOptions["judgeScreen"]>;
   classify?: LiveGatewayOptions["classify"];
@@ -68,6 +70,8 @@ export async function conversation({
   phoneLinePassphrase?: PhoneLinePassphraseStore;
   /** Reads what they were told on a call that is over. */
   judgeJob?: JobJudge;
+  /** Reads on a call what she has told them. Without it nothing is followed there. */
+  judgeHeard?: HeardJudge;
 }) {
   const ledger = goesOn?.ledger ?? new Ledger(":memory:");
   const created = goesOn?.created ?? [];
@@ -93,6 +97,7 @@ export async function conversation({
     classify,
     judgeScreen,
     judgePromise: async () => false,
+    ...(judgeHeard && { judgeHeard }),
     onTurn: (turn) => runtime.recordVoiceTurn(turn),
     fetch: async (_url, init) => {
       created.push(String(init?.body));
@@ -186,6 +191,30 @@ export async function conversation({
     });
     if (!response.ok) throw new Error(await response.text());
   };
+  const postAsAdmin = async (path: string, body: object) => {
+    const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/${path}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) throw new Error(await response.text());
+  };
+  /** A script of the owner reports how a build ended. She is to say it, or only to know it. */
+  const reportBuild = async (
+    kind: string,
+    summary: string,
+    action: "nudge" | "silent" = "nudge",
+  ) => {
+    const source = "build";
+    await postAsAdmin("watch-rules", { name: "Builds", source, kinds: [kind], action });
+    await postAsAdmin("watch-events", {
+      source,
+      subjectId: "atlas",
+      kind,
+      title: "Atlas",
+      summary,
+    });
+  };
   const say = (role: "input" | "output", delta: string, start_ms: number, lasts = 50) =>
     receive(
       JSON.stringify({
@@ -257,6 +286,7 @@ export async function conversation({
     setStandby,
     call,
     reconnect,
+    reportBuild,
     say,
     watch,
     end,

@@ -1822,7 +1822,7 @@ function buildTranscriptChunkId(baseId: string, part: number, total: number): st
   return `${clippedBase || "evt"}${suffix}`;
 }
 
-function buildScrubbedTranscriptEntries(
+export function buildScrubbedTranscriptEntries(
   events: readonly EventEnvelope[],
   scrub: (text: string) => string,
   fallbackIso: string,
@@ -3266,7 +3266,7 @@ export class OutboundErrandOrchestrator {
           data: {
             matched: false,
             matchStatus: "insufficient_corroboration",
-            note: "This call back cannot be matched here. Without revealing any private context, find out who is calling and their full answer, and leave both as a follow-up for the owner. Agree to nothing.",
+            note: "This call back cannot be matched here. Without revealing any private context, find out who is calling and their full answer. The owner gets a report of the call after it ends. Agree to nothing.",
           },
         } as const;
         if (!pool.some((errand) => maySettle(errand, state.callerNumberNormalized)))

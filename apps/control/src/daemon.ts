@@ -1,6 +1,6 @@
 import { whatsappServer, startWhatsAppSubscriptions } from "./whatsapp-awareness.ts";
 import { WhatsAppAudioReader } from "./whatsapp-audio.ts";
-import { existsSync, readdirSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { parseEnv } from "node:util";
 import { homedir } from "node:os";
@@ -13,6 +13,7 @@ import {
   normalizeConnectorEventsOrigin,
   type VoiceLocale,
 } from "@overseer/protocol";
+import { publishDesktopInstance } from "@overseer/protocol/desktop-instance";
 import {
   type UsageObserver,
   createAnswerPicker,
@@ -56,7 +57,7 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { createBookingReader } from "./booking-reader.ts";
 import type { CallReader } from "./brain-reply.ts";
-import { createCallSummarizer } from "./call-summary.ts";
+import { createCallSummarizer, createIncomingCallReader } from "./call-summary.ts";
 import { BusinessCallModels } from "./business-calls.ts";
 import type { ModelAvailability } from "./worker-profiles.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
@@ -132,7 +133,7 @@ import { note, protectText } from "./diagnostic-note.ts";
 import { noteBrain, notedJudgeFetch, noteLive } from "./diagnostic-sources.ts";
 import { openDiagnostics } from "./diagnostics.ts";
 import { desktopWindowObservation } from "./mac-window-observation.ts";
-import { sweepSkyCuaObservations } from "./sky-cua-client.ts";
+import { skyCuaClient, sweepSkyCuaObservations } from "./sky-cua-client.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
 import { watchWrittenFiles } from "./written-files.ts";
 import { controlListener, phoneErrandVault, StartupError } from "./daemon-config.ts";
@@ -171,7 +172,6 @@ import {
   BRAIN_PROVIDER,
   brainCatalog,
   type BrainUsageEvent,
-  FOREGROUND_PROVIDER,
   OLLAMA_CLOUD_PROVIDER,
   ollamaCloudAmbientSettings,
   ollamaCloudCatalog,
@@ -577,11 +577,16 @@ async function startDaemon(
       voice?.broadcastCallCostUpdated(voiceSessionId, event.usageCall?.logicalCallId);
     }
   };
-  const localDesktop = macAppOwned && desktopInstance && listener.hostname === "127.0.0.1";
+  const appOwnsDaemon = macAppOwned && !!desktopInstance;
+  // Without an app that started it, one that connects from this computer learns this by itself.
+  const localDesktop =
+    process.platform === "darwin" || process.platform === "linux"
+      ? (desktopInstance ?? crypto.randomUUID())
+      : undefined;
   const diagnostics = openDiagnostics({
     ledgerPath,
     environment: process.env,
-    macApp: !!localDesktop,
+    macApp: appOwnsDaemon,
     version: projectPackage.version,
   });
   // Strictly RAM-only per-session rings backing Kate's Analysis Mode inspector tools.
@@ -1502,9 +1507,8 @@ async function startDaemon(
       console.error("Phone-call learning unavailable; continuing without lessons");
     }
   }
-  // Computer use checks its images on the Fireworks request, so no other provider runs it.
-  const computerUse = () =>
-    operators.brainChoices().some(({ provider }) => provider === FOREGROUND_PROVIDER);
+  // Computer use checks its images on each request, which only the Brain does.
+  const computerUse = () => operators.brainChoices().length > 0;
   const whatsappAudio = new WhatsAppAudioReader({
     ledger,
     call: (tool, args, signal) =>
@@ -1567,8 +1571,7 @@ async function startDaemon(
     // this configuration or an existing generation cannot use the foreground route.
     desktop: localDesktop
       ? {
-          installed: () =>
-            existsSync(join(homedir(), ".local/bin/sky-cua-client")) && computerUse(),
+          installed: () => skyCuaClient().isInstalled && computerUse(),
           open: () => createSkyDesktop(process.env),
           files: (run) => openFinderFiles(process.env, run),
           written: process.platform === "darwin" ? () => watchWrittenFiles() : undefined,
@@ -1628,6 +1631,7 @@ async function startDaemon(
     judgeCallEnd: createCallEndJudge(decisions),
     readBooking: createBookingReader(callReader),
     summarizeCall: createCallSummarizer(callReader),
+    readIncomingCall: createIncomingCallReader(callReader),
     phoneTimeZone: phoneCalendarStartup?.timeZone,
     judgeCallback: createErrandJudge(decisions),
     hindsight,
@@ -1940,7 +1944,7 @@ async function startDaemon(
       ? fcmPhoneInboxPush(process.env.OVERSEER_FCM_PROJECT_ID)
       : undefined,
     authenticate: (request): boolean | AuthPrincipal => {
-      const admin = controlAdmin(request, token, localDesktop ? desktopInstance : undefined);
+      const admin = controlAdmin(request, token, localDesktop);
       if (admin) return admin;
       const supplied = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
       const device = ledger.authenticateAndroidDevice(supplied);
@@ -2031,6 +2035,10 @@ async function startDaemon(
   }
 
   await publishControlToken();
+  if (localDesktop)
+    await publishDesktopInstance(localDesktop, token).catch((error) =>
+      console.error("Computer Use is not offered to an app here", errorMessage(error)),
+    );
   let closing = false;
   const vaultRoot = process.env.OVERSEER_OBSIDIAN_VAULT_ROOT;
   await Promise.all([

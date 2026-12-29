@@ -21,7 +21,7 @@ export type ComputerUseView = {
 };
 
 export type ComputerUseControllerOptions = {
-  supported: boolean;
+  supported: () => boolean;
   ensureControl: () => Promise<ComputerUseIdentity>;
   send: (message: ComputerUseControl) => Promise<{ sent: boolean; reason?: string }>;
   onRender: (view: ComputerUseView) => void;
@@ -133,7 +133,7 @@ export function createComputerUseController(options: ComputerUseControllerOption
   }
 
   function buildLabel(): string {
-    if (!supported) return "Computer Use: Unavailable";
+    if (!supported()) return "Computer Use: Unavailable";
     if (pendingTarget === true) return "Computer Use: Turning on";
     if (pendingTarget === false) return "Computer Use: Turning off";
     if (enabled) return "Computer Use: On";
@@ -142,11 +142,11 @@ export function createComputerUseController(options: ComputerUseControllerOption
   }
 
   function view(): ComputerUseView {
-    const pressed = supported && enabled;
-    const pending = supported && pendingTarget !== undefined;
+    const pressed = supported() && enabled;
+    const pending = supported() && pendingTarget !== undefined;
     // Turning off (or cancelling a pending enable) must stay accessible even if the session is
     // busy, unavailable, or deleting.
-    const disabled = !supported || (!pressed && !pending && (!available || blockedBySession));
+    const disabled = !supported() || (!pressed && !pending && (!available || blockedBySession));
     const state: ComputerUseView["state"] = error
       ? "error"
       : pressed
@@ -155,12 +155,12 @@ export function createComputerUseController(options: ComputerUseControllerOption
           ? "unavailable"
           : "off";
     return {
-      visible: supported,
+      visible: supported(),
       pressed,
       disabled,
       pending,
-      pendingTarget: supported ? pendingTarget : undefined,
-      available: supported && available,
+      pendingTarget: supported() ? pendingTarget : undefined,
+      available: supported() && available,
       state,
       label: buildLabel(),
       description: buildDescription(),
@@ -247,7 +247,7 @@ export function createComputerUseController(options: ComputerUseControllerOption
   }
 
   function receiveState(message: ComputerUseState) {
-    if (!supported) return;
+    if (!supported()) return;
     if (!identity) {
       staged = message;
       return;
@@ -296,7 +296,7 @@ export function createComputerUseController(options: ComputerUseControllerOption
   }
 
   function bindConnection(next: ComputerUseIdentity) {
-    if (!supported) return;
+    if (!supported()) return;
     if (sameIdentity(identity, next)) return;
     clearPendingTimer();
     const preservingPendingEnable = awaitingConnect && pendingTarget === true;
@@ -322,7 +322,7 @@ export function createComputerUseController(options: ComputerUseControllerOption
   }
 
   async function toggle(): Promise<void> {
-    if (!supported) return;
+    if (!supported()) return;
     const target = !enabled && pendingTarget === undefined;
     if (target && (!available || blockedBySession)) return;
 

@@ -775,6 +775,10 @@ describe("Wave 1 phone end-to-end integration", () => {
           "read_open_matters",
           "read_errand_lists",
           "list_reminders",
+          "list_routines",
+          "list_watch_rules",
+          "get_daemon_health",
+          "get_call_weather",
           "list_standing_instructions",
           "portable_owner_read",
         ]);
@@ -797,7 +801,7 @@ describe("Wave 1 phone end-to-end integration", () => {
           "list_plugins",
           "spawn_agent",
           "escalate_to_owner",
-          "list_watch_rules",
+          "remove_watch_rule",
         ]) {
           expect(toolNames(tools)).not.toContain(blocked);
           expect(
@@ -1052,6 +1056,10 @@ describe("Wave 1 phone end-to-end integration", () => {
           "read_open_matters",
           "read_errand_lists",
           "list_reminders",
+          "list_routines",
+          "list_watch_rules",
+          "get_daemon_health",
+          "get_call_weather",
           "list_standing_instructions",
           "portable_owner_read",
         ]);
@@ -1437,10 +1445,10 @@ describe("Wave 1 phone end-to-end integration", () => {
             }),
           );
           const response = await fetch(`http://127.0.0.1:${next.runtime.port}/v1/phone-inbox`);
-          expect(await response.json()).toMatchObject({
-            unreadCount: 1,
-            items: [{ kind: "auth_alert", state: "unread" }],
-          });
+          const { items } = (await response.json()) as { items: { kind: string; state: string }[] };
+          expect(items.filter(({ kind }) => kind !== "call_summary")).toMatchObject([
+            { kind: "auth_alert", state: "unread" },
+          ]);
         } finally {
           await next.close();
         }

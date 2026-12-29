@@ -23,11 +23,13 @@ import { gmailLabelReadToolName } from "./gmail-label-read.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveReadToolName } from "./google-drive-read.ts";
 import { hindsightToolNames } from "./hindsight-capture.ts";
+import { markCorrectionToolName } from "./learning/brain-learning-tools.ts";
 import {
-  learnFromPreviousToolName,
-  markCorrectionToolName,
-} from "./learning/brain-learning-tools.ts";
-import { findProceduresToolName, readProcedureToolName } from "./learning/discovery.ts";
+  findProceduresToolName,
+  readProcedureToolName,
+  changeProcedureToolName,
+  saveProcedureToolName,
+} from "./learning/discovery.ts";
 import { nodeReplToolNames } from "./node-repl-worker.ts";
 import { onePasswordToolNames } from "./onepassword-secrets.ts";
 import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
@@ -356,7 +358,8 @@ test("it is known of every tool whether it searches something of the owner's", (
     obsidianReadNoteToolName,
     findProceduresToolName,
     readProcedureToolName,
-    learnFromPreviousToolName,
+    saveProcedureToolName,
+    changeProcedureToolName,
     markCorrectionToolName,
     SESSION_PLAN_READ_TOOL_NAME,
     SESSION_PLAN_UPDATE_TOOL_NAME,
