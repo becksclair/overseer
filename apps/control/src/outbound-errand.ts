@@ -1750,10 +1750,16 @@ function inboxReport(
   const terms = agreedTerms(outcome)?.replaceAll(" · ", ", ");
   const settled = terms && `${outcomeLabel(outcome, locale)}: ${outcome.venueName}, ${terms}.`;
   const calendar = calendarNews(outcome, locale);
+  // An offer that waits for the owner is what came of the call. Any other question is about that.
+  const isOffer = classification === "escalated";
+  const question = open ? openQuestion : undefined;
   const report = [
     acceptedOffer && errandTexts(locale).report.saidYes(acceptedOffer),
-    open ? openQuestion : undefined,
-    ...(isWritten ? [notes, calendar] : [settled, calendar, notes]),
+    isOffer && question,
+    isWritten ? notes : settled,
+    !isOffer && question,
+    calendar,
+    !isWritten && notes,
   ]
     .filter(Boolean)
     .join(" ");
@@ -5946,7 +5952,7 @@ export class OutboundErrandOrchestrator {
         outcomeClassification: extraction.classification,
         extractedFacts: extraction.facts,
         scrubbedSummary: truncateChars(
-          reportWithin(900, scrubbedNotes, rawOutcome, locale, active.brief),
+          reportWithin(900, scrubbedNotes, reached, locale, active.brief),
           900,
         ),
         createdAt: nowIso,

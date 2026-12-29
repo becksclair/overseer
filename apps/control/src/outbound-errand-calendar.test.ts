@@ -593,6 +593,46 @@ test.each([
   },
 );
 
+test.each(["The eye test is on Thursday at 17:00.", undefined])(
+  "what is in doubt about a booking follows the result: %s",
+  async (summary) => {
+    const { language, lines } = calls[0];
+    const { doubts } = errandTexts("en").outcome;
+    const call = await bookingCall({
+      language,
+      ownerLocale: "en",
+      lines: [...lines],
+      review: { ...confirmed, evidence: 2, doubts: ["cost"] },
+      mandate: eyeTest,
+      reading: atFive,
+      summary,
+    });
+    await call.hangUp();
+    const [item] = call.ledger.phoneErrands.listInboxItems({ nowIso: now });
+    const settledAs = `${errandTexts("en").label.doubted}: Taberna del Mar, Thursday 7 January, 17:00.`;
+    expect(item!.summary).toStartWith(`${summary ?? settledAs} Please check: ${doubts.cost}.`);
+  },
+);
+
+test("a written result is on record whole, or not at all", async () => {
+  const correction = "They moved it to 18:00 in the end.";
+  const { language, lines } = calls[0];
+  const call = await bookingCall({
+    language,
+    ownerLocale: "en",
+    lines: [...lines],
+    review: { ...confirmed, evidence: 2 },
+    mandate: eyeTest,
+    reading: atFive,
+    summary: `The eye test is on Thursday at 17:00. ${"They talked about lenses. ".repeat(40)}${correction}`,
+  });
+  await call.hangUp();
+  const [item] = call.ledger.phoneErrands.listInboxItems({ nowIso: now });
+  expect(item!.summary).toContain(correction);
+  const [attempt] = call.ledger.phoneErrands.listAttempts(call.errandId);
+  expect(attempt!.scrubbedSummary).toBe(`Confirmed. ${errandTexts("en").report.wholeInInbox}`);
+});
+
 test("an appointment read in UTC is saved and told on the clock of the phone line", async () => {
   const event = { ...slot, start: "2026-12-24T19:00:00Z", end: "2026-12-24T20:30:00Z" };
   const call = await bookingCall({ reading: { appointment: "settled", event } });
