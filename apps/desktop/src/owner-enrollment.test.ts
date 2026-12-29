@@ -579,6 +579,41 @@ describe("createOwnerFaceController", () => {
     expect(h.controller.statusView()).toMatchObject({ shared: false, noteIsError: false });
   });
 
+  test.each([
+    ["nobody knows of a copy, which stays shown", undefined, true],
+    ["there was no copy", false, false],
+  ])("removing the profile out of reach of the service when %s", async (_when, known, shown) => {
+    const h = createHarness({
+      ownerProfileShared: async () => known,
+      clearOwnerProfile: async () => ({ ok: true, copyRemains: true }),
+    });
+    h.setStoredProfile(enrolled);
+    await h.controller.load();
+    expect(h.controller.statusView().shared).toBeFalse();
+    expect(await h.controller.removeProfile()).toBeTrue();
+    expect(h.controller.statusView()).toMatchObject({ shared: shown, noteIsError: shown });
+  });
+
+  test("settings that are opened during a change do not bring back what was before", async () => {
+    const taken = Promise.withResolvers<{ ok: boolean }>();
+    const before = Promise.withResolvers<boolean>();
+    let asked = 0;
+    const h = createHarness({
+      ownerProfileShared: async () => (asked++ ? before.promise : false),
+      shareOwnerProfile: () => taken.promise,
+    });
+    h.setStoredProfile(enrolled);
+    await h.controller.load();
+    const sharing = h.controller.setSharing(true);
+    const reloading = h.controller.load();
+    await until(() => asked === 2);
+    taken.resolve({ ok: true });
+    expect(await sharing).toBeTrue();
+    before.resolve(false);
+    await reloading;
+    expect(h.controller.statusView().shared).toBeTrue();
+  });
+
   test("a profile that another computer shared can be taken back here", async () => {
     let isKept = true;
     const h = createHarness({

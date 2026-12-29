@@ -239,7 +239,7 @@ function buildStatusView(input: {
       status: "not-enrolled",
       badge: "Not enrolled",
       summary: input.shared
-        ? "Not enrolled on this computer. Your phones and iPads still get the profile that you shared."
+        ? "Not enrolled on this computer. Your phones and iPads can still get a profile that you shared."
         : "Enroll on this computer. Sharing with paired devices is optional.",
       note: input.note,
       noteIsError: input.noteIsError,
@@ -289,7 +289,8 @@ export function createOwnerFaceController(
 
   let loaded = false;
   let profile: OwnerEmbedding | null = null;
-  let shared = false;
+  /** Unknown until the service has answered once. */
+  let shared: boolean | undefined;
   let busy = false;
   let statusNote = "";
   let statusNoteIsError = false;
@@ -317,9 +318,10 @@ export function createOwnerFaceController(
   };
 
   const reportProfileChange = (message: string, result: ProfileWriteResult) => {
-    // Only the copy of an earlier enrollment can be left. It stays on until it is really gone.
-    shared &&= result.copyRemains === true;
-    statusNoteIsError = result.copyRemains === true;
+    // The copy of an earlier enrollment stays shown until it is really gone, also where the service
+    // never said whether there is one.
+    shared = result.copyRemains === true && shared !== false;
+    statusNoteIsError = shared;
     statusNote = statusNoteIsError
       ? `${message} Could not reach Overseer to delete a copy that was shared. Once it is connected, reopen settings and turn sharing off.`
       : `${message} Sharing is off.`;
@@ -330,7 +332,7 @@ export function createOwnerFaceController(
       buildStatusView({
         loaded,
         profile,
-        shared,
+        shared: shared === true,
         busy,
         note: statusNote,
         noteIsError: statusNoteIsError,
@@ -441,6 +443,8 @@ export function createOwnerFaceController(
         return false;
       } finally {
         busy = false;
+        // What was read while this went on is out of date.
+        profileEpoch += 1;
         emitStatus();
       }
     },
@@ -470,6 +474,8 @@ export function createOwnerFaceController(
         return false;
       } finally {
         busy = false;
+        // What was read while this went on is out of date.
+        profileEpoch += 1;
         emitStatus();
       }
     },
@@ -766,7 +772,7 @@ export function createOwnerFaceController(
       buildStatusView({
         loaded,
         profile,
-        shared,
+        shared: shared === true,
         busy,
         note: statusNote,
         noteIsError: statusNoteIsError,
