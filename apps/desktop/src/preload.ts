@@ -25,6 +25,8 @@ if (regionOverlay) {
   const localCommands = process.argv.includes("--overseer-local-commands");
   // The service can start after the window, so each new connection says it again.
   let isDaemonHere = process.argv.includes("--overseer-local-desktop");
+  // On a Mac the daemon looks at a window with the helper in the app, which a service does not have.
+  const canLook = () => isDaemonHere && (localCommands || process.platform !== "darwin");
 
   contextBridge.exposeInMainWorld("overseer", {
     app: {
@@ -288,8 +290,9 @@ if (regionOverlay) {
       preview: (id: string) => ipcRenderer.invoke("desktop-commands", id),
     },
     windows: {
+      canLook,
       list: () =>
-        isDaemonHere
+        canLook()
           ? ipcRenderer.invoke("desktop-eligible-windows")
           : Promise.resolve({
               status: "unavailable",

@@ -5022,7 +5022,7 @@ taskForm.addEventListener("submit", (event) => {
   try {
     const lookup = lookupCommand(
       instruction,
-      window.overseer.isDaemonHere(),
+      instruction === "/look" ? window.overseer.windows.canLook() : window.overseer.isDaemonHere(),
       composerAttachments.size > 0,
     );
     if (lookup) void submitLookup(lookup, instruction).catch(showError);

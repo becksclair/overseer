@@ -8,14 +8,14 @@ const plan = { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }
 const live = { isCurrent: () => true };
 
 /** A desktop with one window of this size, and what reached it. */
-async function desktopOf(width: number, height: number) {
+async function desktopOf(width: number, height: number, box = [width / 2, height / 2, 100, 50]) {
   const png = Buffer.from(await pixel.resize(width, height).png().bytes());
   const observation = {
     id: "one",
     width,
     height,
     png,
-    elements: [{ id: 1, role: "button", box: [width / 2, height / 2, 100, 50] }],
+    elements: [{ id: 1, role: "button", box }],
   } as unknown as SkyDesktopObservation;
   const received: [string, unknown][] = [];
   const native = {
@@ -95,6 +95,12 @@ test("Claude gets a large window smaller, and its points land where it aimed", a
   const dragged = received.at(-1)![1] as typeof drag;
   near({ x: dragged.from_x, y: dragged.from_y });
   near({ x: dragged.to_x, y: dragged.to_y });
+});
+
+test("an item on the last pixel stays inside the smaller picture", async () => {
+  const { native } = await desktopOf(4096, 4096, [4095, 4095, 1, 1]);
+  const seen = await look(fittedDesktop(native, claude));
+  expect(seen.elements[0]!.box).toEqual([seen.width! - 1, seen.height! - 1, 1, 1]);
 });
 
 test("a window that Claude sees whole, and any window for another model, stay as they are", async () => {

@@ -295,6 +295,8 @@ interface Window {
       preview(id: string): Promise<string | null>;
     };
     windows: {
+      /** Whether the daemon can look at a window that the owner picks here. */
+      canLook(): boolean;
       list(): Promise<import("./mac-snapshot.ts").MacWindowListResult>;
     };
     attachments: {

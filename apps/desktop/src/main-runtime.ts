@@ -604,7 +604,7 @@ function controlToken() {
  */
 function desktopInstance(token: string | undefined) {
   if (ownsDaemon) return ownedRoute && daemon?.desktopInstance;
-  return token ? readDesktopInstance(token, process.env) : undefined;
+  return token ? readDesktopInstance(token) : undefined;
 }
 
 function isDaemonHere() {

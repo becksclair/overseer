@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fakeCodexCredentials } from "@overseer/brain-operator/testing";
-import { readDesktopInstance } from "@overseer/protocol/desktop-instance";
+import { loginFolder, readDesktopInstance } from "@overseer/protocol/desktop-instance";
 import { Ledger } from "./ledger.ts";
 import { arrival, freePort, until } from "@overseer/test-support";
 
@@ -377,17 +377,18 @@ describe("the desktop of a daemon", () => {
   ])("%s is offered to an app on the same computer", async (_, desktopOwned, given) => {
     const fixture = daemonFixture();
     try {
-      const login = { XDG_RUNTIME_DIR: fixture.home, TMPDIR: fixture.home };
+      const login = { XDG_RUNTIME_DIR: fixture.home };
+      const folder = loginFolder(process.platform, login);
       fixture.spawn(desktopOwned, {
         ...login,
         ...(given && { OVERSEER_DESKTOP_INSTANCE: given }),
       });
       const instance = await until(
-        () => readDesktopInstance("local-control-token", login),
+        () => readDesktopInstance("local-control-token", folder),
         "the daemon to offer its desktop",
       );
       if (given) expect(instance).toBe(given);
-      expect(readDesktopInstance("another-token", login)).toBeUndefined();
+      expect(readDesktopInstance("another-token", folder)).toBeUndefined();
       // Only an app on the computer of the daemon may do this.
       const reportChange = async (headers: Record<string, string>) =>
         (

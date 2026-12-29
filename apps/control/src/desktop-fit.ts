@@ -32,13 +32,22 @@ export function fittedDesktop(native: SkyDesktop, model: OperatorModelSelection 
   return model?.instanceId === ANTHROPIC_PROVIDER ? withPictures(native, claudePicture) : native;
 }
 
-const boxed = <T extends { box?: Box }>(item: T, scale: Scale): T =>
-  item.box
-    ? {
-        ...item,
-        box: item.box.map((side, at) => Math.round(side * (at % 2 ? scale.y : scale.x))) as Box,
-      }
-    : item;
+const shorter = (side: number, by: number) => side && Math.max(1, Math.round(side * by));
+
+/** The corner stays inside the picture, and what can be seen at all stays at least a pixel wide. */
+function boxed<T extends { box?: Box }>(item: T, scale: Scale): T {
+  if (!item.box) return item;
+  const [x, y, width, height] = item.box;
+  return {
+    ...item,
+    box: [
+      Math.floor(x * scale.x),
+      Math.floor(y * scale.y),
+      shorter(width, scale.x),
+      shorter(height, scale.y),
+    ],
+  };
+}
 
 function withPictures(native: SkyDesktop, fit: (size: Size) => Size): SkyDesktop {
   /** How much smaller the newest pictures are than the windows they show. */
