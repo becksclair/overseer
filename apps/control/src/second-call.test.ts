@@ -175,6 +175,19 @@ test.each([
   },
 );
 
+test("it also has its tools once the daemon has started again between the calls", async () => {
+  const at = await asked();
+  await at.work.restart();
+  const next = await at.ring();
+  const before = at.work.requests.length;
+  await next.asks("The dark green", [["list_reminders"], { says: "Green is ordered." }]);
+  await at.ended();
+  const [goesOn] = at.work.requests.slice(before);
+  expect(goesOn!.tools).toEqual(at.first.tools);
+  expect(goesOn!.text).toContain(PAINT);
+  expect(at.told).toEqual([{ on: NEXT, words: expect.stringContaining("Green is ordered.") }]);
+});
+
 test("a result that comes after that call is in their inbox", async () => {
   const at = await asked();
   const next = await at.ring();
@@ -264,6 +277,17 @@ test.each(["after the call", "during the next call"])(
     expect(outcomes(at.ledger, lineSession)).toHaveLength(1);
   },
 );
+
+test("an answer typed on their phone reaches it, with its tools, once the daemon has started again", async () => {
+  const at = await asked();
+  await at.work.restart();
+  const pocket = await at.work.owner("chat", "pocket");
+  const before = at.work.requests.length;
+  await pocket.say("typed", "Dark green please", [], [passesOnTo(COLOUR), { says: "Passed on." }]);
+  await at.ended();
+  const goesOn = at.work.requests.slice(before).find(({ isChat }) => !isChat);
+  expect(goesOn!.tools).toEqual(at.first.tools);
+});
 
 test("their call in the app can answer it", async () => {
   const at = await asked();
@@ -372,4 +396,13 @@ test("what was asked for with the passphrase in it is not shown elsewhere", asyn
   expect(at.screen.shown().open).toEqual([]);
   await until(() => at.inbox().length > 0, "the question in the inbox");
   expect(JSON.stringify(at.inbox())).not.toContain(PAINT);
+});
+
+test("a second call in the same session has it go on with its tools", async () => {
+  const at = await asked();
+  const next = await at.ring({ sessionId: lineSession });
+  const before = at.work.requests.length;
+  await next.asks("The dark green", [["list_reminders"], { says: "Green is ordered." }]);
+  await at.ended();
+  expect(at.work.requests.slice(before)[0]!.tools).toEqual(at.first.tools);
 });

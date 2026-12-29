@@ -7055,7 +7055,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const startFromRecord = (task: TaskDispatch): DispatchStart | undefined => {
     const { sessionId, commandId, lane } = task;
-    if (!isPrivateTask(task) || !ledger.delegationForTask(sessionId, task.taskId)) return {};
+    // What the owner asked for on their phone line keeps the rights of that, whoever she is there.
+    const isOfLine =
+      isPhoneLineSession(ledger.database, sessionId) && taskTrustTier(task) === "owner";
+    if (!(isOfLine || isPrivateTask(task)) || !ledger.delegationForTask(sessionId, task.taskId))
+      return {};
     const session = ledger.actionSession(sessionId);
     if (!session || ledger.ownerRequestEpoch(sessionId, commandId, session.owner) === undefined)
       return { lacksCallTools: true };
@@ -7069,6 +7073,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const generation = ledger.operatorGeneration(sessionId, lane);
       return (
         owner !== undefined &&
+        (!isPhoneCallSessionId(sessionId) || !!unlockedLine(sessionId)) &&
         ledger.ownerRequestEpoch(sessionId, commandId, owner) !== undefined &&
         generation?.threadGeneration === scope.threadGeneration &&
         generation.contextEpoch === scope.contextEpoch
@@ -7081,6 +7086,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         allowVoicePlugins: true,
         isCurrent: () => false,
         ownerHolds,
+        // Which call it was, as a purchase needs to know, is not on record.
+        ...(isOfLine && {
+          phoneRequest: { callId: async () => undefined, afterHangUp: ownerHolds },
+        }),
       },
     };
   };
