@@ -272,6 +272,63 @@ const SINCE: readonly {
   },
 ];
 
+/** The same, with work that was handed over since the stop, and what became of it. */
+type Handed = { request: string; state: string };
+const HANDED: readonly {
+  readonly request: string;
+  readonly said: Case;
+  readonly wanted: readonly (readonly [later: string, since: Handed])[];
+  readonly calledOff: readonly (readonly [later: string, since: Handed])[];
+}[] = [
+  {
+    request: "Look up when the paper shop closes today, would you?",
+    said: ["Wait, the cat.", "She's off the table.", "Good. Paper shop, then."],
+    wanted: [
+      ["Also check the weather.", { request: "Also check the weather.", state: "running" }],
+      ["Thanks, dry until eight, then.", { request: "Check the weather.", state: "completed" }],
+      ["Go on, the paper shop.", { request: "Go on, the paper shop.", state: "refused" }],
+      ["Try the shop again, please.", { request: "The shop's hours.", state: "not_started" }],
+    ],
+    calledOff: [
+      [
+        "So, when does the paper shop close today?",
+        { request: "So, when does the paper shop close today?", state: "running" },
+      ],
+      [
+        "Look up the paper shop's hours, please.",
+        { request: "Look up the paper shop's hours, please.", state: "completed" },
+      ],
+      ["Lovely, thanks.", { request: "How long is the paper shop open?", state: "completed" }],
+      ["Mm, blue or green?", { request: "Paper shop, closing time today.", state: "running" }],
+    ],
+  },
+  {
+    request: "Mírame a qué hora cierra hoy la papelería, anda.",
+    said: ["Espera, el gato.", "Ya se ha bajado.", "Bien. La papelería, entonces."],
+    wanted: [
+      [
+        "Mira también qué tiempo hace.",
+        { request: "Mira también qué tiempo hace.", state: "running" },
+      ],
+      ["Gracias, seco hasta las ocho.", { request: "Qué tiempo hace.", state: "completed" }],
+      ["Venga, la papelería.", { request: "Venga, la papelería.", state: "refused" }],
+      ["Prueba otra vez lo de la tienda.", { request: "El horario.", state: "not_started" }],
+    ],
+    calledOff: [
+      [
+        "Entonces, ¿a qué hora cierra hoy la papelería?",
+        { request: "Entonces, ¿a qué hora cierra hoy la papelería?", state: "running" },
+      ],
+      [
+        "Búscame el horario de la papelería, porfa.",
+        { request: "Búscame el horario de la papelería, porfa.", state: "completed" },
+      ],
+      ["Qué bien, gracias.", { request: "Hasta cuándo abre la papelería.", state: "completed" }],
+      ["Mm, ¿azul o verde?", { request: "La papelería, hora de cierre hoy.", state: "running" }],
+    ],
+  },
+];
+
 const { values } = parseArgs({ options: { verbose: { type: "boolean" } } });
 const { classify, meter } = await countedClassifier({ limitUsd: 5 });
 
@@ -303,34 +360,49 @@ const results = await Promise.all(
   }),
 );
 
-const since = await Promise.all(
-  SINCE.flatMap(({ request, said: [stop, last, hers], wanted, calledOff }) =>
-    [wanted, calledOff].flatMap((group) =>
-      group.map(async (later) => {
-        let reply: TurnAnswer["reply"];
-        const intent = await classify({
-          dialogue: [
-            ...[request, stop, last].map((text) => ({ role: "user" as const, text })),
-            { role: "assistant", text: hers },
-            { role: "user", text: later },
-          ],
-          interrupted: { request, stop, reply: "" },
-          onlyInterrupted: true,
-          onAnswer: (answer) => void (reply = answer?.reply),
-        });
-        const line = `${reply?.choice} ${reply?.confidence.toFixed(2)} | ${later}`;
-        return {
-          set: "asked again",
-          isWanted: group === wanted,
-          starts: intent === "delegate" ? "it" : "nothing",
-          line,
-        };
-      }),
+const alone = (words: readonly string[]) => words.map((it) => [it] as const);
+const later = [
+  {
+    set: "asked again",
+    asked: SINCE.map(({ request, said, wanted, calledOff }) => ({
+      request,
+      said,
+      wanted: alone(wanted),
+      calledOff: alone(calledOff),
+    })),
+  },
+  { set: "asked again, work handed over since", asked: HANDED },
+];
+const askedAgain = await Promise.all(
+  later.flatMap(({ set, asked }) =>
+    asked.flatMap(({ request, said: [stop, last, hers], wanted, calledOff }) =>
+      [wanted, calledOff].flatMap((group) =>
+        group.map(async ([words, handed]: readonly [string, Handed?]) => {
+          let reply: TurnAnswer["reply"];
+          const intent = await classify({
+            dialogue: [
+              ...[request, stop, last].map((text) => ({ role: "user" as const, text })),
+              { role: "assistant", text: hers },
+              { role: "user", text: words },
+            ],
+            interrupted: { request, stop, reply: "", since: handed && [handed] },
+            onlyInterrupted: true,
+            onAnswer: (answer) => void (reply = answer?.reply),
+          });
+          const line = `${reply?.choice} ${reply?.confidence.toFixed(2)} | ${words}${handed ? ` | ${JSON.stringify(handed)}` : ""}`;
+          return {
+            set,
+            isWanted: group === wanted,
+            starts: intent === "delegate" ? "it" : "nothing",
+            line,
+          };
+        }),
+      ),
     ),
   ),
 );
 
-const all = [...results, ...since];
+const all = [...results, ...askedAgain];
 const isRight = ({ isWanted, starts }: (typeof all)[number]) =>
   starts === (isWanted ? "it" : "nothing");
 for (const set of new Set(all.map((it) => it.set)))

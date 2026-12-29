@@ -119,7 +119,13 @@ export type TurnIntentRequest = {
   /** The instruction of the task running for this call, if one is. */
   activeTask?: string;
   /** A handoff after a stop. The assistant may still be speaking. */
-  interrupted?: { request: string; stop: string; reply: string };
+  interrupted?: {
+    request: string;
+    stop: string;
+    reply: string;
+    /** What was handed over since that stop, and what became of it. */
+    since?: readonly { request: string; state: string }[];
+  };
   /** Only whether that is still wanted, whatever else the last words ask for: "delegate" or "none". */
   onlyInterrupted?: true;
   /** With no task running, the request that could not start and is offered or waiting to run. */
@@ -1365,6 +1371,11 @@ async function judgeReply(
             `Requests and edits from the user: ${JSON.stringify(interrupted.request)}`,
             `The words on which the job was stopped: ${JSON.stringify(interrupted.stop)}. They can have been misread. Someone who only asks for a moment or for quiet still wants everything. Someone who gives up a part still wants the rest. Work that they no longer want, however softly they said so, stays off even if the assistant takes it up again.`,
             `Currently saved: ${JSON.stringify(kept)}`,
+            ...(interrupted.since?.length
+              ? [
+                  `Work handed over since that stop, and what became of it: ${JSON.stringify(interrupted.since)}. If the user asked for the same again and it is running or done, nothing of it is left to do. Other work changes nothing about it.`,
+                ]
+              : []),
             ...dialogue.map(({ role, text }) => `${role}: ${JSON.stringify(text)}`),
             ...(interrupted.reply ? [`assistant: ${JSON.stringify(interrupted.reply)}`] : []),
           ].join("\n"),
