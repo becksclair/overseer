@@ -81,6 +81,10 @@ export const quoted = (words: string) =>
     .map((line) => `> ${line}`)
     .join("\n");
 
+/** Whether it was asked for on a call that the owner had made. */
+export const isCallToOthers = (database: Database, commandId: string): boolean =>
+  callerRequest(database, commandId).isOutbound;
+
 type AskedTask = Pick<TaskDispatch, "commandId" | "instruction" | "createdAt">;
 /**
  * What became of a request. `call_ended`: the assistant ended the call instead of handing it over.
@@ -389,6 +393,45 @@ export function tellOwnerOfCaller(
   });
   publish?.(event);
   return true;
+}
+
+/**
+ * Tells the owner in the chat, once, what came of work for a call with somebody else that the call
+ * could no longer be given. A call that they had made says nothing of it in its own report.
+ */
+export function tellOwnerOfCallWork(
+  ledger: Ledger,
+  { commandId, sessionId }: Pick<TaskDispatch, "commandId" | "sessionId">,
+  found: { id: string; text: string; sources: Sources },
+  publish?: (event: EventEnvelope) => void,
+): void {
+  const { database } = ledger;
+  const turnId = `call-work:${found.id}`;
+  const eventId = ownerMessageEventId(turnId);
+  if (ledger.findSessionEventById(eventId)) return;
+  const { number, isOutbound } = callerRequest(database, commandId);
+  const call = isOutbound
+    ? "a call that you had me make"
+    : `a call that came in${number ? ` from ${number}` : ""}`;
+  const chat = newestOwnerSession(database) ?? sessionId;
+  const { connectionEpoch } = ledger.currentSessionConnection(chat)!;
+  const event = inOneTransaction(database, () => {
+    // As in the message about a caller, or the owner would not get it.
+    const sources = found.sources === "kept-out" ? CALLER_READS : found.sources;
+    recordSources(database, chat, eventId, joinSources([[{ kind: "outside" }], sources]));
+    return ledger.appendEvent(chat, connectionEpoch, {
+      eventId,
+      source: "system",
+      ingestionPolicy: "exclude",
+      type: "AssistantTurnFinal",
+      payload: {
+        turnId,
+        text: `Work for ${call} was finished after the call could be told of it:\n\n${quoted(found.text)}`,
+        displayed: true,
+      },
+    });
+  });
+  publish?.(event);
 }
 
 /**

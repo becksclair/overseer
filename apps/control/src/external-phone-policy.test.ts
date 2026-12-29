@@ -584,7 +584,7 @@ test("the daemon's own reads are open on a call with somebody else and never on 
   };
   const wrapped = externalPhoneToolPolicy.wrapBinding(binding, () => context, {
     latchRestricted: true,
-    ownerReads: new Set(["notes_read"]),
+    asInChat: new Set(["notes_read"]),
   });
   expect(wrapped.tools.map(({ name }) => name)).toEqual(["notes_read", "end_phone_call"]);
   expect(await wrapped.invoke("notes_read", {}, call)).toMatchObject({ data: "notes_read" });

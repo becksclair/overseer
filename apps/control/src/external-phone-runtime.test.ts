@@ -1599,6 +1599,7 @@ describe("external phone runtime integration", () => {
           "public_web_search",
           "public_web_fetch",
           "read_open_matters",
+          "note_on_open_goal",
           "list_reminders",
           "list_routines",
           "list_watch_rules",
@@ -2187,6 +2188,7 @@ describe("external phone runtime integration", () => {
         expect(toolNames(operatorTools!)).toEqual([
           "public_web_search",
           "read_open_matters",
+          "note_on_open_goal",
           "list_reminders",
           "list_routines",
           "list_watch_rules",

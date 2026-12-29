@@ -7,6 +7,7 @@ import {
   paCalendarCreateEvent,
   paCalendarCreateEventToolName as saveEvent,
 } from "./phone-calendar-tools.ts";
+import { escalateToOwnerToolName } from "./phone-escalation-tool.ts";
 import type { PhoneLineControlBridge } from "./phone-line-control.ts";
 import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { ControlSocket, openCall, RecordingOperatorManager } from "./phone-runtime-fixture.ts";
@@ -149,7 +150,7 @@ async function bookingOnTheLine(google?: Promise<void>, lastWords?: string[]) {
   };
 }
 
-test("hanging up first still saves the booking once, and leaves the operator nothing to use", async () => {
+test("hanging up first still saves the booking once, and leaves the operator nothing of the line", async () => {
   await using booking = await bookingOnTheLine();
   await booking.hangUp();
   expect(await booking.report()).toContain("- Calendar: Event saved");
@@ -162,8 +163,12 @@ test("hanging up first still saves the booking once, and leaves the operator not
     kind: "denied",
     reason: expect.stringContaining("this saved nothing"),
   });
-  for (const { name } of booking.tools.tools)
+  for (const name of ["end_phone_call", "send_dtmf", escalateToOwnerToolName]) {
+    expect(booking.tools.tools.map((tool) => tool.name)).toContain(name);
     expect(await invoke(name, {})).toMatchObject({ kind: "denied" });
+  }
+  // What the request still looks up for the owner is not of the line.
+  expect(await invoke("list_reminders", {})).toMatchObject({ kind: "untrusted" });
   expect(booking.sent).toHaveLength(1);
 });
 

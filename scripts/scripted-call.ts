@@ -130,21 +130,36 @@ export async function scriptedCall(options: {
   line: ReturnType<typeof startLine>;
   model: ReturnType<typeof startCodexSseFixture>;
   direction: "inbound" | "outbound";
+  /** Tells this call from another one of the same direction. */
+  name?: string;
 }) {
   const { line, model, direction } = options;
-  const { callId } = await startCall({ ...options, sessionId: `fixture-${direction}` });
+  const { callId, hangUp } = await startCall({
+    ...options,
+    sessionId: `fixture-${direction}${options.name ?? ""}`,
+  });
 
   // Each request has the earlier results of the call in front of it too.
   let results = 0;
-  return async (tool: string, args: Record<string, unknown> = {}) => {
+  /** Has the thinking part begin with a tool, and does not wait for what comes of it. */
+  const begin = async (tool: string, args: Record<string, unknown> = {}) => {
     const before = model.requests.length;
     model.callNext(tool, args);
     await line.handOver(callId, `Could you look at ${tool} for me?`);
     await until(() => model.requests.length > before, `the request for ${tool}`);
+    return before;
+  };
+  const call = async (tool: string, args: Record<string, unknown> = {}) => {
+    const before = await begin(tool, args);
     const asked = performance.now();
     const answered = await until(
       () =>
-        model.requests.slice(before).findLast(({ toolOutputs }) => toolOutputs.length > results),
+        model.requests
+          .slice(before)
+          // One of its subagents has other tools.
+          .findLast(
+            ({ toolOutputs, tools }) => toolOutputs.length > results && tools.includes(tool),
+          ),
       `${tool} on the ${direction} call`,
     );
     results = answered.toolOutputs.length;
@@ -154,4 +169,5 @@ export async function scriptedCall(options: {
       ms: performance.now() - asked,
     };
   };
+  return Object.assign(call, { begin, hangUp });
 }

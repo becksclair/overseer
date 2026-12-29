@@ -1,5 +1,6 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { joinSources, type Sources } from "@overseer/protocol";
+import { LIST_PLUGINS_TOOL_NAME } from "./brain-subagents.ts";
 import { LIST_CONNECTED_READS } from "./connected-reads.ts";
 import { combineOperatorToolBindings } from "./external-phone-policy.ts";
 import { applyAsyncScrubber, type AsyncPersonalDataScrubber } from "./personal-data-scrubber.ts";
@@ -26,13 +27,18 @@ const isSecretApp = (name: unknown) =>
   typeof name === "string" && pluginSources(name) === "kept-out";
 /** The connected apps without those that are closed on such a call, so that she does not ask them. */
 const openApps = (data: unknown) => {
-  const { servers } = fieldsOf(data);
-  if (!Array.isArray(servers)) return data;
+  const { servers, plugins } = fieldsOf(data);
   return {
     ...fieldsOf(data),
-    servers: servers.filter((app) => !isSecretApp(fieldsOf(app).plugin)),
+    ...(Array.isArray(servers) && {
+      servers: servers.filter((app) => !isSecretApp(fieldsOf(app).plugin)),
+    }),
+    ...(Array.isArray(plugins) && {
+      plugins: plugins.filter((app) => !isSecretApp(fieldsOf(app).name)),
+    }),
   };
 };
+const APP_LISTS = new Set([LIST_CONNECTED_READS, LIST_PLUGINS_TOOL_NAME]);
 
 /** What the thread of each call has read so far. Its later requests still have it in front of them. */
 const drawnOn = new WeakMap<WebAddresses, Sources>();
@@ -77,11 +83,11 @@ export function followAddresses(
 }
 
 /**
- * What she can read on a call with somebody else: the sources of the typed chat, through the same
- * bindings, and the public web. Nothing here can write. What a source says is outside text. What she
- * tells the person on the line is hers to judge, by what the matter needs.
+ * What she has of the typed chat on a call with somebody else: its sources and her subagents, through
+ * the same bindings, and the public web. What any of it says is outside text. What she tells the
+ * person on the line is hers to judge, by what the matter needs.
  */
-export function readsOnCall(options: {
+export function toolsOnCall(options: {
   own: OperatorToolBinding;
   web?: OperatorToolBinding | undefined;
   /** The phrase that opens the owner's line. It never reaches the thread of somebody else's call. */
@@ -110,8 +116,9 @@ export function readsOnCall(options: {
   return {
     tools: reads.tools,
     async invoke(name, args, call) {
-      const { plugin } = fieldsOf(args);
-      if (isSecretApp(plugin)) return { kind: "denied", reason: SECRETS };
+      const { plugin, plugins } = fieldsOf(args);
+      const named = [plugin, ...(Array.isArray(plugins) ? plugins : [])];
+      if (named.some(isSecretApp)) return { kind: "denied", reason: SECRETS };
       let result: unknown;
       try {
         result = await reads.invoke(name, args, call);
@@ -126,7 +133,7 @@ export function readsOnCall(options: {
       if (!outside) return withoutPhrase(result);
       if (sourcesRead(outside) === "kept-out") return { kind: "denied", reason: SECRETS };
       if (isWeb(name)) return result;
-      const data = name === LIST_CONNECTED_READS ? openApps(outside.data) : outside.data;
+      const data = APP_LISTS.has(name) ? openApps(outside.data) : outside.data;
       return { ...outside, data: await withoutPhrase(data) };
     },
   };

@@ -426,7 +426,8 @@ test("a call to a business gets its task and nothing else of the owner's", async
   await t.dial();
   await t.connect("phone-1", t.outbound);
   await t.work("phone-1", "Check the price");
-  expect(t.runtime.canHoldWorkerResults("phone-1")).toBe(false);
+  // Those are of her subagents for this call. The owner's are in another session.
+  expect(t.runtime.canHoldWorkerResults("phone-1")).toBe(true);
   expect(t.runtime.canHoldWorkerResults(OWNER)).toBe(true);
   const [sent] = t.codex.requests;
   expect(JSON.stringify(sent)).not.toContain("Nube Violeta");

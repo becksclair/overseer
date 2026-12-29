@@ -216,9 +216,11 @@ import {
   createCallerRequests,
   describeCallerMessages,
   endUnsent,
+  isCallToOthers,
   recordCallerRequest,
   recordCallersTold,
   tellOwnerOfCaller,
+  tellOwnerOfCallWork,
 } from "./caller-messages.ts";
 import { createIncomingCalls, IncomingCallReports, saidOnCall } from "./incoming-call-reports.ts";
 import { scrubPersonalData } from "./personal-data-scrubber.ts";
@@ -2437,6 +2439,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   let closing = false;
   /** The ledger may be closed from here on, so nothing may be recorded any more. */
   let hasClosed = false;
+  /** The sessions of calls with somebody else. Work for one can go on after it is over. */
+  const callsWithOthers = new Set<string>();
   // Each effort choice being made, so a Cancel or close stops its probe or pick at once.
   const effortChoicesInFlight = new Map<string, AbortController>();
   for (const line of allLines) {
@@ -6070,8 +6074,68 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             options.onError?.(error);
           }
         }
+    if (terminalState) succeeds(() => followCallWork(task, committed));
     jobAlerts.changed(task.sessionId, task.taskId);
     return committed;
+  };
+
+  /**
+   * What is still to come of the subagents of requests on calls with somebody else that have ended.
+   * No answer on the call can hold it any more, so the owner gets it.
+   */
+  const lateCallWork = new Map<string, ActiveTask>();
+  const tellOfLateCallWork = (sessionId: string) => {
+    const workers = options.brainSubagents;
+    for (const [agentId, task] of lateCallWork) {
+      if (!workers || hasClosed || task.sessionId !== sessionId) continue;
+      const generations = ledger.currentGenerations(sessionId);
+      const job = workers.results
+        .forJob(sessionId, generations, task.taskId)
+        .find((each) => each.agentId === agentId);
+      const worker = workers.inspectSubagent(sessionId, agentId, {
+        includeEvents: false,
+        includeTranscript: false,
+        isPhoneCallSession: true,
+      })?.agent;
+      if (job?.running || worker?.status === "running") continue;
+      lateCallWork.delete(agentId);
+      const result = workers
+        .workerResults(sessionId, generations)
+        ?.find(({ handle }) => handle === agentId);
+      // One that filed no result has said it in its last words.
+      const text =
+        result &&
+        (workerAnswer(result, sessionLocale(sessionId)) ?? (worker?.summary || undefined));
+      if (text)
+        succeeds(() =>
+          tellOwnerOfCallWork(
+            ledger,
+            task,
+            { id: agentId, text: `${result.taskName}: ${text}`, sources: result.sources },
+            service.publish,
+          ),
+        );
+    }
+  };
+  /** Notes at the end of a request which of its subagents go on, and tells what nobody can hear. */
+  const followCallWork = (task: ActiveTask, event: EventEnvelope) => {
+    const { sessionId, commandId } = task;
+    if (!callsWithOthers.has(sessionId) || event.type === "TaskCancelled") return;
+    const jobs =
+      options.brainSubagents?.results.forJob(
+        sessionId,
+        ledger.currentGenerations(sessionId),
+        task.taskId,
+      ) ?? [];
+    for (const { agentId, running } of jobs) if (running) lateCallWork.set(agentId, task);
+    // A caller's request that nobody hears the end of is passed on anyway.
+    if (!jobs.length || isCallUp(sessionId) || !isCallToOthers(ledger.database, commandId)) return;
+    const text =
+      event.type === "TaskCompleted"
+        ? wholeReply(event.payload.summary, event.payload.forVoice)
+        : event.type === "TaskFailed" && event.payload.message;
+    const sources = recordedSources(ledger.database, sessionId, task.taskId);
+    if (text) tellOwnerOfCallWork(ledger, task, { id: commandId, text, sources }, service.publish);
   };
 
   /** Saves that the owner's Cancel `commandId` ended the task, or tells them that it could not. */
@@ -8347,12 +8411,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   )
                 : undefined;
             claimed.objectives = objectives;
-            const runs = () =>
+            const isUnderWay = () =>
               !closing &&
               slot.task === claimed &&
               !claimed.cancelledBy &&
-              !claimed.foregroundToolsClosed &&
-              sessionTrustTier(claimed.sessionId) === currentTrustTier;
+              !claimed.foregroundToolsClosed;
+            const runs = () =>
+              isUnderWay() && sessionTrustTier(claimed.sessionId) === currentTrustTier;
+            const isWithOthers = currentPhoneTrust?.authState === "external_public";
+            if (isWithOthers) callsWithOthers.add(claimed.sessionId);
             noteGiven(claimed, attachments.length ? from("files") : [], background?.sources ?? []);
             // The tools stay the same from request to request, or the thread would be read in anew.
             const fromOwnerLine = !!phoneRequest;
@@ -8413,6 +8480,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                             jobRuns: () => runs() && foregroundTools.ownerHolds!(),
                           },
                         }),
+                      // Whoever was on the line has gone, but not what the owner needs of it.
+                      ...(isWithOthers && {
+                        afterCall: { ownerHolds: () => !closing, jobRuns: isUnderWay },
+                      }),
                       previousTask: previousTaskOf(claimed),
                       ...(canReachOtherWork && { otherWork: otherWorkOf(claimed, fromOwnerLine) }),
                       ...(currentTrustTier === "owner" &&
@@ -19333,7 +19404,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return voice?.state === "ready" ? voice.providerSessionId : undefined;
     },
     /** Whether this session may hold what its background workers found, as an unlocked line may. */
-    canHoldWorkerResults: (sessionId: string) => canPeekContext(sessionId, true),
+    canHoldWorkerResults: (sessionId: string) =>
+      canPeekContext(sessionId, true) || callsWithOthers.has(sessionId),
     readUpload: (sessionId: string, id: string) =>
       service.attachments.submitted(sessionId, id, true),
     codingJobEnded: (sessionId: string) => jobAlerts.changed(sessionId),
@@ -19343,6 +19415,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const calls = [openAiConnections.get(sessionId), creatingOpenAiCalls.get(sessionId)];
       for (const ambient of new Set(calls.map((call) => call?.ambient)))
         if (ambient) noteWorkerResults(ambient);
+      tellOfLateCallWork(sessionId);
       jobAlerts.changed(sessionId);
     },
     handleOpenAiSidebandReconnected,
