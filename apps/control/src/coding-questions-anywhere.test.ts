@@ -1,7 +1,8 @@
 /** A coding job asks something, and the owner answers it in the inbox of any of their devices. */
 import { expect, test } from "bun:test";
 import { isCodingQuestion } from "@overseer/protocol";
-import type { CodingAnswers, CodingQuestion } from "@overseer/t3-operator";
+import { loadBundledPersonas } from "@overseer/personas";
+import { type CodingAnswers, type CodingQuestion, T3McpError } from "@overseer/t3-operator";
 import { until } from "@overseer/test-support";
 import { enrollPhone } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
@@ -27,7 +28,12 @@ const FORMAT: CodingQuestion = {
 
 /** The Mac had a job started, which asks this. The owner has a phone and a tablet as well. */
 async function asked(openAiRealtime?: FakePhoneRealtime) {
-  const t3 = { waiting: [] as CodingQuestion[], got: [] as CodingAnswers[] };
+  const t3 = {
+    waiting: [] as CodingQuestion[],
+    got: [] as CodingAnswers[],
+    /** Whether answers get lost on their way, and T3 says nothing of them. */
+    isLossy: false,
+  };
   let lane!: ReturnType<typeof codingLane>;
   let runtime: { codingJobEnded(sessionId: string): void } | undefined;
   const open = (ledger: Ledger) =>
@@ -45,6 +51,7 @@ async function asked(openAiRealtime?: FakePhoneRealtime) {
       {
         async answer(_thread, requestId, answers, authorized) {
           if (!t3.waiting.some((one) => one.requestId === requestId) || !authorized()) return false;
+          if (t3.isLossy) throw new T3McpError("Reply lost", "ambiguous");
           t3.got.push(answers);
           t3.waiting = t3.waiting.filter((one) => one.requestId !== requestId);
           return true;
@@ -205,17 +212,29 @@ test("her thread learns once what the owner answered, on any of their devices", 
   pocket.elsewhere(answer);
   await pocket.reply(answer);
   for (const on of [mac, pocket]) {
-    const [first] = await on.say(`next-${on.sessionId}`, "How far is the export?", [], []);
-    const prompt = first!.text;
+    const prompt = await reads(on, `next-${on.sessionId}`);
     expect(prompt).toContain("The owner answered in their inbox what coding job");
+    expect(prompt).toContain("and the answer went to that job");
     expect(prompt).toContain("Which format should the export have?");
     expect(prompt).toContain("CSV");
-    const [second] = await on.say(`again-${on.sessionId}`, "Thanks", [], []);
-    const told = second!.text.split("The owner answered in their inbox what coding job");
+    const told = (await reads(on, `again-${on.sessionId}`)).split(
+      "The owner answered in their inbox what coding job",
+    );
     // Only what the first prompt left in the thread.
     expect(told).toHaveLength(2);
   }
 });
+
+/**
+ * What her thread on this device gets with their next words. She can be writing to them on her own at
+ * the same time, also elsewhere, so only the request with these words is theirs.
+ */
+async function reads(on: Pick<Device, "say">, id: string) {
+  const words = `How far is the export? (${id})`;
+  const requests = await on.say(id, words, [], []);
+  return requests.find(({ text }) => text.includes(words))!.text;
+}
+type Device = Awaited<ReturnType<Awaited<ReturnType<typeof asked>>["phone"]>>;
 
 /** The owner has answered on the phone what the job of the Mac asked. */
 async function answered(line?: FakePhoneRealtime) {
@@ -225,15 +244,12 @@ async function answered(line?: FakePhoneRealtime) {
   const answer = pocket.answer(await pocket.waits(), "CSV");
   pocket.elsewhere(answer);
   expect(await pocket.reply(answer)).toMatchObject({ type: "command" });
-  /** What her thread on this device gets with their next words. */
-  const reads = async (on: typeof pocket, id: string) =>
-    (await on.say(id, "How far is the export?", [], []))[0]!.text;
-  return { ...at, pocket, reads };
+  return { ...at, pocket };
 }
 const ANSWERED = "answered in their inbox";
 
 test("only the device that had the job started learns an answer to work that is kept from the others", async () => {
-  const { work, mac, pocket, reads } = await answered();
+  const { work, mac, pocket } = await answered();
   recordSources(work.ledger.database, "mac", "task-code", "kept-out");
   work.ledger.conversation.withhold("mac");
   expect(await reads(pocket, "on-phone")).not.toContain(ANSWERED);
@@ -241,7 +257,7 @@ test("only the device that had the job started learns an answer to work that is 
 });
 
 test("what it draws on is not named on another device, and keeps the answer there if it is unknown", async () => {
-  const { work, pocket, tablet, reads } = await answered();
+  const { work, pocket, tablet } = await answered();
   recordSources(work.ledger.database, "mac", "task-code", [{ kind: "mail", ref: "private-box" }]);
   expect(await reads(pocket, "on-phone")).toContain(ANSWERED);
   const drawn = recordedSources(work.ledger.database, "pocket", "task-on-phone");
@@ -256,7 +272,7 @@ test("a Reset of the part that had the job started takes the answer from her eve
   const line = Object.assign(new FakePhoneRealtime(), {
     noteWatch: ({ brief }: { brief: string }) => briefs.push(brief) > 0,
   });
-  const { work, mac, pocket, reads } = await answered(line);
+  const { work, mac, pocket } = await answered(line);
   mac.socket.send(resetCommand("mac", mac.socket.epoch));
   await until(() => work.ledger.operatorGeneration("mac")?.threadGeneration === 2);
   for (const on of [mac, pocket])
@@ -310,3 +326,113 @@ test("a call that was given the question learns that it was answered in T3 Code"
   await until(() => briefs.some((brief) => brief.includes("no longer waits for an answer")));
   expect(briefs.at(-1)).toContain("nothing left to answer there or to ask them about it");
 });
+
+/** What can end a question whose answer T3 never confirmed. */
+const ENDS = {
+  gone: ({ t3 }: Asked) => void (t3.waiting = []),
+  "handed off": ({ work }: Asked) =>
+    void work.ledger.database.run("UPDATE coding_worker_jobs SET project_id = 'another'"),
+};
+type Asked = Awaited<ReturnType<typeof asked>>;
+
+/** They answer on the phone, and T3 does not confirm that. */
+async function unconfirmed(at: Asked, pocket: Device) {
+  at.t3.isLossy = true;
+  const answer = pocket.answer(await pocket.waits(), "CSV");
+  pocket.elsewhere(answer);
+  expect(await pocket.reply(answer)).toMatchObject({ type: "error" });
+  pocket.socket.errors.length = 0;
+}
+
+test.each([
+  ["gone", ["gone"], "is over"],
+  ["handed off", ["handed off"], "may wait"],
+  ["gone, and its job was handed off later", ["gone", "handed off"], "is over"],
+] as const)(
+  "her thread learns of an answer that T3 did not confirm as the item has it, once the question is %s",
+  async (_, ends, stands) => {
+    const at = await asked();
+    const pocket = await at.phone();
+    await at.asks();
+    await unconfirmed(at, pocket);
+    for (const end of ends) {
+      ENDS[end](at);
+      await at.look();
+    }
+    expect(at.item().summary).toContain("T3 Code did not confirm that it arrived");
+    expect(at.item().summary.includes("If the question still waits")).toBe(stands === "may wait");
+    for (const on of [at.mac, pocket]) {
+      const prompt = await reads(on, `next-${on.sessionId}`);
+      expect(prompt).toContain("T3 Code did not confirm that it arrived");
+      expect(prompt).toContain("CSV");
+      expect(prompt).not.toContain("the answer went to that job");
+      expect(prompt.includes("The question is over")).toBe(stands === "is over");
+      expect(prompt.includes("If the question still waits")).toBe(stands === "may wait");
+    }
+  },
+);
+
+const SAID = {
+  en: {
+    given: "the answer went to that job",
+    unconfirmed: "T3 Code did not confirm that it arrived",
+    over: "no longer waits for an answer",
+    mayWait: "If the question still waits, it can be answered in T3 Code",
+  },
+  "es-ES": {
+    given: "la respuesta ha llegado a ese trabajo",
+    unconfirmed: "T3 Code no ha confirmado que la respuesta llegara",
+    over: "ya no espera respuesta",
+    mayWait: "Si la pregunta sigue esperando, se puede responder en T3 Code",
+  },
+};
+test.each(
+  (["en", "es-ES"] as const).flatMap((locale) =>
+    (["gone", "handed off"] as const).flatMap((end) =>
+      [true, false].map((isAnswered) => ({ locale, end, isAnswered })),
+    ),
+  ),
+)(
+  "a call learns how a question stands that T3 confirmed no answer to: %o",
+  async ({ locale, end, isAnswered }) => {
+    const briefs: string[] = [];
+    const nudges: string[] = [];
+    const line = Object.assign(new FakePhoneRealtime(), {
+      enqueueIdleNudge({ content }: { content: string | (() => string) }) {
+        const words = typeof content === "function" ? content() : content;
+        return words !== "" && nudges.push(words) > 0;
+      },
+      noteWatch: ({ brief }: { brief: string }) => briefs.push(brief) > 0,
+    });
+    const at = await asked(line);
+    const pocket = await at.phone();
+    if (locale === "es-ES")
+      at.work.ledger.database.run(
+        "UPDATE session_persona_snapshots SET snapshot_json = ? WHERE session_id = 'pocket'",
+        [JSON.stringify(loadBundledPersonas().get("marta"))],
+      );
+    await openCall(at.work.runtime, "pocket", pocket.socket.epoch);
+    await at.asks();
+    await until(() => nudges.some((words) => words.includes("Which format")), "the question");
+    if (isAnswered) await unconfirmed(at, pocket);
+    ENDS[end](at);
+    await at.look();
+    const said = SAID[locale];
+    const settled = () =>
+      briefs.filter((brief) => brief.includes(said.over) || brief.includes(said.mayWait));
+    await until(() => settled().length > 0, "how the question stands");
+    expect(settled()).toHaveLength(1);
+    const [brief] = settled();
+    expect({
+      given: brief!.includes(said.given),
+      unconfirmed: brief!.includes(said.unconfirmed),
+      over: brief!.split("{")[0]!.includes(said.over),
+      mayWait: brief!.includes(said.mayWait),
+    }).toEqual({
+      given: false,
+      unconfirmed: isAnswered,
+      over: end === "gone",
+      mayWait: end === "handed off",
+    });
+  },
+);

@@ -1046,9 +1046,11 @@ several questions. Nothing goes out until each of them has an answer.
 | T3 did not confirm it, or the daemon restarted while it went | It is not confirmed. They can send it again, and T3 counts one answer |
 
 Kate learns the question and the answer: in the call that is open or in the next one, and once in each
-thread that talks with the owner. Another device's thread or call learns it only if that conversation is
-shared with the other devices and everything behind the job may be named there. After a Reset of the
-conversation that started the job, she learns it nowhere.
+thread that talks with the owner. She is told how it stands as the item says it: T3 took the answer, or
+did not confirm it, and the question is over, or its job is out of reach and it may still wait in T3
+Code. Another device's thread or call learns it only if that conversation is shared with the other
+devices and everything behind the job may be named there. After a Reset of the conversation that started
+the job, she learns it nowhere.
 
 A question has no form, and is answered in T3 Code, if its card is above 200 KB as the apps get it, does
 not fit their schema, or lacks IDs or distinct choices to answer by. One such card would otherwise cost an

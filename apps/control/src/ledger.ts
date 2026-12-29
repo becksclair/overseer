@@ -4741,6 +4741,17 @@ export class Ledger {
       .run(JSON.stringify(outcome), sessionId, questionId);
   }
 
+  /** T3 no longer lists the question, and never said what became of these answers. */
+  noteCodingQuestionOver(sessionId: string, questionId: string): void {
+    this.database
+      .query(
+        `UPDATE command_receipts SET envelope_json = json_set(envelope_json, '$.isOver', json('true'))
+         WHERE session_id = ? AND command_type = 'QuestionRespond' AND state = 'indeterminate'
+           AND envelope_json ->> '$.payload.questionId' = ?`,
+      )
+      .run(sessionId, questionId);
+  }
+
   private daemonApprovalReceiptCommand(input: CommandEnvelope) {
     const command = parseCommandEnvelope(input);
     const daemonOwned =

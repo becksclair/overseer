@@ -165,18 +165,27 @@ function jobOfItem(database: Database, dedupeKey: string) {
   const jobId = codingJobOf(dedupeKey);
   if (!jobId) return;
   return database
-    .query<{ thread_id: string | null; session_id: string; thread_generation: number }, [string]>(
-      "SELECT thread_id, session_id, thread_generation FROM coding_worker_jobs WHERE job_id = ?",
+    .query<
+      { thread_id: string | null; session_id: string; thread_generation: number; state: string },
+      [string]
+    >(
+      "SELECT thread_id, session_id, thread_generation, state FROM coding_worker_jobs WHERE job_id = ?",
     )
     .get(jobId);
 }
 /** The thread of the job whose end an inbox item is about. */
 export const codingThreadOf = (database: Database, dedupeKey: string): string | undefined =>
   jobOfItem(database, dedupeKey)?.thread_id ?? undefined;
-/** The session that started the job, and its thread then. */
+/** The session that started the job, its thread then, and whether T3 is no longer asked about it. */
 export function codingStarterOf(database: Database, dedupeKey: string) {
   const job = jobOfItem(database, dedupeKey);
-  return job && { sessionId: job.session_id, threadGeneration: job.thread_generation };
+  return (
+    job && {
+      sessionId: job.session_id,
+      threadGeneration: job.thread_generation,
+      isHandedOff: job.state === MANUAL,
+    }
+  );
 }
 
 /** What this coding result may repeat, including instructions that have since been withheld. */
@@ -366,6 +375,8 @@ function settleQuestionItem(ledger: Ledger, key: string, content: string, over: 
   // An answer that T3 confirmed and a stop outweigh those that it did not.
   if (starter && (typeof over !== "string" || over === "stopped"))
     ledger.failOpenCodingAnswers(starter.sessionId, key);
+  // The job can be handed off later, which must not make it look as if this could still wait.
+  if (starter && over === "gone") ledger.noteCodingQuestionOver(starter.sessionId, key);
 
   const item = phoneErrands.currentInboxItem(key);
   if (!item) return;
