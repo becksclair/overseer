@@ -326,7 +326,7 @@ final class PhoneTexts {
         return Math.min(a.length(), b.length()) >= LOCAL_DIGITS && (a.endsWith(b) || b.endsWith(a));
     }
 
-    private static String fold(String value) {
+    static String fold(String value) {
         return Normalizer.normalize(value, Normalizer.Form.NFD).replaceAll("\\p{M}", "").toLowerCase(Locale.ROOT);
     }
 

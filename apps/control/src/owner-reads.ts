@@ -17,6 +17,7 @@ import { errandNotes } from "./live-context-briefing.ts";
 import { obsidianReadNoteToolName } from "./obsidian-read.ts";
 import { phoneReadNames } from "./phone-readings.ts";
 import { phoneContactsTool } from "./phone-contacts.ts";
+import { phoneFileReadNames } from "./phone-files.ts";
 import { phoneTextsTool } from "./phone-texts.ts";
 import type { ControlServiceOptions } from "./service.ts";
 import { pluginSources } from "./source-labels.ts";
@@ -75,6 +76,7 @@ type Options = Pick<
   | "phoneReadings"
   | "phoneTexts"
   | "phoneContacts"
+  | "phoneFiles"
   | "ownerConnections"
   | "googleContactsRead"
   | "googleDriveRead"
@@ -198,7 +200,8 @@ function extraReads(
           !own.has(name) &&
           !phoneReadNames.has(name) &&
           name !== phoneTextsTool.name &&
-          name !== phoneContactsTool.name,
+          name !== phoneContactsTool.name &&
+          !phoneFileReadNames.has(name),
       ),
       async invoke(name, args, call) {
         const result = await portable.invoke(name, args, call);
@@ -248,6 +251,7 @@ export function ownerReads(options: Options, ledger: Ledger, run: Run): Operator
     options.phoneReadings?.bind(),
     options.phoneTexts?.bind(isCurrent),
     options.phoneContacts?.bind(isCurrent),
+    options.phoneFiles?.bind(isCurrent, sessionId),
     ...(options.ownerConnections?.(isCurrent) ?? []),
     ...("scope" in run
       ? [run.callCalendar?.bind(isCurrent)]

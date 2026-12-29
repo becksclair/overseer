@@ -88,16 +88,17 @@ for (const left of [false, true])
       });
       await until(() => work.workers.length === 1);
       if (left) ledger.conversation.leave("chat");
-      await ask("Stop checking the tide.", [["stop_other_work", { work_id: "task-tide" }]]);
+      const [tide] = ledger.requests.of({ kind: "task", id: "task-tide", sessionId: "chat" });
+      await ask("Stop checking the tide.", [["stop_request", { request_id: tide!.id }]]);
       await until(() => finished() === 1);
       if (left) {
-        expect(resultOf(work, "stop_other_work")).toContain("No such work");
+        expect(resultOf(work, "stop_request")).toContain("There is no such request");
         expect(work.state("tide")).not.toBe("cancelled");
         return;
       }
-      const request = work.requests.find(({ got }) => got.startsWith("stop_other_work "));
+      const request = work.requests.find(({ got }) => got.startsWith("stop_request "));
       expect(request?.text).toContain("Check the tide table");
-      expect(request?.text).toContain("task-tide");
+      expect(request?.text).toContain(tide!.id);
       expect(work.state("tide")).toBe("cancelled");
     } finally {
       release();
@@ -557,7 +558,9 @@ async function whileDesktopCallWorks(call?: Awaited<ReturnType<typeof setup>>) {
   });
   await until(() => work.workers.length === 1);
   const job = { id: work.runtime.foregroundTasks(desktop)[0]!.taskId };
-  return { ...active, release, desktop, job };
+  const requestOf = (id: string) =>
+    active.ledger.requests.of({ kind: "task", id, sessionId: desktop })[0]!.id;
+  return { ...active, release, desktop, job, requestOf };
 }
 
 for (const ended of [true, false])
@@ -709,24 +712,26 @@ for (const [which, change, brain, chat] of [
     expect(ranOn("Thank you")).toEqual(chat);
   });
 
-for (const tool of ["add_to_other_work", "stop_other_work"] as const)
+for (const tool of ["change_request", "stop_request"] as const)
   test(`a verified caller can use ${tool} during work on a desktop call`, async () => {
-    const { work, ledger, desktop, ask, finished, release, job } = await whileDesktopCallWorks();
+    const { work, ledger, desktop, ask, finished, release, job, requestOf } =
+      await whileDesktopCallWorks();
+    const id = requestOf(job.id);
     const correction = "Check the north side instead.";
     try {
-      await ask(correction, [[tool, { work_id: job.id }]], work.followInChat);
+      await ask(correction, [[tool, { request_id: id }]], work.followInChat);
       await until(() => finished() === 1);
       const request = work.requests.find(
-        ({ text, tools }) => tools.includes(tool) && text.includes(job.id),
+        ({ text, tools }) => tools.includes(tool) && text.includes(id),
       );
       expect(request?.text).toContain("Check the tide table");
       expect(resultOf(work, tool)).toContain(
-        tool === "add_to_other_work" ? '"status":"added"' : '"status":"stopped"',
+        tool === "change_request" ? '"status":"added"' : '"status":"stopped"',
       );
     } finally {
       release();
     }
-    if (tool === "add_to_other_work") {
+    if (tool === "change_request") {
       await until(() => outcomes(ledger, desktop).some((item) => item.taskId === job.id));
       expect(
         work.requests.some(({ isChat, text }) => !isChat && text.includes(`Owner: ${correction}`)),
@@ -736,7 +741,8 @@ for (const tool of ["add_to_other_work", "stop_other_work"] as const)
 
 for (const forgotten of [false, true])
   test(`an owner correction from the line can pause an objective when the desktop job starts (forgotten: ${forgotten})`, async () => {
-    const { work, ledger, desktop, release, ask, finished } = await whileDesktopCallWorks();
+    const { work, ledger, desktop, release, ask, finished, requestOf } =
+      await whileDesktopCallWorks();
     const made = ledger.objectives.create(
       {
         title: "Ferry",
@@ -772,9 +778,10 @@ for (const forgotten of [false, true])
     const queued = ledger.queuedTaskDispatches().find((item) => item.sessionId === desktop)!;
     expect(queued).toBeDefined();
     const correction = "Pause the ferry objective instead.";
-    await ask(correction, [["add_to_other_work", { work_id: queued.taskId }]], work.followInChat);
+    const change = { request_id: requestOf(queued.taskId) };
+    await ask(correction, [["change_request", change]], work.followInChat);
     await until(() => finished() === 1);
-    expect(resultOf(work, "add_to_other_work")).toContain('"status":"kept"');
+    expect(resultOf(work, "change_request")).toContain('"status":"kept"');
     if (forgotten) {
       const event = ledger.replay(sessionId, 0).events.findLast((e) => e.type === "UserTurnFinal")!;
       ledger.setEventIngestionPolicy(event.eventId, "exclude");
