@@ -422,17 +422,19 @@ describe.each([
       `${NORA} And that is done for the ${thing.name}.`,
       { spokenOver: true },
     );
-    // They have perhaps heard it, so it waits for them there and alerts nobody.
-    expect(items).toEqual([thing.shown]);
+    // They have perhaps heard all of it, so it waits for them there and alerts nobody.
+    expect(items).toEqual([`${thing.shown}\n\n${NORA}`]);
     expect(isLoud).toBeFalse();
     // What they said next can show it, so the judge gets those words of hers, marked as such.
     const call = [
       { role: "assistant", text: expect.stringContaining(thing.name), isTalkedOver: true },
     ];
+    const whole = [expect.stringContaining(thing.name)];
     expect(judged).toMatchObject([
-      { result: NORA },
+      { result: NORA, said: [], call },
+      { result: NORA, said: whole },
       { result: thing.kept, said: [], call },
-      { result: thing.kept, said: [expect.stringContaining(thing.name)] },
+      { result: thing.kept, said: whole },
     ]);
   });
 

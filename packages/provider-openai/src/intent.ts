@@ -3948,9 +3948,9 @@ export type JobJudge = (
     result: string;
     /** The result in its parts, if it has several. One request can ask for more than one thing. */
     parts?: readonly string[];
-    /** What the assistant said on calls once the result was there. */
+    /** What the assistant said on calls once the result was there, without being talked over. */
     said: readonly string[];
-    /** What the user said on calls after handing over the job. */
+    /** What the user said on calls after handing over the job, if that can settle it by itself. */
     asked: readonly string[];
     /**
      * All that either of them said since then, in order. `said` leaves out what the user talked over,
@@ -4081,8 +4081,8 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
       alone: oneOf(["yes", "no"]),
     };
     const isSaid = (evidence: string) => {
-      if (!call) return isQuoteOf(evidence, isOutcome ? said : [...said, ...asked]);
-      if (!isQuoteOf(evidence, [...said, ...call.map(({ text }) => text)])) return false;
+      if (isQuoteOf(evidence, isOutcome ? said : [...said, ...asked])) return true;
+      if (!call || !isQuoteOf(evidence, [...said, ...call.map(({ text }) => text)])) return false;
       const pieces = evidence.split(/…|\.{3}/u);
       const isIn = (turns: readonly string[]) => pieces.some((piece) => isQuoteOf(piece, turns));
       if (isIn(said)) return true;

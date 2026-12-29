@@ -79,6 +79,37 @@ test.each([
   });
 });
 
+/** Their own words can settle what a job came to. What they talked over still needs both. */
+test.each([
+  ["their own words", "Leave the hotel, we sleep at Ilse's", { isTold: true, ofOutcome: false }],
+  ["what she said and nobody talked over", "Ilse wrote", { isTold: true, ofOutcome: true }],
+  ["what they talked over", "The Alba wins", { isTold: false, ofOutcome: false }],
+  [
+    "that and what they said to it",
+    "The Alba wins … Ninety-two, fine",
+    { isTold: true, ofOutcome: true },
+  ],
+  [
+    "that and what they said before",
+    "The Alba wins … Leave the hotel",
+    { isTold: false, ofOutcome: false },
+  ],
+])("a result that they talked over in part counts as told by %s", async (_, evidence, expected) => {
+  const call = [
+    { role: "user" as const, text: "Leave the hotel, we sleep at Ilse's" },
+    { role: "assistant" as const, text: "The Alba wins.", isTalkedOver: true },
+    { role: "user" as const, text: "Ninety-two, fine." },
+    { role: "assistant" as const, text: "And Ilse wrote." },
+  ];
+  const told = async (isOutcome: boolean) => {
+    const { judge } = reading({ evidence, heard: "yes" });
+    const asked = call.flatMap(({ role, text }) => (role === "user" ? [text] : []));
+    const said = ["And Ilse wrote."];
+    return (await judge({ ...job, parts: [HOTEL], said, asked, call, isOutcome })).told;
+  };
+  expect({ isTold: await told(false), ofOutcome: await told(true) }).toEqual(expected);
+});
+
 test("gets the time when they asked, so that it can tell which day an hour is on", async () => {
   const { judge, asked } = reading(TOLD, {});
   await judge({ ...job, askedAt: "Tue 29 Dec 2026, 17:00 (Europe/Madrid)" });

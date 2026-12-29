@@ -148,15 +148,22 @@ const isHeardOnCall = ({ said }: JobWorkers["finished"][number]) => said === "ye
 const textsOf = (turns: readonly Turn[]) => turns.map(({ text }) => text);
 type TurnTimes = Pick<LiveTurn, "beganAt" | "heardFrom">;
 type CallTurn = Turn & { role: "assistant" | "user" };
-/** The words of a call, for news of which only they can have told. */
-const talkOf = (call: readonly CallTurn[], read = "") => {
-  const said = call.filter(({ role }) => role === "assistant");
+/**
+ * The words of a call, for whether they told some news. `isTheirsToo` if what the owner said can settle
+ * it by itself. That they asked for something does not show that they know it is there.
+ */
+const talkOf = (
+  call: readonly CallTurn[],
+  { read = "", isTheirsToo = false }: { read?: string; isTheirsToo?: boolean },
+) => {
+  const of = (role: CallTurn["role"]) => call.filter((turn) => turn.role === role);
+  const said = of("assistant");
   const heard = textsOf(said.filter(({ isTalkedOver }) => !isTalkedOver));
   return {
     said: read ? [...heard, read] : heard,
-    // That they asked for it does not show that they know it is there.
-    asked: [],
-    ...(said.length > 0 && { call }),
+    asked: isTheirsToo ? textsOf(of("user")) : [],
+    // Only the order shows whether they took in what they talked over.
+    ...((isTheirsToo ? heard.length < said.length : said.length > 0) && { call }),
   };
 };
 const joined = (texts: readonly (string | false | undefined)[]) =>
@@ -531,20 +538,21 @@ export class JobAlerts {
       .listErrands({ sessionId })
       .some(({ createdAt }) => createdAt >= since);
     /** Which of these have reached them, by the words of a call. */
-    const judge = (texts: readonly string[]) => (hers: readonly Turn[], theirs: readonly Turn[]) =>
-      this.options.judge?.(
-        {
-          ...this.#requested(row),
-          isSpoken: isFromCall,
-          result: joined(texts),
-          ...(texts.length > 1 && { parts: texts }),
-          said: textsOf(hers),
-          asked: textsOf(theirs),
-          callPlaced,
-          ...(isOutcome && { isOutcome }),
-        },
-        commandId,
-      );
+    const judge =
+      (texts: readonly string[], isReadable: () => boolean) =>
+      (hers: readonly Turn[], theirs: readonly Turn[]) =>
+        this.#judgeTalk(
+          {
+            ...this.#requested(row),
+            isSpoken: isFromCall,
+            result: joined(texts),
+            ...(texts.length > 1 && { parts: texts }),
+            callPlaced,
+            ...(isOutcome && { isOutcome }),
+          },
+          this.#inOrder(sessionId, hers, theirs),
+          { isTheirsToo: true, owner: commandId, isReadable },
+        );
 
     /** Which of these they have heard. What the same words can have told is read together. */
     const readEach = async <Item>(
@@ -553,25 +561,30 @@ export class JobAlerts {
       textOf: (item: Item) => string,
       { isFound, isReadable }: { isFound: () => boolean; isReadable: () => boolean },
     ) => {
-      const groups = Map.groupBy(
-        items.map((item) => {
-          const of = worker(item);
-          return { item, of, words: readWords(of && Date.parse(of.at)) };
-        }),
-        ({ words }) => [...words.said, ...words.asked].map(({ eventId }) => eventId).join(),
-      );
+      const read = items.map((item) => {
+        const of = worker(item);
+        const words = readWords(of && Date.parse(of.at));
+        const turns = [...words.said, ...words.asked].map(({ eventId }) => eventId).join();
+        return { item, of, words, turns };
+      });
       const standings = new Map<Item, Standing>();
       const judged = new Set<Item>();
       let asksThem = false;
       await Promise.all(
-        [...groups.values()].map(async (group) => {
+        [...new Set(read.map(({ turns }) => turns))].map(async (same) => {
+          const group = read.filter(({ turns }) => turns === same);
           const isKeptOut = group.some(({ of }) => of?.sources === "kept-out");
           const found = await readHeard({
             ...reading,
             count: group.length,
             isFound,
             ...group[0]!.words,
-            read: isKeptOut ? () => undefined : judge(group.map(({ item }) => textOf(item))),
+            read: isKeptOut
+              ? () => undefined
+              : judge(
+                  group.map(({ item }) => textOf(item)),
+                  isReadable,
+                ),
             isReadable,
           });
           asksThem ||= found.asksThem;
@@ -1040,22 +1053,26 @@ export class JobAlerts {
   }
 
   /**
-   * Whether the words of a call told news, of which only they can have. What the owner talked over did
-   * not tell them, unless they went on to show that they had heard it. If it takes those words to tell
-   * it, they have perhaps heard it.
+   * Whether the words of a call told news. Whatever asks the judge about a call goes through here. What
+   * the owner talked over did not tell them, unless they went on to show that they had heard it. If it
+   * takes those words to tell it, they have perhaps heard it.
    */
   async #judgeTalk(
     news: Omit<Parameters<JobJudge>[0], "said" | "asked" | "call">,
     call: readonly CallTurn[],
-    { read = "", owner, isReadable }: { read?: string; owner: string; isReadable: () => boolean },
+    {
+      owner,
+      isReadable,
+      ...how
+    }: Parameters<typeof talkOf>[1] & { owner: string; isReadable: () => boolean },
   ): Promise<Awaited<ReturnType<JobJudge>> | undefined> {
     const { judge, onError } = this.options;
-    const verdict = await judge?.({ ...news, ...talkOf(call, read) }, owner);
+    const verdict = await judge?.({ ...news, ...talkOf(call, how) }, owner);
     if (!verdict || verdict.told || !call.some(({ isTalkedOver }) => isTalkedOver)) return verdict;
 
     const all = talkOf(
       call.map((turn) => Object.assign({}, turn, { isTalkedOver: false })),
-      read,
+      how,
     );
     const whole = await askWhile(isReadable, () => judge!({ ...news, ...all }, owner), onError);
     const perhaps = [...(news.parts ?? [news.result]).keys()].filter(

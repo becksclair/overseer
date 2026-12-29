@@ -618,7 +618,8 @@ that they have read or are about to get says it. What is left out of that answer
 reminder and the sentence that confirms it cannot both go. Words of hers that they talked over count only if
 what they said next shows that they took them in, such as thanks for it. The judge has to quote both.
 If nothing shows it, but her words tell the news in full, they have perhaps heard it, so it stays unread
-without an alert. A second question finds that out, with nothing in it about who talked over whom. The judge also gets the local
+without an alert. That holds for all news alike, also for the answer itself and what a worker found, as
+every reading of a call gets its words from one place (`#judgeTalk`). A second question finds that out, with nothing in it about who talked over whom. The judge also gets the local
 time at which they asked. So "at half past six" tells of a reminder if it is the same moment as the one
 that was saved, and not if that is on another day. Seeing the chat alone does not settle it, and it is let
 go once it no longer stands like that, as when a reminder has come up. The records are read again right

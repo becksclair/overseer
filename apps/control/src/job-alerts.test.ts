@@ -96,6 +96,7 @@ async function delegated(
       more: {
         sources?: "kept-out";
         visual?: boolean;
+        spokenOver?: true;
       } = {},
     ) =>
       runtime.recordVoiceTurn({
@@ -1569,10 +1570,13 @@ async function afterCall({
   isRunning = false,
   found = [],
   knownAfter,
+  over,
 }: {
   replies: string[];
   /** Said in this order, on the first call unless they name another connection. */
   turns: ["assistant" | "user", string, string?][];
+  /** What she said while they spoke as well. */
+  over?: string;
   /** The connections of the first call, if it has more than one. */
   legs?: string[];
   /** The goodbye is only written down after what she said to it. */
@@ -1634,7 +1638,8 @@ async function afterCall({
       ),
     );
   const start = Date.now();
-  for (const { role, text, at } of spoken) job.says(text, at, role);
+  for (const { role, text, at } of spoken)
+    job.says(text, at, role, { ...(text === over && { spokenOver: true }) });
   await job.hangUp();
   await job.settled();
   // The runtime takes words only of the connection that is up.
@@ -2056,6 +2061,7 @@ describe("news from any source", () => {
       "their goodbye is written down only after what she said to it",
       () => ({ turns: toldLate, isLeaveFiledLate: true, leave: BYE }),
     ],
+    ["they spoke over her as she told it", () => ({ turns: toldInTime, leave: BYE, over: TOLD })],
     ["nobody can say when they left", () => ({ turns: toldLate, leave: "unknown" })],
     ["the goodbye cannot be read", () => ({ turns: toldInTime, during: fails("farewell") })],
     ["the judge breaks off", () => ({ turns: toldLate, leave: BYE, during: fails("judge") })],
@@ -2170,6 +2176,17 @@ describe("news from any source", () => {
         expect(await after(2)).toMatchObject([{ summary: NEWS }]);
         // One of the two was told, so it is there once.
         expect(await after(0, 2)).toMatchObject([{ summary: NEWS }]);
+      },
+    );
+
+    test.each(found)(
+      "is not told by words that they spoke over (the call found: %s)",
+      async (said) => {
+        const source = { found: [{ text: NEWS, said }] };
+        expect(await left(source, { turns, knownAfter, over: TOLD })).toMatchObject([
+          // What came of an approval alerts them if they have only perhaps heard it.
+          { summary: NEWS, priority: knownAfter === undefined ? "normal" : "high" },
+        ]);
       },
     );
   });
