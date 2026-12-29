@@ -21,7 +21,12 @@ const BROKEN = "The AI service that was doing it reported an error";
 const FAILED = "The requested work could not be completed. What was done by then stays done.";
 const isEnd = ({ type }: { type: string }) =>
   type === "TaskCompleted" || type === "TaskFailed" || type === "TaskCancelled";
-type Fact = { key: string; brief: string; toSay?: () => string | undefined };
+type Fact = {
+  key: string;
+  brief: string;
+  toSay?: () => string | undefined;
+  onGiven?: () => void;
+};
 
 class Calls extends FakePhoneRealtime {
   current = "";
@@ -29,10 +34,13 @@ class Calls extends FakePhoneRealtime {
   mayAnswer: Promise<void> | undefined;
   /** Whether the start of a call is read once more as it is offered, as the gateway does. */
   readsAgain = false;
+  /** Whether what she is given waits for the owner. */
+  isAway = false;
   isAnalysisMode = () => false;
   readonly noted: (Fact & { providerSessionId: string })[] = [];
   noteWatch(input: Calls["noted"][number]) {
     this.noted.push(input);
+    if (!this.isAway) input.onGiven?.();
     return true;
   }
   override async createCall(input: Parameters<FakePhoneRealtime["createCall"]>[0]) {
@@ -293,6 +301,22 @@ describe("a job of an earlier call that ends during this one", () => {
       expect(at.news()).toHaveLength(1);
     },
   );
+
+  test("does not count as told while word of it still waits for them", async () => {
+    const at = await mac();
+    await at.call();
+    const ends = await at.delegate(["fails", "fails"]);
+    await at.hangUp();
+    await at.call();
+    at.says("Hold on, the door", "user");
+    at.realtime.isAway = true;
+    await ends();
+    await until(() => at.news().length > 0);
+    const untold = () => at.ledger.hiddenLateOutcomeReentries("mac").length;
+    expect(untold()).toBe(1);
+    at.news()[0]!.onGiven!();
+    expect(untold()).toBe(0);
+  });
 
   test("is told as well if it ended while this call was being set up", async () => {
     const at = await mac();

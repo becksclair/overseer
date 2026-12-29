@@ -2,7 +2,7 @@
  * When she is given what became of a card they approved. In a brisk call the next one speaks before
  * the last turn counts as over, so there may be no moment in which nobody does.
  */
-import { afterEach, expect, jest, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import type { Sources } from "@overseer/protocol";
 import { ownClock } from "@overseer/test-support/clock";
 import { FakeSocket } from "./gateway-fixture.ts";
@@ -75,6 +75,19 @@ async function call(sources: Sources = [], options: Partial<LiveGatewayOptions> 
       });
       await Bun.sleep(5_000);
     },
+    /** They have said this and go on. */
+    begins(delta: string) {
+      const start_ms = now();
+      const event_id = crypto.randomUUID();
+      const end_ms = start_ms + 100;
+      socket.emit({ type: "session.input_transcript.delta", event_id, delta, start_ms, end_ms });
+    },
+    /** Live falls asleep in a silence, and their words wake it. */
+    sleeps: (isAsleep: boolean) =>
+      socket.emit({
+        type: isAsleep ? "session.paused" : "session.resumed",
+        event_id: crypto.randomUUID(),
+      }),
     /** Somebody talks for this long. Live sends the words as they are said. */
     async talks(side: "input" | "output", ms: number) {
       for (let said = 0; said < ms; said += 200) {
@@ -100,13 +113,14 @@ async function call(sources: Sources = [], options: Partial<LiveGatewayOptions> 
         toSay: () => (isOutdated ? undefined : TELL),
       }),
     /** A card that waits, which she is told of silently. */
-    waits: () =>
+    waits: (onGiven?: () => void) =>
       gateway.noteWatch({
         voiceSessionId: "session",
         providerSessionId: "live_1",
         key: "approval-card:1",
         brief: "A card is open.",
         bare: true,
+        onGiven,
       }),
     rules: () =>
       gateway.noteWatch({
@@ -115,6 +129,16 @@ async function call(sources: Sources = [], options: Partial<LiveGatewayOptions> 
         key: "rule",
         brief: RULE,
         standing: {},
+      }),
+    nudges: (content: string) =>
+      gateway.enqueueIdleNudge({ voiceSessionId: "session", content, sources: [] }),
+    reports: (output: Record<string, unknown>) =>
+      gateway.sendFunctionOutput({
+        voiceSessionId: "session",
+        providerSessionId: "live_1",
+        providerCallId: "work",
+        output,
+        sources: [],
       }),
     reach: () => gateway.reachOf("session", "approval-card:1"),
     hearsIt: () => void (verdict = "told"),
@@ -129,6 +153,7 @@ async function call(sources: Sources = [], options: Partial<LiveGatewayOptions> 
     takesAnother: () =>
       socket.emit({ type: "session.thinking.appended", client_event_id: "another" }),
     outdate: (value: boolean) => void (isOutdated = value),
+    givenAll: () => socket.sent.flatMap(({ content }) => (content ? [String(content)] : [])),
     given: (kind: string) =>
       socket.sent.flatMap(({ type, content }) =>
         type === `session.${kind}.append` ? [String(content)] : [],
@@ -208,7 +233,8 @@ test("word of a card counts as given once Live took it, and as heard once she wa
   const c = await call();
   expect(c.reach()).toBeUndefined();
   c.handsOff();
-  c.waits();
+  const given = jest.fn();
+  c.waits(given);
   // It waits for her acknowledgement.
   expect(c.reach()).toEqual({ state: "waiting" });
   await c.talks("output", 1_000);
@@ -216,7 +242,10 @@ test("word of a card counts as given once Live took it, and as heard once she wa
   expect(c.given("thinking")).toContain("A card is open.");
   c.takesAnother();
   expect(c.reach()).toEqual({ state: "sent" });
+  expect(given).not.toHaveBeenCalled();
   c.takes();
+  c.takes();
+  expect(given).toHaveBeenCalledTimes(1);
   const at = Date.now();
   expect(c.reach()).toEqual({ state: "given", at });
 
@@ -331,4 +360,132 @@ test("she has it before they have finished if what they say asks for no quiet", 
   await Bun.sleep(3_500);
   expect(c.given("thinking")).toEqual([FAILED]);
   expect(c.given("commentary")).toEqual([]);
+});
+
+const PHONE = "hold on, the phone.";
+type Call = Awaited<ReturnType<typeof call>>;
+/** Whatever can reach her by itself, and the words of it. */
+const SENDERS: Record<string, { words: string; send: (c: Call) => unknown }> = {
+  "a silent note": { words: "A card is open.", send: (c) => c.waits() },
+  "a note to say": { words: TELL, send: (c) => c.fails() },
+  "what a pause is waited for": {
+    words: "The train is late.",
+    send: (c) => c.nudges("The train is late."),
+  },
+  "a result": {
+    words: "The table is booked.",
+    send: (c) => c.reports({ status: "completed", summary: "The table is booked." }),
+  },
+  "a question": {
+    words: "Which colour?",
+    send: (c) => c.reports({ status: "question", prompt: "Which colour?", isParked: true }),
+  },
+};
+/** What can come about while they are away. None of it brings them back. */
+const MEANWHILE: Record<string, (c: Call) => unknown> = {
+  "nothing is said": () => {},
+  "she falls asleep": (c) => c.sleeps(true),
+  "they begin to speak and ask again": async (c) => {
+    c.begins("So, ");
+    // Read by itself, this asks for nothing.
+    await Bun.sleep(300);
+  },
+  "the connection is replaced": async (c) => {
+    await c.drops();
+    await c.reconnects();
+  },
+};
+
+describe.each(Object.keys(SENDERS))("while they are away: %s", (sender) => {
+  const { words, send } = SENDERS[sender]!;
+  const reached = (c: Call) =>
+    [...c.given("thinking"), ...c.given("commentary")].filter((text) => text.includes(words));
+
+  test.each(
+    Object.keys(MEANWHILE).flatMap((what) =>
+      [true, false].map((isFirst) => [what, isFirst ? "after" : "before", isFirst] as const),
+    ),
+  )("%s %s it comes", async (what, _, isFirst) => {
+    let isHeld = false;
+    let isRefused = false;
+    const sends = async () => {
+      const outcome = await send(c);
+      isHeld = outcome === "held_back";
+      // A call that sleeps does not take what a pause is waited for, and whoever sent it knows.
+      isRefused = outcome === false;
+    };
+    const c = await call([], {
+      judgeQuiet: async (dialogue) => /(?:door|phone)\.$/u.test(dialogue.at(-1)!.text),
+      // The daemon keeps a result that is held back until then.
+      onOwnerBack: () => (isHeld ? sends() : undefined),
+    });
+    await c.says(DOOR);
+    if (isFirst) await sends();
+    await MEANWHILE[what]!(c);
+    if (!isFirst) await sends();
+    await Bun.sleep(300);
+    expect(reached(c)).toEqual([]);
+    if (what === "they begin to speak and ask again") await c.says(PHONE);
+    await Bun.sleep(60_000);
+    expect(reached(c)).toEqual([]);
+
+    c.sleeps(false);
+    await c.says("Here I am.");
+    await Bun.sleep(60_000);
+    expect(reached(c)).toHaveLength(isRefused ? 0 : 1);
+  });
+
+  test.each([true, false])(
+    "it waits while that is read, and they want quiet: %s",
+    async (isQuiet) => {
+      const reading = Promise.withResolvers<boolean>();
+      let isHeld = false;
+      const sends = async () => void (isHeld = (await send(c)) === "held_back");
+      const c = await call([], {
+        judgeQuiet: () => reading.promise,
+        onOwnerBack: () => (isHeld ? sends() : undefined),
+      });
+      void c.says("Hm, let me see.");
+      await Bun.sleep(1_000);
+      void sends();
+      await Bun.sleep(1_000);
+      expect(reached(c)).toEqual([]);
+      reading.resolve(isQuiet);
+      await Bun.sleep(10_000);
+      expect(reached(c)).toHaveLength(isQuiet ? 0 : 1);
+    },
+  );
+});
+
+test("once they are back she has what came of a card before the result that waited with it", async () => {
+  const result = { status: "completed", summary: "The table is booked." };
+  const c = await call([], {
+    judgeQuiet: wantsQuiet,
+    onOwnerBack: () => c.reports(result),
+  });
+  await c.says(DOOR);
+  c.waits();
+  await c.reports(result);
+  await c.says("Here I am.");
+  expect(
+    c
+      .givenAll()
+      .map((text) => /card|table/u.exec(text)?.[0])
+      .filter(Boolean),
+  ).toEqual(["card", "table"]);
+});
+
+test("what she knew before they went is not told to a new connection until they are back", async () => {
+  const c = await call([], { judgeQuiet: wantsQuiet });
+  c.waits();
+  c.takes();
+  await c.talks("output", 1_000);
+  await c.says(DOOR);
+  await c.drops();
+  const before = c.given("thinking").length;
+  await c.reconnects();
+  await Bun.sleep(60_000);
+  expect(c.given("thinking").slice(before)).toEqual([]);
+  await c.says("Here I am.");
+  expect(c.given("thinking").slice(before)).toEqual([expect.stringContaining("A card is open.")]);
 });

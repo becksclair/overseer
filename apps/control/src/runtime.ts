@@ -1416,6 +1416,8 @@ export type OperatorRuntimeOptions = Omit<
         thisConnectionOnly?: boolean;
         isPassing?: boolean;
         isCurrent?: () => boolean;
+        /** Live took it. It can have waited for that until the owner is back. */
+        onGiven?: () => void;
         onDropped?: () => void;
       } & (
         | { toSay?: undefined; outcomeKnownAt?: undefined }
@@ -5672,7 +5674,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       request: ledger.taskDispatchForCommand(commandId)?.instruction ?? "",
       outcome: rest ?? candidate.information,
     };
-    const isTold = options.openAiRealtime?.noteWatch?.({
+    options.openAiRealtime?.noteWatch?.({
       voiceSessionId,
       providerSessionId: connection.providerSessionId,
       key: `earlier-work:${ended}`,
@@ -5682,8 +5684,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       bare: true,
       toSay: () => earlierWorkEnded(work, true),
       outcomeKnownAt: outcomeKnownAt(voiceSessionId, ended),
+      onGiven: () => ledger.presentedLateOutcome(candidateId),
     });
-    if (isTold) ledger.presentedLateOutcome(candidateId);
   };
 
   const drainHiddenLateOutcomesForActiveCall = (sessionId: string, connectionEpoch: number) => {

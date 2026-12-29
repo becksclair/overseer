@@ -26,6 +26,8 @@ const BYE = "That's all, bye!";
 const DOOR = "Hold on, the door.";
 /** It never gets this quiet, however slow the machine is. */
 const NO_PAUSE_MS = 3_600_000;
+/** As it is on a real call. */
+const LIVE_PAUSE_MS = 2_500;
 /**
  * A judge reads their words half-way through this. No time limit of a second or more runs out here,
  * so their turn is not over before that, however slow the machine is.
@@ -53,6 +55,8 @@ async function brisk(
   options: Parameters<typeof session>[0] = {},
   /** What the worker files once it has tried to send. */
   files?: string,
+  /** How long a pause has to be for her to begin with something. */
+  idleNudgeQuietMs = NO_PAUSE_MS,
 ) {
   /** What went to her: silently as "thinking", to say as "commentary". */
   const reached: { kind: string; text: string }[] = [];
@@ -104,7 +108,11 @@ async function brisk(
       },
       close() {},
     }),
-    timing: { userTurnGapMs: USER_GAP_MS, assistantTurnGapMs: 20, idleNudgeQuietMs: NO_PAUSE_MS },
+    timing: {
+      userTurnGapMs: USER_GAP_MS,
+      assistantTurnGapMs: 20,
+      idleNudgeQuietMs,
+    },
   });
   const all = await session({
     openAiRealtime: gateway,
@@ -360,6 +368,17 @@ describe.each(OUTCOMES.map(([what, , fact]) => [what, fact] as const))(
       // The owner takes it for done, so she is to tell them if it is not.
       const toSay = c.reached("commentary", "owner approved it").length;
       expect(toSay).toBe(what === "sent" ? 0 : 1);
+    });
+
+    test("the silence there is no pause for her to begin in", async () => {
+      const c = await brisk(what, {}, undefined, LIVE_PAUSE_MS);
+      using clock = stoppedClock();
+      await atTheDoor(c, clock);
+      await clock.pass(10 * LIVE_PAUSE_MS);
+      expect(c.reached("commentary", "")).toEqual([]);
+      c.owner("Here I am.");
+      await clock.pass(3 * USER_GAP_MS);
+      expect(c.reached("commentary", "")).not.toEqual([]);
     });
 
     test("it reaches them after the call if they hang up there", async () => {

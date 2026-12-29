@@ -12,8 +12,11 @@ export type Quiet = {
   wishes: Wish[];
   /** Settles once it is known whether they want quiet. */
   known?: ReturnType<typeof Promise.withResolvers<void>>;
-  /** Results wait. It lasts until the end of the turn in which they are back. */
-  holdsResults: boolean;
+  /**
+   * They are away since they "asked" for quiet, or may be: results wait and that was still "unread".
+   * It lasts until the end of the turn in which they are back, also in standby.
+   */
+  away?: "asked" | "unread" | undefined;
 };
 type Wish = { readAs: number; words: string };
 export const newQuiet = (): Quiet => ({
@@ -21,7 +24,6 @@ export const newQuiet = (): Quiet => ({
   open: new Set(),
   answered: 0,
   wishes: [],
-  holdsResults: false,
 });
 /** The newest answer decides. Until then one that is still open can, also if a newer one failed. */
 export const isQuietKnown = ({ open, answered }: Quiet) => [...open].every((one) => one < answered);
