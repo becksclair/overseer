@@ -5953,6 +5953,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ledger.completeDelegationCallback(...callback);
       if (
         offered !== undefined &&
+        // Somebody else on the line is offered nothing, so their next words answer no offer.
+        sessionTrustTier(event.sessionId) !== "external_phone" &&
         openAiConnections.get(event.sessionId) === openAi &&
         openAi.state === "ready" &&
         openAi.offerRevision === offerRevision
