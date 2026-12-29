@@ -39,6 +39,8 @@ export type PhoneOutcomeExtractionContext = Readonly<{
   previousTerms?: PhoneErrandAcceptedTerms | null;
   /** Which appointment the whole finished call settled. */
   reading?: BookingReading;
+  /** The zone its hour is told in, if the owner's clock shows another hour then. */
+  zone?: string;
   isCallback?: boolean;
   orderOrDetails?: string;
   theUsual?: string;
@@ -239,13 +241,16 @@ function appointmentFragment(turns: readonly TranscriptTurn[], turn: TranscriptT
 }
 
 const timeWords = {
-  en: { locale: "en-GB", on: "", open: " (morning or afternoon not clear)" },
-  "es-ES": { locale: "es-ES", on: "el ", open: " (mañana o tarde sin aclarar)" },
+  en: { locale: "en-GB", on: "", open: ", morning or afternoon not clear" },
+  "es-ES": { locale: "es-ES", on: "el ", open: ", mañana o tarde sin aclarar" },
 } as const satisfies Record<VoiceLocale, unknown>;
 
+type Appointment = Pick<PhoneOutcomeExtractionContext, "ownerLocale" | "zone">;
+const inZone = (hour: string, { zone }: Appointment) => (zone ? `${hour} (${zone})` : hour);
+
 /** The local day and time of an ISO start, as the report says them. */
-function settledAppointment(start: string, ownerLocale: VoiceLocale | undefined) {
-  const { locale, on } = timeWords[ownerLocale ?? "en"];
+function settledAppointment(start: string, owner: Appointment) {
+  const { locale, on } = timeWords[owner.ownerLocale ?? "en"];
   const [day, time = ""] = start.split("T");
   const date = new Date(`${day}T00:00:00Z`).toLocaleDateString(locale, {
     weekday: "long",
@@ -255,11 +260,11 @@ function settledAppointment(start: string, ownerLocale: VoiceLocale | undefined)
   });
   return [
     { field: "date" as const, value: on + date.replace(",", "") },
-    { field: "eta_or_time" as const, value: time.slice(0, 5) },
+    { field: "eta_or_time" as const, value: inZone(time.slice(0, 5), owner) },
   ];
 }
 
-function appointmentUpdate(text: string, ownerLocale: VoiceLocale | undefined) {
+function appointmentUpdate(text: string, owner: Appointment) {
   const facts: Array<{ field: SpeakerAttributedFactField; value: string }> = [];
   const normalized = normalizeSpokenNumbers(text);
   for (const clause of normalized.split(
@@ -285,15 +290,18 @@ function appointmentUpdate(text: string, ownerLocale: VoiceLocale | undefined) {
       );
     if (time) {
       const [, hour = "", minutes, half = ""] = time;
-      const { open } = timeWords[ownerLocale ?? "en"];
+      const { open } = timeWords[owner.ownerLocale ?? "en"];
       const isPm = /tarde|noche|pm/.test(half) && Number(hour) < 12;
       facts.push({
         field: "eta_or_time",
         // "A las cinco" alone may be either half of the day, so it is not settled here.
         value:
           !half && /^(?:[1-9]|1[01])$/.test(hour)
-            ? hour + (minutes ? ":" + minutes : "") + open
-            : String(Number(hour) + (isPm ? 12 : 0)).padStart(2, "0") + ":" + (minutes ?? "00"),
+            ? inZone(hour + (minutes ? ":" + minutes : ""), owner) + open
+            : inZone(
+                `${String(Number(hour) + (isPm ? 12 : 0)).padStart(2, "0")}:${minutes ?? "00"}`,
+                owner,
+              ),
       });
     }
   }
@@ -1065,7 +1073,7 @@ export function extractSpeakerAttributedOutcome(
         if (["date", "eta_or_time", "confirmation_ref"].includes(rawFacts[i]!.field))
           rawFacts.splice(i, 1);
       }
-      rawFacts.push(...appointmentUpdate(appointmentFragment(turns, turn), context.ownerLocale));
+      rawFacts.push(...appointmentUpdate(appointmentFragment(turns, turn), context));
     }
 
     if (turn.speaker === "assistant") {
@@ -1145,10 +1153,7 @@ export function extractSpeakerAttributedOutcome(
 
   // One turn may name only half of the time ("a las cinco"). The whole call says which one it was.
   if (appointment && !statesNothing && evidence && context.reading?.appointment === "settled")
-    for (const { field, value } of settledAppointment(
-      context.reading.event.start,
-      context.ownerLocale,
-    )) {
+    for (const { field, value } of settledAppointment(context.reading.event.start, context)) {
       const earlier = lastAcceptedValueByField.get(field);
       facts.push({
         field,

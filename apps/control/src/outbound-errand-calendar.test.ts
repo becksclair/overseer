@@ -54,6 +54,7 @@ async function bookingCall(
     said?: string;
     language?: "en" | "es-ES" | "it-IT";
     ownerLocale?: VoiceLocale;
+    ownerTimeZone?: string;
     /** What was said on the call, the venue first. */
     lines?: string[];
   } = {},
@@ -89,6 +90,7 @@ async function bookingCall(
     now: () => new Date(at),
     timeZone: "Europe/Madrid",
     ownerLocale: () => options.ownerLocale,
+    ownerTimeZone: () => options.ownerTimeZone,
     schedulerIntervalMs: 0,
     researchSources: {},
     calendarSaveWaitMs: options.calendarSaveWaitMs,
@@ -496,14 +498,14 @@ const owners = [
     ownerLocale: "en",
     settled: "- Date: Thursday 7 January\n- ETA / Time: 17:00",
     confirmedAs: "(Confirmed)",
-    open: "- ETA / Time: 5 (morning or afternoon not clear)",
+    open: "- ETA / Time: 5, morning or afternoon not clear",
     hour: "ETA / Time",
   },
   {
     ownerLocale: "es-ES",
     settled: "- Fecha: el jueves 7 de enero\n- Hora: 17:00",
     confirmedAs: "(Confirmado)",
-    open: "- Hora: 5 (mañana o tarde sin aclarar)",
+    open: "- Hora: 5, mañana o tarde sin aclarar",
     hour: "Hora:",
   },
 ] as const;
@@ -553,4 +555,39 @@ test("an appointment read in UTC is saved and told on the clock of the phone lin
   const call = await bookingCall({ reading: { appointment: "settled", event } });
   expect(await call.hangUp()).toContain(saved);
   expect(call.sent.map(({ start }) => start.dateTime)).toEqual([slot.start]);
+});
+
+const dentist = calls[1];
+test.each([
+  { ownerTimeZone: "Europe/Rome", start: atFive.event.start, zone: undefined },
+  { ownerTimeZone: "Europe/London", start: atFive.event.start, zone: "Europe/Madrid" },
+  // The venue is in another zone than the line, and the owner is there.
+  { ownerTimeZone: "Europe/Lisbon", start: "2027-01-07T17:00:00+00:00", zone: undefined },
+  { ownerTimeZone: "Europe/Madrid", start: "2027-01-07T17:00:00+00:00", zone: "UTC+00:00" },
+])("an appointment at $start names $zone for an owner in $ownerTimeZone", async (appointment) => {
+  const { ownerTimeZone, start, zone } = appointment;
+  const end = start.replace("17:00", "17:30");
+  const call = await bookingCall({
+    ownerTimeZone,
+    lines: [...dentist.lines],
+    review: { ...confirmed, evidence: 2 },
+    mandate: eyeTest,
+    reading: { appointment: "settled", event: { ...atFive.event, start, end } },
+  });
+  const report = (await call.hangUp())!;
+  const named = zone ? ` (${zone})` : "";
+  expect(report.split("\n")).toContain(`- ETA / Time: 17:00${named}`);
+  expect(report).toContain(`Event saved for Thursday, 7 January 2027, 17:00–17:30${named}.`);
+});
+
+test("an hour the call left open names the zone too", async () => {
+  const call = await bookingCall({
+    ownerTimeZone: "Europe/London",
+    lines: [dentist.lines[2]],
+    mandate: eyeTest,
+    reading: { appointment: "unclear" },
+  });
+  expect(await call.hangUp()).toContain(
+    "- ETA / Time: 5 (Europe/Madrid), morning or afternoon not clear",
+  );
 });

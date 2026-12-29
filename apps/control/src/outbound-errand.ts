@@ -96,7 +96,7 @@ import {
 import type { OwnerPhoneEscalation, OwnerPhoneEscalationResult } from "./phone-escalation-tool.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
 import { errandTexts, type ErrandTexts } from "./errand-texts.ts";
-import { clockIn } from "./owner-clock.ts";
+import { clockIn, utcOffset } from "./owner-clock.ts";
 import { PhoneLineControlError, type PhoneLineControlBridge } from "./phone-line-control.ts";
 import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
 import {
@@ -358,7 +358,12 @@ export type PendingOutboundCallContext = Readonly<{
 }>;
 
 /** The slot as the calendar returned it after saving, never as the caller requested it. */
-type SavedCalendarEvent = Readonly<{ start?: string; end?: string }>;
+type SavedCalendarEvent = Readonly<{
+  start?: string;
+  end?: string;
+  /** The zone of these, if the owner's clock shows another hour then. */
+  zone?: string;
+}>;
 
 /** What a call did with the one calendar event of its errand. */
 type CalendarSaves = {
@@ -1606,10 +1611,12 @@ function extractStructuredOutcomeFromTranscript(
   review: import("@overseer/provider-openai").ErrandReview | null | undefined,
   ownerLocale: VoiceLocale | undefined,
   reading: BookingReading | undefined,
+  zone: string | undefined,
 ): { outcome: OutboundCallOutcome; extraction: PhoneOutcomeExtraction } {
   const extraction = extractSpeakerAttributedOutcome(events, connected, {
     review,
     reading,
+    zone,
     errandId: active.errandId,
     venueName: active.brief.venueName,
     phoneNumber: active.phoneNumber,
@@ -1672,13 +1679,14 @@ function calendarNews(
   const start = calendarParts(calendar.start, locale);
   const end = calendarParts(calendar.end, locale);
   const until = end && (end.day === start?.day ? end.time : `${end.day}, ${end.time}`);
+  const zone = calendar.zone ? ` (${calendar.zone})` : "";
   const agreed =
     classification === "confirmed" || classification === "partial" || agreement === "unchecked";
   const isEarlier = status === "earlier";
   const news =
     isEarlier || !start
       ? text[status]
-      : text.savedFor(`${start.day}, ${start.time}${until ? `–${until}` : ""}`);
+      : text.savedFor(`${start.day}, ${start.time}${until ? `–${until}` : ""}${zone}`);
   const check = !agreed ? text.unconfirmed : isEarlier ? text.checkTime : "";
   return `${report.calendar}: ${news} ${check}`.trimEnd();
 }
@@ -2213,10 +2221,12 @@ function callbackAnswers(
   review?: import("@overseer/provider-openai").ErrandReview,
   language = matchedErrand.brief?.targetLanguage,
   reading?: BookingReading,
+  zone?: string,
 ) {
   const extraction = extractSpeakerAttributedOutcome(events, true, {
     review,
     reading,
+    zone,
     errandId: matchedErrand.errandId,
     venueName: matchedErrand.venueName,
     phoneNumber: matchedErrand.normalizedPhone,
@@ -3190,7 +3200,7 @@ export class OutboundErrandOrchestrator {
         const { start, end } = (result as { data: { start?: unknown; end?: unknown } }).data;
         if (session)
           session.savedEvent = {
-            ...(typeof start === "string" ? { start: this.#onLineClock(start) } : {}),
+            ...(typeof start === "string" ? this.#toldStart(start) : {}),
             ...(typeof end === "string" ? { end: this.#onLineClock(end) } : {}),
           };
         this.#store.updateErrand(errandId, {
@@ -3254,6 +3264,31 @@ export class OutboundErrandOrchestrator {
   /** The owner reads an hour as it is written, so one in UTC ("Z") is put on the clock of the line. */
   #onLineClock(time: string): string {
     return time.endsWith("Z") ? zonedIso(time, this.#timeZone()) : time;
+  }
+
+  #toldStart(time: string): SavedCalendarEvent {
+    const start = this.#onLineClock(time);
+    return { start, zone: this.#otherZone(start) };
+  }
+
+  /** The zone of a local time with its offset, if the owner's clock shows another hour then. */
+  #otherZone(time: string): string | undefined {
+    const offset = /[+-]\d\d:\d\d$/u.exec(time);
+    if (!offset) return undefined;
+    const told = `UTC${offset[0]}`;
+    const line = this.#timeZone();
+    const at = Date.parse(time);
+    if (told === utcOffset(at, this.#options.ownerTimeZone?.() ?? line)) return undefined;
+    return told === utcOffset(at, line) ? line : told;
+  }
+
+  /** The same for the hour of a finished call, which is on the clock of the line if none was read. */
+  #zoneOf(reading: BookingReading | undefined, connectedAt: string): string | undefined {
+    return this.#otherZone(
+      reading?.appointment === "settled"
+        ? reading.event.start
+        : zonedIso(connectedAt, this.#timeZone()),
+    );
   }
 
   /**
@@ -5803,6 +5838,7 @@ export class OutboundErrandOrchestrator {
         review,
         locale,
         reading,
+        this.#zoneOf(reading, active.connectedAt),
       );
       // Without a summary the owner reads the call itself.
       const scrubbedNotes = collapseWhitespace(
@@ -6544,6 +6580,7 @@ export class OutboundErrandOrchestrator {
         review,
         language,
         reading,
+        this.#zoneOf(reading, startedAt),
       );
       // Nobody could tell what the venue answered, so the call goes to its report, which has all that
       // was said and does not claim to have settled anything. A goal reads the call itself.
