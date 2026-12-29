@@ -2210,7 +2210,11 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     const venuePhone = "+390550000000";
     const venueName = "Osteria della Civetta";
     const goal = "Ask what a table for four costs per person.";
-    const earlier = { price: "45 euros", minimum: "almeno quattro persone a 45 euro a testa" };
+    const earlier = {
+      confirmationReference: "AB12",
+      price: "45 euros",
+      minimum: "almeno quattro persone a 45 euro a testa",
+    };
     const said =
       "Sono dell'Osteria della Civetta, per il tavolo: 35 euro a testa, a parte 3 euro di coperto.";
     for (const targetLanguage of ["en", "it-IT"] as const) {
@@ -2266,36 +2270,49 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     }
   });
 
-  test("a charge in an Italian call is no job number", async () => {
-    const orch = new OutboundErrandOrchestrator({
-      judgeCallback: reviewUpdate,
-      getPhoneLineSettings: () => makeSettings(),
-      schedulerIntervalMs: 0,
-    });
-    cleanups.push(() => orch.close());
-    const createdAt = new Date().toISOString();
-    orch.store.createErrand({
-      originatingSessionId: "owner",
-      createdAt,
-      state: "awaiting_venue_callback",
-      errandId: "bike",
-      venueName: "Cicli Vento",
-      normalizedPhone: "+390550000001",
-      goal: "Ask when the bicycle on ticket 35 is ready.",
-    });
-    const call = (phoneSessionId: string, text: string) =>
-      orch.handleInboundCallEnded({
-        phoneSessionId,
-        callerNumber: "+390550000002",
+  test("an Italian caller has to say which venue it is", async () => {
+    const italianPhone = "+390550000001";
+    const table = ["Osteria della Civetta", "Ask if they have a table for two for lunch tomorrow."];
+    const bike = ["Cicli Vento", "Ask when the bicycle on ticket 35 is ready."];
+    for (const [[venueName, goal], normalizedPhone, text, matched] of [
+      [bike, italianPhone, "Osteria della Civetta. Si pagano a parte 35 euro a persona.", false],
+      [bike, italianPhone, "Sono di Cicli Vento, la bici del ticket 36 è pronta.", false],
+      [bike, italianPhone, "Il ticket 35 è pronto.", false],
+      [bike, italianPhone, "Sono di Cicli Vento, il ticket 35 è pronto.", true],
+      [bike, italianPhone, "Sono di Cicli Vento, la bici è pronta, a parte 12 euro.", true],
+      [
+        table,
+        italianPhone,
+        "Trattoria Alaluna, per il tavolo di domani a pranzo c'è posto.",
+        false,
+      ],
+      [table, italianPhone, "Osteria della Torre, per il tavolo di domani a pranzo sì.", false],
+      [table, italianPhone, "Osteria della Civetta, buongiorno.", false],
+      [table, italianPhone, "Sono dell'Osteria della Civetta, per il tavolo c'è posto.", true],
+      [table, REPAIR_SHOP_NUMBER, "Hi, this is Il Tavolo calling back about lunch.", false],
+      [table, REPAIR_SHOP_NUMBER, "Hola, soy de Il Tavolo, para la comida hay sitio.", false],
+    ] as const) {
+      const orch = new OutboundErrandOrchestrator({
+        judgeCallback: reviewUpdate,
+        getPhoneLineSettings: () => makeSettings(),
+        schedulerIntervalMs: 0,
+      });
+      cleanups.push(() => orch.close());
+      orch.store.createErrand({
+        errandId: "waiting",
+        originatingSessionId: "owner",
+        state: "awaiting_venue_callback",
+        createdAt: new Date().toISOString(),
+        venueName: venueName!,
+        goal: goal!,
+        normalizedPhone,
+      });
+      const result = await orch.handleInboundCallEnded({
+        phoneSessionId: "withheld",
         events: [makeTurnEvent("UserTurnFinal", text)],
       });
-    expect(
-      await call("other", "Osteria della Civetta. Si pagano a parte 35 euro a persona."),
-    ).toBeUndefined();
-    expect(
-      (await call("bike-back", "Sono di Cicli Vento, la bici è pronta, a parte 12 euro di camera."))
-        ?.errandId,
-    ).toBe("bike");
+      expect([text, result?.errandId]).toEqual([text, matched ? "waiting" : undefined]);
+    }
   });
 
   test("a delayed outbound delivery cannot reopen a resolved callback", async () => {

@@ -785,8 +785,6 @@ const MATTER_STEM_ALIASES: Record<string, string> = {
   recoger: "stem:pickup",
   recogerlo: "stem:pickup",
   recogerla: "stem:pickup",
-  ritiro: "stem:pickup",
-  ritirare: "stem:pickup",
   dental: "stem:dental",
   dentist: "stem:dental",
   dentista: "stem:dental",
@@ -806,18 +804,14 @@ const MATTER_STEM_ALIASES: Record<string, string> = {
   sesion: "stem:appointment",
   appointment: "stem:appointment",
   cita: "stem:appointment",
-  appuntamento: "stem:appointment",
   table: "stem:table",
   mesa: "stem:table",
-  tavolo: "stem:table",
   dinner: "stem:dinner",
   cena: "stem:dinner",
   lunch: "stem:lunch",
   comida: "stem:lunch",
-  pranzo: "stem:lunch",
   reservation: "stem:reservation",
   reserva: "stem:reservation",
-  prenotazione: "stem:reservation",
   glasses: "stem:glasses",
   gafas: "stem:glasses",
   lens: "stem:lens",
@@ -845,6 +839,16 @@ const MATTER_STEM_ALIASES: Record<string, string> = {
   replacement: "stem:replacement",
   reemplazo: "stem:replacement",
   sustitucion: "stem:replacement",
+};
+/** Read only on an Italian call. Elsewhere these can be part of a restaurant's name. */
+const ITALIAN_MATTER_STEMS: Record<string, string> = {
+  ...MATTER_STEM_ALIASES,
+  ritiro: "stem:pickup",
+  ritirare: "stem:pickup",
+  appuntamento: "stem:appointment",
+  tavolo: "stem:table",
+  pranzo: "stem:lunch",
+  prenotazione: "stem:reservation",
 };
 
 const EXPLICIT_CODE_TOKEN_RE =
@@ -1911,7 +1915,7 @@ function normalizeStoredCode(code: string): string {
     .toLowerCase();
 }
 
-function extractMatterStems(text: string): Set<string> {
+function extractMatterStems(text: string, aliases: Record<string, string>): Set<string> {
   const stems = new Set<string>();
   const tokens = text
     .normalize("NFD")
@@ -1921,7 +1925,7 @@ function extractMatterStems(text: string): Set<string> {
     .filter((token) => token.length >= 3);
   for (const token of tokens) {
     if (VENUE_STOPWORDS.has(token) || CALLBACK_TOPIC_STOPWORDS.has(token)) continue;
-    const mapped = MATTER_STEM_ALIASES[token];
+    const mapped = aliases[token];
     // Only recognized public matter categories, never arbitrary words from
     // the owner's instructions, can corroborate a job.
     if (mapped) stems.add(mapped);
@@ -1980,6 +1984,7 @@ function evaluateCallbackCorroboration(
   },
 ): CallbackCorroborationEvaluation {
   const italian = clues.language === "it-IT";
+  const matters = italian ? ITALIAN_MATTER_STEMS : MATTER_STEM_ALIASES;
   const storedCodes = new Set<string>();
   if (errand.acceptedTerms?.confirmationReference) {
     const c = normalizeStoredCode(errand.acceptedTerms.confirmationReference);
@@ -1997,8 +2002,11 @@ function evaluateCallbackCorroboration(
   // issued confirmation code is distinct from the existing job ticket.
 
   const jobs = jobTickets(errand.goal).map(normalizeStoredCode);
-  // "A parte 35 euro" is a charge in Italian, not job 35.
-  const reported = italian ? [] : jobTickets(clues.transcriptText ?? "").map(normalizeStoredCode);
+  // "Parte" is a job sheet in Spanish. In Italian "a parte 35 euro" is a charge.
+  const spoken = clues.transcriptText ?? "";
+  const reported = jobTickets(italian ? spoken.replace(/\bparte\b/giu, " ") : spoken).map(
+    normalizeStoredCode,
+  );
   for (const job of jobs) storedCodes.add(job);
   if (
     (storedCodes.size || jobs.length) &&
@@ -2014,7 +2022,8 @@ function evaluateCallbackCorroboration(
   }
 
   // 1. Exact stored reference / part / digit-bearing ticket code match ONLY.
-  let hasExactRef = reported.some((code) => jobs.includes(code));
+  const namesJob = reported.some((code) => jobs.includes(code));
+  let hasExactRef = namesJob && !italian;
   if (clues.reference) {
     const refNorm = normalizeStoredCode(clues.reference);
     if (refNorm && storedCodes.has(refNorm)) {
@@ -2051,7 +2060,9 @@ function evaluateCallbackCorroboration(
   for (const token of distinctiveVenueTokens) {
     if (venueClueTokenSet.has(token)) distinctiveOverlap += 1;
   }
-  const venueMatched =
+  const fullName =
+    venueTokens.some((token) => !matters[token]) && venueOverlap === venueTokens.length;
+  const someOfTheName =
     (distinctiveVenueTokens.length >= 2 && distinctiveOverlap >= 2) ||
     (distinctiveVenueTokens.length === 1 &&
       distinctiveOverlap === 1 &&
@@ -2059,10 +2070,12 @@ function evaluateCallbackCorroboration(
     (distinctiveVenueTokens.length === 0 &&
       venueTokens.length >= 2 &&
       venueOverlap === venueTokens.length);
+  // "Osteria della Luna" shares two words with "Osteria della Torre".
+  const venueMatched = italian ? fullName : someOfTheName;
   const partialVenueOverlap = venueOverlap >= 1;
 
   // 3. Matter / topic corroboration (venue name text stripped so repeating the shop name alone gives 0).
-  const errandMatterStems = extractMatterStems(errand.goal);
+  const errandMatterStems = extractMatterStems(errand.goal, matters);
   const topicClueText = [
     clues.topic ? stripVenueNameFromText(clues.topic, errand.venueName) : undefined,
     clues.transcriptText
@@ -2071,13 +2084,17 @@ function evaluateCallbackCorroboration(
   ]
     .filter(Boolean)
     .join(" ");
-  const clueMatterStems = extractMatterStems(topicClueText);
+  const clueMatterStems = extractMatterStems(topicClueText, matters);
   let topicOverlap = 0;
   for (const stem of errandMatterStems) {
     if (clueMatterStems.has(stem)) topicOverlap += 1;
   }
 
-  const corroborated = hasExactRef || (venueMatched && topicOverlap >= 1) || topicOverlap >= 2;
+  // Any restaurant can ring about a table for lunch, so an Italian one has to say who it is.
+  const corroborated =
+    hasExactRef ||
+    (venueMatched && (topicOverlap >= 1 || namesJob)) ||
+    (!italian && topicOverlap >= 2);
   return {
     corroborated,
     hasExactRef,

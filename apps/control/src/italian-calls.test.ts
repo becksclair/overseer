@@ -205,10 +205,7 @@ describe("what an Italian venue said", () => {
       verdict: "answered",
       stated: { price: 0 },
     });
-    expect(mergeAcceptedTerms(earlier, corrected, "it-IT")).toEqual({
-      confirmationReference: "AB12",
-      summary: "ref AB12",
-    });
+    expect(mergeAcceptedTerms(earlier, corrected, "it-IT")).toEqual({});
     const unanswered = { ...corrected, classification: "unanswered" as const };
     expect(mergeAcceptedTerms(earlier, unanswered, "it-IT").price).toBe("45 euros");
   });

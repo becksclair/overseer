@@ -1605,8 +1605,8 @@ export function extractSpeakerAttributedOutcome(
  * Merges newly extracted venue-confirmed facts from a callback or follow-up call into an
  * errand's existing accepted terms (newer venue-confirmed values supersede earlier ones).
  *
- * An Italian call's corrections are quoted, not read into fields. Of the earlier terms only the
- * reference and the history stay, because an old price, day or minimum could contradict the quote.
+ * An Italian call's corrections are quoted, not read into fields. Earlier terms stay only in the
+ * history then, because an old price, day or code could contradict the quote.
  */
 export function mergeAcceptedTerms(
   earlier: PhoneErrandAcceptedTerms | null | undefined,
@@ -1615,9 +1615,7 @@ export function mergeAcceptedTerms(
 ): PhoneErrandAcceptedTerms {
   const spoke = incoming.classification !== "failed" && incoming.classification !== "unanswered";
   const existing: typeof earlier =
-    language === "it-IT" && spoke
-      ? { confirmationReference: earlier?.confirmationReference, facts: earlier?.facts }
-      : earlier;
+    language === "it-IT" && spoke ? { facts: earlier?.facts } : earlier;
   const prevFacts = existing?.facts ?? [];
   const nextFacts = incoming.acceptedTerms.facts ?? [];
   const mergedFacts = [...prevFacts, ...nextFacts].slice(-64);
