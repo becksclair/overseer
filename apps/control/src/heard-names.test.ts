@@ -19,6 +19,7 @@ import type { Ledger } from "./ledger.ts";
 import { formatHindsightMemories, noteTold, type ToldTimes } from "./live-context-briefing.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { AFTER_HIDDEN_QUESTION, HEARD, HEARD_IN_PUBLIC, HEARD_TOO } from "./source-facts.ts";
+import { REPLY_IS_FOR_VOICE } from "./voice-note.ts";
 
 useBrainDaemon();
 
@@ -111,6 +112,17 @@ test("what is spoken is marked as heard, request and addition, and what is typed
   } finally {
     await running.close();
   }
+});
+
+test("a request from a call says who gets the reply, also when it is sent back for an empty one", async () => {
+  await using talk = await conversation();
+  expect(await talk.says("(no reply)")).toContain(REPLY_IS_FOR_VOICE);
+  const [asked, sentBack] = talk.fixture.requests;
+  expect(talk.fixture.requests).toHaveLength(2);
+  expect(sentBack!.lastUserText).not.toBe(asked!.lastUserText);
+  expect(sentBack!.deviceContext).toContain(REPLY_IS_FOR_VOICE);
+  expect(outcomes(talk.ledger, SESSION)).toMatchObject([{ type: "TaskCompleted" }]);
+  expect(await talk.types("Where is the ferry now?")).not.toContain(REPLY_IS_FOR_VOICE);
 });
 
 test("the operator learns that a yes may be to a question it is not shown", async () => {

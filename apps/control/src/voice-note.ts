@@ -14,6 +14,14 @@ import { createHash } from "node:crypto";
 export const voiceNoteTag = (sessionId: string) =>
   `for-voice-${createHash("sha256").update(sessionId).digest("hex").slice(0, 8)}`;
 
+/**
+ * Goes with each prompt of a request from a call. Told only that its reply is read back, the operator
+ * took "don't tell me yet" for itself: it answered nothing, or that it would keep what it had found,
+ * and so the voice had nothing to tell later either.
+ */
+export const REPLY_IS_FOR_VOICE =
+  "Your reply goes to the voice assistant on the call, and is not spoken by itself. The voice assistant decides when to say it. A wish for silence, or to be told later, is for the voice assistant, which heard it too. It can keep to that wish only if it has the result, so put the result in your reply all the same. The owner can read the reply in the app, so write it to them.";
+
 const NOTE_TURN = "voice-note:";
 /**
  * The turn that shows the owner a note that no call could be told. It belongs to no task, so nothing

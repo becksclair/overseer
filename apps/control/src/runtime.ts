@@ -575,6 +575,7 @@ import {
 import {
   addsNothing,
   NOTHING_TO_ADD,
+  REPLY_IS_FOR_VOICE,
   replyForVoice,
   splitVoiceNote,
   voiceNoteTag,
@@ -4817,12 +4818,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // Only the Brain. A coding thread has no use for what is in the room.
     const scene = driver === "brain" ? options.camera?.recentLog(sessionId) : undefined;
     if (scene) noteGiven(task, from("shown"));
+    const isFromCall = ledger.isFromCall(task);
     const calendar = callCalendarContext(
       voice?.ambient?.slots,
-      ledger.isFromCall(task) ? voiceNoteTag(sessionId) : undefined,
+      isFromCall ? voiceNoteTag(sessionId) : undefined,
     );
+    const reader = driver === "brain" && isFromCall && REPLY_IS_FOR_VOICE;
     return {
-      deviceContext: [local, calendar, scene].filter(Boolean).join("\n\n"),
+      deviceContext: [local, calendar, reader, scene].filter(Boolean).join("\n\n"),
       ...(scene && { deviceSources: from("shown") }),
     };
   };
