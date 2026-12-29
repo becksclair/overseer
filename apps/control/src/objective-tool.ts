@@ -313,7 +313,7 @@ export class ObjectiveTool {
       if (result.ok) {
         const stopping = request.action === "pause" || request.action === "end";
         const coding =
-          result.objective.state === "stopped" || result.objective.isPaused
+          stopping && (result.objective.state === "stopped" || result.objective.isPaused)
             ? goalCodingJobs(this.ledger.database, result.objective.id).filter(
                 (job) => job.job === "open" || job.job === "cancelling",
               )

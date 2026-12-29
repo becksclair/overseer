@@ -70,7 +70,7 @@ type OwnPostsOptions = {
     key: string,
     answers: Record<string, string>,
     current: () => boolean,
-  ) => Promise<boolean>;
+  ) => Promise<boolean | "closed">;
   mayWrite: (sessionId: string) => MayWrite;
   /** Takes the operator, which has to be free. */
   hold: (sessionId: string) => () => void;
@@ -547,18 +547,20 @@ export class OwnPosts {
             !call.signal?.aborted &&
             this.options.mayWrite(turn.sessionId) === "yes" &&
             !!work?.isUntold();
-          if (
-            !work?.codingQuestion ||
-            !current() ||
-            !(await this.options.answerQuestion(work.codingQuestion, data.answers, current))
-          )
+          const answer =
+            work?.codingQuestion &&
+            current() &&
+            (await this.options.answerQuestion(work.codingQuestion, data.answers, current));
+          if (!work || !answer)
             return this.#refuse(
               turn,
               "Could not answer that question. Check the IDs or tell the owner.",
             );
           work.settle("told");
           this.#drop(turn, work);
-          return { answered: true, open: openIn(turn) };
+          return answer === "closed"
+            ? { status: "no longer pending", open: openIn(turn) }
+            : { answered: true, open: openIn(turn) };
         }
         const input = writeSchema.safeParse(args);
         return input.success

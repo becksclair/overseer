@@ -259,13 +259,18 @@ export function saveCodingQuestion(ledger: Ledger, job: StartedJob, question: Co
 }
 
 /** An answer or stop can overtake a pending alert. Keep its receipt so it cannot be offered twice. */
-export function closeCodingQuestions(ledger: Ledger, jobId: string, requestId?: string) {
+export function closeCodingQuestions(
+  ledger: Ledger,
+  jobId: string,
+  close: (requestId: string) => boolean = () => true,
+) {
   const { database, phoneErrands } = ledger;
   const keys = database
-    .query<{ key: string }, [string, string | null]>(
-      "SELECT dedupe_key AS key FROM coding_questions WHERE job_id=?1 AND (?2 IS NULL OR request_id=?2) AND content<>''",
+    .query<{ key: string; requestId: string }, [string]>(
+      "SELECT dedupe_key AS key, request_id AS requestId FROM coding_questions WHERE job_id=? AND content<>''",
     )
-    .all(jobId, requestId ?? null);
+    .all(jobId)
+    .filter(({ requestId }) => close(requestId));
   if (!keys.length) return;
   inOneTransaction(database, () => {
     for (const { key } of keys) {

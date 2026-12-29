@@ -132,6 +132,11 @@ const stopOfRun = (job: JobRow, runId: string) =>
   stopIdOf(job, new Bun.CryptoHasher("sha256").update(runId).digest("hex"));
 const boundTo = (job: JobRow, current: CodingWorkerBinding) =>
   job.stock_full_access === 1 && sameTarget(job, current);
+function pendingQuestions(worker: CodingWorkerState) {
+  if (!worker.questions && (worker.status === "waiting" || worker.status === "unknown")) return;
+  return new Set(worker.questions?.map(({ requestId }) => requestId));
+}
+
 const isOutstanding = ({ state }: JobRow) => state === "open" || state === "cancelling";
 /** One that was stopped takes up its work again with that. */
 const maySteer = (job: JobRow) =>
@@ -290,7 +295,11 @@ export function createCodingWorkerLane(options: {
     if (!current || (authorized && !authorized())) return undefined;
     if (current !== "rejected" && boundTo(job, current)) {
       try {
-        return await settle(host.read(job.thread_id!));
+        const worker = await settle(host.read(job.thread_id!));
+        // A question can be answered in the thread while its run continues.
+        const pending = pendingQuestions(worker);
+        if (pending) closeCodingQuestions(ledger, job.job_id, (id) => !pending.has(id));
+        return worker;
       } catch (error) {
         if (!(error instanceof CodingThreadChanged)) throw error;
       }
@@ -516,7 +525,7 @@ export function createCodingWorkerLane(options: {
     requestId: string,
     answers: Record<string, string>,
     current: () => boolean,
-  ) {
+  ): Promise<boolean | "closed"> {
     if (job.state !== "open" || !job.thread_id || !host.answer) return false;
     const target = await binding();
     const authorized = () =>
@@ -533,9 +542,18 @@ export function createCodingWorkerLane(options: {
       !authorized()
     )
       return false;
-    const sent = await settle(host.answer(job.thread_id, requestId, answers, authorized));
-    if (sent) closeCodingQuestions(ledger, job.job_id, requestId);
-    return sent;
+    try {
+      if (await settle(host.answer(job.thread_id, requestId, answers, authorized))) {
+        closeCodingQuestions(ledger, job.job_id, (id) => id === requestId);
+        return true;
+      }
+    } catch (error) {
+      if (!isAmbiguousWorkerFailure(error)) throw error;
+    }
+    // A response may have reached the thread even if its acknowledgement never came back.
+    const worker = await readBound(job, authorized);
+    const pending = worker && pendingQuestions(worker);
+    return pending && !pending.has(requestId) ? "closed" : false;
   }
 
   /** Saves how the job's run ended, if it has, for an owner who still has to hear of it. */
@@ -747,9 +765,7 @@ export function createCodingWorkerLane(options: {
             // This identifies a replay of a submitted task, never permission from the owner's words.
             // A retry gets the original receipt, including an uncertain outcome.
             if (expected.goalId) {
-              const prior = goalCodingJobs(database, expected.goalId).find(
-                (job) => job.task === input.data.task,
-              );
+              const [prior] = goalCodingJobs(database, expected.goalId, input.data.task);
               if (prior)
                 return {
                   kind: "result",
@@ -904,7 +920,7 @@ export function createCodingWorkerLane(options: {
                 () => mayAct() && !!owned(input.data.jobId) && !isDropped(steer),
               );
               return sent
-                ? { kind: "result", status: "answered" }
+                ? { kind: "result", status: sent === "closed" ? "no longer pending" : "answered" }
                 : denied("Check the outstanding coding questions and their IDs.");
             }
             if (!message || requestId || answers)

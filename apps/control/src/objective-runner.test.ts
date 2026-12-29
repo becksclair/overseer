@@ -54,7 +54,7 @@ async function shop(
     failFirstPost?: boolean;
     duringLookup?: () => void;
     coding?: string[];
-    codingRunning?: boolean;
+    codingState?: "running" | "completed";
   } = {},
 ) {
   const provider = reviewProvider(turns);
@@ -126,11 +126,15 @@ async function shop(
     codingLane(
       ledger,
       options.coding,
-      options.codingRunning
+      options.codingState
         ? async () =>
-            options.coding!.includes("stopped")
+            options.coding!.at(-1) === "stopped"
               ? { status: "interrupted", running: false, runId: "parser" }
-              : { status: "running", running: true, runId: "parser" }
+              : {
+                  status: options.codingState!,
+                  running: options.codingState === "running",
+                  runId: "parser",
+                }
         : undefined,
     );
   await lane?.start();
@@ -320,7 +324,7 @@ test("stopping a goal stops its running coding job and reports the stop once", a
       { calls: [{ name: "delegate_coding", args: { task: "Test the parser." } }] },
       { text: "Interrupted." },
     ],
-    { coding: jobs, codingRunning: true },
+    { coding: jobs, codingState: "running" },
   );
   await w.check(0);
   expect(
@@ -339,6 +343,70 @@ test("stopping a goal stops its running coding job and reports the stop once", a
   expect(items).toHaveLength(1);
 });
 
+test.each(["completed", "running"] as const)(
+  "a later goal check repeats the same task only after the previous run ended (%s)",
+  async (codingState) => {
+    const jobs: string[] = [];
+    const start = { calls: [{ name: "delegate_coding", args: { task: "Test the parser." } }] };
+    const check = [start, ...finish({ observation: "Checked the parser job." })];
+    const w = await shop([...check, ...check], { coding: jobs, codingState });
+    expect((await w.check(0)).lastCheck?.outcome).toBe("completed");
+    await w.lane!.start();
+    expect(w.ledger.phoneErrands.listInboxItems()).toHaveLength(
+      codingState === "completed" ? 1 : 0,
+    );
+    expect((await w.check(2)).lastCheck?.runId).toBe("check-2");
+    expect(jobs).toEqual(
+      codingState === "completed" ? ["Test the parser.", "Test the parser."] : ["Test the parser."],
+    );
+  },
+);
+
+test("renaming a paused goal leaves a job the owner resumed in chat alone", async () => {
+  const jobs: string[] = [];
+  const w = await shop(
+    [
+      { calls: [{ name: "delegate_coding", args: { task: "Test the parser." } }] },
+      ...finish({ observation: "Testing." }),
+    ],
+    { coding: jobs, codingState: "running" },
+  );
+  await w.check(0);
+  expect(w.store.pause(w.id, { expectedRevision: w.read().revision }, { by: "user" }).ok).toBe(
+    true,
+  );
+  await w.lane!.start();
+  expect(jobs).toEqual(["Test the parser.", "stopped"]);
+  const { jobId } = w.ledger.database
+    .query<{ jobId: string }, []>("SELECT job_id AS jobId FROM coding_worker_jobs")
+    .get()!;
+  const tools = w.lane!.bind(
+    {
+      sessionId: "owner",
+      threadGeneration: w.ledger.operatorGeneration("owner")!.threadGeneration,
+      taskId: "follow",
+      dispatchId: "again",
+    },
+    () => true,
+  )!;
+  expect(
+    await tools.invoke(
+      "coding_steer",
+      { jobId, message: "Include the lexer." },
+      { toolCallId: "steer" },
+    ),
+  ).toMatchObject({ status: "sent" });
+  expect(
+    w.store.update(
+      w.id,
+      { expectedRevision: w.read().revision, title: "Parser tests" },
+      { by: "user" },
+    ).ok,
+  ).toBe(true);
+  await w.lane!.start();
+  expect(jobs).toEqual(["Test the parser.", "stopped", "Include the lexer."]);
+});
+
 test("an interrupted goal check recovers its coding start on the next wake", async () => {
   const jobs: string[] = [];
   const start = { calls: [{ name: "delegate_coding", args: { task: "Test the parser." } }] };
@@ -350,10 +418,12 @@ test("an interrupted goal check recovers its coding start on the next wake", asy
       { calls: [{ name: "delegate_coding", args: { task: "Check the formatter." } }] },
       ...finish({ observation: "Two jobs started." }),
     ],
-    { coding: jobs },
+    { coding: jobs, codingState: "completed" },
   );
   await w.check(0);
   expect(jobs).toEqual(["Test the parser."]);
+  await w.lane!.start();
+  expect(w.ledger.phoneErrands.listInboxItems()).toHaveLength(1);
   const before = w.provider.requests.length;
   const job = w.ledger.database
     .query<{ job_id: string }, []>("SELECT job_id FROM coding_worker_jobs")

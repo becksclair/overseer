@@ -10,7 +10,7 @@ import type {
   OperatorDispatchContext,
   OperatorEvent,
 } from "@overseer/operator-contract";
-import type { CodingWorkerState } from "@overseer/t3-operator";
+import { T3McpError, type CodingWorkerState } from "@overseer/t3-operator";
 import { areNamed } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
@@ -893,6 +893,7 @@ async function codingJob(
   options: Partial<OperatorRuntimeOptions> = {},
   duringRead?: () => Promise<void>,
   chatLane = false,
+  loseReply = false,
 ) {
   const answers: Record<string, string>[] = [];
   let state: CodingWorkerState = { status: "running", running: true };
@@ -909,7 +910,13 @@ async function codingJob(
           return state;
         },
         (sessionId) => runtime?.codingJobEnded(sessionId),
-        (reply) => answers.push(reply),
+        (reply) => {
+          answers.push(reply);
+          if (loseReply) {
+            state = { status: "running", running: true, runId: "run" };
+            throw new T3McpError("Reply lost", "ambiguous");
+          }
+        },
       )),
     }),
     [],
@@ -1000,27 +1007,35 @@ test("a coding job started in the chat is still current in that lane", async () 
   expect(posts()).toEqual(["The parser is fixed."]);
 });
 
-test("she can answer a coding question herself once and the job stays open", async () => {
-  const { work, posts, answers, asks, item, ends, turns } = await codingJob();
-  work.follow([
-    (request) => [
-      "write_to_owner",
-      { answerCodingQuestion: { id: given(request)[0], answers: { format: "CSV" } } },
-    ],
-  ]);
-  await asks();
-  expect(item()).toBeDefined();
-  await until(() => item()?.state === "read" || item()?.priority === "high");
-  expect(item()?.state).toBe("read");
-  await asks();
-  expect(answers).toEqual([{ format: "CSV" }]);
-  expect(posts()).toEqual([]);
-  await until(() => turns().at(-1)?.got === "Done");
-  work.follow([writes("Finished.")]);
-  await ends();
-  await until(() => posts().length === 1 || item()?.priority === "high");
-  expect(posts()).toEqual(["Finished."]);
-});
+test.each([false, true])(
+  "she can answer a coding question herself once and the job stays open (lost reply: %s)",
+  async (loseReply) => {
+    const { work, posts, answers, asks, item, ends, turns } = await codingJob(
+      {},
+      undefined,
+      false,
+      loseReply,
+    );
+    work.follow([
+      (request) => [
+        "write_to_owner",
+        { answerCodingQuestion: { id: given(request)[0], answers: { format: "CSV" } } },
+      ],
+    ]);
+    await asks();
+    expect(item()).toBeDefined();
+    await until(() => item()?.state === "read" || item()?.priority === "high");
+    expect(item()?.state).toBe("read");
+    await asks();
+    expect(answers).toEqual([{ format: "CSV" }]);
+    expect(posts()).toEqual([]);
+    await until(() => turns().at(-1)?.got === "Done");
+    work.follow([writes("Finished.")]);
+    await ends();
+    await until(() => posts().length === 1 || item()?.priority === "high");
+    expect(posts()).toEqual(["Finished."]);
+  },
+);
 
 test("a waiting question reaches the conversation once with choices and an alert, then the end follows", async () => {
   const { work, posts, turns, item, asks, ends, items } = await codingJob();

@@ -484,6 +484,50 @@ test("a goal that crashed during dispatch recovers the same job and send ID", as
   }
 });
 
+test.each(["elsewhere", "lost reply", "already gone"])(
+  "a question that left the thread's pending list closes without another alert (%s)",
+  async (how) => {
+    using local = fixture();
+    const question = { requestId: "req", prompt: "Which color?" };
+    const next = { requestId: "next", prompt: "Which size?" };
+    let pending = [question, next];
+    let replies = 0;
+    const lane = await local.lane(local.ledger, {
+      read: async () =>
+        pending.length
+          ? { status: "waiting", running: true, questions: pending }
+          : { status: "running", running: true },
+      answer: async () => {
+        replies++;
+        pending = [next];
+        if (how === "lost reply") throw new T3McpError("Reply lost", "ambiguous");
+        return false;
+      },
+    });
+    const tools = lane.bind(local.scope(), () => true)!;
+    await tools.invoke("delegate_coding", { task: "Check colors" }, call("start"));
+    await lane.start();
+    const items = () => local.ledger.phoneErrands.listInboxItems();
+    const first = items().find((i) => i.summary === question.prompt)!;
+    const second = items().find((i) => i.summary === next.prompt)!;
+    expect(first.state).toBe("unread");
+    if (how === "elsewhere") {
+      pending = [next];
+      await lane.start();
+    } else {
+      expect(await lane.answerQuestion(first.dedupeKey, { color: "Blue" }, () => true)).toBe(
+        "closed",
+      );
+      expect(replies).toBe(1);
+    }
+    expect(local.ledger.phoneErrands.unreadInboxItem(first.dedupeKey)).toBeUndefined();
+    expect(local.ledger.phoneErrands.unreadInboxItem(second.dedupeKey)).toBeDefined();
+    pending = [];
+    await lane.start();
+    expect(items().map((i) => i.state)).toEqual(["read", "read"]);
+  },
+);
+
 test("a direct answer goes to the pending question, with no second alert from a watch", async () => {
   using local = fixture();
   const replies: unknown[] = [];
