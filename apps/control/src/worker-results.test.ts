@@ -818,6 +818,18 @@ describe("the workers of one job", () => {
     expect(job("hotels").finished.map(({ text }) => text)).toEqual(["Hotel Sol"]);
   });
 
+  test("that did not do it are followed by what their own request did since, and no other", async () => {
+    const one = reused();
+    const wentOn = () => one.job("suitcase").map((result) => result.wentOn);
+    await one.does("suitcase", "The list is closed", { ...answered, undone: "Read the list" });
+    await one.does("plants", "The fern needs shade");
+    expect(wentOn()).toEqual([false]);
+    await hand(one, "suitcase", "Read the list once more");
+    await until(() => one.turns.length === 3);
+    await one.turns[2]!({ ...answered, decision: "The charger is missing" });
+    expect(wentOn()).toEqual([true, false]);
+  });
+
   test("finished when they filed it, whatever becomes of them later", async () => {
     const made = background();
     const { data } = await hand(made, "hotels", "Compare hotels");

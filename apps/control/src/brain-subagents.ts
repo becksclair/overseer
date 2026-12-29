@@ -1541,7 +1541,7 @@ export class BrainSubagentCoordinator {
               result.undone !== undefined ||
               recorded.some(({ state }) => state !== "done"),
             isUndone: result.undone !== undefined,
-            wentOn: !settlesJob(result) && this.results.wentOnAfter(result.handle),
+            wentOn: !settlesJob(result) && this.results.wentOnAfter(result.handle, tasks),
             isOwed: purchases !== undefined,
             toldAt: hasNews ? undefined : toldAt,
             said: messages.length && said === "yes" ? "partly" : said,

@@ -1030,18 +1030,22 @@ export class WorkerResultStore {
 
   /**
    * Whether the request went on once this worker was over, and had another job done. That can have been
-   * the same one or not, which only their words say.
+   * the same one or not, which only their words say. `tasks` are those of the request, for a worker that
+   * had others too.
    */
-  wentOnAfter(agentId: string): boolean {
+  wentOnAfter(agentId: string, tasks?: readonly string[]): boolean {
     return !!this.#db()
       .query(
-        `WITH run AS (SELECT seq, task_id, finished_at FROM brain_worker_runs WHERE agent_id = ?
-           ORDER BY state IN ('answered', 'empty', 'unknown') DESC, seq DESC LIMIT 1)
-         SELECT 1 FROM run JOIN brain_worker_runs later USING (task_id)
+        `WITH given AS (SELECT value AS id FROM json_each(?2)),
+           run AS (SELECT seq, task_id, finished_at FROM brain_worker_runs WHERE agent_id = ?1
+             AND (?2 IS NULL OR task_id IN (SELECT id FROM given))
+             ORDER BY state IN ('answered', 'empty', 'unknown') DESC, seq DESC LIMIT 1)
+         SELECT 1 FROM run JOIN brain_worker_runs later
+           ON later.task_id = run.task_id OR later.task_id IN (SELECT id FROM given)
          WHERE later.seq > run.seq AND later.started_at >= run.finished_at
            AND later.state = 'answered' AND later.undone IS NULL LIMIT 1`,
       )
-      .get(agentId);
+      .get(agentId, tasks ? JSON.stringify(tasks) : null);
   }
 
   /** Whether a worker was given more after its first job. It can be about something else by then. */
