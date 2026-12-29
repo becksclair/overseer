@@ -1,5 +1,10 @@
 import type { ObjectiveLinksSource } from "../objectives-api.ts";
-import type { ObjectiveRef, OperatorSubagent, SessionCall } from "@overseer/protocol";
+import type {
+  ObjectiveRef,
+  OperatorSubagent,
+  SessionCall,
+  SessionRequest,
+} from "@overseer/protocol";
 import type { TableEdits } from "../table-edits.ts";
 import type { RequestReading } from "./read-aloud.ts";
 
@@ -164,11 +169,15 @@ export interface TimeDivider {
   at: number;
   newDay: boolean;
 }
-/** A written answer that she told on a call. */
-export interface CallAnswer {
-  id: string;
-  request?: string;
+/** Something that came of a request, as rows of the chat. */
+export type CallResult = SessionRequest["results"][number] & {
   rows: IdentifiedRow[];
+  /** Its place is the card. The messages of any other are read in the chat, and only there. */
+  isHere: boolean;
+};
+/** What the owner asked for on a call. */
+export interface CallRequest extends Omit<SessionRequest, "results"> {
+  results: CallResult[];
 }
 /** The row or card that a search led to, and the words it was for. A new choice is a new object. */
 export interface Found {
@@ -179,8 +188,13 @@ export interface CallCard {
   kind: "call";
   id: string;
   call: SessionCall;
-  answers: CallAnswer[];
+  requests: CallRequest[];
 }
+/** The messages that have their place in a card and not in the chat. */
+export const messagesIn = ({ requests }: Pick<CallCard, "requests">): IdentifiedRow[] =>
+  requests.flatMap(({ results }) =>
+    results.flatMap(({ isHere, eventIds, rows }) => (isHere && eventIds ? rows : [])),
+  );
 /** A call between the assistant and someone else, from the phone inbox. */
 export interface OutsideCall {
   callId: string;
@@ -210,6 +224,22 @@ export type FeedItem =
   | OutsideCallCard
   | { kind: "row"; row: IdentifiedRow }
   | { kind: "work"; rows: IdentifiedRow[]; taskId?: string };
+
+/** What she said last, what came in after it, and each answer that nothing shows they have heard. */
+export function latestResults({ results }: CallRequest): CallResult[] {
+  const answered = results.findLastIndex(({ by }) => by === "answer");
+  return results.filter(({ isTold }, index) => index >= answered || isTold === false);
+}
+
+/**
+ * What it asks them stands open, and so does what nothing shows that they have heard, unless they
+ * called it off.
+ */
+export const standsOpen = (request: CallRequest) =>
+  request.asks !== undefined ||
+  (request.isTold === false &&
+    request.state !== "stopped" &&
+    latestResults(request).some(({ isHere }) => isHere));
 
 /** Without case and accents, which nobody types into a search. */
 export const foldText = (text: string) =>
@@ -269,29 +299,44 @@ export const rowTime = (row: IdentifiedRow): number | undefined => {
   return Number.isFinite(at) ? at : undefined;
 };
 
-/**
- * The answers of each call, and by row the call that has it instead of the chat. The work lines of
- * a completed task go where all of its messages went. They stay around any message that the chat
- * still shows, and a task that runs, failed or was cancelled always keeps them.
- */
-function callAnswers(rows: readonly IdentifiedRow[], calls: readonly SessionCall[]) {
-  const answers = new Map<string, CallAnswer[]>();
-  const taken = new Map<string, string>();
-  const callOf = new Map(
-    calls.flatMap(({ callId, answers: given = [] }) =>
-      given.flatMap(({ eventIds }) => eventIds.map((id) => [id, callId])),
+/** Which messages belong to the results of each call, and which of these its card has by now. */
+function placeAnswers(rows: readonly IdentifiedRow[], calls: readonly SessionCall[]) {
+  const resultOf = new Map(
+    calls.flatMap(({ callId, requests = [] }) =>
+      requests.flatMap(({ results }) =>
+        results.flatMap((result) =>
+          (result.eventIds ?? []).map((id) => [id, { callId, result }] as const),
+        ),
+      ),
     ),
   );
-  if (!callOf.size) return { answers, taken };
-
   const messages = new Map<string, IdentifiedRow>();
+  const taken = new Map<string, string>();
+  if (!resultOf.size) return { messages, taken };
+
+  // An answer that came after they had gone on in the chat is news there, however old the call is.
+  // It is all in one place, so one part that stays there keeps the others.
+  const staying = new Set<SessionRequest["results"][number]>();
+  const left = new Set<string>();
+  const ended = calls.flatMap(({ callId, endedAt }) =>
+    endedAt === null ? [] : [{ callId, at: Date.parse(endedAt) }],
+  );
+  for (const row of rows) {
+    const of = resultOf.get(row.id);
+    if (of && row.role === "assistant") {
+      messages.set(row.id, row);
+      if (of.result.isTold === undefined || left.has(of.callId)) staying.add(of.result);
+    } else if (row.voiceLeg === undefined && isMessage(row)) {
+      const at = rowTime(row) ?? row.seenAt;
+      for (const call of ended) if (at !== undefined && at > call.at) left.add(call.callId);
+    }
+  }
+
   const tasks = new Map<string, { lines: string[]; messages: string[] }>();
   for (const row of rows) {
-    const callId = callOf.get(row.id);
-    if (callId !== undefined && row.role === "assistant") {
-      messages.set(row.id, row);
+    const { callId, result } = resultOf.get(row.id) ?? {};
+    if (callId !== undefined && messages.has(row.id) && !staying.has(result!))
       taken.set(row.id, callId);
-    }
     if (row.taskId === undefined) continue;
     const task = tasks.get(row.taskId) ?? { lines: [], messages: [] };
     tasks.set(row.taskId, task);
@@ -302,23 +347,52 @@ function callAnswers(rows: readonly IdentifiedRow[], calls: readonly SessionCall
     if (callId !== undefined && task.messages.every((id) => taken.get(id) === callId))
       for (const id of task.lines) taken.set(id, callId);
   }
-
-  for (const { callId, answers: given = [] } of calls) {
-    const shown = given.flatMap(({ eventIds, request }) => {
-      const found = eventIds.flatMap((id) => messages.get(id) ?? []);
-      const last = found.at(-1);
-      // An ending that is a message of its own repeats everything before it.
-      return last ? [{ id: last.id, request, rows: last.endsTask ? [last] : found }] : [];
-    });
-    answers.set(callId, shown);
-  }
-  return { answers, taken };
+  return { messages, taken };
 }
 
 /**
- * Puts one card where each call began, in place of what was spoken on it and of the written answers
- * she told there. The daemon names those once the brief is written, and an answer it does not name
- * is a message. Everything else that happened during the call keeps its own place. Without
+ * What was asked for on each call, and by row the call that has it instead of the chat. The work
+ * lines of a completed task go where all of its messages went. They stay around any message that the
+ * chat still shows, and a task that runs, failed or was cancelled always keeps them.
+ */
+function callRequests(rows: readonly IdentifiedRow[], calls: readonly SessionCall[]) {
+  const { messages, taken } = placeAnswers(rows, calls);
+  const requests = new Map(
+    calls.map(({ callId, requests: asked = [] }) => [
+      callId,
+      asked.map(({ results, ...request }): CallRequest => {
+        const shown = results.flatMap((result, index): CallResult[] => {
+          const { eventIds, text, at } = result;
+          if (!eventIds) {
+            const id = `request:${request.id}:${index}`;
+            return text
+              ? [
+                  {
+                    ...result,
+                    rows: [{ id, role: "assistant", text, createdAt: at }],
+                    isHere: true,
+                  },
+                ]
+              : [];
+          }
+          const found = eventIds.flatMap((id) => messages.get(id) ?? []);
+          const last = found.at(-1);
+          // An ending that is a message of its own repeats everything before it.
+          return last
+            ? [{ ...result, rows: last.endsTask ? [last] : found, isHere: taken.has(last.id) }]
+            : [];
+        });
+        return { ...request, results: shown };
+      }),
+    ]),
+  );
+  return { requests, taken };
+}
+
+/**
+ * Puts one card where each call began, in place of what was spoken on it and of what came of the
+ * requests that were made there. Until the call was read, their answers are messages as well.
+ * Everything else that happened during the call keeps its own place. Without
  * the call, all of it stays as it was. A call with someone else gets a card and replaces nothing. If
  * nothing was said on it, it only has the time of its report, so it goes right before that message.
  */
@@ -328,7 +402,7 @@ export function withCallCards(
   outsideCalls: readonly OutsideCall[] = [],
 ): (IdentifiedRow | CallCard | OutsideCallCard)[] {
   const spoken = new Set(calls.flatMap((call) => call.legs));
-  const { answers, taken } = callAnswers(rows, calls);
+  const { requests, taken } = callRequests(rows, calls);
   const shown = outsideCalls.length ? new Set(rows.map(({ id }) => id)) : undefined;
   const others = outsideCalls.map((call) => ({
     kind: "outside-call" as const,
@@ -342,7 +416,7 @@ export function withCallCards(
       kind: "call" as const,
       id: cardId(call),
       call,
-      answers: answers.get(call.callId) ?? [],
+      requests: requests.get(call.callId)!,
     })),
     ...others.filter((card) => !silent.includes(card)),
   ].toSorted((a, b) => Date.parse(a.call.startedAt) - Date.parse(b.call.startedAt));
@@ -410,7 +484,7 @@ export function callTranscript(
 ): readonly IdentifiedRow[] {
   const from = Date.parse(call.startedAt);
   const to = call.endedAt === null ? Number.POSITIVE_INFINITY : Date.parse(call.endedAt);
-  const { taken } = callAnswers(rows, [call]);
+  const { taken } = placeAnswers(rows, [call]);
   return readable(rows).filter((row) => {
     if (taken.has(row.id)) return true;
     if (row.voiceLeg !== undefined) return call.legs.includes(row.voiceLeg);
@@ -500,9 +574,7 @@ export const itemKey = (item: FeedItem): string =>
 export function showsRow(item: FeedItem, id: string): boolean {
   if ("id" in item)
     return (
-      item.id === id ||
-      (item.kind === "call" &&
-        item.answers.some((answer) => answer.rows.some((row) => row.id === id)))
+      item.id === id || (item.kind === "call" && messagesIn(item).some((row) => row.id === id))
     );
   return item.kind === "row" ? item.row.id === id : item.rows.some((row) => row.id === id);
 }
@@ -518,9 +590,9 @@ export function shownIn(
   for (const entry of entries) {
     if (entry.id === row.id) return row.id;
     if (!("role" in entry) && entry.kind === "call") {
-      const { call, answers } = entry;
+      const { call } = entry;
       if (row.voiceLeg !== undefined && call.legs.includes(row.voiceLeg)) return entry.id;
-      const told = answers.flatMap((answer) => answer.rows);
+      const told = messagesIn(entry);
       if (told.some(({ id }) => id === row.id)) return row.id;
       if (row.role === "activity" && told.some(({ taskId }) => taskId && taskId === row.taskId))
         return entry.id;

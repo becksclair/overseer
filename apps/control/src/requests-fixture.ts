@@ -46,7 +46,7 @@ export function world(path = ":memory:") {
 export const commandOf = ({ id }: Work) => id.slice("task-".length);
 
 /** What the daemon does for a request, through the functions with which it does it. */
-export function on(ledger: Ledger) {
+export function on(ledger: Ledger, session = SESSION) {
   const { database, requests } = ledger;
   let count = 0;
 
@@ -57,7 +57,7 @@ export function on(ledger: Ledger) {
     isCallers = false,
     repeats,
     queued = true,
-    sessionId = SESSION,
+    sessionId = session,
     taskId = `task-${id}`,
   }: {
     id?: string;
@@ -121,13 +121,13 @@ export function on(ledger: Ledger) {
       summary === undefined ? "failed" : "completed",
     );
   }
-  const generation = () => ledger.operatorGeneration(SESSION)!.threadGeneration;
+  const generation = () => ledger.operatorGeneration(session)!.threadGeneration;
 
   const helpers = new WorkerResultStore(database);
   function help(agentId: string, ...tasks: Work[]): Work {
     ledger.subagents.create({
       agentId,
-      voiceSessionId: SESSION,
+      voiceSessionId: session,
       threadGeneration: generation(),
       taskName: agentId,
       agentType: "general",
@@ -140,11 +140,11 @@ export function on(ledger: Ledger) {
   }
   const turnOf = ({ id: agentId }: Work, task: Work) => {
     ledger.subagents.contribute(
-      { voiceSessionId: SESSION, threadGeneration: generation(), agentId },
+      { voiceSessionId: session, threadGeneration: generation(), agentId },
       task.id,
     );
     return helpers.begin(
-      { agentId, voiceSessionId: SESSION, threadGeneration: generation() },
+      { agentId, voiceSessionId: session, threadGeneration: generation() },
       { taskId: task.id },
     );
   };
@@ -156,9 +156,9 @@ export function on(ledger: Ledger) {
       `INSERT INTO coding_worker_jobs (job_id, session_id, thread_generation, namespace, project_id,
          instance_id, model, thread_id, state, created_at)
        VALUES (?, ?, ?, 'local', 'project', 'test', 'test-model', ?, ?, ?)`,
-      [id, SESSION, generation(), `thread-${id}`, state, Date.now()],
+      [id, session, generation(), `thread-${id}`, state, Date.now()],
     );
-    linkWork(database, { sessionId: SESSION, kind: "t3_thread", refId: `thread-${id}` }, [task.id]);
+    linkWork(database, { sessionId: session, kind: "t3_thread", refId: `thread-${id}` }, [task.id]);
     noteWork(database, { kind: "coding", id });
     return { kind: "coding", id };
   }
@@ -179,20 +179,20 @@ export function on(ledger: Ledger) {
   /** Without a request, one that is from before the tasks of this ledger. */
   function pursue(by?: Work): Work {
     const goal = "Find a used bike";
-    const id = by?.id ?? exchange(ledger, SESSION, goal, "I will keep looking.");
+    const id = by?.id ?? exchange(ledger, session, goal, "I will keep looking.");
     const seenOpen = ledger.objectives.list({ isOpen: true }).map((objective) => objective.id);
     const made = ledger.objectives.create(
       { title: "Bike", goal, seenOpen, next: { kind: "wake" } },
-      { by: "kate", turn: { sessionId: SESSION, id }, sources: [] },
+      { by: "kate", turn: { sessionId: session, id }, sources: [] },
     );
     if (!made.ok) throw new Error(made.reason);
     return { kind: "objective", id: made.objective.id };
   }
 
-  function phone(errandId: string, state: PhoneErrandState, by?: Work, session = SESSION): Work {
+  function phone(errandId: string, state: PhoneErrandState, by?: Work, from = session): Work {
     ledger.phoneErrands.createErrand({
       errandId,
-      originatingSessionId: session,
+      originatingSessionId: from,
       venueName: "Vet",
       normalizedPhone: "+34900111222",
       goal: "Book a visit",

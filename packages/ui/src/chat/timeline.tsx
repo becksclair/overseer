@@ -445,6 +445,7 @@ function Feed({
   found,
   sending = NOTHING_SENDING,
   onOpenCall,
+  onShow,
   onJump,
   onOlder,
   onLaidOut,
@@ -473,6 +474,8 @@ function Feed({
   /** The failed requests that are on their way from this device to be sent again. */
   sending?: ReadonlySet<string>;
   onOpenCall?: (callId: string) => void;
+  /** Goes to a message in the chat. */
+  onShow?: (id: string) => void;
   onJump: () => void;
   /** Tries again to read what is older. */
   onOlder?: () => void;
@@ -606,12 +609,13 @@ function Feed({
             <CallCard
               key={item.id}
               call={item.call}
-              answers={item.answers}
+              requests={item.requests}
               entering={enteringIds.has(item.id)}
               found={found}
               onOpen={(callId) => onOpenCall?.(callId)}
               onRetry={options.onRetryBrief}
               renderRow={message}
+              onShow={(id) => onShow?.(id)}
               onResized={settle}
               onShifted={shift}
             />
@@ -1073,6 +1077,26 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     else range.around((item) => showsRow(item, id));
     render();
   }
+  /** Goes to a row, or to the call it was part of. Returns whether the chat shows it. */
+  function show(id: string, { openTranscript = false } = {}): boolean {
+    const row = records.get(id);
+    if (!row) return false;
+    const at = visiblePlace(row);
+    if (at === undefined) return false;
+    closeSearch();
+    closeCall();
+    if (openTranscript && at !== id) {
+      const call = cards?.find((candidate) => cardId(candidate) === at);
+      if (call) {
+        goTo({ id, source: row, call, inTranscript: true }, []);
+        return true;
+      }
+    }
+    range.around((item) => showsRow(item, at));
+    found = { id: at, terms: [] };
+    render();
+    return true;
+  }
   /** A search reads the whole conversation, one page after the other. */
   function readForSearch() {
     if (searching && query.trim() && older === "more") options.onOlder?.(true);
@@ -1190,6 +1214,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
           found = undefined;
           openCall(callId);
         }}
+        onShow={show}
       >
         {readingHost && createPortal(<ReadingPill reader={messageReader!} />, readingHost)}
         {searching &&
@@ -1383,26 +1408,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       const call = reader && findCall(reader.callId);
       return call ? Math.min(Date.parse(call.startedAt), topSince() ?? Infinity) : topSince();
     },
-    /** Goes to a row, or to the call it was part of. Returns whether the chat shows it. */
-    show(id: string, { openTranscript = false } = {}): boolean {
-      const row = records.get(id);
-      if (!row) return false;
-      const at = visiblePlace(row);
-      if (at === undefined) return false;
-      closeSearch();
-      closeCall();
-      if (openTranscript && at !== id) {
-        const call = cards?.find((candidate) => cardId(candidate) === at);
-        if (call) {
-          goTo({ id, source: row, call, inTranscript: true }, []);
-          return true;
-        }
-      }
-      range.around((item) => showsRow(item, at));
-      found = { id: at, terms: [] };
-      render();
-      return true;
-    },
+    show,
     objectiveMessage(id: string, eventId?: string) {
       // A newer update can mention the same objective while the original question still waits.
       const question = readable(records.rows()).findLast(

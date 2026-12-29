@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { SessionCall } from "@overseer/protocol";
+import type { SessionCall, SessionRequest } from "@overseer/protocol";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { IdentifiedRow } from "./model.ts";
 import {
@@ -26,6 +26,15 @@ const call = (more: Partial<SessionCall> = {}): SessionCall => ({
   brief: { state: "ready", text: "You planned the trip to the island." },
   ...more,
 });
+/** A request whose answer, by its event, was told on the call. */
+const told = (eventId: string): SessionRequest => ({
+  id: `request for ${eventId}`,
+  state: "done",
+  isTold: true,
+  results: [{ at: at(13), by: "answer", isTold: true, eventIds: [eventId] }],
+  made: [],
+  lookedAt: [],
+});
 const places = (rows: IdentifiedRow[], calls: SessionCall[], query: string) =>
   find(findables(rows, calls), termsOf(query)).map(({ id, inTranscript }) =>
     inTranscript ? `${id} in the transcript` : id,
@@ -49,7 +58,7 @@ test("everything that was said or written is found once, where the owner can ope
     row("line", 30, "Reading about the ferry company", { role: "activity", taskId: "t2" }),
     row("elsewhere", 31, "Another ferry.", { voiceLeg: "leg-of-an-unknown-call" }),
   ];
-  const known = call({ answers: [{ eventIds: ["answer"] }] });
+  const known = call({ requests: [told("answer")] });
   expect(places(rows, [known], "ferry")).toEqual([
     "typed",
     "spoken in the transcript",
@@ -78,7 +87,7 @@ test("a word is found in any case, order and accent, and as part of a longer one
 });
 
 test("what was found is listed by the time it shows, newest first", () => {
-  const known = call({ answers: [{ eventIds: ["answer"] }] });
+  const known = call({ requests: [told("answer")] });
   const rows = [
     row("before", 5, "a"),
     row("spoken", 11, "a", { voiceLeg: "leg-1" }),

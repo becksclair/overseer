@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { sessionRequestSchema } from "./requests.ts";
 
 /** The event ID of a spoken turn. It names the leg, the provider connection that carried it. */
 export const voiceTurnId = (leg: string, role: "user" | "assistant", startMs: number) =>
@@ -29,20 +30,10 @@ export const sessionCallSchema = z.object({
     z.object({ state: z.literal("ready"), text: z.string().min(1) }),
   ]),
   /**
-   * The written answers whose substance she told on the call, in order. They belong to its card. The
-   * chat keeps every answer that is not named here. A call from before that was judged names each
-   * answer it was given, and an older daemon names none.
+   * What the owner asked for on the call, in order, and what came of each. An older daemon names
+   * none, and then the chat has every answer.
    */
-  answers: z
-    .array(
-      z.object({
-        /** Its events: each message, then the end of the task. */
-        eventIds: z.array(z.string().min(1)).min(1),
-        /** What the owner asked for. */
-        request: z.string().optional(),
-      }),
-    )
-    .optional(),
+  requests: z.array(sessionRequestSchema).optional(),
 });
 export type SessionCall = z.infer<typeof sessionCallSchema>;
 
