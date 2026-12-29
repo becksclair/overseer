@@ -11,12 +11,13 @@ import {
 } from "@overseer/protocol";
 import { InboxRows } from "./inbox-rows.ts";
 import { JOB_TEXT_MAX, saveJobItem, saveJobPages } from "./job-items.ts";
+import type { Ledger } from "./ledger.ts";
 import { linkWork } from "./main-conversation.ts";
 import { startSession } from "./main-conversation-fixture.ts";
 import { PhoneInboxDelivery } from "./phone-inbox-delivery.ts";
 import type { Work } from "./request-work.ts";
 import { noteGone, noteMade, noteReceipt, noteWork } from "./requests.ts";
-import { clock, onCleanup, SESSION, useRequests, world } from "./requests-fixture.ts";
+import { clock, on, onCleanup, SESSION, useRequests, world } from "./requests-fixture.ts";
 import { closeCodingQuestions, saveCodingEnd, saveCodingQuestion } from "./worker-jobs.ts";
 
 useRequests();
@@ -446,6 +447,115 @@ describe("the inbox", () => {
       expect(parts()[1]).toBe(
         "A draft to Alex was saved in Work chat. Nobody knows whether it is still there. It may have been sent already.",
       );
+    });
+  });
+
+  describe("says what came of the cards of a request", () => {
+    const SENT = "The message to Nora was accepted for sending.";
+    const DECLINED = "The message to Tom was not sent, because you declined it.";
+    const EXPIRED = "The message to Tom was not sent, because you had not approved it yet.";
+    const SAID = "I left it at that.";
+    type Card = Parameters<Ledger["subagents"]["noteOwnerCard"]>[2];
+    /** With an answer to a request whose helper put up cards that came to this. */
+    const asked = (cards: readonly Partial<Card>[], answer = SAID, persona = "sky") => {
+      const made = inbox((plugin) => (plugin === "home-assistant" ? "Home" : undefined));
+      const { ledger, database, save } = made;
+      const sessionId = "chat";
+      startSession(ledger, sessionId, { persona });
+      const { ask, help, turnOf, answer: file } = on(ledger, sessionId);
+      const task = ask();
+      const helper = help("writes", task);
+      noteWork(database, helper, task);
+      const run = turnOf(helper, task);
+      const note = (card: Partial<Card>, index = 0) =>
+        ledger.subagents.noteOwnerCard(helper.id, sessionId, {
+          id: `card-${index}`,
+          plugin: "messenger",
+          tool: "send_message",
+          sendsMessage: true,
+          to: "Tom",
+          at: new Date().toISOString(),
+          state: "waiting",
+          ...card,
+        } as Card);
+      cards.forEach(note);
+      const files = () => {
+        file(run);
+        ledger.subagents.updateStatus(helper.id, "completed");
+      };
+      save(task, "17", answer, { sessionId });
+      return {
+        ...made,
+        note,
+        files,
+        summary: (mayShow?: boolean) => made.shown(mayShow)[0]!.summary,
+      };
+    };
+    const sent = { state: "done", to: "Nora" } as const;
+    const leaves = { plugin: "home-assistant", tool: "Leave", sendsMessage: false, to: undefined };
+
+    test.each<[string, Partial<Card>[], string[]]>([
+      ["one that they declined", [{ state: "declined" }], [DECLINED]],
+      ["one that ran out", [{ state: "unanswered" }], [EXPIRED]],
+      ["one sent and one declined", [sent, { state: "declined" }], [SENT, DECLINED]],
+      [
+        "what an app was to do",
+        [{ ...leaves, state: "declined" }],
+        ['The "Home" action "Leave" was not carried out, because you declined it.'],
+      ],
+    ])("on top of what was written about it: %s", (_, cards, lines) => {
+      const { files, summary, shown } = asked(cards);
+      files();
+      expect(summary()).toBe([NOW, ...lines, NOON, SAID].join("\n\n"));
+      // They decided that, and nothing failed.
+      expect(shown()).toMatchObject([{ job: { status: "finished" } }]);
+      expect(summary(false)).toBe(SAID);
+    });
+
+    test("in the language of the conversation", () => {
+      const { files, summary } = asked([{ state: "declined" }], SAID, "marta");
+      files();
+      expect(summary()).toStartWith(
+        "**Así está ahora**\n\nEl mensaje para Tom no se ha enviado, porque lo rechazaste.\n\n",
+      );
+    });
+
+    test("and leaves it to the answer if all of it went out, or if that says it", () => {
+      const all = asked([sent]);
+      all.files();
+      expect(all.summary()).toBe(SAID);
+      const text = `${SAID}\n${DECLINED}`;
+      const one = asked([{ state: "declined" }], text);
+      one.files();
+      expect(one.summary()).toBe(text);
+      // With the other one, all of it stands on top, and none of it twice.
+      const both = asked([sent, { state: "declined" }], text);
+      both.files();
+      expect(both.summary()).toBe([NOW, SENT, DECLINED, NOON, SAID].join("\n\n"));
+    });
+
+    test("and nothing of one that was withdrawn for another", () => {
+      const withdrawn = { state: "withdrawn", to: "Nora" } as const;
+      const one = asked([withdrawn, sent]);
+      one.files();
+      expect(one.summary()).toBe(SAID);
+      const other = asked([{ ...withdrawn, to: "Tom" }, sent]);
+      other.files();
+      expect(other.summary()).toBe([NOW, EXPIRED, SENT, NOON, SAID].join("\n\n"));
+    });
+
+    test("and nothing of one that is not over", () => {
+      const { note, files, summary } = asked([
+        { state: "declined" },
+        { state: "waiting", to: "Nora" },
+      ]);
+      const both = [NOW, DECLINED, NOON, SAID].join("\n\n");
+      expect(summary()).toBe(both);
+      // It was approved, and the messenger has not answered.
+      note({ state: "approved", to: "Nora" }, 1);
+      expect(summary()).toBe(both);
+      files();
+      expect(summary()).toContain("Nobody knows whether the message to Nora was sent.");
     });
   });
 

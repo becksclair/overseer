@@ -1,11 +1,17 @@
 import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
 import { spokenRichReply } from "@overseer/operator-contract/display";
-import { voiceTurnLeg, type SessionCall, type SessionRequest } from "@overseer/protocol";
+import {
+  voiceTurnLeg,
+  type SessionCall,
+  type SessionRequest,
+  type VoiceLocale,
+} from "@overseer/protocol";
 import type { HeardState, LookKind } from "@overseer/provider-openai";
 import { readCleared } from "./call-limits.ts";
 import { isEligibleEpisodeText, migrateCallEpisodeStore } from "./call-episodes.ts";
 import type { UnsettledCall } from "./conversation-snapshot.ts";
+import { cameOfCard, notReplaced } from "./made-now.ts";
 import { tableExists } from "./main-conversation.ts";
 import { questionOf } from "./request-work.ts";
 import { type AppNames, type Live, type MadeNow, RequestStore, shownApp } from "./requests.ts";
@@ -275,6 +281,8 @@ export class CallRecords {
   constructor(
     database: Database,
     private readonly appName?: AppNames,
+    /** What the session speaks. */
+    private readonly language?: (sessionId: string) => VoiceLocale,
   ) {
     this.#database = database;
     this.#requests = new RequestStore(database);
@@ -614,7 +622,7 @@ export class CallRecords {
   }
 
   /** One request as the card has it. The words of its answers stay with the messages of the chat. */
-  #request(id: string, now: Now, { wasTold, wasRead }: Heard): SessionRequest {
+  #request(sessionId: string, id: string, now: Now, { wasTold, wasRead }: Heard): SessionRequest {
     const { state, work, goingOn, made } = this.#requests.get(id, now)!;
     const first = work.find((one) => one.kind === "task");
     const isShown =
@@ -645,6 +653,18 @@ export class CallRecords {
           },
         ];
       });
+    const cards = notReplaced(this.#requests.cards([id]));
+    if (cards.length > 0) {
+      const locale = this.language?.(sessionId);
+      results.push({
+        at: cards.at(-1)!.settledAt,
+        // An app from before `isRecord` shows it as something that a helper found.
+        by: "helper",
+        isRecord: true,
+        text: cards.map((card) => cameOfCard(card, { locale, appName: this.appName })).join("\n\n"),
+      });
+      results.sort((one, other) => one.at.localeCompare(other.at));
+    }
     const lookedAt = this.#requests.lookedAt(id).map(({ place, state: how }) => ({
       place: typeof place === "string" ? place : shownApp(place.plugin, this.appName),
       state: how,
@@ -787,7 +807,9 @@ export class CallRecords {
       const wasTold = (task: string) =>
         given.has(task) && (!told || told[given.get(task)!] === true);
       const wasRead = !live && !now.writing(call.callId);
-      const asked = call.requests.map((id) => this.#request(id, now, { wasTold, wasRead }));
+      const asked = call.requests.map((id) =>
+        this.#request(sessionId, id, now, { wasTold, wasRead }),
+      );
       return {
         callId: call.callId,
         legs: call.legs,

@@ -2,7 +2,8 @@
  * What the owner asked for on a call, as the card of that call shows it: from the moment they ask,
  * with all that comes of it, also after the call. On the real daemon runtime with scripted models.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, onTestFinished, setSystemTime, test } from "bun:test";
+import type { OperatorToolBinding } from "@overseer/operator-contract";
 import {
   conversationPageSchema,
   conversationUpdatesSchema,
@@ -135,6 +136,16 @@ async function finished() {
   return { ...all, task: task!, row: () => all.rows()[0]! };
 }
 
+/** A helper of these sends one message, once the owner has approved it. */
+const sends = async (tools: OperatorToolBinding, text: string) => {
+  const code = `return await tools.messenger.send_message(${JSON.stringify({ text, proof: "v1" })});`;
+  await tools.invoke("codemode", { code }, { toolCallId: text }).catch(() => {});
+};
+/** Asks for a message, whose card is still up when the answer comes. */
+const asksForNora = (all: Awaited<ReturnType<typeof onCall>>) =>
+  all.ask("Tell Nora about eight", [write("See you at eight"), { says: "It waits." }]);
+const onRecord = (text: string) => ({ by: "helper", isRecord: true, text });
+
 describe("the card of a call", () => {
   test("has a request from the moment it is asked, and what she answered", async () => {
     const all = await onCall();
@@ -163,6 +174,105 @@ describe("the card of a call", () => {
     all.owner.approve(card);
     await all.shows("done");
     expect(all.statesOf("Tell Nora about eight").slice(-3)).toEqual(["waiting", "working", "done"]);
+  });
+
+  describe("says what came of a card, below an answer from before it", () => {
+    const SENT = "The message to Nora was accepted for sending.";
+    const DECLINED = "The message to Nora was not sent, because you declined it.";
+    const UNSENT = "The message to Nora was not sent, because you had not approved it yet.";
+
+    test.each([
+      ["sent", SENT],
+      ["declined", DECLINED],
+      ["left until it ran out", UNSENT],
+    ])("that was %s", async (how, text) => {
+      const all = await onCall();
+      await asksForNora(all);
+      const card = await all.owner.card();
+      await until(() => all.rows()[0]?.results.length === 1);
+      expect(await all.shows("waiting")).toMatchObject({ results: [{ by: "answer" }] });
+      if (how.startsWith("left")) {
+        onTestFinished(() => void setSystemTime());
+        setSystemTime(new Date(Date.now() + 1.1 * 60 * 60_000));
+      } else all.owner.approve(card, how === "sent" ? "approve" : "deny");
+      const { results } = await all.shows("done");
+      expect(results).toMatchObject([{ by: "answer" }, onRecord(text)]);
+      // Her answer does not have it, so the row stands open once the call was read.
+      await all.hangUp();
+      expect(all.rows()).toMatchObject([{ isTold: false, results: { length: 2 } }]);
+    });
+
+    test("and above one that was written after that", async () => {
+      const all = await onCall();
+      onTestFinished(() => void setSystemTime());
+      await all.ask("Tell Nora about eight", [
+        write("See you at eight"),
+        waitsAgain,
+        (request) => {
+          // Whatever she writes is later than the tap, on a machine of any speed.
+          setSystemTime(new Date(Date.now() + 1000));
+          return waitsAgain(request);
+        },
+        { says: "You declined it, so I left it." },
+      ]);
+      all.owner.approve(await all.owner.card(), "deny");
+      const { results } = await all.shows("done");
+      expect(results).toMatchObject([onRecord(DECLINED), { by: "answer" }]);
+    });
+
+    test("in the language of the session", async () => {
+      const all = await onCall();
+      all.ledger.database.run(`
+        UPDATE session_persona_snapshots
+        SET snapshot_json = json_set(snapshot_json, '$.language', 'es-ES')
+      `);
+      await asksForNora(all);
+      all.owner.approve(await all.owner.card(), "deny");
+      const { results } = await all.shows("done");
+      const text = "El mensaje para Nora no se ha enviado, porque lo rechazaste.";
+      expect(results).toContainEqual(expect.objectContaining(onRecord(text)));
+    });
+
+    test("of each in turn, while the next one waits", async () => {
+      const all = await onCall();
+      all.work.helpWith(async (tools) => {
+        await sends(tools, "See you at eight");
+        await sends(tools, "See you at nine");
+        return "Reported.";
+      });
+      await asksForNora(all);
+      const first = await all.owner.card();
+      await until(() => all.rows()[0]?.results.length === 1);
+      all.owner.approve(first, "deny");
+      const second = await all.owner.card(first);
+      await until(() => all.rows()[0]!.results.length === 2);
+      expect(all.rows()).toMatchObject([
+        { state: "waiting", results: [{ by: "answer" }, onRecord(DECLINED)] },
+      ]);
+      all.owner.approve(second);
+      const { results } = await all.shows("done");
+      expect(results).toMatchObject([{ by: "answer" }, onRecord(`${DECLINED}\n\n${SENT}`)]);
+    });
+
+    test("but not of one that was taken away as they changed the message", async () => {
+      const all = await onCall();
+      const texts = ["See you at eight", "See you at nine"];
+      all.work.helpWith(async (tools) => {
+        await sends(tools, texts.shift()!);
+        return "Reported.";
+      });
+      await asksForNora(all);
+      const first = await all.owner.card();
+      await until(() => all.rows()[0]?.results.length === 1);
+      await all.ask("Make it nine", [
+        about(changeRequestTool.name, "Tell Nora about eight"),
+        { says: "It says nine now." },
+      ]);
+      all.owner.approve(await all.owner.card(first));
+      const { results } = await all.shows("done", "Tell Nora about eight");
+      expect(all.work.notes).toEqual(["send_message See you at nine"]);
+      expect(results).toMatchObject([{ by: "answer" }, onRecord(SENT)]);
+    });
   });
 
   test("has what a request asks them, until it has the answer", async () => {

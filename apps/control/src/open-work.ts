@@ -19,10 +19,10 @@ import { readCleared } from "./call-limits.ts";
 import { tasksTold } from "./call-reads.ts";
 import type { ConversationReader } from "./conversation-reader.ts";
 import type { Ledger, TaskDispatch } from "./ledger.ts";
-import { asItIsNow } from "./made-now.ts";
+import { asItIsNow, cameOfCard } from "./made-now.ts";
 import { readableConversation } from "./main-conversation.ts";
 import { isOpenRequest, isSameWork, keyOf, type Work, workOfTask } from "./request-work.ts";
-import { type AppNames, shownApp } from "./requests.ts";
+import type { AppNames } from "./requests.ts";
 import { requestState } from "./said-elsewhere.ts";
 import type { ControlService } from "./service.ts";
 import {
@@ -33,7 +33,7 @@ import {
   recordedSources,
 } from "./source-labels.ts";
 import { openCodingJobs, sessionsWithCodingJobs } from "./worker-jobs.ts";
-import { cardOutcome, workOutcome } from "./worker-results.ts";
+import { workOutcome } from "./worker-results.ts";
 
 /** The ledger only knows that a coding job was handed over, and not whether its agent works on it. */
 const codingStates = {
@@ -298,13 +298,12 @@ export function finishedWork(
     const resultSources = last ? sourcesOf(last.by) : [];
     const result = last && areNamed(resultSources) ? last.text : "";
 
-    const cards = requests.cards(ids).map(({ by, to, ...rest }) => {
-      const card = { ...rest, plugin: shownApp(rest.plugin, options.appName) };
+    const cards = requests.cards(ids).map(({ by, to, ...card }) => {
       // The helper chose the words that name them.
       const sources = to === undefined ? [] : sourcesOf(by);
       return to !== undefined && areNamed(sources)
-        ? { text: cardOutcome({ ...card, to }, options.locale), sources }
-        : { text: cardOutcome(card, options.locale), sources: [] };
+        ? { text: cameOfCard({ ...card, to }, options), sources }
+        : { text: cameOfCard(card, options), sources: [] };
     });
     const later = ids
       .flatMap((id) => requests.ends(id))

@@ -10,7 +10,7 @@ import {
 import { cardLanguage } from "./card-reasons.ts";
 import { isAside, isPageAmong, LOCK_SCREEN } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
-import { asItIsNow } from "./made-now.ts";
+import { asItIsNow, cameOfCard, notReplaced } from "./made-now.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { AppNames, MadeNow } from "./requests.ts";
 import type { RequestState } from "./request-work.ts";
@@ -144,7 +144,7 @@ export class InboxRows {
   }
 
   #rowOf({ id, sessionId, state, results, question, over }: OfRequest, isShown: boolean): InboxRow {
-    const { ledger, timeZone } = this.options;
+    const { ledger, timeZone, appName } = this.options;
     const [lead, ...others] = results;
     const locale = cardLanguage(ledger, sessionId);
     const zone = timeZone() ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -160,17 +160,25 @@ export class InboxRows {
     // What was written about it can say how it was before, so that comes below and with its time. So
     // does what stands below a question, which can be newer or older.
     const made = isShown ? ledger.requests.made(id) : [];
+    const cards = isShown ? notReplaced(ledger.requests.cards([id])) : [];
+    // That all of it went out is what the answers say. Whatever else came of a card, they may not.
+    const came = cards.every(({ state: end }) => end === "done")
+      ? []
+      : cards.map((card) => cameOfCard(card, { locale, appName }));
+    const known = new Set(lead.summary.split("\n"));
+    const outcomes = came.every((line) => known.has(line)) ? [] : came;
     const withState = (isWhole: boolean) => {
       const now = made
         .map((one) => ({
           one,
-          text: asItIsNow(one, { ledger, locale, zone, appName: this.options.appName }, isWhole),
+          text: asItIsNow(one, { ledger, locale, zone, appName }, isWhole),
         }))
         .filter(({ text }) => !says(lead.summary, text));
-      const said = new Set(now.map(({ one }) => ownLine(one, locale)));
-      if (now.length === 0 && !question) return { text: lead.summary, said };
-      const heading = now.length > 0 ? [`**${controlPrompts(locale).asItIsNow}**`] : [];
-      const parts = [...heading, ...now.map(({ text }) => text), dated(lead, said)];
+      const said = new Set([...now.map(({ one }) => ownLine(one, locale)), ...outcomes]);
+      const lines = [...now.map(({ text }) => text), ...outcomes];
+      if (lines.length === 0 && !question) return { text: lead.summary, said };
+      const heading = lines.length > 0 ? [`**${controlPrompts(locale).asItIsNow}**`] : [];
+      const parts = [...heading, ...lines, dated(lead, said)];
       return { text: parts.filter(Boolean).join("\n\n"), said };
     };
     const top = [withState(true), withState(false)].find(({ text }) => fits(text));

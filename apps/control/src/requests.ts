@@ -914,7 +914,7 @@ export class RequestStore {
     });
   }
 
-  /** The cards that were put up for these requests, in the order of what came of them. */
+  /** The cards that something came of for these requests, in that order. */
   cards(ids: readonly string[]): HelperCard[] {
     if (!hasList(this.database)) return [];
     const tasks = ids.flatMap((id) => tasksOf(this.database, id));

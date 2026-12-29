@@ -784,6 +784,13 @@ show, what alerts a device, and what a review or a removal covers all go by it.
   never on top while there is another. The rest follows, newest first, each with its day and time.
 - If the request left a reminder, a rule or a draft, the row begins with how that is now. The line that an
   answer has of its own about a draft is left out where the row says it above.
+- If the request put up cards and not all of them came to what they were for, what came of each stands there
+  too, in turn: what was sent, what the owner declined and what they never approved. It is read from the
+  `owner_card` events each time (`RequestStore.cards`). One that still waits is not among them, and neither
+  is one that was taken away because the owner changed the message and that went out on another card. The
+  card of a call has the same lines among the results of the request, marked `isRecord`. An app from before
+  that shows them as something that a helper found. How the request stands stays "done", because the owner
+  decided that and nothing failed.
 - A card or a question of a coding job stays an item of its own while it waits, because it is answered and
   alerts by itself. Its link names the row of its request, and the app shows the two as one with the question
   first. Once it is over it belongs to the row.

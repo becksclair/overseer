@@ -734,6 +734,18 @@ test("what nothing shows that they heard stands open, and being told only folds 
   expect(both).not.toContain("answer ferry");
 });
 
+test("what came of a card is what the row begins with, and it is not called a find", () => {
+  const text = "The message to Nora was not sent, because you declined it.";
+  const results = [answerOf("ferry"), { ...foundBy(text), isRecord: true as const }];
+  const folded = ferryCard({ isTold: true, words: undefined, results });
+  expect(folded).toContain(text);
+  expect(folded).not.toContain("answer ferry");
+  const open = ferryCard({ isTold: false, results });
+  expect(open).toContain(`<p>${text}</p>`);
+  expect(open).toContain("On record · ");
+  expect(open).not.toContain("Found by a helper");
+});
+
 test("an answer that was never told is not among the earlier ones", () => {
   const results = [
     answerOf("table", { isTold: false }),
