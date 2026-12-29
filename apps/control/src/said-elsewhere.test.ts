@@ -56,8 +56,8 @@ afterEach(() => {
 });
 
 /** What stands beside a summary in the thread of the computer that covers all until now. */
-const besideSummary = () =>
-  describeCovered(ledger.database, `${MAC}/1`, new Date(), clockIn("Europe/Madrid"));
+const besideSummary = ({ threadId = `${MAC}/1`, until = new Date(), canPeek = true } = {}) =>
+  describeCovered(ledger.database, threadId, until, clockIn("Europe/Madrid"), () => canPeek);
 const handleIn = (text: string) => /said_\w+/u.exec(text)![0];
 
 const minutes = (count: number) => setSystemTime(Date.now() + count * 60_000);
@@ -1794,11 +1794,50 @@ describe("size", () => {
 
   test("nothing stands beside a summary where nothing can be opened", () => {
     expect(besideSummary()).toBeDefined();
+    expect(besideSummary({ canPeek: false })).toBeUndefined();
+    // A thread of no session, also if its ID is that of one with something after it.
+    for (const threadId of ["nobody/1", `${MAC}x`, "/1"])
+      expect(besideSummary({ threadId })).toBeUndefined();
     ledger.conversation.withhold(MAC);
     expect(besideSummary()).toBeUndefined();
-    expect(
-      describeCovered(ledger.database, "nobody/1", new Date(), clockIn("Europe/Madrid")),
-    ).toBeUndefined();
+  });
+
+  test("the handle beside a summary reaches the end of an answer that began before it", async () => {
+    const taskId = "kettle";
+    append(ledger, MAC, {
+      type: "TaskAccepted",
+      payload: { title: "Kettle", submission: { text: "Whose kettle is it?", attachments: [] } },
+      taskId,
+    });
+    minutes(1);
+    const until = new Date();
+    minutes(1);
+    append(ledger, MAC, {
+      type: "AssistantTurnFinal",
+      payload: { turnId: "kettle-turn", text: "The kettle is Anselm's." },
+      taskId,
+    });
+    append(ledger, MAC, {
+      type: "TaskCompleted",
+      payload: { summary: "The kettle is Anselm's." },
+      taskId,
+    });
+    minutes(1);
+    exchange(MAC, "The thread still has this", "It does.");
+    const whole = await openAll(handleIn(besideSummary({ until })!));
+    expect(whole).toContain("The kettle is Anselm's.");
+    expect(whole).not.toContain("The thread still has this");
+  });
+
+  test.each([
+    ["no time", "zzzzzzzzzzzz"],
+    ["the year 10000", Date.UTC(10_000, 0).toString(36)],
+  ])("a handle that begins at %s opens nothing", async (_, start) => {
+    exchange(MAC, "The kettle is mine", "Noted here.");
+    const end = (Date.now() + 60_000).toString(36);
+    const { peek } = pointerTools(ledger, MAC);
+    expect(await peek(`said_all_0_${end}`)).toMatchObject({ kind: "ok" });
+    expect(await peek(`said_all_${start}_${end}`)).toMatchObject({ kind: "denied" });
   });
 
   test("words are found however far back they were said, and reading goes on from there", async () => {
