@@ -1061,7 +1061,7 @@ type DialogueTurn = {
   mayBeWork?: boolean;
   /** They ask for something, and the judge found no work in it, so she has to answer it herself. */
   isHersToAnswer?: boolean;
-  /** They ask for something, and the judge was not sure whether it is work. */
+  /** They ask for something, and the judge was not sure at first or at all whether it is work. */
   mayBeHersToAnswer?: boolean;
   /** Whether they have had her answer is looked for. */
   isFollowed?: true;
@@ -7326,10 +7326,11 @@ export class OpenAiLiveGateway {
       answer?.asked?.choice === "yes" &&
       // What calls something off is not taken for a request on that answer alone.
       answer.calledOff?.choice !== "other";
+    const isLeaning = answer?.choice !== intent;
+    // It can lean to work and then find that she has been told all of what they ask for.
     turn.isHersToAnswer =
-      isAsked && answer?.choice === intent && (intent === "none" || intent === "offer");
-    // The answer has what it leaned to then.
-    turn.mayBeHersToAnswer = isAsked && intent === "unsure";
+      isAsked && (intent === "offer" || intent === "none") && (!isLeaning || !!heard.knownPlans);
+    turn.mayBeHersToAnswer = isAsked && isLeaning;
     turn.mayBeWork =
       turn.isHersToAnswer &&
       !turn.knownPlans &&
@@ -8907,7 +8908,8 @@ export class OpenAiLiveGateway {
         const note = this.answerYourself(call, request.turn, request, intent === "offer");
         if (delegationId) for (const id of [delegationId, ...folded]) this.tell(call, id, note);
         // Nothing was started for them, and she did not hand them over either.
-        else if (request.turn.mayBeHersToAnswer) request.turn.isHersToAnswer = true;
+        else if (intent === "unsure" && request.turn.mayBeHersToAnswer)
+          request.turn.isHersToAnswer = true;
         return;
       }
       if (hasStop(request.turn))

@@ -4171,6 +4171,37 @@ describe("a question that she took on herself", () => {
     });
   });
 
+  test.each([
+    ["is hers if the judge leaned to work and then found it in what she was told", true, 1],
+    ["is not hers if the judge leaned to work and something else spoke against it", false, 0],
+  ])("%s", async (_, isKnown, cues) => {
+    const TODAY = "What have I still got on today?";
+    const BYE = "That's all I need. Bye!";
+    const c = await call(() => "awaited", {
+      classify: async ({ dialogue, onAnswer, onKnownPlans }) => {
+        const isIt = dialogue.at(-1)!.text === TODAY;
+        if (isIt && isKnown) onKnownPlans?.();
+        const asked = { choice: isIt ? "yes" : "no", confidence: 0.9 };
+        onAnswer?.({ choice: "delegate", confidence: 0.4, probabilities: {}, asked });
+        return "none";
+      },
+      isLeaving: (asked) => finishes(asked, BYE),
+    });
+    c.gateway.setOwnerBriefingCoverage(
+      { voiceSessionId: "session", providerSessionId: "provider" },
+      ["calendar"],
+    );
+    await asksHer(c, 0, TODAY, "Pottery at seven, and then—");
+    await longSilence();
+    expect(about(c, "commentary")).toHaveLength(cues);
+    // The judge was not sure of it, so it is not hers to say as they leave.
+    await asksHer(c, 30, TODAY, "Pottery at seven, and then—");
+    c.owner(36_000, 36_900, BYE);
+    await turnEnds();
+    await longSilence();
+    expect(about(c, "commentary")).toHaveLength(cues);
+  });
+
   test("is work if she hands it over after it was followed", async () => {
     const onFunctionCall = jest.fn(async () => {});
     const c = await call(() => "awaited", { ...asksIn(STIFF, "unsure"), onFunctionCall });
