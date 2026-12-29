@@ -1227,7 +1227,10 @@ export class PhoneErrandStore {
       .map(rowToInboxItem);
   }
 
-  /** Store the scrubbed delivery payload with the state transition, not the raw call. */
+  /**
+   * Store the scrubbed delivery payload with the state transition, not the raw call. What the owner
+   * called off during the call stays called off, whatever was agreed there.
+   */
   commitAttempt(
     input: Parameters<PhoneErrandStore["recordAttemptIfAbsent"]>[0],
     outcome: OutboundCallOutcome,
@@ -1235,9 +1238,19 @@ export class PhoneErrandStore {
   ) {
     return this.#runTx(() => {
       const attempt = this.recordAttemptIfAbsent(input);
+      const current = this.getErrand(input.errandId);
       const errand = attempt.created
-        ? this.updateErrand(input.errandId, patch)
-        : this.getErrand(input.errandId);
+        ? this.updateErrand(input.errandId, {
+            ...patch,
+            ...(current?.state === "cancelled" && {
+              state: current.state,
+              pendingQuestion: current.pendingQuestion,
+              callbackExpectedUntil: null,
+              callbackWindowText: null,
+              completedAt: current.completedAt,
+            }),
+          })
+        : current;
       if (!errand) throw new Error("Missing errand during wrap-up");
       if (attempt.created) {
         this.#database

@@ -289,6 +289,11 @@ test("there is no last turn where nothing was booked, and the report claims noth
   cancelled.cancel();
   expect(await cancelled.hangUp()).toContain("Nobody has looked at it");
   expect(asked).toBe(0);
+  // What the venue agreed to is on record, and the errand stays called off.
+  expect(cancelled.ledger.phoneErrands.getErrand(cancelled.errandId)).toMatchObject({
+    state: "cancelled",
+    outcomeClassification: "confirmed",
+  });
 
   const taken = await bookingCall({ lastTurn: () => false });
   expect(await taken.hangUp()).toContain("Nobody has looked at it");

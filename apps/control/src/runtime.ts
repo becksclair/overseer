@@ -4311,7 +4311,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             outboundErrands?.handlePhoneCallEnded({
               phoneSessionId: event.sessionId,
               connected: true,
-              askAfter: over && askAfterCall(event.sessionId, over),
+              ...(over && {
+                events: saidOnCall(ledger, event.sessionId, callIdForUsage(over)),
+                askAfter: askAfterCall(event.sessionId, over),
+              }),
             }),
           )
           .catch((error: unknown) => options.onError?.(error));
@@ -8311,6 +8314,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           outboundErrands?.handlePhoneCallEnded({
             phoneSessionId: endedPhoneErrandSession,
             connected: true,
+            events: saidOnCall(ledger, endedPhoneErrandSession, callIdForUsage(connection)),
             askAfter: askAfterCall(endedPhoneErrandSession, connection),
           }),
         )
@@ -9004,7 +9008,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               // Its owner left as its turn came. A request that waited goes back to waiting for them.
               unavailable = true;
               result = { ...NOT_SENT, commandId: claimed.commandId };
-            } else if (lacksCallTools && driverOf(operator.target) === "brain") {
+            } else if (
+              // A look that can see nothing, or that nobody wants any more, has nothing to tell.
+              (lacksCallTools || (afterCall && !(tools && afterCall.stands()))) &&
+              driverOf(operator.target) === "brain"
+            ) {
               result = {
                 kind: "rejected",
                 commandId: claimed.commandId,
@@ -14009,9 +14017,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             return retained?.status === "completed";
           }
         : undefined,
-      readSessionEvents: (phoneSessionId) => {
+      readSessionEvents: (phoneSessionId, only) => {
         try {
-          return ledger.replay(phoneSessionId, 0).events;
+          const callId = only?.ofErrand && ledger.phoneErrands.errandCall(phoneSessionId)?.callId;
+          return callId
+            ? saidOnCall(ledger, phoneSessionId, callId)
+            : ledger.replay(phoneSessionId, 0).events;
         } catch {
           return [];
         }
@@ -14066,9 +14077,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       urgentEscalationChatWaitMs: options.urgentEscalationChatWaitMs,
       onError: options.onError,
     });
-  const unsubscribeErrands =
-    options.workGraph &&
-    ledger.phoneErrands.onErrandChange((id) => options.workGraph?.markDirty(id));
+  const unsubscribeErrands = ledger.phoneErrands.onErrandChange((id) => {
+    options.workGraph?.markDirty(id);
+    // The report of one that was called off waits for no look.
+    beginLooks();
+  });
   const unsubscribeWorkGraph = options.workGraph?.subscribe((snapshot) => {
     service.broadcastWorkGraphChanged(snapshot.sessionId, snapshot);
     refreshLegPointers(snapshot.sessionId);
@@ -19878,8 +19891,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     async (turn, stands, waitMs) => {
       const apps = options.brainSubagents?.connectedApps();
       if (!apps || !appsOnCall(apps)) return undefined;
-      const { externalPhone, toolContext } = connection;
-      if (!externalPhone || !toolContext) return false;
+      if (!connection.externalPhone || !connection.toolContext) return false;
       const { promise, resolve } = Promise.withResolvers<boolean>();
       const isStillLast = () =>
         !closing &&
@@ -19888,17 +19900,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         stands();
       const begin = () => {
         const mayBegin = isStillLast();
-        // What a helper of the call is still saving would be saved twice.
+        // What a helper of the call is still saving would be saved twice. A call that asked for
+        // nothing still has the thread of the one before, with the words of whoever that was with.
         if (
           mayBegin &&
           (!lineOf.work.slot.free ||
-            jobAlerts.isCallAtWork(sessionId, connection.providerSessionId))
+            jobAlerts.isCallAtWork(sessionId, connection.providerSessionId) ||
+            hasEarlierThread(sessionId, connection))
         )
           return;
         waitingLooks.delete(begin);
         try {
-          if (mayBegin)
-            startLook(sessionId, connection, { externalPhone, toolContext }, turn, stands);
+          if (mayBegin) startLook(sessionId, connection, turn, stands);
           resolve(mayBegin);
         } catch (error) {
           options.onError?.(error);
@@ -19917,10 +19930,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const startLook = (
     sessionId: string,
     connection: OpenAiConnection,
-    {
-      externalPhone,
-      toolContext,
-    }: Required<Pick<OpenAiConnection, "externalPhone" | "toolContext">>,
     turn: AfterCallTurn,
     stands: () => boolean,
   ) => {
@@ -19956,10 +19965,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     jobAlerts.track(sessionId, jobId);
     moveCards(sessionId);
     dispatchPending(ledger.taskDispatchForCommand(commandId)!, {
-      externalPhone,
+      externalPhone: connection.externalPhone,
       afterCall: { note: turn.note, stands },
       foregroundTools: {
-        scope: { ...toolContext, taskId: jobId, dispatchId: commandId },
+        scope: { ...connection.toolContext!, taskId: jobId, dispatchId: commandId },
         trigger: "read-only",
         isCurrent: () => false,
       },
@@ -21248,7 +21257,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       rehearsal.close();
       if (ownsOutboundErrands) outboundErrands?.close();
       forgetRequests();
-      unsubscribeErrands?.();
+      unsubscribeErrands();
       unsubscribeWorkGraph?.();
       unsubscribePlugins?.();
       options.openAiRealtime?.setCallClosedObserver?.(undefined);

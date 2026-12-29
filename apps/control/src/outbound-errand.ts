@@ -435,8 +435,6 @@ export type OutboundCallOutcome = Readonly<{
       | "looking"
       | "unfinished"
       | "told";
-    /** The owner had called the errand off by the end of the call, so nobody goes on to look. */
-    isCalledOff?: boolean;
   };
   price?: string;
   terms?: string;
@@ -588,7 +586,8 @@ export type OutboundErrandOrchestratorOptions = {
   onFullLinePhone?: (sessionId: string) => boolean;
   nowFollowup?: () => NowFollowupWriteBinding | undefined;
   retainHindsight?: (input: OwnerHindsightRetainInput) => Promise<boolean>;
-  readSessionEvents?: (sessionId: string) => readonly EventEnvelope[];
+  /** With `ofErrand` only what was said on the errand's call, once that is known. */
+  readSessionEvents?: (sessionId: string, only?: { ofErrand: true }) => readonly EventEnvelope[];
   readSessionThreadGeneration?: (sessionId: string) => number;
   isSessionExcludedFromHindsight?: (sessionId: string, generation: number) => boolean;
   injectLiveCallContext?: (input: {
@@ -3324,9 +3323,8 @@ export class OutboundErrandOrchestrator {
     // A booking the reviewer doubts is never saved, but the owner should know that it was not.
     if (!bookingMayStand(review) && !mayChange) return known;
     if (reading?.appointment === "none" && !mayChange) return known;
-    // The work of the call gets to look once the errand itself is on record. That record writes over
-    // a cancelled state, so it is read here.
-    if (!known && !binding) return { status: "unseen", ...(!mayStill() && { isCalledOff: true }) };
+    // The work of the call gets to look once the errand itself is on record.
+    if (!known && !binding) return { status: "unseen" };
     const unsaved = known ?? { status: "missing" as const };
     if (
       review?.verdict !== "agreed" ||
@@ -5690,7 +5688,7 @@ export class OutboundErrandOrchestrator {
     const recorded =
       input.events ??
       (connected && this.#options.readSessionEvents
-        ? this.#options.readSessionEvents(active.phoneSessionId)
+        ? this.#options.readSessionEvents(active.phoneSessionId, { ofErrand: true })
         : []);
 
     const events = spokenOnCall(recorded);
@@ -5989,7 +5987,7 @@ export class OutboundErrandOrchestrator {
       let alternateVenueDialed: string | undefined;
       let alternateReported = false;
 
-      if (attemptRecord.created) {
+      if (attemptRecord.created && persistedErrand.state !== "cancelled") {
         if (
           extraction.classification === "unanswered" &&
           policy &&
@@ -6246,7 +6244,7 @@ export class OutboundErrandOrchestrator {
     let reported = outcome;
     const stands = () => this.#stillStands(outcome.errandId, connectedAt);
     const { calendar } = outcome;
-    if (askAfter && calendar?.status === "unseen" && !calendar.isCalledOff && stands()) {
+    if (askAfter && calendar?.status === "unseen" && stands()) {
       const locale = this.#ownerLocale({ originatingSessionId }) ?? "en";
       const hasBegun = await askAfter(
         calendarTurn({ turns, leftOpen: outcome.openQuestion, locale }),
@@ -6424,7 +6422,7 @@ export class OutboundErrandOrchestrator {
       const recorded =
         input.events ??
         (this.#options.readSessionEvents
-          ? this.#options.readSessionEvents(input.phoneSessionId)
+          ? this.#options.readSessionEvents(input.phoneSessionId, { ofErrand: true })
           : []);
 
       const events = spokenOnCall(recorded);
