@@ -322,6 +322,8 @@ export type OpenAiLivePrompts = {
   readonly knownPlans: string;
   /** How the requests stand answers all that she asked. The list of them follows. */
   readonly knownWork: string;
+  /** Goes with that if she did not hand the words over. */
+  readonly handOverRest: string;
   readonly notAsked: string;
   readonly noRequestCameThrough: string;
   readonly clipMore: string;
@@ -872,6 +874,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     "This is about today's plans. You already hold them and they are kept up to date, so nothing was started for this. Answer everything she asked now, in your own voice, from the latest you were told. A plan that moved or was taken off the calendar is an answer too. If it differs from what she has in mind or what was said earlier, say so: what you were told last is what holds. If what you hold leaves something open, say what you know and what you don't. Never present a guess as a plan.",
   knownWork:
     "This asks how things stand with what she asked for earlier. The list below says that, and it was just read from the records, so nothing was started for this. Answer all of it now, in your own voice, from the list. It holds over what was said before: what it calls done or saved is done or saved. If you have answered already, only add or put right what the list says otherwise. If it leaves something open, say what you know and what you don't.",
+  handOverRest:
+    "You did not hand these words over. If she also asked there for something that has to be looked up or done, hand them over now, and they will not be held back. Never say that you will see to it without doing that.",
   notAsked:
     "This was not taken for a request, so nothing was started for it. React to it as a friend would, and if it fits, offer to help in a line, in your own voice. If she says yes, that is a request.",
   noRequestCameThrough: "No request came through. Ask her to repeat it.",

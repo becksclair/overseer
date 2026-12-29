@@ -616,6 +616,10 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   was told before that is marked as such.
   If something ended after the last word that the call was given, or the call was never given how it
   ended, the list says that it is over and that this is not known, and never that it is done.
+  To ask how things stand counts as a handoff for a quiet that could not be read: it ends, and what was
+  held goes out before the list. An offer to hold a request stays open while she answers. If she did not
+  hand the words over, the list comes as a silent note. It waits for the end of a quiet, and with it
+  she can still hand them over, which starts work.
 - **Other words are no news.** A result counts as told by the facts it states, not by its text, so
   an update that words it differently neither tells the thread again nor alerts the owner. Every
   field of `WorkerResult` that the text states is a fact, a new one too. A result that was told

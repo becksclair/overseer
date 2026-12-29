@@ -106,6 +106,13 @@ async function call(
           delegation: { id, type: "delegation", target: "client" },
         });
     },
+    /** All that she was given, in that order. */
+    given: () =>
+      sent.flatMap(({ type, content }) =>
+        type === "session.thinking.append" || type === "session.commentary.append"
+          ? [String(content)]
+          : [],
+      ),
     /** What she was told without a word that she could say. */
     silently: () =>
       sent.flatMap(({ type, content }) =>
@@ -608,13 +615,16 @@ describe("when she answers herself", () => {
 
 describe("what may only ask how things stand", () => {
   const SORTED = "So is that all sorted now?";
-  const { knownWork, handOverAgain } = openAiPrompts("en");
+  const { knownWork, handOverAgain, handOverRest } = openAiPrompts("en");
   const REMINDER = "Your reminder “Vet” is set for Thursday at nine.";
   const done = (): OpenWork =>
     work({ what: "Remind me of the vet", state: "done", saved: REMINDER, result: "All set." });
   const LISTED = { choice: "how_requests_stand", confidence: 0.6 };
 
-  /** A call on which the judge hears work in every turn, and can be asked what the list says. */
+  const DOOR = "Hold on, the door.";
+  const BACK = "Here I am.";
+
+  /** A call on which the judge hears work in what is no talk, and can be asked what the list says. */
   async function judged(
     listed: object | ((signal: AbortSignal) => Promise<never>),
     options: Partial<LiveGatewayOptions> = {},
@@ -622,31 +632,36 @@ describe("what may only ask how things stand", () => {
   ) {
     const lists: string[] = [];
     let startedAt = 0;
+    const classify = createDecisionsClassifier({
+      apiKey: "fixture",
+      fetch: (async (_url: string, init: RequestInit) => {
+        const { questions, input } = JSON.parse(String(init.body));
+        const names = questions.map(({ name }: { name: string }) => name);
+        if (names.includes("listed")) {
+          lists.push(JSON.parse(input.at(-1).content[0].text).list);
+          if (typeof listed === "function") return await listed(init.signal!);
+        }
+        const answers: Record<string, object> = {
+          intent: {
+            choice: options.activeTask?.("session") ? "steer" : "delegate",
+            confidence: 0.6,
+          },
+          asked: { choice: "yes", confidence: 0.9 },
+          asks_state: state,
+          listed,
+        };
+        return Response.json({
+          answers: names.map(
+            (name: string) => answers[name] ?? { choice: "nothing", confidence: 0.9 },
+          ),
+        });
+      }) as unknown as typeof fetch,
+    });
     const live = await call({
       openWork: () => [],
       finishedWork: () => [done()],
-      classify: createDecisionsClassifier({
-        apiKey: "fixture",
-        fetch: (async (_url: string, init: RequestInit) => {
-          const { questions, input } = JSON.parse(String(init.body));
-          const names = questions.map(({ name }: { name: string }) => name);
-          if (names.includes("listed")) {
-            lists.push(JSON.parse(input.at(-1).content[0].text).list);
-            if (typeof listed === "function") return await listed(init.signal!);
-          }
-          const answers: Record<string, object> = {
-            intent: { choice: "delegate", confidence: 0.6 },
-            asked: { choice: "yes", confidence: 0.9 },
-            asks_state: state,
-            listed,
-          };
-          return Response.json({
-            answers: names.map(
-              (name: string) => answers[name] ?? { choice: "nothing", confidence: 0.9 },
-            ),
-          });
-        }) as unknown as typeof fetch,
-      }),
+      classify: async (request) =>
+        [DOOR, BACK].includes(request.dialogue.at(-1)!.text) ? "none" : classify(request),
       onFunctionCall: async (input) => {
         startedAt = Date.now();
         live.calls.push(input);
@@ -694,6 +709,139 @@ describe("what may only ask how things stand", () => {
     c.handsOff("second");
     await Bun.sleep(3_000);
     expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: SORTED }]);
+  });
+
+  test.each([
+    ["", undefined, "delegate_to_operator"],
+    [" while other work runs", FERRY, "steer_operator"],
+  ] as const)(
+    "so it is if she did not hand it over before and does once she has the list%s",
+    async (_, runs, name) => {
+      const c = await judged(LISTED, { activeTask: () => runs });
+      c.they(SORTED);
+      c.she("Let me think.");
+      await Bun.sleep(10_000);
+      expect(c.silently()).toEqual([expect.stringContaining(handOverRest)]);
+      c.takes();
+      c.handsOff("late");
+      await Bun.sleep(3_000);
+      expect(c.calls).toMatchObject([{ name, instruction: SORTED }]);
+    },
+  );
+
+  test.each(["with", "without"])(
+    "an offer that she made stays open while she answers from the list, %s a handoff",
+    async (how) => {
+      const passed: string[] = [];
+      const c = await judged(LISTED, {
+        waitingTask: () => ({ state: "offered", instruction: FERRY, offerId: "offer" }),
+        offerPassed: (_, id) => void passed.push(id),
+        openWork: () => (passed.length ? [] : [work({ state: "offered", at: undefined })]),
+      });
+      c.they(SORTED);
+      if (how === "with") c.handsOff("first");
+      else c.she("Let me think.");
+      await Bun.sleep(10_000);
+      expect(c.given().at(-1)).toContain("you offered to hold it for later");
+      expect([passed, c.calls]).toEqual([[], []]);
+
+      // What she then hands over is a new request, which ends it.
+      c.takes();
+      c.handsOff("again");
+      await Bun.sleep(3_000);
+      expect(passed).toEqual(["offer"]);
+      expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: SORTED }]);
+    },
+  );
+
+  test.each([
+    ["it cannot be read whether they are back", false],
+    ["they are back with that", true],
+  ])("if %s, she has what was held for them before the list", async (_, isRead) => {
+    let isGiven = false;
+    const c = await judged(LISTED, {
+      judgeQuiet: async (dialogue) => {
+        if (dialogue.at(-1)!.text === DOOR) return true;
+        // The judge of the turns has long answered then.
+        await Bun.sleep(500);
+        if (isRead) return false;
+        throw new Error("Busy");
+      },
+      openWork: () => (isGiven ? [] : [work({ state: "ended" })]),
+      onOwnerBack: async () => {
+        await Bun.sleep(1_000);
+        await c.result({ request: FERRY }, true);
+        isGiven = true;
+      },
+    });
+    c.they(DOOR);
+    await Bun.sleep(5_000);
+    expect(c.gateway.holdsResults("session")).toBe(true);
+
+    const told = await c.asks(SORTED);
+    expect(c.calls).toEqual([]);
+    expect(told).toStartWith(`About her words “${SORTED}”. ${knownWork}\n`);
+    expect(told).toContain(`- "${FERRY}": word on this is reaching you now`);
+    const given = c.given();
+    const result = given.findIndex((text) => text.includes("The ferry leaves at nine."));
+    expect(result).toBeGreaterThanOrEqual(0);
+    expect(result).toBeLessThan(given.indexOf(told));
+  });
+
+  /** They want quiet, and ask it into the room without her handing it over. */
+  async function askedAside() {
+    let state = done();
+    const c = await judged(LISTED, {
+      judgeQuiet: async (dialogue) => {
+        await Bun.sleep(1_000);
+        return dialogue.at(-1)!.text !== BACK;
+      },
+      finishedWork: () => [state],
+    });
+    c.they(DOOR);
+    await Bun.sleep(5_000);
+    c.they(SORTED);
+    await Bun.sleep(10_000);
+    expect(c.given()).toEqual([]);
+    return { ...c, becomes: (now: OpenWork) => void (state = now) };
+  }
+
+  test("what she did not hand over waits for the end of a quiet, and is then as things stand", async () => {
+    const c = await askedAside();
+    c.becomes({ ...done(), saved: "Your reminder “Vet” is off." });
+    c.they(BACK);
+    await Bun.sleep(5_000);
+    expect(c.silently()).toEqual([expect.stringContaining("Your reminder “Vet” is off.")]);
+    expect(c.silently()[0]).toStartWith(`About her words “${SORTED}”.`);
+    c.they(DOOR);
+    await Bun.sleep(5_000);
+    c.they(BACK);
+    await Bun.sleep(5_000);
+    expect(c.silently().filter((text) => text.includes(knownWork))).toHaveLength(1);
+  });
+
+  test.each([
+    ["a Reset", (gateway: OpenAiLiveGateway) => gateway.forgetConversation("session")],
+    ["Analysis Mode", (gateway: OpenAiLiveGateway) => gateway.setAnalysisMode("session", true)],
+  ])("%s in that quiet takes it", async (_, happens) => {
+    const c = await askedAside();
+    c.they(BACK);
+    // Their words are over, and it is being read what they say about the quiet.
+    await Bun.sleep(2_000);
+    expect(c.given()).toEqual([]);
+    happens(c.gateway);
+    await Bun.sleep(5_000);
+    expect(c.given().join()).not.toContain(knownWork);
+  });
+
+  test("handed over in that quiet after all, she has it at once and not again after it", async () => {
+    const c = await askedAside();
+    c.handsOff("late");
+    await Bun.sleep(5_000);
+    expect(c.told("late")).toEqual([expect.stringContaining(REMINDER)]);
+    c.they(BACK);
+    await Bun.sleep(5_000);
+    expect(c.silently().filter((text) => text.includes(knownWork))).toEqual([]);
   });
 
   test("with nothing open or over, no question is asked and work starts", async () => {
