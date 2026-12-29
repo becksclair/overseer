@@ -239,6 +239,8 @@ describe("what is closed", () => {
       "phone-line-passphrase.enc",
       "phone-line-passphrase.key.77.5f1c.tmp",
       "phone-line-passphrase.enc.77.5f1c.tmp",
+      "shared-owner-face.json",
+      "shared-owner-face.json.77.5f1c.tmp",
       "plugin-state/oauth/a.json",
       "diagnostics/a.log",
     ])

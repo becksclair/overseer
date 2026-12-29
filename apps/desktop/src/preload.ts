@@ -109,8 +109,10 @@ if (regionOverlay) {
       saveOwnerProfile: (embedding: unknown) =>
         ipcRenderer.invoke("camera-owner-profile-save", embedding),
       clearOwnerProfile: () => ipcRenderer.invoke("camera-owner-profile-clear"),
-      shareOwnerProfile: (enrolledAt: string, enabled: boolean) =>
-        ipcRenderer.invoke("camera-owner-profile-share", enrolledAt, enabled),
+      ownerProfileShared: () => ipcRenderer.invoke("camera-owner-profile-shared"),
+      shareOwnerProfile: (enrolledAt: string) =>
+        ipcRenderer.invoke("camera-owner-profile-share", enrolledAt),
+      unshareOwnerProfile: () => ipcRenderer.invoke("camera-owner-profile-unshare"),
       followSighting: (input: unknown) => ipcRenderer.invoke("camera-follow-sighting", input),
       followLook: (input: unknown) => ipcRenderer.invoke("camera-follow-look", input),
       followSet: (cameraId: string, on: boolean) =>

@@ -231,22 +231,22 @@ const packagedDesktop = isSupportedDesktop && app.isPackaged;
 const ownedDaemonExecutable = resolveOwnedDaemonExecutable();
 const primaryInstance = !packagedDesktop || app.requestSingleInstanceLock();
 const daemonDirectory = path.join(os.homedir(), ".overseer");
-let enrollmentWrite = Promise.resolve();
-function changeEnrollment(change: () => Promise<void>) {
+let enrollmentWrite: Promise<unknown> = Promise.resolve();
+/** One change of the face profile at a time, here and in the copy that the service keeps. */
+function changeEnrollment<T extends object>(change: () => Promise<T>) {
   const pending = enrollmentWrite.then(change);
   enrollmentWrite = pending.catch(() => {});
   return pending.then(
-    async () => {
-      if (!ownsDaemon) return { ok: true };
-      const result = await controlHttpRequest("/v1/camera/owner-profile/changed", {
-        method: "POST",
-        headers: daemon ? { "X-Overseer-Desktop-Instance": daemon.desktopInstance } : {},
-      });
-      return { ok: true, notificationFailed: !result.available };
-    },
+    (result) => ({ ok: true, ...result }),
     () => ({ ok: false }),
   );
 }
+/** The copy for the owner's phones is on the computer that the service runs on. */
+const sharedFace = (options?: ControlHttpInit) =>
+  controlHttpRequest("/v1/camera/owner-profile", options);
+const unshareFace = async () => ({
+  copyRemains: !(await sharedFace({ method: "DELETE" })).available,
+});
 // Chosen in settings and applied by relaunching. A source launch's OVERSEER_CONTROL_URL wins;
 // the packaged app ignores that variable, as it always has.
 const connectionPreference = readConnectionPreference(daemonDirectory);
@@ -1493,19 +1493,31 @@ function createWindow() {
     return changeEnrollment(async () => {
       await saveOwnerEmbedding(ownerEmbeddingPath, validated);
       cameraFollow.enrolled();
+      return unshareFace();
     });
   });
-  window.webContents.ipc.handle("camera-owner-profile-share", (event, enrolledAt, enabled) => {
-    if (!fromDesktopPage(event) || !ownsDaemon || typeof enabled !== "boolean")
-      return { ok: false };
+  window.webContents.ipc.handle("camera-owner-profile-shared", async (event) => {
+    if (!fromDesktopPage(event)) return;
+    const answer = await sharedFace();
+    if (answer.available) return (answer.body as { shared?: unknown } | undefined)?.shared === true;
+  });
+  window.webContents.ipc.handle("camera-owner-profile-share", (event, enrolledAt) => {
+    if (!fromDesktopPage(event)) return { ok: false };
     return changeEnrollment(async () => {
       const profile = await loadOwnerEmbedding(ownerEmbeddingPath);
       if (!profile || profile.enrolledAt !== enrolledAt) throw new Error("Enrollment changed");
-      await saveOwnerEmbedding(ownerEmbeddingPath, profile, {
-        pairedRevision: enabled ? crypto.randomUUID() : undefined,
+      const answer = await sharedFace({
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(profile),
       });
+      if (!answer.available) throw new Error("The service did not take it");
+      return {};
     });
   });
+  window.webContents.ipc.handle("camera-owner-profile-unshare", (event) =>
+    fromDesktopPage(event) ? changeEnrollment(unshareFace) : { ok: false },
+  );
   window.webContents.ipc.handle("camera-owner-profile-clear", async (event) => {
     if (!fromDesktopPage(event)) return { ok: false };
     return changeEnrollment(async () => {
@@ -1513,6 +1525,7 @@ function createWindow() {
       await cameraFollow.forget();
       await cameraPlaceSaved;
       await rm(cameraPlacePath, { force: true });
+      return unshareFace();
     });
   });
   window.webContents.ipc.handle("camera-follow-sighting", (event, input) => {
@@ -3034,10 +3047,7 @@ if (!primaryInstance) {
         daemon = startOwnedDaemon({
           executable: ownedDaemonExecutable,
           directory: daemonDirectory,
-          environment: {
-            ...environment,
-            OVERSEER_OWNER_PROFILE_DIRECTORY: app.getPath("userData"),
-          },
+          environment,
           onUnexpectedExit: daemonFailed,
         });
         daemonEnvironment = undefined;
