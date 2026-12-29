@@ -2150,6 +2150,17 @@ describe("what she told them right as they asked", () => {
     });
   });
 
+  test("still counts from the start of the job if the request names no turn", async () => {
+    // All in one millisecond, so that by the clock she said it once the job had begun.
+    setSystemTime(new Date());
+    const before = [turnOf(REQUEST, 0), turnOf(["she", LEFT], 1)];
+    const job = await delegated(undefined, {}, before).finally(() => setSystemTime());
+    await job.hangUp();
+    await job.finish();
+    await job.settled();
+    expect(job.judged).toMatchObject([{ said: [LEFT] }]);
+  });
+
   test("tells nothing of what came once the job had been told", async () => {
     const job = await delegated(undefined, {}, [
       { ...turnOf(REQUEST, 0), isRequest: true },

@@ -1833,9 +1833,10 @@ export class JobAlerts {
   #spokenRequest({ told_at }: JobRow, commandId: string): SpokenRequest | undefined {
     const { ledger } = this.options;
     if (told_at !== null) return;
-    const turns = ledger.heardOnCall(commandId)?.turns;
+    // A request that names none of their turns has an empty one.
+    const turns = ledger.heardOnCall(commandId)?.turns.filter(Boolean);
     const accepted = ledger.findSessionEventById(`accepted:${commandId}`);
-    return turns && accepted && { turns, sequence: accepted.sequence };
+    return turns?.length && accepted ? { turns, sequence: accepted.sequence } : undefined;
   }
 
   /**
