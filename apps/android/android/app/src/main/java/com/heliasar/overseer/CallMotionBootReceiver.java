@@ -21,6 +21,7 @@ public final class CallMotionBootReceiver extends BroadcastReceiver {
             }
             CallMotion.syncRegistration(context);
             CalendarChanges.sync(context);
+            MessageStoreChanges.sync(context);
             PhoneReading.syncLocation(context);
             PhoneInboxNotifications.repost(context);
             HandoffWorker.fetchInbox(context, false);

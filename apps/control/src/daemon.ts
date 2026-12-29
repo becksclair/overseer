@@ -154,8 +154,11 @@ import { LANES } from "./operator-lanes.ts";
 import { conversationOf } from "./script-sessions.ts";
 import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
 import { PhoneReadings } from "./phone-readings.ts";
+import { PhoneContacts } from "./phone-contacts.ts";
+import { PhoneTexts } from "./phone-texts.ts";
 import {
   fcmPhoneRefresh,
+  fcmPhoneTexts,
   fcmHandoffPush,
   fcmPhoneInboxPush,
   fcmPhoneLineWakePush,
@@ -355,16 +358,14 @@ async function startDaemon(
   } catch (error) {
     throw new StartupError(errorMessage(error), { cause: error });
   }
-  if (fastmailRead)
-    console.log("The desktop Brain can search subjects in the selected Fastmail mailbox");
+  if (fastmailRead) console.log("The Brain can search subjects in the selected Fastmail mailbox");
   if (googleCalendarRead)
     console.log("Typed chat can list upcoming events in the selected Google calendar");
   if (googleContactsRead)
-    console.log("The desktop Brain can look up names within the selected Google contact group");
+    console.log("The Brain can look up names within the selected Google contact group");
   if (googleDriveRead)
-    console.log("The desktop Brain can check when the selected Google Doc was last modified");
-  if (gmailLabelRead)
-    console.log("The desktop Brain can count messages with the selected Gmail label");
+    console.log("The Brain can check when the selected Google Doc was last modified");
+  if (gmailLabelRead) console.log("The Brain can count messages with the selected Gmail label");
   let obsidian: Awaited<ReturnType<typeof configureObsidianRead>>;
   let dashboard: Awaited<ReturnType<typeof configureObsidianRead>>;
   const errandVault = phoneErrandVault(process.env);
@@ -1648,6 +1649,13 @@ async function startDaemon(
         ? fcmPhoneRefresh(process.env.OVERSEER_FCM_PROJECT_ID)
         : undefined,
     ),
+    phoneContacts: new PhoneContacts(ledger.database),
+    phoneTexts: new PhoneTexts(
+      ledger.database,
+      process.env.OVERSEER_FCM_PROJECT_ID
+        ? fcmPhoneTexts(process.env.OVERSEER_FCM_PROJECT_ID)
+        : undefined,
+    ),
     ownerConnections: (current) => [
       connectedReads(brainSubagents, pluginMcpPool, current),
       ownerFiles(
@@ -1829,7 +1837,7 @@ async function startDaemon(
     },
     ownerWeb,
     // Security invariant (PR #264): NEVER pass PhoneLinePassphraseStore into public-web-verify!
-    // Cached per active phone call (`callId`) so the 8-lookup-per-call cap holds across turns.
+    // One binding for each active phone call (`callId`), kept across its turns.
     publicWebVerify: (sessionId) => {
       const callKey = voice?.phoneTrustGate(sessionId)?.callId ?? sessionId;
       const cached = publicWebBySession.get(sessionId);

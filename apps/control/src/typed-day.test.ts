@@ -201,15 +201,14 @@ async function day(
 
 const dayTools = (tools: readonly string[]) => tools.filter((name) => DAY_TOOLS.includes(name));
 
-test("typed visit advice names the Maps lookup only when the device offers it", async () => {
+test("typed visit advice names the Maps lookup on every device", async () => {
   const { chat, owner } = await day("phone", { chatLane: true, persona: "marta" });
   const [phone] = await chat.say("phone", "A walk this afternoon?", [], []);
   expect(phone!.text).toContain("\\n\\n" + controlPrompts("es-ES").visitHours(true));
 
   const computer = await owner("computer");
   const [desktop] = await computer.say("computer", "Where next?", [], []);
-  expect(desktop!.text).toContain(controlPrompts("en").visitHours(false));
-  expect(desktop!.text).not.toContain("find_nearby_place");
+  expect(desktop!.text).toContain(controlPrompts("en").visitHours(true));
 });
 
 function nearbyListing() {

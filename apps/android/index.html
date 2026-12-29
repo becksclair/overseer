@@ -413,6 +413,41 @@
             <button type="button" id="calendar-selection" hidden>Choose calendars</button>
             <button type="button" id="calendar-permission">Calendar permission</button>
           </div>
+          <div class="call-location-setting" id="phone-messages-setting">
+            <label id="phone-texts-label"
+              ><input
+                id="phone-texts-enabled"
+                type="checkbox"
+                aria-describedby="phone-texts-help"
+              />
+              Let my assistant read my text messages</label
+            >
+            <small id="phone-texts-help"
+              >Each new text is copied to your paired computer as it arrives. Your assistant can
+              also look up earlier ones on this phone. Overseer never sends or deletes texts, and it
+              can’t see RCS chats.</small
+            >
+            <div id="phone-codes-offer" hidden>
+              <small
+                >Android can hold back texts with a code from other apps for up to three hours. If
+                you choose Overseer as this phone’s digital assistant, they arrive at once.</small
+              >
+              <button type="button" id="phone-codes-assistant">Choose digital assistant</button>
+            </div>
+            <label
+              ><input
+                id="phone-contacts-enabled"
+                type="checkbox"
+                aria-describedby="phone-contacts-help"
+              />
+              Let my assistant read my contacts</label
+            >
+            <small id="phone-contacts-help"
+              >Your paired computer keeps a copy, so your assistant can look someone up at any time.
+              Overseer never changes a contact.</small
+            >
+            <button type="button" id="phone-messages-permission">Android permissions</button>
+          </div>
           <div class="call-location-setting" id="call-motion-setting">
             <label
               ><input id="call-motion-enabled" type="checkbox" /> Share walking &amp; transit state

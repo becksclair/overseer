@@ -658,8 +658,13 @@ describe("while they have asked for a moment", () => {
   const BACK = "I am back.";
   type Judge = NonNullable<GatewayOptions["judgeQuiet"]>;
   type Call = Awaited<ReturnType<typeof quietCall>>;
-  /** They want quiet from the moment they ask for it until they say anything else. */
-  const isMoment: Judge = async (dialogue) => dialogue.at(-1)?.text === MOMENT;
+  /**
+   * They want quiet from the moment they ask for it until they say anything else. What she said before
+   * that can come after it here, since a turn is added once it has ended.
+   */
+  const lastWords = (dialogue: Parameters<Judge>[0]) =>
+    dialogue.findLast(({ role }) => role === "user")?.text;
+  const isMoment: Judge = async (dialogue) => lastWords(dialogue) === MOMENT;
   const quietCall = async ({
     partialReplyDelayMs = 2 ** 30,
     isDecided = true,
@@ -714,7 +719,7 @@ describe("while they have asked for a moment", () => {
     const { promise, resolve } = Promise.withResolvers<boolean>();
     const asked = Promise.withResolvers<void>();
     const judge: Judge = (dialogue) => {
-      if (dialogue.at(-1)?.text !== words) return isMoment(dialogue);
+      if (lastWords(dialogue) !== words) return isMoment(dialogue);
       asked.resolve();
       return promise;
     };

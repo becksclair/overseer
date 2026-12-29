@@ -510,7 +510,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     afterGoodbye:
       "Ya se ha despedido. Lo que ha salido de esto le espera en la app. No hace falta una respuesta aparte.",
     completedWrapUpThinking:
-      "Si el resultado termina con una pregunta de cierre para quien llama, da el resultado, incluido cuándo surte efecto, y haz esa única pregunta. Termina tu turno en la pregunta y espera en silencio.",
+      "Si se pone a hablar mientras le cuentas el resultado, para ahí y escucha con ganas. El resto se lo cuentas cuando haya terminado. Si el resultado termina con una pregunta de cierre para quien llama, da el resultado, incluido cuándo surte efecto, y haz esa única pregunta. Termina tu turno en la pregunta y espera en silencio.",
     completedDefault: "Ya está.",
     failed: ({ reason, requests, isUntouched, isLasting }) =>
       [

@@ -2537,7 +2537,7 @@ ipcMain.handle("settings-voice-preview", (_event, options) => {
 ipcMain.handle("devices-enrollment-qr", () =>
   controlHttpRequest("/v1/android/enrollment-qr", { method: "POST" }),
 );
-ipcMain.handle("devices-list", () => controlHttpRequest("/v1/android/devices"));
+ipcMain.handle("devices-list", () => controlHttpRequest("/v1/android/devices?access=1"));
 ipcMain.handle("devices-revoke", (_event, deviceId) => {
   if (typeof deviceId !== "string" || !deviceId)
     return { available: false, reason: "invalid device id" };

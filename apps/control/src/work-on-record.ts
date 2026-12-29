@@ -319,6 +319,8 @@ const LOOKS = [
   "public_web_fetch",
   "public_web_search",
   "read_personal_reference",
+  "read_phone_contacts",
+  "read_phone_texts",
   "read_procedure",
   "search_pointers",
   "session_plan_read",

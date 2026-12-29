@@ -916,7 +916,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     afterGoodbye:
       "They have said goodbye. What came of this waits for them in the app. No separate reply.",
     completedWrapUpThinking:
-      "If the result ends with a wrap-up question for the caller, give the result, including when it takes effect, and ask that one question. End your turn on the question and wait silently.",
+      "If they start talking while you tell the result, stop there and be all ears. Give them the rest once they are done. If the result ends with a wrap-up question for the caller, give the result, including when it takes effect, and ask that one question. End your turn on the question and wait silently.",
     completedDefault: "It is done.",
     failed: ({ reason, requests, isUntouched, isLasting }) =>
       [

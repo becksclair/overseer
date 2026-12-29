@@ -40,6 +40,7 @@ import {
   pluginsSnapshotSchema,
   type AndroidEnrollmentQr,
   type EnrolledAndroidDevice,
+  type PhoneAccess,
 } from "@overseer/protocol";
 import QRCode from "qrcode";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -94,6 +95,12 @@ function enrollmentDate(value: string) {
     new Date(value),
   );
 }
+
+const ACCESS: Record<PhoneAccess, string> = {
+  on: "on",
+  off: "off in the app’s settings",
+  notAllowed: "not allowed by Android yet",
+};
 
 type PairingCode = Pick<AndroidEnrollmentQr, "displayName" | "expiresAt"> & {
   text: string;
@@ -370,6 +377,8 @@ function DeviceManagementPanel() {
               <div className="device-row__copy">
                 <strong>{device.displayName}</strong>
                 <span>Enrolled {enrollmentDate(device.createdAt)}</span>
+                {device.texts && <span>Text messages: {ACCESS[device.texts]}</span>}
+                {device.contacts && <span>Contacts: {ACCESS[device.contacts]}</span>}
               </div>
               <Button
                 variant="ghost"
