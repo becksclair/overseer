@@ -2913,15 +2913,16 @@ export class OutboundErrandOrchestrator {
   /** Whether a call that was placed is still to be reported to the owner, with what came of its work. */
   isReportDue(phoneSessionId: string): boolean {
     const pending = this.#store.pendingOutcome(phoneSessionId);
-    if (pending)
-      return (
-        pending.unsaid === undefined ||
-        pending.unsaid?.findings !== undefined ||
-        // What comes later goes by what the report says, and not before it.
-        (!isGoalCall(pending.errandId) &&
-          this.#store.getEffect(`inbox_upsert:${pending.errandId}:${phoneSessionId}`)?.status !==
-            "completed")
-      );
+    if (pending) {
+      const { errandId, unsaid } = pending;
+      // The report of a call back has nothing of its work.
+      const isCallback =
+        this.#store.getAttemptByPhoneSession(phoneSessionId)?.attempt.direction === "inbound";
+      if (!isCallback && (unsaid === undefined || unsaid?.findings !== undefined)) return true;
+      // What comes later goes by what the report says, and not before it.
+      const key = `inbox_upsert:${isCallback ? "callback:" : ""}${errandId}:${phoneSessionId}`;
+      return !isGoalCall(errandId) && this.#store.getEffect(key)?.status !== "completed";
+    }
     if (this.#store.hasCompletedWrapupForPhoneSession(phoneSessionId)) return false;
     return (
       this.#inFlightOutboundSessions.has(phoneSessionId) ||

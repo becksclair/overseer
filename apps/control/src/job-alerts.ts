@@ -1377,14 +1377,8 @@ export class JobAlerts {
     waitMs: number,
     save: (work: CallWork | undefined) => void,
   ): Promise<void> {
-    const last = this.#database
-      .query<{ leg: string }, [string]>(`
-        SELECT provider_session_id AS leg FROM delegations
-        WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1
-      `)
-      .get(sessionId);
-    if (!last) return save(undefined);
-    const call = callOf(this.#database, sessionId, last.leg);
+    const call = this.options.ledger.phoneErrands.errandCall(sessionId)?.callId;
+    if (call === undefined) return save(undefined);
     let isLate = false;
     const timer = setTimeout(() => {
       isLate = true;

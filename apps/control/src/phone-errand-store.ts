@@ -1188,16 +1188,23 @@ export class PhoneErrandStore {
     };
   }
 
-  /** The errand of the call that this session had then. It can have had others. */
-  errandOfCallAt(phoneSessionId: string, at: string): PhoneErrandRecord | undefined {
-    const row = this.#database
-      .query<{ id: string }, [string, string]>(`
-        SELECT errand_id AS id FROM phone_errand_attempts
-        WHERE phone_session_id = ?1 AND started_at <= ?2 AND (ended_at IS NULL OR ended_at >= ?2)
-        ORDER BY started_at DESC LIMIT 1
-      `)
-      .get(phoneSessionId, at);
-    return row ? this.getErrand(row.id) : undefined;
+  /**
+   * The call of this session that was about an errand, which can have had others. An errand is
+   * matched while its call is set up, so that is the first one from then on.
+   */
+  errandCall(phoneSessionId: string): { errandId: string; callId: string } | undefined {
+    return (
+      this.#database
+        .query<{ errandId: string; callId: string }, [string]>(`
+          SELECT made.errand_id AS errandId, call.call_id AS callId
+          FROM phone_errand_attempts made
+          JOIN call_records call ON call.voice_session_id = made.phone_session_id
+          WHERE made.phone_session_id = ?
+          ORDER BY call.started_at >= made.started_at DESC,
+            abs(julianday(call.started_at) - julianday(made.started_at)) LIMIT 1
+        `)
+        .get(phoneSessionId) ?? undefined
+    );
   }
 
   /** What the inbox has about a call of this errand, oldest first. */

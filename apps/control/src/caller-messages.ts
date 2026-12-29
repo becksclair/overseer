@@ -421,12 +421,14 @@ function errandOf(
   commandId: string,
 ) {
   const request = database
-    .query<{ at: string }, [string]>(
-      "SELECT created_at AS at FROM delegations WHERE command_id = ?",
+    .query<{ leg: string }, [string]>(
+      "SELECT provider_session_id AS leg FROM delegations WHERE command_id = ?",
     )
     .get(commandId);
   if (sessionId === undefined || !request) return undefined;
-  return phoneErrands.errandOfCallAt(sessionId, request.at);
+  const made = phoneErrands.errandCall(sessionId);
+  const isItsCall = made?.callId === callOf(database, sessionId, request.leg);
+  return made && isItsCall ? phoneErrands.getErrand(made.errandId) : undefined;
 }
 
 /** How the owner knows the call that a request was made on. */
