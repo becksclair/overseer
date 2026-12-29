@@ -5542,8 +5542,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const generation = ledger.operatorGeneration(claimed.sessionId)?.threadGeneration;
     // What she is given to say would otherwise count for more than what she knows.
     const noteBeforeResult = () => {
-      // Each is open from before it is sent, since nothing else says that the call was given them.
-      keepStates(claimed, "parts", finished, []);
       // A failure without any trace of the work says itself that nothing was kept.
       if (!("isUntouched" in output)) noteWhatIsKept(recipient, claimed.taskId);
       if (
@@ -5561,12 +5559,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       offered === undefined
         ? terminalOutputForVoice(event, openAi.scenes)
         : { status: "unavailable" as const };
-    // What had come in before a failure is told with it.
+    // What had come in before a failure is told with it. Each is open from before it is sent, since
+    // nothing else says that the call was given them.
     const task = endedTasks.get(claimed.taskId);
     const finished =
       task && "finishedParts" in output && output.finishedParts
         ? eventsOf(finishedParts(task))
         : [];
+    keepStates(claimed, "parts", finished, []);
     let isFollowed = false;
     const onHeard = (states: readonly HeardState[]) => {
       isFollowed = true;
