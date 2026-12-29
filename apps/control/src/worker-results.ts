@@ -57,7 +57,7 @@ const reportFields = z.strictObject({
     .trim()
     .min(1)
     .describe(
-      "The answer itself, short. For empty, where you looked. For unknown, what is established.",
+      "The answer itself, short. For empty, where you looked. For unknown, what is established. If you saw that the owner has to bring or do something for the matter behind the job, add that.",
     ),
   reference: z
     .string()
