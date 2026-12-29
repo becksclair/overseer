@@ -282,16 +282,20 @@ describe("what she said and they then had her check", () => {
   const CHECK = "Are you sure? Have another look, will you?";
   async function checked(judgeCheck: CheckJudge, { heard }: { heard?: Heard } = {}) {
     const about: Parameters<CheckJudge>[0][] = [];
+    const noted: object[] = [];
     const c = await asked(heard && { heard }, HERS, {
       judgeCheck: (input) => {
         about.push(input);
         return judgeCheck(input);
       },
+      onDiagnostic: (event) => {
+        if (event.type === "answered_herself") noted.push(event);
+      },
     });
     c.owner(8_000, 9_000, CHECK);
     await handedOver();
     await c.answer({ summary: RESULT });
-    return { ...c, about };
+    return { ...c, about, noted };
   }
 
   test("is told, though it is the same", async () => {
@@ -313,13 +317,32 @@ describe("what she said and they then had her check", () => {
     const c = await checked(async () => false);
     expect(c.about).toHaveLength(1);
     expect(c.spoken()).toEqual([]);
+    expect(c.noted).toMatchObject([{ isCheckOpen: false, isLate: false }]);
   });
 
   test.each([
-    ["fails", () => Promise.reject(new Error("Offline"))],
-    ["is too late", () => new Promise<boolean>(() => {})],
-  ])("is told if the judge of that %s", async (_, judgeCheck) => {
-    expect((await checked(judgeCheck)).spoken()).toEqual([RESULT]);
+    ["fails", () => Promise.reject(new Error("Offline")), []],
+    ["is too late", () => new Promise<boolean>(() => {}), [{ isCheckOpen: true, isLate: true }]],
+  ])("is told if the judge of that %s", async (_, judgeCheck, noted) => {
+    const c = await checked(judgeCheck);
+    expect(c.spoken()).toEqual([RESULT]);
+    expect(c.noted).toMatchObject(noted);
+  });
+
+  test("is told if they ask for the check only while the other judge reads", async () => {
+    const about: Parameters<CheckJudge>[0][] = [];
+    const verdict = Promise.withResolvers<HeardVerdict>();
+    const c = await asked({ heard: () => verdict.promise }, HERS, {
+      judgeCheck: async (input) => about.push(input) > 0,
+    });
+    await handedOver();
+    const answered = c.answer({ summary: RESULT });
+    await until(() => c.judged.length > 0);
+    c.owner(20_000, 21_000, CHECK);
+    verdict.resolve("told");
+    await answered;
+    expect(about).toMatchObject([{ call: [{ text: HERS }, { role: "user", text: CHECK }] }]);
+    expect(c.spoken()).toEqual([RESULT]);
   });
 
   test("goes to no judge once they Reset the conversation", async () => {

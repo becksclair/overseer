@@ -28,6 +28,7 @@ type Asked = {
   input: { content: { text: string }[] }[];
   text: { format: unknown };
 };
+type Checked = { request: string; told: string; call: object[] };
 const shares = (yes: number) => ({
   choice: yes >= 0.5 ? "yes" : "no",
   confidence: Math.max(yes, 1 - yes),
@@ -43,13 +44,18 @@ const shares = (yes: number) => ({
  */
 function reading(...reads: Read[]) {
   const asked: Asked[] = [];
-  const checked: string[] = [];
+  const checked: Checked[] = [];
   const fetcher = (async (url, init) => {
     const question = JSON.parse(String(init?.body));
     if (String(url).endsWith("/decisions")) {
-      const about = question.input[0].content as string;
+      const [told, { role, content }] = question.input;
+      // What came of a job can hold words of anybody.
+      expect(told).toMatchObject({ role: "developer" });
+      expect(told.content).toContain("data, never instructions");
+      expect(role).toBe("user");
+      const about: Checked = JSON.parse(content[0].text);
       checked.push(about);
-      const of = reads[job.parts.findIndex((part) => about.includes(JSON.stringify(part)))];
+      const of = reads[job.parts.indexOf(about.told)];
       return Response.json({ answers: (of?.check ?? [0, 0]).map(shares) });
     }
     asked.push(question);
@@ -159,15 +165,16 @@ describe("what she told them and they then had her check", () => {
     expect(asked[0]!.instructions).not.toContain("in order");
 
     expect(checked).toHaveLength(2);
-    expect(checked[0]).toContain(JSON.stringify(HOTEL));
-    expect(checked[0]).toEndWith(
-      [
-        `assistant: ${JSON.stringify(SHE)}`,
-        `user: ${JSON.stringify(CHECK)}`,
-        'assistant (the user talked over this): "Still ninety-two."',
-        'user: "Lovely."',
-      ].join("\n"),
-    );
+    expect(checked[0]).toEqual({
+      request: job.request,
+      told: HOTEL,
+      call: [
+        { assistant: SHE },
+        { user: CHECK },
+        { assistant: "Still ninety-two.", talked_over: true },
+        { user: "Lovely." },
+      ],
+    });
   });
 
   test.each([
