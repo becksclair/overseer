@@ -372,6 +372,26 @@ export function PhoneInboxItemCard({
   const [expired, setExpired] = useState(() => item.state === "expired" || isPast(item.expiresAt));
   const inFlightRef = useRef(false);
 
+  const entryRef = useRef<HTMLElement>(null);
+  const [settled, setSettled] = useState("");
+  /** Whether the form of a coding question was here, and then whether an answer was on its way. */
+  const form = isAsked && question ? (question.form.isBusy ? "sending" : "open") : undefined;
+  const lastForm = useRef(form);
+  useEffect(() => {
+    const before = lastForm.current;
+    lastForm.current = form;
+    if (form) return setSettled("");
+    if (!before) return;
+    // The words of the entry take the place of the form, which had the focus.
+    setSettled(
+      before === "sending"
+        ? "Your answer was sent."
+        : "This question no longer waits for an answer.",
+    );
+    const { activeElement, body } = globalThis.document ?? {};
+    if (!activeElement || activeElement === body) entryRef.current?.focus({ preventScroll: true });
+  }, [form]);
+
   useEffect(() => {
     if (item.state === "expired") return;
     const expiresAtMs = Date.parse(item.expiresAt);
@@ -488,6 +508,7 @@ export function PhoneInboxItemCard({
 
   return (
     <article
+      ref={entryRef}
       className={`phone-inbox__item phone-inbox__item--${item.kind}${focused ? " phone-inbox__item--focused" : ""}`}
       aria-label={title}
       tabIndex={-1}
@@ -531,6 +552,11 @@ export function PhoneInboxItemCard({
       <h3 className="phone-inbox__item-title" dir="auto">
         {title}
       </h3>
+      {isAsked && (
+        <p className="phone-inbox__sr-only" role="status">
+          {settled}
+        </p>
+      )}
       {/* What became of it stands above what the owner had entered and not sent. */}
       {isAsked && question?.decided && (
         <p className="phone-inbox__summary" dir="auto">

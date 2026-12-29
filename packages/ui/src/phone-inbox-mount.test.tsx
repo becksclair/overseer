@@ -23,8 +23,12 @@ import {
 
 const roots = recordRoots();
 const lastDrawerProps = () => roots.lastElement().props as PhoneInboxDrawerProps;
-const mountScreen = () =>
-  mountComponent(PhoneInboxDrawer, lastDrawerProps(), { nested: true, whole: [ChatMarkdown] });
+const mountScreen = (effects = false) =>
+  mountComponent(PhoneInboxDrawer, lastDrawerProps(), {
+    nested: true,
+    effects,
+    whole: [ChatMarkdown],
+  });
 
 // Imported after the mock is registered so mountPhoneInbox picks up the fake root.
 const { PhoneInboxDrawer, PhoneInboxItemCard, mountPhoneInbox } = await import("./phone-inbox.tsx");
@@ -278,6 +282,7 @@ async function questionInbox(
       ],
     },
   ],
+  effects = false,
 ) {
   roots.reset();
   const item = makeItem({
@@ -323,7 +328,7 @@ async function questionInbox(
   await settle();
   controller.open({ itemId: "item-1" });
   await settle();
-  let screen = mountScreen();
+  let screen = mountScreen(effects);
   const look = () => {
     screen.setProps(lastDrawerProps());
     return screen.markup();
@@ -385,8 +390,8 @@ describe("a question of a coding job", () => {
       options: ["List", "Detail", "Search"].map((label) => ({ label, description: "" })),
     },
   ];
-  async function setup() {
-    const it = await questionInbox(codingQuestionKey("job-1", "1a2b"), prompt, questions);
+  async function setup(effects = false) {
+    const it = await questionInbox(codingQuestionKey("job-1", "1a2b"), prompt, questions, effects);
     it.app.cards = [];
     return {
       ...it,
@@ -432,6 +437,48 @@ describe("a question of a coding job", () => {
     expect(look()).toContain("You answered: SQLite. List, Search.");
     expect(look()).not.toContain("<form");
     expect(controller.hasBegun()).toBe(false);
+    controller.dispose();
+  });
+
+  test.each([
+    ["sent", "Your answer was sent."],
+    ["answered elsewhere", "This question no longer waits for an answer."],
+  ])("once %s, a screen reader hears that and is not left without a place", async (how, says) => {
+    const { controller, sends, look, find, choose, send, ends } = await setup(true);
+    const heard = () => find(({ props }) => props.role === "status").props.children;
+    const focus = mock(() => {});
+    find(({ type }) => type === "article").props.ref.current = { focus };
+    expect(heard()).toBe("");
+    if (how === "sent") {
+      for (const label of ["SQLite", "List", "Search"]) choose(label);
+      send();
+      look();
+    }
+    await ends("It is over.");
+    sends[0]?.reply.resolve();
+    await settle();
+    look();
+    expect(heard()).toBe(says);
+    expect(focus).toHaveBeenCalledTimes(1);
+    controller.dispose();
+  });
+
+  test("words that are one of the choices count once", async () => {
+    const [first] = questions;
+    const { controller, sends, find, fire, type, send } = await questionInbox(
+      codingQuestionKey("job-1", "1a2b"),
+      prompt,
+      [{ ...first!, multiple: true, atLeast: 2 }],
+    );
+    const submit = () => find(({ props }) => props.type === "submit").props;
+    const option = find(({ type: tag, key }) => tag === "label" && key === "SQLite");
+    fire(option.props.children[0], "onChange", { target: { checked: true } });
+    type("SQLite");
+    expect(submit().disabled).toBe(true);
+    type("A text file");
+    expect(submit().disabled).toBe(false);
+    send();
+    expect(sends.map(({ answers }) => answers)).toEqual([[["SQLite", "A text file"]]]);
     controller.dispose();
   });
 

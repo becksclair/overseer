@@ -165,17 +165,19 @@ function jobOfItem(database: Database, dedupeKey: string) {
   const jobId = codingJobOf(dedupeKey);
   if (!jobId) return;
   return database
-    .query<{ thread_id: string | null; session_id: string }, [string]>(
-      "SELECT thread_id, session_id FROM coding_worker_jobs WHERE job_id = ?",
+    .query<{ thread_id: string | null; session_id: string; thread_generation: number }, [string]>(
+      "SELECT thread_id, session_id, thread_generation FROM coding_worker_jobs WHERE job_id = ?",
     )
     .get(jobId);
 }
 /** The thread of the job whose end an inbox item is about. */
 export const codingThreadOf = (database: Database, dedupeKey: string): string | undefined =>
   jobOfItem(database, dedupeKey)?.thread_id ?? undefined;
-/** The session that started the job. */
-export const codingSessionOf = (database: Database, dedupeKey: string): string | undefined =>
-  jobOfItem(database, dedupeKey)?.session_id;
+/** The session that started the job, and its thread then. */
+export function codingStarterOf(database: Database, dedupeKey: string) {
+  const job = jobOfItem(database, dedupeKey);
+  return job && { sessionId: job.session_id, threadGeneration: job.thread_generation };
+}
 
 /** What this coding result may repeat, including instructions that have since been withheld. */
 export function codingResultSources(database: Database, sessionId: string, dedupeKey: string) {
@@ -237,6 +239,31 @@ export function isEndToldByWatch(database: Database, dedupeKey: string): boolean
 /** They stopped it themselves, or it started nothing. */
 export function forgetCodingEnd(database: Database, jobId: string): void {
   database.run("DELETE FROM job_alerts WHERE task_id = ?", [awaited(jobId)]);
+}
+
+/**
+ * A question from before its key said that it is one looks like the end of a job. While it is open it
+ * gets the key that it would have now, so that its item is read as a question from then on.
+ */
+export function renameCodingQuestions(database: Database): void {
+  const open = database
+    .query<{ key: string; jobId: string; requestId: string }, []>(
+      `SELECT dedupe_key AS key, job_id AS jobId, request_id AS requestId FROM coding_questions
+       WHERE content <> '' AND request_id <> ''`,
+    )
+    .all();
+  inOneTransaction(database, () => {
+    for (const { key, jobId, requestId } of open) {
+      const now = codingQuestionKey(jobId, hashOf(requestId));
+      if (now === key) continue;
+      database.run("UPDATE coding_questions SET dedupe_key=? WHERE dedupe_key=?", [now, key]);
+      database.run("UPDATE phone_inbox_items SET dedupe_key=? WHERE dedupe_key=?", [now, key]);
+      database.run("UPDATE job_alerts SET task_id=? WHERE task_id=?", [
+        itemAlert(now),
+        itemAlert(key),
+      ]);
+    }
+  });
 }
 
 /** Questions have their own receipts. The run is still owed a completion notice. */
@@ -333,20 +360,24 @@ export function closeCodingQuestions(
 
 function settleQuestionItem(ledger: Ledger, key: string, content: string, over: QuestionOver) {
   const { database, phoneErrands } = ledger;
+  // T3 may have taken an answer without saying so, also before a restart.
+  const [sent] = ownerAnswers(database, { key });
+  const starter = codingStarterOf(database, key);
+  // An answer that T3 confirmed and a stop outweigh those that it did not.
+  if (starter && (typeof over !== "string" || over === "stopped"))
+    ledger.failOpenCodingAnswers(starter.sessionId, key);
+
   const item = phoneErrands.currentInboxItem(key);
   if (!item) return;
   const locale = item.sessionId ? cardLanguage(ledger, item.sessionId) : "en";
   const { answered, unconfirmed, ...texts } = QUESTION_OVER[locale];
-  // T3 may have taken an answer without saying so, also before a restart.
-  const sent = over === "gone" || over === "handed off" ? ownerAnswers(database, { key }) : [];
-  const given = [...new Set(sent.map(({ answer }) => answer))];
   const became =
-    typeof over === "string"
-      ? [
-          ...given.map((answer) => answered.owner(answer)),
-          over === "gone" && given.length > 0 ? unconfirmed : texts[over],
-        ].join("\n")
-      : answered[over.by](over.answer);
+    typeof over !== "string"
+      ? answered[over.by](over.answer)
+      : [
+          ...(sent?.answers.map((answer) => answered.owner(answer)) ?? []),
+          sent ? unconfirmed[over] : texts[over],
+        ].join("\n");
   const asked = questionText(JSON.parse(content)) || content;
   const { job, reviewedAt: _, ...saved } = item;
   const now = new Date();
@@ -368,8 +399,10 @@ const lines = (words: string, answer: string) =>
 /** What the item of a question says once that is over. */
 const QUESTION_OVER: Record<
   VoiceLocale,
-  Record<Extract<QuestionOver, string> | "unconfirmed", string> & {
+  Record<Extract<QuestionOver, string>, string> & {
     answered: Record<"owner" | "her", (answer: string) => string>;
+    /** An answer of the owner had gone out by then, and T3 did not say what it did with that. */
+    unconfirmed: Record<Extract<QuestionOver, string>, string>;
   }
 > = {
   en: {
@@ -377,8 +410,12 @@ const QUESTION_OVER: Record<
       owner: (answer) => lines("Your answer:", answer),
       her: (answer) => lines("I answered this for you:", answer),
     },
-    unconfirmed:
-      "T3 Code did not confirm that it arrived, but the question no longer waits for an answer.",
+    unconfirmed: {
+      gone: "T3 Code did not confirm that it arrived, but the question no longer waits for an answer.",
+      stopped: "The job was stopped before T3 Code confirmed that it arrived.",
+      "handed off":
+        "T3 Code did not confirm that it arrived, and I can no longer reach this job from here. If the question still waits, answer it in T3 Code.",
+    },
     gone: "This no longer waits for an answer. It was answered in T3 Code, or the job went on without one.",
     stopped: "The job was stopped before this was answered.",
     "handed off":
@@ -389,11 +426,16 @@ const QUESTION_OVER: Record<
       owner: (answer) => lines("Tu respuesta:", answer),
       her: (answer) => lines("He respondido por ti:", answer),
     },
-    unconfirmed: "T3 Code no ha confirmado que llegara, pero la pregunta ya no espera respuesta.",
+    unconfirmed: {
+      gone: "T3 Code no ha confirmado que llegara, pero la pregunta ya no espera respuesta.",
+      stopped: "El trabajo se detuvo antes de que T3 Code confirmara que había llegado.",
+      "handed off":
+        "T3 Code no ha confirmado que llegara y ya no puedo acceder a este trabajo desde aquí. Si la pregunta sigue esperando, respóndela en T3 Code.",
+    },
     gone: "Esto ya no espera respuesta. Se respondió en T3 Code, o el trabajo siguió sin ella.",
     stopped: "El trabajo se detuvo antes de que se respondiera a esto.",
     "handed off":
-      "Ya no puedo acceder a este trabajo desde aquí. Si sigue esperando, respóndele en T3 Code.",
+      "Ya no puedo acceder a este trabajo desde aquí. Si la pregunta sigue esperando, respóndela en T3 Code.",
   },
 };
 

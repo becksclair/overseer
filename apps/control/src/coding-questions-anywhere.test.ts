@@ -8,7 +8,8 @@ import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import type { Ledger } from "./ledger.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
-import { recordSources } from "./source-labels.ts";
+import { resetCommand } from "./runtime-fixture.ts";
+import { recordedSources, recordSources } from "./source-labels.ts";
 import { codingLane, startTypedWork } from "./typed-work-fixture.ts";
 
 const CARDS = { conversationCards: 1 };
@@ -214,6 +215,54 @@ test("her thread learns once what the owner answered, on any of their devices", 
     // Only what the first prompt left in the thread.
     expect(told).toHaveLength(2);
   }
+});
+
+/** The owner has answered on the phone what the job of the Mac asked. */
+async function answered(line?: FakePhoneRealtime) {
+  const at = await asked(line);
+  const pocket = await at.phone();
+  await at.asks();
+  const answer = pocket.answer(await pocket.waits(), "CSV");
+  pocket.elsewhere(answer);
+  expect(await pocket.reply(answer)).toMatchObject({ type: "command" });
+  /** What her thread on this device gets with their next words. */
+  const reads = async (on: typeof pocket, id: string) =>
+    (await on.say(id, "How far is the export?", [], []))[0]!.text;
+  return { ...at, pocket, reads };
+}
+const ANSWERED = "answered in their inbox";
+
+test("only the device that had the job started learns an answer to work that is kept from the others", async () => {
+  const { work, mac, pocket, reads } = await answered();
+  recordSources(work.ledger.database, "mac", "task-code", "kept-out");
+  work.ledger.conversation.withhold("mac");
+  expect(await reads(pocket, "on-phone")).not.toContain(ANSWERED);
+  expect(await reads(mac, "on-mac")).toContain(ANSWERED);
+});
+
+test("what it draws on is not named on another device, and keeps the answer there if it is unknown", async () => {
+  const { work, pocket, tablet, reads } = await answered();
+  recordSources(work.ledger.database, "mac", "task-code", [{ kind: "mail", ref: "private-box" }]);
+  expect(await reads(pocket, "on-phone")).toContain(ANSWERED);
+  const drawn = recordedSources(work.ledger.database, "pocket", "task-on-phone");
+  expect(drawn).toContainEqual({ kind: "mail" });
+  expect(JSON.stringify(drawn)).not.toContain("private-box");
+  recordSources(work.ledger.database, "mac", "task-code", "unknown");
+  expect(await reads(await tablet(), "on-tablet")).not.toContain(ANSWERED);
+});
+
+test("a Reset of the part that had the job started takes the answer from her everywhere", async () => {
+  const briefs: string[] = [];
+  const line = Object.assign(new FakePhoneRealtime(), {
+    noteWatch: ({ brief }: { brief: string }) => briefs.push(brief) > 0,
+  });
+  const { work, mac, pocket, reads } = await answered(line);
+  mac.socket.send(resetCommand("mac", mac.socket.epoch));
+  await until(() => work.ledger.operatorGeneration("mac")?.threadGeneration === 2);
+  for (const on of [mac, pocket])
+    expect(await reads(on, `after-${on.sessionId}`)).not.toContain(ANSWERED);
+  await openCall(work.runtime, "pocket", pocket.socket.epoch);
+  expect(briefs.filter((brief) => brief.includes(ANSWERED))).toEqual([]);
 });
 
 test("a call that is on, and the next one, learn it without a word", async () => {

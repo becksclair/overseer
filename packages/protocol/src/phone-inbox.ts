@@ -256,9 +256,7 @@ export const isCodingQuestion = ({ dedupeKey }: Pick<PhoneInboxItem, "dedupeKey"
   /^coding:[^:]+:question-/.test(dedupeKey);
 /** The card that an item asks to be answered, in the conversation or in the inbox alone. */
 export const askedCard = (item: Pick<PhoneInboxItem, "kind" | "dedupeKey">): string | undefined =>
-  alertedCard(item) ??
-  // One from before these keys can still wait. It has the key of the end of a job.
-  (item.kind === "job_result" && item.dedupeKey.startsWith("coding:") ? item.dedupeKey : undefined);
+  item.kind === "job_result" && isCodingQuestion(item) ? item.dedupeKey : alertedCard(item);
 
 export const PHONE_DECISION_CARD_STATES = ["pending", "answered", "expired", "superseded"] as const;
 export const phoneDecisionCardStateSchema = z.enum(PHONE_DECISION_CARD_STATES);

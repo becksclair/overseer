@@ -36,6 +36,7 @@ import {
   handOffCodingJobs,
   isCodingEndSaved,
   isStoppedWithRequest,
+  renameCodingQuestions,
   saveCodingEnd,
   saveCodingQuestion,
   saveHandedOffJobs,
@@ -196,6 +197,7 @@ export function codingWorkerTarget(
 
 /** Without the opt-in, hand outstanding threads to the owner without contacting T3. */
 export function releaseCodingWorkers(ledger: Ledger): void {
+  renameCodingQuestions(ledger.database);
   handOffCodingJobs(ledger.database);
   saveHandedOffJobs(ledger);
 }
@@ -223,6 +225,7 @@ export function createCodingWorkerLane(options: {
 }) {
   const { ledger, host, onError } = options;
   const database = ledger.database;
+  renameCodingQuestions(database);
 
   let offered: CodingWorkerBinding | undefined;
   let disposed = false;
@@ -626,8 +629,8 @@ export function createCodingWorkerLane(options: {
           ? ({ by: "owner", answer: sent.text } as const)
           : ({ by: "her", answer: asked ? herAnswerText(asked, answers) : "" } as const);
         inOneTransaction(database, () => {
-          closeCodingQuestions(ledger, job.job_id, over, (id) => id === requestId);
           sent?.arrived();
+          closeCodingQuestions(ledger, job.job_id, over, (id) => id === requestId);
         });
         return "answered";
       }

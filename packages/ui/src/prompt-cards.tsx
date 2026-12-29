@@ -122,7 +122,7 @@ export function QuestionCard({
 
   const answers = questions.map((_, index) => {
     const words = typed[index]?.trim();
-    return [...(picked[index] ?? []), ...(words ? [words] : [])];
+    return [...new Set([...(picked[index] ?? []), ...(words ? [words] : [])])];
   });
   const isComplete = answers.every(
     (given, index) => given.length >= (questions[index]!.atLeast ?? 1),

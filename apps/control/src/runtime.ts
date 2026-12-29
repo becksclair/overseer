@@ -476,10 +476,10 @@ import {
   codingEnd,
   codingQuestionOf,
   codingResultSources,
-  codingSessionOf,
+  codingStarterOf,
   isEndToldByWatch,
 } from "./worker-jobs.ts";
-import { describeAnswer, ownerAnswers } from "./coding-answers.ts";
+import { describeAnswer, type OwnerAnswer, ownerAnswers } from "./coding-answers.ts";
 import {
   type ResultItem,
   answerId,
@@ -7764,6 +7764,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return knowing();
   }
 
+  const inboxItem = (key: string) => ledger.phoneErrands.currentInboxItem(key);
   /** The questions of coding jobs that each call knows to be over. */
   const settledOnCall = new WeakMap<OpenAiConnection, Set<string>>();
   /**
@@ -7774,8 +7775,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   function noteSettledQuestions(): void {
     const ready = [...openAiConnections].filter(([, { state }]) => state === "ready");
     if (!ready.length) return;
-    const answers = answersSince(DAY_MS);
+    const lately = answersSince(DAY_MS);
     for (const [id, connection] of ready) {
+      const answers = lately.filter((answer) => mayKnowAnswer(id, answer));
       const settled = settledOnCall.get(connection) ?? new Set<string>();
       settledOnCall.set(connection, settled);
       const others = [...connection.endedWork.keys()].flatMap((workId) => {
@@ -7789,15 +7791,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           isAnswered: true,
           text: describeAnswer(answer),
         })),
-        ...others.map((key) => ({
-          key,
-          isAnswered: false,
-          text: ledger.phoneErrands.currentInboxItem(key)?.summary,
-        })),
+        ...others.map((key) => {
+          // The call has the question. What became of it can be more than it may know by now.
+          const starter = codingStarterOf(ledger.database, key);
+          const item = starter && mayKnowAnswer(id, { ...starter, key }) && inboxItem(key);
+          return { key, isAnswered: false, text: item ? item.summary : undefined };
+        }),
       ];
       for (const { key, isAnswered, text } of over) {
         if (settled.has(key)) continue;
-        const jobSession = codingSessionOf(ledger.database, key);
+        const jobSession = codingStarterOf(ledger.database, key)?.sessionId;
         const sources = jobSession && codingResultSources(ledger.database, jobSession, key);
         const sessionId = jobSession && ownPartOf(jobSession);
         if (!sources || !sessionId || !mayKnowEnded(id, { sessionId, sources })) continue;
@@ -7828,6 +7831,26 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     ownerAnswers(ledger.database, { since: new Date(Date.now() - ms).toISOString() }).filter(
       ({ key }) => codingQuestionOf(ledger.database, key) === "over",
     );
+  /**
+   * Whether she may know in this session what the owner answered. A Reset takes it from her. Another
+   * device's part learns it only if that part is open to the others and all behind the job is named.
+   */
+  const mayKnowAnswer = (
+    id: string,
+    {
+      sessionId,
+      threadGeneration,
+      key,
+    }: Pick<OwnerAnswer, "sessionId" | "threadGeneration" | "key">,
+  ) => {
+    if (!ledger.isCurrentGeneration(sessionId, threadGeneration)) return false;
+    if (id === sessionId) return true;
+    const ownPart = ownPartOf(sessionId);
+    if (!ownPart || !isOwnersLeg(id) || !isOwnersLeg(ownPart)) return false;
+    if (id !== ownPart && ledger.conversation.isWithheld(ownPart) !== false) return false;
+    const sources = codingResultSources(ledger.database, sessionId, key);
+    return !!sources && areNamed(sources);
+  };
   /** The public line never joins the conversation. What it asks of the owner goes to theirs. */
   const ownPartOf = (sessionId: string) =>
     isPhoneLineSession(ledger.database, sessionId) || isPhoneCallSessionId(sessionId)
@@ -8521,10 +8544,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const cards = service
       .ownerCardsElsewhere(sessionId, generation)
       .filter((card) => mayTell(card.sessionId) && heard.cards[card.approvalId] !== card.state);
-    const answers = answersSince(7 * DAY_MS).filter((answer) => {
-      const id = ownPartOf(answer.sessionId);
-      return !!id && mayTell(id) && !heard.answers.includes(answer.commandId);
-    });
+    const answers = answersSince(7 * DAY_MS).filter(
+      (answer) => mayKnowAnswer(sessionId, answer) && !heard.answers.includes(answer.key),
+    );
     if (!checks.length && !cards.length && !answers.length) return;
     const untold = cards.filter(({ approvalId }) => !toldBeside.has(approvalId));
     const { listed, left } = listApprovals(ledger.database, untold);
@@ -8571,15 +8593,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ...[...checks, ...listed].map((work) =>
           recordedSources(ledger.database, work.sessionId, work.taskId),
         ),
-        ...answers.map(
-          ({ sessionId: id, key }) => codingResultSources(ledger.database, id, key) ?? "unknown",
-        ),
+        ...answers.map(({ sessionId: id, key }) => {
+          const drawn = codingResultSources(ledger.database, id, key) ?? "unknown";
+          return id === sessionId ? drawn : lentSources(drawn);
+        }),
       ],
       told: {
         // Also those that are only counted, or told beside this.
         cards: Object.fromEntries(cards.map(({ approvalId, state }) => [approvalId, state])),
         checks: checks.map((check) => check.taskId),
-        answers: answers.map(({ commandId }) => commandId),
+        answers: answers.map(({ key }) => key),
       } satisfies HeardElsewhere,
     };
   };

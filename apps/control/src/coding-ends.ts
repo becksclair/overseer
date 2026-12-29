@@ -47,5 +47,6 @@ export const questionText = ({ prompt, questions = [] }: CodingQuestion): string
   ]
     .filter(Boolean)
     .join("\n\n");
-const optionLine = ({ label, description }: { label: string; description?: string }) =>
-  `• ${label}${description ? `: ${description}` : ""}`;
+type Option = { label: string; description?: string; preview?: string };
+const optionLine = ({ label, description, preview }: Option) =>
+  [`• ${label}${description ? `: ${description}` : ""}`, preview].filter(Boolean).join("\n");

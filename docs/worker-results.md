@@ -1031,20 +1031,29 @@ several questions. Nothing goes out until each of them has an answer.
 - **One answer counts.** `CodingInbox` passes it to the lane that sends Kate's own answers, one at a time.
   The lane reads the thread first and sends only if T3 still lists that question. The receipt in
   `command_receipts` is saved before the answer goes out, and nothing sends it a second time after a
-  restart.
+  restart. If T3 then turns out to be down, the receipt is removed, because nothing was given.
+- **One account of it.** The item, the chat and the calls all read the same: the last answer of the owner
+  that T3 confirmed. Without one, an answer of Kate's or a stop settles the question, and answers that T3
+  never confirmed did not count. They are named, all of them, only if nothing else is known.
 
 | What happens                                                 | What the owner reads                                                  |
 | ------------------------------------------------------------ | --------------------------------------------------------------------- |
 | T3 took the answer                                           | The item says what they answered, on every device                     |
 | Kate answered it, or it was answered or withdrawn in T3      | The item says so. Words that were not sent stay beside it             |
-| The job was stopped, or cannot be reached any more           | The item says so                                                      |
+| The job was stopped, or cannot be reached any more           | The item says so, and names an answer that T3 had not confirmed       |
 | T3 cannot be reached now                                     | The answer was not sent. What they entered stays, and they can retry  |
 | T3 refused the answer                                        | The question still waits                                              |
 | T3 did not confirm it, or the daemon restarted while it went | It is not confirmed. They can send it again, and T3 counts one answer |
 
 Kate learns the question and the answer: in the call that is open or in the next one, and once in each
-thread that talks with the owner. A request above 200 KB, or one without IDs for its questions, has no
-form and is answered in T3 Code.
+thread that talks with the owner. Another device's thread or call learns it only if that conversation is
+shared with the other devices and everything behind the job may be named there. After a Reset of the
+conversation that started the job, she learns it nowhere.
+
+A question has no form, and is answered in T3 Code, if its card is above 200 KB as the apps get it, does
+not fit their schema, or lacks IDs or distinct choices to answer by. One such card would otherwise cost an
+app its connection or all of its cards. When the daemon starts, a question that has waited since before
+its item was marked as one gets that mark.
 
 ## Which model does what
 

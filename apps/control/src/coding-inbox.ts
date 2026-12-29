@@ -1,12 +1,13 @@
-import type {
-  CommandEnvelope,
-  ConversationCard,
-  PhoneInboxItem,
-  VoiceLocale,
+import {
+  type CommandEnvelope,
+  type ConversationCard,
+  conversationCardSchema,
+  type PhoneInboxItem,
+  type VoiceLocale,
 } from "@overseer/protocol";
 import type { CodingAnswers, CodingQuestion } from "@overseer/t3-operator";
 import { cardLanguage } from "./card-language.ts";
-import { answersFor, answerText, askedOf } from "./coding-answers.ts";
+import { answersFor, answerText, askedOf, chosenIn } from "./coding-answers.ts";
 import { questionText } from "./coding-ends.ts";
 import { codingQuestion } from "./coding-starts.ts";
 import type { CommandOutcome, Ledger } from "./ledger.ts";
@@ -17,11 +18,24 @@ import type { AnswerEnd, SentAnswer } from "./worker-lane.ts";
 type QuestionCard = Extract<ConversationCard, { kind: "question" }>;
 type QuestionRespond = Extract<CommandEnvelope, { type: "QuestionRespond" }>;
 
-const TEXTS: Record<VoiceLocale, Record<Exclude<AnswerEnd, "answered" | "over">, string>> = {
+/** A phone closes its connection on a frame of 256 KiB. The item says where to read a longer one. */
+const CARD_BYTES = 200_000;
+/**
+ * Whether the apps take it. One card that they refuse would cost them all the others, so what T3 said
+ * has to fit their schema.
+ */
+const isShowable = (card: QuestionCard) =>
+  Buffer.byteLength(JSON.stringify(card)) <= CARD_BYTES &&
+  conversationCardSchema.safeParse(card).success;
+
+/** `outdone`: another answer counted, or the job was stopped. */
+type NotTaken = Exclude<AnswerEnd, "answered" | "over"> | "outdone";
+const TEXTS: Record<VoiceLocale, Record<NotTaken, string>> = {
   en: {
     closed: "This question no longer waits for an answer, so yours was not sent.",
     unsent: "Your answer was not sent because the job cannot be reached. Please try again later.",
     refused: "T3 Code did not take your answer. The question still waits.",
+    outdone: "This question is over, and this answer did not count.",
     unconfirmed:
       "T3 Code has not confirmed your answer. You can send it again. Only the first one that arrives counts.",
   },
@@ -30,6 +44,7 @@ const TEXTS: Record<VoiceLocale, Record<Exclude<AnswerEnd, "answered" | "over">,
     unsent:
       "Tu respuesta no se ha enviado porque no se puede acceder al trabajo. Inténtalo más tarde.",
     refused: "T3 Code no ha aceptado tu respuesta. La pregunta sigue esperando.",
+    outdone: "Esta pregunta ya está cerrada y esta respuesta no ha contado.",
     unconfirmed:
       "T3 Code no ha confirmado tu respuesta. Puedes enviarla otra vez. Solo cuenta la primera que llegue.",
   },
@@ -92,10 +107,15 @@ export class CodingInbox {
         return [];
       if (isStoppedWithRequest(database, job)) return [];
       const connectionEpoch = ledger.actionSession(sessionId)?.epoch ?? 1;
-      return {
-        item,
-        card: { sessionId, connectionEpoch, cardId: key, taskId, kind: "question", card: asked },
+      const card: QuestionCard = {
+        sessionId,
+        connectionEpoch,
+        cardId: key,
+        taskId,
+        kind: "question",
+        card: asked,
       };
+      return isShowable(card) ? { item, card } : [];
     });
   }
 
@@ -115,22 +135,21 @@ export class CodingInbox {
     const known = ledger.commandResult(command);
     const running = this.#underWay.get(commandId);
     if (running || known) {
-      let end = await running;
-      if (!end && known!.outcome.status === "indeterminate") {
+      const end = await running;
+      if (end) return this.#result(command, end, true);
+      if (known!.outcome.status === "indeterminate")
         await this.options.look(key).catch((error) => this.options.onError?.(error));
-        end = this.#isOpen(key) ? "unconfirmed" : "over";
-      }
-      end ??= known!.outcome.status === "failed" ? "refused" : "answered";
-      return this.#result(command, end, true);
+      return this.#result(command, this.#endOf(command, key), true);
     }
     if (lookup) throw new AnswerNotTaken(this.#isOpen(key) ? texts.unsent : texts.closed);
     const content = codingQuestion(ledger.database, key)?.content;
     if (!content) throw new AnswerNotTaken(texts.closed);
     const question = JSON.parse(content) as CodingQuestion;
-    const answers = answersFor(question, payload.answers);
+    const chosen = chosenIn(question, payload.answers);
+    const answers = answersFor(question, chosen);
     if (!answers) throw new Error("Answer each question before sending.");
 
-    const text = answerText(question, payload.answers);
+    const text = answerText(question, chosen);
     let isSent = false;
     const sending = this.options
       .send(key, answers, isAllowed, {
@@ -152,6 +171,8 @@ export class CodingInbox {
     try {
       const end = await sending;
       if (end === "refused") ledger.completeCodingAnswer(command, "failed");
+      // T3 surely has nothing of it, so nothing may say later that it went out.
+      if (end === "unsent" && isSent) ledger.withdrawCodingAnswer(command);
       return this.#result(command, end, false);
     } finally {
       this.#underWay.delete(commandId);
@@ -160,7 +181,15 @@ export class CodingInbox {
 
   #isOpen = (key: string) => !!codingQuestion(this.options.ledger.database, key)?.content;
 
-  #result(command: QuestionRespond, end: AnswerEnd, duplicate: boolean) {
+  /** What became of an answer that has a receipt. */
+  #endOf(command: QuestionRespond, key: string): AnswerEnd | "outdone" {
+    const { status } = this.options.ledger.commandResult(command)!.outcome;
+    if (status === "succeeded") return "answered";
+    if (status === "failed") return this.#isOpen(key) ? "refused" : "outdone";
+    return this.#isOpen(key) ? "unconfirmed" : "over";
+  }
+
+  #result(command: QuestionRespond, end: AnswerEnd | "outdone", duplicate: boolean) {
     if (end !== "answered" && end !== "over")
       throw new AnswerNotTaken(TEXTS[cardLanguage(this.options.ledger, command.sessionId)][end]);
     return { duplicate, outcome: this.options.ledger.commandResult(command)!.outcome };

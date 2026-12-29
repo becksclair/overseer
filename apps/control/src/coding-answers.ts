@@ -10,16 +10,18 @@ type Asked = Extract<ConversationCard, { kind: "question" }>["card"];
 export const answersCodingJob = (command: CommandEnvelope): command is QuestionRespond =>
   command.type === "QuestionRespond" && command.payload.questionId.startsWith("coding:");
 
-/** A phone closes its connection on a frame of 256 KiB. The item says where to read a longer one. */
-const CARD_BYTES = 200_000;
-
 /** The question as the apps show it, or nothing if T3 did not say enough to answer it. */
 export function askedOf(key: string, content: string): Asked | undefined {
-  if (!content || Buffer.byteLength(content) > CARD_BYTES) return;
+  if (!content) return;
   const { prompt, questions = [] } = JSON.parse(content) as CodingQuestion;
   const asked = questions.flatMap(({ id, header = "", question, options = [], ...rest }) => {
     const words = question || header;
-    if (!id || !words) return [];
+    const isCustom = rest.allowCustomAnswer !== false;
+    const atLeast = rest.multiSelect ? (rest.minSelections ?? 1) : 1;
+    // Without options there is a field for words, whatever T3 says of that.
+    const most = options.length + (isCustom || !options.length ? 1 : 0);
+    const isClear = new Set(options.map(({ label }) => label)).size === options.length;
+    if (!id || !words || !isClear || atLeast > most) return [];
     return {
       header,
       question: words,
@@ -28,8 +30,8 @@ export function askedOf(key: string, content: string): Asked | undefined {
         description: [description, preview].filter(Boolean).join("\n"),
       })),
       multiple: rest.multiSelect === true,
-      ...(rest.multiSelect && rest.minSelections && { atLeast: rest.minSelections }),
-      custom: rest.allowCustomAnswer !== false,
+      ...(atLeast !== 1 && atLeast !== 0 && { atLeast }),
+      custom: isCustom,
     };
   });
   // Answers go out all at once, so one that cannot be answered here leaves none.
@@ -37,10 +39,22 @@ export function askedOf(key: string, content: string): Asked | undefined {
   return { questionId: key, prompt: prompt || asked[0]!.question, questions: asked };
 }
 
+/** What counts of an answer: each choice once, and no blank words. */
+export const chosenIn = (
+  { questions = [] }: CodingQuestion,
+  given: QuestionRespond["payload"]["answers"],
+): string[][] =>
+  given.map((answers, index) => {
+    const isLabel = (answer: string) =>
+      questions[index]?.options?.some(({ label }) => label === answer);
+    const words = answers.map((answer) => (isLabel(answer) ? answer : answer.trim()));
+    return [...new Set(words)].filter(Boolean);
+  });
+
 /** The answers as T3 takes them, or nothing unless each question has one that it allows. */
 export function answersFor(
   { questions = [] }: CodingQuestion,
-  given: QuestionRespond["payload"]["answers"],
+  given: readonly (readonly string[])[],
 ): CodingAnswers | undefined {
   if (given.length !== questions.length) return;
   const answers: CodingAnswers = {};
@@ -53,7 +67,7 @@ export function answersFor(
     });
     const isListed = chosen.every((answer) => options.some(({ label }) => label === answer));
     if (!id || (allowCustomAnswer === false && options.length > 0 && !isListed)) return;
-    if (values.length < (multiSelect ? minSelections : 1)) return;
+    if (values.length < (multiSelect ? Math.max(minSelections, 1) : 1)) return;
     if (!multiSelect && values.length > 1) return;
     answers[id] = multiSelect ? values : values[0]!;
   }
@@ -79,20 +93,25 @@ export const herAnswerText = (question: CodingQuestion, answers: CodingAnswers):
     (question.questions ?? []).map(({ id }) => [answers[id ?? ""] ?? []].flat()),
   );
 
-/** An answer that the owner gave in the inbox. */
+/**
+ * What the owner answered in the inbox to one question. The last answer that T3 confirmed is the one
+ * that counts. Those that it did not confirm are there only while nothing else is known of it: once
+ * she has answered it, or the job is stopped, their receipts say that they did not count.
+ */
 export type OwnerAnswer = {
-  commandId: string;
   /** The item of the question. */
   key: string;
   sessionId: string;
+  /** The thread of the session that the job belongs to. */
+  threadGeneration: number;
   jobId: string;
-  /** What was asked, and what they answered. */
   asked: string;
-  answer: string;
+  /** Several if none is confirmed and they differ. */
+  answers: string[];
   isConfirmed: boolean;
 };
 
-/** Those that went out to one question, or to any since then. The last one is last. */
+/** What became so of one question, or of any that was answered since then. The last one is last. */
 export function ownerAnswers(
   database: Database,
   by: { key: string } | { since: string },
@@ -100,12 +119,15 @@ export function ownerAnswers(
   if (!tableExists(database, "coding_questions")) return [];
   const [column, value] =
     "key" in by ? ["dedupe_key =", by.key] : ["receipt.completed_at >=", by.since];
-  return database
-    .query<Omit<OwnerAnswer, "isConfirmed"> & { state: string }, [string]>(
-      // The time is that of this machine, not of the app. Few jobs ask something, and only the receipts of their sessions are read.
-      `SELECT command_id AS commandId, dedupe_key AS key, job.session_id AS sessionId, job_id AS jobId,
-         envelope_json ->> '$.asked' AS asked, envelope_json ->> '$.answer' AS answer,
-         receipt.state AS state
+  type Row = Omit<OwnerAnswer, "answers" | "isConfirmed"> & { answer: string; state: string };
+  const found = new Map<string, OwnerAnswer>();
+  for (const { answer, state, ...question } of database
+    .query<Row, [string]>(
+      // The time is that of this machine, not of the app. Few jobs ask something, and only the
+      // receipts of their sessions are read.
+      `SELECT dedupe_key AS key, job.session_id AS sessionId, thread_generation AS threadGeneration,
+         job_id AS jobId, envelope_json ->> '$.asked' AS asked,
+         envelope_json ->> '$.answer' AS answer, receipt.state AS state
        FROM coding_questions CROSS JOIN coding_worker_jobs job USING (job_id)
        CROSS JOIN command_receipts receipt ON receipt.session_id = job.session_id
          AND command_type = 'QuestionRespond'
@@ -114,14 +136,26 @@ export function ownerAnswers(
          AND envelope_json ->> '$.asked' IS NOT NULL AND ${column} ?
        ORDER BY receipt.rowid`,
     )
-    .all(value)
-    .map(({ state, ...answer }) => Object.assign(answer, { isConfirmed: state === "succeeded" }));
+    .all(value)) {
+    const isConfirmed = state === "succeeded";
+    const before = found.get(question.key);
+    if (before?.isConfirmed && !isConfirmed) continue;
+    const others = before && !isConfirmed ? before.answers.filter((one) => one !== answer) : [];
+    found.delete(question.key);
+    found.set(question.key, { ...question, answers: [...others, answer], isConfirmed });
+  }
+  return [...found.values()];
 }
 
 /** The same as she reads it, as data. */
-export const describeAnswer = ({ asked, answer, isConfirmed }: OwnerAnswer): string =>
+export const describeAnswer = ({ asked, answers, isConfirmed }: OwnerAnswer): string =>
   JSON.stringify({
     question: asked,
-    answer,
-    ...(!isConfirmed && { note: "T3 Code did not confirm that the answer arrived." }),
+    ...(answers.length > 1 ? { answers } : { answer: answers[0] }),
+    ...(!isConfirmed && {
+      note:
+        answers.length > 1
+          ? "They sent these one after the other. T3 Code confirmed none of them, so it is not known which one counted, if any."
+          : "T3 Code did not confirm that the answer arrived.",
+    }),
   });

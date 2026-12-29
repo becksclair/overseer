@@ -1536,7 +1536,7 @@ export function readTypedElsewhere(
 const heardElsewhereSchema = z.object({
   cards: z.record(z.string(), z.string()),
   checks: z.array(z.string()),
-  /** What the owner answered in the inbox to coding jobs, by the command. */
+  /** What the owner answered in the inbox to coding jobs, by the item of the question. */
   answers: z.array(z.string()).default([]),
 });
 export type HeardElsewhere = z.infer<typeof heardElsewhereSchema>;

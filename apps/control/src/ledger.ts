@@ -4715,6 +4715,28 @@ export class Ledger {
       );
   }
 
+  /** It never reached T3, as if it had not been given. */
+  withdrawCodingAnswer({ commandId }: CommandEnvelope): void {
+    this.database
+      .query(
+        `DELETE FROM command_receipts
+         WHERE command_id = ? AND command_type = 'QuestionRespond' AND state = 'indeterminate'`,
+      )
+      .run(commandId);
+  }
+
+  /** Something else settled the question, so what T3 never confirmed did not count. */
+  failOpenCodingAnswers(sessionId: string, questionId: string): void {
+    const outcome: CommandOutcome = { status: "failed", eventRefs: [] };
+    this.database
+      .query(
+        `UPDATE command_receipts SET state = 'failed', outcome_json = ?
+         WHERE session_id = ? AND command_type = 'QuestionRespond' AND state = 'indeterminate'
+           AND envelope_json ->> '$.payload.questionId' = ?`,
+      )
+      .run(JSON.stringify(outcome), sessionId, questionId);
+  }
+
   private daemonApprovalReceiptCommand(input: CommandEnvelope) {
     const command = parseCommandEnvelope(input);
     const daemonOwned =
