@@ -11,6 +11,8 @@ export const SOURCE_KINDS = [
   "web",
   "files",
   "coding",
+  /** The output of a script that the assistant ran in its own session. */
+  "script",
   /** What the owner showed on camera or screen. Only words travel. */
   "shown",
   /** Long-term memory. */

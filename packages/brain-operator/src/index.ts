@@ -23,6 +23,7 @@ import {
   normalizeContext,
   type AssistantMessage,
   type AssistantMessageEvent,
+  type Message,
   type Model,
   type MutableModels,
   type Provider,
@@ -123,6 +124,7 @@ import {
   fireworksRoute,
   fireworksTier,
   requestTier,
+  toolPictures,
   isForegroundSelection,
   separateFireworksAnswer,
 } from "./fireworks.ts";
@@ -1938,7 +1940,10 @@ class BrainOperator implements OperatorContract {
               this.#turns > 0 &&
               maxTurns - this.#turns <= 1;
             if (last) deps.tap?.note("brain.turn_limit_wrap_up", { turns: this.#turns, maxTurns });
-            return this.#observation.stream(ctx, streamOptions, last ? "limit" : undefined);
+            // It checks each picture of a request, and shows none but its own.
+            const { messages } = newestPictures(ctx.messages, 0);
+            const seen = { ...ctx, messages };
+            return this.#observation.stream(seen, streamOptions, last ? "limit" : undefined);
           }
           if (this.#attachments) {
             const { blocks, tokens, images, opened } = this.#attachments;
@@ -3119,7 +3124,7 @@ class BrainOperator implements OperatorContract {
           this.#record(
             "message",
             {
-              message,
+              message: withoutPictures(message),
               ...(commandId !== undefined && { commandId }),
               ...(this.#untold.has(message) && { untold: true }),
               ...((isRefused || isLastTurn) && { neverRan: true }),
@@ -3335,8 +3340,11 @@ class BrainOperator implements OperatorContract {
       if (kind !== "message") continue;
       const message: AgentMessage | undefined = JSON.parse(payload).message;
       if (message?.role !== "toolResult" || resultPointer(message) !== pointer) continue;
-      const [first] = message.content;
-      if (first?.type === "text") return { ...toolText(first.text), details: message.details };
+      const [first, ...rest] = message.content;
+      if (first?.type !== "text") continue;
+      const output = toolText(first.text);
+      output.content.push(...rest);
+      return { ...output, details: message.details };
     }
     const reason = "This result is no longer kept. Read it again from its source if you need it.";
     return toolText(fence(this.#nonce!, DAEMON_SOURCE, reason), true);
@@ -3861,6 +3869,20 @@ class BrainOperator implements OperatorContract {
    * `asked` is what Pi asked for, before anything of this thread's own route.
    */
   #send(
+    model: Model<any>,
+    context: Parameters<MutableModels["streamSimple"]>[1],
+    options: SimpleStreamOptions | undefined,
+    asked: SimpleStreamOptions | undefined,
+    more?: (route: StandInRoute) => object | undefined,
+  ) {
+    const attached = this.#attachments?.images.reduce((sum, { length }) => sum + length, 0) ?? 0;
+    const { messages, shown } = newestPictures(context.messages, MAX_PICTURE_CHARS - attached);
+    return toolPictures.run(shown, () =>
+      this.#sendTo(model, { ...context, messages }, options, asked, more),
+    );
+  }
+
+  #sendTo(
     model: Model<any>,
     context: Parameters<MutableModels["streamSimple"]>[1],
     options: SimpleStreamOptions | undefined,
@@ -4496,6 +4518,9 @@ function receiptCode(value: unknown) {
   return typeof value === "string" && /^[a-zA-Z0-9_:-]{1,64}$/.test(value);
 }
 
+const isToolName = (value: unknown) =>
+  typeof value === "string" && /^[a-z][a-z0-9_]*$/u.test(value);
+
 /** A job lookup or progress poll can be metadata alone. Any worker reply stays untrusted. */
 function workerStatus(data: unknown) {
   if (!isRecord(data)) return false;
@@ -4547,14 +4572,15 @@ function localReceipt(data: unknown) {
       if (onlyFields(data, "kind", "jobId", "status"))
         return receiptCode(data.status) && (data.jobId === undefined || receiptCode(data.jobId));
       if (
-        onlyFields(data, "kind", "loaded", "totalDeferredRemaining") &&
+        onlyFields(data, "kind", "loaded", "alreadyYours", "totalDeferredRemaining") &&
+        (data.alreadyYours === undefined ||
+          (Array.isArray(data.alreadyYours) && data.alreadyYours.every(isToolName))) &&
         Array.isArray(data.loaded) &&
         data.loaded.every(
           (item) =>
             isRecord(item) &&
             onlyFields(item, "name", "description", "parameters") &&
-            typeof item.name === "string" &&
-            /^[a-z][a-z0-9_]*$/u.test(item.name) &&
+            isToolName(item.name) &&
             typeof item.description === "string" &&
             isRecord(item.parameters),
         ) &&
@@ -4675,7 +4701,10 @@ const resultPointer = ({ toolCallId, timestamp }: ToolResult) =>
 /** The name in the fence of a result that holds outside text, by the rule that authority goes by. */
 function outsideSource(message: ToolResult, nonce: string) {
   const [first, ...rest] = message.content;
-  const match = first?.type === "text" && !rest.length ? FENCE_OPEN.exec(first.text) : undefined;
+  const isWhole = rest.every(
+    (part) => part.type === "image" || (part.type === "text" && part.text === PICTURES_NOT_KEPT),
+  );
+  const match = first?.type === "text" && isWhole ? FENCE_OPEN.exec(first.text) : undefined;
   if (match?.[1] !== nonce || match[2] === DAEMON_SOURCE || match[2] === COMPUTER_SOURCE) return;
   const sources = new Set<string>();
   rememberSource(sources, message, nonce);
@@ -5102,26 +5131,23 @@ function toolResult(result: unknown, nonce: string): AgentToolResult | Promise<A
     if (source === COMPUTER_SOURCE) return toolText(ANSWER_LOST, true);
     const rawData = "data" in result ? result.data : null;
     if (source === "node-repl" && isRecord(rawData) && Array.isArray(rawData.images)) {
-      const sanitizedImages: unknown[] = [];
-      for (const item of rawData.images) {
+      const pictures: Picture[] = [];
+      const images = rawData.images.map((image) => {
         if (
-          isRecord(item) &&
-          typeof item.mimeType === "string" &&
-          typeof item.data === "string" &&
-          item.data.length > 0
-        ) {
-          sanitizedImages.push({
-            mimeType: item.mimeType,
-            byteLength: Math.floor((item.data.length * 3) / 4),
-            ...(isRecord(item.meta) && { meta: item.meta }),
-            omittedFromText: true,
-          });
-        } else {
-          sanitizedImages.push(item);
-        }
-      }
-      const summaryData = { ...rawData, images: sanitizedImages };
-      return withDetails(toolText(fence(nonce, source, summaryData)), source, result);
+          !isRecord(image) ||
+          typeof image.data !== "string" ||
+          typeof image.mimeType !== "string"
+        )
+          return image;
+        const { data, ...about } = image;
+        // A provider refuses the whole request for an empty one.
+        if (!data) return { ...about, notShown: "The picture is empty." };
+        pictures.push({ type: "image", mimeType: image.mimeType, data });
+        return { picture: pictures.length, ...about };
+      });
+      const output = toolText(fence(nonce, source, { ...rawData, images }));
+      output.content.push(...pictures);
+      return withDetails(output, source, result);
     }
     return withDetails(toolText(fence(nonce, source, rawData)), source, result);
   }
@@ -5152,6 +5178,56 @@ export function fence(nonce: string, source: string, data: unknown): string {
 function argumentRefusal(content: AgentToolResult["content"]): string {
   const text = content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
   return text.split("\n\nReceived arguments:")[0]!;
+}
+
+type Picture = Extract<ToolResult["content"][number], { type: "image" }>;
+
+const PICTURES_NOT_KEPT =
+  "[System update: The pictures of this result are not kept with it. To look at one again, emit it again.]";
+const PICTURE_LEFT_OUT =
+  "[System update: A picture of this result is not shown in this request. To look at it again, emit it again.]";
+/** Claude takes 32 MB and 100 pictures in one request. */
+const MAX_PICTURE_CHARS = 20_000_000;
+const MAX_PICTURES = 50;
+
+/** A result as the thread keeps it. A picture is for the run that is under way, like an attachment. */
+function withoutPictures(message: AgentMessage): AgentMessage {
+  if (message.role !== "toolResult" || !message.content.some(({ type }) => type === "image"))
+    return message;
+  return {
+    ...message,
+    content: [
+      ...message.content.filter(({ type }) => type !== "image"),
+      { type: "text", text: PICTURES_NOT_KEPT },
+    ],
+  };
+}
+
+/** The messages with as many of the newest pictures from tools as `room` has space for. */
+function newestPictures(messages: readonly Message[], room: number) {
+  let chars = room;
+  let count = MAX_PICTURES;
+  const shown = new Set<string>();
+  const kept = messages.toReversed().map((message): Message => {
+    if (message.role !== "toolResult" || !message.content.some(({ type }) => type === "image"))
+      return message;
+    const content = message.content
+      .toReversed()
+      .map((part): ToolResult["content"][number] => {
+        if (part.type !== "image") return part;
+        if (!count || part.data.length > chars) {
+          chars = 0;
+          return { type: "text", text: PICTURE_LEFT_OUT };
+        }
+        chars -= part.data.length;
+        count--;
+        shown.add(`data:${part.mimeType};base64,${part.data}`);
+        return part;
+      })
+      .toReversed();
+    return Object.assign({}, message, { content });
+  });
+  return { messages: kept.toReversed(), shown };
 }
 
 /** Content this adapter produced, already fenced or fixed. */

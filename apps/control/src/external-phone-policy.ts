@@ -1,5 +1,6 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { PhoneAuthState, TrustTier } from "@overseer/protocol";
+import { nodeReplToolNames } from "./node-repl-worker.ts";
 
 /** Tool names explicitly allowlisted while a phone call is in `owner_locked` state. */
 export const OWNER_LOCKED_ALLOWED_TOOL_NAMES = ["end_phone_call"] as const;
@@ -20,6 +21,8 @@ export const EXTERNAL_PUBLIC_BASE_ALLOWED_TOOL_NAMES = [
   // Unprivileged public web verification (Track 1C)
   "public_web_search",
   "public_web_fetch",
+  // Her own JavaScript session
+  ...nodeReplToolNames,
 ] as const;
 
 /** Conditional tool allowed in `external_public` ONLY when outbound errand context permits. */

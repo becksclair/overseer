@@ -812,46 +812,48 @@ const step = (fields: object) => ({ steps: [{ op: "update" as const, id: "send",
 const limit = (text: string) => ({ op: "add" as const, id: "lamp", text });
 
 describe("forgetting", () => {
-  test.each(["exclude", "reset", "delete"] as const)(
-    "a shown offer follows its request through %s",
-    async (how) => {
-      const world = open();
-      const sessionId = "yesterday";
-      startSession(world.ledger, sessionId);
-      const first = world.create(world.asked("Compare cabins"));
-      const shown: SourceLabel[] = [{ kind: "shown" }];
-      const request = world.asked("Check the cabin offer", shown, sessionId);
-      const offer = "North Quay, €425, 8 to 11 June";
-      showFile(world.ledger, sessionId, request.turn.id);
-      recordSources(world.ledger.database, sessionId, request.turn.id, shown);
-      const objective = world.update(
-        first,
-        {
-          evidence: [{ id: "offer", text: offer, sources: shown }],
-          latest: { text: offer, evidence: ["offer"] },
-        },
-        request,
-      );
-      world.restart();
-      expect(objectiveText(world.store.read(objective.id)!)).toContain(offer);
-      startSession(world.ledger, "tomorrow");
-      const peek = () =>
-        pointerTools(world.ledger, "tomorrow").peek(world.pointer(objective).pointerId);
-      expect(JSON.stringify(await peek())).toContain(offer);
-      expect(world.pointer(objective)).toMatchObject({
-        sources: shown,
-        trust: "untrusted_external",
-      });
-      if (how === "exclude") excludeTask(world.ledger, sessionId, request.turn.id);
-      else if (how === "reset") reset(world.ledger, sessionId);
-      else beginDeletion(world.ledger, "today", sessionId)();
-      const left = world.store.read(objective.id)!;
-      expect(left.evidence).toEqual([]);
-      expect(JSON.stringify(left)).not.toContain(offer);
-      expect(JSON.stringify(world.pointer(left))).not.toContain(offer);
-      expect(JSON.stringify(await peek())).not.toContain(offer);
-    },
-  );
+  test.each([
+    ["exclude", "shown"],
+    ["reset", "shown"],
+    ["delete", "shown"],
+    ["reset", "script"],
+  ] as const)("an offer follows its request through %s (%s)", async (how, kind) => {
+    const world = open();
+    const sessionId = "yesterday";
+    startSession(world.ledger, sessionId);
+    const first = world.create(world.asked("Compare cabins"));
+    const shown: SourceLabel[] = [{ kind }];
+    const request = world.asked("Check the cabin offer", shown, sessionId);
+    const offer = "North Quay, €425, 8 to 11 June";
+    showFile(world.ledger, sessionId, request.turn.id);
+    recordSources(world.ledger.database, sessionId, request.turn.id, shown);
+    const objective = world.update(
+      first,
+      {
+        evidence: [{ id: "offer", text: offer, sources: shown }],
+        latest: { text: offer, evidence: ["offer"] },
+      },
+      request,
+    );
+    world.restart();
+    expect(objectiveText(world.store.read(objective.id)!)).toContain(offer);
+    startSession(world.ledger, "tomorrow");
+    const peek = () =>
+      pointerTools(world.ledger, "tomorrow").peek(world.pointer(objective).pointerId);
+    expect(JSON.stringify(await peek())).toContain(offer);
+    expect(world.pointer(objective)).toMatchObject({
+      sources: shown,
+      trust: "untrusted_external",
+    });
+    if (how === "exclude") excludeTask(world.ledger, sessionId, request.turn.id);
+    else if (how === "reset") reset(world.ledger, sessionId);
+    else beginDeletion(world.ledger, "today", sessionId)();
+    const left = world.store.read(objective.id)!;
+    expect(left.evidence).toEqual([]);
+    expect(JSON.stringify(left)).not.toContain(offer);
+    expect(JSON.stringify(world.pointer(left))).not.toContain(offer);
+    expect(JSON.stringify(await peek())).not.toContain(offer);
+  });
 
   test("a message kept out of memory takes the evidence and texts with it, not the plan", () => {
     const { world, start, later, objective } = withTwoTurns();
