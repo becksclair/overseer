@@ -358,13 +358,19 @@ describe.each(OUTCOMES.map(([what, , fact]) => [what, fact] as const))(
         expect([...c.reached("thinking", words), ...c.reached("commentary", words)]).toEqual([]);
     }
 
+    /** What follows also takes work that no clock covers, so a test waits for it with `until`. */
+    async function isBack(c: Awaited<ReturnType<typeof brisk>>, clock: StoppedClock) {
+      c.owner("Here I am.");
+      await clock.pass(USER_GAP_MS);
+    }
+
     test("she is given it once they are back", async () => {
       const c = await brisk(what);
       using clock = stoppedClock();
       await atTheDoor(c, clock);
-      c.owner("Here I am.");
-      await clock.pass(3 * USER_GAP_MS);
-      expect(c.reached("thinking", fact)).not.toEqual([]);
+      await isBack(c, clock);
+      await clock.until(() => c.reached("thinking", fact).length > 0);
+      await clock.pass(2 * USER_GAP_MS);
       // The owner takes it for done, so she is to tell them if it is not.
       const toSay = c.reached("commentary", "owner approved it").length;
       expect(toSay).toBe(what === "sent" ? 0 : 1);
@@ -376,9 +382,8 @@ describe.each(OUTCOMES.map(([what, , fact]) => [what, fact] as const))(
       await atTheDoor(c, clock);
       await clock.pass(10 * LIVE_PAUSE_MS);
       expect(c.reached("commentary", "")).toEqual([]);
-      c.owner("Here I am.");
-      await clock.pass(3 * USER_GAP_MS);
-      expect(c.reached("commentary", "")).not.toEqual([]);
+      await isBack(c, clock);
+      await clock.until(() => c.reached("commentary", "").length > 0);
     });
 
     test("it reaches them after the call if they hang up there", async () => {
