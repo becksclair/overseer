@@ -463,7 +463,9 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   - A result that says what she had already told them by herself is given to her silently, also if
     the voice model had handed the request over, and also if they have asked for something else
     since. A hand-off of its own is then closed without a reply. If she had finished and they had not
-    talked over her, it is closed with that, and no later reading opens it again. One in several parts
+    talked over her, it is closed with that, and no later reading opens it again. If they had her check
+    what she said and have not heard what came of that, the result is told after all (`judgeCheck`, the
+    same question as after the call). It is also told if that question fails or is too late. One in several parts
     stays open until each part is found told, and one text that answers several requests until she has
     given each answer in it.
   - A result can wait while they want quiet. If somebody has begun to speak since it came in, a
@@ -667,9 +669,11 @@ owner unlocks it. It may have missed the unlock, and a Mac that slept without a 
 locked and reports none. Without an answer within five seconds the screen counts as not locked. If no app reports it, a judge compares the result with what was said
 on the call, part by part, because one that gives the outcome can stand beside a friend's message that
 she never got to. That starts at the words in which they asked, and not when the work began, because she
-can answer at once from what she knows (`#spokenRequest`). They can then have her check it, and want to
-know what comes of that also if it is the same. So what she said before the words of the request itself
-is left out, and where they asked for the check while the work went on, the judge gets the order.
+can answer at once from what she knows (`#spokenRequest`). What she said before those words is left out,
+since the request can be to check just that. They can also have her check it while the work goes on, and
+want to know what comes of that also if it is the same. So where a part is about to count as heard, a
+short question of its own asks for that (`createCheckJudge`). It can only bring the part back. If it
+fails or is unsure, the part stays open.
 A part is settled only if the judge can quote the words from which they know it, and
 the quote is found in what was said. It first names what the quote by itself leaves out of the part, so
 a promise to look does not count for what was found. It reads all of it twice. A part closes only if both

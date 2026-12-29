@@ -215,14 +215,12 @@ const talkOf = (
   const of = (role: CallTurn["role"]) => call.filter((turn) => turn.role === role);
   const said = of("assistant");
   const heard = textsOf(said.filter(({ isTalkedOver }) => !isTalkedOver));
-  const answeredBefore = said.some(({ isBefore }) => isBefore);
   return {
     said: read ? [...heard, read] : heard,
     asked: isTheirsToo ? textsOf(of("user")) : [],
-    // Only the order shows whether they took in what they talked over, or had her check what she
-    // told them at first.
-    ...((isTheirsToo ? heard.length < said.length || answeredBefore : said.length > 0) && { call }),
-    ...(answeredBefore && { answeredBefore }),
+    call,
+    // Only the order shows whether they took in what they talked over.
+    ...((isTheirsToo ? heard.length < said.length : said.length > 0) && { needsOrder: true }),
   };
 };
 /** The turns in which they asked for a job on a call, and where the record has that it was taken. */
@@ -1537,7 +1535,7 @@ export class JobAlerts {
    * takes those words to tell it, they have perhaps heard it.
    */
   async #judgeTalk(
-    news: Omit<Parameters<JobJudge>[0], "said" | "asked" | "call">,
+    about: Omit<Parameters<JobJudge>[0], "said" | "asked" | "call" | "isReadable">,
     call: readonly CallTurn[],
     {
       owner,
@@ -1546,6 +1544,7 @@ export class JobAlerts {
     }: Parameters<typeof talkOf>[1] & { owner: string; isReadable: () => boolean },
   ): Promise<Awaited<ReturnType<JobJudge>> | undefined> {
     const { judge, onError } = this.options;
+    const news = { ...about, isReadable };
     const verdict = await judge?.({ ...news, ...talkOf(call, how) }, owner);
     if (!verdict || verdict.told || !call.some(({ isTalkedOver }) => isTalkedOver)) return verdict;
 

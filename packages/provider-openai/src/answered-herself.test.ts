@@ -7,7 +7,7 @@ import { until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import { FakeSocket } from "./gateway-fixture.ts";
 import { type FunctionCall, type LiveGatewayOptions, OpenAiLiveGateway } from "./index.ts";
-import type { HeardJudge, HeardVerdict } from "./intent.ts";
+import type { CheckJudge, HeardJudge, HeardVerdict } from "./intent.ts";
 import { openAiPrompts } from "./prompts/index.ts";
 
 ownClock();
@@ -275,6 +275,74 @@ test("a judge that fails or is too late keeps no result back", async () => {
     await c.answer({ summary: RESULT });
     expect(c.spoken()).toEqual([RESULT]);
   }
+});
+
+/** They want to know what comes of a check, also if it is what she had told them. */
+describe("what she said and they then had her check", () => {
+  const CHECK = "Are you sure? Have another look, will you?";
+  async function checked(judgeCheck: CheckJudge, { heard }: { heard?: Heard } = {}) {
+    const about: Parameters<CheckJudge>[0][] = [];
+    const c = await asked(heard && { heard }, HERS, {
+      judgeCheck: (input) => {
+        about.push(input);
+        return judgeCheck(input);
+      },
+    });
+    c.owner(8_000, 9_000, CHECK);
+    await handedOver();
+    await c.answer({ summary: RESULT });
+    return { ...c, about };
+  }
+
+  test("is told, though it is the same", async () => {
+    const c = await checked(async () => true);
+    expect(c.spoken()).toEqual([RESULT]);
+    expect(c.about).toEqual([
+      {
+        request: QUESTION,
+        result: RESULT,
+        call: [
+          { role: "assistant", text: HERS, isTalkedOver: false },
+          { role: "user", text: CHECK, isTalkedOver: false },
+        ],
+      },
+    ]);
+  });
+
+  test("is not told again if they did not, or have heard what came of it", async () => {
+    const c = await checked(async () => false);
+    expect(c.about).toHaveLength(1);
+    expect(c.spoken()).toEqual([]);
+  });
+
+  test.each([
+    ["fails", () => Promise.reject(new Error("Offline"))],
+    ["is too late", () => new Promise<boolean>(() => {})],
+  ])("is told if the judge of that %s", async (_, judgeCheck) => {
+    expect((await checked(judgeCheck)).spoken()).toEqual([RESULT]);
+  });
+
+  test("goes to no judge once they Reset the conversation", async () => {
+    const about: unknown[] = [];
+    const verdict = Promise.withResolvers<HeardVerdict>();
+    const c = await asked({ heard: () => verdict.promise }, HERS, {
+      judgeCheck: async (input) => about.push(input) > 0,
+    });
+    c.owner(8_000, 9_000, CHECK);
+    await handedOver();
+    const answered = c.answer({ summary: RESULT });
+    await until(() => c.judged.length > 0);
+    c.gateway.forgetConversation("session");
+    verdict.resolve("told");
+    await answered;
+    expect(about).toEqual([]);
+  });
+
+  test("is not asked about if she has not told it", async () => {
+    const c = await checked(async () => false, { heard: () => "awaited" });
+    expect(c.spoken()).toEqual([RESULT]);
+    expect(c.about).toEqual([]);
+  });
 });
 
 test("no judge is asked if she said nothing to the question", async () => {

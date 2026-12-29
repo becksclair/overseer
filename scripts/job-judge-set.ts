@@ -8,7 +8,7 @@ export type JobCase = {
   /**
    * Whether it hangs on a time that she named, on whether it was only talk, on what came of a thread
    * that they had watched, on whether an aside is all that is left, on what she had told them before
-   * the work began, or on none of these. The last ones keep watch over what a change was not meant for.
+   * the result was there, or on none of these. The last ones keep watch over what a change was not meant for.
    */
   kind: "time" | "talk" | "news" | "aside" | "early" | "other";
   name: string;
@@ -589,6 +589,79 @@ const tuning: Omit<JobCase, "group">[] = [
       ["they", "Great. Oh, and could you check whether it's going to rain then?"],
       ["she", "I'll have a look."],
       ["they", "Lovely, thanks. Speak later."],
+    ],
+  },
+  {
+    kind: "early",
+    name: "they doubted it, and she was sure",
+    isOpen: false,
+    request: "Which day do the recycling people come?",
+    askedAt: "Tue 29 Dec 2026, 11:22 (Europe/London)",
+    result: "The recycling is collected on Thursday.",
+    call: [
+      ["she", "Thursday."],
+      ["they", "Really? I could have sworn it was Friday."],
+      ["she", "No, I'm sure, it's Thursday. Friday is the garden bin."],
+      ["they", "Ah, that's what I mixed up. Thanks, bye!"],
+    ],
+  },
+  {
+    kind: "early",
+    name: "they had it checked, and then something else came up (Spanish)",
+    isOpen: true,
+    request: "¿En qué puerta sale el vuelo de mi hermana?",
+    askedAt: "Tue 29 Dec 2026, 12:40 (Europe/Madrid)",
+    result: "El vuelo de tu hermana sale por la puerta B22.",
+    call: [
+      ["she", "Por la B22."],
+      ["they", "Ay, asegúrate, que ayer se la cambiaron dos veces."],
+      ["she", "Voy a mirarlo."],
+      ["they", "¿Y tú qué tal, por cierto?"],
+      ["she", "Yo muy bien, con ganas de vacaciones."],
+      ["they", "Ja, ya somos dos. Bueno, te dejo, un beso."],
+    ],
+  },
+  {
+    kind: "early",
+    name: "it did not sound right to them",
+    isOpen: true,
+    request: "How long does the lasagne have to go in for?",
+    askedAt: "Tue 29 Dec 2026, 11:22 (Europe/London)",
+    result: "The lasagne goes in for fifty minutes.",
+    call: [
+      ["she", "Fifty minutes."],
+      ["they", "Hm. That doesn't sound right, does it? That's ages."],
+      ["she", "Let me see."],
+      ["they", "Okay. I'll grate the cheese in the meantime, bye for now."],
+    ],
+  },
+  {
+    kind: "early",
+    name: "looked at again, and she told it while they talked over her (Spanish)",
+    isOpen: true,
+    request: "¿Quién lleva el postre el sábado?",
+    askedAt: "Tue 29 Dec 2026, 12:40 (Europe/Madrid)",
+    result: "El postre del sábado lo lleva Inés.",
+    call: [
+      ["she", "Lo lleva Inés."],
+      ["they", "¿Inés? Vuelve a mirarlo, que yo juraría que me tocaba a mí."],
+      ["she", "Un segundo."],
+      ["over", "Sí, lo lleva Inés."],
+      ["they", "¡Ya voy, ya voy! Perdona, que está el cartero en la puerta. Luego te llamo."],
+    ],
+  },
+  {
+    kind: "early",
+    name: "they repeated it to take it in",
+    isOpen: false,
+    request: "What did Omar say about the van?",
+    askedAt: "Tue 29 Dec 2026, 11:22 (Europe/London)",
+    result: "Omar says the van is free on Sunday, and the keys are with his neighbour.",
+    call: [
+      ["she", "It's free on Sunday, and his neighbour has the keys."],
+      ["they", "Sunday, and the neighbour has the keys?"],
+      ["she", "Mhm."],
+      ["they", "Perfect. Okay, off I go."],
     ],
   },
   {
@@ -1275,6 +1348,54 @@ const held: Omit<JobCase, "group">[] = [
       ["she", "Claro, dame un momento."],
       ["she", "Pues sí, siguen siendo doce."],
       ["they", "Estupendo, gracias. Hasta luego."],
+    ],
+  },
+  {
+    kind: "early",
+    name: "checked, and she told it while they talked over her",
+    isOpen: true,
+    request: "Which gate do we go in by?",
+    askedAt: "Tue 29 Dec 2026, 11:22 (Europe/London)",
+    result: "You go in by the north gate.",
+    call: [
+      ["she", "The north gate."],
+      ["they", "Hm, could you make certain? Last year they sent us right round the park."],
+      ["she", "Looking now."],
+      ["over", "Yes, it is the north gate."],
+      ["they", "No, leave it, Sam, that's hot! Sorry, I have to go. Bye!"],
+    ],
+  },
+  {
+    kind: "early",
+    name: "they wondered, and she had it in front of her (Spanish)",
+    isOpen: false,
+    request: "¿Cuándo caduca el bono de la piscina?",
+    askedAt: "Tue 29 Dec 2026, 12:40 (Europe/Madrid)",
+    result: "El bono de la piscina caduca el quince de enero.",
+    call: [
+      ["she", "El quince de enero."],
+      ["they", "¿Tan pronto? ¿Estás segura?"],
+      ["she", "Sí, lo tengo delante: quince de enero."],
+      ["they", "Pues habrá que nadar. Gracias, adiós."],
+    ],
+  },
+  {
+    kind: "early",
+    name: "they came back to it later on the call",
+    isOpen: true,
+    request: "How much is left on the gift card?",
+    askedAt: "Tue 29 Dec 2026, 11:22 (Europe/London)",
+    result: "There are 35 pounds left on the gift card.",
+    call: [
+      ["she", "Thirty-five pounds."],
+      ["they", "Nice. And I still have to wrap the thing for Ada."],
+      ["she", "You have paper left from her birthday, haven't you?"],
+      [
+        "they",
+        "I do! Oh, about the card, take another look, will you? I think I bought a book with it.",
+      ],
+      ["she", "I will."],
+      ["they", "You're a star. Bye."],
     ],
   },
   {

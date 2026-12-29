@@ -4097,6 +4097,98 @@ export type CallStep =
   | (CallTurn & { isGoodbye?: true; isAfterGoodbye?: true })
   | { cameIn: readonly number[] };
 
+/**
+ * Whether the user had the assistant check what she told them of a result, and has not heard since
+ * what came of that. They want to know it then, also if it is the same.
+ */
+export type CheckJudge = (
+  input: {
+    request: string;
+    /** The result, or the part of it that she told them. */
+    result: string;
+    /** What both said since the request, in order. */
+    call: readonly CallTurn[];
+  },
+  owner?: UsageOwner,
+) => Promise<boolean>;
+
+const CHECK_QUESTIONS = [
+  {
+    name: "doubted",
+    instructions:
+      "After the assistant told her of it, did the user doubt it, or ask her to check it, to look again or to make sure?",
+    choices: [
+      {
+        value: "yes",
+        description: "Yes. She wants to know whether what she was told of it is right",
+      },
+      {
+        value: "no",
+        description:
+          "No. She took it as it was, thanked her, repeated it to take it in, wanted it otherwise, called it off or went on with the talk. If she asked for something then, it was for something new or to check another matter. Or the assistant had told her nothing of it yet",
+      },
+    ],
+  },
+  {
+    name: "answered",
+    instructions: "Has the assistant answered that doubt or told her what came of the check?",
+    choices: [
+      {
+        value: "yes",
+        description:
+          "Yes. In a later turn the assistant said how it is, that she has looked, or that she is sure of it",
+      },
+      {
+        value: "no",
+        description:
+          "No. The assistant only took it up, or said that she will look or is looking. Or the user talked over what she said of it and did not take it up",
+      },
+    ],
+  },
+];
+/**
+ * On the 116 calls of `job-judge-set.ts` on which they spoke after her, what they had her check came to
+ * 0.84 at least and anything else to 0.53 at most. What she told them of it then came to 0.99 at least,
+ * and what she did not, or while they talked over her, to 0.7 at most. In between, the result is told.
+ */
+const DOUBTED_THRESHOLD = 0.6;
+const DOUBT_ANSWERED_THRESHOLD = 0.8;
+
+/**
+ * Asked only where a result is about to count as heard, on the call and after it. So it can bring one
+ * back and never hide one. If it fails, nobody knows, and the result has to be told.
+ */
+export function createCheckJudge(options: DecisionsOptions): CheckJudge {
+  return async ({ request, result, call }, owner) => {
+    // Only what they said after her can be about what she told them.
+    const herFirst = call.findIndex(({ role }) => role === "assistant");
+    if (herFirst < 0 || !wordsOfUser(call.slice(herFirst)).length) return false;
+    const turns = call.map(
+      ({ role, text, isTalkedOver }) =>
+        `${role}${isTalkedOver ? " (the user talked over this)" : ""}: ${JSON.stringify(text)}`,
+    );
+    const [doubted, answered] = await decideWithConfidence(
+      { ...options, owner },
+      [
+        {
+          role: "developer",
+          text: [
+            "A voice call between a user and her assistant.",
+            `What the user asked for: ${JSON.stringify(request)}`,
+            `What the assistant told her of it, as it stands in writing: ${JSON.stringify(result)}`,
+            "The call from then on:",
+            ...turns,
+          ].join("\n"),
+        },
+      ],
+      CHECK_QUESTIONS,
+    );
+    if (!doubted || !answered) throw new Error("The judge of checks gave no answer");
+    const isDoubted = (doubted.probabilities.yes ?? 1) >= DOUBTED_THRESHOLD;
+    return isDoubted && (answered.probabilities.yes ?? 0) < DOUBT_ANSWERED_THRESHOLD;
+  };
+}
+
 /** What became of a job the user handed over on a call that has ended since. */
 export type JobJudge = (
   input: {
@@ -4109,15 +4201,15 @@ export type JobJudge = (
     /** What the user said on calls after handing over the job, if that can settle it by itself. */
     asked: readonly string[];
     /**
-     * All that either of them said since then, in order. `said` leaves out what the user talked over,
-     * and only what they said next can show that they took it in.
+     * All that either of them said since then, in order. Only that shows whether they had her check what
+     * she had told them.
      */
     call?: readonly CallTurn[];
     /**
-     * Some of it she said before the work began, from what she knew. They can have had her check that
-     * since, which only `call` shows.
+     * Whether it takes the order to see what they heard. `said` leaves out what the user talked over,
+     * and only what they said next can show that they took it in.
      */
-    answeredBefore?: boolean;
+    needsOrder?: boolean;
     /** The local time when they handed it over, in words. Without it, "this evening" has no date. */
     askedAt?: string;
     /** They said it aloud, and a laugh or a remark can be taken for a job then. */
@@ -4129,6 +4221,8 @@ export type JobJudge = (
      * shows that they know it: "I've sent it" can be wrong, and then nobody corrects it.
      */
     isOutcome?: boolean;
+    /** Whether a model may still read all this. It is asked again before anything else is sent. */
+    isReadable?: () => boolean;
   },
   owner?: UsageOwner,
 ) => Promise<{
@@ -4185,8 +4279,6 @@ alone: If they read their request and this part and nothing else, would they kno
 const CALL_INSTRUCTIONS = `
 
 call: All that either of them said since the user asked, in order. What the user asked for in their own words they know, such as what a reminder is about, its day or its hour. What they do not know from asking is that it was done, so the evidence needs her words that say it is, in any words: that it is set, noted, in or moved, that she will remind them then, or that hour as settled between them. Then they know the part, and lacks stays empty. Where talked_over is set, the user talked or laughed as well while she said it, so they may have missed it, and she_said leaves it out. Such a turn is evidence too if what the user says next shows that they were with her: they thank her, agree, or take up what she said in that turn. It is none if they ask again, show that they lost it, or only go on with their own story. Copy her words from it into evidence then, and theirs.`;
-const CHECKED_INSTRUCTIONS = `
-The user can also doubt what she told them, or ask her to check it, to look again or to make sure. Then they want to know what comes of that, and what she had said before no longer tells them, even if the part says the very same. Only what was said after they asked for it can be evidence for the part then: heard is no if nothing there tells it. That they ask her to check another matter changes nothing about this one.`;
 const turnForJudge = (
   { role, text, isTalkedOver, isGoodbye, isAfterGoodbye }: Exclude<CallStep, { cameIn: unknown }>,
   name = role === "user" ? "user" : "she",
@@ -4223,6 +4315,7 @@ function isQuoteOf(quote: string, turns: readonly string[]): boolean {
  * one of them closes a message with words about something else.
  */
 export function createJobJudge(options: DecisionsOptions): JobJudge {
+  const judgeCheck = createCheckJudge(options);
   return async (
     {
       request,
@@ -4231,11 +4324,12 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
       said,
       asked,
       askedAt,
-      call,
-      answeredBefore = false,
+      call = [],
+      needsOrder = false,
       isSpoken = false,
       callPlaced,
       isOutcome = false,
+      isReadable = () => true,
     },
     owner,
   ) => {
@@ -4251,9 +4345,10 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
       asks: oneOf(ASKS_ANSWERS),
       alone: oneOf(["yes", "no"]),
     };
+    const textsOfCall = call.map(({ text }) => text);
     const isSaid = (evidence: string) => {
       if (isQuoteOf(evidence, isOutcome ? said : [...said, ...asked])) return true;
-      if (!call || !isQuoteOf(evidence, [...said, ...call.map(({ text }) => text)])) return false;
+      if (!needsOrder || !isQuoteOf(evidence, [...said, ...textsOfCall])) return false;
       const pieces = evidence.split(/…|\.{3}/u);
       const isAnyIn = (turns: readonly string[]) => pieces.some((piece) => isQuoteOf(piece, turns));
       const missed = pieces.filter(
@@ -4280,19 +4375,14 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
         {
           model: JOB_JUDGE_MODEL,
           effort: "medium",
-          instructions:
-            JOB_JUDGE_INSTRUCTIONS +
-            (call ? CALL_INSTRUCTIONS : "") +
-            (call && answeredBefore ? CHECKED_INSTRUCTIONS : ""),
+          instructions: JOB_JUDGE_INSTRUCTIONS + (needsOrder ? CALL_INSTRUCTIONS : ""),
           input: {
             request,
             ...(askedAt && { asked_at: askedAt }),
             result: Object.fromEntries(parts.map((part, index) => [names[index], part])),
             she_said: said,
             user_said: asked,
-            ...(call && {
-              call: call.map((turn) => turnForJudge(turn)),
-            }),
+            ...(needsOrder && { call: call.map((turn) => turnForJudge(turn)) }),
           },
           name: "parts",
           properties: Object.fromEntries(names.map((name) => [name, objectOf(each)])),
@@ -4313,12 +4403,38 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
       // What nobody would understand alone brings what stands before it.
       for (let index = parts.length - 1; index > 0; index -= 1)
         if (isOpen[index] && reads[index]?.alone !== "yes") isOpen[index - 1] = true;
-      return reads.map((part, index) => ({ isOpen: isOpen[index]!, asks: part?.asks }));
+      return reads.map((part, index) => ({
+        isOpen: isOpen[index]!,
+        asks: part?.asks,
+        isAlone: part?.alone === "yes",
+        isFromCall: heard[index]! && isQuoteOf(part!.evidence, textsOfCall),
+      }));
+    };
+    /** Whether they had her check this part since she told it. If nobody can tell, they hear of it. */
+    const isChecked = async (index: number) => {
+      if (!isReadable()) return true;
+      try {
+        return await judgeCheck({ request, result: parts[index]!, call }, owner);
+      } catch (error) {
+        options.onError?.(error);
+        return true;
+      }
     };
     try {
       const both = await Promise.all([readParts(), readParts()]);
-      const open = [...parts.keys()].filter((index) => both.some((read) => read[index]!.isOpen));
-      const doubtful = open.filter((index) => !both.every((read) => read[index]!.isOpen));
+      const unheard = [...parts.keys()].filter((index) => both.some((read) => read[index]!.isOpen));
+      const checked = await Promise.all(
+        parts.map(
+          (_, index) =>
+            both.every((read) => !read[index]!.isOpen && read[index]!.isFromCall) &&
+            isChecked(index),
+        ),
+      );
+      for (let index = parts.length - 1; index > 0; index -= 1)
+        if (checked[index] && !both.every((read) => read[index]!.isAlone))
+          checked[index - 1] = true;
+      const open = [...parts.keys()].filter((index) => unheard.includes(index) || checked[index]);
+      const doubtful = unheard.filter((index) => !both.every((read) => read[index]!.isOpen));
       const isAsked = open.some((index) => both.some((read) => read[index]!.asks === "open"));
       return {
         told: !open.length,

@@ -1961,12 +1961,19 @@ async function watchEnds(ledger: Ledger, alerts: JobAlerts, outcome: string) {
 
 const isNoraHeard = (part: string, said: string) => part === NORA && said.includes("Nora says");
 
-/** As five recorded calls ended, on which the inbox contradicted itself or lacked something. */
-/** The real judge, for whom a model quotes these words. */
-const quotes = (evidence: string, heard = "yes") =>
+/** The real judge, for whom a model quotes these words. `isChecked` if they had her check them. */
+const quotes = (evidence: string, heard = "yes", isChecked = false) =>
   createJobJudge({
     apiKey: "fixture",
-    fetch: (async () => {
+    fetch: (async (url: string) => {
+      if (url.endsWith("/decisions")) {
+        const answers = [Number(isChecked), 0].map((probability) => ({
+          choice: "yes",
+          confidence: probability,
+          probabilities: [{ value: "yes", probability }],
+        }));
+        return Response.json({ answers });
+      }
       const part = { evidence, lacks: "", heard, asks: "no", alone: "yes" };
       const text = JSON.stringify({ part_1: part });
       const output = [{ content: [{ type: "output_text", text }] }];
@@ -2057,7 +2064,7 @@ describe("what she told them right as they asked", () => {
           { role: "assistant", isTalkedOver: true },
           { role: "user", text: THANKS[1] },
         ],
-        answeredBefore: true,
+        needsOrder: true,
       },
     ]);
   });
@@ -2128,18 +2135,17 @@ describe("what she told them right as they asked", () => {
       expect(items).toMatchObject([{ summary: DONE, state: "unread", priority: "high" }]);
     });
 
-    test("while the work on it went on, which only the order shows", async () => {
+    test.each([
+      ["what she had said before it", 1],
+      ["what she said while it went on", 0],
+    ])("while the work went on, of %s", async (_, early) => {
+      const talk = [["she", LEFT], CHECK, ["she", "Sure."]] as const;
       const { items, judged } = await after({
-        before: [REQUEST, ["she", LEFT]],
-        since: [CHECK, ["she", "Sure."]],
-        judge: quotes("", "no"),
+        before: [REQUEST, ...talk.slice(0, early)],
+        since: talk.slice(early),
+        judge: quotes(LEFT, "yes", true),
       });
-      expect(judged).toMatchObject([
-        {
-          call: [LEFT, CHECK[1], "Sure."].map((text) => ({ text })),
-          answeredBefore: true,
-        },
-      ]);
+      expect(judged).toMatchObject([{ call: talk.map(([, text]) => ({ text })) }]);
       expect(items).toMatchObject([{ summary: DONE, state: "unread", priority: "high" }]);
     });
   });
@@ -2167,6 +2173,7 @@ describe("what she told them right as they asked", () => {
   });
 });
 
+/** As five recorded calls ended, on which the inbox contradicted itself or lacked something. */
 describe("what the inbox keeps of a job after the call", () => {
   test("not that she still looked for what a later reply brought", async () => {
     const set = "I’ve set a reminder to order the basil for six this evening.";

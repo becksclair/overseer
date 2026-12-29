@@ -119,8 +119,8 @@ if (import.meta.main) {
           said,
           asked: isSaved ? [] : asked,
           // As `JobAlerts` and the news of a watch ask it.
-          ...((isSaved || one.call) && { call }),
-          ...(one.kind === "early" && { answeredBefore: true }),
+          call,
+          ...((isSaved || call.some(({ isTalkedOver }) => isTalkedOver)) && { needsOrder: true }),
           ...(!isSaved && { isSpoken: true }),
           callPlaced: false,
         });
