@@ -8,6 +8,7 @@ import {
   DEFAULT_VOICE_SETTINGS,
   PHONE_INBOX_SUMMARY_MAX,
   type PhoneInboxItem,
+  voiceTurnId,
 } from "@overseer/protocol";
 import type { EntryJudges, JobJudge } from "@overseer/provider-openai";
 import { JobAlerts, type JobWorkers } from "./job-alerts.ts";
@@ -739,6 +740,7 @@ function leavesAll() {
     post: () => () => {},
     recheck() {},
     tellCall: () => false,
+    readHeard: () => undefined,
     whenFree: () => (writing ? posts.heldUp() : posts.next()),
     onAbort() {},
     stopWaitMs: 0,
@@ -1543,6 +1545,9 @@ const placed = (lines: readonly string[], these: string[]) =>
 async function afterCall({
   replies,
   turns,
+  legs = ["rtc_voice_1"],
+  isLeaveFiledLate = false,
+  asks,
   saved,
   gone = [],
   unfinished = [],
@@ -1559,7 +1564,14 @@ async function afterCall({
   found = [],
 }: {
   replies: string[];
-  turns: ["assistant" | "user", string][];
+  /** Said in this order, on the first call unless they name another connection. */
+  turns: ["assistant" | "user", string, string?][];
+  /** The connections of the first call, if it has more than one. */
+  legs?: string[];
+  /** The goodbye is only written down after what she said to it. */
+  isLeaveFiledLate?: boolean;
+  /** What asks them something. */
+  asks?: string;
   saved?: SavedThing;
   gone?: string[];
   unfinished?: string[];
@@ -1589,9 +1601,36 @@ async function afterCall({
     operatorReply(job.operator, `reply-${index}`, reply);
   operatorFinish(job.operator, "done");
   await until(() => job.types().includes("TaskCompleted"));
-  for (const [index, [role, text]] of turns.entries()) job.says(text, 1_000 * (index + 1), role);
+  for (const [index, leg] of legs.entries())
+    job.runtime.ledger.database.run(
+      `INSERT INTO voice_call_usage (voice_session_id, provider_session_id, logical_call_id,
+         pricing_version, first_seen_at, updated_at) VALUES ('voice-1', ?1, 'call', '', ?2, ?2)
+       ON CONFLICT DO UPDATE SET logical_call_id = 'call', first_seen_at = ?2`,
+      [leg, `2026-01-01T00:00:0${index}.000Z`],
+    );
+  const spoken = turns.map(([role, text, leg], index) => ({
+    role,
+    text,
+    leg,
+    at: 1_000 * (index + 1),
+  }));
+  if (isLeaveFiledLate)
+    spoken.push(
+      ...spoken.splice(
+        spoken.findIndex(({ text }) => text === leave),
+        1,
+      ),
+    );
+  for (const { role, text, at } of spoken) job.says(text, at, role);
   await job.hangUp();
   await job.settled();
+  // The runtime takes words only of the connection that is up.
+  for (const { role, leg, at } of spoken)
+    if (leg)
+      job.runtime.ledger.database.run("UPDATE session_events SET event_id = ? WHERE event_id = ?", [
+        voiceTurnId(leg, role, at),
+        voiceTurnId("rtc_voice_1", role, at),
+      ]);
   const read: Parameters<EntryJudges["lines"]>[0][] = [];
   /** Which models read something, in that order. */
   const asked: string[] = [];
@@ -1606,7 +1645,11 @@ async function afterCall({
       asked.push("judge");
       happens("judge");
       const untold = [...parts.keys()].filter((index) => !heard(parts[index]!, said.join(" ")));
-      return { told: !untold.length, open: untold, stands: "done" };
+      return {
+        told: !untold.length,
+        open: untold,
+        stands: asks && result.includes(asks) ? "needs_decision" : "done",
+      };
     },
     entry: {
       lines: async (input) => {
@@ -1623,8 +1666,9 @@ async function afterCall({
         asked.push("farewell");
         happens("farewell");
         if (leave === "unknown") return leave;
-        const at = said.findIndex(({ text }) => text === leave);
-        return at < 0 ? "none" : at;
+        // Only the end of what it is given can be a goodbye.
+        const at = said.findLastIndex(({ role }) => role === "user");
+        return at >= 0 && said[at]!.text === leave ? at : "none";
       },
     },
   });
@@ -1949,9 +1993,33 @@ describe("news from any source", () => {
     ["assistant", TOLD],
   ];
   const toldInTime = toldLate.toReversed();
+  /** Another call without a goodbye, on which she says nothing of it. */
+  const another: Call["turns"] = [
+    ["user", "What day is it?", "rtc_later"],
+    ["assistant", "It is Tuesday.", "rtc_later"],
+  ];
   /** Which call has a goodbye, what is said of it, and what happens to the models. */
   const endings: [string, () => Partial<Call>][] = [
     ["she told it only after their goodbye", () => ({ turns: toldLate, leave: BYE })],
+    [
+      "she told it after the goodbye of one call and there was another one since",
+      () => ({ turns: [...toldLate, ...another], leave: BYE }),
+    ],
+    [
+      "she told it after their goodbye on a new connection of the same call",
+      () => ({
+        turns: [
+          ["user", BYE],
+          ["assistant", TOLD, "rtc_again"],
+        ],
+        legs: ["rtc_voice_1", "rtc_again"],
+        leave: BYE,
+      }),
+    ],
+    [
+      "their goodbye is written down only after what she said to it",
+      () => ({ turns: toldLate, isLeaveFiledLate: true, leave: BYE }),
+    ],
     ["nobody can say when they left", () => ({ turns: toldLate, leave: "unknown" })],
     ["the goodbye cannot be read", () => ({ turns: toldInTime, during: fails("farewell") })],
     ["the judge breaks off", () => ({ turns: toldLate, leave: BYE, during: fails("judge") })],
@@ -2009,6 +2077,17 @@ describe("news from any source", () => {
     return items.filter(({ state, summary }) => state === "unread" && summary.includes(NEWS));
   };
 
+  test.each([
+    ["what a worker found", { found: [{ text: NEWS, said: "no" }] }],
+    ["what a worker found, told by the call", { found: [{ text: NEWS, said: "yes" }] }],
+    ["a watched thread", { watched: NEWS }],
+  ] as [string, Partial<Call>][])("%s alerts them if it asks something", async (_, source) => {
+    const ending = { turns: toldLate, leave: BYE, asks: NEWS };
+    expect(await left(source, ending)).toMatchObject([
+      { priority: "high", job: { status: "needs_decision" } },
+    ]);
+  });
+
   test("a watched thread that ends after their goodbye stays, though she told it", async () => {
     const source = { watched: NEWS, isWatchedLate: true };
     expect(await left(source, { turns: toldLate, leave: BYE })).toHaveLength(1);
@@ -2034,8 +2113,11 @@ describe("news from any source", () => {
       expect(await left(source, ending())).toHaveLength(1);
     });
 
-    test(`${what} is let go if she told it before their goodbye`, async () => {
-      expect(await left(source, { turns: toldInTime, leave: BYE })).toEqual([]);
+    test.each([
+      ["before their goodbye", toldInTime],
+      ["on a call after one with a goodbye", [...toldLate, ["assistant", TOLD, "rtc_later"]]],
+    ] as [string, Call["turns"]][])(`${what} is let go if she told it %s`, async (_, turns) => {
+      expect(await left(source, { turns, leave: BYE })).toEqual([]);
     });
   }
 });

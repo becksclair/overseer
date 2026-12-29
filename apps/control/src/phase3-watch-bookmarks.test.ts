@@ -195,7 +195,8 @@ describe("Phase 3 watch rules, idle nudges, connector fail-closed, and place boo
     expect(nudges).toHaveLength(1);
     expect(nudges[0]?.content).toContain("Swift compile error");
     const afterNudge = await fetch(`${base}/v1/watch-rules`);
-    expect(await afterNudge.json()).toMatchObject({ unread: [] });
+    // That she was given it does not say that they heard it.
+    expect(await afterNudge.json()).toMatchObject({ unread: [{ eventId: "build-oncall-2" }] });
 
     // 4. Default unmatched event flows silently to the call, keyed by what it is about.
     const postQuietWatch = (eventId: string, kind: string, summary: string) =>
@@ -413,8 +414,14 @@ describe("Phase 3 watch rules, idle nudges, connector fail-closed, and place boo
   });
 });
 
-test("a watched update that newer ones pushed out of a call stays unread", async () => {
-  const talk = await conversation({ judgeScreen: async () => "ordinary" });
+test("only a watched update that she told on the call is read after it", async () => {
+  const talk = await conversation({
+    judgeScreen: async () => "ordinary",
+    judgeJob: async ({ result, said }) => ({
+      told: said.some((words) => result.includes(words)),
+      stands: "done",
+    }),
+  });
   using timers = stoppedClock();
   const { call, runtime, sent } = talk;
   try {
@@ -438,7 +445,13 @@ test("a watched update that newer ones pushed out of a call stays unread", async
     // She says one in each pause.
     await timers.pass(30_000);
     expect(names.filter((name) => !told(name))).toEqual(["Ada"]);
-    expect(unread()).toEqual(["Ada"]);
+    expect(unread().toSorted()).toEqual(names);
+    talk.say("output", "The build of Ben failed.", 1_000);
+    await timers.pass(5_000);
+    expect((await timers.through(call("DELETE"))).ok).toBe(true);
+    await timers.until(() => unread().length < names.length);
+    // Ada's was pushed out by newer ones, and the others she was given and did not say.
+    expect(unread().toSorted()).toEqual(names.filter((name) => name !== "Ben"));
   } finally {
     await timers.through(talk.close());
   }

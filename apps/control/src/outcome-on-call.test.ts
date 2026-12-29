@@ -11,6 +11,7 @@ import { task } from "./brain-driver-fixture.ts";
 import { MAC, session } from "./chat-lane-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
+import { NO_GOODBYE } from "./spoken-conversation-fixture.ts";
 import { type Step, waitsAgain, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -103,6 +104,13 @@ async function brisk(
   const all = await session({
     openAiRealtime: gateway,
     judgeJob: async () => ({ told: false, stands: "done" }),
+    judgeEntry: {
+      ...NO_GOODBYE,
+      farewell: async (turns) => {
+        const place = turns.findLastIndex(({ role, text }) => role === "user" && text === BYE);
+        return place < 0 ? "none" : place;
+      },
+    },
     jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0 },
     ...options,
   });
@@ -253,6 +261,21 @@ describe.each(OUTCOMES)("a call without a pause, and the message: %s", (what, _,
     c.desk.socket.close();
     await c.hangUp();
     await clock.until(() => c.alerts().length > 0);
+  });
+
+  test("it reaches them after the call if she told them only after their goodbye", async () => {
+    const c = await brisk(what);
+    await c.she("So, the drawing has nerve.");
+    c.desk.approve(c.card);
+    await until(() => c.reached("thinking", fact).length > 0);
+    c.owner(BYE);
+    c.telling.add(told);
+    await c.she(told, 3_600_000);
+    c.work.follow([takesForKnown, takesForKnown]);
+    c.desk.socket.close();
+    await c.hangUp();
+    await until(() => c.alerts().length > 0);
+    expect(c.toWrite()[0]).toContain("The owner approved something for this.");
   });
 
   test("it is hers to write if they hang up right after the tap", async () => {

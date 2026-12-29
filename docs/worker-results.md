@@ -647,7 +647,9 @@ A worker that waits for the owner's answer to a card can wait for days. It holds
 answer to the job nor what the others found. What comes of it later is told by itself.
 
 **Who decides that they heard it.** One place does, `readHeard` in `apps/control/src/heard-on-call.ts`,
-for the answer, what a worker found, a rule or a reminder, and what came of a watched thread. It lets
+for the answer, what a worker found, a rule or a reminder, what came of a watched thread, and work that
+a call on another device was told of. What the call finds about it while it goes on is only a hint: it
+keeps her from saying it twice, and settles nothing before the call is over and was read. It lets
 news go only if a whole reading that still holds shows that she told them before they took their leave.
 Whatever else happens, the news stays as it was written. If something speaks for it that they heard it,
 it stays unread and alerts no device: only one of two readings found it told, the call itself found it
@@ -655,7 +657,10 @@ told and the reading after the call cannot confirm that, she told it after their
 could read whether there was one. A failure, a question and what came of an approval alert them all the
 same. News that nothing shows them to have heard alerts them as described
 above, also if the judge failed or broke off. If a Reset comes in between, everything found out until
-then is dropped and the check starts over without a model. A new source of news has to go through the
+then is dropped and the check starts over without a model.
+
+What the news asks them is read as well, also where the call itself found it told. If they approved
+something for the work, she is still asked to write to them about it. A new source of news has to go through the
 same place, and a row in the table "news from any source" in `job-alerts.test.ts` puts it through every
 such ending.
 
@@ -686,8 +691,11 @@ inbox as an entry that is already read and alerts nobody.
 **What she says after their goodbye.** A second question (`EntryJudges.farewell`) finds the turn in
 which the owner took their leave. What only her words after that turn tell stays in the inbox and alerts
 no device, because they may not have waited for it. That includes a rule or a reminder, and a background
-worker's result that the call itself found told. The goodbye is looked for in the whole call,
-also if the news came in only after it. What came of an approval always alerts. In 16 recorded and made-up endings,
+worker's result that the call itself found told. The goodbye is looked for in the whole call, over all
+its connections, also if the news came in only after it. Each call is read by itself, so a later one
+that ends without a goodbye takes nothing from an earlier one. If nobody can say when they left a
+call, nothing that was said on it counts. The turns are read in the order in which they were spoken,
+because the record can have a goodbye only after what she said to it. What came of an approval always alerts. In 16 recorded and made-up endings,
 read 6 times each, the turn was found every time.
 
 What the owner asks as they hang up is still judged and acted on, also if the provider ends the call

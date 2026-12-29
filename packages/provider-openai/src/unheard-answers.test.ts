@@ -4809,6 +4809,36 @@ describe("after they have said goodbye", () => {
       }
     });
 
+    test.each([
+      ["Thank you. ", "Goodbye!", 0],
+      ["Bye! ", "Actually, what else did you find?", 1],
+    ])("“%s” is read last, but “%s” counts", async (first, rest, said) => {
+      const readings = new Map<string, PromiseWithResolvers<void>>();
+      const c = await quiet({
+        judgeHeard: async ({ dialogue }) => {
+          const { text } = dialogue.at(-1)!;
+          const reading = Promise.withResolvers<void>();
+          readings.set(text, reading);
+          await reading.promise;
+          const isGoodbye = /bye!$/iu.test(text);
+          return { verdicts: [], mayBegin: false, mayAdd: true, isLeaving: isGoodbye };
+        },
+      });
+      c.owner(2_000, 2_400, first);
+      // Half of the pause that would end their turn.
+      while (!readings.size) await Bun.sleep(50);
+      c.owner(2_500, 2_900, rest);
+      await turnEnds();
+      expect([...readings.keys()]).toEqual([first.trim(), first + rest]);
+      readings.get(first + rest)!.resolve();
+      await verdict();
+      readings.get(first.trim())!.resolve();
+      await verdict();
+      c.newsComes();
+      await longSilence();
+      expect(c.said()).toBe(said);
+    });
+
     test("news is hers to say as ever if nobody can read it", async () => {
       const c = await quiet({ judgeHeard: async () => Promise.reject(new Error("Broken")) });
       await c.leaves();

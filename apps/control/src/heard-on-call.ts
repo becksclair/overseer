@@ -1,7 +1,13 @@
 import type { JobJudge } from "@overseer/provider-openai";
 
 /** What somebody said on a call, and where the record has it. */
-export type Turn = { eventId: string; sequence: number; text: string; isTalkedOver: boolean };
+export type Turn = {
+  eventId: string;
+  sequence: number;
+  createdAt: string;
+  text: string;
+  isTalkedOver: boolean;
+};
 type Verdict = Awaited<ReturnType<JobJudge>>;
 
 /**
@@ -9,8 +15,10 @@ type Verdict = Awaited<ReturnType<JobJudge>>;
  * speaks for it that they heard it. Nothing does for what is `open`.
  */
 export type Standing = "heard" | "unsure" | "open";
-/** The place of the turn in which they took their leave, if she can have said more after it. */
-export type Leave = number | "none" | "unknown";
+/** Whether one piece of news reached them, and whether it asks them something, as far as was read. */
+export type Heard = { standing: Standing; asksThem: boolean };
+/** The turns that say nothing for it, by their events: they came after the goodbye of their call. */
+export type Late = ReadonlySet<string>;
 
 /** What a model answers. Nothing if it failed, or if it may not read this now or by the end of it. */
 export async function askWhile<Answer>(
@@ -29,10 +37,11 @@ export async function askWhile<Answer>(
 
 /**
  * The one place that decides whether the owner has heard news on a call: what a job came to, what a
- * worker found, a rule or a reminder that was saved, or what came of a watched thread. They have only
- * if a whole reading that still holds shows that she told them before they took their leave. Whatever
- * else happens, the news stays: nobody could read it, an answer failed or was cut off, there was a
- * Reset, or she told it to somebody who had perhaps gone.
+ * worker found, a rule or a reminder that was saved, what came of a watched thread, or work that a call
+ * on any device was told of. They have only if a whole reading that still holds shows that she told
+ * them before they took their leave. Whatever else happens, the news stays: nobody could read it, an
+ * answer failed or was cut off, there was a Reset, or she told it to somebody who had perhaps gone.
+ * What a call finds by itself while it goes on is `isFound`, and settles nothing.
  */
 export async function readHeard({
   count,
@@ -40,8 +49,9 @@ export async function readHeard({
   said,
   asked,
   read,
-  readLeave,
+  readLate,
   isReadable,
+  canAsk = true,
   onError,
 }: {
   /** How many pieces of news there are. Each is decided by itself. */
@@ -55,11 +65,13 @@ export async function readHeard({
     said: readonly Turn[],
     asked: readonly Turn[],
   ) => Verdict | undefined | Promise<Verdict | undefined>;
-  readLeave: () => Promise<Leave>;
+  readLate: () => Promise<Late>;
   /** Whether a model may read the news and the call. A Reset ends that. */
   isReadable: () => boolean;
+  /** Whether it can ask them something. Then that is read also where the call found it told. */
+  canAsk?: boolean;
   onError?: ((error: unknown) => void) | undefined;
-}): Promise<{ standings: Standing[]; verdict?: Verdict | undefined }> {
+}): Promise<{ standings: Standing[]; verdict?: Verdict | undefined; asksThem: boolean }> {
   const ask = <Answer>(work: () => Answer | Promise<Answer>) => askWhile(isReadable, work, onError);
   const isToldBy = (verdict: Verdict | undefined, index: number) =>
     verdict?.told === true || verdict?.open?.includes(index) === false;
@@ -67,22 +79,28 @@ export async function readHeard({
   const each = Array.from({ length: count }, (_, index) => index);
   const verdict = each.every(isFound) ? undefined : await ask(() => read(said, asked));
   const seemsHeard = (index: number) => isFound(index) || isToldBy(verdict, index);
-  const leave = each.some(seemsHeard) ? await ask(readLeave) : undefined;
+  const late = each.some(seemsHeard) ? await ask(readLate) : undefined;
+  const inTime = (turns: readonly Turn[]) => turns.filter(({ eventId }) => !late!.has(eventId));
+  const isAnyInTime = late !== undefined && inTime([...said, ...asked]).length > 0;
   const before =
-    typeof leave === "number"
-      ? await ask(() =>
-          read(
-            said.filter(({ sequence }) => sequence < leave),
-            asked.filter(({ sequence }) => sequence <= leave),
-          ),
-        )
-      : undefined;
+    late?.size && isAnyInTime ? await ask(() => read(inTime(said), inTime(asked))) : undefined;
+
+  const standingOf = (index: number): Standing => {
+    const wasThere = late?.size === 0 || isToldBy(before, index);
+    if (seemsHeard(index) && wasThere) return "heard";
+    return seemsHeard(index) || verdict?.doubtful?.includes(index) ? "unsure" : "open";
+  };
+  // The call can have found it told, and then nobody has read yet whether it asks them something.
+  const isUnread = !verdict && !before && each.some((index) => standingOf(index) === "unsure");
+  const whole = canAsk && isUnread ? await ask(() => read(said, asked)) : (verdict ?? before);
 
   const isCurrent = isReadable();
-  const standings = each.map((index): Standing => {
-    const wasThere = leave === "none" || isToldBy(before, index);
-    if (isCurrent && seemsHeard(index) && wasThere) return "heard";
-    return seemsHeard(index) || verdict?.doubtful?.includes(index) ? "unsure" : "open";
-  });
-  return { standings, verdict };
+  return {
+    standings: each.map((index) => {
+      const standing = standingOf(index);
+      return standing === "heard" && !isCurrent ? "unsure" : standing;
+    }),
+    verdict,
+    asksThem: [whole, before].some((reading) => reading?.stands === "needs_decision"),
+  };
 }

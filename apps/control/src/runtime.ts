@@ -2693,7 +2693,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
      * By its ID, the outcome of work elsewhere that she is to tell there, whether she knows it, and
      * whether newer updates took the place of the prompt to say it.
      */
-    endedWork: Map<string, { outcome: string; isKnown: boolean; isDropped?: boolean }>;
+    endedWork: Map<
+      string,
+      { outcome: string; isKnown: boolean; isDropped?: boolean; isFoundHeard?: boolean }
+    >;
     lastKnownRegister?: "friendly" | "flirting" | "task" | "upset";
     endingReason?: string;
     sessionChannel?: SessionChannel;
@@ -6935,10 +6938,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
   /**
    * Gives a call of the owner how work ended, at once for her to know and in a pause to say, and
-   * follows it until they have heard it. A brisk call may have no pause, and she can then still tell
-   * it by herself or as they leave. Returns whether she knows it on a call.
+   * follows it until the call finds that they heard it. A brisk call may have no pause, and she can
+   * then still tell it by herself or as they leave. Returns whether she knows it on a call.
    */
-  function tellCall(work: EndedWork, onGiven: () => void, heard: () => void): boolean {
+  function tellCall(
+    work: EndedWork,
+    onGiven: () => void,
+    onFound: (callSession: string) => void,
+  ): boolean {
     const { id: workId, sessionId, outcome, forCall, sources: own = "unknown" } = work;
     const request = work.taskId && { sessionId, taskId: work.taskId };
     const calls = callsFor(work);
@@ -6958,7 +6965,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         isKnown: knownOn(id)?.isKnown ?? false,
       };
       // Also once it was given again, after others had taken its place in the queue.
-      const isPending = () => !!knownOn(id) && work.isUntold() && mayKnowEnded(id, work);
+      const isPending = () => {
+        const now = knownOn(id);
+        return !!now && !now.isFoundHeard && work.isUntold() && mayKnowEnded(id, work);
+      };
       const sources = id === sessionId ? own : lentSources(own);
       const restsOn = request ? cardWork(request, id) : { pieces: [endPiece(sessionId, workId)] };
       // An outcome that takes the place of another is followed anew.
@@ -6979,7 +6989,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             states: [],
             isPending,
             onHeard: () => {},
-            onTold: heard,
+            onTold() {
+              const now = knownOn(id);
+              if (now) now.isFoundHeard = true;
+              onFound(id);
+            },
           },
         );
       // Its words are read as it is queued, and there are none for work that the call does not have.
@@ -7033,6 +7047,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       else connection.endedWork.delete(workId);
     }
     return isKnown();
+  }
+
+  /** Reads once a call is over whether they heard this there, by all that was said until its end. */
+  async function readHeardOn(
+    sessionId: string,
+    at: string,
+    news: Parameters<JobAlerts["heardSince"]>[2],
+    more?: Parameters<JobAlerts["heardSince"]>[3],
+  ) {
+    await allSaved(sessionId);
+    return jobAlerts.heardSince(sessionId, at, news, more);
   }
 
   const usageOf = (commandId: string) => {
@@ -7322,6 +7347,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     post: postToOwner,
     recheck: (sessionId) => jobAlerts.changed(sessionId),
     tellCall,
+    readHeard(work, callSession) {
+      if (isCallUp(callSession)) return;
+      const news = { request: work.about, result: work.forCall };
+      return readHeardOn(callSession, work.endedAt, news, {
+        isFound: true,
+        knownAt: outcomeKnownAt(work.sessionId, work.taskId),
+        isStillNews: work.isUntold,
+      });
+    },
     whenFree: () => drainSoon(),
     onAbort: (abortId, commandId) => void idleAborts.set(idleAbortEventId(abortId), commandId),
     stopWaitMs: options.resetWaitMs ?? 5_000,
@@ -7342,6 +7376,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const goOnAfterCall = (sessionId: string) =>
     // The caller finishes closing first, so the call no longer counts as up.
     queueMicrotask(() => {
+      readUpdatesGiven(sessionId);
       if (isSavingLine(sessionId))
         void allSaved(sessionId).then(() => jobAlerts.changed(sessionId), options.onError);
       else jobAlerts.changed(sessionId);
@@ -9663,7 +9698,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             onSent() {
               // That she has it to say does not tell the owner.
               if (event.source === "t3") t3WatchNews.given(event.eventId, voiceSessionId);
-              else void succeeds(heard);
+              else updatesGiven.push({ event, sessionId: voiceSessionId, heard });
             },
             // It is still unread, and this call no longer keeps it from the inbox.
             onDropped: () => conn.watchNews.delete(event.eventId),
@@ -9695,6 +9730,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
       },
     });
+  /** Other updates than those of T3, by the call that she was given them on. */
+  let updatesGiven: { event: WatchEventRecord; sessionId: string; heard: () => void }[] = [];
+  /** An update that nothing shows them to have heard on the call stays unread in the app. */
+  const readUpdatesGiven = (sessionId: string) => {
+    const ofCall = updatesGiven.filter((update) => update.sessionId === sessionId);
+    updatesGiven = updatesGiven.filter((update) => !ofCall.includes(update));
+    for (const { event, heard } of ofCall) {
+      const request = `Tell me what is new in “${event.title || event.source}”.`;
+      void readHeardOn(sessionId, event.observedAt, { request, result: wholeUpdate(event) })
+        .then(({ standing }) => {
+          if (standing === "heard") heard();
+        })
+        .catch((error: unknown) => options.onError?.(error));
+    }
+  };
   const { t3Inspector } = options;
   /** Others may be speaking to a public persona. */
   const mayHearOfWatches = (sessionId: string) =>
@@ -9715,15 +9765,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           !options.openAiRealtime?.isAnalysisMode?.(id)
         );
       }),
-    async readHeard(event, sessionId) {
-      await allSaved(sessionId);
+    readHeard(event, sessionId) {
       const isQuestion = event.kind.startsWith("waiting");
-      return jobAlerts.heardSince(sessionId, event.observedAt, {
-        request: isQuestion
-          ? `Tell me when “${event.title}” in T3 Code needs something from me, and what.`
-          : `Watch “${event.title}” in T3 Code and tell me what comes of it.`,
-        result: wholeUpdate(event),
-      });
+      const request = isQuestion
+        ? `Tell me when “${event.title}” in T3 Code needs something from me, and what.`
+        : `Watch “${event.title}” in T3 Code and tell me what comes of it.`;
+      return readHeardOn(sessionId, event.observedAt, { request, result: wholeUpdate(event) });
     },
     onSaved: (sessionId, dedupeKey) => service.resultSaved(sessionId, dedupeKey),
     onError: options.onError,

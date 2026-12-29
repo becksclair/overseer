@@ -669,7 +669,7 @@ test("a request that an admin client reports is in the inbox, however many badge
     rules,
     openRequests: () => [],
     isOnCall: () => false,
-    readHeard: async () => ({ standing: "open" }),
+    readHeard: async () => ({ standing: "open", asksThem: false }),
     onSaved: (_, key) => saved.push(key),
   });
   news.update();

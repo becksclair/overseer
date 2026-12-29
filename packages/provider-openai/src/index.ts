@@ -5589,7 +5589,9 @@ export class OpenAiLiveGateway {
       read.isLeaving = judged.isLeaving;
       const last = call.open.user ?? call.lastUserTurn;
       const isEndDue = call.pendingEnd?.waitingForResult === false;
-      if (last?.startMs === turn.startMs)
+      // They can have gone on since, and only the reading of all of it says whether they leave.
+      const isCurrent = turn.cue === read && turn.text === text;
+      if (isCurrent && last?.startMs === turn.startMs)
         call.hasTakenLeave = judged.isLeaving === true || isEndDue;
       if (!judged.mayAdd) return;
       read.answers = judged.unheard.flatMap(({ answer, verdict, isOpenEnded }) => {

@@ -1,7 +1,6 @@
 import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS } from "@overseer/protocol";
-import type { JobJudge } from "@overseer/provider-openai";
 import { newestOwnerSession } from "./caller-messages.ts";
-import type { Standing } from "./heard-on-call.ts";
+import type { Heard, Standing } from "./heard-on-call.ts";
 import { type JobStatus, saveJobPages } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
 import { recordSources } from "./source-labels.ts";
@@ -40,12 +39,7 @@ type T3WatchNewsOptions = {
   onError?: ((error: unknown) => void) | undefined;
 };
 
-/** Whether it reached them, and whether it asks them something as far as that was read. */
-type Heard = {
-  standing: Standing;
-  stands?: Awaited<ReturnType<JobJudge>>["stands"] | undefined;
-};
-const UNHEARD: Heard = { standing: "open" };
+const UNHEARD: Heard = { standing: "open", asksThem: false };
 
 /**
  * Puts what a watched T3 thread had to tell into the owner's inbox, from where it alerts their
@@ -93,8 +87,11 @@ export class T3WatchNews {
     void Promise.all([...sessions].map((sessionId) => readHeard(event, sessionId)))
       .catch((error: unknown) => void onError?.(error))
       .then((all = []) => {
-        const by = (standing: Standing) => all.find((heard) => heard.standing === standing);
-        this.#heard.set(eventId, by("heard") ?? by("unsure") ?? all[0] ?? UNHEARD);
+        const has = (standing: Standing) => all.some((heard) => heard.standing === standing);
+        this.#heard.set(eventId, {
+          standing: has("heard") ? "heard" : has("unsure") ? "unsure" : "open",
+          asksThem: all.some(({ asksThem }) => asksThem),
+        });
         if (!this.#isClosed) this.update();
       })
       .catch((error: unknown) => onError?.(error))
@@ -150,19 +147,19 @@ export class T3WatchNews {
     sessionId: string,
     event: WatchEventRecord,
     isRequest: boolean,
-    { standing, stands }: Heard,
+    { standing, asksThem }: Heard,
   ) {
     const { ledger } = this.options;
     const dedupeKey = keyOf(event.eventId);
+    const isQuestion = event.kind === "completed" && asksThem;
     // They have perhaps heard it, so it is there to read and alerts nobody.
-    const isUnsure = standing === "unsure" && event.kind === "completed";
+    const isUnsure = standing === "unsure" && event.kind === "completed" && !isQuestion;
     const items = saveJobPages(ledger.phoneErrands, {
       sessionId,
       dedupeKey,
       title: event.title || "A thread in T3 Code",
       text: wholeUpdate(event),
-      status:
-        event.kind === "completed" && stands === "needs_decision" ? stands : STATUSES[event.kind],
+      status: isQuestion ? "needs_decision" : STATUSES[event.kind],
       ...(isUnsure && { priority: "normal" }),
     });
     for (const item of items)
