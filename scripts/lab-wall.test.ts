@@ -19,7 +19,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { hostname, networkInterfaces, homedir, tmpdir, userInfo } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { freePort } from "../packages/test-support/src/index.ts";
 import { startDisposableAndroidAcceptanceDaemon } from "./android-disposable-acceptance-daemon.ts";
 import { shiftClock } from "./lab-clock.ts";
@@ -706,8 +706,12 @@ test.skipIf(!canWall)(
       // What is inside.
       expect(answer.ownerHome).toBe(false);
       expect(answer.hostProcess).toBe(false);
-      for (const folder of ["/home", "/var/tmp", "/run", "/mnt", "/media", "/root", "/srv"])
-        expect([folder, answer.folders[folder]]).toEqual([folder, "absent"]);
+      // The lab's folders lie in the temporary one, and of what leads there only that way shows.
+      for (const folder of ["/home", "/var/tmp", "/run", "/mnt", "/media", "/root", "/srv"]) {
+        const [next] = relative(folder, tmpdir()).split("/");
+        const shown = next === ".." ? "absent" : [next];
+        expect([folder, answer.folders[folder]]).toEqual([folder, shown]);
+      }
       expect(answer.cwd).toBe(WALLED_PROJECT);
       if (existsSync(join(installed, "lib", "node_modules", "sharp")))
         expect(answer.imageLibrary).toStartWith(WALLED_SKY_CUA);
