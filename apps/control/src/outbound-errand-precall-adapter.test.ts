@@ -675,6 +675,29 @@ describe("createDaemonPreCallSources", () => {
       { sources },
     );
     expect(result.phoneNumber).toBeUndefined();
+    // It is not taken for the one that was asked for, and not lost either.
+    expect(result.otherPlaces).toMatchObject([
+      { venueName: "Pizza Planet", phoneNumber: "+34912345678" },
+    ]);
+  });
+  test("a source that breaks before a call is named, and one that finds nothing is not", async () => {
+    const refused = { kind: "denied", reason: "The search is down." };
+    const sources = createDaemonPreCallSources({
+      googlePlacesApiKey: "fixture",
+      fetchImpl: (async () => new Response("", { status: 403 })) as unknown as typeof fetch,
+      hindsight: makeHindsightIntegration(async () => ({ kind: "unavailable", reason: "Down" })),
+      publicWebBinding: () => makeToolBinding("public_web_search", async () => refused),
+    });
+    const input = { venueName: VENUE, goal: "Ask about hours" };
+    const result = await runFastPreCallResearch(input, { sources });
+    expect(result.sourcesUnread).toEqual([
+      { sourceId: "hindsight", reason: "The memory gave no answer." },
+      { sourceId: "places", reason: "The search for places answered 403." },
+      { sourceId: "public_web", reason: refused.reason },
+    ]);
+
+    const nothing = { places: async () => [], public_web: async () => [] };
+    expect((await runFastPreCallResearch(input, { sources: nothing })).sourcesUnread).toEqual([]);
   });
   test("distinct Places identities cannot merge partial branches", async () => {
     const sources = createDaemonPreCallSources({
