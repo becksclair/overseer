@@ -1081,9 +1081,14 @@ async function startDaemon(
         const current = ledger.operatorBinding(id, lane);
         if (current?.threadGeneration === generation) return current.providerId;
       }
-      // It has begun, but no request has been sent to it yet.
-      if (ledger.operatorGeneration(id, "chat")?.threadGeneration === generation)
-        return operators.chatModel()?.instanceId;
+      // It has begun, but no request has been sent to it yet. One from a call runs the Brain's model.
+      if (ledger.operatorGeneration(id, "chat")?.threadGeneration === generation) {
+        const first = ledger
+          .queuedTaskDispatches()
+          .find(({ sessionId, lane }) => sessionId === id && lane === "chat");
+        if (!first || !ledger.delegationForTask(id, first.taskId))
+          return operators.chatModel()?.instanceId;
+      }
       return businessCalls.model(id)?.instanceId;
     },
     savedOperatorOptions,

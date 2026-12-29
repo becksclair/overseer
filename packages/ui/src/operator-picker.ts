@@ -4,11 +4,13 @@ import {
   chosenBrainSpeed,
   chosenChat,
   chosenChatEffort,
+  effortLabel,
   operatorReasoningChoice,
   withBrainChoice,
   withBrainEffort,
   withChatChoice,
   withOperatorOption,
+  type ChatUse,
   type ModelInUse,
   type OperatorModelChoice,
   type OperatorSettings,
@@ -39,15 +41,12 @@ export async function includeCurrentModel(
   return providers;
 }
 
-export const effortLabel = (value: string) =>
-  value === "xhigh" ? "Extra High" : value.charAt(0).toUpperCase() + value.slice(1);
-
 type SelectEntry = {
   id: string;
   label: string;
   speed?: string | undefined;
-  description?: string;
-  disabled?: boolean;
+  description?: string | undefined;
+  disabled?: boolean | undefined;
 };
 
 export function fillSelect(
@@ -157,12 +156,20 @@ export function inUseText(now: ModelInUse | undefined): string {
   }
 }
 
+/** The same for the chat, where nothing answers if its model has no account and no other steps in. */
+export function chatInUseText({ now, first_unconnected, choices }: ChatUse): string {
+  return !now && first_unconnected
+    ? `The account for ${choices[0]!.model_label} is not connected.`
+    : inUseText(now);
+}
+
+const NOT_CONNECTED = "Account not connected";
 /** Shown for what it is, and nobody can pick it. */
 const unconnectedEntries = (models: readonly UnconnectedModel[] = []): SelectEntry[] =>
   models.map(({ model, model_label }) => ({
     id: model,
     label: model_label,
-    description: "Account not connected",
+    description: NOT_CONNECTED,
     disabled: true,
   }));
 
@@ -263,14 +270,20 @@ export function bindChatDefaults(
   capabilities: BrainCatalog,
   changed: () => void = () => {},
 ): () => ChatSelection {
-  const { choices = [], unconnected } = capabilities.chat ?? {};
+  const { choices = [], unconnected, first_unconnected } = capabilities.chat ?? {};
   const picked = () => choices.find(({ model }) => model === fields.model.value);
   const { model: current } = chatSelection(latest(), capabilities);
   const effort = bindModelFields(
     fields,
     [
       ...(capabilities.chat && !current ? [{ id: "", label: "Same as the Brain" }] : []),
-      ...choices.map(({ model, model_label }) => ({ id: model, label: model_label })),
+      ...choices.map(({ model, model_label }, index) => ({
+        id: model,
+        label: model_label,
+        // The chat keeps the one that it begins with. Once another is picked, nobody can go back.
+        description: first_unconnected && index === 0 ? NOT_CONNECTED : undefined,
+        disabled: first_unconnected && index === 0 && model !== current,
+      })),
       ...unconnectedEntries(unconnected),
     ],
     current ?? "",

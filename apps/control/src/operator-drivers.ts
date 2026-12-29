@@ -806,11 +806,13 @@ export class OperatorDrivers implements OperatorManagerContract {
   }
 
   /** What the owner can pick for the chat, or undefined while the lane is switched off. */
-  chatChoices(): Pick<ChatUse, "choices" | "follows_brain" | "unconnected"> | undefined {
+  chatChoices(): Omit<ChatUse, "now"> | undefined {
     if (!this.#chat) return undefined;
     const { starting, alternatives } = this.#chat;
     const begins = this.#chat.effort ?? effortOf(starting) ?? DEFAULT_CHAT_EFFORT;
-    const others = (alternatives?.() ?? []).filter(({ model }) => model !== starting?.model);
+    const known = alternatives?.() ?? [];
+    const others = known.filter(({ model }) => model !== starting?.model);
+    const first = known.find(({ model }) => model === starting?.model);
     const choices = [
       ...(starting ? [{ provider: starting.instanceId, model: starting.model }] : []),
       ...others.filter(isConnected),
@@ -823,6 +825,7 @@ export class OperatorDrivers implements OperatorManagerContract {
     return {
       choices,
       ...(!starting && { follows_brain: true as const }),
+      ...(first && !isConnected(first) && { first_unconnected: true as const }),
       unconnected: unconnected(others),
     };
   }

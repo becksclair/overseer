@@ -23,7 +23,12 @@ import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operat
 import { z } from "zod";
 import { command } from "./brain-driver-fixture.ts";
 import { Ledger, type OperatorDriverName } from "./ledger.ts";
-import { brainFromEnvironment, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
+import {
+  type ChatDriver,
+  brainFromEnvironment,
+  DEFAULT_BRAIN_MODEL,
+  OperatorDrivers,
+} from "./operator-drivers.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
 
@@ -143,6 +148,8 @@ export async function daemonParts(
   otherModels: readonly string[] = [],
   /** Claude for what is typed outside a call. Its key file is missing unless a test writes one. */
   chat?: OperatorModelSelection,
+  /** What the owner can pick for that, and which of it has an account. */
+  chatOffers?: ChatDriver["alternatives"],
 ) {
   const directory = mkdtempSync(join(tmpdir(), "brain-driver-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
@@ -187,7 +194,9 @@ export async function daemonParts(
         t3,
         {
           ...brain,
-          ...(chat && { chat: { starting: chat } }),
+          ...(chat && {
+            chat: { starting: chat, ...(chatOffers && { alternatives: chatOffers }) },
+          }),
           alternatives: () => otherModels.map((model) => ({ provider: "openai-codex", model })),
         },
         (voiceSessionId, threadGeneration) =>

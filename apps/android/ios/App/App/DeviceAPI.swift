@@ -151,7 +151,7 @@ enum DeviceAPI {
       }
       path = "/v1/settings/capabilities" + (query.isEmpty ? "" : "?" + query.joined(separator: "&"))
     case "getDefaultSettings", "patchDefaultSettings":
-      path = "/v1/settings/defaults"
+      path = "/v1/settings/defaults?chatChoices=1"
       if call.methodName == "patchDefaultSettings" { method = "PATCH" }
     case "previewVoice":
       path = "/v1/settings/voice-preview"

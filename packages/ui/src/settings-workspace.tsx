@@ -1,4 +1,4 @@
-import { effortLabel } from "./operator-picker.ts";
+import { effortLabel } from "@overseer/protocol";
 import { settingsScopeFeed, type SettingsScope } from "./voice-defaults.ts";
 import {
   ArrowLeft,

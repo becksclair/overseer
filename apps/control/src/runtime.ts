@@ -338,7 +338,11 @@ import {
   type ThreadOf,
 } from "./operator-lanes.ts";
 import { brainThreadId, parseThreadId } from "./brain-transcript-store.ts";
-import { isForegroundSelection, LATER_WORDS_MARK } from "@overseer/brain-operator";
+import {
+  ANTHROPIC_PROVIDER,
+  isForegroundSelection,
+  LATER_WORDS_MARK,
+} from "@overseer/brain-operator";
 import { isBrainFailure, spokenFailureReason } from "./brain-failure.ts";
 import { selectWindow, skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
@@ -1053,7 +1057,7 @@ export type OperatorRuntimeOptions = Omit<
     brainChoices?(): import("@overseer/protocol").BrainChoice[];
     unconnectedBrains?(): UnconnectedModel[];
     /** What the owner can pick for the chat, or undefined while it has no lane. */
-    chatChoices?(): Pick<ChatUse, "choices" | "follows_brain" | "unconnected"> | undefined;
+    chatChoices?(): Omit<ChatUse, "now"> | undefined;
     /** The effort that Settings has now for a model in the chat. */
     chatEffort?(model: string): string | undefined;
     /** What a Brain thread begins with to go on from another one. Without it, no model can change. */
@@ -6113,6 +6117,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       : undefined;
   };
 
+  /** What a lane of this session runs when nothing holds its thread. On a call, that is the `work`'s. */
+  const usualModel = (sessionId: string, lane: OperatorLane): OperatorModelSelection => {
+    const asked = askedModel(sessionId);
+    return options.operators.brainSelection?.(asked, lane) ?? asked;
+  };
+
   /**
    * Whether something still needs this thread as it is. The work is held by all that is open in the
    * session, as it shares that with a call. The chat is held only by what it does itself.
@@ -6126,17 +6136,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /**
    * Goes on with the models that the owner has picked in Settings, before what they ask for next
-   * begins. A thread keeps its model while something needs it.
+   * begins. A thread keeps its model while something needs it. `isFromCall` if that comes from a call
+   * and uses the chat's thread.
    */
-  const followSettings = (sessionId: string, lanes: readonly OperatorLane[]): void => {
+  const followSettings = (
+    sessionId: string,
+    lanes: readonly OperatorLane[],
+    isFromCall = false,
+  ): void => {
     for (const lane of lanes)
       try {
-        const picked = lane === "chat" ? pickedChat() : pickedBrain();
         const binding = ledger.operatorBinding(sessionId, lane);
-        if (!picked || !binding || driverOf(targetFromBinding(binding)) !== "brain") continue;
+        if (!binding || driverOf(targetFromBinding(binding)) !== "brain") continue;
         const { providerId, modelId, threadGeneration } = binding;
-        if (providerId === picked.instanceId && modelId === picked.model) continue;
-        if (!ledger.conversation.has(sessionId)) continue;
+        // A call that borrows the chat's thread takes it to the Brain's model. What is typed next
+        // brings it back.
+        const isLent = lane === "chat" && ledger.isLentToCall(sessionId, threadGeneration);
+        if (!isFromCall && !isLent && !ledger.conversation.has(sessionId)) continue;
+        const picked = isFromCall
+          ? usualModel(sessionId, "work")
+          : lane === "work"
+            ? pickedBrain()
+            : (pickedChat() ?? (isLent ? usualModel(sessionId, "chat") : undefined));
+        if (!picked || (providerId === picked.instanceId && modelId === picked.model)) continue;
         if (isThreadHeld({ sessionId, lane }, threadGeneration)) continue;
         if ("options" in picked) continueWith({ sessionId, lane }, threadGeneration, picked);
         else changeBrainModel(sessionId, threadGeneration, picked);
@@ -6186,6 +6208,26 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!now || !missing || now.instead_of) return { ...offered, ...(now && { now }) };
     const { model_label } = missing;
     return { ...offered, now: { ...now, instead_of: { model_label, because: "not_connected" } } };
+  };
+
+  /** What Settings shows of the chat, whose model can have lost its account and still be kept. */
+  const chatUse = (offered: Omit<ChatUse, "now">): ChatUse => {
+    const lane = options.operators.isChatLaneOn ? "chat" : "work";
+    const { now, ...rest }: ChatUse = modelUse("chat", lane, offered);
+    const [first] = offered.choices;
+    const because = now?.instead_of?.because;
+    const isFirst =
+      because !== "busy" && (because === "unavailable" || now?.model === first?.model);
+    if (!offered.first_unconnected || !first || !now || !isFirst)
+      return { ...rest, ...(now && { now }) };
+    // Only for Claude does the Brain's model answer, and only if that is no Claude model.
+    const saved = operatorModel(ledger.defaultSettings().settings);
+    const brain = options.operators.brainSelection?.(saved);
+    if (!brain || first.provider !== ANTHROPIC_PROVIDER || brain.instanceId === first.provider)
+      return rest;
+    const { model_label } = now.instead_of ?? first;
+    const instead_of = { model_label, because: "not_connected" } as const;
+    return { ...rest, now: { ...namedModel(brain.instanceId, brain.model), instead_of } };
   };
 
   /** Goes on with another model in a new thread, which knows what the present one does. */
@@ -6255,6 +6297,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const createThread = async (
     { sessionId, lane }: ThreadOf,
     trustTier = sessionTrustTier(sessionId),
+    /** A request from a call begins the chat's thread. */
+    isLent = false,
   ): Promise<OperatorContract> => {
     const generation = ledger.operatorGeneration(sessionId, lane);
     if (!generation) throw new Error(`Session ${sessionId} has no active operator binding`);
@@ -6263,7 +6307,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (pending) return pending;
     const creation = (async () => {
       const settings = ledger.sessionSettings(sessionId).desired;
-      const callModel = options.businessCalls?.model(sessionId);
+      const callModel =
+        options.businessCalls?.model(sessionId) ??
+        (isLent ? usualModel(sessionId, "work") : undefined);
       if (lane === "chat" && options.operators.continuedRecords)
         ledger.shareHistoryWithChat(sessionId, options.operators.continuedRecords);
       const operator = await options.operators.create(
@@ -6307,17 +6353,27 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return creation;
   };
 
+  type ThreadTask = Pick<TaskDispatch, "sessionId" | "commandId" | "lane"> & { taskId?: string };
+
+  /** Whether a call asked for this while its own lane was busy, so that the chat's thread answers. */
+  const isLentTo = (task: ThreadTask): boolean =>
+    task.lane === "chat" &&
+    task.taskId !== undefined &&
+    ledger.delegationForTask(task.sessionId, task.taskId) !== null;
+
   /** The thread of the task's session and lane, created on its first use. */
-  const sessionThread = async (
-    task: Pick<TaskDispatch, "sessionId" | "commandId" | "lane">,
-  ): Promise<OperatorContract> => {
+  const sessionThread = async (task: ThreadTask): Promise<OperatorContract> => {
     const { sessionId } = task;
     const trustTier = taskTrustTier(task);
     ledger.assertSessionNotQuarantined(sessionId);
     const binding = ledger.operatorBinding(sessionId, task.lane);
     // Where the owner has a chat, the work is theirs too, and its thread refuses what callers say.
     if (!binding)
-      return createThread(task, ledger.operatorGeneration(sessionId, "chat") ? "owner" : trustTier);
+      return createThread(
+        task,
+        ledger.operatorGeneration(sessionId, "chat") ? "owner" : trustTier,
+        isLentTo(task),
+      );
     if (trustTier === "external_phone" && binding.agent !== "brain") {
       throw new Error("external_phone sessions require a Brain operator thread");
     }
@@ -6598,7 +6654,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * canStillSend refuses to send for it.
    */
   const subscribeForTask = async (
-    task: Pick<TaskDispatch, "sessionId" | "commandId" | "lane">,
+    task: ThreadTask,
     holds: () => boolean,
   ): Promise<OperatorContract> => {
     // A fresh subscription would skip the recovered run's events, so recovery subscribes first.
@@ -6684,7 +6740,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const taskEffort = (task: TaskDispatch, operator: OperatorContract) =>
     driverOf(operator.target) === "brain" && !options.businessCalls?.model(task.sessionId)
       ? (storedEffort(effortChoices.lookup(task.commandId), operator.target.model) ??
-        (task.lane === "chat"
+        (task.lane === "chat" && !isLentTo(task)
           ? brainEffortFor(
               operator.target.model,
               options.operators.chatEffort?.(operator.target.model.model),
@@ -10991,7 +11047,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const unconnected = operators.unconnectedBrains?.() ?? [];
         return {
           brain_use: modelUse("brain", "work", { unconnected }),
-          ...(chat && { chat: modelUse("chat", operators.isChatLaneOn ? "chat" : "work", chat) }),
+          ...(chat && { chat: chatUse(chat) }),
         };
       },
       recordCallConnectLatency: (sample: CallConnectLatencySample) =>
@@ -13908,6 +13964,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const locale = sessionLocale(task.sessionId);
         const reason = spokenFailureReason(event, {
           locale,
+          of: task.lane === "chat" && !isLentTo(task) ? "chat" : "brain",
           timeZone: options.ownerClock?.timeZone,
         });
         const isFinal = task.retried || event.isFinal || !canPromptAgain(task);
@@ -14427,8 +14484,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * What the owner typed while an answer was being written begins on the model that they have picked
    * by now. Tells whether its thread has changed for that, which the head is named by.
    */
-  function movesWithSettings({ task: { sessionId }, threadGeneration }: QueueHead): boolean {
-    service.followSettings(sessionId, ["chat"]);
+  function movesWithSettings({ task, threadGeneration }: QueueHead): boolean {
+    const { sessionId } = task;
+    service.followSettings(sessionId, ["chat"], isLentTo(task));
     return ledger.operatorGeneration(sessionId, "chat")?.threadGeneration !== threadGeneration;
   }
 
@@ -16713,12 +16771,23 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
   };
 
+  /** Whether the chat's thread runs the Brain's model already, or can change to it now. */
+  const canLendChat = (sessionId: string) => {
+    const binding = ledger.operatorBinding(sessionId, "chat");
+    if (!binding) return true;
+    const { instanceId, model } = usualModel(sessionId, "work");
+    return (
+      (binding.providerId === instanceId && binding.modelId === model) ||
+      !isThreadHeld({ sessionId, lane: "chat" }, binding.threadGeneration)
+    );
+  };
   const canUseChatBesideWork = (sessionId: string) =>
     !!options.operators.isChatLaneOn &&
     lineOf.chat.slot.free &&
     workSlot.task &&
     workSlot.task.sessionId !== sessionId &&
-    isOwnersPart(workSlot.task.sessionId);
+    isOwnersPart(workSlot.task.sessionId) &&
+    canLendChat(sessionId);
 
   /** Her last words. Nobody is on the call to hear that they could not be acted on. */
   const handleLastWords = async (call: FunctionCall, comesAfter = false): Promise<void> => {
@@ -17306,6 +17375,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
     };
     const lane = ownerLine && canUseChatBesideWork(voiceSessionId) ? "chat" : "work";
+    if (lane === "chat") service.followSettings(voiceSessionId, [lane], true);
     const line = lineOf[lane];
     // What they stopped can still be ending, for example while an approved message goes out.
     const isEndingStopped =

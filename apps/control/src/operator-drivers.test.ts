@@ -497,6 +497,26 @@ describe("operator drivers", () => {
       }
     });
 
+    test("keeps the one that it begins with when its account goes, and says so", async () => {
+      const environment = await accounts();
+      const { drivers, chat, save } = await chatDrivers(environment);
+      const models = () => drivers.chatChoices()!.choices.map(({ model }) => model);
+      try {
+        expect(drivers.chatChoices()).not.toHaveProperty("first_unconnected");
+        await rm(environment.OVERSEER_ANTHROPIC_CREDENTIALS);
+        expect(drivers.chatChoices()).toMatchObject({
+          first_unconnected: true,
+          unconnected: [{ model: "claude-opus-5-6" }],
+        });
+        expect(models()).toEqual(["claude-sonnet-5-6", "gpt-6.2-sol", "gpt-6.3-astra"]);
+        expect(chat()).toEqual(claudeChat("claude-sonnet-5-6", "medium"));
+        save((operator) => withChatChoice(operator, "gpt-6.2-sol", undefined));
+        expect(chat()?.model).toBe("gpt-6.2-sol");
+      } finally {
+        await drivers.close();
+      }
+    });
+
     test("is not there while the lane is switched off", async () => {
       const off = await chatDrivers({ ...(await accounts()), OVERSEER_CHAT_LANE: "0" });
       try {

@@ -3772,6 +3772,22 @@ export class Ledger {
       .get(lane);
   }
 
+  /** Whether a request from a call has run in this thread of the chat. */
+  isLentToCall(sessionId: string, threadGeneration: number): boolean {
+    return (
+      this.database
+        .query(`
+          SELECT 1 FROM operator_thread_bindings b
+          JOIN task_dispatches request ON request.session_id = b.voice_session_id
+            AND request.lane = b.lane AND request.updated_at >= b.created_at
+            AND request.state <> 'queued'
+          JOIN delegations d ON d.session_id = request.session_id AND d.task_id = request.task_id
+          WHERE b.voice_session_id = ? AND b.thread_generation = ? AND b.lane = 'chat' LIMIT 1
+        `)
+        .get(sessionId, threadGeneration) !== null
+    );
+  }
+
   /** Whether the work of this session goes on in a thread that was made for somebody who called. */
   isCallersThread(sessionId: string): boolean {
     const threadGeneration = this.operatorGeneration(sessionId)?.threadGeneration;

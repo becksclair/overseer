@@ -346,6 +346,25 @@ test("Settings says which model answers now, without touching a list that may be
   expect(ui.chatModel.options).toBe(lists[0]!);
 });
 
+test("the chat keeps a model that has lost its account, and Settings says so", async () => {
+  const { now: _now, ...chat } = withChat.chat!;
+  const ui = await form({ ...withChat, chat: { ...chat, first_unconnected: true } });
+  const shown = () =>
+    ui.chatModel.options.map(({ textContent, disabled, dataset }) => [
+      textContent,
+      disabled,
+      dataset.description,
+    ]);
+  expect(ui.chatModel.value).toBe("sonnet");
+  expect(shown()).toEqual([
+    ["sonnet", false, "Account not connected"],
+    ["opus", false, undefined],
+    ["Astra", true, "Account not connected"],
+  ]);
+  expect(ui.chatNow.textContent).toBe("The account for sonnet is not connected.");
+  expect(ui.chatNow.hidden).toBe(false);
+});
+
 test("an answer that was overtaken by a newer one changes nothing", async () => {
   const ui = await form(withChat);
   const adopted: string[] = [];

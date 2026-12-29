@@ -1382,6 +1382,8 @@ export type ModelUse = z.infer<typeof modelUseSchema>;
 export const chatUseSchema = modelUseSchema.extend({
   choices: z.array(brainChoiceSchema).max(16),
   follows_brain: z.literal(true).optional(),
+  /** The first of `choices` has lost its account. The chat keeps it until the owner picks another. */
+  first_unconnected: z.literal(true).optional(),
 });
 export type ChatUse = z.infer<typeof chatUseSchema>;
 
@@ -1545,6 +1547,10 @@ export function resolveBrainEffort(
   return { id, values, value, hasOption: raw !== undefined };
 }
 
+/** An effort as Settings names it. */
+export const effortLabel = (value: string) =>
+  value === "xhigh" ? "Extra High" : value.charAt(0).toUpperCase() + value.slice(1);
+
 /** Calls and other work have one model, and what the owner types can have another. */
 const MODEL_OPTION = { brain: "brainModel", chat: "chatModel" } as const;
 /** Each model keeps its own speed, so switching models never carries a speed across. */
@@ -1640,6 +1646,55 @@ export function withChatChoice(
 ): OperatorSettings {
   const chosen = withOperatorOption(operator, MODEL_OPTION.chat, model);
   return effort ? withOperatorOption(chosen, chatEffortOption(model), effort) : chosen;
+}
+
+/** Apps from before typed chat had a choice of its own refuse settings with more options. */
+const OLDER_APP_OPTIONS = 16;
+type OperatorOption = OperatorSettings["options"][number];
+
+/** The options that such an app is shown: none of the chat's, and those of models in use first. */
+function optionsForOlderApp(options: readonly OperatorOption[]): OperatorOption[] {
+  const inUse = options.find(({ id }) => id === MODEL_OPTION.brain)?.value;
+  const isOfOtherModel = ({ id }: OperatorOption) =>
+    /^brain(?:Speed|Effort):/.test(id) &&
+    id !== brainSpeedOption(`${inUse}`) &&
+    id !== brainEffortOption(`${inUse}`);
+  const known = options.filter(
+    ({ id }) => id !== MODEL_OPTION.chat && !id.startsWith(chatEffortOption("")),
+  );
+  const shown = new Set(
+    [...known.filter((option) => !isOfOtherModel(option)), ...known.filter(isOfOtherModel)].slice(
+      0,
+      OLDER_APP_OPTIONS,
+    ),
+  );
+  return known.filter((option) => shown.has(option));
+}
+
+const withOptions = (settings: VoiceSettings, options: OperatorOption[]): VoiceSettings => ({
+  ...settings,
+  operator: { ...settings.operator, options },
+});
+
+/** The defaults in a form that an app accepts which cannot read every option. */
+export const defaultsForOlderApp = ({
+  revision,
+  settings,
+}: DefaultSettingsRecord): DefaultSettingsRecord => ({
+  revision,
+  settings: withOptions(settings, optionsForOlderApp(settings.operator.options)),
+});
+
+/** What such an app wrote, with the options of `saved` that it was not shown. */
+export function withOptionsNotShown(written: VoiceSettings, saved: VoiceSettings): VoiceSettings {
+  const { options } = saved.operator;
+  const known = new Set(
+    [...optionsForOlderApp(options), ...written.operator.options].map(({ id }) => id),
+  );
+  return withOptions(written, [
+    ...written.operator.options,
+    ...options.filter(({ id }) => !known.has(id)),
+  ]);
 }
 
 /**

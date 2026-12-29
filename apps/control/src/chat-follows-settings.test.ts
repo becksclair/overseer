@@ -1,6 +1,10 @@
 /** Typed chat runs on the model that the owner has picked for it in Settings, beside the Brain's. */
 import { afterEach, describe, expect, test } from "bun:test";
-import { FIREWORKS_BRAIN_MODEL, FIREWORKS_GLM_MODEL } from "@overseer/operator-contract";
+import {
+  FIREWORKS_BRAIN_MODEL,
+  FIREWORKS_GLM_MODEL,
+  type OperatorModelSelection,
+} from "@overseer/operator-contract";
 import {
   type OperatorSettings,
   type SettingsCapabilities,
@@ -19,7 +23,11 @@ import {
 } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { MAC, session } from "./chat-lane-fixture.ts";
-import { chatModelFromEnvironment, DEFAULT_BRAIN_MODEL } from "./operator-drivers.ts";
+import {
+  chatModelFromEnvironment,
+  DEFAULT_BRAIN_MODEL,
+  type OfferedModel,
+} from "./operator-drivers.ts";
 import {
   SESSION_PLAN_READ_TOOL_NAME,
   SESSION_PLAN_UPDATE_TOOL_NAME,
@@ -50,7 +58,7 @@ async function save(
   { runtime }: Runtime,
   change: (operator: OperatorSettings) => OperatorSettings,
 ): Promise<void> {
-  const url = `http://127.0.0.1:${runtime.port}/v1/settings/defaults`;
+  const url = `http://127.0.0.1:${runtime.port}/v1/settings/defaults?chatChoices=1`;
   const { revision, settings } = (await (await fetch(url)).json()) as {
     revision: number;
     settings: VoiceSettings;
@@ -234,6 +242,30 @@ describe("a pick while an answer is being written", () => {
   });
 });
 
+/** A chat that begins with this model, whose account is missing. */
+async function withoutAccount(chat: OperatorModelSelection, offers?: () => OfferedModel[]) {
+  const parts = await daemonParts(() => ({ kind: "admin" }), undefined, [], chat, offers);
+  const ledger = parts.openLedger("brain");
+  const { runtime } = await parts.start(ledger);
+  onCleanup(async () => {
+    await runtime.close();
+    ledger.close();
+  });
+  const socket = await connect(runtime.port!, MAC, { type: "start", owner: "desktop" });
+  onCleanup(() => socket.close());
+  return {
+    now: async () => (await offered({ runtime })).chat?.now,
+    brainNow: async () => (await offered({ runtime })).brain_use?.now,
+    save: (change: (operator: OperatorSettings) => OperatorSettings) => save({ runtime }, change),
+    async say(words: string) {
+      const before = outcomes(ledger, MAC).length;
+      socket.send(task(MAC, socket.epoch, crypto.randomUUID(), words));
+      await until(() => outcomes(ledger, MAC).length > before);
+      expect(outcomes(ledger, MAC).at(-1)).toMatchObject({ type: "TaskCompleted" });
+    },
+  };
+}
+
 describe("Settings", () => {
   test("offers the chat's own choice only where it has a lane, and only to an app that asks", async () => {
     const at = await session({ onError });
@@ -254,37 +286,45 @@ describe("Settings", () => {
     expect(await offered(at.work)).not.toHaveProperty("chat");
   });
 
+  const claude = chatModelFromEnvironment({});
+  const TERRA = { model: DEFAULT_BRAIN_MODEL, model_label: "GPT-6.1 Terra" };
+
   test("says when another model answered in the usual one's place", async () => {
-    const claude = chatModelFromEnvironment({});
-    const { openLedger, start } = await daemonParts(
-      () => ({ kind: "admin" }),
-      undefined,
-      [],
-      claude,
-    );
-    const ledger = openLedger("brain");
-    const { runtime } = await start(ledger);
-    onCleanup(async () => {
-      await runtime.close();
-      ledger.close();
-    });
-    const socket = await connect(runtime.port!, MAC, { type: "start", owner: "desktop" });
-    onCleanup(() => socket.close());
-    expect((await offered({ runtime })).chat?.now).toEqual({
-      model: claude.model,
-      model_label: "Claude Sonnet 5.6",
-    });
+    const at = await withoutAccount(claude);
+    expect(await at.now()).toEqual({ model: claude.model, model_label: "Claude Sonnet 5.6" });
 
     // There is no Anthropic key here, so the session's usual model answers.
-    socket.send(task(MAC, socket.epoch, "hello", "Hello"));
-    await until(() => outcomes(ledger, MAC).length);
-    expect(outcomes(ledger, MAC)).toMatchObject([{ type: "TaskCompleted" }]);
-    const { chat, brain_use } = await offered({ runtime });
-    expect(chat?.now).toEqual({
-      model: DEFAULT_BRAIN_MODEL,
-      model_label: "GPT-6.1 Terra",
+    await at.say("Hello");
+    expect(await at.now()).toEqual({
+      ...TERRA,
       instead_of: { model_label: "Claude Sonnet 5.6", because: "unavailable" },
     });
-    expect(brain_use?.now).toEqual({ model: DEFAULT_BRAIN_MODEL, model_label: "GPT-6.1 Terra" });
+    expect(await at.brainNow()).toEqual(TERRA);
+  });
+
+  test("names what answers for a model that the chat keeps without its account", async () => {
+    const sol = { provider: "openai-codex", model: "gpt-6.2-sol" };
+    const at = await withoutAccount(claude, () => [
+      { provider: claude.instanceId, model: claude.model, isConnected: false },
+      sol,
+    ]);
+    const now = {
+      ...TERRA,
+      instead_of: { model_label: "Claude Sonnet 5.6", because: "not_connected" as const },
+    };
+    expect(await at.now()).toEqual(now);
+    await at.say("Hello");
+    expect(await at.now()).toEqual(now);
+
+    await at.save((operator) => withChatChoice(operator, sol.model, undefined));
+    expect(await at.now()).toEqual({ model: sol.model, model_label: "GPT-6.2 Sol" });
+  });
+
+  test("names nothing where no model steps in for the one without an account", async () => {
+    const [instanceId, model] = ["openai-codex", "gpt-6.3-astra"];
+    const at = await withoutAccount({ instanceId, model, options: [] }, () => [
+      { provider: instanceId, model, isConnected: false },
+    ]);
+    expect(await at.now()).toBeUndefined();
   });
 });

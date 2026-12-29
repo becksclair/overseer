@@ -378,6 +378,10 @@ import {
   type VoiceCallEndedControlMessage,
   type WorkGraphChangedControlMessage,
   type WorkGraphSnapshot,
+  type DefaultSettingsRecord,
+  defaultsForOlderApp,
+  selectableVoiceSettingsSchema,
+  withOptionsNotShown,
 } from "@overseer/protocol";
 import {
   createSessionPlanToolBinding,
@@ -964,7 +968,11 @@ export type ControlServiceOptions = {
   reportDefaultModel?: () => Promise<OperatorModelChoice>;
   threadModel?: (sessionId: string, choice?: OperatorModelChoice) => Promise<SessionModel>;
   /** Has the owner's threads in this session take over the models that Settings has now, if they can. */
-  followSettings?: (sessionId: string, lanes: readonly OperatorLane[]) => void;
+  followSettings?: (
+    sessionId: string,
+    lanes: readonly OperatorLane[],
+    isFromCall?: boolean,
+  ) => void;
   /** Live operator model catalog for the settings capabilities response. */
   operatorCatalog?: (search?: string) => Promise<SettingsCapabilities["operator"]["providers"]>;
   /** Brain models new chats can run, with the daemon's configured one first. */
@@ -2395,12 +2403,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
 
   /** Before what the owner asks for begins there, so that it runs on the model that they have picked. */
-  function followSettings(sessionId: string, lanes: readonly OperatorLane[] = LANES): void {
+  function followSettings(
+    sessionId: string,
+    lanes: readonly OperatorLane[] = LANES,
+    isFromCall?: boolean,
+  ): void {
     if (!options.followSettings) return;
     const before = lanes.map(
       (lane) => [lane, ledger.operatorGeneration(sessionId, lane)?.threadGeneration] as const,
     );
-    options.followSettings(sessionId, lanes);
+    options.followSettings(sessionId, lanes, isFromCall);
     const moved = before.filter(([lane, from]) => goOnFrom(sessionId, from, lane));
     if (moved.length) notifySettingsChanged([sessionId]);
   }
@@ -5166,22 +5178,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
         }
       }
+      const readsAllDefaults = url.searchParams.get("chatChoices") === "1";
+      const defaultsFor = (record: DefaultSettingsRecord) =>
+        readsAllDefaults ? record : defaultsForOlderApp(record);
       if (url.pathname === "/v1/settings/defaults" && request.method === "GET")
-        return json(ledger.defaultSettings());
+        return json(defaultsFor(ledger.defaultSettings()));
       if (url.pathname === "/v1/settings/defaults" && request.method === "PATCH") {
         try {
           const body = (await request.json()) as Record<string, unknown>;
           if (!Number.isInteger(body.expectedRevision) || !body.settings)
             throw new Error("Expected revision and complete settings are required");
+          const written = selectableVoiceSettingsSchema.parse(body.settings);
           const updated = ledger.updateDefaultSettings(
             Number(body.expectedRevision),
-            body.settings,
+            readsAllDefaults
+              ? written
+              : withOptionsNotShown(written, ledger.defaultSettings().settings),
           );
           notifySettingsChanged();
           // An app that is open sees at once what the model can do.
           for (const { sessionId, isVisit } of clients.values())
             if (sessionId && !isVisit) followSettings(sessionId);
-          return json(updated);
+          return json(defaultsFor(updated));
         } catch (error) {
           if (busy(error)) return ledgerBusy();
           const code = errorCode(error);
@@ -5189,7 +5207,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             code,
             safeMessage(error),
             code === "revision_conflict" ? 409 : 400,
-            code === "revision_conflict" ? ledger.defaultSettings() : undefined,
+            code === "revision_conflict" ? defaultsFor(ledger.defaultSettings()) : undefined,
           );
         }
       }

@@ -3665,7 +3665,10 @@ export class BrainSubagentCoordinator {
           } else if (event.kind === "failed") {
             settled = true;
             const msg = sanitizeText(
-              spokenFailureReason(event, { timeZone: this.#options.timeZone?.() }),
+              spokenFailureReason(event, {
+                timeZone: this.#options.timeZone?.(),
+                of: "worker",
+              }),
             );
             end("failed", { lastError: msg });
             this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "failed", {

@@ -5,6 +5,7 @@ import {
   brainSelection,
   chatSelection,
   fillSelect,
+  chatInUseText,
   inUseText,
   type BrainSelection,
   type ChatSelection,
@@ -163,11 +164,10 @@ export function bindVoiceDefaults(options: {
     chatModel.addEventListener("change", onChatPick);
   };
   const showNow = ({ brain_use, chat }: SettingsCapabilities) => {
-    for (const [element, use] of [
-      [elements.brainNow, brain_use],
-      [elements.chatNow, chat],
+    for (const [element, text] of [
+      [elements.brainNow, inUseText(brain_use?.now)],
+      [elements.chatNow, chat ? chatInUseText(chat) : ""],
     ] as const) {
-      const text = inUseText(use?.now);
       if (element.textContent !== text) element.textContent = text;
       element.hidden = !text;
     }
