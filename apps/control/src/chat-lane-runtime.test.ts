@@ -146,6 +146,9 @@ describe("helpers", () => {
       ]),
     );
 
+    const isAtRest = () => work.runtime.isThreadAtRest(`${MAC}/1`);
+    expect(isAtRest()).toBe(false);
+
     const cat = helpers().find(({ name }) => name === "Cat")!.id;
     const asked = await typed("How is it going?", "Well.", [
       ["list_agents"],
@@ -159,6 +162,7 @@ describe("helpers", () => {
 
     release();
     await until(() => helpers().every(({ status }) => status === "completed"));
+    await until(isAtRest, "nothing to be left");
     // Each thread learns of both once. Only writing turns can repeat an open report.
     for (const ask of [typed, onCall])
       for (const words of ["Is it done?", "Really?"]) {

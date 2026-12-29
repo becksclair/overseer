@@ -505,6 +505,8 @@ export function brainFromEnvironment(
   hasMemory: (voiceSessionId?: string) => boolean = () => false,
   /** Where a thread finds the words that a summary in it covers. */
   describeCovered?: BrainOperatorOptions["describeCovered"],
+  /** Whether a chat can be condensed while the owner is away. */
+  isAtRest?: BrainOperatorOptions["isAtRest"],
 ): BrainDriver {
   const fireworksKeyFile = fireworksKeyFromEnvironment(environment, allowFireworksPluginRoute);
   const anthropicKeyFile = anthropicBrainKeyFromEnvironment(environment);
@@ -524,6 +526,7 @@ export function brainFromEnvironment(
     ...(describeSaves && { describeSaves }),
     ...(foregroundPointerIndex && { foregroundPointerIndex }),
     ...(describeCovered && { describeCovered }),
+    ...(isAtRest && { isAtRest }),
     ...(sessionPersona && {
       foregroundSystemPrompt: (threadId, { trustTier, personaId, externalPhone }) => {
         const sessionId = parseThreadId(threadId).voiceSessionId;

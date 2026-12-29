@@ -237,6 +237,7 @@ import {
   HeldByApproval,
   HeldByWork,
   HIDDEN_QUESTION,
+  isUnconfirmedJob,
   OPENAI_LIVE_MODEL,
   type LiveGatewayOptions,
   phoneHandoffDialogue,
@@ -15676,6 +15677,31 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
   }
 
+  /**
+   * Whether nothing that a chat's thread knows of is still under way or waits for the owner, apart
+   * from the request that it answers now, and no call is up. A summary can take the place of what was
+   * said there then. A coding job does not say when it is over, so it holds nothing up.
+   */
+  const isThreadAtRest = (threadId: string): boolean => {
+    if (callSessions().some(isOnCall)) return false;
+    const { voiceSessionId: sessionId } = parseThreadId(threadId);
+    const answering = lineOf.chat.slot.task;
+    return (
+      workFor(sessionId)?.every(
+        (work) =>
+          work.askedOn !== undefined ||
+          work.state === "ended" ||
+          work.state === "cancelled" ||
+          isUnconfirmedJob(work) ||
+          (work.job !== undefined &&
+            answering?.sessionId === sessionId &&
+            work.job.id === answering.taskId &&
+            work.state !== "waits_for_answer" &&
+            work.state !== "waits_for_approval"),
+      ) === true
+    );
+  };
+
   /** What a call in this session may say of a job now. Without it, the job can still be stopped. */
   const jobName = (
     sessionId: string,
@@ -20530,6 +20556,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     handleOpenAiMemoryRecall,
     handleOpenAiContextCompacted,
     canPeekContext,
+    isThreadAtRest,
     /**
      * Direct live/bridge phone-call control invocation. The OpenAI Live model has no native tool
      * channel in this gateway, so Wave 3's bridge (and the voice self-test harness) can call this

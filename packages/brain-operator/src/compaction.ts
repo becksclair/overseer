@@ -20,6 +20,17 @@ export type CompactionConfig = Partial<CompactionThresholds> & {
   summarize?: (input: CompactionSummarizeInput) => Promise<string>;
   /** For all the requests of one summary together, because a turn may be waiting for it. */
   limitMs?: number;
+  whileAway?: Partial<AwayTimes>;
+};
+
+/** When a chat that the owner has left is condensed. */
+export type AwayTimes = {
+  /** How long after the last request a summary is written. The provider's cache still has it all. */
+  prepareAfterMs: number;
+  /** How long after the last message the summary takes the place of what it covers. */
+  applyAfterMs: number;
+  /** A summary that saves less is not worth what is lost of the words. */
+  minFreedTokens: number;
 };
 
 export type CompactionCut<T = unknown> = {
@@ -48,6 +59,13 @@ export const DEFAULT_COMPACTION_CONFIG: Readonly<CompactionThresholds> = {
   backgroundTriggerTokens: 360_000,
   compactAtTokens: 400_000,
   keepRecentTokens: 40_000,
+};
+
+/** Claude keeps what it has cached for five minutes. */
+export const DEFAULT_AWAY_TIMES: Readonly<AwayTimes> = {
+  prepareAfterMs: 4 * 60_000,
+  applyAfterMs: 60 * 60_000,
+  minFreedTokens: 50_000,
 };
 
 export const COMPACTION_SUMMARY_PREFIX = "[Compacted conversation summary]\n";

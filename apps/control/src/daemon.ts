@@ -842,6 +842,7 @@ async function startDaemon(
   const helperRepl = new NodeReplWorkerPool();
   nodeRepl = nodeRepls;
   let allowPointerIndex: ((sessionId: string) => boolean) | undefined;
+  let isThreadAtRest: ((threadId: string) => boolean) | undefined;
   const savedOperatorOptions = () => ledger.defaultSettings().settings.operator.options;
   const ownerClock = new OwnerClock();
   const brain = brainFromEnvironment(
@@ -885,6 +886,7 @@ async function startDaemon(
         clockIn(ownerClock.timeZone),
         (id) => allowPointerIndex?.(id) === true,
       ),
+    (threadId) => isThreadAtRest?.(threadId) === true,
   );
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
@@ -2035,6 +2037,7 @@ async function startDaemon(
   });
   voice = runtime;
   allowPointerIndex = runtime.canPeekContext;
+  isThreadAtRest = runtime.isThreadAtRest;
   const connectorEventDispatcher = new ConnectorEventDispatcher({
     store: ledger.connectorEvents,
     pool: pluginMcpPool,
