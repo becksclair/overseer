@@ -704,7 +704,7 @@ export function brainObjectiveRunner(options: Options): ObjectiveRunner {
         orderOnly: run.orderOnly,
         ...(shopping && { previousOrders: options.purchases?.orders(objective.id) }),
       },
-      sources: joinSources([objectiveSources(objective), ...read]),
+      sources: joinSources([objectiveSources(objective), run.agreementSources ?? [], ...read]),
       rules: () => options.rules(objective),
     });
     // The Brain can exhaust its turns without another invocation reaching the tool counter.

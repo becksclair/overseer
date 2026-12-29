@@ -1919,7 +1919,14 @@ export function dialogueThrough(database: Database, turn: TurnRef) {
         : (event.taskId ?? event.eventId);
     const sources =
       role === "assistant" ? lentSources(eventSources(database, sessionId, [event])) : [];
-    return [{ turn: { sessionId, id }, sources, line: { role, text, at } }];
+    const outside = areNamed(sources) ? sources.map((label) => label.kind) : ["outside"];
+    return [
+      {
+        turn: { sessionId, id },
+        sources,
+        line: { role, text, at, ...(outside.length && { sources: outside }) },
+      },
+    ];
   });
 }
 

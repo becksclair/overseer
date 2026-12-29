@@ -72,6 +72,33 @@ test("withdrawal before dispatch wins even after reading the chat", async () => 
   expect(w.plugin.drafts()[0]?.sentAt).toBeUndefined();
 });
 
+test("forgetting an unrelated turn leaves a pending send verifiable without its words", async () => {
+  const w = await ready({ fault: "no_answer" });
+  const chat = w.open();
+  const sessionId = w.current().origin!.sessionId;
+  const id = exchange(w.ledger, sessionId, "Wind on the coast?", "Yes.");
+  w.ledger.objectives.readDialogue(w.id, [{ sessionId, id }]);
+  await chat("ana");
+  const text = "Meet near the coast?";
+  expect(await chat("ana", text)).toMatchObject({ data: { state: "unknown" } });
+  excludeTask(w.ledger, sessionId, id);
+  expect(w.messages.history(w.id)).toMatchObject([{ state: "checking", text: "" }]);
+  w.add("ana", text, "connector");
+  const restart = w.reconnect();
+  try {
+    expect(await restart.messages.reconcile(w.id, new AbortController().signal)).toMatchObject({
+      state: "sent",
+      text: "",
+    });
+    const again = w.open(restart.messages);
+    await again("ana");
+    expect(await again("ana", text)).toMatchObject({ data: { alreadyAttempted: true } });
+    expect(w.plugin.drafts()).toHaveLength(1);
+  } finally {
+    restart.close();
+  }
+});
+
 test("unknown delivery stays claimed across a restart and an actual receipt resolves it", async () => {
   const w = await ready({ fault: "no_answer" });
   const chat = w.open();

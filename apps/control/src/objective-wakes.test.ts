@@ -10,8 +10,10 @@ import {
   everythingBehind,
   MAX_TURNS_NAMED,
   PART_NOT_SHOWN,
+  seenByOthers,
   type ObjectiveAuthor,
 } from "./objective-changes.ts";
+import { ThreadObjectives } from "./objective-access.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 import {
   ObjectiveWakes,
@@ -1601,6 +1603,8 @@ async function waitingAtBank(repeating = false) {
     next: { kind: "wake", at: iso(1) },
     ...(repeating && { every: { minutes: 10 } }),
   });
+  // The earlier reply was made in this fixture, with no external sources.
+  recordSources(w.ledger.database, "today", w.read(id).origin!.id, []);
   startSession(w.ledger, "other");
   const turn = {
     sessionId: "other",
@@ -1648,6 +1652,116 @@ async function waitingAtBank(repeating = false) {
   return { w, id, messages, run, payment, ask };
 }
 
+function inChat(w: ReturnType<typeof world>) {
+  const thread = new ThreadObjectives(
+    { database: w.ledger.database, objectives: w.store, contextPointers: w.ledger.contextPointers },
+    { sessionId: "today", lane: "work" },
+  );
+  thread.list({ isOpen: true });
+  return thread;
+}
+
+test.each([true, false])(
+  "losing a line of context preserves Ana’s wait and hides outgoing words (labelled %s)",
+  async (labelled) => {
+    const w = world();
+    const other = w.asked("How windy is it at the coast?");
+    const id = await w.create({ next: { kind: "wake", at: iso(1) } });
+    const approval = w.asked("Message Ana for dinner.");
+    if (labelled) {
+      recordSources(w.ledger.database, "today", other.turn.id, [{ kind: "mail" }]);
+      recordSources(w.ledger.database, "today", w.read(id).origin!.id, []);
+    }
+    const granted = inChat(w).change("allowGrant", { turn: approval.turn, sources: [] }, id, {
+      expectedRevision: w.read(id).revision,
+      grant: {
+        what: "Dinner",
+        actions: ["message"],
+        contacts: [{ name: "Ana", destination: { kind: "whatsapp", chatId: "ana" } }],
+      },
+    });
+    expect(granted.ok).toBe(true);
+    expect(w.read(id).limits[0]?.from).toContainEqual(everythingBehind(id));
+    await w.at(1);
+    const run = w.runs[0]!;
+    if (labelled) {
+      expect(run.agreementSources).toContainEqual({ kind: "mail" });
+      expect(run.agreementDialogue).toContainEqual(
+        expect.objectContaining({ role: "assistant", sources: ["mail"] }),
+      );
+    }
+    w.ledger.database
+      .query(
+        "INSERT INTO objective_messages VALUES ('a1','p1','r1',?,1,'ana','Ana','Windy on the coast. Thursday?',NULL,NULL,'sent')",
+      )
+      .run(id);
+    await run.finish({
+      ...saw("Asked Ana"),
+      decision: {
+        revision: w.read(id).revision,
+        progress: {
+          evidence: [{ id: "sent", text: "Invitation about wind", sources: [] }],
+          steps: [
+            { op: "add", text: "Asked Ana about Thursday", status: "done", evidence: ["sent"] },
+          ],
+          latest: { text: "Message sent", evidence: ["sent"] },
+          next: { kind: "waiting", for: "person", text: "Ana to confirm", at: iso(30) },
+        },
+      },
+    });
+    expect(w.errors).toEqual([]);
+    const own = seenByOthers(w.read(id), { withPlan: true });
+    expect(own.steps[0]?.text).toBe("Asked Ana about Thursday");
+    expect(own.evidence[0]?.text).toBe("Invitation about wind");
+    if (!labelled) expect(seenByOthers(w.read(id)).steps[0]?.text).toBe(PART_NOT_SHOWN);
+    excludeTask(w.ledger, "today", other.turn.id);
+    expect(w.read(id)).toMatchObject({
+      state: "waiting",
+      nextWakeAt: iso(30),
+      waitingFor: { kind: "person", text: PART_NOT_SHOWN },
+      steps: [{ text: PART_NOT_SHOWN, status: "done" }],
+      evidence: [],
+    });
+    expect(w.store.grants.current(id)).toBeDefined();
+    expect(w.ledger.database.query("SELECT body,state FROM objective_messages").get()).toEqual({
+      body: "",
+      state: "sent",
+    });
+    await w.restart(30);
+    expect(w.runs).toHaveLength(2);
+    expect(JSON.stringify(w.runs[1]?.agreementDialogue)).not.toContain("windy");
+    await w.runs[1]!.finish(saw("Awaiting a reply"));
+    excludeTask(w.ledger, "today", approval.turn.id);
+    expect(w.read(id).isUnconfirmed).toBe(true);
+    expect(w.store.grants.current(id)).toBeUndefined();
+  },
+);
+
+test("forgetting context interrupts its reader even before the first run saves anything", async () => {
+  const w = world();
+  const earlier = w.asked("Wind on the coast?");
+  const id = await w.create({ next: { kind: "wake", at: iso(1) }, every: { minutes: 10 } });
+  const turn = w.asked("Yes, message Ana.").turn;
+  expect(
+    inChat(w).change("allowGrant", { turn, sources: [] }, id, {
+      expectedRevision: w.read(id).revision,
+      grant: {
+        what: "Dinner",
+        actions: ["message"],
+        contacts: [{ name: "Ana", destination: { kind: "whatsapp", chatId: "ana" } }],
+      },
+    }).ok,
+  ).toBe(true);
+  await w.at(1);
+  const run = w.runs[0]!;
+  excludeTask(w.ledger, "today", earlier.turn.id);
+  await settle();
+  expect(run.signal.aborted).toBe(true);
+  await run.finish(saw("Wind on the coast"));
+  expect(JSON.stringify(w.read(id))).not.toContain("Wind on the coast");
+  expect(w.store.grants.current(id)).toBeDefined();
+});
+
 test("forgetting context after buying hides the step, preserves the agreement and cannot pay twice", async () => {
   const w = world();
   const unrelated = w.asked("How windy is it at the coast?");
@@ -1656,22 +1770,18 @@ test("forgetting context after buying hides the step, preserves the agreement an
   recordSources(w.ledger.database, "today", earlier, []);
   const agreed = w.asked("Public, please. Buy a pair for up to 90.");
   expect(
-    w.store.allowPurchase(
-      id,
-      {
-        expectedRevision: w.read(id).revision,
-        terms: {
-          what: "Shoes",
-          quantity: 1,
-          maxTotal: 90,
-          currency: "EUR",
-          sellers: ["Vale"],
-          expires: iso(60),
-          condition: "Public, please.",
-        },
+    inChat(w).change("allowPurchase", { turn: agreed.turn, sources: [] }, id, {
+      expectedRevision: w.read(id).revision,
+      terms: {
+        what: "Shoes",
+        quantity: 1,
+        maxTotal: 90,
+        currency: "EUR",
+        sellers: ["Vale"],
+        expires: iso(60),
+        condition: "Public, please.",
       },
-      agreed,
-    ).ok,
+    }).ok,
   ).toBe(true);
   w.asked("Anything interesting in the news?");
   await w.at(1);

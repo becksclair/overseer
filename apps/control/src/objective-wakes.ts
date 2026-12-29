@@ -16,6 +16,7 @@ import {
 } from "./objective-authority.ts";
 import {
   authorTurns,
+  dialogueBehind,
   everythingBehind,
   isHeld,
   objectiveSources,
@@ -67,6 +68,7 @@ export type PreparedObjectiveRun = {
   objective: Objective;
   origin: ObjectiveOrigin | null;
   lastReply?: string;
+  agreementSources?: Sources;
   agreementDialogue?: NonNullable<ReturnType<typeof dialogueThrough>>[number]["line"][];
   agreementChange?: ReturnType<ObjectiveStore["agreementChange"]>;
   claimedAt: string;
@@ -163,7 +165,7 @@ function authorOf(
     ]),
     read: [
       ...(reply ? [reply.turn] : []),
-      ...dialogue.map((row) => row.turn),
+      ...(dialogue.length ? [dialogueBehind(own)] : []),
       // Each check would add one that nobody can take back.
       ...read.filter(({ sessionId, id }) => sessionId !== own || id !== claim.runId),
       ...seen.flatMap((objective) =>
@@ -928,7 +930,14 @@ export class ObjectiveWakes {
     const origin = this.#store.origin(objective);
     run.reply = this.#store.lastReply(id);
     const agreement = objective.limits.findLast((limit) => limit.purchase || limit.grant)?.from[0];
-    if (agreement && !orderOnly) run.dialogue = dialogueThrough(this.#database, agreement);
+    if (agreement && !orderOnly) {
+      run.dialogue = dialogueThrough(this.#database, agreement);
+      if (run.dialogue)
+        this.#store.readDialogue(
+          id,
+          run.dialogue.map((row) => row.turn),
+        );
+    }
     const tools = chooseObjectiveTools(
       this.#runner
         .offers(objective, signal, origin, (current) => run.seen.push(current))
@@ -961,6 +970,11 @@ export class ObjectiveWakes {
       lastReply: run.reply?.text,
       agreementChange: this.#store.agreementChange(objective),
       agreementDialogue: run.dialogue?.map((row) => row.line),
+      agreementSources: joinSources(
+        run.dialogue?.map(({ sources }) =>
+          typeof sources === "string" ? [{ kind: "outside" as const }] : sources,
+        ) ?? [],
+      ),
       claimedAt: run.claim.claimedAt,
       refusal: (proposal, drawnOn) => {
         const result = this.#store.decide(id, proposal, by(drawnOn), "check");

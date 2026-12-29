@@ -55,6 +55,7 @@ import {
   MainConversation,
   tableExists,
 } from "./main-conversation.ts";
+import { fingerprint } from "./portable-mcp-target.ts";
 import { recordedSources } from "./source-labels.ts";
 import { upcomingSlots } from "./reminders.ts";
 import {
@@ -65,6 +66,8 @@ import {
   applyStepOps,
   askToGoOn,
   authorTurns,
+  DIALOGUE,
+  dialogueBehind,
   everythingBehind,
   failedText,
   InvalidObjectiveChange,
@@ -257,15 +260,34 @@ export class ObjectiveStore {
       objective_id TEXT PRIMARY KEY REFERENCES objectives(objective_id) ON DELETE CASCADE,
       revision INTEGER NOT NULL
     ) STRICT`);
+    database.exec(`CREATE TABLE IF NOT EXISTS objective_context_turns (
+      session_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+      objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
+      PRIMARY KEY (session_id, turn_id, objective_id)
+    ) STRICT, WITHOUT ROWID`);
     database.exec(`CREATE TABLE IF NOT EXISTS objective_messages (
       attempt TEXT PRIMARY KEY, proposal TEXT NOT NULL UNIQUE, request TEXT NOT NULL, objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
       started_ms INTEGER NOT NULL, chat_id TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, after_id TEXT,
       payment TEXT, state TEXT NOT NULL CHECK(state IN ('checking','sent','failed'))
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS objective_redacted_messages (
+      attempt TEXT PRIMARY KEY REFERENCES objective_messages(attempt) ON DELETE CASCADE,
+      digest TEXT NOT NULL
+    ) STRICT;
     CREATE INDEX IF NOT EXISTS messages_by_contact ON objective_messages(chat_id);
     CREATE INDEX IF NOT EXISTS requests_by_goal ON objective_messages(objective_id,request)`);
     this.grants = new ObjectiveGrants(database, this, () => now().getTime());
     this.purchases = new ObjectivePurchases(database, this, () => now().getTime());
+  }
+
+  /** Register context before exposing it, including to a run interrupted before its first save. */
+  readDialogue(id: string, turns: readonly TurnRef[]) {
+    inOneTransaction(this.#database, () => {
+      const link = this.#database.query(
+        "INSERT OR IGNORE INTO objective_context_turns VALUES (?,?,?)",
+      );
+      for (const turn of turns) link.run(turn.sessionId, turn.id, id);
+    });
   }
 
   /** Only a change by the owner supersedes instructions. Evidence and reports have their own revisions. */
@@ -1375,7 +1397,25 @@ export function forgetInObjectives(database: Database, sessionId: string, turnId
     .all(sessionId)
     .filter((turn) => !availableSource(database, turn));
   const why = turnId ? "kept-out" : "cleared";
-  for (const [id, turns] of lostWith(database, gone)) forget(database, id, turns, why);
+  const contextLost = new Set<string>();
+  // A context link never implicates the '*' behind the agreement itself.
+  const context = database
+    .query<TurnRow, [string]>(`
+    SELECT session_id AS sessionId, turn_id AS id, objective_id AS objectiveId
+    FROM objective_context_turns WHERE session_id=?
+  `)
+    .all(sessionId);
+  const unlink = database.query(
+    "DELETE FROM objective_context_turns WHERE session_id=? AND turn_id=?",
+  );
+  for (const turn of context) {
+    if (availableSource(database, turn)) continue;
+    unlink.run(sessionId, turn.id);
+    contextLost.add(turn.objectiveId);
+  }
+  for (const objectiveId of contextLost) gone.push({ objectiveId, ...dialogueBehind(objectiveId) });
+  const lost = lostWith(database, gone);
+  for (const [id, turns] of lost) forget(database, id, turns, why);
 }
 
 type TurnRow = TurnRef & { objectiveId: string };
@@ -1390,9 +1430,15 @@ function lostWith(database: Database, gone: readonly TurnRow[]): Map<string, Tur
   const open = [...gone];
   for (const { objectiveId, sessionId, id } of open) {
     const known = lost.get(objectiveId);
-    if (known) known.push({ sessionId, id });
-    else {
-      lost.set(objectiveId, [everythingBehind(objectiveId), { sessionId, id }]);
+    if (known) {
+      if (id !== DIALOGUE && known.every((t) => t.id === DIALOGUE))
+        known.push(everythingBehind(objectiveId));
+      known.push({ sessionId, id });
+    } else {
+      lost.set(
+        objectiveId,
+        id === DIALOGUE ? [{ sessionId, id }] : [everythingBehind(objectiveId), { sessionId, id }],
+      );
       // Nothing says which part of it the others have. What it worked out in its own leg says itself
       // what it rests on.
       open.push(...learnedFrom.all(objectiveId));
@@ -1407,8 +1453,35 @@ function forget(database: Database, id: string, turns: readonly TurnRef[], why: 
   const objective = readObjective(database, id)!;
   const canStillBeRead = (turn: TurnRef) => availableSource(database, turn);
   const isGone = (turn: TurnRef) => gone.has(turnKey(turn));
-  const cleaned = withoutTurns(objective, isGone, now, canStillBeRead);
+  const contextLost = turns.some((t) => t.id === DIALOGUE);
+  const cleaned = withoutTurns(
+    objective,
+    isGone,
+    now,
+    canStillBeRead,
+    turns.every((t) => t.id === DIALOGUE),
+  );
+  if (contextLost) {
+    // Match a quoted reply or an uncertain send without retaining the original words.
+    const remember = database.query(
+      "INSERT OR IGNORE INTO objective_redacted_messages VALUES (?,?)",
+    );
+    for (const { attempt, body } of database
+      .query<{ attempt: string; body: string }, [string]>(
+        "SELECT attempt,body FROM objective_messages WHERE objective_id=? AND body<>''",
+      )
+      .all(id))
+      remember.run(attempt, fingerprint(body));
+    database
+      .query("UPDATE objective_messages SET body='',recipient='' WHERE objective_id=?")
+      .run(id);
+  }
   if (cleaned.isUnconfirmed && !objective.isUnconfirmed) {
+    database
+      .query(
+        "DELETE FROM objective_redacted_messages WHERE attempt IN (SELECT attempt FROM objective_messages WHERE objective_id=?)",
+      )
+      .run(id);
     // Outgoing words may contain any part of the withdrawn plan. Keep the claim for deduplication.
     database
       .query(

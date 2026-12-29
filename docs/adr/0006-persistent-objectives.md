@@ -74,7 +74,7 @@ The owner sees all of an objective in the app. Every other reader gets the same 
 - Nothing says which part of an objective a reader used. So if a thread has read one objective and then starts another, forgetting a message behind the first also makes the second ask whether it should go on. That forgets a little too much rather than too little.
 - What Kate has said to the owner stays, as with everything else that is taken back.
 
-**The turns behind a text stay few.** A run reports only turns whose words it was given, and never its own check. A text names at most 100. One with more names the objective's own list in the ledger instead, which has every turn that was ever behind the objective. Such a text goes as soon as any of them is forgotten.
+**The turns behind a text stay few.** A run reports only turns whose words it was given, and never its own check. A text names at most 100 individual turns. One with more names the objective’s own list in the ledger instead. The visible conversation around a confirmation has its own list. Losing a line from that context removes text derived from it, including outgoing words, without cancelling the agreement, the wait or the next look. A fingerprint still identifies a quoted reply or an uncertain send. Losing a turn that the owner’s approval rests on still withdraws permission.
 
 ### Waking
 

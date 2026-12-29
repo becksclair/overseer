@@ -1,4 +1,5 @@
 import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS } from "@overseer/protocol";
+import { fingerprint } from "./portable-mcp-target.ts";
 import type { Ledger } from "./ledger.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import { seenByOthers } from "./objective-changes.ts";
@@ -35,11 +36,18 @@ export class ObjectiveReplies {
     const { database, objectives } = this.ledger;
     if (database.query("SELECT 1 FROM objective_receipts WHERE receipt_id=?").get(key)) return true;
     const candidates = database
-      .query<Candidate, [string, number, string, number]>(
+      .query<Candidate, [string, number, string, string, number]>(
         `SELECT DISTINCT objective_id AS id FROM objective_messages
-       WHERE chat_id=? AND state<>'failed' AND (?=0 OR body=?) AND started_ms<=?`,
+       WHERE chat_id=? AND state<>'failed' AND (?=0 OR (body<>'' AND body=?) OR attempt IN
+         (SELECT attempt FROM objective_redacted_messages WHERE digest=?)) AND started_ms<=?`,
       )
-      .all(incoming.chatId, Number(!!update.quoted), update.sentText ?? "", Date.parse(time))
+      .all(
+        incoming.chatId,
+        Number(!!update.quoted),
+        update.sentText ?? "",
+        fingerprint(update.sentText ?? ""),
+        Date.parse(time),
+      )
       .filter(({ id }) => !!objectives.grants.current(id));
     const delivery = { update, priority, wake, expires };
     if (

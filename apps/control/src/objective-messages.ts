@@ -101,7 +101,7 @@ export class ObjectiveMessages {
   history(id: string) {
     return this.ledger.database
       .query<{ recipient: string; chatId: string; text: string; state: string }, [string]>(
-        "SELECT recipient,chat_id AS chatId,body AS text,state FROM objective_messages WHERE objective_id=? AND state <> 'failed' AND body<>'' ORDER BY rowid",
+        "SELECT recipient,chat_id AS chatId,body AS text,state FROM objective_messages WHERE objective_id=? AND state <> 'failed' AND (body<>'' OR attempt IN (SELECT attempt FROM objective_redacted_messages)) ORDER BY rowid",
       )
       .all(id);
   }
@@ -146,6 +146,13 @@ export class ObjectiveMessages {
   /** An absent message is never proof of a failed send. */
   async reconcile(id: string, signal: AbortSignal, attempt = this.pending(id)) {
     if (!attempt) return;
+    const redacted =
+      !attempt.text &&
+      this.ledger.database
+        .query<{ digest: string }, [string]>(
+          "SELECT digest FROM objective_redacted_messages WHERE attempt=?",
+        )
+        .get(attempt.attempt);
     let cursor: string | undefined;
     const seen = new Set<string>();
     try {
@@ -156,7 +163,7 @@ export class ObjectiveMessages {
           if (
             row.from_me &&
             row.origin === "connector" &&
-            row.text === attempt.text &&
+            (redacted ? fingerprint(row.text) === redacted.digest : row.text === attempt.text) &&
             row.send_outcome === "accepted"
           ) {
             this.#settle(id, attempt, "sent");
@@ -178,28 +185,30 @@ export class ObjectiveMessages {
     const { database, objectives } = this.ledger;
     inOneTransaction(database, () => {
       const row = database
-        .query<{ id: string }, [string, string]>(
-          "UPDATE objective_messages SET state=? WHERE attempt=? AND state='checking' RETURNING objective_id AS id",
+        .query<{ id: string; body: string; recipient: string }, [string, string]>(
+          "UPDATE objective_messages SET state=? WHERE attempt=? AND state='checking' RETURNING objective_id AS id,body,recipient",
         )
         .get(state, attempt.attempt);
       if (!row || objectives.readable(row.id)?.isUnconfirmed) return;
       const moved = id !== row.id;
+      const recipient = row.recipient || "the contact";
+      const text = row.body || "(removed)";
       id = row.id;
       if (state === "failed" && attempt.payment)
         objectives.purchases.settle(id, attempt.payment, "failed");
       if (moved && objectives.grants.current(id)) {
         objectives.recordReceipt(id, {
           receiptId: "message-" + attempt.attempt + state,
-          text: `Message to ${attempt.recipient} (${state}): ${attempt.text}`,
+          text: `Message to ${recipient} (${state}): ${text}`,
           sources: [{ kind: "whatsapp", ref: attempt.chatId }],
         });
       } else if (!objectives.grants.current(id)) {
         const outcome =
           state === "sent"
-            ? `I stopped. This message to ${attempt.recipient} had already gone out: “${attempt.text}” That alone confirms no booking. I won’t send anything else for this goal.`
+            ? `I stopped. This message to ${recipient} had already gone out: “${text}” That alone confirms no booking. I won’t send anything else for this goal.`
             : state === "failed"
-              ? `I stopped before the message to ${attempt.recipient} went out. I won’t send it.`
-              : `I stopped while sending this to ${attempt.recipient}: “${attempt.text}” I couldn’t verify whether it went out. I won’t send it again.`;
+              ? `I stopped before the message to ${recipient} went out. I won’t send it.`
+              : `I stopped while sending this to ${recipient}: “${text}” I couldn’t verify whether it went out. I won’t send it again.`;
         objectives.recordReceipt(id, {
           receiptId: "message-" + attempt.attempt + state,
           text: outcome,
