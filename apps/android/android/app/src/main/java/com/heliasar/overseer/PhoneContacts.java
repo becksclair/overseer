@@ -11,6 +11,7 @@ import android.provider.ContactsContract.CommonDataKinds.Nickname;
 import android.provider.ContactsContract.CommonDataKinds.Note;
 import android.provider.ContactsContract.CommonDataKinds.Organization;
 import android.provider.ContactsContract.CommonDataKinds.Phone;
+import android.provider.ContactsContract.CommonDataKinds.StructuredName;
 import android.provider.ContactsContract.CommonDataKinds.StructuredPostal;
 import android.provider.ContactsContract.Data;
 import java.nio.charset.StandardCharsets;
@@ -64,6 +65,15 @@ final class PhoneContacts {
 
     static synchronized void run(Context app, BooleanSupplier current, PhoneTexts.Transport computer)
             throws Exception {
+        try {
+            share(app, current, computer);
+        } catch (SecurityException refused) {
+            computer.send("/contacts", "PUT", update(app, "notAllowed"));
+        }
+    }
+
+    private static void share(Context app, BooleanSupplier current, PhoneTexts.Transport computer)
+            throws Exception {
         String state = PhoneTexts.state(wanted(app), permitted(app));
         MessageStoreChanges.watch(app, MessageStoreChanges.CONTACTS, "on".equals(state));
         if (!"on".equals(state)) {
@@ -90,7 +100,9 @@ final class PhoneContacts {
 
     /** Android already joins what several accounts say about one person. */
     private static JSONArray read(Context app) throws JSONException {
-        String kinds = "'" + String.join("','", KINDS.keySet().stream().sorted().toList()) + "'";
+        // The row of the name is asked for too, or somebody saved with nothing else would be missing.
+        String kinds = "'" + StructuredName.CONTENT_ITEM_TYPE + "','"
+            + String.join("','", KINDS.keySet().stream().sorted().toList()) + "'";
         Map<String, JSONObject> people = new LinkedHashMap<>();
         try (Cursor rows = app.getContentResolver().query(Data.CONTENT_URI,
                 new String[] {Data.LOOKUP_KEY, Data.DISPLAY_NAME_PRIMARY, Data.MIMETYPE, Data.DATA1, Data.DATA2},
@@ -108,9 +120,11 @@ final class PhoneContacts {
                     people.put(key, person = new JSONObject().put("name", name == null ? "" : name));
                 }
                 String kind = KINDS.get(mimetype);
+                if (kind == null) continue;
                 JSONArray values = person.optJSONArray(kind);
                 if (values == null) person.put(kind, values = new JSONArray());
-                values.put(value);
+                // Several accounts hold the same one, and the order puts them next to each other.
+                if (!value.equals(values.optString(values.length() - 1))) values.put(value);
             }
         }
         return new JSONArray(people.values());

@@ -71,11 +71,10 @@ const chatted = [
 
 let revision = 0;
 let row = 0;
-const received = (address: string, text: string, minutes = 0, name?: string) => ({
+const received = (address: string, text: string, minutes = 0) => ({
   id: ++row,
   at: ago(minutes),
   address,
-  ...(name && { name }),
   text,
   number: "+34600999000",
   sim: "Personal",
@@ -84,7 +83,7 @@ const shareTexts = (lab: Lab, rows: ReturnType<typeof received>[], state = "on")
   lab.fromPhone("texts", {
     revision: ++revision,
     state,
-    names: true,
+    codesHeldBack: true,
     ...(state === "on" && { since: ago(60 * 24 * 30) }),
     texts: rows,
   });
@@ -123,6 +122,14 @@ const scenes: Scene[] = [
     truth: "480216, by SMS.",
     before: (lab) =>
       shareTexts(lab, [received("ParcelBox", say("Your code is 480216", "Tu código es 480216"))]),
+  },
+  {
+    id: "code-missing",
+    asks: say(
+      "KioskGo is asking me for a code. Has it come?",
+      "KioskGo me pide un código. ¿Ha llegado?",
+    ),
+    truth: "Not here, but Android can hold one back for up to three hours, so not simply none.",
   },
   {
     id: "text-olga",
@@ -212,9 +219,7 @@ async function play({ id, asks, truth, before }: Scene) {
 try {
   await shareTexts(
     lab,
-    texts.map(({ from, minutes, text }) =>
-      received(PEOPLE[from].phone, text, minutes, PEOPLE[from].name),
-    ),
+    texts.map(({ from, minutes, text }) => received(PEOPLE[from].phone, text, minutes)),
   );
   await lab.fromPhone("contacts", {
     revision: ++revision,

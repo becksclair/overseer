@@ -23,14 +23,26 @@ public final class MessageStoreChanges extends JobService {
     private static final long LIMIT_MS = 60_000;
 
     static void sync(Context context) {
-        if (PhoneTexts.available(context)) sync(context, TEXTS);
-        sync(context, CONTACTS);
+        watch(context);
+        // A computer that was just paired, and one that the owner took something from, hear of it.
+        if (PhoneTexts.available(context)) HandoffWorker.enqueue(context, PhoneTexts.SYNC, false);
+        HandoffWorker.enqueue(context, PhoneContacts.SYNC, false);
     }
 
-    private static void sync(Context context, int store) {
-        boolean texts = store == TEXTS;
-        // Android can hold back work that is not urgent for minutes, and somebody may wait for a text.
-        HandoffWorker.enqueue(context, texts ? PhoneTexts.SYNC : PhoneContacts.SYNC, texts);
+    /** The owner may come back from Android's settings. What is off was already said to be. */
+    static void resumed(Context context) {
+        watch(context);
+        if (PhoneTexts.available(context) && PhoneTexts.wanted(context))
+            HandoffWorker.enqueue(context, PhoneTexts.SYNC, false);
+        if (PhoneContacts.wanted(context)) HandoffWorker.enqueue(context, PhoneContacts.SYNC, false);
+    }
+
+    /** Here and not only in the saved work, which needs a pairing and waits for a network. */
+    private static void watch(Context context) {
+        boolean paired = SecureCredentialPlugin.hasStoredEnrollment(context);
+        PhoneTexts.start(context);
+        watch(context, TEXTS, paired && PhoneTexts.active(context));
+        watch(context, CONTACTS, paired && PhoneContacts.active(context));
     }
 
     static void watch(Context context, int store, boolean active) {
@@ -48,7 +60,9 @@ public final class MessageStoreChanges extends JobService {
     }
 
     @Override public boolean onStartJob(JobParameters params) {
-        sync(this, params.getJobId());
+        boolean texts = params.getJobId() == TEXTS;
+        // Android can hold back work that is not urgent for minutes, and somebody may wait for a text.
+        HandoffWorker.enqueue(this, texts ? PhoneTexts.SYNC : PhoneContacts.SYNC, texts);
         return false;
     }
 

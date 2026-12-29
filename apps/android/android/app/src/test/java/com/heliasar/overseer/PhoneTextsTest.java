@@ -1,26 +1,36 @@
 package com.heliasar.overseer;
 
 import static org.junit.Assert.*;
+
+import java.util.List;
 import org.junit.Test;
 
 public class PhoneTextsTest {
-    @Test public void aNumberMatchesHoweverItIsDialled() {
-        for (String wanted : new String[]{"+34 600 111 222", "600111222", "0034600111222", "(600) 111-222"})
-            assertTrue(wanted, PhoneTexts.matches(wanted, "+34600111222", null));
-        assertTrue(PhoneTexts.matches("07700 900123", "+447700900123", null));
-        assertTrue(PhoneTexts.matches("22556", "22556", null));
-        assertFalse("the end of a longer number", PhoneTexts.matches("22556", "+34600122556", null));
-        assertFalse(PhoneTexts.matches("600111222", "+34600111223", null));
-        assertFalse(PhoneTexts.matches("600111222", "", null));
-        assertFalse(PhoneTexts.matches("+", "+34600111222", null));
+    private static final String INES = "+34600111222";
+
+    private static boolean matches(String wanted, String address, String... numbers) {
+        return PhoneTexts.matches(wanted, List.of(numbers), address);
     }
 
-    @Test public void aNameMatchesTheSenderOrTheContact() {
-        assertTrue(PhoneTexts.matches("parcelbox", "ParcelBox", null));
-        assertTrue(PhoneTexts.matches("Inés", "+34600111222", "Ines Prado"));
-        assertTrue("both people with that name", PhoneTexts.matches("prado ines", "+34600111333", "Inés Prado / Ines"));
-        assertFalse(PhoneTexts.matches("Inés", "+34600111222", null));
-        assertFalse(PhoneTexts.matches("Inés Soto", "+34600111222", "Ines Prado"));
+    @Test public void aNumberMatchesHoweverItIsDialled() {
+        for (String wanted : new String[]{"+34 600 111 222", "600111222", "0034600111222", "(600) 111-222"})
+            assertTrue(wanted, matches(wanted, INES));
+        assertTrue(matches("07700 900123", "+447700900123"));
+        assertTrue(matches("22556", "22556"));
+        assertFalse("the end of a longer number", matches("22556", "+34600122556"));
+        assertFalse(matches("600111222", "+34600111223"));
+        assertFalse(matches("600111222", ""));
+        assertFalse(matches("+", INES));
+        assertTrue(matches("016", "016"));
+        assertFalse("another service", matches("016", "16"));
+    }
+
+    @Test public void aNameMatchesTheSenderOrTheNumbersSavedForIt() {
+        assertTrue(matches("parcelbox", "ParcelBox"));
+        assertTrue(matches("Inés", INES, "600 111 222"));
+        assertTrue("both people with that name", matches("Inés", "+34600111333", "600 111 222", "600 111 333"));
+        assertFalse(matches("Inés", INES));
+        assertFalse(matches("Inés", INES, "600 111 333"));
     }
 
     @Test public void theComputerLearnsWhoseChoiceItIs() {

@@ -1,6 +1,7 @@
 package com.heliasar.overseer;
 
 import android.Manifest;
+import android.app.role.RoleManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -8,23 +9,22 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.ContentObserver;
 import android.database.Cursor;
-import android.net.Uri;
-import android.provider.ContactsContract.PhoneLookup;
 import android.provider.Telephony.Sms;
-import android.telephony.SubscriptionInfo;
 import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyManager;
 import java.text.Normalizer;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -38,11 +38,18 @@ final class PhoneTexts {
     /** A text has just come in. The messages app may still be about to save it. */
     static final String ARRIVED = "textArrived";
     static final String SYNC = "phoneTexts";
+    /** Looks once more when Android shows what it held back at an earlier run. */
+    static final String LATER = "phoneTextsLater";
 
     private static final String PREFERENCES = "phone-texts";
     private static final String[] COLUMNS =
         {Sms._ID, Sms.DATE, Sms.ADDRESS, Sms.BODY, Sms.TYPE, Sms.SUBSCRIPTION_ID};
     private static final long SAVED_WITHIN_MS = 8_000;
+    /** Until Android shows it, with a few minutes for its own rounding. */
+    private static final long LATER_MS = TextQueue.HELD_BACK_MS + 5 * 60_000;
+    /** Whoever has one of these gets every text at once. */
+    private static final List<String> TRUSTED_ROLES =
+        List.of(RoleManager.ROLE_SMS, RoleManager.ROLE_ASSISTANT, RoleManager.ROLE_DIALER);
     private static final int BATCH = 100;
     /** A page as the computer shows it. A text is never cut, and the rest is on the next page. */
     private static final int PAGE_CHARS = 16_384;
@@ -50,6 +57,9 @@ final class PhoneTexts {
     private static final int LOCAL_DIGITS = 7;
 
     interface Transport { JSONObject send(String path, String method, JSONObject body) throws Exception; }
+
+    /** Guards the starting point. A run holds its own lock while it waits for the computer. */
+    private static final Object START = new Object();
 
     private PhoneTexts() {}
 
@@ -87,14 +97,74 @@ final class PhoneTexts {
         MessageStoreChanges.sync(app);
     }
 
+    /** Whether Android can hold back a text with a code from this app for some hours. */
+    static boolean codesHeldBack(Context app) {
+        RoleManager roles = app.getSystemService(RoleManager.class);
+        return roles == null || TRUSTED_ROLES.stream().noneMatch(roles::isRoleHeld);
+    }
+
+    /**
+     * Notes on the phone from when on texts are sent, however long the computer is out of reach. That
+     * is the last time that they were known not to be allowed, since nothing tells of the grant itself.
+     * If the message store does not answer, the run that sends them tries again.
+     */
+    static void start(Context app) {
+        try {
+            note(app);
+        } catch (RuntimeException unavailable) {
+            // Nothing is sent without it, or every text on the phone would be.
+        }
+    }
+
+    private static void note(Context app) {
+        if (!available(app)) return;
+        synchronized (START) {
+            SharedPreferences saved = preferences(app);
+            boolean active = wanted(app) && permitted(app);
+            SharedPreferences.Editor edit = saved.edit();
+            if (!active) edit.remove("since").remove("id").remove("checked").remove("sent");
+            if (wanted(app) && (!active || !saved.contains("since")))
+                edit.putLong("since", System.currentTimeMillis());
+            edit.commit();
+            if (active && !saved.contains("id"))
+                saved.edit().putLong("id", newestBefore(app, saved.getLong("since", 0))).commit();
+        }
+    }
+
+    private static TextQueue queue(Context app) {
+        SharedPreferences saved = preferences(app);
+        long since = saved.getLong("since", 0);
+        return new TextQueue(since, saved.getLong("id", 0), saved.getLong("checked", since),
+            saved.getStringSet("sent", Set.of()));
+    }
+
+    /** Leaves alone what the owner has turned off or started anew in the meantime. */
+    private static void save(Context app, TextQueue queue) {
+        synchronized (START) {
+            SharedPreferences saved = preferences(app);
+            if (saved.getLong("since", 0) == queue.since)
+                saved.edit().putLong("id", queue.id).putLong("checked", queue.checked)
+                    .putStringSet("sent", queue.sent).commit();
+        }
+    }
+
     /** True the first time that this computer could be given texts. */
     static boolean offer(Context app) {
         if (!available(app) || active(app) || preferences(app).getBoolean("offered", false)) return false;
         return preferences(app).edit().putBoolean("offered", true).commit();
     }
 
+    /** Whether Android has to be asked again once the owner is back from its settings. */
+    static void askAgain(Context app, boolean again) {
+        preferences(app).edit().putBoolean("askAgain", again).commit();
+    }
+
+    static boolean shouldAskAgain(Context app) { return preferences(app).getBoolean("askAgain", false); }
+
     /** Another computer has to be allowed anew. */
-    static void forget(Context app) { preferences(app).edit().clear().commit(); }
+    static void forget(Context app) {
+        synchronized (START) { preferences(app).edit().clear().commit(); }
+    }
 
     static String state(boolean wanted, boolean permitted) {
         return !wanted ? "off" : permitted ? "on" : "notAllowed";
@@ -104,39 +174,47 @@ final class PhoneTexts {
     static synchronized void run(Context app, String operation, BooleanSupplier current, Transport computer)
             throws Exception {
         if (!available(app)) return;
-        SharedPreferences saved = preferences(app);
+        try {
+            share(app, operation, current, computer);
+        } catch (SecurityException refused) {
+            computer.send("/texts", "PUT", update(app, "notAllowed", null, new JSONArray()));
+        }
+    }
+
+    private static void share(Context app, String operation, BooleanSupplier current, Transport computer)
+            throws Exception {
+        note(app);
         String state = state(wanted(app), permitted(app));
         MessageStoreChanges.watch(app, MessageStoreChanges.TEXTS, "on".equals(state));
         if (!"on".equals(state)) {
-            saved.edit().remove("since").remove("id").remove("date").commit();
             computer.send("/texts", "PUT", update(app, state, null, new JSONArray()));
             return;
         }
-        if (!saved.contains("since")) {
-            // Read before the time is taken, so that nothing falls between the two.
-            long id = newest(app, Sms._ID);
-            long date = newest(app, Sms.DATE);
-            saved.edit().putLong("id", id).putLong("date", date)
-                .putString("since", Instant.now().toString()).commit();
-        } else if (ARRIVED.equals(operation)) awaitSaved(app);
+        // The store does not say that it holds something back. One later run is enough for each of these.
+        if (!LATER.equals(operation) && codesHeldBack(app)) HandoffWorker.enqueueLater(app, LATER, LATER_MS);
+        if (ARRIVED.equals(operation)) awaitSaved(app);
 
         Lookup lookup = new Lookup(app);
         while (current.getAsBoolean()) {
+            TextQueue queue = queue(app);
+            long now = System.currentTimeMillis();
             JSONArray texts = new JSONArray();
-            long id = saved.getLong("id", 0);
-            long date = saved.getLong("date", 0);
-            try (Cursor rows = unsent(app)) {
+            try (Cursor rows = candidates(app, queue, now)) {
                 while (texts.length() < BATCH && rows.moveToNext()) {
+                    long id = rows.getLong(0);
+                    long date = rows.getLong(1);
+                    if (!queue.lacks(id, date, now)) continue;
                     texts.put(lookup.text(rows));
-                    id = rows.getLong(0);
-                    date = Math.max(date, rows.getLong(1));
+                    queue.confirm(id, date);
                 }
             }
             JSONArray asked = computer.send("/texts", "PUT",
-                update(app, state, saved.getString("since", null), texts)).optJSONArray("asked");
+                update(app, state, Instant.ofEpochMilli(queue.since).toString(), texts)).optJSONArray("asked");
             if (!current.getAsBoolean()) return;
-            saved.edit().putLong("id", id).putLong("date", date).commit();
-            if (texts.length() == BATCH) continue;
+            boolean more = texts.length() == BATCH;
+            if (!more) queue.complete(now);
+            save(app, queue);
+            if (more) continue;
             for (int i = 0; asked != null && i < asked.length(); i++)
                 computer.send("/texts/answer", "POST", answer(app, lookup, asked.getJSONObject(i)));
             return;
@@ -146,7 +224,7 @@ final class PhoneTexts {
     private static JSONObject update(Context app, String state, String since, JSONArray texts)
             throws JSONException {
         return new JSONObject().put("revision", PhoneReading.revision(app)).put("state", state)
-            .put("names", PhoneContacts.active(app)).put("since", since).put("texts", texts);
+            .put("codesHeldBack", codesHeldBack(app)).put("since", since).put("texts", texts);
     }
 
     private static Cursor query(Context app, String where, String[] values, String order) {
@@ -155,17 +233,24 @@ final class PhoneTexts {
         return rows;
     }
 
-    private static long newest(Context app, String column) {
-        try (Cursor rows = query(app, null, null, column + " DESC")) {
-            return rows.moveToFirst() ? rows.getLong(Sms._ID.equals(column) ? 0 : 1) : 0;
+    private static long newestBefore(Context app, long time) {
+        try (Cursor rows = query(app, Sms.DATE + "<?", new String[] {"" + time}, Sms._ID + " DESC")) {
+            return rows.moveToFirst() ? rows.getLong(0) : 0;
         }
     }
 
-    /** By time too, because the numbers start again if Android ever rebuilds its store. */
-    private static Cursor unsent(Context app) {
-        SharedPreferences saved = preferences(app);
-        return query(app, Sms.TYPE + "=" + Sms.MESSAGE_TYPE_INBOX + " AND (" + Sms._ID + ">? OR " + Sms.DATE + ">?)",
-            new String[] {"" + saved.getLong("id", 0), "" + saved.getLong("date", 0)}, Sms._ID + " ASC");
+    private static Cursor candidates(Context app, TextQueue queue, long now) {
+        return query(app, Sms.TYPE + "=" + Sms.MESSAGE_TYPE_INBOX + " AND (" + Sms.DATE + ">=? OR " + Sms._ID + ">? AND " + Sms.DATE + ">=?)",
+            new String[] {"" + queue.from(now), "" + queue.id, "" + queue.earliest()}, Sms._ID + " ASC");
+    }
+
+    private static boolean hasUnsent(Context app) {
+        TextQueue queue = queue(app);
+        long now = System.currentTimeMillis();
+        try (Cursor rows = candidates(app, queue, now)) {
+            while (rows.moveToNext()) if (queue.lacks(rows.getLong(0), rows.getLong(1), now)) return true;
+        }
+        return false;
     }
 
     private static void awaitSaved(Context app) throws InterruptedException {
@@ -177,9 +262,7 @@ final class PhoneTexts {
         try {
             long until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SAVED_WITHIN_MS);
             while (true) {
-                try (Cursor rows = unsent(app)) {
-                    if (rows.getCount() > 0) return;
-                }
+                if (hasUnsent(app)) return;
                 // Another run may have sent it. If not, MessageStoreChanges starts one once it is saved.
                 if (!changed.tryAcquire(until - System.nanoTime(), TimeUnit.NANOSECONDS)) return;
                 changed.drainPermits();
@@ -192,6 +275,9 @@ final class PhoneTexts {
     /** The texts that the computer asks for, newest first. */
     private static JSONObject answer(Context app, Lookup lookup, JSONObject asked) throws JSONException {
         String from = asked.optString("from");
+        var numbers = new ArrayList<String>();
+        JSONArray saved = asked.optJSONArray("numbers");
+        for (int i = 0; saved != null && i < saved.length(); i++) numbers.add(saved.getString(i));
         long after = asked.has("after") ? Instant.parse(asked.getString("after")).toEpochMilli() : 0;
         long before = asked.has("before") ? Instant.parse(asked.getString("before")).toEpochMilli() : Long.MAX_VALUE;
         JSONArray texts = new JSONArray();
@@ -202,8 +288,7 @@ final class PhoneTexts {
                 new String[] {"" + after, "" + before, "" + before, "" + asked.optLong("beforeId", 0)},
                 Sms.DATE + " DESC, " + Sms._ID + " DESC")) {
             while (!more && rows.moveToNext()) {
-                String address = address(rows);
-                if (!from.isEmpty() && !matches(from, address, lookup.name(address))) continue;
+                if (!from.isEmpty() && !matches(from, numbers, address(rows))) continue;
                 JSONObject text = lookup.text(rows);
                 int size = text.toString().length();
                 if (size > room && texts.length() > 0) more = true;
@@ -219,89 +304,70 @@ final class PhoneTexts {
         return address == null ? "" : address;
     }
 
-    /** The same as `isFrom` in phone-texts.ts. */
-    static boolean matches(String wanted, String address, String name) {
-        if (wanted.codePoints().anyMatch(Character::isLetter)) {
-            List<String> words = Arrays.asList(fold(wanted.trim()).split("\\s+"));
-            return words.stream().allMatch(fold(address)::contains)
-                || name != null && words.stream().allMatch(fold(name)::contains);
-        }
-        String a = digits(wanted);
-        String b = digits(address);
-        if (a.isEmpty() || address.codePoints().anyMatch(Character::isLetter)) return false;
-        return a.equals(b) || Math.min(a.length(), b.length()) >= LOCAL_DIGITS && (a.endsWith(b) || b.endsWith(a));
+    /** The same as `isFrom` in phone-texts.ts. The computer adds the numbers saved for a name. */
+    static boolean matches(String wanted, List<String> numbers, String address) {
+        if (!hasLetter(address))
+            return isSameNumber(wanted, address) || numbers.stream().anyMatch(number -> isSameNumber(number, address));
+        return hasLetter(wanted) && Arrays.stream(fold(wanted.trim()).split("\\s+")).allMatch(fold(address)::contains);
+    }
+
+    private static boolean hasLetter(String value) { return value.codePoints().anyMatch(Character::isLetter); }
+
+    private static boolean isSameNumber(String one, String other) {
+        String a = digits(one);
+        String b = digits(other);
+        if (a.equals(b)) return !a.isEmpty();
+        // What only says how a number is dialled from somewhere is left out.
+        a = a.replaceAll("^0+", "");
+        b = b.replaceAll("^0+", "");
+        return Math.min(a.length(), b.length()) >= LOCAL_DIGITS && (a.endsWith(b) || b.endsWith(a));
     }
 
     private static String fold(String value) {
         return Normalizer.normalize(value, Normalizer.Form.NFD).replaceAll("\\p{M}", "").toLowerCase(Locale.ROOT);
     }
 
-    /** Without what only says how a number is dialled from somewhere. */
-    private static String digits(String value) {
-        return value.replaceAll("\\D", "").replaceAll("^0+", "");
-    }
+    private static String digits(String value) { return value.replaceAll("\\D", ""); }
 
-    /** Whose number it is and which SIM a text came to. Each is looked up once in a run. */
+    /** Which SIM a text came to. Each is looked up once in a run. */
     private static final class Lookup {
         private final Context app;
-        private final Map<String, String> names = new HashMap<>();
         private final Map<Integer, String[]> sims = new HashMap<>();
 
         Lookup(Context app) { this.app = app; }
 
         JSONObject text(Cursor row) throws JSONException {
-            String address = address(row);
             String body = row.getString(3);
             String[] sim = sims.computeIfAbsent(row.getInt(5), this::sim);
             // Putting null adds nothing, which means unknown.
             return new JSONObject().put("id", row.getLong(0))
-                .put("at", Instant.ofEpochMilli(row.getLong(1)).toString()).put("address", address)
-                .put("name", name(address)).put("text", body == null ? "" : body)
-                .put("number", sim[0]).put("sim", sim[1])
+                .put("at", Instant.ofEpochMilli(row.getLong(1)).toString()).put("address", address(row))
+                .put("text", body == null ? "" : body).put("number", sim[0]).put("sim", sim[1])
                 .put("sent", row.getInt(4) == Sms.MESSAGE_TYPE_SENT ? true : null);
         }
 
-        /** Every name saved for the number, or null. */
-        String name(String address) {
-            if (address.isEmpty() || !PhoneContacts.active(app)) return null;
-            String known = names.computeIfAbsent(address, this::savedAs);
-            return known.isEmpty() ? null : known;
-        }
-
-        private String savedAs(String address) {
-            var found = new LinkedHashSet<String>();
-            try (Cursor rows = app.getContentResolver().query(
-                    Uri.withAppendedPath(PhoneLookup.CONTENT_FILTER_URI, Uri.encode(address)),
-                    new String[] {PhoneLookup.DISPLAY_NAME}, null, null, null)) {
-                while (rows != null && rows.moveToNext())
-                    if (rows.getString(0) != null) found.add(rows.getString(0));
-            } catch (RuntimeException unavailable) {
-                // The text matters more than the name beside it.
-            }
-            return String.join(" / ", found);
-        }
-
+        /** Its number and its name. A text that came to a SIM that Android does not name has neither. */
         private String[] sim(int id) {
-            try {
-                SubscriptionManager all = app.getSystemService(SubscriptionManager.class);
-                int sim = SubscriptionManager.isValidSubscriptionId(id)
-                    ? id : SubscriptionManager.getDefaultSmsSubscriptionId();
-                String number = null;
-                String label = null;
-                if (granted(app, Manifest.permission.READ_PHONE_NUMBERS)) number = all.getPhoneNumber(sim);
-                TelephonyManager phone = app.getSystemService(TelephonyManager.class).createForSubscriptionId(sim);
-                if (number == null || number.isBlank()) number = phone.getLine1Number();
-                if (granted(app, Manifest.permission.READ_PHONE_STATE)) {
-                    SubscriptionInfo info = all.getActiveSubscriptionInfo(sim);
-                    if (info != null && info.getDisplayName() != null) label = info.getDisplayName().toString();
-                }
-                if (label == null || label.isBlank()) label = phone.getSimOperatorName();
-                return new String[] {blankToNull(number), blankToNull(label)};
-            } catch (RuntimeException unknown) {
-                return new String[2];
-            }
+            if (!SubscriptionManager.isValidSubscriptionId(id)) return new String[2];
+            SubscriptionManager all = app.getSystemService(SubscriptionManager.class);
+            TelephonyManager phone = app.getSystemService(TelephonyManager.class).createForSubscriptionId(id);
+            return new String[] {
+                first(() -> all.getPhoneNumber(id), phone::getLine1Number),
+                first(() -> all.getActiveSubscriptionInfo(id).getDisplayName(), phone::getSimOperatorName)
+            };
         }
 
-        private static String blankToNull(String value) { return value == null || value.isBlank() ? null : value; }
+        /** Each needs a permission of its own, and one that is missing says nothing about the other. */
+        @SafeVarargs private static String first(Supplier<? extends CharSequence>... sources) {
+            for (var source : sources) {
+                try {
+                    CharSequence value = source.get();
+                    if (value != null && !value.toString().isBlank()) return value.toString();
+                } catch (RuntimeException unknown) {
+                    // The next one may know.
+                }
+            }
+            return null;
+        }
     }
 }

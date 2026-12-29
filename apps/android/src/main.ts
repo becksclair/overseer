@@ -208,6 +208,8 @@ type PhoneMessagesPreferences = {
   /** Absent on a device that cannot receive texts. */
   texts?: PhoneAccess;
   contacts: PhoneAccess;
+  /** Whether Android can keep a text with a code from this app for some hours. */
+  codesHeldBack: boolean;
 };
 type CallMotionPreferences = { enabled: boolean; permission: "allowed" | "off" };
 type NativeBridge = {
@@ -3213,17 +3215,19 @@ const messageSwitches = {
 const messagesPermission = $<HTMLButtonElement>("#phone-messages-permission");
 async function configureMessages(options: Parameters<typeof Native.phoneMessages>[0] = {}) {
   if (isIPad) return;
-  const { texts, contacts } = await Native.phoneMessages(options);
+  const { texts, contacts, codesHeldBack } = await Native.phoneMessages(options);
   $("#phone-texts-label").hidden = $("#phone-texts-help").hidden = !texts;
-  messageSwitches.texts.checked = texts === "on";
-  messageSwitches.contacts.checked = contacts === "on";
+  $("#phone-codes-offer").hidden = texts !== "on" || !codesHeldBack;
+  // The owner's choice, which stands until Android allows it too.
+  messageSwitches.texts.checked = texts !== "off";
+  messageSwitches.contacts.checked = contacts !== "off";
   const waiting = [
     texts === "notAllowed" ? "text messages" : [],
     contacts === "notAllowed" ? "contacts" : [],
   ].flat();
   messagesPermission.textContent = waiting.length
-    ? `Android has not allowed ${waiting.join(" and ")} yet`
-    : "Android permissions for texts and contacts";
+    ? `Android still has to allow ${waiting.join(" and ")}`
+    : `Android permissions for ${texts ? "texts and contacts" : "contacts"}`;
 }
 for (const [kind, input] of Object.entries(messageSwitches))
   input.addEventListener("change", () => {
@@ -3238,6 +3242,9 @@ for (const [kind, input] of Object.entries(messageSwitches))
         input.disabled = false;
       });
   });
+$("#phone-codes-assistant").addEventListener("click", () => {
+  void Native.defaultAssistantAccess({ settings: true }).catch(showError);
+});
 messagesPermission.addEventListener("click", () => {
   void configureMessages({ settings: true }).catch(showError);
 });

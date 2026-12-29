@@ -27,7 +27,7 @@ let revision = 0;
 const texts = (rows: ReturnType<typeof text>[] = [], more: object = {}) => ({
   revision: ++revision,
   state: "on" as const,
-  names: true,
+  codesHeldBack: false,
   since: day("08:00:00"),
   texts: rows,
   ...more,
@@ -111,16 +111,17 @@ test("a text is kept once, however often the phone sends it, and says which phon
       phone: { name: "Blue phone", number: "+34600000001", sim: "Work" },
     },
   ]);
+  const noNames = { contactNames: expect.stringContaining("contacts") };
   expect(found.phones).toEqual([
-    { name: "Blue phone", receivedSince: day("08:00:00") },
-    { name: "Red phone", receivedSince: day("08:00:00") },
+    { name: "Blue phone", receivedSince: day("08:00:00"), ...noNames },
+    { name: "Red phone", receivedSince: day("08:00:00"), ...noNames },
   ]);
   expect(found.next).toBeUndefined();
 });
 
 test("each phone says why its texts or names are missing, and turning it off removes them", async () => {
   const f = phones();
-  f.messages.accept(f.first, texts([text(1, "10:00:00", "Gone soon")], { names: false }));
+  f.messages.accept(f.first, texts([text(1, "10:00:00", "Gone soon")]));
   f.messages.accept(f.second, texts([], { state: "notAllowed", since: undefined }));
   const before = await f.read();
   expect(said(before)).toEqual(["Gone soon"]);
@@ -135,10 +136,13 @@ test("each phone says why its texts or names are missing, and turning it off rem
 
   const late = texts([text(2, "10:01:00", "On its way when it was turned off")]);
   f.messages.accept(f.first, texts([], { state: "off", since: undefined }));
-  expect(f.messages.accept(f.first, late)).toEqual([]);
+  expect(f.messages.accept(f.first, late)).toBe("overtaken");
   const after = await f.read();
   expect(after.texts).toEqual([]);
   expect(after.phones[0]).toMatchObject({ why: expect.stringContaining("off") });
+  // Turned on again, the late one still brings nothing back.
+  f.messages.accept(f.first, texts());
+  expect(f.messages.accept(f.first, late)).toBe("overtaken");
   expect(f.ledger.database.query("SELECT * FROM phone_texts").all()).toEqual([]);
 });
 
@@ -173,18 +177,17 @@ test("every text is on exactly one page and none is cut", async () => {
   );
 });
 
-test("texts are found by person, number and time", async () => {
+test("texts are found by sender, number and time", async () => {
   const f = phones();
   f.messages.accept(
     f.first,
     texts([
-      text(1, "10:00:00", "one", { address: "+34600111222", name: "Inés Prado / Inés (gym)" }),
+      text(1, "10:00:00", "one", { address: "+34600111222" }),
       text(2, "11:00:00", "two", { address: "600111222" }),
       text(3, "12:00:00", "three", { address: "22022" }),
       text(4, "13:00:00", "four"),
     ]),
   );
-  expect(said(await f.read({ from: "ines prado" }))).toEqual(["one"]);
   expect(said(await f.read({ from: "0034 600 111 222" }))).toEqual(["two", "one"]);
   expect(said(await f.read({ from: "parcelbox" }))).toEqual(["four"]);
   // The end of a long number is no service.
@@ -192,8 +195,57 @@ test("texts are found by person, number and time", async () => {
   expect(
     said(await f.read({ after: "2026-03-01T12:00:00+01:00", before: "2026-03-01T13:00:00+01:00" })),
   ).toEqual(["two"]);
-  expect(isFrom("222", { address: "ParcelBox 222" })).toBe(false);
-  expect(isFrom("--", { address: "" })).toBe(false);
+  expect(isFrom("222", [], "ParcelBox 222")).toBe(false);
+  expect(isFrom("016", [], "016")).toBe(true);
+  expect(isFrom("016", [], "16")).toBe(false);
+  expect(isFrom("--", [], "")).toBe(false);
+});
+
+test("a text has the name that its number is saved under now, not when it came", async () => {
+  const f = phones();
+  const number = { address: "+34600111222" };
+  f.messages.accept(f.first, texts([text(1, "10:00:00", "Before the contacts", number)]));
+  expect((await f.read()).texts[0]).not.toHaveProperty("name");
+  expect(said(await f.read({ from: "Inés" }))).toEqual([]);
+
+  // Contacts are allowed later, and saved on the other phone.
+  const ines = { name: "Inés Prado", nicknames: ["Nes"], numbers: ["600 111 222"] };
+  f.contacts.accept(f.second, book("v1", [ines, { name: "Inés Prado", numbers: ["600333444"] }]));
+  for (const from of ["ines prado", "nes"])
+    expect((await f.read({ from })).texts).toMatchObject([
+      { from: "+34600111222", name: "Inés Prado", text: "Before the contacts" },
+    ]);
+  expect(said(await f.read({ from: "Inés Soto" }))).toEqual([]);
+
+  // Two people at one number are both named, and one person on two phones once.
+  f.contacts.accept(
+    f.first,
+    book("v1", [
+      { name: "Ines Prado", numbers: ["+34600111222"] },
+      { ...ines, name: "Gym" },
+    ]),
+  );
+  expect((await f.read()).texts[0]!.name).toBe("Inés Prado / Gym");
+
+  for (const phone of [f.first, f.second])
+    f.contacts.accept(phone, { revision: ++revision, state: "off" });
+  const off = await f.read();
+  expect(off.texts[0]).not.toHaveProperty("name");
+  expect(off.phones[0]).toHaveProperty("contactNames");
+  expect(said(await f.read({ from: "Inés" }))).toEqual([]);
+});
+
+test("a paired phone that never reported is named, so that its texts count as unknown", async () => {
+  const f = phones();
+  f.messages.accept(f.first, texts());
+  f.contacts.accept(f.first, book("v1", []));
+  const why = expect.stringContaining("not share");
+  expect((await f.read()).phones[1]).toEqual({ name: "Red phone", texts: "unavailable", why });
+  expect((await f.read({}, CONTACTS)).phones[1]).toEqual({
+    name: "Red phone",
+    contacts: "unavailable",
+    why,
+  });
 });
 
 test("a phone is asked for earlier texts, and one that does not answer is named", async () => {
@@ -214,10 +266,15 @@ test("a phone is asked for earlier texts, and one that does not answer is named"
   const pending = f.read({ askPhone: true, from: "Parcel", before: "2026-03-01T12:00:00+01:00" });
   await both;
 
-  const asked = f.messages.accept(f.first, texts())!;
-  expect(asked).toEqual([{ id: expect.any(String), from: "Parcel", before: day("11:00:00") }]);
+  const [asked] = f.messages.accept(f.first, texts()) as { id: string }[];
+  expect<unknown>(asked).toEqual({
+    id: expect.any(String),
+    from: "Parcel",
+    numbers: [],
+    before: day("11:00:00"),
+  });
   const answer = {
-    id: asked[0]!.id,
+    id: asked!.id,
     texts: [
       text(5, "10:00:00", "Kept here"),
       { ...text(2, "07:00:00", "From the owner"), sent: true as const },
@@ -234,7 +291,7 @@ test("a phone is asked for earlier texts, and one that does not answer is named"
     { from: "ParcelBox", to: undefined, text: "Red kept here" },
     { from: undefined, to: "ParcelBox", text: "From the owner" },
   ]);
-  expect(found.phones).toEqual([
+  expect(found.phones).toMatchObject([
     { name: "Blue phone", receivedSince: day("08:00:00"), answered: true },
     {
       name: "Red phone",
@@ -255,11 +312,11 @@ test("a phone whose push fails, or that has none, is not waited for", async () =
   f.messages.accept(f.first, texts([text(1, "10:00:00", "Kept here")]));
   const found = await f.read({ askPhone: true });
   expect(said(found)).toEqual(["Kept here"]);
-  expect(found.phones).toMatchObject([{ answered: false }]);
+  expect(found.phones[0]).toMatchObject({ answered: false });
 
   const without = phones();
   without.messages.accept(without.first, texts());
-  expect((await without.read({ askPhone: true })).phones).toMatchObject([{ answered: false }]);
+  expect((await without.read({ askPhone: true })).phones[0]).toMatchObject({ answered: false });
 });
 
 test("a read can wait for a text that is on its way", async () => {
@@ -287,25 +344,93 @@ test("a read can wait for a text that is on its way", async () => {
   f.messages.accept(f.second, texts([text(2, "09:00:00", "Code 5510", { address: "Bank" })]));
   expect(said(await late)).toEqual(["Code 5510"]);
 
+  // So does one that Android held back, also if it came between two reads.
+  const held = (await f.read()).newest;
+  f.messages.accept(f.first, texts([text(3, "08:30:00", "Code 7302", { address: "Shop" })]));
+  const later = { from: "Shop", after: day("10:30:00"), wait: held };
+  expect(said(await f.read(later))).toEqual(["Code 7302"]);
+
   const none = f.read({ from: "Nobody", wait: newest });
   patience.abort();
   expect(said(await none)).toEqual([]);
 });
 
+test("a read asks the phone while it waits, and has what came after the answer", async () => {
+  const pushed = Promise.withResolvers<void>();
+  const patience = new AbortController();
+  const f = phones(
+    async () => pushed.resolve(),
+    () => new AbortController().signal,
+    () => patience.signal,
+  );
+  f.messages.accept(f.first, texts([text(5, "10:00:00", "Kept here")]));
+  const { newest } = await f.read();
+  const pending = f.read({ askPhone: true, wait: newest });
+  // Nothing has come in yet, and the phone is asked all the same.
+  await pushed.promise;
+  const [asked] = f.messages.accept(f.first, texts()) as { id: string }[];
+  f.messages.answer(f.first, {
+    id: asked!.id,
+    // Without the milliseconds, as Android writes a whole second.
+    texts: [
+      text(5, "", "Kept here", { at: "2026-03-01T10:00:00Z" }),
+      text(2, "07:00:00", "Earlier"),
+    ],
+    more: false,
+  });
+  f.messages.accept(f.first, texts([text(6, "10:05:00", "Code 4071")]));
+  const found = await pending;
+  expect(said(found)).toEqual(["Code 4071", "Kept here", "Earlier"]);
+  expect(found.phones[0]).toMatchObject({ answered: true });
+
+  // The next one waits again, also for a text that is a page long.
+  const last = f.read({ wait: found.newest });
+  f.messages.accept(f.first, texts([text(7, "10:06:00", "x".repeat(20_000))]));
+  const long = await last;
+  expect(long.texts).toHaveLength(1);
+  expect(said(await f.read({ wait: found.newest, next: long.next }))).toEqual([
+    "Code 4071",
+    "Kept here",
+  ]);
+});
+
+test("a phone says whether Android can hold back a code there", async () => {
+  const f = phones();
+  f.messages.accept(f.first, texts([], { codesHeldBack: true }));
+  f.messages.accept(f.second, texts());
+  const [held, free] = (await f.read()).phones;
+  expect(held).toMatchObject({ codes: expect.stringContaining("three hours") });
+  expect(free).not.toHaveProperty("codes");
+  // The owner made it the digital assistant.
+  f.messages.accept(f.first, texts());
+  expect((await f.read()).phones[0]).not.toHaveProperty("codes");
+});
+
 test("a read does not wait for a phone that shares no texts", async () => {
   const f = phones();
   f.messages.accept(f.first, texts([], { state: "off" }));
-  expect((await f.read({ wait: (await f.read()).newest })).phones).toMatchObject([
-    { texts: "unavailable" },
-  ]);
+  expect((await f.read({ wait: (await f.read()).newest })).phones[0]).toMatchObject({
+    texts: "unavailable",
+  });
 });
 
 test("a read that ended or is malformed says nothing", async () => {
   const f = phones();
   f.messages.accept(f.first, texts([text(1, "10:00:00", "Private")]));
   f.contacts.accept(f.first, book("v1", [{ name: "Inés Prado" }]));
-  for (const args of [{ from: "" }, { before: "yesterday" }, { next: "1|2|3" }, { limit: 3 }])
+  for (const args of [
+    { from: "" },
+    { before: "yesterday" },
+    { next: "1|2|3" },
+    { wait: "30" },
+    { limit: 3 },
+  ])
     expect(await f.messages.bind().invoke(TEXTS, args, call)).toMatchObject({ kind: "denied" });
+  // A place that was made up would skip those before it.
+  expect(await f.contacts.bind().invoke(CONTACTS, { next: "page 2" }, call)).toMatchObject({
+    kind: "denied",
+    reason: expect.stringContaining("unchanged"),
+  });
   expect(await f.contacts.bind().invoke(CONTACTS, { limit: 3 }, call)).toMatchObject({
     kind: "denied",
   });
@@ -337,16 +462,15 @@ test("contacts are sent only when they changed and stay readable with the time o
     notes: ["Allergic to sesame"],
   };
   expect(f.contacts.accept(f.first, book("v1"))).toEqual({ needed: true });
-  expect((await f.read({}, CONTACTS)).phones).toEqual([
-    { name: "Blue phone", contacts: "unavailable", why: expect.any(String) },
-  ]);
+  const red = { name: "Red phone", contacts: "unavailable", why: expect.any(String) };
+  expect((await f.read({}, CONTACTS)).phones).toEqual([{ ...red, name: "Blue phone" }, red]);
   expect(f.contacts.accept(f.first, book("v1", [ines]))).toEqual({ needed: false });
   expect(f.contacts.accept(f.first, book("v1", undefined, { readAt: day("12:00:00") }))).toEqual({
     needed: false,
   });
   expect<unknown>(await f.read({}, CONTACTS)).toEqual({
     contacts: [{ ...ines, phones: ["Blue phone"] }],
-    phones: [{ name: "Blue phone", readAt: day("12:00:00") }],
+    phones: [{ name: "Blue phone", readAt: day("12:00:00") }, red],
   });
   // A changed book that has not come yet leaves the old copy with its old time.
   expect(f.contacts.accept(f.first, book("v2", undefined, { readAt: day("13:00:00") }))).toEqual({
@@ -354,7 +478,7 @@ test("contacts are sent only when they changed and stay readable with the time o
   });
   expect(await f.read({}, CONTACTS)).toMatchObject({
     contacts: [{ name: "Inés Prado" }],
-    phones: [{ readAt: day("12:00:00") }],
+    phones: [{ readAt: day("12:00:00") }, red],
   });
   for (const query of ["ines", "nes", "600111222", "sesame prado", "inventada", "05-14"])
     expect((await f.read({ query }, CONTACTS)).contacts).toHaveLength(1);
@@ -365,7 +489,7 @@ test("contacts are sent only when they changed and stay readable with the time o
   expect(f.contacts.accept(f.first, late)).toEqual({ needed: false });
   expect<unknown>(await f.read({}, CONTACTS)).toEqual({
     contacts: [],
-    phones: [{ name: "Blue phone", contacts: "unavailable", why: expect.stringContaining("off") }],
+    phones: [{ ...red, name: "Blue phone", why: expect.stringContaining("off") }, red],
   });
   expect(f.ledger.database.query("SELECT contacts FROM phone_contacts").all()).toEqual([
     { contacts: null },
@@ -403,6 +527,23 @@ test("one person on two phones is one answer, and two people with one name stay 
   });
   expect(contacts).toContainEqual({ name: "Vet", phones: both });
   expect(contacts.filter(({ name }) => name === "Leo")).toHaveLength(3);
+});
+
+test("a number that several accounts hold is shown once, with its country if one of them has it", async () => {
+  const f = phones();
+  f.contacts.accept(
+    f.first,
+    book("v1", [
+      { name: "Inés Prado", numbers: ["600111222", "+34600111222", "600 111 222", "1004"] },
+    ]),
+  );
+  f.contacts.accept(f.second, book("v1", [{ name: "Inés Prado", numbers: ["(600) 111 - 222"] }]));
+  expect((await f.read({}, CONTACTS)).contacts).toMatchObject([
+    { numbers: ["+34600111222", "1004"], phones: ["Blue phone", "Red phone"] },
+  ]);
+  expect((await f.read({ query: "1004" }, CONTACTS)).contacts).toHaveLength(1);
+  // A number that is part of some words is not hers.
+  expect((await f.read({ query: "Apt 1004" }, CONTACTS)).contacts).toEqual([]);
 });
 
 test("every contact is on exactly one page, also when one is removed between two", async () => {
@@ -510,6 +651,8 @@ test("only the paired phone can send, and only the owner's computer sees what ea
     status: 200,
     body: { needed: false },
   });
+  const old = { ...upload, revision: upload.revision - 1 };
+  expect((await send("/self/texts", "PUT", old)).status).toBe(409);
   const unasked = { id: crypto.randomUUID(), texts: [], more: false };
   expect((await send("/self/texts/answer", "POST", unasked)).status).toBe(204);
   expect((await send("", "GET", undefined, true)).body.devices[0]).not.toHaveProperty("texts");

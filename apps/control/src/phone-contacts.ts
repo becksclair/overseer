@@ -2,7 +2,15 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { phoneAccessSchema, type PhoneAccess } from "@overseer/protocol";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
-import { fitting, folded, isSameNumber } from "./phone-texts.ts";
+import {
+  fitting,
+  folded,
+  hasWords,
+  isFuller,
+  isSameNumber,
+  numberKey,
+  UNCHANGED,
+} from "./phone-records.ts";
 
 const values = z.array(z.string()).optional();
 /** Every value as it is saved on the phone. */
@@ -44,7 +52,8 @@ export const contactsUpdate = z.discriminatedUnion("state", [
 type Phone = {
   id: string;
   displayName: string;
-  state: PhoneAccess;
+  /** Nothing if it never said so, because its app is from before. */
+  state: PhoneAccess | null;
   version: string | null;
   readAt: string | null;
   contacts: string | null;
@@ -54,7 +63,10 @@ type Shown = Contact & { phones: string[] };
 
 const inputSchema = z.strictObject({
   query: z.string().trim().min(1).optional(),
-  next: z.string().optional(),
+  next: z
+    .string()
+    .regex(/\|[a-z0-9]{1,13}$/u)
+    .optional(),
 });
 export const phoneContactsTool = {
   name: "read_phone_contacts",
@@ -74,14 +86,14 @@ const WHY: Record<Exclude<PhoneAccess, "on">, string> = {
   notAllowed:
     "Android has not allowed Overseer to read contacts on this phone. The owner can allow it in Overseer's settings there.",
 };
+const NOT_SHARED =
+  "This phone does not share its contacts yet, so whom it has saved is unknown. Its Overseer app may be from before it could.";
 
 function matches(query: string, contact: Contact) {
-  const all = [contact.name, ...FIELDS.flatMap((field) => contact[field] ?? [])].map(folded);
+  const all = [contact.name, ...FIELDS.flatMap((field) => contact[field] ?? [])];
   return (
-    folded(query)
-      .split(/\s+/u)
-      .every((word) => all.some((value) => value.includes(word))) ||
-    (contact.numbers ?? []).some((number) => isSameNumber(query, number))
+    hasWords(query, all) ||
+    (!/\p{L}/u.test(query) && (contact.numbers ?? []).some((number) => isSameNumber(query, number)))
   );
 }
 
@@ -112,7 +124,7 @@ function join(a: Shown, b: Contact, phone: string): Shown {
     for (const value of b[field] ?? []) {
       const at = all.findIndex((known) => isSame(known, value));
       if (at < 0) all.push(value);
-      else if (value.length > all[at]!.length) all[at] = value;
+      else if (field === "numbers" && isFuller(value, all[at]!)) all[at] = value;
     }
     if (all.length) joined[field] = all;
   }
@@ -139,6 +151,40 @@ export function migratePhoneContacts(database: Database) {
 /** A phone that is no longer paired leaves nothing here. */
 export function forgetPhoneContacts(database: Database, deviceId: string) {
   database.query("DELETE FROM phone_contacts WHERE device_id = ?").run(deviceId);
+}
+
+/** Whose number it is and which numbers a person has, by every address book that is here now. */
+export function savedNames(database: Database) {
+  const people = database
+    .query<{ contacts: string }, []>(`
+      SELECT c.contacts FROM phone_contacts c JOIN android_devices d USING(device_id)
+      WHERE d.status = 'active' AND c.contacts IS NOT NULL ORDER BY d.created_at, d.device_id
+    `)
+    .all()
+    .flatMap(({ contacts }) => JSON.parse(contacts) as Contact[]);
+  const byNumber = new Map<string, { name: string; number: string }[]>();
+  for (const { name, numbers = [] } of people)
+    for (const number of name ? numbers : []) {
+      const key = numberKey(number);
+      byNumber.set(key, [...(byNumber.get(key) ?? []), { name, number }]);
+    }
+  return {
+    /** Every name that is saved for the number. */
+    nameOf(address: string) {
+      const saved = /\p{L}/u.test(address) ? [] : (byNumber.get(numberKey(address)) ?? []);
+      const names = saved.flatMap(({ name, number }) =>
+        isSameNumber(number, address) ? [[folded(name), name] as const] : [],
+      );
+      return [...new Map(names).values()].join(" / ") || undefined;
+    },
+    numbersOf: (wanted: string) => [
+      ...new Set(
+        people.flatMap(({ name, nicknames = [], numbers = [] }) =>
+          hasWords(wanted, [name, ...nicknames]) ? numbers : [],
+        ),
+      ),
+    ],
+  };
 }
 
 /** The address book of each paired phone, as the phone last sent it. Nothing here changes one. */
@@ -185,7 +231,7 @@ export class PhoneContacts {
       .query<Phone, []>(`
         SELECT d.device_id AS id, d.display_name AS displayName, c.state, c.version,
           c.read_at AS readAt, c.contacts
-        FROM phone_contacts c JOIN android_devices d USING(device_id)
+        FROM android_devices d LEFT JOIN phone_contacts c USING(device_id)
         WHERE d.status = 'active' ORDER BY d.created_at, d.device_id
       `)
       .all();
@@ -196,14 +242,16 @@ export class PhoneContacts {
     const names = new Map(phones.map(({ id, displayName }) => [id, displayName]));
     const people = new Map<string, Shown[]>();
     for (const phone of phones)
-      for (const contact of JSON.parse(phone.contacts ?? "[]") as Contact[]) {
+      for (const saved of JSON.parse(phone.contacts ?? "[]") as Contact[]) {
+        // Several accounts on a phone hold the same number, each written in its own way.
+        const contact = join({ name: saved.name, phones: [] }, saved, phone.id);
         const name = folded(contact.name);
         const sharing = people.get(name) ?? [];
         people.set(name, sharing);
         const same = sharing.findIndex(
           (known) => !known.phones.includes(phone.id) && isSamePerson(known, contact),
         );
-        if (same < 0) sharing.push({ ...contact, phones: [phone.id] });
+        if (same < 0) sharing.push(contact);
         else sharing[same] = join(sharing[same]!, contact, phone.id);
       }
 
@@ -221,7 +269,8 @@ export class PhoneContacts {
       ...(shown.length < found.length && { next: shown.at(-1)!.place }),
       phones: phones.map(({ displayName: name, state, readAt }) => {
         if (state === "on" && readAt) return { name, readAt };
-        const why = state === "on" ? "The phone has not sent them yet." : WHY[state];
+        const why =
+          state === "on" ? "The phone has not sent them yet." : state ? WHY[state] : NOT_SHARED;
         return { name, contacts: "unavailable", why };
       }),
     };
@@ -229,11 +278,11 @@ export class PhoneContacts {
 
   bind(isCurrent: () => boolean = () => true): OperatorToolBinding {
     return {
-      tools: this.#phones().length ? [phoneContactsTool] : [],
+      tools: this.#phones().some(({ state }) => state) ? [phoneContactsTool] : [],
       invoke: async (name, args, { signal }) => {
         const input = inputSchema.safeParse(args);
         if (name !== phoneContactsTool.name || !input.success)
-          return { kind: "denied", reason: "Invalid read of contacts." };
+          return { kind: "denied", reason: `Invalid read of contacts. ${UNCHANGED}` };
         if (signal?.aborted || !isCurrent())
           return { kind: "denied", reason: "This read has ended." };
         return {

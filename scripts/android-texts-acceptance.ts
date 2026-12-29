@@ -115,6 +115,17 @@ async function close() {
     return text().trim() === "done";
   });
 }
+/** Adds a contact with these kinds of entry. */
+async function save(entries: Record<string, string>) {
+  const all = "--uri content://com.android.contacts";
+  await shell(`content insert ${all}/raw_contacts --bind account_type:n: --bind account_name:n:`);
+  const { text } = await shell(`content query ${all}/raw_contacts --projection _id`);
+  const [, raw] = text().match(/_id=(\d+)\s*$/u)!;
+  for (const [type, value] of Object.entries(entries))
+    await shell(
+      `content insert ${all}/data --bind raw_contact_id:i:${raw} --bind mimetype:s:vnd.android.cursor.item/${type} --bind data1:s:'${value}'`,
+    );
+}
 /** The owner's choice in the app, which has its own check on a screen. */
 async function allow() {
   for (const permission of ["READ_SMS", "RECEIVE_SMS", "READ_CONTACTS", "READ_PHONE_NUMBERS"])
@@ -202,27 +213,20 @@ try {
   // use, the app is in this group at the least.
   await shell(`am set-standby-bucket ${APP} working_set`);
   await close();
-  await shell(
-    "content insert --uri content://com.android.contacts/raw_contacts --bind account_type:n: --bind account_name:n:",
-  );
-  const raw = (
-    await shell("content query --uri content://com.android.contacts/raw_contacts --projection _id")
-  )
-    .text()
-    .match(/_id=(\d+)\s*$/u)![1];
   const added = performance.now();
-  for (const [type, value] of [
-    ["name", "Ines Prado"],
-    ["phone_v2", FRIEND],
-  ])
-    await shell(
-      `content insert --uri content://com.android.contacts/data --bind raw_contact_id:i:${raw} --bind mimetype:s:vnd.android.cursor.item/${type} --bind data1:s:'${value}'`,
-    );
+  await save({ name: "Ines Prado", phone_v2: FRIEND });
+  await save({ name: "Leo Brandt" });
   await until(async () => {
-    const { contacts } = await readContacts({ query: "ines" });
-    return JSON.stringify(contacts[0]?.numbers) === JSON.stringify([FRIEND]);
+    // Android can keep a job that is ready for half an hour, to run it with others. This runs one
+    // whose trigger has fired and no other.
+    await shell(`cmd jobscheduler run -s -n shared-messages ${APP} 2 || true`);
+    const [ines, leo] = await Promise.all([
+      readContacts({ query: "ines" }),
+      readContacts({ query: "leo" }),
+    ]);
+    return ines.contacts[0]?.numbers?.join() === FRIEND && leo.contacts.length === 1;
   });
-  took["a new contact, app closed"] = `${Math.round(performance.now() - added)} ms`;
+  took["two new contacts, app closed"] = `${Math.round(performance.now() - added)} ms`;
   // A debug app has no Firebase, so it registers no token of its own.
   new AndroidHandoffs(ledger.database).register(ledger.androidDevices()[0]!.deviceId, "stand-in");
   const start = performance.now();

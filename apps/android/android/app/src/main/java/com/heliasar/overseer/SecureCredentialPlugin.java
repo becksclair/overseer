@@ -153,7 +153,10 @@ public class SecureCredentialPlugin extends Plugin {
     private Runnable handshakeDeadline;
     private volatile WebSocket controlSocket;
     private CallCalendarWatch callCalendar;
-    /** Asks again once the owner is back from the page where Android lifts its restriction. */
+    /**
+     * Asks again once the owner is back from the page where Android lifts its restriction. Android
+     * can end this page in the meantime. `PhoneTexts.askAgain` outlives that.
+     */
     private PluginCall messagesAfterSettings;
     private final ConnectivityManager.NetworkCallback networkChanges = new ConnectivityManager.NetworkCallback() {
         @Override public void onAvailable(@NonNull Network network) {
@@ -1144,14 +1147,16 @@ public class SecureCredentialPlugin extends Plugin {
             Boolean contacts = call.getBoolean("contacts");
             if (texts != null) PhoneTexts.enable(activity, texts);
             if (contacts != null) PhoneContacts.enable(activity, contacts);
-            if (Boolean.TRUE.equals(texts) || Boolean.TRUE.equals(contacts)) {
+            boolean settings = call.getBoolean("settings", false);
+            boolean offer = call.getBoolean("offer", false) && !activity.phoneActions.permissionDialog;
+            if (Boolean.TRUE.equals(texts) || Boolean.TRUE.equals(contacts)
+                    || (settings || offer && PhoneTexts.shouldAskAgain(activity)) && (lacksTexts() || lacksContacts())) {
                 requestMessages(call);
                 return;
             }
-            if (call.getBoolean("settings", false)) {
+            if (settings) {
                 openAppPage(activity);
-            } else if (call.getBoolean("offer", false) && !activity.phoneActions.permissionDialog
-                    && PhoneTexts.offer(activity)) {
+            } else if (offer && PhoneTexts.offer(activity)) {
                 offerMessages(activity, call);
                 return;
             }
@@ -1160,7 +1165,7 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private void offerMessages(MainActivity activity, PluginCall call) {
-        new android.app.AlertDialog.Builder(activity)
+        new AlertDialog.Builder(activity)
             .setTitle("Text messages and contacts")
             .setMessage("Let your assistant read the text messages and contacts on this phone, such as a code, "
                 + "a message from a friend or a birthday? Your paired computer keeps a copy of your contacts and "
@@ -1182,6 +1187,7 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private void requestMessages(PluginCall call) {
+        PhoneTexts.askAgain(getContext(), false);
         var aliases = new ArrayList<String>();
         if (lacksTexts()) aliases.add("texts");
         if (lacksContacts()) aliases.add("contacts");
@@ -1206,7 +1212,7 @@ public class SecureCredentialPlugin extends Plugin {
             return;
         }
         String what = texts && contacts ? "texts and contacts" : texts ? "texts" : "contacts";
-        new android.app.AlertDialog.Builder(activity)
+        new AlertDialog.Builder(activity)
             .setTitle("Android has not allowed " + what + " yet")
             .setMessage(texts
                 ? "Android blocks this for apps that did not come from a store. To allow it:\n\n"
@@ -1219,6 +1225,7 @@ public class SecureCredentialPlugin extends Plugin {
                 : "On the page that opens, tap Permissions › Contacts and choose Allow.")
             .setPositiveButton("Open the page", (dialog, which) -> {
                 messagesAfterSettings = call;
+                PhoneTexts.askAgain(activity, true);
                 openAppPage(activity);
             })
             .setNegativeButton("Not now", (dialog, which) -> resolveMessages(call))
@@ -1242,7 +1249,8 @@ public class SecureCredentialPlugin extends Plugin {
         Context app = getContext();
         call.resolve(new JSObject()
             .put("texts", PhoneTexts.available(app) ? PhoneTexts.state(PhoneTexts.wanted(app), PhoneTexts.permitted(app)) : null)
-            .put("contacts", PhoneTexts.state(PhoneContacts.wanted(app), PhoneContacts.permitted(app))));
+            .put("contacts", PhoneTexts.state(PhoneContacts.wanted(app), PhoneContacts.permitted(app)))
+            .put("codesHeldBack", PhoneTexts.codesHeldBack(app)));
     }
 
     private void watchCallCalendar(WebSocket socket, long generation, ControlResume target) {

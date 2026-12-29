@@ -4785,6 +4785,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const update = textsUpdate.safeParse(body);
         if (!update.success) return errorResponse("invalid_request", "Invalid texts", 400);
         const asked = options.phoneTexts.accept(deviceId, update.data);
+        if (asked === "overtaken")
+          return errorResponse("conflict", "This phone has sent something newer", 409);
         return asked
           ? json({ asked })
           : errorResponse("forbidden", "Active Android device authorization required", 403);

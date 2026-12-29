@@ -6,9 +6,9 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ResolveInfo;
+import android.database.sqlite.SQLiteException;
 import androidx.annotation.NonNull;
 import androidx.core.app.NotificationCompat;
-import androidx.work.BackoffPolicy;
 import androidx.work.Constraints;
 import androidx.work.Data;
 import androidx.work.ExistingWorkPolicy;
@@ -49,6 +49,7 @@ public final class HandoffWorker extends Worker {
     /** Room for as many entries as the inbox can hold, with the full title of every due reminder. */
     private static final int MAX_RESPONSE_BYTES = 1024 * 1024;
     private static final int INBOX_READS = 5;
+    private static final long LATER_SLOT_MS = 15 * 60_000;
     // Scheduling a handoff should not initialize TLS on the Activity's main thread.
     private static final class Network {
         static final OkHttpClient HTTP = new OkHttpClient.Builder().followRedirects(false)
@@ -94,19 +95,32 @@ public final class HandoffWorker extends Worker {
             WorkManager.getInstance(context).cancelUniqueWork(workName(pairing, PhoneReading.LOCATION));
     }
 
-    private static void enqueue(Context context, String operation, boolean urgent, String pairing) {
+    /** Those that fall in the same quarter of an hour are one. */
+    static void enqueueLater(Context context, String operation, long delayMs) {
+        String pairing = SecureCredentialPlugin.pairing(context);
         if (pairing == null) return;
+        long now = System.currentTimeMillis();
+        long quarter = (now + delayMs) / LATER_SLOT_MS + 1;
+        WorkManager.getInstance(context).enqueueUniqueWork(workName(pairing, operation + quarter),
+            ExistingWorkPolicy.KEEP, request(operation, false, pairing)
+                .setInitialDelay(quarter * LATER_SLOT_MS - now, TimeUnit.MILLISECONDS).build());
+    }
+
+    private static OneTimeWorkRequest.Builder request(String operation, boolean urgent, String pairing) {
         OneTimeWorkRequest.Builder work = new OneTimeWorkRequest.Builder(HandoffWorker.class)
             .setInputData(new Data.Builder().putString("operation", operation).putString("pairing", pairing)
                 .putBoolean("urgent", urgent).build())
             .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build());
-        // These wait for the computer for as long as it takes. Exponential delays grow to hours.
-        if (isKept(operation)) work.setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.SECONDS);
         if (urgent) {
             work.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST);
         }
-        WorkManager.getInstance(context).enqueueUniqueWork(
-            workName(pairing, operation), ExistingWorkPolicy.REPLACE, work.build());
+        return work;
+    }
+
+    private static void enqueue(Context context, String operation, boolean urgent, String pairing) {
+        if (pairing == null) return;
+        WorkManager.getInstance(context).enqueueUniqueWork(workName(pairing, operation),
+            ExistingWorkPolicy.REPLACE, request(operation, urgent, pairing).build());
     }
 
     @Override @NonNull public Result doWork() {
@@ -178,9 +192,13 @@ public final class HandoffWorker extends Worker {
             return status.code >= 500 || status.code == 429 ? retryTransient() : Result.success();
         } catch (IOException | ExecutionException | TimeoutException temporary) {
             return retryTransient();
-        } catch (IllegalStateException unenrolled) {
+        } catch (IllegalStateException | SQLiteException busy) {
+            // A message store or an address book that did not answer. Nothing else starts this again.
+            if (isKept(operation)) return Result.retry();
             // A first launch can precede pairing. Let subsequent enrollment work run.
             return Result.success();
+        } catch (InterruptedException stopped) {
+            return isKept(operation) ? Result.retry() : Result.failure();
         } catch (Exception unavailable) {
             // Unreadable enrollment, invalid response, or notification permission revoked.
             return Result.failure();
@@ -250,9 +268,10 @@ public final class HandoffWorker extends Worker {
     /** Texts and contacts, which the computer keeps a copy of. */
     private static boolean isKept(String operation) {
         return PhoneTexts.SYNC.equals(operation) || PhoneTexts.ARRIVED.equals(operation)
-            || PhoneContacts.SYNC.equals(operation);
+            || PhoneTexts.LATER.equals(operation) || PhoneContacts.SYNC.equals(operation);
     }
 
+    /** Texts and contacts wait for the computer for as long as it takes, with ever longer pauses. */
     private Result retryTransient() {
         if (isKept(getInputData().getString("operation"))) return Result.retry();
         int attempts = INBOX.equals(getInputData().getString("operation")) ? INBOX_ATTEMPTS : 4;
