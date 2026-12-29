@@ -473,7 +473,8 @@ export class GoalCalls {
         !this.#currentTerms(id, row.objective) &&
         "The owner changed the instructions. Reconsider the result against the current goal before doing anything further.",
       errand?.nextRetryAt && "Retry at " + errand.nextRetryAt,
-      errand?.callbackExpectedUntil && "Callback by " + errand.callbackExpectedUntil,
+      errand?.callbackExpectedUntil &&
+        "Checking on the callback at " + errand.callbackExpectedUntil,
       state === "checking" &&
         "A reservation may exist. Verify with the venue, page or confirmation before booking again.",
       state === "booked" && "A booking was agreed.",

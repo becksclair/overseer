@@ -427,16 +427,18 @@ describe("what an Italian venue said", () => {
     });
 
   test("a promised call back is awaited for as long as the review says", () => {
-    expect(awaited(20)).toMatchObject({
+    const soon = awaited(20);
+    expect(soon).toMatchObject({
       classification: "pending_callback",
-      callbackWindowText: "within 20 minutes",
       callbackExpectedUntil: "2026-12-29T09:20:00.000Z",
     });
+    // The minutes are an estimate, so the owner reads what the venue said and no promise of ours.
+    expect(soon.callbackWindowText).toBeUndefined();
+    expect(soon.notes).toContain("La richiamo tra venti minuti.");
+    expect(`${soon.openQuestion} ${soon.followupEntry}`).not.toMatch(/\d|within/u);
     expect(awaited(90).callbackExpectedUntil).toBe("2026-12-29T10:30:00.000Z");
-    expect(awaited(2_880).callbackWindowText).toBe("within 2 days");
-    // Without a time from the venue the usual wait applies, and no window is claimed.
+    // Without a time from the venue the usual wait applies.
     expect(awaited().callbackExpectedUntil).toBe("2026-12-29T13:00:00.000Z");
-    expect(awaited().callbackWindowText).toBeUndefined();
   });
 
   test("the review looks for what no pattern finds in Italian", () => {

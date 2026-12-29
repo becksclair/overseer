@@ -418,21 +418,14 @@ function normalizeUtcIso(iso: string | undefined): string | undefined {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
 }
 
-function waitText(minutes: number): string {
-  const [count, unit] =
-    minutes % 60
-      ? [minutes, "minute"]
-      : minutes % 1_440 || minutes === 1_440
-        ? [minutes / 60, "hour"]
-        : [minutes / 1_440, "day"];
-  return `within ${count} ${unit}${count === 1 ? "" : "s"}`;
-}
-
 function parseCallbackDeadline(
   text: string,
   observedAtIso: string,
   explicitDeadline?: string,
-  /** Minutes that the review worked out. Null when it found none, and then the text is not read. */
+  /**
+   * Minutes that the review worked out. Null when it found none, and then the text is not read. They
+   * only say when to look again: the venue may have said "in a moment", and its words are quoted.
+   */
   reviewed?: number | null,
 ): { windowText?: string; expectedUntil?: string } {
   const baseMs = Date.parse(observedAtIso);
@@ -441,10 +434,7 @@ function parseCallbackDeadline(
 
   if (reviewed !== undefined) {
     const until = nowMs + (reviewed ? reviewed * 60_000 : DEFAULT_CALLBACK_WINDOW_MS);
-    return {
-      ...(reviewed ? { windowText: waitText(reviewed) } : {}),
-      expectedUntil: normalizedExplicit ?? new Date(until).toISOString(),
-    };
+    return { expectedUntil: normalizedExplicit ?? new Date(until).toISOString() };
   }
 
   const dur = CALLBACK_DURATION_RE.exec(text);
