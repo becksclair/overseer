@@ -46,7 +46,7 @@ import {
   recordSources,
   REPLY_NOT_SHOWN,
 } from "./source-labels.ts";
-import type { Ledger } from "./ledger.ts";
+import { isAfterCall, type Ledger } from "./ledger.ts";
 import type { EndedWork } from "./own-posts.ts";
 import { wholeReply } from "./voice-note.ts";
 import type { ResultItem, SaidOnCall } from "./worker-results.ts";
@@ -87,6 +87,8 @@ type CallRequest = {
   terminal: EventEnvelope | undefined;
   workers: ReturnType<JobAlertsOptions["workers"]>;
   isUnheard: boolean;
+  /** The last turn of the call's work, for the calendar. */
+  isLastLook: true | undefined;
   /** Its answer, if nobody was given it. */
   answer: string;
   toldThrough: string | null;
@@ -375,6 +377,8 @@ type JobAlertsOptions = {
   tellOfCall?: (work: CallWork, report: string | undefined) => () => void;
   /** Whether a placed call is still to be reported, which then has what came of its requests. */
   isReportDue?: (sessionId: string) => boolean;
+  /** What the owner reads if the look at their calendar after a call came to nothing. */
+  lookUnfinished?: (sessionId: string) => string;
   /** Whether the owner is on a call that cannot be told of this. They are not written to then. */
   isOutOfReach?: (work: EndedWork) => boolean;
   /** Where an inbox item has its outcome from. Left out if no model may read it. */
@@ -394,6 +398,9 @@ type JobAlertsOptions = {
   reconnectWaitMs?: number;
   startDelayMs?: number;
 };
+
+/** One that waits for the owner's card can take long, so nothing waits for it. */
+const isBusy = ({ running, onCard, onlyLooks }: JobWorkers) => running && !onCard && !onlyLooks;
 
 /** What the owner reads of a job where nobody wrote anything. */
 const TEXTS = {
@@ -1255,6 +1262,14 @@ export class JobAlerts {
       .some(({ commandId }) => this.options.ledger.isAskedByCaller(commandId));
   }
 
+  /** Whether something that this call asked for is still at work and can change things. */
+  isCallAtWork(sessionId: string, providerSessionId: string): boolean {
+    const call = callOf(this.#database, sessionId, providerSessionId);
+    return this.#requestsOf(sessionId, call).some(
+      ({ terminal, workers }) => !terminal || (workers.running && !workers.onlyLooks),
+    );
+  }
+
   /**
    * What the requests of one call with somebody else came to. Those of which nothing is left to tell
    * are dropped.
@@ -1281,12 +1296,23 @@ export class JobAlerts {
           isUnheard && terminal?.type === "TaskCompleted"
             ? wholeReply(terminal.payload.summary, terminal.payload.forVoice)
             : "";
-        // Without a worker its answer was all.
-        if (terminal && !workers.running && !workers.finished.length && !answer) {
+        const isLastLook = isAfterCall(job) || undefined;
+        // Without a worker its answer was all. The owner may wait to hear of the calendar.
+        const isOwed = isLastLook && terminal?.type === "TaskFailed";
+        if (terminal && !workers.running && !workers.finished.length && !answer && !isOwed) {
           this.#dropJob(taskId);
           return [];
         }
-        return { taskId, commandId, terminal, workers, isUnheard, answer, toldThrough: toldAt };
+        return {
+          taskId,
+          commandId,
+          terminal,
+          workers,
+          isUnheard,
+          isLastLook,
+          answer,
+          toldThrough: toldAt,
+        };
       });
   }
 
@@ -1302,25 +1328,38 @@ export class JobAlerts {
     sessionId: string,
     requests: readonly CallRequest[],
     checkedAt: string,
+    isForReport = false,
   ): CallWork | undefined {
-    const news = requests.flatMap(({ terminal, workers, toldThrough }) => {
+    const news = requests.flatMap(({ terminal, workers, isLastLook, toldThrough }) => {
       const isCalledOff = terminal?.type === "TaskCancelled" && !terminal.payload.reason;
       const answeredAt = terminal?.type === "TaskCompleted" ? terminal.createdAt : "";
-      return workers.finished.filter(
-        ({ at, toldAt, isOwed, isUndone, wentOn }) =>
-          (!isCalledOff || isOwed) &&
-          (!toldThrough || at >= toldThrough) &&
-          (!toldAt || toldAt > answeredAt || (isUndone && !wentOn)),
-      );
+      return workers.finished
+        .filter(
+          ({ at, toldAt, isOwed, isUndone, wentOn }) =>
+            (!isCalledOff || isOwed) &&
+            (!toldThrough || at >= toldThrough) &&
+            (!toldAt || toldAt > answeredAt || (isUndone && !wentOn)),
+        )
+        .map((found) => Object.assign({ isLastLook }, found));
     });
-    const ends = requests.flatMap(({ terminal, isUnheard, answer }) => {
+    const ends = requests.flatMap(({ terminal, isUnheard, isLastLook, answer }) => {
+      // The report itself says that of the look at the calendar.
       if (isUnheard && terminal?.type === "TaskFailed")
-        return { text: terminal.payload.message, failed: true };
-      return answer ? { text: answer, failed: false } : [];
+        return isLastLook && isForReport
+          ? []
+          : {
+              text:
+                (isLastLook && this.options.lookUnfinished?.(sessionId)) ||
+                terminal.payload.message,
+              failed: true,
+              isLastLook,
+            };
+      return answer ? { text: answer, failed: false, isLastLook } : [];
     });
-    const told: readonly Pick<JobWorkers["finished"][number], "text" | "failed" | "outcome">[] = [
-      ...ends,
-      ...news,
+    const told: readonly (Pick<JobWorkers["finished"][number], "text" | "failed" | "outcome"> &
+      Pick<CallFinding, "isLastLook">)[] = [
+      ...[...ends, ...news].filter(({ isLastLook }) => !isLastLook),
+      ...[...ends, ...news].filter(({ isLastLook }) => isLastLook),
     ];
     if (!told.length) return undefined;
     const noWords = this.#texts(sessionId).noResult;
@@ -1330,10 +1369,13 @@ export class JobAlerts {
       at: checkedAt,
       status: told.some(({ failed }) => failed) ? "failed" : "finished",
       text: joined(told.map(({ text }) => text)) || noWords,
-      findings: told.map(({ text, failed, outcome = failed ? "failed" : "unrecorded" }) => ({
-        outcome,
-        text: text || noWords,
-      })),
+      findings: told.map(
+        ({ text, failed, outcome = failed ? "failed" : "unrecorded", isLastLook }) => ({
+          outcome,
+          text: text || noWords,
+          isLastLook,
+        }),
+      ),
       sources: joinSources([
         ...news.map(({ sources }) => sources),
         ...(ends.length
@@ -1390,10 +1432,7 @@ export class JobAlerts {
 
     const call = callOf(this.#database, sessionId, leg);
     const requests = this.#requestsOf(sessionId, call);
-    const isAtWork = requests.some(
-      ({ terminal, workers }) =>
-        !terminal || (workers.running && !workers.onCard && !workers.onlyLooks),
-    );
+    const isAtWork = requests.some(({ terminal, workers }) => !terminal || isBusy(workers));
     if (!requests.length || isAtWork || standing === "up" || isReportDue?.(sessionId)) return;
     const checkedAt = this.#settleTime(requests);
     if (!checkedAt) {
@@ -1426,17 +1465,18 @@ export class JobAlerts {
   }
 
   /**
-   * Gives the report of a placed call that is over what came of its requests and no answer on it had.
+   * Gives the report of an errand's call that is over what came of its requests and no answer on it had.
    * `save` runs in the step that settles that here, so it is told once. Waits this long for a request
-   * that is still being answered. What comes after that is a message of its own.
+   * that is still being answered. What comes after that is a message of its own. `isLooking` says that
+   * the last turn of its work is still at the calendar.
    */
   async intoReport(
     sessionId: string,
     waitMs: number,
-    save: (work: CallWork | undefined) => void,
+    save: (work: CallWork | undefined, isLooking: boolean) => void,
   ): Promise<void> {
     const call = this.options.ledger.phoneErrands.errandCall(sessionId)?.callId;
-    if (call === undefined) return save(undefined);
+    if (call === undefined) return save(undefined, false);
     let isLate = false;
     const timer = setTimeout(() => {
       isLate = true;
@@ -1445,15 +1485,21 @@ export class JobAlerts {
     try {
       while (!this.#closed) {
         const requests = this.#requestsOf(sessionId, call);
-        const answered = requests.filter(({ terminal }) => terminal);
+        // What the look at the calendar left to a helper is part of it.
+        const answered = requests.filter(
+          ({ terminal, isLastLook, workers }) => terminal && !(isLastLook && isBusy(workers)),
+        );
         if (answered.length < requests.length && !isLate) {
           await new Promise<void>((resolve) => this.#reportWaits.set(sessionId, resolve));
           continue;
         }
         const checkedAt = this.#settleTime(answered);
         if (checkedAt) {
-          const work = this.#workOf(sessionId, answered, checkedAt);
-          return this.#settleCall(answered, checkedAt, () => save(work));
+          const work = this.#workOf(sessionId, answered, checkedAt, true);
+          const isLooking = requests.some(
+            (request) => request.isLastLook && !answered.includes(request),
+          );
+          return this.#settleCall(answered, checkedAt, () => save(work, isLooking));
         }
         await Bun.sleep(1);
       }

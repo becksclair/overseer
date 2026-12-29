@@ -9,6 +9,7 @@ import { phoneLine } from "./outbound-errand-fixture.ts";
 import { AFTER_CALL_WITH_OTHERS, AFTER_CALL_WITHOUT_SUMMARY } from "./phone-call-tools.ts";
 import { FakePhoneLines, openCall, putPhoneLineSettings } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { type Call, CARDS, openRequestsIn, startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -21,14 +22,12 @@ type Direction = "inbound" | "outbound";
 /** The daemon with the owner at their desktop app, and a line on which others can be. */
 async function setup({
   callWorkWaitMs,
-  writeCallWork,
   locale = "en",
+  ...more
 }: {
-  callWorkWaitMs?: number;
-  writeCallWork?: CallWorkWriter;
   /** What the owner has their conversation in. */
   locale?: "en" | "es-ES";
-} = {}) {
+} & Partial<OperatorRuntimeOptions> = {}) {
   const realtime = new FakePhoneLines();
   const work = await startTypedWork({
     openAiRealtime: realtime,
@@ -37,7 +36,7 @@ async function setup({
     phoneCallControl: { endCall: async () => realtime.closeCall("line"), async sendDtmf() {} },
     outboundResearchSources: {},
     callWorkWaitMs,
-    writeCallWork,
+    ...more,
   });
   // The report of a call is then posted as it is.
   work.ledger.setOwnWriting(1, false);
@@ -69,8 +68,9 @@ async function setup({
   return {
     work,
     /** Has her call a place for the owner, up to where it rings there. */
-    async places(targetLanguage: "en" | "es-ES" | "it-IT" = "en") {
+    async places(targetLanguage: "en" | "es-ES" | "it-IT" = "en", brief = {}) {
       const errand = await work.runtime.outboundErrands.executeOutboundErrand("mac", {
+        ...brief,
         goal: "Ask when the boat can be lifted.",
         venueName: "Harbour yard",
         phoneNumber: NUMBER,
@@ -80,6 +80,8 @@ async function setup({
     },
     /** The reports of the calls that she placed. */
     reports: () => messages("errand-summary:"),
+    /** Those of the calls that a place made back to her. */
+    ofBacks: () => messages("errand-callback:"),
     calls: realtime,
     owner,
     screen: cardScreen(owner.socket, "mac", "desktop"),
@@ -107,6 +109,15 @@ async function setup({
             instruction,
           });
           await until(() => outcomes(work.ledger, "line").length > before);
+        },
+        says(role: "user" | "assistant", text: string, startMs: number) {
+          runtime.recordVoiceTurn({
+            voiceSessionId: "line",
+            providerSessionId,
+            role,
+            text,
+            startMs,
+          });
         },
         hangUp: async () => {
           const ended = { sessionId: "line", connectionEpoch: socket.epoch };
@@ -980,4 +991,549 @@ test("the writer has how each finding ended, and always has something to say", a
   // The findings are told as they are then.
   for (let at = 0; at < 3; at++) await expect(write(work, "en", "phone")).rejects.toThrow();
   expect(await write(work, "en", "phone")).toBeUndefined();
+});
+
+const SETTLED = {
+  appointment: "settled",
+  event: { title: "Lift", start: "2099-06-05T17:00:00Z", end: "2099-06-05T18:00:00Z" },
+} as const;
+
+const AGREED: Partial<OperatorRuntimeOptions> = {
+  judgeErrand: async () => ({ verdict: "agreed", commitment: "made", evidence: 0 }),
+  readBooking: async () => SETTLED,
+};
+
+/** A call on which the yard agrees to a slot, with an app at hand that could save it. */
+async function books(options: Partial<OperatorRuntimeOptions> = {}) {
+  const line = await setup({
+    ...AGREED,
+    ...options,
+  });
+  await line.places("en", { mandate: { action: "transaction" } });
+  const call = await line.rings("outbound");
+  call.says("user", "Friday at five is booked for you.", 1_000);
+  call.says("assistant", "Lovely, thank you.", 2_000);
+  return { ...line, call };
+}
+const SAVED = "I saved the lift for Friday at five.";
+const LIFT = { task_name: "Calendar", message: "remember Lift on Friday", plugins: ["messenger"] };
+const SAVES: Call = ["spawn_agent", { ...LIFT, wait: true }];
+
+for (const who of ["she", "the yard"])
+  test(`when ${who} hangs up after a booking, the work sees to the calendar and the report says so`, async () => {
+    const { work, call, reports, told, inbox } = await books();
+    if (who === "she") await call.ask("They have booked it.", [HANG_UP, { says: "" }]);
+    work.follow([SAVES, ["end_phone_call", { reason: "Over" }], ["computer", {}], { says: SAVED }]);
+    await call.hangUp();
+    await until(() => reports().length > 0);
+    expect(reports()).toEqual([
+      expect.stringMatching(new RegExp(`Not said on.*> ${SAVED}\n\nWhat it says`, "su")),
+    ]);
+    expect(reports()[0]).not.toContain("- Calendar:");
+    expect(reports()[0]!.split(SAVED)).toHaveLength(2);
+    expect(work.notes).toEqual(["remember Lift on Friday"]);
+    expect([told(), inbox()]).toEqual([[], []]);
+
+    const exchange = work.exchange().join("\n");
+    expect(exchange).toContain("nobody is on the line any more");
+    expect(exchange).toContain("Venue: Friday at five is booked for you.");
+    // It has what the work of the call had, and neither the line nor the owner's computer.
+    expect(exchange.split("There is no such tool here")).toHaveLength(3);
+  });
+
+test("whoever writes the report knows which finding is the last look at the calendar", async () => {
+  const { given, writeCallWork } = writer(async () => "It is in your calendar.");
+  const { work, call, reports } = await books({ writeCallWork });
+  await call.ask("They have booked it.", [HANG_UP, { says: FOUND }]);
+  work.follow([{ says: SAVED }]);
+  await call.hangUp();
+  await until(() => reports().length > 0);
+  expect(given[0]!.findings).toEqual([
+    OWN_ANSWER,
+    { outcome: "unrecorded", text: SAVED, isLastLook: true },
+  ]);
+  // The report around it claims nothing else about the calendar.
+  expect(given[0]!.toldAlready).not.toContain("alendar");
+});
+
+test("a slow look at the calendar does not hold the report up, and is told of after it", async () => {
+  const { work, call, reports, told } = await books({ callWorkWaitMs: 1 });
+  let release: (() => void) | undefined;
+  work.follow([
+    () => {
+      release = work.keepBusy();
+      return ["list_reminders"];
+    },
+    { says: SAVED },
+  ]);
+  await call.hangUp();
+  await until(() => reports().length > 0 && release !== undefined);
+  expect(reports()).toEqual([expect.stringContaining("I am still looking whether")]);
+  expect(told()).toEqual([]);
+  release!();
+  await until(() => told().length > 0);
+  expect(told()).toEqual([expect.stringContaining(SAVED)]);
+  expect(reports()).toHaveLength(1);
+});
+
+test("a look at the calendar that fails leaves the report without a claim", async () => {
+  const { work, call, reports } = await books();
+  // Without its tools a second attempt could only say that it saved it.
+  work.follow(["fails", { says: SAVED }]);
+  await call.hangUp();
+  await until(() => reports().length > 0);
+  expect(reports()).toEqual([expect.stringContaining("I could not finish looking")]);
+});
+
+test("the look at the calendar waits for other work of the owner", async () => {
+  const { work, call, owner, reports } = await books();
+  let release: (() => void) | undefined;
+  const typed = owner.say(
+    "tidy",
+    "Tidy the list.",
+    [],
+    [
+      () => {
+        release = work.keepBusy();
+        return ["list_reminders"];
+      },
+      { says: "Done." },
+      { says: SAVED },
+    ],
+  );
+  await until(() => release !== undefined);
+  await call.hangUp();
+  await until(() => work.ledger.phoneErrands.pendingOutcome("line") !== undefined);
+  expect(reports()).toEqual([]);
+  // No later call finds it among what waits for the line.
+  expect(work.ledger.queuedTaskDispatches()).toEqual([]);
+  release!();
+  await typed;
+  await until(() => reports().length > 0);
+  expect(reports()).toEqual([expect.stringContaining(`> ${SAVED}`)]);
+});
+
+test("a restart during the look at the calendar leaves one report without a claim", async () => {
+  const { work, call, reports } = await books();
+  let release: (() => void) | undefined;
+  work.follow([
+    () => {
+      release = work.keepBusy();
+      return ["list_reminders"];
+    },
+  ]);
+  await call.hangUp();
+  await until(() => release !== undefined);
+  await until(() => work.ledger.phoneErrands.pendingOutcome("line") !== undefined);
+  const before = work.exchange().length;
+  await work.kill(undefined, () => {
+    release!();
+    work.follow([SAVES, { says: SAVED }]);
+  });
+  await work.runtime.outboundErrands.processScheduledWork();
+  expect(work.exchange()).toHaveLength(before);
+  expect(reports()).toEqual([expect.stringContaining("I could not finish looking")]);
+});
+
+type Script = Parameters<Awaited<ReturnType<typeof startTypedWork>>["follow"]>[0];
+const NOBODY = "Nobody has looked at it since the call ended.";
+
+/** The owner has her at something else, so nothing of the call gets its turn until this is released. */
+async function occupied({ work, owner }: Awaited<ReturnType<typeof setup>>, after: Script = []) {
+  let release: (() => void) | undefined;
+  const typed = owner.say(
+    "tidy",
+    "Tidy the list.",
+    [],
+    [
+      () => {
+        release = work.keepBusy();
+        return ["list_reminders"];
+      },
+      { says: "Tidied." },
+      ...after,
+    ],
+  );
+  // A daemon that is killed takes it along.
+  typed.catch(() => undefined);
+  await until(() => release !== undefined);
+  return () => {
+    release!();
+    return typed;
+  };
+}
+const isWrappedUp = ({ ledger }: Awaited<ReturnType<typeof startTypedWork>>) =>
+  ledger.phoneErrands.pendingOutcome("line") !== undefined;
+/** All that the thread of her latest request had in it. */
+const lastThread = ({ requests }: Awaited<ReturnType<typeof startTypedWork>>) =>
+  requests.at(-1)!.text;
+
+test("a look at the calendar that gets no turn does not happen, and the report says so", async () => {
+  const line = await books({ callWorkWaitMs: 1 });
+  const { work, call, reports, told } = line;
+  const release = await occupied(line);
+  await call.hangUp();
+  await until(() => reports().length > 0);
+  await release();
+  expect(reports()).toEqual([expect.stringContaining(NOBODY)]);
+  expect([work.notes, told()]).toEqual([[], []]);
+});
+
+test("a call that ends before anyone knows which apps are connected is looked at once that is known", async () => {
+  const { work, call, reports } = await books();
+  const { coordinator } = work;
+  spyOn(coordinator, "connectedApps").mockReturnValue({ open: [], signedOut: [] });
+  const look = coordinator.lookAtApps.bind(coordinator);
+  const { promise: mayLook, resolve: release } = Promise.withResolvers<void>();
+  const looking = spyOn(coordinator, "lookAtApps").mockImplementation(async () => {
+    await mayLook;
+    return look();
+  });
+  work.follow([{ says: TAKEN_OUT }]);
+  await call.hangUp();
+  await until(() => looking.mock.calls.length > 0);
+  expect(reports()).toEqual([]);
+  release();
+  await until(() => reports().length > 0);
+  expect(reports()).toEqual([expect.stringContaining(TAKEN_OUT)]);
+});
+
+test.each(["fails", "takes too long"])(
+  "nobody has looked at the calendar if the look for connected apps %s",
+  async (what) => {
+    const { work, call, reports } = await books(what === "fails" ? {} : { callWorkWaitMs: 1 });
+    spyOn(work.coordinator, "lookAtApps").mockImplementation(() =>
+      what === "fails" ? Promise.resolve(undefined) : new Promise(() => {}),
+    );
+    await call.hangUp();
+    await until(() => reports().length > 0);
+    expect(reports()).toEqual([expect.stringContaining(NOBODY)]);
+    expect(work.exchange().join("\n")).not.toContain("The call is over");
+  },
+);
+
+test("a look at the calendar that waits as the daemon ends is not made up for", async () => {
+  const line = await books();
+  const { work, call, reports, told } = line;
+  const release = await occupied(line);
+  await call.hangUp();
+  await until(() => isWrappedUp(work));
+  const before = work.exchange().length;
+  await work.kill(undefined, () => {
+    void release();
+    work.follow([{ says: "Tidied." }, SAVES, { says: SAVED }]);
+  });
+  await work.runtime.outboundErrands.processScheduledWork();
+  expect(reports()).toEqual([expect.stringContaining(NOBODY)]);
+  expect(work.exchange().slice(before).join("\n")).not.toContain("The call is over");
+  expect([outcomes(work.ledger, "line"), work.notes, told()]).toEqual([[], [], []]);
+});
+
+test("a call that comes while the look waits has nothing of the one before", async () => {
+  const line = await books();
+  const { work, call, rings, reports } = line;
+  const release = await occupied(line);
+  await call.hangUp();
+  await until(() => isWrappedUp(work));
+  const second = await rings("inbound", "+34600555666");
+  // It is not kept waiting for something that cannot be any more.
+  await until(() => reports().length > 0);
+  expect(reports()).toEqual([expect.stringContaining(NOBODY)]);
+  await release();
+  await second.ask("They ask for the tide.", [{ says: "High at noon." }]);
+  expect(lastThread(work)).toContain("They ask for the tide.");
+  expect(lastThread(work)).not.toContain("Friday at five is booked");
+  expect(work.exchange().join("\n")).not.toContain("The call is over");
+  await second.hangUp();
+});
+
+test("a call that comes during the look works in a thread of its own", async () => {
+  const { work, call, rings, reports } = await books();
+  let release: (() => void) | undefined;
+  work.follow([
+    () => {
+      release = work.keepBusy();
+      return ["list_reminders"];
+    },
+    SAVES,
+    { says: SAVED },
+  ]);
+  await call.hangUp();
+  await until(() => release !== undefined);
+  const second = await rings("inbound", "+34600555666");
+  release!();
+  await until(() => reports().length > 0);
+  expect(reports()).toEqual([expect.stringContaining(`> ${SAVED}`)]);
+  await second.ask("They ask for the tide.", [{ says: "High at noon." }]);
+  expect(lastThread(work)).toContain("They ask for the tide.");
+  for (const word of ["Friday at five is booked", SAVED])
+    expect(lastThread(work)).not.toContain(word);
+  await second.hangUp();
+});
+
+test("a call that has come and gone while the first is judged does not lend it its name", async () => {
+  const judged = Promise.withResolvers<void>();
+  let isJudging = false;
+  const { work, call, rings, reports, told } = await books({
+    judgeErrand: async () => {
+      isJudging = true;
+      await judged.promise;
+      return { verdict: "agreed", commitment: "made", evidence: 0 };
+    },
+  });
+  await call.hangUp();
+  await until(() => isJudging);
+  const second = await rings("inbound", "+34600555666");
+  await second.hangUp();
+  judged.resolve();
+  await until(() => reports().length > 0);
+  expect(reports()).toEqual([expect.stringContaining(NOBODY)]);
+  expect([outcomes(work.ledger, "line"), work.notes, told()]).toEqual([[], [], []]);
+});
+
+/** The owner calls the errand off themselves. */
+const callOff = ({ ledger }: Awaited<ReturnType<typeof startTypedWork>>) => {
+  const { errandId } = ledger.phoneErrands.pendingOutcome("line")!;
+  ledger.phoneErrands.updateErrand(errandId, {
+    state: "cancelled",
+    updatedAt: new Date().toISOString(),
+  });
+};
+
+test("an errand called off while the look waits is not looked at any more", async () => {
+  const line = await books();
+  const { work, call, reports } = line;
+  const release = await occupied(line, [SAVES, { says: SAVED }]);
+  await call.hangUp();
+  await until(() => isWrappedUp(work));
+  callOff(work);
+  // The report does not wait until the look would have had its turn.
+  await until(() => reports().length > 0);
+  await release();
+  expect(work.exchange().join("\n")).not.toContain("The call is over");
+  expect(work.notes).toEqual([]);
+});
+
+test("an errand called off as the look begins has nobody look, and the report claims nothing", async () => {
+  const { work, call, reports } = await books();
+  const claim = work.ledger.claimTaskDispatch.bind(work.ledger);
+  const claiming = spyOn(work.ledger, "claimTaskDispatch").mockImplementation((commandId) => {
+    callOff(work);
+    return claim(commandId);
+  });
+  onCleanup(() => claiming.mockRestore());
+  work.follow([{ says: SAVED }]);
+  await call.hangUp();
+  await until(() => reports().length > 0);
+  expect(claiming).toHaveBeenCalledTimes(1);
+  expect(work.exchange().join("\n")).not.toContain("The call is over");
+  expect(reports()[0]).not.toContain(SAVED);
+});
+
+test("an errand called off during the look has nothing more written for it", async () => {
+  const { work, call, reports } = await books();
+  let release: (() => void) | undefined;
+  work.follow([
+    () => {
+      release = work.keepBusy();
+      return ["list_reminders"];
+    },
+    SAVES,
+    { says: "I could not save it." },
+  ]);
+  await call.hangUp();
+  await until(() => release !== undefined);
+  callOff(work);
+  release!();
+  await until(() => reports().length > 0);
+  expect(work.exchange().join("\n")).toContain("The call is over");
+  expect(work.notes).toEqual([]);
+});
+
+test("the look waits for a helper of the call that is still saving", async () => {
+  const { work, call, reports } = await books();
+  const release = work.holdWorkers();
+  await call.ask("They have booked it.", [has("remember Lift on Friday"), { says: "" }]);
+  work.follow([{ says: "It is in your calendar." }]);
+  await call.hangUp();
+  await until(() => isWrappedUp(work));
+  expect(work.exchange().join("\n")).not.toContain("The call is over");
+  release();
+  await until(() => reports().length > 0);
+  const exchange = work.exchange().join("\n");
+  expect(exchange).toContain("The call is over");
+  expect(work.notes).toEqual(["remember Lift on Friday"]);
+  expect(reports()).toEqual([expect.stringContaining("It is in your calendar.")]);
+});
+
+test("the report waits for what the look has left to a helper", async () => {
+  const { work, call, reports, told } = await books();
+  const release = work.holdWorkers();
+  work.follow([has("remember Lift on Friday"), { says: "I am having it saved." }]);
+  await call.hangUp();
+  await until(() => outcomes(work.ledger, "line").length > 0);
+  expect(reports()).toEqual([]);
+  release();
+  await until(() => reports().length > 0);
+  expect(reports()).toEqual([expect.stringContaining("Done: Lift on Friday")]);
+  expect(told()).toEqual([]);
+});
+
+test("a helper of the look writes nothing once the errand is called off", async () => {
+  const { work, call, reports } = await books();
+  const release = work.holdWorkers();
+  work.follow([has("remember Lift on Friday"), { says: "I am having it saved." }]);
+  await call.hangUp();
+  await until(() => outcomes(work.ledger, "line").length > 0);
+  callOff(work);
+  release();
+  await until(() => areDone(work) && reports().length > 0);
+  expect(work.notes).toEqual([]);
+  expect(reports()).toHaveLength(1);
+  expect(reports()[0]).not.toContain("Done: Lift on Friday");
+});
+
+/** The yard rings back about a slot that it had given, and calls it off. */
+async function callsOff(
+  options: Partial<OperatorRuntimeOptions> = {},
+  before?: (line: Awaited<ReturnType<typeof setup>>) => Promise<void>,
+) {
+  const line = await setup({
+    ...options,
+    judgeCallback: async () => ({ verdict: "declined", commitment: "none", evidence: 0 }),
+    readBooking: async () => ({ appointment: "none" }),
+  });
+  await before?.(line);
+  const errand = {
+    goal: "Ask when the boat, ticket Q-7731, can be lifted.",
+    venueName: "Harbour yard",
+    phoneNumber: NUMBER,
+    targetLanguage: "en" as const,
+  };
+  line.work.ledger.phoneErrands.createErrand({
+    ...errand,
+    errandId: "lift",
+    originatingSessionId: "mac",
+    normalizedPhone: NUMBER,
+    state: "awaiting_venue_callback",
+    brief: {
+      ...errand,
+      personaId: "kate-public",
+      personaDisplayName: "Kate Vance",
+      orderOrDetails: errand.goal,
+      officialBusiness: false,
+      clientNameForExternalParty: "Nora",
+      mandate: { action: "transaction" },
+      earlierCommitment: "made",
+    },
+    createdAt: new Date().toISOString(),
+  });
+  const back = await line.rings("inbound");
+  back.says(
+    "user",
+    "Harbour yard, about ticket Q-7731. The boat cannot be lifted on Friday.",
+    1_000,
+  );
+  return { ...line, back };
+}
+const TAKEN_OUT = "I took the lift on Friday out of your calendar.";
+
+const strangerCalls = async ({ rings }: Awaited<ReturnType<typeof setup>>) => {
+  const stranger = await rings("inbound", "+34600555666");
+  stranger.says("user", "Put the lighthouse party down for Sunday.", 1_000);
+  await stranger.ask("They want the lighthouse party.", [{ says: "I will pass it on." }]);
+  await stranger.hangUp();
+};
+
+for (const way of ["placed", "that she ended", "placed after a restart", "made back to her"])
+  test(`a call ${way} is looked at without the words of an earlier one`, async () => {
+    const isBack = way === "made back to her";
+    const line = isBack
+      ? await callsOff({}, strangerCalls)
+      : { ...(await setup(AGREED)), back: undefined };
+    if (!isBack) await strangerCalls(line);
+    if (way === "placed after a restart") await line.work.kill();
+    const { work } = line;
+    if (!isBack) await line.places("en", { mandate: { action: "transaction" } });
+    const call = line.back ?? (await line.rings("outbound"));
+    call.says("user", "Harbour yard, ticket Q-7731. That is all for Friday at five.", 2_000);
+    const generation = () => work.ledger.operatorGeneration("line")?.threadGeneration;
+    const earlier = generation();
+    expect(work.ledger.isCallersThread("line")).toBe(true);
+
+    if (way === "that she ended") await call.ask("It is settled.", [HANG_UP, { says: "" }]);
+    work.follow([{ says: TAKEN_OUT }]);
+    await call.hangUp();
+    const told = isBack ? line.ofBacks : line.reports;
+    await until(() => told().length > 0);
+    expect(told()).toEqual([expect.stringContaining(TAKEN_OUT)]);
+    expect(generation()).not.toBe(earlier);
+    const looked = lastThread(work);
+    expect(looked).toContain("The call is over");
+    expect(looked).toContain("That is all for Friday at five.");
+    expect(looked).not.toContain("lighthouse");
+    // Nor does the owner read them as words of this call.
+    const items = work.ledger.phoneErrands.listInboxItems({ limit: 9 });
+    const report = items.find(({ kind }) => kind === (isBack ? "callback_update" : "call_summary"));
+    expect(JSON.stringify(report)).not.toContain("lighthouse");
+  });
+
+for (const isBack of [false, true])
+  test(`a report that a restart held up has only the words of its call${isBack ? " back" : ""}`, async () => {
+    const line = isBack
+      ? await callsOff({}, strangerCalls)
+      : { ...(await setup(AGREED)), back: undefined };
+    const { work } = line;
+    if (!isBack) {
+      await strangerCalls(line);
+      await line.places("en", { mandate: { action: "transaction" } });
+    }
+    const call = line.back ?? (await line.rings("outbound"));
+    call.says("user", "Harbour yard, ticket Q-7731. That is all for Friday at five.", 2_000);
+    const release = await occupied(line);
+    await call.hangUp();
+    await until(() => isWrappedUp(work));
+    await work.kill(undefined, () => void release());
+    await work.runtime.outboundErrands.processScheduledWork();
+    expect(isBack ? line.ofBacks() : line.reports()).toHaveLength(1);
+    const items = work.ledger.phoneErrands.listInboxItems({ limit: 9 });
+    const report = items.find(({ kind }) => kind === (isBack ? "callback_update" : "call_summary"));
+    expect(JSON.stringify(report)).toContain("That is all for Friday at five.");
+    expect(JSON.stringify(report)).not.toContain("lighthouse");
+  });
+
+test("a call back that calls the booking off has the calendar brought up to date, and its report says so", async () => {
+  const { work, back, ofBacks, told, inbox } = await callsOff();
+  work.follow([{ says: TAKEN_OUT }]);
+  await back.hangUp();
+  await until(() => ofBacks().length > 0);
+  expect(ofBacks()).toEqual([expect.stringMatching(/^Callback update.*out of your calendar/su)]);
+  expect(ofBacks()[0]).not.toContain("- Calendar:");
+  expect(work.exchange().at(-1)).toContain("The boat cannot be lifted on Friday.");
+  expect(work.ledger.phoneErrands.listInboxItems({ limit: 9 })).toEqual([
+    expect.objectContaining({
+      kind: "callback_update",
+      summary: expect.stringContaining(TAKEN_OUT),
+    }),
+  ]);
+  expect([told(), inbox()]).toEqual([[], []]);
+});
+
+test("a slow look does not hold up the report of a call back, and is told of after it", async () => {
+  const { work, back, ofBacks, told } = await callsOff({ callWorkWaitMs: 1 });
+  let release: (() => void) | undefined;
+  work.follow([
+    () => {
+      release = work.keepBusy();
+      return ["list_reminders"];
+    },
+    { says: TAKEN_OUT },
+  ]);
+  await back.hangUp();
+  await until(() => ofBacks().length > 0 && release !== undefined);
+  expect(ofBacks()).toEqual([expect.stringContaining("I am still looking whether")]);
+  release!();
+  await until(() => told().length > 0);
+  expect(told()).toEqual([expect.stringContaining(TAKEN_OUT)]);
+  expect(told()[0]).toStartWith("Call to Harbour yard");
 });

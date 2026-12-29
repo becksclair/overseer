@@ -296,8 +296,8 @@ export function wallClock(instant: number, timeZone: string) {
     .replace(" ", "T");
 }
 
-/** The instant in the reminder's own zone, as a change has to write it: `2026-12-24T18:00:00+01:00`. */
-function zonedIso(at: string, timeZone: string): string {
+/** The instant on the clock of a zone, as a change has to write it: `2026-12-24T18:00:00+01:00`. */
+export function zonedIso(at: string, timeZone: string): string {
   const instant = Date.parse(at);
   try {
     const offset = new Intl.DateTimeFormat("en-US", { timeZone, timeZoneName: "longOffset" })
