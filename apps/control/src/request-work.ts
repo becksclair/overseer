@@ -331,13 +331,19 @@ export function questionOf(database: Database, work: Work): string | undefined {
     }
     case "coding":
       return codingQuestions(database, work.id).map(questionText).join("\n\n");
-    case "objective":
-      return database
-        .query<{ text: string }, [string]>(`
-          SELECT body ->> '$.waitingFor.text' AS text FROM objectives
-          WHERE objective_id = ? AND body ->> '$.waitingFor.kind' = 'owner'
+    case "objective": {
+      const goal = database
+        .query<{ text: string | null; mergedInto: string | null }, [string]>(`
+          SELECT body ->> '$.mergedInto' AS mergedInto, CASE WHEN body ->> '$.waitingFor.kind' = 'owner'
+            THEN body ->> '$.waitingFor.text' END AS text
+          FROM objectives WHERE objective_id = ?
         `)
-        .get(work.id)?.text;
+        .get(work.id);
+      // The work of one that was merged goes on in the other.
+      return goal?.mergedInto
+        ? questionOf(database, { kind: "objective", id: goal.mergedInto })
+        : (goal?.text ?? undefined);
+    }
   }
 }
 

@@ -287,6 +287,8 @@ export class JobAlerts {
   readonly #database: Database;
   readonly #seenWaiters = new Set<() => void>();
   readonly #checks = new Map<string, { again: boolean }>();
+  /** Jobs with a worker that is being given something new, and by how many messages. */
+  readonly #held = new Map<string, number>();
   /**
    * When each turn of a call began, by its event, while any job is open. The ledger
    * has only when it was recorded. After a restart nobody knows that any more.
@@ -323,6 +325,26 @@ export class JobAlerts {
       "INSERT OR IGNORE INTO job_alerts (task_id, session_id, created_at) VALUES (?, ?, ?)",
       [taskId, sessionId, new Date().toISOString()],
     );
+  }
+
+  /**
+   * A worker of the job is given something new for it, which cuts it short first. The job is not
+   * checked until the returned function is called, as nobody seems to be at work for it by then.
+   */
+  goesOn(sessionId: string, taskId: string): () => void {
+    const now = new Date().toISOString();
+    // What came of it until now was told if it is not open any more.
+    this.#database.run(
+      "INSERT OR IGNORE INTO job_alerts (task_id, session_id, created_at, told_at) VALUES (?, ?, ?, ?)",
+      [taskId, sessionId, now, now],
+    );
+    this.#held.set(taskId, (this.#held.get(taskId) ?? 0) + 1);
+    return () => {
+      const left = this.#held.get(taskId)! - 1;
+      if (left) this.#held.set(taskId, left);
+      else this.#held.delete(taskId);
+      this.changed(sessionId, taskId);
+    };
   }
 
   /** The job did this, which the owner is told even if its answer leaves it out. */
@@ -395,7 +417,8 @@ export class JobAlerts {
     const rows = this.#database
       .query<JobRow, [string]>("SELECT * FROM job_alerts WHERE session_id = ?")
       .all(sessionId);
-    for (const { task_id: key } of rows) if (!taskId || key === taskId) void this.#run(key);
+    for (const { task_id: key } of rows)
+      if ((!taskId || key === taskId) && !this.#held.has(key)) void this.#run(key);
   }
 
   /**
@@ -550,7 +573,8 @@ export class JobAlerts {
     // What the owner has not answered must not hold back what is there. The rest comes on its own.
     const settle = (item?: () => void) =>
       this.#database.transaction(() => {
-        if (workers.running)
+        // One can have been given more to do for it since.
+        if (workers.running || this.#held.has(key) || readWorkers().running)
           this.#database.run("UPDATE job_alerts SET told_at = ?, rules = NULL WHERE task_id = ?", [
             checkedAt,
             key,

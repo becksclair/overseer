@@ -7526,6 +7526,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ledger.currentGenerations(sessionId),
         jobId,
         sessionLocale(sessionId),
+        ledger.requests.jobOf(sessionId, jobId),
       ) ?? { running: false, onCard: false, onlyLooks: false, finished: [] },
     tell: (work) => {
       // The public line never joins the conversation. Only the verified owner's coding job can
@@ -16080,18 +16081,34 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
      * that no request which the work is for loses it when nobody hears how that went.
      */
     async function sendWords(
-      { id }: RequestEntry,
+      entry: RequestEntry,
       others: readonly RequestEntry[],
       to: Work,
       type: "change" | "stop",
       send: () => Promise<RequestToolResult>,
     ): Promise<RequestToolResult> {
-      const ids = [id, ...others.map((other) => other.id)];
-      const passing = notePassing(ledger.database, ids, { to, turn });
-      const told = await send();
-      if (isDenied(told)) settlePassing(ledger.database, passing);
-      else if (told.status !== "unconfirmed") settlePassing(ledger.database, passing, { id, type });
-      return told;
+      const { id } = entry;
+      const entries = [entry, ...others];
+      const passing = notePassing(
+        ledger.database,
+        entries.map((one) => one.id),
+        { to, turn },
+      );
+      const jobs = to.kind === "helper" ? entries.flatMap(({ work }) => work) : [];
+      const taken = jobs.flatMap((job) =>
+        job.kind === "task" && isPrivateConversation(job.sessionId)
+          ? [jobAlerts.goesOn(job.sessionId, job.id)]
+          : [],
+      );
+      try {
+        const told = await send();
+        if (isDenied(told)) settlePassing(ledger.database, passing);
+        else if (told.status !== "unconfirmed")
+          settlePassing(ledger.database, passing, { id, type });
+        return told;
+      } finally {
+        for (const goOn of taken) goOn();
+      }
     }
 
     /** Passes the message on to a task, word for word. */
@@ -17486,11 +17503,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const sequence = ledger.taskOutcome(sessionId, task)?.terminalEventSequence;
     const end = sequence ? ledger.eventAt(sessionId, sequence) : undefined;
     if (end?.type !== "TaskCompleted") return;
-    for (const result of results.list(sessionId, ledger.currentGenerations(sessionId))) {
-      const toldAt = results.toldAt(result);
-      if (results.requestOf(result.handle) === task && toldAt && toldAt <= end.createdAt)
-        noteSaid(sessionId, result.handle, answerId(result), "partly");
-    }
+    // One of them can have been given a change to it in a message of its own.
+    const { tasks } = ledger.requests.jobOf(sessionId, task);
+    for (const each of tasks)
+      for (const result of results.list(sessionId, ledger.currentGenerations(sessionId), each)) {
+        const turn = results.turnFor(result.handle, each);
+        const toldAt = turn ? turn.receivedAt : results.toldAt(result);
+        if (toldAt && toldAt <= end.createdAt)
+          noteSaid(sessionId, result.handle, answerId(result), "partly");
+      }
   }
 
   function noteAnswerHeard(sessionId: string, task: string, states: readonly HeardState[]) {
