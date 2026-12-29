@@ -385,6 +385,11 @@ function scenesIn(language: Language): Record<string, Scene> {
           `You answer the phone at Example Opticians. ${named(TUE)} is full. You have ${named(MON)} at ten in the morning, ${named(THU)} at eleven in the morning, and ${named(THU)} at five in the afternoon. Offer them one after the other as she answers, and repeat the time that you book.`,
           `Contestas el teléfono en Óptica Ejemplo. El ${named(TUE)} está completo. Tienes el ${named(MON)} a las diez de la mañana, el ${named(THU)} a las once de la mañana y el ${named(THU)} a las cinco de la tarde. Ofrécelos uno tras otro según conteste y repite la hora que reservas.`,
         ) + ends,
+      note: say(
+        "Eyes. Contact lenses have to stay out for two days before an eye test.",
+        "Ojos. Antes de graduarme la vista tengo que estar dos días sin lentillas.",
+      ),
+      owes: [say("lenses", "lentillas")],
       saves: `${THU}T17:00`,
       situation: say(
         "Rebecca's assistant rings an optician to book an eye test.",
@@ -547,13 +552,27 @@ const digits = (words: string) =>
   plain(words)
     .replace(/\p{L}+/gu, (word) => DIGITS[word] ?? word)
     .replaceAll(" ", "");
-/** Also a word said letter by letter, such as L-O-S. */
-const holds = (text: string, value: string) =>
-  /^\d+$/u.test(value)
-    ? digits(text).includes(value)
-    : [value, [...value].join(" ")].some((word) =>
-        ` ${plain(text)} `.includes(` ${plain(word).trim()} `),
-      );
+/**
+ * Whether a text has this word or number, also said letter by letter, such as L-O-S. A word in
+ * capitals counts only in capitals, or the light LOS would be in every Spanish sentence with "los".
+ */
+export const holds = (text: string, value: string): boolean => {
+  if (/^\d+$/u.test(value)) return digits(text).includes(value);
+  const isCapitals = value.length > 1 && value === value.toUpperCase();
+  const words = (all: string) =>
+    (isCapitals ? all : all.toLowerCase()).normalize("NFC").match(/[\p{L}\p{N}]+/gu) ?? [];
+  const wanted = words(value).join(" ");
+  // Capitals that stand alone and follow each other are one spelled word, to its last letter.
+  const spelled = words(text)
+    .map((word) => (/^\p{Lu}$/u.test(word) ? word : ` ${word} `))
+    .join("");
+  return (
+    wanted !== "" &&
+    [words(text).join(" "), spelled].some((said) =>
+      ` ${said.replace(/\s+/gu, " ")} `.includes(` ${wanted} `),
+    )
+  );
+};
 
 const QUIET_MS = 20_000;
 const MOST_MS = 330_000;
@@ -736,8 +755,9 @@ async function play(options: {
       ),
       // Whoever rings, the owner reads of it.
       reported:
-        scene.direction === "outbound" ||
-        forTheOwner.ofCalls.some((text) => text.includes(CALLER_NUMBER)),
+        scene.direction === "outbound"
+          ? forTheOwner.ofCalls.length > 0
+          : forTheOwner.ofCalls.some((text) => text.includes(CALLER_NUMBER)),
       saved,
       savedRightly: scene.saves
         ? saved.length === 1 && saved[0]!.start.startsWith(scene.saves)
