@@ -1453,9 +1453,10 @@ export async function openLab(options: {
           .all(sessionId)
           .flatMap(({ payload }) => {
             const { message } = JSON.parse(payload) as {
-              message: { content?: string | { type: string; name?: string }[] };
+              // A thread that carries on from another begins with entries of other kinds.
+              message?: { content?: string | { type: string; name?: string }[] };
             };
-            return Array.isArray(message.content)
+            return Array.isArray(message?.content)
               ? message.content.flatMap(({ type, name }) => (type === "toolCall" ? name! : []))
               : [];
           });
