@@ -229,7 +229,7 @@ const lookSchema = z
   .min(1)
   .optional()
   .describe(
-    `Only for a plugin worker that is to look later at what became of a purchase whose click was made: the ID of its approval, from ${PURCHASE_CARD_TOOL}. It can only read, runs in the background, also after this request or call has ended, and its report reaches the owner. A request has one look at a time: a second start passes its message on to the one that runs. Once that has ended, start a new one to look again.`,
+    `Only for a plugin worker that is to look later at what became of a purchase whose click was made: the ID of its approval, from ${PURCHASE_CARD_TOOL}. It can only read, decides how long to wait between its looks, runs in the background, also after this request or call has ended, and its report reaches the owner. A request has one look at a time: a second start passes its message on to the one that runs. Once that has ended, start a new one to look again.`,
   );
 
 const NO_CARDS = "There are no approval cards in this session.";
@@ -264,7 +264,7 @@ const spawnAgentArgsSchema = z.strictObject({
   profile: z
     .enum(SPAWN_PROFILE_IDS)
     .optional()
-    .describe("Which worker suits this job. Name one for every job that you hand over."),
+    .describe("Which worker suits this job, where profiles are offered."),
   about: z
     .string()
     .trim()
@@ -299,7 +299,9 @@ const sendInputArgsSchema = z.strictObject({
     .trim()
     .min(1)
     .max(16_000)
-    .describe(`What ${SPAWN_AGENT_TOOL_NAME} says of its message holds here too.`),
+    .describe(
+      `What ${SPAWN_AGENT_TOOL_NAME} says in its message field of addresses, names, doubts and the owner's wishes holds here too. This worker still knows what it was told and has read.`,
+    ),
   interrupt: z.boolean().optional(),
   source_revision: workerSourceSchema.shape.revision.describe(
     "Set this when the material changed since the worker last read it.",
@@ -2385,7 +2387,7 @@ export class BrainSubagentCoordinator {
         ? " State each message that the owner clearly asked for in owner_asked.messages as soon as the person and the exact text are clear, also in a job with another one that you compose. If several people fit, ask which one: a recent message from one of them does not settle it. What they asked a plugin to do for themselves alone, such as an entry in their calendar, goes into owner_asked.actions."
         : "");
     const profiles = this.#filesResults(sessionId)
-      ? `\n\nprofile picks the model for the job, for plugin workers too. Judge what the hardest part of the job is and name the profile for that, from what each is for and what has been seen of it. Without one, the job runs on a general default that was not chosen for it. Keep small reads yourself. Give one worker the whole job, reading and decision together: a plugin worker can compute over its records in code, and a general worker can find and read the files and notes on this computer, but has no calendar or mail. Tell it what to look for and where, if you know, instead of pasting it in. Every worker has a JavaScript session of its own, apart from one that only reads. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`
+      ? `\n\nprofile picks the model for the job, for plugin workers too. Name one for every job that you hand over. Judge what the hardest part of the job is and name the profile for that, from what each is for and what has been seen of it. Without one, the job runs on a general default that was not chosen for it. Keep small reads yourself. Give one worker the whole job, reading and decision together: a plugin worker can compute over its records in code, and a general worker can find and read the files and notes on this computer, but has no calendar or mail. Tell it what to look for and where, if you know, instead of pasting it in. Every worker has a JavaScript session of its own, apart from one that only reads. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`
       : "";
     const allTools = [
       {
