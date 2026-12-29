@@ -84,6 +84,8 @@ export type PhoneOutcomeExtraction = Readonly<{
   callbackExpectedUntil?: string;
   acceptedTermsSummary?: string;
   openQuestion?: string;
+  /** What the owner should know of a result that stands. */
+  remark?: string;
   notes: string;
   followupNeeded: boolean;
   followupSection?: NowFollowupSection;
@@ -1028,9 +1030,14 @@ export function extractSpeakerAttributedOutcome(
     return authorized ? commitment : "outside";
   })();
   const nothingAgreed = commitment === "none" && !concern && verdict !== "agreed";
-  const doubts = verdict === "agreed" ? review?.doubts : undefined;
+  const agreed = verdict === "agreed" ? review : undefined;
+  const doubts = agreed?.doubts;
   const text = errandTexts(context.ownerLocale).outcome;
-  const wentAhead = doubts ? text.wentAhead : text.confirmed;
+  // Where the review swayed, a question that nobody has answered is one more thing to check.
+  const isUnanswered = agreed?.undecided && context.escalated && context.lastEscalationQuestion;
+  const isDoubted = !!(doubts || isUnanswered);
+  const differs = agreed?.mayDiffer && text.pleaseCheck(text.doubts.other);
+  const wentAhead = isDoubted ? text.wentAhead : text.confirmed;
   const isVoicemail = verdict === "voicemail";
   const statesNothing = verdict === "unverified" || verdict === "open" || isVoicemail;
   const latestCallbackText = verdict === "callback" && evidence ? evidence.text : undefined;
@@ -1315,7 +1322,7 @@ export function extractSpeakerAttributedOutcome(
         return "unanswered";
       }
       if (verdict === "agreed")
-        return missing.length || conflictingOffer || doubts ? "partial" : "confirmed";
+        return missing.length || conflictingOffer || isDoubted ? "partial" : "confirmed";
       if (verdict === "changed") return "escalated";
       if (verdict === "callback") return "pending_callback";
       if (verdict === "declined") return "declined";
@@ -1408,9 +1415,9 @@ export function extractSpeakerAttributedOutcome(
   }
 
   if (verdict === "agreed" && missing.length) openQuestion = text.agreedMissing(allMissing);
-  if (doubts)
+  if (isDoubted)
     openQuestion = [
-      text.pleaseCheck(doubts.map((point) => text.doubts[point]).join("; ") || text.someDoubt),
+      doubts ? text.pleaseCheck(doubts.map((point) => text.doubts[point]).join("; ")) : differs,
       missing.length && `${text.stillMissing(allMissing)}.`,
     ]
       .filter(Boolean)
@@ -1423,8 +1430,10 @@ export function extractSpeakerAttributedOutcome(
           ? (context.lastEscalationQuestion ?? text.changed)
           : text[concern === "made" ? "made" : "possible"];
 
-  if ((concern || doubts) && context.escalated && context.lastEscalationQuestion)
-    openQuestion += ` ${text.questionOpen(context.lastEscalationQuestion)}`;
+  if ((concern || isDoubted) && context.escalated && context.lastEscalationQuestion)
+    openQuestion = [openQuestion, text.questionOpen(context.lastEscalationQuestion)]
+      .filter(Boolean)
+      .join(" ");
 
   // Follow-up routing for `00 System/Now.md`.
   let followupNeeded = false;
@@ -1463,7 +1472,7 @@ export function extractSpeakerAttributedOutcome(
         : classification === "escalated"
           ? `Escalated mid-call (${context.lastEscalationQuestion ?? "owner input needed"})`
           : classification === "partial"
-            ? `${doubts ? "Went ahead, please check" : "Partially confirmed"} (${acceptedTermsSummary ?? "review pending details"})`
+            ? `${isDoubted ? "Went ahead, please check" : "Partially confirmed"} (${acceptedTermsSummary ?? "review pending details"})`
             : classification === "declined"
               ? "Venue declined"
               : nothingAgreed
@@ -1648,7 +1657,7 @@ export function extractSpeakerAttributedOutcome(
       ? { agreement: "none" as const }
       : concern === "made"
         ? { agreement: "unchecked" as const }
-        : doubts
+        : isDoubted
           ? { agreement: "doubted" as const }
           : {}),
     errandState,
@@ -1672,6 +1681,7 @@ export function extractSpeakerAttributedOutcome(
       : {}),
     ...(acceptedTermsSummary ? { acceptedTermsSummary } : {}),
     ...(openQuestion ? { openQuestion } : {}),
+    ...(differs && !isDoubted ? { remark: differs } : {}),
     notes: notesParts.join(" "),
     followupNeeded,
     ...(followupSection ? { followupSection } : {}),

@@ -1952,8 +1952,8 @@ export class JobAlerts {
         : errand
           ? outcome
           : `${title}: ${outcome}`,
-      // An Italian call is told in the venue's own words, and its end can correct its start.
-      onlyWhole: errand?.brief?.targetLanguage === "it-IT",
+      // The end of a call can correct its start.
+      onlyWhole: errand !== undefined,
       ...(sources && sources !== "kept-out" && { sources }),
       isUntold: () => {
         const current = store.unreadInboxItem(dedupeKey);

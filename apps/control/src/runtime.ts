@@ -4228,7 +4228,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (sessionAuthState(sessionId) !== "external_public" || canHoldPassphrase(sessionId)) return;
     const isWrittenUp =
       phoneCallMeta.get(sessionId)?.callDirection !== "outbound" ||
-      outboundErrands?.activeCallForSession(sessionId)?.brief.targetLanguage === "it-IT";
+      outboundErrands?.activeCallForSession(sessionId) !== undefined;
     return isWrittenUp ? AFTER_CALL_WITH_OTHERS : AFTER_CALL_WITHOUT_SUMMARY;
   };
   /** Lets an errand take what a call back answered, once for each call. */
@@ -7827,12 +7827,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     lookUnfinished: (sessionId) => errandTexts(localeForOwner(sessionId)).calendar.unfinished,
     writeOfCall:
       options.writeCallWork &&
-      ((work) =>
-        options.writeCallWork!(
+      (async (work) => {
+        const written = await options.writeCallWork!(
           findingsOfCall(ledger, work),
           localeForOwner(work.sessionId),
           work.sessionId,
-        )),
+        );
+        return written?.report;
+      }),
     tellOfCall: (work, report) => {
       const { chat, about, text, event } = tellOwnerOfCallWork(ledger, work, {
         locale: localeForOwner(work.sessionId),
@@ -19893,15 +19895,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const askAfterCall =
     (sessionId: string, connection: OpenAiConnection): AskAfterCall =>
     async (turn, stands, waitMs) => {
-      const began = performance.now();
       const look = options.brainSubagents?.lookAtApps();
       if (!look) return undefined;
-      const apps = (await isSlowerThan(look, waitMs)) ? undefined : await look;
-      if (!apps) return false;
-      if (!appsOnCall(apps)) return undefined;
-      const leftMs = Math.max(0, waitMs - (performance.now() - began));
       if (!connection.externalPhone || !connection.toolContext) return false;
-      const { promise, resolve } = Promise.withResolvers<boolean>();
+      const { promise, resolve } = Promise.withResolvers<boolean | undefined>();
+      let isKnown = false;
       const isStillLast = () =>
         !closing &&
         openAiConnections.get(sessionId) === connection &&
@@ -19909,6 +19907,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         stands();
       const begin = () => {
         const mayBegin = isStillLast();
+        if (mayBegin && !isKnown) return;
         // What a helper of the call is still saving would be saved twice. A call that asked for
         // nothing still has the thread of the one before, with the words of whoever that was with.
         if (
@@ -19928,11 +19927,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
       };
       waitingLooks.add(begin);
-      const timer = setTimeout(() => {
+      const giveUp = (hasBegun: false | undefined) => {
         waitingLooks.delete(begin);
-        resolve(false);
-      }, leftMs);
+        resolve(hasBegun);
+      };
+      const timer = setTimeout(giveUp, waitMs, false);
       begin();
+      void look.then((apps) => {
+        if (!waitingLooks.has(begin)) return;
+        if (!apps) return giveUp(false);
+        if (isStillLast() && !appsOnCall(apps)) return giveUp(undefined);
+        isKnown = true;
+        begin();
+      });
       return promise.finally(() => clearTimeout(timer));
     };
 

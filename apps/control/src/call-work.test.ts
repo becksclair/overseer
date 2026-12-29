@@ -2,8 +2,15 @@ import { expect, spyOn, test } from "bun:test";
 import { loadBundledPersonas } from "@overseer/personas";
 import { phoneHandoff } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
+import { stoppedClock } from "@overseer/test-support/clock";
 import { connect, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
-import { type CallFindings, type CallWorkWriter, createCallWorkWriter } from "./call-summary.ts";
+import {
+  type CallFindings,
+  type CallWorkWriter,
+  createCallWorkWriter,
+  type SummarizedCall,
+  type WrittenCallWork,
+} from "./call-summary.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { phoneLine } from "./outbound-errand-fixture.ts";
 import { AFTER_CALL_WITH_OTHERS, AFTER_CALL_WITHOUT_SUMMARY } from "./phone-call-tools.ts";
@@ -447,7 +454,7 @@ test("what she found for a call that she placed and did not say there is in its 
   await call.ask("They can lift it at nine.", [HANG_UP, { says: FOUND }]);
   await until(() => reports().length > 0);
   await call.hangUp();
-  expect(work.exchange().join("\n")).toContain(AFTER_CALL_WITHOUT_SUMMARY);
+  expect(work.exchange().join("\n")).toContain(AFTER_CALL_WITH_OTHERS);
   expect(reports()).toEqual([expect.stringContaining(`Not said on the call`)]);
   expect(reports()[0]!.split(FOUND)).toHaveLength(2);
   const [item] = work.ledger.phoneErrands.listInboxItems({ limit: 5 });
@@ -456,10 +463,10 @@ test("what she found for a call that she placed and did not say there is in its 
 });
 
 for (const [kind, direction, language, isAsked] of [
-  ["placed in English", "outbound", "en", true],
-  ["placed in Spanish", "outbound", "es-ES", true],
   ["placed without an errand", "outbound", undefined, true],
   // Somebody writes up these for the owner, with what is still open.
+  ["placed in English", "outbound", "en", false],
+  ["placed in Spanish", "outbound", "es-ES", false],
   ["placed in Italian", "outbound", "it-IT", false],
   ["incoming", "inbound", undefined, false],
 ] as const)
@@ -494,7 +501,7 @@ for (const direction of ["inbound", "outbound"] as const)
     const messages = () => [...reports(), ...ofCallers(), ...told()];
     await until(() => messages().some((text) => text.includes(FOUND)));
     expect(work.exchange().join("\n")).toContain(
-      `There is no active phone call to end. ${direction === "outbound" ? AFTER_CALL_WITHOUT_SUMMARY : AFTER_CALL_WITH_OTHERS}`,
+      `There is no active phone call to end. ${AFTER_CALL_WITH_OTHERS}`,
     );
     // That somebody called has a message of its own, whatever came of the work.
     expect(messages().filter((text) => text.includes(FOUND))).toHaveLength(1);
@@ -643,11 +650,12 @@ test("a restart before the report has what she found leaves one report", async (
 });
 
 /** Puts the work for a call into words as `write` says, and keeps what it was given. */
-function writer(write: (work: CallFindings) => ReturnType<CallWorkWriter>) {
+function writer(write: (work: CallFindings) => Promise<string | WrittenCallWork | undefined>) {
   const given: (CallFindings & { locale: string })[] = [];
-  const writeCallWork: CallWorkWriter = (work, locale) => {
+  const writeCallWork: CallWorkWriter = async (work, locale) => {
     given.push({ ...work, locale });
-    return write(work);
+    const written = await write(work);
+    return typeof written === "string" ? { report: written } : written;
   };
   return { given, writeCallWork };
 }
@@ -985,7 +993,7 @@ test("the writer has how each finding ended, and always has something to say", a
     findings: [{ outcome: "uncertain", text: FOUND }],
     toldAlready: "It is agreed.",
   } as const;
-  expect(await write(work, "es-ES", "phone")).toBe("Lista.");
+  expect(await write(work, "es-ES", "phone")).toEqual({ report: "Lista." });
   expect(asked[0]).toContain("Spanish");
   expect(JSON.parse(asked[1]!)).toEqual(work);
   // The findings are told as they are then.
@@ -1002,6 +1010,25 @@ const AGREED: Partial<OperatorRuntimeOptions> = {
   judgeErrand: async () => ({ verdict: "agreed", commitment: "made", evidence: 0 }),
   readBooking: async () => SETTLED,
 };
+
+test("the writer sets how the calendar stands apart, but only for the report of the call", async () => {
+  const asked: string[] = [];
+  const write = createCallWorkWriter({
+    ask: async (system) => {
+      asked.push(system);
+      return JSON.stringify({ calendar: "It is in there.", report: "" });
+    },
+  });
+  const look = { outcome: "unrecorded", text: SAVED, isLastLook: true } as const;
+  const work = { isPlaced: true, findings: [look] };
+  expect(await write({ ...work, isPartOfReport: true }, "en", "phone")).toEqual({
+    calendar: "It is in there.",
+    report: "",
+  });
+  // A message of its own has it in its one text, and cannot be empty.
+  await expect(write(work, "en", "phone")).rejects.toThrow();
+  expect(asked.map((system) => system.includes('"calendar"'))).toEqual([true, false]);
+});
 
 /** A call on which the yard agrees to a slot, with an app at hand that could save it. */
 async function books(options: Partial<OperatorRuntimeOptions> = {}) {
@@ -1056,8 +1083,50 @@ test("whoever writes the report knows which finding is the last look at the cale
   expect(given[0]!.toldAlready).not.toContain("alendar");
 });
 
+const RESULT = "Harbour yard lifts your boat on Friday at five.";
+test.each([
+  { rest: "Bring the key.", isAddedBelow: true },
+  { rest: "", isAddedBelow: false },
+])("how the calendar stands comes right after the result, above '$rest'", async (written) => {
+  const { rest, isAddedBelow } = written;
+  const calendar = "It is in there until six.";
+  const { writeCallWork } = writer(async () => ({ calendar, report: rest }));
+  const { work, call, reports } = await books({ writeCallWork, summarizeCall: async () => RESULT });
+  work.follow([{ says: SAVED }]);
+  await call.hangUp();
+  await until(() => reports().length > 0);
+  const [item] = work.ledger.phoneErrands.listInboxItems({ limit: 1 });
+  const [result, ...below] = item!.summary.split("\n\n");
+  expect(result).toBe(`${RESULT} Calendar: ${calendar}`);
+  expect(below).toHaveLength(isAddedBelow ? 2 : 0);
+  if (isAddedBelow) expect(below[1]).toBe(`> ${rest}`);
+});
+
+test("a call that is still being summed up as the daemon ends is told once, summed up", async () => {
+  const asked: SummarizedCall[] = [];
+  const { work, call, reports } = await books({
+    summarizeCall: async (summed) => (
+      asked.push(summed),
+      asked.length > 1 ? RESULT : new Promise(() => {})
+    ),
+  });
+  work.follow([{ says: SAVED }]);
+  await call.hangUp();
+  await until(() => asked.length > 0);
+  expect(isWrappedUp(work)).toBe(true);
+  await work.kill();
+  await work.runtime.outboundErrands.processScheduledWork();
+  await until(() => reports().length > 0);
+  expect(reports()).toEqual([expect.stringContaining(RESULT)]);
+  // The next one knows the same of the call.
+  expect(asked).toHaveLength(2);
+  expect(asked[1]!.turns).toEqual(asked[0]!.turns);
+  expect(asked[1]!.callClock).toBe(asked[0]!.callClock);
+});
+
 test("a slow look at the calendar does not hold the report up, and is told of after it", async () => {
   const { work, call, reports, told } = await books({ callWorkWaitMs: 1 });
+  using timers = stoppedClock();
   let release: (() => void) | undefined;
   work.follow([
     () => {
@@ -1067,7 +1136,8 @@ test("a slow look at the calendar does not hold the report up, and is told of af
     { says: SAVED },
   ]);
   await call.hangUp();
-  await until(() => reports().length > 0 && release !== undefined);
+  await until(() => release !== undefined);
+  await timers.until(() => reports().length > 0);
   expect(reports()).toEqual([expect.stringContaining("I am still looking whether")]);
   expect(told()).toEqual([]);
   release!();
@@ -1171,9 +1241,13 @@ const lastThread = ({ requests }: Awaited<ReturnType<typeof startTypedWork>>) =>
 test("a look at the calendar that gets no turn does not happen, and the report says so", async () => {
   const line = await books({ callWorkWaitMs: 1 });
   const { work, call, reports, told } = line;
+  const looking = spyOn(work.coordinator, "lookAtApps");
   const release = await occupied(line);
+  using timers = stoppedClock();
   await call.hangUp();
-  await until(() => reports().length > 0);
+  await until(() => looking.mock.results.length > 0);
+  await looking.mock.results[0]!.value;
+  await timers.until(() => reports().length > 0);
   await release();
   expect(reports()).toEqual([expect.stringContaining(NOBODY)]);
   expect([work.notes, told()]).toEqual([[], []]);
@@ -1197,6 +1271,23 @@ test("a call that ends before anyone knows which apps are connected is looked at
   await until(() => reports().length > 0);
   expect(reports()).toEqual([expect.stringContaining(TAKEN_OUT)]);
 });
+
+test.each(["is called off", "has a call after it"])(
+  "a look at the calendar is over at once if the errand %s before anyone knows which apps are connected",
+  async (what) => {
+    // The wait for it cannot run out.
+    using _ = stoppedClock();
+    const line = await books();
+    const { work, call, rings, reports } = line;
+    const looking = spyOn(work.coordinator, "lookAtApps").mockReturnValue(new Promise(() => {}));
+    await call.hangUp();
+    await until(() => looking.mock.calls.length > 0);
+    if (what === "is called off") callOff(work);
+    else await rings("inbound", "+34600555666");
+    await until(() => reports().length > 0);
+    expect(reports()).toEqual([expect.stringContaining(NOBODY)]);
+  },
+);
 
 test.each(["fails", "takes too long"])(
   "nobody has looked at the calendar if the look for connected apps %s",
@@ -1521,6 +1612,7 @@ test("a call back that calls the booking off has the calendar brought up to date
 
 test("a slow look does not hold up the report of a call back, and is told of after it", async () => {
   const { work, back, ofBacks, told } = await callsOff({ callWorkWaitMs: 1 });
+  using timers = stoppedClock();
   let release: (() => void) | undefined;
   work.follow([
     () => {
@@ -1530,7 +1622,8 @@ test("a slow look does not hold up the report of a call back, and is told of aft
     { says: TAKEN_OUT },
   ]);
   await back.hangUp();
-  await until(() => ofBacks().length > 0 && release !== undefined);
+  await until(() => release !== undefined);
+  await timers.until(() => ofBacks().length > 0);
   expect(ofBacks()).toEqual([expect.stringContaining("I am still looking whether")]);
   release!();
   await until(() => told().length > 0);

@@ -9,6 +9,7 @@ import {
 } from "@overseer/protocol";
 import { createContextPointerToolBinding, PEEK_CONTEXT_TOOL_NAME } from "./context-pointer-peek.ts";
 import { renderPointerIndex } from "./context-pointers.ts";
+import { errandTexts } from "./errand-texts.ts";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
@@ -176,10 +177,13 @@ async function finish(call: {
     now,
   });
   const items = ledger.phoneErrands.listInboxItems({ nowIso: now });
-  const inbox = items.find((item) => !call.callback || item.kind === "callback_update")!;
+  const reported = items.find(({ kind }) => kind === "call_summary");
+  const inbox = items.find(({ kind }) => !call.callback || kind === "callback_update")!;
   return {
     message: messages.at(call.callback ? 1 : 0) ?? "",
     inbox: inbox.summary,
+    /** The same, also if they were asked something during the call. */
+    report: reported?.summary ?? "",
     title: inbox.title,
     lockScreen: inbox.lockScreenSummary,
     /** What the owner was asked during the call, as the inbox and the card show it. */
@@ -430,14 +434,11 @@ test("signs of a commitment stay a specific warning, given once with the words b
 });
 
 test("a booking that may not be what the owner allowed is reported as made, with what to check", async () => {
-  const [time, cost] = [
-    "the day or time may be one that you had ruled out",
-    "a price, a deposit, a charge or a card guarantee may go beyond what you agreed to",
-  ];
+  const { time, cost, subject } = errandTexts("en").outcome.doubts;
   for (const [doubts, check] of [
     [["time"], `Please check: ${time}.`],
     [["time", "cost"], `Please check: ${time}; ${cost}.`],
-    [[], "Please check: this may not be quite what you asked for."],
+    [["subject"], `Please check: ${subject}.`],
   ] as const) {
     const { message, inbox, errand, peeked } = await finish({
       goal: booking,
@@ -463,6 +464,50 @@ test("a booking that may not be what the owner allowed is reported as made, with
   });
   expect(asked.message).toContain(`Please check: ${cost}. Still missing: price.`);
   expect(asked.message).toContain("still open: They want twenty euros in advance.");
+});
+
+test("a review that swayed without a point to check leaves the report without a doubt", async () => {
+  const call = {
+    goal: booking,
+    mandate: transaction,
+    turns: booked,
+    review: { verdict: "agreed", evidence: 2, commitment: "made", undecided: "possible" },
+  } as const;
+  const { message, errand } = await finish(call);
+  expect(message).toContain("(Confirmed)");
+  expect(message).not.toMatch(/check|- Open:/iu);
+  expect(errand).toMatchObject({ state: "confirmed" });
+  // Only a question that the owner has not answered is still theirs to look at, and comes first.
+  const asked = await finish({ ...call, asked: "They want twenty euros in advance. All right?" });
+  const open = "still open: They want twenty euros in advance.";
+  expect(asked.message).toContain("(Went ahead, please check)");
+  expect(asked.message).toContain(open);
+  expect(asked.report).toContain(open);
+  expect(asked.errand).toMatchObject({ state: "partial" });
+  for (const text of [asked.message, asked.report]) expect(text).not.toMatch(/confirmed/iu);
+});
+
+test("a booking that is likely beyond the owner's word stands, with a word on it", async () => {
+  const call = {
+    goal: booking,
+    mandate: transaction,
+    turns: booked,
+    review: {
+      verdict: "agreed",
+      evidence: 2,
+      commitment: "made",
+      undecided: "outside",
+      mayDiffer: true,
+    },
+  } as const;
+  const check = "Please check: something about it may not be as you asked for it.";
+  const { message, inbox, errand } = await finish(call);
+  expect(message).toContain("(Confirmed)");
+  for (const text of [message, inbox]) expect(text).toContain(check);
+  expect(errand).toMatchObject({ state: "confirmed" });
+  const asked = await finish({ ...call, asked: "It is on the patio. All right?" });
+  expect(asked.report).toContain(`${check} `);
+  expect(asked.report).toContain("still open: It is on the patio.");
 });
 
 test("a later chat never reads that a booking failed when it may stand", async () => {

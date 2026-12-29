@@ -1270,13 +1270,17 @@ export class PhoneErrandStore {
     return row ? (JSON.parse(row.pending_outcome_json) as OutboundCallOutcome) : undefined;
   }
 
-  /** Only while its report is not finished. */
-  updatePendingOutcome(phoneSessionId: string, outcome: OutboundCallOutcome): void {
+  /** Only while its report is not finished. `summary` is what the attempt says of the call from now on. */
+  updatePendingOutcome(
+    phoneSessionId: string,
+    outcome: OutboundCallOutcome,
+    summary?: string,
+  ): void {
     this.#database
       .query(
-        "UPDATE phone_errand_attempts SET pending_outcome_json = ? WHERE phone_session_id = ? AND wrapup_completed = 0",
+        "UPDATE phone_errand_attempts SET pending_outcome_json = ?, scrubbed_summary = coalesce(?, scrubbed_summary) WHERE phone_session_id = ? AND wrapup_completed = 0",
       )
-      .run(JSON.stringify(outcome), phoneSessionId);
+      .run(JSON.stringify(outcome), summary ?? null, phoneSessionId);
   }
 
   isLatestVenueAttempt(errandId: string, sessionId: string) {

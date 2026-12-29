@@ -39,7 +39,7 @@ const EN = {
     notes: "Notes",
     saidYes: (offer: string) => `You said yes to: ${offer}`,
     /** Nobody on the call heard it, so it must not read like something said or agreed there. */
-    unsaid: "Not said on the call, from the assistant's work on it:",
+    unsaid: "Not said on the call. I looked this up or did it myself:",
     looked: "What it says of the calendar comes from looking at it after the call.",
     restInChat: "The rest is in the chat, in the report of this call.",
     /** Stands in place of a report that a cut could turn into its opposite. */
@@ -187,8 +187,12 @@ const EN = {
       time: "the day or time may be one that you had ruled out",
       cost: "a price, a deposit, a charge or a card guarantee may go beyond what you agreed to",
       extra: "something else that you did not ask for may have been booked or ordered too",
+      subject:
+        "it may be for somebody else, for another number of people, or not the thing that you asked for",
+      permission: "it may be something that you had not allowed or wanted to be asked about first",
+      standing: "it is not clear that they have really booked or ordered it",
+      other: "something about it may not be as you asked for it",
     } satisfies Record<ErrandBeyond, string> as Record<ErrandBeyond, string>,
-    someDoubt: "this may not be quite what you asked for",
     outside:
       "The venue believes a commitment was made outside your instructions. Check before taking further action.",
     beyond:
@@ -241,7 +245,7 @@ const ES: ErrandTexts = {
     open: "Pendiente",
     notes: "Notas",
     saidYes: (offer) => `Dijiste que sí a: ${offer}`,
-    unsaid: "No se dijo en la llamada, viene del trabajo que se hizo para ella:",
+    unsaid: "No se dijo en la llamada. Lo miré o lo hice yo:",
     looked: "Lo que dice del calendario viene de haberlo mirado después de la llamada.",
     restInChat: "El resto está en el chat, en el informe de esta llamada.",
     wholeInInbox:
@@ -386,8 +390,13 @@ const ES: ErrandTexts = {
       time: "puede que el día o la hora sean de los que habías descartado",
       cost: "puede que un precio, una señal, un cargo o una garantía con tarjeta vaya más allá de lo que aceptaste",
       extra: "puede que también se haya reservado o pedido algo que no habías encargado",
+      subject:
+        "puede que sea para otra persona, para otro número de personas o que no sea lo que pediste",
+      permission:
+        "puede que sea algo que no habías permitido o que querías que te consultara antes",
+      standing: "no está claro que de verdad lo hayan reservado o pedido",
+      other: "puede que algo no sea como lo pediste",
     },
-    someDoubt: "puede que no sea exactamente lo que pediste",
     outside:
       "El local cree que se acordó algo fuera de tus instrucciones. Compruébalo antes de hacer nada más.",
     beyond:

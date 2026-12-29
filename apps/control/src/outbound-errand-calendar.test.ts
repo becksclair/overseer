@@ -9,6 +9,8 @@ import {
 } from "@overseer/protocol";
 import type { AfterCallTurn, AskAfterCall } from "./after-call-turn.ts";
 import type { BookingCall, BookingReading } from "./booking-reader.ts";
+import type { SummarizedCall } from "./call-summary.ts";
+import { errandTexts } from "./errand-texts.ts";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { paCalendarCreateEvent, paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
@@ -40,6 +42,8 @@ async function bookingCall(
     review?: ErrandReview;
     /** What the post-call reader answers. An error stands for a reader that failed. */
     reading?: BookingReading | Error;
+    /** What the owner is told of the call. Without it nobody could write that. */
+    summary?: string | undefined;
     onRead?: () => void;
     /** Answers each event the calendar is sent. */
     google?: (attempt: number) => Response | Promise<Response>;
@@ -62,6 +66,7 @@ async function bookingCall(
   const ledger = new Ledger(":memory:");
   const sent: { id: string; start: { dateTime: string } }[] = [];
   const read: BookingCall[] = [];
+  const summed: SummarizedCall[] = [];
   const messages: string[] = [];
   let phoneSessionId = "phone-booking";
   let live = true;
@@ -96,6 +101,10 @@ async function bookingCall(
     calendarSaveWaitMs: options.calendarSaveWaitMs,
     getPhoneLineSettings: () => ledger.phoneLineSettings(),
     judgeErrand: async () => review,
+    summarizeCall: async (call) => {
+      summed.push(call);
+      return options.summary;
+    },
     readBooking: async (call) => {
       read.push(call);
       options.onRead?.();
@@ -155,6 +164,7 @@ async function bookingCall(
   return {
     sent,
     read,
+    summed,
     ledger,
     errandId,
     /** The operator saves the event while the call is up. */
@@ -558,6 +568,111 @@ for (const { ownerLocale, settled: day, confirmedAs, open, hour } of owners) {
     },
   );
 }
+
+test.each([
+  { ownerLocale: "en", result: "Confirmed: Taberna del Mar, Thursday 7 January, 17:00." },
+  { ownerLocale: "es-ES", result: "Confirmado: Taberna del Mar, el jueves 7 de enero, 17:00." },
+] as const)(
+  "the inbox opens with what came of a call, in $ownerLocale",
+  async ({ ownerLocale, result }) => {
+    const calendar = `${errandTexts(ownerLocale).report.calendar}: `;
+    for (const { language, lines } of calls)
+      for (const written of ["The eye test is on Thursday at 17:00.", undefined]) {
+        const review: ErrandReview = { ...confirmed, evidence: 2 };
+        const call = await bookingCall({
+          language,
+          ownerLocale,
+          lines: [...lines],
+          review,
+          mandate: eyeTest,
+          reading: atFive,
+          summary: written,
+        });
+        await call.hangUp();
+        const [item] = call.ledger.phoneErrands.listInboxItems({ nowIso: now });
+        // How it stands in the calendar comes next, and only then any words of the call.
+        expect(item!.summary).toStartWith(`${written ?? result} `);
+        const [before, after] = item!.summary.split(calendar);
+        expect(before).not.toContain(lines[2]);
+        expect(after!.includes(lines[2])).toBe(!written);
+      }
+  },
+);
+
+test.each(["The eye test is on Thursday at 17:00.", undefined])(
+  "what is in doubt about a booking follows the result: %s",
+  async (summary) => {
+    const { language, lines } = calls[0];
+    const { doubts } = errandTexts("en").outcome;
+    const call = await bookingCall({
+      language,
+      ownerLocale: "en",
+      lines: [...lines],
+      review: { ...confirmed, evidence: 2, doubts: ["cost"] },
+      mandate: eyeTest,
+      reading: atFive,
+      summary,
+    });
+    await call.hangUp();
+    const [item] = call.ledger.phoneErrands.listInboxItems({ nowIso: now });
+    const settledAs = `${errandTexts("en").label.doubted}: Taberna del Mar, Thursday 7 January, 17:00.`;
+    expect(item!.summary).toStartWith(`${summary ?? settledAs} Please check: ${doubts.cost}.`);
+  },
+);
+
+test("whoever sums a call up has what the review, the calendar and an earlier call came to", async () => {
+  const { language, lines } = calls[0];
+  const call = await bookingCall({
+    language,
+    ownerLocale: "en",
+    lines: [...lines.slice(0, 2), `${lines[2]} The code is K7M2.`],
+    review: {
+      ...confirmed,
+      evidence: 2,
+      doubts: ["cost"],
+      codes: [{ code: "K7M2", sure: false }],
+    },
+    mandate: eyeTest,
+    reading: atFive,
+  });
+  call.ledger.phoneErrands.updateErrand(call.errandId, {
+    acceptedTerms: { summary: "total 80 euros" },
+  });
+  const report = await call.hangUp();
+  expect(call.summed).toHaveLength(1);
+  const { record, turns } = call.summed[0]!;
+  const { label, outcome } = errandTexts("en");
+  expect(turns).toHaveLength(3);
+  expect(record).toMatchObject({
+    result: label.doubted,
+    terms: expect.stringContaining("17:00"),
+    earlierTerms: "total 80 euros",
+    open: outcome.pleaseCheck(outcome.doubts.cost),
+    calendar: expect.stringContaining("Calendar"),
+    notes: expect.stringContaining("K7M2"),
+  });
+  // Nobody could write it, so the owner reads that itself.
+  for (const known of [record.open!, record.notes]) expect(report).toContain(known);
+});
+
+test("a written result is on record whole, or not at all", async () => {
+  const correction = "They moved it to 18:00 in the end.";
+  const { language, lines } = calls[0];
+  const call = await bookingCall({
+    language,
+    ownerLocale: "en",
+    lines: [...lines],
+    review: { ...confirmed, evidence: 2 },
+    mandate: eyeTest,
+    reading: atFive,
+    summary: `The eye test is on Thursday at 17:00. ${"They talked about lenses. ".repeat(40)}${correction}`,
+  });
+  await call.hangUp();
+  const [item] = call.ledger.phoneErrands.listInboxItems({ nowIso: now });
+  expect(item!.summary).toContain(correction);
+  const [attempt] = call.ledger.phoneErrands.listAttempts(call.errandId);
+  expect(attempt!.scrubbedSummary).toBe(`Confirmed. ${errandTexts("en").report.wholeInInbox}`);
+});
 
 test("an appointment read in UTC is saved and told on the clock of the phone line", async () => {
   const event = { ...slot, start: "2026-12-24T19:00:00Z", end: "2026-12-24T20:30:00Z" };
