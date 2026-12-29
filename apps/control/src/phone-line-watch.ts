@@ -11,8 +11,6 @@ const BACK = "phone-line-back";
 /** Tells the owner once that the phone line stays down, and once that it is back. */
 export class PhoneLineWatch {
   #line: string | null;
-  /** The owner knows that the line is down, also after they removed the message. */
-  #isTold = false;
   #timer?: ReturnType<typeof setTimeout>;
   readonly #stops: ReadonlyArray<() => void>;
 
@@ -21,10 +19,13 @@ export class PhoneLineWatch {
     private readonly bridge: PhoneLineControlBridge,
     private readonly store: PhoneErrandStore,
   ) {
+    // What has to outlast a restart: whether the phone last had Overseer as its phone app, and
+    // whether the owner knows that it is away.
     database.exec(`
       CREATE TABLE IF NOT EXISTS phone_line_phones (
         device_id TEXT PRIMARY KEY,
-        has_dialer_role INTEGER NOT NULL CHECK (has_dialer_role IN (0, 1))
+        has_dialer_role INTEGER NOT NULL CHECK (has_dialer_role IN (0, 1)),
+        is_told INTEGER NOT NULL DEFAULT 0 CHECK (is_told IN (0, 1))
       ) STRICT;
     `);
     this.#line = bridge.fullLineDeviceId();
@@ -37,37 +38,46 @@ export class PhoneLineWatch {
 
   close(): void {
     for (const stop of this.#stops) stop();
-    clearTimeout(this.#timer);
+    this.#stopWaiting();
+  }
+
+  /** The owner removed this phone. */
+  forget(deviceId: string): void {
+    if (deviceId === this.#line) this.#drop(deviceId);
+    this.database.query("DELETE FROM phone_line_phones WHERE device_id = ?").run(deviceId);
   }
 
   #look() {
     const line = this.bridge.fullLineDeviceId();
     if (line !== this.#line) {
-      // What was said of another phone is over, and it did not come back.
+      if (this.#line) this.#drop(this.#line);
       this.#line = line;
-      this.#settle();
     }
     if (!line) return;
-    if (this.bridge.snapshot({ kind: "device", deviceId: line }).connected) {
-      if (this.#settle())
-        this.#say(
-          BACK,
-          "Phone line back",
-          "The phone with your phone line can be reached again.",
-          "The phone line is back.",
-        );
+    const isTold = this.#phone(line)?.is_told === 1;
+    if (!this.bridge.snapshot({ kind: "device", deviceId: line }).connected) {
+      if (isTold || this.#timer) return;
+      this.#timer = setTimeout(() => this.#tell(line), STAYS_DOWN_MS);
+      this.#timer.unref?.();
       return;
     }
-    if (this.#isTold || this.#timer) return;
-    this.#timer = setTimeout(() => this.#tell(line), STAYS_DOWN_MS);
-    this.#timer.unref?.();
+    this.#stopWaiting();
+    if (!isTold) return;
+    this.#setTold(line, 0);
+    this.store.reportDeviceHealth({ key: DOWN, alert: null });
+    this.#say(
+      BACK,
+      "Phone line back",
+      "The phone with your phone line can be reached again.",
+      "The phone line is back.",
+    );
   }
 
   #tell(line: string) {
     this.#timer = undefined;
     // Only a phone with Overseer as its phone app stays connected and takes calls.
-    if (!this.#hadRole(line)) return;
-    this.#isTold = true;
+    if (!this.#phone(line)?.has_dialer_role) return;
+    this.#setTold(line, 1);
     this.store.reportDeviceHealth({ key: BACK, alert: null });
     this.#say(
       DOWN,
@@ -76,32 +86,44 @@ export class PhoneLineWatch {
     );
   }
 
-  /** What the phone last said, also to the daemon before a restart. Unknown until it says it. */
-  #hadRole(line: string): boolean | undefined {
-    const row = this.database
-      .query<{ role: number }, [string]>(
-        "SELECT has_dialer_role AS role FROM phone_line_phones WHERE device_id = ?",
+  /** This phone is not the line any more, so nothing that was said of it holds. */
+  #drop(line: string) {
+    this.#stopWaiting();
+    this.#setTold(line, 0);
+    for (const key of [DOWN, BACK]) this.store.reportDeviceHealth({ key, alert: null });
+  }
+
+  #stopWaiting() {
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
+  }
+
+  #phone(line: string) {
+    return this.database
+      .query<{ has_dialer_role: 0 | 1; is_told: 0 | 1 }, [string]>(
+        "SELECT has_dialer_role, is_told FROM phone_line_phones WHERE device_id = ?",
       )
       .get(line);
-    return row ? row.role === 1 : undefined;
+  }
+
+  #setTold(line: string, isTold: 0 | 1) {
+    this.database
+      .query("UPDATE phone_line_phones SET is_told = ? WHERE device_id = ?")
+      .run(isTold, line);
   }
 
   #rememberRole() {
     const line = this.bridge.fullLineDeviceId();
-    const hasRole = line ? this.bridge.currentCallState(line)?.hasDialerRole : undefined;
-    if (!line || hasRole === undefined || hasRole === this.#hadRole(line)) return;
+    const state = line && this.bridge.currentCallState(line);
+    if (!state) return;
+    const hasRole = state.hasDialerRole ? 1 : 0;
+    if (this.#phone(line)?.has_dialer_role === hasRole) return;
     this.database
-      .query("INSERT OR REPLACE INTO phone_line_phones(device_id, has_dialer_role) VALUES (?, ?)")
-      .run(line, hasRole ? 1 : 0);
-  }
-
-  /** Ends an outage. Returns whether the owner had been told, also by the daemon before a restart. */
-  #settle(): boolean {
-    clearTimeout(this.#timer);
-    this.#timer = undefined;
-    const wasTold = this.store.reportDeviceHealth({ key: DOWN, alert: null }) || this.#isTold;
-    this.#isTold = false;
-    return wasTold;
+      .query(
+        `INSERT INTO phone_line_phones(device_id, has_dialer_role) VALUES (?, ?)
+         ON CONFLICT(device_id) DO UPDATE SET has_dialer_role = excluded.has_dialer_role`,
+      )
+      .run(line, hasRole);
   }
 
   #say(key: string, title: string, summary: string, lockScreenSummary?: string) {

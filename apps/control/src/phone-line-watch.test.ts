@@ -45,6 +45,33 @@ function start(ledger = new Ledger(":memory:")) {
   return { ledger, bridge, watch, connect, items, titles };
 }
 
+/** The line with a real service, where the phone listens and says only what a test sends. */
+async function connectOverHttp() {
+  const ledger = new Ledger(":memory:");
+  const bridge = new PhoneLineControlBridge({ authorizedDeviceId: LINE });
+  const service = createControlService({
+    ledger,
+    phoneLineControl: bridge,
+    authenticate: (request) =>
+      request.headers.get("authorization") === "admin" || { kind: "device", deviceId: LINE },
+    revokeAndroidDevice: () => ({}),
+  });
+  cleanups.push(async () => (await service.close(), bridge.close(), ledger.close()));
+  const call = async (path: string, init?: RequestInit) => {
+    const response = await fetch(`http://127.0.0.1:${service.port}${path}`, init);
+    expect(response.status).toBe(200);
+    return response;
+  };
+  const phone = await call("/v1/phone-line/commands/stream");
+  cleanups.push(() => phone.body?.cancel().catch(() => {}));
+  const post = (path: string, body: object) =>
+    call(path, { method: "POST", body: JSON.stringify(body) });
+  await post("/v1/phone-line/call-state", state());
+  const isConnected = () => bridge.snapshot().connected;
+  const titles = () => ledger.phoneErrands.getInboxSnapshot().items.map(({ title }) => title);
+  return { call, post, isConnected, titles };
+}
+
 describe("the owner and the phone line", () => {
   test("hear nothing of a short gap, and once each that the line is down and back", () => {
     const { connect, items, titles } = start();
@@ -80,21 +107,37 @@ describe("the owner and the phone line", () => {
     expect(titles()).toEqual(["Phone line down"]);
   });
 
-  test("hear that it is back also after a restart and after removing the message", () => {
+  test("hear of one outage once, also after a restart and after removing the message", () => {
     const before = start();
     before.connect()();
     pass(STAYS_DOWN_MS + 1_000);
     expect(before.titles()).toEqual(["Phone line down"]);
+    before.ledger.phoneErrands.removeInboxItem(before.items()[0]!.itemId);
     before.watch.close();
 
     const after = start(before.ledger);
-    after.connect()();
-    expect(after.titles()).toEqual(["Phone line back"]);
-
     pass(STAYS_DOWN_MS + 1_000);
-    after.ledger.phoneErrands.removeInboxItem(after.items()[0]!.itemId);
+    expect(after.titles()).toEqual([]);
     after.connect();
     expect(after.titles()).toEqual(["Phone line back"]);
+  });
+
+  test("hear nothing more of a line that is switched off or moved to another phone", () => {
+    for (const next of [null, "other"]) {
+      for (const title of ["Phone line down", "Phone line back"]) {
+        const { bridge, connect, titles } = start();
+        bridge.configureDevices({ fullLineDeviceId: LINE });
+        bridge.setAuthorizedDeviceId(null);
+        connect()();
+        pass(STAYS_DOWN_MS + 1_000);
+        if (title === "Phone line back") connect();
+        expect(titles()).toEqual([title]);
+        bridge.configureDevices({ fullLineDeviceId: next });
+        expect(titles()).toEqual([]);
+        pass(STAYS_DOWN_MS + 1_000);
+        expect(titles()).toEqual([]);
+      }
+    }
   });
 
   test("hear nothing of a phone that is not the line", () => {
@@ -148,30 +191,42 @@ describe("the owner and the phone line", () => {
   });
 
   test("notice a phone that keeps its connection open and says nothing", async () => {
-    const ledger = new Ledger(":memory:");
-    const bridge = new PhoneLineControlBridge({ authorizedDeviceId: LINE });
-    const service = createControlService({
-      ledger,
-      phoneLineControl: bridge,
-      authenticate: () => ({ kind: "device", deviceId: LINE }),
-    });
-    cleanups.push(async () => (await service.close(), bridge.close(), ledger.close()));
-    const phone = await fetch(`http://127.0.0.1:${service.port}/v1/phone-line/commands/stream`);
-    cleanups.push(() => phone.body?.cancel().catch(() => {}));
-    bridge.recordCallState(state(), LINE);
-    const connected = async () => {
-      const response = await fetch(`http://127.0.0.1:${service.port}/v1/phone-line/call-state`);
-      return ((await response.json()) as { connected: boolean }).connected;
-    };
-
-    pass(39_000);
-    expect(await connected()).toBe(true);
+    const { isConnected, titles } = await connectOverHttp();
+    pass(119_000);
+    expect(isConnected()).toBe(true);
     pass(2_000);
-    expect(await connected()).toBe(false);
-
+    expect(isConnected()).toBe(false);
     pass(STAYS_DOWN_MS + 1_000);
-    expect(ledger.phoneErrands.getInboxSnapshot().items).toMatchObject([
-      { title: "Phone line down" },
-    ]);
+    expect(titles()).toEqual(["Phone line down"]);
+  });
+
+  test("count anything the phone sends as a sign of life", async () => {
+    const { call, post, isConnected } = await connectOverHttp();
+    // Apps from before the ping refuse it, as any command they do not know.
+    const refusal = { commandId: "ping", ok: false, error: "Unsupported command type: ping" };
+    for (const send of [
+      () => post("/v1/phone-line/commands/ack", { ...refusal, timestamp: state().timestamp }),
+      () => post("/v1/phone-line/call-state", { ...state(), state: "ringing" }),
+      () => call("/v1/phone-line/call-state"),
+    ]) {
+      await send();
+      pass(90_000);
+      expect(isConnected()).toBe(true);
+    }
+  });
+
+  test("hear nothing more of a phone that they removed", async () => {
+    const remove = { method: "DELETE", headers: { authorization: "admin" } };
+    const early = await connectOverHttp();
+    await early.call(`/v1/android/devices/${LINE}`, remove);
+    pass(STAYS_DOWN_MS + 1_000);
+    expect(early.titles()).toEqual([]);
+
+    const late = await connectOverHttp();
+    pass(120_000 + STAYS_DOWN_MS + 1_000);
+    expect(late.titles()).toEqual(["Phone line down"]);
+    await late.call(`/v1/android/devices/${LINE}`, remove);
+    pass(STAYS_DOWN_MS + 1_000);
+    expect(late.titles()).toEqual([]);
   });
 });

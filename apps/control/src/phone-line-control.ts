@@ -20,8 +20,14 @@ import type { PhoneCallControlAdapter } from "./phone-call-tools.ts";
 
 const MAX_PHONE_LINE_BODY_BYTES = 16_384;
 const DEFAULT_COMMAND_TIMEOUT_MS = 10_000;
-/** A phone that is gone is noticed after one to two of these. */
 const DEFAULT_KEEPALIVE_INTERVAL_MS = 20_000;
+/** Every second keepalive in a row that a phone lets pass asks it for an answer. */
+const PING_EVERY = 2;
+/**
+ * A phone counts as gone 100 to 120 seconds after its last word. By then it has had at least 40
+ * seconds for each of two pings. It gives up on an answer that does not get through after 25.
+ */
+const GONE_AFTER = 6;
 /** Longer than the longest pause of a phone that reconnects by itself, which is 15 seconds. */
 const DEFAULT_WAKE_WAIT_MS = 20_000;
 const DTMF_TONE_BUDGET_PER_CHAR_MS = 1_100;
@@ -87,8 +93,8 @@ type Subscriber = {
   id: string;
   deviceId: string;
   connectedAtMs: number;
-  /** The phone was asked whether it is still there and has said nothing since. */
-  isAsked: boolean;
+  /** Keepalives since the phone was last heard of. */
+  unanswered: number;
   send(chunk: string): boolean;
   close(): void;
 };
@@ -532,7 +538,7 @@ export class PhoneLineControlBridge {
     if (forPrincipal?.kind === "device") {
       this.assertDeviceAuthorized(forPrincipal);
       const deviceId = forPrincipal.deviceId;
-      const connected = this.#subscribers.has(deviceId);
+      const connected = this.#reachable(deviceId) !== undefined;
       const entry = this.#deviceStates.get(deviceId);
       return phoneLineControlSnapshotSchema.parse({
         connected,
@@ -548,7 +554,7 @@ export class PhoneLineControlBridge {
     const deviceId = activeCallDeviceId ?? subscriber?.deviceId ?? this.#resolvedLineDeviceId();
     const entry = deviceId ? this.#deviceStates.get(deviceId) : undefined;
     return phoneLineControlSnapshotSchema.parse({
-      connected: deviceId ? this.#subscribers.has(deviceId) : subscriber !== undefined,
+      connected: deviceId ? this.#reachable(deviceId) !== undefined : subscriber !== undefined,
       deviceId,
       callState: entry?.event ?? null,
       updatedAt: entry?.updatedAt ?? null,
@@ -569,6 +575,32 @@ export class PhoneLineControlBridge {
     return () => {
       this.#reachListeners.delete(listener);
     };
+  }
+
+  /**
+   * Anything a phone sends shows that it is there. Once it was gone, only an answer brings its
+   * stream back: a phone that returns speaks before it has opened the stream that replaces it.
+   */
+  heardFrom(deviceId: string): void {
+    const subscriber = this.#reachable(deviceId);
+    if (subscriber) subscriber.unanswered = 0;
+  }
+
+  /** The phone answered something that it got over its stream. */
+  #answered(deviceId: string): void {
+    const subscriber = this.#subscribers.get(deviceId);
+    if (!subscriber) return;
+    const wasGone = !this.#reachable(deviceId);
+    subscriber.unanswered = 0;
+    if (!wasGone) return;
+    this.#notifyWakeWaiters();
+    this.#reachChanged();
+  }
+
+  /** The stream of a phone that is there. A command for a call that is under way goes to any. */
+  #reachable(deviceId: string): Subscriber | undefined {
+    const subscriber = this.#subscribers.get(deviceId);
+    return subscriber && subscriber.unanswered < GONE_AFTER ? subscriber : undefined;
   }
 
   #reachChanged(): void {
@@ -670,8 +702,9 @@ export class PhoneLineControlBridge {
       }
       const current = this.#subscribers.get(deviceId);
       if (current?.id === subscriberId) {
+        // One that counted as gone already left before.
+        if (this.#reachable(deviceId)) this.#leftAt.set(deviceId, this.#now().toISOString());
         this.#subscribers.delete(deviceId);
-        this.#leftAt.set(deviceId, this.#now().toISOString());
         this.#reachChanged();
       }
     };
@@ -682,7 +715,7 @@ export class PhoneLineControlBridge {
           id: subscriberId,
           deviceId,
           connectedAtMs: this.#now().getTime(),
-          isAsked: false,
+          unanswered: 0,
           send: (chunk: string) => {
             if (streamClosed) return false;
             try {
@@ -705,8 +738,8 @@ export class PhoneLineControlBridge {
         };
 
         const existing = this.#subscribers.get(deviceId);
-        if (existing) existing.close();
         this.#subscribers.set(deviceId, subscriber);
+        existing?.close();
         if (
           this.#activeDeviceId === null &&
           (deviceId === "admin" || this.deviceRole(deviceId) !== "disabled")
@@ -764,13 +797,15 @@ export class PhoneLineControlBridge {
               return;
             }
             // A phone that lost its network, or was killed without one, never closes the stream,
-            // and what is sent to it seems to arrive. Only an answer shows that it is there.
-            if (subscriber.isAsked) {
-              subscriber.close();
-              return;
+            // and what is sent to it seems to arrive. Only a word from it shows that it is there.
+            subscriber.unanswered++;
+            const isAsked = subscriber.unanswered % PING_EVERY === 0;
+            subscriber.send(isAsked ? formatPing(this.#now()) : ": keepalive\n\n");
+            // The stream stays: a slow phone needs it for its call, and a gone one opens another.
+            if (subscriber.unanswered === GONE_AFTER) {
+              this.#leftAt.set(deviceId, this.#now().toISOString());
+              this.#reachChanged();
             }
-            subscriber.isAsked = true;
-            subscriber.send(formatPing(this.#now()));
           }, this.#keepaliveIntervalMs);
           unrefTimer(keepalive);
         }
@@ -841,8 +876,7 @@ export class PhoneLineControlBridge {
       );
     }
     const ack = parsed.data;
-    const subscriber = this.#subscribers.get(principalDeviceId(principal));
-    if (subscriber) subscriber.isAsked = false;
+    this.#answered(principalDeviceId(principal));
     const pending = this.#pendingCommands.get(ack.commandId);
     if (!pending) {
       return ack;
@@ -959,7 +993,7 @@ export class PhoneLineControlBridge {
       // (idempotent via Android PhoneLineDaemonTransport's seenCommands dedup).
       const refreshed = await this.#wakeAndAwaitSubscriber([staleDeviceId], () =>
         this.#resolvePlaceCallTargetIds(role(), options.targetDeviceId).includes(staleDeviceId)
-          ? this.#subscribers.get(staleDeviceId)
+          ? this.#reachable(staleDeviceId)
           : undefined,
       );
       if (!refreshed) throw error;
@@ -1020,7 +1054,7 @@ export class PhoneLineControlBridge {
     const targets = () => this.#resolvePlaceCallTargetIds(this.#defaultOutboundDeviceRole);
     const find = () =>
       targets()
-        .map((id) => this.#subscribers.get(id))
+        .map((id) => this.#reachable(id))
         .find(Boolean);
     if (find()) return true;
     const phones = targets().filter((id) => id !== "admin");
@@ -1030,7 +1064,7 @@ export class PhoneLineControlBridge {
   /** Since when no phone that would place a call is connected. Undefined while one is. */
   lineAwaySince(role = this.#defaultOutboundDeviceRole): string | undefined {
     const phones = this.#resolvePlaceCallTargetIds(role);
-    if (phones.some((id) => this.#subscribers.has(id))) return;
+    if (phones.some((id) => this.#reachable(id))) return;
     const left = phones.flatMap((id) => this.#leftAt.get(id) ?? []);
     return left.toSorted().at(-1) ?? this.#startedAt;
   }
@@ -1245,6 +1279,7 @@ export class PhoneLineControlBridge {
       );
     }
     this.#listeners.clear();
+    this.#reachListeners.clear();
   }
 
   #authorizedDeviceIds(): string[] {
@@ -1335,7 +1370,9 @@ export class PhoneLineControlBridge {
     if (options.targetDeviceId) {
       const trimmed = options.targetDeviceId.trim();
       if (trimmed === "admin" || this.deviceRole(trimmed) !== "disabled") {
-        return this.#subscribers.get(trimmed);
+        return request.type === "place_call"
+          ? this.#reachable(trimmed)
+          : this.#subscribers.get(trimmed);
       }
       return undefined;
     }
@@ -1343,7 +1380,7 @@ export class PhoneLineControlBridge {
       const role =
         options.targetDeviceRole ?? request.targetDeviceRole ?? this.#defaultOutboundDeviceRole;
       for (const id of this.#resolvePlaceCallTargetIds(role)) {
-        const sub = this.#subscribers.get(id);
+        const sub = this.#reachable(id);
         if (sub) return sub;
       }
       return undefined;
@@ -1377,11 +1414,12 @@ export class PhoneLineControlBridge {
    * - Never routes to any unpinned Android device.
    */
   #selectSubscriber(): Subscriber | undefined {
-    for (const id of this.#authorizedDeviceIds()) {
-      const sub = this.#subscribers.get(id);
+    const ids = [...this.#authorizedDeviceIds(), "admin"];
+    for (const id of ids) {
+      const sub = this.#reachable(id);
       if (sub) return sub;
     }
-    return this.#subscribers.get("admin");
+    return ids.map((id) => this.#subscribers.get(id)).find(Boolean);
   }
 
   #notifyWakeWaiters(): void {

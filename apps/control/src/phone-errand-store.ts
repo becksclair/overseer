@@ -1882,29 +1882,24 @@ export class PhoneErrandStore {
     });
   }
 
-  /**
-   * Puts what a device needs from the owner in the inbox once, or takes it out again. Returns
-   * whether that changed anything.
-   */
+  /** Puts what a device needs from the owner in the inbox once, or takes it out again. */
   reportDeviceHealth({
     key,
     alert,
     lockScreenSummary = "A device needs your attention.",
-  }: DeviceHealthReport & { lockScreenSummary?: string }): boolean {
+  }: DeviceHealthReport & { lockScreenSummary?: string }): void {
     const dedupeKey = `device-health:${key}`;
-    return this.#runTx(() => {
+    this.#runTx(() => {
       if (!alert) {
-        const { changes } = this.#database
-          .query("DELETE FROM phone_inbox_items WHERE dedupe_key = ?")
-          .run(dedupeKey);
-        if (changes) this.#inboxChanged();
-        return changes > 0;
+        this.#database.query("DELETE FROM phone_inbox_items WHERE dedupe_key = ?").run(dedupeKey);
+        this.#inboxChanged();
+        return;
       }
       // Said again, it keeps what the owner did with it.
       const isThere = this.#database
         .query("SELECT 1 FROM phone_inbox_items WHERE dedupe_key = ?")
         .get(dedupeKey);
-      if (isThere) return false;
+      if (isThere) return;
       const itemId = `inbox_${randomUUID()}`;
       const now = new Date().toISOString();
       this.upsertInboxItem({
@@ -1920,7 +1915,6 @@ export class PhoneErrandStore {
         updatedAt: now,
         dedupeKey,
       });
-      return true;
     });
   }
 

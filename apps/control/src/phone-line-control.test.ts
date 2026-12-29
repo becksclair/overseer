@@ -173,6 +173,14 @@ async function readCommandEvent(sse: ReturnType<typeof sseReader>) {
   return data;
 }
 
+async function nextCommand(sse: ReturnType<typeof sseReader>) {
+  for (;;) {
+    const event = await sse.nextEvent();
+    if (!event) throw new Error("The stream ended");
+    if (event.event === "command") return event.data as { type: string; commandId: string };
+  }
+}
+
 async function setupBoundTools(
   options: {
     state?: Record<string, unknown> | null;
@@ -420,40 +428,113 @@ describe("PhoneLineControlBridge command stream", () => {
     expect(await failedResponse.json()).toEqual(failedAck);
   });
 
-  test("counts a phone as gone once it leaves a ping unanswered", async () => {
+  test("counts a phone as gone after a while without a word, and keeps its stream", async () => {
+    const COMPANION_ID = "companion";
     const { bridge } = makeBridge({ keepaliveIntervalMs: 100, wakeWaitMs: 50 });
     const { sse } = await openStream(bridge);
     expect((await sse.nextEvent())?.event).toBe("connected");
+    let changes = 0;
+    bridge.onReachChange(() => changes++);
+    const connected = () => bridge.snapshot().connected;
 
-    // Apps from before the ping refuse it, as any command they do not know.
-    for (const answer of [{ ok: true }, { ok: false, error: "Unsupported command type: ping" }]) {
-      const ping = await readCommandEvent(sse);
-      expect(ping.type).toBe("ping");
-      const body = ackBody(String(ping.commandId), answer);
-      const response = await callRoute(bridge, "/v1/phone-line/commands/ack", { body });
-      expect(response.status).toBe(200);
-      expect(bridge.snapshot().connected).toBe(true);
-    }
+    // It is asked while it is quiet, and one that is slow to answer stays.
+    const { type, commandId } = await nextCommand(sse);
+    expect({ type, commandId }).toEqual({ type: "ping", commandId: expect.any(String) });
+    await nextCommand(sse);
+    await Bun.sleep(150);
+    expect(connected()).toBe(true);
+    bridge.heardFrom(DEVICE_ID);
+    await Bun.sleep(450);
+    expect({ connected: connected(), changes }).toEqual({ connected: true, changes: 0 });
 
-    // The network is gone: nothing closes the stream, and nothing comes back.
-    expect((await readCommandEvent(sse)).type).toBe("ping");
-    expect(bridge.snapshot().connected).toBe(true);
-    expect(await sse.nextEvent()).toBeNull();
-    expect(bridge.snapshot().connected).toBe(false);
+    await Bun.sleep(150);
+    expect({ connected: connected(), changes }).toEqual({ connected: false, changes: 1 });
     expect(bridge.lineAwaySince()).toBeString();
-
-    const sent: string[] = [];
-    const call = bridge.placeCall(PHONE_NUMBER, { onSent: () => sent.push("sent") });
-    await expect(call).rejects.toMatchObject({
+    let isSent = false;
+    const onSent = () => (isSent = true);
+    await expect(bridge.placeCall(PHONE_NUMBER, { onSent })).rejects.toMatchObject({
       code: "device_offline",
       message: "The phone that carries the calls cannot be reached.",
       sent: false,
     });
-    expect(sent).toEqual([]);
+    expect(isSent).toBe(false);
 
-    const again = await openStream(bridge);
-    expect(bridge.snapshot().connected).toBe(true);
-    await again.sse.cancel();
+    // Another phone that may place calls is still there.
+    bridge.configureDevices({ outboundCompanionDeviceId: COMPANION_ID });
+    const companion = await openStream(bridge, COMPANION_ID);
+    const call = bridge.placeCall(PHONE_NUMBER, { onSent });
+    expect(isSent).toBe(true);
+    bridge.disconnectDevice(COMPANION_ID);
+    await expect(call).rejects.toThrow();
+    await companion.sse.cancel();
+
+    // A late answer is enough. Nothing has to reconnect.
+    changes = 0;
+    bridge.recordCommandAck(ackBody(commandId), { kind: "device", deviceId: DEVICE_ID });
+    expect({ connected: connected(), changes }).toEqual({ connected: true, changes: 1 });
+    await sse.cancel();
+  });
+
+  test("a call that waits for its phone goes out over the stream the phone comes back with", async () => {
+    const { bridge, setNow } = makeBridge({ keepaliveIntervalMs: 100, wakeWaitMs: 400 });
+    const before = await openStream(bridge);
+    await Bun.sleep(650);
+    expect(bridge.lineAwaySince()).toBe(TIMESTAMP);
+    const call = bridge.placeCall(PHONE_NUMBER);
+
+    // It reports its state first, while the old stream still looks open here.
+    bridge.heardFrom(DEVICE_ID);
+    bridge.recordCallState(callState({ callId: null, state: "idle", direction: null }), DEVICE_ID);
+    await Bun.sleep(50);
+    expect(bridge.snapshot().connected).toBe(false);
+    const after = await openStream(bridge);
+    const command = await nextCommand(after.sse);
+    expect(command.type).toBe("place_call");
+    bridge.recordCommandAck(ackBody(command.commandId), { kind: "device", deviceId: DEVICE_ID });
+    expect(await call).toMatchObject({ ok: true });
+
+    // The end of a stream that was gone already says nothing new about when the phone left.
+    await Bun.sleep(650);
+    setNow("2026-12-18T10:20:00.000Z");
+    await before.sse.cancel();
+    await after.sse.cancel();
+    expect(bridge.lineAwaySince()).toBe(TIMESTAMP);
+  });
+
+  test("a call under way can be handled however long its phone is silent", async () => {
+    const { bridge } = makeBridge({ keepaliveIntervalMs: 100 });
+    const { sse } = await openStream(bridge);
+    bridge.recordCallState(callState({ callId: "call-1", state: "active" }), DEVICE_ID);
+    await Bun.sleep(1_000);
+    expect(bridge.snapshot().connected).toBe(false);
+
+    for (const send of [
+      () => bridge.sendDtmfCommand("1", { callId: "call-1" }),
+      () => bridge.takeOverCall({ callId: "call-1" }),
+      () => bridge.endCallCommand({ callId: "call-1" }),
+    ]) {
+      const done = send();
+      done.catch(() => {});
+      let command = await nextCommand(sse);
+      while (command.type === "ping") command = await nextCommand(sse);
+      bridge.recordCommandAck(ackBody(command.commandId), {
+        kind: "device",
+        deviceId: DEVICE_ID,
+      });
+      expect(await done).toMatchObject({ ok: true });
+    }
+    await sse.cancel();
+  });
+
+  test("a phone that connects again was never gone", async () => {
+    const { bridge } = makeBridge();
+    const before = await openStream(bridge);
+    const seen: boolean[] = [];
+    bridge.onReachChange(() => seen.push(bridge.snapshot().connected));
+    const after = await openStream(bridge);
+    await before.sse.cancel();
+    expect(seen).toEqual([true]);
+    await after.sse.cancel();
   });
 
   test("keeps the owner's own stream, which nobody answers", async () => {

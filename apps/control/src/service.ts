@@ -2048,6 +2048,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const deviceHttp = new Map<string, { pending: number; lastHttpAtMs: number }>();
   function trackDeviceHttp(auth: AuthPrincipal, method: string, path: string) {
     if (auth.kind !== "device") return;
+    phoneLineControl.heardFrom?.(auth.deviceId);
+
+    // The phone line answers the daemon's own question whether it is there every 40 seconds. What a
+    // command changes in a call comes as call state.
+    if (method === "POST" && path === "/v1/phone-line/commands/ack") return;
 
     // The reminder strip, the iPad's alerts, the usage panel, the post-call receipt and a chat that
     // catches up refresh without user input.
@@ -3413,6 +3418,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const disconnectAndroidDevice = async (deviceId: string, movedSessions?: readonly string[]) => {
     deviceHttp.delete(deviceId);
     phoneLineControl.disconnectDevice(deviceId);
+    phoneLineWatch?.forget(deviceId);
     for (const [socket, data] of clients)
       if (data.principal.kind === "device" && data.principal.deviceId === deviceId)
         try {
@@ -6692,6 +6698,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       },
       async message(socket, raw) {
         if (closed) return;
+        if (socket.data.principal.kind === "device")
+          phoneLineControl.heardFrom?.(socket.data.principal.deviceId);
         const messageStartedAt = performance.now();
         const mark = (stage: string) => trace(stage, performance.now() - messageStartedAt);
         mark("message-received");
