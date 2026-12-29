@@ -1,10 +1,17 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 
 /**
- * What a tool does, as the host that offers it knows. `other` is anything that changes something or
- * reaches anyone else.
+ * What a tool does, as the host that offers it knows. `own-session` is her JavaScript session, which
+ * the owner lets her use without asking. `other` is anything else that changes something or reaches
+ * anyone else.
  */
-export type ObjectiveToolEffect = "read" | "write-to-owner" | "purchase" | "grant" | "other";
+export type ObjectiveToolEffect =
+  | "read"
+  | "write-to-owner"
+  | "own-session"
+  | "purchase"
+  | "grant"
+  | "other";
 
 type Permission = {
   id: string;
@@ -23,8 +30,8 @@ export type ObjectiveToolOffer = {
 export type ObjectiveTools = Pick<OperatorToolBinding, "tools" | "invoke">;
 
 /**
- * An unattended run can read and write to the owner. Any other effect needs a live permission
- * for this objective, both at discovery and when the call arrives (ADR 0006).
+ * An unattended run can read, write to the owner and use its JavaScript session. Any other effect
+ * needs a live permission for this objective, both at discovery and when the call arrives (ADR 0006).
  */
 export function chooseObjectiveTools(
   offers: readonly ObjectiveToolOffer[],
@@ -40,6 +47,7 @@ export function chooseObjectiveTools(
       const permitted = () =>
         effect === "read" ||
         effect === "write-to-owner" ||
+        effect === "own-session" ||
         (permission && permission.id === objective?.id && permission.allows(name));
       if (!permitted()) continue;
       // The name is all that a call has, so it must not reach another tool than the one judged.

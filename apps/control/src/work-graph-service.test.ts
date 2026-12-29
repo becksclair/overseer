@@ -219,7 +219,7 @@ test("/v1/work-graph, /v1/sessions/:id/work-graph, device auth boundary, and ses
   }
 });
 
-test("bindOperatorTools wires deferred tool_search and gates node_repl strictly to direct desktop Brain turns", async () => {
+test("bindOperatorTools wires deferred tool_search and node_repl for each request and wake, but not for a replay", async () => {
   const ledger = new Ledger(":memory:");
   ledger.operatorDriver = "brain";
   const deferredTools = new DeferredToolRegistry();
@@ -315,14 +315,14 @@ test("bindOperatorTools wires deferred tool_search and gates node_repl strictly 
       expect(found).toMatchObject({ kind: "result" });
       expect(userBinding!.tools.map((t) => t.name)).toContain("list_watch_rules");
 
-      // Read-only wake NEVER receives node_repl js.
+      // A wake that no owner started has node_repl js too.
       const readOnlyBinding = service.bindOperatorTools(
         scope,
         "read-only",
         Promise.resolve(true),
         () => true,
       );
-      expect(readOnlyBinding?.tools.map((t) => t.name) ?? []).not.toContain(NODE_REPL_JS_TOOL_NAME);
+      expect(readOnlyBinding?.tools.map((t) => t.name)).toContain(NODE_REPL_JS_TOOL_NAME);
 
       // Analysis Mode ephemeralReplay NEVER receives node_repl js or deferred tool_search wrapper.
       const replayBinding = service.bindOperatorTools(

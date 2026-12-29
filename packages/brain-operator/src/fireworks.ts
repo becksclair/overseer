@@ -38,6 +38,22 @@ export const FOREGROUND_MODEL = evaluation?.model ?? FIREWORKS_BRAIN_MODEL;
 
 /** The tier one request is sent and billed on. Set around the request, so both always agree. */
 export const requestTier = new AsyncLocalStorage<BrainSpeed | undefined>();
+
+/** The data URLs of the pictures that her own tools returned, for the request under way. */
+export const toolPictures = new AsyncLocalStorage<ReadonlySet<string>>();
+
+/** Whether Pi made this message to carry pictures of tool results, which a tool message cannot. */
+function holdsToolPictures({ role, content }: { role?: unknown; content?: unknown }) {
+  const shown = toolPictures.getStore();
+  if (!shown?.size || role !== "user" || !Array.isArray(content)) return false;
+  const [label, ...pictures] = content;
+  return (
+    label?.type === "text" &&
+    label.text === "Attached image(s) from tool result:" &&
+    pictures.every((part) => part.type === "image_url" && shown.has(part.image_url?.url))
+  );
+}
+
 /** Unset keeps the Ultrafast router. The comparison arm measures it, so it never leaves it. */
 export function fireworksTier(speed: BrainSpeed | undefined): BrainSpeed | undefined {
   return evaluation || speed === "ultrafast" ? undefined : speed;
@@ -337,6 +353,7 @@ export function fireworksRoute(
               body[tokenLimit] !== MAX_OUTPUT ||
               messages.some(
                 (message, index) =>
+                  !holdsToolPictures(message) &&
                   // A desktop picture is the latest message. An upload stays on the owner's own.
                   (!observation?.image ||
                     index !==

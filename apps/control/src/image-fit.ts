@@ -379,6 +379,71 @@ export async function fitImage(options: ImageFitOptions): Promise<ImageFitResult
   };
 }
 
+/** Where even a small picture can have more bytes than a provider takes. */
+const PICTURE_MAX_BYTES = 3_500_000;
+const PICTURE_MAX_PIXELS = 100_000_000;
+
+export type Picture = {
+  bytes: Uint8Array;
+  mimeType: string;
+  width: number;
+  height: number;
+  /** The size of the original, as it is meant to be seen. */
+  original: { width: number; height: number };
+};
+
+/**
+ * A picture that every vision model takes: one that decodes, as PNG, JPEG or WebP and within the
+ * limits of `fitImage`. Undefined or an error if it cannot be made one.
+ */
+export async function fitPicture(
+  bytes: Uint8Array,
+  mimeType: string,
+  sharpModulePath?: string,
+): Promise<Picture | undefined> {
+  // This purpose encodes in any case, so nothing passes that does not decode.
+  const fitted = await fitImage({
+    bytes,
+    mimeType,
+    purpose: "brain_attachment",
+    ...(sharpModulePath !== undefined && { sharpModulePath }),
+  });
+  if (fitted.skippedReason === "sharp_unavailable") return fitWithoutSharp(bytes);
+  const { width, height, originalWidth = width, originalHeight = height, oriented } = fitted;
+  if (fitted.skippedReason || !width || !height || fitted.fittedBytes > PICTURE_MAX_BYTES) return;
+  const isTurned = oriented && width > height !== originalWidth! > originalHeight!;
+  return {
+    bytes: fitted.bytes,
+    mimeType: fitted.mimeType,
+    width,
+    height,
+    original: isTurned
+      ? { width: originalHeight!, height: originalWidth! }
+      : { width: originalWidth!, height: originalHeight! },
+  };
+}
+
+async function fitWithoutSharp(bytes: Uint8Array): Promise<Picture> {
+  const open = () => new Bun.Image(bytes, { maxPixels: PICTURE_MAX_PIXELS });
+  const original = await open().metadata();
+  const scale = Math.min(
+    1,
+    DEFAULT_IMAGE_FIT_MAX_DIMENSION / Math.max(original.width, original.height),
+  );
+  const width = Math.max(1, Math.round(original.width * scale));
+  const height = Math.max(1, Math.round(original.height * scale));
+  const sized = () => open().resize(width, height);
+  const png = await sized().png().bytes();
+  const isSmall = png.byteLength <= DEFAULT_IMAGE_FIT_MAX_BYTES;
+  return {
+    bytes: isSmall ? png : await sized().jpeg({ quality: DEFAULT_IMAGE_FIT_QUALITY }).bytes(),
+    mimeType: isSmall ? "image/png" : "image/jpeg",
+    width,
+    height,
+    original: { width: original.width, height: original.height },
+  };
+}
+
 /** What messaging services take as a photo. A larger picture goes out as a file. */
 const PHOTO_MAX_SIDE = 4096;
 const PHOTO_MAX_PIXELS = 8_000_000;

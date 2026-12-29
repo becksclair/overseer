@@ -3,7 +3,13 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { DEFAULT_IMAGE_FIT_MAX_DIMENSION, fitImage, resolveSharpModulePath } from "./image-fit.ts";
+import {
+  DEFAULT_IMAGE_FIT_MAX_DIMENSION,
+  fitImage,
+  fitPicture,
+  resolveSharpModulePath,
+} from "./image-fit.ts";
+import { png } from "./png-fixture.ts";
 import { fitImageAttachments } from "./runtime.ts";
 
 const sharpModulePath = resolveSharpModulePath();
@@ -330,3 +336,16 @@ test.skipIf(process.platform !== "darwin" && !Bun.which("/usr/bin/pdftotext"))(
     await expect(preparePdf("")).rejects.toThrow("No readable PDF text");
   },
 );
+
+test("a picture for a model is made to fit where sharp is not installed too", async () => {
+  const picture = await fitPicture(png(3136, 1000), "image/png", "/nonexistent/sharp");
+  expect(picture).toMatchObject({
+    width: DEFAULT_IMAGE_FIT_MAX_DIMENSION,
+    height: 500,
+    original: { width: 3136, height: 1000 },
+  });
+  const { width, height } = await new Bun.Image(picture!.bytes).metadata();
+  expect([width, height]).toEqual([DEFAULT_IMAGE_FIT_MAX_DIMENSION, 500]);
+  const broken = png(64, 64).subarray(0, 100);
+  expect(fitPicture(broken, "image/png", "/nonexistent/sharp")).rejects.toThrow();
+});

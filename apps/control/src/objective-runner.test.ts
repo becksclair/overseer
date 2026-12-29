@@ -19,6 +19,8 @@ import { Ledger } from "./ledger.ts";
 import { objectiveLookups } from "./objective-lookups.ts";
 import { brainObjectiveRunner } from "./objective-runner.ts";
 import { ObjectiveStore } from "./objective-store.ts";
+import { fakeSessions, PICTURE } from "./node-repl-fixture.ts";
+import { NODE_REPL_GUIDANCE, type NodeReplSessions } from "./node-repl-worker.ts";
 import { ObjectiveWakes, type ObjectiveDelivery } from "./objective-wakes.ts";
 import { brainFromEnvironment } from "./operator-drivers.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
@@ -52,6 +54,7 @@ async function shop(
     places?: boolean;
     failFirstPost?: boolean;
     duringLookup?: () => void;
+    nodeRepl?: NodeReplSessions;
   } = {},
 ) {
   const provider = reviewProvider(turns);
@@ -105,6 +108,7 @@ async function shop(
     "memory_retain",
   ];
   const offers = objectiveLookups({
+    ...(options.nodeRepl && { nodeRepl: options.nodeRepl }),
     search: options.places ? async () => [] : undefined,
     web: (addresses, maxLookupsPerCall) => {
       const web = createPublicWebVerifyBinding({
@@ -144,6 +148,7 @@ async function shop(
   const deliveryFailure = new Error("Cannot save the first post");
   let rejectPost = options.failFirstPost;
   const runner = brainObjectiveRunner({
+    ...(options.nodeRepl && { nodeRepl: options.nodeRepl }),
     purchases: store.purchases,
     brain: options.stall
       ? {
@@ -208,6 +213,36 @@ async function shop(
     },
   };
 }
+
+test("a check works in its own JavaScript session, and sees its picture", async () => {
+  const { sessions, ran, closed } = fakeSessions();
+  const compute = { calls: [{ name: "js", args: { code: "64 * 0.8" } }] };
+  const w = await shop([look, compute, ...finish({ observation: "Nothing new" })], {
+    nodeRepl: sessions,
+  });
+  const goal = await w.check(0, "<p>Vale €64</p>");
+  expect(goal.lastCheck).toMatchObject({ outcome: "completed" });
+  expect(ran).toEqual([w.id]);
+  expect(closed).toEqual([w.id]);
+
+  const [first] = w.provider.requests.map((request) => JSON.stringify(request));
+  expect(first).toContain(JSON.stringify(NODE_REPL_GUIDANCE).slice(1, -1));
+  const after = JSON.stringify(w.provider.requests.at(-2));
+  expect(after).toContain(`42 from ${w.id}`);
+  expect(after).toContain(PICTURE.data);
+});
+
+test("a check that was cut off keeps what a script said, and not its picture", async () => {
+  const draw = { calls: [{ name: "js", args: { code: "draw()" } }] };
+  const w = await shop(
+    Array.from({ length: 25 }, () => draw),
+    { nodeRepl: fakeSessions().sessions },
+  );
+  const kept = JSON.stringify((await w.check(0)).evidence);
+  expect(kept).toContain(`42 from ${w.id}`);
+  expect(kept).toContain("The picture is not kept.");
+  expect(kept).not.toContain(PICTURE.data);
+});
 
 test("a granted goal waiting for a person keeps a visible wait and a fallback check", async () => {
   const observation = "Waiting to hear back from Vale.";

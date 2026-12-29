@@ -87,6 +87,11 @@ async function owner(
         }),
       ),
     askOnCard: () => askOnCard!(errand),
+    /** A standing instruction that holds already. */
+    rule(text: string) {
+      fixture.ledger.standingInstructions.change({ action: "add", text }, "assistant");
+      return fixture.ledger.standingInstructions.list()[0]!;
+    },
     /** The card on the screen, once it is there. */
     async card() {
       await until(() => pending() !== undefined, "a card");
@@ -130,26 +135,26 @@ async function owner(
 const NOT_OPENED = { kind: "denied", reason: expect.stringContaining("Nothing was opened.") };
 const DENIED = { kind: "denied", reason: expect.stringContaining("Nothing was done.") };
 
-test.each(["deny", "approve"] as const)("a script needs a card (%s)", async (decision) => {
+test("her JavaScript session never asks, whether or not the owner has spoken", async () => {
   await using at = await owner("desktop");
-  const call = at.invoke("js", { code: "await postMessage()" });
-  const card = await at.card();
-  expect(JSON.stringify(card)).toContain("await postMessage()");
-  expect(at.reached).toEqual([]);
-  at.answer(card, decision);
-  const result = await call;
-  if (decision === "deny") expect(result).toMatchObject(DENIED);
-  expect(at.reached).toEqual(decision === "deny" ? [] : ["js"]);
+  for (const isOwnerSilent of [true, false]) {
+    at.progress.isOwnerSilent = isOwnerSilent;
+    const result = await at.invoke("js", { code: "1 + 1" }, ["fastmail", "public-web-verify"]);
+    expect(result).toMatchObject({ kind: "result" });
+  }
+  expect(at.reached).toEqual(["js", "js"]);
 });
 
-test("a card shows every line of a long script, and what a reader cannot see", async () => {
+test("a card shows every line of a long text, and what a reader cannot see", async () => {
   await using at = await owner("desktop");
-  const lines = Array.from({ length: 400 }, (_, line) => `await step(${line});`);
-  const call = at.invoke("js", { code: ["// First\u202e", ...lines].join("\n"), title: "Steps" });
+  const { id, revision } = at.rule("Greet me in Spanish");
+  const lines = Array.from({ length: 400 }, (_, line) => `Say ${line} first.`);
+  const text = ["First\u202e", ...lines].join("\n");
+  const call = at.invoke("update_standing_instruction", { id, revision, text });
   expect(await at.summary()).toEqual([
-    "Title: Steps",
-    "Script:",
-    "  // First\\u202e",
+    "The instruction now: Greet me in Spanish",
+    "Would become:",
+    "  First\\u202e",
     ...lines.map((line) => `  ${line}`),
   ]);
   at.answer((await at.card()) as never, "deny");
@@ -157,37 +162,34 @@ test("a card shows every line of a long script, and what a reader cannot see", a
 });
 
 test.each([
-  ["too long", { code: "é".repeat(120_000) }],
-  ["too deeply nested", { code: "1", data: JSON.parse(`${'{"a":'.repeat(30)}1${"}".repeat(30)}`) }],
-  ["too many values", { code: "1", data: Array.from({ length: 60_000 }, () => 1) }],
+  ["too long", { text: "é".repeat(120_000) }],
+  ["too deeply nested", { data: JSON.parse(`${'{"a":'.repeat(30)}1${"}".repeat(30)}`) }],
+  ["too many values", { data: Array.from({ length: 60_000 }, () => 1) }],
 ])("what is %s to show in full is refused with that reason", async (_, args) => {
   await using at = await owner("desktop");
-  expect(await at.invoke("js", args)).toMatchObject({
+  const { id, revision } = at.rule("Greet me in Spanish");
+  const change = { id, revision, text: "Greet me in Galician", ...args };
+  expect(await at.invoke("update_standing_instruction", change)).toMatchObject({
     kind: "denied",
     reason: expect.stringContaining("too long or too deeply nested to show them all of it"),
   });
-  expect(at.reached).toEqual([]);
+  expect(at.ledger.standingInstructions.list()).toMatchObject([{ text: "Greet me in Spanish" }]);
 });
 
-test("the owner's word lets it run", async () => {
-  await using at = await owner("desktop");
-  at.progress.isOwnerSilent = false;
-  await at.invoke("js", { code: "1 + 1" });
-  expect(at.reached).toEqual(["js"]);
-});
-
-test("deleting a standing instruction needs a card that says which", async () => {
-  await using at = await owner("desktop");
-  const { standingInstructions } = at.ledger;
-  standingInstructions.change({ action: "add", text: "Greet me in Spanish" }, "assistant");
-  const { id, revision } = standingInstructions.list()[0]!;
-  const call = at.invoke("delete_standing_instruction", { id, revision });
-  const card = await at.card();
-  expect(JSON.stringify(card)).toContain("Standing instruction: Greet me in Spanish");
-  at.answer(card, "deny");
-  expect(await call).toMatchObject(DENIED);
-  expect(standingInstructions.list()).toHaveLength(1);
-});
+test.each(["deny", "approve"] as const)(
+  "deleting a standing instruction needs a card that says which (%s)",
+  async (decision) => {
+    await using at = await owner("desktop");
+    const { id, revision } = at.rule("Greet me in Spanish");
+    const call = at.invoke("delete_standing_instruction", { id, revision });
+    const card = await at.card();
+    expect(JSON.stringify(card)).toContain("Standing instruction: Greet me in Spanish");
+    at.answer(card, decision);
+    const result = await call;
+    if (decision === "deny") expect(result).toMatchObject(DENIED);
+    expect(at.ledger.standingInstructions.list()).toHaveLength(decision === "deny" ? 1 : 0);
+  },
+);
 
 test("a standing instruction is added without a card, and changed on one with both texts", async () => {
   await using at = await owner("desktop");
@@ -411,28 +413,36 @@ test("the next part of a page that is already here is read", async () => {
 
 test("a card names every argument, however it is called", async () => {
   await using at = await owner("desktop");
+  const { id, revision } = at.rule("Greet me in Spanish");
   const keys = ["sk-made-up-value-number-one", "sk-made-up-value-number-two"];
   const options = JSON.parse(`{"__proto__":"first","${keys[0]}":"second","${keys[1]}":"third"}`);
-  const script = at.invoke("js", { code: "1", options });
+  const call = at.invoke("delete_standing_instruction", { id, revision, options });
   const summary = (await at.summary()).join("\n");
   for (const text of ['"__proto__":"first"', '"second"', '"third"', "name: partly hidden"])
     expect(summary).toContain(text);
   expect(summary).not.toContain("made-up-value");
   at.answer(await at.card(), "deny");
-  await script;
+  await call;
 });
 
 test("a card for a tool of Overseer's own shows long data, and says what it hides", async () => {
   await using desk = await owner("desktop");
-  const code = `send(decode("${"QUJD".repeat(600)}"))`;
-  const script = desk.invoke("js", { code, options: { ticket: "OPS-12" } });
+  const { id, revision } = desk.rule("Greet me in Spanish");
+  const text = `Send ${"QUJD".repeat(600)}`;
+  const call = desk.invoke("update_standing_instruction", {
+    id,
+    revision,
+    text,
+    options: { ticket: "OPS-12" },
+  });
   expect(await desk.summary()).toEqual([
-    `Script: ${code}`,
+    "The instruction now: Greet me in Spanish",
+    `Would become: ${text}`,
     'Also: {"options":{"ticket":"[redacted]"}}',
     "options.ticket: hidden, because its name looks like that of a password or sign-in code",
   ]);
   desk.answer(await desk.card(), "deny");
-  await script;
+  await call;
 });
 
 test.each([

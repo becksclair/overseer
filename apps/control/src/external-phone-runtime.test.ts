@@ -1490,7 +1490,7 @@ describe("external phone runtime integration", () => {
         nodeRepl: inBothLanes({
           available: true,
           bind: () => ({
-            tools: [toolDefinition("node_repl")],
+            tools: [toolDefinition("js")],
             async invoke() {
               nodeReplInvocations += 1;
               return { kind: "result" };
@@ -1599,14 +1599,17 @@ describe("external phone runtime integration", () => {
         expect(toolNames(tools)).toEqual([
           "end_phone_call",
           "send_dtmf",
+          "js",
           "public_web_search",
           "public_web_fetch",
         ]);
+        expect(
+          await tools.invoke("js", { code: "6 * 7" }, { toolCallId: "her-session" }),
+        ).toMatchObject({ kind: "result" });
         for (const blocked of [
           "onepassword_get_secret",
           "sky_cua_click",
           "whatsapp_send_message",
-          "node_repl",
           "list_plugins",
           "spawn_agent",
         ]) {
@@ -1615,7 +1618,7 @@ describe("external phone runtime integration", () => {
           });
         }
         expect(portableInvocations).toBe(0);
-        expect(nodeReplInvocations).toBe(0);
+        expect(nodeReplInvocations).toBe(1);
 
         // Transcript turns are scrubbed and excluded from Hindsight automatically.
         await fixture.runtime.recordPhoneTurn({

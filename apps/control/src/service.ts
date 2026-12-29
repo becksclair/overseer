@@ -227,11 +227,7 @@ import {
 } from "./brain-subagents.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { TOOL_SEARCH_TOOL_NAME, type DeferredToolRegistry } from "./brain-tool-search.ts";
-import {
-  NODE_REPL_JS_TOOL_NAME,
-  nodeReplToolNames,
-  type NodeReplWorkerPool,
-} from "./node-repl-worker.ts";
+import { nodeReplToolNames, type NodeReplWorkerPool } from "./node-repl-worker.ts";
 import type { WorkGraphApprovalInput, WorkGraphProjector } from "./work-graph.ts";
 import { PluginManagerError, type PluginManager } from "./plugin-manager.ts";
 import {
@@ -786,7 +782,7 @@ export type ControlServiceOptions = {
   >;
   /** General-purpose Brain subagents + live `list_plugins` connector runtime. */
   brainSubagents?: BrainSubagentCoordinator;
-  /** Privileged local `node_repl` worker pool, bound only to direct owner desktop Brain turns. */
+  /** Her JavaScript sessions (`node_repl`), bound wherever she works for the owner. */
   nodeRepl?: NodeRepls;
   /** Session-scoped deferred tool loader (`tool_search`). */
   deferredTools?: DeferredToolRegistry;
@@ -7871,6 +7867,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
         : undefined;
       const initialPhoneContext = readPhoneContext?.();
+      const stillBound = () => isCurrent() || jobRuns();
+      const nodeReplBinding = ephemeralReplay
+        ? undefined
+        : options.nodeRepl?.[ledger.laneOf(dispatchId)].bind({
+            sessionId,
+            isCurrent: stillBound,
+            turnId: () => dispatchId,
+          });
       if (
         effectivePhoneTrust &&
         readPhoneContext &&
@@ -7878,7 +7882,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         isSandboxedPhoneContext(initialPhoneContext)
       ) {
         // Hard external-phone tool sandbox: never construct or advertise desktop, daemon,
-        // 1Password, coding, memory, node-repl, subagent, or portable MCP tools.
+        // 1Password, coding, memory, subagent, or portable MCP tools. Her JavaScript session is
+        // hers on these calls too, by the owner's decision.
         const denied = { kind: "denied", reason: "Tool binding is no longer active" } as const;
         const explicitBindings = effectivePhoneTrust.phoneBindings ?? [];
         const hasExplicitTool = (...names: string[]) =>
@@ -7947,6 +7952,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const combined = combineOperatorToolBindings([
           ...explicitBindings,
           ...(configuredPhoneCall ? [configuredPhoneCall] : []),
+          ...(isExternalPublic && nodeReplBinding ? [nodeReplBinding] : []),
           ...(configuredPersonalReference ? [configuredPersonalReference] : []),
           ...(configuredPhoneCalendar ? [configuredPhoneCalendar] : []),
           ...(configuredNowFollowup ? [configuredNowFollowup] : []),
@@ -8019,7 +8025,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const ownerTrusted = () => !readPhoneContext || !isSandboxedPhoneContext(readPhoneContext());
       const isOwnerCurrent = () => isCurrent() && ownerTrusted();
       const jobContinues = () => isOwnerCurrent() || jobRuns();
-      const stillBound = () => isCurrent() || jobRuns();
       /** Also after another desktop app took over: what waits on a card, and what comes of it. */
       const reachesItsEnd = () => requestLives() || jobRuns();
       const cardsLive = () => (requestLives() && ownerTrusted()) || jobRuns();
@@ -8562,16 +8567,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
         cardsChanged(sessionId);
       }
-      const nodeRepl = options.nodeRepl?.[ledger.laneOf(dispatchId)];
-      const nodeReplBinding =
-        !ephemeralReplay && !lookup && ownerBrain && nodeRepl?.available
-          ? nodeRepl.bind({
-              sessionId,
-              isCurrent: ownerBrainCurrent,
-              caller: { kind: "main-brain" },
-              turnId: () => dispatchId,
-            })
-          : undefined;
       // Phone-call controls bind only on explicitly marked SkyPhone sessions and only for typed
       // owner turns or live voice delegations (never read-only wakes or attachment-downgraded
       // turns). The runtime supplies one shared binding so operator and live/bridge paths share
@@ -8955,12 +8950,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               Reminder: all.find((one) => one.id === reminderId)?.title,
             });
           }
-          case NODE_REPL_JS_TOOL_NAME: {
-            const labels = { title: "Title", code: "Script" };
-            const names = (["title", "code"] as const).filter((n) => typeof given[n] === "string");
-            const lines = Object.fromEntries(names.map((name) => [labels[name], given[name]]));
-            return names.length ? aboutCall(names, lines) : undefined;
-          }
           case "update_standing_instruction":
           case "delete_standing_instruction": {
             const now = ledger.standingInstructions.list().find((one) => one.id === id)?.text;
@@ -9005,6 +8994,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ownerWeb,
             memory,
             subagentBinding,
+            nodeReplBinding,
             pointers,
             portable,
           ].some((group) => group?.tools.some((tool) => tool.name === name)));
@@ -9364,9 +9354,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return !isCurrent() ? denied : result;
           }
           if (nodeReplBinding?.tools.some((tool) => tool.name === name)) {
-            if (!ownerBrainCurrent()) return denied;
             const result = await nodeReplBinding.invoke(name, args, call);
-            if (call.signal?.aborted || !ownerBrainCurrent()) return denied;
+            if (call.signal?.aborted || !stillBound()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }

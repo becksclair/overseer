@@ -29,6 +29,7 @@ import type {
 import { spokenFailureReason } from "./brain-failure.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { note } from "./diagnostic-note.ts";
+import { NODE_REPL_GUIDANCE, type NodeReplSessions } from "./node-repl-worker.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { onLegChanged } from "./leg-changes.ts";
 import { MainConversation, linkWork } from "./main-conversation.ts";
@@ -381,6 +382,8 @@ export type BrainSubagentCoordinatorOptions = {
    * anyone but the owner may not, and their workers answer in plain text as before.
    */
   allowResults?: (voiceSessionId: string) => boolean;
+  /** Gives each worker a JavaScript session of its own. */
+  nodeRepl?: NodeReplSessions;
   /** What the main Brain has not heard about the cards on the owner's screen. */
   ownerCardNews?: (voiceSessionId: string, threadGeneration: number) => OwnerCardNews | undefined;
   /** A file the owner attached in this session, for a plugin worker to pass on. */
@@ -1099,6 +1102,30 @@ export class BrainSubagentCoordinator {
       this.#options.notesFolder,
       this.#noteUse(live),
     );
+  }
+
+  /** One that may only look has no session: a script could change anything. */
+  #hasSession(agentId: string, look: unknown) {
+    return this.#options.nodeRepl !== undefined && !look && !this.#readsOnly(agentId);
+  }
+
+  /** The worker's own tools together with its JavaScript session. */
+  #withSession(live: LiveSubagent, own: OperatorToolBinding | undefined, isCurrent: () => boolean) {
+    const session =
+      this.#hasSession(live.agentId, live.look) &&
+      this.#options.nodeRepl?.bind({
+        sessionId: live.agentId,
+        isCurrent,
+        turnId: () => live.jobId ?? live.agentId,
+      });
+    if (!session) return own;
+    const names = new Set(session.tools.map(({ name }) => name));
+    return {
+      ...own,
+      tools: [...(own?.tools ?? []), ...session.tools],
+      invoke: async (name, args, call) =>
+        names.has(name) || !own ? session.invoke(name, args, call) : own.invoke(name, args, call),
+    } satisfies OperatorToolBinding;
   }
 
   get #closedPlaces() {
@@ -2161,7 +2188,7 @@ export class BrainSubagentCoordinator {
         : "") +
       " With full access or a tool without approval it can go out at once, so if they want to review it first, get the exact words back for them instead.";
     const profiles = this.#filesResults(sessionId)
-      ? `\n\nprofile picks the model for the job, for plugin workers too. Keep small reads yourself. When you hand a job over, judge what its hardest part is and name the profile for that, from what each is for and what has been seen of it. Without one, the job runs on a general default that was not chosen for it. Give one worker the whole job, reading and decision together: a plugin worker can compute over its records in code, while a general worker can find and read the files and notes on this computer. Tell it what to look for and where, if you know, instead of pasting it in. It has no calendar, mail or web, and it changes nothing. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`
+      ? `\n\nprofile picks the model for the job, for plugin workers too. Keep small reads yourself. When you hand a job over, judge what its hardest part is and name the profile for that, from what each is for and what has been seen of it. Without one, the job runs on a general default that was not chosen for it. Give one worker the whole job, reading and decision together: a plugin worker can compute over its records in code, while a general worker can find and read the files and notes on this computer. Tell it what to look for and where, if you know, instead of pasting it in. It has no calendar or mail. Every worker has a JavaScript session of its own, apart from one that only reads. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`
       : "";
     const allTools = [
       {
@@ -2840,6 +2867,7 @@ export class BrainSubagentCoordinator {
         }
         systemPrompt = pluginRuntime.systemPrompt;
       }
+      if (this.#hasSession(agentId, look)) systemPrompt += `\n\n${NODE_REPL_GUIDANCE}`;
       if (files) systemPrompt += this.#ownerRules(agentType);
       if (handed.length) systemPrompt += `\n\n${handedFilesRule(handed)}`;
 
@@ -3317,6 +3345,7 @@ export class BrainSubagentCoordinator {
         systemPrompt = pluginRuntime.systemPrompt;
       }
       const files = this.#filesResults(sessionId) && !phoneCallOnlyPlugins.size;
+      if (this.#hasSession(agentId, false)) systemPrompt += `\n\n${NODE_REPL_GUIDANCE}`;
       if (files) systemPrompt += this.#ownerRules(record.agentType);
 
       // Pi restores the subagent's whole transcript from brain_subagent_entries.
@@ -3501,10 +3530,15 @@ export class BrainSubagentCoordinator {
         : undefined);
     live.runId = runId;
     live.taskId = details.taskId;
+    const own = this.#withSession(
+      live,
+      runId === undefined ? live.pluginRuntime?.binding : this.#reads(live),
+      () => live.activeAbort === abort && !live.closing,
+    );
     const tools =
       runId === undefined
-        ? live.pluginRuntime?.binding
-        : withReportTool(this.#reads(live), (report, read) => {
+        ? own
+        : withReportTool(own, (report, read) => {
             if (live.activeAbort !== abort || live.closing) return "This turn is over.";
             if (live.look?.also.isOver) return LOOK_FILED.reason;
             const { [HAND_OVER_FIELD]: approvalId, ...result } = report;
@@ -3724,6 +3758,7 @@ export class BrainSubagentCoordinator {
         }
       } finally {
         live.pluginRuntime?.resetTurn();
+        void this.#options.nodeRepl?.endTurn(live.agentId, commandId).catch(() => undefined);
         await iterator?.return?.(undefined).catch(() => undefined);
         // A second time would take the end of this turn for a result that was filed before it.
         if (!isRunSettled) settleRun();
@@ -3840,6 +3875,7 @@ export class BrainSubagentCoordinator {
         live.activeAbort?.abort();
         await live.activeRun?.catch(() => undefined);
         await live.pluginRuntime?.close().catch(() => undefined);
+        await this.#options.nodeRepl?.closeSession(live.agentId).catch(() => undefined);
         await this.#options.brain.discard(live.operator).catch(() => undefined);
         // However the turn broke off, only the daemon stopped it, so its worker can go on.
         const status = this.#options.store.get(live.agentId)?.status;

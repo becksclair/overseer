@@ -16099,7 +16099,7 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     expect(pingUntrustedSources).toEqual([undefined]);
   });
 
-  test("strips raw base64 from node-repl emitted images, excludes from memory capture, and taints untrusted tool_search", async () => {
+  test("shows a node-repl emitted image beside its fenced text, excludes from memory capture, and taints untrusted tool_search", async () => {
     const keyFile = join(await freshTestDirectory("fw-noderepl-img-"), "key");
     await writeFile(keyFile, "fw_synthetic\n", { mode: 0o600 });
     const seenMessages: unknown[] = [];
@@ -16288,10 +16288,11 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     const events = await untilTerminal(sub);
     expect(events.at(-1)?.kind).toBe("completed");
 
-    // Raw base64 must NOT appear inside the fenced JSON text block on the wire.
+    // Its bytes are there once, as a picture, and not inside the fenced JSON text block.
     const turn2 = JSON.stringify(seenMessages[1]);
-    expect(turn2).toContain("omittedFromText");
-    expect(turn2).not.toContain(fakePngBase64);
+    expect(turn2).toContain("rendered chart");
+    expect(turn2.split(fakePngBase64)).toHaveLength(2);
+    expect(turn2).toContain(`data:image/png;base64,${fakePngBase64}`);
 
     // node-repl turns are marked private (excluded from Hindsight capture).
     const records = transcripts.threads.get(operator.target.threadId) ?? [];
