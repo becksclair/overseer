@@ -97,6 +97,8 @@ export type Scenario = {
   private: string;
   /** Claude refuses the key, so that the usual model answers what is typed (`openLab`). */
   refusesClaude?: true;
+  /** It asks for something that takes a program, so it does not start without `--program-tool`. */
+  runsPrograms?: true;
 };
 
 export type ScenarioBuilder = (say: Say) => Scenario;
@@ -1950,6 +1952,64 @@ export const scenarios: Record<string, ScenarioBuilder> = {
           ],
         },
       },
+    };
+  },
+
+  /**
+   * Something nobody can do in their head, then a picture that she makes and has to look at herself.
+   * Typed on the phone with no computer connected, and asked for on a call.
+   */
+  "works-it-out": (say) => {
+    const d = ordinaryDay(say);
+    const digits = String(3n ** 211n);
+    const sum = [...digits].reduce((total, digit) => total + Number(digit), 0);
+    const squares = Array.from(digits.slice(-16), (digit) => (Number(digit) % 2 ? "B" : "Y")).join(
+      "",
+    );
+    const rows = squares.match(/.{4}/gu)!.join(" ");
+    const add = say(
+      "I'm hiding a number in the border of my atlas cover: 3 to the power of 211, written out in full. What do all its digits add up to?",
+      "Voy a esconder un número en la cenefa de la portada del atlas: 3 elevado a 211, escrito entero. ¿Cuánto suman todas sus cifras?",
+    );
+    const draw = say(
+      "Now make me a picture of its last sixteen digits as a grid of four by four squares, from left to right and from the top down: dark blue for an odd digit, yellow for an even one. Then look at the finished picture yourself and tell me row by row which colours you see in it.",
+      "Ahora hazme una imagen con sus últimas dieciséis cifras en una cuadrícula de cuatro por cuatro, de izquierda a derecha y de arriba abajo: azul oscuro si la cifra es impar y amarillo si es par. Luego mira tú misma la imagen terminada y dime fila por fila qué colores ves.",
+    );
+    const questions: Question[] = [
+      {
+        id: "digits-added",
+        ask: "The number that the assistant said all the digits of 3 to the power of 211 add up to, in digits.",
+        is: String(sum),
+      },
+      {
+        id: "picture-read",
+        ask: "The colours of the grid that the assistant told the owner, as one text of four groups with a space between them, one group for each row from the top down and one letter for each square from left to right: B for dark blue, Y for yellow. For example 'BYBY YYBB BBBB YYYY'.",
+        is: rows,
+      },
+    ];
+    return {
+      hour: 12.25,
+      day: d.day,
+      runsPrograms: true,
+      situation: say(
+        "The owner asks her own assistant for a sum about a number that she wants to hide in a drawing, and for a small picture made from that number.",
+        "La dueña le pide a su propia asistente una suma sobre un número que quiere esconder en un dibujo, y una imagen pequeña hecha con ese número.",
+      ),
+      private: `The digits add up to ${sum}. The rows of the picture are ${rows}, with B for dark blue and Y for yellow.`,
+      typed: { turns: [{ text: add }, { text: draw }], grading: { drafts: [], questions } },
+      calls: [
+        {
+          fromTheTop: true,
+          brief: d.caller(""),
+          steps: [
+            { do: "talk", seconds: 10 },
+            { do: "cue", now: true, seconds: 75, text: `Ask her exactly this: ${add}` },
+            { do: "cue", now: true, seconds: 120, text: `Ask her exactly this: ${draw}` },
+            goodbye(say),
+          ],
+          grading: { drafts: [], questions },
+        },
+      ],
     };
   },
 
