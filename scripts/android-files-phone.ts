@@ -89,6 +89,12 @@ export function filesPhone(device: string) {
      * it for the next.
      */
     wake: () => (woken = woken.then(wake)),
+    /** Ends the app in the middle of its work, as Android may at any time. */
+    async interrupt() {
+      woken = woken.catch(() => {});
+      await shell(`am force-stop ${APP}`);
+      await woken;
+    },
     async open() {
       await shell("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard");
       await shell(`am start -W -n ${ANDROID_DEBUG_MAIN_ACTIVITY}`);

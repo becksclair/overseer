@@ -2,7 +2,8 @@
  * Finds, opens and saves invented files on an emulator, through the app and the daemon's own
  * service: the newest screenshot, a PDF by name, a scan, a photo by its place, and one that is saved
  * and found again. The app is open, closed and asleep, the phone is offline, and Android allows all,
- * some or none of it. No file that was there may change. No time decides whether it passes.
+ * some or none of it. No file that was there may change, and a save that is interrupted leaves one
+ * file. No time decides whether it passes.
  *
  *   bun scripts/android-files-acceptance.ts emulator-5580 <debug.apk> [<folder for what was seen>]
  *
@@ -157,8 +158,23 @@ try {
     second[0]!.saved === true && second[0]!.file !== saved[1]!.file,
     second,
   );
+
+  // The app can end after it saved a file and before the computer heard of it.
+  const lost = Promise.withResolvers<void>();
+  const { answer } = phoneFiles;
+  phoneFiles.answer = () => lost.resolve();
+  const interrupted = phoneFiles.save([{ ...given[1]!, name: "Once.pdf" }], {});
+  await lost.promise;
+  await phone.interrupt();
+  phoneFiles.answer = answer;
+  push();
+  const once = (await interrupted).files as Data[];
+  check("Saved although the app ended", once[0]!.saved === true, once);
+  const copies = await find("a save that was interrupted", { name: "once" });
+  check("Saved only once", names(copies) === "Once.pdf", copies);
+
   const after = await phone.everything();
-  check("Three more", after.size === before.size + 3, [...after.keys()]);
+  check("Four more", after.size === before.size + 4, [...after.keys()]);
   for (const [path, hash] of before) check(`${path} is unchanged`, after.get(path) === hash, path);
 
   await wakes;

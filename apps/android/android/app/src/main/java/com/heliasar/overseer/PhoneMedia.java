@@ -28,6 +28,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -80,7 +81,10 @@ final class PhoneMedia {
     private static final String SCREENSHOTS = "Screenshots";
     private static final int KEPT_ANSWERS = 32;
 
-    /** What was answered, in case the answer got lost. A file must not be saved twice for that. */
+    /** With the request, the file that was saved for it. The app can end before the computer hears of it. */
+    private static final String SAVED = "saved:";
+
+    /** What was answered, in case the answer got lost. */
     private static final Map<String, JSONObject> ANSWERED = new LinkedHashMap<>() {
         @Override protected boolean removeEldestEntry(Map.Entry<String, JSONObject> eldest) {
             return size() > KEPT_ANSWERS;
@@ -154,9 +158,22 @@ final class PhoneMedia {
             JSONArray asked = computer.send("/files", "PUT", new JSONObject()
                 .put("revision", PhoneReading.revision(app)).put("photos", photos(app))
                 .put("files", files(app))).optJSONArray("asked");
+            forgetSaves(app, asked);
             for (int i = 0; asked != null && i < asked.length() && current.getAsBoolean(); i++)
                 news |= handle(app, asked.getJSONObject(i), computer);
         }
+    }
+
+    /** Only what the computer still asks for could be saved a second time. */
+    private static void forgetSaves(Context app, JSONArray asked) throws JSONException {
+        var over = new HashSet<>(preferences(app).getAll().keySet());
+        over.removeIf(key -> !key.startsWith(SAVED));
+        for (int i = 0; asked != null && i < asked.length(); i++)
+            over.remove(SAVED + asked.getJSONObject(i).getString("id"));
+        if (over.isEmpty()) return;
+        SharedPreferences.Editor edit = preferences(app).edit();
+        over.forEach(edit::remove);
+        edit.apply();
     }
 
     /** Returns whether this was not done before. */
@@ -477,23 +494,31 @@ final class PhoneMedia {
 
     /** Answers only once the media store has the whole file. */
     private static JSONObject save(Context app, JSONObject ask, Computer computer) throws Exception {
+        String key = SAVED + ask.getString("id");
+        long saved = preferences(app).getLong(key, -1);
+        if (saved < 0) {
+            saved = ContentUris.parseId(download(app, ask, computer));
+            preferences(app).edit().putLong(key, saved).commit();
+        }
+        // Its own file is there for the app whatever the owner shares.
+        try (Cursor row = query(app, FileColumns._ID + "=?", "" + saved)) {
+            if (!row.moveToFirst()) throw new Failed("notSaved");
+            return new JSONObject().put("kind", "saved").put("file", describe(row));
+        }
+    }
+
+    private static Uri download(Context app, JSONObject ask, Computer computer) throws Exception {
         String name = ask.getString("name");
         String mime = ask.getString("mime");
         String place = ask.optString("place");
-        Uri saved;
         try (InputStream bytes = computer.download("/files/" + ask.getString("id"))) {
             try {
-                saved = place.isEmpty() ? PhoneFiles.save(app, name, mime, bytes)
+                return place.isEmpty() ? PhoneFiles.save(app, name, mime, bytes)
                     : PhoneFiles.save(app, name, mime, bytes,
                         "gallery".equals(place) ? PhoneFiles.Place.GALLERY : PhoneFiles.Place.DOWNLOADS);
             } catch (IOException incomplete) {
                 throw new Failed("notSaved");
             }
-        }
-        // Its own file is there for the app whatever the owner shares.
-        try (Cursor row = query(app, FileColumns._ID + "=?", "" + ContentUris.parseId(saved))) {
-            if (!row.moveToFirst()) throw new Failed("notSaved");
-            return new JSONObject().put("kind", "saved").put("file", describe(row));
         }
     }
 }
