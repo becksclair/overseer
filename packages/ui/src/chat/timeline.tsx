@@ -44,11 +44,20 @@ import {
   type SendableAgain,
   type WorkElsewhere,
 } from "./model.ts";
+import {
+  MessageMenu,
+  MessageMenuButton,
+  messageText,
+  type MenuRequest,
+  type ReadingVoice,
+} from "./message-menu.tsx";
 import { MessageTime, OpenElsewhere, TimeDividerRow, WorkStatus } from "./parts.tsx";
 import { followDay } from "./day.ts";
 import { createPlace } from "./place.ts";
 import { useChatPreferences } from "./preferences.tsx";
 import { createRange } from "./range.ts";
+import { MessageReader, ReadAloudProblem } from "./read-aloud.ts";
+import { ReadingPill } from "./reading-pill.tsx";
 import { createRecords } from "./records.ts";
 import { SubagentRow } from "./subagent.tsx";
 import type { Findable } from "./search.tsx";
@@ -58,6 +67,7 @@ import "./timeline.css";
 
 export { mountChatPreferences, readChatPreferences } from "./preferences.tsx";
 
+export { ReadAloudProblem, readAloudProblem } from "./read-aloud.ts";
 export type { ChatAsset, ChatTimelineOptions, ChatTimelineRow, GithubPreview } from "./model.ts";
 
 const FRESH_ENTRY_WINDOW_MS = 15_000;
@@ -78,8 +88,13 @@ const STILL_MS = 120;
 const LINE_PX = 24;
 const LONG_PRESS_MS = 350;
 const LONG_PRESS_MOVE_LIMIT_PX = 10;
-const LONG_PRESS_CLICK_SUPPRESS_MS = 400;
+/** These have something of their own to do when they are pressed. */
+const PRESSED_ITSELF = ".chat-message-meta, button, a, input, textarea, summary, audio, video";
+/** React also tells a message of what happens in an opened picture, which covers the whole page. */
+const isElsewhere = ({ currentTarget, target }: React.SyntheticEvent) =>
+  !currentTarget.contains(target as Node);
 const NOTHING_SENDING: ReadonlySet<string> = new Set();
+const CHAT_MEDIA = ".chat-timeline :is(audio, video)";
 
 const ChatSearch = lazy(async () => ({ default: (await import("./search.tsx")).ChatSearch }));
 const RichText = lazy(async () => ({ default: (await import("./markdown.tsx")).ChatMarkdown }));
@@ -132,6 +147,20 @@ export function CompactionDivider({ row, entering }: { row: IdentifiedRow; enter
   );
 }
 
+function ignore(event: Event) {
+  event.preventDefault();
+  event.stopPropagation();
+}
+/** Lifting the finger can still click on what is under it, also in a menu that opened meanwhile. */
+function ignoreClickOfThisPress() {
+  document.addEventListener("click", ignore, { capture: true, once: true });
+  document.addEventListener(
+    "pointerdown",
+    () => document.removeEventListener("click", ignore, { capture: true }),
+    { capture: true, once: true },
+  );
+}
+
 export const Message = memo(function Message({
   row,
   options,
@@ -139,11 +168,10 @@ export const Message = memo(function Message({
   timed,
   entering,
   updating,
-  actionsVisible,
+  selecting,
   found,
   again,
-  onRevealActions,
-  onDismissActions,
+  onMenu,
 }: {
   copy: boolean;
   /** This says why a typed request failed, and the request can be sent again. */
@@ -154,11 +182,11 @@ export const Message = memo(function Message({
   options: ChatTimelineOptions;
   entering: boolean;
   updating?: "a" | "b";
-  actionsVisible: boolean;
+  /** A finger selects some of the text now, and does not ask for the menu. */
+  selecting?: boolean;
   /** A search led here. */
   found?: boolean;
-  onRevealActions: (rowId: string) => void;
-  onDismissActions: () => void;
+  onMenu: (request: MenuRequest) => void;
 }) {
   const author =
     row.speaker ??
@@ -169,99 +197,80 @@ export const Message = memo(function Message({
         : options.assistantName?.trim() || "Kate");
   const copyMessage = copy && Boolean(row.text);
   const at = timed ? rowTime(row) : undefined;
-  const hasMeta = copyMessage || at !== undefined;
-
-  const pressState = useRef<{
+  const hasMenu = Boolean(row.text) || rowTime(row) !== undefined;
+  const press = useRef<{
     timer?: ReturnType<typeof setTimeout>;
     pointerId?: number;
-    revealedPointerId?: number;
-    startX: number;
-    startY: number;
-    triggeredAt: number;
-    lastPointerType: string;
-  }>({ startX: 0, startY: 0, triggeredAt: 0, lastPointerType: "mouse" });
+    x: number;
+    y: number;
+    type: string;
+    /** What was selected before this press, which can select something itself. */
+    selected?: string;
+  }>({ x: 0, y: 0, type: "mouse" });
 
   const cancelLongPress = useCallback(() => {
-    const state = pressState.current;
-    if (state.timer !== undefined) {
-      clearTimeout(state.timer);
-      state.timer = undefined;
-    }
-    state.pointerId = undefined;
+    clearTimeout(press.current.timer);
+    press.current.timer = undefined;
+    press.current.pointerId = undefined;
   }, []);
 
   useEffect(() => cancelLongPress, [cancelLongPress]);
 
+  function openByTouch() {
+    cancelLongPress();
+    const { x, y } = press.current;
+    ignoreClickOfThisPress();
+    navigator.vibrate?.(10);
+    onMenu({ rowId: row.id, x, y, by: "touch" });
+  }
+
   function handlePointerDown(event: ReactPointerEvent<HTMLElement>) {
-    pressState.current.lastPointerType = event.pointerType;
-    pressState.current.triggeredAt = 0;
-    pressState.current.revealedPointerId = undefined;
-    if (!hasMeta || event.pointerType === "mouse") return;
-    const target = event.target as Element | null;
-    if (target?.closest(".chat-message-meta, button, a, input, summary, audio, video")) return;
     cancelLongPress();
-    const pointerId = event.pointerId;
-    pressState.current = {
-      pointerId,
-      revealedPointerId: undefined,
-      startX: event.clientX,
-      startY: event.clientY,
-      triggeredAt: 0,
-      lastPointerType: event.pointerType,
-      timer: setTimeout(() => {
-        pressState.current.timer = undefined;
-        pressState.current.revealedPointerId = pointerId;
-        pressState.current.triggeredAt = Date.now();
-        onRevealActions(row.id);
-        navigator.vibrate?.(10);
-      }, LONG_PRESS_MS),
-    };
+    if (isElsewhere(event)) return;
+    const { pointerType: type, pointerId, clientX: x, clientY: y, currentTarget } = event;
+    const selection = window.getSelection();
+    const selected = selection?.containsNode(currentTarget, true) ? selection.toString() : "";
+    press.current = { type, x, y, selected };
+    const byTouch =
+      type !== "mouse" &&
+      hasMenu &&
+      !selecting &&
+      !(event.target as Element).closest(PRESSED_ITSELF);
+    // The system would select a word under the menu.
+    currentTarget.toggleAttribute("data-touched", byTouch);
+    if (!byTouch) return;
+    press.current.pointerId = pointerId;
+    press.current.timer = setTimeout(openByTouch, LONG_PRESS_MS);
   }
 
-  function handlePointerUp(event: ReactPointerEvent<HTMLElement>) {
-    if (pressState.current.revealedPointerId === event.pointerId) {
-      pressState.current.triggeredAt = Date.now();
-      pressState.current.revealedPointerId = undefined;
-    }
-    cancelLongPress();
-  }
-
-  function handlePointerMove(event: ReactPointerEvent<HTMLElement>) {
-    const state = pressState.current;
-    if (state.timer === undefined || state.pointerId !== event.pointerId) return;
-    if (
-      Math.hypot(event.clientX - state.startX, event.clientY - state.startY) >
-      LONG_PRESS_MOVE_LIMIT_PX
-    ) {
-      cancelLongPress();
-    }
+  function handlePointerMove({ pointerId, clientX, clientY }: ReactPointerEvent<HTMLElement>) {
+    const { timer, x, y } = press.current;
+    if (timer === undefined || press.current.pointerId !== pointerId) return;
+    if (Math.hypot(clientX - x, clientY - y) > LONG_PRESS_MOVE_LIMIT_PX) cancelLongPress();
   }
 
   function handleContextMenu(event: React.MouseEvent<HTMLElement>) {
-    if (!hasMeta || pressState.current.lastPointerType === "mouse") return;
-    const target = event.target as Element | null;
-    if (target?.closest(".chat-message-meta, button, a, input, summary, audio, video")) return;
-    const activePointerId = pressState.current.pointerId ?? pressState.current.revealedPointerId;
-    cancelLongPress();
-    pressState.current.revealedPointerId = activePointerId;
-    pressState.current.triggeredAt = Date.now();
-    onRevealActions(row.id);
-  }
-
-  function handleClick(event: React.MouseEvent<HTMLElement>) {
-    if (
-      pressState.current.triggeredAt > 0 &&
-      Date.now() - pressState.current.triggeredAt < LONG_PRESS_CLICK_SUPPRESS_MS
-    ) {
-      pressState.current.triggeredAt = 0;
+    if (!hasMenu || selecting || isElsewhere(event)) return;
+    // A keyboard has no pointer type, and WebKit does not tell.
+    const { pointerType = press.current.type } = event.nativeEvent as PointerEvent;
+    if (pointerType && (event.target as Element).closest(PRESSED_ITSELF)) return;
+    event.preventDefault();
+    if (pointerType && pointerType !== "mouse") {
+      if (press.current.pointerId !== undefined) openByTouch();
       return;
     }
-    pressState.current.triggeredAt = 0;
-    if (!actionsVisible) return;
-    const target = event.target as Element | null;
-    if (target?.closest(".chat-message-meta")) return;
-    if (window.getSelection?.()?.toString()) return;
-    onDismissActions();
+    // On a Mac a right click selects the word under it. Only what the owner selected stays.
+    const selection = window.getSelection();
+    const selected = selection?.toString();
+    const isKept = Boolean(selected) && (!pointerType || selected === press.current.selected);
+    if (!isKept) selection?.removeAllRanges();
+    onMenu({
+      rowId: row.id,
+      x: event.clientX,
+      y: event.clientY,
+      by: pointerType ? "mouse" : "button",
+      selected: isKept ? selected : undefined,
+    });
   }
 
   const prose = (
@@ -277,17 +286,16 @@ export const Message = memo(function Message({
       data-row-id={row.id}
       data-entering={entering || undefined}
       data-updating={updating}
-      data-actions-visible={actionsVisible || undefined}
-      data-meta={hasMeta || undefined}
+      data-selecting={selecting || undefined}
+      data-meta={copyMessage || at !== undefined || undefined}
       data-found={found || undefined}
       tabIndex={found ? -1 : undefined}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
+      onPointerUp={cancelLongPress}
       onPointerCancel={cancelLongPress}
       onPointerLeave={cancelLongPress}
       onContextMenu={handleContextMenu}
-      onClick={handleClick}
     >
       {row.speaker && <div className="chat-speaker">{row.speaker}</div>}
       {row.role === "user" ? <div className="chat-bubble">{prose}</div> : prose}
@@ -304,15 +312,11 @@ export const Message = memo(function Message({
           </button>
         </div>
       )}
-      {hasMeta && (
+      {hasMenu && (
         <div className="chat-message-meta">
-          {copyMessage && (
-            <CopyButton
-              label="Copy message"
-              value={() => (row.speaker ? `${row.speaker}: ${row.text}` : row.text)}
-            />
-          )}
+          {copyMessage && <CopyButton label="Copy message" value={() => messageText(row)} />}
           {at !== undefined && <MessageTime at={at} />}
+          <MessageMenuButton onOpen={(place) => onMenu({ rowId: row.id, ...place })} />
         </div>
       )}
     </article>
@@ -433,6 +437,7 @@ function Feed({
   updatingIds,
   empty,
   options,
+  voice,
   follower: { follow, settle, shift, show },
   pinned,
   thinking,
@@ -458,6 +463,8 @@ function Feed({
   updatingIds: ReadonlyMap<string, "a" | "b">;
   empty?: string;
   options: ChatTimelineOptions;
+  /** Reads messages aloud. */
+  voice?: ReadingVoice;
   follower: ReturnType<typeof createFollower>;
   pinned: boolean;
   thinking?: string;
@@ -474,43 +481,44 @@ function Feed({
 }) {
   const preferences = useChatPreferences();
   const list = useRef<HTMLDivElement>(null);
-  const [revealedRowId, setRevealedRowId] = useState<string | null>(null);
+  const [menu, setMenu] = useState<MenuRequest & { key: number }>();
+  /** Another menu, also when the last one is still closing. */
+  const openMenu = useCallback(
+    (request: MenuRequest) => setMenu((last) => ({ ...request, key: (last?.key ?? 0) + 1 })),
+    [],
+  );
+  const menuRow = menu && rows.find(({ id }) => id === menu.rowId);
+  // Its message is gone.
+  if (menu && !menuRow) setMenu(undefined);
+  const [selectingId, setSelectingId] = useState<string>();
   const [dayKey, setDayKey] = useState(() => calendarDayIndex(new Date()));
-  const dismissActions = useCallback(() => setRevealedRowId(null), []);
 
   useEffect(() => followDay(setDayKey), []);
 
   useEffect(() => {
-    if (revealedRowId && !rows.some((row) => row.id === revealedRowId)) {
-      setRevealedRowId(null);
-    }
-  }, [revealedRowId, rows]);
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      if (revealedRowId) setRevealedRowId(null);
-      const active = document.activeElement;
-      if (active instanceof HTMLElement && active.closest(".chat-message-meta")) {
-        active.blur();
-      }
+    if (selectingId === undefined) return;
+    const row = list.current!.querySelector(`[data-row-id="${CSS.escape(selectingId)}"]`);
+    const prose = row?.querySelector(".chat-prose");
+    if (!prose) return setSelectingId(undefined);
+    const selection = window.getSelection();
+    selection?.selectAllChildren(prose);
+    const done = (event: Event) => {
+      const stays =
+        event instanceof KeyboardEvent
+          ? event.key !== "Escape"
+          : // The click that chose this in the menu arrives here as well.
+            row!.contains(event.target as Node) || (event.target as Element).closest(".chat-menu");
+      if (stays) return;
+      selection?.removeAllRanges();
+      setSelectingId(undefined);
     };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [revealedRowId]);
-
-  useEffect(() => {
-    if (!revealedRowId) return;
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Element | null;
-      const rowElement = target?.closest("[data-row-id]");
-      if (!rowElement || rowElement.getAttribute("data-row-id") !== revealedRowId) {
-        setRevealedRowId(null);
-      }
+    document.addEventListener("click", done);
+    document.addEventListener("keydown", done);
+    return () => {
+      document.removeEventListener("click", done);
+      document.removeEventListener("keydown", done);
     };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    return () => document.removeEventListener("pointerdown", onPointerDown, true);
-  }, [revealedRowId]);
+  }, [selectingId]);
 
   // The range changes without any of the rows, so this looks after every render.
   useLayoutEffect(() => {
@@ -563,11 +571,10 @@ function Feed({
       timed={preferences.timestamps}
       entering={enteringIds.has(row.id)}
       updating={updatingIds.get(row.id)}
-      actionsVisible={revealedRowId === row.id}
+      selecting={selectingId === row.id}
       found={found?.id === row.id}
       again={offered?.get(row.id)}
-      onRevealActions={setRevealedRowId}
-      onDismissActions={dismissActions}
+      onMenu={openMenu}
     />
   );
   return (
@@ -665,6 +672,17 @@ function Feed({
         <button type="button" className="chat-jump" aria-label="Jump to latest" onClick={onJump}>
           <ArrowDown />
         </button>
+      )}
+      {menu && menuRow && (
+        <MessageMenu
+          key={menu.key}
+          request={menu}
+          row={menuRow}
+          voice={voice}
+          onOpenChange={options.onMenuOpen}
+          onSelectText={setSelectingId}
+          onClosed={() => setMenu((current) => (current === menu ? undefined : current))}
+        />
       )}
       {children}
     </>
@@ -858,6 +876,36 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       options.onRetryBrief && ((callId) => options.onRetryBrief!(callId, callLegs.get(callId))),
   };
   let effectiveOptions = baseOptions;
+  const { readAloud } = options;
+  const messageReader =
+    readAloud &&
+    new MessageReader(async (request) => {
+      // A call can begin after the menu was opened.
+      const why = request.stop ? undefined : readAloud.blocked?.();
+      if (why) throw new ReadAloudProblem(why, true);
+      return readAloud.request(request);
+    });
+  const voice: ReadingVoice | undefined = messageReader && {
+    reader: messageReader,
+    blocked: (row) =>
+      (row.sessionId ?? ownLeg) === undefined ? "Not connected yet" : readAloud.blocked?.(),
+    start({ id: rowId, sessionId = ownLeg!, text, verbatim, assets }) {
+      for (const media of document.querySelectorAll<HTMLMediaElement>(CHAT_MEDIA)) media.pause();
+      const hasFiles = Boolean(assets?.length);
+      messageReader.start({ rowId, sessionId, text, verbatim, hasFiles });
+    },
+  };
+  const readingHost = messageReader && document.createElement("div");
+  const onMediaPlay = ({ target }: Event) => {
+    if (target instanceof HTMLMediaElement && target.matches(CHAT_MEDIA) && !target.muted)
+      messageReader?.stop();
+  };
+  if (readingHost) {
+    // Over the chat and over a transcript, because the message can be out of view by now.
+    readingHost.className = "chat-reading-host";
+    container.after(readingHost);
+    document.addEventListener("play", onMediaPlay, { capture: true });
+  }
   let serial = 0;
   let reportedPinned = true;
   let reportedLatest = true;
@@ -1128,6 +1176,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
         elsewhere={elsewhere}
         empty={empty}
         options={effectiveOptions}
+        voice={voice}
         follower={chat}
         pinned={chat.pinned()}
         onJump={jump}
@@ -1142,6 +1191,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
           openCall(callId);
         }}
       >
+        {readingHost && createPortal(<ReadingPill reader={messageReader!} />, readingHost)}
         {searching &&
           createPortal(
             <Suspense>
@@ -1182,6 +1232,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
                 calls={[]}
                 empty={call.endedAt ? "Nothing was said on this call." : "Nothing said yet."}
                 options={{ ...effectiveOptions, composer: undefined, readOnly: true }}
+                voice={voice}
                 follower={opened.follower}
                 pinned={opened.follower.pinned()}
                 onJump={opened.follower.jump}
@@ -1296,6 +1347,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     },
     /** Forgets what was shown, for the same conversation read anew. The reader stays in place. */
     forget() {
+      messageReader?.stop();
       records.clear();
       calls.clear();
       cards = undefined;
@@ -1430,7 +1482,10 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       assistantName = next;
       applyOptions();
     },
+    /** Ends reading aloud, for example because a call begins. */
+    stopReading: () => messageReader?.stop(),
     clear(message?: string) {
+      messageReader?.stop();
       thinking = undefined;
       onStage = false;
       hydrated = false;
@@ -1464,6 +1519,11 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     jumpToLatest: () => (reading() ? shown().jump() : jump()),
     destroy() {
       disposed = true;
+      messageReader?.stop();
+      if (readingHost) {
+        readingHost.remove();
+        document.removeEventListener("play", onMediaPlay, { capture: true });
+      }
       clearMotionMarks();
       clearTimeout(filling);
       if (nextFill !== undefined) cancelAnimationFrame(nextFill);

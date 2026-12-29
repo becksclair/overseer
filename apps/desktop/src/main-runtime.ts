@@ -145,6 +145,7 @@ import {
   problemReportResultSchema,
   reminderAckPath,
   reminderResumeRequest,
+  readAloudRequestSchema,
   voicePreviewRequestSchema,
   type OwningClientSession,
 } from "@overseer/protocol";
@@ -2588,6 +2589,18 @@ ipcMain.handle("settings-voice-preview", (_event, options) => {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(request.data),
     signal: AbortSignal.timeout(20_000),
+  });
+});
+
+ipcMain.handle("read-aloud", (_event, options) => {
+  const request = readAloudRequestSchema.safeParse(options);
+  if (!request.success) return { available: false, reason: "Invalid reading" };
+  return controlHttpRequest("/v1/read-aloud", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request.data),
+    // An answer waits up to 20 seconds for something to be said.
+    signal: AbortSignal.timeout(40_000),
   });
 });
 

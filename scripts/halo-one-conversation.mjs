@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createFakeConversation } from "../packages/ui/src/chat/conversation-fixture.ts";
 
 export const OWN = "sample";
-const OTHER = "other";
+export const OTHER = "other";
 const NEXT = "sample-2";
 export const PHONE = { kind: "phone", name: "Pixel" };
 export const MAC = { kind: "desktop", name: "Studio Mac" };
@@ -55,9 +55,16 @@ export function installAndroid() {
         return { invoked: false, launch: false };
       },
       callMotion: { enabled: false, permission: "off" },
+      phoneMessages: { texts: "off", contacts: "off", codesHeldBack: false },
+      phoneFiles: { photos: "off", files: "off" },
       musicPlaybackAccess: { enabled: false },
       defaultAssistantAccess: { available: false, enabled: false },
       beginPhoneInboxRead: { read: 1 },
+      async readAloud(request) {
+        const { chunk, status } = await window.answerReading(request);
+        if (!chunk) throw { code: `HTTP_${status}` };
+        return chunk;
+      },
       syncPhoneInboxNotifications: { synced: true },
       clearPhoneInboxNotifications: {},
     },
@@ -204,18 +211,17 @@ export async function proveOneConversation(
   assert.deepEqual(names.slice(-2), ["Yesterday", "Today"]);
   await shot("newest");
 
-  // The time of a message comes with a long press.
+  // The time of a message comes with its menu.
   const reply = chat.locator(".chat-row--assistant").last();
   assert.match(await reply.locator("time").textContent(), /\d:\d\d/u);
   const touch = { bubbles: true, pointerId: 7, pointerType: "touch" };
   await reply.dispatchEvent("pointerdown", touch);
-  await chat.locator("[data-actions-visible]").waitFor();
+  const menu = page.getByRole("menu");
+  assert.match(await menu.locator("time").textContent(), /\d:\d\d/u);
   await reply.dispatchEvent("pointerup", touch);
   await shot("time");
-  await reply.dispatchEvent("pointerdown", touch);
-  await reply.dispatchEvent("pointerup", touch);
-  await reply.dispatchEvent("click");
-  await chat.locator("[data-actions-visible]").waitFor({ state: "detached" });
+  await page.keyboard.press("Escape");
+  await menu.waitFor({ state: "detached" });
 
   // One sign that a request runs, and only the answer once it is there.
   const event = (type, payload) =>
@@ -460,7 +466,9 @@ export async function proveRemoval(page, look) {
     .first()
     .click();
   const isForgotten = async () => {
-    await page.getByText("was removed from Overseer").waitFor();
+    // Android starts the page again, and with it goes what it said.
+    if (look.name === "phone") await page.waitForFunction(() => !window.isStillPaired);
+    else await page.getByText("was removed from Overseer").waitFor();
     await page.locator("#scan").waitFor();
     for (const hidden of [input, page.locator(".history-panel"), page.locator("#search-chat")])
       await hidden.waitFor({ state: "hidden" });
@@ -485,7 +493,10 @@ export async function proveRemoval(page, look) {
     assert.equal(await gone.count(), 0);
   };
   const writePrivately = async () => {
-    await page.evaluate(() => window.qaCall.drop());
+    await page.evaluate(() => {
+      window.isStillPaired = true;
+      window.qaCall.drop();
+    });
     await input.fill("Private and waiting");
     await input.press("Control+Enter");
     await page.locator("#waiting-messages").getByText("Private and waiting").waitFor();
