@@ -6,6 +6,17 @@ export type PassphraseSpelling = { part: string; spellings: string[] };
 export type TextSpan = { start: number; end: number };
 type SpokenWord = TextSpan & { word: string };
 
+/** The text with `mark` in place of each of these spans. */
+export function replaceSpans(text: string, spans: readonly TextSpan[], mark: string): string {
+  let out = "";
+  let cursor = 0;
+  for (const { start, end } of spans) {
+    out += text.slice(cursor, start) + mark;
+    cursor = end;
+  }
+  return out + text.slice(cursor);
+}
+
 /** The words of a text in lower case and without accents, and where each stands. */
 export function spokenWords(text: string): SpokenWord[] {
   return [...text.matchAll(/[\p{L}\p{M}\p{N}]+/gu)].flatMap(({ 0: found, index }) => {
@@ -39,23 +50,33 @@ export function usableSpellings(
   answer: readonly PassphraseSpelling[],
 ): PassphraseSpelling[] {
   const words = wordsOf(passphrase);
+  const seen = new Set<string>();
   return answer.slice(0, MAX_PARTS).flatMap(({ part, spellings }) => {
     const partWords = wordsOf(part);
     if (!partWords.length || !placesOf(partWords, words).length) return [];
+    seen.add(`${partWords.join(" ")}=${partWords.join(" ")}`);
     const digits = digitsOf(partWords);
     const usable = spellings.slice(0, MAX_SPELLINGS).filter((spelling) => {
       const written = wordsOf(spelling);
       const writtenDigits = digitsOf(written);
-      return (
-        WRITTEN.test(spelling) &&
-        written.length > 0 &&
-        written.join(" ") !== partWords.join(" ") &&
-        !(digits && writtenDigits && digits !== writtenDigits)
-      );
+      const same = `${partWords.join(" ")}=${written.join(" ")}`;
+      if (
+        !WRITTEN.test(spelling) ||
+        !written.length ||
+        seen.has(same) ||
+        (digits && writtenDigits && digits !== writtenDigits)
+      )
+        return false;
+      seen.add(same);
+      return true;
     });
     return usable.length ? [{ part, spellings: usable }] : [];
   });
 }
+
+/** The later of two ends, where either can be missing. */
+const later = (one: number | undefined, other: number | undefined) =>
+  one === undefined || (other !== undefined && other > one) ? other : one;
 
 /**
  * Finds where a text says the passphrase in any of its spellings. What opens the line and what is
@@ -90,49 +111,60 @@ export function passphraseFinder(
       }
   }
 
-  /** Where the longest passphrase that begins with this word ends. */
-  const endFrom = (heard: readonly SpokenWord[], start: number): number | undefined => {
-    let end: number | undefined;
-    const seen = new Set<string>();
-    const reach = (place: number, at: number): void => {
-      const key = `${place}:${at}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      if (place === whole) {
-        const letters = heard.slice(start, at).reduce((sum, { word }) => sum + word.length, 0);
-        if (letters >= PHONE_LINE_PASSPHRASE_MIN_LENGTH) end = Math.max(end ?? 0, at);
-        return;
-      }
-      if (at === heard.length) return;
-      for (const { word, to } of next[place]!) {
-        let joined = "";
-        for (let last = at; last < heard.length && joined.length < word.length; last++) {
-          if (digitsMeet(joined, heard[last]!.word)) break;
-          joined += heard[last]!.word;
-          if (joined === word) reach(to, last + 1);
-        }
-      }
-      holds(place, at, heard[at]!.word, "");
-    };
-    /** Whether one heard word is several of the passphrase. */
-    const holds = (place: number, at: number, rest: string, before: string): void => {
-      for (const { word, to } of next[place]!) {
-        if (!rest.startsWith(word) || digitsMeet(before, word)) continue;
-        if (word.length < rest.length) holds(to, at, rest.slice(word.length), word);
-        else if (before) reach(to, at + 1);
-      }
-    };
-    reach(0, start);
-    return end;
-  };
-
   return (text) => {
     if (!whole) return [];
     const heard = spokenWords(text);
+    // How far the passphrase reaches from a place in it and one in the text, each worked out once.
+    const known = new Map<string, number | undefined>();
+    const once = (key: string, work: () => number | undefined) => {
+      if (!known.has(key)) known.set(key, work());
+      return known.get(key);
+    };
+
+    /** Where the longest rest of the passphrase from `place` ends, if it is said from word `at` on. */
+    const endFrom = (place: number, at: number): number | undefined => {
+      if (place === whole) return at;
+      if (at === heard.length) return undefined;
+      return once(`${place}:${at}`, () => {
+        let end = endWithin(place, at, 0, "");
+        for (const { word, to } of next[place]!) {
+          let joined = "";
+          for (let last = at; last < heard.length && joined.length < word.length; last++) {
+            if (digitsMeet(joined, heard[last]!.word)) break;
+            joined += heard[last]!.word;
+            if (joined === word) end = later(end, endFrom(to, last + 1));
+          }
+        }
+        return end;
+      });
+    };
+    /** The same from within one heard word that holds several of the passphrase. */
+    const endWithin = (
+      place: number,
+      at: number,
+      from: number,
+      before: string,
+    ): number | undefined =>
+      once(`${place}:${at}:${from}:${/\p{N}$/u.test(before)}`, () => {
+        const whatIsHeard = heard[at]!.word;
+        let end: number | undefined;
+        for (const { word, to } of next[place]!) {
+          if (!whatIsHeard.startsWith(word, from) || digitsMeet(before, word)) continue;
+          const rest = from + word.length;
+          if (rest < whatIsHeard.length) end = later(end, endWithin(to, at, rest, word));
+          else if (before) end = later(end, endFrom(to, at + 1));
+        }
+        return end;
+      });
+
     const spans: TextSpan[] = [];
     for (let at = 0; at < heard.length;) {
-      const end = endFrom(heard, at);
-      if (end === undefined) at += 1;
+      const first = heard[at]!.word;
+      // Most words of a text begin nothing, which is quickly seen.
+      const begins = next[0]!.some(({ word }) => word.startsWith(first) || first.startsWith(word));
+      const end = (begins ? endFrom(0, at) : undefined) ?? at;
+      const letters = heard.slice(at, end).reduce((sum, { word }) => sum + word.length, 0);
+      if (letters < PHONE_LINE_PASSPHRASE_MIN_LENGTH) at += 1;
       else {
         spans.push({ start: heard[at]!.start, end: heard[end - 1]!.end });
         at = end;

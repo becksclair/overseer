@@ -380,6 +380,25 @@ describe("the spellings of a passphrase", () => {
     await until(() => opens(store, "golden harbor"));
   });
 
+  test("a new passphrase does not wait for the request for the one before", async () => {
+    const { store } = makeStore();
+    await store.setPassphrase("amber harbour");
+    const asked: string[] = [];
+    await using run = kept(store, (passphrase, signal) => {
+      asked.push(passphrase);
+      if (passphrase !== "amber harbour") return HARBOR(passphrase, signal);
+      return new Promise((_resolve, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason)),
+      );
+    });
+    await until(() => asked.length);
+    await store.setPassphrase("silver harbour");
+    await until(() => opens(store, "silver harbor"));
+    expect(asked).toEqual(["amber harbour", "silver harbour"]);
+    // It was given up, and did not fail.
+    expect(run.errors).toEqual([]);
+  });
+
   test("are tried again later after a failure, which harms nothing", async () => {
     using _ = stoppedClock();
     const { store } = makeStore();

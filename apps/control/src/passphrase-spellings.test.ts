@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import {
   type PassphraseSpelling,
   passphraseFinder,
@@ -127,10 +127,51 @@ test("a spelling shorter than a passphrase may be does not count", () => {
   expect(passphraseFinder("forty two", written({ "forty two": ["42"] }))("42")).toEqual([]);
 });
 
-test("long texts with many beginnings take no time to speak of", () => {
-  const find = passphraseFinder("a ".repeat(60), written({ a: ["a a", "aa"] }));
-  expect(find("a ".repeat(400) + "b").length).toBeGreaterThan(0);
-  expect(find("a ".repeat(20) + "b")).toEqual([]);
+/** Every word of the passphrase that is tried within a heard word is one `startsWith`. */
+function steps(passphrase: string, spellings: PassphraseSpelling[], text: string) {
+  const find = passphraseFinder(passphrase, spellings);
+  const compare = spyOn(String.prototype, "startsWith");
+  try {
+    expect(find(text)).toEqual([]);
+    return compare.mock.calls.length;
+  } finally {
+    compare.mockRestore();
+  }
+}
+
+describe("how much is compared", () => {
+  test.each<[what: string, count: (times: number) => number]>([
+    [
+      "one long word",
+      (times) => steps("a ".repeat(40), written({ a: ["a a", "aa"] }), `${"a".repeat(times)}b`),
+    ],
+    [
+      "one long word of numbers",
+      (times) =>
+        steps(
+          "42 ".repeat(24),
+          written({ "42": ["forty two", "forty-two"] }),
+          `${"fortytwo".repeat(times)}x`,
+        ),
+    ],
+    [
+      "many short words",
+      (times) => steps("a ".repeat(200), written({ a: ["a a", "aa"] }), `${"a ".repeat(times)}b`),
+    ],
+  ])("grows with %s, not with the ways to read it", (_, count) => {
+    const some = count(20);
+    expect(some).toBeGreaterThan(20);
+    // Each way of reading it doubled with a few more repeats before.
+    expect(count(40)).toBeLessThan(5 * some);
+  });
+});
+
+test("of a model's answer, keeps a spelling once, however it is written", () => {
+  const answer = written({ "forty two": ["42", "Forty-Two", "42."], "Forty Two": ["42", "4 2"] });
+  expect(usableSpellings("forty two lanterns", answer)).toEqual([
+    { part: "forty two", spellings: ["42"] },
+    { part: "Forty Two", spellings: ["4 2"] },
+  ]);
 });
 
 test.each<[why: string, part: string, spelling: string]>([

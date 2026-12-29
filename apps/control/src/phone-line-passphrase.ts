@@ -9,9 +9,11 @@ import {
   type PassphraseSpelling,
   type TextSpan,
   passphraseFinder,
+  replaceSpans,
   spokenWords,
   usableSpellings,
 } from "./passphrase-spellings.ts";
+import { registerRuntimePassphrase } from "./diagnostic-sanitize.ts";
 
 export const PHONE_LINE_PASSPHRASE_KEY_FILE = "phone-line-passphrase.key" as const;
 export const PHONE_LINE_PASSPHRASE_ENC_FILE = "phone-line-passphrase.enc" as const;
@@ -126,6 +128,8 @@ export class PhoneLinePassphraseStore {
   #chain: Promise<unknown> = Promise.resolve();
   /** Tells `keepSpellings` of a new passphrase. */
   #saved: () => void = () => {};
+  /** Whether the diagnostics have been told, and have to hear of spellings written later. */
+  #wasSaid = false;
 
   constructor(
     readonly stateDirectory: string,
@@ -154,19 +158,24 @@ export class PhoneLinePassphraseStore {
   ): Promise<void> {
     signal.addEventListener("abort", () => this.#saved(), { once: true });
     for (let retryMs = SPELLINGS_RETRY_MS; !signal.aborted;) {
-      const again = Promise.withResolvers<void>();
-      this.#saved = again.resolve;
+      // Ends with the next save, retry or shutdown. A save also gives up the request for the last one.
+      const turn = new AbortController();
+      const ended = new Promise((resolve) =>
+        turn.signal.addEventListener("abort", resolve, { once: true }),
+      );
+      this.#saved = () => turn.abort();
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await this.#addSpellings(write, signal);
+        await this.#addSpellings(write, turn.signal);
         retryMs = SPELLINGS_RETRY_MS;
       } catch (error) {
-        if (signal.aborted) return;
-        onError(error);
-        timer = setTimeout(again.resolve, retryMs);
-        retryMs = Math.min(2 * retryMs, SPELLINGS_MAX_RETRY_MS);
+        if (!turn.signal.aborted) {
+          onError(error);
+          timer = setTimeout(this.#saved, retryMs);
+          retryMs = Math.min(2 * retryMs, SPELLINGS_MAX_RETRY_MS);
+        }
       }
-      await again.promise;
+      await ended;
       clearTimeout(timer);
     }
   }
@@ -193,21 +202,23 @@ export class PhoneLinePassphraseStore {
   scrubPassphrase(text: string): Promise<string> {
     return this.#check(async () => {
       if (!text) return text;
-      let out = "";
-      let cursor = 0;
-      for (const span of await this.#find(text)) {
-        out += text.slice(cursor, span.start);
-        out += REDACTED_PASSPHRASE_TOKEN;
-        cursor = span.end;
-      }
-      return out + text.slice(cursor);
+      return replaceSpans(text, await this.#find(text), REDACTED_PASSPHRASE_TOKEN);
     });
   }
 
   /** Where the text says the stored passphrase, in any spelling that opens the line. */
   async #find(text: string): Promise<TextSpan[]> {
     const stored = await this.#readDecrypted();
-    return stored ? passphraseFinder(stored.passphrase, stored.spellings?.parts)(text) : [];
+    if (!stored) return [];
+    const spans = passphraseFinder(stored.passphrase, stored.spellings?.parts)(text);
+    // From here on the diagnostics find it as well, however it is said the next time.
+    if (spans.length) this.#keepFromDiagnostics(stored);
+    return spans;
+  }
+
+  #keepFromDiagnostics({ passphrase, spellings }: StoredPassphrase): void {
+    this.#wasSaid = true;
+    registerRuntimePassphrase(passphrase, spellings?.parts);
   }
 
   async #addSpellings(write: PassphraseSpeller, signal: AbortSignal): Promise<void> {
@@ -218,7 +229,9 @@ export class PhoneLinePassphraseStore {
     await this.#serial(async () => {
       // The owner can have saved another one, or none, while these were written.
       if (signal.aborted || (await this.#readDecrypted())?.passphrase !== passphrase) return;
-      await this.#write({ passphrase, spellings: { v: SPELLINGS_VERSION, parts } });
+      const spelled = { passphrase, spellings: { v: SPELLINGS_VERSION, parts } };
+      await this.#write(spelled);
+      if (this.#wasSaid) this.#keepFromDiagnostics(spelled);
     });
   }
 

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { until } from "@overseer/test-support";
@@ -8,7 +8,7 @@ import type { CollectiveFetch } from "./hindsight-collective.ts";
 import { configureHindsight } from "./hindsight-daemon.ts";
 import { HindsightSpeech } from "./hindsight-live.ts";
 import { HindsightReceipts } from "./hindsight-receipts.ts";
-import { addDiagnosticSink } from "./diagnostic-note.ts";
+import { addDiagnosticSink, note } from "./diagnostic-note.ts";
 import { clearRuntimeSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { loadBundledPersonas } from "@overseer/personas";
 import {
@@ -164,6 +164,86 @@ describe("phone trust gate", () => {
       closing.abort();
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  describe("what the diagnostics keep after an unlock", () => {
+    const PARTS = [
+      { part: "grey", spellings: ["gray"] },
+      { part: "harbour", spellings: ["harbor"] },
+      { part: "42", spellings: ["forty two"] },
+    ];
+    const EVERY_WAY = [
+      "grey harbour 42",
+      "gray harbor forty two",
+      "gray-harbor 42",
+      "grayharbor 42",
+      "grey harbor forty-two",
+      "GREY, HARBOUR, 42",
+    ];
+
+    /** The turns as they are logged, before anything else has looked at them. */
+    async function loggedAfter(said: string, spelled: "before" | "after" | "never") {
+      const directory = mkdtempSync(join(tmpdir(), "phone-trust-gate-"));
+      const closing = new AbortController();
+      const logged: string[] = [];
+      const stop = addDiagnosticSink({
+        record: (_, fields) => logged.push(JSON.stringify(sanitize(fields))),
+        protect() {},
+      });
+      try {
+        const verifier = new PhoneLinePassphraseStore(directory);
+        await verifier.setPassphrase("grey harbour 42");
+        const spell = async () => {
+          // Trying one would already tell the diagnostics, so this looks at the file alone.
+          const before = readFileSync(verifier.encryptedPath, "utf8");
+          void verifier.keepSpellings(async () => PARTS, {
+            signal: closing.signal,
+            onError: () => {},
+          });
+          await until(() => readFileSync(verifier.encryptedPath, "utf8") !== before);
+          await verifier.hasPassphrase();
+        };
+        if (spelled === "before") await spell();
+        clearRuntimeSecrets();
+        const gate = await createPhoneTrustGate({
+          callId: "logged",
+          callerId: OWNER_NUMBER,
+          ownerPhoneNumbers: [OWNER_NUMBER],
+          verifier,
+        });
+        expect(await gate.handleCallerUtterance(said)).toMatchObject({ outcome: "unlocked" });
+        if (spelled === "after") await spell();
+        logged.length = 0;
+        for (const text of EVERY_WAY) note("turn", { text: `Was it ${text} again?` });
+        note("turn", { text: "The grey boat left the harbour at 42 knots" });
+        return logged;
+      } finally {
+        stop();
+        closing.abort();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    }
+    const HIDDEN = JSON.stringify({ text: "Was it [redacted] again?" });
+    const OTHER = JSON.stringify({ text: "The grey boat left the harbour at 42 knots" });
+
+    test.each([
+      "gray harbor forty two",
+      "It's grayharbor 42, hello",
+      "grey harbour 42, grey harbour 42",
+      "gray harbor 42. I said grey harbour forty two!",
+    ])("holds it in no spelling, opened with: %s", async (said) => {
+      expect(await loggedAfter(said, "before")).toEqual([...EVERY_WAY.map(() => HIDDEN), OTHER]);
+    });
+
+    test("holds none that was only written down after the unlock", async () => {
+      const logged = await loggedAfter("grey harbour 42", "after");
+      expect(logged).toEqual([...EVERY_WAY.map(() => HIDDEN), OTHER]);
+    });
+
+    test("holds a single one no longer after it was said twice, without any spellings", async () => {
+      const [first] = await loggedAfter("grey harbour 42 grey harbour 42", "never");
+      expect(first).toBe(HIDDEN);
+    });
   });
 
   test("defaults and input validation", async () => {

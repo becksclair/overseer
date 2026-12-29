@@ -1,4 +1,5 @@
 import { CAMERA_LOG_HEADER } from "./camera-sessions.ts";
+import { type PassphraseSpelling, passphraseFinder, replaceSpans } from "./passphrase-spellings.ts";
 
 /** Longest text kept from one field. A longer one is cut and its full length recorded. */
 export const FIELD_CHARS = 256 * 1024;
@@ -64,12 +65,11 @@ function cameraSceneLog(): RegExp {
   }
   return cachedCameraSceneLog;
 }
-const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 
 /** Process-wide registry of resolved runtime secrets (e.g. 1Password secrets) to always scrub. */
 const runtimeSecrets = new Set<string>();
-/** Bounded, case-insensitive patterns for spoken passphrases so casing variants are also scrubbed. */
-const runtimePassphrases = new Map<string, RegExp>();
+/** Finds spoken passphrases as the phone line does, so what opens it is scrubbed in every spelling. */
+const runtimePassphrases = new Map<string, ReturnType<typeof passphraseFinder>>();
 const MAX_RUNTIME_PASSPHRASES = 32;
 
 /** Register a resolved runtime secret so every subsequent `sanitize(...)` call scrubs it. */
@@ -80,17 +80,21 @@ export function registerRuntimeSecret(secret: string): void {
   if (trimmed !== secret) runtimeSecrets.add(trimmed);
 }
 
-/** Register a canonical spoken passphrase fragment for bounded case-insensitive diagnostic scrubbing. */
-export function registerRuntimePassphrase(secret: string): void {
+/** Register a spoken passphrase, or words that passed for one, for scrubbing from diagnostics. */
+export function registerRuntimePassphrase(
+  secret: string,
+  spellings: readonly PassphraseSpelling[] = [],
+): void {
   const trimmed = secret.trim();
   if (trimmed.length < 4 || trimmed.length > 256) return;
   const key = trimmed.toLowerCase();
-  if (runtimePassphrases.has(key)) return;
+  if (runtimePassphrases.has(key) && !spellings.length) return;
+  runtimePassphrases.delete(key);
   if (runtimePassphrases.size >= MAX_RUNTIME_PASSPHRASES) {
     const oldest = runtimePassphrases.keys().next().value;
     if (oldest !== undefined) runtimePassphrases.delete(oldest);
   }
-  runtimePassphrases.set(key, new RegExp(escapeRegExp(trimmed), "giu"));
+  runtimePassphrases.set(key, passphraseFinder(trimmed, spellings));
 }
 
 /** Clear registered runtime secrets (for tests and daemon shutdown). */
@@ -149,7 +153,6 @@ export function sanitize(
     let safe = value;
     for (const secret of secrets) safe = safe.replaceAll(secret, "[redacted]");
     for (const secret of runtimeSecrets) safe = safe.replaceAll(secret, "[redacted]");
-    for (const pattern of runtimePassphrases.values()) safe = safe.replace(pattern, "[redacted]");
     let hides = safe !== value;
     if (!options.keepsData)
       safe = safe
@@ -157,6 +160,8 @@ export function sanitize(
         .replace(encodedBytes, (found) => `[omitted data, ${found.length} characters]`)
         .replace(cameraSceneLog(), "[omitted camera log]");
     const uncut = safe;
+    for (const find of runtimePassphrases.values())
+      safe = replaceSpans(safe, find(safe), "[redacted]");
     for (const [shape, label] of credentialShapes) safe = safe.replace(shape, label);
     hides ||= safe !== uncut;
     if (hides) options.onHidden?.(path, false);
