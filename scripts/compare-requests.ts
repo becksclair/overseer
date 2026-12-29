@@ -87,7 +87,7 @@ function recordsOf({ database }: Ledger, { sessionId, work }: Shown): Work[] {
           SELECT max(created_at) FROM brain_subagent_events event
           WHERE event.agent_id = helper.agent_id AND event_type IN ('spawn', 'input'))) AS times
         FROM brain_subagents helper WHERE voice_session_id = ?
-        ORDER BY status IN ('running', 'idle') DESC
+        ORDER BY status = 'running' DESC, status = 'idle' DESC
       `).map((id) => ({ kind: "helper", id }));
     case "coding_agent":
       return rows(
@@ -268,8 +268,8 @@ export function compareOpen(ledger: Ledger, shown: readonly Shown[], live?: Live
     const isSame =
       entry.state === first ||
       (expected.length === 1 && expected[0]!.includes(entry.state)) ||
-      // A stop that has not reached all of it yet.
-      (entry.state === "stopped" && expected.every((of) => of.includes("stopped")));
+      // A stop that has not reached all of it yet. The rest of it can say how the request ended.
+      (!isOpenRequest(entry.state) && expected.every((of) => of.includes("stopped")));
     if (!isSame) differences.push(`${line(entry)}, and is shown as ${signs.join(", ")}`);
   }
   for (const entry of requests.open(live))

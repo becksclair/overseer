@@ -346,6 +346,31 @@ test("a helper that was stopped for one request, and cut off at the next", () =>
   expect(compareRecorded(ledger).differences).toEqual([]);
 });
 
+test("a helper at work next to one of the same name that has finished", () => {
+  const { ask, finish, help, turnOf, answer, ledger, stateOf } = world();
+  clock(0);
+  const [one, two] = [ask(), ask()];
+  const [first, second] = [help("first", one), help("second", two)];
+  answer(turnOf(first, one));
+  ledger.subagents.updateStatus("first", "idle");
+  turnOf(second, two);
+  for (const task of [one, two]) finish(task, "I am on it");
+  expect([one, two].map(stateOf)).toEqual([["done"], ["working"]]);
+  expect(compareRecorded(ledger).differences).toEqual([]);
+});
+
+test("a request that was answered while the stop of its coding job is on its way", () => {
+  const here = world();
+  const finish = answered(here);
+  const task = here.requests.open()[0]!.work[0]!;
+  const job = here.code("codes", task);
+  here.endCoding(job, { state: "stopped", text: "It was not needed" });
+  here.database.run("UPDATE coding_worker_jobs SET state = 'cancelling'");
+  finish("It works already");
+  expect(here.stateOf(task)).toEqual(["done"]);
+  expect(compareRecorded(here.ledger).differences).toEqual([]);
+});
+
 test("a coding job that has no thread yet is shown on its own, and is on the list with its request", () => {
   const { ask, code, ledger, database } = world();
   code("codes", ask(), "launching");
