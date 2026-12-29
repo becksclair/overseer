@@ -77,7 +77,7 @@ export type Faults = {
 };
 
 const HELD = `You read one phone call between an owner and their assistant, with its lines numbered. Some things the owner said started no work on the assistant's side. They are listed as turns. Answer for every turn, also one that asks for nothing: turn_1 is the first of them. Answer for its own words alone. A spoken line can hold a turn together with other words that did start work. Those are given below the turn and answered for apart: beside_1 is for the words beside the first turn.
-- request: whether in these words the owner asks the assistant to find out, say or do something. Thanks, remarks, taking leave and news of what the owner is doing ask for nothing.
+- request: whether in these words the owner asks the assistant to find out, say or do something. Thanks, remarks, taking leave and news of what the owner is doing ask for nothing. Neither does a wish for quiet or for a moment, which is met by saying nothing.
 - asks: the words of the turn that ask for it, as they are listed. Empty for a turn that asks for nothing.
 - answered: the number of the first later line of the Assistant that gives what was asked for, or says how it ended. A promise to look or to do it is not one. 0 if no line does, and for a turn that asks for nothing.
 - again: the number of a later line of the Owner that asks for the same thing once more, before the answer came. Thanking, agreeing and adding to it are not asking again. 0 if there is none.

@@ -14,6 +14,7 @@ import {
   type RoutineRunStatus,
   type RoutineTandems,
 } from "./routine-runs.ts";
+import { noteWork } from "./requests.ts";
 
 export type ReminderTransaction = <T>(operation: () => T) => T;
 
@@ -691,6 +692,7 @@ export class ReminderStore {
           clientRequestId,
           now,
         );
+      noteWork(this.#database, { kind: "reminder", id });
       return { reminder: reminderDefinition(this.#routine(id)!), created: true };
     });
   }
@@ -1009,6 +1011,7 @@ export class ReminderStore {
          VALUES (?, 'once', ?, ?, ?, ?, ?, ?)`,
       )
       .run(reminderId, title, timezone, runAt, runAt, requestId, now);
+    noteWork(this.#database, { kind: "reminder", id: reminderId });
     return { status: "created", reminderId };
   }
 

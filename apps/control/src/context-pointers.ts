@@ -65,6 +65,8 @@ export const CONTEXT_POINTER_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 export const CONTEXT_POINTER_MAX_TITLE_CHARS = 120;
 /** A call summary is stored whole, with the advice at its end. */
 export const CONTEXT_POINTER_MAX_SUMMARY_CHARS = CALL_EPISODE_MAX_SUMMARY_CHARS;
+/** What her instructions show of it. The rest is cut. */
+export const CONTEXT_POINTER_SHOWN_SUMMARY_CHARS = 180;
 export const CONTEXT_POINTER_MAX_OPEN_LOOPS = 6;
 export const CONTEXT_POINTER_MAX_OPEN_LOOP_CHARS = 160;
 export const CONTEXT_POINTER_MAX_TOPICS = 8;
@@ -1438,9 +1440,9 @@ function formatHotPointerLine(
   const summary = untrusted
     ? scrubPointerText(pointer.summary, {
         extraSecrets: options.extraSecrets,
-        maxChars: 180,
+        maxChars: CONTEXT_POINTER_SHOWN_SUMMARY_CHARS,
       })
-    : cleanOwnerLine(pointer.summary, 180, options.extraSecrets);
+    : cleanOwnerLine(pointer.summary, CONTEXT_POINTER_SHOWN_SUMMARY_CHARS, options.extraSecrets);
   const loops = pointer.openLoops
     .slice(0, 3)
     .map((loop) =>

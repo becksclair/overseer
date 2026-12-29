@@ -57,6 +57,8 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "gmail_label_count",
   "obsidian_read_note",
   "peek_context",
+  // What the owner shares right now. The request itself says so.
+  "look_at_phone_screen",
   // A password store is no place to look things up.
   "op_list_items",
   "op_resolve_secret",

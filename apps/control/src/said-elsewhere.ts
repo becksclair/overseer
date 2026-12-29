@@ -271,7 +271,7 @@ export const CANCELLED_BY_OWNER = (event: string) => `EXISTS (SELECT 1 FROM oper
   WHERE session_id = ${event}.session_id AND task_id = ${EVENT_TASK(event)} AND kind = 'abort')`;
 
 /** How a request ended, or that it has not. */
-function requestState(database: Database, sessionId: string, taskId: string) {
+export function requestState(database: Database, sessionId: string, taskId: string) {
   const ended = database
     .query<{ type: string }, [string, string]>(`
       SELECT CASE WHEN ${STOPPED("session_events")} THEN 'stopped' ELSE event_type END AS type

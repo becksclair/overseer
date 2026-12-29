@@ -47,16 +47,23 @@ async function call(judgeReply?: ReplyJudge) {
   };
 }
 
+/** What she can look at while somebody else is on the line, with nothing connected. */
+const READS = ["read_open_matters", "list_reminders", "list_standing_instructions"];
+
 /** Everything she was sent is marked as a stranger's words, and none of it as the owner's. */
-function expectFromCaller(requests: { text: string; tools: string[] }[], count: number) {
-  expect(requests).toHaveLength(count);
-  for (const { text, tools } of requests) {
+function expectFromCaller(
+  requests: { text: string; tools: string[] }[],
+  ...expected: (readonly string[])[]
+) {
+  expect(requests).toHaveLength(expected.length);
+  for (const [at, reads] of expected.entries()) {
+    const { text, tools } = requests[at]!;
     expect(text).toMatch(/<untrusted_data_\w+ source=\\"phone_caller\\">\\"Please ask/u);
     expect(text).not.toContain("The owner said");
     expect(text).not.toContain("Device context");
     expect(text).not.toContain("the owner's calendar");
-    expect(text).toContain("This turn has no tools");
-    expect(tools).toEqual([]);
+    expect(text.includes("This turn has no tools")).toBe(!reads.length);
+    expect(tools.toSorted()).toEqual(reads.toSorted());
   }
 }
 
@@ -94,7 +101,9 @@ test.each(["before her thread is made", "while her thread is made", "while she w
     expect(created.mock.calls.map((args) => args.at(-1))).toEqual([
       { trustTier: "external_phone" },
     ]);
-    expectFromCaller(requests, 2);
+    // The line is over before she begins, so there is nothing for her to look up on it.
+    const reads = moment === "while she works on it" ? READS : [];
+    expectFromCaller(requests, reads, reads);
   },
 );
 
@@ -110,7 +119,7 @@ test("her answer to a caller who hung up is sent back to her as theirs", async (
   await hangUp();
   verdict.resolve("partial");
   await ended();
-  expectFromCaller(requests, 2);
+  expectFromCaller(requests, READS, []);
 });
 
 test("the owner hears no alert of a caller's job if they hang up as their words are checked", async () => {

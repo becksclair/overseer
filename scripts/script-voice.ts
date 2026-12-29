@@ -10,15 +10,16 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { VoiceLocale } from "../packages/protocol/src/index.ts";
+import type { CallLanguage } from "../packages/protocol/src/index.ts";
 import { projectEnv } from "./project-env.ts";
 
 type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 
-const ACCENT: Record<VoiceLocale, string> = {
+const ACCENT: Record<CallLanguage, string> = {
   en: "A natural, relaxed voice on a phone call with someone she knows.",
   "es-ES":
     "Castellano de España, con acento de Madrid. Tono natural y relajado, de charla por teléfono.",
+  "it-IT": "Italiano madrelingua, tono naturale e rilassato, da chiacchierata al telefono.",
 };
 
 /** 24 kHz mono PCM16, and what OpenAI's audio tokens come to for a minute of it. */
@@ -36,7 +37,7 @@ export async function readAloud(
     fetch: request = fetch as Fetch,
     onPaid,
   }: {
-    locale: VoiceLocale;
+    locale: CallLanguage;
     apiKey: string;
     env?: NodeJS.ProcessEnv;
     cache?: string;

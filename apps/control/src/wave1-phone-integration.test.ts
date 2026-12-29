@@ -53,7 +53,7 @@ import {
   createFixturePhoneCalendarBinding,
   type PhoneToolsFixture,
 } from "./phone-selftest-fixture.ts";
-import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
+import { createPublicWebVerifyBinding, type WebAddresses } from "./public-web-verify.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
 import { bundledPortablePluginRoots } from "./portable-plugins.ts";
 import {
@@ -364,40 +364,42 @@ async function createWave1Fixture(options: Wave1FixtureOptions = {}) {
 
   const publicWebSearches: string[] = [];
   const publicWebFetches: string[] = [];
-  const publicWebVerify = createPublicWebVerifyBinding({
-    ownerPhoneNumbers: [OWNER_NUMBER],
-    dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
-    searchBackend: async (query, maxResults) => {
-      publicWebSearches.push(query);
-      const lower = query.toLowerCase();
-      const results = (phoneToolsFixture.publicWeb?.searchResults ?? [])
-        .filter((item) => !item.queryIncludes || lower.includes(item.queryIncludes.toLowerCase()))
-        .slice(0, maxResults)
-        .map(({ title, url, snippet }) => ({ title, url, snippet }));
-      return { backend: "wave1-fixture", results };
-    },
-    fetch: (async (input: string | URL | Request) => {
-      const url =
-        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      publicWebFetches.push(url);
-      const page = phoneToolsFixture.publicWeb?.pages[url];
-      if (!page) {
-        return new Response("Not found", {
-          status: 404,
-          headers: { "content-type": "text/plain" },
+  const publicWebVerify = (_sessionId: string, addresses: WebAddresses) =>
+    createPublicWebVerifyBinding({
+      addresses,
+      ownerPhoneNumbers: [OWNER_NUMBER],
+      dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      searchBackend: async (query, maxResults) => {
+        publicWebSearches.push(query);
+        const lower = query.toLowerCase();
+        const results = (phoneToolsFixture.publicWeb?.searchResults ?? [])
+          .filter((item) => !item.queryIncludes || lower.includes(item.queryIncludes.toLowerCase()))
+          .slice(0, maxResults)
+          .map(({ title, url, snippet }) => ({ title, url, snippet }));
+        return { backend: "wave1-fixture", results };
+      },
+      fetch: (async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        publicWebFetches.push(url);
+        const page = phoneToolsFixture.publicWeb?.pages[url];
+        if (!page) {
+          return new Response("Not found", {
+            status: 404,
+            headers: { "content-type": "text/plain" },
+          });
+        }
+        const contentType = page.contentType ?? "text/html";
+        const body =
+          contentType.includes("html") && page.title
+            ? `<html><head><title>${page.title}</title></head><body>${page.text}</body></html>`
+            : page.text;
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": contentType },
         });
-      }
-      const contentType = page.contentType ?? "text/html";
-      const body =
-        contentType.includes("html") && page.title
-          ? `<html><head><title>${page.title}</title></head><body>${page.text}</body></html>`
-          : page.text;
-      return new Response(body, {
-        status: 200,
-        headers: { "content-type": contentType },
-      });
-    }) as unknown as typeof globalThis.fetch,
-  });
+      }) as unknown as typeof globalThis.fetch,
+    });
 
   const ledger = new Ledger(options.ledgerPath ?? ":memory:");
   if (options.phoneLinePersona) setPhoneLinePersona(ledger, options.phoneLinePersona);
@@ -770,6 +772,11 @@ describe("Wave 1 phone end-to-end integration", () => {
           lookupPersonalContextToolName,
           "public_web_search",
           "public_web_fetch",
+          "read_open_matters",
+          "read_errand_lists",
+          "list_reminders",
+          "list_standing_instructions",
+          "portable_owner_read",
         ]);
         expect(toolNames(tools)).not.toContain("escalate_to_owner");
 
@@ -790,7 +797,6 @@ describe("Wave 1 phone end-to-end integration", () => {
           "list_plugins",
           "spawn_agent",
           "escalate_to_owner",
-          "portable_owner_read",
           "list_watch_rules",
         ]) {
           expect(toolNames(tools)).not.toContain(blocked);
@@ -1040,9 +1046,14 @@ describe("Wave 1 phone end-to-end integration", () => {
           paCalendarCreateEventToolName,
           appendNowFollowupToolName,
           lookupPersonalContextToolName,
+          "escalate_to_owner",
           "public_web_search",
           "public_web_fetch",
-          "escalate_to_owner",
+          "read_open_matters",
+          "read_errand_lists",
+          "list_reminders",
+          "list_standing_instructions",
+          "portable_owner_read",
         ]);
         expect(
           await tools.invoke("js", { code: "6 * 7" }, { toolCallId: "her-session" }),
@@ -1185,6 +1196,34 @@ describe("Wave 1 phone end-to-end integration", () => {
         }
       } finally {
         kate.socket.close();
+      }
+
+      // 4. Renata (it-IT), with the same tools and what she may do with them, in each direction.
+      setPhoneLinePersona(fixture.ledger, "renata-public");
+      for (const callDirection of ["inbound", "outbound"] as const) {
+        const renataSessionId = `wave1-renata-${callDirection}`;
+        const renata = await openPhoneSession(fixture, renataSessionId, {
+          sessionChannel: "phone_call",
+          callerNumber: "+390550000000",
+          callDirection,
+        });
+        try {
+          const { persona } = fixture.realtime.created.at(-1)!;
+          expect(persona.language).toBe("it-IT");
+          const { operator } = fixture.runtime.operatorPersonaSnapshot(renataSessionId).effective;
+          for (const rules of [persona.effectiveLiveInstructions, operator]) {
+            expect(rules).toContain("Cosa puoi consultare");
+            expect(rules).toContain("delega il salvataggio in PA Calendar");
+            expect(rules.includes("I codici usa e getta")).toBe(callDirection === "inbound");
+            expect(rules).not.toContain(PASSPHRASE);
+          }
+          const tools = inspectOperatorBinding(fixture, renataSessionId, renata);
+          expect(toolNames(tools!)).toEqual(
+            expect.arrayContaining(["phone_calendar_list", "public_web_search"]),
+          );
+        } finally {
+          renata.socket.close();
+        }
       }
     } finally {
       await fixture.close();

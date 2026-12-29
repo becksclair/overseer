@@ -51,6 +51,7 @@ async function everything() {
       voiceScenes: _scenes,
       brainSubagents: _workers,
       showFiles: _files,
+      lookAtPhoneScreen: _screen,
       ...options
     } = all.options(ledger);
     const at = new Date(0).toISOString();
@@ -78,6 +79,7 @@ async function everything() {
       // Goals and errands, which nobody carries out here.
       objectiveRunner: { offers: () => [] } as never,
       preCallResearch: (async () => undefined) as never,
+      visionLane: { model: "fixture", inspect: async () => ({}) } as never,
       findPlaces: async () => [{ ...HERE, name: "Blue Pharmacy", address: "19 Quay" }],
       resolveArea: async () => HERE,
       fetchLocalWeather: async () => ({
@@ -359,6 +361,7 @@ const ARGUMENTS: Record<string, Arguments> = {
   op_resolve_secret: { reference: "op://Vault/item/field" },
   search_pointers: { query: "Book" },
   peek_context: { pointerId: "none" },
+  look_at_phone_screen: { question: "Until when can they cancel?" },
 };
 
 const ASKS = "asks on a card";
@@ -433,6 +436,7 @@ const NOTHING_TO_FIND: Record<string, string> = {
   place_outbound_phone_errand: "unavailable",
   read_procedure: "refused: Find it with find_procedures first",
   peek_context: "refused: Context pointer not found or inaccessible in this session.",
+  look_at_phone_screen: "refused: The owner is not sharing their phone screen now.",
   add_to_other_work: "refused: Nothing was done. No such work is under way any more.",
   stop_other_work: "refused: Nothing was done. No such work is under way any more.",
   show_in_conversation: 'refused: "overseer-file:none" could not be handed over.',

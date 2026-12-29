@@ -14,6 +14,8 @@ export type OpenWorkState =
   | "held"
   /** Its result has not reached the voice model. */
   | "ended"
+  /** The voice model is still to be told that it was stopped. */
+  | "cancelled"
   /** The voice model is being given a result or a question of it. */
   | "arriving"
   /** The voice model has that, and as far as is known the owner has not heard it. */

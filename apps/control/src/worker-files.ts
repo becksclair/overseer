@@ -19,7 +19,7 @@ import {
 import { note } from "./diagnostic-note.ts";
 import { photoCopy, type PhotoCopy } from "./image-fit.ts";
 import { readPublicPdf } from "./public-web-pdf.ts";
-import type { UseOutcome } from "./worker-results.ts";
+import type { UseOutcome } from "./worker-uses.ts";
 
 export const FIND_FILES_TOOL_NAME = "find_files";
 export const READ_FILE_TOOL_NAME = "read_file";

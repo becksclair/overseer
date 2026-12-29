@@ -212,7 +212,7 @@ test.each(["revoked", "line"])(
   },
 );
 
-test("an incoming caller or a locked owner cannot reach a phone reading", async () => {
+test("a call with somebody else reads the phone, and a locked line does not", async () => {
   await using f = fixture();
   await f.put(location);
   await f.control.connect("private", "android");
@@ -228,8 +228,11 @@ test("an incoming caller or a locked owner cannot reach a phone reading", async 
       true,
       { trustTier: "external_phone", authState },
     )!;
-    expect(read.tools.map((tool) => tool.name)).not.toContain("read_phone_location");
-    expect(await read.invoke("read_phone_location", {}, call)).toMatchObject({ kind: "denied" });
+    const isOpen = authState === "external_public";
+    expect(read.tools.some((tool) => tool.name === "read_phone_location")).toBe(isOpen);
+    expect(await read.invoke("read_phone_location", {}, call)).toMatchObject({
+      kind: isOpen ? "untrusted" : "denied",
+    });
   }
 });
 
