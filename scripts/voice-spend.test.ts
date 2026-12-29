@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { join } from "node:path";
 import { askModel } from "./voice-rehearsal.ts";
 import { LimitReached, liveUsd, meterCalls, noteCall, spendByDay } from "./voice-spend.ts";
 
@@ -288,8 +288,6 @@ const modeOf = (database: Database) => {
   return database.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()!.journal_mode;
 };
 const spentIn = (path: string) => spendByDay({ path }).reduce((sum, { usd }) => sum + usd, 0);
-/** The same record as a run of its own opens it. */
-const anotherRunsWay = (path: string) => `${dirname(path)}/./${basename(path)}`;
 
 /** A record as older code made it, with one call for $0.50 in it. */
 function olderRecord() {
@@ -328,17 +326,33 @@ test("a run on older code and one on this one see what the other books in the sa
   older.close();
 });
 
-test("a record that somebody is in is not waited for, and the next run changes it", () => {
+test("a record that somebody is in is not waited for, and the next booking changes it", () => {
   const { path, older } = olderRecord();
   older.run("BEGIN IMMEDIATE");
   expect(spentIn(path)).toBe(0.5);
   expect(modeOf(older)).toBe("delete");
   older.run("COMMIT");
-  // The run that could not change it books all the same.
   noteCall(call(0.2), { path, now });
-  expect(modeOf(older)).toBe("delete");
-  expect(spentIn(anotherRunsWay(path))).toBeCloseTo(0.7, 8);
   expect(modeOf(older)).toBe("wal");
+  expect(spentIn(path)).toBeCloseTo(0.7, 8);
+  older.close();
+});
+
+test("a run that found somebody in the record stops waiting for the disk once another changes it", () => {
+  const { path, older } = olderRecord();
+  const pragmas = spyOn(Database.prototype, "run");
+  const isFast = () => pragmas.mock.calls.some(([sql]) => sql === "PRAGMA synchronous = NORMAL");
+  try {
+    older.run("BEGIN IMMEDIATE");
+    expect(spentIn(path)).toBe(0.5);
+    older.run("COMMIT");
+    expect(isFast()).toBe(false);
+    older.run("PRAGMA journal_mode = WAL");
+    noteCall(call(0.2), { path, now });
+    expect(isFast()).toBe(true);
+  } finally {
+    pragmas.mockRestore();
+  }
   older.close();
 });
 

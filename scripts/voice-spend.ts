@@ -54,10 +54,16 @@ const PATIENCE_MS = 60_000;
 
 // One connection to each record, kept: what is looked at and booked in one go is all on it.
 const records = new Map<string, Database>();
+/** Those that wait for no disk. */
+const fast = new WeakSet<Database>();
 
 function openRecord(path: string) {
   const open = records.get(path);
-  if (open) return open;
+  if (open) {
+    // Another run was in it as it was opened, and is out of it by now or has changed it itself.
+    if (!fast.has(open) && !open.inTransaction) stopWaitingForTheDisk(open);
+    return open;
+  }
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const database = new Database(path);
   // The first statement can already meet another run that is writing.
@@ -101,18 +107,20 @@ function stopWaitingForTheDisk(database: Database) {
     database.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode ===
     "wal";
   if (!isLogged()) {
-    // It changes only while nobody else is in the file. Otherwise the next run changes it.
+    // It changes only while nobody else is in the file. Otherwise the next booking changes it.
     database.run("PRAGMA busy_timeout = 0");
     try {
       database.run("PRAGMA journal_mode = WAL");
     } catch (error) {
-      if ((error as { code?: string }).code !== "SQLITE_BUSY") throw error;
+      if (!(error as { code?: string }).code?.startsWith("SQLITE_BUSY")) throw error;
     } finally {
       database.run(`PRAGMA busy_timeout = ${PATIENCE_MS}`);
     }
   }
   // Without the log this could lose more than the last entries.
-  if (isLogged()) database.run("PRAGMA synchronous = NORMAL");
+  if (!isLogged()) return;
+  database.run("PRAGMA synchronous = NORMAL");
+  fast.add(database);
 }
 
 const dayOf = (at: Date) => at.toLocaleDateString("sv-SE");
