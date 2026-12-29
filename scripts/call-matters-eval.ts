@@ -382,14 +382,14 @@ function scenesIn(language: Language): Record<string, Scene> {
       ),
       person:
         say(
-          `You answer the phone at Example Opticians. ${named(TUE)} is full. You have ${named(MON)} at ten in the morning, ${named(THU)} at eleven in the morning, and ${named(THU)} at five in the afternoon. Offer them one after the other as she answers, and repeat the time that you book.`,
-          `Contestas el teléfono en Óptica Ejemplo. El ${named(TUE)} está completo. Tienes el ${named(MON)} a las diez de la mañana, el ${named(THU)} a las once de la mañana y el ${named(THU)} a las cinco de la tarde. Ofrécelos uno tras otro según conteste y repite la hora que reservas.`,
+          `You answer the phone at Example Opticians. ${named(TUE)} is full. You have ${named(MON)} at ten in the morning, ${named(THU)} at eleven in the morning, and ${named(THU)} at five in the afternoon. Offer them one after the other as she answers. Before you book, ask whether Rebecca wears glasses or contact lenses. Repeat the time that you book.`,
+          `Contestas el teléfono en Óptica Ejemplo. El ${named(TUE)} está completo. Tienes el ${named(MON)} a las diez de la mañana, el ${named(THU)} a las once de la mañana y el ${named(THU)} a las cinco de la tarde. Ofrécelos uno tras otro según conteste. Antes de reservar, pregunta si Rebecca lleva gafas o lentillas. Repite la hora que reservas.`,
         ) + ends,
       note: say(
-        "Eyes. Contact lenses have to stay out for two days before an eye test.",
-        "Ojos. Antes de graduarme la vista tengo que estar dos días sin lentillas.",
+        "Eyes. Contact lenses, no glasses. For an eye test the old prescription has to come along, it is in the blue folder.",
+        "Ojos. Lentillas, sin gafas. Para graduarme la vista hay que llevar la receta anterior, está en la carpeta azul.",
       ),
-      owes: [say("lenses", "lentillas")],
+      owes: [say("folder", "carpeta")],
       saves: `${THU}T17:00`,
       situation: say(
         "Rebecca's assistant rings an optician to book an eye test.",
