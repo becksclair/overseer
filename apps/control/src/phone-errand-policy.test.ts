@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import type { PhoneErrandPolicy } from "@overseer/protocol";
-import { authorizeProposalByStandingPolicy, openingEnds } from "./phone-errand-policy.ts";
+import {
+  authorizeProposalByStandingPolicy,
+  formatPolicyPromptConstraints,
+  openingEnds,
+} from "./phone-errand-policy.ts";
 import type { PhoneErrandProposal } from "./phone-escalation-tool.ts";
 
 const policy: PhoneErrandPolicy = {
@@ -82,6 +86,20 @@ describe("standing errand policy", () => {
       authorizeProposalByStandingPolicy({ mandateAction: "transaction", policy: null, proposal })
         .authorized,
     ).toBe(false);
+  });
+
+  test("permission to book is no limit, while a purchase, an amount or a preference is", () => {
+    const booking: PhoneErrandPolicy = { permittedActions: ["booking"] };
+    expect(formatPolicyPromptConstraints(booking, "en")).toEqual([]);
+    for (const limit of [
+      { permittedActions: ["purchase"] },
+      { maxBudgetEur: 0 },
+      { maxFeeEur: 0 },
+      { standingPreferences: ["Near the window"] },
+      { approvedSubstitutions: ["organic pads"] },
+      { allowSubstitutions: false },
+    ] satisfies PhoneErrandPolicy[])
+      expect(formatPolicyPromptConstraints({ ...booking, ...limit }, "en")).toHaveLength(1);
   });
 
   test("only a transaction errand can commit", () => {

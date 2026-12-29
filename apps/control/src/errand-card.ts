@@ -59,8 +59,12 @@ const moment = (iso: string, timeZone?: string) =>
 /** The limits and the replacements of a purchase or booking, as the check of an offer reads them. */
 function terms(policy: PhoneErrandPolicy, action?: PhoneErrandMandate["action"]) {
   const { permittedActions = [], approvedSubstitutions = [], standingPreferences } = policy;
+  const limited = hasPolicyLimits(policy);
   const decides =
-    action === "transaction" && permittedActions.length > 0 && !standingPreferences?.length;
+    limited &&
+    action === "transaction" &&
+    permittedActions.length > 0 &&
+    !standingPreferences?.length;
   const limit = (amount: number | undefined) =>
     amount !== undefined
       ? euros(amount)
@@ -74,9 +78,9 @@ function terms(policy: PhoneErrandPolicy, action?: PhoneErrandMandate["action"])
   return {
     "May agree to": decides
       ? `What the goal says, and ${accepted} within the limits below, without asking you again. Anything else comes back to you first.`
-      : hasPolicyLimits(policy)
+      : limited
         ? "What the goal says. Every price, fee and replacement comes back to you first."
-        : "What the goal says. An unexpected fee or a replacement comes back to you first.",
+        : "What the goal says. A deposit, a card guarantee, a cancellation charge, an unexpected fee or a replacement comes back to you first.",
     "Spend at most": limit(policy.maxBudgetEur),
     "Of that in fees": limit(policy.maxFeeEur),
     Replacements: replaces

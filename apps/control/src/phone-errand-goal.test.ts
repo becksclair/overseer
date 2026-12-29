@@ -279,6 +279,18 @@ test.each(["en", "es-ES", "it-IT"] as const)(
     expect(rules("information")).not.toContain("read_personal_reference");
   },
 );
+test.each([
+  ["no amount", undefined, undefined],
+  ["another currency", { currency: "USD", max: 60 }, 0],
+])(
+  "a goal's booking with %s is checked against the right limit",
+  async (_, spend, maxBudgetEur) => {
+    const { spend: _spend, ...terms } = grant;
+    const f = setup({ ...terms, ...(spend && { spend }) });
+    await f.dial();
+    expect(f.connect()!.policy?.maxBudgetEur).toBe(maxBudgetEur);
+  },
+);
 test("a role binds the chosen number, the venue offers another time and the call drops after agreement", async () => {
   const f = setup();
   expect(await f.dial()).toMatchObject({ data: { status: "dialing" } });
