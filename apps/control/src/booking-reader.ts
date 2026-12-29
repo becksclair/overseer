@@ -1,6 +1,5 @@
-import type { OperatorModelSelection } from "@overseer/operator-contract";
 import { z } from "zod";
-import { brainReply, replyJson, type OneShotBrain } from "./brain-reply.ts";
+import { type CallReader, readCall, replyJson } from "./brain-reply.ts";
 
 const readingSchema = z.discriminatedUnion("appointment", [
   z.object({ appointment: z.literal("none") }),
@@ -48,30 +47,9 @@ const SYSTEM_PROMPT = [
   "Give start and end as local time with its UTC offset on that day. If nobody said how long it lasts, choose a usual length and say in notes that it is an estimate. Leave out location or notes you do not have. Write title and notes in the language of the goal.",
 ].join("\n");
 
-/** Reads a finished call without tools, so nothing said on it can do more than describe a slot. */
-export function createBookingReader(
-  options:
-    | {
-        brain: OneShotBrain;
-        model: (phoneSessionId: string) => OperatorModelSelection;
-        timeoutMs?: number;
-      }
-    /** Answers a prompt without a Brain, for a lab. */
-    | { ask: (systemPrompt: string, prompt: string) => Promise<string | undefined> },
-): BookingReader {
+export function createBookingReader(reader: CallReader): BookingReader {
   return async (call, phoneSessionId) => {
-    const prompt = JSON.stringify(call);
-    const reply =
-      "ask" in options
-        ? await options.ask(SYSTEM_PROMPT, prompt)
-        : await brainReply({
-            brain: options.brain,
-            model: options.model(phoneSessionId),
-            childId: `booking-${crypto.randomUUID()}`,
-            systemPrompt: SYSTEM_PROMPT,
-            prompt,
-            signal: AbortSignal.timeout(options.timeoutMs ?? 60_000),
-          });
+    const reply = await readCall(reader, "booking", SYSTEM_PROMPT, call, phoneSessionId);
     return reply ? readingSchema.parse(replyJson(reply)) : undefined;
   };
 }

@@ -28,7 +28,7 @@ import {
 } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
-import type { FactReach, HeardState, StillUnheard } from "@overseer/provider-openai";
+import type { FactReach, HeardState, StandingRule, StillUnheard } from "@overseer/provider-openai";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 
@@ -420,7 +420,7 @@ export class FakeOpenAiRealtime {
   readonly watched: {
     key: string;
     brief: string;
-    standing?: { whenSending?: string };
+    standing?: StandingRule;
     toSay?: () => string | undefined;
     thisConnectionOnly?: boolean;
     isPassing?: boolean;

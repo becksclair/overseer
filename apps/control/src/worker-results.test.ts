@@ -130,9 +130,10 @@ function chatServer(ready?: Promise<void>) {
         : new Response(null, { status: 202 });
     },
   });
-  const stop = () => void server.stop(true);
-  cleanups.push(stop);
-  return { url: server.url.href, calls, stop };
+  cleanups.push(() => void server.stop(true));
+  // It keeps its port. The next server of any test on this machine could get a freed one and answer.
+  const goAway = () => server.reload({ fetch: () => new Response(null, { status: 503 }) });
+  return { url: server.url.href, calls, goAway };
 }
 
 /** One daemon's worth of workers. Pass `path` to open the same ledger again, as a restart does. */
@@ -567,7 +568,7 @@ describe("what a worker delivers", () => {
       );
 
       const { data } = await spawn(searchChats("search"), plugin);
-      server.stop();
+      server.goAway();
       await call("send_input", { target: data.agentId, message: searchChats("search") });
       const waited = await call("wait_agent", { targets: [data.agentId] });
       expect(JSON.stringify(waited)).toContain(
@@ -581,7 +582,7 @@ describe("what a worker delivers", () => {
       const server = chatServer();
       const { spawn, installChats } = session(looks);
       await installChats(server.url);
-      server.stop();
+      server.goAway();
       const code = 'return(await(api("whatsapp")))';
       const { data } = await spawn(`codemode ${JSON.stringify({ code })}`, {
         plugins: ["whatsapp-mcp"],

@@ -4,6 +4,7 @@ import {
   assistantMessageSequence,
   type EventEnvelope,
   joinSources,
+  PHONE_INBOX_SUMMARY_MAX,
   type PhoneErrandRecord,
   type PhoneInboxItem,
   type Sources,
@@ -207,6 +208,8 @@ type JobAlertsOptions = {
   leftForCall: (sessionId: string, note: string) => string;
   /** Says of something that she was still at that the work on it has ended. */
   nothingMoreComes: (sessionId: string) => string;
+  /** Follows what was saved while a card or a look of the job was open, once the work has ended. */
+  endedSince: (sessionId: string) => string;
   /**
    * What became of a rule or a reminder, for the judge and for the owner. Nothing if it is no longer
    * so, as when they removed it since or the reminder has come up.
@@ -504,7 +507,10 @@ export class JobAlerts {
             checkedAt,
             key,
           ]);
-        else drop();
+        else {
+          this.#noteWorkEnded(row);
+          drop();
+        }
         item?.();
       })();
 
@@ -1015,6 +1021,27 @@ export class JobAlerts {
   }
 
   /**
+   * What was saved while a card waited, or a look was still to come, can say so. Once the workers have
+   * ended, each such item says that too. No model reads any of it and nothing is taken out: what came
+   * of it is told by itself. This is saved together with that and before it, so it only finds what is
+   * older.
+   */
+  #noteWorkEnded({ session_id: sessionId, task_id: key, told_at: savedAt }: JobRow) {
+    if (!savedAt) return;
+    const note = this.options.endedSince(sessionId);
+    for (const item of this.#unread(sessionId)) {
+      const { dedupeKey, summary } = item;
+      const isOfJob = dedupeKey.startsWith(`job:${key}:`);
+      // The card has an item of its own, which goes with it.
+      if (!isOfJob || dedupeKey.startsWith(`job:${key}:card:`) || summary.endsWith(note)) continue;
+      const noted = `${summary}\n\n${note}`;
+      if (noted.length <= PHONE_INBOX_SUMMARY_MAX)
+        // It keeps its time, so that it does not stand above what came of it.
+        this.options.ledger.phoneErrands.upsertInboxItem({ ...item, summary: noted });
+    }
+  }
+
+  /**
    * What the job did to their standing rules and reminders and nothing shows them to know: not what
    * she said on a call, and not `read`, which they have from the job in any case.
    */
@@ -1191,6 +1218,8 @@ export class JobAlerts {
         : errand
           ? outcome
           : `${title}: ${outcome}`,
+      // An Italian call is told in the venue's own words, and its end can correct its start.
+      onlyWhole: errand?.brief?.targetLanguage === "it-IT",
       ...(sources && sources !== "kept-out" && { sources }),
       isUntold: () => {
         const current = store.unreadInboxItem(dedupeKey);

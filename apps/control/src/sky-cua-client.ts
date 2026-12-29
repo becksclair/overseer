@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import { lstat, open, unlink } from "node:fs/promises";
 import { createConnection } from "node:net";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { normalizeDesktopAppId } from "@overseer/protocol";
@@ -42,6 +42,22 @@ export function resolveSkyCuaSocketPath(
     }
   }
   return join(home, ".cache/sky-cua/service.sock");
+}
+
+/**
+ * The installed client and the home of the desktop it works on. A daemon that runs as a service can
+ * have a `HOME` of its own. `SKY_CUA_ROOT` then names the installation of the account.
+ */
+export function skyCuaClient(env: NodeJS.ProcessEnv = process.env, home = env.HOME ?? homedir()) {
+  const root = env.SKY_CUA_ROOT?.trim();
+  const named = root && join(root, "bin", "sky-cua-client");
+  const isNamed = !!named && existsSync(named);
+  const path = isNamed ? named : join(home, ".local/bin/sky-cua-client");
+  return {
+    path,
+    home: isNamed ? userInfo().homedir : home,
+    isInstalled: isNamed || existsSync(path),
+  };
 }
 
 /** Minimal sanitized environment for invoking `sky-cua-client` without leaking daemon credentials. */

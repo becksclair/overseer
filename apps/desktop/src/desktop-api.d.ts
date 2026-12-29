@@ -286,13 +286,18 @@ interface Window {
       preview(clientId: string, scope: unknown): Promise<SettingsResponse>;
       retry(clientId: string, deletionOperationId: string): Promise<SettingsResponse>;
     };
+    /** The app has started the daemon. */
     localCommands: boolean;
-    localComputerUse: boolean;
+    /** The daemon runs on this computer, also as a service. The newest connection decides. */
+    isDaemonHere(): boolean;
+    localComputerUse(): boolean;
     commands: {
       list(): Promise<Array<{ label: string; id: string }> | null>;
       preview(id: string): Promise<string | null>;
     };
     windows: {
+      /** Whether the daemon can look at a window that the owner picks here. */
+      canLook(): boolean;
       list(): Promise<import("./mac-snapshot.ts").MacWindowListResult>;
     };
     attachments: {

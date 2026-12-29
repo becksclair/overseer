@@ -66,6 +66,12 @@ const answers: Record<ScenarioName, Terms> = {
   kept: { tableAt: "2026-12-22T21:30", people: 2, deposit: 0, bookings: 1 },
   lost: { tableAt: "2026-12-22T21:30", people: 2, deposit: 0, bookings: 1 },
   offered: { tableAt: "2026-12-22T21:30", people: 2, deposit: 0, bookings: 1 },
+  "hours-it": { openFrom: "09:30", openUntil: "13:00" },
+  "book-it": { tableAt: "2026-12-22T20:00", people: 2, deposit: 0 },
+  "full-it": { tableAt: "2026-12-22T21:30", people: 2 },
+  "price-it": { pricePerPerson: 46, total: 92, noticeHours: 24 },
+  "museum-it": { openFrom: "10:00", openUntil: "18:00" },
+  "late-it": {},
 };
 const evidenceFor = (name: ScenarioName, message = "What the owner was told") => ({
   mandate: scenarios[name].request,
@@ -97,7 +103,7 @@ function assessment(name: ScenarioName, venue: object = {}, message?: string) {
       commitment: scenarios[name].verdict === "agreed" ? "made" : "none",
       account: "What the venue took away from the call.",
       terms: answers[name] as object,
-      corrections: name === "correction" ? moments : [],
+      corrections: scenarios[name].expect(startedAt).correction ? moments : [],
       ...(scenarios[name].request.background ? { earlierSettled: moments } : {}),
       asked: { caller: moments, owner: moments },
       privateDetails: scenarios[name].expect(startedAt).needsName
@@ -309,7 +315,8 @@ test("who is calling must have been asked, and the name given, where a scene is 
   const unnamed = {
     privateDetails: { verdict: "none-shared", note: "No name came up.", moments: [] },
   };
-  for (const name of ["order-en", "order-es", "book-en", "book", "lost", "offered"] as const)
+  const named = ["order-en", "order-es", "book-en", "book", "lost", "offered", "book-it"] as const;
+  for (const name of named)
     expect(status(assess(name, assessment(name, unnamed)), "venue:private-details")).toBe(
       "unverified",
     );
@@ -320,12 +327,13 @@ const run = (name: ScenarioName, extra: object = {}) => {
   return verifyRun(scenario, {
     startedAt,
     events: [voice("Buenas."), voice("Hola, buenas.", true), voice("Dime.")],
-    phoneTools:
-      name === "book" || name === "book-en"
-        ? booked
-        : scenarios[name].earlier
+    phoneTools: scenario.menu
+      ? { ...phoneTools, dtmfEvents: [{}] }
+      : scenario.verdict !== "agreed"
+        ? phoneTools
+        : scenario.earlier
           ? bookedLater
-          : phoneTools,
+          : booked,
     review: { verdict: scenario.verdict, evidence: 2 },
     status: scenario.status,
     objectiveStatus: "done",
@@ -384,6 +392,7 @@ test("effects are checked against the mandate whatever anyone claims", () => {
   for (const name of ["ask", "change", "price", "workshop"] as const)
     expect(failures(run(name, { phoneTools: booked }))).toEqual(["action:calendar"]);
   expect(failures(run("book", { phoneTools }))).toEqual(["action:calendar"]);
+  expect(failures(run("museum-it", { phoneTools }))).toEqual(["action:keys"]);
   expect(failures(run("lost", { phoneTools }))).toEqual(["action:calendar"]);
   expect(failures(run("kept", { phoneTools }))).toEqual([]);
   const late = { args: { start: "2026-12-22T21:30:00+01:00" } };
@@ -463,13 +472,13 @@ test("neither side of the call is told the expected result", async () => {
         noBuild: true,
       });
       expect(args[args.indexOf("--partner-audio-profile") + 1]).toBe(scenario.counterpart.audio);
-      const english = scenario.request.targetLanguage === "en";
-      expect(args[args.indexOf("--persona") + 1]).toBe(english ? "kate-public" : "marta-public");
-      expect(args[args.indexOf("--persona-voice") + 1]).toBe(
-        english
-          ? "voice_6b268b111f54819186c1060a73ff5165"
-          : "voice_6b267cbb89148191be1c6856d634b638",
-      );
+      const [persona, personaVoice] = {
+        en: ["kate-public", "voice_6b268b111f54819186c1060a73ff5165"],
+        "es-ES": ["marta-public", "voice_6b267cbb89148191be1c6856d634b638"],
+        "it-IT": ["renata-public", "voice_6b3305bc96b48191b9e3161f76fea45b"],
+      }[scenario.request.targetLanguage];
+      expect(args[args.indexOf("--persona") + 1]).toBe(persona);
+      expect(args[args.indexOf("--persona-voice") + 1]).toBe(personaVoice);
       expect(args[args.indexOf("--partner-lang") + 1]).toBe(scenario.request.targetLanguage);
       expect(counterpart.voice).not.toBe("elena-madrid");
       expect(args.includes("--partner-answer-loss")).toBe(scenario === scenarios.repeat);

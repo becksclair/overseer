@@ -21,6 +21,7 @@ import {
   captureSkyCuaWindow,
   exchange,
   resolveSkyCuaSocketPath,
+  skyCuaClient,
   skyCuaClientEnv,
   type SkyCuaWindowTarget,
 } from "./sky-cua-client.ts";
@@ -42,13 +43,13 @@ const eligible = z
 /** Recheck the picker policy at the capture boundary. Window metadata stays on the Mac. */
 export function macWindowObservation(
   env: NodeJS.ProcessEnv,
-  home = homedir(),
+  ownHome = homedir(),
   helper = join(dirname(process.execPath), "../MacOS/overseer-snapshot"),
   capture = captureSkyCuaWindow,
 ): CaptureWindow | undefined {
-  const client = join(home, ".local/bin/sky-cua-client");
+  const { path: client, home, isInstalled } = skyCuaClient(env, ownHome);
   const socket = join(home, ".cache/sky-cua/service.sock");
-  if (!existsSync(client) || !existsSync(helper)) return;
+  if (!isInstalled || !existsSync(helper)) return;
   const args = ["list-windows", "--exclude-pid", String(process.ppid)];
   for (const [option, value] of [
     ["--denied-bundles", env.OVERSEER_SNAPSHOT_DENIED_BUNDLES],
@@ -327,7 +328,7 @@ function verifyLinuxBrowserUrl(
 /** Recheck the picker policy at the Linux capture boundary through the local sky-cua service. */
 export function linuxWindowObservation(
   env: NodeJS.ProcessEnv,
-  home = env.HOME ?? homedir(),
+  ownHome = env.HOME ?? homedir(),
   capture: (
     socketPath: string,
     target: SkyCuaWindowTarget,
@@ -340,8 +341,8 @@ export function linuxWindowObservation(
     isCurrent: () => boolean,
   ) => Promise<unknown>,
 ): CaptureWindow | undefined {
-  const client = join(home, ".local/bin/sky-cua-client");
-  if (!existsSync(client)) return;
+  const { path: client, home, isInstalled } = skyCuaClient(env, ownHome);
+  if (!isInstalled) return;
   const expectedSocket = resolveSkyCuaSocketPath(env, home, "linux");
   const environment = skyCuaClientEnv(home, env, "linux");
   const extraDeniedBundles = new Set(parsePolicyCsv(env.OVERSEER_SNAPSHOT_DENIED_BUNDLES));

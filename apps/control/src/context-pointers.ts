@@ -65,6 +65,8 @@ export const CONTEXT_POINTER_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 export const CONTEXT_POINTER_MAX_TITLE_CHARS = 120;
 /** A call summary is stored whole, with the advice at its end. */
 export const CONTEXT_POINTER_MAX_SUMMARY_CHARS = CALL_EPISODE_MAX_SUMMARY_CHARS;
+/** What her instructions show of it. The rest is cut. */
+export const CONTEXT_POINTER_SHOWN_SUMMARY_CHARS = 180;
 export const CONTEXT_POINTER_MAX_OPEN_LOOPS = 6;
 export const CONTEXT_POINTER_MAX_OPEN_LOOP_CHARS = 160;
 export const CONTEXT_POINTER_MAX_TOPICS = 8;
@@ -103,6 +105,12 @@ const TOKEN_SECRET_RE =
 
 const FENCE_TAG_RE =
   /<\/?(?:untrusted_data_[0-9a-f]{8,64}|untrusted_pointer_[0-9a-f]{8,64})[^>]*>/gi;
+
+/** Leaves out keys and tokens, and nothing else. The layout stays. */
+export const withoutTokens = (text: string) =>
+  text
+    .replaceAll(REDACTED_PASSPHRASE_MARKER, REDACTED_PLACEHOLDER)
+    .replaceAll(TOKEN_SECRET_RE, REDACTED_PLACEHOLDER);
 
 /** The owner's own words, or a text about them, for a judge. */
 export const withoutCredentials = (text: string) =>
@@ -903,10 +911,7 @@ export function scrubOwnerPointerText(
     preserveNewlines?: boolean;
   } = {},
 ): string {
-  let text = value;
-  text = text.replaceAll(REDACTED_PASSPHRASE_MARKER, REDACTED_PLACEHOLDER);
-  text = scrubExtraSecretsOnly(text, options.extraSecrets);
-  text = text.replaceAll(TOKEN_SECRET_RE, REDACTED_PLACEHOLDER);
+  let text = withoutTokens(scrubExtraSecretsOnly(value, options.extraSecrets));
   text = text.replaceAll(FENCE_TAG_RE, " ");
   text = text.replaceAll(/>{3,}/gu, ">").replaceAll(/<{3,}/gu, "<");
   if (options.preserveNewlines) {
@@ -1438,9 +1443,9 @@ function formatHotPointerLine(
   const summary = untrusted
     ? scrubPointerText(pointer.summary, {
         extraSecrets: options.extraSecrets,
-        maxChars: 180,
+        maxChars: CONTEXT_POINTER_SHOWN_SUMMARY_CHARS,
       })
-    : cleanOwnerLine(pointer.summary, 180, options.extraSecrets);
+    : cleanOwnerLine(pointer.summary, CONTEXT_POINTER_SHOWN_SUMMARY_CHARS, options.extraSecrets);
   const loops = pointer.openLoops
     .slice(0, 3)
     .map((loop) =>

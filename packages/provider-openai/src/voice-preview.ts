@@ -1,4 +1,8 @@
-import { defineLocaleCatalog, formatOpenAiLiveVoice, type VoiceLocale } from "@overseer/protocol";
+import {
+  formatOpenAiLiveVoice,
+  type CallLanguage,
+  type CallLanguageCatalog,
+} from "@overseer/protocol";
 import { OPENAI_LIVE_MODEL } from "./live-http.ts";
 import {
   isOutOfCredits,
@@ -29,7 +33,7 @@ const TAIL_BYTES = 300 * BYTES_PER_MS;
 
 export const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
-const SAMPLES = defineLocaleCatalog({
+const SAMPLES: CallLanguageCatalog<{ language: string; line: string }> = {
   en: {
     language: "English",
     line: "The coffee’s ready, the sun’s out, and we’ve got the whole day to ourselves.",
@@ -38,19 +42,23 @@ const SAMPLES = defineLocaleCatalog({
     language: "Spanish from Spain",
     line: "El café está listo, hace sol y tenemos todo el día para nosotras.",
   },
-});
+  "it-IT": {
+    language: "Italian",
+    line: "Il caffè è pronto, c'è il sole e abbiamo tutta la giornata per noi.",
+  },
+};
 
 export type OpenAiVoicePreviewInput = {
   apiKey: string;
   /** A built-in voice name or a custom `voice_...` id, already checked against the catalog. */
   voice: string;
-  language: VoiceLocale;
+  language: CallLanguage;
   signal?: AbortSignal;
 };
 
 type PreviewTransport = { url?: string; timeoutMs?: number; closeGraceMs?: number };
 
-function sessionConfig(voice: string, { language, line }: (typeof SAMPLES)[VoiceLocale]) {
+function sessionConfig(voice: string, { language, line }: (typeof SAMPLES)[CallLanguage]) {
   return {
     model: OPENAI_LIVE_MODEL,
     instructions: `Give a single short voice sample in ${language}. Sound warm, playful and relaxed, like talking to a close friend. Speak exactly the requested line once. No other words. Then stay silent.`,
