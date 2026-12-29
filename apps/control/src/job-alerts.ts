@@ -256,6 +256,16 @@ type JobAlertsOptions = {
   ) => ReadonlyArray<{ id: string; text: string }>;
   /** What her answer cannot have told, for her to write to the owner. Without it they get it raw. */
   tell?: (work: EndedWork) => void;
+  /**
+   * The call of another session on which the owner answered what this job had asked them. It tells
+   * them what came of it, and its end brings the job back here.
+   */
+  answeringCall?: (taskId: string) =>
+    | {
+        isUp: boolean;
+        readHeard: (at: string, news: { request: string; result: string }) => Promise<Heard>;
+      }
+    | undefined;
   /** Whether the owner is on a call that cannot be told of this. They are not written to then. */
   isOutOfReach?: (work: EndedWork) => boolean;
   /** Where an inbox item has its outcome from. Left out if no model may read it. */
@@ -707,6 +717,16 @@ export class JobAlerts {
 
     const isFound = ({ of }: Part) => of !== undefined && isHeardOnCall(of);
     const fresh = parts.filter((part) => !isFound(part));
+    const elsewhere = fresh.length && !later.length ? this.options.answeringCall?.(key) : undefined;
+    if (elsewhere?.isUp) return;
+    if (elsewhere && !savedParts.length && isTaskReadable()) {
+      const { standing } = await elsewhere.readHeard(terminal.createdAt, {
+        request: this.#request(row),
+        result: joined(fresh.map(({ text }) => text)),
+      });
+      if (isOutdated()) return this.#check(key);
+      if (standing === "heard") return settle();
+    }
     // The chat shows her answer, and not what became of a rule or a reminder.
     const isSettled =
       !fresh.length ||

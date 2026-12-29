@@ -2,7 +2,6 @@
 import { describe, expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import type { AnswerMatcher, FunctionCall } from "@overseer/provider-openai";
-import { askOwnerTool } from "./ask-owner.ts";
 import { enrollPhone, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
@@ -11,28 +10,12 @@ import type { Ledger } from "./ledger.ts";
 import { passphrase, setup } from "./owner-line-fixture.ts";
 import { FakePhoneRealtime } from "./phone-runtime-fixture.ts";
 import { changeRequestTool, stopRequestTool } from "./request-tools.ts";
-import { type Call, openRequestsIn, type Step } from "./typed-work-fixture.ts";
+import { asks, openRequestsIn, passesOnTo, type Step } from "./typed-work-fixture.ts";
 import { voiceNoteTag } from "./voice-note.ts";
 
 useBrainDaemon();
 
 const COLOUR = "Which colour is it to be?";
-const asks = (question: string): Call => [askOwnerTool.name, { question }];
-/** Passes the message on to the work that asks this, as listed in the prompt. */
-const passesOnTo =
-  (question: string) =>
-  (text: string): Call => {
-    const listed = JSON.parse(text) as { content: string | null | { text?: string }[] }[];
-    const words = listed
-      .flatMap(({ content }) =>
-        Array.isArray(content) ? content.map((part) => part.text ?? "") : [content ?? ""],
-      )
-      .join("\n");
-    const { request_id, question_id } = openRequestsIn(words).findLast(
-      (one) => one.question === question,
-    )!;
-    return [changeRequestTool.name, { request_id, question_id }];
-  };
 const never: AnswerMatcher = async () => ({ answered: [] });
 
 async function onCall(options: Parameters<typeof session>[0] = {}) {

@@ -1142,6 +1142,10 @@ export type ControlServiceOptions = {
   draftTransport?: DraftTransport;
   /** The requests that left the operator with a question to the owner, which is still open. */
   tasksAwaitingAnswer?: (sessionId: string) => string[];
+  /** Whether work of the owner's phone line waits for the answer to this question. */
+  isAskedOnLine?: (sessionId: string, questionId: string) => boolean;
+  /** Whether this is such work, also once it has its answer. */
+  hasAskedOnLine?: (sessionId: string, taskId: string) => boolean;
   /** What the operator works on for a session, at most one request in each lane. */
   activeToolDispatches?: (
     sessionId: string,
@@ -2717,7 +2721,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     options.conversation &&
     new OwnerCards({
       ledger,
-      onOwnerLine: (id, cardId) => !!ownerOnLine(id, cardId),
+      onOwnerLine: (id, cardId) =>
+        !!ownerOnLine(id, cardId) || options.isAskedOnLine?.(id, cardId) === true,
       conversation: options.conversation,
       read: openCards,
       isConnected: (sessionId) => !!targetFor(ledger.actionSession(sessionId), false)?.socket,
@@ -2739,7 +2744,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     options.onCardsChanged?.(sessionId);
   }
   const showsTask = (sessionId: string, taskId: string) =>
-    options.conversation?.showsTask(NO_DEVICE, sessionId, taskId);
+    options.conversation?.showsTask(NO_DEVICE, sessionId, taskId) ??
+    (options.hasAskedOnLine?.(sessionId, taskId) || undefined);
   const shownCalls = (auth: AuthPrincipal, sessionId: string, calls: SessionCall[]) =>
     options.conversation?.shownCalls(readerOf(auth), sessionId, calls) ?? calls;
   const phonesToWake = () =>

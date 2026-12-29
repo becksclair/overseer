@@ -77,8 +77,8 @@ export class OwnerCards {
   readonly #open = new Map<string, readonly string[]>();
   /** The last card of a leg that has none open since. */
   readonly #last = new Map<string, string>();
-  /** A verified phone request shares its card and the decision, never the line's history. */
-  readonly #onLine = new Map<string, string>();
+  /** A verified phone request shares its cards and their decision, never the line's history. */
+  readonly #onLine = new Map<string, readonly string[]>();
   /** The leg of the device that a card was answered on. */
   readonly #answeredFrom = new Map<string, string>();
   /** Answers that are being carried out. */
@@ -89,7 +89,7 @@ export class OwnerCards {
     private readonly options: {
       ledger: Ledger;
       conversation: ConversationReader;
-      /** The line carrying the owner's call has no leg. It lends only its current card. */
+      /** The line carrying the owner's call has no leg. It lends only its open cards. */
       onOwnerLine?: (sessionId: string, cardId: string) => boolean;
       /** The cards that wait in a leg now, whether or not its device is connected. */
       read: (sessionId: string) => readonly ConversationCard[];
@@ -126,7 +126,7 @@ export class OwnerCards {
       reader.sessionId !== sessionId &&
       this.#mayRead(reader) &&
       (this.#isLeg(reader, sessionId) ||
-        (cardId !== undefined && this.#onLine.get(sessionId) === cardId))
+        (cardId !== undefined && this.#isOnLine(sessionId, cardId)))
     );
   }
 
@@ -175,8 +175,8 @@ export class OwnerCards {
   #reread(sessionId: string) {
     const before = this.#open.get(sessionId) ?? [];
     const now = this.options.read(sessionId).map(({ cardId }) => cardId);
-    const shared = now.find((id) => this.options.onOwnerLine?.(sessionId, id));
-    if (shared) this.#onLine.set(sessionId, shared);
+    const shared = now.filter((id) => this.options.onOwnerLine?.(sessionId, id));
+    if (shared.length) this.#onLine.set(sessionId, shared);
     else if (now.length) this.#onLine.delete(sessionId);
     if (now.length) this.#open.set(sessionId, now);
     else this.#open.delete(sessionId);
@@ -197,8 +197,7 @@ export class OwnerCards {
       withheld: seen.flatMap(({ state, card }) => (state === "withheld" ? card : [])),
       decided: [...this.#last]
         .filter(
-          ([sessionId, id]) =>
-            this.#isLeg(listener, sessionId) || this.#onLine.get(sessionId) === id,
+          ([sessionId, id]) => this.#isLeg(listener, sessionId) || this.#isOnLine(sessionId, id),
         )
         .flatMap(([sessionId, cardId]) => this.decision(sessionId, cardId) ?? []),
     };
@@ -237,6 +236,9 @@ export class OwnerCards {
     const { id } = ledger.conversation;
     return id !== undefined && readableConversation(ledger.database, reader.sessionId) === id;
   }
+
+  #isOnLine = (sessionId: string, cardId: string) =>
+    this.#onLine.get(sessionId)?.includes(cardId) === true;
 
   #isLeg = (reader: CardListener, sessionId: string) =>
     sessionId === reader.sessionId ||

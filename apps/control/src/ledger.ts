@@ -5945,6 +5945,18 @@ export class Ledger {
     };
   }
 
+  /** Whether this work has ever asked the owner something by itself, whatever became of it. */
+  hasAskedOwner({ sessionId, taskId }: Pick<TaskDispatch, "sessionId" | "taskId">): boolean {
+    return this.database
+      .query<{ id: string }, [string, string]>(
+        `SELECT envelope_json ->> '$.payload.questionId' AS id
+         FROM session_events INDEXED BY session_events_type
+         WHERE session_id = ? AND event_type = 'TaskQuestion' AND envelope_json ->> '$.taskId' = ?`,
+      )
+      .all(sessionId, taskId)
+      .some(({ id }) => isParkedQuestionId(id));
+  }
+
   /** What work once asked the owner by itself, by the ID of the question, whatever became of it. */
   questionAsked(questionId: string) {
     const row = this.database

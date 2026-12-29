@@ -1954,6 +1954,9 @@ const stateOf = ({ state }: RequestEntry, { kind }: Work): OpenWork["state"] =>
 const tasksFirst = (one: Work, other: Work) =>
   Number(other.kind === "task") - Number(one.kind === "task");
 
+/** What says whether a question of some work may leave its session. */
+type AskedFor = Pick<TaskDispatch, "sessionId" | "taskId" | "commandId" | "ingestionPolicy">;
+
 /** What a request starts with. `background` reaches only the operator, never the task. */
 type DispatchStart = {
   background?: LabelledText;
@@ -2449,6 +2452,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * id stands for a read that was blocked before we even knew which request is oldest.
    */
   const queueRetries = new Map<string, { ms: number; timer?: ReturnType<typeof setTimeout> }>();
+  /** The work whose question the owner answered on a call of another session, by its task. */
+  const answeredOn = new Map<string, { sessionId: string; callSession: string }>();
   /** By command, what a request on a call that waits its turn starts with then. */
   const startsLater = new Map<string, () => DispatchStart | undefined>();
   /** By command, the question of a request that waits for the owner's answer without the operator. */
@@ -5820,7 +5825,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // What was said here is told as the result that the call waits for.
     const mayKnow = isHere
       ? isTyped && isOwnersSession(sessionId)
-      : isOwnersPart(sessionId) && isOwnersPart(voiceSessionId) && (isTyped || wasSaid());
+      : isAnsweredOn(voiceSessionId, task.taskId) ||
+        (isOwnersPart(sessionId) && isOwnersPart(voiceSessionId) && (isTyped || wasSaid()));
     if (!mayKnow) return;
     const connection = openAiConnections.get(voiceSessionId);
     if (!takesNews(connection)) {
@@ -5845,6 +5851,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const isPrivate = isPrivateNow();
     const prompts = controlPrompts(sessionLocale(voiceSessionId));
     const askedOn = isHere ? undefined : conversationReader.devices([sessionId])[0];
+    // They gave the answer that it needed on this call, so they are told here what came of it.
+    const isToTell =
+      isOver &&
+      !isPrivate &&
+      isAnsweredOn(voiceSessionId, task.taskId) &&
+      (event.type !== "TaskCancelled" || event.payload.reason !== undefined);
     const endingBrief = () => {
       const outcome = normalizedTerminalOutput(ledger, event, prompts.leftToVoice);
       const leftToHer = [...(task.notesInChat ?? [])]
@@ -5856,23 +5868,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           : { ...outcome, request: task.instruction, leftToHer }),
         ...(!isHere && { askedOn: { ...askedOn, isSpoken: !isTyped } }),
         ...(isAwaitingWordOf(voiceSessionId, connection, task.taskId) && { wasApproved: true }),
+        ...(isToTell && { isToTell }),
         // Its note can still wait, as in Analysis Mode, and then this one waits with it.
         isCardOpen: service
           .cardsWaitingFor(sessionId, task.taskId)
           .some(({ approvalId }) => connection.cardsNoted.has(approvalId)),
       });
     };
+    const ending = isOver ? endingBrief() : undefined;
     options.openAiRealtime?.noteWatch?.({
       voiceSessionId,
       providerSessionId: connection.providerSessionId,
       key: `${isTyped ? "typed" : "ended"}:${commandId}`,
-      brief: isOver
-        ? endingBrief()
-        : prompts.typedBrief({
-            isBehindCard: isBehindCard(task),
-            ...(!isPrivate && { request: task.instruction }),
-            ...(!isHere && { askedOn: { ...askedOn } }),
-          }),
+      brief:
+        ending ??
+        prompts.typedBrief({
+          isBehindCard: isBehindCard(task),
+          ...(!isPrivate && { request: task.instruction }),
+          ...(!isHere && { askedOn: { ...askedOn } }),
+        }),
+      ...(isToTell && {
+        toSay: () => (isPrivateNow() ? undefined : ending),
+        outcomeKnownAt: outcomeKnownAt(sessionId, task.taskId),
+      }),
       sources: isPrivate || !isOver ? [] : isHere ? sources : lentSources(sources),
       restsOn: isPrivate
         ? NOTHING
@@ -7635,6 +7653,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ownerSession();
       ownPosts.offer(sessionId ? { ...work, sessionId } : work);
     },
+    answeringCall(jobId) {
+      const answered = answeredOn.get(jobId);
+      if (!answered) return;
+      const { sessionId, callSession } = answered;
+      return {
+        isUp: isCallUp(callSession),
+        readHeard(at, news) {
+          answeredOn.delete(jobId);
+          return readHeardOn(callSession, at, news, {
+            knownAt: outcomeKnownAt(sessionId, jobId),
+          });
+        },
+      };
+    },
     isOutOfReach: (work) => !work.codingQuestion && isOwnerOnCall() && callsFor(work).length === 0,
     itemSources: ({ errandId, dedupeKey, sessionId }) => {
       if (errandId) return from("phone");
@@ -7940,6 +7972,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // The caller finishes closing first, so the call no longer counts as up.
     queueMicrotask(() => {
       readUpdatesGiven(sessionId);
+      for (const [jobId, answered] of answeredOn)
+        if (answered.callSession === sessionId) jobChanged(answered.sessionId, jobId);
       if (isSavingLine(sessionId))
         void allSaved(sessionId).then(() => jobChanged(sessionId), options.onError);
       else jobChanged(sessionId);
@@ -10722,6 +10756,31 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const canStopIn = (voiceSessionId: string, sessionId: string) =>
     isOwnersPart(voiceSessionId) && isOwnersPart(sessionId);
   /**
+   * Whether this is work of the owner's phone line that has asked them something. The line has no
+   * part in their conversation, so its question is all that the other sessions are given of it.
+   */
+  const hasAskedOnLine = (task: AskedFor) =>
+    isPhoneLineSession(ledger.database, task.sessionId) &&
+    taskTrustTier(task) === "owner" &&
+    task.ingestionPolicy === "eligible" &&
+    ledger.hasAskedOwner(task) &&
+    areNamed(recordedSources(ledger.database, task.sessionId, task.taskId));
+  /**
+   * Whether the owner, in this session or on the phone line of it, can be told there of what this
+   * work of another one asks them, and answer it.
+   */
+  const canAnswerFrom = (sessionId: string, task: AskedFor, fromOwnerLine: boolean) =>
+    (fromOwnerLine || isOwnersPart(sessionId)) &&
+    canPeekContext(sessionId, fromOwnerLine) &&
+    (hasAskedOnLine(task) ||
+      (isOwnersPart(task.sessionId) &&
+        ledger.conversation.isWithheld(task.sessionId) === false &&
+        ledger.hasAskedOwner(task)));
+  /** Whether the owner answered this work of another session on the call that is up in this one. */
+  const isAnsweredOn = (voiceSessionId: string, jobId: string) =>
+    answeredOn.get(jobId)?.callSession === voiceSessionId &&
+    (isOwnersPart(voiceSessionId) || !!unlockedLine(voiceSessionId));
+  /**
    * What the owner asked for on another device, at work or held, if this call can stop it. The phone
    * line leaves the conversation for good, so nothing that a caller asked for is among it.
    */
@@ -11492,6 +11551,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   ledger.taskDispatchForCommand(commandId)?.state === "active",
               )
               .map((task) => ({ taskId: task.taskId, dispatchId: task.commandId })),
+      isAskedOnLine: (sessionId, cardId) =>
+        parkedTasks(sessionId).some(
+          (task) => task.question?.requestId === cardId && hasAskedOnLine(task),
+        ),
+      hasAskedOnLine(sessionId, jobId) {
+        const request = ledger.delegationForTask(sessionId, jobId);
+        const task = request && ledger.taskDispatchForCommand(request.commandId);
+        return !!task && hasAskedOnLine(task);
+      },
       tasksAwaitingAnswer: (sessionId) =>
         closing ? [] : parkedTasks(sessionId).map((task) => task.taskId),
       ...(t3Watcher ? { t3Watcher } : {}),
@@ -15636,6 +15704,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       isHelperAwaitingApproval: (agentId) =>
         options.brainSubagents?.isAwaitingApproval(agentId) === true,
       canStopIn: fromOwnerLine ? (_, id) => isOwnersPart(id) : canStopIn,
+      canAnswer: (task) =>
+        canAnswerFrom(sessionId, task, fromOwnerLine || !!unlockedLine(sessionId)),
       fromOwnerLine,
       helpersJob: (agentId) => options.brainSubagents?.jobOf(agentId),
       exceptLane,
@@ -15727,10 +15797,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const { voiceSessionId, providerSessionId, providerCallId, isUnclear, askedThen = [] } = call;
     if (ledger.answersIn(spokenWordsId(voiceSessionId, call)).length) return;
     if (!options.matchAnswer || (isUnclear && !call.answers)) return [];
+    const line = unlockedLine(voiceSessionId) ?? lastLine(voiceSessionId, providerSessionId);
     const now = parkedTasks().filter(
-      ({ sessionId }) =>
-        sessionId === voiceSessionId ||
-        (canStopIn(voiceSessionId, sessionId) && mayTellIn(voiceSessionId, sessionId, false)),
+      (task) =>
+        task.sessionId === voiceSessionId ||
+        canAnswerFrom(voiceSessionId, task, line !== undefined),
     );
     const then = askedThen.filter(isParkedQuestionId).flatMap((id) => askerOf(id) ?? []);
     const asking = [...then, ...now];
@@ -15906,6 +15977,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     /** What the call waits for from here on. */
     goesOnAs: () => string | undefined,
   ) => {
+    if (openAiConnections.has(call.voiceSessionId))
+      for (const task of asked)
+        if (task.sessionId !== call.voiceSessionId)
+          answeredOn.set(task.taskId, {
+            sessionId: task.sessionId,
+            callSession: call.voiceSessionId,
+          });
     const { turns, promisedAt } = heardOn(call);
     /** Kept until the work goes on, which is then told what was said for it. */
     const hearWith = (question: ActiveTask["question"], { commandId }: ActiveTask) => {
@@ -15935,7 +16013,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     const late = asked.filter((task) => !reached.has(task.taskId));
     const answer = late
-      .filter(({ sessionId }) => mayTellIn(call.voiceSessionId, sessionId, false))
+      .filter(
+        (task) =>
+          task.sessionId === call.voiceSessionId ||
+          canAnswerFrom(call.voiceSessionId, task, !!unlockedLine(call.voiceSessionId)),
+      )
       .flatMap(({ question }) => ledger.standingAnswer(question!.requestId)?.answers ?? [])
       .flat();
     const status = isUnconfirmed
@@ -16066,7 +16148,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           what !== undefined &&
           named !== undefined &&
           at !== undefined &&
-          mayTellIn(sessionId, at, fromOwnerLine) &&
+          (mayTellIn(sessionId, at, fromOwnerLine) ||
+            isAskedOnLine(request, entry, fromOwnerLine)) &&
           !(named.kind === "task" && untitledTasks(database, at)(named.id));
         if (isShown) {
           const piece = requestPiece(at, named.id);
@@ -16118,6 +16201,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   /** Whether the thread is at this task itself. One that has asked the owner something has left it. */
   const isBefore = (task: ActiveTask, thread: ThreadOf) =>
     isOfThread(task, thread) && parked(task) === undefined;
+  /** Whether it is a request of the owner's phone line whose question can be answered from this one. */
+  const isAskedOnLine = (
+    { sessionId }: TaskDispatch,
+    entry: RequestEntry,
+    fromOwnerLine: boolean,
+  ): boolean =>
+    entry.goingOn.some(({ kind, id }) => {
+      const task = kind === "task" ? taskAt(id) : undefined;
+      return !!task && hasAskedOnLine(task) && canAnswerFrom(sessionId, task, fromOwnerLine);
+    });
   /**
    * Whether an owner request can change or stop this one: another request of this device, or one of
    * another device as a call there could.
@@ -16128,7 +16221,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return (
       entry.isVerified &&
       !entry.work.some((work) => isSameWork(work, workOfTask(request))) &&
-      (entry.sessionId === undefined || entry.sessionId === sessionId || mayReach(entry.sessionId))
+      (entry.sessionId === undefined ||
+        entry.sessionId === sessionId ||
+        mayReach(entry.sessionId) ||
+        isAskedOnLine(request, entry, fromOwnerLine))
     );
   }
 
@@ -16139,7 +16235,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     fromOwnerLine: boolean,
   ): { task: ActiveTask } | { worker: Work } | string {
     const { sessionId, lane } = request;
-    if (entry.sessionId !== undefined && !mayTellIn(sessionId, entry.sessionId, fromOwnerLine))
+    if (
+      entry.sessionId !== undefined &&
+      !mayTellIn(sessionId, entry.sessionId, fromOwnerLine) &&
+      !isAskedOnLine(request, entry, fromOwnerLine)
+    )
       return "It runs on a device that takes no part in this conversation now.";
     const work = entry.goingOn.find(({ kind }) => kind === "task");
     if (work) {
