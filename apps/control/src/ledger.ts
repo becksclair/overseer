@@ -1,4 +1,4 @@
-import { answeredId, isInWords } from "./ask-owner.ts";
+import { type AnswerMarks, answeredId, isInWords, type SaidWhen } from "./ask-owner.ts";
 import { createCodingStarts } from "./coding-starts.ts";
 import { pairPhone } from "./phone-pairing.ts";
 import { clockIn } from "./owner-clock.ts";
@@ -4698,7 +4698,7 @@ export class Ledger {
     desktop = false,
     needsOwner = false,
     snapshotDiagnosis?: string,
-    leavesRest = false,
+    answer?: AnswerMarks,
   ): void {
     const generation = this.database
       .query<{ history_generation: number }, []>(
@@ -4726,9 +4726,7 @@ export class Ledger {
           }
         : needsOwner
           ? { ...command, needsOwnerConnection: true }
-          : leavesRest
-            ? { ...command, leavesRest }
-            : command;
+          : { ...command, ...answer };
     this.database
       .query(`
         INSERT INTO command_receipts (
@@ -5138,7 +5136,7 @@ export class Ledger {
       lane = "work",
       copies,
       heard,
-      leavesRest = false,
+      answer,
     }: {
       queued?: boolean;
       /** The command whose transcript this one takes along. */
@@ -5155,8 +5153,8 @@ export class Ledger {
       copies?: readonly string[];
       /** Kept with the request itself, so that a restart loses neither without the other. */
       heard?: HeardOnCall;
-      /** For an answer: what else the owner asked for with it went to other work. */
-      leavesRest?: boolean;
+      /** For an answer in the owner's words. */
+      answer?: AnswerMarks;
     } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
@@ -5300,7 +5298,7 @@ export class Ledger {
         desktop,
         needsOwner,
         snapshotDiagnosis,
-        leavesRest,
+        answer,
       );
       if (command.type === "TaskSteer") {
         const taskId = command.taskId ?? command.commandId;
@@ -5951,12 +5949,7 @@ export class Ledger {
     const event = row && parseEventEnvelope(readEvent(this.database, row.envelope_json));
     if (event?.type !== "TaskQuestion") return;
     const { questions } = event.payload;
-    const answer = answerTo(this.database, event.sessionId, event.taskId!, questionId);
-    return {
-      task: this.taskDispatch(row!.command_id)!,
-      questions,
-      answer: answer && this.operatorAction(answer.command_id),
-    };
+    return { task: this.taskDispatch(row!.command_id)!, questions };
   }
 
   /** Whether what else the owner asked for with an answer went to other work. */
@@ -5990,12 +5983,56 @@ export class Ledger {
   }
 
   /** Notes that this came after the answer, so that the same words never count for anything again. */
-  recordLaterAnswer(input: CommandEnvelope, leavesRest: boolean): void {
+  recordLaterAnswer(input: CommandEnvelope, answer: AnswerMarks): void {
     const command = parseCommandEnvelope(input);
     const outcome: CommandOutcome = { status: "failed", eventRefs: [] };
     const now = new Date().toISOString();
     const hash = commandHash(command);
-    this.insertCommandReceipt(command, hash, outcome, now, false, false, undefined, leavesRest);
+    this.insertCommandReceipt(command, hash, outcome, now, false, false, undefined, answer);
+  }
+
+  /**
+   * What counts as the answer to a question of work now: what it was given first, or the last words
+   * that corrected it. Those that did not reach the work do not count.
+   */
+  standingAnswer(questionId: string) {
+    const row = this.database
+      .query<
+        { commandId: string; answers: string | null; saidWhen: string | null },
+        [string, string]
+      >(
+        `WITH given AS (
+           SELECT receipt.rowid AS place, receipt.*, envelope_json ->> '$.taskId' AS task_id,
+             substr(command_id, 1, length(command_id) - length(?2)) AS words
+           FROM command_receipts receipt
+           WHERE session_id = ?1 AND command_type = 'QuestionRespond'
+             AND envelope_json ->> '$.payload.questionId' = ?2
+         )
+         SELECT command_id AS commandId, envelope_json ->> '$.payload.answers' AS answers,
+           envelope_json ->> '$.saidWhen' AS saidWhen
+         FROM given
+         WHERE state = 'succeeded' OR EXISTS (
+           SELECT 1 FROM delegation_steers steer
+           WHERE steer.session_id = given.session_id AND steer.task_id = given.task_id
+             AND steer.provider_call_id = given.words || given.task_id AND steer.state <> 'failed'
+         ) OR EXISTS (
+           -- The same words were the answer to another question of this work.
+           SELECT 1 FROM command_receipts other
+           WHERE other.session_id = given.session_id AND other.state = 'succeeded'
+             AND other.command_type = 'QuestionRespond'
+             AND other.envelope_json ->> '$.taskId' = given.task_id
+             AND given.words <> '' AND substr(other.command_id, 1, length(given.words)) = given.words
+         )
+         ORDER BY place DESC LIMIT 1`,
+      )
+      .get(this.questionAsked(questionId)?.task.sessionId ?? "", questionId);
+    return (
+      row && {
+        commandId: row.commandId,
+        answers: JSON.parse(row.answers ?? "[]") as string[][],
+        saidWhen: row.saidWhen === null ? undefined : (JSON.parse(row.saidWhen) as SaidWhen),
+      }
+    );
   }
 
   /** The requests that wait for the owner's answer, for as long as that takes. The last asked is last. */

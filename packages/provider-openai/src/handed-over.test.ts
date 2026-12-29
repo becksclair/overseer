@@ -801,6 +801,31 @@ describe("words that are taken for talk while work waits for an answer", () => {
     expect(matched).toEqual([{ questions: [asks], said: words }]);
   });
 
+  test("come with when they were said, however long they are matched", async () => {
+    const first = Promise.withResolvers<void>();
+    const c = await call(TALK, {
+      asked: NO,
+      ...waiting,
+      async matchAnswer(input) {
+        if (input.said === words) await first.promise;
+        return { answered: [0] };
+      },
+    });
+    c.says(words);
+    c.sheHandsOver();
+    await Bun.sleep(1_000);
+    c.says("No, the light one.");
+    c.sheHandsOver();
+    await Bun.sleep(5_000);
+    first.resolve();
+    await Bun.sleep(5_000);
+    expect(c.errors).toEqual([]);
+    const at = (instruction: string) => c.calls.find((one) => one.instruction === instruction)!;
+    const [older, newer] = [at(words), at("No, the light one.")];
+    expect(newer.beganAt! - older.beganAt!).toBe(newer.said![0]!.startMs - older.said![0]!.startMs);
+    expect(newer.beganAt).toBeGreaterThan(older.beganAt!);
+  });
+
   test("still name the question if it is settled while they are matched", async () => {
     let isOpen = true;
     const c = await call(TALK, {

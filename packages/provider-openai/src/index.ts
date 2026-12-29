@@ -399,6 +399,8 @@ export type FunctionCall = {
   promised?: KeptPromise[];
   /** The owner's turns that `instruction` is from, as far as they are known. */
   said?: TurnPlace[];
+  /** When the last of them began, in wall-clock time. Left out if that is not known. */
+  beganAt?: number | undefined;
   /** A wish for the future, or a correction of what is kept for the owner, was heard in the words. */
   isLasting?: true;
   /** These words already stopped further work on the Mac. */
@@ -10683,7 +10685,7 @@ export class OpenAiLiveGateway {
       name,
       ...(instruction !== undefined ? { instruction } : {}),
       ...target,
-      ...(source?.saidAt && { said: [source.saidAt] }),
+      ...(source?.saidAt && { said: [source.saidAt], beganAt: this.beganAt(call, source) }),
       ...(source && questionsFor([source], instruction)),
       ...(source && afterHiddenQuestion(source)),
       ...(source?.isLasting && { isLasting: true }),
@@ -13596,9 +13598,17 @@ export class OpenAiLiveGateway {
     } else if (output.status === "answered_already") {
       const isRequest = this.goOnAs(call, id, input.goesOnAs?.());
       const { answered_already } = isRequest ? prompts.answeredAndMore : prompts.acknowledged;
-      const [before] = requestsIn(spoken(output.answer).replace(/\s+/gu, " "), REQUEST_CHARS);
-      const settled = [answered_already, before && outputPrompts.answerWas(before)];
-      send("commentary", id, named(settled.filter(Boolean).join(" ")), before ? sources : []);
+      const { standingAnswer } = outputPrompts;
+      const standing = spoken(output.answer).replace(/\s+/gu, " ");
+      const whole = named(`${answered_already} ${standingAnswer(standing)}`);
+      if (standing && byteLength(whole) <= APPEND_TOKENS) send("commentary", id, whole, sources);
+      else {
+        // What makes her speak comes last, once she has read all of the answer.
+        const room = APPEND_TOKENS - byteLength(standingAnswer(""));
+        for (const part of standing ? splitText(standing, room) : [])
+          send("thinking", undefined, standingAnswer(part), sources);
+        deliver("commentary", named(answered_already));
+      }
     } else if (output.status === "answer_refused") {
       const failure = named(outputPrompts.answerRefused);
       deliver("commentary", failure);
@@ -14417,6 +14427,7 @@ export class OpenAiLiveGateway {
         | "isUnclear"
         | "promised"
         | "said"
+        | "beganAt"
         | "isLasting"
         | "askedThen"
         | "answers"
@@ -14625,6 +14636,7 @@ export class OpenAiLiveGateway {
         said: wanted.flatMap((turn) =>
           turn.saidAt && !this.isForgotten(call, turn) ? [turn.saidAt] : [],
         ),
+        beganAt: wanted.length ? this.beganAt(call, wanted.at(-1)!) : undefined,
         ...(wanted.some((turn) => turn.isLasting) && { isLasting: true }),
         ...(promised.length && { promised }),
         ...wanted.map(afterHiddenQuestion).find(({ afterHiddenQuestion: is }) => is),

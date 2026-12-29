@@ -79,7 +79,16 @@ export const answerCommandId = (words: string, questionId: string) => `${words}:
 export const isInWords = (commandId: string) => commandId.startsWith("answer:");
 /** Stands in for the ID of a provider's call where words correct an answer that the work has. */
 export const correctionId = (words: string, taskId: string) => `${words}:${taskId}`;
-/** The words that such an ID is for. */
-export const wordsOfCorrection = (id: string) => id.split(":", 2).join(":");
+/** The words that the ID of an answer or of a correction is for. */
+export const wordsIn = (id: string) => id.split(":", 2).join(":");
+/** When the owner said or typed words, by the clock of the daemon, and where in a call. */
+export type SaidWhen = { at: number; leg?: string | undefined; startMs?: number | undefined };
+/** Whether the owner said these before the others. How long either took to be matched says nothing. */
+export const isOlder = (one: SaidWhen, other: SaidWhen) =>
+  one.leg !== undefined && one.leg === other.leg
+    ? one.startMs! < other.startMs!
+    : one.at < other.at;
+/** What is kept with an answer: whether the rest of its words is done elsewhere, and their time. */
+export type AnswerMarks = { leavesRest: boolean; saidWhen: SaidWhen };
 /** The prompt that brings an answer to its work. The operator has a receipt for the request itself. */
 export const answeredId = (answer: { commandId: string }) => `answered:${answer.commandId}`;

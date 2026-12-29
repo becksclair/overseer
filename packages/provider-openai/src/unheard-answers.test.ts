@@ -7784,11 +7784,24 @@ describe("words that answer what earlier work had asked", () => {
     expect(await cues()).toEqual([]);
   });
 
-  test("come with the answer that counted before them", async () => {
+  test("come with all of a long answer that counts, and she speaks once she has read it", async () => {
+    const { c, send } = await answersWork();
+    const end = "and leave the tins behind the house, not at the front door.";
+    const answer = `Dark green. ${"Keep the rest of the order as it was. ".repeat(40)}${end}`;
+    const before = c.contents("thinking").length;
+    await send("item_2", { status: "answered_already", answer });
+    const given = c.contents("thinking").slice(before).join(" ");
+    expect(given.match(/Keep the rest/gu)).toHaveLength(40);
+    expect(given).toContain("Dark green.");
+    expect(given).toContain(end);
+    expect(c.contents("commentary").at(-1)).toContain("had been settled already");
+  });
+
+  test("come with the answer that counts", async () => {
     const { c, send } = await answersWork();
     await send("item_2", { status: "answered_already", answer: "Light green" });
     expect(c.contents("commentary").at(-1)).toContain(
-      "The answer it had before was: “Light green”",
+      "The answer that counts there is: “Light green”",
     );
   });
 

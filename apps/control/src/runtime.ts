@@ -475,7 +475,9 @@ import {
   correctionId,
   correctionNote,
   isInWords,
-  wordsOfCorrection,
+  isOlder,
+  type SaidWhen,
+  wordsIn,
   askOwnerTool,
   settledNote,
   spokenWordsId,
@@ -9329,7 +9331,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const passedOnNotes = (steer: DurableDelegationSteer): string[] => {
     if (isCorrection(steer)) {
       return ledger
-        .answersIn(wordsOfCorrection(steer.providerCallId))
+        .answersIn(wordsIn(steer.providerCallId))
         .filter((answer) => answer.taskId === steer.taskId)
         .map(({ question, leavesRest }) => correctionNote(question ?? "", leavesRest === 1));
     }
@@ -15532,6 +15534,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     said: string;
     asked: ActiveTask[];
     asksMore: boolean;
+    when: SaidWhen;
     /** For what they typed: the request that asked, and the turn. Its receipt there is the only one. */
     typed?: { id: string; turn: string };
   };
@@ -15564,7 +15567,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         );
     const asked = answered.flatMap((index) => asking[index] ?? []);
     const words = spokenWordsId(voiceSessionId, call);
-    return asked.length ? { words, said, asked, asksMore } : undefined;
+    const turn = call.said?.at(-1);
+    const when = { at: call.beganAt!, leg: turn?.providerSessionId, startMs: turn?.startMs };
+    return asked.length ? { words, said, asked, asksMore, when } : undefined;
   };
   /** Keeps a stop that comes meanwhile behind the words that are matched, as it was said after them. */
   const answersOf = (connection: OpenAiConnection, ...asked: Parameters<typeof matchWords>) => {
@@ -15583,10 +15588,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     ledger.delegationForTask(task.sessionId, task.taskId)?.callbackState === "waiting_terminal";
   /** Whether work takes what the owner adds to it, as it is the work of a call and not over. */
   const takesAdditions = (task: ActiveTask) => isGoingOn(task) && !openQuestion(task);
-  /** The work that takes later words for a question that it had an answer to in words before. */
-  const takesCorrection = (task: ActiveTask): ActiveTask | undefined => {
-    const { answer } = ledger.questionAsked(task.question!.requestId) ?? {};
-    const now = answer && isInWords(answer.commandId) ? taskAt(task.taskId) : undefined;
+  /** The work that takes words for a question which older words of the owner have answered. */
+  const takesCorrection = (task: ActiveTask, when: SaidWhen): ActiveTask | undefined => {
+    const standing = ledger.standingAnswer(task.question!.requestId);
+    if (!standing || !isInWords(standing.commandId)) return;
+    if (standing.saidWhen && isOlder(when, standing.saidWhen)) return;
+    const now = taskAt(task.taskId);
     return now && (takesAdditions(now) || (parked(now) && isGoingOn(now))) ? now : undefined;
   };
 
@@ -15599,13 +15606,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   /**
    * The one place that settles a question with the owner's words. Work that still waits gets them.
-   * If earlier words were its answer, these correct it for as long as the work goes on. What was
-   * settled on a screen, by a stop or for work that is over only has it noted that they were for
-   * that. So they never go to anything else. `rest` saves what else they ask for as a request of its
-   * own. Either all of it is saved or nothing.
+   * If older words were its answer, these correct it for as long as the work goes on. If newer words
+   * were, or it was settled on a screen, by a stop or for work that is over, it is only noted that
+   * these were for that. So they never go to anything else. `rest` saves what else they ask for as a
+   * request of its own. Either all of it is saved or nothing.
    */
   const settleAnswers = (
-    { words, said, asked, asksMore, typed }: Answers,
+    { words, said, asked, asksMore, when, typed }: Answers,
     rest?: (publish: (event: EventEnvelope) => void) => void,
   ): Settled => {
     const events: EventEnvelope[] = [];
@@ -15624,11 +15631,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (waiting.includes(task))
           ledger.commitCommand(command, (one) => decide(one), publish, undefined, undefined, {
             isElsewhere: true,
-            leavesRest: asksMore || task !== waiting[0],
+            answer: { leavesRest: asksMore || task !== waiting[0], saidWhen: when },
           });
         else if (!typed) {
-          ledger.recordLaterAnswer(command, asksMore);
-          const now = takesCorrection(task);
+          const now = takesCorrection(task, when);
+          ledger.recordLaterAnswer(command, { leavesRest: asksMore, saidWhen: when });
           // Words for two questions of the same work go to it once.
           const hasThem = [...waiting, ...corrected.map((one) => one.task)].some(
             (one) => one.taskId === task.taskId,
@@ -15703,7 +15710,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const late = asked.filter((task) => !reached.has(task.taskId));
     const answer = late
       .filter(({ sessionId }) => mayTellIn(call.voiceSessionId, sessionId, false))
-      .flatMap(({ question }) => ledger.questionAsked(question!.requestId)?.answer?.answers ?? [])
+      .flatMap(({ question }) => ledger.standingAnswer(question!.requestId)?.answers ?? [])
       .flat();
     const status = isUnconfirmed
       ? "answer_unconfirmed"
@@ -16023,6 +16030,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       said,
       asked: [task],
       asksMore: true,
+      when: { at: Date.parse(request.createdAt) },
       typed: { id, turn },
     });
     /** Gives the message as the answer that a task waits for. */
@@ -18290,7 +18298,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       );
   };
 
-  const handleOpenAiFunctionCall = async (request: FunctionCall): Promise<void> => {
+  const handleOpenAiFunctionCall = async (handedOver: FunctionCall): Promise<void> => {
+    // If the call does not know when they said it, that is when it got here, before any waiting.
+    const request = { ...handedOver, beganAt: handedOver.beganAt ?? Date.now() };
     const task = meantTask(request.voiceSessionId, request.taskId);
     const asked = task && ledger.delegationForTask(task.sessionId, task.taskId);
     // What another call adds, or has promised, is a request of its own and comes after that work.

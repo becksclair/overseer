@@ -592,6 +592,145 @@ describe("words matched to a question that earlier words have answered", () => {
   });
 });
 
+/** As the owner said them on the call, some seconds in. */
+const saidAt = (startMs: number): Partial<FunctionCall> => ({
+  name: "steer_operator",
+  said: [{ providerSessionId: `rtc_${MAC}`, role: "user", startMs }],
+});
+
+describe("of two answers in words, the one that was said last counts", () => {
+  const LIGHT = "Light green";
+  const DARK = "No, dark green";
+  /** Each of these is matched only once it is let go. */
+  async function matchedApart(...held: string[]) {
+    const waits = new Map(
+      held.map((said) => [
+        said,
+        { entered: Promise.withResolvers<void>(), go: Promise.withResolvers<void>() },
+      ]),
+    );
+    const call = await onCall({
+      async matchAnswer({ said }) {
+        const wait = waits.get(said);
+        wait?.entered.resolve();
+        await wait?.go.promise;
+        return { answered: wait || said === "Red" ? [0] : [] };
+      },
+    });
+    const paint = await call.asked("Order the paint for the shed", COLOUR);
+    const { questionId } = call.questions()[0]!.payload as { questionId: string };
+    const steers = () =>
+      call.ledger
+        .delegationSteers(call.ledger.delegationForTask(MAC, paint.taskId)!.delegationId)
+        .map(({ instruction }) => instruction);
+    /** Hands both over, the later words first, and has them matched in this order. */
+    const both = async (order: readonly string[]) => {
+      const says = [DARK, LIGHT].map(async (said) => {
+        const when = saidAt(said === LIGHT ? 5_000 : 15_000);
+        const { providerCallId } = await call.say(said, [], undefined, {
+          ...when,
+          askedThen: [questionId],
+        });
+        return [said, providerCallId] as const;
+      });
+      await Promise.all([...waits.values()].map(({ entered }) => entered.promise));
+      for (const said of order) {
+        waits.get(said)!.go.resolve();
+        await says[said === DARK ? 0 : 1];
+      }
+      return Object.fromEntries(await Promise.all(says));
+    };
+    return { call, paint, questionId, steers, both };
+  }
+
+  test.each([
+    ["first", [LIGHT, DARK]],
+    ["last", [DARK, LIGHT]],
+  ])("for work that waits its turn, if the older one is matched %s", async (_, order) => {
+    const { call, paint, steers, both } = await matchedApart(LIGHT, DARK);
+    const release = call.work.holdWorkers();
+    await call.say("Find a bus", [working("bus")]);
+    await until(() => call.helpers().length > 0, "the other work");
+    const ids = await both(order);
+    const isInOrder = order[0] === LIGHT;
+    expect(call.answered(paint.taskId)).toEqual([[order[0]!]]);
+    expect(steers()).toEqual(isInOrder ? [DARK] : []);
+    expect(call.given(ids[LIGHT]!)).toEqual([
+      isInOrder ? { status: "answered" } : { status: "answered_already", answer: DARK },
+    ]);
+    await call.say("Never mind the bus", [], undefined, { name: "cancel_operator_task" });
+    const before = call.requests.length;
+    call.work.follow([{ says: "Dark green ordered." }]);
+    release();
+    await until(() => call.endOf(paint.taskId), "the paint");
+    const { text } = call.requests[before]!;
+    const newer = text.lastIndexOf("the owner's newer word on it");
+    expect(newer >= 0).toBe(isInOrder);
+    if (isInOrder) expect(text.slice(0, newer)).toContain(`Owner: ${DARK}`);
+    expect(text).not.toContain(`Owner: ${LIGHT}`);
+  });
+
+  test.each([
+    ["first", [LIGHT, DARK]],
+    ["last", [DARK, LIGHT]],
+  ])("for work that is at it, if the older one is matched %s", async (_, order) => {
+    const { call, steers, both } = await matchedApart(LIGHT, DARK);
+    const release = call.work.keepBusy();
+    const before = call.requests.length;
+    await Promise.all([
+      call.say("Red", [], undefined, saidAt(1_000)),
+      until(() => call.requests.length > before, "the answer"),
+    ]);
+    const ids = await both(order);
+    const isInOrder = order[0] === LIGHT;
+    expect(steers()).toEqual(isInOrder ? [LIGHT, DARK] : [DARK]);
+    expect(call.given(ids[LIGHT]!)).toEqual([
+      isInOrder ? { status: "answered" } : { status: "answered_already", answer: DARK },
+    ]);
+    release();
+  });
+
+  test.each([
+    ["before", -60_000],
+    ["after", 60_000],
+  ])("if one was typed, and the other was said %s it", async (when, offset) => {
+    const { call, paint, questionId, steers } = await matchedApart();
+    const release = call.work.holdWorkers();
+    await call.say("Find a bus", [working("bus")]);
+    await until(() => call.helpers().length > 0, "the other work");
+    const owner = await call.owner();
+    call.work.followInChat([passesOnTo(COLOUR), { says: "Passed on." }]);
+    await owner.say("colour", LIGHT, [], []);
+    expect(call.answered(paint.taskId)).toEqual([[LIGHT]]);
+    // The time of the call is that of another clock, so only the time of day can be compared.
+    const { providerCallId } = await call.say(DARK, [], undefined, {
+      ...matchedTo(questionId),
+      ...saidAt(5_000),
+      beganAt: Date.now() + offset,
+    });
+    const isOlder = when === "before";
+    expect(steers()).toEqual(isOlder ? [] : [DARK]);
+    expect(call.given(providerCallId)).toEqual([
+      isOlder ? { status: "answered_already", answer: LIGHT } : { status: "answered" },
+    ]);
+    release();
+  });
+
+  test("and is what she hears once the work is over", async () => {
+    const { call, paint, questionId } = await matchedApart();
+    const release = call.work.keepBusy();
+    const before = call.requests.length;
+    await call.say(LIGHT, [], undefined, matchedTo(questionId));
+    await until(() => call.requests.length > before, "the answer");
+    await call.say(DARK, [], undefined, matchedTo(questionId));
+    call.work.follow([{ says: "Dark green ordered." }]);
+    release();
+    await until(() => call.endOf(paint.taskId), "the paint");
+    const { providerCallId } = await call.say("Dark blue", [], undefined, matchedTo(questionId));
+    expect(call.given(providerCallId)).toEqual([{ status: "answered_already", answer: DARK }]);
+  });
+});
+
 test.each([
   ["the later one is taken for the answer", "delegate_to_operator", [0], []],
   ["the later one is taken for the answer, as an addition", "steer_operator", [0], []],

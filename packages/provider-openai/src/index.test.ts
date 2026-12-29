@@ -1232,6 +1232,7 @@ describe("OpenAiLiveGateway", () => {
     await Bun.sleep(40);
     expect(live.calls).toEqual([
       {
+        beganAt: expect.any(Number),
         voiceSessionId: "voice-1",
         providerSessionId: "live_1",
         providerCallId: "item_1",
