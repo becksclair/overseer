@@ -44,6 +44,7 @@ import {
   type BrainTranscripts,
   type BrainUsageEvent,
   BRAIN_FAILURES,
+  toolParameters,
 } from "./index.ts";
 import { OwnersManager } from "./testing/owners-manager.ts";
 import { fixtureOllamaCredentials } from "./testing/completions-fixture.ts";
@@ -2468,6 +2469,36 @@ describe("brain tools", () => {
     expect(fixture.requests[3]!.unspoken).toContain("it is [gone]");
     expect(fixture.requests[3]!.toolOutputs[1]).toContain("expected string");
     expect(JSON.stringify([transcripts.commits, fixture.requests])).not.toContain("hunter2");
+  });
+
+  test("a tool gets its arguments as its whole schema reads them, though the model is told less", async () => {
+    const { operator, transcripts } = await opened();
+    const events = await subscribe(operator);
+    const seen: unknown[] = [];
+    const id = z.union([z.int(), z.string()]);
+    const limit = z.int().describe("The most messages to return. Leave it out for all. ".repeat(4));
+    const tools: OperatorToolBinding = {
+      tools: [
+        {
+          name: "read",
+          description: "Read messages",
+          inputSchema: z.object({ from: id, limit: limit.optional(), perChat: limit.optional() }),
+        },
+      ],
+      async invoke(_name, args) {
+        seen.push(args);
+        return { kind: "result", ok: true };
+      },
+    };
+    const args = { from: "1234567890123456789", limit: null, overseer_activity: "Reading on" };
+    await operator.dispatch(modelPrompt("1", `call:read ${JSON.stringify(args)}`), { tools });
+    await untilTerminal(events);
+
+    expect(seen).toEqual([{ from: "1234567890123456789" }]);
+    const told = transcripts.commits.map(({ record }) => record.payload).join("\n");
+    expect(told).toContain('"perChat":{"$ref":"#/$defs/');
+    expect(told).toContain('"overseer_activity":{"type":"string"');
+    expect(told).not.toContain(String(Number.MAX_SAFE_INTEGER));
   });
 
   test("provenance is independent of model arguments and strict raw validation", async () => {
@@ -12404,8 +12435,9 @@ describe("Fireworks foreground Brain", () => {
     // At the pinned route's input boundary the complete result still fits,
     // but appending either the file reminder or a correction would spend reply space.
     const empty = { ...entries, entries: [], complete: true };
-    const large = { ...empty, padding: "q".repeat(400512 + 952000 - 41) };
+    const large = { ...empty, padding: "" };
     const t = await fileSetup([fileList, fileList], [large, empty]);
+    large.padding = upTo(400512, t.tools);
     expect((await t.run()).at(-1)?.kind).toBe("completed");
     expect(t.fixture.requests.map((r) => r.maxTokens)).toEqual([8192, 8192, 8192]);
     expect(JSON.parse(t.wire[1]!).at(-1)).toMatchObject({
@@ -12520,8 +12552,9 @@ describe("Fireworks foreground Brain", () => {
 
   test("desktop keeps the general guidance when dictated file names do not fit", async () => {
     const empty = { ...entries, entries: [], complete: true };
-    const large = { ...empty, padding: "q".repeat(399762 + 952000 - 41) };
+    const large = { ...empty, padding: "" };
     const h = await fileSetup([fileList, fileList], [large, empty]);
+    large.padding = upTo(399762, h.tools);
     const events = await subscribe(h.operator);
     await h.operator.dispatch(
       { ...prompt, text: "Save it as budget dash draft dot PNG." },
@@ -12556,8 +12589,9 @@ describe("Fireworks foreground Brain", () => {
     // Close to the input boundary the result and one host message still fit,
     // but not the optional line as well. It returns once the result is released.
     const empty = { ...entries, entries: [], complete: true };
-    const large = { ...empty, padding: "q".repeat(400162 + 952000 - 41) };
+    const large = { ...empty, padding: "" };
     const h = await fileSetup([fileList, badId, fileList], [large, empty]);
+    large.padding = upTo(400162, h.tools);
     const events = await subscribe(h.operator);
     const text = "Save it as budget dash draft dot PNG.";
     await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
@@ -14711,6 +14745,12 @@ describe("a run's own effort", () => {
   });
 });
 
+/** Fills the request up to a place near its limit, whatever room the definitions of `tools` take. */
+function upTo(place: number, { tools }: OperatorToolBinding) {
+  const told = tools.map(({ inputSchema }) => toolParameters(inputSchema));
+  return "q".repeat(place + 952000 + 1610 - JSON.stringify(told).length);
+}
+
 const smallContext = { compactAtTokens: 120, backgroundTriggerTokens: 108, keepRecentTokens: 30 };
 const letters = (calls: string[], result: unknown = { ok: true }): OperatorToolBinding => ({
   tools: ["send_letter", "read_page"].map((name) => ({
@@ -16012,7 +16052,10 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     expect(calls).toHaveLength(1);
   });
 
-  test("dynamically activates tools added mid-run via tool_search without tainting untrustedSources", async () => {
+  test.each([
+    ["names", {}],
+    ["definitions, as in older records", { description: "Ping", parameters: {} }],
+  ])("tools that a search adds work and taint nothing (it gave %s)", async (_, definition) => {
     const keyFile = join(await freshTestDirectory("fw-dyn-tools-"), "key");
     await writeFile(keyFile, "fw_synthetic\n", { mode: 0o600 });
     let requestIndex = 0;
@@ -16138,13 +16181,7 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
           activeTools.push(deferredPing);
           return {
             kind: "result",
-            loaded: [
-              {
-                name: deferredPing.name,
-                description: deferredPing.description,
-                parameters: { type: "object", properties: {}, additionalProperties: false },
-              },
-            ],
+            loaded: [{ name: deferredPing.name, ...definition }],
             alreadyYours: ["tool_search"],
             totalDeferredRemaining: 0,
           };

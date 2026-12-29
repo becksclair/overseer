@@ -106,6 +106,27 @@ had asked for exactly it, and when an approved call came to nothing. If the daem
 approved call, nobody knows whether it went through, and the record says so. The worker itself reads
 the same answers under `ownerApprovals` in the result of its run.
 
+A call that can do more than read and needs no card is noted before it goes out (`mcp_begun`), and its
+end by the `mcp_call` with the same ID. If the daemon is killed in between, the next start finds a
+beginning without an end. An ordinary restart cuts the call off itself. The line then says `Stopped
+after it had begun the "browser" action "click", so that may have gone through.`, as it does after a
+stop, and names what had been answered by then. The request that goes on reads it before it repeats
+anything. If the job was over for the owner, their inbox says that nobody knows whether it was done,
+also if they had heard a result that the worker filed before. Nothing is blocked and nobody is asked
+again: a model can look whether the thing is there.
+
+A result covers everything that was over when the worker filed it, also a call that failed without an
+answer, since the worker could look into that. What came to its end after the last filing is news if
+the daemon ended: `Answered without an error between that result and the stop: the "messenger" action
+"post".`, or that it may have gone through. It is told also if the owner had heard the result, and
+from the time of the stop on. A stop that finds nothing of that leaves the result as it was, and it is
+not told again. The order counts and not the clock: each filing has its place among the events of the
+worker (`filed`). For results that an older release filed, the time decides.
+
+Whether a call can do more than read is taken from the tool as the plugin lists it at that moment. One
+that is made again under a new sign-in counts once. A beginning that a release without these entries
+left open counts to the request that it was begun for.
+
 Plugins that send messages rarely say what their answer leaves open. The WhatsApp plugin's "sent"
 means that WhatsApp accepted the message, and it reports no delivery or read receipts. So the record
 and `ownerApprovals` say what is known, and neither tells anyone how to word it.
@@ -720,6 +741,36 @@ answer. The result then goes to the inbox as it was written.
 
 What the conversation does not show, such as a worker's report, is kept whole. If it is too long for one
 item, it goes on in the next, numbered in the title, and only the first one alerts.
+
+If the owner changed a request in the chat and a worker was given that message, what came of it stands
+below its words ("After your message “Only look at next week”:"), and what was there before stands above
+them. Whoever reads the end of the job gets these words too, with the lines that were written for each
+message. Only that reading finds out whether an earlier answer still holds. One that does not is kept in the inbox
+as read.
+
+The inbox shows all items about one request as one row, and the ledger keeps each of them. `InboxRows` in
+`inbox-rows.ts` alone says which items a row holds, what is on top and how the request stands. What the apps
+show, what alerts a device, and what a review or a removal covers all go by it.
+
+- On top is what still asks the owner something in words. Otherwise it is what failed, if the request did,
+  or else the newest. How urgent an item is only decides whether it alerts. One that was found out of date is
+  never on top while there is another. The rest follows, newest first, each with its day and time.
+- If the request left a reminder, a rule or a draft, the row begins with how that is now. The line that an
+  answer has of its own about a draft is left out where the row says it above.
+- A card or a question of a coding job stays an item of its own while it waits, because it is answered and
+  alerts by itself. Its link names the row of its request, and the app shows the two as one with the question
+  first. Once it is over it belongs to the row.
+- Of the results that the owner has not read, the one that was saved last alerts for the whole row. It can
+  be about something from before the newest, such as a correction of what they were told on a call. Each
+  device alerts to a result only once, also when it is unread behind a later one that they have read.
+- A review or a removal names what the row held when the device showed it (`inboxRef`), so that what came
+  since stays as it is. An app from before there were rows names only the item that the row goes by, which
+  stands for the row as it is by then.
+- All items of a request expire together, with the last of them.
+
+Work that was for several requests keeps a row of its own, and so does what does not fit into one. What came
+of a request that the owner dropped is saved as read, unless it is about a payment, about something that is
+set for them or about something that they were told wrong.
 
 A worker that waits for the owner's answer to a card can wait for days. It holds back neither the
 answer to the job nor what the others found. What comes of it later is told by itself.

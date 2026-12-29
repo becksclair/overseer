@@ -40,7 +40,10 @@ export type BrainSubagentEventType =
   | "skill_loaded"
   | "reference_loaded"
   | "codemode_run"
+  | "mcp_begun"
   | "mcp_call"
+  // The worker filed its result. What it noted before that was over by then.
+  | "filed"
   | "approval"
   | "owner_card"
   | "completed"
@@ -49,6 +52,11 @@ export type BrainSubagentEventType =
   | "closed"
   | "interrupted"
   | "rehydrated";
+
+/** An action of a worker, by the plugin and the tool it called. */
+export type WorkerAction = { plugin: string; tool: string };
+/** `isOff`: it was not made after all, so what is noted under its ID from then on is another try. */
+type BegunAction = WorkerAction & { id: string; isOff?: true };
 
 export type BrainSubagentRecord = {
   agentId: string;
@@ -570,8 +578,9 @@ export class BrainSubagentStore {
   /**
    * Startup sweep: a turn that was `running` when the daemon stopped can't still be running, so it
    * becomes `interrupted` (with an event saying so) and can be resumed by `send_input`. Idle and
-   * completed subagents keep their state and survive the restart. A call that the owner approved and
-   * that was under way then has an unknown outcome. One whose card had no answer was never made.
+   * completed subagents keep their state and survive the restart. A call that was under way, with the
+   * owner's approval or without a card, then has an unknown outcome. One whose card had no answer was
+   * never made.
    */
   abandonUnsettled(now = new Date().toISOString()): number {
     const database = this.#ready();
@@ -593,6 +602,39 @@ export class BrainSubagentStore {
           state: keyof typeof cutOff;
         };
         this.noteOwnerCard(agent_id, voice_session_id, { ...card, state: cutOff[card.state] });
+      }
+      const begun = database
+        .query<
+          {
+            agent_id: string;
+            voice_session_id: string;
+            detail_json: string;
+            /** When its worker was stopped, if it has been given something else since. */
+            earlier: string | null;
+          },
+          []
+        >(
+          `SELECT agent_id, voice_session_id, detail_json, (
+               SELECT stop.created_at FROM brain_subagent_events stop
+                 JOIN brain_subagent_events next USING (agent_id)
+               WHERE stop.agent_id = e.agent_id AND stop.seq > e.seq AND next.seq > stop.seq
+                 AND stop.event_type = 'interrupted' AND next.event_type = 'input'
+               ORDER BY stop.seq LIMIT 1) AS earlier
+           FROM brain_subagent_events e
+           WHERE event_type = 'mcp_begun' AND detail_json ->> 'isOff' IS NULL
+             AND NOT EXISTS (SELECT 1 FROM brain_subagent_events later
+               WHERE later.agent_id = e.agent_id AND later.seq > e.seq
+                 AND later.event_type IN ('mcp_begun', 'mcp_call')
+                 AND later.detail_json ->> 'id' = e.detail_json ->> 'id')`,
+        )
+        .all();
+      for (const { agent_id, voice_session_id, detail_json, earlier } of begun) {
+        const action = JSON.parse(detail_json) as BegunAction;
+        const ended = { mayChange: true, isUnsettled: true, isError: true };
+        // A release that does not know these entries can have run in between. It belongs to the turn
+        // that was stopped then, and not to what the worker did last.
+        const detail = { ...action, ...ended, ...(earlier && { isOfEarlierTurn: true }) };
+        this.appendEvent(agent_id, voice_session_id, "mcp_call", detail, earlier ?? now);
       }
       const swept = database
         .query<{ agent_id: string; voice_session_id: string }, []>(
@@ -686,6 +728,15 @@ export class BrainSubagentStore {
   /** Noted again as its state changes. The last one counts. */
   noteOwnerCard(agentId: string, voiceSessionId: string, card: WorkerCard | UnansweredCard): void {
     this.appendEvent(agentId, voiceSessionId, "owner_card", card);
+  }
+
+  /**
+   * Notes a call without a card that can do more than read, before it goes out. The `mcp_call` with
+   * the same ID says how it ended, so a daemon that is killed leaves behind that nobody knows. The
+   * last entry for an ID counts.
+   */
+  noteBegun(agentId: string, voiceSessionId: string, action: BegunAction): void {
+    this.appendEvent(agentId, voiceSessionId, "mcp_begun", action);
   }
 
   /** Whether it has called a tool that can do more than read, whatever came of that. */

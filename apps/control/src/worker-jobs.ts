@@ -1,6 +1,12 @@
 import type { CodingQuestion } from "@overseer/t3-operator";
 import type { Database } from "bun:sqlite";
-import { awaitCodingEnd, awaited, awaitsCodingEnd, questionText } from "./coding-ends.ts";
+import {
+  awaitCodingEnd,
+  awaited,
+  awaitsCodingEnd,
+  codingJobOf,
+  questionText,
+} from "./coding-ends.ts";
 import { itemAlert } from "./job-alerts.ts";
 import { saveJobItem } from "./job-items.ts";
 import { inOneTransaction } from "./leg-reads.ts";
@@ -134,10 +140,23 @@ type StartedJob = {
 const endedKey = (jobId: string, runId: string) =>
   `${awaited(jobId)}:${new Bun.CryptoHasher("sha256").update(runId).digest("hex")}`;
 
+/** Whether an inbox item is a question of a job, and still waits for the owner. */
+export function codingQuestionOf(
+  database: Database,
+  dedupeKey: string,
+): "open" | "over" | undefined {
+  const question = database
+    .query<{ isOpen: 0 | 1 }, [string]>(
+      "SELECT content <> '' AS isOpen FROM coding_questions WHERE dedupe_key = ?",
+    )
+    .get(dedupeKey);
+  return question ? (question.isOpen ? "open" : "over") : undefined;
+}
+
 /** The thread of the job whose end an inbox item is about. */
 export function codingThreadOf(database: Database, dedupeKey: string): string | undefined {
-  const [kind, jobId, run] = dedupeKey.split(":");
-  if (kind !== "coding" || !jobId || !run) return;
+  const jobId = codingJobOf(dedupeKey);
+  if (!jobId) return;
   return (
     database
       .query<{ thread_id: string | null }, [string]>(

@@ -270,6 +270,12 @@ describe("an entry stands as its work does", () => {
       { sessionId: SESSION, work: [first, job] },
       { sessionId: "kitchen", work: [second, job] },
     ]);
+    // It is called off once nobody wants it any more.
+    const isCalledOff = [first, second].map((task) => {
+      noteReceipt(database, requests.of(task)[0]!.id, "stop", { to: job, turn: "" });
+      return requests.isCalledOff(job);
+    });
+    expect(isCalledOff).toEqual([false, true]);
   });
 
   test("a helper that is still at work keeps it open after the answer", () => {
@@ -431,6 +437,22 @@ describe("an entry is done only if nothing that was tried for it was left undone
     database.run("UPDATE coding_worker_jobs SET send_task = 'unknown'");
     noteEnd(database, job, { state: "done", text: "It is fixed" });
     expect(stateOf(task)).toEqual(["done"]);
+  });
+
+  test("a coding job that ended badly while its task was still writing", () => {
+    const { database, task, code, finish, stateOf, requests } = handedOver();
+    const job = code("codes", task);
+    clock(20);
+    noteEnd(database, job, { state: "failed", text: "The build broke" });
+    clock(21);
+    // Nobody tells a task how its coding job ends.
+    finish(task, "The coding job is under way");
+    expect(stateOf(task)).toEqual(["failed"]);
+    const { id } = requests.of(task)[0]!;
+    expect([20, 21].map((at) => requests.wentOnAfter(id, clock(at)))).toEqual([false, false]);
+    code("again", task);
+    expect(requests.wentOnAfter(id, clock(20))).toBe(true);
+    expect(stateOf(task)).not.toEqual(["failed"]);
   });
 
   test("work that was all stopped in the same instant that it began", () => {
@@ -1334,6 +1356,23 @@ describe("the list lasts", () => {
       ]);
     },
   );
+
+  test("a job has each message once, in the order in which they were written", () => {
+    const { ask, help, requests, database } = world();
+    const task = ask({ id: "first" });
+    const { id } = requests.of(task)[0]!;
+    const [one, two] = [help("one", task), help("two", task)];
+    for (const message of ["zinnia", "aster"]) {
+      ask({ id: message });
+      // It steered the task, which still ran, and went to both of its helpers.
+      for (const to of [task, one, two])
+        noteReceipt(database, id, "change", { to, turn: `accepted:${message}` });
+    }
+    expect(requests.jobOf(SESSION, "task-first")).toEqual({
+      tasks: ["task-first", "task-zinnia", "task-aster"],
+      lent: [],
+    });
+  });
 
   test("a ledger that has no list yet still says which task a helper worked for", () => {
     const database = new Database(":memory:");

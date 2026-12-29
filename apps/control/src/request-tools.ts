@@ -22,8 +22,8 @@ const request_id = z
 export const changeRequestTool = {
   name: "change_request",
   description:
-    "Pass the message that the owner just gave you on to one of their open requests. For a message " +
-    "that corrects, changes or adds to that request, or answers what it asks them. Whatever works on " +
+    "Pass the message that the owner just gave you on to one of their open requests, if it " +
+    "corrects, changes or adds to that request, or answers what it asks them. Whatever works on " +
     "it gets the message word for word and hears what it has already made for the request, such as a " +
     "saved draft. It gets nothing else from this thread, and no files. Their other requests go on as " +
     "they are. Open requests are listed with the message.",

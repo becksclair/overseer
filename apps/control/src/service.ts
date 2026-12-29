@@ -97,6 +97,7 @@ import { openMatters } from "./open-matters.ts";
 import { places } from "./objective-lookups.ts";
 import type { PlaceSearch } from "./phone-places.ts";
 import { recalledSources } from "./hindsight-recall.ts";
+import { InboxRows } from "./inbox-rows.ts";
 import { fastmailReadToolName, type FastmailReadBinding } from "./fastmail-read.ts";
 import {
   googleCalendarReadToolName,
@@ -365,6 +366,9 @@ import {
   phoneDecisionReplyRequestSchema,
   deviceHealthReportSchema,
   alertedCard,
+  inboxEntries,
+  inboxRefSchema,
+  isUnreadEntry,
   phoneInboxWsRequestSchema,
   type PhoneInboxItem,
   type PhoneInboxSnapshot,
@@ -447,7 +451,7 @@ import {
 import { createVoicePreviewer, type GenerateVoicePreview } from "./voice-preview.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
 import { handleObjectiveRoute, matchObjectiveRoute } from "./objective-routes.ts";
-import { CardAlerts, type CardAlertTiming } from "./card-alerts.ts";
+import { CardAlerts, type CardAlertTiming, isDesktop } from "./card-alerts.ts";
 import {
   cardAnswer,
   type CardAnswer,
@@ -1143,6 +1147,10 @@ export type ControlServiceOptions = {
   draftTransport?: DraftTransport;
   /** The requests that left the operator with a question to the owner, which is still open. */
   tasksAwaitingAnswer?: (sessionId: string) => string[];
+  /** Whether work of the owner's phone line waits for the answer to this question. */
+  isAskedOnLine?: (sessionId: string, questionId: string) => boolean;
+  /** Whether this is such work, also once it has its answer. */
+  hasAskedOnLine?: (sessionId: string, taskId: string) => boolean;
   /** What the operator works on for a session, at most one request in each lane. */
   activeToolDispatches?: (
     sessionId: string,
@@ -1247,16 +1255,6 @@ function splitInboxSnapshot(
     })),
     { snapshot: { ...snapshot, items: last } },
   ];
-}
-
-/** An open phone app posts what is unread here as notifications. */
-function withoutItems(
-  snapshot: PhoneInboxSnapshot,
-  leaveOut: (item: PhoneInboxItem) => boolean,
-): PhoneInboxSnapshot {
-  const items = snapshot.items.filter((item) => !leaveOut(item));
-  const unreadCount = items.filter(({ state }) => state === "unread").length;
-  return { ...snapshot, items, unreadCount };
 }
 
 const privateJson = (value: unknown) =>
@@ -2135,6 +2133,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const isLine = phoneLineControl.deviceRole(deviceId) === "full_line";
       return token && !isLine ? { deviceId, token, onlyCards: true } : [];
     });
+  const inboxRows = new InboxRows({
+    ledger,
+    timeZone: () => ownerClock.timeZone,
+    appName: (plugin) => options.brainSubagents?.appName(plugin),
+  });
   const inboxDelivery = new PhoneInboxDelivery({
     database: ledger.database,
     store: ledger.phoneErrands,
@@ -2142,6 +2145,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
     recipients: alertedPhones,
     push: options.phoneInboxPush,
     isFor: (item, deviceId) => cardAlerts.isFor(item, deviceId),
+    rowsFor(recipient) {
+      const reader = isDesktop(recipient) ? {} : { deviceId: recipient };
+      return rowsOf(reader, ledger.phoneErrands.getInboxSnapshot().items).map(({ row }) => row);
+    },
     takeDownDelayMs: options.phoneInboxTakeDownDelayMs,
     onError: options.onError,
   });
@@ -2689,8 +2696,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
   /** The cards that wait in a session now, whether or not the device that holds it is connected. */
   function openCards(sessionId: string): ConversationCard[] {
     const onLine = ownerOnLine(sessionId);
-    const owner = onLine || isOwnersSession(sessionId) ? cardOwner(sessionId) : undefined;
-    if (!owner) return [];
+    const isTheirs = !onLine && isOwnersSession(sessionId);
+    const asked = questionsIn(sessionId, options.tasksAwaitingAnswer?.(sessionId) ?? []);
+    // Whoever is on the line now, what the owner asked for there waits for their answer.
+    const onlyAsked = () =>
+      asked.filter(({ cardId }) => options.isAskedOnLine?.(sessionId, cardId));
+    const owner = onLine || isTheirs ? cardOwner(sessionId) : undefined;
+    if (!owner) return onlyAsked();
     const { connectionEpoch } = owner;
     const lineCard = lineCards.get(sessionId);
     const scopes = lineCard ? [lineCard.scope] : daemonToolScopes(sessionId);
@@ -2711,25 +2723,34 @@ export function createControlService(options: ControlServiceOptions = {}) {
         card,
       } as ConversationCard;
     });
-    if (onLine) return daemonCards.filter(({ cardId }) => ownerOnLine(sessionId, cardId));
-    const asking = [
-      ...scopes.map(({ taskId }) => taskId),
-      ...(options.tasksAwaitingAnswer?.(sessionId) ?? []),
-    ];
-    const requests = asking.flatMap((taskId) => {
+    if (onLine)
+      return [
+        ...daemonCards.filter(({ cardId }) => ownerOnLine(sessionId, cardId)),
+        ...onlyAsked(),
+      ];
+    const running = questionsIn(
+      sessionId,
+      scopes.map(({ taskId }) => taskId),
+    );
+    return [...daemonCards, ...running, ...asked];
+  }
+  /** What the operator has asked for these requests, and no answer has settled yet. */
+  function questionsIn(sessionId: string, taskIds: readonly string[]): ConversationCard[] {
+    const connectionEpoch = ledger.actionSession(sessionId)?.epoch;
+    return taskIds.flatMap((taskId) => {
       const request = ledger.projectedTaskRequest(sessionId, taskId);
-      if (!request) return [];
+      if (!request || connectionEpoch === undefined) return [];
       const { kind, requestId: cardId, event } = request;
       const { payload: card } = event;
       return { sessionId, connectionEpoch, cardId, taskId, kind, card } as ConversationCard;
     });
-    return [...daemonCards, ...requests];
   }
   const ownerCards =
     options.conversation &&
     new OwnerCards({
       ledger,
-      onOwnerLine: (id, cardId) => !!ownerOnLine(id, cardId),
+      onOwnerLine: (id, cardId) =>
+        !!ownerOnLine(id, cardId) || options.isAskedOnLine?.(id, cardId) === true,
       conversation: options.conversation,
       read: openCards,
       isConnected: (sessionId) => !!targetFor(ledger.actionSession(sessionId), false)?.socket,
@@ -2750,8 +2771,31 @@ export function createControlService(options: ControlServiceOptions = {}) {
     cardAlerts.changed(sessionId);
     options.onCardsChanged?.(sessionId);
   }
+  /** These items as a device of the owner's sees them, with all that belongs to one request together. */
+  const rowsOf = (reader: Reader, items: readonly PhoneInboxItem[]) =>
+    inboxRows.of(
+      items.filter((item) => cardAlerts.mayShow(item, reader.deviceId)),
+      (sessionId, request) =>
+        options.conversation?.showsRequest(reader, sessionId, request) ?? true,
+    );
+  function inboxFor(auth: AuthPrincipal) {
+    const reader = readerOf(auth);
+    const { deviceId } = reader;
+    const snapshot = ledger.phoneErrands.getInboxSnapshot();
+    // An open phone app posts what is unread here as notifications.
+    const isShown = (item: PhoneInboxItem) =>
+      deviceId === undefined ||
+      item.state !== "unread" ||
+      alertedCard(item) === undefined ||
+      cardAlerts.isFor(item, deviceId);
+    const rows = rowsOf(reader, snapshot.items.filter(isShown));
+    const items = rows.map(({ row }) => row);
+    const unreadCount = inboxEntries(items).filter(isUnreadEntry).length;
+    return { rows, snapshot: { ...snapshot, items, unreadCount } };
+  }
   const showsTask = (sessionId: string, taskId: string) =>
-    options.conversation?.showsTask(NO_DEVICE, sessionId, taskId);
+    options.conversation?.showsTask(NO_DEVICE, sessionId, taskId) ??
+    (options.hasAskedOnLine?.(sessionId, taskId) || undefined);
   const shownCalls = (auth: AuthPrincipal, sessionId: string, calls: SessionCall[]) =>
     options.conversation?.shownCalls(readerOf(auth), sessionId, calls) ?? calls;
   const phonesToWake = () =>
@@ -5667,9 +5711,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("forbidden", "Owner access required", 403);
         const store = ledger.phoneErrands;
         if (url.pathname === "/v1/phone-inbox" && request.method === "GET") {
-          return privateJson(
-            withoutItems(store.getInboxSnapshot(), (item) => !cardAlerts.mayShow(item)),
-          );
+          return privateJson(inboxFor(authenticated).snapshot);
         }
         if (request.method !== "POST")
           return errorResponse("method_not_allowed", "Unexpected method", 405);
@@ -5708,9 +5750,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           url.pathname === "/v1/phone-inbox/remove" ||
           url.pathname === "/v1/phone-inbox/audio"
         ) {
-          const parsed = z
-            .strictObject({ itemId: z.string().trim().min(1).max(128) })
-            .safeParse(body);
+          const parsed = z.strictObject({ itemId: inboxRefSchema }).safeParse(body);
           if (!parsed.success) return errorResponse("invalid_request", "Invalid inbox item");
           if (url.pathname.endsWith("/audio")) {
             if (!options.readWhatsAppAudio)
@@ -5722,8 +5762,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return errorResponse("unavailable", safeMessage(error), 503);
             }
           }
-          if (url.pathname.endsWith("/remove")) store.removeInboxItem(parsed.data.itemId);
-          else if (!store.markInboxItemReviewed(parsed.data.itemId, "read"))
+          const { itemId } = parsed.data;
+          const { rows } = inboxFor(authenticated);
+          if (url.pathname.endsWith("/remove")) inboxRows.remove(itemId, rows);
+          else if (!inboxRows.read(itemId, rows))
             return errorResponse("not_found", "Inbox item is no longer available", 404);
           return privateJson({ ok: true });
         }
@@ -7609,14 +7651,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     data.phoneUnlock === challenge,
                 );
                 if (challenge) data.phoneUnlock = challenge;
-                const leaveOut = (item: PhoneInboxItem) =>
-                  !cardAlerts.mayShow(item, deviceId) ||
-                  (item.state === "unread" &&
-                    alertedCard(item) !== undefined &&
-                    !cardAlerts.isFor(item, deviceId));
-                for (const part of splitInboxSnapshot(
-                  withoutItems(store.getInboxSnapshot(), leaveOut),
-                ))
+                for (const part of splitInboxSnapshot(inboxFor(data.principal).snapshot))
                   send({
                     ...envelope,
                     ok: true,
@@ -7658,8 +7693,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 if (!isCurrent()) return deny();
                 send({ ...envelope, ok: true, action, audio });
               } else {
-                if (action === "remove") store.removeInboxItem(command.itemId);
-                else if (!store.markInboxItemReviewed(command.itemId, "read")) return deny();
+                const { itemId } = command;
+                const rows = access === "whatsapp" ? [] : inboxFor(data.principal).rows;
+                if (action === "remove") inboxRows.remove(itemId, rows);
+                else if (!inboxRows.read(itemId, rows)) return deny();
                 send({ ...envelope, ok: true, action });
               }
             } catch {
@@ -8653,10 +8690,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           passedOn = [],
         } = bindOptions?.said?.() ?? { isTyped: true, turns: [] };
         return [
-          ...(isTyped ? [`accepted:${dispatchId}`] : []).concat(turns).map((eventId) => ({
-            sessionId,
-            eventId,
-          })),
+          ...(isTyped ? [{ sessionId, eventId: `accepted:${dispatchId}` }] : []),
+          ...turns,
           ...passedOn,
         ];
       };
@@ -10191,6 +10226,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
     daemonToolScopeForDispatch,
     keptRequestEpoch,
     cardsMoved,
+    /** A row of the inbox says what its request has left, as that is now. */
+    requestsMoved(requests: readonly string[]) {
+      if (inboxRows.has(requests)) ledger.phoneErrands.inboxMoved();
+    },
     scripts,
     /** This session became a phone call, so what waits on its cards ends. */
     leftConversation(sessionId: string) {

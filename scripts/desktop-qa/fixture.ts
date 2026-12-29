@@ -312,6 +312,7 @@ const jobAlerts = new JobAlerts({
   localTime: clockIn(undefined).full,
   toldWrong: (_sessionId, text) => controlPrompts("en").toldWrong(text),
   earlierInWork: (_sessionId, text) => controlPrompts("en").earlierInWork(text),
+  afterMessage: (_sessionId, words) => controlPrompts("en").afterMessage(words),
   nothingMoreComes: () => controlPrompts("en").nothingMoreComes,
   endedSince: () => controlPrompts("en").endedSince,
   onSaved(sessionId, dedupeKey) {

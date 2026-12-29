@@ -11,7 +11,7 @@ import {
   settledTurn,
 } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
-import { startTypedWork, type Step } from "./typed-work-fixture.ts";
+import { phoneClient, startTypedWork, type Step } from "./typed-work-fixture.ts";
 
 export const passphrase = "copper maple lantern";
 export const lineSession = "phone-line-fixture";
@@ -42,6 +42,7 @@ export async function setup({
   unlock = !onApp,
   hangBeforeWork = false,
   from = line.callerNumber,
+  device,
   gateway,
   extra,
   before,
@@ -51,6 +52,8 @@ export async function setup({
   hangBeforeWork?: boolean;
   /** The number that calls. The line stays locked for any but the owner's. */
   from?: string;
+  /** The phone whose own number it is, in place of the bridge. */
+  device?: string;
   gateway?: OpenAiLiveGateway;
   extra?: Parameters<typeof startTypedWork>[0];
   /** What the owner has done in their app before they call. */
@@ -88,18 +91,25 @@ export async function setup({
     ownerPassphrase: passphrase,
   });
   const sessionId = onApp ? "mac" : lineSession;
-  const phone = await connect(runtime.port!, sessionId, {
-    type: "start",
-    owner: "desktop",
-    draftCards: 1,
-    actionApprovalCards: 1,
-    pluginApprovalCards: 1,
-    messageApprovalCards: 1,
-    conversationCards: 1,
-    ...(!onApp && call),
-  });
+  const clientId = device && phoneClient(device);
+  if (device) enrollPhone(ledger, device, "b".repeat(43));
+  const phone = await connect(
+    runtime.port!,
+    sessionId,
+    {
+      type: "start",
+      owner: device ? "android" : "desktop",
+      draftCards: 1,
+      actionApprovalCards: 1,
+      pluginApprovalCards: 1,
+      messageApprovalCards: 1,
+      conversationCards: 1,
+      ...(!onApp && call),
+    },
+    clientId,
+  );
   onCleanup(() => phone.close());
-  await openCall(runtime, sessionId, phone.epoch, onApp ? undefined : call);
+  await openCall(runtime, sessionId, phone.epoch, onApp ? undefined : call, clientId);
   const providerSessionId = "rtc_" + sessionId;
   let time = 0;
   async function say(text: string) {
@@ -114,7 +124,14 @@ export async function setup({
   }
   const hang = async () =>
     expect(
-      (await openAiCall(runtime, "DELETE", { sessionId, connectionEpoch: phone.epoch })).ok,
+      (
+        await openAiCall(
+          runtime,
+          "DELETE",
+          { sessionId, connectionEpoch: phone.epoch },
+          clientId ? { "x-client-id": clientId } : {},
+        )
+      ).ok,
     ).toBe(true);
   const ask = async (instruction: string, steps: Step[], follow = work.follow) => {
     follow(steps);

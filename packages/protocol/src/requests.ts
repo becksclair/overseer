@@ -16,7 +16,7 @@ const madeSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("draft"),
     stands: z.boolean(),
-    /** The plugin that has it. */
+    /** The app that has it, by the name that people know. */
     plugin: z.string().min(1),
     /** As it was last saved. Missing if it could not be read then. */
     message: outgoingMessageSchema.optional(),
@@ -61,7 +61,10 @@ export const sessionRequestSchema = z.object({
     }),
   ),
   made: z.array(madeSchema),
-  /** The plugins, notes and files that were searched for it, and whether each could be read. */
+  /**
+   * Where it was searched for, and whether that could be read: "notes", "files", or an app by the name
+   * that people know.
+   */
   lookedAt: z.array(
     z.object({ place: z.string().min(1), state: z.enum(["reading", "read", "unread"]) }),
   ),

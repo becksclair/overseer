@@ -66,6 +66,17 @@ export const DEFAULT_COMPACTION_CONFIG: Readonly<CompactionThresholds> = {
   keepRecentTokens: 40_000,
 };
 
+/**
+ * Claude reads its whole window well and what it has cached costs little, so its chats stay whole
+ * for longer. The rest of the million is room for the answer, and for an estimate that is too low
+ * because the last request went to another model.
+ */
+export const CLAUDE_COMPACTION_CONFIG: Readonly<CompactionThresholds> = {
+  backgroundTriggerTokens: 630_000,
+  compactAtTokens: 700_000,
+  keepRecentTokens: 40_000,
+};
+
 /** Claude keeps what it has cached for five minutes. */
 export const DEFAULT_AWAY_TIMES: Readonly<AwayTimes> = {
   prepareAfterMs: 4 * 60_000,
@@ -134,25 +145,23 @@ function finiteNonNegative(value: unknown): number {
 /**
  * Resolves effective compaction thresholds for `modelId` and `contextWindow`, applying per-model
  * overrides and clamping safely when `contextWindow` is smaller than the configured ceiling.
+ * `defaults` are those of the model's provider.
  */
 export function effectiveCompactionThresholds(
   modelId: string,
   contextWindow: number,
   config?: CompactionConfig,
+  defaults: Readonly<CompactionThresholds> = DEFAULT_COMPACTION_CONFIG,
 ): CompactionThresholds {
   const override = config?.modelOverrides?.[modelId];
   let compactAtTokens =
-    override?.compactAtTokens ??
-    config?.compactAtTokens ??
-    DEFAULT_COMPACTION_CONFIG.compactAtTokens;
+    override?.compactAtTokens ?? config?.compactAtTokens ?? defaults.compactAtTokens;
   let backgroundTriggerTokens =
     override?.backgroundTriggerTokens ??
     config?.backgroundTriggerTokens ??
-    DEFAULT_COMPACTION_CONFIG.backgroundTriggerTokens;
+    defaults.backgroundTriggerTokens;
   let keepRecentTokens =
-    override?.keepRecentTokens ??
-    config?.keepRecentTokens ??
-    DEFAULT_COMPACTION_CONFIG.keepRecentTokens;
+    override?.keepRecentTokens ?? config?.keepRecentTokens ?? defaults.keepRecentTokens;
 
   if (Number.isFinite(contextWindow) && contextWindow > 0) {
     compactAtTokens = Math.min(compactAtTokens, Math.floor(contextWindow * 0.85));

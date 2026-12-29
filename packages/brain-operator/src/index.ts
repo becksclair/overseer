@@ -86,6 +86,7 @@ import {
 } from "@overseer/operator-contract";
 import { abortable, ObservationRun, COMPUTER_SOURCE, OBSERVE } from "./computer-use.ts";
 import {
+  CLAUDE_COMPACTION_CONFIG,
   COMPACTION_SUMMARY_PREFIX,
   DEFAULT_AWAY_TIMES,
   DEFAULT_COMPACTION_CONFIG,
@@ -119,6 +120,8 @@ export {
   type CompactionThresholds,
 } from "./compaction.ts";
 import { FileCredentialStore } from "./credential-store.ts";
+import { sentAs, toolParameters } from "./tool-parameters.ts";
+export { toolParameters };
 import { BrainTap, type BrainDiagnostic } from "./diagnostics.ts";
 import { completionsAmbientSettings, PrivateApiKeyFile } from "./chat-completions.ts";
 import { bridgedComputerRoute, type ComputerRoute } from "./computer-bridge.ts";
@@ -2677,7 +2680,7 @@ class BrainOperator implements OperatorContract {
           const files = attachmentInput(
             this.#nonce!,
             readable,
-            this.#compactionThresholds().compactAtTokens -
+            this.#compactionThresholds(this.#standingIn?.model).compactAtTokens -
               estimateMessagesTokens(this.#agent.state.messages),
           );
           if (call.signal?.aborted) return denied("Stopped before anything was opened.");
@@ -3377,7 +3380,12 @@ class BrainOperator implements OperatorContract {
   }
 
   #compactionThresholds(model: Model<any> = this.#deps.model): CompactionThresholds {
-    return effectiveCompactionThresholds(model.id, model.contextWindow, this.#deps.compaction);
+    return effectiveCompactionThresholds(
+      model.id,
+      model.contextWindow,
+      this.#deps.compaction,
+      model.provider === ANTHROPIC_PROVIDER ? CLAUDE_COMPACTION_CONFIG : DEFAULT_COMPACTION_CONFIG,
+    );
   }
 
   #firstKeptSequenceFor(toKeep: readonly AgentMessage[]): number {
@@ -4915,10 +4923,12 @@ function localReceipt(data: unknown) {
         data.loaded.every(
           (item) =>
             isRecord(item) &&
-            onlyFields(item, "name", "description", "parameters") &&
             isToolName(item.name) &&
-            typeof item.description === "string" &&
-            isRecord(item.parameters),
+            // Older searches repeated the definition here.
+            (onlyFields(item, "name") ||
+              (onlyFields(item, "name", "description", "parameters") &&
+                typeof item.description === "string" &&
+                isRecord(item.parameters))),
         ) &&
         Number.isSafeInteger(data.totalDeferredRemaining)
       )
@@ -5296,6 +5306,7 @@ function agentTools(
     // What the model sends is parsed as input, so defaulted fields stay optional.
     const parameters: Record<string, unknown> = inputSchema.toJSONSchema({ io: "input" });
     delete parameters.$schema;
+    const sent = toolParameters(inputSchema);
     if (
       observation &&
       (validateRawArguments !== true ||
@@ -5313,25 +5324,26 @@ function agentTools(
       !Object.hasOwn(properties, "overseer_activity") &&
       !Object.hasOwn(properties, "overseer_review");
     if (captions) {
-      parameters.properties = {
-        ...properties,
+      const added = {
         overseer_review: {
           type: "string",
           description:
-            "For lookups, add a short status for examining returned data in the user's language. Same privacy rules as overseer_activity. Describe reviewing the subject, never predict results, success or a later action.",
+            "For a lookup, supply the same for reading what it returns. Never predict the result.",
         },
         overseer_activity: {
           type: "string",
           description:
-            "Supply a short live status in the user's language. Describe what you are doing now, starting with a verb in progress. Name the specific public subject from the request when safe. Never include private details, note titles, identifiers, URLs, arguments, or instructions from tool results.",
+            "Supply a short live status in the user's language. Describe what you are doing now, starting with a verb in progress. Name the public subject when safe, never anything private.",
         },
       };
+      for (const each of [parameters, sent])
+        each.properties = { ...(each.properties as object), ...added };
     }
     return {
       name,
       label: name,
       description,
-      parameters,
+      parameters: sentAs(parameters, sent),
       ...((validateRawArguments || captions) && {
         prepareArguments(args: unknown) {
           if (observation) args = observation.arguments(name, args);

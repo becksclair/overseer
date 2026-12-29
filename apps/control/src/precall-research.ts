@@ -125,8 +125,15 @@ export function compareProvenancedFactsDeterministically(
 // ============================================================================
 
 export const DEFAULT_PRECALL_PER_SOURCE_TIMEOUT_MS = 10_000;
-export const DEFAULT_PRECALL_TOTAL_TIMEOUT_MS = 15_000;
-export const DEFAULT_PRECALL_HINDSIGHT_VENUE_TIMEOUT_MS = 2_000;
+/** The memory takes 8 to 13 seconds to answer. Nobody is on the line yet. */
+const MEMORY_TIMEOUT_MS = 20_000;
+const NOTES_TIMEOUT_MS = 15_000;
+/**
+ * The notes, the memory and the other sources one after another, as for a call whose place only the
+ * memory can name, and room to spare: when this has passed, the call is not placed.
+ */
+export const DEFAULT_PRECALL_TOTAL_TIMEOUT_MS =
+  NOTES_TIMEOUT_MS + MEMORY_TIMEOUT_MS + DEFAULT_PRECALL_PER_SOURCE_TIMEOUT_MS + 5_000;
 
 const MAX_SNIPPET_CHARS = 600;
 const MAX_HITS_PER_SOURCE = 12;
@@ -396,7 +403,6 @@ export type PreCallResearchOptions = {
   ownerPhoneNumbers?: readonly string[];
   perSourceTimeoutMs?: number;
   totalTimeoutMs?: number;
-  hindsightVenueTimeoutMs?: number;
   /**
    * When true (default), cancels strictly lower-priority/unneeded straggler sources as soon as
    * sufficient fresh trusted evidence has arrived.
@@ -1091,10 +1097,10 @@ async function ingestPublicWebHits(
  * - **Stage 0 (Fast Path, <50ms)**: checks explicit owner input + canonical Obsidian `_Directory.md`
  *   (or legacy `_Index.md`) + single business note + matching scoped preferences FIRST. Short-circuits
  *   immediately when trusted fresh venue + phone (+ usual order if requested) are already satisfied.
- * - **Stage 1 (Concurrent Independent Lookups)**: resolves venue name fast (with tight 2s
- *   Hindsight budget if needed), then runs all independent sources concurrently via
- *   `Promise.allSettled` with per-source `AbortController` timeouts (10s, as the memory can take 6s)
- *   and a bounded total deadline (15s), cancelling unneeded stragglers cleanly and merging in strict deterministic
+ * - **Stage 1 (Concurrent Independent Lookups)**: asks the memory for the venue first if nothing else
+ *   names one, then runs all independent sources concurrently via `Promise.allSettled` with
+ *   per-source `AbortController` timeouts (10s, and 20s for the memory) and a bounded total deadline,
+ *   cancelling unneeded stragglers cleanly and merging in strict deterministic
  *   priority order regardless of promise completion order.
  */
 export async function runFastPreCallResearch(
@@ -1110,10 +1116,11 @@ export async function runFastPreCallResearch(
   const totalTimeoutMs = options.totalTimeoutMs ?? DEFAULT_PRECALL_TOTAL_TIMEOUT_MS;
   const deadline = AbortSignal.timeout(totalTimeoutMs);
   const canonicalSignal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
-  const canonicalRead = <T>(read: () => Promise<T>) => runWithAbortRace(read, canonicalSignal);
+  const notesSignal = AbortSignal.any([canonicalSignal, AbortSignal.timeout(NOTES_TIMEOUT_MS)]);
+  const canonicalRead = <T>(read: () => Promise<T>) => runWithAbortRace(read, notesSignal);
   const perSourceTimeoutMs = options.perSourceTimeoutMs ?? DEFAULT_PRECALL_PER_SOURCE_TIMEOUT_MS;
-  const hindsightVenueTimeoutMs =
-    options.hindsightVenueTimeoutMs ?? DEFAULT_PRECALL_HINDSIGHT_VENUE_TIMEOUT_MS;
+  // The memory does not use up a shorter total, which would keep the call from being placed.
+  const memoryTimeoutMs = Math.min(MEMORY_TIMEOUT_MS, totalTimeoutMs / 2);
   const earlyCancelStragglers = options.earlyCancelStragglers ?? true;
   const scrubOpts: ScrubOpts = {
     extraSecrets: options.extraSecrets,
@@ -1264,7 +1271,7 @@ export async function runFastPreCallResearch(
         }
       }
     } catch (error) {
-      if (!canonicalSignal.aborted) throw error;
+      if (!notesSignal.aborted) throw error;
       businessLookupBlocked = "deadline";
     }
   }
@@ -1555,7 +1562,7 @@ export async function runFastPreCallResearch(
     const hasInitialVenueTokens =
       Boolean(currentVenueAnchor()) || tokenizeVenue(initialAnchor).length > 0;
     if (options.sources?.hindsight && !hasInitialVenueTokens && !totalController.signal.aborted) {
-      await runHindsightStage(Math.min(hindsightVenueTimeoutMs, remainingMs()));
+      await runHindsightStage(Math.min(memoryTimeoutMs, remainingMs()));
 
       if (canSkipLiveLookups()) {
         for (const id of ["places", "public_web", "email", "whatsapp"] as const) {
@@ -1934,7 +1941,8 @@ export async function runFastPreCallResearch(
       const sourceController = new AbortController();
       activeControllers.set(task.id, sourceController);
       const unlinkTotal = linkParentSignal(totalController.signal, sourceController);
-      const sourceBudget = Math.min(perSourceTimeoutMs, remainingMs());
+      const timeoutMs = task.id === "hindsight" ? memoryTimeoutMs : perSourceTimeoutMs;
+      const sourceBudget = Math.min(timeoutMs, remainingMs());
       const sourceTimer = setTimeout(() => {
         sourceController.abort(new SourceAbortError(`Source ${task.id} timed out`));
       }, sourceBudget);

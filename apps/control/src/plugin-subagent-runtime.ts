@@ -322,7 +322,8 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   noteUse?: () => (plugin: string, worked: boolean) => void;
   /** The same, for whose request a draft in an app was saved, or is no longer there. */
   noteDraft?: () => (draft: NotedDraft, state: "saved" | "changed" | "gone") => void;
-  draftsChanged?: () => void;
+  /** Something became of this draft, or a job has news of it. */
+  draftsChanged?: (key: string) => void;
   timeoutMs?: number;
   maxConcurrentWorkers?: number;
   /** Per-run turn budget advertised in the subagent prompt (defaults to `DEFAULT_SUBAGENT_MAX_TURNS`). */
@@ -347,6 +348,8 @@ export type PluginSubagentRuntime = {
   readonly namespaces: readonly string[];
   readonly loadedSkills: () => string[];
   pendingDrafts(): PendingDraft[];
+  /** Whether it tells of this draft, or did until something became of it. */
+  tellsOfDraft(key: string): boolean;
   /**
    * For the worker itself, before it goes on: the drafts that it saved and that still stand, whoever
    * has worked with them since, and its calls that may have saved one, as no answer to them has come.
@@ -363,6 +366,10 @@ export type PluginSubagentRuntime = {
   stopAsking(resumable: boolean): Promise<void>;
   close(): Promise<void>;
 };
+
+/** Marks a call on record that can do more than read. */
+const changeMark = ({ annotations }: { annotations?: { readOnlyHint?: boolean } }) =>
+  annotations?.readOnlyHint !== true && { mayChange: true };
 
 /**
  * Creates a scoped plugin subagent runtime with Pi code-mode (`codemode`), lazy MCP namespace
@@ -679,7 +686,7 @@ export async function createPluginSubagentRuntime(
     "6. Inside `codemode`, `store(key, value)` and `load(key)` persist compact structured data across codemode runs and daemon restarts (up to 256 KB total). Do not `store()` raw API responses when a projection, summary, or direct return suffices, and clear stale keys with `store(key, undefined)` before storing new data.",
     options.look
       ? `7. ${lookRule(options.look.mayOpen())}`
-      : `7. ${purchaseRule} That is ${askToBuyTool.name}, called on its own and not inside \`codemode\`, so end the script before that click.`,
+      : `7. ${purchaseRule} Ask with ${askToBuyTool.name}, called on its own and not inside \`codemode\`, so end the script before that click.`,
     ...(skillSections.length > 0 ? ["## Scoped Plugin Skills\n" + skillSections.join("\n\n")] : []),
     ...(preloadedSkillBodies.length > 0
       ? ["## Preloaded Skills\n" + preloadedSkillBodies.join("\n\n")]
@@ -925,11 +932,11 @@ export async function createPluginSubagentRuntime(
              * News of a draft is told once the call is over, since what it says is read within the
              * call. If the worker was stopped, the call is over before the plugin answers.
              */
-            let hasNews = false;
+            const news = new Set<string>();
             let isOver = false;
-            const draftHasNews = () => {
-              if (isOver) options.draftsChanged?.();
-              else hasNews = true;
+            const draftHasNews = (key: string) => {
+              if (isOver) options.draftsChanged?.(key);
+              else news.add(key);
             };
             const noteDraft = options.noteDraft?.();
             const noted = ({ id, message }: StandingDraft): NotedDraft => ({
@@ -938,9 +945,9 @@ export async function createPluginSubagentRuntime(
               ...(message && { message }),
             });
             function onDraft(draft: StandingDraft, state: DraftState, isToldOf: boolean) {
-              // Another job can be the one that tells of it.
-              if (isToldOf) draftHasNews();
               const { key } = draft;
+              // Another job can be the one that tells of it.
+              if (isToldOf) draftHasNews(key);
               if (state === "saved" || state === "read" || state === "ended")
                 noteDraft?.(noted(draft), "saved");
               if (state === "changed") noteDraft?.(noted(draft), state);
@@ -958,17 +965,21 @@ export async function createPluginSubagentRuntime(
               } else if (state === "requested" && known) {
                 requested = { key, draft: known };
                 drafts.delete(key);
-                options.draftsChanged?.();
+                options.draftsChanged?.(key);
               }
             }
             const noteUse = options.noteUse?.();
             const isStopped = options.noteStop?.();
-            const mayChange = matched.annotations?.readOnlyHint !== true && { mayChange: true };
+            let mayChange = changeMark(matched);
             const callStarted = performance.now();
             let resumeClock: (() => void) | undefined;
             let cameTo: Promise<void> | undefined;
             /** What came of a call that needed no card, as nothing else records that. */
             let cardFree: Promise<AllowedCallOutcome> | undefined;
+            const callId = crypto.randomUUID();
+            const action = { id: callId, plugin: pkg.name, tool: matched.name };
+            /** Whether it stands on record as begun without a card. */
+            let isBegun: true | undefined;
             /** What this run read is recorded only once it is over. */
             const drawnOn = () =>
               joinSources([
@@ -977,6 +988,11 @@ export async function createPluginSubagentRuntime(
               ]);
             const authorize: PortableMcpCallAuthorization | undefined = options.authorize
               ? async (invocation) => {
+                  // The app can say something else of the tool by now than when it was listed.
+                  mayChange = changeMark(invocation.tool);
+                  // It is asked again if the sign-in changed, and then the first try was not made.
+                  if (isBegun) store.noteBegun(agentId, voiceSessionId, { ...action, isOff: true });
+                  isBegun = undefined;
                   const asks = invocation.decision === "require_approval";
                   if (asks) resumeClock ??= clock.hold();
                   let refusal: string | undefined;
@@ -1045,7 +1061,7 @@ export async function createPluginSubagentRuntime(
                         if (card.sendsMessage && state === "done")
                           approval.cameTo = `${MESSAGE_ANSWERED}.`;
                         store.noteOwnerCard(agentId, voiceSessionId, { ...card, state });
-                        if (requested) options.draftsChanged?.();
+                        if (requested) options.draftsChanged?.(requested.key);
                       });
                     else if (
                       invocation.draftStatus &&
@@ -1055,8 +1071,14 @@ export async function createPluginSubagentRuntime(
                         approval.cameTo = invocation.draftStatus!();
                       });
                   }
-                  if (requested) options.draftsChanged?.();
-                  if (approved && !asks) cardFree = invocation.outcome;
+                  if (requested) options.draftsChanged?.(requested.key);
+                  if (approved && !asks) {
+                    cardFree = invocation.outcome;
+                    if (mayChange) {
+                      store.noteBegun(agentId, voiceSessionId, action);
+                      isBegun = true;
+                    }
+                  }
                   if (approved && invocation.message) sending.add(execution);
                   if (asks) {
                     const approvalDetail = sanitizeEventPayload({
@@ -1141,6 +1163,7 @@ export async function createPluginSubagentRuntime(
               const message = error instanceof Error ? error.message : String(error);
               const isUnsettled = mayChange && (await cardFree) === "unknown";
               const detail = sanitizeEventPayload({
+                id: callId,
                 plugin: pkg.name,
                 server: bindingForNs.serverName,
                 tool: matched.name,
@@ -1159,17 +1182,19 @@ export async function createPluginSubagentRuntime(
               await cameTo;
               isOver = true;
               if (requested) drafts.delete(requested.key);
-              if (hasNews) options.draftsChanged?.();
+              for (const key of news) options.draftsChanged?.(key);
             }
             noteUse?.(pkg.name, !outcome.isError);
             if (matched.annotations?.readOnlyHint === true)
               asked?.saw(pkg.name, matched.name, args, outcome.data);
 
             const detail = sanitizeEventPayload({
+              id: callId,
               plugin: pkg.name,
               server: bindingForNs.serverName,
               tool: matched.name,
               ...mayChange,
+              ...(isBegun && { isBegun }),
               argKeys:
                 args && typeof args === "object" && !Array.isArray(args)
                   ? Object.keys(args as Record<string, unknown>)
@@ -1282,6 +1307,7 @@ export async function createPluginSubagentRuntime(
     namespaces: pendingNamespaces,
     loadedSkills: () => [...loadedSkillKeys],
     pendingDrafts: () => pendingDrafts(drafts.keys()),
+    tellsOfDraft: (key) => drafts.has(key),
     leftInApps: () => ({
       drafts: [...saved].flatMap(([key, namespace]) => {
         const draft = options.pool.standingDraft(key);

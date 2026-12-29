@@ -150,7 +150,7 @@ const PLACES = new Map([
   ["files", "files on the computer"],
   ["notes", "notes"],
 ]);
-const placeName = (place: string) => PLACES.get(place) ?? place.replaceAll("-", " ");
+const placeName = (place: string) => PLACES.get(place) ?? place;
 const dayAndTime = (at: string) =>
   new Date(at).toLocaleString(undefined, {
     weekday: "short",

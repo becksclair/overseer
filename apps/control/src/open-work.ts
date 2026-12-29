@@ -62,6 +62,8 @@ type Options = {
   isHelperAwaitingApproval: (agentId: string) => boolean;
   /** Whether a call in this session can stop what was asked for in the other one. */
   canStopIn: (sessionId: string, otherId: string) => boolean;
+  /** Whether this has asked them something that they can answer here, in whatever session it is. */
+  canAnswer: (task: Running) => boolean;
   /** What a helper is at now, by the ID that stops it, and the request that it does so for. */
   helpersJob: (
     agentId: string,
@@ -103,10 +105,16 @@ export function openWork(sessionId: string, options: Options): OpenWork[] {
       works.push(...workOf(id, options, device, options.canStopIn(sessionId, id)));
       continue;
     }
-    // Sessions that are not of one conversation share nothing, but she must not say that nothing
-    // runs or waits.
+    const answerable = new Set(
+      running.flatMap((task) =>
+        task.sessionId === id && options.canAnswer(task) ? task.taskId : [],
+      ),
+    );
+    // Otherwise sessions that are not of one conversation share nothing, but she must not say that
+    // nothing runs or waits.
     for (const work of workOf(id, options, {}))
-      if (!isUnconfirmedJob(work))
+      if (work.job && answerable.has(work.job.id)) works.push(work);
+      else if (!isUnconfirmedJob(work))
         works.push({
           askedOn: {},
           state: work.state,

@@ -808,6 +808,7 @@ function helped(agentId: string, task: Work, ...read: Parameters<typeof recordSo
   for (const sources of [[{ kind: "web" }] as const, ...read])
     recordSources(ledger.database, "desk-one", helperSource(agentId), sources as never);
   helpers.file(run, { outcome: "answered", decision: "Sunny", reference: "the web" }, []);
+  return run;
 }
 const rowsOf = (reader: Reader) => {
   const { calls } = conversationReader(ledger).page(reader);
@@ -982,6 +983,27 @@ describe("after a secret was opened in a leg", () => {
       show();
       expect(rowsOf(DESKTOP)).toEqual(all);
       expect(rowsOf(PHONE_READER)).toEqual([free]);
+    });
+
+    test("calls each app by the name that people know", () => {
+      const { free, task } = openCall();
+      const run = helped("mail", task);
+      new WorkerResultStore(ledger.database).noteUse(run, { plugin: "google-mail" }, "worked");
+      for (const plugin of ["google-mail", "work-mail"])
+        noteMade(ledger.database, task, { kind: "draft", plugin, id: "1" });
+      const names = new Map([["google-mail", "Gmail"]]);
+      const records = new CallRecords(ledger.database, (plugin) => names.get(plugin));
+      const { requests } = records.get("desk-one", "call", {
+        writing: () => false,
+        canWrite: true,
+      })!;
+      expect(requests).toMatchObject([
+        {
+          words: free,
+          made: [{ plugin: "Gmail" }, { plugin: "work mail" }],
+          lookedAt: [{ place: "Gmail" }],
+        },
+      ]);
     });
 
     test("is shown with what a helper found that is known to be free of it", () => {

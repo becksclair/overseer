@@ -1309,6 +1309,7 @@ export class Ledger {
     this.conversation = new MainConversation(this.database);
     this.objectives = new ObjectiveStore(this.database);
     this.requests = new RequestStore(this.database);
+    this.phoneErrands.requestOf = (item) => this.requests.ofItem(item);
     this.standingInstructions = new StandingInstructionStore(this.database);
     this.assertPersonaRevisions();
     // Last, so a start that is refused leaves the ledger as it was.
@@ -5943,6 +5944,18 @@ export class Ledger {
       answer: given ? this.operatorAction(given.command_id) : null,
       leavesRest: given !== null && this.leavesRest(given.command_id),
     };
+  }
+
+  /** Whether this work has ever asked the owner something by itself, whatever became of it. */
+  hasAskedOwner({ sessionId, taskId }: Pick<TaskDispatch, "sessionId" | "taskId">): boolean {
+    return this.database
+      .query<{ id: string }, [string, string]>(
+        `SELECT envelope_json ->> '$.payload.questionId' AS id
+         FROM session_events INDEXED BY session_events_type
+         WHERE session_id = ? AND event_type = 'TaskQuestion' AND envelope_json ->> '$.taskId' = ?`,
+      )
+      .all(sessionId, taskId)
+      .some(({ id }) => isParkedQuestionId(id));
   }
 
   /** What work once asked the owner by itself, by the ID of the question, whatever became of it. */

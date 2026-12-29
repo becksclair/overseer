@@ -2,12 +2,13 @@
  * The approval card of a message outlasts the request that asked for it. Others go on meanwhile,
  * and what comes of the card reaches the owner by itself. On the real daemon with scripted models.
  */
-import { describe, expect, onTestFinished, setSystemTime, test } from "bun:test";
+import { describe, expect, onTestFinished, setSystemTime, spyOn, test } from "bun:test";
 import { type PluginMcpApproval, PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { HeldByWork, type JobJudge } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
+import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { MAC, note as noting, session } from "./chat-lane-fixture.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
 import type { Realtime } from "./outbound-errand-fixture.ts";
@@ -305,6 +306,28 @@ describe("once the request has its answer", () => {
     const killed = c.work.kill();
     answer();
     await killed;
+    await until(() =>
+      c.inbox().some((item) => item.includes("Nobody knows whether the message to Nora was sent.")),
+    );
+    expect(toTell(c)).toContain("nobody knows whether it went through");
+    expect(c.sent()).toHaveLength(1);
+  });
+
+  test("a kill while the daemon waits for that answer to stop sends nothing again either", async () => {
+    const c = await cardIsUp();
+    const answer = c.work.holdAnswers();
+    c.desk.approve(c.card);
+    await until(() => c.sent().length === 1);
+    using stopsWorkers = spyOn(BrainSubagentCoordinator.prototype, "close");
+    let hasStopped = false;
+    const stopped = c.work.runtime.close().then(() => void (hasStopped = true));
+    await until(() => stopsWorkers.mock.calls.length > 0);
+    const left = c.ledger.database.serialize();
+    expect(hasStopped).toBe(false);
+    // This daemon still hears the answer. What the kill left behind does not have it.
+    answer();
+    await stopped;
+    await c.work.kill(left);
     await until(() =>
       c.inbox().some((item) => item.includes("Nobody knows whether the message to Nora was sent.")),
     );
@@ -1168,8 +1191,7 @@ test("new words after a stop are not told to wait for the card that was answered
     write("See you at eight"),
     waitsAgain,
   ]);
-  const answer = c.work.holdAnswers();
-  onTestFinished(answer);
+  c.work.holdAnswers();
   const desk = await c.owner();
   const card = await desk.card();
   // It waits again by now, so it asks the model for nothing more that is meant for the new words.

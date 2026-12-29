@@ -344,7 +344,10 @@ function pinnedApi(id: string): ProviderStreams {
       onPayload: async (...args: Parameters<NonNullable<StreamOptions["onPayload"]>>) => {
         // The SDK reads its log level when Pi builds its client, which could log this request.
         assertNoAmbientSettings();
-        return claudeCacheMarks(claudeToolsAgain((await options?.onPayload?.(...args)) ?? args[0]));
+        const body = claudeToolsAgain((await options?.onPayload?.(...args)) ?? args[0]);
+        // Pi lowers this if the last answer reported a nearly full window. It does not know what has
+        // left the conversation since, and Claude itself stops where its window ends.
+        return { ...(claudeCacheMarks(body) as object), max_tokens: MAX_OUTPUT };
       },
       onResponse: (...args: Parameters<NonNullable<StreamOptions["onResponse"]>>) => {
         answering = args[0].status < 400;
