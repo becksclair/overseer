@@ -74,7 +74,7 @@ const CATEGORY_NAMESPACES: readonly CodeModeDiscoveryNamespace[] = [
   {
     name: "notes",
     description:
-      "Notes, memory, and procedures: Obsidian find and read notes, memory retain and forget, finding, reading and saving procedures.",
+      "Notes, memory, and procedures: Obsidian find and read notes, memory retain and forget, finding, reading, saving and forgetting procedures.",
   },
   {
     name: "coding",

@@ -2,14 +2,20 @@ import { type FileHandle, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { SOURCE_KINDS, type SourceLabel } from "@overseer/protocol";
 import { z } from "zod";
 import { ContainedDirectory } from "../contained-directory.ts";
 import { parseSkillModelEffort, type SkillModelEffortOverride } from "../skill-model-effort.ts";
-import { LEARNED_AUTHOR } from "./skill.ts";
+import { LEARNED_AUTHOR, parseSkillFrontmatter, sha256 } from "./skill.ts";
 
 export const findProceduresToolName = "find_procedures";
 export const readProcedureToolName = "read_procedure";
 export const saveProcedureToolName = "save_procedure";
+export const changeProcedureToolName = "change_procedure";
+export const PROCEDURE_SOURCE = "operator-skill";
+
+/** The digest of each saved procedure that a request has seen whole. */
+export type KnownProcedures = Map<string, string>;
 
 /** A larger skill is never offered: the whole procedure stays in the conversation once read. */
 export const MAX_PROCEDURE_BYTES = 16 * 1024;
@@ -75,12 +81,21 @@ const denied = (reason: string) => ({ kind: "denied", reason }) as const;
 const stale = denied("Tool binding is no longer active");
 const unavailable = (reason: string) => ({ kind: "unavailable", reason }) as const;
 const untrusted = (data: unknown) =>
-  ({ kind: "untrusted", source: "operator-skill", data }) as const;
+  ({ kind: "untrusted", source: PROCEDURE_SOURCE, data }) as const;
+
+/** Whoever reads a procedure also draws on what it was written from. */
+export const procedureLabels = (from: readonly string[] = []): SourceLabel[] => [
+  { kind: "connector", ref: PROCEDURE_SOURCE },
+  ...SOURCE_KINDS.filter((kind) => from.includes(kind)).map((kind) => ({ kind })),
+];
 
 type Procedure = {
   name: string;
   description: string;
   body: string;
+  sha256: string;
+  /** The kinds of source it was written from, where that was noted. */
+  from?: string[];
   executionOverride?: SkillModelEffortOverride;
 };
 
@@ -99,13 +114,15 @@ async function readBounded(file: FileHandle) {
   return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
 }
 
-const frontmatterOf = (content: string) => content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+export const frontmatterOf = (content: string) =>
+  content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
 
 /** What the model gets of a procedure, or undefined when it can't be offered safely. */
 export function readableProcedure(name: string, content: string) {
   const frontmatter = frontmatterOf(content);
   if (!frontmatter) return;
-  const fields = metadata.parse(Bun.YAML.parse(frontmatter[1]!));
+  const { data: fields } = metadata.safeParse(Bun.YAML.parse(frontmatter[1]!));
+  if (!fields) return;
   const description = fields.description.replace(/\s+/g, " ");
   // Frontmatter and comments are for whoever maintains the skill, not for the model.
   const body = content
@@ -147,6 +164,8 @@ async function load(
       readable && {
         name,
         ...readable,
+        sha256: sha256(content),
+        from: parseSkillFrontmatter(content)?.from,
         ...(!learned && parsedOverride.override && { executionOverride: parsedOverride.override }),
       }
     );
@@ -219,10 +238,13 @@ export function procedureDiscovery(
 
   return {
     workspace,
-    /** One binding per dispatch. `isCurrent` is that dispatch's live authority. */
-    bind(isCurrent: () => boolean): OperatorToolBinding {
+    /** One binding per dispatch. `isCurrent` is that dispatch's live authority, and `known` gets
+     * what it reads. */
+    bind(isCurrent: () => boolean, known?: KnownProcedures): OperatorToolBinding {
       const listed = new Set<string>();
       let activeOverride: SkillModelEffortOverride | undefined;
+      let reads = 0;
+      let latest = 0;
 
       async function find(task: string, current: () => boolean) {
         const { found, incomplete } = await catalog(current);
@@ -253,15 +275,23 @@ export function procedureDiscovery(
 
       async function read(name: string, current: () => boolean) {
         if (!listed.has(name)) return denied(`Find it with ${findProceduresToolName} first`);
+        const order = ++reads;
         using directory = new ContainedDirectory(await skillsDirectory());
         const procedure = await load(directory, name, options.onWarning);
         if (!current()) return stale;
         if (typeof procedure !== "object")
           return unavailable("That procedure is no longer available");
-        if (procedure.executionOverride) {
+        // The one that was asked for last decides, also if it asks for nothing or came back sooner.
+        if (order > latest) {
+          latest = order;
           activeOverride = procedure.executionOverride;
         }
-        return untrusted({ name, procedure: procedure.body });
+        known?.set(name, procedure.sha256);
+        const { body, from } = procedure;
+        return {
+          ...untrusted({ name, procedure: body, writtenFrom: from }),
+          ...(from && { sourceLabels: procedureLabels(from) }),
+        };
       }
 
       return {

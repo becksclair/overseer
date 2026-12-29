@@ -114,9 +114,18 @@ later in the conversation. She writes the procedure herself with `save_procedure
 what she did and what went wrong on the way. She can also save one unasked when she had
 to work out a way that will be needed again. It lands under
 `.agents/skills/<name>/SKILL.md` with `metadata.author: kate-learning`, and any later
-conversation can find it. To replace one she first gets its text, and every version is
-kept. She cannot change a procedure that a person wrote or one that is bundled. Work
-that draws on something kept out of memory, such as an opened password, saves nothing.
+conversation can find it. To replace one she first gets its text, and the last 20
+versions are kept. She cannot change a procedure that a person wrote or one that is bundled.
+
+`metadata.from` in the file names the kinds of source a procedure was written from, such as
+`mail` or `web`, and `owner` where it was only you. She sees it when she reads the procedure.
+Keys and tokens are left out of what is saved, and she is told which lines had one, so that
+she can write where it is kept instead. A conversation that is kept out of memory, for example
+because a password was opened in it, saves nothing.
+
+Tell her to forget how she does something and she puts the procedure away with
+`change_procedure`. She no longer finds it, and it comes back when you ask. One that you
+put away or switched off stays that way until then, also if she learns the same thing again.
 
 The daemon also reviews its own record after a task and after a typed correction, without
 a model. These reviews cover checks of the requested model and effort, the

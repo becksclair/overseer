@@ -27,6 +27,7 @@ import { markCorrectionToolName } from "./learning/brain-learning-tools.ts";
 import {
   findProceduresToolName,
   readProcedureToolName,
+  changeProcedureToolName,
   saveProcedureToolName,
 } from "./learning/discovery.ts";
 import { nodeReplToolNames } from "./node-repl-worker.ts";
@@ -358,6 +359,7 @@ test("it is known of every tool whether it searches something of the owner's", (
     findProceduresToolName,
     readProcedureToolName,
     saveProcedureToolName,
+    changeProcedureToolName,
     markCorrectionToolName,
     SESSION_PLAN_READ_TOOL_NAME,
     SESSION_PLAN_UPDATE_TOOL_NAME,

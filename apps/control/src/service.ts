@@ -202,7 +202,7 @@ import {
   askAboutMessage,
 } from "./owner-asked.ts";
 import { isKeptOutTask } from "./said-reads.ts";
-import { mayUsePrivateMemory } from "./private-memory.ts";
+import { isWithheldFromMemory, mayUsePrivateMemory } from "./private-memory.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore, UnsupportedAttachmentError } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
@@ -303,9 +303,11 @@ import { callWeatherData, fetchLocalWeather } from "./local-weather.ts";
 import { bindBrainEvidence } from "./learning/brain-evidence.ts";
 import { bindBrainLearningTools, type PreviousTask } from "./learning/brain-learning-tools.ts";
 import {
+  changeProcedureToolName,
   findProceduresToolName,
   readProcedureToolName,
   saveProcedureToolName,
+  type KnownProcedures,
   type procedureDiscovery,
 } from "./learning/discovery.ts";
 import { procedureWriting } from "./learning/save-procedure.ts";
@@ -8605,6 +8607,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ownerBrain && (isPrivate || hasDesktopHere(sessionId))
           ? options.procedureDiscovery
           : undefined;
+      const knownProcedures: KnownProcedures = new Map();
       const weatherTool =
         ownerBrain && (isPrivate || callWeather?.isCurrent()) ? getCallWeather : undefined;
       const coding =
@@ -8655,9 +8658,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : lookup?.kind === "contact"
                 ? options.googleContactsRead?.bind(expected, ownerBrainCurrent, lookup.prefix)
                 : undefined,
-            procedures?.bind(ownerBrainCurrent),
-            procedures && !lookup && !ephemeralReplay && (isPrivate || bindOptions?.previousTask)
-              ? procedureWriting(procedures.workspace).bind(ownerBrainCurrent)
+            procedures?.bind(ownerBrainCurrent, knownProcedures),
+            procedures && !lookup && !ephemeralReplay && isPrivate
+              ? procedureWriting(procedures.workspace).bind({
+                  isCurrent: ownerBrainCurrent,
+                  isWithheld: () => isWithheldFromMemory(ledger, expected),
+                  known: knownProcedures,
+                })
               : undefined,
             procedures && !lookup && !ephemeralReplay && bindOptions?.previousTask
               ? onlyThere(
@@ -8723,6 +8730,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === findProceduresToolName ||
           name === readProcedureToolName ||
           name === saveProcedureToolName ||
+          name === changeProcedureToolName ||
           name === SESSION_PLAN_READ_TOOL_NAME ||
           name === SESSION_PLAN_UPDATE_TOOL_NAME ||
           name === "end_phone_call" ||

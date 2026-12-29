@@ -466,6 +466,14 @@ test("owner-authored procedure activates turn-scoped model/effort override and r
       { toolCallId: "read-empty-meta" },
     );
     expect(emptyMetaBinding.getSkillOverride?.()).toEqual({ model: "gpt-6.2-sol", effort: "low" });
+
+    // The one that is asked for last decides, whichever is there first, also if it asks for nothing.
+    const read = (name: string) =>
+      emptyMetaBinding.invoke(readProcedureToolName, { name }, { toolCallId: `read-${name}` });
+    await Promise.all([read("empty-meta"), read("learned-escalation")]);
+    expect(emptyMetaBinding.getSkillOverride?.()).toBeUndefined();
+    await Promise.all([read("learned-escalation"), read("empty-meta")]);
+    expect(emptyMetaBinding.getSkillOverride?.()).toMatchObject({ effort: "low" });
   } finally {
     controller.abort();
     await manager.close();

@@ -1,15 +1,16 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   findProceduresToolName as find,
   MAX_PROCEDURE_BYTES,
   procedureDiscovery,
+  changeProcedureToolName as change,
   readProcedureToolName as read,
   saveProcedureToolName as save,
 } from "./discovery.ts";
-import { listSkillRevisions } from "./maintenance.ts";
+import { listArchivedSkills, listSkillRevisions } from "./maintenance.ts";
 import { procedureWriting } from "./save-procedure.ts";
 import { listSkills, readSkill } from "./skill.ts";
 import { cleanup, project } from "./test-fixture.ts";
@@ -25,10 +26,13 @@ const invoice = {
 };
 
 /** One request that may write. */
-const request = (workspace: string, isCurrent = () => true) => {
-  const tools = procedureWriting(workspace).bind(isCurrent);
-  return (args: object, more: object = {}) => tools.invoke(save, args, { ...call, ...more });
+const request = (workspace: string, isCurrent = () => true, isWithheld = () => false) => {
+  const tools = procedureWriting(workspace).bind({ isCurrent, isWithheld, known: new Map() });
+  return (args: object, more: object = {}) =>
+    tools.invoke("action" in args ? change : save, args, { ...call, sources: [], ...more });
 };
+const forget = { name: invoice.name, action: "forget" };
+const bringBack = { name: invoice.name, action: "bring_back" };
 
 const denied = (reason: string) => ({ kind: "denied", reason: expect.stringContaining(reason) });
 
@@ -53,7 +57,8 @@ test("a later conversation finds and reads what was saved of a real task", async
   expect(await later.invoke(read, { name: invoice.name }, call)).toEqual({
     kind: "untrusted",
     source: "operator-skill",
-    data: { name: invoice.name, procedure: invoice.procedure },
+    sourceLabels: [{ kind: "connector", ref: "operator-skill" }],
+    data: { name: invoice.name, procedure: invoice.procedure, writtenFrom: ["owner"] },
   });
 });
 
@@ -66,11 +71,11 @@ test("a saved procedure is replaced only by a request that saw it, and its old t
   // What it has just written itself, it knows.
   expect(await first(invoice)).toMatchObject({ status: "updated" });
 
-  const change = request(workspace);
-  expect(await change(better)).toMatchObject({
+  const later = request(workspace);
+  expect(await later(better)).toMatchObject({
     kind: "untrusted",
     source: "operator-skill",
-    data: { status: "exists", saved: expect.stringContaining("Take the amount with VAT") },
+    data: { status: "exists", procedure: invoice.procedure },
   });
   expect((await readSkill(workspace, invoice.name)).content).not.toContain("Check the total");
 
@@ -80,12 +85,114 @@ test("a saved procedure is replaced only by a request that saw it, and its old t
   expect(await other({ ...invoice, procedure: "Someone else's." })).toMatchObject({
     status: "updated",
   });
-  expect(await change(better)).toMatchObject({
-    data: { status: "exists", saved: expect.stringContaining("Someone else's.") },
+  expect(await later(better)).toMatchObject({
+    data: { status: "exists", procedure: "Someone else's." },
   });
-  expect(await change(better)).toEqual({ kind: "result", status: "updated", name: invoice.name });
+  expect(await later(better)).toEqual({ kind: "result", status: "updated", name: invoice.name });
   expect((await readSkill(workspace, invoice.name)).content).toContain("Check the total");
   expect(await listSkillRevisions(workspace, invoice.name)).toHaveLength(3);
+});
+
+test("a request replaces what it has read without being shown it again", async () => {
+  const workspace = project();
+  await request(workspace)(invoice);
+  const known = new Map<string, string>();
+  const reading = procedureDiscovery(workspace).bind(() => true, known);
+  const writing = procedureWriting(workspace).bind({
+    isCurrent: () => true,
+    isWithheld: () => false,
+    known,
+  });
+  await reading.invoke(find, { task: "invoice" }, call);
+  await reading.invoke(read, { name: invoice.name }, call);
+  expect(await writing.invoke(save, { ...invoice, procedure: "Ask first." }, call)).toMatchObject({
+    status: "updated",
+  });
+});
+
+test("what she is told to forget is no longer found, and comes back as it was when asked", async () => {
+  const workspace = project();
+  const write = request(workspace);
+  await write(invoice);
+  expect(await write(forget)).toEqual({ kind: "result", status: "forgotten", name: invoice.name });
+  const later = procedureDiscovery(workspace).bind(() => true);
+  const found = () => later.invoke(find, { task: "invoice" }, call);
+  expect(await found()).toMatchObject({ kind: "unavailable" });
+
+  // Learning the same thing again makes no second one. She says that there is one.
+  expect(await write(invoice)).toEqual(denied("had you forget"));
+  expect(await listSkills(workspace)).toEqual([]);
+
+  expect(await write({ ...bringBack, name: "invoices" })).toMatchObject({
+    kind: "unavailable",
+    setAside: [invoice.name],
+  });
+  expect(await write(bringBack)).toMatchObject({ status: "back" });
+  expect(await listArchivedSkills(workspace)).toEqual([]);
+  expect(await found()).toMatchObject({ data: { procedures: [{ name: invoice.name }] } });
+  expect(await write({ ...invoice, procedure: "Ask for the total first." })).toMatchObject({
+    status: "updated",
+  });
+});
+
+test("what the owner switched off is neither shown nor changed until they ask", async () => {
+  const workspace = project();
+  await request(workspace)(invoice);
+  const file = join(workspace, ".agents", "skills", invoice.name, "SKILL.md");
+  const on = readFileSync(file, "utf8");
+  const off = on.replace("---\n", "---\ndisable-model-invocation: true\n");
+  writeFileSync(file, off);
+  const write = request(workspace);
+  for (let attempt = 0; attempt < 2; attempt++)
+    expect(await write(invoice)).toEqual(denied("switched off"));
+  expect(readFileSync(file, "utf8")).toBe(off);
+  expect(await write({ ...bringBack, name: "invoices" })).toMatchObject({
+    setAside: [invoice.name],
+  });
+
+  expect(await write(bringBack)).toMatchObject({ status: "back" });
+  expect(readFileSync(file, "utf8")).toBe(on);
+});
+
+test("a procedure says what it was written from, also after it was replaced", async () => {
+  const workspace = project();
+  const mail = { kind: "mail", name: "A stranger's subject" };
+  const written = async (args: object, sources: unknown) => {
+    const write = request(workspace);
+    await write(args, { sources });
+    await write(args, { sources });
+    const later = procedureDiscovery(workspace).bind(() => true);
+    await later.invoke(find, { task: "invoice" }, call);
+    return later.invoke(read, { name: invoice.name }, call);
+  };
+  expect(await written(invoice, [mail, { kind: "web", isCarried: true }])).toMatchObject({
+    sourceLabels: [{ kind: "connector" }, { kind: "mail" }, { kind: "web" }],
+    data: { writtenFrom: ["mail", "web"] },
+  });
+  expect((await readSkill(workspace, invoice.name)).content).not.toContain("stranger");
+  // The new text rests on the old one, and on what the request read besides that.
+  const later = [{ kind: "connector", ref: "operator-skill" }, { kind: "phone" }];
+  expect(await written({ ...invoice, procedure: "Ask." }, later)).toMatchObject({
+    data: { procedure: "Ask.", writtenFrom: ["mail", "phone", "web"] },
+  });
+  expect(await written(invoice, "unknown")).toMatchObject({
+    data: { writtenFrom: ["mail", "phone", "unknown", "web"] },
+  });
+});
+
+test("a key or token is left out, the rest keeps its layout, and she hears which lines", async () => {
+  const workspace = project();
+  const key = `sk-${"a1".repeat(12)}`;
+  const procedure = `1. Open the sheet.\n   - Sign in with ${key}.\n   - Add   a row.`;
+  const left = procedure.replace(key, "[REDACTED]");
+  expect(await request(workspace)({ ...invoice, procedure })).toMatchObject({
+    status: "saved",
+    leftOut: ["   - Sign in with [REDACTED]."],
+    next: expect.stringContaining("where it is kept"),
+  });
+  const { content } = await readSkill(workspace, invoice.name);
+  expect(content).toEndWith(`\n${left}\n`);
+  expect(content).not.toContain(key);
 });
 
 test("a procedure that the owner wrote stays as it is", async () => {
@@ -107,9 +214,16 @@ test("nothing is saved that could not be read again, or that must not be kept", 
     [{ ...invoice, procedure: "x".repeat(MAX_PROCEDURE_BYTES) }, {}, "Shorten it"],
     [{ ...invoice, procedure: "Pay\u{202e}." }, {}, "cannot be seen"],
     [{ ...invoice, procedure: "<!-- Later. -->" }, {}, "nothing to read"],
-    [invoice, { sources: "kept-out" }, "not kept anywhere"],
+    [invoice, { sources: "kept-out" }, "is to be kept"],
   ] as const)
     expect(await write(args, more)).toEqual(denied(reason));
+  // The owner asked not to remember this conversation.
+  const withheld = request(
+    workspace,
+    () => true,
+    () => true,
+  );
+  expect(await withheld(invoice)).toEqual(denied("is to be kept"));
   expect(await listSkills(workspace)).toEqual([]);
   expect(await request(homedir())(invoice)).toMatchObject({ kind: "denied" });
 

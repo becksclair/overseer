@@ -34,6 +34,7 @@ import { googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveReadToolName } from "./google-drive-read.ts";
 import { markCorrectionToolName } from "./learning/brain-learning-tools.ts";
 import {
+  changeProcedureToolName,
   findProceduresToolName,
   readProcedureToolName,
   saveProcedureToolName,
@@ -177,8 +178,9 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   // The owner decided that a reminder is saved and changed without a card. It can be changed back.
   [changeReminderTool.name, "free"],
   [saveReminderTool.name, "free"],
-  // Every version of a procedure is kept.
+  // The versions before stay on disk and can be put back, and so can one that is forgotten.
   [saveProcedureToolName, "free"],
+  [changeProcedureToolName, "free"],
   // What Overseer watches for, a job that is stopped and an app that opens are not lost for good, and
   // the owner sees them. A phone menu does not wait for a card.
   ["remove_watch_rule", "free"],

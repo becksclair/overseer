@@ -357,6 +357,7 @@ const ARGUMENTS: Record<string, Arguments> = {
   contacts_find_name: { prefix: "Ana" },
   find_procedures: { task: "Look into it" },
   read_procedure: { name: "look-into-it" },
+  change_procedure: { name: "look-into-it", action: "forget" },
   save_procedure: { name: "look-into-it", description: "Look into it.", procedure: "Look." },
   op_resolve_secret: { reference: "op://Vault/item/field" },
   search_pointers: { query: "Book" },
@@ -430,6 +431,7 @@ const NOTHING_TO_FIND: Record<string, string> = {
   fastmail_search_subjects: "unavailable",
   gmail_label_count: "unavailable",
   memory_recall: "unavailable",
+  change_procedure: "refused: look-into-it is not in the active skill catalog",
   find_procedures: "unavailable",
   // No other phone is paired, and no phone line is set up.
   send_walking_directions_to_phone: "unavailable",

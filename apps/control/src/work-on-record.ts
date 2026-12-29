@@ -346,6 +346,7 @@ const HARMLESS_AGAIN: ReadonlySet<string> = new Set([
   // The same twice is as good as once, or a card comes first.
   "add_to_other_work",
   "cancel_after_call_playback",
+  "change_procedure",
   "draft_message",
   "end_phone_call",
   "end_voice_call",

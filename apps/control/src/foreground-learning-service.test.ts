@@ -13,9 +13,11 @@ import { DeferredToolRegistry, TOOL_SEARCH_TOOL_NAME } from "./brain-tool-search
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { reviewProvider } from "./learning-executor-fixture.ts";
 import {
+  changeProcedureToolName,
   findProceduresToolName,
   procedureDiscovery,
   readProcedureToolName,
+  saveProcedureToolName,
 } from "./learning/discovery.ts";
 import { markCorrectionToolName } from "./learning/brain-learning-tools.ts";
 import { nextBrainEvidence } from "./learning/brain-test-fixture.ts";
@@ -241,6 +243,27 @@ test("offers saved procedures to the owner's own Brain turns on any computer", a
   await remote.complete();
   await refuses(await (await connect("t3", { driver: "t3" })).dispatch("t3"));
   expect(ledger.operatorGeneration("t3")?.driver).toBe("t3");
+});
+
+test("a public persona on this computer cannot write a procedure, with everything set up to learn", async () => {
+  const { connect, ledger } = setup();
+  const local = await connect("local");
+  const invoice = { name: "file-an-invoice", description: "File it.", procedure: "Add a row." };
+  const own = await local.dispatch("own", { learns: true });
+  await own.complete();
+
+  ledger.database.run("UPDATE session_persona_snapshots SET persona_id = 'kate-public'");
+  const forOthers = await local.dispatch("for-others", { learns: true });
+  expect(forOthers.names).toContain(markCorrectionToolName);
+  const change = { name: invoice.name, action: "forget" };
+  for (const [name, args] of [
+    [saveProcedureToolName, invoice],
+    [changeProcedureToolName, change],
+  ] as const) {
+    expect(own.names).toContain(name);
+    expect(forOthers.names).not.toContain(name);
+    expect(await forOthers.call(name, args)).toMatchObject({ kind: "denied" });
+  }
 });
 
 test("tool_search reads the same whether or not a request may correct the one before", async () => {
