@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { loadBundledPersonas } from "@overseer/personas";
 import { phoneHandoff } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
+import { stoppedClock } from "@overseer/test-support/clock";
 import { connect, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import {
   type CallFindings,
@@ -1102,6 +1103,7 @@ test.each([
 
 test("a slow look at the calendar does not hold the report up, and is told of after it", async () => {
   const { work, call, reports, told } = await books({ callWorkWaitMs: 1 });
+  using timers = stoppedClock();
   let release: (() => void) | undefined;
   work.follow([
     () => {
@@ -1111,7 +1113,8 @@ test("a slow look at the calendar does not hold the report up, and is told of af
     { says: SAVED },
   ]);
   await call.hangUp();
-  await until(() => reports().length > 0 && release !== undefined);
+  await until(() => release !== undefined);
+  await timers.until(() => reports().length > 0);
   expect(reports()).toEqual([expect.stringContaining("I am still looking whether")]);
   expect(told()).toEqual([]);
   release!();
@@ -1215,9 +1218,13 @@ const lastThread = ({ requests }: Awaited<ReturnType<typeof startTypedWork>>) =>
 test("a look at the calendar that gets no turn does not happen, and the report says so", async () => {
   const line = await books({ callWorkWaitMs: 1 });
   const { work, call, reports, told } = line;
+  const looking = spyOn(work.coordinator, "lookAtApps");
   const release = await occupied(line);
+  using timers = stoppedClock();
   await call.hangUp();
-  await until(() => reports().length > 0);
+  await until(() => looking.mock.results.length > 0);
+  await looking.mock.results[0]!.value;
+  await timers.until(() => reports().length > 0);
   await release();
   expect(reports()).toEqual([expect.stringContaining(NOBODY)]);
   expect([work.notes, told()]).toEqual([[], []]);
@@ -1565,6 +1572,7 @@ test("a call back that calls the booking off has the calendar brought up to date
 
 test("a slow look does not hold up the report of a call back, and is told of after it", async () => {
   const { work, back, ofBacks, told } = await callsOff({ callWorkWaitMs: 1 });
+  using timers = stoppedClock();
   let release: (() => void) | undefined;
   work.follow([
     () => {
@@ -1574,7 +1582,8 @@ test("a slow look does not hold up the report of a call back, and is told of aft
     { says: TAKEN_OUT },
   ]);
   await back.hangUp();
-  await until(() => ofBacks().length > 0 && release !== undefined);
+  await until(() => release !== undefined);
+  await timers.until(() => ofBacks().length > 0);
   expect(ofBacks()).toEqual([expect.stringContaining("I am still looking whether")]);
   release!();
   await until(() => told().length > 0);
