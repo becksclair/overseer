@@ -432,6 +432,14 @@ type Asked = { lastUserText: string; dialogue: string[] };
 const givenLast = (requests: Asked[]) =>
   requests.findLast((request) => !isSummary(request.lastUserText))!.dialogue.join("\n");
 
+const textFile = (text: string) => ({
+  filename: "note.txt",
+  mime: "text/plain",
+  sizeBytes: text.length,
+  dataBase64: Buffer.from(text).toString("base64"),
+  sha256: createHash("sha256").update(text).digest("hex"),
+});
+
 /** Claude reports a context of this many tokens from now on. */
 const reportLong = (claude: ReturnType<typeof startAnthropicFixture>, input_tokens = 40_000) =>
   claude.editStream((events) =>
@@ -532,14 +540,7 @@ test.each([
     expect(codex.requests).toEqual([]);
 
     claude.fail(...BAD_KEY);
-    const note = Buffer.from("The spare key is with Mira.");
-    const file = {
-      filename: "note.txt",
-      mime: "text/plain",
-      sizeBytes: note.length,
-      dataBase64: note.toString("base64"),
-      sha256: createHash("sha256").update(note).digest("hex"),
-    };
+    const file = textFile("The spare key is with Mira.");
     const { seen } = await send(operator, "second", undefined, hasFile ? [file] : undefined);
     expect(ended(seen)).toBe("completed");
     const [given, ...others] = codex.requests.filter(
@@ -559,19 +560,12 @@ test("the model in Claude's place opens a file only if it has room for it", asyn
     modelOverrides: { [USUAL.model]: { compactAtTokens: 30_000 } },
   });
   claude.fail(...BAD_KEY);
-  const note = (text: string) => ({
-    filename: "note.txt",
-    mime: "text/plain",
-    sizeBytes: text.length,
-    dataBase64: Buffer.from(text).toString("base64"),
-    sha256: createHash("sha256").update(text).digest("hex"),
-  });
   for (const [prompt, length, isOpened] of [
     ["the short one", 1_000, true],
     ["the long one", 40_000, false],
   ] as const) {
     codex.callToolFor(prompt, "open_attachments");
-    const file = note("The spare key is with Mira.".padEnd(length, "."));
+    const file = textFile("The spare key is with Mira.".padEnd(length, "."));
     const { seen } = await send(operator, prompt, {
       isChat: true,
       tools: { tools: [], invoke: async () => undefined },
