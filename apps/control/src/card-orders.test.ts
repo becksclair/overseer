@@ -71,7 +71,7 @@ const ORDERS: [string, Step[], Partial<Record<Name, Note>>][] = [
   [
     "sent, answered with an error, sent",
     [...went("A", "done"), ...went("B", "refused"), ...went("C", "done")],
-    { B: ["refused", "done before"], C: ["done", "repeat"] },
+    { B: ["refused", "repeat"], C: ["done", "repeat"] },
   ],
   [
     "sent, unknown, sent",
@@ -92,7 +92,7 @@ const ORDERS: [string, Step[], Partial<Record<Name, Note>>][] = [
   [
     "never reached the plugin, answered with an error, sent",
     [...went("A", "not_run"), ...went("B", "refused"), ...went("C", "done")],
-    { B: ["refused", "nothing before"], C: ["done", "nothing before"] },
+    { B: ["refused", "nothing before"], C: ["done", "repeat"] },
   ],
   [
     "sent, declined",
@@ -122,6 +122,24 @@ const ORDERS: [string, Step[], Partial<Record<Name, Note>>][] = [
       ["A", "done"],
     ],
     { A: ["done", "nothing before"], B: ["waiting", "repeat"] },
+  ],
+  [
+    "the first is answered with an error while the second waits",
+    [
+      ["A", "approve"],
+      ["B", "up"],
+      ["A", "refused"],
+    ],
+    { A: ["refused", "nothing before"], B: ["waiting", "repeat"] },
+  ],
+  [
+    "never reached the plugin while the second waits",
+    [
+      ["A", "approve"],
+      ["B", "up"],
+      ["A", "not_run"],
+    ],
+    { A: ["not_run", "nothing before"], B: ["waiting", "nothing before"] },
   ],
   [
     "the first ends while the second waits, which is then sent",
@@ -275,6 +293,8 @@ const COMES_TO: [PluginApprovalChange["state"], Step[1][]][] = [
 describe.each([
   ["was sent", "done"],
   ["may have been sent", "unknown"],
+  // The plugin can have sent it before it answered with an error, such as a timeout.
+  ["was answered with an error", "refused"],
 ] as const)("after a message that %s", (_what, first) => {
   test.each(AGAIN)("%s is told as a possible repeat to the end", async (_which, one, other) => {
     for (const [state, steps] of COMES_TO) {
@@ -286,14 +306,16 @@ describe.each([
       saysOfBefore(latest(card.approvalId), "repeat");
       for (const step of steps) {
         const change = (await take(card, step))!;
-        const canRepeat = ["approved", "unknown", "unreadable", "done"].includes(change.state);
+        const canRepeat = ["approved", "refused", "unknown", "unreadable", "done"].includes(
+          change.state,
+        );
         saysOfBefore(change, canRepeat ? "repeat" : "done before");
       }
       expect(latest(card.approvalId).state).toBe(state);
       // Word for word the same as the call heard at the time.
       const later = afterRestart().find(({ approvalId }) => approvalId === card.approvalId);
-      const { approvalCardBrief } = controlPrompts("en");
-      if (later) expect(approvalCardBrief(later)).toBe(approvalCardBrief(latest(card.approvalId)));
+      for (const { approvalCardBrief } of later ? LOCALES.map(controlPrompts) : [])
+        expect(approvalCardBrief(later!)).toBe(approvalCardBrief(latest(card.approvalId)));
       expect(!!later).toBe(!["declined", "withdrawn"].includes(state));
     }
   });

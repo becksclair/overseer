@@ -333,7 +333,8 @@ export const canBeRepeat = ({
   state,
   mayRepeat,
 }: Pick<PluginApprovalChange, "state" | "mayRepeat">) =>
-  !!mayRepeat && ["waiting", "approved", "done", "unreadable", "unknown"].includes(state);
+  !!mayRepeat &&
+  ["waiting", "approved", "done", "refused", "unreadable", "unknown"].includes(state);
 
 /**
  * A note of a card with what is known of the ones before it. How the last one went makes way for the

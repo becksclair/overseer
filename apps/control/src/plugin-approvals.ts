@@ -277,20 +277,15 @@ export function lastBefore(
   return state === "declined" ? "declined" : "unanswered";
 }
 
-/** Nobody can rule out that it was done. */
-const MAY_BE_DONE: ReadonlySet<OwnerCard["state"]> = new Set([
-  "approved",
-  "done",
-  "unknown",
-  "unreadable",
-]);
+/** The call may have reached the plugin, which can have done it and still answered with an error. */
+const mayBeOut = ({ state }: OwnerCard) => state !== "waiting" && state !== "not_run";
 
 /** Whether one of these cards from before it may have done this already, or something near it. */
 function mayRepeat(
   card: OwnerCard,
   others: readonly OwnerCard[],
 ): Pick<PluginApprovalChange, "mayRepeat"> {
-  const before = others.filter(({ state }) => MAY_BE_DONE.has(state));
+  const before = others.filter(mayBeOut);
   if (before.some((other) => isSame(other, card))) return { mayRepeat: "alike" };
   const isNear = (other: OwnerCard) =>
     other.taskId === card.taskId && (card.isPurchase ? other.isPurchase : surelyShare(card, other));
@@ -1439,10 +1434,7 @@ export class PluginApprovals {
       const sentBefore = () =>
         message && asked && !asked.fromDraft
           ? this.#everywhere(session).filter(
-              (card) =>
-                card.state !== "waiting" &&
-                card.state !== "not_run" &&
-                shareOne(card.addresses ?? [], addresses),
+              (card) => mayBeOut(card) && shareOne(card.addresses ?? [], addresses),
             )
           : [];
       // A repeat of the same words always needs a tap, even on a fresh request.

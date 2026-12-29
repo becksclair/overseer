@@ -494,6 +494,49 @@ describe("a message that waits for the owner's approval during a call", () => {
     await until(() => work.state("send") === "completed");
   });
 
+  test.each([
+    [
+      "en",
+      "Earlier another message much like it may have gone out, so",
+      " let them know that this one can be a repeat.",
+      " this one can be a repeat.",
+    ],
+    [
+      "es-ES",
+      "Antes puede haber salido otro mensaje muy parecido, así que esta tarjeta puede ser una repetición",
+      ": avísale.",
+      ".",
+    ],
+  ])(
+    "may have arrived before the plugin answered with an error, which a new call hears (%s)",
+    async (language, may, first, then) => {
+      const { work, desk, asks, ofCard, starts } = await onCall("later");
+      work.ledger.database.run(
+        "UPDATE session_persona_snapshots SET snapshot_json = json_set(snapshot_json, '$.language', ?)",
+        [language],
+      );
+      // The plugin has sent it by the time it answers with an error.
+      const text = "Refused twice, but they take the ferry now.";
+      asks(text);
+      const failed = await desk.card();
+      desk.approve(failed);
+      await until(() => work.state("send") === "completed");
+      expect(work.notes).toEqual([`send_message ${text}`]);
+
+      await starts();
+      work.follow([write(text), waitsAgain]);
+      desk.socket.send(task("mac", desk.socket.epoch, "again", "Try Nora once more"));
+      const again = await desk.card(failed);
+      const told = () => ofCard().filter(({ key }) => key.endsWith(again.approvalId));
+      await until(() => told().length > 0);
+      expect(told().at(-1)!.brief).toContain(may + first);
+      desk.approve(again);
+      await until(() => work.state("again") === "completed");
+      expect(work.notes).toHaveLength(2);
+      expect(told().at(-1)!.brief).toContain(may + then);
+    },
+  );
+
   test("is not told of again after a Reset, which that call goes on with", async () => {
     const { work, desk, voice, waits } = await onCall();
     work.follow([["spawn_agent", { ...write(WRITTEN)[1], wait: false }]]);
