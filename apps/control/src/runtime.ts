@@ -4285,7 +4285,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       : (device?.timeZone ?? options.ownerClock?.timeZone);
   const ownerRules = (
     sessionId: string,
-    timeZone = options.ownerClock?.timeZone,
+    timeZone = zoneOf(sessionId),
     said?: ReturnType<typeof readRefusedWords>["said"],
   ) =>
     hasRules(sessionId)

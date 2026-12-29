@@ -19,6 +19,7 @@ import type { PluginManager } from "./plugin-manager.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { openCall, settledTurn } from "./phone-runtime-fixture.ts";
+import { clockIn } from "./owner-clock.ts";
 import { PhoneReadings } from "./phone-readings.ts";
 import { AndroidHandoffs } from "./android-handoffs.ts";
 import {
@@ -792,6 +793,23 @@ test.each([
     expect(updates.at(-1)).toEqual({ text: expect.stringContaining(newer), sources: [] });
   },
 );
+
+test("on an unlocked line, the call and its work read the rules in the same time zone", async () => {
+  const phoneTimeZone = "Pacific/Kiritimati";
+  const at = await setup({
+    unlock: false,
+    extra: { phoneTimeZone },
+    before: (started) => saveRule(started, RULE),
+  });
+  const { updates } = listenTo(at);
+  const [rule] = at.ledger.standingInstructions.list();
+  const saved = clockIn(phoneTimeZone).full(rule!.updatedAt);
+  await at.say(passphrase);
+  expect(updates[0]!.text).toContain(saved);
+  await at.ask("When does the ferry leave?", []);
+  await until(() => at.finished() === 1);
+  expect(at.work.requests[0]!.text).toContain(saved);
+});
 
 test.each([
   ["a line that is still locked", line.callerNumber],
