@@ -246,12 +246,12 @@ test("an answer that is with the work when the daemon is killed is not lost, and
   expect(call.questions()).toHaveLength(1);
 });
 
-test("a chat is at rest only without a call and with nothing left to answer", async () => {
+test("a chat is not at rest while a question from a call waits for an answer", async () => {
   const call = await onCall();
-  const isAtRest = () => call.work.runtime.isThreadAtRest(`${MAC}/1`);
-  expect(isAtRest()).toBe(false);
+  const { isAtRest } = call;
   const paint = await call.asked("Order the paint for the shed", COLOUR);
   await call.hangUp();
+  await call.typed("The shed is green", "Noted.");
   expect(isAtRest()).toBe(false);
   const { socket } = await call.owner();
   call.work.follow([{ says: "Two tins of dark green are on their way." }]);
@@ -263,7 +263,7 @@ test("a chat is at rest only without a call and with nothing left to answer", as
     payload: { questionId, answers: [["Dark green"]] },
   });
   await until(() => call.endOf(paint.taskId), "the result");
-  await until(isAtRest, "nothing to be left");
+  await until(() => isAtRest(), "nothing to be left");
 });
 
 test("what they type after the call can be the answer", async () => {

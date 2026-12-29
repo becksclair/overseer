@@ -6436,6 +6436,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /** A committed Reset leaves the superseded generation's in-process state behind. */
   const afterReset = (sessionId: string) => {
+    // Nothing goes on in its threads, and nothing of them is to be sent again.
+    discardOperators(sessionId);
     invalidateAmbient();
     snapshots.clear(sessionId);
     clearVisualContext(sessionId);
@@ -15678,14 +15680,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   /**
-   * Whether nothing that a chat's thread knows of is still under way or waits for the owner, apart
-   * from the request that it answers now, and no call is up. A summary can take the place of what was
-   * said there then. A coding job does not say when it is over, so it holds nothing up.
+   * Whether a thread is the one that the owner types in now, no call is up, and nothing that the
+   * thread knows of is still under way or waits for the owner, apart from the request that it answers
+   * now. A summary can take the place of what was said there then. A coding job does not say when it
+   * is over, so it holds nothing up.
    */
   const isThreadAtRest = (threadId: string): boolean => {
-    if (callSessions().some(isOnCall)) return false;
     const { voiceSessionId: sessionId } = parseThreadId(threadId);
-    const answering = lineOf.chat.slot.task;
+    const lane = options.operators.isChatLaneOn ? "chat" : "work";
+    if (currentThread(ledger.database, { sessionId, lane }) !== threadId) return false;
+    if (callSessions().some(isOnCall) || [...lastWords.keys()].some(isSavingLine)) return false;
+    const answering = lineOf[lane].slot.task;
     return (
       workFor(sessionId)?.every(
         (work) =>

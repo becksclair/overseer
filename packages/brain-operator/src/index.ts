@@ -1610,7 +1610,10 @@ type OperatorDeps = {
   onClose: (operator: BrainOperator) => void;
 };
 
-type PreparedCompaction = { firstKeptSequence: number; summary: string };
+type PreparedCompaction = Pick<
+  CompactionRecordPayload,
+  "firstKeptSequence" | "readThrough" | "summary"
+>;
 
 /** A request as it went to the provider, which has it cached for a while. */
 type SentRequest = {
@@ -1733,6 +1736,8 @@ class BrainOperator implements OperatorContract {
   /** The summary that is being written, and where the messages begin that it leaves as they are. */
   #backgroundCompaction: { job: Promise<void>; firstKeptSequence: number } | undefined;
   #backgroundCompactionAbort: AbortController | undefined;
+  /** The last message that the summary in this thread was written with. */
+  #summaryRead = 0;
   /** The latest request of a run in the owner's chat, while a summary can still go on from it. */
   #lastSent: SentRequest | undefined;
   /** Waits for the owner to have been away for long enough. */
@@ -1820,6 +1825,7 @@ class BrainOperator implements OperatorContract {
     this.#lastCompactedMs = restored?.lastCompactedMs ?? 0;
     if (restored) this.#indexRestored(restored);
     this.#preparedCompaction = restored?.prepared;
+    this.#summaryRead = restored?.compaction ? readThroughOf(restored.compaction) : 0;
     const fresh = generateFenceNonce();
     const initialTrustTier: TrustTier =
       deps.trustTier === "external_phone" ? "external_phone" : "owner";
@@ -3410,23 +3416,30 @@ class BrainOperator implements OperatorContract {
     const controller = new AbortController();
     this.#backgroundCompactionAbort = controller;
     const toSummarize = cut.toSummarize.slice();
-    this.#prepare(firstKeptSequence, controller, () =>
+    const readThrough = this.#readBy(firstKeptSequence);
+    this.#prepare({ firstKeptSequence, readThrough }, controller, () =>
       this.#summarizeForCompaction(toSummarize, previousSummary, controller.signal),
     );
   }
 
-  /** Has a summary written of what comes before a message, for whenever it is needed. */
+  /** The last message in a summary of what comes before `sequence`, with the summary before it. */
+  #readBy(sequence: number): number {
+    return Math.max(this.#summaryRead, sequence - 1);
+  }
+
+  /** Has a summary written of what comes before a message, and keeps it for when it is needed. */
   #prepare(
-    firstKeptSequence: number,
+    covered: Omit<PreparedCompaction, "summary">,
     controller: AbortController,
     write: () => Promise<string | undefined>,
-    isWorth?: (prepared: PreparedCompaction) => boolean,
+    isWorth?: (summary: string) => boolean,
   ): void {
     const job = (async () => {
       const summary = await write();
       if (summary === undefined || this.#closed || controller.signal.aborted) return;
-      const prepared = { firstKeptSequence, summary };
-      if (isWorth?.(prepared) === false) return;
+      const prepared = { ...covered, summary };
+      if (isWorth?.(summary) === false) return;
+      this.#record("prepared", prepared);
       this.#preparedCompaction = prepared;
     })()
       .catch(() => undefined)
@@ -3436,7 +3449,7 @@ class BrainOperator implements OperatorContract {
           this.#backgroundCompactionAbort = undefined;
         }
       });
-    this.#backgroundCompaction = { job, firstKeptSequence };
+    this.#backgroundCompaction = { job, firstKeptSequence: covered.firstKeptSequence };
   }
 
   get #awayTimes(): AwayTimes {
@@ -3467,8 +3480,13 @@ class BrainOperator implements OperatorContract {
     const applyLater = () => {
       if (!this.#preparedCompaction) return;
       wait(Math.max(0, applyAfterMs - this.#awayForMs()), () => {
-        const condensed = this.#condenseAfterAbsence(this.#agent.state.messages);
-        if (condensed) this.#agent.state.messages = condensed;
+        try {
+          const condensed = this.#condenseAfterAbsence(this.#agent.state.messages);
+          if (condensed) this.#agent.state.messages = condensed;
+        } catch {
+          // It could not be recorded. The summary is still on record for the next request.
+          this.#retryRecovery();
+        }
       });
     };
     const sent = this.#lastSent;
@@ -3505,7 +3523,9 @@ class BrainOperator implements OperatorContract {
   #prepareWhileAway(sent: SentRequest): void {
     const messages = this.#agent.state.messages;
     const answer = messages.at(-1);
-    if (this.#backgroundCompaction || answer?.role !== "assistant" || !this.#isAtRest()) return;
+    // After an error, a stop or a call without its result, there is nothing to go on from.
+    if (answer?.role !== "assistant" || answer.stopReason !== "stop") return;
+    if (this.#backgroundCompaction || !this.#isAtRest()) return;
     const cut = selectCut(messages, this.#compactionThresholds().keepRecentTokens);
     if (!cut) return;
     const { minFreedTokens } = this.#awayTimes;
@@ -3523,14 +3543,11 @@ class BrainOperator implements OperatorContract {
     const controller = new AbortController();
     this.#awayAbort = this.#backgroundCompactionAbort = controller;
     this.#prepare(
-      sequence,
+      // It is written with what stays as well.
+      { firstKeptSequence: sequence, readThrough: this.#messageCount },
       controller,
       () => this.#summarizeInPlace(sent, answer, controller.signal),
-      (prepared) => {
-        if (!isWorth(prepared.summary)) return false;
-        this.#record("prepared", prepared);
-        return true;
-      },
+      isWorth,
     );
   }
 
@@ -3806,6 +3823,7 @@ class BrainOperator implements OperatorContract {
     let cutIndex: number | undefined;
     let toKeep: AgentMessage[] | undefined;
     let firstKeptSequence: number | undefined;
+    let readThrough: number | undefined;
     let summary: string | undefined;
 
     /** Where a summary up to `sequence` cuts, if there is then room for the request. */
@@ -3820,8 +3838,7 @@ class BrainOperator implements OperatorContract {
       if (!cut) return;
       cutIndex = cut.cutIndex;
       toKeep = cut.toKeep;
-      firstKeptSequence = prepared.firstKeptSequence;
-      summary = prepared.summary;
+      ({ firstKeptSequence, readThrough, summary } = prepared);
       this.#preparedCompaction = undefined;
     };
 
@@ -3851,6 +3868,7 @@ class BrainOperator implements OperatorContract {
       cutIndex = cut.cutIndex;
       toKeep = cut.toKeep;
       firstKeptSequence = this.#firstKeptSequenceFor(toKeep);
+      readThrough = this.#readBy(firstKeptSequence);
       const previousSummary = extractPreviousCompactionSummary(messages);
       summary = await this.#summarizeForCompaction(
         cut.toSummarize,
@@ -3868,6 +3886,7 @@ class BrainOperator implements OperatorContract {
       cutIndex,
       toKeep,
       firstKeptSequence: firstKeptSequence!,
+      readThrough,
       tokensBefore,
       reason: options.reason,
     });
@@ -3881,6 +3900,7 @@ class BrainOperator implements OperatorContract {
       cutIndex,
       toKeep,
       firstKeptSequence,
+      readThrough,
       tokensBefore,
       reason,
     }: PreparedCompaction & {
@@ -3916,6 +3936,7 @@ class BrainOperator implements OperatorContract {
     const payload: CompactionRecordPayload = {
       summary,
       firstKeptSequence,
+      ...(readThrough !== undefined && { readThrough }),
       tokensBefore,
       tokensAfter,
       compactedAt,
@@ -3930,6 +3951,7 @@ class BrainOperator implements OperatorContract {
     }
     this.#lastCompactedMs = Math.max(this.#lastCompactedMs, compactedMs);
     this.#preparedCompaction = undefined;
+    this.#summaryRead = readThroughOf(payload);
     this.#deps.tap?.note("brain.compaction", {
       reason,
       firstKeptSequence: payload.firstKeptSequence,
@@ -4295,6 +4317,7 @@ class BrainOperator implements OperatorContract {
       const route = await standIn.route();
       if (route) {
         this.#standingIn = route;
+        this.#lastSent = undefined;
         this.#takeover = { reason, tryAgainInSeconds, refusal };
         return true;
       }
@@ -4346,9 +4369,9 @@ class BrainOperator implements OperatorContract {
       while (true) {
         let emittedStart = false;
         const context = this.#asSent(model, activeContext);
-        // Another model that takes over has nothing of it cached.
+        // Another model that takes over has nothing of it cached, and files are sent only once.
         this.#lastSent =
-          this.#isChat && !this.#standingIn
+          this.#isChat && !this.#standingIn && !this.#opened && !this.#attachments
             ? {
                 model,
                 context,
@@ -4585,6 +4608,7 @@ class BrainOperator implements OperatorContract {
     this.#told = restored.told;
     this.#lastCompactedMs = restored.lastCompactedMs;
     this.#preparedCompaction = restored.prepared;
+    this.#summaryRead = restored.compaction ? readThroughOf(restored.compaction) : 0;
     this.#pendingCompactedMessages = undefined;
     this.#indexRestored(restored);
     for (const commandId of restored.admitted) {
@@ -5993,13 +6017,11 @@ export function cutRecords(records: readonly BrainTranscriptRecord[], count: num
         return event === "assistant-text" || TERMINAL_KINDS.has(event) ? record : { removed: {} };
       }
       case "compaction":
-        // One that covers only what came before the cut still holds.
-        return (record.firstKeptSequence as number) <= before.settled + 1
+      case "prepared":
+        // One that was written only with what came before the cut still holds.
+        return readThroughOf(record as PreparedCompaction) <= before.settled
           ? record
           : { removed: {} };
-      // It was written with everything before it at hand.
-      case "prepared":
-        return { removed: {} };
       default:
         return record;
     }
@@ -6086,8 +6108,10 @@ export function continuedRecords(
     });
   if (compaction) {
     for (const trace of coveredTrace(covered, 0)) writeTrace(traces.get(trace)!);
+    // What it was written with counts as read before the thread, by `placeOf`.
+    const { readThrough: _, ...summary } = compaction;
     write("compaction", {
-      ...compaction,
+      ...summary,
       firstKeptSequence: next.length + 1,
       prompts: restored.summarizedPrompts,
     });
@@ -6137,13 +6161,18 @@ export function continuedRecords(
     });
 
   // In a thread that has gone on once before, the summary is from no record of its own.
-  const lastCovered = compaction
-    ? Math.max(1, ...covered.map((message) => origins.get(message)?.record ?? 0))
+  const lastRead = compaction
+    ? Math.max(
+        1,
+        ...allMessages
+          .slice(1, Math.max(first, readThroughOf(compaction)))
+          .map((message) => origins.get(message)?.record ?? 0),
+      )
     : 0;
   return {
     records: next,
     placeOf: (count) =>
-      count < lastCovered ? 0 : from.findLastIndex((record) => record <= count) + 1,
+      count < lastRead ? 0 : from.findLastIndex((record) => record <= count) + 1,
   };
 }
 
@@ -6170,6 +6199,9 @@ export function keepsDelivery(
   }
   return undefined;
 }
+
+const readThroughOf = ({ readThrough, firstKeptSequence }: Omit<PreparedCompaction, "summary">) =>
+  readThrough ?? firstKeptSequence - 1;
 
 /** Where the messages begin that a summary does not cover. */
 const firstKept = (compaction: CompactionRecordPayload, messages: readonly AgentMessage[]) =>
@@ -6359,7 +6391,7 @@ function restore(
         }
         return;
       case "prepared":
-        prepared = payload.removed ? undefined : (payload as PreparedCompaction);
+        prepared = payload as PreparedCompaction;
         return;
       case "admission": {
         const commandId = payload.commandId as string;

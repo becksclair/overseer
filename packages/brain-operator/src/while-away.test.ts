@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import type { OperatorContract } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
+import { stoppedClock } from "@overseer/test-support/clock";
 import {
   type BrainOperatorOptions,
   type BrainTranscriptRecord,
@@ -12,6 +13,7 @@ import {
   type MessagesRequest,
   startAnthropicFixture,
 } from "./testing/anthropic-fixture.ts";
+import { fixtureCredentials, startCodexSseFixture } from "./testing/codex-sse-fixture.ts";
 import { untilTerminal } from "./testing/operator-fixture.ts";
 import { OwnersManager } from "./testing/owners-manager.ts";
 
@@ -63,7 +65,11 @@ afterEach(async () => {
 });
 
 /** The daemon as it starts, with the records that there are by then. */
-async function start(whileAway: object = {}, more: Partial<BrainOperatorOptions> = {}) {
+async function start(
+  whileAway: object = {},
+  more: Partial<BrainOperatorOptions> = {},
+  prepare?: (manager: OwnersManager) => void,
+) {
   const manager = new OwnersManager({
     systemPrompt: "Synthetic Claude Brain",
     anthropicKeyFile: await fixtureAnthropicCredentials(),
@@ -81,6 +87,7 @@ async function start(whileAway: object = {}, more: Partial<BrainOperatorOptions>
     ...more,
   });
   cleanup.push(() => manager.close());
+  prepare?.(manager);
   const chat = records.length
     ? await manager.bind({
         projectId: "brain",
@@ -156,6 +163,30 @@ test.each(["still running", "started again"])(
     expect(now().filter((kind) => kind === "compaction")).toHaveLength(1);
   },
 );
+
+test("one that was written because the chat is long is there after a restart as well", async () => {
+  fixture.answer((text) =>
+    text.includes("Conversation turns to summarize:") ? SUMMARY : undefined,
+  );
+  const compaction = {
+    compactAtTokens: 100_000,
+    backgroundTriggerTokens: 500,
+    keepRecentTokens: 100,
+    whileAway: { minFreedTokens: 500 },
+  };
+  const { chat, manager } = await start({}, { compaction });
+  await say(chat, LONG);
+  await say(chat, "And the last thing was the fern.");
+  await until(() => now().includes("prepared"), "the summary to be on record");
+  await manager.close();
+
+  const { chat: again } = await start({}, { compaction });
+  setSystemTime(Date.now() + 2 * HOUR);
+  await say(again, "Good evening.");
+  expect(now()).toContain("compaction");
+  expect(last()).toContain(SUMMARY);
+  expect(last()).not.toContain("stood in the reeds");
+});
 
 test("it is put in place while they are still away, before a call or anything else begins", async () => {
   const { chat } = await prepared({ applyAfterMs: 0 });
@@ -267,6 +298,117 @@ test.each([
   expect(JSON.stringify(request.messages)).toContain("stood in the reeds");
   expect(now().filter((kind) => kind === "prepared" || kind === "compaction")).toEqual([]);
 });
+
+/** Where the record of a message is that has these words. */
+const recordOf = (words: string) => records.findIndex(({ payload }) => payload.includes(words));
+const isGoneAfterCutAt = (words: string) =>
+  cutRecords(records, recordOf(words)).changed.get(now().lastIndexOf("compaction")) ===
+  JSON.stringify({ removed: {} });
+
+test("a summary in use goes with anything that it was written with, also if that stayed", async () => {
+  const { chat, manager } = await prepared({ applyAfterMs: 0 });
+  await until(() => now().includes("compaction"), "the summary to be in use");
+  await say(chat, "It is warm today.");
+  expect(last()).toContain("the fern");
+  expect(isGoneAfterCutAt("the last thing was the fern")).toBe(true);
+
+  // A thread that goes on from here counts it as read before its own first message.
+  const { placeOf } = manager.continuedRecords(records, "chat/1");
+  expect(placeOf(recordOf("the last thing was the fern"))).toBe(0);
+  expect(placeOf(recordOf("It is warm today"))).toBeGreaterThan(0);
+});
+
+/** What takes about 200 tokens, with its answer. */
+const turn = (words: string) => `${words}. ${"And so on. ".repeat(35)}`;
+
+test("a later summary goes with anything that the one before it was written with", async () => {
+  // Two of the turns stay.
+  const compaction = {
+    keepRecentTokens: 420,
+    whileAway: { prepareAfterMs: 0, minFreedTokens: 500, applyAfterMs: 0 },
+  };
+  const { chat, manager } = await start({}, { compaction });
+  await say(chat, LONG);
+  await say(chat, turn("The fern is dry"));
+  await say(chat, turn("The moss is wet"));
+  await until(() => now().includes("compaction"), "the summary to be in use");
+  await manager.close();
+
+  const sooner = { ...compaction, compactAtTokens: 100_000, backgroundTriggerTokens: 1 };
+  const { chat: again } = await start({}, { compaction: { ...sooner, whileAway: {} } });
+  fixture.answer((text) =>
+    text.includes("Conversation turns to summarize:") ? SUMMARY : undefined,
+  );
+  await say(again, turn("The oak is old"));
+  await until(() => now().at(-1) === "prepared", "the next summary");
+  const [first, next] = ["compaction", "prepared"].map((kind) =>
+    JSON.parse(records[now().lastIndexOf(kind)]!.payload),
+  );
+  expect(next.firstKeptSequence).toBeGreaterThan(first.firstKeptSequence);
+  expect(next.firstKeptSequence).toBeLessThanOrEqual(first.readThrough);
+  expect(next.readThrough).toBe(first.readThrough);
+});
+
+test("a summary that cannot be put on record waits for the next request", async () => {
+  let refused = 0;
+  const { chat } = await start(
+    { applyAfterMs: 0 },
+    {
+      transcripts: {
+        load: () => structuredClone(records),
+        commit: (_, record) => {
+          if (record.kind === "compaction" && refused++ === 0) throw new Error("disk is full");
+          records.push(structuredClone(record));
+        },
+      },
+    },
+  );
+  await say(chat, LONG);
+  await say(chat, "And the last thing was the fern.");
+  await until(() => refused === 1, "the write that fails");
+  expect(await say(chat, "Good evening.")).toBe("completed");
+  expect(now()).toContain("compaction");
+  expect(last()).toContain(SUMMARY);
+  expect(last()).not.toContain("stood in the reeds");
+});
+
+test.each(["fails", "is taken over by another model"])(
+  "nothing is prepared after a request that %s",
+  async (how) => {
+    let looks = 0;
+    const codex = startCodexSseFixture();
+    cleanup.push(() => codex.stop());
+    using clock = stoppedClock();
+    const { chat } = await start(
+      { prepareAfterMs: 50 },
+      {
+        isAtRest: () => (looks++, true),
+        credentialsFile: await fixtureCredentials(),
+        baseUrl: codex.baseUrl,
+      },
+      (manager) => {
+        const usual = { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] };
+        if (how !== "fails") manager.standInForClaude(() => usual);
+      },
+    );
+    await say(chat, LONG);
+    if (how === "fails") fixture.refuseOnce(400, "{}");
+    else
+      fixture.refuseOnce(
+        401,
+        JSON.stringify({ type: "error", error: { type: "authentication_error", message: "" } }),
+      );
+    expect(await say(chat, "And the last thing was the fern.")).toBe(
+      how === "fails" ? "failed" : "completed",
+    );
+    expect(codex.requests).toHaveLength(how === "fails" ? 0 : 1);
+    await clock.pass(100);
+    expect(looks).toBe(0);
+
+    await say(chat, "Now it answers again.");
+    await clock.until(() => looks > 0, "a look at what is open");
+  },
+);
 
 test("a summary for later goes with anything that is taken back from before it", async () => {
   await prepared();

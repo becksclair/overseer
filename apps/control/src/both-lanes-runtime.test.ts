@@ -1055,7 +1055,6 @@ test("work that waits for the approval of a message holds up nobody, and the car
   expect(shown.approvalId).toBe(first.approvalId);
   const asking = work.runtime.openWork(MAC)!.filter(({ state }) => state === "waits_for_approval");
   expect(asking.filter(({ by }) => by === "helper")).toHaveLength(1);
-  expect(work.runtime.isThreadAtRest(`${MAC}/1`)).toBe(false);
   // The other one's request does not give up on it, however long the owner takes.
   const now = performance.now.bind(performance);
   using clock = spyOn(performance, "now").mockImplementation(() => now() + 2 * waitsFor);

@@ -42,6 +42,11 @@ export type CompactionCut<T = unknown> = {
 export type CompactionRecordPayload = {
   summary: string;
   firstKeptSequence: number;
+  /**
+   * The last message that the summary was written with, if it had more at hand than what it covers.
+   * If anything up to there is taken back, the summary goes too.
+   */
+  readThrough?: number;
   tokensBefore: number;
   tokensAfter: number;
   compactedAt: string;
