@@ -2478,14 +2478,14 @@ export class OutboundErrandOrchestrator {
   }
 
   goalCallCorrection(id: string) {
-    if (isGoalCall(id)) return this.#options.goalCalls?.changedInstructions(id);
+    if (isGoalCall(id)) return this.#options.goalCalls?.correction(id);
   }
 
   /** A change can arrive while ringing, while the voice connects or during the conversation. */
   refreshGoalCall(phoneSessionId: string) {
     const active = this.#activeByPhoneSessionId.get(phoneSessionId);
     if (!active) return;
-    const brief = this.goalCallCorrection(active.errandId);
+    const brief = this.goalCallCorrection(active.errandId)?.brief;
     if (brief)
       this.#options.injectLiveCallContext?.({
         phoneSessionId,

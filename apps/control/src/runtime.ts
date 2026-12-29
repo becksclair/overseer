@@ -4038,6 +4038,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     personaIdOverride?: string;
     voiceOverride?: string;
     errandId?: string;
+    goalRevisions?: Map<string, number>;
     skyphoneSkills?: LoadedSkyphoneSkill[];
   };
   const phoneTrustSessions = new Map<string, RegisteredPhoneTrustSession>();
@@ -5477,7 +5478,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     try {
       // The operator may have drafted a reply under the old terms. Retire that handoff
       // without giving its words to the voice, even when the owner edits during delivery.
-      const current = goalReplyCurrent(claimed.sessionId);
+      const current = goalReplyCurrent(claimed.sessionId, claimed.taskId);
       const kept = await realtime.sendFunctionOutput({
         voiceSessionId: claimed.sessionId,
         providerSessionId: claimed.providerSessionId,
@@ -9660,9 +9661,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
   };
   let outboundErrands: OutboundErrandOrchestrator | undefined;
-  function goalReplyCurrent(sessionId: string) {
-    const errand = phoneCallMeta.get(sessionId)?.errandId;
-    if (errand && isGoalCall(errand)) return () => !outboundErrands?.goalCallCorrection(errand);
+  function currentPhoneBrief(meta?: PhoneCallBootstrapMeta, original = meta?.outboundBrief) {
+    const update =
+      meta?.errandId &&
+      isGoalCall(meta.errandId) &&
+      outboundErrands?.goalCallCorrection(meta.errandId);
+    return update ? [original, update.brief].filter(Boolean).join("\n") : original;
+  }
+  function goalReplyCurrent(sessionId: string, delegatedId: string) {
+    const meta = phoneCallMeta.get(sessionId);
+    const errand = meta?.errandId;
+    if (!errand || !isGoalCall(errand)) return;
+    const revision = meta.goalRevisions?.get(delegatedId);
+    return () => revision === outboundErrands?.goalCallCorrection(errand)?.revision;
   }
   const ownsOutboundErrands = !options.outboundErrands;
   const outboundErrandToolEnabled = Boolean(
@@ -11245,10 +11256,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               const currentPhoneMeta = phoneCallMeta.get(sessionId);
               const effectiveCallDirection: PhoneCallDirection =
                 callDirection ?? currentPhoneMeta?.callDirection ?? "inbound";
-              const effectiveOutboundBrief =
-                outboundErrands?.goalCallCorrection(currentPhoneMeta?.errandId ?? "") ??
-                outboundBrief ??
-                currentPhoneMeta?.outboundBrief;
+              const effectiveOutboundBrief = currentPhoneBrief(currentPhoneMeta, outboundBrief);
               const prefetch =
                 !existingConnection && isOwnerSession ? intent?.localityRequest : undefined;
               const lookup =
@@ -13239,7 +13247,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         .filter(Boolean);
       // One that was typed on a device that is withheld or was Reset since is blank.
       const added = open.map(({ instruction }) => inOneLine(instruction)).filter(Boolean);
-      const current = goalReplyCurrent(task.sessionId);
+      const current = goalReplyCurrent(task.sessionId, task.taskId);
       if (current && !current()) return "dropped";
       const kept = await options.openAiRealtime.sendFunctionOutput({
         ...recipient,
@@ -17207,6 +17215,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const delegationId = crypto.randomUUID();
     const delegatedTaskId = crypto.randomUUID();
     const commandId = crypto.randomUUID();
+    const meta = phoneCallMeta.get(voiceSessionId);
+    if (meta?.errandId && isGoalCall(meta.errandId)) {
+      const current = outboundErrands?.goalCallCorrection(meta.errandId);
+      if (current) (meta.goalRevisions ??= new Map()).set(delegatedTaskId, current.revision);
+    }
     const command: Extract<CommandEnvelope, { type: "TaskSteer" }> = {
       protocolVersion: 1,
       sessionId: call.voiceSessionId,
@@ -18177,8 +18190,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const contextBlock = buildPhoneCallContextBlock({
         callDirection,
         courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
-        outboundBrief:
-          outboundErrands?.goalCallCorrection(meta?.errandId ?? "") ?? meta?.outboundBrief,
+        outboundBrief: currentPhoneBrief(meta),
         goalCall: isGoalCall(meta?.errandId ?? ""),
         ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
         locale,
@@ -18239,8 +18251,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const contextBlock = buildPhoneCallContextBlock({
         callDirection,
         courierCheckAvailable: hasCourierCheck(sessionId, callDirection),
-        outboundBrief:
-          outboundErrands?.goalCallCorrection(meta?.errandId ?? "") ?? meta?.outboundBrief,
+        outboundBrief: currentPhoneBrief(meta),
         goalCall: isGoalCall(meta?.errandId ?? ""),
         ...(meta?.inboundCallbackHint ? { inboundCallbackHint: meta.inboundCallbackHint } : {}),
         locale,

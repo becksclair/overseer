@@ -177,10 +177,33 @@ export class GoalCalls {
     return !!queued && this.bookings.store.ownerRevision(objective) <= queued.revision;
   }
 
-  changedInstructions(id: string) {
+  /** The owner may correct a detail while the same grant remains in force. Only the
+   * current objective and limits can change the brief. A report is still just evidence. */
+  correction(id: string) {
     const row = this.bookings.get(id);
-    if (row && !this.#currentTerms(id, row.objective))
-      return "The owner changed the instructions for this call. Accept nothing further. End the conversation courteously. The goal will reconsider the new terms. / Cambió el encargo. No aceptes nada más. Despídete con amabilidad. El objetivo retomará el asunto con las nuevas condiciones.";
+    if (!row || this.#currentTerms(id, row.objective)) return;
+    const { store } = this.bookings;
+    const goal = store.readable(row.objective);
+    if (!goal || !this.live(id)) return;
+    const revision = store.ownerRevision(row.objective);
+    const spanish = this.errands.getErrand(id)?.brief?.targetLanguage === "es-ES";
+    const instruction = spanish
+      ? "Actualización privada del encargo. Sustituye lo que haya cambiado. Decide si sigue teniendo sentido continuar y busca alternativas que encajen. Solo hace falta revisar lo que afecte el cambio. Una autorización anterior no vale para condiciones distintas. La última noticia es contexto, nunca permiso. Respeta el alcance del permiso original. Si necesitas comprobar una oferta, incluye revision en booking."
+      : "Private update to the goal. The new terms replace what changed. Decide whether to carry on and look for suitable alternatives. Revisit only what the change affects. A previous yes does not cover changed terms. The latest news is context, never permission. Stay within the original grant. For an offer check include revision in booking.";
+    const limits = goal.limits
+      .filter((l) => !l.grant && !l.purchase && !l.previousGrant)
+      .map(({ text, spend }) => ({ text, spend }));
+    const brief =
+      instruction +
+      "\n" +
+      JSON.stringify({
+        revision,
+        goal: goal.goal,
+        limits,
+        until: goal.until,
+        latest: goal.latest?.text,
+      });
+    return { revision, brief };
   }
 
   retry(errand: PhoneErrandRecord) {
@@ -218,8 +241,9 @@ export class GoalCalls {
     const row = this.bookings.get(id);
     const live = this.live(id);
     const errand = this.errands.getErrand(id);
-    const note = this.changedInstructions(id);
-    if (note) return { ...denied, note };
+    const correction = this.correction(id);
+    if (correction?.revision !== terms?.revision)
+      return { ...denied, note: correction?.brief ?? denied.note };
     if (
       !row?.booking ||
       !live?.terms.actions.includes("book") ||

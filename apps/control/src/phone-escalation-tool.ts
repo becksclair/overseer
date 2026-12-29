@@ -35,6 +35,13 @@ export const phoneErrandProposalSchema = z
       ),
     booking: z
       .strictObject({
+        revision: z
+          .int()
+          .positive()
+          .optional()
+          .describe(
+            "For revised goal terms only, the revision from the current private update. / Solo si cambió el encargo, la revision de la última actualización privada.",
+          ),
         fits: z
           .boolean()
           .describe("Do the time, venue and all conditions fit the owner’s actual instructions?"),

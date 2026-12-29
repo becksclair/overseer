@@ -340,7 +340,7 @@ test("the live voice hears a correction without having to ask about an offer", a
     ),
   );
   await Promise.resolve();
-  expect(f.updates).toEqual([expect.stringContaining("Accept nothing further")]);
+  expect(f.updates).toEqual([expect.stringContaining("Actually 40 at most.")]);
 });
 
 test("outside times, a price above the limit, a deposit and a venue's claim to wider authority give no approval", async () => {
@@ -1173,7 +1173,7 @@ test("a later completed check cannot hide the owner's change to a queued call", 
 });
 
 test.each(["ringing", "connected"])(
-  "owner changes while %s prevent a live agreement and return the call to the goal",
+  "owner changes while %s invalidate the previous proposal without stopping the call",
   async (phase) => {
     const f = setup(grant, true);
     await f.dial();
@@ -1192,9 +1192,9 @@ test.each(["ringing", "connected"])(
       f.connect();
       f.calls.refreshGoalCall(phoneSessionId);
     }
-    expect(f.updates).toEqual([expect.stringContaining("Accept nothing further")]);
+    expect(f.updates).toEqual([expect.stringContaining("Actually 40 at most.")]);
     expect(await f.proposal(fits, 55)).toMatchObject({
-      data: { ...refused.data, note: expect.stringContaining("End the conversation courteously") },
+      data: { ...refused.data, note: expect.stringContaining("Actually 40 at most.") },
     });
     expect(await f.proposal({ fits: true, quantity: 1, payment: "charge" }, 20)).toMatchObject(
       refused,
@@ -1209,6 +1209,39 @@ test.each(["ringing", "connected"])(
     expect(f.dials).toHaveLength(2);
   },
 );
+
+test("the caller can take a revised offer without starting a second call or inheriting a stale yes", async () => {
+  const f = setup(grant, true);
+  await f.dial();
+  const id = f.connect()!.errandId;
+  expect(await f.proposal(fits, 54)).toMatchObject(accepted);
+  const change = (text: string) =>
+    ok(
+      f.store.update(
+        f.read().id,
+        { expectedRevision: f.read().revision, limits: [{ op: "add", text }] },
+        { by: "user" },
+      ),
+    ).revision;
+  const revision = change("Forty total at most.");
+  await Promise.resolve();
+  expect(f.updates[0]).toContain(`"revision":${revision}`);
+  expect(await f.proposal(fits, 54)).toMatchObject(refused);
+  expect(await f.proposal({ ...fits, revision, fits: false }, 54)).toMatchObject(refused);
+  expect(await f.proposal({ ...fits, revision }, 38)).toMatchObject(accepted);
+  const newer = change("Only on the terrace.");
+  await Promise.resolve();
+  expect(f.updates[1]).toContain("Only on the terrace.");
+  expect(f.updates[1]).toContain("Forty total at most.");
+  const charge = { ...fits, quantity: 1, payment: "charge" };
+  expect(await f.proposal({ ...charge, revision }, 10)).toMatchObject(refused);
+  expect(f.store.purchases.attempt(f.read().id)).toBeNull();
+  expect(await f.proposal({ ...charge, revision: newer }, 10)).toMatchObject(accepted);
+  await f.end("I have your terrace table for two at nine. That is €38 including your deposit.");
+  expect(f.bookings.get(id)?.state).toBe("booked");
+  expect(f.dials).toEqual([number]);
+  expect(f.hungUp).toEqual([]);
+});
 
 test("a queued call never sent to an offline phone leaves no possible booking", async () => {
   const f = setup();
@@ -1320,7 +1353,7 @@ test("a live call cannot use a revision from before its goal merged into another
   expect(merged.revision).toBeLessThanOrEqual(source.revision);
   expect(f.bookings.get(id)?.objective).toBe(merged.id);
   expect(await f.proposal(fits, 55)).toMatchObject({
-    data: { ...refused.data, note: expect.stringContaining("End the conversation courteously") },
+    data: { ...refused.data, note: expect.stringContaining("Spend at most €40.") },
   });
 });
 
