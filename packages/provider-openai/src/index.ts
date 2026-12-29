@@ -431,6 +431,8 @@ export type LiveTurn = {
   heardFrom?: number;
   /** The outside sources it may draw on. */
   sources: Sources;
+  /** She began it before the owner had unlocked the phone line, so it can go back to what came then. */
+  beganLocked?: true;
 };
 
 export type LiveStandbyChange = {
@@ -1565,6 +1567,8 @@ type ActiveCall = {
   seen: Set<string>;
   /** The outside sources that the model has been given something of. */
   sources: ContextSources;
+  /** Where she was in her words when the owner unlocked the phone line. */
+  lockedUntilMs?: number;
   open: { user?: OpenTurn; assistant?: OpenTurn };
   /** Finished turns, oldest first. */
   dialogue: Dialogue;
@@ -3276,12 +3280,7 @@ export class OpenAiLiveGateway {
         reconnectAbort: new AbortController(),
         reconnectAttempt: 0,
         seen: new Set(),
-        sources: new ContextSources(() =>
-          this.memoryObserver?.contextUnnamed({
-            voiceSessionId: input.voiceSessionId,
-            providerSessionId,
-          }),
-        ),
+        sources: this.newSources({ voiceSessionId: input.voiceSessionId, providerSessionId }),
         open: {},
         dialogue,
         replies: [],
@@ -5919,6 +5918,13 @@ export class OpenAiLiveGateway {
     return heardFrom === undefined ? {} : { heardFrom };
   }
 
+  private beganLocked(
+    { lockedUntilMs = 0 }: ActiveCall,
+    { role, startMs = 0 }: DialogueTurn,
+  ): Pick<LiveTurn, "beganLocked"> {
+    return role === "assistant" && startMs < lockedUntilMs ? { beganLocked: true } : {};
+  }
+
   /** Some of their words were over hers, so they may not have heard them. */
   private isTalkedOver(
     call: ActiveCall,
@@ -6220,6 +6226,7 @@ export class OpenAiLiveGateway {
         ...recordedAfterHidden(finished, call.providerSessionId),
         ...this.heardFrom(call, finished),
         sources: finished.sources ?? "unknown",
+        ...this.beganLocked(call, finished),
       });
     }
     if (role === "assistant" && !answers.length && finished.recorded)
@@ -7822,7 +7829,11 @@ export class OpenAiLiveGateway {
   private splitAnswer(call: ActiveCall, turn: OpenTurn, finished: DialogueTurn): DialogueTurn[] {
     const { ranOn, exchanges = [] } = turn;
     const [first, ...later] = exchanges;
-    if (!first || !ranOn || later.every((exchange) => this.isExchangeKept(call, exchange)))
+    if (!first || !ranOn) return [finished];
+    // What she began before the unlock is kept for nobody, and what she went on to say is.
+    const { lockedUntilMs = 0 } = call;
+    const isUnlockedBetween = turn.startMs < lockedUntilMs && ranOn.startMs >= lockedUntilMs;
+    if (!isUnlockedBetween && later.every((exchange) => this.isExchangeKept(call, exchange)))
       return [finished];
     const before = turn.text.slice(0, ranOn.length).trim();
     const after = turn.text.slice(ranOn.length).trim();
@@ -7952,6 +7963,7 @@ export class OpenAiLiveGateway {
       ...(this.isTalkedOver(call, turn) && { spokenOver: true }),
       ...recordedAfterHidden(turn, call.providerSessionId),
       ...this.heardFrom(call, turn),
+      ...this.beganLocked(call, turn),
       sources: turn.sources ?? "unknown",
     });
   }
@@ -13086,6 +13098,22 @@ export class OpenAiLiveGateway {
     // The phone may have been unlocked, and what came until then is still open.
     this.awaitSilence(call);
     return sentAll;
+  }
+
+  /** What a call holds from now on. */
+  private newSources(call: SessionIds): ContextSources {
+    return new ContextSources(() => this.memoryObserver?.contextUnnamed(call));
+  }
+
+  /**
+   * The owner has unlocked the phone line. What the call held until then is recorded for nobody, so
+   * from here on it draws on what the owner's call is given, as one from their app does.
+   */
+  ownerUnlocked(voiceSessionId: string): void {
+    const call = this.calls.get(voiceSessionId);
+    if (!call || call.closed) return;
+    call.sources = this.newSources(call);
+    if (call.open.assistant) call.lockedUntilMs = call.open.assistant.endMs;
   }
 
   /** Scrubs a previously buffered in-memory dialogue turn so spoken secrets never linger. */

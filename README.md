@@ -457,7 +457,8 @@ What the brain offers to memory capture (Hindsight) is narrower than its transcr
 
 Hand over a job on an app call or after you unlock the phone line. You can correct the request
 right up to hang-up, then lock your phone. A job from the unlocked line keeps its tools, including
-the session plan, after the call ends. You can also type a request on any device and close the app.
+the session plan, after the call ends. A card that it needs waits in the app for up to an hour, also
+if the line dropped. You can also type a request on any device and close the app.
 
 When the job finishes, fails or needs a decision, [your devices alert you](#get-alerts-on-every-device). The alert says only whether
 a job is done, failed or needs you. Tapping it opens the result in the phone inbox, and

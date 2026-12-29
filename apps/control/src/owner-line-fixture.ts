@@ -1,0 +1,174 @@
+import { expect } from "bun:test";
+import { OpenAiLiveGateway } from "@overseer/provider-openai";
+import { connect, enrollPhone, onCleanup, outcomes } from "./brain-driver-daemon.ts";
+import { cardScreen } from "./card-screen-fixture.ts";
+import {
+  FakePhoneRealtime,
+  openCall,
+  putPhoneLineSettings,
+  settledTurn,
+} from "./phone-runtime-fixture.ts";
+import { openAiCall } from "./runtime-fixture.ts";
+import { startTypedWork, type Step } from "./typed-work-fixture.ts";
+
+export const passphrase = "copper maple lantern";
+export const lineSession = "phone-line-fixture";
+export const line = {
+  sessionChannel: "phone_call" as const,
+  callerNumber: "+12025550129",
+  callDirection: "inbound" as const,
+};
+/** The owner's call on their phone line, or with `onApp` the same call from their desktop app. */
+export async function setup({
+  onApp = false,
+  unlock = !onApp,
+  hangBeforeWork = false,
+  from = line.callerNumber,
+  gateway,
+  extra,
+}: {
+  onApp?: boolean;
+  unlock?: boolean;
+  hangBeforeWork?: boolean;
+  /** The number that calls. The line stays locked for any but the owner's. */
+  from?: string;
+  gateway?: OpenAiLiveGateway;
+  extra?: Parameters<typeof startTypedWork>[0];
+} = {}) {
+  const calls = new FakePhoneRealtime();
+  const call = { ...line, callerNumber: from };
+  const work = await startTypedWork(
+    (ledger) => ({
+      openAiRealtime: gateway ?? calls,
+      ...(typeof extra === "function" ? extra(ledger) : extra),
+    }),
+    { isOn: true },
+  );
+  const { runtime, ledger } = work;
+  enrollPhone(ledger, "pocket");
+  const { socket } = await work.owner("chat", "pocket", {
+    codingApprovalCards: 1,
+    draftCards: 1,
+    actionApprovalCards: 1,
+    pluginApprovalCards: 1,
+    messageApprovalCards: 1,
+    conversationCards: 1,
+  });
+  const screen = cardScreen(socket, "chat", "android");
+
+  await putPhoneLineSettings(runtime, {
+    ownerPhoneNumbers: [line.callerNumber],
+    ownerNumberTestBypass: false,
+    ownerPassphrase: passphrase,
+  });
+  const sessionId = onApp ? "mac" : lineSession;
+  const phone = await connect(runtime.port!, sessionId, {
+    type: "start",
+    owner: "desktop",
+    codingApprovalCards: 1,
+    draftCards: 1,
+    actionApprovalCards: 1,
+    pluginApprovalCards: 1,
+    messageApprovalCards: 1,
+    conversationCards: 1,
+    ...(!onApp && call),
+  });
+  onCleanup(() => phone.close());
+  await openCall(runtime, sessionId, phone.epoch, onApp ? undefined : call);
+  const providerSessionId = "rtc_" + sessionId;
+  let time = 0;
+  async function say(text: string) {
+    const turn = { providerSessionId, role: "user" as const, startMs: (time += 1000) };
+    runtime.recordVoiceTurn({ ...turn, voiceSessionId: sessionId, text, sources: [] });
+    await settledTurn(ledger, sessionId, turn);
+    return turn;
+  }
+  if (unlock) {
+    await say(passphrase);
+    expect(runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
+  }
+  const hang = async () =>
+    expect(
+      (await openAiCall(runtime, "DELETE", { sessionId, connectionEpoch: phone.epoch })).ok,
+    ).toBe(true);
+  const ask = async (instruction: string, steps: Step[], follow = work.follow) => {
+    follow(steps);
+    const said = [await say(instruction)];
+    if (hangBeforeWork) await hang();
+    await runtime.handleOpenAiFunctionCall({
+      voiceSessionId: sessionId,
+      providerSessionId,
+      providerCallId: crypto.randomUUID(),
+      name: "delegate_to_operator",
+      instruction,
+      said,
+      ...(hangBeforeWork && { afterHangUp: true }),
+    });
+  };
+  const finished = () => outcomes(ledger, sessionId).length;
+  return {
+    sessionId,
+    work,
+    ledger,
+    say,
+    ask,
+    hang,
+    finished,
+    socket,
+    screen,
+    phone,
+    calls,
+    providerSessionId,
+  };
+}
+
+/** The same with the real gateway, which hears what they and she say. */
+export async function incoming(
+  extra?: Parameters<typeof startTypedWork>[0],
+  onApp = false,
+  from?: string,
+) {
+  let receive!: (data: string) => void;
+  let created = 0;
+  let runtime!: Awaited<ReturnType<typeof startTypedWork>>["runtime"];
+  const errors: unknown[] = [];
+  const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
+    apiKey: "fixture",
+    timing: { userTurnGapMs: 1, missedDelegationMs: 1 },
+    fetch: async () =>
+      Response.json({
+        session: { id: created++ ? "rtc_studio" : `rtc_${onApp ? "mac" : lineSession}` },
+        transport: { sdp: "v=0\r\nanswer" },
+      }),
+    socketFactory: async () => ({
+      on(event, callback) {
+        if (event === "open") queueMicrotask(callback);
+        if (event === "message" && created === 1) receive = callback;
+      },
+      send() {},
+      close() {},
+    }),
+    activeTask: (id) => runtime.activeTaskInstruction(id),
+    classify: async ({ activeTask }) => (activeTask === undefined ? "delegate" : "steer"),
+    isPhoneAuthLocked: (id) => runtime?.sessionAuthState(id) === "owner_locked",
+    isExternalPhoneSession: (id) => runtime?.sessionTrustTier(id) === "external_phone",
+    onTurn: (turn) => runtime.recordVoiceTurn(turn),
+    onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
+    onError: (error) => errors.push(error),
+  });
+  const result = await setup({ onApp, unlock: false, from, gateway, extra });
+  runtime = result.work.runtime;
+  const transcribe = (side: "input" | "output", delta: string, start_ms: number) =>
+    receive(
+      JSON.stringify({
+        type: `session.${side}_transcript.delta`,
+        event_id: crypto.randomUUID(),
+        delta,
+        start_ms,
+        end_ms: start_ms + 500,
+      }),
+    );
+  const hear = (delta: string, startMs = 1000) => transcribe("input", delta, startMs);
+  const says = (delta: string, startMs: number) => transcribe("output", delta, startMs);
+  return { ...result, hear, says, errors };
+}

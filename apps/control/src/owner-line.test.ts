@@ -1,13 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
-import {
-  connect,
-  enrollPhone,
-  onCleanup,
-  outcomes,
-  useBrainDaemon,
-} from "./brain-driver-daemon.ts";
+import { onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { OpenAiLiveGateway } from "@overseer/provider-openai";
 import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { cardScreen } from "./card-screen-fixture.ts";
@@ -16,119 +10,13 @@ import { exchange } from "./main-conversation-fixture.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
 import { task } from "./brain-driver-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
-import {
-  FakePhoneRealtime,
-  openCall,
-  putPhoneLineSettings,
-  settledTurn,
-} from "./phone-runtime-fixture.ts";
+import { openCall, settledTurn } from "./phone-runtime-fixture.ts";
 import { PhoneReadings } from "./phone-readings.ts";
 import { AndroidHandoffs } from "./android-handoffs.ts";
+import { incoming, lineSession as sessionId, passphrase, setup } from "./owner-line-fixture.ts";
 import { codingLane, startTypedWork, type Step, write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
-
-const passphrase = "copper maple lantern";
-const sessionId = "phone-line-fixture";
-const line = {
-  sessionChannel: "phone_call" as const,
-  callerNumber: "+12025550129",
-  callDirection: "inbound" as const,
-};
-async function setup({
-  unlock = true,
-  hangBeforeWork = false,
-  gateway,
-  extra,
-}: {
-  unlock?: boolean;
-  hangBeforeWork?: boolean;
-  gateway?: OpenAiLiveGateway;
-  extra?: Parameters<typeof startTypedWork>[0];
-} = {}) {
-  const calls = new FakePhoneRealtime();
-  const work = await startTypedWork(
-    (ledger) => ({
-      openAiRealtime: gateway ?? calls,
-      ...(typeof extra === "function" ? extra(ledger) : extra),
-    }),
-    { isOn: true },
-  );
-  const { runtime, ledger } = work;
-  enrollPhone(ledger, "pocket");
-  const { socket } = await work.owner("chat", "pocket", {
-    codingApprovalCards: 1,
-    draftCards: 1,
-    actionApprovalCards: 1,
-    pluginApprovalCards: 1,
-    messageApprovalCards: 1,
-    conversationCards: 1,
-  });
-  const screen = cardScreen(socket, "chat", "android");
-
-  await putPhoneLineSettings(runtime, {
-    ownerPhoneNumbers: [line.callerNumber],
-    ownerNumberTestBypass: false,
-    ownerPassphrase: passphrase,
-  });
-  const phone = await connect(runtime.port!, sessionId, {
-    type: "start",
-    owner: "desktop",
-    codingApprovalCards: 1,
-    draftCards: 1,
-    actionApprovalCards: 1,
-    pluginApprovalCards: 1,
-    messageApprovalCards: 1,
-    conversationCards: 1,
-    ...line,
-  });
-  onCleanup(() => phone.close());
-  await openCall(runtime, sessionId, phone.epoch, line);
-  const providerSessionId = "rtc_" + sessionId;
-  let time = 0;
-  async function say(text: string) {
-    const turn = { providerSessionId, role: "user" as const, startMs: (time += 1000) };
-    runtime.recordVoiceTurn({ ...turn, voiceSessionId: sessionId, text, sources: [] });
-    await settledTurn(ledger, sessionId, turn);
-    return turn;
-  }
-  if (unlock) {
-    await say(passphrase);
-    expect(runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
-  }
-  const hang = async () =>
-    expect(
-      (await openAiCall(runtime, "DELETE", { sessionId, connectionEpoch: phone.epoch })).ok,
-    ).toBe(true);
-  const ask = async (instruction: string, steps: Step[], follow = work.follow) => {
-    follow(steps);
-    const said = [await say(instruction)];
-    if (hangBeforeWork) await hang();
-    await runtime.handleOpenAiFunctionCall({
-      voiceSessionId: sessionId,
-      providerSessionId,
-      providerCallId: crypto.randomUUID(),
-      name: "delegate_to_operator",
-      instruction,
-      said,
-      ...(hangBeforeWork && { afterHangUp: true }),
-    });
-  };
-  const finished = () => outcomes(ledger, sessionId).length;
-  return {
-    work,
-    ledger,
-    say,
-    ask,
-    hang,
-    finished,
-    socket,
-    screen,
-    phone,
-    calls,
-    providerSessionId,
-  };
-}
 
 function resultOf(work: Awaited<ReturnType<typeof startTypedWork>>, tool: string) {
   const index = work.requests.findIndex(({ got }) => got.startsWith(tool + " "));
@@ -324,50 +212,6 @@ test("no request notice for a failed attempt or just the passphrase", async () =
   expect(work.runtime.sessionAuthState(sessionId)).toBe("owner_unlocked");
   expect(ledger.phoneErrands.listInboxItems({ kind: "job_result" })).toEqual([]);
 });
-
-async function incoming(extra?: Parameters<typeof startTypedWork>[0]) {
-  let receive!: (data: string) => void;
-  let created = 0;
-  let runtime!: Awaited<ReturnType<typeof startTypedWork>>["runtime"];
-  const errors: unknown[] = [];
-  const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
-    apiKey: "fixture",
-    timing: { userTurnGapMs: 1, missedDelegationMs: 1 },
-    fetch: async () =>
-      Response.json({
-        session: { id: created++ ? "rtc_studio" : "rtc_" + sessionId },
-        transport: { sdp: "v=0\r\nanswer" },
-      }),
-    socketFactory: async () => ({
-      on(event, callback) {
-        if (event === "open") queueMicrotask(callback);
-        if (event === "message" && created === 1) receive = callback;
-      },
-      send() {},
-      close() {},
-    }),
-    activeTask: (id) => runtime.activeTaskInstruction(id),
-    classify: async ({ activeTask }) => (activeTask === undefined ? "delegate" : "steer"),
-    isPhoneAuthLocked: (id) => runtime?.sessionAuthState(id) === "owner_locked",
-    isExternalPhoneSession: (id) => runtime?.sessionTrustTier(id) === "external_phone",
-    onTurn: (turn) => runtime.recordVoiceTurn(turn),
-    onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
-    onError: (error) => errors.push(error),
-  });
-  const result = await setup({ unlock: false, gateway, extra });
-  runtime = result.work.runtime;
-  const hear = (delta: string, start_ms = 1000) =>
-    receive(
-      JSON.stringify({
-        type: "session.input_transcript.delta",
-        event_id: crypto.randomUUID(),
-        delta,
-        start_ms,
-        end_ms: start_ms + 500,
-      }),
-    );
-  return { ...result, hear, errors };
-}
 
 for (const [kind, hangBeforeWork] of [
   ["coding", false],

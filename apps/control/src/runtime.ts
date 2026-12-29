@@ -72,6 +72,7 @@ import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-tr
 import { inOneTransaction, recordLegReads } from "./leg-reads.ts";
 import { requestPiece } from "./said-reads.ts";
 import { recordTaskSources, settleIngestion } from "./conversation-archive.ts";
+import { isPhoneLineSession } from "./conversation-move.ts";
 import { keepsTaskOutOfRecaps, linkWork, unlinkWork } from "./main-conversation.ts";
 import { LiveForkRegistry } from "./live-fork-registry.ts";
 import { createAnalysisReplay, type AnalysisReplayHooks } from "./analysis-replay.ts";
@@ -106,7 +107,7 @@ import {
   type OutboundResearchSources,
 } from "./outbound-errand.ts";
 import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-capture.ts";
-import { callLimit, limitCall, readCleared } from "./call-limits.ts";
+import { callLimit, liftLimitAtUnlock, limitCall, readCleared } from "./call-limits.ts";
 import {
   type Basis,
   CallOffer,
@@ -1226,6 +1227,8 @@ export type OperatorRuntimeOptions = Omit<
       scrubbedText: string,
       role?: "user" | "assistant",
     ): boolean;
+    /** The owner has unlocked the phone line, so the call begins to hold what is theirs. */
+    ownerUnlocked?(voiceSessionId: string): void;
     /** After a Reset, what was said on the call until then goes to no other model. */
     forgetConversation?(voiceSessionId: string): void;
     waitForTurnEligibility?(call: CallIdentity, signal: AbortSignal): Promise<void>;
@@ -3080,7 +3083,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const connection = openAiConnections.get(sessionId);
     if (connection?.providerSessionId !== providerSessionId) return;
     clearAnalysis(sessionId);
-    if (connection.isPhoneCall) connection.isLineDead = true;
+    if (connection.isPhoneCall) {
+      connection.isLineDead = true;
+      // The gateway still has to record the last turn.
+      queueMicrotask(() => endLostLine(sessionId));
+    }
     if (connection.state === "ready" && connection.sessionChannel !== "phone_call") {
       if (code === "out_of_credits") {
         const intent = androidCallIntents.get(sessionId);
@@ -3996,6 +4003,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const allSaved = async (sessionId: string) => {
     for (let words; (words = lastWords.get(sessionId));) await Promise.all(words.keys());
   };
+  /**
+   * What was said on a phone line is checked for the passphrase before it is saved, so the last words
+   * of a call get into the record only after its end.
+   */
+  const isSavingLine = (sessionId: string) =>
+    lastWords.has(sessionId) && isPhoneLineSession(ledger.database, sessionId);
   /** The call a session is on, for as long as its turns can change or more can follow. */
   const openCall = (sessionId: string): OpenCall | undefined => {
     const connection = openAiConnections.get(sessionId);
@@ -4136,10 +4149,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         };
       }
     }
+    const unlocked = openAiConnections.get(sessionId);
+    if (unlocked)
+      setLimit(() => liftLimitAtUnlock(ledger.database, sessionId, callIdForUsage(unlocked)));
+    options.openAiRealtime?.ownerUnlocked?.(sessionId);
     options.openAiRealtime?.updateSessionInstructions?.(
       sessionId,
       buildOwnerUnlockedHotSwapPrompt({ ownerPersona, locale }),
-      { assistantName: ownerPersona.displayName, language: locale },
+      { assistantName: ownerPersona.displayName, language: locale, sources: [] },
     );
     const status = {
       type: "phone_auth_unlocked" as const,
@@ -6255,6 +6272,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /**
+   * The bridge of the phone line went without hanging up, as when it lost the network. It has a new
+   * session for each call, so nobody comes back to this one.
+   */
+  const endLostLine = (sessionId: string) => {
+    if (closing || service.appConnected(sessionId)) return;
+    if (isPhoneLineSession(ledger.database, sessionId)) endDeadLine(sessionId);
+  };
+
+  /**
    * A request the owner types to the Brain while the operator is busy waits its turn, behind what
    * they already have waiting in the same conversation. While somebody else is on the phone in it, it
    * waits for the end of that call, so that it stays the owner's and the caller hears nothing of it.
@@ -6854,7 +6880,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     outcomeKnownAt,
     // Nor while somebody else's phone call has the session, when nobody may read what its workers
     // found: without that the outcome would be recorded short of it.
-    callActive: (sessionId) => isCallUp(sessionId) || !isOwnersSession(sessionId),
+    callActive: (sessionId) =>
+      isCallUp(sessionId) || !isOwnersSession(sessionId) || isSavingLine(sessionId),
     mayBeSeen: (sessionId) => service.mayBeSeen(sessionId),
     workers: (sessionId, jobId) =>
       options.brainSubagents?.jobWorkers(
@@ -7114,7 +7141,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const goOnAfterCall = (sessionId: string) =>
     // The caller finishes closing first, so the call no longer counts as up.
     queueMicrotask(() => {
-      jobAlerts.changed(sessionId);
+      if (isSavingLine(sessionId))
+        void allSaved(sessionId).then(() => jobAlerts.changed(sessionId), options.onError);
+      else jobAlerts.changed(sessionId);
       drainSoon();
     });
 
@@ -10227,7 +10256,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         service.cardsSeen(sessionId, throughSequence);
         for (const tell of seenListeners) tell(sessionId, throughSequence);
       },
-      onAppLeft: () => jobAlerts.appLeft(),
+      onAppLeft(sessionId) {
+        endLostLine(sessionId);
+        jobAlerts.appLeft();
+      },
       // One that is under way posts nothing once this is off, and what it was to tell goes out raw.
       onOwnWritingChanged() {
         messageWakes?.clear();
@@ -17503,6 +17535,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     hiddenBefore?: TurnPlace;
     heardFrom?: number;
     sources?: Sources;
+    beganLocked?: true;
   }): Promise<void> => {
     if (turn.analysis) return Promise.resolve();
     // Snapshot the gate and locked state synchronously at enqueue time so unregister or unlock
@@ -17530,7 +17563,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         phoneTrustSessions.get(turn.voiceSessionId) === capturedEntry &&
         openAiConnections.get(turn.voiceSessionId)?.providerSessionId === turn.providerSessionId;
       let sanitizedText: string;
-      let forceExclude = lockedAtEnqueue || externalAtEnqueue || !capturedEntry;
+      let forceExclude =
+        lockedAtEnqueue || externalAtEnqueue || !capturedEntry || turn.beganLocked === true;
       if (turn.text.trim().length === 0) {
         sanitizedText = "";
       } else if (
@@ -18271,6 +18305,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       hiddenBefore?: TurnPlace;
       heardFrom?: number;
       sources?: Sources;
+      beganLocked?: true;
     }) {
       const connection = openAiConnections.get(turn.voiceSessionId);
       if (connection) connection.lastTurnAtMs = Date.now();
