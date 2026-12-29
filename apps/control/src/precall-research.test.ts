@@ -8,6 +8,7 @@ import {
   DEFAULT_BUSINESSES_DIR,
   DEFAULT_PREFERENCES_DIR,
   OBSIDIAN_WRITE_AUTHORITY,
+  type ObsidianBusinessStore,
 } from "./obsidian-business.ts";
 import {
   canAuthorizeStandingPreference,
@@ -162,6 +163,28 @@ afterEach(async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+const REMEMBERED = "[venue=Kebab Ejemplo | phone=+34900333444] They close on Mondays";
+const unanswered = (sourceId: string) => ({ sourceId, reason: "It did not answer in time." });
+const never = async (signal?: AbortSignal) => {
+  await delay(3_600_000, signal);
+  return [];
+};
+const researchWithMemory = (
+  venueName: string | undefined,
+  recall: (signal?: AbortSignal) => Promise<{ text: string }[]>,
+  others: PreCallResearchSources = {},
+) =>
+  timed(() =>
+    runFastPreCallResearch(
+      { goal: "Order the usual", venueName, mandate: { action: "transaction" } },
+      { sources: { hindsight: { recall: (_query, signal) => recall(signal) }, ...others } },
+    ),
+  );
+const slowly = (ms: number) => async (signal?: AbortSignal) => {
+  await delay(ms, signal);
+  return [{ text: REMEMBERED }];
+};
 
 describe("runFastPreCallResearch", () => {
   test("Stage 0 fast path: known trusted Obsidian venue skips slow 3s Places/email/WhatsApp mocks and completes in <100ms", async () => {
@@ -418,6 +441,116 @@ describe("runFastPreCallResearch", () => {
     expect(resEarly.took).toBeWithin(25, 35);
     expect(resEarly.phoneNumber?.value).toBe("+34900111222");
     expect(resEarly.sourcesAborted).toContain("email");
+  });
+
+  describe("a memory that takes long", () => {
+    test("is used when it answers, and nothing waits longer than that", async () => {
+      const order: string[] = [];
+      const recall = async (signal?: AbortSignal) => {
+        const found = await slowly(10_800)(signal);
+        order.push("memory answered");
+        return found;
+      };
+      const result = await researchWithMemory("Kebab Ejemplo", recall, {
+        places: async () => {
+          order.push("places asked");
+          return [];
+        },
+      });
+
+      expect(JSON.stringify(result.allFacts)).toContain("They close on Mondays");
+      expect(result.sourcesUnread).toEqual([]);
+      expect(order).toEqual(["places asked", "memory answered"]);
+      expect(result.took).toBeWithin(10_800, 10_810);
+    });
+
+    test("names the place that the others are then asked about", async () => {
+      const asked: unknown[] = [];
+      const result = await researchWithMemory(undefined, slowly(10_800), {
+        places: async ({ venueName }) => {
+          asked.push(venueName);
+          return [];
+        },
+      });
+
+      expect(asked).toEqual(["Kebab Ejemplo"]);
+      expect(result.took).toBeWithin(10_800, 10_810);
+    });
+
+    test("is given up when it never answers, and the lookup is still good", async () => {
+      const named = await researchWithMemory("Kebab Ejemplo", never);
+      expect(named.took).toBeWithin(20_000, 20_010);
+      expect(named.sourcesUnread).toEqual([unanswered("hindsight")]);
+      expect(named.businessLookupBlocked).toBeUndefined();
+
+      // The others come after it here, and one of them hangs too.
+      const unnamed = await researchWithMemory(undefined, never, {
+        places: (_query, signal) => never(signal),
+      });
+      expect(unnamed.took).toBeWithin(30_000, 30_020);
+      expect(unnamed.sourcesUnread).toEqual([unanswered("hindsight"), unanswered("places")]);
+      expect(unnamed.businessLookupBlocked).toBeUndefined();
+    });
+
+    test("leaves time for the notes before it and the other sources after it", async () => {
+      const lateNotes = {
+        lookupBusinessByNameOrPhone: () => delay(14_900),
+        readScopedPreferences: async () => [],
+      };
+      const result = await timed(() =>
+        runFastPreCallResearch(
+          { goal: "Order the usual", mandate: { action: "transaction" } },
+          {
+            obsidianStore: lateNotes as unknown as ObsidianBusinessStore,
+            sources: {
+              hindsight: { recall: (_query, signal) => slowly(19_900)(signal) },
+              places: async ({ venueName }, signal) => {
+                await delay(9_900, signal);
+                return [{ venueName, snippet: "Kebab Ejemplo", address: "Calle Ficticia 1" }];
+              },
+            },
+          },
+        ),
+      );
+
+      expect(result.took).toBeWithin(44_700, 44_730);
+      expect(result.sourcesUnread).toEqual([]);
+      expect(result.address?.value).toBe("Calle Ficticia 1");
+      expect(result.businessLookupBlocked).toBeUndefined();
+    });
+
+    test("does not use up a shorter total", async () => {
+      const result = await timed(() =>
+        runFastPreCallResearch(
+          { goal: "Ask about hours", venueName: "Kebab Ejemplo" },
+          {
+            totalTimeoutMs: 4_000,
+            sources: { hindsight: { recall: (_q, signal) => never(signal) } },
+          },
+        ),
+      );
+      expect(result.took).toBeWithin(2_000, 2_010);
+      expect(result.sourcesUnread).toEqual([unanswered("hindsight")]);
+      expect(result.businessLookupBlocked).toBeUndefined();
+    });
+
+    test("does not give the other sources or the notes more time", async () => {
+      const result = await researchWithMemory("Kebab Ejemplo", slowly(1_000), {
+        places: (_query, signal) => never(signal),
+      });
+      expect(result.took).toBeWithin(10_000, 10_010);
+      expect(result.sourcesUnread).toEqual([unanswered("places")]);
+
+      const hung = { lookupBusinessByNameOrPhone: () => never() };
+      const notes = await timed(() =>
+        runFastPreCallResearch(
+          { goal: "Ask about hours", venueName: "Kebab Ejemplo" },
+          { obsidianStore: hung as unknown as ObsidianBusinessStore },
+        ),
+      );
+      expect(notes.took).toBeWithin(15_000, 15_010);
+      expect(notes.businessLookupBlocked).toBe("deadline");
+    });
   });
 
   test("single web snippet stays external_claim while >= 2 independent venue-matching domains promote to independent_verification", async () => {
