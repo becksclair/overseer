@@ -2078,8 +2078,9 @@ function failedOutsideThread(database: Database, sessionId: string, lane?: Opera
     .query<Pick<Failure, "taskId" | "code"> & { sequence: number }, [string]>(`
       SELECT DISTINCT e.sequence, ${EVENT_TASK("e")} AS taskId,
         ended.envelope_json ->> '$.payload.code' AS code
+      -- In this order, because the other one compares every request with every end.
       FROM session_events ended INDEXED BY session_events_type
-      JOIN session_events e INDEXED BY session_events_task_projection
+      CROSS JOIN session_events e INDEXED BY session_events_task_projection
         ON e.session_id = ended.session_id AND e.event_type = 'TaskAccepted'
           AND ${EVENT_TASK("e")} = ${EVENT_TASK("ended")}
       WHERE ended.session_id = ? AND (ended.event_type = 'TaskFailed' OR ${STOPPED("ended")})
