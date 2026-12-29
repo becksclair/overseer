@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { DEFAULT_VOICE_SETTINGS, type VoiceLocale } from "@overseer/protocol";
 import { ownerLanguage } from "./caller-messages.ts";
 import type { Ledger } from "./ledger.ts";
-import { epochOf, startSession } from "./main-conversation-fixture.ts";
+import { epochOf, startSession, WITHOUT_VOICE } from "./main-conversation-fixture.ts";
 import { type PhoneAuthSecurityAlert, SECURITY_ALERT } from "./phone-auth-throttle.ts";
 import { clock, on, SESSION, useRequests, world } from "./requests-fixture.ts";
 import { T3WatchNews } from "./t3-watch-news.ts";
@@ -49,6 +49,17 @@ test("or of the voice for new conversations, before there is one", () => {
   expect(ownerLanguage(ledger)).toBe("es-ES");
 });
 
+test.each(WITHOUT_VOICE)("and in English where nothing tells it: %s", (_, without) => {
+  const { ledger, database } = world();
+  database.run("DELETE FROM conversation_legs");
+  database.run(without);
+  expect(ownerLanguage(ledger)).toBe("en");
+  recordWhatsApp(ledger, whatsappFailure("draft", new Date().toISOString()), true);
+  expect(ledger.phoneErrands.getInboxSnapshot().items).toMatchObject([
+    { title: "WhatsApp send failed" },
+  ]);
+});
+
 const alert: PhoneAuthSecurityAlert = {
   kind: "repeated_failed_attempts",
   scopeKey: "owner",
@@ -81,7 +92,12 @@ test.each([
   [
     { ...alert, kind: "cooldown_blocked_call", maskedCallerId: undefined, cooldownMs: 61_000 },
     "Incoming call claiming enrolled number was routed to public mode while owner phone auth cooldown is active (2m remaining).",
-    "Entró una llamada que decía venir de uno de tus números. Se atendió como la de cualquier desconocido, porque la verificación por teléfono está bloqueada (tiempo restante: 2 min).",
+    "Ha entrado una llamada que decía venir de uno de tus números. Se ha atendido como la de cualquier desconocido porque la verificación por teléfono está bloqueada (tiempo restante: 2 min).",
+  ],
+  [
+    { ...alert, kind: "cooldown_blocked_call", cooldownMs: 61_000 },
+    "Incoming call claiming ***0111 was routed to public mode while owner phone auth cooldown is active (2m remaining).",
+    "Ha entrado una llamada que decía venir del número ***0111. Se ha atendido como la de cualquier desconocido porque la verificación por teléfono está bloqueada (tiempo restante: 2 min).",
   ],
 ] as [PhoneAuthSecurityAlert, string, string][])(
   "a security alert gives the same facts in each language (%#)",

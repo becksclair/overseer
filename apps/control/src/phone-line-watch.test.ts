@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { Ledger } from "./ledger.ts";
-import { startSession } from "./main-conversation-fixture.ts";
+import { startSession, WITHOUT_VOICE } from "./main-conversation-fixture.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { PhoneLineWatch, STAYS_DOWN_MS } from "./phone-line-watch.ts";
 import { createControlService } from "./service.ts";
@@ -210,6 +210,21 @@ describe("the owner and the phone line", () => {
         lockScreenSummary: "La línea de teléfono vuelve a funcionar.",
       },
     ]);
+  });
+
+  test.each(WITHOUT_VOICE)("hear of it in English with %s, also at a start", (_, without) => {
+    const { ledger, bridge, watch, connect, titles } = start();
+    ledger.database.run(without);
+    connect()();
+    pass(STAYS_DOWN_MS + 1_000);
+    expect(titles()).toEqual(["Phone line down"]);
+
+    // The phone is there again before the next watch looks.
+    watch.close();
+    connect();
+    const next = new PhoneLineWatch(ledger, bridge);
+    cleanups.push(() => next.close());
+    expect(titles()).toEqual(["Phone line back"]);
   });
 
   test("notice a phone that keeps its connection open and says nothing", async () => {

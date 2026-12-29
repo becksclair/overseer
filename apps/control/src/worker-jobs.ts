@@ -389,9 +389,9 @@ const CODING: Record<
   "es-ES": {
     job: "Un trabajo de programación",
     question: "Un trabajo de programación tiene una pregunta",
-    other: (status) => `Terminó con el estado «${status}».`,
+    other: (status) => `Ha terminado con el estado «${status}».`,
     end: {
-      completed: "El trabajo de programación está terminado.",
+      completed: "El trabajo de programación ha terminado.",
       failed: "El trabajo de programación ha fallado.",
       interrupted: "El trabajo de programación se ha interrumpido.",
       cancelled: "El trabajo de programación se ha cancelado en T3 Code.",

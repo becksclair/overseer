@@ -16,6 +16,7 @@ import { clearRuntimeSecrets, sanitize as sanitizeDiagnostics } from "./diagnost
 import { bindOwnerEscalationTool } from "./phone-escalation-tool.ts";
 import { buildFallbackConstraints } from "./outbound-errand.ts";
 import { Ledger } from "./ledger.ts";
+import { WITHOUT_VOICE } from "./main-conversation-fixture.ts";
 import { exchange, startSession } from "./main-conversation-fixture.ts";
 import {
   appendNowFollowupToolName,
@@ -1579,6 +1580,34 @@ describe("Wave 1 phone end-to-end integration", () => {
       ]) {
         expect(JSON.stringify(alerts)).not.toContain(sensitive);
       }
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test.each(WITHOUT_VOICE)("a security alert reaches the owner with %s", async (_, without) => {
+    const fixture = await createWave1Fixture({ phoneLinePersona: "kate-public" });
+    try {
+      await requireOwnerPassphrase(fixture);
+      const sessionId = "wave1-no-voice";
+      const session = await openPhoneSession(fixture, sessionId, OWNER_INBOUND_CALL);
+      fixture.ledger.database.run(without);
+      try {
+        for (let i = 0; i < 3; i++)
+          await fixture.runtime.recordPhoneTurn({
+            voiceSessionId: sessionId,
+            providerSessionId: session.providerSessionId,
+            role: "user",
+            text: `incorrect spoken phrase ${i}`,
+            startMs: (i + 1) * 1_000,
+          });
+      } finally {
+        session.socket.close();
+      }
+      const { items } = fixture.ledger.phoneErrands.getInboxSnapshot();
+      expect(items.filter(({ kind }) => kind === "auth_alert")).toMatchObject([
+        { title: "Phone verification warning" },
+      ]);
     } finally {
       await fixture.close();
     }

@@ -358,12 +358,13 @@ export const SECURITY_ALERT: Record<
     summary({ kind, maskedCallerId, ...alert }) {
       const units = [" h", " min", " s"];
       const caller = maskedCallerId ? `el número ${maskedCallerId}` : "uno de tus números";
+      const fromCaller = maskedCallerId ? `del número ${maskedCallerId}` : "de uno de tus números";
       const cooldown = formatDurationLabel(alert.cooldownMs, units);
       const failed = `${alert.failedAttemptsInWindow} ${alert.failedAttemptsInWindow === 1 ? "intento fallido" : "intentos fallidos"}`;
       if (kind === "cooldown_activated")
         return `La verificación por teléfono queda bloqueada durante ${cooldown} tras ${failed} con ${caller}.`;
       if (kind === "cooldown_blocked_call")
-        return `Entró una llamada que decía venir de ${caller}. Se atendió como la de cualquier desconocido, porque la verificación por teléfono está bloqueada (tiempo restante: ${cooldown}).`;
+        return `Ha entrado una llamada que decía venir ${fromCaller}. Se ha atendido como la de cualquier desconocido porque la verificación por teléfono está bloqueada (tiempo restante: ${cooldown}).`;
       return `${failed} de verificación por teléfono en ${formatDurationLabel(alert.rollingWindowMs, units)} con ${caller}.`;
     },
   },

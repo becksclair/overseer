@@ -5732,7 +5732,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (url.pathname === "/v1/phone-inbox/device-health") {
           const parsed = deviceHealthReportSchema.safeParse(body);
           if (!parsed.success) return errorResponse("invalid_request", "Invalid device report");
-          store.reportDeviceHealth(parsed.data, ownerLanguage(ledger));
+          store.reportDeviceHealth(
+            parsed.data,
+            parsed.data.alert ? ownerLanguage(ledger) : undefined,
+          );
           return privateJson({ ok: true });
         }
         if (url.pathname === "/v1/phone-inbox/reply") {

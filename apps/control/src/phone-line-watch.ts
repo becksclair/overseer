@@ -25,13 +25,13 @@ const TEXTS = {
   "es-ES": {
     [BACK]: {
       title: "La línea de teléfono vuelve a funcionar",
-      summary: "Ya se puede contactar otra vez con el móvil que tiene tu línea de teléfono.",
+      summary: "Ya se puede conectar otra vez con el móvil que tiene tu línea de teléfono.",
       lockScreen: "La línea de teléfono vuelve a funcionar.",
     },
     [DOWN]: {
       title: "La línea de teléfono no funciona",
       summary:
-        "No se puede contactar con el móvil que tiene tu línea de teléfono, así que tu asistente no puede recibir ni hacer llamadas con él. Comprueba que está encendido y conectado a internet, y abre Overseer en él.",
+        "No se puede conectar con el móvil que tiene tu línea de teléfono, así que tu asistente no puede recibir ni hacer llamadas con él. Comprueba que está encendido y conectado a internet y abre Overseer en él.",
       lockScreen: undefined,
     },
   },
@@ -91,18 +91,20 @@ export class PhoneLineWatch {
     }
     this.#stopWaiting();
     if (!isTold) return;
+    const back = this.#noticeOf(BACK);
     this.#setTold(line, 0);
     this.ledger.phoneErrands.reportDeviceHealth({ key: DOWN, alert: null });
-    this.#say(BACK);
+    this.ledger.phoneErrands.reportDeviceHealth(...back);
   }
 
   #tell(line: string) {
     this.#timer = undefined;
     // Only a phone with Overseer as its phone app stays connected and takes calls.
     if (!this.#phone(line)?.has_dialer_role) return;
+    const down = this.#noticeOf(DOWN);
     this.#setTold(line, 1);
     this.ledger.phoneErrands.reportDeviceHealth({ key: BACK, alert: null });
-    this.#say(DOWN);
+    this.ledger.phoneErrands.reportDeviceHealth(...down);
   }
 
   /** This phone is not the line any more, so nothing that was said of it holds. */
@@ -146,13 +148,11 @@ export class PhoneLineWatch {
       .run(line, hasRole);
   }
 
-  #say(key: typeof DOWN | typeof BACK) {
+  /** Made before it counts as told, so that they are told if it cannot be made. */
+  #noticeOf(key: typeof DOWN | typeof BACK) {
     const locale = ownerLanguage(this.ledger);
     const { title, summary, lockScreen: lockScreenSummary } = TEXTS[locale][key];
     const expiresAt = new Date(Date.now() + PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS).toISOString();
-    this.ledger.phoneErrands.reportDeviceHealth(
-      { key, alert: { title, summary, expiresAt }, lockScreenSummary },
-      locale,
-    );
+    return [{ key, alert: { title, summary, expiresAt }, lockScreenSummary }, locale] as const;
   }
 }
