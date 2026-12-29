@@ -5,6 +5,7 @@ import { rm } from "node:fs/promises";
 import {
   operatorModelSelectionSchema,
   type OperatorContract,
+  type OperatorDispatchContext,
   type OperatorEvent,
   type OperatorModelSelection,
   type OperatorToolBinding,
@@ -80,7 +81,7 @@ let prompts = 0;
 async function send(
   operator: OperatorContract,
   text: string,
-  context: { isChat?: true; tools?: OperatorToolBinding } = { isChat: true },
+  context: Pick<OperatorDispatchContext, "isChat" | "tools" | "uploads"> = { isChat: true },
   attachments?: Extract<
     Parameters<OperatorContract["dispatch"]>[0],
     { kind: "prompt" }
@@ -552,6 +553,35 @@ test.each([
     expect(dialogue.includes("user: The garden was quiet.")).toBe(!isCondensed);
   },
 );
+
+test("the model in Claude's place opens a file only if it has room for it", async () => {
+  const { claude, codex, operator } = await setup(undefined, {
+    modelOverrides: { [USUAL.model]: { compactAtTokens: 30_000 } },
+  });
+  claude.fail(...BAD_KEY);
+  const note = (text: string) => ({
+    filename: "note.txt",
+    mime: "text/plain",
+    sizeBytes: text.length,
+    dataBase64: Buffer.from(text).toString("base64"),
+    sha256: createHash("sha256").update(text).digest("hex"),
+  });
+  for (const [prompt, length, isOpened] of [
+    ["the short one", 1_000, true],
+    ["the long one", 40_000, false],
+  ] as const) {
+    codex.callToolFor(prompt, "open_attachments");
+    const file = note("The spare key is with Mira.".padEnd(length, "."));
+    const { seen } = await send(operator, prompt, {
+      isChat: true,
+      tools: { tools: [], invoke: async () => undefined },
+      uploads: { files: [{ ...file, reference: "upload:1" }], open: async () => [file] },
+    });
+    expect(ended(seen)).toBe("completed");
+    const output = codex.requests.at(-1)!.toolOutputs.at(-1);
+    expect(output?.includes("follow in the next message")).toBe(isOpened);
+  }
+});
 
 test("a chat longer than the window of the model in Claude's place is condensed by it in parts", async () => {
   const { claude, codex, operator } = await setup(undefined, { compactAtTokens: 800_000 });

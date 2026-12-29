@@ -2678,7 +2678,7 @@ class BrainOperator implements OperatorContract {
           const files = attachmentInput(
             this.#nonce!,
             readable,
-            this.#compactionThresholds().compactAtTokens -
+            this.#compactionThresholds(this.#standingIn?.model).compactAtTokens -
               estimateMessagesTokens(this.#agent.state.messages),
           );
           if (call.signal?.aborted) return denied("Stopped before anything was opened.");
