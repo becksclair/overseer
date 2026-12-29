@@ -4857,8 +4857,11 @@ export type ErrandJudge = (input: {
   noticeRequested?: boolean;
   /** Requested facts that no pattern looks for in the language of this call. */
   statedFields?: readonly StatedField[];
-  /** Ask when the venue will ring back, in a language no pattern reads. */
-  callbackAsked?: boolean;
+  /**
+   * No pattern reads the language of this call, so its result is the venue's words. The review then
+   * also finds when the venue will ring back and which turn an answer read back to it came from.
+   */
+  onlyQuoted?: boolean;
   conditions?: readonly Condition[];
   /** Every code said on the call that the caller did not already have. */
   codes?: readonly string[];
@@ -4897,7 +4900,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
     codes = [],
     noticeRequested,
     statedFields = [],
-    callbackAsked,
+    onlyQuoted,
     previousTerms,
     authority,
     mayAlreadyStand,
@@ -5020,7 +5023,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
           name: "evidence",
           instructions:
             "Select the venue turn giving the information requested, confirming the agreement or stating changed terms. Prefer substantive details over a later courtesy acknowledgment. When the answer spans turns, choose the main quote as evidence and capture conditions separately. For possible commitments only, use the assistant acceptance if no venue response exists." +
-            (callbackAsked
+            (onlyQuoted
               ? " If all the venue settled is that it will ring back, choose the turn where it promised that."
               : ""),
           choices: [
@@ -5167,7 +5170,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
             })),
           ],
         })),
-        ...(callbackAsked
+        ...(onlyQuoted
           ? [
               {
                 name: "callback_within",
@@ -5296,7 +5299,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         if (turn && turn.choice !== "none" && turn.confidence >= 0.5)
           stated[field] = Number(turn.choice.slice(5));
       }
-      const wait = callbackAsked ? extra.shift() : undefined;
+      const wait = onlyQuoted ? extra.shift() : undefined;
       const callbackWithin =
         // Neighbouring ranges share the confidence, and either serves better than the usual wait.
         wait && wait.confidence >= 0.4
@@ -5316,10 +5319,12 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       if (!verdict) return undefined;
       const chosen = source && source.choice !== "none" ? Number(source.choice.slice(5)) : -1;
       // The caller's readback can win over the answer it repeats. It counts only if the venue gave
-      // that answer in words of its own.
+      // that answer in words of its own. Elsewhere a pattern would read that turn, and could take
+      // "seven, in the evening" for a certain 07:00.
       let evidence = chosen;
       const before = venueTurns.filter((turn) => turn < chosen);
       if (
+        onlyQuoted &&
         verdict.choice === "answered" &&
         verdict.confidence >= 0.75 &&
         turns[chosen]?.speaker === "assistant" &&

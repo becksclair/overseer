@@ -493,7 +493,10 @@ test("tells the codes the venue settled on from the ones it corrected or left in
   ]);
 });
 
-const reviewOfHerReadback = (own: { choice: string; confidence: number }) => {
+const reviewOfHerReadback = async (
+  own: { choice: string; confidence: number },
+  onlyQuoted = true,
+) => {
   const asked: unknown[] = [];
   const answers = [
     [
@@ -510,26 +513,32 @@ const reviewOfHerReadback = (own: { choice: string; confidence: number }) => {
       return Response.json({ answers: answers[asked.length - 1] });
     }) as unknown as typeof fetch,
   });
-  return judge({
-    goal: "Averigua a qué hora abren",
+  const review = await judge({
+    goal: "Chiedi a che ora aprono",
+    onlyQuoted,
     turns: [
-      { speaker: "assistant", text: "¿A qué hora abrís mañana?" },
-      { speaker: "venue", text: "De diez a dos." },
-      { speaker: "assistant", text: "De diez a dos entonces. Muchas gracias." },
+      { speaker: "assistant", text: "A che ora aprite domani?" },
+      { speaker: "venue", text: "Dalle dieci alle due." },
+      { speaker: "assistant", text: "Dalle dieci alle due, allora. Grazie mille." },
     ],
   });
+  return { requests: asked.length, review };
 };
 
 test("an answer that only she said is not the venue's, whatever it said before", async () => {
   expect(await reviewOfHerReadback({ choice: "turn_1", confidence: 0.9 })).toEqual({
-    verdict: "answered",
-    evidence: 1,
+    requests: 2,
+    review: { verdict: "answered", evidence: 1 },
   });
-  expect(await reviewOfHerReadback({ choice: "none", confidence: 0.9 })).toMatchObject({
-    verdict: "unverified",
-  });
-  expect(await reviewOfHerReadback({ choice: "turn_1", confidence: 0.3 })).toMatchObject({
-    verdict: "unverified",
+  for (const own of [
+    { choice: "none", confidence: 0.9 },
+    { choice: "turn_1", confidence: 0.3 },
+  ])
+    expect(await reviewOfHerReadback(own)).toMatchObject({ review: { verdict: "unverified" } });
+  // Where patterns read the venue's words, her readback leaves the answer unverified.
+  expect(await reviewOfHerReadback({ choice: "turn_1", confidence: 0.9 }, false)).toMatchObject({
+    requests: 1,
+    review: { verdict: "unverified" },
   });
 });
 
@@ -566,7 +575,7 @@ test("a requested fact is found in a venue turn", async () => {
   expect(review?.stated).not.toHaveProperty("partNumber");
 });
 
-const reviewOfCallback = async (callbackAsked: boolean, choice = "two_hours", confidence = 0.8) => {
+const reviewOfCallback = async (onlyQuoted: boolean, choice = "two_hours", confidence = 0.8) => {
   let names: string[] = [];
   const result = await createErrandJudge({
     apiKey: "fixture",
@@ -584,7 +593,7 @@ const reviewOfCallback = async (callbackAsked: boolean, choice = "two_hours", co
     }) as typeof fetch,
   })({
     goal: "Chiedi se il pezzo è arrivato",
-    callbackAsked,
+    onlyQuoted,
     codes: ["4702"],
     turns: [{ speaker: "venue", text: "Il codice è 4702. La richiamo tra un'ora e venti." }],
   });

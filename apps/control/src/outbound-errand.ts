@@ -5391,7 +5391,7 @@ export class OutboundErrandOrchestrator {
             partySize: active.brief.mandate?.partySize,
             noticeRequested: active.brief.mandate?.requested?.includes("notice"),
             statedFields: statedFields(active.brief.mandate, active.brief.targetLanguage),
-            callbackAsked: active.brief.targetLanguage === "it-IT",
+            onlyQuoted: active.brief.targetLanguage === "it-IT",
             privateObjective: await scrubObjective(snapshot, scrubOpts),
             details: active.brief.orderOrDetails,
             constraints: active.brief.fallbackConstraints,
