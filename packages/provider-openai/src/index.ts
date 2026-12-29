@@ -10691,7 +10691,9 @@ export class OpenAiLiveGateway {
       const { callHandoffFailed, delegateFailed, delegateHeldByApproval, steerFailed } = prompts;
       const isWithOthers = this.isExternalPhone(call);
       let text = steerFailed;
-      if (isWithOthers) text = callHandoffFailed(!isRequest || error instanceof HeldByWork);
+      if (isWithOthers)
+        // The error doesn't tell: other calls can hold the Brain, and work can end meanwhile.
+        text = callHandoffFailed(this.opts.activeTask?.(call.voiceSessionId) !== undefined);
       else if (isRequest)
         text =
           error instanceof HeldByApproval

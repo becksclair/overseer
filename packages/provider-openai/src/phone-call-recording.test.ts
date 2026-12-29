@@ -55,8 +55,7 @@ type TestCallOptions = {
   classify?: GatewayOptions["classify"];
   judgeRegister?: GatewayOptions["judgeRegister"];
   judgeBackground?: GatewayOptions["judgeBackground"];
-  /** Every handoff fails with this. */
-  handoffError?: Error;
+  onHandoff?: () => void;
 };
 
 async function setupCall(options: TestCallOptions = {}) {
@@ -98,7 +97,7 @@ async function setupCall(options: TestCallOptions = {}) {
     },
     onFunctionCall: (call) => {
       functionCalls.push(call);
-      if (options.handoffError) throw options.handoffError;
+      options.onHandoff?.();
     },
     onRecording: (recording) => {
       recordings.push(recording);
@@ -913,18 +912,30 @@ describe("direct phone-call function events", () => {
     }
   });
 
+  const away = new Error("The Brain is away");
+  const task = "Save the table";
   test.each([
-    ["a new handoff", undefined, new Error("The Brain is away"), false],
-    ["a new handoff while other work holds the Brain", undefined, new HeldByWork("Busy"), true],
-    ["an addition to running work", "Save the table", new Error("The Brain is away"), true],
+    ["a new handoff", away, undefined, undefined],
+    [
+      "a new handoff while a different call holds the Brain",
+      new HeldByWork(),
+      undefined,
+      undefined,
+    ],
+    ["an addition to running work", away, task, task],
+    ["an addition to work that has just ended", away, task, undefined],
   ] as const)(
     "keeps the failure of %s from the person on the line",
-    async (_, task, handoffError, isBusy) => {
+    async (_, handoffError, before, after) => {
+      let active: string | undefined = before;
       const ctx = await setupCall({
         sessionChannel: "phone_call",
         isPhoneAuthLocked: () => false,
-        activeTask: () => task,
-        handoffError,
+        activeTask: () => active,
+        onHandoff: () => {
+          active = after;
+          throw handoffError;
+        },
       });
       try {
         ctx.socket.emit({
@@ -943,7 +954,7 @@ describe("direct phone-call function events", () => {
 
         const { callHandoffFailed } = openAiPrompts("en");
         expect(told()).toHaveLength(1);
-        expect(told()[0]!.content).toBe(callHandoffFailed(isBusy));
+        expect(told()[0]!.content).toBe(callHandoffFailed(after !== undefined));
       } finally {
         ctx.gateway.closeAll();
       }
