@@ -304,6 +304,12 @@ const toldAs = (item: ResultItem) => ({
 /** The error of a run that ended without anyone recording why. */
 const STOPPED = "It stopped before finishing.";
 const clean = (text?: string) => (text ? scrubOwnerPointerText(text) : null);
+/** The tasks in which workers did something for a job, and those that work for another in its own. */
+export type JobTurns = { tasks: readonly string[]; lent: readonly string[] };
+/** Names `workers` and those for the reads that they put off in `turns`, as a part of a recursive query. */
+const WITH_READS = (name: string, workers: string) => `${name}(id) AS (${workers}
+  UNION SELECT read.key FROM ${name} JOIN turns ON turns.agent_id = ${name}.id
+    JOIN json_each(turns.lookup_links) read)`;
 const FILED = "state IN ('answered', 'empty', 'unknown')";
 const filed = (outcome: string) =>
   outcome === "answered" || outcome === "empty" || outcome === "unknown";
@@ -999,13 +1005,14 @@ export class WorkerResultStore {
 
   /**
    * The workers that took a turn for this job, and whether that turn is still going, or one in these
-   * `tasks`. It can go on for a little after it filed its result.
+   * `tasks`. It can go on for a little after it filed its result. A read that one of them put off is
+   * for the same job, and one put off by a worker in `lent` is for the job that it is lent to.
    */
   forJob(
     voiceSessionId: string,
     generations: Generations,
     taskId: string,
-    tasks: readonly string[] = [taskId],
+    { tasks, lent }: JobTurns = { tasks: [taskId], lent: [] },
   ) {
     type Worker = {
       agentId: string;
@@ -1015,17 +1022,26 @@ export class WorkerResultStore {
       about: string | null;
     };
     return this.#db()
-      .query<Worker, [string, string, string, string]>(
+      .query<Worker, [string, string, string, string, string]>(
         // With one maximum, the other columns come from the row that has it.
-        `SELECT r.agent_id AS agentId, MAX((${RUNS_NOW}) OR r.lookup IS NOT NULL) AS running,
+        `WITH RECURSIVE turns AS (SELECT * FROM brain_worker_runs
+             WHERE voice_session_id = ?1 AND task_id IN (SELECT value FROM json_each(?2))),
+           ${WITH_READS("own", "SELECT agent_id FROM turns WHERE task_id = ?3")},
+           ${WITH_READS("lent", "SELECT value FROM json_each(?5)")}
+         SELECT r.agent_id AS agentId, MAX((${RUNS_NOW}) OR r.lookup IS NOT NULL) AS running,
            r.lookup IS NOT NULL AS delayed, r.state != 'running' AS hasFiled, r.about
-         FROM brain_worker_runs r JOIN brain_subagents s USING (agent_id)
-         WHERE r.voice_session_id = ?1 AND r.task_id IN (SELECT value FROM json_each(?2))
-           AND r.agent_id IN (SELECT agent_id FROM brain_worker_runs WHERE task_id = ?3)
+         FROM turns r JOIN brain_subagents s USING (agent_id)
+         WHERE r.agent_id IN (SELECT id FROM own) AND r.agent_id NOT IN (SELECT id FROM lent)
            AND r.thread_generation IN (SELECT value FROM json_each(?4))
          GROUP BY r.agent_id`,
       )
-      .all(voiceSessionId, JSON.stringify(tasks), taskId, listed(generations));
+      .all(
+        voiceSessionId,
+        JSON.stringify(tasks),
+        taskId,
+        listed(generations),
+        JSON.stringify(lent),
+      );
   }
 
   /**

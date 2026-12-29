@@ -105,6 +105,7 @@ import {
   type LookupRun,
   type PendingLookup,
   type Interim,
+  type JobTurns,
   type WorkerResult,
 } from "./worker-results.ts";
 import { noteGone, noteMade } from "./requests.ts";
@@ -1455,21 +1456,17 @@ export class BrainSubagentCoordinator {
 
   /**
    * What the workers of one job have done, for the owner to read. What one of them did for another
-   * request is told with that one. For `tasks` and `lent` see `RequestStore.jobOf`.
+   * request is told with that one. For `job` see `RequestStore.jobOf`.
    */
   jobWorkers(
     voiceSessionId: string,
     generations: Generations,
     taskId: string,
     locale?: VoiceLocale,
-    { tasks, lent }: { tasks: readonly string[]; lent: readonly string[] } = {
-      tasks: [taskId],
-      lent: [],
-    },
+    job?: JobTurns,
   ): JobWorkers {
-    const workers = this.results
-      .forJob(voiceSessionId, generations, taskId, tasks)
-      .filter(({ agentId }) => !lent.includes(agentId));
+    const tasks = job?.tasks ?? [taskId];
+    const workers = this.results.forJob(voiceSessionId, generations, taskId, job);
     const all = this.workerResults(voiceSessionId, generations) ?? [];
     const results = this.workerResults(voiceSessionId, generations, undefined, tasks) ?? [];
     const running = workers.filter((worker) => worker.running);

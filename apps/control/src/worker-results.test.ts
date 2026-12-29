@@ -28,6 +28,8 @@ import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import type { WorkerCard } from "./brain-subagent-store.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
+import { on } from "./requests-fixture.ts";
+import { notePassing, settlePassing } from "./requests.ts";
 import { NO_GOODBYE } from "./spoken-conversation-fixture.ts";
 import {
   createT3OperatorRuntime,
@@ -764,7 +766,7 @@ test("the line of a worker that filed nothing has what the worker read itself", 
 });
 
 /** Starts a background worker for one job. */
-const hand = (made: ReturnType<typeof background>, taskId: string, message: string) =>
+const hand = (made: Pick<ReturnType<typeof background>, "call">, taskId: string, message: string) =>
   made.call("spawn_agent", { task_name: message, message, wait: false }, 1, taskId);
 
 /** One worker that is given one job after the other, as turns of these requests. */
@@ -912,6 +914,56 @@ describe("the workers of one job", () => {
       { text: "The charger and the raincoat are missing" },
     ]);
     expect(job("balcony", ["balcony"])).toMatchObject([{ text: "The fern needs shade" }]);
+  });
+
+  test("bring what a read that they put off for a change finds under the request that was changed", async () => {
+    using clock = stoppedClock();
+    const made = session(async (_id, prompt, _turn, tools) => {
+      await report(tools, prompt === "Look again later" ? unfinished : free);
+      return "filed";
+    });
+    const { data } = await hand(made, "kiln", "Look");
+    const job = (taskId: string, tasks: string[], lent: string[] = []) =>
+      made.coordinator.jobWorkers(SESSION, 1, taskId, undefined, { tasks, lent });
+    const kiln = () => job("kiln", ["kiln", "change"]);
+    const change = () => job("change", ["change"], [data.agentId]);
+    await until(() => !kiln().running);
+    const given = { target: data.agentId, message: "Look again later", wait: false };
+    await made.call("send_input", given, 1, "change");
+    await until(() => made.coordinator.results.pendingLookups().length === 1);
+    expect([kiln().running, change().running]).toEqual([true, false]);
+    await advance(clock, 1000);
+    await until(() => !kiln().running);
+    expect(kiln().finished.map(({ text }) => text)).toEqual([
+      expect.stringContaining(unfinished.decision),
+      free.decision,
+    ]);
+    expect(change().finished).toEqual([]);
+  });
+
+  test("were not received with what they had filed before, if it was put together earlier", async () => {
+    let turn = 0;
+    const made = session(async (_id, _prompt, _turn, tools) => {
+      if (++turn === 1) await report(tools, free);
+      return "Only words";
+    });
+    cleanups.push(() => setSystemTime());
+    const { data } = await hand(made, "kiln", "Look");
+    const job = (taskId: string) => made.coordinator.jobWorkers(SESSION, 1, taskId);
+    await until(() => !job("kiln").running);
+    tick();
+    const news = made.coordinator.nextResults(SESSION, 1)!;
+    tick();
+    const given = { target: data.agentId, message: "And the glaze?", wait: false };
+    await made.call("send_input", given, 1, "glaze");
+    await until(() => job("glaze").finished.length === 1);
+    tick();
+    news.accepted();
+    expect(job("kiln").finished).toMatchObject([{ toldAt: expect.any(String) }]);
+    expect(job("glaze").finished[0]!.toldAt).toBeUndefined();
+    // The next one says that there is an answer to that too.
+    made.coordinator.nextResults(SESSION, 1)!.accepted();
+    expect(job("glaze").finished[0]!.toldAt).toBeDefined();
   });
 
   test("keep them apart if they come back to it, and if one of them came to nothing", async () => {
@@ -4158,7 +4210,10 @@ describe("a result that the call is about to be given to say", () => {
       expect(at.said()).toBe("partly");
     });
 
-    test("counts as heard in part by an answer, which need not hold it", async () => {
+    test.each([
+      ["it", false],
+      ["what was found for a change to it", true],
+    ])("counts as heard in part by an answer, which need not hold %s", async (_, isChanged) => {
       const onTold: (() => void)[] = [];
       const at = await delegated();
       const send = at.realtime.sendFunctionOutput.bind(at.realtime);
@@ -4166,10 +4221,30 @@ describe("a result that the call is about to be given to say", () => {
         if (input.onTold) onTold.push(input.onTold);
         return send(input);
       };
-      const waited = at.use("spawn_agent", { ...spawn, about: KILN });
+      const { agentId } = (await at.use("spawn_agent", { ...spawn, about: KILN, wait: false }))
+        .data;
       await until(() => at.files.length === 1);
-      at.files[0]!(FREE);
-      const { agentId } = (await waited).data;
+      if (isChanged) {
+        at.files[0]!("The kiln is being painted");
+        await at.filed(1);
+        // The owner writes that into the chat, which is another task.
+        const { coordinator, ledger } = at;
+        const { id: taskId } = on(ledger).ask({ id: "change", sessionId: SESSION });
+        const to = { kind: "helper", id: agentId } as const;
+        const [request] = ledger.requests.of(to);
+        const passing = notePassing(ledger.database, [request!.id], {
+          to,
+          turn: "accepted:change",
+        });
+        settlePassing(ledger.database, passing, { id: request!.id, type: "change" });
+        const change = { target: agentId, message: "Only on weekdays", wait: false };
+        await coordinator
+          .bind({ sessionId: SESSION, threadGeneration: 1, taskId, isCurrent: () => true })
+          .invoke("send_input", change, { toolCallId: "change" });
+        await until(() => at.files.length === 2);
+      }
+      at.files.at(-1)!(FREE);
+      await at.use("wait_agent", { targets: [agentId] });
       at.answer(FREE);
       await until(() => at.line() >= 0);
       const said = () => at.coordinator.results.saidOnCall(SESSION, agentId);

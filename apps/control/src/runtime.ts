@@ -16871,8 +16871,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const sequence = ledger.taskOutcome(sessionId, task)?.terminalEventSequence;
     const end = sequence ? ledger.eventAt(sessionId, sequence) : undefined;
     if (end?.type !== "TaskCompleted") return;
-    for (const result of results.list(sessionId, ledger.currentGenerations(sessionId), [task])) {
-      const turn = results.turnFor(result.handle, [task]);
+    // One of them can have been given a change to it in a message of its own.
+    const { tasks } = ledger.requests.jobOf(sessionId, task);
+    for (const result of results.list(sessionId, ledger.currentGenerations(sessionId), tasks)) {
+      const turn = results.turnFor(result.handle, tasks);
       const toldAt = turn ? turn.receivedAt : results.toldAt(result);
       if (toldAt && toldAt <= end.createdAt)
         noteSaid(sessionId, result.handle, answerId(result), "partly");
