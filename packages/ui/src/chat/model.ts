@@ -1,6 +1,7 @@
 import type { ObjectiveLinksSource } from "../objectives-api.ts";
 import type { ObjectiveRef, OperatorSubagent, SessionCall } from "@overseer/protocol";
 import type { TableEdits } from "../table-edits.ts";
+import type { RequestReading } from "./read-aloud.ts";
 
 export function activeSubagent(agent: OperatorSubagent) {
   return agent.status === "pending" || agent.status === "running" || agent.status === "waiting";
@@ -12,6 +13,22 @@ export interface ChatAsset {
   title: string;
   mime?: string;
   height?: number;
+}
+
+/** The picture or video that a reader has in front of them. */
+export interface OpenMedia {
+  kind: "image" | "video";
+  /** An address of the chat's own files, `https:`, or `data:` for what the chat drew itself. */
+  url: string;
+  title: string;
+  mime?: string;
+}
+
+export interface MediaAction {
+  label: string;
+  icon: "save" | "share" | "copy";
+  /** Ends when it is done, with what to say then. Fails with a sentence for the reader. */
+  run: (media: OpenMedia) => Promise<string | undefined>;
 }
 
 export interface ChatTimelineRow {
@@ -71,6 +88,14 @@ export interface GithubPreview {
 }
 
 export interface ChatTimelineOptions {
+  /** Offers to read a message aloud, in the voice of its conversation. */
+  readAloud?: {
+    request: RequestReading;
+    /** Why nothing can be read aloud now, like that a call is going on. */
+    blocked?: () => string | undefined;
+  };
+  /** The menu of a message opened or closed. `overseer-back` on the window closes it. */
+  onMenuOpen?: (open: boolean) => void;
   objectives?: ObjectiveLinksSource;
   apparition?: (
     input: import("@overseer/protocol").ApparitionRequest,
@@ -87,6 +112,8 @@ export interface ChatTimelineOptions {
   githubPreview?: (href: string) => Promise<GithubPreview | null>;
   resolveAssetUrl?: (id: string, sessionId?: string) => string;
   downloadAsset?: (asset: ChatAsset, sessionId?: string) => void;
+  /** What this device can do with a picture or video. */
+  mediaActions?: (media: OpenMedia) => MediaAction[];
   openLink?: (url: string) => void;
   composer?: HTMLElement;
   /** Opens the search. It is hidden while there is nothing to find. */

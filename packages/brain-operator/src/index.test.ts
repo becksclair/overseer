@@ -4779,7 +4779,7 @@ describe("Fireworks foreground Brain", () => {
       fixture.answer(() => (first ? "" : "[observed] There are no matching windows."));
     });
     for (const [i, active] of [false, true, false, true].entries()) {
-      // The host changes the observation instructions when Computer Use changes.
+      // The host changes the observation instructions when a question becomes a request.
       // Pi retains inspect_elements and re-adds observe after it.
       const offered = [
         listWindows!,
@@ -8018,7 +8018,7 @@ describe("Fireworks foreground Brain", () => {
         },
       ];
       const events = await h.run();
-      const guidance = "The Mac refused another drag";
+      const guidance = "The computer refused another drag";
       expect(h.wire.map((v) => v.includes(guidance))).toEqual([
         false,
         false,
@@ -11021,7 +11021,7 @@ describe("Fireworks foreground Brain", () => {
     expect((await h.run()).at(-1)?.kind).toBe("completed");
     expect(h.calls).toHaveLength(5);
     expect(h.decisions).not.toContain(true);
-    expect(h.wire.join("")).not.toContain("The Mac refused an earlier window step");
+    expect(h.wire.join("")).not.toContain("The computer refused an earlier window step");
   });
 
   const unavailableView = {
@@ -11532,7 +11532,7 @@ describe("Fireworks foreground Brain", () => {
       expect(note.role).toBe("system");
       expect(note.content).toContain("no usable view");
       expect(note.content).toContain("permission");
-      expect(note.content).not.toMatch(/private-|The Mac refused an earlier window step/u);
+      expect(note.content).not.toMatch(/private-|The computer refused an earlier window step/u);
     }
     expect(h.leaked(events)).toBe(false);
   });
@@ -11555,7 +11555,9 @@ describe("Fireworks foreground Brain", () => {
       expect(h.fixture.requests.at(-1)?.tools).toBe(0);
       for (const wire of h.wire.slice(2)) {
         const note = JSON.parse(wire).at(-1).content;
-        expect(note.includes("The Mac refused an earlier window step.")).toBe(refusal === denial);
+        expect(note.includes("The computer refused an earlier window step.")).toBe(
+          refusal === denial,
+        );
         expect(note).toContain("no usable view");
         expect(note).toContain("window is closed");
         expect(note).toContain("change succeeded");
@@ -12254,7 +12256,9 @@ describe("Fireworks foreground Brain", () => {
     for (const index of [4, 5]) {
       expect(harness.wire[index]).toContain("These controls look familiar");
       expect(harness.wire[index]).toMatch(/open dialog.*use its controls/iu);
-      expect(harness.wire[index]).not.toContain("The Mac returned a page you already checked.");
+      expect(harness.wire[index]).not.toContain(
+        "The computer returned a page you already checked.",
+      );
       const tail = harness.wire[index]!.split("These controls look familiar")[1]!;
       expect(tail).not.toContain("private-binding-text");
     }
@@ -12315,7 +12319,7 @@ describe("Fireworks foreground Brain", () => {
       [entries, repeat, { ...repeat, entries: null }],
     );
     await t.run();
-    const check = "The Mac returned a page you already checked.";
+    const check = "The computer returned a page you already checked.";
     expect(t.wire.map((v) => v.includes(check))).toEqual([false, false, true, false]);
     const { role, content: note } = JSON.parse(t.wire[2]!).at(-1);
     expect(role).toBe("system");
@@ -12585,7 +12589,7 @@ describe("Fireworks foreground Brain", () => {
     );
     const events = await t.run();
     expect(events.at(-1)?.kind).toBe("completed");
-    const text = "The Mac refused an earlier window step.";
+    const text = "The computer refused an earlier window step.";
     expect(t.wire.map((s) => s.includes(text))).toEqual([
       false,
       false,
@@ -12651,7 +12655,7 @@ describe("Fireworks foreground Brain", () => {
     expect(t.calls).toHaveLength(5);
     const final = JSON.parse(t.wire.at(-1)!);
     expect(final.at(-1).role).toBe("system");
-    expect(final.at(-1).content).not.toContain("The Mac refused an earlier window step.");
+    expect(final.at(-1).content).not.toContain("The computer refused an earlier window step.");
     expect(final.at(-1).content).toContain("a page you already checked");
     const result = final.at(-2).content as string;
     const history = result.match(

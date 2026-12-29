@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { OwningClientSession, ProblemReportRequest } from "@overseer/protocol";
+import type { ChatMedia } from "./chat-media.ts";
 import type { ControlBootstrap } from "./control-bootstrap.ts";
 
 type Listener = (message: string) => void;
@@ -11,6 +12,12 @@ async function problemReportReply(
   const result = await pending;
   if (!result.available) throw new Error(result.reason);
   return result.body;
+}
+
+async function mediaReply(pending: Promise<{ value?: any; failed?: string }>) {
+  const { value, failed } = await pending;
+  if (failed) throw new Error(failed);
+  return value;
 }
 
 const regionOverlay = process.argv.includes("--overseer-region-overlay");
@@ -51,6 +58,12 @@ if (regionOverlay) {
       defaultModel: () => problemReportReply(ipcRenderer.invoke("problem-report-default-model")),
       send: (report: ProblemReportRequest) =>
         problemReportReply(ipcRenderer.invoke("problem-report-send", report)),
+    },
+    media: {
+      hasShareMenu: process.platform === "darwin",
+      save: (media: ChatMedia) => mediaReply(ipcRenderer.invoke("chat-media-save", media)),
+      share: (media: ChatMedia) => mediaReply(ipcRenderer.invoke("chat-media-share", media)),
+      read: (media: ChatMedia) => mediaReply(ipcRenderer.invoke("chat-media-read", media)),
     },
     githubPreview: (href: string) => ipcRenderer.invoke("github-preview", href),
     createCall: (
@@ -96,8 +109,10 @@ if (regionOverlay) {
       saveOwnerProfile: (embedding: unknown) =>
         ipcRenderer.invoke("camera-owner-profile-save", embedding),
       clearOwnerProfile: () => ipcRenderer.invoke("camera-owner-profile-clear"),
-      shareOwnerProfile: (enrolledAt: string, enabled: boolean) =>
-        ipcRenderer.invoke("camera-owner-profile-share", enrolledAt, enabled),
+      ownerProfileShared: () => ipcRenderer.invoke("camera-owner-profile-shared"),
+      shareOwnerProfile: (enrolledAt: string) =>
+        ipcRenderer.invoke("camera-owner-profile-share", enrolledAt),
+      unshareOwnerProfile: () => ipcRenderer.invoke("camera-owner-profile-unshare"),
       followSighting: (input: unknown) => ipcRenderer.invoke("camera-follow-sighting", input),
       followLook: (input: unknown) => ipcRenderer.invoke("camera-follow-look", input),
       followSet: (cameraId: string, on: boolean) =>
@@ -271,6 +286,7 @@ if (regionOverlay) {
       page: (options: { limit: number; before?: string }) =>
         ipcRenderer.invoke("conversation-page", options),
       updates: (after: string) => ipcRenderer.invoke("conversation-updates", after),
+      readAloud: (options: unknown) => ipcRenderer.invoke("read-aloud", options),
     },
     history: {
       page: (options?: { limit?: number; cursor?: string }) =>
@@ -283,8 +299,6 @@ if (regionOverlay) {
     },
     localCommands,
     isDaemonHere: () => isDaemonHere,
-    localComputerUse: () =>
-      (process.platform === "darwin" || process.platform === "linux") && isDaemonHere,
     commands: {
       list: () => ipcRenderer.invoke("desktop-commands"),
       preview: (id: string) => ipcRenderer.invoke("desktop-commands", id),

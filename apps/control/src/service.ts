@@ -26,7 +26,11 @@ import {
   type VoiceScenes,
 } from "./voice-scenes.ts";
 import { z } from "zod";
-import { personaLanguage, resolvePersonaVoice } from "@overseer/personas";
+import {
+  personaLanguage,
+  resolvePersonaVoice,
+  resolvePersonaVoiceOutputGainDb,
+} from "@overseer/personas";
 import {
   apparitionRequestSchema,
   deviceSceneRequestSchema,
@@ -38,7 +42,6 @@ import {
   type AnalysisActionClientMessage,
   CONTROL_CALL_ELSEWHERE,
   CONTROL_TAKEN_OVER,
-  computerUseControlSchema,
   desktopSpeechSchema,
   ownerSpeechSchema,
   type OwnerSpeech,
@@ -54,6 +57,7 @@ import {
   type VoiceLocale,
 } from "@overseer/protocol";
 import { LiveCreditsExhausted, LiveSessionRateLimit } from "@overseer/provider-openai";
+import { NotReadAsWritten } from "@overseer/provider-openai/read-aloud";
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
 import { asOfThread, type DeliveryThread } from "./delivery-thread.ts";
 import { goesOnStill, LANES } from "./operator-lanes.ts";
@@ -128,10 +132,20 @@ import type {
 } from "@overseer/protocol";
 import type { ServerWebSocket } from "bun";
 import { SQLiteError } from "bun:sqlite";
-import { bindOtherWorkTools, type OtherWork } from "./other-work.ts";
+import { bindRequestTools, type RequestChanges } from "./request-tools.ts";
 import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
 import { phoneReadNames, phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
 import { contactsUpdate, phoneContactsTool, type PhoneContacts } from "./phone-contacts.ts";
+import {
+  filesAnswer,
+  filesContent,
+  filesUpdate,
+  phoneFileReadNames,
+  saveToPhone,
+  type PhoneFiles,
+  type SaveToPhone,
+} from "./phone-files.ts";
+import { MAX_FILE_BYTES } from "./worker-files.ts";
 import {
   phoneAccess,
   phoneTextsTool,
@@ -202,17 +216,11 @@ import {
   askAboutMessage,
 } from "./owner-asked.ts";
 import { isKeptOutTask } from "./said-reads.ts";
-import { isWithheldFromMemory, mayUsePrivateMemory } from "./private-memory.ts";
+import { isTaskKeptOut, isWithheldFromMemory, mayUsePrivateMemory } from "./private-memory.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore, UnsupportedAttachmentError } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
-import {
-  DEFAULT_SFACE_MODEL_NAME,
-  validateOwnerEmbedding,
-  parseFramePose,
-  type FramePose,
-  type OwnerFaceBox,
-} from "@overseer/camera-vision";
+import { parseFramePose, type FramePose, type OwnerFaceBox } from "@overseer/camera-vision";
 import { summarizeFramePose } from "./analysis-spatial-trace.ts";
 import type {
   LiveVideoInspectionSnapshot,
@@ -344,6 +352,8 @@ import {
   OPERATOR_RUNTIME_MODES,
   SETTINGS_CAPABILITIES_BASE,
   settingsCapabilitiesSchema,
+  READ_ALOUD_REQUEST_BYTES,
+  readAloudRequestSchema,
   voicePreviewRequestSchema,
   operatorModelChoiceSchema,
   cameraSettingsUpdateSchema,
@@ -411,6 +421,7 @@ import {
   defaultsForOlderApp,
   selectableVoiceSettingsSchema,
   withOptionsNotShown,
+  type ComputerInUse,
 } from "@overseer/protocol";
 import {
   createSessionPlanToolBinding,
@@ -425,6 +436,12 @@ import {
   type ContextPointerPeekResolvers,
 } from "./context-pointer-peek.ts";
 import { refreshOpenPointers, refreshScopedPointers } from "./context-pointer-sources.ts";
+import {
+  createReadings,
+  NothingToRead,
+  ReadingGone,
+  type GenerateReadAloud,
+} from "./read-aloud.ts";
 import { createVoicePreviewer, type GenerateVoicePreview } from "./voice-preview.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
 import { handleObjectiveRoute, matchObjectiveRoute } from "./objective-routes.ts";
@@ -443,6 +460,7 @@ import { handleConversationRoute, matchConversationRoute } from "./conversation-
 import { isPhoneLineSession } from "./conversation-move.ts";
 import { readableConversation } from "./main-conversation.ts";
 import { type RequestProgress, RequestRecord } from "./request-progress.ts";
+import { workOfTask } from "./request-work.ts";
 import { noteMade } from "./requests.ts";
 import { type LiveCall, restartEndsWork } from "./restart-loss.ts";
 import {
@@ -465,6 +483,7 @@ import {
   type VoiceCallEndRequest,
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
+import { bindUseComputer, useComputerTool, type OwnComputer } from "./use-computer.ts";
 import { idOf, stillHolds, type WorkDone, watchForDone } from "./done-so-far.ts";
 import { changeReminder, deleteReminderTool, reminderChangeTools } from "./reminder-changes.ts";
 import type { OwnCallOutcome, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
@@ -496,7 +515,14 @@ import {
   escalateToOwnerToolName,
   type OwnerPhoneEscalationHandler,
 } from "./phone-escalation-tool.ts";
-import { pairedOwnerResponse, type PairedOwnerFiles } from "./paired-owner-profile.ts";
+import {
+  pairedOwnerResponse,
+  shareFace,
+  sharedFace,
+  unshareFace,
+  usableFace,
+  type PairedOwnerFiles,
+} from "./paired-owner-profile.ts";
 import type { AsyncPersonalDataScrubber } from "./personal-data-scrubber.ts";
 export { Ledger } from "./ledger.ts";
 
@@ -772,6 +798,7 @@ export type ControlServiceOptions = {
   phoneReadings?: PhoneReadings;
   phoneTexts?: PhoneTexts;
   phoneContacts?: PhoneContacts;
+  phoneFiles?: PhoneFiles;
   fetchLocalWeather?: typeof fetchLocalWeather;
   findPlaces?: Parameters<typeof createDeviceActions>[0]["search"];
   resolveArea?: typeof resolveArea;
@@ -786,7 +813,7 @@ export type ControlServiceOptions = {
     ReturnType<typeof createCodingWorkerLane>,
     "bind" | "afterReset" | "afterStop"
   > &
-    Partial<Pick<ReturnType<typeof createCodingWorkerLane>, "answerQuestion">>;
+    Partial<Pick<ReturnType<typeof createCodingWorkerLane>, "answerQuestion" | "stopJob">>;
   /** General-purpose Brain subagents + live `list_plugins` connector runtime. */
   brainSubagents?: BrainSubagentCoordinator;
   /** Her JavaScript sessions (`node_repl`), bound wherever she works for the owner. */
@@ -934,6 +961,8 @@ export type ControlServiceOptions = {
    * Without it no procedure is offered, and no task is recorded as evidence to learn from.
    */
   procedureDiscovery?: ReturnType<typeof procedureDiscovery>;
+  /** The computer that the daemon runs on, where its desktop can be used. */
+  ownComputer?: (sessionId: string, lane: OperatorLane) => OwnComputer | undefined;
   /** Whether the owner's own words call for a change to a standing rule. */
   judgeRuleChange?: RuleChangeJudge;
   judgePurchase?: PurchaseJudge;
@@ -964,6 +993,12 @@ export type ControlServiceOptions = {
     files: readonly string[],
     signal?: AbortSignal,
   ) => Promise<ShowFilesResult>;
+  /** Saves files to a phone of the owner's. */
+  saveToPhone?: (
+    task: { sessionId: string; taskId: string; onLine: boolean },
+    input: SaveToPhone,
+    signal?: AbortSignal,
+  ) => Promise<unknown>;
   /** Asks about the phone screen that the owner shares, on this call or on another one of theirs. */
   lookAtPhoneScreen?: (
     sessionId: string,
@@ -1002,6 +1037,7 @@ export type ControlServiceOptions = {
   /** What Settings offers for the chat, and which model each lane has now. */
   modelUses?: () => Pick<SettingsCapabilities, "brain_use" | "chat">;
   generateVoicePreview?: GenerateVoicePreview;
+  generateReadAloud?: GenerateReadAloud;
   prepareSession?: (session: SessionBootstrap) => Promise<PreparedSession>;
   /** Ends work that would block this Reset although its outcome can no longer be known. */
   beforeReset?: (command: Extract<CommandEnvelope, { type: "SessionReset" }>) => Promise<void>;
@@ -1244,6 +1280,8 @@ const errorCode = (error: unknown) =>
 
 const OPENAI_CALL_BODY_MAX_BYTES = 1_100_000;
 const CALL_LATENCY_BODY_MAX_BYTES = 16 * 1024;
+/** A page of files is some 16,000 characters, or one file with a long name. */
+const PHONE_FILES_ANSWER_MAX_BYTES = 256 * 1024;
 /** A 640 by 360 JPEG is about 60 KB. The grayscale copy is a quarter of that size each way. */
 const MAX_CAMERA_FRAME_BYTES = 2 * 1024 * 1024;
 const MAX_LUMA_BYTES = 256 * 1024;
@@ -1803,6 +1841,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const scripts = new ScriptSessions(options.nodeRepl);
   const previewVoice =
     options.generateVoicePreview && createVoicePreviewer(options.generateVoicePreview);
+  const readings = options.generateReadAloud && createReadings(options.generateReadAloud);
+  /** The voice of a conversation on its calls. */
+  function openAiVoiceOf(sessionId: string) {
+    const persona = ledger.personaSnapshot(sessionId);
+    try {
+      const { desired } = ledger.sessionSettings(sessionId);
+      return resolvePersonaVoice(persona, "openai", desired.realtime.voice, {
+        fallbackToDefault: true,
+      });
+    } catch {
+      return persona.voices.openai;
+    }
+  }
   const callUsage = (sessionId: string, logicalCallId?: string) => {
     const rollup = ledger.usage.callRollup(sessionId, logicalCallId);
     if (logicalCallId && options.hasPendingCallUsage?.(sessionId, logicalCallId)) {
@@ -2416,19 +2467,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     )
       return;
     const scope = localDesktopOwner(socket);
-    if (!scope) {
-      socket.send(
-        JSON.stringify({
-          type: "computer-use.state",
-          sessionId,
-          connectionEpoch: epoch,
-          available: false,
-          enabled: false,
-          reason: "Choose a Brain model for this conversation.",
-        }),
-      );
-      return;
-    }
+    if (!scope) return;
     access.attach(
       scope,
       () => {
@@ -2439,7 +2478,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
           current.ownerId === scope.ownerId
         );
       },
-      (state) => socket.send(JSON.stringify(state)),
+      (inUse) => {
+        const message: ComputerInUse = {
+          type: "computer.in-use",
+          sessionId,
+          connectionEpoch: epoch,
+          inUse,
+        };
+        socket.send(JSON.stringify(message));
+      },
     );
   }
 
@@ -3008,6 +3055,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ledger.currentSessionConnection(data.sessionId)?.connectionEpoch === data.epoch,
     )?.[0];
   }
+  /**
+   * The owner's devices, from the one they are on. That is the one they ask from, else one whose app
+   * is open, else the one that was here last. A call on the assistant's own line has the phone that
+   * carries it, and the owner is somewhere else.
+   */
+  if (options.phoneFiles)
+    options.phoneFiles.ownersPhones = (sessionId) => {
+      const now = Date.now();
+      const open = [...clients.values()]
+        .toReversed()
+        .flatMap((data) =>
+          data.principal.kind === "device" && data.sessionChannel !== "phone_call"
+            ? [{ id: data.principal.deviceId, isAsking: data.sessionId === sessionId }]
+            : [],
+        );
+      const lately = [...deviceHttp.keys()].toSorted(
+        (a, b) => (lastHttpAtMs(b, now) ?? 0) - (lastHttpAtMs(a, now) ?? 0),
+      );
+      const asking = open.filter(({ isAsking }) => sessionId !== undefined && isAsking);
+      const others = [...open.map(({ id }) => id), ...lately].filter(isOwnerPhone);
+      return [...new Set([...asking.map(({ id }) => id), ...others])];
+    };
   const NO_PHONE: PhoneResult = {
     status: "unavailable",
     message: "Their phone is not connected. Overseer has to be open on it.",
@@ -3634,9 +3703,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : data.owner === "desktop" && data.principal.kind === "admin"),
         );
       };
-      if (url.pathname === "/v1/camera/owner-profile/changed" && request.method === "POST") {
-        if (authenticated.kind !== "admin" || !authenticated.ownedDesktop)
-          return errorResponse("forbidden", "Desktop only", 403);
+      // The owner's app hands over the copy for their phones, and takes it back, from any computer.
+      if (
+        url.pathname === "/v1/camera/owner-profile" &&
+        ["GET", "PUT", "DELETE"].includes(request.method)
+      ) {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Only the owner's app on a computer can do this", 403);
+        const directory = options.pairedOwnerFiles?.directory;
+        if (!directory)
+          return errorResponse("unavailable", "A face profile cannot be kept here", 404);
+        if (request.method === "GET") return json({ shared: !!(await sharedFace(directory)) });
+        if (request.method === "PUT") {
+          const bytes = await readBoundedRequestBytes(request, 16 * 1024).catch(() => undefined);
+          let face: ReturnType<typeof usableFace> = null;
+          try {
+            face = usableFace(JSON.parse(new TextDecoder().decode(bytes)));
+          } catch {
+            // Refused below.
+          }
+          if (!face) return errorResponse("invalid_request", "Invalid face profile", 400);
+          await shareFace(directory, face);
+        } else await unshareFace(directory);
         invalidatePairedProfiles();
         return json({ ok: true });
       }
@@ -3735,17 +3823,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             !grantCurrent()
           )
             return forbidden();
-          if (!shared) return response;
-          const profile = validateOwnerEmbedding(shared.profile);
-          const revision = shared.revision;
-          if (
-            profile?.model !== DEFAULT_SFACE_MODEL_NAME ||
-            profile.dims !== 128 ||
-            typeof revision !== "string" ||
-            !/^[A-Za-z0-9-]+$/u.test(revision)
-          )
-            return { enrolled: false, profile: null, revision: null };
-          return { enrolled: true, profile, revision };
+          return shared ?? response;
         };
         if (wantsOwnerAsset) {
           const result = await loadOwnerAsset(cameraIdentityMatch[2] === "owner-model");
@@ -4912,6 +4990,75 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? json(reply)
           : errorResponse("forbidden", "Active Android device authorization required", 403);
       }
+      const filesMatch = /^\/v1\/android\/devices\/self\/files(?:\/(answer|[a-f0-9-]{36}))?$/.exec(
+        url.pathname,
+      );
+      if (filesMatch && options.phoneFiles) {
+        if (authenticated.kind !== "device" || !handoffs.active(authenticated.deviceId))
+          return errorResponse("forbidden", "Active Android device authorization required", 403);
+        const { deviceId } = authenticated;
+        const { phoneFiles } = options;
+        const part = filesMatch[1];
+        if (!part && request.method === "PUT") {
+          const update = filesUpdate.safeParse(
+            await readBoundedRequestBody(request, 1024)
+              .then(JSON.parse)
+              .catch(() => undefined),
+          );
+          if (!update.success) return errorResponse("invalid_request", "Invalid access", 400);
+          const asked = phoneFiles.accept(deviceId, update.data);
+          return asked
+            ? json({ asked })
+            : errorResponse("forbidden", "Active Android device authorization required", 403);
+        }
+        if (part === "answer" && request.method === "POST") {
+          const body: unknown = await readBoundedRequestBody(request, PHONE_FILES_ANSWER_MAX_BYTES)
+            .then(JSON.parse)
+            .catch(() => undefined);
+          const answer = filesAnswer.safeParse(body);
+          if (!answer.success) {
+            phoneFiles.fail(deviceId, body);
+            return errorResponse("invalid_request", "Invalid files", 400);
+          }
+          phoneFiles.answer(deviceId, answer.data);
+          return new Response(null, { status: 204 });
+        }
+        const isOver = () => errorResponse("not_found", "Nobody waits for this any more", 404);
+        if (part && part !== "answer" && request.method === "GET") {
+          const content = phoneFiles.contentFor(deviceId, part);
+          return content
+            ? new Response(content, {
+                headers: {
+                  "Content-Type": "application/octet-stream",
+                  "Cache-Control": "private, no-store",
+                },
+              })
+            : isOver();
+        }
+        if (part && part !== "answer" && request.method === "PUT") {
+          if (!phoneFiles.awaits(deviceId, part)) return isOver();
+          let about;
+          try {
+            about = filesContent.parse(
+              JSON.parse(decodeURIComponent(request.headers.get("x-file-encoded") ?? "")),
+            );
+          } catch {
+            phoneFiles.fail(deviceId, { id: part });
+            return errorResponse("invalid_request", "Invalid file", 400);
+          }
+          let bytes;
+          try {
+            bytes = await readBoundedRequestBytes(request, MAX_FILE_BYTES);
+          } catch (error) {
+            if (!(error instanceof RequestBodyTooLarge)) throw error;
+            phoneFiles.fail(deviceId, { id: part }, "tooLarge");
+            return errorResponse("invalid_request", "This file is too large", 413);
+          }
+          return phoneFiles.deliver(deviceId, part, about, bytes)
+            ? new Response(null, { status: 204 })
+            : isOver();
+        }
+      }
       const handoffMatch =
         /^\/v1\/android\/devices\/self\/handoffs(?:\/([a-f0-9-]{36})(\/ack)?)?$/.exec(url.pathname);
       if (handoffMatch || url.pathname === "/v1/android/devices/self/handoff-token") {
@@ -5331,6 +5478,48 @@ export function createControlService(options: ControlServiceOptions = {}) {
               429,
             );
           return errorResponse("unavailable", "Could not generate voice preview", 502);
+        }
+      }
+      if (url.pathname === "/v1/read-aloud" && request.method === "POST") {
+        if (!readings) return errorResponse("unavailable", "Reading aloud is unavailable", 503);
+        let input;
+        try {
+          input = readAloudRequestSchema.parse(
+            JSON.parse(await readBoundedRequestBody(request, READ_ALOUD_REQUEST_BYTES)),
+          );
+        } catch (error) {
+          return error instanceof RequestBodyTooLarge
+            ? errorResponse("too_long", "This message is too long to read aloud.", 413)
+            : errorResponse("invalid_request", "Invalid reading", 400);
+        }
+        let voice;
+        try {
+          const id = openAiVoiceOf(input.sessionId);
+          const persona = ledger.personaSnapshot(input.sessionId);
+          voice = {
+            voice: id,
+            outputGainDb: resolvePersonaVoiceOutputGainDb(persona, "openai", id),
+          };
+        } catch (error) {
+          if (busy(error)) return ledgerBusy();
+          return errorResponse("not_found", "Session not found", 404);
+        }
+        // An answer waits until something is said.
+        bunServer.timeout(request, 30);
+        try {
+          return privateJson(await readings.read(input, voice));
+        } catch (error) {
+          if (error instanceof NothingToRead)
+            return errorResponse("nothing_to_read", error.message, 422);
+          if (error instanceof ReadingGone) return errorResponse("interrupted", error.message, 410);
+          if (error instanceof NotReadAsWritten)
+            return errorResponse("misread", error.message, 409);
+          if (error instanceof LiveCreditsExhausted)
+            return errorResponse("out_of_credits", error.message, 402);
+          if (error instanceof LiveSessionRateLimit)
+            return errorResponse("rate_limited", "Too much is read or said at once.", 429);
+          options.onError?.(error);
+          return errorResponse("unavailable", "Could not read this message aloud", 502);
         }
       }
       if (url.pathname === "/v1/settings/worker-profiles") {
@@ -6715,21 +6904,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (snapshots.clear(init.sessionId)) options.onSnapshotCleared?.(init.sessionId);
             notifyDecisionWaiters();
             const persona = ledger.personaSnapshot(init.sessionId);
-            const openAiVoice = (() => {
-              try {
-                const sessionSettings = ledger.sessionSettings(init.sessionId);
-                return resolvePersonaVoice(
-                  persona,
-                  "openai",
-                  sessionSettings.desired.realtime.voice,
-                  {
-                    fallbackToDefault: true,
-                  },
-                );
-              } catch {
-                return persona.voices.openai;
-              }
-            })();
+            const openAiVoice = openAiVoiceOf(init.sessionId);
             const generation = ledger.operatorGeneration(init.sessionId);
             data.thread = generation;
             data.isVisit = init.visit;
@@ -6872,24 +7047,18 @@ export function createControlService(options: ControlServiceOptions = {}) {
               options.onOwnerSpeech?.(report.data);
             return;
           }
-          if (value?.type === "client.computer-use" || value?.type === "client.desktop-speech") {
+          if (value?.type === "client.desktop-speech") {
             const access = options.desktopAccess;
             const owner = localDesktopOwner(socket);
-            const frame =
-              value.type === "client.computer-use"
-                ? computerUseControlSchema.parse(value)
-                : desktopSpeechSchema.parse(value);
+            const frame = desktopSpeechSchema.parse(value);
             if (
               !access ||
               !owner ||
               frame.sessionId !== owner.sessionId ||
               frame.connectionEpoch !== owner.connectionEpoch
             )
-              throw new Error("Computer Use requires the owner’s app on this computer");
-            if (frame.type === "client.computer-use") {
-              if (!access.set(owner, frame.enabled))
-                throw new Error("Computer Use session changed");
-            } else if (access.mode(owner)) options.onDesktopEdge?.(owner, frame.phase);
+              throw new Error("Only the owner’s app on this computer can hold its input");
+            if (access.mode(owner)) options.onDesktopEdge?.(owner, frame.phase);
             return;
           }
           if (typeof value?.type === "string" && value.type.startsWith("android.screen.")) {
@@ -7683,6 +7852,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               data.clientId,
               data.principal.kind === "device" ? data.principal.deviceId : undefined,
             );
+            readings?.forget();
             if (command.type === "HistoryDeleteAll") webAddressesBySession.clear();
             else webAddressesBySession.delete(command.sessionId);
             notifyDecisionWaiters();
@@ -7972,8 +8142,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         promisedAt?: () => number | undefined;
         /** Where the owner's words for it are. */
         said?: () => RequestWords;
-        /** Other work that the owner can reach from this request. */
-        otherWork?: OtherWork | undefined;
+        /** What this message of the owner's can do with their other requests. */
+        requestChanges?: RequestChanges | undefined;
         /** For what the owner typed while they are on a call that a device shares its calendar with. */
         callCalendar?: CallCalendarRead | undefined;
         /** Present only for an eligible typed owner dispatch. */
@@ -8581,6 +8751,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ? options.hindsight?.bind({
             scope: { sessionId, threadGeneration: expected.threadGeneration },
             trigger: "read-only",
+            // What is said on the phone line stays out of memory, as it is no leg.
+            isCaptured: () =>
+              ledger.conversation.has(sessionId) &&
+              !isWithheldFromMemory(ledger, expected) &&
+              !isTaskKeptOut(ledger.database, sessionId, expected.taskId),
             isCurrent: stillBound,
             claimRetain: () => false,
           })
@@ -8651,6 +8826,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
               callCalendar: bindOptions?.callCalendar,
             })
           : undefined;
+      const theComputer = () => options.ownComputer?.(sessionId, ledger.laneOf(dispatchId));
+      // What others say on a phone call never gets here. A public persona has it only in the app that
+      // runs on that computer, typed or on a call there.
+      const computer =
+        (isPrivate ? ownerBrain : ownerApp && hasDesktopHere(sessionId)) &&
+        !lookup &&
+        !ephemeralReplay &&
+        theComputer()
+          ? bindUseComputer(theComputer, {
+              isCurrent: () => ownerBrainCurrent() && (isPrivate || hasDesktopHere(sessionId)),
+              admitted: admissionAccepted,
+              said: () => wordsToJudge()?.said.map(({ text }) => text) ?? [],
+              authorize: bindApprovals(),
+            })
+          : undefined;
       const ownerStatus = ownerBrain
         ? [
             daemonTools.bindRoutineRead(),
@@ -8705,8 +8895,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ]
               : []),
             coding,
+            computer,
           ]
-        : [personal, coding];
+        : [personal, coding, computer];
       const offered = options.portableRead?.bind({
         isCurrent: stillBound,
       });
@@ -8725,6 +8916,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === draftMessageToolName ||
           name === askToBuyTool.name ||
           name === lookAtPhoneScreen.name ||
+          name === useComputerTool.name ||
           name === saveReminderTool.name ||
           reminderChangeTools.some((tool) => tool.name === name) ||
           t3WatchTools.some((tool) => tool.name === name) ||
@@ -8735,6 +8927,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           phoneReadNames.has(name) ||
           name === phoneTextsTool.name ||
           name === phoneContactsTool.name ||
+          phoneFileReadNames.has(name) ||
+          name === saveToPhone.name ||
           name === googleDriveReadToolName ||
           name === googleContactsReadToolName ||
           name === skyCuaObserveToolName ||
@@ -8817,6 +9011,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         !phoneCallSession &&
         initialTrustTier === "owner";
       const showFiles = ownerRequest ? options.showFiles : undefined;
+      const savesToPhone =
+        ownerRequest && isPrivate && options.phoneFiles?.isThere() !== false
+          ? options.saveToPhone
+          : undefined;
       const lookAtScreen = ownerRequest && isPrivate ? options.lookAtPhoneScreen : undefined;
       const sceneHost = ownerVisuals
         ? options.voiceScenes?.(sessionId, expected.connectionEpoch, "android")
@@ -9137,7 +9335,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         approve &&
         !lookup &&
         (trigger === "user" || allowVoicePlugins) &&
-        (nodeReplBinding || subagentBinding?.tools.length)
+        (nodeReplBinding || computer || subagentBinding?.tools.length)
           ? askToBuyTool
           : undefined;
       /** What a card says in place of arguments that only have an ID, or that read badly as data. */
@@ -9170,11 +9368,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const changeTools = isOwnerAlone || unlocked ? reminderChangeTools : [];
       const threadWatches =
         (isOwnerAlone || unlocked) && options.t3Watcher
-          ? bindT3WatchTools(options.t3Watcher, jobContinues)
+          ? bindT3WatchTools(options.t3Watcher, jobContinues, workOfTask(expected))
           : undefined;
-      const otherWork =
-        ownerRequest && bindOptions?.otherWork
-          ? bindOtherWorkTools(bindOptions.otherWork, cardsLive)
+      const requestChanges =
+        ownerRequest && bindOptions?.requestChanges
+          ? bindRequestTools(bindOptions.requestChanges, cardsLive, (...use) =>
+              registry.invoke(...use),
+            )
           : undefined;
       // On a call the reminders are read without the connection, which can end before the job does.
       const callReminders = isSpoken ? daemonTools.bindReminderRead() : undefined;
@@ -9216,7 +9416,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...changeTools,
           ...(callReminders?.tools ?? []),
           ...(threadWatches?.tools ?? []),
-          ...(otherWork?.tools ?? []),
+          ...(requestChanges?.tools ?? []),
           ...(weatherTool ? [weatherTool] : []),
           ...(onlyThere("Pictures on the screen of a call.", {
             tools: sceneHost?.phoneActive() ? [sceneHostTool] : [],
@@ -9225,6 +9425,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(ownerWeb?.tools ?? []),
           ...(placesTool ? [placesTool] : []),
           ...(showFiles ? [showInConversation] : []),
+          ...(savesToPhone ? [saveToPhone] : []),
           ...(lookAtScreen ? [lookAtPhoneScreen] : []),
           ...(memory?.tools ?? []),
           ...ownerTools.flatMap((group) => group?.tools ?? []),
@@ -9308,8 +9509,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               webAddresses.read(result.data);
             return result;
           }
-          if (otherWork?.tools.some((tool) => tool.name === name))
-            return otherWork.invoke(name, args, call);
+          if (requestChanges?.tools.some((tool) => tool.name === name))
+            return requestChanges.invoke(name, args, call);
           if (actions.tools.some((tool) => tool.name === name))
             return actions.invoke(name, args, call);
           if (standingTools.some((tool) => tool.name === name))
@@ -9331,6 +9532,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const { taskId } = expected;
             const asked = { sessionId, taskId, onLine: unlocked };
             return showFiles(asked, input.data.files, call.signal);
+          }
+          if (savesToPhone && name === saveToPhone.name) {
+            const input = saveToPhone.inputSchema.safeParse(args);
+            if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
+            if (!jobContinues()) return denied;
+            const { taskId } = expected;
+            return savesToPhone({ sessionId, taskId, onLine: unlocked }, input.data, call.signal);
           }
           if (lookAtScreen && name === lookAtPhoneScreen.name) {
             const input = lookAtPhoneScreen.inputSchema.safeParse(args);
@@ -10377,6 +10585,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (closed) return;
       closed = true;
       liveVideoTelemetry.clear();
+      const lastReadings = readings?.close();
       if (ownsPhoneLineControl) phoneLineControl.close();
       stopSessionPlanBroadcast();
       conversationFeed?.close();
@@ -10400,6 +10609,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       bookmarks.clearAll();
       server.stop(true);
       await attachments.close();
+      // What the voice cost still goes into the ledger.
+      await lastReadings;
       if (ownsLedger) ledger.close();
       if (temporaryAttachmentRoot) await rm(attachmentRoot, { recursive: true, force: true });
       if (temporaryPhoneLineStateDir)

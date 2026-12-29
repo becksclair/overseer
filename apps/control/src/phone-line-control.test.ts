@@ -1446,6 +1446,112 @@ describe("PhoneLineControlBridge security & revocation hardening", () => {
   });
 });
 
+describe("a call while the line is not connected", () => {
+  test("waits for a phone that reconnects by itself when no push can wake it", async () => {
+    const { bridge } = makeBridge({ createCommandId: () => "cmd-no-push" });
+    const placing = bridge.placeCall("+34912345678");
+    // The longest pause between two tries of the phone.
+    await Bun.sleep(15_000);
+    const { sse } = await openStream(bridge);
+    expect((await sse.nextEvent())?.event).toBe("connected");
+    expect(await readCommandEvent(sse)).toMatchObject({ type: "place_call" });
+
+    await callRoute(bridge, "/v1/phone-line/commands/ack", { body: ackBody("cmd-no-push") });
+    expect((await placing).ok).toBe(true);
+    await sse.cancel();
+  });
+
+  test("wakes the phone that would place it, and only while that one is away", async () => {
+    const woken: string[] = [];
+    const { bridge } = makeBridge({ wakeDevice: (deviceId) => void woken.push(deviceId) });
+    expect(await bridge.wakeLine()).toBe(false);
+    expect(woken).toEqual([DEVICE_ID]);
+
+    const waiting = bridge.wakeLine();
+    const { sse } = await openStream(bridge);
+    expect(await waiting).toBe(true);
+    expect(await bridge.wakeLine()).toBe(true);
+    expect(woken).toEqual([DEVICE_ID, DEVICE_ID]);
+    await sse.cancel();
+  });
+
+  test("one wake serves everybody who waits for the same phone", async () => {
+    const woken: string[] = [];
+    const { bridge } = makeBridge({ wakeDevice: (deviceId) => void woken.push(deviceId) });
+    const waiting = [bridge.wakeLine(), bridge.wakeLine()];
+    const { sse } = await openStream(bridge);
+    expect(await Promise.all(waiting)).toEqual([true, true]);
+    expect(woken).toEqual([DEVICE_ID]);
+    await sse.cancel();
+  });
+
+  test("a push that hangs does not make the wait longer", async () => {
+    const { bridge } = makeBridge({ wakeDevice: () => new Promise(() => {}) });
+    await expect(bridge.placeCall(PHONE_NUMBER)).rejects.toMatchObject({ code: "device_offline" });
+  });
+
+  test("goes to the phone that is the line when it goes out, not the one that was", async () => {
+    const { bridge } = makeBridge({ createCommandId: () => "cmd-moved" });
+    const placing = bridge.placeCall(PHONE_NUMBER, { targetDeviceRole: "full_line" });
+    bridge.configureDevices({
+      fullLineDeviceId: OTHER_DEVICE_ID,
+      outboundCompanionDeviceId: DEVICE_ID,
+    });
+    const former = await openStream(bridge);
+    const line = await openStream(bridge, OTHER_DEVICE_ID);
+    expect((await line.sse.nextEvent())?.event).toBe("connected");
+    expect(await readCommandEvent(line.sse)).toMatchObject({ type: "place_call" });
+    await callRoute(bridge, "/v1/phone-line/commands/ack", {
+      principal: { kind: "device", deviceId: OTHER_DEVICE_ID },
+      body: ackBody("cmd-moved"),
+    });
+    expect((await placing).ok).toBe(true);
+
+    bridge.close();
+    expect((await former.sse.nextEvent())?.event).toBe("connected");
+    expect(await former.sse.nextEvent()).toBeNull();
+  });
+
+  test("does not go out over the incoming call that brought the phone back", async () => {
+    const { bridge } = makeBridge();
+    const placing = bridge.placeCall(PHONE_NUMBER);
+    const rejected = expect(placing).rejects.toMatchObject({ code: "line_busy", sent: false });
+    bridge.recordCallState(callState({ state: "ringing", direction: "inbound" }), DEVICE_ID);
+    const { sse } = await openStream(bridge);
+    await rejected;
+    bridge.close();
+    expect((await sse.nextEvent())?.event).toBe("connected");
+    expect(await sse.nextEvent()).toBeNull();
+  });
+
+  test("a request that was given up while it waited is not sent", async () => {
+    const waking = Promise.withResolvers<void>();
+    const { bridge } = makeBridge({ wakeDevice: async () => waking.resolve() });
+    const request = new AbortController();
+    const placing = callRoute(bridge, "/v1/phone-line/commands", {
+      principal: { kind: "admin" },
+      body: { type: "place_call", phoneNumber: PHONE_NUMBER },
+      signal: request.signal,
+    });
+    await waking.promise;
+    request.abort();
+    const { sse } = await openStream(bridge);
+    expect((await placing).status).toBe(409);
+    bridge.close();
+    expect((await sse.nextEvent())?.event).toBe("connected");
+    expect(await sse.nextEvent()).toBeNull();
+  });
+
+  test("a phone that has just become the line is woken to learn it", async () => {
+    const woken: string[] = [];
+    const { bridge } = makeBridge({ wakeDevice: (deviceId) => void woken.push(deviceId) });
+    const settings = { revision: 2, answerRingDelay: 2, audioBackend: "auto" as const };
+    bridge.notifySettingsUpdated({ ...settings, fullLineDeviceId: "new-line" });
+    bridge.notifySettingsUpdated({ ...settings, revision: 3, fullLineDeviceId: "new-line" });
+    expect(woken).toEqual(["new-line"]);
+  });
+});
+
 test("single-attempt dialing never wakes and retries an unacknowledged companion", async () => {
   const companion = "companion";
   let wakes = 0;
@@ -1537,4 +1643,49 @@ test("a failed reconnect cannot erase the earlier send of a goal call", async ()
   expect(checks).toBe(2);
   expect((await second.sse.nextEvent())?.event).toBe("connected");
   expect(await second.sse.nextEvent()).toBeNull();
+});
+
+async function unanswered(wakeDevice: PhoneLineControlBridgeOptions["wakeDevice"]) {
+  const { bridge } = makeBridge({ createCommandId: () => "cmd-again", wakeDevice });
+  const { sse } = await openStream(bridge);
+  expect((await sse.nextEvent())?.event).toBe("connected");
+  const placing = bridge.placeCall(PHONE_NUMBER);
+  expect(await readCommandEvent(sse)).toMatchObject({ type: "place_call" });
+  return { bridge, placing };
+}
+
+describe("a call the phone never answered", () => {
+  test("is tried again on a stream that came back before the wait for the answer ended", async () => {
+    const { bridge, placing } = await unanswered(() => new Promise(() => {}));
+    const { sse } = await openStream(bridge);
+    expect((await sse.nextEvent())?.event).toBe("connected");
+    expect(await readCommandEvent(sse)).toMatchObject({ commandId: "cmd-again" });
+    await callRoute(bridge, "/v1/phone-line/commands/ack", { body: ackBody("cmd-again") });
+    expect((await placing).ok).toBe(true);
+  });
+
+  test("may have gone out although the phone refuses the second try", async () => {
+    const { bridge, placing } = await unanswered(() => new Promise(() => {}));
+    const rejected = expect(placing).rejects.toMatchObject({ code: "command_timeout", sent: true });
+    const { sse } = await openStream(bridge);
+    expect((await sse.nextEvent())?.event).toBe("connected");
+    expect(await readCommandEvent(sse)).toMatchObject({ commandId: "cmd-again" });
+    const refusal = { ...ackBody("cmd-again"), ok: false, code: "line_busy" };
+    await callRoute(bridge, "/v1/phone-line/commands/ack", { body: refusal });
+    await rejected;
+  });
+
+  test("is not tried again over a call that came in, and may have gone out", async () => {
+    const back = Promise.withResolvers<Awaited<ReturnType<typeof openStream>>>();
+    const { bridge, placing } = await unanswered(async () => {
+      bridge.recordCallState(callState({ state: "active", direction: "inbound" }), DEVICE_ID);
+      back.resolve(await openStream(bridge));
+    });
+    const rejected = expect(placing).rejects.toMatchObject({ code: "command_timeout", sent: true });
+    const { sse } = await back.promise;
+    await rejected;
+    bridge.close();
+    expect((await sse.nextEvent())?.event).toBe("connected");
+    expect(await sse.nextEvent()).toBeNull();
+  });
 });

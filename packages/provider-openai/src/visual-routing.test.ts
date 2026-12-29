@@ -4673,7 +4673,7 @@ describe("OpenAiLiveGateway with the camera on", () => {
     });
 
   for (const mode of ["read", "on"] as const)
-    test(`a camera that comes on mid-sentence takes the question over from Computer Use (${mode})`, async () => {
+    test(`a camera that comes on mid-sentence takes the question over from the computer (${mode})`, async () => {
       let on = false;
       const { gateway, socket, visualQuestions } = await setupCall({
         cameraOn: () => on,
@@ -4791,7 +4791,7 @@ describe("OpenAiLiveGateway with the camera on", () => {
     gateway.closeAll();
   });
 
-  test("logs a camera turn handed off during Computer Use as camera, not computerUse", async () => {
+  test("logs a camera turn handed off beside the computer as camera, not computerUse", async () => {
     const logged: Array<Record<string, unknown>> = [];
     const { gateway, socket } = await setupCall({
       cameraOn: () => true,
@@ -5067,7 +5067,7 @@ describe("OpenAiLiveGateway with the camera on", () => {
     // 2) RTP stalls or disconnects (videoTransmitting flips false) before any explicit off event ->
     // capabilitiesNote MUST NOT falsely claim Live screen sharing is ON!
     transmitting = false;
-    gateway.noteDesktopMode("sess-vis");
+    gateway.noteCamera("sess-vis", { kind: "off" });
     const capsAfterStall = socket.sent
       .filter((msg) => msg.type === "session.instructions.append")
       .map((msg) => String(msg.content));

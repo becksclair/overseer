@@ -46,18 +46,21 @@ import {
   OpenAiLiveGateway,
   resolveLiveAudioControlFlags,
 } from "@overseer/provider-openai";
+import { readAloudWithOpenAi } from "@overseer/provider-openai/read-aloud";
 import { generateOpenAiVoicePreview } from "@overseer/provider-openai/voice-preview";
 import projectPackage from "../../../package.json";
 import { withoutCredentialsIn } from "./kept-for-owner.ts";
 import { localBrowse } from "./objective-browse.ts";
 import { Ledger } from "./ledger.ts";
 import { clockIn, OwnerClock } from "./owner-clock.ts";
+import { priceVoiceUsage } from "./usage-pricing.ts";
 import { resolveUsageVoiceSessionId } from "./usage-store.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { createBookingReader } from "./booking-reader.ts";
 import type { CallReader } from "./brain-reply.ts";
 import { createCallSummarizer, createIncomingCallReader } from "./call-summary.ts";
+import { createCallBackReader } from "./callback-reader.ts";
 import { BusinessCallModels } from "./business-calls.ts";
 import type { ModelAvailability } from "./worker-profiles.ts";
 import { DeferredToolRegistry } from "./brain-tool-search.ts";
@@ -155,9 +158,11 @@ import { conversationOf } from "./script-sessions.ts";
 import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
 import { PhoneReadings } from "./phone-readings.ts";
 import { PhoneContacts } from "./phone-contacts.ts";
+import { PhoneFiles } from "./phone-files.ts";
 import { PhoneTexts } from "./phone-texts.ts";
 import {
   fcmPhoneRefresh,
+  fcmPhoneFiles,
   fcmPhoneTexts,
   fcmHandoffPush,
   fcmPhoneInboxPush,
@@ -946,6 +951,13 @@ async function startDaemon(
     brain.manager
       .unavailable(instanceId, model, AbortSignal.timeout(10_000))
       .catch(() => "unreachable" as const);
+  const phoneFiles = new PhoneFiles(
+    ledger.database,
+    (id) => phoneLineControl.deviceRole(id) === "full_line",
+    process.env.OVERSEER_FCM_PROJECT_ID
+      ? fcmPhoneFiles(process.env.OVERSEER_FCM_PROJECT_ID)
+      : undefined,
+  );
   const brainSubagents = new BrainSubagentCoordinator({
     ...(helperRepl.available && { nodeRepl: helperRepl }),
     brain: brain.manager,
@@ -969,8 +981,10 @@ async function startDaemon(
     ...(brain.speed && { brainSpeed: brain.speed }),
     timeZone: () => ownerClock.timeZone,
     allowResults: (voiceSessionId) => voice?.canHoldWorkerResults(voiceSessionId) === true,
+    isOwnerIn: (voiceSessionId) => voice?.isOwnerIn(voiceSessionId) === true,
     ownerCardNews: (voiceSessionId, generation) => voice?.ownerCardNews(voiceSessionId, generation),
     readUpload: async (voiceSessionId, id) => voice?.readUpload(voiceSessionId, id),
+    readPhoneFile: phoneFiles.handOver,
     notesFolder:
       process.env.OVERSEER_AMBIENT_VAULT_ROOT ?? process.env.OVERSEER_OBSIDIAN_VAULT_ROOT,
   });
@@ -1111,6 +1125,8 @@ async function startDaemon(
         | "handleOwnerBack"
         | "handleVisualQuestion"
         | "desktopMode"
+        | "engageDesktop"
+        | "releaseDesktop"
         | "desktopWaiting"
         | "desktopSpeech"
         | "sceneSpeechStarted"
@@ -1144,6 +1160,7 @@ async function startDaemon(
         | "phoneTrustGate"
         | "outboundErrands"
         | "canHoldWorkerResults"
+        | "isOwnerIn"
         | "ownerCardNews"
         | "workerResultsChanged"
         | "codingJobEnded"
@@ -1197,8 +1214,6 @@ async function startDaemon(
   // app settings (/v1/settings/camera). Local RAM frame ring is $0-idle; Fireworks examiner runs
   // strictly on demand for post-compaction lookback & fine-OCR when a key is configured.
   const cameraEnabledByEnv = process.env.OVERSEER_CAMERA !== "0";
-  const desktopDirectory = macAppOwned ? process.env.OVERSEER_OWNER_PROFILE_DIRECTORY : undefined;
-  delete process.env.OVERSEER_OWNER_PROFILE_DIRECTORY;
   const cameraKeyFile = cameraEnabledByEnv ? validatedFireworksKeyFile : undefined;
   const lookRayPlaces = cameraEnabledByEnv
     ? new LookRayPlacesResolver({
@@ -1278,6 +1293,8 @@ async function startDaemon(
     judgeQuiet: createQuietJudge(decisions),
     onOwnerBack: (call) => voice?.handleOwnerBack(call),
     desktopMode: (sessionId, providerSessionId) => voice?.desktopMode(sessionId, providerSessionId),
+    engageDesktop: (call) => voice?.engageDesktop(call) ?? false,
+    releaseDesktop: (call) => voice?.releaseDesktop(call),
     onSceneSpeechStarted: (edge) => voice?.sceneSpeechStarted(edge),
     onPhoneSceneCommand: (turn) => voice?.phoneSceneCommand(turn),
     onDesktopSpeech: (edge) => voice?.desktopSpeech(edge),
@@ -1550,6 +1567,25 @@ async function startDaemon(
         language,
         signal: shutdown.signal,
       }),
+    generateReadAloud: ({ signal, ...input }) =>
+      readAloudWithOpenAi({
+        ...input,
+        apiKey: openAiApiKey,
+        signal: AbortSignal.any([signal, shutdown.signal]),
+        onCompared: (counts) => note("read_aloud.compared", counts),
+        onSession: ({ id, seconds }) =>
+          onAuxiliaryUsage({
+            provider: "openai",
+            model: OPENAI_LIVE_MODEL,
+            createdAt: new Date().toISOString(),
+            requestId: id,
+            inputTokens: 0,
+            cachedInputTokens: 0,
+            cacheWriteTokens: 0,
+            outputTokens: 0,
+            reportedCostUsd: priceVoiceUsage({ activeSeconds: seconds, pausedSeconds: 0 }).costUsd,
+          }),
+      }),
     // A packaged Mac never falls back to the separate snapshot model, even when
     // this configuration or an existing generation cannot use the foreground route.
     desktop: localDesktop
@@ -1559,6 +1595,7 @@ async function startDaemon(
           files: (run) => openFinderFiles(process.env, run),
           written: process.platform === "darwin" ? () => watchWrittenFiles() : undefined,
           preview: createDesktopPreview(),
+          brain: brain.manager,
         }
       : undefined,
     resolveWindowCapture: () =>
@@ -1569,17 +1606,17 @@ async function startDaemon(
     visionLane,
     camera,
     cameraCapable: cameraEnabledByEnv,
-    pairedOwnerFiles: desktopDirectory
-      ? {
-          desktopDirectory,
-          modelPaths: [
-            process.env.OVERSEER_IDENTITY_FACE_EMBEDDER_PATH ??
-              process.env.OVERSEER_AFFECT_FACE_EMBEDDER_PATH,
-            join(desktopDirectory, "models", "face_recognition_sface_2021dec.onnx"),
-            join(homedir(), ".overseer", "models", "face_recognition_sface_2021dec.onnx"),
-          ].filter((path): path is string => Boolean(path)),
-        }
-      : undefined,
+    pairedOwnerFiles: {
+      directory: dirname(ledgerPath),
+      modelPaths: [
+        process.env.OVERSEER_IDENTITY_FACE_EMBEDDER_PATH ??
+          process.env.OVERSEER_AFFECT_FACE_EMBEDDER_PATH,
+        // Beside the app that starts this service, where it looks first itself.
+        process.env.OVERSEER_APP_MODELS &&
+          join(process.env.OVERSEER_APP_MODELS, "face_recognition_sface_2021dec.onnx"),
+        join(homedir(), ".overseer", "models", "face_recognition_sface_2021dec.onnx"),
+      ].filter((path): path is string => Boolean(path)),
+    },
     analysisMode: {
       brain: brain.manager,
       classify: classifier,
@@ -1613,6 +1650,7 @@ async function startDaemon(
     judgeErrand: createErrandJudge(decisions),
     judgeCallEnd: createCallEndJudge(decisions),
     readBooking: createBookingReader(callReader),
+    readCallBack: createCallBackReader(callReader),
     summarizeCall: createCallSummarizer(callReader),
     readIncomingCall: createIncomingCallReader(callReader),
     phoneTimeZone: phoneCalendarStartup?.timeZone,
@@ -1645,6 +1683,7 @@ async function startDaemon(
         ? fcmPhoneTexts(process.env.OVERSEER_FCM_PROJECT_ID)
         : undefined,
     ),
+    phoneFiles,
     ownerConnections: (current) => [
       connectedReads(brainSubagents, pluginMcpPool, current),
       ownerFiles(
@@ -1758,12 +1797,14 @@ async function startDaemon(
     // Only the self-test's fixture answers through this. A real call reads the sources themselves.
     personalLookup: (sessionId) => {
       if (!phoneToolsFixture) return;
+      const sources = createFixtureLookupSources(phoneToolsFixture);
+      if (!Object.keys(sources).length) return;
       const brainRunner = createBrainPersonalLookupRunner({
         brain: brain.manager,
         model: defaultGeneralSubagentModel,
       });
       const subagent = createPersonalLookupSubagent({
-        sources: createFixtureLookupSources(phoneToolsFixture),
+        sources,
         runner: createFixtureLookupRunner(phoneToolsFixture, brainRunner),
         asyncScrubber: phoneDataScrubber,
       });
@@ -2017,7 +2058,7 @@ async function startDaemon(
   await publishControlToken();
   if (localDesktop)
     await publishDesktopInstance(localDesktop, token).catch((error) =>
-      console.error("Computer Use is not offered to an app here", errorMessage(error)),
+      console.error("This computer is not offered to an app here", errorMessage(error)),
     );
   let closing = false;
   const vaultRoot = process.env.OVERSEER_OBSIDIAN_VAULT_ROOT;

@@ -213,6 +213,34 @@ test("a change of tools leaves what Claude has cached as it was", async () => {
   expect(last.match(/"type":"tool_removal"/gu)).toHaveLength(1);
 });
 
+test("the beginning of the last answered request stays marked for the cache", async () => {
+  const { fixture, manager } = await setup();
+  const operator = await manager.create("voice", 1, selection());
+  const ask = async (commandId: string) => {
+    const events = (await operator.events())[Symbol.asyncIterator]();
+    const prompt = { kind: "prompt" as const, text: commandId, commandId };
+    await operator.dispatch(prompt, { tools: lookupTool([]) });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+  };
+  await ask("c1");
+  fixture.callToolOnce();
+  await ask("c2");
+  await ask("c3");
+
+  const marked = fixture.requests.map(({ system, tools, messages }) => {
+    const blocks = [system, tools, ...messages.map(({ content }) => content)].flat();
+    const marks = blocks.filter((block) => (block as { cache_control?: unknown }).cache_control);
+    expect(marks.length).toBeLessThanOrEqual(4);
+    return messages.flatMap(({ content }, index) =>
+      JSON.stringify(content).includes("cache_control") ? [index] : [],
+    );
+  });
+  // The effort is the last message of each, and the messages before it end where the cache does.
+  const ends = fixture.requests.map(({ messages }) => messages.length - 2);
+  const [c1, c2, result, c3] = ends;
+  expect(marked).toEqual([[c1!], [c1!, c2!], [c2!, result!], [c2!, c3!]]);
+});
+
 test("Claude goes on from a thread of another provider, with the whole prompt", async () => {
   const codex = startCodexSseFixture();
   cleanup.push(() => codex.stop());

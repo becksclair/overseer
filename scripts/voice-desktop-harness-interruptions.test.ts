@@ -92,7 +92,7 @@ const good = () => {
       line("move.correction", 14_100),
       line("pending-move", 40_000),
       line("stop", 50_100),
-      line("switch-off", 63_000),
+      line("goodbye", 63_000),
     ],
     joinedAtMs: JOINED,
     stopFileUntouched: true,

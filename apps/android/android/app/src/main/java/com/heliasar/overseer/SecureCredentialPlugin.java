@@ -86,6 +86,10 @@ import org.json.JSONObject;
         @Permission(alias = "calendar", strings = Manifest.permission.READ_CALENDAR),
         @Permission(alias = "texts", strings = {Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS}),
         @Permission(alias = "contacts", strings = Manifest.permission.READ_CONTACTS),
+        @Permission(alias = "photos", strings = {
+            Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED, Manifest.permission.ACCESS_MEDIA_LOCATION
+        }),
         @Permission(alias = "phoneNumber", strings = Manifest.permission.READ_PHONE_NUMBERS)
     }
 )
@@ -122,6 +126,9 @@ public class SecureCredentialPlugin extends Plugin {
         static final OkHttpClient CONTROL = REQUEST.newBuilder().pingInterval(5, TimeUnit.SECONDS).build();
         static final OkHttpClient REPORT = REQUEST.newBuilder().readTimeout(2, TimeUnit.MINUTES).build();
         static final OkHttpClient SCENE = REQUEST.newBuilder().readTimeout(3, TimeUnit.MINUTES).build();
+        // An answer waits up to 20 seconds for something to be said.
+        static final OkHttpClient READ_ALOUD = REQUEST.newBuilder()
+            .readTimeout(30, TimeUnit.SECONDS).callTimeout(40, TimeUnit.SECONDS).build();
         static final OkHttpClient PREVIEW = REQUEST.newBuilder()
             .readTimeout(20, TimeUnit.SECONDS).callTimeout(20, TimeUnit.SECONDS).build();
     }
@@ -357,6 +364,7 @@ public class SecureCredentialPlugin extends Plugin {
         CallCalendar.enable(context, false);
         PhoneTexts.forget(context);
         PhoneContacts.forget(context);
+        PhoneMedia.forget(context);
         if (!preferences(context).edit().putString(PAIRING, UUID.randomUUID().toString()).putString(
             VALUE,
             Base64.encodeToString(CredentialEnvelope.pack(cipher.getIV(), ciphertext), Base64.NO_WRAP)
@@ -564,6 +572,17 @@ public class SecureCredentialPlugin extends Plugin {
         }
     }
 
+    /** Sends or fetches a file as it is. What it is goes in a header. The caller closes the response. */
+    static Response executeBytes(OkHttpClient client, DeviceConfig device, String path, String method,
+            RequestBody file, JSONObject about) throws IOException {
+        Request.Builder request = authenticated(device, path).method(method, file);
+        if (about != null) request.header("X-File-Encoded", encodePathComponent(about.toString()));
+        Response response = client.newCall(request.build()).execute();
+        if (response.isSuccessful()) return response;
+        response.close();
+        throw new HttpStatusException(response.code());
+    }
+
     /** Reads a response incrementally, rejecting a declared or observed body over the limit. */
     static String readBoundedResponse(InputStream input, long declaredLength, int maxBytes)
         throws IOException {
@@ -642,7 +661,7 @@ public class SecureCredentialPlugin extends Plugin {
     static String safeCode(Exception error) {
         if (error instanceof ComputerUnreachable) return "COMPUTER_UNREACHABLE";
         String value = error.getMessage();
-        return value != null && value.matches("HTTP_[0-9]{3}|REMINDER_EXPIRED") ? value : "TRANSPORT_ERROR";
+        return value != null && value.matches("HTTP_[0-9]{3}|REMINDER_EXPIRED|IN_CALL") ? value : "TRANSPORT_ERROR";
     }
 
     private synchronized void requireForegroundSession(String sessionId, Integer epoch) throws IOException {
@@ -739,6 +758,11 @@ public class SecureCredentialPlugin extends Plugin {
             }
             return new JSONObject();
         });
+    }
+
+    /** The whole file. The caller closes the response. */
+    Response openChatAsset(String sessionId, String assetId) throws Exception {
+        return openChatAsset(config(), sessionId, assetId, java.util.Map.of());
     }
 
     android.webkit.WebResourceResponse chatAsset(String sessionId, String assetId,
@@ -1254,6 +1278,100 @@ public class SecureCredentialPlugin extends Plugin {
             .put("codesHeldBack", PhoneTexts.codesHeldBack(app)));
     }
 
+    /** Photos and videos have a permission. For all downloads Android has a page of its own. */
+    @PluginMethod public void phoneFiles(PluginCall call) {
+        controlTimer.post(() -> {
+            if (!(getActivity() instanceof MainActivity activity) || activity.isDestroyed()) {
+                call.reject("Open Overseer to manage photos and files.");
+                return;
+            }
+            Boolean photos = call.getBoolean("photos");
+            Boolean files = call.getBoolean("files");
+            if (photos != null || files != null) PhoneMedia.enable(activity, photos, files);
+            if (Boolean.TRUE.equals(photos) || Boolean.TRUE.equals(files)) {
+                requestPhotos(call);
+            } else if (call.getBoolean("settings", false)) {
+                boolean lacks = lacksPhotos() || lacksFiles();
+                if (!lacks) openAppPage(activity);
+                call.getData().put("photos", lacks).put("files", lacks);
+                requestPhotos(call);
+            } else if (call.getBoolean("offer", false) && !activity.phoneActions.permissionDialog
+                    && (lacksPhotos() || lacksFiles()) && PhoneMedia.offer(activity)) {
+                offerFiles(activity, call);
+            } else resolveFiles(call);
+        });
+    }
+
+    private void offerFiles(MainActivity activity, PluginCall call) {
+        new AlertDialog.Builder(activity)
+            .setTitle("Photos and files")
+            .setMessage("Let your assistant find and open the photos, videos, downloads and other files on this "
+                + "phone when you ask? Android asks about photos first, then opens its page for all files. "
+                + "Your assistant can also save files here. It never changes or deletes one that is there.")
+            .setPositiveButton("Continue", (dialog, which) -> {
+                PhoneMedia.enable(activity, true, true);
+                call.getData().put("photos", true).put("files", true);
+                requestPhotos(call);
+            })
+            .setNegativeButton("No thanks", (dialog, which) -> resolveFiles(call))
+            .setOnCancelListener(dialog -> resolveFiles(call))
+            .show();
+    }
+
+    private boolean lacksPhotos() {
+        return PhoneMedia.wantsPhotos(getContext()) && !"on".equals(PhoneMedia.photos(getContext()));
+    }
+
+    private boolean lacksFiles() { return "notAllowed".equals(PhoneMedia.files(getContext())); }
+
+    private void requestPhotos(PluginCall call) {
+        boolean lacksPlaces = PhoneMedia.wantsPhotos(getContext())
+            && getContext().checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION)
+                != PackageManager.PERMISSION_GRANTED;
+        if (Boolean.TRUE.equals(call.getBoolean("photos")) && (lacksPhotos() || lacksPlaces))
+            requestPermissionForAlias("photos", call, "photosDecision");
+        else requestFiles(call);
+    }
+
+    @PermissionCallback private void photosDecision(PluginCall call) {
+        Activity activity = getActivity();
+        // Android refuses without a question after two refusals.
+        if (!"notAllowed".equals(PhoneMedia.photos(getContext()))
+                || !isRefused(activity, Manifest.permission.READ_MEDIA_IMAGES)) {
+            requestFiles(call);
+            return;
+        }
+        new AlertDialog.Builder(activity)
+            .setTitle("Android has not allowed photos yet")
+            .setMessage("On the page that opens, tap Permissions › Photos and videos and choose Always allow all.")
+            .setPositiveButton("Open the page", (dialog, which) -> {
+                openAppPage(activity);
+                resolveFiles(call);
+            })
+            .setNegativeButton("Not now", (dialog, which) -> requestFiles(call))
+            .setOnCancelListener(dialog -> resolveFiles(call))
+            .show();
+    }
+
+    private void requestFiles(PluginCall call) {
+        if (!Boolean.TRUE.equals(call.getBoolean("files")) || !lacksFiles()) {
+            resolveFiles(call);
+            return;
+        }
+        startActivityForResult(call, new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+            Uri.fromParts("package", getContext().getPackageName(), null)), "filesDecision");
+    }
+
+    @ActivityCallback private void filesDecision(PluginCall call, ActivityResult result) {
+        if (call != null) resolveFiles(call);
+    }
+
+    private void resolveFiles(PluginCall call) {
+        Context app = getContext();
+        HandoffWorker.enqueue(app, PhoneMedia.SYNC, false);
+        call.resolve(new JSObject().put("photos", PhoneMedia.photos(app)).put("files", PhoneMedia.files(app)));
+    }
+
     private void watchCallCalendar(WebSocket socket, long generation, ControlResume target) {
         if (!target.takeCalendarRequest()) return;
         int epoch = target.epoch;
@@ -1603,10 +1721,10 @@ public class SecureCredentialPlugin extends Plugin {
 
 
     @PluginMethod
-    public void setObjectivesOpen(PluginCall call) {
+    public void takeBack(PluginCall call) {
         MainActivity activity = (MainActivity) getActivity();
         activity.runOnUiThread(() -> {
-            activity.objectivesBack.setEnabled(Boolean.TRUE.equals(call.getBoolean("open")));
+            activity.viewBack.setEnabled(Boolean.TRUE.equals(call.getBoolean("open")));
             call.resolve();
         });
     }
@@ -1828,6 +1946,22 @@ public class SecureCredentialPlugin extends Plugin {
                 .put("voice", voice);
             return executeRequest(Clients.PREVIEW, device, "/v1/settings/voice-preview", "POST", body, null);
         });
+    }
+
+    /** Goes on while the screen is locked, because what is read aloud does. */
+    @PluginMethod
+    public void readAloud(PluginCall call) {
+        runHttp(call, previewIo, device -> {
+            if (!Boolean.TRUE.equals(call.getBoolean("stop")) && isInCall()) throw new IllegalStateException("IN_CALL");
+            return executeRequest(Clients.READ_ALOUD, device, "/v1/read-aloud", "POST",
+                new JSONObject(call.getData().toString()), null);
+        });
+    }
+
+    /** Any call on this phone, of any app. The other side would hear what is read. */
+    private boolean isInCall() {
+        int mode = ((AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE)).getMode();
+        return mode != AudioManager.MODE_NORMAL && mode != AudioManager.MODE_RINGTONE;
     }
 
     private void runPluginHttp(PluginCall call, String path, String method, JSONObject body) {

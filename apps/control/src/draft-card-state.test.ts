@@ -157,12 +157,16 @@ const draft = (text: string, stands: boolean) => ({
   message: expect.objectContaining({ recipient: expect.anything(), text }),
 });
 
-const withdrawalOf = ({ requests }: Ledger, id: string) =>
-  requests.withdrawalOf({ plugin: "messenger", id });
 const cancelling = (text: string) => ({
   server: "messenger",
   tool: "confirm_draft",
   arguments: { text, proof: "v1", decision: "cancel" },
+});
+
+/** A draft as the worker that saved it is told of it. */
+const listed = (text: string) => ({
+  id: text,
+  takesBack: { tool: "messenger__confirm_draft", arguments: cancelling(text).arguments },
 });
 
 const saveFirst = `await tools.messenger.save_draft({ text: ${JSON.stringify(saved)} });`;
@@ -227,11 +231,6 @@ for (const mode of ["approved", "direct", "full", "archive", "two"] as const) {
       ...(mode === "archive" ? [] : [draft(saved, false)]),
       ...(mode === "two" ? [draft(offered, true)] : []),
     ]);
-    // What takes a draft back is kept for as long as there is one to take back, and shown to nobody.
-    expect(withdrawalOf(work.ledger, saved)).toBeUndefined();
-    expect(withdrawalOf(work.ledger, offered)).toEqual(
-      mode === "two" ? cancelling(offered) : undefined,
-    );
     expect(JSON.stringify(drafts(work.ledger))).not.toContain("proof");
   });
 }
@@ -260,9 +259,8 @@ test("what a plugin did as its request was stopped is on the list all the same",
   saves();
   await until(() => drafts(work.ledger).some((made) => "message" in made));
   expect<unknown>(drafts(work.ledger)).toEqual([draft(saved, true)]);
-  expect(withdrawalOf(work.ledger, saved)).toEqual(cancelling(saved));
 
-  const { arguments: cancel } = cancelling(saved);
+  const cancel = { text: saved, proof: "v1", decision: "cancel" };
   const cancels = await stopDuring(
     "discard",
     `await tools.messenger.confirm_draft(${JSON.stringify(cancel)});`,
@@ -270,7 +268,6 @@ test("what a plugin did as its request was stopped is on the list all the same",
   expect(drafts(work.ledger)).toMatchObject([{ stands: true }]);
   cancels();
   await until(() => drafts(work.ledger).every(({ stands }) => !stands));
-  expect(withdrawalOf(work.ledger, saved)).toBeUndefined();
   // Nothing more was begun for a request that is stopped.
   expect(work.notes).toEqual([`save_draft ${saved}`, `cancel ${saved}`]);
 });
@@ -280,7 +277,9 @@ test("a change that interrupts a helper as it saves leaves the draft on the list
   const owner = await work.owner("desk", undefined, cards);
   const [name, args] = write(saved);
   let turns = 0;
-  work.helpWith(async (tools, _given, signal) => {
+  let given = "";
+  work.helpWith(async (tools, job, signal) => {
+    given = job;
     const code = (turns += 1) === 1 ? saveFirst : "return 1;";
     await tools.invoke("codemode", { code }, { toolCallId: `turn-${turns}`, signal });
     return "Done.";
@@ -305,12 +304,138 @@ test("a change that interrupts a helper as it saves leaves the draft on the list
   );
   expect(turns).toBe(2);
   expect(drafts(work.ledger)).toEqual([]);
+  // The app has it, and has not said so yet. Without a word of it the helper saves a second one.
+  const call = JSON.stringify([{ tool: "messenger__save_draft", arguments: { text: saved } }]);
+  expect(given).toContain(call);
+  expect(given).not.toContain("takesBack");
   release();
   await until(() => drafts(work.ledger).some((made) => "message" in made));
   const first = { kind: "task", id: "task-first", sessionId: "desk" } as const;
   expect(work.ledger.requests.of(first)[0]!.made).toEqual([draft(saved, true)] as never);
-  expect(withdrawalOf(work.ledger, saved)).toEqual(cancelling(saved));
+  await owner.say(
+    "third",
+    "Make it kinder.",
+    [],
+    [["send_input", { target, message: "Kinder.", interrupt: true }], "answers"],
+  );
+  expect(given).not.toContain(call);
+  expect(given).toContain(JSON.stringify([listed(saved)]));
 });
+
+test.each(["sent", "lost"] as const)(
+  "a worker is not told that its draft stands once another one has sent it (%s)",
+  async (answer) => {
+    const { work, owner, finish } = await typedDraft(false);
+    finish();
+    const target = work.ledger.subagents.listForSession("desk")[0]!.agentId;
+    work.ledger.plugins.upsertInstallation({
+      plugin: "messenger",
+      enabled: true,
+      permissionTier: "full_access",
+    });
+    const given: string[] = [];
+    work.helpWith(async (tools, job) => {
+      given.push(job);
+      if (given.length === 1)
+        await tools.invoke("codemode", { code: sendFirst }, { toolCallId: "send" });
+      return "Done.";
+    });
+    if (answer === "lost") work.loseAnswers();
+    const [name, args] = write("Send the draft.");
+    await owner.say("other", "Send it.", [], [[name, { ...args, wait: true }], "answers"]);
+    expect(work.notes).toContain(`send_message ${saved}`);
+    await owner.say(
+      "again",
+      "Make it shorter.",
+      [],
+      [["send_input", { target, message: "Shorter.", interrupt: true }], "answers"],
+    );
+    expect(given[1]).toContain("Shorter.");
+    if (answer === "sent") expect(given[1]).not.toContain(saved);
+    else expect(given[1]).toContain(JSON.stringify([{ ...listed(saved), mayBeGone: true }]));
+  },
+);
+
+test.each(["sent", "cancelled", "unanswered"] as const)(
+  "a save that is answered only after the end of its draft takes nothing back (%s)",
+  async (fate) => {
+    const work = await startTypedWork();
+    const owner = await work.owner("desk", undefined, cards);
+    work.ledger.plugins.upsertInstallation({
+      plugin: "messenger",
+      enabled: true,
+      permissionTier: "full_access",
+    });
+    const given: string[] = [];
+    const { arguments: cancel } = cancelling(saved);
+    const ends =
+      fate === "cancelled"
+        ? `await tools.messenger.confirm_draft(${JSON.stringify(cancel)});`
+        : sendFirst;
+    const codes = [saveFirst, ends];
+    let finished = 0;
+    work.helpWith(async (tools, job, signal) => {
+      given.push(job);
+      const code = codes[given.length - 1] ?? "return 1;";
+      const cutOff = new AbortController();
+      if (code === ends && fate === "unanswered")
+        void until(() => work.notes.length === 2).then(() => cutOff.abort());
+      await tools
+        .invoke(
+          "codemode",
+          { code },
+          {
+            toolCallId: `turn-${given.length}`,
+            signal: AbortSignal.any([cutOff.signal, ...(signal ? [signal] : [])]),
+          },
+        )
+        .catch(() => undefined);
+      finished += 1;
+      return "Done.";
+    });
+    const [name, args] = write(saved);
+    const answerSave = work.holdAnswers();
+    await owner.say(
+      "first",
+      "Write to Nora.",
+      [],
+      [
+        [name, { ...args, wait: false }],
+        () => {
+          void until(() => work.notes.length > 0).then(work.keepBusy());
+          return ["list_plugins"];
+        },
+        "answers",
+      ],
+    );
+    // The save goes on waiting. What comes next gets its answer, or waits as well.
+    const answerNext = work.holdAnswers();
+    if (fate !== "unanswered") answerNext();
+
+    const target = work.ledger.subagents.listForSession("desk")[0]!.agentId;
+    const goOn = (message: string): Step[] => [
+      ["send_input", { target, message, interrupt: true }],
+      "answers",
+    ];
+    await owner.say("second", "Go on with it.", [], goOn("Go on."));
+    await until(() => finished === 2);
+    expect(work.notes[1]).toBe(`${fate === "cancelled" ? "cancel" : "send_message"} ${saved}`);
+    answerSave();
+    await until(() => drafts(work.ledger).length > 0);
+    // The list and the worker hear the same, and nobody gets a call that takes back what is gone.
+    await owner.say("third", "Make it kinder.", [], goOn("Kinder."));
+    const unclear = { ...listed(saved), mayBeGone: true };
+    if (fate === "unanswered") {
+      expect(given[2]).toContain(JSON.stringify([unclear]));
+    } else {
+      expect(given[2]).toContain("Kinder.");
+      expect(given[2]).not.toContain(saved);
+    }
+    expect(drafts(work.ledger)).toMatchObject([{ id: saved, stands: fate === "unanswered" }]);
+    expect(JSON.stringify(work.exchange())).not.toContain(noCard);
+    answerNext();
+  },
+);
 
 test("a message that went out counts as sent, also if the ledger cannot note that", async () => {
   const { work, voice, say, ask } = await onCall();
@@ -431,6 +556,43 @@ async function typedDraft(away = false, send?: Promise<void>) {
   const told = () => new WorkerResultStore(work.ledger.database).told(thread)[0];
   return { work, owner, finish: finish.resolve, filed: filed.promise, told, thread };
 }
+
+test("a worker stopped right after a save is told of the draft with the next words for it", async () => {
+  const { work, owner, finish } = await typedDraft(false);
+  finish();
+  const target = work.ledger.subagents.listForSession("desk")[0]!.agentId;
+  const given: string[] = [];
+  const saving = Promise.withResolvers<void>();
+  work.helpWith(async (tools, job, signal) => {
+    given.push(job);
+    if (given.length > 1) return "Done.";
+    await tools.invoke("codemode", { code: saveSecond }, { toolCallId: "second" });
+    saving.resolve();
+    // It is stopped before it has read what the plugin answered.
+    await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+    return "Never said.";
+  });
+  const words = (message: string, wait: boolean): Step => [
+    "send_input",
+    { target, message, interrupt: true, wait },
+  ];
+  await owner.say(
+    "other",
+    "Use the other words.",
+    [],
+    [
+      words("Use the other words.", false),
+      () => {
+        void saving.promise.then(work.keepBusy());
+        return ["list_plugins"];
+      },
+      words("Make it Friday.", true),
+      "answers",
+    ],
+  );
+  expect(given.at(-1)).toContain("Make it Friday.");
+  for (const text of [saved, offered]) expect(given.at(-1)).toContain(JSON.stringify(listed(text)));
+});
 
 test("typed chat gets changes to a filed draft as the card opens and closes", async () => {
   const send = Promise.withResolvers<void>();

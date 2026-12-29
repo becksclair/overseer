@@ -880,7 +880,7 @@ export function validateOwnerEmbedding(value: unknown): OwnerEmbedding | null {
 export async function saveOwnerEmbedding(
   path: string,
   embedding: OwnerEmbedding,
-  options: { fs?: OwnerEmbeddingFs; pairedRevision?: string } = {},
+  options: { fs?: OwnerEmbeddingFs } = {},
 ): Promise<void> {
   const validated = validateOwnerEmbedding(embedding);
   if (!validated) throw new Error("Invalid owner embedding");
@@ -888,11 +888,7 @@ export async function saveOwnerEmbedding(
   await fs.mkdir(directoryOf(path), { recursive: true, mode: 0o700 });
   const tempPath = `${path}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2)}.tmp`;
   try {
-    await fs.writeFile(
-      tempPath,
-      JSON.stringify({ ...validated, pairedRevision: options.pairedRevision }),
-      { encoding: "utf8", mode: 0o600 },
-    );
+    await fs.writeFile(tempPath, JSON.stringify(validated), { encoding: "utf8", mode: 0o600 });
     await fs.chmod?.(tempPath, 0o600);
     await fs.rename(tempPath, path);
     await fs.chmod?.(path, 0o600);
@@ -909,7 +905,7 @@ export async function saveOwnerEmbedding(
 export async function loadOwnerEmbedding(
   path: string,
   options: { fs?: OwnerEmbeddingFs } = {},
-): Promise<(OwnerEmbedding & { pairedRevision?: string }) | null> {
+): Promise<OwnerEmbedding | null> {
   const fs = options.fs ?? (await nodeOwnerEmbeddingFs());
   let text: string;
   try {
@@ -924,14 +920,7 @@ export async function loadOwnerEmbedding(
   } catch {
     return null;
   }
-  const profile = validateOwnerEmbedding(parsed);
-  return profile &&
-    parsed &&
-    typeof parsed === "object" &&
-    "pairedRevision" in parsed &&
-    typeof parsed.pairedRevision === "string"
-    ? { ...profile, pairedRevision: parsed.pairedRevision }
-    : profile;
+  return validateOwnerEmbedding(parsed);
 }
 
 export async function deleteOwnerEmbedding(

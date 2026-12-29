@@ -7,6 +7,7 @@ import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import { errandNotes } from "./live-context-briefing.ts";
 import { obsidianFindNotesToolName } from "./obsidian-read.ts";
 import { phoneContactsTool } from "./phone-contacts.ts";
+import { findPhoneFilesTool, openPhoneFileTool, saveToPhone } from "./phone-files.ts";
 import { phoneTextsTool, WHAT_TEXTS_ARE } from "./phone-texts.ts";
 import { ambientKinds, pluginSources } from "./source-labels.ts";
 
@@ -29,6 +30,7 @@ const OTHER_READERS: Readonly<Record<string, string>> = {
   read_phone_location: "phone location",
   [phoneTextsTool.name]: "text messages",
   [phoneContactsTool.name]: "contacts",
+  [findPhoneFilesTool.name]: "phone photos and files",
   read_errand_lists: "errand lists",
   find_files: "files",
   find_vault_notes: "notes",
@@ -53,6 +55,7 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   // They open one thing by its name or path, or only count.
   "list_connected_reads",
   "read_file",
+  openPhoneFileTool.name,
   "drive_doc_modified_time",
   "gmail_label_count",
   "obsidian_read_note",
@@ -90,12 +93,12 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "list_t3_threads",
   // They act.
   "add_standing_instruction",
-  "add_to_other_work",
   "apparition_host",
   "ask_to_buy",
   "cancel_after_call_playback",
   "change_procedure",
   "change_reminder",
+  "change_request",
   "delete_reminder",
   "delete_standing_instruction",
   "draft_message",
@@ -113,17 +116,19 @@ const NO_PLACES: ReadonlySet<string> = new Set([
   "remove_watch_rule",
   "run_android_intent",
   "save_procedure",
+  saveToPhone.name,
   "save_reminder",
   "send_dtmf",
   "send_walking_directions_to_phone",
   "session_plan_update",
-  "stop_other_work",
+  "stop_request",
   "stop_watching_t3_thread",
   "show_in_conversation",
   "subscribe_connector_event",
   "unsubscribe_connector_event",
   "update_connector_event_subscription",
   "update_standing_instruction",
+  "use_computer",
   "walk_to_place",
   "watch_t3_thread",
 ]);
@@ -138,9 +143,14 @@ export function placeOf(tool: string): string | undefined {
 /** What a turn without tools cannot do. It names no source, so any persona may hear it. */
 export const NO_TOOLS =
   "This turn has no tools, so it cannot look anything up, start or ask a worker, or act.";
+/**
+ * Without it, the Brain answered a wish for a draft with the words of one and saved it nowhere. In
+ * the chat such words stand where the owner asked for them, so what they typed goes without it.
+ */
+const KEPT_BY_TOOLS =
+  "Your reply saves nothing. A draft, a note or a reminder for later is kept only by a tool whose result says so. What long-term memory keeps by itself, such as a wish, needs none of these: whether it does stands in the description of memory_recall. A draft of a message to somebody belongs in the app that would send it, also when they want to look at it first: a worker with its plugin can save it there without sending it, and change it there later. If nothing in reach keeps what the owner wants kept, tell them plainly that it is not saved.";
 /** Goes with words of the owner that were spoken. What they typed goes without it. */
-export const HEARD =
-  "The owner said this on a call and speech recognition wrote it down, so a name in it is spelled by its sound. A spelling that they typed, or that a contact, a chat, a note or a place's own page has, is how it is written. Only the letters are in doubt: what the owner wants is as sure as they said it, also in what you save. There, a word beside a name that it was heard tells whoever reads it later to look it up. Without one, it passes for written. Other people know nothing of speech recognition, so in a message to them a doubt about a name reads as the owner's own doubt about what they want.";
+export const HEARD = `The owner said this on a call and speech recognition wrote it down, so a name in it is spelled by its sound. A spelling that they typed, or that a contact, a chat, a note or a place's own page has, is how it is written. Only the letters are in doubt: what the owner wants is as sure as they said it, also in what you save. There, a word beside a name that it was heard tells whoever reads it later to look it up. Without one, it passes for written. Other people know nothing of speech recognition, so in a message to them a doubt about a name reads as the owner's own doubt about what they want. ${KEPT_BY_TOOLS}`;
 /** For what is added to a request that already said the rest. */
 export const HEARD_TOO = "This was said on the call too.";
 export const STOPPED_MAC =
@@ -148,6 +158,18 @@ export const STOPPED_MAC =
 /** For what the owner typed in the chat and the thread there passed on. */
 export const TYPED_TOO =
   "The owner typed this in the chat while you were at work, and it is passed on to you word for word. The thread of the chat answers there what in it is not about this work.";
+/** Comes before such words in a message to a helper or a coding job. */
+export const PASSED_ON =
+  "The owner has said this about your work. It is passed on to you word for word.";
+/** Goes with words that were passed on for a request, if its work is for more than one. */
+export const ABOUT_REQUEST = (request: string) =>
+  `It was passed on for this request of theirs: ${JSON.stringify(request)}.`;
+/** The same for one that they call off with them. */
+export const CALLED_OFF = (request: string) =>
+  `With it they call off this request of theirs: ${JSON.stringify(request)}. Do nothing more for that, and go on with what else you are doing for them.`;
+/** What the work may not know of, as a helper of its can have made it: without it, a second is made. */
+export const STANDS_ALREADY = (made: string) =>
+  `This was already made for that request and still stands: ${made}. What they want now is in their message.`;
 /** The prompt of such words from another device, which then come beside it. */
 export const TYPED_ELSEWHERE =
   "The owner has typed something for this work on another device. It comes with this message, unless it was taken back in the meantime.";

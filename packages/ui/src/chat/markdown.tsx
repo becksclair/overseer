@@ -11,6 +11,7 @@ import { EditableTableCard } from "../editable-table-card.tsx";
 import { embedApparitionScenes } from "./apparition-scene.tsx";
 import { CopyButton } from "./copy-button.tsx";
 import { MarkdownLink } from "./markdown-link.tsx";
+import { drawings, FOLLOWS_APPEARANCE } from "./media-actions.tsx";
 import { Media, PreviewableImage } from "./media.tsx";
 import { assetId, type ChatTimelineOptions, type ChatTimelineRow } from "./model.ts";
 
@@ -61,7 +62,7 @@ function MathExpression({ value, block }: { value: string; block: boolean }) {
 // Blob images cannot inherit the host's CSS variables. Keep T3's diagram colors in
 // the SVG so the existing image (including an open gallery) follows system appearance.
 const diagramTheme = `<style>:root {
-  color-scheme: light dark;
+  ${FOLLOWS_APPEARANCE}
   --pele-bg: light-dark(#f5ecf9, #1f1a24);
   --pele-fg: light-dark(#501854, #f9f8fb);
   --pele-accent: light-dark(#d62675, #c66290);
@@ -73,7 +74,15 @@ const diagramTheme = `<style>:root {
   background: var(--pele-bg);
 }</style>`;
 
-function Diagram({ code, fallback }: { code: string; fallback: ReactNode }) {
+function Diagram({
+  code,
+  fallback,
+  options,
+}: {
+  code: string;
+  fallback: ReactNode;
+  options: ChatTimelineOptions;
+}) {
   const [image, setImage] = useState<{ source: string; url: string } | "failed">();
   useEffect(() => {
     let alive = true;
@@ -93,6 +102,7 @@ function Diagram({ code, fallback }: { code: string; fallback: ReactNode }) {
           // Keep generated SVG in the browser's script-free image document mode.
           const themedSvg = svg.replace(">", `>${diagramTheme}`);
           url = URL.createObjectURL(new Blob([themedSvg], { type: "image/svg+xml" }));
+          drawings.set(url, themedSvg);
           setImage({ source: code, url });
         },
         () => {
@@ -101,7 +111,9 @@ function Diagram({ code, fallback }: { code: string; fallback: ReactNode }) {
       );
     return () => {
       alive = false;
-      if (url) URL.revokeObjectURL(url);
+      if (!url) return;
+      URL.revokeObjectURL(url);
+      drawings.delete(url);
     };
   }, [code]);
   if (image === "failed")
@@ -117,7 +129,7 @@ function Diagram({ code, fallback }: { code: string; fallback: ReactNode }) {
         Rendering diagram…
       </span>
     );
-  return <PreviewableImage url={image.url} title="Mermaid diagram" />;
+  return <PreviewableImage url={image.url} title="Mermaid diagram" options={options} />;
 }
 
 function Fence({
@@ -234,7 +246,7 @@ function Fence({
         )}
         <CopyButton label="Copy code" value={() => code} />
       </div>
-      {diagram && !source ? <Diagram code={code} fallback={content} /> : content}
+      {diagram && !source ? <Diagram code={code} fallback={content} options={options} /> : content}
     </div>
   );
 }

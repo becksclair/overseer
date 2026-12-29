@@ -88,9 +88,12 @@ import {
 import { isTaskStopped } from "./stopped-tasks.ts";
 import { askedRule, ownerAskedSchema, type OwnerAsked } from "./owner-asked.ts";
 import {
+  answerId,
   draftText,
   forLaterReader,
   messageOutcome,
+  settlesJob,
+  stillToDo,
   WORKER_REPORT_RULE,
   WorkerResultFeed,
   WorkerResultStore,
@@ -114,6 +117,7 @@ import {
   workerFilesRule,
   withPhotoCopies,
   type HandedFile,
+  type ReadPhoneFile,
   type ReadUpload,
 } from "./worker-files.ts";
 
@@ -253,7 +257,7 @@ const spawnAgentArgsSchema = z.strictObject({
     .max(10)
     .optional()
     .describe(
-      'Files that a plugin worker needs to pass on, such as a photo to send. For a file on this computer give its absolute path, or one that starts with "~/". A general worker can find one whose exact name you do not know. For a file the owner attached in the app give its reference, which starts with "overseer-file:". Name only what the owner\'s request calls for. The worker gets a reference to each, and the plugin gets the file itself. For a photo it also gets a copy that fits the usual limits for sending photos, is upright and has no location in it. If the owner wants the original quality, say in the message to send the original as a file.',
+      'Files that a plugin worker needs to pass on, such as a photo to send. For a file on this computer give its absolute path, or one that starts with "~/". A general worker can find one whose exact name you do not know. For a file the owner attached in the app give its reference, which starts with "overseer-file:", and for one on the owner\'s phone its "phone-file:" reference. Name only what the owner\'s request calls for. The worker gets a reference to each, and the plugin gets the file itself. For a photo it also gets a copy that fits the usual limits for sending photos, is upright and has no location in it. If the owner wants the original quality, say in the message to send the original as a file.',
     ),
   profile: z
     .enum(SPAWN_PROFILE_IDS)
@@ -279,7 +283,7 @@ const spawnAgentArgsSchema = z.strictObject({
     .boolean()
     .optional()
     .describe(
-      "True for a job that only looks something up. The worker can then change and send nothing, now or with a later instruction: every tool that could is refused to it. Such a worker may start although something was added to the request that you have not read yet. Leave it out for a job that saves, sends, buys or changes anything.",
+      "True for a job that only looks something up. For this job, every tool that could change or send something is refused to the worker, so it may start although something was added to the request that you have not read yet. Leave it out for a job that saves, sends, buys or changes anything.",
     ),
   wait: z.boolean().optional(),
   timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
@@ -385,12 +389,18 @@ export type BrainSubagentCoordinatorOptions = {
    * anyone but the owner may not, and their workers answer in plain text as before.
    */
   allowResults?: (voiceSessionId: string) => boolean;
+  /**
+   * Whether the owner alone is in this session. Only then can a worker that was started to read be
+   * given more than that. A session with somebody else in it may hold results as well.
+   */
+  isOwnerIn?: (voiceSessionId: string) => boolean;
   /** Gives each worker a JavaScript session of its own. */
   nodeRepl?: NodeReplSessions;
   /** What the main Brain has not heard about the cards on the owner's screen. */
   ownerCardNews?: (voiceSessionId: string, threadGeneration: number) => OwnerCardNews | undefined;
   /** A file the owner attached in this session, for a plugin worker to pass on. */
   readUpload?: (voiceSessionId: string, id: string) => ReturnType<ReadUpload>;
+  readPhoneFile?: ReadPhoneFile;
   /** The models this daemon has credentials for. Without it no profile can run. */
   brainChoices?: () => readonly BrainChoice[];
   unavailable?: ModelAvailability;
@@ -518,6 +528,8 @@ type EndOfTurn = [
 type AwaitedCall = Parameters<PortableMcpCallAuthorization>[0];
 type ResumeDenied = { denied: string; cause?: "full" | "invalidated" | "call-only" | "reopen" };
 
+type ToolCall = Parameters<OperatorToolBinding["invoke"]>[2];
+
 type LiveSubagent = {
   agentId: string;
   voiceSessionId: string;
@@ -542,6 +554,8 @@ type LiveSubagent = {
   namedFrom?: Sources;
   /** Its results go through `report_result`. */
   files: boolean;
+  /** Every tool that could change or send something is refused to it in its present job. */
+  readsOnly: boolean;
   /** What it may do for as long as it lives, if it only looks at what became of a purchase. */
   look?: (PurchaseLook & { also: AlsoToCheck }) | undefined;
   /** Overseer or its plugin stops, and nobody has called the job off. */
@@ -643,6 +657,12 @@ function summarizeAgent(record: BrainSubagentRecord, result?: WorkerResult) {
 const forWorker = (authorize: PortableMcpCallAuthorization | undefined, asked?: OwnerAsked) =>
   authorize?.forThisRun?.(asked) ?? authorize;
 
+/** It goes with each job that only reads. The worker can be given another one later. */
+const JOB_ONLY_READS =
+  "This job only reads. Every tool that could change or send something is refused to you: report what you found, and what would still have to be done.";
+const MAY_DO_MORE =
+  "Your earlier job only read. This one may also save, send or change what it asks for.";
+
 const withClick = (input: { message: string; [HAND_OVER_FIELD]?: string | undefined }) =>
   input[HAND_OVER_FIELD] ? `${input.message}\n\n${CLICK_HANDED}` : input.message;
 
@@ -676,6 +696,22 @@ function openCards(live: LiveSubagent | undefined) {
   const drafts = () =>
     cards.map((card) => (card.draftStatus ? ` ${card.draftStatus()}` : "")).join("");
   return { named: asks(true), unnamed: asks(false), drafts };
+}
+
+/**
+ * What a worker has left in its apps, before it goes on. A run that is stopped right after a save ends
+ * before the worker reads what the plugin answered, and it then saved a second draft beside the first.
+ */
+function leftInApps({ pluginRuntime }: LiveSubagent) {
+  const { drafts, unanswered } = pluginRuntime?.leftInApps() ?? { drafts: [], unanswered: [] };
+  return [
+    drafts.length &&
+      `\n\nYou have saved these drafts, and as far as is known here they are still in the app, not sent: ${JSON.stringify(drafts)}. takesBack is the call that withdraws one. With mayBeGone, somebody has tried to send or withdraw it since, and it is not clear what came of that. If a draft that you save now replaces one of them, withdraw that one, or the owner finds both.`,
+    unanswered.length &&
+      `\n\nThese calls of yours were cut off before the app answered: ${JSON.stringify(unanswered)}. Each may have done its work all the same, so a draft may have been saved. Look in the app before you make another one.`,
+  ]
+    .filter(Boolean)
+    .join("");
 }
 
 /** The job as the worker gets it, and what it may do without asking. */
@@ -1108,14 +1144,14 @@ export class BrainSubagentCoordinator {
   }
 
   /** One that may only look has no session: a script could change anything. */
-  #hasSession(agentId: string, look: unknown) {
-    return this.#options.nodeRepl !== undefined && !look && !this.#readsOnly(agentId);
+  #hasSession({ readsOnly, look }: Pick<LiveSubagent, "readsOnly" | "look">) {
+    return this.#options.nodeRepl !== undefined && !look && !readsOnly;
   }
 
   /** The worker's own tools together with its JavaScript session. */
   #withSession(live: LiveSubagent, own: OperatorToolBinding | undefined, isCurrent: () => boolean) {
     const session =
-      this.#hasSession(live.agentId, live.look) &&
+      this.#hasSession(live) &&
       this.#options.nodeRepl?.bind({
         sessionId: live.agentId,
         isCurrent,
@@ -1264,13 +1300,13 @@ export class BrainSubagentCoordinator {
 
   /**
    * What still goes on for the request that this result is for, if anything does. Next to an answer
-   * all of it counts. For one that found nothing only what may still find the same does: neither a
-   * worker for something else nor one that waits for the owner's answer on a card. `isWorkedOn` says
-   * whether a request goes on, and `nameSources` what the name of a worker draws on, if it may be
-   * told.
+   * all of it counts. For one that did not find or do what it was for, only what may still do the
+   * same does: neither a worker for something else nor one that waits for the owner's answer on a
+   * card. `isWorkedOn` says whether a request goes on, and `nameSources` what the name of a worker
+   * draws on, if it may be told.
    */
   interimOf(
-    { handle, outcome, about }: WorkerResult,
+    result: WorkerResult,
     voiceSessionId: string,
     generations: Generations,
     {
@@ -1281,13 +1317,20 @@ export class BrainSubagentCoordinator {
       nameSources: (agentId: string) => Sources | undefined;
     },
   ): Interim | undefined {
+    const { handle } = result;
     const taskId = this.results.requestOf(handle);
     if (taskId === undefined) return;
+    // A worker that was given more goes by the label of its first job, which says nothing here.
+    const labelOf = (agentId: string, about: string | null | undefined) =>
+      this.results.wasGivenMore(agentId) ? undefined : about;
+    const mayDoTheSame = ({ agentId, about }: { agentId: string; about: string | null }) => {
+      const [one, other] = [labelOf(handle, result.about), labelOf(agentId, about)];
+      return !one || !other || isSameJob(one, other);
+    };
     const others = this.#runningFor(taskId, voiceSessionId, generations).filter(
       (other) =>
         other.agentId !== handle &&
-        (outcome === "answered" ||
-          (!other.isOnCard && (!about || !other.about || isSameJob(about, other.about)))),
+        (settlesJob(result) || (!other.isOnCard && mayDoTheSame(other))),
     );
     if (!others.length && !isWorkedOn(taskId)) return;
     return { isWorkedOn: isWorkedOn(taskId), ...this.#namesOf(others, nameSources) };
@@ -1379,7 +1422,7 @@ export class BrainSubagentCoordinator {
   ) {
     return results.some(
       (other) =>
-        other.outcome === "answered" &&
+        settlesJob(other) &&
         other.about !== undefined &&
         isSameJob(about, other.about) &&
         this.results.requestOf(other.handle) === taskId &&
@@ -1400,11 +1443,12 @@ export class BrainSubagentCoordinator {
   }
 
   /**
-   * Whether every tool that could change or send something is refused to it, for as long as it
-   * lives. It is read from what was recorded with the worker, so a restart does not lose it.
+   * Whether every tool that could change or send something is refused to it in the job it was given
+   * last. It is read from what was recorded with the worker, so a restart does not lose it.
    */
   #readsOnly(agentId: string): boolean {
-    return this.#options.store.given(agentId, "readsOnly").some(Boolean);
+    const given = this.#options.store.given(agentId, "readsOnly");
+    return Boolean(given.findLast((readsOnly) => readsOnly !== null));
   }
 
   /** What the workers of one job have done, for the owner to read. */
@@ -1459,6 +1503,7 @@ export class BrainSubagentCoordinator {
           const text = [
             ...(result.drafts ?? []).map(draftText),
             result.decision ?? (result.outcome === "unfiled" ? summary : undefined),
+            stillToDo(result, locale),
             result.uncertain,
             purchases
               ? result.error
@@ -1469,9 +1514,15 @@ export class BrainSubagentCoordinator {
           // When it filed nothing, the worker's own last words are all we have besides its status.
           if (result.outcome === "unfiled" && summary) report.text += "\n" + summary;
           return {
+            id: answerId(result),
             // Closing a worker changes its record, but not what it had found.
             at: [filedAt, ...messages.map(({ settledAt }) => settledAt)].toSorted().at(-1)!,
-            failed: result.outcome === "failed" || recorded.some(({ state }) => state !== "done"),
+            failed:
+              result.outcome === "failed" ||
+              result.undone !== undefined ||
+              recorded.some(({ state }) => state !== "done"),
+            isUndone: result.undone !== undefined,
+            wentOn: !settlesJob(result) && this.results.wentOnAfter(result.handle),
             isOwed: purchases !== undefined,
             toldAt: this.results.toldAt(result),
             said: messages.length && said === "yes" ? "partly" : said,
@@ -1556,7 +1607,7 @@ export class BrainSubagentCoordinator {
       ...(this.results.pendingLookups(record.agentId).length > 0 && {
         lookingAgain: "This lookup is unfinished and resumes by itself, also after the call.",
       }),
-      ...(this.#readsOnly(record.agentId) && { readsOnly: true }),
+      ...((live?.readsOnly ?? this.#readsOnly(record.agentId)) && { readsOnly: true }),
       ...(record.agentType === "plugin" && {
         // In words, because a worker's own text can call a draft "awaiting approval".
         approvalCard: live?.awaitingApproval.size
@@ -1581,6 +1632,37 @@ export class BrainSubagentCoordinator {
   /** What a tool result draws on that repeats what these workers found. */
   #labels(records: readonly Pick<BrainSubagentRecord, "agentId">[]): Sources {
     return joinSources(records.map(({ agentId }) => this.#options.store.sourcesOf(agentId)));
+  }
+
+  /**
+   * What a tool call of a request returns on these workers, and on the others of the request that did
+   * not do what they were to do, if the Brain has not heard of it yet: it would answer as if they had.
+   * What else came of the others is told to the owner as news.
+   */
+  #returned(
+    data: object,
+    agentIds: readonly string[],
+    taskId: string | undefined,
+    summary: (record: BrainSubagentRecord) => object,
+  ) {
+    const { store } = this.#options;
+    const [record] = agentIds.flatMap((id) => store.get(id) ?? []);
+    const workers =
+      record && taskId
+        ? this.results.forJob(record.voiceSessionId, record.threadGeneration, taskId)
+        : [];
+    const others = workers.flatMap(({ agentId, running }) => {
+      const other = running || agentIds.includes(agentId) ? undefined : store.get(agentId);
+      if (!other || this.#withheld(other)) return [];
+      const result = this.results.get(other);
+      return result?.undone !== undefined && !this.results.toldAt(result) ? [other] : [];
+    });
+    return {
+      kind: "untrusted" as const,
+      source: "portable-mcp",
+      sourceLabels: this.#labels([...agentIds.map((agentId) => ({ agentId })), ...others]),
+      data: { ...data, ...(others.length > 0 && { alsoEnded: others.map(summary) }) },
+    };
   }
 
   /** A tool call of this request returns only once these workers are done, or it is cut short. */
@@ -1610,6 +1692,12 @@ export class BrainSubagentCoordinator {
     return Boolean(this.#live.get(agentId)?.awaitingApproval.size);
   }
 
+  /** The same, or whether its card first has to come up, behind another one. */
+  hasOpenCard(agentId: string): boolean {
+    const live = this.#live.get(agentId);
+    return live !== undefined && callsOnCards(live).length > 0;
+  }
+
   /** What a worker is at now, and the request that gave it that, if known. */
   jobOf(
     agentId: string,
@@ -1620,14 +1708,6 @@ export class BrainSubagentCoordinator {
     return live?.activeRun && live.jobId !== undefined
       ? { id: live.jobId, taskId: live.taskId, isStopping: this.#stoppedRuns.has(live.activeRun) }
       : undefined;
-  }
-
-  /** The worker that is at this now, by the ID that `jobOf` gives. */
-  workerAt(jobId: string): { agentId: string; sessionId: string } | undefined {
-    if (this.results.pendingLookups(jobId).length)
-      return { agentId: jobId, sessionId: this.#options.store.get(jobId)!.voiceSessionId };
-    const live = [...this.#live.values()].find((entry) => entry.jobId === jobId);
-    return live?.activeRun && { agentId: live.agentId, sessionId: live.voiceSessionId };
   }
 
   /** Resolves once no worker is at work for this request any more. */
@@ -2250,7 +2330,7 @@ export class BrainSubagentCoordinator {
       {
         name: SEND_INPUT_TOOL_NAME,
         description:
-          "Send a follow-up instruction or steering message to an existing live subagent by agentId, preserving its loaded skills, discovered tool schemas, and prior context. The card that asks the owner to approve a message shows it as it was when the worker went to send it. Interrupting the worker takes that card away, and a changed message gets a new one only when the worker goes to send it again." +
+          "Send a follow-up instruction or steering message to an existing live subagent by agentId, preserving its loaded skills, discovered tool schemas, and prior context. One that was started to look something up can also save, send or change what the new job asks for. The card that asks the owner to approve a message shows it as it was when the worker went to send it. Interrupting the worker takes that card away, and a changed message gets a new one only when the worker goes to send it again." +
           sending,
         inputSchema: takesAsked ? sendAskedInputArgsSchema : sendInputArgsSchema,
         validateRawArguments: true as const,
@@ -2516,8 +2596,8 @@ export class BrainSubagentCoordinator {
             const joined = await this.#alsoCheck(
               running,
               input,
-              call,
-              sessionContext,
+              (record) => this.#summary(record, sessionContext, call.toolCallId),
+              call.signal,
               params.taskId,
             );
             if (!joined) return spawn();
@@ -2549,12 +2629,10 @@ export class BrainSubagentCoordinator {
             sessionId,
             threadGeneration,
             input,
-            call.toolCallId,
+            call,
             authorize,
-            call.signal,
             sessionContext,
             params.taskId,
-            call.ownerAdded,
           );
         }
 
@@ -2623,12 +2701,12 @@ export class BrainSubagentCoordinator {
   async #alsoCheck(
     live: LiveSubagent,
     { message, [LOOK_FIELD]: purchase }: { message: string; [LOOK_FIELD]?: string | undefined },
-    call: { toolCallId: string; signal?: AbortSignal | undefined },
-    sessionContext: SessionChannelContext,
+    summary: (record: BrainSubagentRecord) => object,
+    signal: AbortSignal | undefined,
     taskId: string | undefined,
   ) {
     const { agentId, voiceSessionId } = live;
-    const came = await live.look?.also.pass(message, call.signal);
+    const came = await live.look?.also.pass(message, signal);
     if (came === "withdrawn")
       return { kind: "denied" as const, reason: "The instruction was withdrawn." };
     const record = this.#options.store.get(agentId);
@@ -2643,7 +2721,7 @@ export class BrainSubagentCoordinator {
       source: "portable-mcp",
       sourceLabels: this.#labels([record]),
       data: {
-        ...this.#summary(record, sessionContext, call.toolCallId),
+        ...summary(record),
         note: "A request has one look at a time. This one ran already, so it was told to check this too.",
       },
     };
@@ -2703,6 +2781,8 @@ export class BrainSubagentCoordinator {
     taskId: string | undefined,
     ownerAdded?: () => boolean,
   ) {
+    const summary = (record: BrainSubagentRecord) =>
+      this.#summary(record, sessionContext, callId, parentSignal?.aborted);
     if (this.#full(sessionId)) {
       return {
         kind: "denied" as const,
@@ -2764,7 +2844,7 @@ export class BrainSubagentCoordinator {
     }
     const authorizeCalls = look ?? authorizePluginCall;
     // A look has its own bounds. It reads a page again with a tool that is not marked as reading.
-    const readsOnly = input.reads_only && !look;
+    const readsOnly = input.reads_only === true && !look;
     let undoLook = look?.begin();
 
     // Reserve slot synchronously before any async work to bound parallel spawn_agent calls.
@@ -2837,8 +2917,12 @@ export class BrainSubagentCoordinator {
 
       let handed: HandedFile[] = [];
       if (input.files?.length) {
-        const result = await handFiles(input.files, this.#closedPlaces, parentSignal, async (id) =>
-          this.#options.readUpload?.(sessionId, id),
+        const result = await handFiles(
+          input.files,
+          this.#closedPlaces,
+          parentSignal,
+          async (id) => this.#options.readUpload?.(sessionId, id),
+          this.#options.readPhoneFile,
         );
         if ("files" in result) handed = await withPhotoCopies(result.files);
         if (isSpawnInvalidated() || !this.#filesResults(sessionId))
@@ -2896,7 +2980,7 @@ export class BrainSubagentCoordinator {
           noteStop: () => this.#noteStop(liveRef),
           files: handed,
           look,
-          readsOnly,
+          readsOnly: () => liveRef?.readsOnly ?? readsOnly,
         });
         if (isSpawnInvalidated()) {
           await pluginRuntime.close().catch(() => undefined);
@@ -2906,7 +2990,7 @@ export class BrainSubagentCoordinator {
         }
         systemPrompt = pluginRuntime.systemPrompt;
       }
-      if (this.#hasSession(agentId, look)) systemPrompt += `\n\n${NODE_REPL_GUIDANCE}`;
+      if (this.#hasSession({ readsOnly, look })) systemPrompt += `\n\n${NODE_REPL_GUIDANCE}`;
       if (files) systemPrompt += this.#ownerRules(agentType);
       if (handed.length) systemPrompt += `\n\n${handedFilesRule(handed)}`;
 
@@ -2936,6 +3020,7 @@ export class BrainSubagentCoordinator {
         operator,
         pluginRuntime,
         currentAuthorize: authorizeCalls,
+        readsOnly,
         look,
         checking: 0,
         awaitingApproval: new Set(),
@@ -2982,15 +3067,7 @@ export class BrainSubagentCoordinator {
         const record = this.#options.store.get(agentId);
         if (!record)
           return { kind: "denied" as const, reason: "Subagent record is no longer present." };
-        return {
-          kind: "untrusted" as const,
-          source: "portable-mcp",
-          sourceLabels: this.#labels([record]),
-          data: {
-            ...this.#summary(record, sessionContext, callId, parentSignal?.aborted),
-            ...madeCopies,
-          },
-        };
+        return this.#returned({ ...summary(record), ...madeCopies }, [agentId], taskId, summary);
       }
 
       this.#waitsFor(taskId, [agentId]);
@@ -3000,15 +3077,7 @@ export class BrainSubagentCoordinator {
       const record = this.#options.store.get(agentId);
       if (!record)
         return { kind: "denied" as const, reason: "Subagent record is no longer present." };
-      return {
-        kind: "untrusted" as const,
-        source: "portable-mcp",
-        sourceLabels: this.#labels([record]),
-        data: {
-          ...this.#summary(record, sessionContext, callId, parentSignal?.aborted),
-          ...madeCopies,
-        },
-      };
+      return this.#returned({ ...summary(record), ...madeCopies }, [agentId], taskId, summary);
     } catch (error) {
       await pluginRuntime?.close().catch(() => undefined);
       if (operator) await this.#options.brain.discard(operator).catch(() => undefined);
@@ -3041,13 +3110,15 @@ export class BrainSubagentCoordinator {
     sessionId: string,
     threadGeneration: number,
     input: z.infer<typeof sendInputArgsSchema>,
-    callId: string,
+    { toolCallId: callId, signal: parentSignal, ownerAdded, passesOn }: ToolCall,
     authorizePluginCall: PortableMcpCallAuthorization | undefined,
-    parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
     taskId: string | undefined,
-    ownerAdded?: () => boolean,
   ) {
+    // The tool that passes on what the owner said about a request keeps what this returns.
+    const isUnheard = () => passesOn !== undefined || parentSignal?.aborted;
+    const summary = (record: BrainSubagentRecord) =>
+      this.#summary(record, sessionContext, callId, isUnheard());
     const known = this.#options.store.get(input.target);
     if (known?.voiceSessionId === sessionId && this.results.pendingLookups(input.target).length > 0)
       return {
@@ -3088,17 +3159,22 @@ export class BrainSubagentCoordinator {
       };
     }
     if (live.look) {
-      const call = { toolCallId: callId, signal: parentSignal };
-      const joined = await this.#alsoCheck(live, input, call, sessionContext, taskId);
+      const joined = await this.#alsoCheck(live, input, summary, parentSignal, taskId);
       return joined ?? { kind: "denied" as const, reason: lookIsOver(live.agentId).denied };
     }
 
-    if (input[HAND_OVER_FIELD] && this.#readsOnly(live.agentId)) {
-      return {
-        kind: "denied" as const,
-        reason: "Not delivered. A worker that only reads makes no click. Start another one for it.",
-      };
-    }
+    // Its first job could start before the owner's last words were read, which is why it only read.
+    // An instruction waits until they are, so what it asks for can be done like by any other worker.
+    // Whoever else is on the line gets no more from a worker than it began with, and calling
+    // something off asks for no more.
+    const onlyReads = () =>
+      live.readsOnly && (passesOn === "stop" || this.#options.isOwnerIn?.(sessionId) !== true);
+    const noClick = {
+      kind: "denied" as const,
+      reason: "Not delivered. A worker that only reads makes no click. Start another one for it.",
+    };
+    const approvalId = input[HAND_OVER_FIELD];
+    if (approvalId && onlyReads()) return noClick;
 
     const last = this.results.tiers(live.agentId).at(-1);
     const refused =
@@ -3169,9 +3245,13 @@ export class BrainSubagentCoordinator {
       }
 
       live.currentAuthorize = authorizePluginCall;
-      const approvalId = input[HAND_OVER_FIELD];
+      // Somebody else can have come into the session meanwhile.
+      const staysReadOnly = onlyReads();
+      if (approvalId && staysReadOnly) return { ...noClick, reason: noClick.reason + gone() };
       const kept = approvalId && handClick(live, approvalId);
       if (kept) return { kind: "denied" as const, reason: `Not delivered. ${kept}${gone()}` };
+      const mayDoMore = live.readsOnly && !staysReadOnly;
+      if (mayDoMore) live.readsOnly = false;
       const project = this.results.project(live.agentId);
       const draftStatus = open?.drafts();
       runPromise = this.#startTurn(
@@ -3179,7 +3259,11 @@ export class BrainSubagentCoordinator {
         withClick(input) +
           (draftStatus
             ? `\n\nEarlier card withdrawn before the owner answered.${draftStatus}`
-            : ""),
+            : "") +
+          leftInApps(live) +
+          (mayDoMore ? `\n\n${MAY_DO_MORE}` : "") +
+          // Its prompt was written while it had no such session.
+          (mayDoMore && this.#hasSession(live) ? `\n\n${NODE_REPL_GUIDANCE}` : ""),
         {
           ...(project &&
             input.source_revision && { source: { project, revision: input.source_revision } }),
@@ -3189,6 +3273,7 @@ export class BrainSubagentCoordinator {
         },
         {
           interrupt: input.interrupt === true,
+          ...(mayDoMore && { readsOnly: false as const }),
           messagePreview: sanitizeText(input.message.slice(0, 240)),
         },
       );
@@ -3200,15 +3285,12 @@ export class BrainSubagentCoordinator {
       const record = this.#options.store.get(live.agentId);
       if (!record)
         return { kind: "denied" as const, reason: "Subagent record is no longer present." };
-      return {
-        kind: "untrusted" as const,
-        source: "portable-mcp",
-        sourceLabels: this.#labels([record]),
-        data: {
-          ...this.#summary(record, sessionContext, callId, parentSignal?.aborted),
-          ...withdrawn(),
-        },
-      };
+      return this.#returned(
+        { ...summary(record), ...withdrawn() },
+        [record.agentId],
+        taskId,
+        summary,
+      );
     }
 
     this.#waitsFor(taskId, [live.agentId]);
@@ -3218,15 +3300,12 @@ export class BrainSubagentCoordinator {
     const record = this.#options.store.get(live.agentId);
     if (!record)
       return { kind: "denied" as const, reason: "Subagent record is no longer present." };
-    return {
-      kind: "untrusted" as const,
-      source: "portable-mcp",
-      sourceLabels: this.#labels([record]),
-      data: {
-        ...this.#summary(record, sessionContext, callId, parentSignal?.aborted),
-        ...withdrawn(),
-      },
-    };
+    return this.#returned(
+      { ...summary(record), ...withdrawn() },
+      [record.agentId],
+      taskId,
+      summary,
+    );
   }
 
   /**
@@ -3376,7 +3455,7 @@ export class BrainSubagentCoordinator {
           noteStop: () => this.#noteStop(liveRef),
           initialLoadedSkills: record.loadedSkills,
           initialScratchpad: this.#options.store.getScratchpad(agentId),
-          readsOnly,
+          readsOnly: () => liveRef?.readsOnly ?? readsOnly,
         });
         if (invalidated()) {
           await discard();
@@ -3385,7 +3464,7 @@ export class BrainSubagentCoordinator {
         systemPrompt = pluginRuntime.systemPrompt;
       }
       const files = this.#filesResults(sessionId) && !phoneCallOnlyPlugins.size;
-      if (this.#hasSession(agentId, false)) systemPrompt += `\n\n${NODE_REPL_GUIDANCE}`;
+      if (this.#hasSession({ readsOnly })) systemPrompt += `\n\n${NODE_REPL_GUIDANCE}`;
       if (files) systemPrompt += this.#ownerRules(record.agentType);
 
       // Pi restores the subagent's whole transcript from brain_subagent_entries.
@@ -3413,6 +3492,7 @@ export class BrainSubagentCoordinator {
         operator,
         pluginRuntime,
         currentAuthorize: authorizePluginCall,
+        readsOnly,
         checking: 0,
         awaitingApproval: new Set(),
         awaitingTurn: new Set(),
@@ -3455,6 +3535,8 @@ export class BrainSubagentCoordinator {
     taskId: string | undefined,
     ownerAdded?: () => boolean,
   ) {
+    const summary = (record: BrainSubagentRecord) =>
+      this.#summary(record, sessionContext, callId, parentSignal?.aborted);
     const targets = [...new Set(input.targets)];
     const validIds: string[] = [];
     for (const id of targets) {
@@ -3518,16 +3600,7 @@ export class BrainSubagentCoordinator {
     const records = validIds
       .map((id) => this.#options.store.get(id))
       .filter((rec): rec is BrainSubagentRecord => rec !== undefined);
-    return {
-      kind: "untrusted" as const,
-      source: "portable-mcp",
-      sourceLabels: this.#labels(records),
-      data: {
-        agents: records.map((record) =>
-          this.#summary(record, sessionContext, callId, parentSignal?.aborted),
-        ),
-      },
-    };
+    return this.#returned({ agents: records.map(summary) }, validIds, taskId, summary);
   }
 
   /** Ends the turn's row. A result the worker filed stands, even when the turn then broke off. */
@@ -3550,7 +3623,7 @@ export class BrainSubagentCoordinator {
     live: LiveSubagent,
     request: string,
     details: Parameters<WorkerResultStore["begin"]>[1] = {},
-    input?: { interrupt: boolean; messagePreview: string },
+    input?: { interrupt: boolean; messagePreview: string; readsOnly?: false },
     lookup?: LookupRun,
   ): Promise<void> {
     const { source } = details;
@@ -3558,10 +3631,11 @@ export class BrainSubagentCoordinator {
     const abort = new AbortController();
     live.activeAbort = abort;
     live.isDeliverable = true;
+    const job = live.readsOnly ? `${request}\n\n${JOB_ONLY_READS}` : request;
     const message =
       live.files && source
-        ? `Project: ${source.project}\nRevision: ${source.revision ?? "not stated"}\n\n${request}`
-        : request;
+        ? `Project: ${source.project}\nRevision: ${source.revision ?? "not stated"}\n\n${job}`
+        : job;
     let deferred = false;
     const runId =
       lookup?.seq ??

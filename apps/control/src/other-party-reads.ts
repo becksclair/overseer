@@ -1,5 +1,6 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { joinSources, type Sources } from "@overseer/protocol";
+import { LIST_CONNECTED_READS } from "./connected-reads.ts";
 import { combineOperatorToolBindings } from "./external-phone-policy.ts";
 import { applyAsyncScrubber, type AsyncPersonalDataScrubber } from "./personal-data-scrubber.ts";
 import { holdsPrivate, mayOpenUngiven, OWNERS_READING, sourcesRead } from "./private-reads.ts";
@@ -9,6 +10,7 @@ import { pluginSources } from "./source-labels.ts";
 const HER_ADDRESS =
   "Nothing was opened. You have read something private of the owner's on this call, and you put this address together yourself, so it could carry that away. Use an address as it was given, by a search, an opened page or what you read. If you have none, search for the page.";
 const SECRETS = "Passwords and other secrets are not read on a call with somebody else.";
+const SCREEN = "The owner's computer is not looked at or used on a call with somebody else.";
 
 type Fields = Record<string, unknown>;
 const fieldsOf = (value: unknown): Fields =>
@@ -19,6 +21,21 @@ const outsideResult = (result: unknown) => {
   return kind === "untrusted" && typeof source === "string"
     ? { ...fields, source, data }
     : undefined;
+};
+
+/** Why an app is closed on such a call, by the owner's decision, if it is. */
+const whyClosed = (name: unknown) => {
+  if (name === "sky-cua") return SCREEN;
+  return typeof name === "string" && pluginSources(name) === "kept-out" ? SECRETS : undefined;
+};
+/** The connected apps without those that are closed on such a call, so that she does not ask them. */
+const openApps = (data: unknown) => {
+  const { servers } = fieldsOf(data);
+  if (!Array.isArray(servers)) return data;
+  return {
+    ...fieldsOf(data),
+    servers: servers.filter((app) => !whyClosed(fieldsOf(app).plugin)),
+  };
 };
 
 /** What the thread of each call has read so far. Its later requests still have it in front of them. */
@@ -97,9 +114,8 @@ export function readsOnCall(options: {
   return {
     tools: reads.tools,
     async invoke(name, args, call) {
-      const { plugin } = fieldsOf(args);
-      if (typeof plugin === "string" && pluginSources(plugin) === "kept-out")
-        return { kind: "denied", reason: SECRETS };
+      const closed = whyClosed(fieldsOf(args).plugin);
+      if (closed) return { kind: "denied", reason: closed };
       let result: unknown;
       try {
         result = await reads.invoke(name, args, call);
@@ -114,7 +130,16 @@ export function readsOnCall(options: {
       if (!outside) return withoutPhrase(result);
       if (sourcesRead(outside) === "kept-out") return { kind: "denied", reason: SECRETS };
       if (isWeb(name)) return result;
-      return { ...outside, data: await withoutPhrase(outside.data) };
+      const data = name === LIST_CONNECTED_READS ? openApps(outside.data) : outside.data;
+      const { images, ...words } = fieldsOf(data);
+      if (outside.source !== "phone_files" || images === undefined)
+        return { ...outside, data: await withoutPhrase(data) };
+      // A photo is bytes, in which there is no phrase to find, and scrubbing could break them.
+      const scrubbed = await withoutPhrase(words);
+      return {
+        ...outside,
+        data: typeof scrubbed === "string" ? scrubbed : { ...fieldsOf(scrubbed), images },
+      };
     },
   };
 }

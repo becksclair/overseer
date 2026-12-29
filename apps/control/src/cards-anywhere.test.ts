@@ -26,6 +26,7 @@ import {
   type Call,
   type Card,
   codingLane,
+  openRequestsIn,
   send,
   startTypedWork,
   type Step,
@@ -956,6 +957,7 @@ describe("a request that ended after its worker had sent a file", () => {
         expect(told).not.toContain(" approved ");
         expect(told).toContain("A worker of it is still at work");
         expect(told).toContain("has waited for the owner");
+        expect(openRequestsIn(told)).toMatchObject([{ state: "waits_for_approval" }]);
       }
       desk.approve(card);
       await until(() => work.received.length > 0);
@@ -963,11 +965,24 @@ describe("a request that ended after its worker had sent a file", () => {
       expect(then).toContain("The call is under way.");
       expect(then).toContain("A worker of it is still at work");
       expect(then).not.toContain("has waited for the owner");
-      expect(await tell(table, "And now?")).not.toContain("Send this file");
+      const now = await tell(table, "And now?");
+      // It is still open, so that she can stop it, which says nothing of what became of it.
+      expect(openRequestsIn(now)).toEqual([
+        {
+          request_id: expect.any(String),
+          request: "Send this file",
+          on_device: "desktop",
+          state: "running",
+          done_by: "a helper",
+          takes_changes: false,
+        } as never,
+      ]);
+      expect(now.match(/Send this file/gu)).toHaveLength(1);
+      expect(now).not.toMatch(/ approved |under way|still at work|had finished it/u);
       answer();
       await ended();
       expect((await tell(table, "Now?")).match(SENT)).toHaveLength(1);
-      expect(await tell(table, "Thanks")).not.toContain("attach");
+      expect(await tell(table, "Thanks")).not.toMatch(/attach|Send this file/u);
     },
   );
 

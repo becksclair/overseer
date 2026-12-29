@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "marta-public",
-  "revision": 15,
+  "revision": 16,
   "displayName": "Marta (Public)",
   "description": "Asistente telefónica externa de Bex en español peninsular: cálida, ágil, resolutiva y discreta.",
   "language": "es-ES",

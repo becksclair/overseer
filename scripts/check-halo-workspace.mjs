@@ -22,6 +22,7 @@ import {
 } from "./halo-desktop-conversation.mjs";
 import { createFakeConversation } from "../packages/ui/src/chat/conversation-fixture.ts";
 import { installCalls, proveAnalysisStart } from "./halo-analysis-start.mjs";
+import { proveMedia } from "./halo-media.mjs";
 import { proveNothingIsLost } from "./halo-nothing-is-lost.mjs";
 import {
   proveCallCards,
@@ -46,6 +47,7 @@ import {
   proveCardsInView,
   proveRefusedAnswer,
 } from "./halo-owner-cards.mjs";
+import { proveMessageMenu } from "./halo-message-menu.mjs";
 import { proveObjectives } from "./halo-objectives.mjs";
 import { HANGS_MS, resizeTo } from "./halo-page.mjs";
 
@@ -119,7 +121,7 @@ const responses = {
   getOwnWriting: { revision: 1, enabled: true },
   getPhoneLineSettings: { revision: 1, hasOwnerPassphrase: false, ownerPhoneNumbers: [] },
   objectives: { enabled: false, objectives: [] },
-  setObjectivesOpen: {},
+  takeBack: {},
   getReminders: { items: [], paused: [] },
   callLocation: { enabled: false, permission: "off" },
   callCalendar: { enabled: false, permission: "off" },
@@ -139,7 +141,7 @@ function installBridge(data) {
     nativePromise: async (plugin, method, options) => {
       if (plugin === "SystemBars" && method === "setStyle") window.lastBarStyle = options.style;
       if (method === "objectives" && window.qaObjectives) return window.qaObjectives(options);
-      if (method === "setObjectivesOpen") window.objectivesOpen = options.open;
+      if (method === "takeBack") window.takesBack = options.open;
       if (method === "previewVoice") {
         await window.recordPreview(options);
         return { ...data.previewVoice, ...options };
@@ -296,10 +298,30 @@ try {
     });
     await place.close();
   };
+  // WebKit is only the iPad, which reads nothing aloud, and has no way to hold a finger here.
+  const proveMenus = () => [
+    proveOnDesktop(proveMessageMenu, "desktop", { width: 1194, height: 834 }),
+    provePlace(proveMessageMenu, "phone", { width: 393, height: 852 }, installAndroid),
+    provePlace((page, check) => proveMessageMenu(page, { ...check, reads: false }), "ipad", {
+      width: 834,
+      height: 1112,
+    }),
+  ];
   await Promise.all([
+    ...(engine === chromium ? proveMenus() : []),
     proveOnDesktop(proveObjectives, "desktop", { width: 1280, height: 800 }),
     provePlace(proveObjectives, "ipad", { width: 834, height: 1112 }),
     provePlace(proveObjectives, "phone", { width: 360, height: 780 }, installAndroid),
+    proveOnDesktop(proveMedia("Copy image", "Saved to Downloads"), "desktop", {
+      width: 1194,
+      height: 834,
+    }),
+    provePlace(
+      proveMedia("Share", "Saved to the gallery"),
+      "phone",
+      { width: 393, height: 852 },
+      installAndroid,
+    ),
     proveOnDesktop(proveLegs, "desktop", { width: 1194, height: 834 }),
     proveOnDesktop(proveLegs, "desktop-narrow", { width: 420, height: 640 }),
     proveOnDesktop(proveUnsent, "desktop", { width: 1194, height: 834 }),

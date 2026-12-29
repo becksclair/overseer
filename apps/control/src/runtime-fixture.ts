@@ -496,6 +496,7 @@ export class FakeOpenAiRealtime {
     request?: string;
     isPending?: () => boolean;
     changedSince?: (() => string | undefined) | undefined;
+    onGiven?: (atMs?: number) => void;
     outcomeKnownAt?: number | undefined;
   }> = [];
   /** What the device of the call gives her itself. */

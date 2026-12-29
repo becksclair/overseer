@@ -16,9 +16,21 @@ export const isOpenRequest = (state: RequestState) =>
   state === "asked" || state === "working" || state === "waiting";
 
 type TaskWork = { kind: "task"; id: string; sessionId: string };
-type OtherKind = "helper" | "coding" | "reminder" | "objective" | "errand" | "card";
+/** "watch": a thread that is watched for the owner. "watch_rule": the same for messages and pages. */
+export type WatchKind = "watch" | "watch_rule";
+type OtherKind = "helper" | "coding" | "reminder" | "objective" | "errand" | "card" | WatchKind;
 /** Work by its own ID. That of a task only holds within its session. */
 export type Work = TaskWork | { kind: OtherKind; id: string };
+
+export const workOfTask = ({ sessionId, taskId }: { sessionId: string; taskId: string }): Work => ({
+  kind: "task",
+  id: taskId,
+  sessionId,
+});
+export const isSameWork = (one: Work, other: Work) =>
+  one.kind === other.kind &&
+  one.id === other.id &&
+  (one.kind !== "task" || other.kind !== "task" || one.sessionId === other.sessionId);
 
 /** What the record of some work says. It says nothing of the state if that is not for it to say. */
 export type WorkRecord = {
@@ -28,6 +40,8 @@ export type WorkRecord = {
   state?: RequestState | undefined;
   /** When it was over. Missing if nobody wrote that down, which says nothing of when it was. */
   endedAt?: string | null | undefined;
+  /** It says itself that it did not do what it was for. */
+  isUndone?: true;
 };
 /** The request that work is read for. The same helper or coding job can be on several. */
 export type ReadFor = { tasks: readonly string[]; entry?: string };
@@ -89,6 +103,15 @@ type HelperRow = {
   isAsking: number;
 };
 
+/**
+ * What a run was to do and did not. `WorkerResultStore` adds the column on its first use, and the list
+ * can be read before that.
+ */
+export const UNDONE_OF_RUN = (database: Database) =>
+  database.query("SELECT 1 FROM pragma_table_info('brain_worker_runs') WHERE name = 'undone'").get()
+    ? "undone"
+    : "NULL";
+
 /** One helper can work for several requests, one after the other. This is how it stands for `tasks`. */
 function readHelper(database: Database, id: string, { tasks }: ReadFor): WorkRecord | undefined {
   const row = database
@@ -114,10 +137,17 @@ function readHelper(database: Database, id: string, { tasks }: ReadFor): WorkRec
   const run = tableExists(database, "brain_worker_runs")
     ? database
         .query<
-          { state: RunState; startedAt: string; finishedAt: string | null; isLast: number },
+          {
+            state: RunState;
+            isUndone: number;
+            startedAt: string;
+            finishedAt: string | null;
+            isLast: number;
+          },
           [string, string]
         >(`
-          SELECT state, started_at AS startedAt, finished_at AS finishedAt,
+          SELECT state, ${UNDONE_OF_RUN(database)} IS NOT NULL AS isUndone,
+            started_at AS startedAt, finished_at AS finishedAt,
             NOT EXISTS (SELECT 1 FROM brain_worker_runs later
               WHERE later.agent_id = run.agent_id AND later.seq > run.seq) AS isLast
           FROM brain_worker_runs run
@@ -137,10 +167,16 @@ function readHelper(database: Database, id: string, { tasks }: ReadFor): WorkRec
   const isFiled = run && run.state !== "running";
   // The daemon ended while it was at work, which files the turn as cancelled. Nobody had stopped it.
   const isCutOff = run?.isLast && status === "interrupted" && run.state === "cancelled";
+  const isUndone = isFiled && run.isUndone === 1;
   // One that was closed after it had finished was only put away.
   const ended =
     isFiled && !isCutOff ? run.state : status === "closed" && !run ? (lastEnd ?? status) : status;
-  return { ...began, state: HELPER_ENDS[ended] ?? "done", endedAt: run?.finishedAt ?? updatedAt };
+  return {
+    ...began,
+    state: isUndone ? "failed" : (HELPER_ENDS[ended] ?? "done"),
+    endedAt: run?.finishedAt ?? updatedAt,
+    ...(isUndone && { isUndone }),
+  };
 }
 const HELPER_ENDS: Partial<Record<string, RequestState>> = {
   failed: "failed",
@@ -338,6 +374,38 @@ function readCard(database: Database, id: string): WorkRecord | undefined {
   return row ? { sessionId: row.sessionId, at: at(row.at) } : undefined;
 }
 
+/** A thread can be watched again after a watch of it has ended. */
+export const WATCH_ID = "thread_id || '@' || added_at";
+const WATCHES: Record<WatchKind, { table: string; id: string; at: string }> = {
+  watch: { table: "t3_watches", id: WATCH_ID, at: "added_at" },
+  watch_rule: { table: "watch_rules", id: "id", at: "rule_json ->> '$.createdAt'" },
+};
+
+/** It goes on until its own record is deleted. From then on, the request has how it ended. */
+function readWatch(
+  database: Database,
+  { kind, id }: { kind: WatchKind; id: string },
+  { entry }: ReadFor,
+): WorkRecord | undefined {
+  const { table, id: key, at: since } = WATCHES[kind];
+  const watch = database
+    .query<{ at: string }, [string]>(`SELECT ${since} AS at FROM ${table} WHERE ${key} = ?`)
+    .get(id);
+  if (watch) return { at: watch.at, state: "working" };
+  if (entry === undefined) return;
+  return (
+    database
+      .query<{ at: string; state: WorkEnd["state"]; endedAt: string }, [string, string, string]>(`
+        SELECT work.created_at AS at, ended.content ->> '$.state' AS state,
+          ended.created_at AS endedAt
+        FROM request_events work JOIN request_events ended ON ended.request_id = work.request_id
+          AND ended.ref_kind = work.ref_kind AND ended.ref_id = work.ref_id AND ended.type = 'end'
+        WHERE work.request_id = ? AND work.type = 'work' AND work.ref_kind = ? AND work.ref_id = ?
+      `)
+      .get(entry, kind, id) ?? undefined
+  );
+}
+
 /** How some work stands for a request. Undefined once it is deleted. */
 export function readWork(
   database: Database,
@@ -359,6 +427,9 @@ export function readWork(
       return readErrand(database, work.id);
     case "card":
       return readCard(database, work.id);
+    case "watch":
+    case "watch_rule":
+      return readWatch(database, { kind: work.kind, id: work.id }, request);
   }
 }
 
@@ -438,6 +509,10 @@ export function startedFrom(database: Database, work: Work): Work[] {
         WHERE errand.errand_id = ?
       `);
     }
+    // Whoever starts it says for which request that is.
+    case "watch":
+    case "watch_rule":
+      return [];
   }
 }
 
@@ -475,6 +550,9 @@ const ALL_WORK: Record<Work["kind"], { table: string; id: string; where?: string
     where: "brief_json ->> '$.rehearsal' IS NULL",
   },
   card: { table: "approved_cards", id: "approval_id" },
+  watch: WATCHES.watch,
+  // One that keeps something quiet watches nothing for them.
+  watch_rule: { ...WATCHES.watch_rule, where: "rule_json ->> '$.action' <> 'silent'" },
 };
 
 /** Whether some work is a request of anybody's, by its own record. */
@@ -507,7 +585,9 @@ export function allWork(database: Database): Work[] {
   const sessions = new Set(objectives.map(({ id }) => id));
   // Those that an objective runs join its entry, and it can come from one of the others.
   const isGoals = ({ sessionId }: TaskWork) => sessions.has(sessionId);
-  const others = (["helper", "coding", "reminder", "errand", "card"] as const).flatMap(read);
+  const others = (
+    ["helper", "coding", "reminder", "errand", "card", "watch", "watch_rule"] as const
+  ).flatMap(read);
   return [
     ...tasks.filter((task) => !isGoals(task)),
     ...objectives,
@@ -527,6 +607,8 @@ export const GOING_ON = `
   -- One that was merged goes on in the other.
   UNION ALL SELECT 'objective', objective_id FROM objectives
     WHERE state IN ('active', 'waiting') OR body ->> '$.mergedInto' IS NOT NULL
+  UNION ALL SELECT 'watch', ${WATCH_ID} FROM t3_watches
+  UNION ALL SELECT 'watch_rule', id FROM watch_rules
   UNION ALL SELECT 'errand', errand_id FROM phone_errands WHERE state IN (${isOneOf(
     Object.keys(errandStates).filter((state) =>
       isOpenRequest(errandStates[state as PhoneErrandState]),

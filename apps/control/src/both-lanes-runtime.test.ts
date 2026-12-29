@@ -313,29 +313,32 @@ test("each lane has a kernel of its own, and ends only that with its turn", asyn
   expect(used.at(-1)).toBe("work ends");
 });
 
-test("taking the Mac back leaves the chat and its helper at work", async () => {
-  const { typeWorking, open, ends, states, work } = await both({
+test("the end of a call at the computer leaves the chat and its helper at work", async () => {
+  let isWatched = false;
+  const all = await both({
     ownsMac: true,
     desktop: {
       installed: () => true,
       open: () => {
         throw new Error("Nothing opens the Mac here");
       },
-      preview: { start: () => {}, stop: () => {}, latest: () => undefined },
+      preview: {
+        start: () => void (isWatched = true),
+        stop: () => void (isWatched = false),
+        latest: () => undefined,
+      },
     },
   });
+  const { ends, states, open, work } = all;
   const release = work.holdWorkers();
-  const { socket } = await typeWorking("ferns", "Ferns");
-  const isOn = () => socket.messages.findLast(({ type }) => type === "computer-use.state")?.enabled;
-  for (const enabled of [true, false]) {
-    socket.send({
-      type: "client.computer-use",
-      sessionId: MAC,
-      connectionEpoch: socket.epoch,
-      enabled,
-    });
-    await until(() => isOn() === enabled);
-  }
+  await all.typeWorking("ferns", "Ferns");
+  const { hangUp } = await calling(all);
+  const ids = { voiceSessionId: MAC, providerSessionId: `rtc_${MAC}` };
+  expect(work.runtime.engageDesktop(ids)).toBe(true);
+  expect(isWatched).toBe(true);
+
+  await hangUp();
+  await until(() => !isWatched);
   expect([open(), states(), ends()]).toEqual([{ chat: "active" }, { Ferns: "running" }, []]);
   release();
   await until(() => ends().length === 1);

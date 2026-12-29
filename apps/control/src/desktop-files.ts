@@ -78,7 +78,7 @@ export const desktopFileRefusals = {
   DestinationExists: "An entry already exists there. Nothing was replaced.",
   DuplicateAction: "This action was already attempted. Check the current listing.",
   SpeechChanged: "Speech interrupted this step. Reconsider the request before continuing.",
-  FileUnavailable: "The Mac could not complete this file request.",
+  FileUnavailable: "The computer could not complete this file request.",
   DownloadUnavailable:
     "I could not match this selection to a new export. Use Show in Finder on one file saved by Safari during this request and observe that window. Do not download again just to verify delivery.",
   FileLimit: "This request reached the limit for folder discovery.",
@@ -237,7 +237,7 @@ function localTime(nanoseconds: bigint) {
   return `${clock}${offset < 0 ? "-" : "+"}${zone}`;
 }
 
-/** One host-selected, physical Finder directory per live Computer Use run. */
+/** One host-selected, physical Finder directory per live run on the computer. */
 export function createDesktopFiles(
   root: string,
   expected?: { dev: string; ino: string; birth?: string },

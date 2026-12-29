@@ -9,7 +9,6 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { labDatabase } from "./lab-wall.ts";
 import { spendDesk } from "./lab-spend-gate.ts";
 import { type Lab, openLab, zoneAt } from "./live-awareness-lab.ts";
 
@@ -186,23 +185,6 @@ const lab = await openLab({
   },
 });
 
-/** The tools that she and her workers called since then, in order. */
-function callsSince(askedAt: number) {
-  using ledger = labDatabase(join(lab.home, "ledger.sqlite"));
-  return ledger
-    .query<{ name: string; input: string }, [string]>(`
-      SELECT part.value ->> '$.name' AS name, part.value ->> '$.arguments' AS input
-      FROM brain_transcript_entries AS entry, json_each(
-        iif(json_type(entry.payload, '$.message.content') = 'array', entry.payload, '{}'),
-        '$.message.content'
-      ) AS part
-      WHERE entry.kind = 'message' AND entry.committed_at >= ?
-        AND part.value ->> '$.type' = 'toolCall'
-      ORDER BY entry.committed_at
-    `)
-    .all(new Date(askedAt).toISOString());
-}
-
 async function play({ id, asks, truth, before }: Scene) {
   await before?.(lab);
   const chat = await lab.chat();
@@ -212,7 +194,7 @@ async function play({ id, asks, truth, before }: Scene) {
   for (const { at, text } of lab.forTheOwner().messages)
     if (at >= askedAt) console.log(`Answer: ${text}`);
   for (const { shown } of declined) console.log(`Card:   ${JSON.stringify(shown)}`);
-  for (const { name, input } of callsSince(askedAt)) console.log(`  · ${name} ${input}`);
+  for (const { name, input } of lab.callsSince(askedAt)) console.log(`  · ${name} ${input}`);
   await chat.close();
 }
 

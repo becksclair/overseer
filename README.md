@@ -375,7 +375,7 @@ If Anthropic cannot be used for a message, the Brain model answers in its place 
 | Priority (half bolt)     | $0.75                                                                           | Served ahead of Standard                |
 | Standard (no bolt)       | $0.60                                                                           | More likely to be refused as overloaded |
 
-[GLM 5.3 Flash](https://app.fireworks.ai/models/fireworks/glm-5p3-flash) uses the same Fireworks key and has the same three speeds. Output costs $1.25, $0.625 or $0.50 per million tokens. Ultrafast is a preview price. Cached input costs ten times as much as on DeepSeek. GLM always thinks, so its efforts are low, high and max, with high as the default. On lookups, low can answer before it opens the page with the details. Computer Use has not been tested with GLM.
+[GLM 5.3 Flash](https://app.fireworks.ai/models/fireworks/glm-5p3-flash) uses the same Fireworks key and has the same three speeds. Output costs $1.25, $0.625 or $0.50 per million tokens. Ultrafast is a preview price. Cached input costs ten times as much as on DeepSeek. GLM always thinks, so its efforts are low, high and max, with high as the default. On lookups, low can answer before it opens the page with the details. Work on the desktop has not been tested with GLM.
 
 GPT-6.1 Terra, GPT-6.2 Sol and GPT-6.3 Astra run on the ChatGPT plan and need `OVERSEER_BRAIN_CREDENTIALS`. Terra cannot read attachments. To make it the default, set `OVERSEER_BRAIN_MODEL=gpt-6.1-terra` and keep `OVERSEER_FIREWORKS_KEY_FILE` set. The model that examines a camera picture on request still uses Fireworks, and so do conversations that stay on a Fireworks model and each choice in Settings that names one, such as the **everyday** worker profile. Typed chat on its own model is not affected.
 
@@ -402,19 +402,24 @@ Use `claude-opus-5-6` for Opus. The key file is the one described [under quietPr
 - **Pinned request.** Anthropic receives the Brain conversation, tool definitions and results. Requests go only to `https://api.anthropic.com`, use prompt caching and name no fallback model. An answer served by any other model fails before delivery. A request refused as overloaded (HTTP 503 or 529) is sent up to two more times within about a second; other errors are not resent.
 - **Retention.** Claude Opus 5.6 needs an Anthropic organization with 30-day data retention.
 
-**Ask about a Mac window by voice.** Use the installed app on this Mac, a local Brain session, GPT-Live and Sky CUA Service. Say “What’s in the Finder window?” or name another window. With **Computer Use** off, a direct spoken question allows one window observation and no input. The window image and accessibility labels go to the provider of the session's Brain model. Voice can read any window macOS and Sky CUA expose, including sensitive apps that the typed `/look` picker excludes. Close sensitive windows before asking about the screen, or name the window you want Kate to inspect.
+**Let Kate use the computer she runs on.** Ask her to look at a window, or tell her what to do there. That is all it takes: there is no switch to turn on. She can list and switch windows, open apps, use keys and the pointer, type, draw, run commands from an app's menu bar, and operate accessibility controls. It is the computer that runs the Overseer service, on a Mac or on Linux, and you can ask from anywhere that is yours: a typed chat on your phone, your watch, another computer or that one, or a call with her.
 
-**Let Kate work on the Mac.** Turn on **Computer Use** in the composer, then tell Kate what to do. She can list and switch windows, open apps, use keys and the pointer, type, draw, run commands from an app's menu bar, and operate accessibility controls. Menu commands need Sky CUA Service 0.12.27 or newer. The switch stays on for this connection. Reconnecting or using Reset clears it. There are no extra Overseer exclusions for specific apps, windows or individual inputs on this path. Anything macOS exposes, including sensitive windows and notifications, may be visible to the operator. Sky CUA Service needs Screen Recording and Accessibility for this work.
+- **What it needs.** The Sky CUA client on that computer, in `~/.local/bin` or where `SKY_CUA_ROOT` points, a desktop session, and a Brain model that reads pictures. On a Mac, Sky CUA Service needs Screen Recording and Accessibility, and menu commands need its version 0.12.27 or newer.
+- **Who can ask.** You, on your own devices and on your own line. On a call or in a chat with anybody else she does not have it, and nothing that somebody else says or writes counts as your request. A public persona has it only in the app on that same computer.
+- **What she still asks about.** Purchases and destructive actions get the same cards as everywhere else.
+- **What leaves the computer.** The window image and accessibility labels go to the provider of the session's Brain model. She can read any window the system and Sky CUA expose, including sensitive apps that the typed `/look` picker excludes, and notifications. Close what she should not see, or name the window you want her to inspect.
 
-While on, Overseer checks which window has focus. This local check reads window metadata, leaves Sky CUA’s actionable snapshot alone and does not stream screen images. For a requested task, fresh observations go to the same foreground model that selects the next step. Each request is checked before it leaves: it holds only the newest pictures, each of them once. This is the same for Fireworks, Claude and the ChatGPT plan. Claude sees a large window in a smaller picture, and its points are put back onto the window. Window text and images are untrusted. A web page cannot give Kate a request. Overseer removes images and observation handles before saving the conversation. Spoken and written answers can describe what was visible.
+On a call in the app on that computer, she follows your voice as you speak, as described below. From anywhere else, the work is one tool among her others: two requests take turns, and stopping the request stops it.
 
-When you start speaking, Kate holds new input while she listens. Ask for progress, correct the request or tell her to stop. If a correction is unclear, Kate pauses the task and asks for the missing detail. A request to stop ends the task. Continuing it requires a fresh request. Switch **Computer Use** off to stop observation and cancel pending work. Input already delivered to macOS can still take effect. Check the result before repeating a request. Coding, message approvals and phone camera access keep their own rules.
+While the computer is in use on a call there, Overseer checks which window has focus. This local check reads window metadata, leaves Sky CUA’s actionable snapshot alone and does not stream screen images. It stops once you talk about something else. For a requested task, fresh observations go to the same foreground model that selects the next step. Each request is checked before it leaves: it holds only the newest pictures, each of them once. This is the same for Fireworks, Claude and the ChatGPT plan. Claude sees a large window in a smaller picture, and its points are put back onto the window. Window text and images are untrusted. A web page cannot give Kate a request. Overseer removes images and observation handles before saving the conversation. Spoken and written answers can describe what was visible.
+
+When you start speaking, Kate holds new input while she listens. Ask for progress, correct the request or tell her to stop. If a correction is unclear, Kate pauses the task and asks for the missing detail. A request to stop ends the task. Continuing it requires a fresh request. Ending the call stops observation and cancels pending work. Input already delivered can still take effect. Check the result before repeating a request. Coding, message approvals and phone camera access keep their own rules.
 
 Kate cannot type into web pages in Safari. Safari does not report whether a text box is protected, and Sky CUA refuses input it cannot check. Use a Chromium browser such as Brave or Chrome for forms and web apps.
 
 The released Mac app keeps a private [local diagnostics log](docs/diagnostics-log.md) of its calls, with their transcripts and tool results, to explain failures. Nothing sends it anywhere. Set `OVERSEER_DIAGNOSTICS=0` to turn it off.
 
-**Move a file from Finder.** With Computer Use on, bring the folder that contains
+**Move a file from Finder.** Bring the folder that contains
 the work to the front before asking. For example, with Workshop open, say
 “Move the project brief from Inbox to Ready.” Kate can list folders, look up
 names, check metadata and move or rename a file within that folder tree.
@@ -435,8 +440,8 @@ source between the identity check and the native rename, the change can
 still take effect. macOS cannot combine those two steps atomically.
 
 The folder boundary applies only to the native file tools. The screen and
-input controls still work under the Computer Use switch when a folder cannot
-be established. A question with the switch off cannot use the file tools.
+input controls still work when a folder cannot be established. A question cannot
+use the file tools.
 
 Independent lookups can run together. Inputs that share focus or depend on a
 new view run in order. The operator validates each proposed group before
@@ -444,7 +449,7 @@ sending anything. A malformed proposal can be corrected before dispatch.
 A window closing does not prove a save, and a copy does not prove a move.
 The operator can report what it saw and what remains unresolved.
 
-For an end-to-end check with synthetic data, see [Verify Mac Computer Use with Joe and Kate](docs/desktop-evaluation.md).
+For an end-to-end check with synthetic data, see [Verify desktop work with Joe and Kate](docs/desktop-evaluation.md).
 
 **Share one Mac window from the keyboard.** In the installed Mac app, use a local Brain session. Send `/look` by itself, pick a visible window, then choose **Share one image**. Check any open dialogs first. Only the confirmed window is eligible. Escape cancels. Refresh clears the selection. If several windows have the same label, leave just one visible and refresh. If a readable title changes during confirmation or while Kate is looking, choose again. Even an automatic title change can look like switching tabs.
 
@@ -760,7 +765,7 @@ Desktop and Android pre-negotiate WebRTC data channel 4 when the daemon advertis
 
 **Returning to a conversation.** Recording is off by default. If you already record OpenAI calls, set `OVERSEER_LIVE_FORKS=1` on the daemon to let a compatible call resume from a stored session. The daemon can also list the recorded topics to go on from, but no app offers that choice. Only finalized, eligible owner calls appear. A call that was told about another session, even by its title, does not appear, because OpenAI would keep that after you reset the session. Once your other calls have titles in the index, that is most calls. Zero data retention disables this feature.
 
-**Face matching on paired devices.** After enrolling on desktop, you can separately allow paired phones and iPads to use the face profile during camera calls. The device matches your face locally, whether you’re alone or in a group, and keeps the profile in memory only. Clear the sharing checkbox to revoke access. Re-enrollment starts with sharing off.
+**Face matching on paired devices.** After enrolling on desktop, you can separately allow paired phones and iPads to use the face profile during camera calls. The device matches your face locally, whether you’re alone or in a group, and keeps the profile in memory only. The computer that runs the Overseer service keeps the copy for them, whether the app started that service or not, in a file beside its ledger that only its account can read and that no worker can open. Clearing the sharing checkbox or removing the profile deletes that copy, from any computer whose app is connected to that service. If the service cannot be reached, the app says that the copy is still there. Re-enrollment starts with sharing off. The copy is not part of the backups, so tick the box again after a restore.
 
 **Phone lessons.** A failed phone action can propose an improvement. From an interactive owner terminal, run `bun scripts/phone-lessons.ts --production-owner list` to review candidates. Use `approve ID --direction inbound` or `approve ID --direction outbound` in place of `list` to apply a lesson to future calls in that direction. Use `revoke ID` to withdraw it. Both changes require you to confirm the candidate ID. For an isolated test profile, replace `--production-owner` with `--profile NAME`.
 
@@ -1051,7 +1056,8 @@ Choose one owner per host.
 For a Finder launch, put the daemon settings in `~/.overseer/daemon.env` (mode `0600`).
 The Mac app creates new databases at `~/Library/Application Support/Overseer/overseer.sqlite`.
 If that file is absent, the app falls back to an existing checkout database.
-Set `OVERSEER_DATABASE` to use a specific file.
+Set `OVERSEER_DATABASE` to use a specific file. The last changes are in a `-wal` file beside it, so
+[copy it with SQLite](docs/vesper-updates.md#copy-move-or-put-back-a-ledger).
 Set `OPENAI_API_KEY` there and sign in to T3 as described above. The default listener is
 `127.0.0.1:8787`. Use `OVERSEER_PORT` to select another port. The packaged app follows its
 helper's listener and reads the local admin token. When using `bun run android:enroll:qr` with
@@ -1208,6 +1214,10 @@ be free of symlinks. Desktop imports allow 64 commands per package and a total o
 256 packages and 256 drafts across both kinds. If an import is interrupted, check that no desktop
 import is running before removing an empty `~/.overseer/plugins/.overseer-desktop-import`
 directory with `rmdir`.
+
+### Keep the phone line reachable
+
+The Android phone chosen as the full line, with Overseer as its default phone app, stays connected while the app is closed. It shows a quiet **Phone line on** notification for this and comes back by itself after a restart, an app update or a lost network. Phones from some makers also need **Autostart** on and no battery restriction for Overseer. Any other phone, also one that only places calls, holds no such connection and is woken by a push when a call is due. A call waits up to 20 seconds for a phone that is away.
 
 ### Book by phone for a goal
 
@@ -1485,9 +1495,8 @@ Both flags can be true. The command does not check current availability or
 authorize a tool call. Use the names with `plugins mcp disable PLUGIN SERVER`
 to revoke a grant even after the package is gone. Neither command needs `--root`.
 
-Only an empty grants table returns `[]`. A missing or incompatible ledger, WAL
-mode or SQLite sidecar files cause an error. Listing never creates or migrates
-a ledger. If a write is in progress, retry after it finishes.
+Only an empty grants table returns `[]`. A missing or incompatible ledger causes an
+error. Listing never creates or migrates a ledger, and works while the daemon runs.
 
 Enablement records the resolved stdio command, its executable contents and configuration,
 or the Streamable HTTP endpoint and headers. Listing plugins and enabling a server

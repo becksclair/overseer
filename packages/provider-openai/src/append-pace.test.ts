@@ -647,7 +647,7 @@ test("notes that Live will not have at all are given up", async () => {
 test("what she can do right now is given again as it stands by then", async () => {
   const c = await call();
   c.isBusyFor(REFUSED_AFTER_MS + 1_000);
-  c.gateway.noteDesktopMode("session");
+  c.gateway.noteCamera("session", { kind: "off" });
   await until(() => got(c, PROMPTS.capabilitiesPrefix), "her capabilities");
   expect(c.refused).toHaveLength(1);
 });

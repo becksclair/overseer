@@ -39,7 +39,7 @@ Each file is JSON Lines, one event per line, named
   did not become work. Requests and answers of the smaller judges too.
   `judge.reply` holds only the verdict on whether a reply covered its request
   (`complete`, `partial` or `failed`), so that they can be counted.
-- **Computer Use.** On, off, held, resumed, stopped or unavailable, with the
+- **The desktop.** In use, released, held, resumed or stopped, with the
   reason.
 - **Brain runs.** The request, the offered tools, every model request with its
   start, first output, HTTP status, finish, usage and error, the final text,
@@ -48,6 +48,9 @@ Each file is JSON Lines, one event per line, named
   writes, and why one failed (`own_post.*`).
 - **Cards that wait their turn.** When a request has to wait until a card of the other lane is
   answered (`approval.queued`).
+- **Reading a message aloud.** For each session of the voice (`read_aloud.compared`), how many words
+  the text has, how many were said and how many of them match, and whether it was `read`, `stopped`
+  early or `misread`. The words themselves are not kept.
 - **Tool calls.** Name, arguments, textual result, refusal code and reason, the
   Mac service's own message, and duration. This covers window lists and element
   text, and the results of every other tool, such as mail or calendar reads.

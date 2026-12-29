@@ -247,8 +247,6 @@ export function parseFixture(text: string): Fixture {
 
 /** What the partner says to mark each step, in order. The scene has to ask for these words. */
 export const CUES = {
-  on: "turning computer use on",
-  off: "turning computer use off",
   end: "bye for now",
 } as const;
 

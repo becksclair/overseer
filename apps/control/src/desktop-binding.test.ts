@@ -96,7 +96,6 @@ async function setup(
     native,
     {
       id: "private-run",
-      mode: "on",
       signal: stop.signal,
       current: () => true,
       ready: async () => true,
@@ -175,7 +174,9 @@ test.each([
   ["desktop_observe", { app: "" }],
 ])("the Brain records only the stage when %s rejects %j", async (name, args) => {
   const { calls, events, rows, text, fixture, notices } = await setup(name, args, undefined, true);
-  expect(notices).toEqual(["I couldn't prepare a valid Mac step, so I stopped before sending it."]);
+  expect(notices).toEqual([
+    "I couldn't prepare a valid step on the computer, so I stopped before sending it.",
+  ]);
   expect(calls).toEqual([]);
   expect(events.at(-1)?.kind).toBe("failed");
   // The rejected proposal gets one private correction. Neither attempt reaches the Mac.
@@ -213,75 +214,6 @@ test("only the list tool accepts an empty filter, and its schema stays closed", 
       expect(parseSkyDesktopCall(name, { app: null })).toBeUndefined();
 });
 
-test("resolving an ambiguous app spends no part of the one-image read", async () => {
-  const stop = new AbortController();
-  const png = new Uint8Array([5]);
-  let calls = 0;
-  const binding = bindDesktop(
-    {
-      tools: skyDesktopTools,
-      isLatest: () => true,
-      dispose() {},
-      async invoke() {
-        if (++calls === 1)
-          return { kind: "refused", code: "AmbiguousApp", reason: "Choose one window." };
-        return {
-          kind: "observation",
-          observation: {
-            id: "frame",
-            png,
-            elements: [],
-            window: draft,
-            width: 1,
-            height: 1,
-            omitted: 0,
-            accessibility: "complete",
-          },
-        };
-      },
-    },
-    {
-      id: "read",
-      mode: "read",
-      signal: stop.signal,
-      current: () => true,
-      ready: async () => true,
-      dispatchable: () => true,
-      speechEpoch: () => 0,
-      preview: () => undefined,
-      finish() {},
-      cancel() {},
-    },
-    { readOnly: true, admitted: Promise.resolve(true), current: () => true, progress() {} },
-  );
-  const observe = (args: object) =>
-    binding.invoke("desktop_observe", args, {
-      signal: stop.signal,
-      toolCallId: "observe-" + calls,
-    });
-  const first = await observe({ app: "Finder" });
-  await consumeComputerObservation(
-    first,
-    async (frame) => {
-      expect(frame.png).toBeUndefined();
-      expect(frame.data).toMatchObject({ code: "AmbiguousApp" });
-    },
-    "desktop",
-  );
-  const second = await observe({ pid: 5, window_id: 7 });
-  await consumeComputerObservation(
-    second,
-    async (frame) => {
-      expect(frame.png).toBe(png);
-    },
-    "desktop",
-  );
-  expect(png[0]).toBe(0);
-  const third = await inspectStep(await observe({ pid: 5, window_id: 8 }));
-  expect(third!.data).toMatchObject({ kind: "refused", code: "ReadLimit" });
-  expect(calls).toBe(2);
-});
-
 type Action = Extract<SkyDesktopResult, { kind: "action" }>;
 const draft = {
   pid: 1,
@@ -298,7 +230,6 @@ function proposalFixture(
   readOnly = false,
   lookFirst = false,
   readFiles?: () => DesktopFilesResult,
-  mode: "read" | "on" = readOnly ? "read" : "on",
   written?: WrittenFiles,
   authorize?: PortableMcpCallAuthorization,
 ) {
@@ -308,13 +239,9 @@ function proposalFixture(
     invalidate() {},
     interrupt() {},
   });
-  access.attach(
-    owner,
-    () => true,
-    () => {},
-  );
-  if (mode === "on") access.set(owner, true);
-  const run = access.begin(owner, "private-run", mode)!;
+  access.attach(owner, () => true);
+  access.engage(owner);
+  const run = access.begin(owner, "private-run")!;
   const state = {
     latest: undefined as string | undefined,
     stopped: [] as string[],
@@ -364,11 +291,7 @@ function proposalFixture(
 }
 
 test.each<
-  [
-    string,
-    { mode?: "read"; question?: true; front?: string; files?: boolean; correcting?: boolean },
-    string[],
-  ]
+  [string, { question?: true; front?: string; files?: boolean; correcting?: boolean }, string[]]
 >([
   ["nothing known in front", {}, ["desktop_look"]],
   ["an app in front", { front: "com.example.Notes" }, ["desktop_look", "desktop_observe"]],
@@ -394,9 +317,8 @@ test.each<
     { question: true, front: "com.example.Notes" },
     ["desktop_look", "desktop_observe"],
   ],
-  ["a question with Computer Use off", { mode: "read", front: "com.example.Notes" }, []],
   ["a correction of a finished file change", { files: true, correcting: true }, []],
-])("the opening reads with %s", (_name, { mode, question, front, files, correcting }, expected) => {
+])("the opening reads with %s", (_name, { question, front, files, correcting }, expected) => {
   const latest = () =>
     front ? { pid: 1, windowId: 2, appId: front, observedAtMs: Date.now() } : undefined;
   const { signal } = new AbortController();
@@ -409,7 +331,6 @@ test.each<
     },
     {
       id: "run",
-      mode: mode ?? "on",
       signal,
       ...(correcting && { fileScope: { correcting: [] } }),
       current: () => true,
@@ -421,7 +342,7 @@ test.each<
       cancel() {},
     },
     {
-      readOnly: question ?? mode === "read",
+      readOnly: question === true,
       ...(files && {
         files: {
           tools: desktopFileTools,
@@ -459,7 +380,7 @@ const screen = (windows: object[]) =>
     },
   }) as Extract<SkyDesktopResult, { kind: "screen" }>;
 
-describe("a question with Computer Use on", () => {
+describe("a question about the desktop", () => {
   const terminal = { ...draft, pid: 2, window_id: 20, app: "Terminal", title: "zsh" };
   const browser = {
     ...draft,
@@ -505,8 +426,6 @@ describe("a question with Computer Use on", () => {
       },
       true,
       true,
-      undefined,
-      "on",
     );
     const step = async (name: string, args: object = {}) =>
       inspectStep(await p.batch([[name, args]])[0]);
@@ -643,7 +562,6 @@ test.each([
           },
           {
             id: "run",
-            mode: "on",
             signal,
             current: () => true,
             ready: async () => true,
@@ -702,7 +620,7 @@ test("a refused opening look uses none of the Brain's own attempts", async () =>
 });
 
 test.each<[string, boolean, string[]]>([
-  ["nothing else is known", false, ["I couldn't reach the Mac desktop service."]],
+  ["nothing else is known", false, ["I couldn't reach the desktop service."]],
   ["the Mac has answered since", true, []],
 ])(
   "a Brain that gives up after a refused opening look says why when %s",
@@ -744,7 +662,7 @@ test("a folder read later settles a refused opening look, and one made alongside
     );
     if (!alongside) await Promise.all(batch([read]));
     expect(binding.desktop!.canReport!("effect")).toBe(false);
-    expect(state.stopped).toEqual(alongside ? ["I couldn't reach the Mac desktop service."] : []);
+    expect(state.stopped).toEqual(alongside ? ["I couldn't reach the desktop service."] : []);
   }
 });
 
@@ -932,7 +850,7 @@ test("preflighted siblings never issue an effect after uncertain input, a refusa
     expect(trace).toEqual(["desktop_launch_app"]);
     expect(p.binding.desktop!.canReport!()).toBe(false);
     expect(p.state.stopped).toEqual(
-      first === "blocked" ? ["The Mac desktop service doesn't have the permission it needs."] : [],
+      first === "blocked" ? ["The desktop service doesn't have the permission it needs."] : [],
     );
     if (first !== "stop") {
       expect(pair[1]!.status).toBe("fulfilled");
@@ -999,7 +917,7 @@ test("a later launch without a view retires the input handle but keeps the earli
     for (const step of rest) await inspectStep(step);
     expect(p.binding.desktop!.canReport!()).toBe(false);
     expect(p.state.stopped).toEqual(
-      disabled ? ["Opening apps is disabled in the Mac desktop service."] : [],
+      disabled ? ["Opening apps is disabled in the desktop service."] : [],
     );
   }
 });
@@ -1130,10 +1048,6 @@ test.each([true, false])(
     });
     expect(p.binding.desktop!.canReport!("observed")).toBe(true);
     expect(p.binding.desktop!.canReport!("effect")).toBe(reading);
-    if (reading)
-      expect((await inspectStep(await p.batch([["desktop_observe", {}]])[0]))!.data).toMatchObject({
-        code: "ReadLimit",
-      });
     const page = await p.batch([[read, { observation: "held" }]])[0];
     p.state.latest = "replacement";
     expect((await inspectStep(page))?.current).toBe(false);
@@ -1239,42 +1153,32 @@ test("a page already in hand is invalid when the owner stops the task", async ()
   expect((await inspectStep(page))?.current).toBe(false);
 });
 
-test("one-shot read instructions do not invite grouping multiple looks", () => {
+test("a question may look as often as it needs to", () => {
   const p = proposalFixture(async () => {
     throw new Error("not called");
   }, true);
   const text = p.binding.tools.find((tool) => tool.name === "desktop_observe")?.description;
-  expect(text).toContain("Observe one window once");
-  expect(text).not.toContain("Group independent tools");
+  expect(text).toContain("Look as often as you need. You cannot click or type.");
 });
 
-test("preflighted siblings cannot spend the same token twice or grant a second private view", async () => {
-  for (const readOnly of [false, true]) {
-    const names: string[] = [];
-    const p = proposalFixture(async (name) => {
-      names.push(name);
-      p.state.latest = "new";
-      return {
-        kind: readOnly ? "observation" : "action",
-        action: "desktop_click",
-        completed: true,
-        effect: "changed",
-        observation: { id: "new", window: {}, elements: [], png: new Uint8Array([21]) },
-      } as unknown as Action;
-    }, readOnly);
-    const step: [string, object] = readOnly
-      ? ["desktop_observe", { app: "Notes" }]
-      : ["desktop_click", { observation: "old", x: 1, y: 2 }];
-    const results = await Promise.all(p.batch([step, step]));
-    const outcomes = await Promise.all(results.map(inspectStep));
-    expect(names).toEqual([step[0]]);
-    expect(outcomes[1]?.data).toMatchObject({
-      kind: "refused",
-      code: readOnly ? "ReadLimit" : "StaleObservation",
-    });
-    // The one look that was allowed still answers a question.
-    expect(p.binding.desktop!.canReport!()).toBe(readOnly);
-  }
+test("preflighted siblings cannot spend the same token twice", async () => {
+  const names: string[] = [];
+  const p = proposalFixture(async (name) => {
+    names.push(name);
+    p.state.latest = "new";
+    return {
+      kind: "action",
+      action: "desktop_click",
+      completed: true,
+      effect: "changed",
+      observation: { id: "new", window: {}, elements: [], png: new Uint8Array([21]) },
+    } as unknown as Action;
+  });
+  const step: [string, object] = ["desktop_click", { observation: "old", x: 1, y: 2 }];
+  const outcomes = await Promise.all((await Promise.all(p.batch([step, step]))).map(inspectStep));
+  expect(names).toEqual([step[0]]);
+  expect(outcomes[1]?.data).toMatchObject({ kind: "refused", code: "StaleObservation" });
+  expect(p.binding.desktop!.canReport!()).toBe(false);
 });
 
 /** The real binding and speech hold, with one synthetic action result. */
@@ -1288,13 +1192,9 @@ function acting(
     invalidate() {},
     interrupt() {},
   });
-  access.attach(
-    owner,
-    () => true,
-    () => {},
-  );
-  access.set(owner, true);
-  const run = access.begin(owner, "private-run", "on")!;
+  access.attach(owner, () => true);
+  access.engage(owner);
+  const run = access.begin(owner, "private-run")!;
   const state = { latest: true, authorized: true };
   const said: string[] = [];
   const kept: string[] = [];
@@ -1733,7 +1633,7 @@ test("the Brain delivers held progress once, after speech resumes", async () => 
 
 test.each<[string, boolean, (held: ReturnType<typeof acting>) => void]>([
   ["the run is replaced", false, ({ access }) => access.speech(owner, "replace")],
-  ["Computer Use is turned off", false, ({ access }) => access.set(owner, false)],
+  ["the app disconnects", false, ({ access }) => access.close()],
   ["the call loses authority", false, ({ state }) => (state.authorized = false)],
   ["the request is aborted", true, ({ call }) => call.abort()],
   ["a newer capture replaces the view", true, ({ state }) => (state.latest = false)],
@@ -1782,7 +1682,6 @@ function repeatDesktop() {
     },
     {
       id: "loop-test",
-      mode: "on",
       signal: abort.signal,
       current: () => true,
       dispatchable: () => true,
@@ -2652,7 +2551,7 @@ test("Stop, user correction and revoked access prevent finishing a confirmed phy
     await p.recheck();
     if (mode === "stop") p.access.speech(owner, "cancel");
     else if (mode === "replace") p.access.speech(owner, "replace");
-    else p.access.set(owner, false);
+    else p.access.close();
     expect(p.host.finishOnRepeat!([p.callFor()])).toBe(false);
     expect(p.host.canReport!("observed")).toBe(false);
   }
@@ -3258,20 +3157,20 @@ test.each<[string, Scene[], boolean, string[]]>([
     "a list after a disabled launch",
     [disabled, listing([other])],
     false,
-    ["Opening apps is disabled in the Mac desktop service."],
+    ["Opening apps is disabled in the desktop service."],
   ],
   [
     "an unrelated view after a disabled launch",
     [disabled, look(other)],
     false,
-    ["Opening apps is disabled in the Mac desktop service."],
+    ["Opening apps is disabled in the desktop service."],
   ],
   ["finding the app already open", [disabled, listing([draft])], true, []],
   [
     "a view after a denied input",
     [look(), noPermission, look()],
     false,
-    ["The Mac desktop service doesn't have the permission it needs."],
+    ["The desktop service doesn't have the permission it needs."],
   ],
   ["another input that worked", [look(), noPermission, activating], true, []],
 ])("a host refusal and %s", async (_name, scenes, reports, stopped) => {
@@ -3290,7 +3189,7 @@ test("evidence expires with its image, its owner or Stop", async () => {
     await play([copying]);
     expect(binding.desktop!.canReport!()).toBe(true);
     if (lose === "image") state.latest = "external";
-    else if (lose === "off") access.set(owner, false);
+    else if (lose === "off") access.close();
     else access.speech(owner, "cancel");
     expect(binding.desktop!.canReport!()).toBe(false);
   }
@@ -3550,7 +3449,7 @@ test.each<[string, Scene[], string, string[]]>([
     "refused",
     [disabled, listing([other])],
     "",
-    ["Opening apps is disabled in the Mac desktop service."],
+    ["Opening apps is disabled in the desktop service."],
   ],
   ["contradicted", [look(), closing, listing([draft])], "", []],
   ["uncertain", [look(), unsure], "", []],
@@ -3644,7 +3543,6 @@ test("alternating desktop_observe ping-pong across two windows with changing vid
     },
     {
       id: "observe-loop-test",
-      mode: "on",
       signal: abort.signal,
       current: () => true,
       dispatchable: () => true,
@@ -3755,7 +3653,6 @@ test.each(["saved", "clarify", "unfinished", "uncertain", "refused", "denied cli
       false,
       false,
       undefined,
-      "on",
       written,
     );
     const script: [string, object][] = [["desktop_observe", { app: "Safari" }]];
@@ -3774,7 +3671,7 @@ test.each(["saved", "clarify", "unfinished", "uncertain", "refused", "denied cli
       "Export this Safari page as page.pdf on my Desktop.",
     );
     expect(p.state.stopped).toEqual(
-      saved ? [] : ["Opening apps is disabled in the Mac desktop service."],
+      saved ? [] : ["Opening apps is disabled in the desktop service."],
     );
     expect(events.at(-1)?.kind).toBe(saved ? "completed" : "failed");
     expect(p.state.scopes).toEqual(saved ? ["partial"] : []);
@@ -3830,7 +3727,6 @@ describe("files written during a request", () => {
       false,
       false,
       undefined,
-      "on",
       written,
     );
     const step = async (name: string, args: object) => {
@@ -3973,7 +3869,6 @@ function checkout(
     },
     readOnly,
     false,
-    undefined,
     undefined,
     written,
     async (call) => {
@@ -4140,7 +4035,7 @@ describe("the last click of a purchase", () => {
     await step(seePage);
     const asking = step(askToBuy).catch(() => undefined);
     await until(() => signal !== undefined, "the question");
-    access.set(owner, false);
+    access.close();
     expect(await answered.promise).toBe(false);
     await asking;
   });

@@ -666,14 +666,13 @@ function unconnected(models: readonly OfferedModel[]): UnconnectedModel[] {
 }
 
 export function brainChoice({ provider, model }: BrainModel): BrainChoice {
-  const limits = "No Mac control or attachments.";
   const note =
     provider === ANTHROPIC_PROVIDER
-      ? "Experimental, billed to your Anthropic key. No Mac control."
+      ? "Experimental, billed to your Anthropic key."
       : provider === BRAIN_PROVIDER
-        ? limits
+        ? "No attachments."
         : model === FIREWORKS_GLM_MODEL
-          ? "Mac control is untested with this model."
+          ? "Computer use is untested with this model."
           : undefined;
   return {
     ...brainCapabilitiesFor(provider, model),

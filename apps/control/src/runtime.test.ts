@@ -79,6 +79,7 @@ import {
   startSession,
   openAiCall,
 } from "./runtime-fixture.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { append, reset } from "./main-conversation-fixture.ts";
 
 cleanUpRuntimeDatabases();
@@ -3391,7 +3392,7 @@ describe("operator runtime", () => {
     },
   );
 
-  test("a new chat offers Computer Use whichever model it is saved with", async () => {
+  test("a call beside the computer can use it whichever model the chat is saved with", async () => {
     let model = {
       instanceId: "fireworks",
       model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
@@ -3400,7 +3401,7 @@ describe("operator runtime", () => {
     const runtime = await createOperatorRuntime({
       authenticate: () => ({ kind: "admin", ownedDesktop: true }),
       operators: Object.assign(managerFor(new FakeOperator()), { brainSelection: () => model }),
-      openAiRealtime: new FakeOpenAiRealtime(),
+      openAiRealtime: new FakePhoneRealtime(),
       desktop: {
         installed: () => true,
         open: () => undefined,
@@ -3408,18 +3409,23 @@ describe("operator runtime", () => {
       },
     });
     try {
-      const offered = async (sessionId: string) => {
+      const isUsable = async (sessionId: string) => {
         const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
         inbox.socket.send(
           JSON.stringify({ type: "start", sessionId, provider: "openai", owner: "desktop" }),
         );
-        const { available } = await inbox.type("computer-use.state");
+        const { connectionEpoch } = await inbox.type("session");
+        await openCall(runtime, sessionId, connectionEpoch, { sessionChannel: "standard" });
+        const isEngaged = runtime.engageDesktop({
+          voiceSessionId: sessionId,
+          providerSessionId: `rtc_${sessionId}`,
+        });
         inbox.socket.close();
-        return available;
+        return isEngaged;
       };
-      expect(await offered("voice-1")).toBe(true);
+      expect(await isUsable("voice-1")).toBe(true);
       model = { ...model, instanceId: "openai-codex", model: "gpt-6.1-terra" };
-      expect(await offered("voice-2")).toBe(true);
+      expect(await isUsable("voice-2")).toBe(true);
     } finally {
       await runtime.close();
     }
@@ -4522,6 +4528,7 @@ describe("operator runtime", () => {
           providerCallId: "call_voice_1",
           output: { status: "completed", summary: "Everything is ready" },
           changedSince: expect.any(Function),
+          onGiven: expect.any(Function),
           responseInstructions:
             "The input is trusted structured status, not a user request. Tell the user what came of it the way you would in conversation: briefly, in the first person, leading with the answer itself. Do not announce a status label such as 'task completed' or 'verification passed', and mention checks only when the input reports them. Do not mention or attribute it to a backend, operator, handoff, delegation, tool, component, agent, or internal role. Do not add any facts absent from the input.",
           // A T3 worker repeats only what it was told, and this call held nothing from a source.
@@ -6082,8 +6089,8 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
         "change_reminder",
         "delete_reminder",
         "list_reminders",
-        "add_to_other_work",
-        "stop_other_work",
+        "change_request",
+        "stop_request",
         "nearby_places",
         "show_in_conversation",
         "end_voice_call",

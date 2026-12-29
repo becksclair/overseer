@@ -4,19 +4,26 @@
  */
 import type { Database } from "bun:sqlite";
 import { callOutcomeTurnId, ownerMessageEventId } from "@overseer/protocol";
+import type { Standing } from "./heard-on-call.ts";
 import { tableExists } from "./main-conversation.ts";
-import type { ReadFor, Work } from "./request-work.ts";
+import { type ReadFor, UNDONE_OF_RUN, type Work } from "./request-work.ts";
 
 export type RequestResult = {
   /** The work that it came from. */
   by: Work;
   at: string;
   text: string;
-  /** What a helper based it on, and what it left open. */
+  /** What a helper based it on, what it left open, and what it was to do and did not. */
   reference?: string;
   uncertain?: string;
+  undone?: string;
   /** The event of the conversation that has these words. */
   eventId?: string;
+  /**
+   * What happened where something is watched, by the ID of that event. `heard`: what was read of a call
+   * that was given it. Without that, nothing says that the owner was told.
+   */
+  news?: { id: string; kind: string; heard?: Standing };
 };
 type Row = {
   at: string;
@@ -24,6 +31,10 @@ type Row = {
   eventId?: string | null;
   reference?: string | null;
   uncertain?: string | null;
+  undone?: string | null;
+  newsId?: string;
+  kind?: string;
+  heard?: Standing | null;
 };
 
 export function readResults(
@@ -62,6 +73,29 @@ export function readResults(
             FROM objectives WHERE objective_id = ? AND body ->> '$.result' IS NOT NULL
           `)
           .all(one.id);
+      case "watch":
+        return database
+          .query<Row, [string, string]>(`
+            SELECT content ->> '$.at' AS at, content ->> '$.text' AS text, ref_id AS newsId,
+              content ->> '$.kind' AS kind, (
+                SELECT content ->> '$.standing' FROM request_events heard
+                WHERE heard.request_id = news.request_id AND heard.type = 'heard'
+                  AND heard.ref_kind = news.ref_kind AND heard.ref_id = news.ref_id
+                ORDER BY seq DESC LIMIT 1) AS heard
+            FROM request_events news WHERE request_id = ? AND type = 'news' AND place = ? ORDER BY seq
+          `)
+          .all(entry, one.id);
+      case "watch_rule":
+        // These are the words of other people, and are kept for as long as their own log keeps them.
+        return database
+          .query<Row, [string]>(`
+            SELECT event_json ->> '$.observedAt' AS at, event_id AS newsId,
+              event_json ->> '$.kind' AS kind,
+              concat_ws(char(10, 10), event_json ->> '$.title', event_json ->> '$.summary',
+                event_json ->> '$.outcome') AS text
+            FROM watch_events WHERE event_json ->> '$.matchedRuleId' = ? ORDER BY seq
+          `)
+          .all(one.id);
       // What was made is shown as it is now, and what came of a card is told with the work that asked.
       case "reminder":
       case "card":
@@ -70,7 +104,8 @@ export function readResults(
   };
   const results: RequestResult[] = [];
   for (const by of work)
-    for (const { at, text, eventId, reference, uncertain } of rows(by))
+    for (const row of rows(by)) {
+      const { at, text, eventId, reference, uncertain, undone, newsId, kind, heard } = row;
       if (text)
         results.push({
           by,
@@ -78,8 +113,11 @@ export function readResults(
           text,
           ...(reference && { reference }),
           ...(uncertain && { uncertain }),
+          ...(undone && { undone }),
           ...(eventId && { eventId }),
+          ...(newsId && kind && { news: { id: newsId, kind, ...(heard && { heard }) } }),
         });
+    }
   return results.toSorted((one, other) => one.at.localeCompare(other.at));
 }
 
@@ -89,12 +127,14 @@ const filedBy = (database: Database, agentId: string, tasks: readonly string[]) 
     .query<Row, [string, string]>(`
       WITH run AS (SELECT * FROM brain_worker_runs
         WHERE agent_id = ? AND task_id IN (SELECT value FROM json_each(?)))
-      SELECT at, text, reference, uncertain FROM (
+      SELECT at, text, reference, uncertain, undone FROM (
         SELECT seq, key AS number, value ->> '$.at' AS at, value ->> '$.decision' AS text,
-          value ->> '$.reference' AS reference, value ->> '$.uncertain' AS uncertain
+          value ->> '$.reference' AS reference, value ->> '$.uncertain' AS uncertain,
+          value ->> '$.undone' AS undone
         FROM run JOIN json_each(coalesce(run.earlier, '[]'))
         UNION ALL
-        SELECT seq, json_array_length(coalesce(earlier, '[]')), finished_at, decision, reference, uncertain
+        SELECT seq, json_array_length(coalesce(earlier, '[]')), finished_at, decision, reference,
+          uncertain, ${UNDONE_OF_RUN(database)}
         FROM run WHERE state IN ('answered', 'empty', 'unknown')
       ) ORDER BY seq, number
     `)

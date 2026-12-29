@@ -41,6 +41,8 @@ import {
   type ConversationLeg,
   type DeviceSceneRequest,
   type DefaultSettingsRecord,
+  readAloudChunkSchema,
+  type ReadAloudRequest,
   type VoicePreviewRequest,
   type EventEnvelope,
   MAX_ATTACHMENT_BYTES,
@@ -51,6 +53,7 @@ import {
   type PhoneAccess,
   type PhoneInboxItem,
   type PhoneInboxSnapshot,
+  type PhonePhotosAccess,
   type ProblemReportRequest,
   type SettingsCapabilities,
   type VoiceProvider,
@@ -69,8 +72,15 @@ import {
   AcceptanceTaskEventProjection,
   type AcceptanceTaskEvent,
 } from "./acceptance-task-events.ts";
-import { mountChatPreferences, mountChatTimeline } from "@overseer/ui/chat";
+import {
+  mountChatPreferences,
+  mountChatTimeline,
+  ReadAloudProblem,
+  readAloudProblem,
+} from "@overseer/ui/chat";
+import type { MediaAction, OpenMedia } from "@overseer/ui/chat-model";
 import { createConversation, type Reach } from "@overseer/ui/conversation";
+import { mediaFileName } from "@overseer/ui/media-file-name";
 import { createSeenReporter } from "@overseer/ui/seen-reporter";
 import { createAttentionReporter } from "@overseer/ui/attention";
 import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer/ui/voice-defaults";
@@ -240,6 +250,12 @@ type NativeBridge = {
     offer?: boolean;
     settings?: boolean;
   }): Promise<PhoneMessagesPreferences>;
+  phoneFiles(options: {
+    photos?: boolean;
+    files?: boolean;
+    offer?: boolean;
+    settings?: boolean;
+  }): Promise<{ photos: PhonePhotosAccess; files: PhoneAccess }>;
   callMotion(options: {
     enabled?: boolean;
     offer?: boolean;
@@ -273,7 +289,8 @@ type NativeBridge = {
   resumeReminder(options: { reminderId: string; revision: number }): Promise<unknown>;
   sendProblemReport(report: ProblemReportRequest): Promise<unknown>;
   objectives(request: import("@overseer/ui").ObjectiveRequest): Promise<unknown>;
-  setObjectivesOpen(options: { open: boolean }): Promise<void>;
+  /** Android only. Whether Back closes what is open in the page, which hears `overseer-back`. */
+  takeBack(options: { open: boolean }): Promise<void>;
   getSessionPlan(options: { sessionId: string }): Promise<unknown>;
   replaceSessionPlan(options: { sessionId: string } & Record<string, unknown>): Promise<unknown>;
   patchSessionPlanItem(
@@ -285,6 +302,8 @@ type NativeBridge = {
     settings: VoiceSettings;
   }): Promise<DefaultSettingsRecord>;
   previewVoice(options: VoicePreviewRequest): Promise<unknown>;
+  /** Android only. */
+  readAloud(options: ReadAloudRequest): Promise<unknown>;
   getOwnWriting(): Promise<unknown>;
   putOwnWriting(options: import("@overseer/protocol").OwnWritingUpdate): Promise<unknown>;
   getPhoneLineSettings(): Promise<PhoneLineSettings>;
@@ -376,6 +395,10 @@ type NativeBridge = {
 
 const isIPad = Capacitor.getPlatform() === "ios";
 const Native = registerPlugin<NativeBridge>("SecureCredential");
+const ChatMedia = registerPlugin<{
+  save(media: { url: string; title: string }): Promise<{ gallery: boolean }>;
+  share(media: { url: string; title: string }): Promise<void>;
+}>("ChatMedia");
 const Screen = registerPlugin<{
   status(): Promise<AssistantScreenStatus>;
   setEnabled(options: { enabled: boolean }): Promise<void>;
@@ -962,6 +985,7 @@ window.addEventListener("keydown", (event) => {
 });
 
 function onVoicePhaseChanged() {
+  if (voiceCall.phase !== "idle") chatTimeline.stopReading();
   sceneActivity.update();
   callShell.setPhase(voiceCall.phase);
   renderActivity();
@@ -1241,6 +1265,35 @@ const presentCaption = createCaptionPresenter((label) => {
 const assetOrigin = isIPad ? "overseer-asset://chat" : "https://overseer-assets.invalid";
 const assetUrl = (id: string, sessionId?: string) =>
   `${assetOrigin}/${encodeURIComponent(sessionId ?? "")}/${encodeURIComponent(id)}`;
+const androidMediaActions: MediaAction[] = [
+  {
+    label: "Save",
+    icon: "save",
+    async run({ url, title }) {
+      const { gallery } = await ChatMedia.save({ url, title });
+      return gallery ? "Saved to the gallery" : "Saved to Downloads";
+    },
+  },
+  {
+    label: "Share",
+    icon: "share",
+    async run({ url, title }) {
+      await ChatMedia.share({ url, title });
+      return undefined;
+    },
+  },
+];
+/** The share sheet of the iPad also saves. The app can give it only files of the chat. */
+function iPadMediaActions({ url, title, mime }: OpenMedia): MediaAction[] {
+  if (!url.startsWith(`${assetOrigin}/`)) return [];
+  const [sessionId, assetId] = url
+    .slice(assetOrigin.length + 1)
+    .split("/")
+    .map(decodeURIComponent);
+  const filename = mediaFileName(title, mime);
+  const share = () => Native.saveChatAsset({ sessionId: sessionId!, assetId: assetId!, filename });
+  return [{ label: "Share", icon: "share", run: () => share().then(() => undefined) }];
+}
 /** The owner cannot see new messages behind settings or a dialog. */
 const isChatInView = () =>
   chatDrawer.dataset.open === "true" &&
@@ -1273,12 +1326,15 @@ function checkView() {
 }
 document.addEventListener("overseer-panel-change", checkView);
 document.addEventListener("toggle", checkView, true);
+const isAndroid = Capacitor.getPlatform() === "android";
+const DURING_CALL = "Not during a call";
+function takeBack(open: boolean) {
+  if (isAndroid) void Native.takeBack({ open });
+}
 const objectives = mountObjectives($("#objectives-root"), {
   request: (request) => Native.objectives(request),
   showMessage: (id, eventId) => chat.findObjective(id, eventId),
-  onOpenChange(open) {
-    if (Capacitor.getPlatform() === "android") void Native.setObjectivesOpen({ open });
-  },
+  onOpenChange: takeBack,
 });
 const chatTimeline = mountChatTimeline(conversation, {
   objectives,
@@ -1292,6 +1348,14 @@ const chatTimeline = mountChatTimeline(conversation, {
     () => voiceCall.phase === "active",
   ),
   sceneActivity,
+  mediaActions: isIPad ? iPadMediaActions : () => androidMediaActions,
+  onMenuOpen: takeBack,
+  ...(isAndroid && {
+    readAloud: {
+      request: readAloud,
+      blocked: () => (voiceCall.phase === "idle" ? undefined : DURING_CALL),
+    },
+  }),
   downloadAsset: (asset, sessionId) => {
     if (!sessionId) return;
     void Native.saveChatAsset({
@@ -1322,6 +1386,16 @@ const chatTimeline = mountChatTimeline(conversation, {
     if (!sent) throw new Error("Control is disconnected");
   },
 });
+async function readAloud(request: ReadAloudRequest) {
+  try {
+    return readAloudChunkSchema.parse(await Native.readAloud(request));
+  } catch (error) {
+    const code = String((error as { code?: unknown } | null)?.code);
+    if (code === "IN_CALL") throw new ReadAloudProblem(DURING_CALL, true);
+    const status = /^HTTP_(\d{3})$/.exec(code)?.[1];
+    throw status ? readAloudProblem(Number(status)) : error;
+  }
+}
 /** Reads the shared conversation. A device that was removed keeps nothing of it. */
 async function readConversation<T>(read: Promise<unknown>, schema: { parse(input: unknown): T }) {
   // The answer can come when this device is paired anew already.
@@ -3249,6 +3323,46 @@ messagesPermission.addEventListener("click", () => {
   void configureMessages({ settings: true }).catch(showError);
 });
 
+const fileSwitches = {
+  photos: $<HTMLInputElement>("#phone-photos-enabled"),
+  files: $<HTMLInputElement>("#phone-files-enabled"),
+};
+const filesPermission = $<HTMLButtonElement>("#phone-files-permission");
+async function configureFiles(options: Parameters<typeof Native.phoneFiles>[0] = {}) {
+  if (isIPad) return;
+  const { photos, files } = await Native.phoneFiles(options);
+  // The owner's choice, which stands until Android allows it too.
+  fileSwitches.photos.checked = photos !== "off";
+  fileSwitches.files.checked = files !== "off";
+  const waiting = [
+    photos === "notAllowed" ? "photos and videos" : [],
+    // They picked a few, and the rest is as good as not there.
+    photos === "selected" && files === "notAllowed" ? "all photos" : [],
+    files === "notAllowed" ? "all files" : [],
+  ].flat();
+  filesPermission.textContent = waiting.length
+    ? `Android still has to allow ${waiting.join(" and ")}`
+    : photos === "selected"
+      ? "Android shows only the photos you picked · Allow all"
+      : "Android permissions for photos and files";
+}
+for (const [kind, input] of Object.entries(fileSwitches))
+  input.addEventListener("change", () => {
+    const enabled = input.checked;
+    input.disabled = true;
+    void configureFiles({ [kind]: enabled })
+      .catch((error) => {
+        input.checked = !enabled;
+        showError(error);
+      })
+      .finally(() => {
+        input.disabled = false;
+      });
+  });
+filesPermission.addEventListener("click", () => {
+  void configureFiles({ settings: true }).catch(showError);
+});
+
 const callMotionEnabled = $<HTMLInputElement>("#call-motion-enabled");
 const motionPermission = $<HTMLButtonElement>("#motion-permission");
 function renderCallMotion(value: CallMotionPreferences) {
@@ -3517,6 +3631,7 @@ async function displayApp(status: EnrollmentStatus | { pending: true }, paired =
   if (enrolled) {
     void configureCalendar().catch(showError);
     void configureMessages().catch(showError);
+    void configureFiles().catch(showError);
   }
   if (isIPad) {
     appReady = true;
@@ -3564,6 +3679,7 @@ async function displayApp(status: EnrollmentStatus | { pending: true }, paired =
     offerNotifications: async () => {
       await callAudio.offerNotifications();
       await configureMessages({ offer: true }).catch(showError);
+      await configureFiles({ offer: true }).catch(showError);
     },
     startAssistantVoice: assistantStarter(),
     discardCapture: discardScreen,
@@ -4107,6 +4223,7 @@ void Native.addListener("foregroundReady", (event) => {
   if (enrolled) {
     void configureCalendar().catch(showError);
     void configureMessages().catch(showError);
+    void configureFiles().catch(showError);
   }
   if (enrolled || !isIPad) void Native.callLocation({}).then(renderCallLocation).catch(showError);
   if (!isIPad) void Native.callMotion?.({}).then(renderCallMotion).catch(showError);

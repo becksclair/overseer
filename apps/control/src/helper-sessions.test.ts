@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OperatorDispatchContext } from "@overseer/operator-contract";
+import { until } from "@overseer/test-support";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { Ledger } from "./ledger.ts";
@@ -14,8 +15,16 @@ import { PortableMcpPool } from "./portable-mcp-pool.ts";
 
 const call = () => ({ toolCallId: crypto.randomUUID(), untrustedSources: ["portable-mcp"] });
 
-/** Real workers whose model calls `js` in each turn and answers with what it said. */
-async function workers(allowResults: boolean) {
+/** Whether the session may have its helpers' results, and whether the owner themself is in it. */
+type Allowed = {
+  allowResults: boolean;
+  isOwnerIn?: boolean;
+  /** Keeps a worker at its job until it is interrupted, which this is told of. */
+  interrupted?: () => void;
+};
+
+/** Real workers whose model calls `js` in each turn, if it has it, and answers with what it said. */
+async function workers(allowed: Allowed) {
   const directory = mkdtempSync(join(tmpdir(), "helper-sessions-"));
   const plugin = join(directory, "plugins", "shelf");
   mkdirSync(plugin, { recursive: true });
@@ -40,7 +49,16 @@ async function workers(allowResults: boolean) {
   const fake = fakeSessions();
   const given: NonNullable<OperatorDispatchContext["tools"]>[] = [];
   const prompts: string[] = [];
-  const brain = makeFakeBrainFactory(async (_id, _prompt, _turn, tools) => {
+  const messages: string[] = [];
+  const brain = makeFakeBrainFactory(async (_id, message, _turn, tools, signal) => {
+    messages.push(message);
+    if (allowed.interrupted && messages.length === 1)
+      await new Promise<void>((resolve) =>
+        signal!.addEventListener("abort", () => {
+          allowed.interrupted!();
+          resolve();
+        }),
+      );
     if (!tools?.tools.some(({ name }) => name === "js")) return "none";
     given.push(tools);
     const result = await tools.invoke("js", { code: "6 * 7" }, call());
@@ -59,7 +77,8 @@ async function workers(allowResults: boolean) {
     stateDirectory: directory,
     pluginsRoots: [join(directory, "plugins")],
     resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
-    allowResults: () => allowResults,
+    allowResults: () => allowed.allowResults,
+    isOwnerIn: () => allowed.isOwnerIn === true,
     nodeRepl: fake.sessions,
   });
   const tools = coordinator.bind({
@@ -67,14 +86,22 @@ async function workers(allowResults: boolean) {
     threadGeneration: 1,
     isCurrent: () => true,
   });
+  type AgentTool = "spawn_agent" | "send_input" | "wait_agent" | "read_agent";
+  const use = async (name: AgentTool, args: object) =>
+    tools.invoke(name, args, { toolCallId: crypto.randomUUID() });
   return {
     ...fake,
     given,
     prompts,
-    async ask(name: "spawn_agent" | "send_input", args: object) {
-      const result = await tools.invoke(name, args, { toolCallId: crypto.randomUUID() });
-      return (result as { data: { agentId: string; summary: string } }).data;
+    /** What each turn of a worker was given to do. */
+    messages,
+    async ask(name: AgentTool, args: object) {
+      const { data } = (await use(name, args)) as {
+        data: { agentId: string; summary: string; readsOnly?: true };
+      };
+      return data;
     },
+    use,
     async [Symbol.asyncDispose]() {
       await coordinator.close();
       await pool.close();
@@ -87,7 +114,7 @@ async function workers(allowResults: boolean) {
 test.each([true, false])(
   "each worker has a session of its own from its first turn on (files results: %s)",
   async (allowResults) => {
-    const at = await workers(allowResults);
+    const at = await workers({ allowResults });
     const seen: string[] = [];
     {
       await using _ = at;
@@ -118,9 +145,50 @@ test.each([true, false])(
   },
 );
 
-test("a worker that she lets only read has none, because a script could change anything", async () => {
-  await using at = await workers(true);
+test.each([
+  ["has one from the next job on in the owner's session", true, true],
+  ["has none later either while someone else is on the line", false, false],
+  ["has none later either on a call with someone else that gets results", true, false],
+])("a worker that she lets only read has none, and %s", async (_, allowResults, isOwner) => {
+  await using at = await workers({ allowResults, isOwnerIn: isOwner });
   const job = { task_name: "Look", message: "Find the note", reads_only: true, wait: true };
-  expect((await at.ask("spawn_agent", job)).summary).toContain("none");
+  const { agentId, summary } = await at.ask("spawn_agent", job);
+  // A script could change anything.
+  expect(summary).toContain("none");
   expect(at.prompts[0]).not.toContain(NODE_REPL_GUIDANCE);
+  expect(at.messages[0]).toContain("This job only reads.");
+
+  // It is given no more by a click that it may not make.
+  const click = { target: agentId, message: "Click it", purchase_approval: "approval-1" };
+  expect(await at.use("send_input", click)).toMatchObject({
+    kind: "denied",
+    reason: expect.stringContaining(isOwner ? "Only a plugin worker" : "makes no click"),
+  });
+  expect((await at.ask("read_agent", { target: agentId })).readsOnly).toBe(true);
+
+  const next = (message: string, wait: boolean) =>
+    at.ask("send_input", { target: agentId, message, wait });
+  // What it may do is told from the start of the job, and not only once that is over.
+  expect((await next("Save it as a draft", false)).readsOnly).toBe(isOwner ? undefined : true);
+  await at.ask("wait_agent", { targets: [agentId] });
+  expect((await next("And add the date", true)).summary).toContain(
+    isOwner ? `42 from ${agentId}` : "none",
+  );
+  const [, second, third] = at.messages;
+  expect(second!.includes("This job only reads.")).toBe(!isOwner);
+  expect(second!.includes("Your earlier job only read.")).toBe(isOwner);
+  expect(second!.includes(NODE_REPL_GUIDANCE)).toBe(isOwner);
+  expect(third!.includes("only read")).toBe(!isOwner);
+});
+
+test("a worker that only reads gets no more if somebody comes in while it is interrupted", async () => {
+  const allowed: Allowed = { allowResults: true, isOwnerIn: true };
+  allowed.interrupted = () => (allowed.isOwnerIn = false);
+  await using at = await workers(allowed);
+  const job = { task_name: "Look", message: "Find the note", reads_only: true, wait: false };
+  const { agentId } = await at.ask("spawn_agent", job);
+  await until(() => at.messages.length === 1);
+  const more = { target: agentId, message: "Save it", interrupt: true, wait: true };
+  expect(await at.ask("send_input", more)).toMatchObject({ readsOnly: true });
+  expect(at.messages[1]).toContain("This job only reads.");
 });

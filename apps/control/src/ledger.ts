@@ -191,9 +191,11 @@ import {
   restorePhoneLineSettings,
   writePhoneLineSettings,
 } from "./phone-line-settings.ts";
+import { createT3Watches } from "./t3-watch-store.ts";
 import { migrateWatchRules } from "./watch-rule-store.ts";
 import { migrateJobAlerts } from "./job-alerts.ts";
 import { forgetPhoneContacts, migratePhoneContacts } from "./phone-contacts.ts";
+import { forgetPhoneFiles, migratePhoneFiles } from "./phone-files.ts";
 import { forgetPhoneTexts, migratePhoneTexts } from "./phone-texts.ts";
 import { migrateOwnWriting, readOwnWriting, writeOwnWriting } from "./own-writing.ts";
 import {
@@ -288,6 +290,7 @@ import {
 } from "./source-labels.ts";
 import type { EarlierSaid } from "./owner-asked.ts";
 import { wholeReply } from "./voice-note.ts";
+import { useLog } from "./ledger-log.ts";
 
 export { SCHEMA_VERSION };
 
@@ -1229,6 +1232,7 @@ export class Ledger {
   readonly #initialSettings: VoiceSettings;
   readonly #personas: PersonaRegistry;
   readonly #androidEnrollment: AndroidEnrollmentLedger;
+  readonly #endLog: (() => void) | undefined;
   readonly reminders: ReminderStore;
   readonly brainTranscripts: BrainTranscriptStore;
   readonly routineTranscripts: RoutineTranscriptStore;
@@ -1284,8 +1288,15 @@ export class Ledger {
       },
       calls: (...withdrawal) => withdrawFromCalls(this.database, ...withdrawal),
     });
-    this.migrate(path);
+    try {
+      this.migrate(path);
+    } catch (error) {
+      // The ledger stays as it was found, also without the files of a log beside it.
+      this.close();
+      throw error;
+    }
     createCodingStarts(this.database);
+    createT3Watches(this.database);
     this.addSteerColumn();
     migrateOwnWriting(this.database);
     markOutsideRecaps(this.database);
@@ -1294,18 +1305,22 @@ export class Ledger {
     this.requests = new RequestStore(this.database);
     this.standingInstructions = new StandingInstructionStore(this.database);
     this.assertPersonaRevisions();
+    // Last, so a start that is refused leaves the ledger as it was.
+    this.#endLog = useLog(this.database, path);
   }
 
   close(): void {
+    this.#endLog?.();
     this.database.close();
   }
 
   private configure(): void {
-    this.database.exec("PRAGMA journal_mode = DELETE");
+    this.database.exec("PRAGMA busy_timeout = 5000");
+    // Every commit is on the disk before it counts. With a log this is the same as FULL. A ledger
+    // that keeps its rollback journal needs EXTRA.
     this.database.exec("PRAGMA synchronous = EXTRA");
     this.database.exec("PRAGMA foreign_keys = ON");
     this.database.exec("PRAGMA secure_delete = ON");
-    this.database.exec("PRAGMA busy_timeout = 5000");
   }
 
   private migrate(path: string): void {
@@ -1907,6 +1922,11 @@ export class Ledger {
       this.transaction(() => {
         migrateRequests(this.database);
         this.database.exec("PRAGMA user_version = 100");
+      });
+    if (version < 101)
+      this.transaction(() => {
+        migratePhoneFiles(this.database);
+        this.database.exec("PRAGMA user_version = 101");
       });
   }
 
@@ -3070,6 +3090,7 @@ export class Ledger {
       this.database.query("DELETE FROM phone_readings WHERE device_id = ?").run(deviceId);
       forgetPhoneTexts(this.database, deviceId);
       forgetPhoneContacts(this.database, deviceId);
+      forgetPhoneFiles(this.database, deviceId);
       this.database.query("DELETE FROM android_handoff_tokens WHERE device_id = ?").run(deviceId);
       this.database.query("DELETE FROM android_handoffs WHERE device_id = ?").run(deviceId);
       this.database
@@ -3647,8 +3668,11 @@ export class Ledger {
    * unlocks (`owner_locked` -> `owner_unlocked`) and already had a pre-unlock `external_phone`
    * operator thread bound, so post-unlock turns get a clean `"owner"` Brain thread instead of
    * staying pinned to the pre-unlock `external_phone` thread.
+   *
+   * Also when a new phone call asks for something on a session that has a thread already. Its system
+   * prompt and its words are those of the call before, which may have been with somebody else.
    */
-  rotateOperatorThreadOnOwnerUnlock(voiceSessionId: string): boolean {
+  rotateOperatorThread(voiceSessionId: string, origin: "unlock" | "session"): boolean {
     return this.transaction(() => {
       this.assertSessionNotFrozenInside(voiceSessionId);
       const current = this.database
@@ -3662,7 +3686,7 @@ export class Ledger {
         )
         .get(voiceSessionId);
       if (!current || current.opencode_session_id === null) return false;
-      this.startOverInside(voiceSessionId, current.thread_generation, "unlock");
+      this.startOverInside(voiceSessionId, current.thread_generation, origin);
       return true;
     });
   }

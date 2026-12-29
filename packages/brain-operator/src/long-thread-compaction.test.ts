@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
@@ -311,6 +311,89 @@ describe("until the new summary is complete, the messages stay", () => {
     isDown = false;
     await turn(LONG);
     expect(summaries()).toEqual(["A summary."]);
+  });
+});
+
+/** Too long together with what `writing` begins with, and short enough without it. */
+const LATER = filler(70_000);
+
+/** A thread whose summary in the background waits before its end, as do `count` answers from it. */
+async function writing({ count = 1, limitMs = 299_999, first = "The first summary." } = {}) {
+  const limits = spyOn(AbortSignal, "timeout");
+  cleanup.push(() => limits.mockRestore());
+  const opened = await thread({
+    compactAtTokens: 30_000,
+    backgroundTriggerTokens: 10_000,
+    keepRecentTokens: 10,
+    limitMs,
+  });
+  const { fixture, turn, asked } = opened;
+  fixture.countTokens();
+  fixture.answer((text) => {
+    if (!isSummary(text)) return "Noted.";
+    return asked().length === 1 ? first : "Another summary.";
+  });
+  await turn("Hello.");
+  fixture.pause({ after: 1, count });
+  await turn(`The ferry leaves at 06:40. ${filler(60_000)}`);
+  await fixture.paused();
+  expect(asked()).toHaveLength(1);
+  return {
+    ...opened,
+    /** Resolves once a turn waits for that summary, with a time limit of its own. */
+    waited: () =>
+      until(() => limits.mock.calls.filter(([ms]) => ms === limitMs).length === 2 || undefined),
+  };
+}
+
+describe("a limit that is reached while a summary is being written in the background", () => {
+  test("waits for that one", async () => {
+    const { fixture, say, summaries, waited } = await writing();
+    const { ended } = await say(LATER);
+    await waited();
+    fixture.resume();
+    expect(await ended).toBe("completed");
+    expect(summaries()).toEqual(["The first summary."]);
+    // Its own request comes right after the one for the summary.
+    expect(fixture.requests.slice(2, 4).map((request) => isSummary(request.lastUserText))).toEqual([
+      true,
+      false,
+    ]);
+    expect(fixture.requests[3]!.dialogue.join("\n")).toContain("The first summary.");
+  });
+
+  test("goes on without a summary if none is written in time", async () => {
+    using timers = stoppedClock();
+    const { fixture, say, summaries } = await writing({ count: Infinity, limitMs: 100 });
+    const { ended } = await say(LATER);
+    // Nothing is answered until the turn goes on, however many summaries were asked for by then.
+    await timers.until(() => summaries().length === 1);
+    fixture.resume();
+    expect(await timers.through(ended)).toBe("completed");
+    expect(summaries()).toEqual([expect.stringContaining("The ferry leaves at 06:40.")]);
+  });
+
+  test("asks for another if that one fails", async () => {
+    const { fixture, say, summaries, waited } = await writing({ first: "" });
+    const { ended } = await say(LATER);
+    await waited();
+    fixture.resume();
+    expect(await ended).toBe("completed");
+    expect(summaries()).toEqual(["Another summary."]);
+  });
+
+  test("ends when the owner stops the turn, and the messages stay", async () => {
+    const { fixture, turn, say, stop, asked, summaries, waited } = await writing({ first: "" });
+    const { ended } = await say(LATER);
+    await waited();
+    await stop();
+    expect(await ended).toBe("cancelled");
+    expect(summaries()).toEqual([]);
+
+    fixture.resume();
+    await turn(LATER);
+    expect(asked().at(-1)).toContain("The ferry leaves at 06:40.");
+    expect(summaries()).toEqual(["Another summary."]);
   });
 });
 

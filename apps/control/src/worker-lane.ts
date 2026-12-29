@@ -412,6 +412,8 @@ export function createCodingWorkerLane(options: {
       for (const steer of waiting) steer.isAfterStop = false;
     };
     const thread = threadOf(job);
+    /** Is that of the request once the job can know of it. After a crash, the next start notes it. */
+    const asWork = { kind: "coding", id: job.job_id } as const;
     try {
       await settle(
         host.send(job.thread_id!, fresh?.text ?? job.send_text!, fresh?.id ?? job.send_id!, () => {
@@ -439,7 +441,6 @@ export function createCodingWorkerLane(options: {
                 // An earlier stop is not about this.
                 stop_id: null,
               });
-              noteWork(database, { kind: "coding", id: job.job_id });
             });
         }),
       );
@@ -453,6 +454,7 @@ export function createCodingWorkerLane(options: {
       }
       if (isAmbiguousWorkerFailure(error)) {
         worksAgain();
+        noteWork(database, asWork);
         return "unconfirmed";
       }
       onError?.(error);
@@ -472,8 +474,10 @@ export function createCodingWorkerLane(options: {
         delivery_unknown: earlier,
         ...(outcome !== "sent" && job.state === "stopped" && { state: "stopped" }),
       });
-      if (outcome === "sent") awaitCodingEnd(database, job);
-      else {
+      if (outcome === "sent") {
+        awaitCodingEnd(database, job);
+        noteWork(database, asWork);
+      } else {
         if (fresh?.task || (!fresh && job.send_id === `overseer-worker:${job.job_id}:task`))
           database.run("DELETE FROM coding_job_starts WHERE job_id=?", [job.job_id]);
         if (!wasAwaited) forgetCodingEnd(database, job.job_id);
@@ -535,6 +539,12 @@ export function createCodingWorkerLane(options: {
     }
     finishStop(job, stopId);
     return "stopped";
+  }
+
+  /** The same for a job that may never have begun, or is no longer at work. */
+  async function cancel(job: JobRow): Promise<"stopped" | "stopping" | "manual" | undefined> {
+    if (job.state === "launching") return;
+    return job.state === "stopped" || job.state === "manual" ? job.state : stop(job);
   }
 
   /**
@@ -705,6 +715,14 @@ export function createCodingWorkerLane(options: {
         const job = pending && row(pending.jobId);
         return job ? answer(job, pending.requestId, answers, current) : false;
       }),
+    /** Stops a job of any session. The caller knows that the owner may do that from where they are. */
+    stopJob(jobId: string, isWanted: () => boolean) {
+      dropWaiting(jobId, false);
+      return serial(async () => {
+        const job = disposed || !isWanted() ? undefined : row(jobId);
+        return job && cancel(job);
+      });
+    },
     /** Runs once at startup, before any tool is offered. */
     start,
     /** Queue cancellation as soon as Reset commits. The periodic sweep retries it. */
@@ -995,10 +1013,8 @@ export function createCodingWorkerLane(options: {
           case "coding_cancel": {
             const input = schemas.coding_cancel.safeParse(args);
             const job = input.success && owned(input.data.jobId);
-            if (!job || job.state === "launching") return denied("No such coding job");
-            if (job.state === "stopped" || job.state === "manual")
-              return { kind: "result", status: job.state };
-            return { kind: "result", status: await stop(job) };
+            const status = job && (await cancel(job));
+            return status ? { kind: "result", status } : denied("No such coding job");
           }
         }
         return denied("Unknown tool");

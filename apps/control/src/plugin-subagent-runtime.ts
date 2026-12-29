@@ -28,11 +28,11 @@ import { isCodingConnector } from "./portable-mcp-pool.ts";
 import type {
   AllowedCallOutcome,
   CardToAnswer,
-  DraftWithdrawal,
   OwnerAnswer,
+  PluginDraft,
   PortableMcpCallAuthorization,
   PortableMcpPool,
-  SavedDraft,
+  StandingDraft,
 } from "./portable-mcp-pool.ts";
 import {
   portablePluginAvailableInSession,
@@ -60,7 +60,6 @@ export type NotedDraft = {
   plugin: string;
   id: string;
   message?: OutgoingMessage;
-  withdrawal?: DraftWithdrawal;
 };
 
 const CODEMODE_TOOL_NAME = "codemode";
@@ -307,8 +306,11 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   authorize?: PortableMcpCallAuthorization;
   /** Its job only looks at what became of a purchase. This is what it may open again for that. */
   look?: { mayOpen: () => readonly Reopening[]; also: AlsoToCheck } | undefined;
-  /** Its job only reads: a tool that is not marked as one that only reads is refused to it. */
-  readsOnly?: boolean | undefined;
+  /**
+   * Whether its present job only reads: a tool that is not marked as one that only reads is then
+   * refused to it. A later job of the same worker can do more.
+   */
+  readsOnly?: () => boolean;
   /**
    * Asked as a call to a plugin starts, for whether the turn that makes it was stopped since, by
    * itself or with its job, so that it may begin nothing more.
@@ -335,12 +337,21 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   initialScratchpad?: Record<string, unknown>;
 };
 
+type PluginCall = { tool: string; arguments: unknown };
+/** A draft in an app, with the call that takes it back if the app has one. */
+type SavedByWorker = { id: string; takesBack?: PluginCall; mayBeGone?: true };
+
 export type PluginSubagentRuntime = {
   readonly systemPrompt: string;
   readonly binding: OperatorToolBinding;
   readonly namespaces: readonly string[];
   readonly loadedSkills: () => string[];
   pendingDrafts(): PendingDraft[];
+  /**
+   * For the worker itself, before it goes on: the drafts that it saved and that still stand, whoever
+   * has worked with them since, and its calls that may have saved one, as no answer to them has come.
+   */
+  leftInApps(): { drafts: SavedByWorker[]; unanswered: PluginCall[] };
   /** Returns and clears any skill override activated during single-skill init for turn 1. */
   consumeInitSkillOverride(): SkillModelEffortOverride | undefined;
   /** Restores default execution state when a subagent turn ends, fails, or aborts. */
@@ -380,6 +391,10 @@ export async function createPluginSubagentRuntime(
   // Only a pending draft needs extra context. After a decision the card record speaks for
   // itself. Even an uncertain send must never turn back into a suggestion to send.
   const drafts = new Map<string, PendingDraft>();
+  /** Every draft that it saved, with the namespace of the app. The pool knows which still stand. */
+  const saved = new Map<string, string>();
+  /** Its calls that may have saved a draft and have no answer yet. */
+  const cutOff = new Set<PluginCall>();
   let draftNumber = 0;
   let asking = new AbortController();
   /** Ends a question with its call, or with the worker's turn. */
@@ -655,9 +670,7 @@ export async function createPluginSubagentRuntime(
     "6. Inside `codemode`, `store(key, value)` and `load(key)` persist compact structured data across codemode runs and daemon restarts (up to 256 KB total). Do not `store()` raw API responses when a projection, summary, or direct return suffices, and clear stale keys with `store(key, undefined)` before storing new data.",
     options.look
       ? `7. ${lookRule(options.look.mayOpen())}`
-      : options.readsOnly
-        ? "7. This job only reads. Every tool that could change or send something is refused to you: report what you found, and what would still have to be done."
-        : `7. ${purchaseRule} That is ${askToBuyTool.name}, called on its own and not inside \`codemode\`, so end the script before that click.`,
+      : `7. ${purchaseRule} That is ${askToBuyTool.name}, called on its own and not inside \`codemode\`, so end the script before that click.`,
     ...(skillSections.length > 0 ? ["## Scoped Plugin Skills\n" + skillSections.join("\n\n")] : []),
     ...(preloadedSkillBodies.length > 0
       ? ["## Preloaded Skills\n" + preloadedSkillBodies.join("\n\n")]
@@ -667,37 +680,41 @@ export async function createPluginSubagentRuntime(
 
   const binding: OperatorToolBinding = {
     getSkillOverride: () => activeTurnSkillOverride,
-    tools: [
-      {
-        name: CODEMODE_TOOL_NAME,
-        description:
-          CODEMODE_TOOL_DESCRIPTION +
-          "\nScoped namespaces: " +
-          (pendingNamespaces.length > 0 ? pendingNamespaces.join(", ") : "(none)"),
-        inputSchema: codemodeInputSchema,
-        validateRawArguments: true as const,
-      },
-      {
-        name: LOAD_SKILL_TOOL_NAME,
-        description:
-          "Load the full SKILL.md instructions (and list available references) for a skill in one of this subagent's scoped plugins.",
-        inputSchema: loadSkillInputSchema,
-        validateRawArguments: true as const,
-      },
-      {
-        name: READ_REFERENCE_TOOL_NAME,
-        description:
-          "Read one contained reference document under a scoped plugin skill's references/ directory.",
-        inputSchema: readReferenceInputSchema,
-        validateRawArguments: true as const,
-      },
-      ...(options.look
-        ? [waitToLookTool]
-        : options.authorize && !options.readsOnly
-          ? [askToBuyTool]
-          : []),
-    ],
+    get tools() {
+      return [
+        {
+          name: CODEMODE_TOOL_NAME,
+          description:
+            CODEMODE_TOOL_DESCRIPTION +
+            "\nScoped namespaces: " +
+            (pendingNamespaces.length > 0 ? pendingNamespaces.join(", ") : "(none)"),
+          inputSchema: codemodeInputSchema,
+          validateRawArguments: true as const,
+        },
+        {
+          name: LOAD_SKILL_TOOL_NAME,
+          description:
+            "Load the full SKILL.md instructions (and list available references) for a skill in one of this subagent's scoped plugins.",
+          inputSchema: loadSkillInputSchema,
+          validateRawArguments: true as const,
+        },
+        {
+          name: READ_REFERENCE_TOOL_NAME,
+          description:
+            "Read one contained reference document under a scoped plugin skill's references/ directory.",
+          inputSchema: readReferenceInputSchema,
+          validateRawArguments: true as const,
+        },
+        ...(options.look
+          ? [waitToLookTool]
+          : options.authorize && !options.readsOnly?.()
+            ? [askToBuyTool]
+            : []),
+      ];
+    },
     async invoke(name, rawArgs, call) {
+      // A script that a stopped job left behind keeps to what that job could do.
+      const readsOnly = options.readsOnly?.() === true;
       if (options.look?.also.isOver) return LOOK_FILED;
       if (name === waitToLookTool.name && options.look) {
         if (closed) return NOT_ACTIVE;
@@ -706,7 +723,7 @@ export async function createPluginSubagentRuntime(
         return closed ? NOT_ACTIVE : waited;
       }
       if (name === askToBuyTool.name) {
-        if (closed || options.look || options.readsOnly || !options.authorize) return NOT_ACTIVE;
+        if (closed || options.look || readsOnly || !options.authorize) return NOT_ACTIVE;
         const signal = whileAsking(call.signal);
         const answer = await askToBuy(options.authorize, rawArgs, signal, agentId);
         const approval = sanitizeEventPayload({
@@ -861,7 +878,7 @@ export async function createPluginSubagentRuntime(
                 `Tool "${rawToolSuffix}" does not exist in namespace "${bindingForNs.namespace}". Call api("${bindingForNs.namespace}") to inspect available tools.`,
               );
             }
-            if (options.readsOnly && matched.annotations?.readOnlyHint !== true) {
+            if (readsOnly && matched.annotations?.readOnlyHint !== true) {
               throw new Error(`This job only reads, and "${matched.name}" can do more than read.`);
             }
 
@@ -896,18 +913,19 @@ export async function createPluginSubagentRuntime(
             called.add(pkg.name);
             let requested: { key: string; number: number } | undefined;
             const noteDraft = options.noteDraft?.();
-            const noted = ({ id, withdrawal }: SavedDraft): NotedDraft => ({
-              plugin: pkg.name,
-              id,
-              ...(withdrawal && { withdrawal }),
-            });
-            function onDraft(draft: SavedDraft, state: "saved" | "requested" | "gone") {
+            const noted = ({ id }: PluginDraft): NotedDraft => ({ plugin: pkg.name, id });
+            function onDraft(
+              draft: StandingDraft,
+              state: "saved" | "requested" | "gone" | "ended",
+            ) {
               const { key } = draft;
-              if (state !== "requested") noteDraft?.(noted(draft), state);
-              if (state === "gone") return;
+              if (state === "saved" || state === "ended") noteDraft?.(noted(draft), "saved");
+              if (state === "gone" || state === "ended") return noteDraft?.(noted(draft), "gone");
               const known = drafts.get(key);
               if (state === "saved") {
-                if (!known) drafts.set(key, { number: ++draftNumber, state });
+                // One that may have been sent is not reported as only saved.
+                if (!known && !draft.mayBeGone) drafts.set(key, { number: ++draftNumber, state });
+                saved.set(key, bindingForNs!.namespace);
                 savedHere.add(key);
               } else if (known) {
                 requested = { key, number: known.number };
@@ -1071,7 +1089,7 @@ export async function createPluginSubagentRuntime(
                   signal: AbortSignal.any([clock.signal, toolCtx.signal]),
                   authorize: wrappedAuthorize,
                   // The pool holds the call to it too, by what the server says at that moment.
-                  ...((options.readsOnly ||
+                  ...((readsOnly ||
                     (options.look && matched.annotations?.readOnlyHint === true)) && {
                     readOnlyOnly: true,
                   }),
@@ -1080,6 +1098,14 @@ export async function createPluginSubagentRuntime(
                     onDraftRead: (draft, message) =>
                       noteDraft({ ...noted(draft), message }, "saved"),
                   }),
+                  onUnanswered() {
+                    const made = {
+                      tool: `${bindingForNs!.namespace}__${matched.name}`,
+                      arguments: args,
+                    };
+                    cutOff.add(made);
+                    return () => void cutOff.delete(made);
+                  },
                   isStopped,
                   ...(options.files && { files: options.files }),
                 },
@@ -1231,6 +1257,19 @@ export async function createPluginSubagentRuntime(
     namespaces: pendingNamespaces,
     loadedSkills: () => [...loadedSkillKeys],
     pendingDrafts: () => [...drafts.values()],
+    leftInApps: () => ({
+      drafts: [...saved].flatMap(([key, namespace]) => {
+        const draft = options.pool.standingDraft(key);
+        if (!draft) return [];
+        const { id, withdrawal, mayBeGone } = draft;
+        const takesBack = withdrawal && {
+          tool: `${namespace}__${withdrawal.tool}`,
+          arguments: withdrawal.arguments,
+        };
+        return [{ id, ...(takesBack && { takesBack }), ...(mayBeGone && { mayBeGone }) }];
+      }),
+      unanswered: [...cutOff],
+    }),
     consumeInitSkillOverride() {
       const override = pendingInitSkillOverride;
       pendingInitSkillOverride = undefined;

@@ -47,7 +47,14 @@ import {
   FakePhoneRealtime,
   openCall,
 } from "./phone-runtime-fixture.ts";
-import { FakeOperator, OPERATOR_MODEL, operatorFinish, operatorReply } from "./runtime-fixture.ts";
+import {
+  FakeOperator,
+  OPERATOR_MODEL,
+  operatorFinish,
+  operatorReply,
+  SwitchableManager,
+  SwitchableOperator,
+} from "./runtime-fixture.ts";
 import { HEARD, HEARD_IN_PUBLIC } from "./source-facts.ts";
 import { until } from "@overseer/test-support";
 import { inBothLanes } from "./test-support.ts";
@@ -238,11 +245,14 @@ async function openExternalSession(
   fixture: Awaited<ReturnType<typeof createRuntimeFixture>>,
   sessionId: string,
   gate: PhoneTrustGate,
+  callDirection?: "outbound",
 ) {
   const socket = await ControlSocket.open(`ws://127.0.0.1:${fixture.runtime.port!}/v1/control`);
-  const connectionEpoch = await socket.start(sessionId);
+  const sessionChannel = "phone_call" as const;
+  const placed = callDirection && { sessionChannel, callDirection, callerNumber: "+390550000000" };
+  const connectionEpoch = await socket.start(sessionId, placed);
   fixture.runtime.registerPhoneTrustGate(sessionId, gate);
-  await openCall(fixture.runtime, sessionId, connectionEpoch);
+  await openCall(fixture.runtime, sessionId, connectionEpoch, placed && { sessionChannel });
   return { socket, connectionEpoch, providerSessionId: `rtc_${sessionId}` };
 }
 
@@ -409,8 +419,8 @@ describe("external phone runtime integration", () => {
             phone ? { ...context, currentContext: () => context } : undefined,
             {
               skipDeferredWrap: true,
-              otherWork: {
-                add: async () => ({ status: "added", note: "Added" }),
+              requestChanges: {
+                change: async () => ({ status: "added", note: "Added" }),
                 stop: async () => ({ status: "stopped", note: "Stopped" }),
               },
             },
@@ -450,10 +460,10 @@ describe("external phone runtime integration", () => {
         });
         await use("public_web_search");
         expect(web.invocations).toEqual(["public_web_search"]);
-        expect(await use("stop_other_work", { work_id: "work" })).toMatchObject({
+        expect(await use("stop_request", { request_id: "one" })).toMatchObject({
           status: "stopped",
         });
-        expect(await use("add_to_other_work", { work_id: "work" })).toMatchObject({
+        expect(await use("change_request", { request_id: "one" })).toMatchObject({
           status: "added",
         });
         // A live binding can outlast the phone gate. The default owner trust of an
@@ -886,6 +896,35 @@ describe("external phone runtime integration", () => {
           session.socket.close();
           await fixture.close();
         }
+      }
+    });
+
+    test("offers nobody but the owner to hold what could not be started", async () => {
+      const operator = new SwitchableOperator();
+      const fixture = await createRuntimeFixture({ operators: new SwitchableManager(operator) });
+      const sessionId = "away-voice";
+      const gate = await publicGate(makeVerifier().verifier, "away");
+      const session = await openExternalSession(fixture, sessionId, gate, "outbound");
+      try {
+        operator.available = false;
+        await fixture.runtime.handleOpenAiFunctionCall({
+          voiceSessionId: sessionId,
+          providerSessionId: session.providerSessionId,
+          providerCallId: "save-table",
+          name: "delegate_to_operator",
+          instruction: "Save the table",
+        });
+        await until(() => fixture.realtime.outputs.length > 0);
+        expect(fixture.realtime.outputs).toMatchObject([{ output: { status: "unavailable" } }]);
+        await until(() =>
+          fixture.ledger.database
+            .query("SELECT 1 FROM delegations WHERE callback_state = 'sent'")
+            .get(),
+        );
+        expect(fixture.runtime.waitingTask(sessionId)).toBeUndefined();
+      } finally {
+        session.socket.close();
+        await fixture.close();
       }
     });
 
@@ -1905,6 +1944,8 @@ describe("external phone runtime integration", () => {
         expect(dial).toHaveBeenCalledWith(destination, {
           targetDeviceRole: "outbound_companion",
           singleAttempt: true,
+          beforeSend: expect.any(Function),
+          onSent: expect.any(Function),
         });
         report("companion", "out-1", "outbound", destination);
         if (scenario !== "delayed") report("full-line", "in-1", "inbound", OWNER_NUMBER);

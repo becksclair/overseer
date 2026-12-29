@@ -33,13 +33,17 @@ const PIXEL =
 
 type Emitted = ReturnType<typeof picture> | { mimeType: string; notShown: string };
 
-const session = (images: Emitted[], onCall?: () => void): OperatorToolBinding => ({
+const session = (
+  images: Emitted[],
+  onCall?: () => void,
+  source = "node-repl",
+): OperatorToolBinding => ({
   tools: [{ name: "js", description: "Run JavaScript", inputSchema: z.looseObject({}) }],
   async invoke() {
     onCall?.();
     return {
       kind: "untrusted",
-      source: "node-repl",
+      source,
       data: { text: "drawn", images, isError: false },
     };
   },
@@ -140,7 +144,7 @@ async function brain(name: keyof typeof PROVIDERS, transcripts?: BrainTranscript
      * Has her call `js` once, and open what the owner sent, if anything, after it or before. Returns
      * the pictures in each request, and the last one whole.
      */
-    async draw(images: Emitted[], sent?: string, opensFirst = false) {
+    async draw(images: Emitted[], sent?: string, opensFirst = false, source?: string) {
       const before = requests().length;
       const stop = new AbortController();
       cleanup.push(() => stop.abort());
@@ -155,7 +159,7 @@ async function brain(name: keyof typeof PROVIDERS, transcripts?: BrainTranscript
           commandId: crypto.randomUUID(),
         },
         {
-          tools: session(images, () => sent && !opensFirst && callOnce("open_attachments")),
+          tools: session(images, () => sent && !opensFirst && callOnce("open_attachments"), source),
           ...(sent && {
             uploads: {
               files: [{ ...file, reference: "upload:1" }],
@@ -190,6 +194,15 @@ test.each(NAMES)("%s shows her the pictures she emitted, in order", async (name)
   // Each is there once, as a picture. The text beside it says which is which.
   expect([count(last, "RklSU1Q="), count(last, "U0VDT05E")]).toEqual([1, 1]);
   for (const said of ["drawn", "Broken", "width", '\\"picture\\"']) expect(last).toContain(said);
+});
+
+test.each(NAMES)("%s shows her a photo of the owner's phone, and no other source", async (name) => {
+  const at = await brain(name);
+  const photo = await at.draw([picture("RklSU1Q=")], undefined, false, "phone_files");
+  expect(photo.seen.at(-1)).toEqual(["RklSU1Q="]);
+  expect(count(photo.last, "RklSU1Q=")).toBe(1);
+  const other = await at.draw([picture("U0VDT05E")], undefined, false, "local-files");
+  expect(other.seen.at(-1)).not.toContain("U0VDT05E");
 });
 
 test.each(NAMES)("%s gets the newest pictures that a request has room for", async (name) => {

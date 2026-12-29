@@ -1,5 +1,8 @@
 import { Database } from "bun:sqlite";
+import { inOneTransaction } from "./leg-reads.ts";
+import { noteNews, noteWatchEnd, noteWork } from "./requests.ts";
 import type { RoutineOwner } from "./routine-transcripts.ts";
+import { watchOfThread, wholeUpdate } from "./t3-watch-store.ts";
 import type { WatchEventRecord, WatchRule } from "./watch-rules.ts";
 
 const RETAINED_ALERTS = 1_000;
@@ -61,13 +64,20 @@ export class WatchRuleStore {
   }
 
   addRule(rule: WatchRule): void {
-    this.database
-      .query("INSERT INTO watch_rules (id, rule_json) VALUES (?, ?)")
-      .run(rule.id, JSON.stringify(rule));
+    inOneTransaction(this.database, () => {
+      this.database
+        .query("INSERT INTO watch_rules (id, rule_json) VALUES (?, ?)")
+        .run(rule.id, JSON.stringify(rule));
+      if (rule.action !== "silent") noteWork(this.database, { kind: "watch_rule", id: rule.id });
+    });
   }
 
   removeRule(id: string): boolean {
-    return this.database.query("DELETE FROM watch_rules WHERE id = ?").run(id).changes > 0;
+    return inOneTransaction(this.database, () => {
+      const rule = this.database.query("DELETE FROM watch_rules WHERE id = ?").run(id);
+      if (rule.changes > 0) noteWatchEnd(this.database, { kind: "watch_rule", id }, "stopped");
+      return rule.changes > 0;
+    });
   }
 
   findRule(id: string): WatchRule | undefined {
@@ -187,10 +197,17 @@ export class WatchRuleStore {
             retainedAlert ? JSON.stringify(event) : null,
           );
         this.trimEvents(retainedAlert, maxUnread);
+        this.noteForWatch(event);
         onCommit?.();
         return !coalesced;
       })
       .immediate();
+  }
+
+  /** What a watched thread did is a result of the request to watch it, however it is told. */
+  private noteForWatch({ eventId: id, kind, observedAt: at, thread, ...event }: WatchEventRecord) {
+    const watch = thread && watchOfThread(this.database, thread.threadId);
+    if (watch) noteNews(this.database, watch, { id, kind, at, text: wholeUpdate(event) });
   }
 
   recordUnread(event: WatchEventRecord, maxUnread: number): void {

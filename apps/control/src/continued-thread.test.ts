@@ -343,8 +343,9 @@ test("she is still told what became of a card that was approved before the chang
   );
 });
 
-test("the app hears whether the new thread can use the computer", async () => {
+test("a call in the new thread can use the computer", async () => {
   const at = await chat(undefined, {
+    openAiRealtime: new FakePhoneRealtime(),
     desktop: {
       installed: () => true,
       open: never,
@@ -352,10 +353,10 @@ test("the app hears whether the new thread can use the computer", async () => {
     },
   });
   await at.ask("Hello");
-  const states = () => at.owner.messages.filter(({ type }) => type === "computer-use.state");
-  const before = states().length;
   expect((await at.change()).status).toBe(200);
-  await until(() => states().length > before);
+  await openCall(at.runtime, CHAT, at.owner.epoch, { sessionChannel: "standard" });
+  const ids = { voiceSessionId: CHAT, providerSessionId: `rtc_${CHAT}` };
+  expect(at.runtime.engageDesktop(ids)).toBe(true);
 });
 
 test("what is withdrawn later goes from the new thread too, and only that", async () => {
