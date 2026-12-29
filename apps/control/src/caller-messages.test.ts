@@ -617,7 +617,7 @@ describe("a caller whose call is over before the answer", () => {
     // No caller had wanted anything, so there is only what was found.
     expect(await line.chat()).toEqual([
       expect.stringMatching(
-        /^A call that you had me make: this was finished after .*lemon trees/su,
+        /^A call that you had me make, added after its report:\n\n> .*lemon trees/su,
       ),
     ]);
   });

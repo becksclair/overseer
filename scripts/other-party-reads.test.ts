@@ -13,6 +13,7 @@ import {
 } from "../packages/brain-operator/src/testing/codex-sse-fixture.ts";
 import { arrival, freePort, until } from "../packages/test-support/src/index.ts";
 import { BRIEFED_ON_CALL, brainSubagentToolNames } from "../apps/control/src/brain-subagents.ts";
+import type { CallFindings } from "../apps/control/src/call-summary.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
 import type { ConversationCard } from "../packages/protocol/src/index.ts";
 import { exchange, startSession } from "../apps/control/src/main-conversation-fixture.ts";
@@ -123,9 +124,16 @@ const requestJson = async (origin: string, path: string, body: unknown, bearer =
   return text ? JSON.parse(text) : undefined;
 };
 
+/** How what is given to the writer of the work for a call begins. */
+const CALL_WORK = '{"isPlaced":';
+
 async function startDaemon() {
   const home = await mkdtemp(join(tmpdir(), "overseer-call-reads-"));
   const model = startCodexSseFixture();
+  // Whoever writes of the work for a call repeats in the report what it was given.
+  model.answer((text) =>
+    text.startsWith(CALL_WORK) ? JSON.stringify({ report: text }) : undefined,
+  );
   const line = startLine();
   const internet = startInternet();
   const calendar = { saved: [] as unknown[], reads: 0 };
@@ -504,6 +512,10 @@ async function ownersApp(origin: string) {
   };
 }
 
+/** What the message about the work for a call was written from, which this model repeats. */
+const workIn = (text: string): CallFindings | undefined =>
+  text.startsWith(CALL_WORK) ? JSON.parse(text) : undefined;
+
 test.each(["outbound", "inbound"] as const)(
   "her subagents work for an %s call, during it and after it",
   async (direction) => {
@@ -530,11 +542,11 @@ test.each(["outbound", "inbound"] as const)(
       // They hang up while it is being saved. The owner still learns that it was.
       await call.hangUp();
       release();
-      const report =
+      const isTold = (text: string) =>
         direction === "outbound"
-          ? "this was finished after the call could be told of it"
-          : "The work on it is finished, but the call was over";
-      await until(() => app.chat.some((text) => text.includes(report)), "the message to the owner");
+          ? workIn(text) !== undefined
+          : text.includes("The work on it is finished, but the call was over");
+      await until(() => app.chat.some(isTold), "the message to the owner");
 
       // One that she does not wait for ends after her answer, and nobody on the call hears of it.
       release = daemon.holdCalendar();
@@ -558,12 +570,8 @@ test.each(["outbound", "inbound"] as const)(
       release();
       await until(
         () =>
-          app.chat.some(
-            (text) =>
-              text.includes("this was finished after") &&
-              // All that came of the call is in one message.
-              text.split("Echo: ").length === 3,
-          ),
+          // All that came of the call is in one message.
+          app.chat.some((text) => workIn(text)?.findings.length === 2),
         "what both workers did",
       );
     } catch (error) {

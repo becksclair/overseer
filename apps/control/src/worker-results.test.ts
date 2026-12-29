@@ -1056,8 +1056,19 @@ describe("the workers of one job", () => {
       await ends("change", end);
       const kiln = () => job("kiln", ["kiln", "change"]);
       const both = [
-        { text: "Wednesday is free", failed: false, toldAt: expect.any(String) },
-        { text, failed: end instanceof Error, toldAt: undefined, said: "no" },
+        {
+          text: "Wednesday is free",
+          failed: false,
+          outcome: "answered",
+          toldAt: expect.any(String),
+        },
+        {
+          text,
+          failed: end instanceof Error,
+          outcome: end instanceof Error ? "failed" : "unrecorded",
+          toldAt: undefined,
+          said: "no",
+        },
       ];
       expect(kiln()).toMatchObject(both);
       expect(kiln()[0]!.at < kiln()[1]!.at).toBeTrue();

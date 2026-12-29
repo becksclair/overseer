@@ -1188,6 +1188,37 @@ export class PhoneErrandStore {
     };
   }
 
+  /**
+   * The call of this session that was about an errand, which can have had others. An errand is
+   * matched while its call is set up, so that is the first one from then on.
+   */
+  errandCall(phoneSessionId: string): { errandId: string; callId: string } | undefined {
+    return (
+      this.#database
+        .query<{ errandId: string; callId: string }, [string]>(`
+          SELECT made.errand_id AS errandId, call.call_id AS callId
+          FROM phone_errand_attempts made
+          JOIN call_records call ON call.voice_session_id = made.phone_session_id
+          WHERE made.phone_session_id = ?
+          ORDER BY call.started_at >= made.started_at DESC,
+            abs(julianday(call.started_at) - julianday(made.started_at)) LIMIT 1
+        `)
+        .get(phoneSessionId) ?? undefined
+    );
+  }
+
+  /** What the inbox has about a call of this errand, oldest first. */
+  inboxItemsOfCall(errandId: string, phoneSessionId: string): PhoneInboxItem[] {
+    return this.#database
+      .query<PhoneInboxItemRow, [string, string]>(`
+        SELECT * FROM phone_inbox_items
+        WHERE errand_id = ? AND payload_json ->> '$.callSessionId' = ? AND state <> 'expired'
+        ORDER BY created_at
+      `)
+      .all(errandId, phoneSessionId)
+      .map(rowToInboxItem);
+  }
+
   /** Store the scrubbed delivery payload with the state transition, not the raw call. */
   commitAttempt(
     input: Parameters<PhoneErrandStore["recordAttemptIfAbsent"]>[0],

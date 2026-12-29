@@ -25,6 +25,7 @@ import type {
   BrainSubagentStore,
   BrainSubagentTranscriptTurn,
   BrainSubagentType,
+  WorkerCard,
 } from "./brain-subagent-store.ts";
 import { spokenFailureReason } from "./brain-failure.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
@@ -34,6 +35,7 @@ import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { onLegChanged } from "./leg-changes.ts";
 import { MainConversation, linkWork } from "./main-conversation.ts";
 import { onLegReadsWithdrawn, type WithdrawnRead } from "./leg-reads.ts";
+import type { CallFinding } from "./call-summary.ts";
 import { callAsks, cameToNothing, type OwnerCardNews } from "./plugin-approvals.ts";
 import type { PluginPermissionTier, PluginStateStore } from "./plugin-state-store.ts";
 import {
@@ -352,6 +354,21 @@ const closeAgentArgsSchema = z.strictObject({
       "Only when the owner has called off what its open card asks. The card is taken away, and nothing is sent or done for it.",
     ),
 });
+
+/** How the work of a helper for a call ended, with what came of its cards. */
+function endOfWork(
+  result: WorkerResult,
+  cards: readonly Pick<WorkerCard, "state">[],
+): CallFinding["outcome"] {
+  const { outcome, undone, uncertain, cutOff } = result;
+  // It may have been done, which "failed" would deny.
+  if (cutOff || cards.some(({ state }) => state === "unknown" || state === "unreadable"))
+    return "uncertain";
+  if (outcome === "failed") return "failed";
+  if (undone !== undefined || cards.some(({ state }) => state !== "done")) return "not_done";
+  if (outcome === "unknown" || uncertain) return "uncertain";
+  return outcome === "answered" || outcome === "empty" ? outcome : "unrecorded";
+}
 
 /** Both labels come from the request that started the workers, which was told to repeat it. */
 const isSameJob = (one: string, other: string) => one.toLowerCase() === other.toLowerCase();
@@ -1590,6 +1607,7 @@ export class BrainSubagentCoordinator {
               result.undone !== undefined ||
               result.cutOff !== undefined ||
               recorded.some(({ state }) => state !== "done"),
+            outcome: endOfWork(result, recorded),
             isUndone: result.undone !== undefined,
             wentOn: !settlesJob(result) && this.results.wentOnAfter(agentId, task, tasks),
             isOwed: purchases !== undefined,
