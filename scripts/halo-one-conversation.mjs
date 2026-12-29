@@ -56,6 +56,7 @@ export function installAndroid() {
       },
       callMotion: { enabled: false, permission: "off" },
       phoneMessages: { texts: "off", contacts: "off", codesHeldBack: false },
+      phoneFiles: { photos: "off", files: "off" },
       musicPlaybackAccess: { enabled: false },
       defaultAssistantAccess: { available: false, enabled: false },
       beginPhoneInboxRead: { read: 1 },
