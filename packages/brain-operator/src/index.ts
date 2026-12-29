@@ -118,6 +118,7 @@ export {
 import { FileCredentialStore } from "./credential-store.ts";
 import { BrainTap, type BrainDiagnostic } from "./diagnostics.ts";
 import { completionsAmbientSettings, PrivateApiKeyFile } from "./chat-completions.ts";
+import { bridgedComputerRoute, type ComputerRoute } from "./computer-bridge.ts";
 import {
   FIREWORKS_PROVIDER,
   FOREGROUND_MODEL,
@@ -307,12 +308,22 @@ export type EphemeralOptions = {
 
 const CHILD_NOT_ADMITTED = "the child is no longer wanted";
 
-/** A fetch that refuses before any byte leaves once `admit` says the child is no longer wanted. */
-function admittedFetch(admit: () => boolean, base: typeof fetch | undefined): typeof fetch {
-  return ((input: Parameters<typeof fetch>[0], init?: RequestInit) =>
-    admit()
-      ? (base ?? globalThis.fetch)(input, init)
-      : Promise.reject(new OperatorBackendError(CHILD_NOT_ADMITTED))) as typeof fetch;
+/**
+ * A fetch that refuses before any byte leaves once `admit` says the child is no longer wanted.
+ * Before each send after the first it awaits `ready`, as the owner can have begun to speak.
+ */
+function admittedFetch(
+  admit: () => boolean,
+  base: typeof fetch | undefined,
+  ready?: () => Promise<boolean>,
+): typeof fetch {
+  let isResend = false;
+  return (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const isReady = !isResend || (await ready?.()) !== false;
+    isResend = true;
+    if (!isReady || !admit()) throw new OperatorBackendError(CHILD_NOT_ADMITTED);
+    return (base ?? globalThis.fetch)(input, init);
+  }) as typeof fetch;
 }
 
 export type BrainOperatorOptions = {
@@ -768,6 +779,19 @@ export class BrainOperatorManager implements OperatorManagerContract {
       throw new OperatorBackendError("maxTurns must be a positive integer");
     }
     const speed = this.#speedOf(model);
+    const computerRoute: ComputerRoute | undefined =
+      fireworks ??
+      (piModel.input.includes("image")
+        ? bridgedComputerRoute({
+            models,
+            model: piModel,
+            fetchWhile: (send, ready) => {
+              const wanted = () => admit?.() !== false && send();
+              return claude?.fetchWhile(wanted, ready) ?? this.#chatGptFetch(tap, wanted, ready);
+            },
+            ...(claude ? { options: claude.streamOptions } : { tier: () => codexTier(speed()) }),
+          })
+        : undefined);
     // From here to the insert nothing awaits, so concurrent opens share one operator.
     const operator = new BrainOperator(
       { projectId: this.projectId, threadId, model },
@@ -809,8 +833,9 @@ export class BrainOperatorManager implements OperatorManagerContract {
           model.options.some(({ id, value }) => id === "serviceTier" && value === "priority") && {
             serviceTier: () => "priority" as const,
           }),
-        // Attachments and computer use check their images on the Fireworks request itself.
-        ...(fireworks && { computerRoute: tap?.route(fireworks) ?? fireworks }),
+        // Attachments check their images on the Fireworks request itself.
+        ...(fireworks && { attachmentRoute: fireworks }),
+        ...(computerRoute && { computerRoute: tap?.route(computerRoute) ?? computerRoute }),
         transcripts,
         ...(tap && { tap }),
         ...(this.#options.onUsage && { onUsage: this.#options.onUsage }),
@@ -896,10 +921,14 @@ export class BrainOperatorManager implements OperatorManagerContract {
   }
 
   /** Sends to ChatGPT, asking `admit` before every send, including a resend. */
-  #chatGptFetch(tap: BrainTap | undefined, admit?: () => boolean): typeof fetch {
+  #chatGptFetch(
+    tap: BrainTap | undefined,
+    admit?: () => boolean,
+    ready?: () => Promise<boolean>,
+  ): typeof fetch {
     // A loopback override must not be redirected elsewhere with the prompt and token.
     const pinned = this.#options.baseUrl ? noRedirectFetch : undefined;
-    return chatGptFetch(admit ? admittedFetch(admit, pinned) : pinned, (details) =>
+    return chatGptFetch(admit ? admittedFetch(admit, pinned, ready) : pinned, (details) =>
       tap?.note("model.refused", details),
     );
   }
@@ -927,7 +956,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
           reasoning: level === "off" ? undefined : level,
           fetch: fireworks?.fetch ?? this.#chatGptFetch(tap),
           streamOptions: fireworks?.streamOptions,
-          computerRoute: fireworks && (tap?.route(fireworks) ?? fireworks),
+          attachmentRoute: fireworks,
           tier: () => (fireworks ? fireworksTier(speed()) : codexTier(speed())),
         };
       },
@@ -1482,7 +1511,7 @@ type StandInRoute = {
   reasoning: SimpleStreamOptions["reasoning"];
   fetch: typeof fetch | undefined;
   streamOptions: object | undefined;
-  computerRoute: ReturnType<typeof fireworksRoute> | undefined;
+  attachmentRoute: ComputerRoute | undefined;
   tier: () => BrainSpeed | undefined;
 };
 
@@ -1542,7 +1571,10 @@ type OperatorDeps = {
   model: Model<any>;
   /** Same-provider model lookup for turn-scoped skill frontmatter overrides. */
   resolveOverrideModel?: (modelId: string) => Model<any> | undefined;
-  computerRoute?: ReturnType<typeof fireworksRoute>;
+  /** Checks the owner's files on the request that carries them. */
+  attachmentRoute?: ComputerRoute;
+  /** Checks what the model sees of the computer, and when, on each request. */
+  computerRoute?: ComputerRoute;
   thinkingLevel: ThinkingLevel | undefined;
   /** Read only for a thread with no recorded messages, before anything is recorded. */
   systemPrompt: () => string;
@@ -3597,7 +3629,7 @@ class BrainOperator implements OperatorContract {
 
   /** Whether this thread's model can be given the owner's files. */
   get #takesFiles(): boolean {
-    return !!this.#deps.computerRoute || this.#isClaude;
+    return !!this.#deps.attachmentRoute || this.#isClaude;
   }
 
   /** Whether this thread can open a result of its own again by its pointer. */
@@ -3868,10 +3900,10 @@ class BrainOperator implements OperatorContract {
       MAX_PICTURE_CHARS - attached,
     );
     // The Fireworks route checks each image on the request itself.
-    const checked = ({ computerRoute }: Pick<OperatorDeps, "computerRoute">) =>
+    const checked = ({ attachmentRoute }: Pick<OperatorDeps, "attachmentRoute">) =>
       files &&
-      computerRoute && {
-        fetch: computerRoute.fetchFor({
+      attachmentRoute && {
+        fetch: attachmentRoute.fetchFor({
           image: files.images.length > 0,
           admit: () => !asked?.signal?.aborted,
           validate: (body) => onlyShows(body.messages as WireMessage[], files.images),
@@ -4937,7 +4969,7 @@ function agentTools(
   allowCaptions: boolean,
   request: string,
   progress: (name: string, id: string, activity?: string | null, review?: string) => void,
-  computerRoute?: OperatorDeps["computerRoute"],
+  computerRoute?: ComputerRoute,
   compactAtTokens: number = DEFAULT_COMPACTION_CONFIG.compactAtTokens,
   reopen?: (args: unknown) => AgentToolResult | undefined,
 ) {

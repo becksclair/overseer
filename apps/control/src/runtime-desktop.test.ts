@@ -8,7 +8,17 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stoppedClock } from "@overseer/test-support/clock";
-import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import {
+  ANTHROPIC_PROVIDER,
+  BrainOperatorManager,
+  type BrainOperatorOptions,
+  FIREWORKS_PROVIDER,
+} from "@overseer/brain-operator";
+import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
+import {
+  fixtureAnthropicCredentials,
+  startAnthropicFixture,
+} from "@overseer/brain-operator/testing/anthropic";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import {
   FIREWORKS_BRAIN_MODEL,
@@ -20,7 +30,12 @@ import type { DesktopPreviewWindow } from "./desktop-preview.ts";
 import { desktopStatusEvidence, desktopTelemetry } from "./desktop-telemetry.ts";
 import type { FinderScope } from "./finder-files.ts";
 import { Ledger } from "./ledger.ts";
-import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
+import {
+  BRAIN_PROJECT_ID,
+  type BrainDriver,
+  DEFAULT_BRAIN_MODEL,
+  OperatorDrivers,
+} from "./operator-drivers.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
 import { skyDesktop } from "./sky-desktop.ts";
 import type { MacOperation, SkyNative, SkyWindow } from "./sky-desktop-native.ts";
@@ -122,12 +137,45 @@ const authenticate: OperatorRuntimeOptions["authenticate"] = () => ({
 
 type Dispatch = OperatorContract["dispatch"];
 
-function brainOn(keyFile: string, baseUrl: string) {
+type Foreground = BrainDriver["foreground"];
+
+/** Other models that look once and then answer, and how many requests they got. */
+const OTHER_MODELS = {
+  async claude() {
+    const server = startAnthropicFixture();
+    cleanups.push(() => server.stop());
+    server.callToolOnce("desktop_observe");
+    server.answer(() => "[observed] The Brain answered.");
+    return {
+      options: {
+        anthropicKeyFile: await fixtureAnthropicCredentials(),
+        anthropicTestBaseUrl: server.baseUrl,
+      },
+      foreground: { provider: ANTHROPIC_PROVIDER, model: "claude-sonnet-5-6" } as Foreground,
+      asked: () => server.requests.length,
+    };
+  },
+  async plan() {
+    const server = startCodexSseFixture();
+    cleanups.push(() => server.stop());
+    const steps = [[{ name: "desktop_observe", args: "{}" }], "[observed] The Brain answered."];
+    server.script(() => steps.shift() ?? "Nothing left.");
+    return {
+      options: { credentialsFile: await fixtureCredentials(), baseUrl: server.baseUrl },
+      foreground: undefined,
+      asked: () => server.requests.length,
+    };
+  },
+};
+
+function brainOn(
+  options: Partial<BrainOperatorOptions>,
+  foreground: Foreground = { provider: FIREWORKS_PROVIDER, model: FIREWORKS_BRAIN_MODEL },
+) {
   const ledger = new Ledger(":memory:");
   ledger.operatorDriver = "brain";
   const manager = new BrainOperatorManager({
-    fireworksKeyFile: keyFile,
-    fireworksTestBaseUrl: baseUrl,
+    ...options,
     systemPrompt: "Desktop fixture",
     projectId: BRAIN_PROJECT_ID,
     transcripts: ledger.brainTranscripts.transcripts,
@@ -139,7 +187,7 @@ function brainOn(keyFile: string, baseUrl: string) {
     },
     {
       manager,
-      foreground: { provider: FIREWORKS_PROVIDER, model: FIREWORKS_BRAIN_MODEL },
+      ...(!options.credentialsFile && { foreground }),
       model: DEFAULT_BRAIN_MODEL,
     },
     (id, generation) => ledger.operatorGenerationDriver(id, generation),
@@ -150,9 +198,12 @@ function brainOn(keyFile: string, baseUrl: string) {
 /** `onDispatch` stands between the runtime and the operator. */
 async function call({
   on = true,
+  other,
   onDispatch,
 }: {
   on?: boolean;
+  /** Runs on this model instead of Fireworks. */
+  other?: Awaited<ReturnType<(typeof OTHER_MODELS)[keyof typeof OTHER_MODELS]>>;
   onDispatch?: (action: OperatorAction, send: () => ReturnType<Dispatch>) => ReturnType<Dispatch>;
 } = {}) {
   const profile = mkdtempSync(join(tmpdir(), "overseer-desktop-eval-"));
@@ -172,7 +223,10 @@ async function call({
     brain.answer(() => (first ? "" : "[observed] The Brain answered."));
   });
 
-  const { ledger, manager, operators } = brainOn(keyFile, brain.baseUrl);
+  const { ledger, manager, operators } = brainOn(
+    other?.options ?? { fireworksKeyFile: keyFile, fireworksTestBaseUrl: brain.baseUrl },
+    other?.foreground,
+  );
   if (onDispatch) {
     const create = manager.create.bind(manager);
     manager.create = async (...args) => {
@@ -388,6 +442,16 @@ test("a status question during Brain work is answered from what the host already
   expect(c.prompts).toHaveLength(2);
   expect(c.mac.captures).toBe(captures);
   expect(c.trace()).not.toMatch(/private-|drawing/iu);
+});
+
+test.each(["claude", "plan"] as const)("a session on %s can use the desktop", async (name) => {
+  const other = await OTHER_MODELS[name]();
+  const c = await call({ other });
+  expect(await c.ask("Read me the headline.")).toBe("The Brain answered.");
+  expect(other.asked()).toBe(2);
+  expect(c.prompts).toEqual([]);
+  expect(c.mac.captures).toBeGreaterThan(0);
+  expect(c.mac.pictures.some((picture) => picture.some(Boolean))).toBe(false);
 });
 
 /** A correction heard while the first request's prompt is still on its way to the operator. */

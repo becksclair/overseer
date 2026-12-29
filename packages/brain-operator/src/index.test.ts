@@ -4467,15 +4467,12 @@ describe("Fireworks foreground Brain", () => {
     },
   );
 
-  test("the observation binding needs Fireworks, strict raw validation and an empty call", async () => {
+  test("the observation binding needs a foreground thread, strict raw validation and an empty call", async () => {
     const { operator, manager, fixture, codex, tools, calls, run } = await visionSetup(
       '{"question":"do something else"}',
     );
-    const other = await manager.create("codex", 1, MODEL);
     const routine = await manager.createRoutine("review", MODEL);
-    for (const unsupported of [other, routine]) {
-      expect((await unsupported.dispatch(prompt, { tools })).kind).toBe("rejected");
-    }
+    expect((await routine.dispatch(prompt, { tools })).kind).toBe("rejected");
     const unsafe = { ...tools, tools: [{ ...tools.tools[0]!, validateRawArguments: undefined }] };
     expect(
       (await operator.dispatch({ ...prompt, commandId: "unsafe" }, { tools: unsafe })).kind,
@@ -13836,18 +13833,17 @@ describe("Fireworks foreground Brain", () => {
     },
   );
 
-  test.each(["mixed", "missing grant", "loose schema", "coercion", "other model"])(
+  test.each(["mixed", "missing grant", "loose schema", "coercion"])(
     "desktop rejects %s bindings",
     async (kind) => {
-      const { manager, operator, tools, fixture, codex } = await desktopSetup();
+      const { operator, tools, fixture, codex } = await desktopSetup();
       if (kind === "mixed") tools.tools = [...tools.tools, ...modelTools(tools.invoke).tools];
       if (kind === "missing grant") delete tools.desktop;
       if (kind === "loose schema")
         tools.tools = [{ ...tools.tools[0]!, inputSchema: operatorModelSelectionSchema.pick({}) }];
       if (kind === "coercion")
         tools.tools = [{ ...tools.tools[0]!, validateRawArguments: undefined }];
-      const target = kind === "other model" ? await manager.create("codex", 1, MODEL) : operator;
-      expect((await target.dispatch(prompt, { tools })).kind).toBe("rejected");
+      expect((await operator.dispatch(prompt, { tools })).kind).toBe("rejected");
       expect(fixture.requests).toHaveLength(0);
       expect(codex.requests).toHaveLength(0);
     },

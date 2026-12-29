@@ -24,11 +24,12 @@ export type CodingQuestion = {
 };
 
 export async function pendingQuestionIds(client: Pick<T3McpClient, "call">, threadId: string) {
-  const res = await client.call<{
-    requestIds?: string[];
-    requests?: Array<{ requestId?: string }>;
-  }>("t3_pending_request", { action: "list", threadId });
-  const ids: unknown = res.requestIds ?? res.requests?.map((r) => r?.requestId);
+  const { requestIds, requests } = await client.call<{ requestIds?: unknown; requests?: unknown }>(
+    "t3_pending_request",
+    { action: "list", threadId },
+  );
+  const ids: unknown =
+    requestIds ?? (Array.isArray(requests) ? requests.map((r) => r?.requestId) : undefined);
   // A question that is missing from the list counts as answered, so the list has to be whole.
   if (!Array.isArray(ids) || !ids.every(isId))
     throw new T3McpError("t3_pending_request: unrecognized list", "ambiguous");

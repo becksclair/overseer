@@ -42,7 +42,8 @@ import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { HindsightSpeech } from "./hindsight-live.ts";
 import { FakePhoneRealtime, openCall, toolDefinition } from "./phone-runtime-fixture.ts";
-import { learnFromPreviousToolName } from "./learning/brain-learning-tools.ts";
+import { markCorrectionToolName } from "./learning/brain-learning-tools.ts";
+import { procedureDiscovery } from "./learning/discovery.ts";
 import { Ledger } from "./ledger.ts";
 import { excludeTask } from "./main-conversation-fixture.ts";
 import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
@@ -1140,6 +1141,8 @@ describe("brain driver", () => {
         );
       }
     });
+    const planSteps = [[{ name: skyCuaObserveToolName, args: "{}" }], "Code 425."];
+    if (scenario === "codex") codex.script(() => planSteps.shift() ?? "Nothing left.");
     const { portableRead, invocations } = collidingPortable(skyCuaObserveToolName);
     let judges = 0;
     const { runtime } = await start(ledger, t3, true, undefined, undefined, {
@@ -1238,6 +1241,14 @@ describe("brain driver", () => {
             ledger.replay(id, 0).events.find((e) => e.type === "TaskAccepted")?.payload,
           ).toMatchObject({ submission: { text: "/look" } });
           expect(history).not.toContain("Unverified screenshot.");
+        } else if (scenario === "codex") {
+          expect(outcome?.type).toBe("TaskCompleted");
+          expect(captures.splice(0)).toEqual([target]);
+          expect(codex.requests.map(({ unspoken }) => unspoken.includes(encoded))).toEqual([
+            false,
+            true,
+          ]);
+          expect(png.every((byte) => byte === 0)).toBe(true);
         } else expect(outcome?.type).toBe("TaskFailed");
       }
       if (scenario === "missing-checkpoint" || scenario === "changed-checkpoint") {
@@ -1280,7 +1291,7 @@ describe("brain driver", () => {
         codex.requests.length,
         t3.actions.length,
         t3.created.length,
-      ]).toEqual([0, 0, 0, 0, 0]);
+      ]).toEqual([0, 0, scenario === "codex" ? 2 : 0, 0, 0]);
     } finally {
       release.resolve();
       owner.close();
@@ -3510,7 +3521,9 @@ describe("brain driver", () => {
         expect(addition!.tools).toEqual(fixture.requests[0]!.tools);
         if (external) {
           expect(addition!.tools).toContain("public_web_search");
-          expect(addition!.tools).not.toContain("list_watch_rules");
+          // She reads there what she reads in chat, and changes nothing.
+          expect(addition!.tools).toContain("list_watch_rules");
+          expect(addition!.tools).not.toContain("remove_watch_rule");
           expect(addition!.lastUserText).toContain('source="phone_caller"');
           expect(captured(ledger, sessionId)).toEqual([]);
         } else {
@@ -4180,7 +4193,7 @@ describe("brain driver", () => {
     const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
       // Something private was said last.
       openAiRealtime: Object.assign(new FakePhoneRealtime(), { lastHiddenReply: () => ({}) }),
-      procedureDiscovery: () => undefined,
+      procedureDiscovery: procedureDiscovery(paths.workspace),
       nativeLearning: { paths, signal: new AbortController().signal },
       taskEffort: {
         selection: { static: low, candidates: [low, tandem("high")] },
@@ -4198,7 +4211,7 @@ describe("brain driver", () => {
       expect(ledger.taskDispatchForCommand("yes")!.transcriptTail).toBeDefined();
       expect(picked).toEqual(["Yes, please."]);
       expect(fixture.requests[0]!.reasoningEffort).toBe("high");
-      expect(fixture.requests[0]!.tools).toContain(learnFromPreviousToolName);
+      expect(fixture.requests[0]!.tools).toContain(markCorrectionToolName);
     } finally {
       socket.close();
       await runtime.close();

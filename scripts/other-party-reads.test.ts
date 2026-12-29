@@ -303,6 +303,14 @@ const onEitherCall = [
   "find_files",
   "read_file",
   "list_reminders",
+  "list_routines",
+  "list_watch_rules",
+  "get_daemon_health",
+  "get_call_weather",
+  "list_connector_event_subscriptions",
+  "list_t3_threads",
+  "find_procedures",
+  "read_procedure",
   "list_standing_instructions",
   "memory_recall",
 ];
@@ -346,6 +354,10 @@ test("a call with somebody else reads what the typed chat reads, whoever placed 
       expect((await call("read_open_matters", { id: errand.errandId })).output).toContain(
         errand.normalizedPhone,
       );
+
+      // The daemon's own state too, as in the typed chat.
+      expect((await call("get_daemon_health")).output).toContain('"ok":true');
+      expect((await call("list_watch_rules")).output).toContain('"rules":[]');
 
       for (let lookup = 0; lookup < (direction === "outbound" ? 10 : 1); lookup++)
         expect(

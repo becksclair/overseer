@@ -380,7 +380,9 @@ leftovers with `pgrep -fl overseer-voice-selftest` and kill only those pids.
   resumed session, the Interrupt button, or a recovered late result.
 - A window and the voice bubble appear on screen during the run.
 - On Linux, `--say` lines are read by pocket-tts or OpenAI (`scripts/script-voice.ts`) and kept in
-  `~/.cache/overseer/voice-clips`. `--voice` needs a Mac, except for pocket-tts voices.
+  `~/.cache/overseer/voice-clips`. `--voice` needs a Mac, except for pocket-tts voices. The lines are
+  read before the call is placed. If the OpenAI voice says a line otherwise than it is written, the
+  run stops there and shows both: write "10:30" as "ten thirty" if that is what it says.
 
 See `features/README.md` for the behaviors worth checking and what proves each one.
 

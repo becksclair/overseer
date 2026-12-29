@@ -9,6 +9,7 @@ import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command } from "./brain-driver-fixture.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { controlPrompts } from "./prompts/index.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { type Call, send, startTypedWork, type Step } from "./typed-work-fixture.ts";
 import { NO_GOODBYE } from "./spoken-conversation-fixture.ts";
@@ -249,7 +250,9 @@ describe.each(["on a call", "in the chat"])("an answer to a job asked for %s", (
       at.desk.approve(card, decision);
       await at.settled();
       expect(at.received).toHaveLength(decision === "approve" ? 1 : 0);
-      expect(alerted(at).filter((summary) => summary.includes(KILN))).toEqual([KILN]);
+      expect(alerted(at).filter((summary) => summary.includes(KILN))).toEqual([
+        `${KILN}\n\n${controlPrompts("en").endedSince}`,
+      ]);
       expect(inChat()).toHaveLength(1);
     },
   );

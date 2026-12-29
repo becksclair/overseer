@@ -11,6 +11,7 @@ import { task } from "./brain-driver-fixture.ts";
 import { MAC, session } from "./chat-lane-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
+import { controlPrompts } from "./prompts/index.ts";
 import { NO_GOODBYE } from "./spoken-conversation-fixture.ts";
 import { type Step, waitsAgain, write } from "./typed-work-fixture.ts";
 
@@ -19,6 +20,8 @@ useBrainDaemon();
 const POCKET = "pocket";
 const ASKED = "Tell Nora when it closes";
 const WAITS = "It waits.";
+/** The same once nothing waits any more. */
+const WAITED = `${WAITS}\n\n${controlPrompts("en").endedSince}`;
 const BYE = "That's all, bye!";
 /** It never gets this quiet, however slow the machine is. */
 const NO_PAUSE_MS = 3_600_000;
@@ -165,7 +168,13 @@ async function brisk(
     alerts: () =>
       work.ledger.phoneErrands
         .listInboxItems({ kind: "job_result" })
-        .filter(({ priority, summary }) => priority === "high" && summary !== WAITS),
+        .filter(
+          ({ priority, summary }) => priority === "high" && ![WAITS, WAITED].includes(summary),
+        ),
+    firstAnswer: () =>
+      work.ledger.phoneErrands
+        .listInboxItems({ kind: "job_result" })
+        .find(({ summary }) => summary.startsWith(WAITS))?.summary,
     posts: () =>
       work.ledger
         .replay(MAC, 0)
@@ -246,6 +255,8 @@ describe.each(OUTCOMES)("a call without a pause, and the message: %s", (what, _,
       expect(first).toContain(words);
     expect(second).toContain("clearly shows that they know what came of it");
     expect(c.alerts()).toHaveLength(1);
+    // That one still says that it waits.
+    expect(c.firstAnswer()).toBe(WAITED);
   });
 
   test("it reaches them after the call if they tapped after their goodbye", async () => {

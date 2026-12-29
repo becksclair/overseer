@@ -48,7 +48,15 @@ async function call(judgeReply?: ReplyJudge) {
 }
 
 /** What she can look at while somebody else is on the line, with nothing connected. */
-const READS = ["read_open_matters", "list_reminders", "list_standing_instructions"];
+const READS = [
+  "read_open_matters",
+  "list_reminders",
+  "list_routines",
+  "list_watch_rules",
+  "get_daemon_health",
+  "get_call_weather",
+  "list_standing_instructions",
+];
 
 /** Everything she was sent is marked as a stranger's words, and none of it as the owner's. */
 function expectFromCaller(
