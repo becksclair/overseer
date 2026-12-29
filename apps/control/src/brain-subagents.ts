@@ -242,7 +242,7 @@ const noLook = (reason: string) => ({
   reason: `No look was started. ${reason}`,
 });
 
-const spawnAgentArgsSchema = z.strictObject({
+export const spawnAgentArgsSchema = z.strictObject({
   task_name: z.string().trim().min(1).max(120),
   message: z
     .string()
