@@ -606,7 +606,16 @@ describe.each(["completed", "failed", "interrupted"])(
     const size = { requestId: "next", prompt: "Which size?" };
     /** Without questions T3 does not say which are pending. */
     type Questions = CodingWorkerState["questions"];
-    async function asked({ before = [], atEnd }: { before?: Questions; atEnd?: Questions }) {
+    async function asked({
+      before = [],
+      atEnd,
+      endedAs,
+    }: {
+      before?: Questions;
+      atEnd?: Questions;
+      /** The name of the run at its end, which T3 can leave out. */
+      endedAs?: string | null;
+    }) {
       const local = fixture();
       const { database, phoneErrands } = local.ledger;
       let state: CodingWorkerState;
@@ -617,9 +626,15 @@ describe.each(["completed", "failed", "interrupted"])(
             reads++;
             return state;
           },
+          answer: async () => true,
         });
-      const lists = (questions: Questions, runId = "run-1") =>
-        (state = { status, running: false, runId, ...(questions && { questions }) });
+      const lists = (questions: Questions, runId: string | null = "run-1") =>
+        (state = {
+          status,
+          running: false,
+          ...(runId !== null && { runId }),
+          ...(questions && { questions }),
+        });
       state = { status: "waiting", running: true, runId: "run-1", questions: before };
       let lane = await open();
       const tools = lane.bind(local.scope(), () => true)!;
@@ -629,7 +644,7 @@ describe.each(["completed", "failed", "interrupted"])(
         call("start"),
       )) as Started;
       await lane.start();
-      lists(atEnd);
+      lists(atEnd, endedAs);
       await lane.start();
       const items = () => phoneErrands.listInboxItems();
       const isOwed = database.query("SELECT 1 FROM job_alerts WHERE task_id = ?");
@@ -644,6 +659,20 @@ describe.each(["completed", "failed", "interrupted"])(
           lane = await open();
         },
         cancel: () => tools.invoke("coding_cancel", { jobId }, call("cancel")),
+        /** The assistant looks at the job before the next sweep does. */
+        isLookedAt: async (questions: Questions) => {
+          lists(questions);
+          await tools.invoke("coding_status", { jobId }, call("status"));
+        },
+        answers: async ({ prompt }: typeof color) => {
+          const item = items().find(({ summary }) => summary === prompt)!;
+          expect(await lane.answerQuestion(item.dedupeKey, { it: "Blue" }, () => true)).toBeTrue();
+        },
+        /** The owner removes how it ended from their inbox. */
+        removesEnd: () => {
+          const end = items().find(({ job }) => job?.status !== "needs_decision")!;
+          phoneErrands.removeInboxItem(end.itemId);
+        },
         /** The questions that the owner still sees and is told of. */
         open: () =>
           items()
@@ -655,6 +684,7 @@ describe.each(["completed", "failed", "interrupted"])(
             })
             .map(({ summary }) => summary)
             .toSorted(),
+        has: (prompt: string) => items().some(({ summary }) => summary === prompt),
         ends: () => items().filter(({ job }) => job?.status !== "needs_decision").length,
         reads: () => reads,
       };
@@ -698,6 +728,40 @@ describe.each(["completed", "failed", "interrupted"])(
       }
     });
 
+    test("is there if T3 lists it with another that is answered first", async () => {
+      using at = await asked({ atEnd: [color] });
+      await at.answers(color);
+      expect(at.open()).toEqual([]);
+      await at.lists(undefined);
+      await at.lists([size]);
+      expect([at.open(), at.ends()]).toEqual([[size.prompt], 1]);
+      await at.lists([]);
+      expect(at.open()).toEqual([]);
+    });
+
+    test("is there if it is the assistant who first sees it", async () => {
+      for (const atEnd of [[color], undefined]) {
+        using at = await asked({ atEnd });
+        await at.isLookedAt([size]);
+        expect(at.open()).toEqual([size.prompt]);
+        // More can follow, for as long as one is open.
+        await at.lists([size, color]);
+        expect(at.open()).toContain(size.prompt);
+        await at.lists([]);
+        expect([at.open(), at.ends()]).toEqual([[], 1]);
+      }
+    });
+
+    test("is found after a restart if they have removed how the run ended", async () => {
+      for (const atEnd of [[color], undefined]) {
+        using at = await asked({ atEnd });
+        at.removesEnd();
+        await at.restart();
+        await at.lists([size]);
+        expect([at.open(), at.ends()]).toEqual([[size.prompt], 0]);
+      }
+    });
+
     test("is not looked for any more once T3 said that there is none", async () => {
       for (const atEnd of [[], undefined]) {
         using at = await asked({ atEnd });
@@ -712,6 +776,23 @@ describe.each(["completed", "failed", "interrupted"])(
       using at = await asked({ atEnd: [color] });
       await at.lists([color, size], "run-2");
       expect([at.open(), at.ends()]).toEqual([[color.prompt], 1]);
+    });
+
+    test("is not taken from a run that T3 does not name, which can be another one", async () => {
+      using unnamed = await asked({ atEnd: [color], endedAs: null });
+      for (const runId of [null, "run-2"]) {
+        await unnamed.lists([color, size], runId);
+        expect([unnamed.open(), unnamed.has(size.prompt)]).toEqual([[color.prompt], false]);
+      }
+      await unnamed.lists([]);
+      expect([unnamed.open(), unnamed.ends()]).toEqual([[], 1]);
+
+      using later = await asked({ atEnd: [color] });
+      await later.lists([color, size], null);
+      expect(later.has(size.prompt)).toBeFalse();
+      // It is found as soon as T3 says that it is of this run.
+      await later.lists([color, size]);
+      expect(later.open()).toEqual([color.prompt, size.prompt]);
     });
 
     test("goes with the job if that is called off", async () => {

@@ -12,6 +12,7 @@ import {
 } from "@overseer/protocol";
 import type { EntryJudges, JobJudge } from "@overseer/provider-openai";
 import { JobAlerts, type JobWorkers } from "./job-alerts.ts";
+import { saveJobItem } from "./job-items.ts";
 import type { SavedThing } from "./done-so-far.ts";
 import { Ledger } from "./ledger.ts";
 import { clockIn } from "./owner-clock.ts";
@@ -591,6 +592,8 @@ describe("a delegated job", () => {
   });
 });
 
+const WORK_ENDED = "(The work has ended.)";
+
 /** A finished job in the ledger, without a call, and workers the test controls. */
 async function handedOn(mayBeSeen = () => false, tell?: (work: EndedWork) => void) {
   const job = await delegated();
@@ -643,6 +646,7 @@ function withWorkers(
   };
   const said: string[][] = [];
   const received: string[] = [];
+  const call = { isUp: false };
   const known = new Map<string, ResultItem>();
   /** What no longer is as it was saved. */
   const gone = new Set<string>();
@@ -670,11 +674,12 @@ function withWorkers(
       },
       remindersNow: judges.remindersNow,
     }),
-    callActive: () => false,
+    callActive: () => call.isUp,
     mayBeSeen,
     workers: () => ({ ...workers }),
     leftForCall: (_sessionId, note) => note,
     nothingMoreComes: () => "(Nothing more comes.)",
+    endedSince: () => WORK_ENDED,
     savedNews: (_sessionId, saved) => {
       const text = saved.kind === "rule" ? saved.text : saved.reminder.title;
       return gone.has(text) ? undefined : { text: `Kept: ${text}`, shown: `You have: ${text}` };
@@ -694,7 +699,7 @@ function withWorkers(
   });
   cleanups.push(() => alerts.close());
   alerts.track("voice-1", taskId);
-  return { ledger, taskId, workers, alerts, said, received, known, gone, about };
+  return { ledger, taskId, workers, alerts, said, received, call, known, gone, about };
 }
 const RULE = { kind: "rule", did: "saved", id: "coffee", text: "Order the Marlin" } as const;
 type OnCall = "AssistantTurnFinal" | "UserTurnFinal";
@@ -1353,10 +1358,92 @@ describe("a job that left work to background workers", () => {
     ];
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
-    expect(jobs(ledger).map(({ summary }) => summary)).toEqual([
-      RESULT,
-      "The message to Nora is sent.",
+    // The first can say that the message still waits, which it no longer does.
+    expect(jobs(ledger).map(({ summary, state }) => [summary, state])).toEqual([
+      [`${RESULT}\n\n${WORK_ENDED}`, "unread"],
+      ["The message to Nora is sent.", "unread"],
     ]);
+  });
+
+  test("says of what was saved while a card waited that the work has ended, and asks no model", async () => {
+    const SENT = "The message to Nora is sent.";
+    const { ledger, workers, alerts, said, taskId } = await handedOn();
+    const card = saveJobItem(ledger.phoneErrands, {
+      sessionId: "voice-1",
+      dedupeKey: `job:${taskId}:card:nora`,
+      title: "Nora",
+      text: "A message to Nora is ready to be sent.",
+    });
+    const secret = "The clinic wrote back.";
+    workers.onCard = true;
+    workers.finished = [{ at: later(-8), text: secret, said: "no", sources: "kept-out" }];
+    alerts.changed("voice-1");
+    await until(() => jobs(ledger).length > 1);
+    const first = () => jobs(ledger).find(({ summary }) => summary.includes(RESULT))!;
+    const { summary } = first();
+    /** What the list of requests has noted of each, as how it ended. */
+    const noted = () => ledger.database.query("SELECT * FROM request_events").all();
+    const before = noted();
+    expect(before).not.toBeEmpty();
+    // Another worker is done while the card still waits.
+    const at = new Date().toISOString();
+    workers.finished = [...workers.finished, { at, text: SENT, said: "no", sources: [] }];
+    alerts.changed("voice-1");
+    await until(() => jobs(ledger).length > 2);
+    expect(first().summary).toBe(summary);
+
+    workers.running = workers.onCard = false;
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(first()).toMatchObject({ summary: `${summary}\n\n${WORK_ENDED}`, state: "unread" });
+    expect(jobs(ledger).find(({ itemId }) => itemId === card.itemId)).toEqual(card);
+    expect(said.flat().join()).not.toContain(secret);
+    expect(jobs(ledger).filter(({ state }) => state === "unread")).toHaveLength(3);
+    // The sentence is no new end of the request.
+    expect(noted()).toEqual(before);
+  });
+
+  test("says it only as what came of the work is saved, and not if a call can tell that", async () => {
+    const { ledger, workers, alerts, about, call } = await handedOn();
+    const SENT = "The message to Nora is sent.";
+    saysOnCall(ledger, "Let me see.");
+    workers.onCard = true;
+    alerts.changed("voice-1");
+    await until(() => jobs(ledger).length > 0);
+
+    workers.running = workers.onCard = false;
+    workers.finished = [{ at: later(1), text: SENT, said: "no", sources: [] }];
+    const isRead = Promise.withResolvers<void>();
+    about.whileRead = () => {
+      call.isUp = true;
+      isRead.resolve();
+    };
+    alerts.changed("voice-1");
+    await isRead.promise;
+    await Bun.sleep(0);
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual([RESULT]);
+    expect(open(ledger)).toBe(1);
+
+    about.whileRead = undefined;
+    call.isUp = false;
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual([
+      `${RESULT}\n\n${WORK_ENDED}`,
+      SENT,
+    ]);
+  });
+
+  test("leaves an item as it is that they had read before the work ended", async () => {
+    const { ledger, workers, alerts } = await handedOn();
+    workers.onCard = true;
+    alerts.changed("voice-1");
+    await until(() => jobs(ledger).length > 0);
+    ledger.phoneErrands.markInboxItemReviewed(jobs(ledger)[0]!.itemId, "read");
+    workers.running = workers.onCard = false;
+    alerts.changed("voice-1");
+    await until(() => open(ledger) === 0);
+    expect(jobs(ledger)).toMatchObject([{ summary: RESULT, state: "read" }]);
   });
 
   test("tells no result again if the worker had nothing to add once the card was gone", async () => {
@@ -1367,7 +1454,7 @@ describe("a job that left work to background workers", () => {
     workers.running = workers.onCard = false;
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
-    expect(jobs(ledger)).toHaveLength(1);
+    expect(jobs(ledger).map(({ summary }) => summary)).toEqual([`${RESULT}\n\n${WORK_ENDED}`]);
   });
 
   test("tells once what another worker had found while the card waits", async () => {
@@ -1390,7 +1477,7 @@ describe("a job that left work to background workers", () => {
     alerts.changed("voice-1");
     await until(() => open(ledger) === 0);
     expect(jobs(ledger).map(({ summary }) => summary)).toEqual([
-      `Hotel Luna has no rooms.\n\n${RESULT}`,
+      `Hotel Luna has no rooms.\n\n${RESULT}\n\n${WORK_ENDED}`,
       "The message to Nora is sent.",
     ]);
   });

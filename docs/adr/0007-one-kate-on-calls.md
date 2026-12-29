@@ -1,15 +1,54 @@
 # ADR 0007: One Kate on Calls, One List of Requests
 
-- **Status:** Proposed, sixth version. It answers the fifth council round, see [below](#what-the-council-said).
+- **Status:** In part. **Step 1, the list, is accepted and being built. The call part (steps 2 to 4, with 5 and 6 that rest on them) is shelved since 2026-12-29,** see [below](#what-is-shelved-and-what-stays).
 - **Proposed:** 2026-12-29
-- **Extends:** [ADR 0005](0005-one-continuous-conversation.md) and [ADR 0006](0006-persistent-objectives.md). On acceptance it replaces three rules of ADR 0005: "the tuned call path stays as it is" (§2), that the Brain on a call has no personality of its own (§2), and that after each call a model judges whether she told each answer (§3).
-- **Evidence:** the code at `3d4bcfcdd` (v17.24.1), 73 recorded lab calls, 218 written stop cases and 28 short live probes. See [Can Kate read each turn of a call herself?](../spikes/one-reader-2026-12-29.md)
+- **Extends:** [ADR 0005](0005-one-continuous-conversation.md) and [ADR 0006](0006-persistent-objectives.md). It replaces one rule of ADR 0005: that the Brain on the owner's calls has no personality of its own (§2). Two others stay in force, because what would have replaced them is shelved: "the tuned call path stays as it is" (§2), and that after each call a model judges whether she told each answer (§3).
+- **Evidence:** the code at `3d4bcfcdd` (v17.24.1), 73 recorded lab calls, 218 written stop cases, 36 whole live calls in the lab and 76 short live probes. See [Can Kate read each turn of a call herself?](../spikes/one-reader-2026-12-29.md)
+
+## What is shelved, and what stays
+
+**Shelved on 2026-12-29: the new call path.** Kate reading every turn of a call herself, one rule for when a result goes to the voice, one helper per request, and the deletion of today's path. Nobody builds, probes or tests it.
+
+**Why.** 16 pairs of whole calls were placed in the lab, a prototype of this design against v18.1.0, and blind listeners heard them all ([numbers](../spikes/one-reader-2026-12-29.md#whole-calls-live)).
+
+- 7 of 16 calls passed on the new path, 8 of 16 on today's. Personality was good in every call on both.
+- The owner waited about 10 s longer for an answer at the median, once the delays of the lab itself are taken out.
+- It did not cure talking over the owner either.
+
+**What would reopen it:**
+
+- requests are still missed on real calls after the present fixes, or
+- there is a way to be as fast as today. The quick question that was tried is not one.
+
+**What stays:**
+
+- **Step 1, the list,** for the chat, the app and today's calls. It has to stand by itself, so what in it only made sense with the new path is dropped, see the table.
+- **On the owner's own calls the part that thinks is Kate herself** (§6), with the persona, memory and standing wishes of the chat. It needs nothing else of the new path and is built by itself. Calls with other people and the public personas stay as they are.
+
+**Dropped from step 1:**
+
+| Part of the list                                                                                            | Why it goes, and what holds instead                                                                                                                             |
+| ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `request`, Kate's sentence that stands alone, and `kind`                                                    | Only a reading of each turn could write them. The row shows the title or the words of the work.                                                                 |
+| `after`, the order between entries                                                                          | It was for one helper per request (step 3)                                                                                                                      |
+| `deliveries`: given to the voice, speech followed, interrupted, spoken over, to nobody                      | The new path would have written them. Today's judgment of a call says what was told, and it decides only whether a row is folded and whether there is an alert. |
+| `got it`                                                                                                    | The same reading. A row that looks untold stays open until the owner sees it.                                                                                   |
+| `which`, `not listed` and `later` as operations                                                             | The same reading. In the chat Kate asks or looks by herself.                                                                                                    |
+| An entry for a question that no work was started for, and two entries for two requests in one task          | An entry begins with work, so a question that started nothing is not on the list, and two requests in one task are one entry                                    |
+| "On a call only the reading creates, corrects or stops an entry"                                            | On a call code does it, from the receipts of today's path                                                                                                       |
+| Words from the last breath go to their entry through a reading after the call                               | Today's path hands them over after hang-up, and the entry follows from that work                                                                                |
+| Agreed terms of an approval on the entry (step 6)                                                           | Approvals stay as they are                                                                                                                                      |
+| Anything kept ready for a switch: a flag, a second source for "told", unused event types and unused columns | There is no switch                                                                                                                                              |
+
+**What holds in step 1 without the new path:** a question to the owner keeps its entry open. An entry records what its work made and how that stands now. A draft, a reminder or a wish is done only with the receipt that it was saved. Every result stays, word for word. Watches are entries. The chat can change or stop one request and leave the others alone.
+
+Everything below is the design as it was tested. Where it speaks of steps 2 to 6 it is kept for the day that one of the two reasons above comes true.
 
 ## In short
 
 On a call, the live voice is Kate's mouth and ears, and Kate herself decides what the owner wants. After each thing the owner says she reads the conversation and one list of open requests, and says what changes on it: something new, a correction, a stop, or nothing. Code records what happened to each request. The app, the chat and every call show that same list.
 
-This replaces about fifteen small judges and 8,000 lines that now guess which words belong to which job and whether the owner heard a result. It does not make answers much faster by itself: the owner waits about 30 s for a result now, and by the replay still would.
+This would have replaced about fifteen small judges and 8,000 lines that now guess which words belong to which job and whether the owner heard a result.
 
 ## Context
 
@@ -78,6 +117,7 @@ So step 1 needs no reading and no model of its own. In the chat it never needs o
 - **Only code writes facts:** started, finished, failed, tapped, sent, offered, played, seen. A fact needs a receipt from what did it.
 - **"That is all" needs the places behind it.** In two recent lab calls she said that only one person still owed the owner an answer, while the search of the messages was still running and the mail could not be read. So an entry says which places were read, which are still being read and which could not be. Code writes that from the lookups themselves. The voice gets it with each result, and Kate sees it in the list.
 - **It points and does not copy.** Task dispatches, helper runs, reminders, objectives and cards keep their own tables. The state of an entry is derived from them. An objective is one entry however long it runs.
+- **Watching something is a request like any other.** "Keep an eye on that thread and tell me when it is done" is one entry, whether the thing watched is a thread of another agent, a chat or a mailbox. Its `work` points to the watch or the rule. Each thing that happens there (a question, something to approve, the end) is a result of that entry and follows the same rule as every other: it stays untold until the owner has it, on a call, in the chat or in the app. The entry is done when the watch ends, not when the first news of it was told. Since PR 953 today's path keeps the news of watched threads in a store of its own (`t3-watch-news.ts`) and puts what was not heard into the inbox. With the list there is one place for it.
 - **A row about something that was made shows that thing as it is now,** not the last sentence about it. In a live call the last answer about a draft said only that it had not been sent. The prototype showed only the last answer, and the words of the draft were gone from the app. So every answer stays, and the row shows the draft itself from `made`, or the reminder with its present time, or that it went off and when.
 - **It survives.** Two tables in the ledger hold the entries and an append-only log of events. After a restart, open work is settled from its own receipts, as today. Reset ends the thread and leaves open entries. Forgetting a turn removes the entries that rest on it, as ADR 0005 has it.
 - **A late addition reaches the running work.** Words from the last breath before hang-up are read after the call has ended and go to their entry, and from there to its worker.
@@ -193,16 +233,19 @@ Apart from the mark for leaving, it makes no difference to this rule whether she
 | The same results on both sides (n = 127 to 130)                       | 12.0 to 12.4 s and 36.5 s   | 9.9 s and 30.5 s           | **12.3 s and 40.1 s**       | 9.6 s and 32.3 s            |
 | The whole wait, from the owner's last word to the first word about it | 34.1 s and 61.4 s (n = 165) | 32.9 s and 57.6 s          | 36.4 s and 61.6 s           | 32.8 s and 58.8 s           |
 
-**So telling gets no faster than today,** and in the slowest tenth a little slower. The gain is that more results reach her, and that none lands on the owner's voice or in front of words that change what is wanted. The earlier rules and shorter waits were replayed beside it, in the [results](../spikes/one-reader-2026-12-29.md#when-a-result-comes-in). Reaching the voice is not yet being told. Whether she tells them as often as she does today only the live calls can show, and it is one of their marks.
+**By this replay telling gets no faster than today,** and in the slowest tenth a little slower. **In the live calls it was clearly slower:** 12.1 s against 4.3 s at the median, 68.8 against 39.3 s at the 90th percentile. The gain is that more results reach her, and that none lands on the owner's voice or in front of words that change what is wanted. The earlier rules and shorter waits were replayed beside it, in the [results](../spikes/one-reader-2026-12-29.md#when-a-result-comes-in). Reaching the voice is not yet being told. Whether she tells them as often as she does today only the live calls could show: 45 of 48 before the goodbye, against 47 of 49.
+
+**Where the time goes.** In the 16 live calls a finished result waited 14.8 s on average before the voice had it. 4.7 s of that passed before the owner had come to the end of what they were saying for the first time, and there the waiting was right. The other 10.1 s came after such an end. A reading takes about 2 s, and the owner had mostly begun to speak again before it was finished. A quick question to a small model after 1 s of silence, whether the owner is done, was fixed and then tried once on the 73 recordings. It put no result into a "wait", like the rule above, and won 1.4 s at the median and 2.5 s at the 90th percentile. That does not win the time back.
 
 **In 47 of the 186 cases the owner speaks again before she gets to it.** Then she has the result and brings it up when it is her turn. That choice is hers.
 
-**When the owner comes in.** The owner wants this fixed, in both languages: after an interruption, or after "wait", "espera" or "go ahead", she stops, stays quiet until the owner has finished, and then answers what was said last. A result that is ready does not open her mouth in that time and is still told at the next natural opening. As soon as the owner lets go, she is quick again.
+**When the owner comes in.** What the owner wants, in both languages: after an interruption, or after "wait", "espera" or "go ahead", she stops, stays quiet until the owner has finished, and then answers what was said last. A result that is ready does not open her mouth in that time and is still told at the next natural opening. As soon as the owner lets go, she is quick again. The owner has since given this a low priority and will say if it is still a problem on real calls. **This design does not deliver it.** The points below say what was found.
 
 - **What the list sends is covered by the rule above,** also for an interruption inside her own turn. Nothing of it goes to her while the owner speaks, and a wish to wait is read as the mark for quiet. She is told neither that something is being held back nor for how long. Notes of that kind failed before.
 - **How the live voice itself takes turns is not.** In 46 recorded calls she began 304 times over the owner, and results, cues and notes set off no more of these than chance would. The second count looked at 105 cases in which the owner took the turn for 1.5 s or more. She gave way in 87%, after 1.1 s at the median, and went on for more than 2 s in 17%. Where her turn had begun within 3 s of news from us it was 5 of 11, which is too few to tell, so the live calls count it apart. What can change that is being tested apart from this design: the provider's own settings for taking turns, detection in the app, and the wording of the prompt. All three lie outside of what this design replaces, so the one that wins is used here as it is.
 - **What counts as a fault.** An overlap is one only if something the owner said or needed got lost, or she kept a turn that the owner had taken. Laughing and joking over each other is none.
-- **The live calls have to meet it.** Until they do it counts as open.
+- **What the live calls showed.** She began over the owner 1.86 times per minute of their speech against 1.62 today, and went on for more than 2 s in 7 of 19 cases against 6 of 27. Neither difference proves anything. After "one moment", or when the owner left the room, she stayed quiet in 3 of 3 cases, against 0 of 2 today. That is what the rule was made for, and five cases are too few to rest on.
+- **Holding results back did not keep the news off the owner's voice.** Her next start after a result fell into the owner's speech in 5 of 61 cases, against 19 of 63 today. Read one by one, it was the news itself in 5 against 5. The rest on today's side was "mm-hm", a laugh, a remark or a short sound, and laughing and reacting is what the owner wants.
 
 **"Any news?"** needs no rule of its own. She begins to answer, the question is read about 2 s later, and then she gets the result, still in the same turn if she is speaking. In the probes, where she got it with her first words, she reacted within 0.8 s and gave the fact about 3 s after the question.
 
@@ -267,12 +310,12 @@ The live line goes to sleep after a silence and then takes in nothing until it h
 So this is the rule:
 
 1. **The hand-offs of a call follow the one rule of section 2.** Silent notes and status go beside them. The line then cannot sleep while its work runs, and nobody has to make her hum for that. For work that goes on beyond the call, such as a goal or a reminder, the word that it is set up is the last result.
-2. **The sleep timeout goes from 12 to 60 s,** for work that has no hand-off. An awake minute costs $0.03 more than a sleeping one, so each long silence costs at most $0.024 more.
+2. **The sleep timeout goes from 12 to 60 s,** for work that has no hand-off. An awake minute costs more than a sleeping one, and a long silence adds at most 48 s of it.
 3. **If she sleeps all the same,** a result does not wait for the owner to speak. It is in the app at once as "Not told yet", with a notification. When speech wakes her and the entry is still open, she gets it in her next turn.
-4. **After "be quiet" the hand-offs stay open and nothing is said:** no cue, no hum, no result. The result is in the app at once, marked "Not told yet", with the usual notification if the app is not open. It does not depend on the owner speaking first. Once a reading finds that they speak to her again, the mark is gone and her next turn counts. A quiet that lasts keeps the line awake at $0.03 a minute more, without an end that is set. Closing the hand-offs would end that, and might make her speak into the quiet. The live calls decide which it is.
+4. **After "be quiet" the hand-offs stay open and nothing is said:** no cue, no hum, no result. The result is in the app at once, marked "Not told yet", with the usual notification if the app is not open. It does not depend on the owner speaking first. Once a reading finds that they speak to her again, the mark is gone and her next turn counts. A quiet that lasts keeps the line awake, which costs more, without an end that is set. Closing the hand-offs would end that, and might make her speak into the quiet. The live calls decide which it is.
 5. **Her own sounds while she works stay as they are.** They are wanted, and none is made to keep the line open.
 
-The other way would be a line that never sleeps while anything is open. It covers the rest as well, costs $0.03 for each such minute, and leaves a forgotten line running at full price. Rule 3 makes it unnecessary.
+The other way would be a line that never sleeps while anything is open. It covers the rest as well, costs more for each such minute, and leaves a forgotten line running at full price. Rule 3 makes it unnecessary.
 
 **How far this is tested:** each line of the table rests on one or two short calls with a prepared other side, except where the recordings are named. The rules count only after the live calls.
 
@@ -307,6 +350,7 @@ Five faults from recent lab calls, and what covers each. All five become tests o
 
 ### 6. One Kate, not one model
 
+- **Kept, and built by itself since the rest was shelved.** It holds for the owner's own calls.
 - **One identity and one memory.** On a call, the thinking Kate gets the persona she has in the chat, her memory, the standing instructions and the list. The contract that sets her apart from the voice goes.
 - **Two lanes stay.** Chat and calls keep their own threads, so the owner can type during a call and no lane blocks the other. Both read and write the same list. After the call its turns join the one conversation, as ADR 0005 has it.
 - **The owner chooses the model** for chat and for calls in Settings, and can change it at any time. Nothing in this design names a model.
@@ -400,20 +444,20 @@ Three reviewers have read this design five times.
 
 **Third round,** three times "build", with 8, 8 and 9 of 10:
 
-| Finding                                                                    | Answer                                                                                                                                                                                                                                 |
-| -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **A slow reading is given up after 12 s**                                  | Accepted, §2. Nothing is given up. At 12 s only the voice is told, and after two failures the words are read again without anybody speaking.                                                                                           |
-| **Two rules for the life of a hand-off**                                   | Accepted, §2. One rule for the whole call, and it says which reading decides that a hand-off has nothing to do.                                                                                                                        |
-| **Which lane does the quick moves and writes the news**                    | Accepted, §3. One lane, and what it sees.                                                                                                                                                                                              |
-| **Results find no opening in lively talk**                                 | Accepted. It was right: 23 of 31 such results are told today. A result now goes to her in her own turn (§4), which was replayed and probed. The sentence that 28 of the 31 belonged in the app was wrong and is gone.                  |
-| **The figure for untold results compares different things**                | Accepted. Like for like it was 29 of 194 today against 31, so the earlier rule gained nothing there.                                                                                                                                   |
-| **First moves, and the words "meets the marks"**                           | Accepted, §6 and the results page. The first moves were judged again with the talk before them in view.                                                                                                                                |
-| **"Be quiet" keeps the line awake without an end**                         | Open, and named as such (§4). The live calls decide it.                                                                                                                                                                                |
-| **Closing a hand-off without a word is unproven**                          | Accepted, and it was right. Closed right after the request, she speaks and hands over again. Closed while she tells a result, or after it, nothing is heard. The rule follows that.                                                    |
-| **Analysis Mode has its own way in**                                       | Accepted, §8                                                                                                                                                                                                                           |
-| **Void readings, and the cost of a long call**                             | Accepted, §2 and Consequences. A void reading is aborted and never enters the thread. The early start stays, and its cost was understated: it is not $0.01 a minute but $0.01 to $0.04 for most calls on Terra, and more in long ones. |
-| **"Told" where only speech is known**                                      | Accepted, §4 and §5 speak of what was given, spoken and played                                                                                                                                                                         |
-| **Two scorers for the stop cases, and single figures on the results page** | Accepted. One scorer, and the page lists what changed.                                                                                                                                                                                 |
+| Finding                                                                    | Answer                                                                                                                                                                                                                |
+| -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **A slow reading is given up after 12 s**                                  | Accepted, §2. Nothing is given up. At 12 s only the voice is told, and after two failures the words are read again without anybody speaking.                                                                          |
+| **Two rules for the life of a hand-off**                                   | Accepted, §2. One rule for the whole call, and it says which reading decides that a hand-off has nothing to do.                                                                                                       |
+| **Which lane does the quick moves and writes the news**                    | Accepted, §3. One lane, and what it sees.                                                                                                                                                                             |
+| **Results find no opening in lively talk**                                 | Accepted. It was right: 23 of 31 such results are told today. A result now goes to her in her own turn (§4), which was replayed and probed. The sentence that 28 of the 31 belonged in the app was wrong and is gone. |
+| **The figure for untold results compares different things**                | Accepted. Like for like it was 29 of 194 today against 31, so the earlier rule gained nothing there.                                                                                                                  |
+| **First moves, and the words "meets the marks"**                           | Accepted, §6 and the results page. The first moves were judged again with the talk before them in view.                                                                                                               |
+| **"Be quiet" keeps the line awake without an end**                         | Open, and named as such (§4). The live calls decide it.                                                                                                                                                               |
+| **Closing a hand-off without a word is unproven**                          | Accepted, and it was right. Closed right after the request, she speaks and hands over again. Closed while she tells a result, or after it, nothing is heard. The rule follows that.                                   |
+| **Analysis Mode has its own way in**                                       | Accepted, §8                                                                                                                                                                                                          |
+| **Void readings, and the cost of a long call**                             | Accepted, §2 and Consequences. A void reading is aborted and never enters the thread. The early start stays, and its cost was understated.                                                                            |
+| **"Told" where only speech is known**                                      | Accepted, §4 and §5 speak of what was given, spoken and played                                                                                                                                                        |
+| **Two scorers for the stop cases, and single figures on the results page** | Accepted. One scorer, and the page lists what changed.                                                                                                                                                                |
 
 **Fourth round,** three times "build", with 8, 9 and 8 of 10, and what an independent listener found in eight recorded probes:
 
@@ -464,9 +508,11 @@ Each step ships alone and can be reverted alone.
 | 5. Tidy the handlers into modules of their own                                                                                                                                                                                                              | Nothing                                                                 | Moved only       | Revert                                          |
 | 6. Approvals on calls                                                                                                                                                                                                                                       | Fewer needless questions                                                | 200              | The judge returns                               |
 
-After step 1 the present path still decides what a call's words mean, and the list shows what came of it. A question that no work was started for is missing from the list until step 2.
+**Step 1 goes on. Steps 2 to 6 are shelved** ([why](#what-is-shelved-and-what-stays)). So nothing of the present path is deleted, and the count of lines under [What gets deleted](#what-gets-deleted) is not reached. Repairs on the present path go on.
 
-New call-handoff features pause until step 4. The flag is read when a call starts and holds for the whole call. The two paths never mix.
+After step 1 the present path still decides what a call's words mean, and the list shows what came of it. A question that no work was started for is not on the list.
+
+New call-handoff features were to pause until step 4. With the new path shelved that reason is gone.
 
 ## What gets deleted
 
@@ -513,7 +559,18 @@ Timers that go: `missedDelegationMs`, `orphanDelegationMs`, `handoffWordsMs`, `h
 
 Over both sets, without the quiet notes, Terra did better in 13 English calls and in 6 Spanish ones, and worse in none (p < 0.001 and p = 0.03). That adds up two versions of the prompt, so it supports the marks and does not replace them.
 
-**b. Live lab calls:** 16 on each version in pairs, eight in each language, and four more with Sonnet, 36 in all. The other side of each pair is v18.1.0 with its released prompt, fixed before the first run. The report names beside it the version that is live when they run. Blind listeners judge them. The new version passes more often, the personality is not rated worse, no action is wrong or lost, and it does not feel slower. After each call the app is checked: every request, its state and its exact result. **Not run yet.** Also measured, on both versions:
+**b. Live lab calls:** 16 on each version in pairs, eight in each language, and four more with Sonnet, 36 in all. The other side of each pair is v18.1.0 with its released prompt, fixed before the first run. The report names beside it the version that is live when they run. Blind listeners judge them. The new version passes more often, the personality is not rated worse, no action is wrong or lost, and it does not feel slower. After each call the app is checked: every request, its state and its exact result. **Run on 29 December, and not passed:**
+
+| Mark                                                                  | New                                                                                | Today                                    |                                                                            |
+| --------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------- | -------------------------------------------------------------------------- |
+| Passes more often                                                     | 7 of 16                                                                            | 8 of 16                                  | Not met                                                                    |
+| Personality and presence not worse                                    | Good in every call                                                                 | Good in every call                       | Met                                                                        |
+| No action wrong or lost                                               | 3 older drafts left beside the right one, 3 of 12 messages for later saved nowhere | 5 of 13 messages for later saved nowhere | Not met                                                                    |
+| Does not feel slower: calls with a problem in timing                  | 4                                                                                  | 5                                        | Met by ear. Measured, the whole wait is longer: 38.7 against 31.3 s        |
+| Told before the goodbye                                               | 45 of 48                                                                           | 47 of 49                                 | Not met. The extension was not used, because two other marks were settled. |
+| Starts over the owner and goes on when they take the turn, less often | 1.86 a minute, 7 of 19                                                             | 1.62 a minute, 6 of 27                   | Not met                                                                    |
+
+What was to be measured, on both versions:
 
 - **the owner's condition of §4, "When the owner comes in".** Eight of the 16 scenes hold an interruption, a "wait" or a "go ahead", and in four others the owner steps away. Listeners judge each one. Counted from the sound: how often she starts over the owner, and how long she goes on after the owner has taken the turn, with and without fresh news. Laughs and short reactions are left out. In four more scenes the two joke with each other, and there they are wanted.
 - how she picks a result up again after that
@@ -586,36 +643,27 @@ These cases must pass before the flag stays on:
 ## Consequences
 
 - **Better:** one place to look when something goes wrong. A second request no longer waits. Kate knows on a call what she knows in the chat.
-- **She calls a larger model more often, and a long call costs more per minute,** because the thread grows. The voice costs $0.05 a minute. The readings cost, void ones included, from a calm call to a very talkative one (6 to 11 readings a minute that count, computed from the measured growth and prices):
-
-  | US dollars a minute, over the whole call        | Terra       | Sonnet      | DeepSeek    |
-  | ----------------------------------------------- | ----------- | ----------- | ----------- |
-  | 5 minutes                                       | 0.01 – 0.02 | 0.03 – 0.07 | 0.01 – 0.02 |
-  | 30 minutes                                      | 0.02 – 0.06 | 0.07 – 0.19 | 0.02 – 0.07 |
-  | 60 minutes                                      | 0.04 – 0.10 | 0.11 – 0.34 | 0.04 – 0.13 |
-  | 30 minutes, after 28,000 tokens of earlier talk | 0.04 – 0.10 | 0.14 – 0.32 | 0.02 – 0.06 |
-
-  A little more than half of that is void readings, the price of starting at 0.5 s instead of 0.9 s.
-
+- **She calls a larger model more often, and a long call costs more per minute,** because the thread grows. A little more than half of the cost is void readings, the price of starting at 0.5 s instead of 0.9 s.
 - **All eggs in one reading.** Today several judges can each be wrong a little. Here one answer decides, so a bad model choice shows at once.
 
 ### Risks
 
 1. **A slow spell at the model.** In one run 14% of the readings on Terra took longer than 6 s and 5% longer than 12 s. Ten minutes earlier, with more calls at once, 0.7% took longer than 6 s, and ten minutes later none, so it was the service and not the test. One late retry and a word to the voice soften that and do not remove it.
 2. **The voice says something that Kate then decides otherwise.** Replays cannot show this. The live calls must.
-3. **Telling gets no faster.** On the same results the median wait is 12.3 s against 12.0 s today, and the 90th percentile 40.1 s against 36.5 s. More results reach her, and one rule replaces many guards. In a quarter of the cases the owner speaks again before she gets to the result, and then it rests with her to bring it up. If the live voice does that less well than today's repeated reminders, the live calls show it as a lower share of told results.
-4. **Two paths side by side** tempt people to fix both. The pause on new features and the deadline for deleting are there for that.
+3. **Telling gets slower. This has come true.** The replay had put the median wait at 12.3 s against 12.0 s today, and the 90th percentile at 40.1 s against 36.5 s. The live calls showed 12.1 s against 4.3 s, and 68.8 s against 39.3 s. No rule tried so far wins that back. More results reach her, and one rule replaces many guards. In a quarter of the cases the owner speaks again before she gets to the result, and then it rests with her to bring it up. The share of told results was 2 points lower in the live calls, which settles nothing.
+4. **Two paths side by side** tempt people to fix both. The pause on new features and the deadline for deleting were there for that. With the new path shelved there is only one path.
 5. **A line that sleeps later** hears more of the room. Results and cues wait when the owner talks to somebody else, but her own remarks do not.
 6. **The handlers keep their own readers.** While Mac control or Analysis Mode is on, two readers remain.
 
 ### Not known yet
 
-- How a whole call goes with the new path, and how it sounds
-- What stops her from talking over the owner. This design does not make it worse and does not cure it.
+- How the finished code of step 2 would do. The live calls judged a prototype with known faults, and the fixes for them were never heard on a call.
+- What stops her from talking over the owner
+- What wins the time back without putting a result into a "wait"
 - The 60 s timeout, a long quiet and the closing of hand-offs beyond one or two short calls each
 - How long news waits in the lane that also does the quick moves
 - How often a hand-off without new words brings up something that the readings missed
-- Spanish beyond a few scenes, and Spanish live
+- Spanish by the test that was fixed beforehand. Live, 2 of 8 Spanish calls passed against 3 of 8 today.
 - Entries that move on while the call runs, outside written cases
 - Approvals on calls
 

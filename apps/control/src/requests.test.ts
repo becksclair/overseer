@@ -12,7 +12,7 @@ import {
 import { ApprovedCardStore } from "./approved-cards.ts";
 import { awaitCodingEnd } from "./coding-ends.ts";
 import { saveJobItem } from "./job-items.ts";
-import { awaitQuestionList, forgetCodingEnd } from "./worker-jobs.ts";
+import { followQuestions, forgetCodingEnd } from "./worker-jobs.ts";
 import { Ledger } from "./ledger.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { linkWork } from "./main-conversation.ts";
@@ -238,7 +238,7 @@ describe("an entry stands as its work does", () => {
     // It can still ask once its run is over, and T3 does not always say whether it does.
     forgetCodingEnd(database, job.id);
     noteEnd(database, job, { state: "done", text: "Which color?" });
-    awaitQuestionList(database, job.id);
+    followQuestions(database, job.id);
     expect(stateOf(job)).toEqual(["done"]);
     database.run("UPDATE coding_questions SET content = 'Which color?' WHERE request_id <> ''");
     expect(stateOf(job)).toEqual(["waiting"]);

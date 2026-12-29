@@ -311,6 +311,7 @@ const jobAlerts = new JobAlerts({
   outcomeKnownAt: () => undefined,
   localTime: clockIn(undefined).full,
   nothingMoreComes: () => controlPrompts("en").nothingMoreComes,
+  endedSince: () => controlPrompts("en").endedSince,
   onSaved(sessionId, dedupeKey) {
     report({ saved: dedupeKey });
     service.resultSaved(sessionId, dedupeKey);

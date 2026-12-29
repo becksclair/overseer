@@ -128,9 +128,10 @@ const SITES: { what: string; pattern: RegExp; within?: RegExp; sites: Site[] }[]
       site("job-items", 5, "kept", "unread, as the callers ask"),
       site(
         "job-alerts",
-        6,
+        7,
         ["read", "kept"],
-        "the answer, a post and a priority; only what the reading set aside is saved as read",
+        "the answer, a post, a priority and a note that the work has ended; only what the reading " +
+          "set aside is saved as read",
       ),
       site("t3-watch-news", 1, ["read", "kept"], "unread, quiet only if the reading was unsure"),
       site("worker-jobs", 2, "kept", "how a coding job ended, and a question of it"),

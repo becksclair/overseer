@@ -202,7 +202,7 @@ import {
   askAboutMessage,
 } from "./owner-asked.ts";
 import { isKeptOutTask } from "./said-reads.ts";
-import { mayUsePrivateMemory } from "./private-memory.ts";
+import { isWithheldFromMemory, mayUsePrivateMemory } from "./private-memory.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore, UnsupportedAttachmentError } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
@@ -299,14 +299,19 @@ import {
   getCallWeather,
   type DaemonToolTrigger,
 } from "./daemon-tool-policy.ts";
-import { callWeatherData, fetchLocalWeather } from "./local-weather.ts";
+import { currentWeather } from "./current-weather.ts";
+import type { callWeatherData, fetchLocalWeather } from "./local-weather.ts";
 import { bindBrainEvidence } from "./learning/brain-evidence.ts";
 import { bindBrainLearningTools, type PreviousTask } from "./learning/brain-learning-tools.ts";
 import {
+  changeProcedureToolName,
   findProceduresToolName,
   readProcedureToolName,
+  saveProcedureToolName,
+  type KnownProcedures,
   type procedureDiscovery,
 } from "./learning/discovery.ts";
+import { procedureWriting } from "./learning/save-procedure.ts";
 import { PlaceBookmarkStore, formatPlaceRecall } from "./place-bookmarks.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
 import { tmpdir } from "node:os";
@@ -8604,6 +8609,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ownerBrain && (isPrivate || hasDesktopHere(sessionId))
           ? options.procedureDiscovery
           : undefined;
+      const knownProcedures: KnownProcedures = new Map();
       const weatherTool =
         ownerBrain && (isPrivate || callWeather?.isCurrent()) ? getCallWeather : undefined;
       const coding =
@@ -8654,10 +8660,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
               : lookup?.kind === "contact"
                 ? options.googleContactsRead?.bind(expected, ownerBrainCurrent, lookup.prefix)
                 : undefined,
-            procedures?.bind(ownerBrainCurrent),
+            procedures?.bind(ownerBrainCurrent, knownProcedures),
+            procedures && !lookup && !ephemeralReplay && isPrivate
+              ? procedureWriting(procedures.workspace).bind({
+                  isCurrent: ownerBrainCurrent,
+                  isWithheld: () => isWithheldFromMemory(ledger, expected),
+                  known: knownProcedures,
+                })
+              : undefined,
             procedures && !lookup && !ephemeralReplay && bindOptions?.previousTask
               ? onlyThere(
-                  "It learns from the record of typed requests, and nothing from a call is in it.",
+                  "It corrects the record of typed requests, and nothing from a call is in it.",
                   bindBrainLearningTools(ownerBrainCurrent, bindOptions.previousTask),
                 )
               : undefined,
@@ -8718,6 +8731,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === obsidianReadNoteToolName ||
           name === findProceduresToolName ||
           name === readProcedureToolName ||
+          name === saveProcedureToolName ||
+          name === changeProcedureToolName ||
           name === SESSION_PLAN_READ_TOOL_NAME ||
           name === SESSION_PLAN_UPDATE_TOOL_NAME ||
           name === "end_phone_call" ||
@@ -9377,26 +9392,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const data = callWeather.read();
               if (!("status" in data)) return { kind: "untrusted", source: "weather", data };
             }
-            const point = area
-              ? await (options.resolveArea ?? resolveArea)(area, call.signal).catch(() => undefined)
-              : isPrivate
-                ? await options.phoneReadings?.currentLocation()
-                : undefined;
-            if (!ownerBrainCurrent() || call.signal?.aborted) return denied;
-            if (!point)
-              return {
-                kind: "unavailable",
-                reason: "No fresh location. Ask which place they mean.",
-              };
-            const measured = await (options.fetchLocalWeather ?? fetchLocalWeather)(point).catch(
-              () => undefined,
+            return (
+              (await currentWeather(
+                options,
+                { area, mayLocate: isPrivate, signal: call.signal },
+                ownerBrainCurrent,
+              )) ?? denied
             );
-            if (!ownerBrainCurrent() || call.signal?.aborted) return denied;
-            return {
-              kind: "untrusted",
-              source: "weather",
-              data: callWeatherData(measured && { ...measured, fetchedAt: Date.now() }),
-            };
           }
           if (draftTool && name === draftTool.name) {
             const parsed = draftMessageSchema.safeParse(args);

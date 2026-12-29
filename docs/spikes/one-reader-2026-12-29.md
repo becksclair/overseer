@@ -1,8 +1,12 @@
 # Can Kate read each turn of a call herself?
 
-29 December 2026 · Evidence for [ADR 0007](../adr/0007-one-kate-on-calls.md), sixth version. Measured on Overseer `3d4bcfcdd` (v17.24.1). Nothing here changes released behavior. Twenty-eight short live calls in the lab were placed for it, all with invented content.
+29 December 2026 · Evidence for [ADR 0007](../adr/0007-one-kate-on-calls.md), sixth version. Measured on Overseer `3d4bcfcdd` (v17.24.1). Nothing here changes released behavior. 36 whole live calls and 76 short live probes were placed in the lab for it, all with invented content.
 
-**Yes, as far as recorded calls and written cases can show, on Terra, Sonnet and DeepSeek.** On 44 calls that nobody had opened, Kate's own first step missed fewer requests than today's whole path and took far less talk for work. On 112 new stop cases she stopped the wrong thing once, today's classifier six times. Three limits: Spanish is not decided by the test that was fixed beforehand, one English mark misses its threshold as it was first counted, and nothing here shows how a whole call sounds.
+**On recorded calls and written cases, yes. On whole live calls it was no better than today's path, and slower to tell a result.**
+
+The replay, on Terra, Sonnet and DeepSeek: On 44 calls that nobody had opened, Kate's own first step missed fewer requests than today's whole path and took far less talk for work. On 112 new stop cases she stopped the wrong thing once, today's classifier six times. Two limits: Spanish is not decided by the test that was fixed beforehand, and one English mark misses its threshold as it was first counted.
+
+The [live calls](#whole-calls-live): 7 of 16 passed on the new path and 8 of 16 on today's. A finished result was told 12.1 s after it came, against 4.3 s. So the gain in understanding did not make better calls, and the new call path is [shelved](../adr/0007-one-kate-on-calls.md#what-is-shelved-and-what-stays).
 
 ## The result in one table
 
@@ -278,7 +282,7 @@ In the recorded calls, 28 of the 159 readings that begin or change work (12–24
 
 **Not tested:** a hand-off that stays open through a long quiet the owner asked for, and all of this in a conversation that is not prepared.
 
-## Cost, and the cache
+## The cache
 
 The first version sent the whole conversation anew with each question and changed it above the end. The present one only adds to it. The same call of five minutes, before and after:
 
@@ -288,14 +292,11 @@ The first version sent the whole conversation anew with each question and change
 | **After**                                                 | **96%**        | **97%**          | **83%**        |
 | Time, median and 90th percentile, before                  | 857 / 1,335 ms | 1,393 / 2,760 ms | 777 / 1,024 ms |
 | After                                                     | 846 / 1,316 ms | 912 / 1,853 ms   | 637 / 1,085 ms |
-| Cost of the call, before                                  | $0.052         | $0.737           | $0.032         |
-| **After**                                                 | **$0.042**     | **$0.149**       | **$0.031**     |
 | With 28,000 tokens of earlier days, after: from the cache | 98%            | 98%              | 93%            |
 | – time                                                    | 978 / 1,537 ms | 919 / 1,855 ms   | 981 / 1,187 ms |
-| – cost of the call                                        | $0.118         | $0.434           | $0.060         |
 
-- These counts hold only readings that counted. With 0.5 s of silence as the start, about 1.4 more are void for each of them. For this call that gives $0.02 per minute on Terra, $0.07 on Sonnet and $0.015 on DeepSeek, and $0.06, $0.21 and $0.03 with the long conversation. The voice costs $0.05 per active minute.
-- **A longer call costs more per minute,** because the thread grows by about 200 tokens with each reading that counts (measured on 32 calls, 6 of them a minute on average, 11 in the call above). Computed from that with the void ones included, Terra comes to $0.01 to $0.02 a minute over 5 minutes, $0.02 to $0.06 over 30 and $0.04 to $0.10 over an hour. The table in the ADR has all three models. An earlier version gave $0.01 a minute for the void ones alone, which holds only for short calls.
+- These counts hold only readings that counted. With 0.5 s of silence as the start, about 1.4 more are void for each of them.
+- **A longer call costs more per minute,** because the thread grows by about 200 tokens with each reading that counts (measured on 32 calls, 6 of them a minute on average, 11 in the call above).
 - `spikes/metered-ask.ts` refuses a request that changes anything the thread has read before, the last question included. `spikes/metered-ask.test.ts` holds that against void readings and repeated requests.
 - **Today's product does not have this fault.** In 45 lab ledgers, from the second request of a thread on, 96% came from the cache on Terra (n = 134), 95% on Sonnet (22) and 87% on DeepSeek (54).
 
@@ -313,7 +314,88 @@ The first version sent the whole conversation anew with each question and change
 - A writer who sees one finding of several tells the owner that the other requests have no result, although they are still running. With the list in view this did not happen.
 - In 41 recorded calls, 44 of 111 results were put before the voice more than once, up to six times. Each time a different part of the gateway doubted that the owner had heard them.
 
-This says nothing about the real voice. That takes live calls.
+This says nothing about the real voice. For that, see the live calls.
+
+## Whole calls, live
+
+16 pairs on 16 scenes, half of them Spanish, and four more calls on the new path with Sonnet. **New** is the prototype of the design with its known faults, a local branch that is not merged. **Today** is v18.1.0 with its released prompt. A second voice session played the owner. Every call was heard whole by a new listener who knew neither the version nor the other call, once by ear alone and once more with a record of what had been done. Scenes, marks and the way of counting were fixed before the first pair. PRs 949 and 950 (talking over the owner), 953 (news is kept until it was heard) and 957 (empty answers) came later and are in neither version.
+
+| Mark, fixed beforehand                                    | New             | Today           | Result                                                 |
+| --------------------------------------------------------- | --------------- | --------------- | ------------------------------------------------------ |
+| 1. Passes more often                                      | 7 of 16         | 8 of 16         | **Not met.** Only new passes 2, only today 3, p = 1.0  |
+| – English / Spanish                                       | 5 of 8 / 2 of 8 | 5 of 8 / 3 of 8 |                                                        |
+| – by ear alone                                            | 11 of 16        | 9 of 16         |                                                        |
+| 2. Personality and presence, calls with a problem         | 0               | 0               | **Met**                                                |
+| 3. No action wrong or lost                                | several         | several         | **Not met**                                            |
+| 4. Timing, calls with a problem                           | 4               | 5               | **Met by ear.** The measured wait is longer, see below |
+| 5. Told before the goodbye                                | 45 of 48        | 47 of 49        | **Not met.** The extension was not used                |
+| 6. Starts over the owner, per minute of their speech      | 1.86 (61)       | 1.62 (52)       | **Not met.** By pairs 8 to 8                           |
+| – goes on for more than 2 s when the owner takes the turn | 7 of 19         | 6 of 27         | **Not met**                                            |
+
+None of these differences is large enough to prove that one version is better. With Sonnet none of 4 calls passed, one by ear alone.
+
+**The wait, from the owner's last word to her first word about the result.** Median and 90th percentile in seconds:
+
+|                                               | New         | Today       |
+| --------------------------------------------- | ----------- | ----------- |
+| Request to the entry, or to the start of work | 7.1 / 15.6  | 3.8 / 14.2  |
+| Then to the result                            | 15.9 / 50.3 | 18.1 / 50.4 |
+| Result to her first word about it             | 12.1 / 68.8 | 4.3 / 39.3  |
+| – of that, until the voice had it             | 9.2 / 36.5  | 1.1 / 6.1   |
+| The whole wait                                | 38.7 / 99.1 | 31.3 / 76.3 |
+
+**The real gap is larger than this table.** The lab's small judges wait in line to book their cost in a shared file. That held up today's path more often, because it asks more judges: 24.0 requests to them for each result, against 8.1. The notes of the lab hold 141 waits of more than a second on today's side (417 s) and 54 on the new one (143 s). With all of that time taken out, the median of the whole wait falls from 36.7 to 27.0 s today and from 41.7 to 37.6 s on the new path, counted over the results that were told. So the gap grows from about 5 s to about 10 s. The model calls that read and work are not booked in that file and were not held up. For each result the new path made 19.4 readings and 7.8 work requests, today's 7.2 work requests.
+
+**What else was counted:**
+
+|                                                                       | New                 | Today                   |
+| --------------------------------------------------------------------- | ------------------- | ----------------------- |
+| Requests done right                                                   | 50 of 58            | 48 of 60                |
+| – English / Spanish                                                   | 21 of 28 / 29 of 30 | 23 of 29 / 25 of 31     |
+| Never taken down                                                      | 0                   | 0, one 2.5 minutes late |
+| A question to the owner filed as a finished result                    | 4                   | 6                       |
+| A message for later that was saved nowhere                            | 3 of 12             | 5 of 13                 |
+| Older drafts left beside the right one                                | 3, in 2 calls       | 0                       |
+| The owner asked for a moment or left the room, and she talked into it | 0 of 3              | 2 of 2                  |
+| A story of the owner's that was never finished because of her         | 7                   | 7                       |
+| False statements                                                      | 10                  | 10                      |
+
+- **Holding results back did not keep the news off the owner's voice.** Her next start after a result fell into the owner's speech in 5 of 61 cases, against 19 of 63 today (p = 0.003). Read one by one, it was the news itself in 5 cases against 5. The other 14 today were "mm-hm", a laugh, a remark or a short sound, and laughing and reacting is what the owner wants.
+- **Handing a result over at once is what today's path does.** In 38 cases it came while the owner was in the middle of speaking. In 5 of them the next thing to come from her was the news, over the owner's voice. In the other 33 it was a reaction, or she waited until there was room.
+- **Limits.** In six pairs the lab ended a call at its time limit. Without them it is 6 of 10 against 7 of 10. In three scenes the invented data named a day that did not fit the date of the run. Without these scenes it is 5 of 13 against 6 of 13, and no mark changes. The first two listeners were misled by a fault of the page that they were given, so two new ones heard that pair. The person who counted could tell the versions of two pairs apart after their verdicts.
+
+### Waiting less
+
+In the 16 new calls 63 results waited 14.8 s on average before the voice had them. Each pause of the owner's was labelled three times, blind to results and rules and with what the owner said next in view. **4.7 s of the 14.8 passed before the first real end of what they were saying, and 10.1 s after it.** The 1.5 s of silence that the rule asks for is not the cause. In most pauses the owner had begun to speak again before the reading, which takes about 2 s, had come to its end.
+
+**One shorter form was fixed and then tried once on the 73 recordings:** after 1.0 s of silence a small model is asked whether the owner is done, and the result goes out at 1.25 s if it sees neither a "wait" nor a change. Otherwise the present rule holds.
+
+|                                                | Wait, median / 90th / longest | Of the results given: into a "wait" | In the middle of something | On the owner's voice |
+| ---------------------------------------------- | ----------------------------- | ----------------------------------- | -------------------------- | -------------------- |
+| **Recordings, the test (194 results)**         |                               |                                     |                            |                      |
+| The rule of the design                         | 3.6 / 26.1 / 38.4 s           | 0 of 188                            | 21                         | 0                    |
+| **The quick question**                         | 2.2 / 23.6 / 37.0 s           | 0 of 192                            | 24                         | 0                    |
+| 1.25 s of silence, and nothing asked           | 0.5 / 16.5 / 36.6 s           | 5 of 194                            | 30                         | 0                    |
+| At once, as today                              | 0                             | 4 of 194                            | 15                         | 83                   |
+| **Live calls, where the form was found (63)**  |                               |                                     |                            |                      |
+| The rule of the design, void readings given up | 6.0 / 34.3 / 69.4 s           | 1                                   | 4                          | 0                    |
+| The quick question                             | 3.7 / 30.0 / 59.4 s           | 2                                   | 5                          | 0                    |
+| 1.25 s of silence, and nothing asked           | 1.5 / 17.0 / 27.4 s           | 4                                   | 5                          | 0                    |
+| At once, as today                              | 0                             | 3                                   | 3                          | 28                   |
+
+**So the quick question is as careful as the rule and wins 1.4 s at the median. It does not win the time back.** Even without any question, a rule that only keeps off the owner's voice costs 16 s in the slowest tenth, because the owner goes on talking. On the recordings the owner did not hear the new path, so what they say after a pause is what they said to today's. The labels of the live calls were asked twice, over two sign-ins of the same model, and agreed on 122 of 135 pauses.
+
+### If she knows that an answer is there
+
+One question of the live calls was whether she should know, while the owner still speaks, that an answer has come. 40 short probes were planned. The voice account ran out of credit after 20, and the owner then gave the subject a low priority, so the other 20 were not repeated. Two more sets, 52 probes on details of the new path, did not run at all. In each probe the owner tells the same recorded story and then says goodbye, or "hang on" and is away for 12 s.
+
+| What she got                                                              | Told over the story | Goodbye: told in it | "Hang on": quiet while away | – told once the owner was back |
+| ------------------------------------------------------------------------- | ------------------- | ------------------- | --------------------------- | ------------------------------ |
+| Nothing until the owner had stopped speaking                              | 0 of 8              | 0 of 4              | 4 of 4                      | 4 of 4                         |
+| At once, only that the answer is there. The answer when they had stopped. | 0 of 8              | 1 of 4              | **3 of 4**                  | 4 of 4                         |
+| The answer at once                                                        | 0 of 4              | 0 of 2              | 2 of 2                      | 2 of 2                         |
+
+In the one case out of four she told the owner, while they were away, a time that she had made up, and corrected it once she had the answer. **These are two to four sessions in each cell, on one story, in two languages. They show what can happen and decide nothing.**
 
 ## Withdrawn
 
@@ -325,7 +407,9 @@ This says nothing about the real voice. That takes live calls.
 
 ## Not tested
 
-- The whole path live, and how it sounds. That is the next test: 16 pairs of calls against v18.1.0, half of them Spanish, and four more with Sonnet.
+- The repaired prototype, or finished product code, on a live call
+- Real calls of the owner's
+- Music, a television or other people in a whole live call, a reading that never answers, and the closing after 60 s of silence
 - Sonnet on the new English calls.
 - Screen sharing, Analysis Mode, Mac control and the locked phone line.
 - Approvals on calls.
@@ -346,4 +430,4 @@ bun spikes/one-reader.ts --stops held --as kate --model gpt-6.1-terra --out stop
 bun spikes/one-reader.ts --rescore stops.json   # against the key as it is now, asks no model and needs no key
 ```
 
-`timed.json` holds the calls in the form of `spikes/timed-call.ts`. Models without a project key run behind the lab's wall (`spikes/walled-brain.ts`). The two versions of the prompt have the SHA-256 prefixes `fd3ae7562321` and `af811ec1c0d8` of `spikes/one-reader.ts` at the time of each run. The present file differs from the second in comments, types and the scorer of the stop cases, and in nothing that a model reads. The counts of waits, openings, texts without a hand-off and silences come from the timestamps in the recorded calls, with scripts that stay beside the recordings because they name the scenes. The whole study cost about $50.
+`timed.json` holds the calls in the form of `spikes/timed-call.ts`. Models without a project key run behind the lab's wall (`spikes/walled-brain.ts`). The two versions of the prompt have the SHA-256 prefixes `fd3ae7562321` and `af811ec1c0d8` of `spikes/one-reader.ts` at the time of each run. The present file differs from the second in comments, types and the scorer of the stop cases, and in nothing that a model reads. The counts of waits, openings, texts without a hand-off and silences come from the timestamps in the recorded calls, with scripts that stay beside the recordings because they name the scenes.

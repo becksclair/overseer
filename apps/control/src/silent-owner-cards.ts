@@ -32,11 +32,13 @@ import { gmailLabelReadToolName } from "./gmail-label-read.ts";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveReadToolName } from "./google-drive-read.ts";
+import { markCorrectionToolName } from "./learning/brain-learning-tools.ts";
 import {
-  learnFromPreviousToolName,
-  markCorrectionToolName,
-} from "./learning/brain-learning-tools.ts";
-import { findProceduresToolName, readProcedureToolName } from "./learning/discovery.ts";
+  changeProcedureToolName,
+  findProceduresToolName,
+  readProcedureToolName,
+  saveProcedureToolName,
+} from "./learning/discovery.ts";
 import { wasUndone } from "./leg-reads.ts";
 import {
   NODE_REPL_ADD_MODULE_DIR_TOOL_NAME,
@@ -77,7 +79,7 @@ import { sceneHostTool } from "./voice-scenes.ts";
  * These only read, so one that breaks off has done nothing. A secret goes to the same model as in any
  * request.
  */
-const ONLY_READ: ReadonlySet<string> = new Set([
+export const ONLY_READ: ReadonlySet<string> = new Set([
   OP_LIST_ITEMS_TOOL_NAME,
   OP_RESOLVE_SECRET_TOOL_NAME,
   PUBLIC_WEB_SEARCH_TOOL_NAME,
@@ -163,7 +165,6 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   ["draft_message", "own_card"],
   [placeOutboundPhoneErrandToolName, "own_card"],
 
-  [learnFromPreviousToolName, "refused"],
   [markCorrectionToolName, "refused"],
   [watchT3ThreadTool.name, "refused"],
   [stopWatchingT3ThreadTool.name, "refused"],
@@ -176,6 +177,9 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   // The owner decided that a reminder is saved and changed without a card. It can be changed back.
   [changeReminderTool.name, "free"],
   [saveReminderTool.name, "free"],
+  // The versions before stay on disk and can be put back, and so can one that is forgotten.
+  [saveProcedureToolName, "free"],
+  [changeProcedureToolName, "free"],
   // What Overseer watches for, a job that is stopped and an app that opens are not lost for good, and
   // the owner sees them. A phone menu does not wait for a card.
   ["remove_watch_rule", "free"],

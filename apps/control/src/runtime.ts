@@ -246,6 +246,7 @@ import type {
   TurnClassifier,
   FunctionCall,
   HeardState,
+  StandingRule,
   NoteToHer,
   LiveAnalysisModeChange,
   LiveAnalysisQuestion,
@@ -543,12 +544,7 @@ import {
 } from "./coordinator-worker-report.ts";
 
 import type { PreviousTask } from "./learning/brain-learning-tools.ts";
-import {
-  type BrainReviewResult,
-  canCorrect,
-  reviewBrainTask,
-  type NativeReviewPaths,
-} from "./learning/native-review.ts";
+import { canCorrect, reviewBrainTask, type NativeReviewPaths } from "./learning/native-review.ts";
 import { endedSince, STOPPED_BY_ITSELF } from "./ended-work.ts";
 import type { ExternalPhoneBindOptions } from "./external-phone-policy.ts";
 import {
@@ -1340,7 +1336,7 @@ export type OperatorRuntimeOptions = Omit<
         key: string;
         brief: string;
         sources?: Sources;
-        standing?: { whenSending?: string };
+        standing?: StandingRule;
         bare?: boolean;
         /** Refused if it is too long to go out uncut. */
         onlyWhole?: boolean | undefined;
@@ -2759,6 +2755,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     spoken: ContextSources;
     /** The watch events that this call was given to tell. A new connection of it takes them along. */
     watchNews: Set<string>;
+    /** The newest watch event of each thing during this call, also if she was not given it. */
+    newestNews: Map<string, string>;
     /**
      * By its ID, the outcome of work elsewhere that she is to tell there, whether she knows it, and
      * whether newer updates took the place of the prompt to say it.
@@ -7385,6 +7383,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     leftForCall: (sessionId, unsaid) =>
       controlPrompts(sessionLocale(sessionId)).leftForCall(unsaid),
     nothingMoreComes: (sessionId) => controlPrompts(sessionLocale(sessionId)).nothingMoreComes,
+    endedSince: (sessionId) => controlPrompts(sessionLocale(sessionId)).endedSince,
     savedNews: (sessionId, saved) => {
       const { reminders, standingInstructions: rules } = ledger;
       if (!stillHolds({ reminders, rules, watcher: undefined }, saved)) return;
@@ -7463,6 +7462,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       : undefined;
   const goalCalendarBinding = (id: string, current: () => boolean) =>
     options.phoneCalendar?.(id, ledger.phoneLineSettings(), current);
+  const operatorAvailabilitySnapshot = () => options.operators.availabilitySnapshot?.();
+  /** What she can look up in work that nobody waits for. */
+  const unattendedReads = (sessionId: string, signal: AbortSignal) =>
+    ownerReads({ ...options, operatorAvailabilitySnapshot, watchRules, t3Watcher }, ledger, {
+      sessionId,
+      signal,
+    });
   const objectiveRunner =
     options.objectiveRunner ??
     (options.objectiveBrain &&
@@ -7485,7 +7491,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           messages: objectiveMessages,
           timeZone: () => options.ownerClock?.timeZone,
           calendar: goalCalendarBinding,
-          reads: (sessionId, signal) => ownerReads(options, ledger, { sessionId, signal }),
+          reads: unattendedReads,
         }),
         rules: () => ledger.standingInstructions.prompt(clockIn(options.ownerClock?.timeZone)),
         postsInChat: () => ledger.ownWriting().enabled,
@@ -7541,7 +7547,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           runId,
           signal,
           messages,
-          reads: (id, bound) => ownerReads(options, ledger, { sessionId: id, signal: bound }),
+          reads: unattendedReads,
           conversation() {
             const conversation = readConversation(ledger.database, sessionId);
             const checks = service.checkingNow();
@@ -8118,8 +8124,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       claimed.ingestionPolicy === "eligible" &&
       service.mayLearnFrom(owner)
     ) {
-      // Only this typed, eligible owner dispatch gets the learning tools. The Brain decides
-      // whether her words ask to learn the previous task or correct it.
+      // Only this typed, eligible owner dispatch can correct the previous task's record. The Brain
+      // decides whether the owner's words do.
       claimed.learningOwner = owner;
     }
     if (!result) {
@@ -9889,22 +9895,48 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             (!isRequest || t3Watcher?.isOpen(event.eventId) === true) &&
             // The end of the owner's own job is told with what came of it.
             !codingEnd(ledger.database, event));
+        const sources = watchSources(event);
+        const id = `watch:${Bun.hash(event.eventId)}`;
         for (const [voiceSessionId, conn] of openAiConnections) {
+          const { watchNews, newestNews, ownerEventId } = conn;
+          newestNews.set(key, event.eventId);
           if (conn.state !== "ready" || !mayHearOfWatches(voiceSessionId)) continue;
+          // The inbox can have it by now, or a public persona can have taken over.
+          const isTheirs = () => mayHearOfWatches(voiceSessionId) && isNews();
           const isQueued = nudgeOwner(voiceSessionId, conn, {
-            // The inbox can have it by now, or a public persona can have taken over.
-            content: () => (mayHearOfWatches(voiceSessionId) && isNews() ? content : ""),
+            content: () => (isTheirs() ? content : ""),
             key,
-            sources: watchSources(event),
+            sources,
             onSent() {
+              // After a goodbye the call no longer kept it, and then they stayed.
+              watchNews.add(event.eventId);
               // That she has it to say does not tell the owner.
               if (event.source === "t3") t3WatchNews.given(event.eventId, voiceSessionId);
               else updatesGiven.push({ event, sessionId: voiceSessionId, heard });
+              const { providerSessionId } = openAiConnections.get(voiceSessionId) ?? conn;
+              // Something else can come up before she tells it. She then learns that it is open.
+              options.openAiRealtime?.followResult?.(
+                { voiceSessionId, providerSessionId },
+                {
+                  id,
+                  about: content,
+                  sources,
+                  states: [],
+                  isPending: () =>
+                    isTheirs() &&
+                    ownsSessionSince(ledger.database, voiceSessionId, ownerEventId) &&
+                    // A newer update of the same thing takes its place.
+                    newestNews.get(key) === event.eventId,
+                  onHeard: () => {},
+                  // They approved nothing of it.
+                  outcomeKnownAt: undefined,
+                },
+              );
             },
             // It is still unread, and this call no longer keeps it from the inbox.
-            onDropped: () => conn.watchNews.delete(event.eventId),
+            onDropped: () => watchNews.delete(event.eventId),
           });
-          if (isQueued) conn.watchNews.add(event.eventId);
+          if (isQueued) watchNews.add(event.eventId);
         }
         // The call can end before there is a pause in which to say it.
         return false;
@@ -9915,6 +9947,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         // What the event is about, so a newer update replaces one not yet heard.
         const key = `${event.source}:${event.subjectId || event.title || event.kind}`;
         for (const [voiceSessionId, conn] of openAiConnections) {
+          conn.newestNews.set(key, event.eventId);
           if (!takesNews(conn) || sessionTrustTier(voiceSessionId) !== "owner") continue;
           options.openAiRealtime?.noteWatch?.({
             voiceSessionId,
@@ -11370,7 +11403,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       retryDeletion,
       launchProblemReport: options.operators.launchProblemReport?.bind(options.operators),
       operatorAvailability: () => options.operators.availability?.(),
-      operatorAvailabilitySnapshot: () => options.operators.availabilitySnapshot?.(),
+      operatorAvailabilitySnapshot,
       reportDefaultModel: options.operators.reportDefaultModel?.bind(options.operators),
       followSettings,
       threadModel: async (sessionId, choice) => {
@@ -12295,6 +12328,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       privateStartup,
                       spoken: recoveringMediaConnection?.spoken ?? new ContextSources(),
                       watchNews: recoveringMediaConnection?.watchNews ?? new Set(),
+                      newestNews: recoveringMediaConnection?.newestNews ?? new Map(),
                       endedWork: recoveringMediaConnection?.endedWork ?? new Map(),
                       cardsNoted: recoveringMediaConnection?.cardsNoted ?? new Map(),
                       ...(recoveringMediaConnection?.lastKnownRegister
@@ -13269,7 +13303,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     voiceSessionId: string,
     connection: OpenAiConnection,
     brief: string,
-    standing?: { whenSending?: string },
+    standing?: StandingRule,
   ) {
     if (notedBriefs[key].get(connection) === brief) return;
     const noted = options.openAiRealtime?.noteWatch?.({
@@ -13300,7 +13334,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       (!senders.length && !notedBriefs["send-approval"].has(connection))
     )
       return;
-    const { sendApprovalBrief, blockedSendNote } = controlPrompts(sessionLocale(sessionId));
+    const { sendApprovalBrief, blockedSendNote, messageInHand } = controlPrompts(
+      sessionLocale(sessionId),
+    );
     const screen = service.messageApprovalScreen(sessionId);
     // The same as for the jobs of this call: neither a phone line nor a public persona.
     const takesAsked =
@@ -13308,7 +13344,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const brief = sendApprovalBrief(senders, screen, takesAsked);
     noteOnce("send-approval", sessionId, connection, brief, {
       ...(senders.length &&
-        screen !== "ready" && { whenSending: blockedSendNote(senders, screen, takesAsked) }),
+        (screen === "ready"
+          ? {
+              // If one is open she has been told of it, and this can be about the same message.
+              asSending: () =>
+                service.waitingCards(sessionId).some(({ waitsFor }) => waitsFor === "approval")
+                  ? undefined
+                  : messageInHand,
+            }
+          : { whenSending: blockedSendNote(senders, screen, takesAsked) })),
     });
   }
 
@@ -13347,45 +13391,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ? task.question
       : undefined;
 
-  // Only an explicit review waits for the previous background publication. Otherwise both
-  // reviews can contend for the same source and the second one reports a failed write.
-  let lastRecovery: Promise<void> | undefined;
-
-  // The Brain's learning tool reviews only the task immediately before this dispatch, and only
-  // while this dispatch still holds the slot and its owner still has the Brain.
-  async function learnFromPrevious(task: ActiveTask): Promise<BrainReviewResult["status"]> {
-    const native = options.nativeLearning;
-    const owner = task.learningOwner;
-    if (!native || !owner) return "invalidated";
-    const current = () =>
-      !closing &&
-      !native.signal.aborted &&
-      isActive(task) &&
-      !task.cancelledBy &&
-      service.mayLearnFrom(owner);
-    const { sessionId, threadGeneration, ownerId } = owner;
-    await lastRecovery;
-    if (!current()) return "invalidated";
-    const { status } = await reviewBrainTask(
-      native.paths,
-      {
-        kind: "explicit",
-        sessionId,
-        threadGeneration,
-        ownerId,
-        beforeDispatchId: task.commandId,
-      },
-      current,
-    );
-    return current() ? status : "invalidated";
-  }
-
   function previousTaskOf(task: ActiveTask): PreviousTask | undefined {
     const { nativeLearning } = options;
     const { learningOwner } = task;
     if (!nativeLearning || !learningOwner) return;
     return {
-      learn: () => learnFromPrevious(task),
       isCorrectable: (read) => canCorrect(nativeLearning.paths, learningOwner, read),
     };
   }
@@ -13417,7 +13427,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       );
       if (status === "failed") failed();
     };
-    lastRecovery = new Promise<void>((resolve) => setImmediate(resolve)).then(review).catch(failed);
+    void new Promise<void>((resolve) => setImmediate(resolve)).then(review).catch(failed);
   }
 
   /** Whether the result has to say that something added was not taken up. */
