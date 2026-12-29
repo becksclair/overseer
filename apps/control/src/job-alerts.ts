@@ -932,7 +932,7 @@ export class JobAlerts {
             call,
             commandId,
           )
-        : new Map<Part, string>(),
+        : undefined,
       // What she said before anything was known can be wrong as well.
       !isSettled && isReadable()
         ? this.#toldWrong(
@@ -950,9 +950,9 @@ export class JobAlerts {
     if (isTooEarly()) return;
     const afterMessage = ({ words }: Message) => this.options.afterMessage(sessionId, words);
     // The chat does not show these, so they stay in the inbox, among what was read.
-    const setAside = open.filter((part) => part.of && standing.get(part) === "");
-    open = open.filter((part) => standing.get(part) !== "");
-    const wordsOf = (part: Part) => standing.get(part) ?? part.text;
+    const setAside = open.filter((part) => part.of && standing?.get(part) === "");
+    open = open.filter((part) => standing?.get(part) !== "");
+    const wordsOf = (part: Part) => standing?.get(part) ?? part.text;
 
     const openSaved = await this.#openSaved(
       row,
@@ -1005,9 +1005,17 @@ export class JobAlerts {
       ...(isAnswerOpen || hasSaved ? [recordedSources(this.#database, sessionId, key)] : []),
       ...sourcesOfMessages(news),
     ]);
+    /** They can read her answer in the chat meanwhile, which leaves the rest as it is. */
+    const unread = () => (wasRead() ? open.filter((part) => !isAnswer(part)) : open);
+    // It was written while a worker was still at it, and no model has left out what no longer holds.
+    const isOutOfDate =
+      !standing &&
+      !workers.running &&
+      news.some(({ at, message }) => !message && at > terminal.createdAt);
     // What they believe by mistake comes first.
     const textOf = () => {
       const shown = open.filter(holds);
+      const outOfDate = isOutOfDate ? shown.findLast(isAnswer) : undefined;
       return joined([
         ...shown
           .filter((part) => wrong.has(part))
@@ -1018,7 +1026,10 @@ export class JobAlerts {
           (part) =>
             part.isEarlier
               ? this.options.earlierInWork(sessionId, wordsOf(part))
-              : (part.shown ?? wordsOf(part)),
+              : joined([
+                  part.shown ?? wordsOf(part),
+                  part === outOfDate && this.options.endedSince(sessionId),
+                ]),
           afterMessage,
         ),
       ]);
@@ -1060,13 +1071,13 @@ export class JobAlerts {
     const readHeardBefore = () => {
       const isInPart =
         news.some(({ said: onCall }) => onCall === "partly") ||
-        offeredParts.some((part) => !open.includes(part));
+        offeredParts.some((part) => !unread().includes(part));
       const left = open.filter((part) => wrong.has(part)).map(wordsOf);
       const known = [
         left.length > 0 &&
           `On the call you told them something else about this, and it ended before you could put that right. They still believe it, so take it back first: ${JSON.stringify(left)}`,
         isInPart &&
-          `They may know some of this already, from a call or the chat. Nothing clearly shows that they know this: ${JSON.stringify(open.map(wordsOf))}`,
+          `They may know some of this already, from a call or the chat. Nothing clearly shows that they know this: ${JSON.stringify(unread().map(wordsOf))}`,
       ];
       return known.filter(Boolean).join(" ") || undefined;
     };
@@ -1098,7 +1109,7 @@ export class JobAlerts {
       ...(isOutcome && { approved: { isDone, mayHaveRead } }),
       // Read when it is told, because an answer in the chat can have settled some of it by then.
       get forCall() {
-        const found = byMessage(open, messages, wordsOf, afterTheyWrote);
+        const found = byMessage(unread(), messages, wordsOf, afterTheyWrote);
         return joined([`${about}: ${found}`, stillOpen]);
       },
       ...(stillOpen && { stillOpen }),
@@ -1106,7 +1117,7 @@ export class JobAlerts {
         return readHeardBefore();
       },
       get ownAnswer() {
-        if (open.some(isAnswer) && !chat)
+        if (unread().some(isAnswer) && !chat)
           return "What stands last is your own answer, which the chat shows them. Nothing shows that they have read it.";
       },
       ...(readable && { sources: chat ? lentSources(sources) : sources }),
@@ -1121,7 +1132,7 @@ export class JobAlerts {
           stateOf(now.finished) === offered &&
           // What was said on a call since then may have told it, which the next check finds out.
           readWords().said.length === said.length &&
-          (!isAnswerOpen || !wasRead()) &&
+          unread().length > 0 &&
           open.every(holds) &&
           this.#isOpen(row)
         );
@@ -1140,7 +1151,7 @@ export class JobAlerts {
         toldInChat: this.#chatCheck(
           row,
           this.#requested(row).request,
-          () => open,
+          unread,
           endedAt,
           terminalSequence,
           commandId,
@@ -1171,8 +1182,11 @@ export class JobAlerts {
           },
         };
       },
-      settle: (as) =>
-        settle(as === "told" ? undefined : () => save(as === "inbox" ? "normal" : undefined)),
+      settle: (as) => {
+        // Nobody knows any more what they have read once the job is settled.
+        open = unread();
+        settle(as === "told" ? undefined : () => save(as === "inbox" ? "normal" : undefined));
+      },
     });
   }
 
@@ -1437,6 +1451,7 @@ export class JobAlerts {
    * thing as soon as it has it, and its result keeps all of these answers: "still looking" stands
    * there next to what was found, and what they took back stands there too. The chat shows each of
    * them whole. It shows nothing of what a worker found, so that is only ever left out as a whole.
+   * Undefined if nobody could tell.
    */
   async #stillStanding(
     row: JobRow,
@@ -1456,7 +1471,7 @@ export class JobAlerts {
     },
     call: readonly CallTurn[],
     commandId: string,
-  ): Promise<Map<Part, string>> {
+  ): Promise<Map<Part, string> | undefined> {
     const left = new Map<Part, string>();
     // What was left for the voice is shown whole.
     const written = inOrder(parts).filter(({ text, shown }) => text && !shown);
@@ -1491,7 +1506,7 @@ export class JobAlerts {
         ),
       this.options.onError,
     );
-    if (!read) return left;
+    if (!read) return undefined;
     const { gone, unfinished, polite } = read;
     for (const part of open) {
       const own = [...lines.keys()].filter((index) => lines[index]!.part === part);
