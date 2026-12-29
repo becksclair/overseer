@@ -131,12 +131,12 @@ export {
   stableDesktopWindowId,
 } from "./window-id.ts";
 export {
-  computerUseControlSchema,
-  computerUseStateSchema,
+  type ComputerInUse,
+  computerInUseSchema,
+  type DesktopSpeech,
   desktopSpeechSchema,
-} from "./computer-use.ts";
+} from "./desktop-speech.ts";
 export { OWNER_SPEECH_INTERVAL_MS, ownerSpeechSchema, type OwnerSpeech } from "./owner-speech.ts";
-export type { ComputerUseControl, ComputerUseState, DesktopSpeech } from "./computer-use.ts";
 
 export {
   actionApprovalControlMessageSchema,

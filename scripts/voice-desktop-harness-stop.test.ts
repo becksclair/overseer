@@ -303,7 +303,6 @@ function callPage(answers: { kate: boolean; partner: boolean }) {
 }
 
 const steps = (order: string[]) => ({
-  off: async () => void order.push("off"),
   hangUp: async () => void order.push("hang up"),
   finishCapture: async () => void order.push("finish"),
 });
@@ -319,7 +318,7 @@ const yes = () => true;
 const no = () => false;
 
 describe("ending the call", () => {
-  test("stops desktop work, closes both sessions with proof, then hangs up", async () => {
+  test("closes both sessions with proof, then hangs up", async () => {
     const { page, sent } = callPage(both);
     const order: string[] = [];
     const stop = stopControl(() => undefined);
@@ -331,7 +330,7 @@ describe("ending the call", () => {
       },
     };
     const receipts = await endCall(stop, watched, both, steps(order));
-    expect(order).toEqual(["off", "close", "hang up", "finish"]);
+    expect(order).toEqual(["close", "hang up", "finish"]);
     expect(sent).toEqual(['kate {"type":"session.close"}', 'partner {"type":"session.close"}']);
     for (const receipt of Object.values(receipts)) {
       expect(receipt).toMatchObject({ state: "confirmed", usage: { seconds: 9 } });
@@ -450,9 +449,8 @@ describe("ending the call", () => {
     const order: string[] = [];
     const stop = stopControl(() => undefined, 400);
     stop.request("signal");
-    const receipts = await endCall(stop, page, both, { ...steps(order), off: never });
+    const receipts = await endCall(stop, page, both, steps(order));
     expect(stop.steps.map(({ name }) => name)).toEqual([
-      "computer-use-off",
       "close-sessions",
       "end-voice",
       "finish-capture",
@@ -633,7 +631,7 @@ describe("a system alert seen by Sky Box", () => {
     await stop.stopped.catch(() => undefined);
     const at = stop.at;
     const receipts = await endCall(stop, page, both, steps(order));
-    expect(order).toEqual(["off", "hang up", "finish"]);
+    expect(order).toEqual(["hang up", "finish"]);
     expect(receipts.kate.state).toBe("confirmed");
     const { unavailableAt } = alert;
     expect(unavailableAt).toBeNumber();
@@ -718,7 +716,7 @@ describe("a system alert seen by Sky Box", () => {
       alert.end();
       return ended;
     });
-    expect(order).toEqual(["off", "hang up", "finish"]);
+    expect(order).toEqual(["hang up", "finish"]);
     expect(receipts.kate.state).toBe("confirmed");
     expect(unconfirmed(receipts)).toEqual(["partner"]);
     // Limits and the host's first signal after it change nothing.

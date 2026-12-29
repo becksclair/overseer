@@ -71,16 +71,10 @@ function pin(target: z.infer<typeof folder>, reader: ReturnType<typeof finderRea
 }
 export async function openFinderFiles(
   env: NodeJS.ProcessEnv,
-  run: Pick<DesktopRun, "mode" | "signal" | "dispatchable" | "ready" | "fileScope">,
+  run: Pick<DesktopRun, "signal" | "dispatchable" | "ready" | "fileScope">,
   helper = join(dirname(process.execPath), "../MacOS/overseer-snapshot"),
 ): Promise<DesktopFiles | undefined> {
-  if (
-    process.platform !== "darwin" ||
-    run.mode !== "on" ||
-    run.signal.aborted ||
-    !run.dispatchable()
-  )
-    return;
+  if (process.platform !== "darwin" || run.signal.aborted || !run.dispatchable()) return;
   const scope = run.fileScope ?? {};
   if (scope.unconfirmed) return;
   try {

@@ -14,7 +14,7 @@ import {
 
 /** A stopped run has this long to save its evidence. The host waits 75 seconds before it kills. */
 export const STOP_MS = 60_000;
-/** With Computer Use on, how long the run may go without being able to read what it has used. */
+/** Once the partner has joined, how long the run may go without being able to read what it has used. */
 const UNREAD_MS = 10_000;
 
 /**
@@ -494,16 +494,14 @@ export function wavMs(wav: Buffer): number | undefined {
 }
 
 /**
- * Ends the call: desktop work first, then both sessions, then the app's own hang-up, and the last
- * of the audio. Every step has its limit and runs whatever became of the one before.
+ * Ends the call: both sessions first, which ends the desktop work, then the app's own hang-up, and
+ * the last of the audio. Every step has its limit and runs whatever became of the one before.
  */
 export async function endCall(
   stop: Pick<Stop, "step" | "within">,
   page: Page,
   started: Record<Session, boolean>,
   act: {
-    /** Undefined when Computer Use is not on. */
-    off?: () => Promise<unknown>;
     /** Presses End voice if the call is still up, and waits for the app to be done with it. */
     hangUp: () => Promise<unknown>;
     /** Closes the recording and takes what was left of it. */
@@ -514,7 +512,6 @@ export async function endCall(
   const look = async () => {
     seen = await page.evaluate<typeof seen>(READ_SESSIONS);
   };
-  if (act.off) await stop.step("computer-use-off", stop.within(10_000, 3_000), act.off);
   await stop.step("close-sessions", stop.within(5_000), async () => {
     await page.evaluate(CLOSE_SESSIONS);
     for (;;) {

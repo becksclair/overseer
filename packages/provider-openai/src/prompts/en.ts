@@ -171,9 +171,7 @@ export type FunctionOutputPrompts = {
 export type CapabilitiesParts = {
   readonly cameraOn: string;
   readonly cameraOff: string;
-  readonly computerUseOn: string;
-  readonly computerUseRead: string;
-  readonly computerUseOff: string;
+  readonly computer: string;
   readonly neverGuess: string;
 };
 
@@ -339,7 +337,6 @@ export type OpenAiLivePrompts = {
   readonly endingCallNote: string;
   readonly desktopHeldChange: string;
   readonly desktopIdlePrompt: string;
-  readonly desktopDisabled: string;
   readonly androidScreenNotNeeded: string;
   readonly androidScreenUnclear: string;
   readonly desktopUnverifiedRest: string;
@@ -658,11 +655,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     cameraOn:
       "Camera is ON (you see live video directly; on-demand lookback handles earlier moments and fine text).",
     cameraOff: "Camera is OFF (you cannot see live video through her camera).",
-    computerUseOn:
-      "Computer Use is ON (the Mac operator can see and control her desktop on request).",
-    computerUseRead:
-      "Computer Use is OFF (you can only inspect a window when asked, not control her Mac).",
-    computerUseOff: "Computer Use is OFF (you cannot see or control her Mac right now).",
+    computer: "The computer she calls from: you can see and use it whenever she asks.",
     neverGuess: "Never guess or contradict these states from older turns.",
   },
   greetingStyles: [
@@ -1084,7 +1077,6 @@ speech>>>`,
   endingCallNote: "The caller is ending this call. Say a short goodbye if you haven't already.",
   desktopHeldChange: "The Mac task is paused. Ask which change the caller wants to keep.",
   desktopIdlePrompt: "What would you like me to do?",
-  desktopDisabled: "Computer Use is off. Ask her to turn it on to operate her Mac.",
   androidScreenNotNeeded:
     "These words did not seem to be about the phone screen she offered, so nobody has looked at it for them. It is still on offer. If they are about it after all, hand the request over so that it can be looked at, and don't tell her that you can't see it. Otherwise handle the request normally.",
   androidScreenUnclear:

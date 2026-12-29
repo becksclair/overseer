@@ -312,7 +312,7 @@ describe("voice bubble host", () => {
     expect(calls.slice(beforeFocusedSwitch)).toEqual(["bounds:451x374"]);
   });
 
-  test("enters directly in compact bounds when Mac Computer Use is already on before call start", async () => {
+  test("enters directly in compact bounds when the computer is already in use before call start", async () => {
     const { host, calls, getBounds } = fixture();
     const workArea = { x: 0, y: 25, width: 1440, height: 800 };
 

@@ -53,7 +53,7 @@ const METHODS = {
   instructions: cueEvent,
   thinking: (prompt: CuePrompt) => append("thinking", prompt),
   commentary: (prompt: CuePrompt) => append("commentary", prompt),
-  /** The wording the Computer Use harness uses, over the commentary channel. */
+  /** The wording the desktop harness uses, over the commentary channel. */
   partnerCueEvent: (prompt: CuePrompt) =>
     partnerCueEvent({ type: "cue", label: prompt.id, text: prompt.text, attempt: prompt.attempt }),
   instructionsNow: (prompt: CuePrompt) => append("instructions", prompt, NOW),

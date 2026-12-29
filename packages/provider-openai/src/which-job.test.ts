@@ -1468,33 +1468,36 @@ describe("her question which one is to stop", () => {
   });
 });
 
-describe.each(["read", "on"] as const)("with Computer Use %p and nothing running there", (mode) => {
-  const options = { desktopMode: () => mode, snapshotConnectionEpoch: () => 1 };
+describe.each(["read", "on"] as const)(
+  "with the computer in mode %p and nothing running there",
+  (mode) => {
+    const options = { desktopMode: () => mode, snapshotConnectionEpoch: () => 1 };
 
-  test.each([
-    ["she hands it over", "item"],
-    ["she does not", undefined],
-  ])("words that stop none of the jobs leave them at work, if %s", async (_, handoff) => {
-    const c = await call([FERNS, CAT], options);
-    await c.hears("Max, stop!", { intent: ["cancel"], stops: ["nothing"] }, handoff);
-    expect(c.calls).toEqual([]);
-  });
+    test.each([
+      ["she hands it over", "item"],
+      ["she does not", undefined],
+    ])("words that stop none of the jobs leave them at work, if %s", async (_, handoff) => {
+      const c = await call([FERNS, CAT], options);
+      await c.hears("Max, stop!", { intent: ["cancel"], stops: ["nothing"] }, handoff);
+      expect(c.calls).toEqual([]);
+    });
 
-  test("so do those said as they hang up", async () => {
-    const c = await call([FERNS, CAT], options);
-    c.say("Max, stop!", { intent: ["cancel"], stops: ["nothing"] });
-    c.gateway.closeCall("session", { hungUp: true });
-    await Bun.sleep(4_000);
-    expect(c.askedOfJobs()).toHaveLength(1);
-    expect(c.calls).toEqual([]);
-  });
+    test("so do those said as they hang up", async () => {
+      const c = await call([FERNS, CAT], options);
+      c.say("Max, stop!", { intent: ["cancel"], stops: ["nothing"] });
+      c.gateway.closeCall("session", { hungUp: true });
+      await Bun.sleep(4_000);
+      expect(c.askedOfJobs()).toHaveLength(1);
+      expect(c.calls).toEqual([]);
+    });
 
-  test("a stop still reaches the job that is meant", async () => {
-    const c = await call([FERNS, CAT], options);
-    await c.hears(STOP, { intent: ["cancel"], stops: ["job_1"] }, "item");
-    expect(c.stopped()).toEqual(["ferns"]);
-  });
-});
+    test("a stop still reaches the job that is meant", async () => {
+      const c = await call([FERNS, CAT], options);
+      await c.hears(STOP, { intent: ["cancel"], stops: ["job_1"] }, "item");
+      expect(c.stopped()).toEqual(["ferns"]);
+    });
+  },
+);
 
 test.each([
   ["with another job beside it", [FERNS, CAT]],

@@ -146,7 +146,7 @@ export type TurnIntentRequest = {
   screenOffered?: boolean;
   /** How many of the last turns in `dialogue` were said since that offer. */
   saidSinceOffer?: number;
-  /** The computer screen can be looked at too, on a call without Computer Use. */
+  /** The computer screen can be looked at too, on a call that does not use the computer. */
   computerShared?: boolean;
   /**
    * Beside a camera or a computer screen, `visual` does not tell which one the turn is about. This

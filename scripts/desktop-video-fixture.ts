@@ -1,5 +1,5 @@
 /**
- * The second Computer Use voice scene, for a disposable Mac guest. A YouTube channel is open in
+ * The second desktop voice scene, for a disposable Mac guest. A YouTube channel is open in
  * Brave and a terminal window is open too, both behind Overseer. Joe asks Kate to find them and to
  * download the newest video with yt-dlp.
  *
