@@ -3,7 +3,7 @@ import { parseEventEnvelope, voiceTurnLeg, type EventEnvelope } from "@overseer/
 import type { HeardState } from "@overseer/provider-openai";
 import { readCleared } from "./call-limits.ts";
 import { legsOfCall, type Unheard } from "./call-records.ts";
-import type { Reply } from "./voice-note.ts";
+import { type Reply, wholeReply } from "./voice-note.ts";
 
 type Row = { id: string; envelope_json: string; isLate: number };
 /** Something that a call was given, and that the owner may not have heard. */
@@ -164,3 +164,27 @@ export function withoutParts(
     payload: { ...payload, ...(rest && { summary: rest }), ...(note && { forVoice: note }) },
   } as EventEnvelope;
 }
+
+/** What a task had said by the time it ended, but for the replies with these IDs. */
+export const repliesBefore = (
+  database: Database,
+  { sessionId, taskId = "", sequence }: EventEnvelope,
+  told: readonly string[],
+): string[] =>
+  database
+    .query<{ reply: string }, [string, string, number, string]>(`
+      SELECT e.envelope_json -> '$.payload' AS reply FROM session_events e
+      WHERE e.session_id = ?1 AND e.event_type = 'AssistantTurnFinal'
+        AND e.envelope_json ->> '$.taskId' = ?2
+        AND e.sequence BETWEEN (
+          SELECT max(sequence) FROM session_events WHERE session_id = ?1
+            AND event_type = 'TaskAccepted' AND envelope_json ->> '$.taskId' = ?2 AND sequence < ?3
+        ) AND ?3
+        AND e.event_id NOT IN (SELECT value FROM json_each(?4))
+      ORDER BY e.sequence
+    `)
+    .all(sessionId, taskId, sequence, JSON.stringify(told))
+    .flatMap(({ reply }) => {
+      const { text, forVoice } = JSON.parse(reply) as Reply;
+      return text ? [wholeReply(text, forVoice)] : [];
+    });

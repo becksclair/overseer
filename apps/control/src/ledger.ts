@@ -1139,12 +1139,15 @@ function lateOutcome(event: TaskEnd, reason?: string): string | undefined {
   return reason ? `${end} Reason: ${reason}` : end;
 }
 
+const PARTS_BEFORE = "This had come in before:";
 /**
  * That and its note, within what is kept. What does not fit is left to the conversation, and a note
- * then comes first.
+ * then comes first. `parts` is what work without a result had finished before.
  */
-export function lateOutcomeInformation(event: TaskEnd, reason?: string) {
-  const outcome = lateOutcome(event, reason);
+export function lateOutcomeInformation(event: TaskEnd, reason?: string, parts?: string) {
+  const outcome = [lateOutcome(event, reason), parts && `${PARTS_BEFORE} ${parts}`]
+    .filter(Boolean)
+    .join("\n\n");
   const { forVoice } = event.payload;
   const whole = wholeReply(outcome, forVoice);
   const max = LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes;
@@ -6999,7 +7002,11 @@ export class Ledger {
    * and cannot enter this seam directly. `reason` is why the work has no result. Only the runtime
    * knows whether a later call may hear that, so it is never taken from the event here.
    */
-  createLateOutcomeCandidate(input: unknown, reason?: string): LateOutcomeCandidateCreateResult {
+  createLateOutcomeCandidate(
+    input: unknown,
+    reason?: string,
+    parts?: string,
+  ): LateOutcomeCandidateCreateResult {
     const request = lateOutcomeCandidateCreateSchema.parse(input);
     return this.transaction(() => {
       this.assertSessionNotFrozenInside(request.voiceSessionId);
@@ -7063,7 +7070,7 @@ export class Ledger {
         event.commandId !== delegation.command_id
       )
         throw new Error("Late outcome source is not the normalized parent terminal event");
-      const information = lateOutcomeInformation(event, reason);
+      const information = lateOutcomeInformation(event, reason, parts);
       if (!information) throw new Error("Late outcome parent completion has no user-safe summary");
       const informationUtf8Bytes = utf8Bytes(information);
 
@@ -7154,14 +7161,15 @@ export class Ledger {
   /** Whether later calls are given only that this has no result, and not why. */
   wasToldWithoutReason(end: EventEnvelope): boolean {
     if (!isTaskEnd(end) || end.type === "TaskCompleted") return false;
+    const information = this.database
+      .query<{ information: string }, [string, number]>(`
+        SELECT information FROM late_outcome_candidates
+        WHERE session_id = ? AND terminal_event_sequence = ?
+      `)
+      .get(end.sessionId, end.sequence)?.information;
     return (
-      this.database
-        .query<{ found: number }, [string, number, string]>(`
-          SELECT 1 AS found FROM late_outcome_candidates
-          WHERE session_id = ? AND terminal_event_sequence = ?
-            AND information = ?
-        `)
-        .get(end.sessionId, end.sequence, lateOutcomeInformation(end)) !== null
+      information === lateOutcomeInformation(end) ||
+      information?.startsWith(`${lateOutcome(end)}\n\n${PARTS_BEFORE}`) === true
     );
   }
 

@@ -1494,12 +1494,14 @@ type Quiet = {
   reading?: Promise<void>;
   /** What the last reading came to. */
   isAsked: boolean;
-  /** With which words they asked for it, for as long as it lasts. */
-  request?: string;
+  /** With which words they asked for it, and in which reading, for as long as it lasts. */
+  request?: { words: string; readAs: number };
+  /** How often it was read. */
+  readings: number;
   /** Results wait. It lasts until the end of the turn in which they are back. */
   holdsResults: boolean;
 };
-const newQuiet = (): Quiet => ({ isAsked: false, holdsResults: false });
+const newQuiet = (): Quiet => ({ isAsked: false, readings: 0, holdsResults: false });
 
 type ActiveCall = {
   reply?: CausalReply;
@@ -5401,18 +5403,32 @@ export class OpenAiLiveGateway {
     // On a new connection they have said nothing yet that changes it.
     if (said && quiet.words !== said) {
       quiet.words = said;
-      const { request } = quiet;
+      const readAs = ++quiet.readings;
+      const request = quiet.request?.words;
       // It can be longer ago than what is read, or on the connection before.
       if (request && !theirs.some((text) => text.includes(request)))
         dialogue.unshift({ role: "user", text: request });
-      const reading = this.askForQuiet(call, judgeQuiet, dialogue).then((isAsked) => {
+      const last = theirs.at(-1)!;
+      const verdict = this.askForQuiet(call, judgeQuiet, dialogue).then((isAsked) => {
+        // The first reading that finds it has the words. A later one can end with a hum.
+        const { request: known } = quiet;
+        if (isAsked && (!known || last.includes(known.words) || readAs < known.readAs))
+          quiet.request = { words: last, readAs };
         // They have said more since, and that is being read.
-        if (quiet.reading !== reading) return;
-        quiet.reading = undefined;
+        if (quiet.words !== said) return;
         quiet.isAsked = isAsked;
         quiet.holdsResults ||= isAsked;
         if (!isAsked) quiet.request = undefined;
-        else if (!request || theirs.at(-1)!.includes(request)) quiet.request = theirs.at(-1);
+      });
+      // A result does not wait for a slow verdict. Until it comes, what was known before holds.
+      let timer: Timer | undefined;
+      const isLate = new Promise<true>((resolve) => {
+        timer = setTimeout(() => resolve(true), this.timing.quietJudgeMs);
+      });
+      const reading = Promise.race([verdict, isLate]).then((late) => {
+        clearTimeout(timer);
+        if (quiet.reading === reading) quiet.reading = undefined;
+        if (late) void verdict.then(() => this.followQuiet(call));
       });
       quiet.reading = reading;
     }
@@ -5435,23 +5451,13 @@ export class OpenAiLiveGateway {
   ): Promise<boolean> {
     const { voiceSessionId, providerSessionId } = call;
     const started = Date.now();
-    let timer: Timer | undefined;
-    const late = new Promise<undefined>((resolve) => {
-      timer = setTimeout(() => resolve(undefined), this.timing.quietJudgeMs);
-    });
     try {
-      const isQuiet = await Promise.race([
-        judge(dialogue, { voiceSessionId, providerSessionId }),
-        late,
-      ]);
-      const latencyMs = Date.now() - started;
-      this.diagnose(call, "quiet.judged", { isQuiet, isLate: isQuiet === undefined, latencyMs });
-      return isQuiet === true;
+      const isQuiet = await judge(dialogue, { voiceSessionId, providerSessionId });
+      this.diagnose(call, "quiet.judged", { isQuiet, latencyMs: Date.now() - started });
+      return isQuiet;
     } catch (error) {
       this.opts.onError?.(error);
       return false;
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -12975,8 +12981,9 @@ export class OpenAiLiveGateway {
         ? work?.asked
         : undefined;
     // One that comes while they want quiet waits as a whole, since a silent note makes her speak too.
+    // So does word that work stopped by itself, but not that it stopped as they asked.
     const mayWait =
-      output.status === "completed" || output.status === "failed" || output.status === "partial";
+      output.status === "completed" || output.status === "partial" || failed !== undefined;
     let answered: "heard" | "told" | false = false;
     if (asked || work?.judging || (mayWait && this.wantsQuiet(call) !== false)) {
       const verdict = asked ? this.hasAnsweredHerself(call, asked, reply) : false;

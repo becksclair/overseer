@@ -6699,6 +6699,28 @@ describe("a result that comes while they have asked for a moment", () => {
     expect(await give(c)).toBe("held_back");
   });
 
+  test.each(["before", "after"])(
+    "nor do hums take the place of that if it is read %s the first of them",
+    async (when) => {
+      const moment = Promise.withResolvers<boolean>();
+      const c = await held({
+        judgeQuiet: async (dialogue) =>
+          dialogue.length === 1 && dialogue[0]!.text === MOMENT
+            ? moment.promise
+            : dialogue.some(({ text }) => text === MOMENT),
+      });
+      for (let i = 1; i <= 15; i++) {
+        c.owner(i * 3_000, i * 3_000 + 500, "[hum]");
+        if (i === 1 && when === "before") moment.resolve(true);
+        const given = give(c);
+        await turnEnds();
+        moment.resolve(true);
+        expect(await given).toBe("held_back");
+      }
+      expect(c.back).not.toHaveBeenCalled();
+    },
+  );
+
   test("waits also if the call is about to end, but not if it ends only with it", async () => {
     const c = await held();
     c.gateway.requestCallEnd({ voiceSessionId: "session" });
@@ -6742,6 +6764,33 @@ describe("a result that comes while they have asked for a moment", () => {
     ending.gateway.requestCallEnd({ voiceSessionId: "session" }, { waitForResult: true });
     expect(await give(ending)).toBeUndefined();
     expect(judgeQuiet).not.toHaveBeenCalled();
+  });
+
+  test("waits by a verdict that came late, if it comes after that", async () => {
+    const quiet = Promise.withResolvers<boolean>();
+    const c = await call(() => "awaited", { judgeQuiet: () => quiet.promise });
+    c.owner(0, 500, MOMENT);
+    await turnEnds();
+    expect(await give(c)).toBeUndefined();
+    quiet.resolve(true);
+    await turnEnds();
+    expect(await give(c)).toBe("held_back");
+  });
+
+  test("goes on to wait while it is slow to read what they said next, and until they are back", async () => {
+    const slow = Promise.withResolvers<boolean>();
+    const c = await held({
+      judgeQuiet: (dialogue) =>
+        dialogue.at(-1)!.text === "Mm, okay." ? slow.promise : isMoment(dialogue),
+    });
+    c.owner(9_000, 9_500, "Mm, okay.");
+    await turnEnds();
+    expect(await give(c)).toBe("held_back");
+    expect(c.back).not.toHaveBeenCalled();
+    slow.resolve(false);
+    await turnEnds();
+    expect(c.back).toHaveBeenCalledTimes(1);
+    expect(await give(c)).toBeUndefined();
   });
 
   test("a question that work cannot go on without does not wait", async () => {

@@ -118,7 +118,13 @@ import { recordedVoice } from "./call-voice.ts";
 import type { Opened } from "./leg-reads.ts";
 import type { OpenCall } from "./hindsight-live.ts";
 import { callLegs, CallRecords, clearUnheard, type Told, type Unheard } from "./call-records.ts";
-import { partsTold, stillUnheard, withoutParts, writtenAt } from "./still-unheard.ts";
+import {
+  partsTold,
+  repliesBefore,
+  stillUnheard,
+  withoutParts,
+  writtenAt,
+} from "./still-unheard.ts";
 import { judgeToldAnswers } from "./told-answers.ts";
 import {
   buildDeterministicCallEpisode,
@@ -4948,6 +4954,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const unheard = callRecords.unheard(sessionId, callIdOfLeg(sessionId, leg));
     return unheard ? partsTold(ledger.database, sessionId, task, unheard) : [];
   };
+  /** The same by the call that the task is from. */
+  const partsToldTo = (sessionId: string, task: string) => {
+    const leg = ledger.delegationForTask(sessionId, task)?.providerSessionId;
+    return leg ? partsToldOf(sessionId, task, leg).map(({ id }) => id) : [];
+  };
   /** What a task had said rests on a source that was taken back. No connection is told it again. */
   const withdrawTold = (task: ActiveTask) => {
     try {
@@ -5308,9 +5319,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     else passOn(task, "unheard", "call over", answer);
   };
 
+  /**
+   * What work that ended without a result had finished, as far as nothing shows that a call was given
+   * it. Its end says nothing of that. Not of work that lost what it rested on.
+   */
+  const partsBefore = (event: EventEnvelope): string => {
+    const isOver =
+      event.type === "TaskFailed" ||
+      (event.type === "TaskCancelled" && event.payload.reason?.includes(STOPPED_BY_ITSELF));
+    if (!event.taskId || !isOver) return "";
+    const ended = endedTasks.get(event.taskId);
+    const texts = ended
+      ? finishedParts(ended).map(({ text, forVoice }) => wholeReply(text, forVoice))
+      : // What a stopped part had said is in the reason.
+        repliesBefore(ledger.database, event, partsToldTo(event.sessionId, event.taskId)).filter(
+          (text) => event.type !== "TaskCancelled" || !event.payload.reason?.includes(text),
+        );
+    return [...new Set(texts)].join("\n\n");
+  };
+
   const materializeExpiredTerminal = (event: EventEnvelope, originEventSequence?: number) => {
     if (!event.taskId) return;
     passOnUnheard(event);
+    const parts = partsBefore(event);
     // No call is given the rest any more. The note holds what was left for the voice, and the ledger
     // the whole result.
     forgetEnded(event.taskId);
@@ -5338,6 +5369,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           Math.max(1, delegation.terminalEventSequence - 1),
       },
       lateReason(event),
+      parts,
     );
     // A provider call may expire while the owning control client remains on the
     // exact active session/binding. Claim and deliver only under that fence;
@@ -7118,6 +7150,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
       : undefined,
     outcomeKnownAt,
+    partsBefore,
     // Nor while somebody else's phone call has the session, when nobody may read what its workers
     // found: without that the outcome would be recorded short of it.
     callActive: (sessionId) =>

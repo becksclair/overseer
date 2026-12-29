@@ -148,6 +148,8 @@ type JobAlertsOptions = {
   workers: (sessionId: string, taskId: string) => JobWorkers;
   /** Since when it was known what came of what the owner approved for this task, if anything. */
   outcomeKnownAt: (sessionId: string, taskId: string) => number | undefined;
+  /** What work that ended without a result had finished before, from the event of its end. */
+  partsBefore?: (end: EventEnvelope) => string;
   /** Shows the owner what was left for the voice, which may not have come to it. */
   leftForCall: (sessionId: string, note: string) => string;
   /**
@@ -463,13 +465,18 @@ export class JobAlerts {
       : stopped ||
         (terminal.type === "TaskFailed" ? terminal.payload.message : undefined) ||
         (terminal.type === "TaskCompleted" ? terminal.payload.summary : undefined);
+    // The call it is from was given them together with the reason, or neither.
+    const finished =
+      hasFailed && ledger.delegationForTask(sessionId, key)?.callbackState === "eligible"
+        ? this.options.partsBefore?.(terminal)
+        : undefined;
     const forVoice =
       !isAnswerTold && "forVoice" in terminal.payload ? terminal.payload.forVoice : undefined;
     // One job can hold several answers, and they can have heard one and not the next. What came in
     // since the reply goes first, because they may have read that already.
     const parts: Part[] = [
       ...later.flatMap((of) => partsOf(of.text).map((text) => ({ text, of }))),
-      ...partsOf(answer ?? "").map((text) => ({ text })),
+      ...partsOf(joined([finished, answer])).map((text) => ({ text })),
       ...(forVoice
         ? [{ text: forVoice, shown: this.options.leftForCall(sessionId, forVoice) }]
         : []),
@@ -624,7 +631,7 @@ export class JobAlerts {
       outcome: joined([
         ...news.map(({ text, report }) => report?.text ?? text),
         ...open.flatMap((part) => (part.saved ? [part.text] : [])),
-        isAnswerOpen && wholeReply(answer, forVoice),
+        isAnswerOpen && wholeReply(joined([finished, answer]), forVoice),
       ]),
       endedAt: last.at,
       ...(isOutcome && { approved: { isDone, mayHaveRead } }),

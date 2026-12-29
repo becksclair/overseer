@@ -767,6 +767,67 @@ describe("while they have asked for a moment", () => {
     expect(c.spoken()).toEqual([expect.stringContaining("The site is down.")]);
   });
 
+  test.each([
+    ["fails", "hang-up"],
+    ["fails", "reconnect"],
+    ["fails", "return"],
+    ["stops by itself", "hang-up"],
+    ["stops by itself", "reconnect"],
+    ["stops by itself", "return"],
+  ])(
+    "what had come in before the work %s waits with word of that, also over a %s",
+    async (how, end) => {
+      await using c = await quietCall({ partialReplyDelayMs: 0 });
+      const held = Promise.withResolvers<void>();
+      const give = c.gateway.sendFunctionOutput.bind(c.gateway);
+      c.gateway.sendFunctionOutput = async (input) => {
+        const outcome = await give(input);
+        if (outcome === "held_back") held.resolve();
+        return outcome;
+      };
+      operatorReply(c.operator, "first", COURIERS);
+      await held.promise;
+      const hasFailed = how === "fails";
+      if (hasFailed) {
+        operatorFail(c.operator, "failed", "The site is down.");
+        await until(() => c.operator.actions.length === 2);
+        operatorFail(c.operator, "failed again", "The site is down.");
+      } else
+        c.operator.emit({
+          kind: "cancelled",
+          eventId: "cancelled",
+          threadId: c.operator.target.threadId,
+        });
+      await until(() => c.callback() === "eligible");
+      const given = () => JSON.stringify(c.sockets.flatMap(({ sent }) => sent));
+      const why = hasFailed ? "The site is down." : "stopped";
+      expect(given()).not.toContain(COURIERS);
+      if (end === "return") {
+        c.says(BACK, 90_000);
+        await until(() => c.callback() === "sent");
+        expect(given().split(COURIERS)).toHaveLength(2);
+        expect(given()).toContain(why);
+        return;
+      }
+      if (end === "reconnect") {
+        expect((await c.desktop.endCall({ reason: "media-recovery" })).ok).toBeTrue();
+        await c.reconnect();
+        expect(given()).not.toContain(COURIERS);
+        c.says(BACK, 9_000, 1);
+        await until(() => given().includes(COURIERS));
+      }
+      expect((await c.desktop.endCall()).ok).toBeTrue();
+      await until(() => c.inbox().length > 0);
+      expect(c.inbox()).toHaveLength(1);
+      expect(c.inbox()[0]!.summary).toStartWith(`${COURIERS}\n\n`);
+      expect(c.inbox()[0]!.summary).toContain(why);
+      const late = c.ledger.database
+        .query<{ information: string }, []>("SELECT information FROM late_outcome_candidates")
+        .all();
+      expect(late).toEqual([{ information: expect.stringContaining(COURIERS) }]);
+    },
+  );
+
   test("a part of what still runs waits as well, and is told before the rest", async () => {
     await using c = await quietCall({ partialReplyDelayMs: 0 });
     const held = Promise.withResolvers<void>();
