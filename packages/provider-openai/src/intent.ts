@@ -4092,6 +4092,8 @@ const turnForJudge = ({ role, text, isTalkedOver }: CallTurn) => ({
   [role === "user" ? "user" : "she"]: text,
   ...(isTalkedOver && { talked_over: true }),
 });
+const wordsOfUser = (turns: readonly CallTurn[]) =>
+  turns.flatMap(({ role, text }) => (role === "user" ? [text] : []));
 const HEARD_ANSWERS = ["yes", "partly", "no", "nothing", "unsure"] as const;
 const ASKS_ANSWERS = ["no", "answered", "open", "unsure"] as const;
 type PartRead = { evidence: string; lacks: string; heard: string; asks: string; alone: string };
@@ -4147,12 +4149,11 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
     const isSaid = (evidence: string) => {
       if (isQuoteOf(evidence, isOutcome ? said : [...said, ...asked])) return true;
       if (!call || !isQuoteOf(evidence, [...said, ...call.map(({ text }) => text)])) return false;
-      const theirs = (turns: readonly CallTurn[]) =>
-        turns.flatMap(({ role, text }) => (role === "user" ? [text] : []));
       const pieces = evidence.split(/…|\.{3}/u);
       const isAnyIn = (turns: readonly string[]) => pieces.some((piece) => isQuoteOf(piece, turns));
       const missed = pieces.filter(
-        (piece) => lettersOf(piece) && !isQuoteOf(piece, said) && !isQuoteOf(piece, theirs(call)),
+        (piece) =>
+          lettersOf(piece) && !isQuoteOf(piece, said) && !isQuoteOf(piece, wordsOfUser(call)),
       );
       // Their own words never do alone.
       if (!missed.length) return isAnyIn(said);
@@ -4166,7 +4167,7 @@ export function createJobJudge(options: DecisionsOptions): JobJudge {
           ),
         ),
       );
-      return last >= 0 && isAnyIn(theirs(call.slice(last + 1)));
+      return last >= 0 && isAnyIn(wordsOfUser(call.slice(last + 1)));
     };
     const readParts = async () => {
       const read = (await answerInJson(
