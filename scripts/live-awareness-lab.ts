@@ -1584,7 +1584,8 @@ export async function openLab(options: {
 
       /** Call her from the phone and put the simulated caller on the line. */
       async call(caller: LabCaller) {
-        const sessionId: string = crypto.randomUUID();
+        // The daemon knows the phone line by the ID that its bridge gives each call.
+        const sessionId: string = `${caller.other ? "phone-line-" : ""}${crypto.randomUUID()}`;
         const context = await browser.newContext();
         const page: Page = await context.newPage();
         const pageErrors: string[] = [];
