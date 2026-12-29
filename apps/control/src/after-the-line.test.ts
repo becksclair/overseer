@@ -336,7 +336,7 @@ async function over(at: Awaited<ReturnType<typeof incoming>>, report: object) {
   at.says("I'll note that.", 6_000);
   await at.hang();
   at.phone.close();
-  await until(() => spoken(at).length === 3);
+  await until(() => spoken(at).length === 3 && inbox(at).length === 1);
   // Whatever were to come of it can only be missed here, never made up.
   await Bun.sleep(300);
   expect(spoken(at).filter(({ isKept }) => isKept)).toEqual([]);

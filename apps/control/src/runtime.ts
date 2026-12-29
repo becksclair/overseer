@@ -3938,16 +3938,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const key = callId ?? phoneSessionId;
     if (callbackWrapUps.has(key)) return;
     const callerNumber = phoneCallMeta.get(phoneSessionId)?.callerNumber;
-    const isWithheld = canHoldPassphrase(phoneSessionId);
     const done = Promise.resolve(phoneTurnQueues.get(phoneSessionId))
       .catch(() => undefined)
       .then(() =>
         outboundErrands?.handleInboundCallEnded({
           phoneSessionId,
           callerNumber,
-          ...((isWithheld || callId) && {
-            events: isWithheld ? [] : saidOnCall(ledger, phoneSessionId, callId!),
-          }),
+          ...(callId && { events: saidOnCall(ledger, phoneSessionId, callId) }),
         }),
       )
       .then((settled) => {
@@ -11764,8 +11761,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     skyphoneSkills = await loadSkyphoneSkills({
                       pluginRoots: options.skyphonePluginRoots,
                     });
+                    // Words that can be tries at the passphrase settle nothing and are not passed on.
                     const inboundCallbackMatch =
-                      (effectiveInitDirection ?? "inbound") === "inbound"
+                      (effectiveInitDirection ?? "inbound") === "inbound" &&
+                      !canHoldPassphrase(sessionId)
                         ? outboundErrands?.matchInboundCallbackContext({
                             callerNumber: callerNumber ?? existingMeta?.callerNumber,
                             phoneSessionId: sessionId,

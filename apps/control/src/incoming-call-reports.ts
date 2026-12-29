@@ -320,7 +320,11 @@ export class IncomingCallReports {
         callSessionId: sessionId,
         ...(chat && { sessionId: chat }),
         title,
-        summary: [outcome, ...errands].join("\n\n").slice(0, PHONE_INBOX_SUMMARY_MAX),
+        summary: [outcome, ...errands]
+          .join("\n\n")
+          .slice(0, PHONE_INBOX_SUMMARY_MAX)
+          // The cut can leave half a character, which the inbox refuses.
+          .replace(/[\uD800-\uDBFF]$/u, ""),
         lockScreenSummary: "Open Overseer to review a call.",
         scrubbedTranscript: transcript,
         actions: [],

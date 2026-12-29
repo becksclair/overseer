@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { loadBundledPersonas } from "@overseer/personas";
-import type { PhoneInboxItem } from "@overseer/protocol";
+import { PHONE_INBOX_SUMMARY_MAX, type PhoneInboxItem } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { connect, enrollPhone, onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { createIncomingCallReader, type IncomingCallReader } from "./call-summary.ts";
@@ -152,7 +152,11 @@ async function phoneLine(
         .map(({ reported }) => reported),
   });
 }
-const PASSES_ON = "Dopo questa telefonata Rebecca riceve un resoconto";
+const PROMISES = {
+  en: "- After this call Rebecca gets a report",
+  "es-ES": "- Después de esta llamada, Rebecca recibe un informe",
+  "it-IT": "- Dopo questa telefonata Rebecca riceve un resoconto",
+} as const;
 /** What the voice was told as the last call began. */
 const liveRulesOf = ({ voice }: Awaited<ReturnType<typeof phoneLine>>) =>
   voice.created.at(-1)!.persona.effectiveLiveInstructions;
@@ -420,7 +424,10 @@ test.each(["while they can try", "while no more tries are taken"])(
     expect(line.runtime.phoneTrustGate("phone-line-1")!.snapshot().routeReason).toBe(
       count === 1 ? "owner_passphrase_required" : "owner_auth_cooldown",
     );
-    expect(liveRulesOf(line)).not.toContain(PASSES_ON);
+    // Neither the report nor the errand that waits on this number is a reason to take a message.
+    expect(liveRulesOf(line)).not.toMatch(
+      /gets a report|recibe un informe|riceve un resoconto|Pending Callback/iu,
+    );
     await call.say("caller: Is it the purple teapot?");
     await call.hangUp();
     await isReported(line, count);
@@ -436,16 +443,12 @@ test.each(["while they can try", "while no more tries are taken"])(
 test("she knows that the owner hears of the call of a stranger", async () => {
   const line = await phoneLine(readsAs(REPORT));
   await line.ring();
-  expect(liveRulesOf(line)).toContain(PASSES_ON);
+  expect(liveRulesOf(line)).toContain(PROMISES["it-IT"]);
 });
 
-test.each([
-  ["en", "- After this call Rebecca gets a report"],
-  ["es-ES", "- Después de esta llamada, Rebecca recibe un informe"],
-  ["it-IT", `- ${PASSES_ON}`],
-] as const)(
+test.each(["en", "es-ES", "it-IT"] as const)(
   "she promises to pass things on only if the report has them (%s)",
-  (locale, promise) => {
+  (locale) => {
     const rules = (isWithheld: boolean, callDirection: "inbound" | "outbound" = "inbound") =>
       buildPhoneCallContextBlock({
         callDirection,
@@ -453,6 +456,7 @@ test.each([
         allowOwnerEscalation: false,
         isWithheld,
       });
+    const promise = PROMISES[locale];
     expect(rules(false)).toContain(promise);
     expect(rules(true)).not.toContain(promise);
     expect(rules(false, "outbound")).not.toContain(promise);
@@ -478,6 +482,16 @@ test.each(["before the call", "while it is summed up"])(
     expect(JSON.stringify(line.ledger.replay("phone-line-1", 0).events)).not.toContain(REPORT);
   },
 );
+
+test("a report that has to be cut is saved, wherever the cut falls", async () => {
+  const cut = `${"a".repeat(PHONE_INBOX_SUMMARY_MAX - 1)}🍋`;
+  const line = await phoneLine(readsAs(cut));
+  const call = await line.ring();
+  await call.say(...SAID);
+  await call.hangUp();
+  await isReported(line);
+  expect(line.items()[0]!.summary).toBe(cut.slice(0, -2));
+});
 
 test("a busy chat does not push an unread report out of the inbox", async () => {
   const line = await phoneLine(readsAs(REPORT));
