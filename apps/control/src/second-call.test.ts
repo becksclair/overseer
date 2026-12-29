@@ -999,6 +999,29 @@ test("of two calls, the one that gave the answer is asked, and the other one onl
   expect(at.waiting()).toBe(0);
 });
 
+test("the call that waits for work of another session can say how that stands, and no other call", async () => {
+  const at = await asked();
+  const [{ taskId } = { taskId: "" }] = at.ledger.waitingForAnswer(lineSession);
+  const stands = (on: string) => at.work.runtime.activeWork(on, `elsewhere:${taskId}`);
+  const call = await at.callOnMac();
+  expect(stands("mac")).toBeUndefined();
+
+  let goOn = at.work.keepBusy();
+  await call.asks("The dark green", [asks(FINISH)]);
+  await until(() => stands("mac") !== undefined, "that it waits for the work");
+  expect(stands("mac")!.waitsFor).toBeUndefined();
+  expect(stands(lineSession)).toBeUndefined();
+  goOn();
+  await until(() => stands("mac")?.waitsFor === "answer", "the next question");
+
+  goOn = at.work.keepBusy();
+  await call.asks("Matt", [{ says: "Green is ordered." }]);
+  await until(() => stands("mac")?.waitsFor === undefined, "that it goes on");
+  goOn();
+  await at.ended();
+  expect(stands("mac")).toBeUndefined();
+});
+
 test.each(["answers what the work asked next", "corrects the answer"])(
   "once another call %s, the first one waits for that work no more",
   async (what) => {

@@ -14681,7 +14681,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   /** Work of another session under this name is what a call waits for that answered it. */
-  const workElsewhere = (task: Pick<ActiveTask, "taskId">) => `elsewhere:${task.taskId}`;
+  const ELSEWHERE = "elsewhere:";
+  const workElsewhere = (task: Pick<ActiveTask, "taskId">) => `${ELSEWHERE}${task.taskId}`;
 
   /** The call that is told of a request. With `answering` it is one of another session. */
   type Listener = {
@@ -20208,9 +20209,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /**
    * How it stands with the work of the session's calls. With `callId` only if that is the request
-   * it was started by: while the result of one is still checked, the next can be running.
+   * it was started by: while the result of one is still checked, the next can be running. It can also
+   * be work of another session that this call answered, whose result it waits for.
    */
   function activeWork(sessionId: string, callId?: string): ActiveWork | undefined {
+    const jobElsewhere = callId?.startsWith(ELSEWHERE) && callId.slice(ELSEWHERE.length);
+    if (jobElsewhere) {
+      const owed = isOwedHere(sessionId, jobElsewhere) ? taskAt(jobElsewhere) : undefined;
+      return owed && standingOf(owed);
+    }
     const task = workKnownToCall(sessionId);
     if (!task) return undefined;
     if (
