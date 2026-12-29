@@ -1169,7 +1169,8 @@ public class SecureCredentialPlugin extends Plugin {
             .setTitle("Text messages and contacts")
             .setMessage("Let your assistant read the text messages and contacts on this phone, such as a code, "
                 + "a message from a friend or a birthday? Your paired computer keeps a copy of your contacts and "
-                + "of each new text. Overseer never sends, changes or deletes any.")
+                + "of each new text. Your assistant can also look up earlier texts on this phone. Overseer never "
+                + "sends, changes or deletes any.")
             .setPositiveButton("Continue", (dialog, which) -> {
                 PhoneTexts.enable(activity, true);
                 PhoneContacts.enable(activity, true);

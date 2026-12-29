@@ -31,6 +31,9 @@ public class PhoneTextsTest {
         assertTrue("both people with that name", matches("Inés", "+34600111333", "600 111 222", "600 111 333"));
         assertFalse(matches("Inés", INES));
         assertFalse(matches("Inés", INES, "600 111 333"));
+        assertFalse("digits in a name", matches("O2", "2"));
+        assertFalse(matches("365Bank", "365"));
+        assertTrue("saved for that name", matches("365Bank", "365", "365"));
     }
 
     @Test public void theComputerLearnsWhoseChoiceItIs() {

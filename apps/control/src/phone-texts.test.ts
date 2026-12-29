@@ -199,6 +199,10 @@ test("texts are found by sender, number and time", async () => {
   expect(isFrom("016", [], "016")).toBe(true);
   expect(isFrom("016", [], "16")).toBe(false);
   expect(isFrom("--", [], "")).toBe(false);
+  // The digits in a name are no number, but those saved for it are.
+  expect(isFrom("O2", [], "2")).toBe(false);
+  expect(isFrom("365Bank", [], "365")).toBe(false);
+  expect(isFrom("365Bank", ["365"], "365")).toBe(true);
 });
 
 test("a text has the name that its number is saved under now, not when it came", async () => {
@@ -353,6 +357,67 @@ test("a read can wait for a text that is on its way", async () => {
   const none = f.read({ from: "Nobody", wait: newest });
   patience.abort();
   expect(said(await none)).toEqual([]);
+});
+
+test("what a read waited for is shown however old it is, and the pages after it skip nothing", async () => {
+  const f = phones();
+  const long = "x".repeat(900);
+  const newer = Array.from({ length: 40 }, (_, n) =>
+    text(n + 1, `11:${String(n).padStart(2, "0")}:00`, `${n + 1} ${long}`),
+  );
+  f.messages.accept(f.first, texts(newer));
+  /** What the pages after this one have, in their order. */
+  const rest = async (page: Found, wait: string) => {
+    const all: string[] = [];
+    for (let { next } = page; next;) {
+      const following = await f.read({ wait, next });
+      all.push(...said(following));
+      next = following.next;
+    }
+    return all;
+  };
+  const newestFirst = newer.map((row) => row.text).toReversed();
+
+  // Android held this one back until now, and what is newer fills more than a page.
+  const { newest } = await f.read();
+  const pending = f.read({ wait: newest });
+  f.messages.accept(f.first, texts([text(50, "09:00:00", "Code 5510")]));
+  const found = await pending;
+  expect(said(found).at(-1)).toBe("Code 5510");
+  const shown = said(found).slice(0, -1);
+  expect(shown.length).toBeGreaterThan(5);
+  expect([...shown, ...(await rest(found, newest))]).toEqual([...newestFirst, "Code 5510"]);
+
+  // A phone that was offline sends more than a page of older ones at once.
+  const caughtUp = Array.from({ length: 40 }, (_, n) =>
+    text(n + 1, `08:${String(n).padStart(2, "0")}:00`, `${n + 101} ${long}`),
+  );
+  const again = f.read({ wait: found.newest });
+  f.messages.accept(f.second, texts(caughtUp));
+  const late = await again;
+  const older = caughtUp.map((row) => row.text).toReversed();
+  expect(said(late)).toEqual(older.slice(0, late.texts.length));
+  expect(await rest(late, found.newest)).toEqual([...newestFirst, "Code 5510", ...older]);
+});
+
+test("a read that waits uses the contacts that come meanwhile", async () => {
+  const patience = new AbortController();
+  const f = phones(undefined, undefined, () => patience.signal);
+  f.messages.accept(f.first, texts());
+  const pending = f.read({ from: "Inés", wait: (await f.read()).newest });
+  f.contacts.accept(f.first, book("v1", [{ name: "Inés Prado", numbers: ["600 111 222"] }]));
+  f.messages.accept(
+    f.first,
+    texts([text(1, "10:00:00", "At the door", { address: "+34600111222" })]),
+  );
+  expect((await pending).texts).toMatchObject([{ name: "Inés Prado", text: "At the door" }]);
+
+  // They can also come last, after a text that nobody could tell was from her.
+  const last = f.read({ from: "Marta", wait: (await f.read()).newest });
+  f.messages.accept(f.first, texts([text(2, "10:05:00", "Hi", { address: "+34600333444" })]));
+  f.contacts.accept(f.first, book("v2", [{ name: "Marta", numbers: ["600333444"] }]));
+  patience.abort();
+  expect((await last).texts).toMatchObject([{ name: "Marta", text: "Hi" }]);
 });
 
 test("a read asks the phone while it waits, and has what came after the answer", async () => {

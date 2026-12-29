@@ -100,7 +100,7 @@ export const phoneTextsTool = {
     "By default this answers at once from the texts received since receivedSince of each phone. " +
     "askPhone: true reads the phones themselves, which takes some seconds and adds earlier texts and those the owner sent. " +
     "from is a number or a name: the sender's, or the one in the owner's contacts. after and before are times with an offset. " +
-    "Pass next for the following page with the rest unchanged. " +
+    "Pass next for the following page with the rest unchanged. After a wait it can hold texts from between those shown. " +
     "phones says why a phone's texts or contact names are missing, and whether a code could be. RCS chats and picture messages are not included.",
   inputSchema,
   validateRawArguments: true,
@@ -121,9 +121,10 @@ const NO_NAMES =
 
 /** The phone looks for the same, in `PhoneTexts.matches`. */
 export function isFrom(wanted: string, numbers: readonly string[], address: string) {
-  if (!/\p{L}/u.test(address))
-    return [wanted, ...numbers].some((number) => isSameNumber(number, address));
-  return /\p{L}/u.test(wanted) && hasWords(wanted, [address]);
+  const isName = /\p{L}/u.test(wanted);
+  if (/\p{L}/u.test(address)) return isName && hasWords(wanted, [address]);
+  // The digits in a name, such as O2, are no number.
+  return (isName ? numbers : [wanted, ...numbers]).some((number) => isSameNumber(number, address));
 }
 
 const newestFirst = (a: Place, b: Place) =>
@@ -309,11 +310,12 @@ export class PhoneTexts {
   }
 
   /** Until one from that sender has come in after `since`, or for as long as `patience` lasts. */
-  async #arrival(sender: Omit<Query, "id">, since: number, signal?: AbortSignal) {
+  async #arrival(sender: () => Omit<Query, "id">, since: number, signal?: AbortSignal) {
     const { promise, resolve } = Promise.withResolvers<void>();
     const look = () => {
       const phones = this.#phones().filter(({ state }) => state === "on");
-      if (!phones.length || phones.some(({ id }) => this.#received(id, sender, since).texts.length))
+      const wanted = sender();
+      if (!phones.length || phones.some(({ id }) => this.#received(id, wanted, since).texts.length))
         resolve();
     };
     this.#waiting.add(look);
@@ -345,16 +347,17 @@ export class PhoneTexts {
     const { from, after, before, askPhone } = input;
     const start = input.next === undefined ? undefined : place.parse(input.next);
     const since = input.wait === undefined ? undefined : arrival.parse(input.wait);
-    // Looked up now and not as a text comes in, because the contacts can change after that.
-    const { nameOf, numbersOf } = savedNames(this.database);
-    const sender = from ? { from, numbers: numbersOf(from) } : {};
+    // Looked up each time and not as a text comes in, because the contacts can change after that.
+    const senderBy = ({ numbersOf }: ReturnType<typeof savedNames>) =>
+      from ? { from, numbers: numbersOf(from) } : {};
+    const senderNow = () => senderBy(savedNames(this.database));
     // Within one time, the phones come in the order of their IDs.
     const onwards = (device: string) =>
       start && {
         before: start.at,
         beforeId: device === start.device ? start.id : device < start.device ? NEWEST_ID : 0,
       };
-    const query = (device: string) => ({
+    const query = (device: string, sender: Omit<Query, "id">) => ({
       ...sender,
       ...(after && { after: new Date(after).toISOString() }),
       ...(before && { before: new Date(before).toISOString() }),
@@ -362,33 +365,38 @@ export class PhoneTexts {
     });
 
     const asked = this.#phones().filter(({ state }) => askPhone && state === "on");
+    const sought = senderNow();
     const [answers, newest] = await Promise.all([
       Promise.all(
         asked.map(async (phone) => ({
           id: phone.id,
-          page: await this.#ask(phone, query(phone.id), signal),
+          page: await this.#ask(phone, query(phone.id, sought), signal),
         })),
       ),
       // Taken before the texts are read, so that one that comes in meanwhile counts as later.
       (since === undefined || start
         ? Promise.resolve()
-        : this.#arrival(sender, since, signal)
+        : this.#arrival(senderNow, since, signal)
       ).then(() => this.#newest()),
     ]);
 
+    const names = savedNames(this.database);
+    const sender = senderBy(names);
     const phones = this.#phones().map((phone) => {
       const { id } = phone;
       const answer = answers.find((other) => other.id === id)?.page;
       if (phone.state !== "on") return { phone, pages: [] };
-      const pages = [answer ?? this.#received(id, query(id))];
+      const pages = [answer ?? this.#received(id, query(id, sender))];
       // What was waited for can have an earlier time, or have come after the phone answered.
       if (since !== undefined) pages.push(this.#received(id, { ...sender, ...onwards(id) }, since));
       return { phone, pages, answered: answer !== undefined };
     });
     const here = phones.flatMap(({ phone, pages }) =>
-      pages.map(({ texts, more }) => ({
+      pages.map(({ texts, more }, index) => ({
         more,
-        texts: texts.map((text) => Object.assign({}, text, { device: phone.id, phone })),
+        texts: texts.map((text) =>
+          Object.assign({}, text, { device: phone.id, phone, cameIn: index === 1 }),
+        ),
       })),
     );
     const found = [
@@ -397,11 +405,16 @@ export class PhoneTexts {
     // A page that is not the last may be missing some that are older than what it ends with.
     const known = here.flatMap(({ texts, more }) => (more ? texts.slice(-1) : []));
     const sure = found.filter((text) => known.every((last) => newestFirst(text, last) <= 0));
-    const shown = [...fitting(sure)];
-    const last = shown.at(-1);
+    // What was waited for goes first, however old it is, or a full page would leave it out.
+    const first = found.filter(({ cameIn }) => cameIn && !start);
+    const fits = new Set(fitting(new Set([...first, ...sure])));
+    const shown = found.filter((text) => fits.has(text));
+    // The next page goes on where the first text is missing, and not after an old one that came in.
+    const gap = sure.findIndex((text) => !fits.has(text));
+    const last = gap === 0 ? { ...sure[0]!, id: sure[0]!.id + 1 } : sure.at(gap < 0 ? -1 : gap - 1);
     return {
       texts: shown.map(({ at, address, text, sent, number, sim, phone }) => {
-        const name = nameOf(address);
+        const name = names.nameOf(address);
         return {
           at,
           [sent ? "to" : "from"]: address || "unknown",

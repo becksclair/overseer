@@ -306,9 +306,12 @@ final class PhoneTexts {
 
     /** The same as `isFrom` in phone-texts.ts. The computer adds the numbers saved for a name. */
     static boolean matches(String wanted, List<String> numbers, String address) {
+        boolean isName = hasLetter(wanted);
+        // The digits in a name, such as O2, are no number.
         if (!hasLetter(address))
-            return isSameNumber(wanted, address) || numbers.stream().anyMatch(number -> isSameNumber(number, address));
-        return hasLetter(wanted) && Arrays.stream(fold(wanted.trim()).split("\\s+")).allMatch(fold(address)::contains);
+            return !isName && isSameNumber(wanted, address)
+                || numbers.stream().anyMatch(number -> isSameNumber(number, address));
+        return isName && Arrays.stream(fold(wanted.trim()).split("\\s+")).allMatch(fold(address)::contains);
     }
 
     private static boolean hasLetter(String value) { return value.codePoints().anyMatch(Character::isLetter); }
