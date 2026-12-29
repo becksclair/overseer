@@ -812,6 +812,7 @@ export class ObjectiveStore {
         updatedAt: now,
         updatedBy: author.by,
       });
+      stopGoalCoding(this.#database, id);
       return { objective };
     });
   }
@@ -1361,11 +1362,12 @@ function saveObjective(database: Database, changed: Objective): Objective {
     revision: changed.revision + 1,
   });
   const { id, state, nextWakeAt, updatedAt } = objective;
-  if ((state === "stopped" && !objective.mergedInto) || objective.isPaused) {
-    const previous = readObjective(database, id);
-    if (state === "stopped" ? previous?.state !== "stopped" : !previous?.isPaused)
-      stopGoalCoding(database, id);
-  }
+  if (
+    state === "stopped" &&
+    !objective.mergedInto &&
+    readObjective(database, id)?.state !== "stopped"
+  )
+    stopGoalCoding(database, id);
   database
     .query(`
       INSERT INTO objectives (objective_id, state, next_wake_at, updated_at, body)

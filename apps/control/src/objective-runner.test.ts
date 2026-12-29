@@ -362,7 +362,7 @@ test.each(["completed", "running"] as const)(
   },
 );
 
-test("renaming a paused goal leaves a job the owner resumed in chat alone", async () => {
+test("a second pause stops a job resumed in chat while a title edit leaves it running", async () => {
   const jobs: string[] = [];
   const w = await shop(
     [
@@ -405,6 +405,12 @@ test("renaming a paused goal leaves a job the owner resumed in chat alone", asyn
   ).toBe(true);
   await w.lane!.start();
   expect(jobs).toEqual(["Test the parser.", "stopped", "Include the lexer."]);
+
+  expect(w.store.pause(w.id, { expectedRevision: w.read().revision }, { by: "user" }).ok).toBe(
+    true,
+  );
+  await w.lane!.start();
+  expect(jobs).toEqual(["Test the parser.", "stopped", "Include the lexer.", "stopped"]);
 });
 
 test("an interrupted goal check recovers its coding start on the next wake", async () => {

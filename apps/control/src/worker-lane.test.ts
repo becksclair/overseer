@@ -32,7 +32,8 @@ import {
   startSession,
 } from "./main-conversation-fixture.ts";
 import { everyCommit, resetBoundSession, startBoundSession } from "./test-support.ts";
-import { codingThreadOf, codingEnd } from "./worker-jobs.ts";
+import { finishGoalCodingCheck } from "./coding-starts.ts";
+import { codingThreadOf, codingEnd, dropPendingSend } from "./worker-jobs.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
 import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
 import { codingTask } from "./purchase.ts";
@@ -459,6 +460,71 @@ test("a goal keeps its receipt across restart even when its check aborts during 
   } finally {
     reopened.close();
   }
+});
+
+async function unconfirmedGoalJob(local: ReturnType<typeof fixture>) {
+  const lane = await local.lane();
+  const scope = { ...local.scope(), goalId: "goal", startedFrom: "goal" as const };
+  const submit = () =>
+    lane
+      .bind(scope, () => true)!
+      .invoke("delegate_coding", { task: "Test the parser." }, call(crypto.randomUUID()));
+  local.fail.send = "ambiguous";
+  const first = (await submit()) as Started;
+  expect(first.status).toBe("unconfirmed");
+  finishGoalCodingCheck(local.ledger.database, scope.goalId);
+  delete local.fail.send;
+  return { lane, scope, first, submit };
+}
+
+test.each(["stopped", "ended"])(
+  "a dropped goal instruction can recur once its job is %s",
+  async (outcome) => {
+    using local = fixture();
+    const { lane, scope, first, submit } = await unconfirmedGoalJob(local);
+    expect(await submit()).toMatchObject({ jobId: first.jobId, status: "unconfirmed" });
+
+    const chat = lane.bind(local.scope(), () => true)!;
+    if (outcome === "stopped") {
+      local.state.stuck = true;
+      expect(
+        await chat.invoke("coding_cancel", { jobId: first.jobId }, call("stop")),
+      ).toMatchObject({ status: "stopping" });
+      expect(await submit()).toMatchObject({ jobId: first.jobId, status: "cancelling" });
+      local.state.stuck = false;
+    } else {
+      dropPendingSend(local.ledger.database, {
+        job_id: first.jobId,
+        session_id: scope.sessionId,
+        thread_id: local.state.launched,
+      });
+      await lane.start();
+      expect(await submit()).toMatchObject({ jobId: first.jobId, status: "unconfirmed" });
+      local.state.running = false;
+      local.state.endedAs = "completed";
+    }
+    await lane.start();
+    expect(await chat.invoke("coding_status", { jobId: first.jobId }, call("check"))).toMatchObject(
+      { data: { running: false, earlierInstruction: "unknown" } },
+    );
+    local.state.launched = "next-thread";
+    const next = (await submit()) as Started;
+    expect(next.status).toBe("started");
+    expect(next.jobId).not.toBe(first.jobId);
+    expect(local.calls.filter(([name]) => name === "send").map(([, thread]) => thread)).toEqual([
+      "worker-thread",
+      "next-thread",
+    ]);
+  },
+);
+
+test("losing access to a goal job does not release an unconfirmed instruction", async () => {
+  using local = fixture();
+  const { lane, first, submit } = await unconfirmedGoalJob(local);
+  local.state.binding = { ...workerBinding, projectId: "other-project" };
+  await lane.start();
+  expect(await submit()).toMatchObject({ jobId: first.jobId, status: "manual" });
+  expect(local.names()).toEqual(["launch", "send"]);
 });
 
 test("a goal that crashed during dispatch recovers the same job and send ID", async () => {
