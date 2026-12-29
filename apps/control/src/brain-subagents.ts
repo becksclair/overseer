@@ -212,7 +212,7 @@ const listActionsArgsSchema = listPluginsArgsSchema.extend({
 });
 
 const HEARD_DETAILS =
-  "Say where an address or name heard on a call came from: it can be misspelled, and the worker can look it up. In a message to somebody else, a doubt about a name or anything else that you ask for reads as the owner's own. Give as the owner's wish only what they said or what is known of them. Name an idea of your own, such as a condition or a deadline, as your suggestion: the worker leaves it out of the message and hands it back to you, for the owner to decide. If the owner means the connected account's own address, say that and let the account supply it. Pass on any other address as they gave it.";
+  "Say where an address or name heard on a call came from: it can be misspelled, and the worker can look it up. In a message to somebody else, a doubt about a name, or anything else that you ask for there, reads as the owner's own. Give as the owner's wish only what they said or what is known of them. Name an idea of your own, such as a condition or a deadline, as your suggestion: the worker leaves it out of the message and hands it back to you, for the owner to decide. If the owner means the connected account's own address, say that and let the account supply it. Pass on any other address as they gave it.";
 
 const handOverSchema = z
   .string()
@@ -2384,7 +2384,7 @@ export class BrainSubagentCoordinator {
       " A saved draft, even one marked pending, shows the owner nothing in Overseer. Only the send call can open the message card, so for a message the owner wants sent, ask the worker to send it. On a connector with approval, that call puts your own wording on a card and waits for a tap. With full access or a tool without approval it can go out at once, so if they want to review it first, get the exact words back for them instead. If the owner only wants a draft, saving it is enough." +
       " Each request covers one send. If the outcome is unknown, tell the owner it may have arrived. If they ask again knowing that, have the worker send it without waiting for proof. Pass along what they were told and what they asked for, including any conditions." +
       (takesAsked
-        ? " State each message that the owner clearly asked for in owner_asked.messages as soon as the person and the exact text are clear, also in a job with another one that you compose. If several people fit, ask which one: a recent message from one of them does not settle it. What they asked a plugin to do for themselves alone, such as an entry in their calendar, goes into owner_asked.actions."
+        ? " State each message that the owner clearly asked for in owner_asked.messages as soon as the person and the exact text are clear, also in a job with another one that you compose. Keep their wording rather than polishing it. If several people fit, ask which one: a recent message from one of them does not settle it. What they asked a plugin to do for themselves alone, such as an entry in their calendar, goes into owner_asked.actions."
         : "");
     const profiles = this.#filesResults(sessionId)
       ? `\n\nprofile picks the model for the job, for plugin workers too. Name one for every job that you hand over. Judge what the hardest part of the job is and name the profile for that, from what each is for and what has been seen of it. Without one, the job runs on a general default that was not chosen for it. Keep small reads yourself. Give one worker the whole job, reading and decision together: a plugin worker can compute over its records in code, and a general worker can find and read the files and notes on this computer, but has no calendar or mail. Tell it what to look for and where, if you know, instead of pasting it in. Every worker has a JavaScript session of its own, apart from one that only reads. A profile that cannot run is refused, and nothing else is tried in its place.\n${this.profiles.menu()}`
@@ -2416,7 +2416,7 @@ export class BrainSubagentCoordinator {
             ? ""
             : " One that was started to look something up can also save, send or change what the new job asks for.") +
           " The card that asks the owner to approve a message shows it as it was when the worker went to send it. Interrupting the worker takes that card away, and a changed message gets a new one only when the worker goes to send it again." +
-          ` What ${SPAWN_AGENT_TOOL_NAME} says of drafts and of messages to send holds here too.`,
+          ` What ${SPAWN_AGENT_TOOL_NAME} says of drafts${takesAsked ? ", messages to send and owner_asked" : " and messages to send"} holds here too.`,
         inputSchema: takesAsked ? sendAskedInputArgsSchema : sendInputArgsSchema,
         validateRawArguments: true as const,
       },

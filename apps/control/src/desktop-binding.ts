@@ -1328,7 +1328,7 @@ export function bindDesktop(
                 tool.description,
                 reading ? questionInstructions : desktopInstructions,
                 tools.some((entry) => entry.name === ASK_TO_BUY) &&
-                  `${purchaseRule} That is ${ASK_TO_BUY}.`,
+                  `${purchaseRule} Ask with ${ASK_TO_BUY}.`,
                 files && fileInstructions,
                 files && !reading && exportInstructions,
                 written && writtenInstructions,

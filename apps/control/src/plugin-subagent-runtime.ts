@@ -679,7 +679,7 @@ export async function createPluginSubagentRuntime(
     "6. Inside `codemode`, `store(key, value)` and `load(key)` persist compact structured data across codemode runs and daemon restarts (up to 256 KB total). Do not `store()` raw API responses when a projection, summary, or direct return suffices, and clear stale keys with `store(key, undefined)` before storing new data.",
     options.look
       ? `7. ${lookRule(options.look.mayOpen())}`
-      : `7. ${purchaseRule} That is ${askToBuyTool.name}, called on its own and not inside \`codemode\`, so end the script before that click.`,
+      : `7. ${purchaseRule} Ask with ${askToBuyTool.name}, called on its own and not inside \`codemode\`, so end the script before that click.`,
     ...(skillSections.length > 0 ? ["## Scoped Plugin Skills\n" + skillSections.join("\n\n")] : []),
     ...(preloadedSkillBodies.length > 0
       ? ["## Preloaded Skills\n" + preloadedSkillBodies.join("\n\n")]
