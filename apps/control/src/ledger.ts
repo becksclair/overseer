@@ -288,6 +288,7 @@ import {
 } from "./source-labels.ts";
 import type { EarlierSaid } from "./owner-asked.ts";
 import { wholeReply } from "./voice-note.ts";
+import { useLog } from "./ledger-log.ts";
 
 export { SCHEMA_VERSION };
 
@@ -1229,6 +1230,7 @@ export class Ledger {
   readonly #initialSettings: VoiceSettings;
   readonly #personas: PersonaRegistry;
   readonly #androidEnrollment: AndroidEnrollmentLedger;
+  readonly #endLog: (() => void) | undefined;
   readonly reminders: ReminderStore;
   readonly brainTranscripts: BrainTranscriptStore;
   readonly routineTranscripts: RoutineTranscriptStore;
@@ -1284,7 +1286,13 @@ export class Ledger {
       },
       calls: (...withdrawal) => withdrawFromCalls(this.database, ...withdrawal),
     });
-    this.migrate(path);
+    try {
+      this.migrate(path);
+    } catch (error) {
+      // The ledger stays as it was found, also without the files of a log beside it.
+      this.close();
+      throw error;
+    }
     createCodingStarts(this.database);
     this.addSteerColumn();
     migrateOwnWriting(this.database);
@@ -1294,18 +1302,22 @@ export class Ledger {
     this.requests = new RequestStore(this.database);
     this.standingInstructions = new StandingInstructionStore(this.database);
     this.assertPersonaRevisions();
+    // Last, so a start that is refused leaves the ledger as it was.
+    this.#endLog = useLog(this.database, path);
   }
 
   close(): void {
+    this.#endLog?.();
     this.database.close();
   }
 
   private configure(): void {
-    this.database.exec("PRAGMA journal_mode = DELETE");
+    this.database.exec("PRAGMA busy_timeout = 5000");
+    // Every commit is on the disk before it counts. With a log this is the same as FULL. A ledger
+    // that keeps its rollback journal needs EXTRA.
     this.database.exec("PRAGMA synchronous = EXTRA");
     this.database.exec("PRAGMA foreign_keys = ON");
     this.database.exec("PRAGMA secure_delete = ON");
-    this.database.exec("PRAGMA busy_timeout = 5000");
   }
 
   private migrate(path: string): void {

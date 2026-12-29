@@ -11,9 +11,10 @@ import { syntheticConnector } from "./synthetic-connector.ts";
 
 const PRIVATE = "Pottery class on Thursday";
 
+/** Without the files of a ledger's log, which every reader makes. */
 async function contentsOf(folder: string) {
-  const files = (await readdir(folder, { recursive: true, withFileTypes: true })).filter((entry) =>
-    entry.isFile(),
+  const files = (await readdir(folder, { recursive: true, withFileTypes: true })).filter(
+    (entry) => entry.isFile() && !/-(?:wal|shm)$/u.test(entry.name),
   );
   const read = files.map(async ({ parentPath, name }) => {
     const path = join(parentPath, name);

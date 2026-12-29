@@ -9,10 +9,10 @@
  * for. The ledger is only read. Android and the messages app keep logs of their own, so what other
  * apps wrote on the phone is counted apart and does not fail the check.
  */
-import { Database } from "bun:sqlite";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { openToRead } from "../apps/control/src/ledger-log.ts";
 import { isSameNumber } from "../apps/control/src/phone-records.ts";
 
 const { values } = parseArgs({
@@ -30,7 +30,7 @@ if (!file || !device) throw new Error("Give the ledger with --ledger and the pho
 
 type Row = { at: number; address: string; text: string };
 function wanted() {
-  using ledger = new Database(file, { readonly: true });
+  using ledger = openToRead(file!);
   const texts = ledger
     .query<Row, [number]>("SELECT at, address, text FROM phone_texts ORDER BY at DESC LIMIT ?")
     .all(Number(values.texts));

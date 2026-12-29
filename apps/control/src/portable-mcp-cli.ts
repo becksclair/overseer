@@ -1,9 +1,9 @@
-import { Database } from "bun:sqlite";
-import { constants, lstatSync } from "node:fs";
+import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import type { Ledger } from "./ledger.ts";
+import { openToRead } from "./ledger-log.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { PortableMcpGrants, savedPortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpError } from "./portable-mcp-target.ts";
@@ -20,8 +20,6 @@ async function listGrants() {
     throw error;
   });
 
-  // Even a read-only SQLite connection can create or change WAL shared memory.
-  // Overseer uses rollback journals. Refuse other modes before SQLite sees the file.
   await using file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
   const header = Buffer.alloc(20);
   if (
@@ -30,16 +28,7 @@ async function listGrants() {
     header.toString("latin1", 0, 16) !== "SQLite format 3\0"
   )
     throw new PortableMcpError("Invalid ledger.");
-  if (
-    header[18] !== 1 ||
-    header[19] !== 1 ||
-    ["-wal", "-shm", "-journal"].some((suffix) =>
-      lstatSync(path + suffix, { throwIfNoEntry: false }),
-    )
-  )
-    throw new PortableMcpError("Cannot inspect a WAL ledger or a ledger with sidecar files.");
-
-  using database = new Database(path, { readonly: true, strict: true });
+  using database = openToRead(path);
   database.exec("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY");
   return database.transaction(() => {
     const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get();
