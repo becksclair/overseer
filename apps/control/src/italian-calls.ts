@@ -1,5 +1,4 @@
 import type { PhoneErrandMandate, PhoneErrandPolicy } from "@overseer/protocol";
-import type { CallbackMatchMode } from "./phone-errand-store.ts";
 import { formatPolicyPromptConstraints } from "./phone-errand-policy.ts";
 
 /** What Renata may do on an errand. The English and Spanish wording is in `buildFallbackConstraints`. */
@@ -44,26 +43,15 @@ export function italianConstraints(
   ];
 }
 
-/** What Renata is told when someone may be calling back. She must not give the errand away first. */
-export function italianCallbackHint(matchMode: Exclude<CallbackMatchMode, "none">): string {
-  if (matchMode === "single_exact")
-    return [
-      "- Nota interna (DA NON RIVELARE A CHI CHIAMA): il numero corrisponde a una commissione aperta che aspetta di essere richiamata, ma un numero si può falsificare e NON dimostra chi sta chiamando.",
-      "- NON fare il nome della cliente e non parlare di ordini, indirizzi o budget, né dire che aspettavi la telefonata, finché non dicono chi sono e perché chiamano.",
-      "- Quando l'hanno detto, usa `match_pending_callback` con il nome del locale, il riferimento o l'argomento che hanno fatto loro, per trovare la commissione giusta.",
-      "- Chiarisci quello che resta in dubbio. Il resoconto è privato. Alla fine usa `end_phone_call`.",
-    ].join("\n");
-  if (matchMode === "ambiguous_multiple")
-    return [
-      "- Nota interna (DA NON RIVELARE A CHI CHIAMA): a questo numero o centralino corrispondono PIÙ commissioni aperte che aspettano di essere richiamate.",
-      "- Non nominare per prima nessuna commissione, ordine, locale o riferimento, e non mescolare i dettagli dell'una con l'altra.",
-      "- Chiedi prima di quale commissione, ordine o riferimento si tratta, poi usa `match_pending_callback` con quello che ti dicono.",
-    ].join("\n");
-  return [
-    "- Nota interna (DA NON RIVELARE A CHI CHIAMA): ci sono commissioni aperte che aspettano di essere richiamate, magari da un altro numero.",
-    "- Non anticipare niente a chi non conosci. Se dicono che stanno richiamando, chiedi il nome dell'attività e il motivo o il riferimento, poi usa `match_pending_callback` per capire se corrisponde a una commissione aperta.",
-  ].join("\n");
-}
+/**
+ * What Renata is told when someone may be calling back. She must not give the errand away, and takes
+ * a message, because an Italian call back settles no errand by itself.
+ */
+export const ITALIAN_CALLBACK_HINT = [
+  "- Nota interna (DA NON RIVELARE A CHI CHIAMA): potrebbe essere un locale che richiama per una commissione aperta. Il numero da solo NON dimostra chi sta chiamando.",
+  "- Non anticipare niente: né il nome della cliente, né ordini, locali, indirizzi o budget, né che aspettavi la telefonata.",
+  "- Fatti dire chi sono, perché chiamano e la risposta completa, e chiarisci quello che resta in dubbio. Non accettare e non confermare niente: lascia tutto alla cliente con `append_now_followup`, e a loro di' che riferirai.",
+].join("\n");
 
 /**
  * How a call of Renata's runs. `buildPhoneCallContextBlock` has the English and Spanish wording, and

@@ -2206,112 +2206,68 @@ describe("Issue #337: callback wrap-up recovery, watchdog concurrency, and dupli
     );
   });
 
-  test("a call back from an Italian venue is read as Italian, whatever language the errand had", async () => {
-    const venuePhone = "+390550000000";
-    const venueName = "Osteria della Civetta";
-    const goal = "Ask what a table for four costs per person.";
-    const earlier = {
-      confirmationReference: "AB12",
-      price: "45 euros",
-      minimum: "almeno quattro persone a 45 euro a testa",
-    };
+  test("an Italian call back settles no errand and is left for the owner", async () => {
+    const italianPhone = "+390550000001";
     const said =
-      "Sono dell'Osteria della Civetta, per il tavolo: 35 euro a testa, a parte 3 euro di coperto.";
-    for (const targetLanguage of ["en", "it-IT"] as const) {
-      const asked: Array<Parameters<typeof reviewUpdate>[0]> = [];
+      "Sono dell'Osteria della Civetta, per la cena, ticket 35: 35 euro a testa, a parte 3 euro.";
+    for (const [normalizedPhone, callerNumber] of [
+      [italianPhone, italianPhone],
+      [italianPhone, undefined],
+      [italianPhone, UNRELATED_CALLER_NUMBER],
+      [REPAIR_SHOP_NUMBER, italianPhone],
+    ] as const) {
+      const transcript = [makeTurnEvent("UserTurnFinal", said)];
       const orch = new OutboundErrandOrchestrator({
-        judgeCallback: async (call) => {
-          asked.push(call);
-          return { ...(await reviewUpdate(call)), stated: { price: 0 } };
-        },
+        judgeCallback: reviewUpdate,
+        readSessionEvents: () => transcript,
         getPhoneLineSettings: () => makeSettings(),
-        phoneLineControl: new FakePhoneLineControl(),
         schedulerIntervalMs: 0,
-        now: () => new Date("2026-12-19T11:00:00.000Z"),
       });
       cleanups.push(() => orch.close());
       orch.store.createErrand({
         errandId: "civetta",
         originatingSessionId: "owner",
-        venueName,
-        normalizedPhone: venuePhone,
-        goal,
-        state: "awaiting_venue_callback",
-        acceptedTerms: { ...earlier, summary: Object.values(earlier).join(" · ") },
-        brief: {
-          goal,
-          venueName,
-          phoneNumber: venuePhone,
-          targetLanguage,
-          personaId: targetLanguage === "en" ? "kate-public" : "renata-public",
-          personaDisplayName: targetLanguage === "en" ? "Kate Vance" : "Renata Valli",
-          orderOrDetails: "Dinner for four.",
-          officialBusiness: false,
-          clientNameForExternalParty: "Rebecca",
-          mandate: { action: "information", partySize: 4, requested: ["price"] },
-        },
-        createdAt: "2026-12-19T09:00:00.000Z",
-      });
-
-      const result = await orch.handleInboundCallEnded({
-        phoneSessionId: "civetta-back-" + targetLanguage,
-        callerNumber: venuePhone,
-        events: [makeTurnEvent("UserTurnFinal", said)],
-      });
-
-      expect(asked).toMatchObject([
-        { callbackAsked: true, statedFields: ["price"], prices: [], codes: [] },
-      ]);
-      expect(result?.outcome.classification).toBe("confirmed");
-      expect(result?.outcome.notes).toContain(said);
-      expect(result?.outcome.confirmationReference).toBeUndefined();
-      expect(result?.outcome.acceptedTermsSummary).toBeUndefined();
-      expect(orch.getErrand("civetta")?.acceptedTerms?.summary).toBeUndefined();
-    }
-  });
-
-  test("an Italian caller has to say which venue it is", async () => {
-    const italianPhone = "+390550000001";
-    const table = ["Osteria della Civetta", "Ask if they have a table for two for lunch tomorrow."];
-    const bike = ["Cicli Vento", "Ask when the bicycle on ticket 35 is ready."];
-    for (const [[venueName, goal], normalizedPhone, text, matched] of [
-      [bike, italianPhone, "Osteria della Civetta. Si pagano a parte 35 euro a persona.", false],
-      [bike, italianPhone, "Sono di Cicli Vento, la bici del ticket 36 è pronta.", false],
-      [bike, italianPhone, "Il ticket 35 è pronto.", false],
-      [bike, italianPhone, "Sono di Cicli Vento, il ticket 35 è pronto.", true],
-      [bike, italianPhone, "Sono di Cicli Vento, la bici è pronta, a parte 12 euro.", true],
-      [
-        table,
-        italianPhone,
-        "Trattoria Alaluna, per il tavolo di domani a pranzo c'è posto.",
-        false,
-      ],
-      [table, italianPhone, "Osteria della Torre, per il tavolo di domani a pranzo sì.", false],
-      [table, italianPhone, "Osteria della Civetta, buongiorno.", false],
-      [table, italianPhone, "Sono dell'Osteria della Civetta, per il tavolo c'è posto.", true],
-      [table, REPAIR_SHOP_NUMBER, "Hi, this is Il Tavolo calling back about lunch.", false],
-      [table, REPAIR_SHOP_NUMBER, "Hola, soy de Il Tavolo, para la comida hay sitio.", false],
-    ] as const) {
-      const orch = new OutboundErrandOrchestrator({
-        judgeCallback: reviewUpdate,
-        getPhoneLineSettings: () => makeSettings(),
-        schedulerIntervalMs: 0,
-      });
-      cleanups.push(() => orch.close());
-      orch.store.createErrand({
-        errandId: "waiting",
-        originatingSessionId: "owner",
-        state: "awaiting_venue_callback",
-        createdAt: new Date().toISOString(),
-        venueName: venueName!,
-        goal: goal!,
+        venueName: "Osteria della Civetta",
         normalizedPhone,
+        goal: "Ask what dinner on ticket 35 costs per person.",
+        state: "awaiting_venue_callback",
+        acceptedTerms: { confirmationReference: "AB12", summary: "ref AB12" },
+        createdAt: new Date().toISOString(),
       });
-      const result = await orch.handleInboundCallEnded({
-        phoneSessionId: "withheld",
-        events: [makeTurnEvent("UserTurnFinal", text)],
+      const waiting = orch.getErrand("civetta");
+      const call = { phoneSessionId: "civetta-back", callerNumber };
+      const context = orch.matchInboundCallbackContext(call);
+      if (callerNumber === italianPhone)
+        expect(context?.promptHint).toContain("append_now_followup");
+
+      if (callerNumber === italianPhone) {
+        const calendar = orch.wrapPhoneCalendarBinding(call.phoneSessionId, {
+          tools: [],
+          invoke: async () => {
+            throw new Error("Nothing an Italian caller proposes goes in the calendar.");
+          },
+        });
+        const slot = { title: "Cena", start: "2027-01-02T19:00:00Z", end: "2027-01-02T20:00:00Z" };
+        expect(
+          await calendar.invoke(paCalendarCreateEventToolName, slot, { toolCallId: "slot" }),
+        ).toMatchObject({ kind: "denied" });
+      }
+
+      const matcher = orch.bindPendingCallbackTool({
+        sessionId: call.phoneSessionId,
+        isCurrent: () => true,
+      })!;
+      expect(
+        await matcher.invoke(
+          matchPendingCallbackToolName,
+          { venueName: "Osteria della Civetta", reference: "35" },
+          { toolCallId: "match" },
+        ),
+      ).toMatchObject({
+        data: { matched: false, note: expect.stringContaining("follow-up for the owner") },
       });
-      expect([text, result?.errandId]).toEqual([text, matched ? "waiting" : undefined]);
+      expect(await orch.handleInboundCallEnded(call)).toBeUndefined();
+      expect(orch.getErrand("civetta")).toEqual(waiting);
     }
   });
 

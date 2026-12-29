@@ -54,7 +54,7 @@ import {
 import type { ActionDetails } from "./action-review.ts";
 import { errandCard } from "./errand-card.ts";
 import type { FastmailReadBinding } from "./fastmail-read.ts";
-import { italianCallbackHint, italianConstraints } from "./italian-calls.ts";
+import { ITALIAN_CALLBACK_HINT, italianConstraints } from "./italian-calls.ts";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
 import type { HindsightRecallBackend, HindsightRecallHitRaw } from "./hindsight-phone-recall.ts";
 import {
@@ -839,16 +839,6 @@ const MATTER_STEM_ALIASES: Record<string, string> = {
   replacement: "stem:replacement",
   reemplazo: "stem:replacement",
   sustitucion: "stem:replacement",
-};
-/** Read only on an Italian call. Elsewhere these can be part of a restaurant's name. */
-const ITALIAN_MATTER_STEMS: Record<string, string> = {
-  ...MATTER_STEM_ALIASES,
-  ritiro: "stem:pickup",
-  ritirare: "stem:pickup",
-  appuntamento: "stem:appointment",
-  tavolo: "stem:table",
-  pranzo: "stem:lunch",
-  prenotazione: "stem:reservation",
 };
 
 const EXPLICIT_CODE_TOKEN_RE =
@@ -1852,7 +1842,7 @@ function buildNonDisclosingCallbackHint(
   matchMode: Exclude<CallbackMatchMode, "none">,
   locale: OutboundTargetLanguage,
 ): string {
-  if (locale === "it-IT") return italianCallbackHint(matchMode);
+  if (locale === "it-IT") return ITALIAN_CALLBACK_HINT;
   const isSpanish = locale === "es-ES";
   if (matchMode === "single_exact") {
     return isSpanish
@@ -1915,7 +1905,7 @@ function normalizeStoredCode(code: string): string {
     .toLowerCase();
 }
 
-function extractMatterStems(text: string, aliases: Record<string, string>): Set<string> {
+function extractMatterStems(text: string): Set<string> {
   const stems = new Set<string>();
   const tokens = text
     .normalize("NFD")
@@ -1925,7 +1915,7 @@ function extractMatterStems(text: string, aliases: Record<string, string>): Set<
     .filter((token) => token.length >= 3);
   for (const token of tokens) {
     if (VENUE_STOPWORDS.has(token) || CALLBACK_TOPIC_STOPWORDS.has(token)) continue;
-    const mapped = aliases[token];
+    const mapped = MATTER_STEM_ALIASES[token];
     // Only recognized public matter categories, never arbitrary words from
     // the owner's instructions, can corroborate a job.
     if (mapped) stems.add(mapped);
@@ -1954,17 +1944,6 @@ type CallbackCorroborationEvaluation = {
 };
 
 /**
- * The language to read a venue's call back in. A venue with an Italian number gets Renata and
- * speaks Italian to her, whatever language the errand was made in.
- */
-const callbackLanguage = (errand: PhoneErrandRecord, callerNumber?: string | null) =>
-  [callerNumber, errand.normalizedPhone].some(
-    (number) => inferLanguageFromPhoneNumber(number) === "it-IT",
-  )
-    ? "it-IT"
-    : errand.brief?.targetLanguage;
-
-/**
  * Evaluates independent caller corroboration for a pending callback errand.
  *
  * Security invariants:
@@ -1975,16 +1954,8 @@ const callbackLanguage = (errand: PhoneErrandRecord, callerNumber?: string | nul
  */
 function evaluateCallbackCorroboration(
   errand: PhoneErrandRecord,
-  clues: {
-    venueName?: string;
-    reference?: string;
-    topic?: string;
-    transcriptText?: string;
-    language?: OutboundTargetLanguage;
-  },
+  clues: { venueName?: string; reference?: string; topic?: string; transcriptText?: string },
 ): CallbackCorroborationEvaluation {
-  const italian = clues.language === "it-IT";
-  const matters = italian ? ITALIAN_MATTER_STEMS : MATTER_STEM_ALIASES;
   const storedCodes = new Set<string>();
   if (errand.acceptedTerms?.confirmationReference) {
     const c = normalizeStoredCode(errand.acceptedTerms.confirmationReference);
@@ -2002,11 +1973,7 @@ function evaluateCallbackCorroboration(
   // issued confirmation code is distinct from the existing job ticket.
 
   const jobs = jobTickets(errand.goal).map(normalizeStoredCode);
-  // "Parte" is a job sheet in Spanish. In Italian "a parte 35 euro" is a charge.
-  const spoken = clues.transcriptText ?? "";
-  const reported = jobTickets(italian ? spoken.replace(/\bparte\b/giu, " ") : spoken).map(
-    normalizeStoredCode,
-  );
+  const reported = jobTickets(clues.transcriptText ?? "").map(normalizeStoredCode);
   for (const job of jobs) storedCodes.add(job);
   if (
     (storedCodes.size || jobs.length) &&
@@ -2022,8 +1989,7 @@ function evaluateCallbackCorroboration(
   }
 
   // 1. Exact stored reference / part / digit-bearing ticket code match ONLY.
-  const namesJob = reported.some((code) => jobs.includes(code));
-  let hasExactRef = namesJob && !italian;
+  let hasExactRef = reported.some((code) => jobs.includes(code));
   if (clues.reference) {
     const refNorm = normalizeStoredCode(clues.reference);
     if (refNorm && storedCodes.has(refNorm)) {
@@ -2037,7 +2003,6 @@ function evaluateCallbackCorroboration(
       .replace(/\p{M}+/gu, "")
       .toLowerCase();
     for (const code of storedCodes) {
-      if (italian && /^[\d-]+$/u.test(code)) continue;
       const codeRe = new RegExp(`(?<![a-z0-9-])${escapeRegExp(code)}(?![a-z0-9-])`, "u");
       if (codeRe.test(normClue)) {
         hasExactRef = true;
@@ -2060,9 +2025,7 @@ function evaluateCallbackCorroboration(
   for (const token of distinctiveVenueTokens) {
     if (venueClueTokenSet.has(token)) distinctiveOverlap += 1;
   }
-  const fullName =
-    venueTokens.some((token) => !matters[token]) && venueOverlap === venueTokens.length;
-  const someOfTheName =
+  const venueMatched =
     (distinctiveVenueTokens.length >= 2 && distinctiveOverlap >= 2) ||
     (distinctiveVenueTokens.length === 1 &&
       distinctiveOverlap === 1 &&
@@ -2070,12 +2033,10 @@ function evaluateCallbackCorroboration(
     (distinctiveVenueTokens.length === 0 &&
       venueTokens.length >= 2 &&
       venueOverlap === venueTokens.length);
-  // "Osteria della Luna" shares two words with "Osteria della Torre".
-  const venueMatched = italian ? fullName : someOfTheName;
   const partialVenueOverlap = venueOverlap >= 1;
 
   // 3. Matter / topic corroboration (venue name text stripped so repeating the shop name alone gives 0).
-  const errandMatterStems = extractMatterStems(errand.goal, matters);
+  const errandMatterStems = extractMatterStems(errand.goal);
   const topicClueText = [
     clues.topic ? stripVenueNameFromText(clues.topic, errand.venueName) : undefined,
     clues.transcriptText
@@ -2084,17 +2045,13 @@ function evaluateCallbackCorroboration(
   ]
     .filter(Boolean)
     .join(" ");
-  const clueMatterStems = extractMatterStems(topicClueText, matters);
+  const clueMatterStems = extractMatterStems(topicClueText);
   let topicOverlap = 0;
   for (const stem of errandMatterStems) {
     if (clueMatterStems.has(stem)) topicOverlap += 1;
   }
 
-  // Any restaurant can ring about a table for lunch, so an Italian one has to say who it is.
-  const corroborated =
-    hasExactRef ||
-    (venueMatched && (topicOverlap >= 1 || namesJob)) ||
-    (!italian && topicOverlap >= 2);
+  const corroborated = hasExactRef || (venueMatched && topicOverlap >= 1) || topicOverlap >= 2;
   return {
     corroborated,
     hasExactRef,
@@ -2117,7 +2074,6 @@ function callbackAnswers(
   events: readonly EventEnvelope[],
   phoneSessionId: string,
   nowIso: string,
-  language: OutboundTargetLanguage | undefined,
   review?: import("@overseer/provider-openai").ErrandReview,
 ) {
   const extraction = extractSpeakerAttributedOutcome(events, true, {
@@ -2127,7 +2083,7 @@ function callbackAnswers(
     phoneNumber: matchedErrand.normalizedPhone,
     goal: matchedErrand.goal,
     mandate: callbackMandate(matchedErrand.brief),
-    language,
+    language: matchedErrand.brief?.targetLanguage,
     orderOrDetails: matchedErrand.brief?.orderOrDetails,
     theUsual: matchedErrand.brief?.theUsual,
     preferredTime: matchedErrand.brief?.preferredTime,
@@ -2137,10 +2093,7 @@ function callbackAnswers(
     previousTerms: matchedErrand.acceptedTerms,
     observedAt: nowIso,
   });
-  return {
-    extraction,
-    mergedTerms: mergeAcceptedTerms(matchedErrand.acceptedTerms, extraction, language),
-  };
+  return { extraction, mergedTerms: mergeAcceptedTerms(matchedErrand.acceptedTerms, extraction) };
 }
 
 // The operator's written answer also has an AssistantTurnFinal. Only spoken turns can
@@ -2162,20 +2115,32 @@ function callerTurns(events: readonly EventEnvelope[]): string[] {
     .filter(Boolean);
 }
 
-const callerEvaluations = (
+/**
+ * Whether what this caller says may settle this errand. Whoever rings from or for an Italian number
+ * speaks Italian to Renata, and no pattern here can tell whose call back that is. She takes a
+ * message instead, and the errand stays open until she has asked the venue again.
+ */
+const maySettle = (errand: PhoneErrandRecord, callerNumber?: string | null) =>
+  errand.state === "awaiting_venue_callback" &&
+  errand.brief?.targetLanguage !== "it-IT" &&
+  [callerNumber, errand.normalizedPhone].every(
+    (number) => inferLanguageFromPhoneNumber(number) !== "it-IT",
+  );
+
+function callerMatches(
   pool: readonly PhoneErrandRecord[],
   transcriptText: string,
   callerNumber?: string | null,
-) =>
-  pool
-    .filter((errand) => errand.state === "awaiting_venue_callback")
-    .map((errand) => ({
-      errand,
-      evaluation: evaluateCallbackCorroboration(errand, {
-        transcriptText,
-        language: callbackLanguage(errand, callerNumber),
-      }),
-    }));
+) {
+  return corroboratedCallbacks(
+    pool
+      .filter((errand) => maySettle(errand, callerNumber))
+      .map((errand) => ({
+        errand,
+        evaluation: evaluateCallbackCorroboration(errand, { transcriptText }),
+      })),
+  );
+}
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const localDate = (d: Date) => [d.getFullYear(), pad(d.getMonth() + 1), pad(d.getDate())].join("-");
@@ -2932,14 +2897,15 @@ export class OutboundErrandOrchestrator {
             inbound.callerNumberNormalized,
             now.toISOString(),
           );
-          const matches = corroboratedCallbacks(
-            callerEvaluations(
-              candidates.allOpenCallbackErrands,
-              turns.join(" "),
-              inbound.callerNumberNormalized,
-            ),
+          const matches = callerMatches(
+            candidates.allOpenCallbackErrands,
+            turns.join(" "),
+            inbound.callerNumberNormalized,
           );
-          // Never let a failed callback check fall through to an untracked create.
+          // Never let a failed callback check fall through to an untracked create. An Italian caller
+          // is never matched, so what they propose waits for the owner too.
+          const unmatchable =
+            inferLanguageFromPhoneNumber(inbound.callerNumberNormalized) === "it-IT";
           const attempted = inbound.attemptedMatch;
           const suggestion = inbound.suggestedErrandId;
           calendarStillAuthorized = () =>
@@ -2948,7 +2914,7 @@ export class OutboundErrandOrchestrator {
             suggestion === inbound.suggestedErrandId &&
             (!live || (live.isCurrent() && pending === live.pendingTurns())) &&
             (!errandId || this.#store.getErrand(errandId)?.state === "awaiting_venue_callback");
-          if (attempted || matches.length) {
+          if (attempted || matches.length || unmatchable) {
             const verified = matches.length === 1 ? matches[0]?.errand : undefined;
             if (
               !verified ||
@@ -3276,9 +3242,10 @@ export class OutboundErrandOrchestrator {
           nowIso,
         );
         // Strictly match ONLY `awaiting_venue_callback` errands (never `awaiting_owner_input`).
-        const pool = candidates.allOpenCallbackErrands.filter(
+        const waiting = candidates.allOpenCallbackErrands.filter(
           (errand) => errand.state === "awaiting_venue_callback",
         );
+        const pool = waiting.filter((errand) => maySettle(errand, state.callerNumberNormalized));
         if (pool.length === 0) {
           return {
             kind: "untrusted",
@@ -3286,14 +3253,19 @@ export class OutboundErrandOrchestrator {
             data: {
               matched: false,
               matchStatus: "insufficient_corroboration",
-              note: "No open pending callbacks exist right now. Handle as an ordinary inbound call.",
+              note: waiting.length
+                ? "This call back cannot be matched here. Without revealing any private context, find out who is calling and their full answer, and leave both as a follow-up for the owner. Agree to nothing."
+                : "No open pending callbacks exist right now. Handle as an ordinary inbound call.",
             },
           } as const;
         }
 
         const events = this.#options.readSessionEvents?.(input.sessionId) ?? [];
         const transcriptText = callerTurns(events).join(" ");
-        const evaluated = callerEvaluations(pool, transcriptText, state.callerNumberNormalized);
+        const evaluated = pool.map((errand) => ({
+          errand,
+          evaluation: evaluateCallbackCorroboration(errand, { transcriptText }),
+        }));
         const corroborated = corroboratedCallbacks(evaluated);
 
         if (corroborated.length === 0) {
@@ -3342,20 +3314,15 @@ export class OutboundErrandOrchestrator {
             update && turns[evidence]?.text === update
               ? { verdict: "answered" as const, evidence }
               : undefined;
-          const language = callbackLanguage(matched, state.callerNumberNormalized);
           const { extraction } = callbackAnswers(
             matched,
             events,
             input.sessionId,
             nowIso,
-            language,
             provisional,
           );
           const missing = extraction.missingAnswers;
-          // Nothing here reads Italian, so she judges what the caller has already told her.
-          if (missing.length && language === "it-IT")
-            cue = `The answers needed are the ${missing.join(" and ")}. Ask only for what the caller has not said yet, without disclosing any private details.`;
-          else if (missing.length)
+          if (missing.length)
             cue = `Ask only for the ${missing.join(" and ")}. Confirm the answer without disclosing any private details.`;
           else if (extraction.classification === "confirmed")
             cue = "Confirm the caller's update and end the call without making any new commitment.";
@@ -5842,8 +5809,10 @@ export class OutboundErrandOrchestrator {
       // authorize changing an errand, including when the tool suggested a unique match.
       if (!matchedErrand && venueTranscript.length > 0) {
         const candidates = this.#store.findPendingCallbackCandidates(effectiveCaller, nowIso);
-        const matches = corroboratedCallbacks(
-          callerEvaluations(candidates.allOpenCallbackErrands, venueTranscript, effectiveCaller),
+        const matches = callerMatches(
+          candidates.allOpenCallbackErrands,
+          venueTranscript,
+          effectiveCaller,
         );
         if (matches.length === 1) {
           matchedErrand = matches[0]!.errand;
@@ -5884,7 +5853,6 @@ export class OutboundErrandOrchestrator {
         (!isReconcilingReplay && matchedErrand.state !== "awaiting_venue_callback")
       )
         return undefined;
-      const language = callbackLanguage(matchedErrand, effectiveCaller);
       const scrubOpts = {
         extraSecrets: this.#options.extraSecrets,
         extraScrubber: this.#options.extraScrubber,
@@ -5918,21 +5886,18 @@ export class OutboundErrandOrchestrator {
             authority: callbackMandate(matchedErrand.brief)?.action,
             partySize: matchedErrand.brief?.mandate?.partySize,
             noticeRequested: matchedErrand.brief?.mandate?.requested?.includes("notice"),
-            statedFields: statedFields(matchedErrand.brief?.mandate, language),
-            callbackAsked: language === "it-IT",
             previousTerms: matchedErrand.acceptedTerms?.summary,
-            turns: withDigits(turns, language),
-            prices: quoteCandidates(turns, matchedErrand.brief?.mandate, language),
+            turns,
+            prices: quoteCandidates(turns, matchedErrand.brief?.mandate),
             codes: codeCandidates(turns, {
               goal: matchedErrand.goal,
-              language,
               orderOrDetails: matchedErrand.brief?.orderOrDetails,
               previousTerms: matchedErrand.acceptedTerms,
             }),
             conditions: matchedErrand.brief?.mandate?.requested?.some(
               (key) => key === "minimum" || key === "notice" || key === "price",
             )
-              ? conditionCandidates(turns, true, true, language)
+              ? conditionCandidates(turns, true, true)
               : [],
           }).catch(() => undefined);
         if (this.#closed || this.#store.getErrand(id)?.state !== matchedErrand.state)
@@ -5943,7 +5908,6 @@ export class OutboundErrandOrchestrator {
         events,
         input.phoneSessionId,
         nowIso,
-        language,
         review,
       );
       const rawOutcome = buildOutcomeFromExtraction(
