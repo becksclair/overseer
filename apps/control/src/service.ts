@@ -132,6 +132,7 @@ import type {
 } from "@overseer/protocol";
 import type { ServerWebSocket } from "bun";
 import { SQLiteError } from "bun:sqlite";
+import { askOwnerTool, bindAskOwner } from "./ask-owner.ts";
 import { bindRequestTools, type RequestChanges } from "./request-tools.ts";
 import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
 import { phoneReadNames, phoneUpdate, type PhoneReadings } from "./phone-readings.ts";
@@ -1137,6 +1138,8 @@ export type ControlServiceOptions = {
   watchRules?: WatchRulesBroker;
   /** Delivers owner-approved drafts. Without one, no draft tool is offered. */
   draftTransport?: DraftTransport;
+  /** The requests that left the operator with a question to the owner, which is still open. */
+  tasksAwaitingAnswer?: (sessionId: string) => string[];
   /** What the operator works on for a session, at most one request in each lane. */
   activeToolDispatches?: (
     sessionId: string,
@@ -1183,14 +1186,17 @@ const ANSWERED_BY = {
   plugin: "pluginApprovalCards",
   watch: "actionApprovalCards",
 } as const satisfies Record<CardAnswer["kind"], keyof SocketData>;
-/** After these a card can be open, or no longer be. */
-const MOVES_CARDS: ReadonlySet<EventEnvelope["type"]> = new Set([
-  "SessionOwnerChanged",
-  "TaskQuestion",
-  "TaskApprovalRequired",
+const ENDS_TASK: ReadonlySet<EventEnvelope["type"]> = new Set([
   "TaskCompleted",
   "TaskFailed",
   "TaskCancelled",
+]);
+/** After these a card can be open, or no longer be. */
+const MOVES_CARDS: ReadonlySet<EventEnvelope["type"]> = new Set([
+  ...ENDS_TASK,
+  "SessionOwnerChanged",
+  "TaskQuestion",
+  "TaskApprovalRequired",
   "HistoryDeleted",
 ]);
 
@@ -2689,7 +2695,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
       } as ConversationCard;
     });
     if (onLine) return daemonCards.filter(({ cardId }) => ownerOnLine(sessionId, cardId));
-    const requests = scopes.flatMap(({ taskId }) => {
+    const asking = [
+      ...scopes.map(({ taskId }) => taskId),
+      ...(options.tasksAwaitingAnswer?.(sessionId) ?? []),
+    ];
+    const requests = asking.flatMap((taskId) => {
       const request = ledger.projectedTaskRequest(sessionId, taskId);
       if (!request) return [];
       const { kind, requestId: cardId, event } = request;
@@ -3338,6 +3348,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
     ) {
       notifyDecisionWaiters();
     }
+    // An app shows one question at a time. After this one the next can have its place.
+    const openQuestion = ENDS_TASK.has(event.type)
+      ? ledger.waitingForAnswer(event.sessionId).at(-1)?.asked.event
+      : undefined;
     for (const [socket, data] of clients) {
       if (
         data.sessionId === event.sessionId &&
@@ -3345,7 +3359,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (socket as any).readyState === 1
       ) {
         try {
-          (socket as any).send(JSON.stringify({ type: "event", event }));
+          (socket as any).send(JSON.stringify({ type: "event", event, openQuestion }));
           if (event.type === "SessionOwnerChanged") {
             sendApprovalCards(socket);
             options.onApprovalScreen?.();
@@ -6958,9 +6972,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
               }),
             );
             // A client may resume past the event that said a request waits.
+            const awaitsAnswer = new Set(options.tasksAwaitingAnswer?.(init.sessionId));
             const tasks = ledger
               .queuedTaskDispatches()
-              .filter(({ sessionId }) => sessionId === init.sessionId)
+              .filter(
+                ({ sessionId, taskId }) =>
+                  sessionId === init.sessionId && !awaitsAnswer.has(taskId),
+              )
               .map(({ taskId, instruction }) => ({ taskId, title: requestTitle(instruction) }));
             if (tasks.length) socket.send(JSON.stringify({ type: "waiting_tasks", tasks }));
             if (generation)
@@ -8144,6 +8162,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         said?: () => RequestWords;
         /** What this message of the owner's can do with their other requests. */
         requestChanges?: RequestChanges | undefined;
+        /** For what was asked for on a call. Tells whether the request can wait for an answer. */
+        askOwner?: ((question: string) => boolean) | undefined;
         /** For what the owner typed while they are on a call that a device shares its calendar with. */
         callCalendar?: CallCalendarRead | undefined;
         /** Present only for an eligible typed owner dispatch. */
@@ -9376,6 +9396,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               registry.invoke(...use),
             )
           : undefined;
+      const askOwner = bindOptions?.askOwner && bindAskOwner(bindOptions.askOwner);
       // On a call the reminders are read without the connection, which can end before the job does.
       const callReminders = isSpoken ? daemonTools.bindReminderRead() : undefined;
       const maySearch = () => ownerRun() || jobContinues();
@@ -9417,6 +9438,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(callReminders?.tools ?? []),
           ...(threadWatches?.tools ?? []),
           ...(requestChanges?.tools ?? []),
+          ...(onlyThere("Work that the owner typed asks in the chat itself.", askOwner)?.tools ??
+            []),
           ...(weatherTool ? [weatherTool] : []),
           ...(onlyThere("Pictures on the screen of a call.", {
             tools: sceneHost?.phoneActive() ? [sceneHostTool] : [],
@@ -9511,6 +9534,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           if (requestChanges?.tools.some((tool) => tool.name === name))
             return requestChanges.invoke(name, args, call);
+          if (askOwner && name === askOwnerTool.name) return askOwner.invoke(name, args, call);
           if (actions.tools.some((tool) => tool.name === name))
             return actions.invoke(name, args, call);
           if (standingTools.some((tool) => tool.name === name))

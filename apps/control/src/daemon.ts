@@ -16,6 +16,7 @@ import {
 import { publishDesktopInstance } from "@overseer/protocol/desktop-instance";
 import {
   type UsageObserver,
+  createAnswerMatcher,
   createAnswerPicker,
   createTandemPicker,
   createPurchaseJudge,
@@ -1287,6 +1288,7 @@ async function startDaemon(
       await voice.handleOpenAiFunctionCall(call);
     },
     judgeLastWords: createLastWordsJudge(decisions),
+    matchAnswer: createAnswerMatcher(decisions),
     judgePromise: withoutCredentialsIn(createPromiseJudge(decisions)),
     onRequestDropped: (request) => voice?.handleLastWordsDropped(request),
     onSidebandReconnected: (call) => voice?.handleOpenAiSidebandReconnected(call),
@@ -1645,6 +1647,7 @@ async function startDaemon(
     judgeJob: createJobJudge(decisions),
     judgeEntry: createEntryJudges(decisions),
     pickAnswers: createAnswerPicker(decisions),
+    matchAnswer: createAnswerMatcher(decisions),
     triageWatchEvent: createWatchTriage(decisions),
     judgeWhatsAppReply: createWhatsAppReplyJudge(decisions),
     judgeErrand: createErrandJudge(decisions),

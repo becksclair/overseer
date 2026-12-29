@@ -60,6 +60,7 @@ import {
   createWishJudge,
   createScreenJudge,
   isAside,
+  type AnswerMatcher,
   type JobsVerdict,
   isGivenWords,
   isGoAhead,
@@ -149,6 +150,7 @@ export {
 } from "./live-fork.ts";
 export { createOpenAiEventChannel } from "./openai-event-channel.ts";
 export {
+  createAnswerMatcher,
   createAnswerPicker,
   createBackgroundJudge,
   type BackgroundJudge,
@@ -194,6 +196,7 @@ export {
   type WhatsAppReplyJudge,
   isFreeT3WatchEvent,
   TOOL_INTENT_LIMITS,
+  type AnswerMatcher,
   type AnswerPicker,
   type NarrationJudge,
   type Register,
@@ -398,6 +401,8 @@ export type FunctionCall = {
   promised?: KeptPromise[];
   /** The owner's turns that `instruction` is from, as far as they are known. */
   said?: TurnPlace[];
+  /** When the last of them began, in wall-clock time. Left out if that is not known. */
+  beganAt?: number | undefined;
   /** A wish for the future, or a correction of what is kept for the owner, was heard in the words. */
   isLasting?: true;
   /** These words already stopped further work on the Mac. */
@@ -417,6 +422,13 @@ export type FunctionCall = {
    * while they were held, which it covers.
    */
   endsLook?: string;
+  /**
+   * The questions of waiting work that were open as the words were judged, by ID. By the time they
+   * are acted on, one of these can have its answer from elsewhere.
+   */
+  askedThen?: readonly string[];
+  /** Those among them that the words answer, and whether they ask for more. Not given if unknown. */
+  answers?: { questionIds: readonly string[]; asksMore?: boolean | undefined };
 };
 
 /** A spoken turn on record, by where and when it began. */
@@ -734,6 +746,8 @@ export type LiveGatewayOptions = {
   onFunctionCall: (call: FunctionCall) => void | Promise<void>;
   /** Whether her last turn, which nobody answered, still asks for something. */
   judgeLastWords?: LastWordsJudge;
+  /** Tells whether words answer what earlier work waits to be told. */
+  matchAnswer?: AnswerMatcher;
   /** She asked for this as she hung up, and it needs the call. */
   onRequestDropped?: (
     request: Pick<FunctionCall, "voiceSessionId" | "providerSessionId" | "providerCallId"> & {
@@ -1053,6 +1067,12 @@ type DialogueTurn = {
   placeLeft?: TurnPlace;
   /** Where the owner said it, also once the call goes on over another connection. */
   saidAt?: TurnPlace;
+  /** When they said its first words, in wall-clock time, as worked out when those came. */
+  beganAt?: number | undefined;
+  /** What waiting work asked the owner as this was judged. */
+  questions?: { id: string; request: string; question: string }[];
+  /** What it answers of that, as far as it is known. */
+  answers?: FunctionCall["answers"];
   /** She has said something since that they are shown, so she can have asked something else. */
   isSpokenSince?: boolean;
   /** What the judge takes these words to be about, if they come after such a reply. */
@@ -1248,6 +1268,8 @@ export { isUnconfirmedJob, type AskedOn, type OpenWorkState } from "./prompts/in
 export type OpenWork = Omit<OpenWorkLine, "seconds" | "step"> & {
   /** The call whose words are added to it, or null if none is. Not given if any call's are. */
   takesWordsOf?: string | null;
+  /** The ID of its `question`. */
+  questionId?: string | undefined;
   /** Given if it can be stopped by itself, on this call or where it was asked for. */
   job?: Job;
   at?: number;
@@ -1398,6 +1420,8 @@ type OpenTurn = {
   endMs: number;
   /** Wall-clock timestamp when this open turn first received a delta. */
   startedAt: number;
+  /** When the owner said its first words, in wall-clock time. */
+  beganAt?: number | undefined;
   timer?: Timer;
   /** When the last transcribed words arrived. */
   heardAt?: number;
@@ -2032,6 +2056,18 @@ const afterHiddenQuestion = (
         ...(turn.about?.isSure && { isUnclear: true }),
       }
     : {};
+/** What is known of the questions that waited as these were said, for who acts on the words. */
+const questionsFor = (
+  turns: readonly DialogueTurn[],
+  words: string | undefined,
+): Pick<FunctionCall, "askedThen" | "answers"> => {
+  const askedThen = new Set(turns.flatMap(({ questions = [] }) => questions.map(({ id }) => id)));
+  const answers = turns.find(({ text }) => text === words)?.answers;
+  return {
+    ...(askedThen.size && { askedThen: [...askedThen] }),
+    ...(answers && { answers }),
+  };
+};
 /** Words that were rather taken for talk are no answer to a question that the work waits on. */
 const unclearAddition = (
   { mayBeWork, handedOverAgain }: DialogueTurn,
@@ -5124,6 +5160,9 @@ export class OpenAiLiveGateway {
         startMs: Number(event.start_ms) || turn.endMs,
         until: call.outputPlayoutUntil ?? 0,
       });
+    // Kept from here on, since every later transcript moves the clock of the call.
+    if (role === "user" && event.delta.trim())
+      turn.beganAt ??= this.wallClock(call, Number(event.start_ms) || turn.startMs);
     turn.text += event.delta;
     turn.heardAt = Date.now();
     turn.endMs = Number(event.end_ms) || turn.endMs;
@@ -6320,9 +6359,14 @@ export class OpenAiLiveGateway {
     return saidAt >= answer.outcomeKnownAt!;
   }
 
-  /** In wall-clock time. */
-  private beganAt({ inputClockOrigin }: ActiveCall, { startMs }: DialogueTurn) {
+  /** The wall-clock time of a place in the call, as far as it is known now. */
+  private wallClock({ inputClockOrigin }: ActiveCall, startMs: number | undefined) {
     if (startMs !== undefined && inputClockOrigin !== undefined) return inputClockOrigin + startMs;
+  }
+
+  /** In wall-clock time. */
+  private beganAt(call: ActiveCall, { beganAt, startMs }: DialogueTurn) {
+    return beganAt ?? this.wallClock(call, startMs);
   }
 
   private timesOf(call: ActiveCall, turn: DialogueTurn): Pick<LiveTurn, "beganAt" | "heardFrom"> {
@@ -6511,6 +6555,7 @@ export class OpenAiLiveGateway {
       endMs: turn.endMs,
       ...(role === "user" && {
         saidAt: { providerSessionId: call.providerSessionId, role, startMs: turn.startMs },
+        beganAt: turn.beganAt,
       }),
       startedAt: turn.startedAt,
       finishedAt: Date.now(),
@@ -7280,6 +7325,8 @@ export class OpenAiLiveGateway {
     turn.knownPlans = false;
     turn.offeredScreen = undefined;
     turn.about = undefined;
+    turn.answers = undefined;
+    this.noteQuestions(call, turn);
     turn.asksNoState = undefined;
     turn.stopMacToo = undefined;
     const { attempt } = turn;
@@ -7360,7 +7407,19 @@ export class OpenAiLiveGateway {
     // They were put to the judge again meanwhile, which says what they are taken for now.
     if (turn.attempt !== attempt) return judged;
     Object.assign(turn, heard);
-    const intent = this.settleStop(call, turn, input, judged);
+    let intent = this.settleStop(call, turn, input, judged);
+    const answers =
+      (intent === "none" || intent === "offer" || intent === "unsure") &&
+      request.waitingTask?.state !== "offered" &&
+      !isPlaced(turn) &&
+      (await this.answersTo(call, turn));
+    if (this.isForgotten(call, turn)) return "none";
+    if (turn.attempt !== attempt) return judged;
+    if (answers) {
+      turn.answers = answers;
+      turn.unsettled = undefined;
+      intent = request.activeTask === undefined ? "delegate" : "steer";
+    }
     turn.isLasting = isLasting || undefined;
     if (isLasting) call.unsaved.replacedIn ??= turn;
     else if (call.unsaved.replacedIn === turn) call.unsaved.replacedIn = undefined;
@@ -7393,13 +7452,52 @@ export class OpenAiLiveGateway {
     return intent;
   }
 
+  /**
+   * Long after the question an answer can sound like mere talk, and then it would reach nobody. So
+   * while work waits for one, such words are held against what it asked.
+   */
+  private async answersTo(
+    call: ActiveCall,
+    { questions = [], text }: DialogueTurn,
+  ): Promise<FunctionCall["answers"]> {
+    if (!questions.length) return;
+    const { voiceSessionId, providerSessionId } = call;
+    const { answered, asksMore } = await this.opts.matchAnswer!(
+      { questions: questions.map(({ request, question }) => ({ request, question })), said: text },
+      { voiceSessionId, providerSessionId },
+    );
+    const questionIds = answered.flatMap((index) => questions[index]?.id ?? []);
+    return questionIds.length ? { questionIds, asksMore } : undefined;
+  }
+
+  /** Keeps what is open as the words are judged. What they answer does not change with it later. */
+  private noteQuestions(call: ActiveCall, turn: DialogueTurn): void {
+    if (!this.opts.matchAnswer || this.isExternalPhone(call)) return;
+    const known = turn.questions ?? [];
+    const open = this.openJobs(call).flatMap(
+      ({ request = "", asks, questionId: id, isOutOfReach }) =>
+        asks === undefined || !id || isOutOfReach || known.some((one) => one.id === id)
+          ? []
+          : [{ id, request, question: asks }],
+    );
+    if (open.length) turn.questions = [...known, ...open];
+  }
+
   private openJobs(call: ActiveCall): Job[] {
     try {
       return (this.opts.openWork?.(call.voiceSessionId) ?? []).flatMap(
-        ({ job, state, takesWordsOf }): Job[] => {
+        ({ job, state, takesWordsOf, question, questionId }): Job[] => {
           if (!job || state === "stopping") return [];
           const isOthers = takesWordsOf !== undefined && takesWordsOf !== call.providerSessionId;
-          return [isOthers ? { ...job, takesNoWords: true } : job];
+          // The work that runs is told with its question already.
+          const asks = job.isCalls ? undefined : question;
+          return [
+            {
+              ...job,
+              ...(isOthers && { takesNoWords: true }),
+              ...(asks !== undefined && { asks, questionId }),
+            },
+          ];
         },
       );
     } catch (error) {
@@ -10643,7 +10741,8 @@ export class OpenAiLiveGateway {
       name,
       ...(instruction !== undefined ? { instruction } : {}),
       ...target,
-      ...(source?.saidAt && { said: [source.saidAt] }),
+      ...(source?.saidAt && { said: [source.saidAt], beganAt: this.beganAt(call, source) }),
+      ...(source && questionsFor([source], instruction)),
       ...(source && afterHiddenQuestion(source)),
       ...(source?.isLasting && { isLasting: true }),
       ...(source?.stoppedMac && { stoppedMac: true }),
@@ -12701,6 +12800,24 @@ export class OpenAiLiveGateway {
     else took.delete(words);
   }
 
+  /**
+   * Words that were handed over like a request turned out to answer an earlier one. What she waits
+   * for from here on is that, so it ends with its result, and the words are closed along with it.
+   * Without one nothing goes on. What else they asked for can also go on as a request under their
+   * own ID, which has a result of its own. Tells whether they do.
+   */
+  private goOnAs(call: ActiveCall, callId: string, request: string | undefined): boolean {
+    const { work } = call;
+    if (request === undefined) this.endWork(call, callId, "dropped");
+    else if (request === callId) {
+      if (work) work.folded = work.folded.filter((id) => id !== callId);
+    } else if (work?.callId === callId) {
+      work.callId = request;
+      work.folded.push(callId);
+    }
+    return request === callId;
+  }
+
   private endWork(call: ActiveCall, callId: string, end: WorkEnd): void {
     const work = call.work;
     if (work?.callId !== callId) return;
@@ -13217,6 +13334,8 @@ export class OpenAiLiveGateway {
      * was refused, and a part while what it rests on stands.
      */
     isPending?: () => boolean;
+    /** For an answer: the earlier request that goes on with it here, if one still does. */
+    goesOnAs?: () => string | undefined;
     /** What has changed since it was written that it does not know of, if anything has. */
     changedSince?: (() => string | undefined) | undefined;
     /** Since when it was known what came of something that they approved, if it tells them that. */
@@ -13377,7 +13496,10 @@ export class OpenAiLiveGateway {
       told([failure, before].filter(Boolean).join("\n\n"));
     };
     const named = (text: string) => this.withWordsAhead(call, call.handedOver?.get(id), text);
+    /** The work asked and left the operator, so nothing goes on until it has its answer. */
+    const isParked = output.status === "question" && output.isParked === true;
     const isEnd =
+      isParked ||
       output.status === "completed" ||
       output.status === "failed" ||
       output.status === "cancelled" ||
@@ -13391,7 +13513,10 @@ export class OpenAiLiveGateway {
     // One that comes while they want quiet waits as a whole, since a silent note makes her speak too.
     // So does word that work stopped by itself, but not that it stopped as they asked.
     const mayWait =
-      output.status === "completed" || output.status === "partial" || failed !== undefined;
+      isParked ||
+      output.status === "completed" ||
+      output.status === "partial" ||
+      failed !== undefined;
     if (work && output.status === "cancelled" && !failed) work.isCancelled = true;
     let answered: "heard" | "told" | false = false;
     if (asked || work?.judging || (mayWait && this.wantsQuiet(call) !== false)) {
@@ -13402,7 +13527,8 @@ export class OpenAiLiveGateway {
       const whole = Promise.all([before?.whole, verdicts]).then(
         () => mayWait && this.knowsQuiet(call),
       );
-      const isQuestion = output.status === "question";
+      // Work that runs is held up by its question, and work that has left the operator is not.
+      const isQuestion = output.status === "question" && !isParked;
       const judging = { verdicts, whole };
       if (work && !isQuestion) work.judging = judging;
       if (isQuestion) {
@@ -13548,6 +13674,7 @@ export class OpenAiLiveGateway {
       send("commentary", id, outputPrompts.stopped(what), what ? sources : []);
     } else if (output.status === "steered") deliver("conclude", prompts.acknowledged.steered);
     else if (failedAddition(output.status)) {
+      if (input.goesOnAs) this.goOnAs(call, id, input.goesOnAs());
       // Retire only the unsuccessful addition. The operator's original task can still finish.
       if (call.work) call.work.folded = call.work.folded.filter((item) => item !== id);
       if (privately) deliver("commentary", privately.text);
@@ -13560,8 +13687,25 @@ export class OpenAiLiveGateway {
       const sent = added.flatMap((words) => requestsIn(spoken(words), REQUEST_CHARS));
       deliverResult(outputPrompts.partial(spoken(summary), sent));
       if (summary) told(summary);
-    } else if (output.status === "answered") deliver("conclude", prompts.acknowledged.answered);
-    else if (output.status === "answer_refused") {
+    } else if (output.status === "answered") {
+      const isRequest = this.goOnAs(call, id, input.goesOnAs?.());
+      if (isRequest) deliver("thinking", prompts.answeredAndMore.answered);
+      else deliver("conclude", prompts.acknowledged.answered);
+    } else if (output.status === "answered_already") {
+      const isRequest = this.goOnAs(call, id, input.goesOnAs?.());
+      const { answered_already } = isRequest ? prompts.answeredAndMore : prompts.acknowledged;
+      const { standingAnswer } = outputPrompts;
+      const standing = spoken(output.answer).replace(/\s+/gu, " ");
+      const whole = named(`${answered_already} ${standingAnswer(standing)}`);
+      if (standing && byteLength(whole) <= APPEND_TOKENS) send("commentary", id, whole, sources);
+      else {
+        // What makes her speak comes last, once she has read all of the answer.
+        const room = APPEND_TOKENS - byteLength(standingAnswer(""));
+        for (const part of standing ? splitText(standing, room) : [])
+          send("thinking", undefined, standingAnswer(part), sources);
+        deliver("commentary", named(answered_already));
+      }
+    } else if (output.status === "answer_refused") {
       const failure = named(outputPrompts.answerRefused);
       deliver("commentary", failure);
       this.followNews(call, failure, input.isPending);
@@ -13571,6 +13715,7 @@ export class OpenAiLiveGateway {
     } else if (output.status === "retrying") deliver("thinking", outputPrompts.retrying);
     else if (output.status === "finishing") deliver("thinking", outputPrompts.finishing);
     else if (output.status === "question") {
+      if (isParked) endWork("asked");
       const choices = Array.isArray(output.choices)
         ? output.choices.map(spoken).filter(Boolean)
         : [];
@@ -14378,7 +14523,10 @@ export class OpenAiLiveGateway {
         | "isUnclear"
         | "promised"
         | "said"
+        | "beganAt"
         | "isLasting"
+        | "askedThen"
+        | "answers"
       >,
     ) => {
       const providerCallId = newProviderCallId();
@@ -14584,9 +14732,11 @@ export class OpenAiLiveGateway {
         said: wanted.flatMap((turn) =>
           turn.saidAt && !this.isForgotten(call, turn) ? [turn.saidAt] : [],
         ),
+        beganAt: wanted.length ? this.beganAt(call, wanted.at(-1)!) : undefined,
         ...(wanted.some((turn) => turn.isLasting) && { isLasting: true }),
         ...(promised.length && { promised }),
         ...wanted.map(afterHiddenQuestion).find(({ afterHiddenQuestion: is }) => is),
+        ...questionsFor(wanted, instruction),
       });
     };
     if (instruction !== undefined) void pass();

@@ -5,6 +5,11 @@ export function isDaemonApprovalId(id: string): boolean {
   return id.startsWith("daemon:");
 }
 
+const PARKED_QUESTION = "asked-owner:";
+export const newParkedQuestionId = () => `${PARKED_QUESTION}${crypto.randomUUID()}`;
+/** The request behind this question holds nothing up, and outlasts a restart for as long as it takes. */
+export const isParkedQuestionId = (id: string) => id.startsWith(PARKED_QUESTION);
+
 const uuid = z.uuid();
 
 const watchRemoval = {

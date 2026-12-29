@@ -133,11 +133,18 @@ export function chooseLeg(
     .all(ledger.conversation.id ?? "", deviceId ?? null, provider);
   const resume = ({ sessionId }: Candidate) => ({ sessionId, provider, mode: "resume" as const });
 
+  // One that only waits for the owner's answer gets it from any leg.
+  const waiting = new Set(ledger.waitingForAnswer().map(({ taskId }) => taskId));
+  const hasTurn = ({ sessionId, work }: Candidate) =>
+    work === 1 &&
+    ledger
+      .queuedTaskDispatches()
+      .some((task) => task.sessionId === sessionId && !waiting.has(task.taskId));
   // Another leg must not take the owner away from a call or a request that still runs.
   const busy =
     legs.find(({ sessionId }) => hasLiveCall(sessionId)) ??
     legs.find(({ work }) => work === 2) ??
-    legs.find(({ work }) => work === 1);
+    legs.find(hasTurn);
   if (busy) return resume(busy);
 
   const persona = ledger.personaPackage(settings.persona_id);
