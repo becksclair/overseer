@@ -31,9 +31,12 @@ type Answer = "takes" | "refuses" | "is silent";
 
 /** `answers` says what the service does with an append once it is its turn. */
 async function call(
-  options: Partial<LiveGatewayOptions> & { answers?: (append: Append) => Answer } = {},
+  options: Partial<LiveGatewayOptions> & {
+    answers?: (append: Append) => Answer;
+    sessionChannel?: "phone_call";
+  } = {},
 ) {
-  const { answers = () => "takes", ...rest } = options;
+  const { answers = () => "takes", sessionChannel, ...rest } = options;
   /** In the order in which they were sent, with when that was. */
   const sent: (Append & { atMs: number })[] = [];
   /** What has reached her, in its order. */
@@ -110,6 +113,7 @@ async function call(
   await gateway.createCall({
     voiceSessionId: "session",
     sdp: "v=0\r\n",
+    sessionChannel,
     persona: { effectiveLiveInstructions: "Be Kate.", assistantName: "Kate", voice: "marin" },
   });
   await gateway.waitUntilConnected({ voiceSessionId: "session", providerSessionId: "provider" });
@@ -372,6 +376,24 @@ test("what is more than she can be read before they speak waits until they have 
   expect(ruleCount(c)).toBe(IN_A_PAUSE + A_TURN);
   await Bun.sleep(ANSWER_MS);
   expect(ruleCount(c)).toBe(IN_A_PAUSE + A_TURN);
+  await allIn(c);
+  expect(textOf(c.taken)).toBe(PERSONA);
+});
+
+test.each([
+  { what: "a few rules", heldTo: "Rule 3:", open: [], goes: A_TURN },
+  { what: "many rules", heldTo: "Rule 130:", open: [], goes: 4 },
+  { what: "many rules beside open work", heldTo: "Rule 90:", open: [OPEN], goes: 3 },
+  { what: "more rules than she can be read", heldTo: "Rule 299:", open: [], goes: IN_A_PAUSE },
+])("$what: $goes parts of her instructions go before they ask for anything", async (at) => {
+  const c = await call({ openWork: () => at.open });
+  const options = { sources: [], withOpenWork: true, heldTo: at.heldTo };
+  c.gateway.updateSessionInstructions("session", PERSONA, options);
+  await Bun.sleep(ANSWER_MS);
+  expect(ruleCount(c)).toBe(at.goes);
+  expect(textOf(c.taken)).toContain(at.goes < IN_A_PAUSE ? at.heldTo : "Rule 130:");
+  c.says("Hey, remind me of the ferry.");
+  c.handsOver("ferry");
   await allIn(c);
   expect(textOf(c.taken)).toBe(PERSONA);
 });
@@ -678,4 +700,68 @@ test("of two changes of tone only the last is given again", async () => {
   expect(c.refused.length).toBeGreaterThan(0);
   const lines = c.taken.filter(isRule).map(({ content }) => content);
   expect(lines).toEqual([expect.stringContaining(PROMPTS.registerLines.task)]);
+});
+
+const ownersLine = { sessionChannel: "phone_call", isExternalPhoneSession: () => false } as const;
+/** What is on that day reaches the call, as it is looked up while she greets them. */
+const tellDay = (c: Call, brief = "The ferry is at six.") =>
+  c.gateway.addBackground({
+    voiceSessionId: "session",
+    providerSessionId: "provider",
+    volatile: true,
+    brief,
+    sources: [],
+  });
+const sentDay = (c: Call) => c.sent.findIndex(({ content }) => content.includes("The ferry"));
+
+test("on an unlocked line their day waits until they have said what they want, and comes before the rest of who she is", async () => {
+  const c = await call(ownersLine);
+  give(c);
+  tellDay(c);
+  await Bun.sleep(ANSWER_MS);
+  const [atFirst, rules] = [c.sent.length, ruleCount(c)];
+  c.says("Hey, when is");
+  await Bun.sleep(1_000);
+  c.says(" my ferry?");
+  await Bun.sleep(100);
+  expect(c.sent.slice(atFirst)).toEqual([]);
+  c.handsOver("ferry");
+  await Bun.sleep(ANSWER_MS);
+  expect(sentDay(c)).toBe(atFirst);
+  // She answers now, and has enough to read.
+  expect(ruleCount(c)).toBe(rules);
+  await allIn(c);
+  expect(textOf(c.taken)).toBe(PERSONA);
+});
+
+test("on an unlocked line their day comes also if nobody says a word", async () => {
+  const c = await call(ownersLine);
+  give(c);
+  tellDay(c);
+  await Bun.sleep(SILENT_MS - 1_000);
+  expect(sentDay(c)).toBe(-1);
+  await until(() => sentDay(c) >= 0, "their day");
+});
+
+test("what has to be said now does not wait behind their day", async () => {
+  const c = await call(ownersLine);
+  give(c);
+  tellDay(c);
+  c.gateway.addBackground({
+    voiceSessionId: "session",
+    providerSessionId: "provider",
+    brief: "The calendar is not shared any more.",
+    withdraws: true,
+    sources: [],
+  });
+  await Bun.sleep(ANSWER_MS);
+  expect([got(c, "not shared any more"), got(c, "The ferry")]).toEqual([1, 0]);
+});
+
+test("in the app their day comes at once", async () => {
+  const c = await call();
+  give(c);
+  tellDay(c);
+  await Bun.sleep(100);
+  expect(sentDay(c)).toBeGreaterThan(-1);
 });

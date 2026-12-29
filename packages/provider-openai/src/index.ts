@@ -1417,11 +1417,12 @@ type InstructionPart = {
 const PARTS_AT_ONCE = 2;
 /**
  * She does not hear them well while she is read something, and their words are known only a second
- * or two after they are said. So she is read this many while she is expected to speak. That is what
- * was measured to be through before the owner of a line that was just unlocked asks for something.
+ * or two after they are said. So she is read this many once nobody has spoken for a while. That is
+ * what was measured to be through before the owner of a line that was just unlocked asks for
+ * something.
  */
 const PARTS_IN_A_PAUSE = 5;
-/** And this many once they have finished. With more, she stumbles in what she answers. */
+/** And this many as she greets them or answers. With more, she stumbles in what she says. */
 const PARTS_A_TURN = 2;
 /** A finished user turn with the conversation that led up to it. */
 type Request = { turn: DialogueTurn; context: Dialogue; activeHandoff?: string[] };
@@ -10027,13 +10028,23 @@ export class OpenAiLiveGateway {
     clearTimeout(call.backgroundTimer);
     call.backgroundTimer = undefined;
     if (call.closed || call.open.assistant || call.analysis || call.privateExit) return;
+    // On a phone line she hears badly while she is read something, and their words are known late.
+    const isVolatile = (item: ActiveCall["background"][number]) =>
+      typeof item === "object" && item.volatile === true;
     while (call.background.length > 0) {
-      const next = call.background[0]!;
+      const wait = this.isOwnersLine(call) ? this.lineQuietFor(call) : 0;
+      const index = wait > 0 ? call.background.findIndex((item) => !isVolatile(item)) : 0;
+      if (index < 0) {
+        call.backgroundTimer = setTimeout(() => this.flushBackground(call), wait);
+        call.backgroundTimer.unref?.();
+        return;
+      }
+      const next = call.background[index]!;
       const content =
         typeof next === "function" ? next(call) : typeof next === "string" ? next : next.content;
       // By now there can be nothing left to restate.
       if (!content) {
-        call.background.shift();
+        call.background.splice(index, 1);
         continue;
       }
       const redactDiagnostic =
@@ -10046,7 +10057,7 @@ export class OpenAiLiveGateway {
               call.sources.current,
               ...[...call.watchFacts.values()].map((fact) => asCarried(fact.sources)),
             ]);
-      const volatile = typeof next === "object" && next.volatile;
+      const volatile = isVolatile(next);
       if (volatile && call.ackDueUntil && call.ackDueUntil > Date.now()) {
         call.backgroundTimer = setTimeout(
           () => this.flushBackground(call),
@@ -10067,7 +10078,7 @@ export class OpenAiLiveGateway {
         typeof next === "object" ? () => !(isStale = !this.mayTell(call, next)) : undefined,
       );
       if (!isSent && !isStale) return;
-      call.background.shift();
+      call.background.splice(index, 1);
       if (isSent && typeof next === "object") next.onSent?.();
     }
   }
@@ -10112,6 +10123,18 @@ export class OpenAiLiveGateway {
       call.background.splice(index, 1);
       if (isSent) next.onSent?.();
     }
+  }
+
+  private isOwnersLine(call: ActiveCall): boolean {
+    return call.sessionChannel === "phone_call" && !this.isExternalPhone(call);
+  }
+
+  /** How long until an unlocked line has been quiet for so long that they hardly speak just now. */
+  private lineQuietFor(call: ActiveCall): number {
+    return Math.max(
+      this.partsPauseFor(call),
+      this.isOwnerSaying(call) ? this.wordlessFor(call) : 0,
+    );
   }
 
   /** True while a phone_call session is external/locked (false once verified as owner_unlocked). */
@@ -12496,12 +12519,18 @@ export class OpenAiLiveGateway {
   }
 
   /** They have finished, so a few more may go. What they said before the others went changes nothing. */
-  private takeTurn({ partsDue }: ActiveCall, turn: OpenTurn): void {
-    if (turn.startedAt >= partsDue.firstAt) partsDue.left = Math.max(partsDue.left, PARTS_A_TURN);
+  private takeTurn(call: ActiveCall, turn: OpenTurn): void {
+    if (turn.startedAt < call.partsDue.firstAt) return;
+    // An answer can rest on the owner's day, so that comes before the rest of who she is.
+    const before = call.lastAppend;
+    if (this.isOwnersLine(call)) this.flushFacts(call);
+    if (call.lastAppend !== before) call.partsDue.lastAt = Date.now();
+    else call.partsDue.left = Math.max(call.partsDue.left, PARTS_A_TURN);
   }
 
   private partsPauseFor(call: ActiveCall): number {
-    return call.partsDue.lastAt + this.timing.partsPauseMs - Date.now();
+    const lastAt = Math.max(call.partsDue.lastAt, call.lastTranscriptAt);
+    return lastAt + this.timing.partsPauseMs - Date.now();
   }
 
   /** Whether the next part went out or fell away, so that another may be due. */
@@ -13416,8 +13445,9 @@ export class OpenAiLiveGateway {
    * their way at a time. All but the first wait while they speak, and what is more than she is read
    * before they may speak again waits for their next turn. What is not sent yet goes on after a
    * reconnect. With `withOpenWork` she reads right after the first chunk what is open for the
-   * owner. Without `sources`, nothing that she says from then on is kept in memory or read by a
-   * judge. Returns whether the line is up to take them.
+   * owner. Of `content` she needs what goes up to the end of `heldTo` before they ask for anything,
+   * and all of it if that is not given. Without `sources`, nothing that she says from then on is
+   * kept in memory or read by a judge. Returns whether the line is up to take them.
    */
   updateSessionInstructions(
     voiceSessionId: string,
@@ -13427,6 +13457,7 @@ export class OpenAiLiveGateway {
       language?: VoiceLocale;
       sources?: Sources;
       withOpenWork?: boolean;
+      heldTo?: string;
     },
   ): boolean {
     const call = this.calls.get(voiceSessionId);
@@ -13434,7 +13465,8 @@ export class OpenAiLiveGateway {
     const sources = options?.sources;
     if (options?.assistantName !== undefined) call.assistantName = options.assistantName;
     if (options?.language !== undefined) call.locale = resolveVoiceLocale(options.language);
-    const [opening, ...rest] = chunkAppendText(content, MAX_APPEND_CHARS);
+    const chunks = chunkAppendText(content, MAX_APPEND_CHARS);
+    const [opening, ...rest] = chunks;
     const first = call.instructionParts;
     const part = (kind: InstructionPart["kind"], write: InstructionPart["write"]) => ({
       kind,
@@ -13452,7 +13484,16 @@ export class OpenAiLiveGateway {
       );
     }
     parts.push(...rest.map(instructions));
-    if (!call.pendingInstructions.length) call.partsDue.lastAt = 0;
+    if (!call.pendingInstructions.length) {
+      const heldTo = options?.heldTo ?? content;
+      const end = content.indexOf(heldTo) + heldTo.length;
+      let length = 0;
+      const last = chunks.findIndex((chunk) => (length += chunk.length) >= end);
+      const needed = last + 1 + Number(!!options?.withOpenWork && this.isAnythingOpen(call));
+      const left = Math.min(Math.max(needed, PARTS_A_TURN), PARTS_IN_A_PAUSE);
+      const now = Date.now();
+      call.partsDue = { left, firstAt: now, lastAt: now };
+    }
     this.queueParts(call, ...parts);
     this.giveNext(call);
     // The phone may have been unlocked, and what came until then is still open.
